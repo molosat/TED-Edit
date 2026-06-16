@@ -12,6 +12,7 @@ first u32 0x8FFFFFFF => encrypted v3 (refused); 0xFFFFFFFF => v2/v3 (unsupported
 from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
+from .crc import eaw_crc32
 
 _U32 = struct.Struct("<I")
 _U16 = struct.Struct("<H")
@@ -82,3 +83,28 @@ def parse(data: bytes) -> MegArchive:
             raise MegError(f"nameIndex {nidx} out of range")
         entries.append(MegEntry(names[nidx], crc, size, off, nidx))
     return MegArchive(entries, data)
+
+
+def build(files: list[tuple[str, bytes]]) -> bytes:
+    """Serialize files=[(internal_name, data)] into a V1 MEG (bytes).
+
+    Entries are sorted by CRC ascending (tie-break by name) for a stable,
+    engine-valid layout; the filename table is written in that same order and
+    nameIndex == recordIndex == position.
+    """
+    items = sorted(((eaw_crc32(name), name, data) for name, data in files),
+                   key=lambda t: (t[0], t[1]))
+    n = len(items)
+    name_tab = bytearray()
+    for _crc, name, _data in items:
+        nb = name.encode("ascii")
+        name_tab += _U16.pack(len(nb)) + nb
+    data_start = 8 + len(name_tab) + 20 * n
+    fileinfo = bytearray()
+    blob = bytearray()
+    offset = data_start
+    for i, (crc, _name, data) in enumerate(items):
+        fileinfo += _REC.pack(crc, i, len(data), offset, i)
+        blob += data
+        offset += len(data)
+    return _U32.pack(n) + _U32.pack(n) + bytes(name_tab) + bytes(fileinfo) + bytes(blob)
