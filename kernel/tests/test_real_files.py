@@ -23,9 +23,11 @@ def test_extract_repack_reextract_is_identical(foc_data: Path):
     assert {e.name: b.read(e) for e in b.entries} == original
 
 def test_master_text_dat_parses(foc_data: Path):
-    cands = list((foc_data / "Text").glob("*.dat")) if (foc_data / "Text").exists() else []
-    if cands:
-        raw = cands[0].read_bytes()
+    text_dir = foc_data / "Text"
+    cands = list(text_dir.glob("*.dat")) if text_dir.exists() else []
+    master = next((c for c in cands if "mastertextfile" in c.name.lower()), None)
+    if master:
+        raw = master.read_bytes()
     else:
         arch = M.parse((foc_data / "config.meg").read_bytes())
         hits = [e for e in arch.entries if "MASTERTEXTFILE" in e.name.upper() and e.name.upper().endswith(".DAT")]
