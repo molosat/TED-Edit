@@ -71,7 +71,10 @@ def parse(data: bytes) -> MegArchive:
         pos += 2
         if pos + ln > len(data):
             raise MegError(f"truncated filename body at 0x{pos:X}")
-        names.append(data[pos : pos + ln].decode("ascii"))
+        try:
+            names.append(data[pos : pos + ln].decode("ascii"))
+        except UnicodeDecodeError as e:
+            raise MegError(f"non-ASCII filename at 0x{pos:X}") from e
         pos += ln
     entries: list[MegEntry] = []
     for _ in range(num_files):
@@ -92,8 +95,14 @@ def build(files: list[tuple[str, bytes]]) -> bytes:
     engine-valid layout; the filename table is written in that same order and
     nameIndex == recordIndex == position.
     """
-    items = sorted(((eaw_crc32(name), name, data) for name, data in files),
-                   key=lambda t: (t[0], t[1]))
+    items = []
+    for name, data in files:
+        try:
+            crc = eaw_crc32(name)
+        except UnicodeEncodeError as e:
+            raise MegError(f"non-ASCII filename {name!r} cannot be packed") from e
+        items.append((crc, name, data))
+    items.sort(key=lambda t: (t[0], t[1]))
     n = len(items)
     name_tab = bytearray()
     for _crc, name, _data in items:
