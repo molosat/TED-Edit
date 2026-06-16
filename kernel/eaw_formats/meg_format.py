@@ -11,8 +11,7 @@ first u32 0x8FFFFFFF => encrypted v3 (refused); 0xFFFFFFFF => v2/v3 (unsupported
 """
 from __future__ import annotations
 import struct
-from dataclasses import dataclass
-from .crc import eaw_crc32
+from dataclasses import dataclass, field
 
 _U32 = struct.Struct("<I")
 _U16 = struct.Struct("<H")
@@ -37,10 +36,16 @@ class MegEntry:
 @dataclass
 class MegArchive:
     entries: list[MegEntry]
-    _data: bytes
+    _data: bytes = field(repr=False)
 
     def read(self, entry: MegEntry) -> bytes:
-        return self._data[entry.offset : entry.offset + entry.size]
+        end = entry.offset + entry.size
+        if end > len(self._data):
+            raise MegError(
+                f"entry '{entry.name}' claims bytes {entry.offset}-{end} "
+                f"but archive is only {len(self._data)} bytes"
+            )
+        return self._data[entry.offset:end]
 
     def names(self) -> list[str]:
         return [e.name for e in self.entries]
@@ -61,15 +66,18 @@ def parse(data: bytes) -> MegArchive:
     for _ in range(num_names):
         if pos + 2 > len(data):
             raise MegError(f"truncated filename table at 0x{pos:X}")
-        (ln,) = _U16.unpack_from(data, pos); pos += 2
+        (ln,) = _U16.unpack_from(data, pos)
+        pos += 2
         if pos + ln > len(data):
             raise MegError(f"truncated filename body at 0x{pos:X}")
-        names.append(data[pos : pos + ln].decode("ascii")); pos += ln
+        names.append(data[pos : pos + ln].decode("ascii"))
+        pos += ln
     entries: list[MegEntry] = []
     for _ in range(num_files):
         if pos + 20 > len(data):
             raise MegError(f"truncated fileinfo table at 0x{pos:X}")
-        crc, _ridx, size, off, nidx = _REC.unpack_from(data, pos); pos += 20
+        crc, _ridx, size, off, nidx = _REC.unpack_from(data, pos)
+        pos += 20
         if nidx >= len(names):
             raise MegError(f"nameIndex {nidx} out of range")
         entries.append(MegEntry(names[nidx], crc, size, off, nidx))
