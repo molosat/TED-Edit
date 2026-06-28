@@ -1,0 +1,71 @@
+# tools/eaw_formats/xmlsrc.py
+"""Line/column-tracking XML parser built on xml.parsers.expat.
+
+stdlib ElementTree/minidom do NOT expose source line numbers (sourceline is an
+lxml-only feature). Findings need `path:line`, so we drive expat directly and
+build a lightweight node tree carrying (line, col). Attribute-level findings use
+the element's start line (expat gives no per-attribute position).
+"""
+from __future__ import annotations
+from dataclasses import dataclass, field
+from xml.parsers import expat
+
+
+@dataclass
+class Node:
+    tag: str
+    attrib: dict[str, str]
+    line: int
+    col: int
+    text: str = ""
+    children: list["Node"] = field(default_factory=list)
+
+    def iter(self):
+        yield self
+        for c in self.children:
+            yield from c.iter()
+
+
+class XmlParseError(Exception):
+    def __init__(self, message: str, line: int, col: int):
+        super().__init__(f"{message} at line {line}, col {col}")
+        self.line = line
+        self.col = col
+
+
+def parse_bytes(data: bytes) -> Node:
+    p = expat.ParserCreate()
+    stack: list[Node] = []
+    root: list[Node] = []
+
+    def start(name, attrs):
+        node = Node(tag=name, attrib=dict(attrs),
+                    line=p.CurrentLineNumber, col=p.CurrentColumnNumber)
+        if stack:
+            stack[-1].children.append(node)
+        else:
+            root.append(node)
+        stack.append(node)
+
+    def end(name):
+        node = stack.pop()
+        node.text = node.text.strip()
+
+    def chardata(data):
+        if stack:
+            stack[-1].text += data
+
+    p.StartElementHandler = start
+    p.EndElementHandler = end
+    p.CharacterDataHandler = chardata
+    try:
+        p.Parse(data, True)
+    except expat.ExpatError as e:
+        raise XmlParseError(expat.ErrorString(e.code), e.lineno, e.offset) from e
+    if not root:
+        raise XmlParseError("no root element", 1, 0)
+    return root[0]
+
+
+def parse_string(text: str) -> Node:
+    return parse_bytes(text.encode("utf-8"))
