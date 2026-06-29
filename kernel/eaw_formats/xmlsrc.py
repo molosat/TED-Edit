@@ -33,7 +33,12 @@ class XmlParseError(Exception):
         self.col = col
 
 
-def parse_bytes(data: bytes) -> Node:
+def _has_encoding_decl(data: bytes) -> bool:
+    head = data[:200].lower()
+    return b"<?xml" in head and b"encoding" in head
+
+
+def _parse_once(data: bytes) -> Node:
     p = expat.ParserCreate()
     stack: list[Node] = []
     root: list[Node] = []
@@ -65,6 +70,25 @@ def parse_bytes(data: bytes) -> Node:
     if not root:
         raise XmlParseError("no root element", 1, 0)
     return root[0]
+
+
+def parse_bytes(data: bytes) -> Node:
+    try:
+        return _parse_once(data)
+    except XmlParseError as first:
+        # Many shipped EaW XML files are ANSI/cp1252 with no encoding declaration;
+        # expat (UTF-8 default) rejects high bytes as "not well-formed". Retry once
+        # after transcoding cp1252 -> UTF-8, but only when there's no encoding decl.
+        if _has_encoding_decl(data):
+            raise
+        try:
+            transcoded = data.decode("cp1252").encode("utf-8")
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            raise first
+        try:
+            return _parse_once(transcoded)
+        except XmlParseError:
+            raise first
 
 
 def parse_string(text: str) -> Node:
