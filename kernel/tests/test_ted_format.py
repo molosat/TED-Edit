@@ -67,3 +67,19 @@ def test_load_time_rejections():
         Grammar([((("c", ANY), ("c", 0x01)), "chunks")])
     with pytest.raises(ValueError):   # empty pattern
         Grammar([((), "chunks")])
+
+
+from eaw_formats.ted_format import parse
+from ted_fixtures import LAYER_ID, wrapped_map
+
+
+def test_find_all_addresses_chunks_and_minis():
+    ted = parse(wrapped_map())
+    layers = ted.find_all((("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", LAYER_ID)))
+    assert len(layers) == 1 and layers[0].type_id == LAYER_ID
+    colors = ted.find_all(
+        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", LAYER_ID), ("m", 12)))
+    assert [m.payload for m in colors] == [b"GRASS.TGA\x00"]
+    assert ted.find_all((("c", 0x99),)) == []
+    # exact-length: a prefix of a real path matches only the node at that depth
+    assert [n.type_id for n in ted.find_all((("c", 0x01),))] == [0x01]

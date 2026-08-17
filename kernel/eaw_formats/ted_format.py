@@ -96,6 +96,33 @@ class TedFile:
                                       # header-offset order (s5.3)
     _source: bytes | None = field(default=None, repr=False, compare=False)
 
+    def find_all(self, path: tuple[PathElem, ...]) -> list["ChunkNode | MiniNode"]:
+        """All nodes at exactly this tagged path, in source order (s8.1).
+        The 'c'/'m' tags keep the two numeric id spaces from colliding."""
+        results: list[ChunkNode | MiniNode] = []
+        if not path:
+            return results
+
+        def walk(node: ChunkNode, npath: Path) -> None:
+            if npath == path:
+                results.append(node)
+                return
+            if len(npath) >= len(path) or path[:len(npath)] != npath:
+                return
+            nxt = path[len(npath)]
+            if isinstance(node.body, ChunkBody) and nxt[0] == "c":
+                for child in node.body.children:
+                    if child.type_id == nxt[1]:
+                        walk(child, npath + (("c", child.type_id),))
+            elif (isinstance(node.body, MiniBody) and nxt[0] == "m"
+                  and len(npath) + 1 == len(path)):
+                results.extend(m for m in node.body.minis if m.mini_id == nxt[1])
+
+        for root in self.roots:
+            if path[0] == ("c", root.type_id) or path[0][0] == "c":
+                walk(root, (("c", root.type_id),))
+        return results
+
 
 ANY = -1  # wildcard chunk id, legal only as a pattern's final element (s5.2)
 
