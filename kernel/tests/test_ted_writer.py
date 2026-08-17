@@ -2,9 +2,9 @@
 import pytest
 
 from eaw_formats.ted_format import (
-    Grammar, MiniBody, TedWriteError, parse, _parse,
+    ChunkBody, Grammar, TedWriteError, parse, _parse,
 )
-from ted_fixtures import chunk, chunk_with_word, direct_root_map, mini, wrapped_map
+from ted_fixtures import chunk, mini, terrain_body, wrapped_map
 
 
 def test_roundtrip_worked_example():
@@ -34,3 +34,11 @@ def test_mini_payload_256_raises():
 def test_use_cache_true_returns_source_verbatim():
     data = wrapped_map()
     assert parse(data).to_bytes(use_cache=True) == data
+
+
+def test_roundtrip_decoded_body_with_bit31_set():
+    data = chunk(0x01, chunk(0x101, terrain_body()), container_bit=True)
+    ted = parse(data)
+    assert isinstance(ted.roots[0].body, ChunkBody)   # it decoded
+    assert ted.roots[0].raw_size_word & 0x80000000    # bit 31 present
+    assert ted.to_bytes() == data                     # carried verbatim on re-encode
