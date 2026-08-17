@@ -116,8 +116,8 @@ def test_authorised_nontiling_degrades_and_records():
 
 
 def test_midbody_remainder_pair_pins_per_kind_widths():
-    # chunks body: 2-7 trailing bytes each degrade (cannot hold an 8-byte header)
-    for r in range(2, 8):
+    # chunks body: 1-7 trailing bytes each degrade (cannot hold an 8-byte header)
+    for r in range(1, 8):
         ted = parse(chunk(0x01, chunk(0x101, b"") + b"\x00" * r))
         assert isinstance(ted.roots[0].body, RawBody), f"remainder {r} must degrade"
     # minis body: those same remainders tile as 2-byte minis and DECODE
