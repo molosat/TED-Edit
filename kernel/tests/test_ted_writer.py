@@ -90,9 +90,12 @@ def test_oracle2_growing_mutation_updates_ancestor_lengths():
     ted = parse(data)
     (color,) = ted.find_all(
         (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", LAYER_ID), ("m", 12)))
-    color.payload = b"MUCH_LONGER_NAME.TGA\x00"        # grows by 10
+    old_len = len(color.payload)          # capture BEFORE mutating
+    color.payload = b"MUCH_LONGER_NAME.TGA\x00"
+    growth = len(color.payload) - old_len
     out = ted.to_bytes()
-    assert len(out) == len(data) + 10
+    assert growth > 0                     # this fixture must actually grow
+    assert len(out) == len(data) + growth
     again = parse(out)
     assert again.degradations == []                    # every ancestor length updated
     (c2,) = again.find_all(
