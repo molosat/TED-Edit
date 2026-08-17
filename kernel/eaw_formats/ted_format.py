@@ -96,6 +96,19 @@ class TedFile:
                                       # header-offset order (s5.3)
     _source: bytes | None = field(default=None, repr=False, compare=False)
 
+    def to_bytes(self, *, use_cache: bool = False) -> bytes:
+        """Serialize. use_cache=False (default) is a forced structural
+        re-encode -- the oracle-1 identity gate (s7.1). use_cache=True returns
+        the parsed source bytes verbatim and is valid only while the tree is
+        unmodified; there is no invalidation tracking (s8.1)."""
+        if use_cache and self._source is not None:
+            return self._source
+        out = bytearray()
+        for root in self.roots:
+            out += _encode_chunk(root, (("c", root.type_id),))
+        out += self.tail
+        return bytes(out)
+
     def find_all(self, path: tuple[PathElem, ...]) -> list["ChunkNode | MiniNode"]:
         """All nodes at exactly this tagged path, in source order (s8.1).
         The 'c'/'m' tags keep the two numeric id spaces from colliding."""
@@ -281,3 +294,28 @@ def parse(data: bytes) -> TedFile:
     """Parse .ted bytes under the fixed v1 grammar. No tuning parameters,
     by design."""
     return _parse(data, V1_GRAMMAR)
+
+
+def _encode_body(body: Body, path: Path) -> bytes:
+    if isinstance(body, RawBody):
+        return body.payload
+    if isinstance(body, ChunkBody):
+        return b"".join(_encode_chunk(c, path + (("c", c.type_id),))
+                        for c in body.children)
+    parts = []
+    for m in body.minis:
+        if len(m.payload) > 255:
+            raise TedWriteError("mini payload exceeds u8 length field",
+                                path + (("m", m.mini_id),))
+        parts.append(bytes((m.mini_id, len(m.payload))) + m.payload)
+    return b"".join(parts)
+
+
+def _encode_chunk(node: ChunkNode, path: Path) -> bytes:
+    body = _encode_body(node.body, path)
+    if len(body) >= _BIT31:
+        raise TedWriteError(
+            "chunk body length would collide with bit 31", path)
+    # length bits recomputed; bit 31 carried verbatim, never re-derived (s6.3)
+    word = (node.raw_size_word & _BIT31) | len(body)
+    return _CHUNK_HEADER.pack(node.type_id, word) + body
