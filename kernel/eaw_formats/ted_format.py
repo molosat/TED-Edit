@@ -7,7 +7,7 @@ Structure only -- every byte whose meaning is unproven stays opaque.
 """
 from __future__ import annotations
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Union
 
 PathElem = tuple[Literal["c", "m"], int]
@@ -94,6 +94,7 @@ class TedFile:
     tail: bytes                       # <8 bytes after the last root chunk (s5.3)
     degradations: list[Degradation]   # exactly the authorised RawBody nodes,
                                       # header-offset order (s5.3)
+    _source: bytes | None = field(default=None, repr=False, compare=False)
 
 
 ANY = -1  # wildcard chunk id, legal only as a pattern's final element (s5.2)
@@ -148,3 +149,108 @@ V1_GRAMMAR = Grammar([
     ((("c", 0x101), ("c", 0x02)), "chunks"),
     ((("c", 0x101), ("c", 0x02), ("c", ANY)), "minis"),
 ])
+
+
+def _tile_chunks(data: bytes, start: int, end: int) -> list[tuple[int, int, int, int]] | None:
+    """Frame [start:end) as 8-byte-header chunks. Returns
+    [(type_id, raw_word, header_off, child_end)] or None if it does not tile."""
+    frames = []
+    pos = start
+    while pos < end:
+        if end - pos < 8:
+            return None
+        type_id, raw_word = _CHUNK_HEADER.unpack_from(data, pos)
+        child_end = pos + 8 + (raw_word & _SIZE_MASK)
+        if child_end > end:
+            return None
+        frames.append((type_id, raw_word, pos, child_end))
+        assert child_end > pos  # walk must advance (s5.3): header width >= 8
+        pos = child_end
+    return frames
+
+
+def _tile_minis(data: bytes, start: int, end: int) -> list[tuple[int, int, int]] | None:
+    """Frame [start:end) as 2-byte-header minis: [(mini_id, header_off, end)]."""
+    frames = []
+    pos = start
+    while pos < end:
+        if end - pos < 2:
+            return None
+        rec_end = pos + 2 + data[pos + 1]
+        if rec_end > end:
+            return None
+        frames.append((data[pos], pos, rec_end))
+        assert rec_end > pos
+        pos = rec_end
+    return frames
+
+
+def _build_node(data: bytes, hdr_off: int, type_id: int, raw_word: int,
+                body_start: int, body_end: int, path: Path,
+                grammar: Grammar) -> ChunkNode:
+    """Decode-or-degrade (s5.2): tiling is settled from this body's own bytes
+    before any child body is examined; a body that fails is RawBody whole and
+    its contents are never parsed further."""
+    span = SrcSpan(hdr_off, body_end - hdr_off)
+    kind = grammar.kind_for(path)
+    if kind == "chunks":
+        frames = _tile_chunks(data, body_start, body_end)
+        if frames is not None:
+            children = [
+                _build_node(data, off, ct, cw, off + 8, cend,
+                            path + (("c", ct),), grammar)
+                for ct, cw, off, cend in frames
+            ]
+            return ChunkNode(type_id, raw_word, ChunkBody(children), span)
+    elif kind == "minis":
+        frames = _tile_minis(data, body_start, body_end)
+        if frames is not None:
+            minis = [
+                MiniNode(mid, bytes(data[off + 2:rend]), SrcSpan(off, rend - off))
+                for mid, off, rend in frames
+            ]
+            return ChunkNode(type_id, raw_word, MiniBody(minis), span)
+    return ChunkNode(type_id, raw_word, RawBody(bytes(data[body_start:body_end])), span)
+
+
+def _collect_degradations(roots: list[ChunkNode], grammar: Grammar) -> list[Degradation]:
+    """s5.3 law: exactly the authorised RawBody nodes of the final tree, one
+    record each, in header-offset (== pre-order) order."""
+    out: list[Degradation] = []
+
+    def walk(node: ChunkNode, path: Path) -> None:
+        if isinstance(node.body, RawBody):
+            if grammar.kind_for(path) != "raw":
+                out.append(Degradation(path, node.src_span.offset))
+        elif isinstance(node.body, ChunkBody):
+            for child in node.body.children:
+                walk(child, path + (("c", child.type_id),))
+
+    for root in roots:
+        walk(root, (("c", root.type_id),))
+    return out
+
+
+def _parse(data: bytes, grammar: Grammar) -> TedFile:
+    roots: list[ChunkNode] = []
+    pos = 0
+    n = len(data)
+    while n - pos >= 8:  # s5.3 top-level termination: the 8-byte rule
+        type_id, raw_word = _CHUNK_HEADER.unpack_from(data, pos)
+        body_end = pos + 8 + (raw_word & _SIZE_MASK)
+        if body_end > n:
+            raise TedParseError("root-level chunk body overruns EOF", pos, ())
+        roots.append(_build_node(data, pos, type_id, raw_word, pos + 8, body_end,
+                                 (("c", type_id),), grammar))
+        assert body_end > pos
+        pos = body_end
+    ted = TedFile(roots=roots, tail=bytes(data[pos:]),
+                  degradations=_collect_degradations(roots, grammar))
+    ted._source = bytes(data)  # cached source for to_bytes(use_cache=True)
+    return ted
+
+
+def parse(data: bytes) -> TedFile:
+    """Parse .ted bytes under the fixed v1 grammar. No tuning parameters,
+    by design."""
+    return _parse(data, V1_GRAMMAR)
