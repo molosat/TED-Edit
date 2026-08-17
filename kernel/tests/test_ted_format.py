@@ -1,5 +1,8 @@
 """Model, grammar, and find_all tests for tools/eaw_formats/ted_format.py."""
+import pytest
+
 from eaw_formats.ted_format import (
+    ANY, Grammar, V1_GRAMMAR,
     ChunkBody, ChunkNode, Degradation, MiniBody, MiniNode, RawBody,
     SrcSpan, TedFile, TedParseError, TedWriteError,
 )
@@ -22,3 +25,45 @@ def test_model_construction_and_error_fields():
 
     werr = TedWriteError("mini payload exceeds u8 length field", (("c", 0x00), ("m", 29)))
     assert werr.path[-1] == ("m", 29)
+
+
+def test_v1_grammar_matches_spec_table():
+    # the design notes: nine entries; everything else raw
+    assert V1_GRAMMAR.kind_for((("c", 0x01),)) == "chunks"
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x101))) == "chunks"
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x101), ("c", 0x00))) == "minis"
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x101), ("c", 0x02))) == "chunks"
+    assert V1_GRAMMAR.kind_for(
+        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", 0x1234))) == "minis"  # wildcard
+    assert V1_GRAMMAR.kind_for((("c", 0x101),)) == "chunks"
+    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x00))) == "minis"
+    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x02))) == "chunks"
+    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x02), ("c", 0x99))) == "minis"
+    # unauthorised paths default to raw
+    assert V1_GRAMMAR.kind_for((("c", 0x13),)) == "raw"
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x101), ("c", 0x05))) == "raw"  # depth-3 exact, no wildcard at this position
+    # full-path exact-length: a longer path never matches a shorter pattern
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x01))) == "raw"
+
+
+def test_exact_beats_wildcard():
+    g = Grammar([
+        ((("c", 0x02), ("c", ANY)), "minis"),
+        ((("c", 0x02), ("c", 0x07)), "raw"),
+    ])
+    assert g.kind_for((("c", 0x02), ("c", 0x07))) == "raw"     # exact wins
+    assert g.kind_for((("c", 0x02), ("c", 0x08))) == "minis"   # wildcard catches rest
+
+
+def test_load_time_rejections():
+    with pytest.raises(ValueError):   # identical patterns (equal specificity)
+        Grammar([((("c", 0x01),), "chunks"), ((("c", 0x01),), "raw")])
+    with pytest.raises(ValueError):   # two wildcards at the same position
+        Grammar([((("c", 0x01), ("c", ANY)), "minis"),
+                 ((("c", 0x01), ("c", ANY)), "chunks")])
+    with pytest.raises(ValueError):   # mini-targeted pattern forbidden (s5.2)
+        Grammar([((("c", 0x01), ("m", 12)), "raw")])
+    with pytest.raises(ValueError):   # wildcard not in final position
+        Grammar([((("c", ANY), ("c", 0x01)), "chunks")])
+    with pytest.raises(ValueError):   # empty pattern
+        Grammar([((), "chunks")])
