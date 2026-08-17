@@ -44,3 +44,10 @@ def foc_data(install: Path) -> Path:
     if not d.exists():
         pytest.skip("FoC corruption/Data not found")
     return d
+
+@pytest.fixture(scope="session")
+def eaw_data(install: Path) -> Path:
+    d = install / "GameData" / "Data"
+    if not d.exists():
+        pytest.skip("EaW GameData/Data not found")
+    return d
