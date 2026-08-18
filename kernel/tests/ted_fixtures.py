@@ -39,6 +39,12 @@ def terrain_body(
     return props + chunk(0x02, layer)
 
 
+def file(*chunks: bytes) -> bytes:
+    """Concatenate root-level chunk byte-strings into a full file (test helper).
+    Each argument is already a complete chunk() (or raw tail) byte-string."""
+    return b"".join(chunks)
+
+
 def wrapped_map() -> bytes:
     """Terrain wrapped under the 0x01 body wrapper."""
     return chunk(0x01, chunk(0x101, terrain_body()))
@@ -47,3 +53,86 @@ def wrapped_map() -> bytes:
 def direct_root_map() -> bytes:
     """Terrain chunk 0x101 directly at the root."""
     return chunk(0x101, terrain_body())
+
+
+# --- ted_diff (differential-experiment differ) fixture builders -----------
+# These build minimal, hand-assembled .ted byte images to exercise
+# tools/ted_diff.py's site extraction without any game data.
+
+def fixture_plain() -> bytes:
+    """A minimal valid direct-root map, for tests that append trailing tail
+    bytes after a well-formed root structure."""
+    return direct_root_map()
+
+
+def fixture_with_mini_payload(payload: bytes) -> bytes:
+    """Direct-root terrain map (chunk 0x101) whose terrain-props mini 29
+    payload is `payload`; the rest of terrain_body()'s defaults are kept."""
+    return chunk(0x101, terrain_body(water=payload))
+
+
+def fixture_with_children(items: list[tuple[str, int, bytes]]) -> bytes:
+    """A sequence of ROOT-level chunks, each an opaque (RawBody) payload:
+    items is [(kind, type_id, raw_payload), ...]. Only kind "c" is
+    supported -- root-level nodes are always chunks, never minis. Chunk
+    type IDs outside the V1 grammar's {0x01, 0x101} default to "raw" per
+    the grammar's wildcard fallback, so each item decodes as a standalone
+    opaque leaf -- exactly what the differ's per-(kind, id) alignment
+    tests need."""
+    parts = []
+    for kind, type_id, payload in items:
+        if kind != "c":
+            raise ValueError(f"fixture_with_children: only kind 'c' supported, got {kind!r}")
+        parts.append(chunk(type_id, payload))
+    return b"".join(parts)
+
+
+def fixture_with_minis(mini_id: int, payloads: list[bytes]) -> bytes:
+    """Direct-root terrain-props chunk (0x101/0x00, "minis" kind) holding
+    one mini record per payload, all sharing `mini_id` -- duplicate-mini
+    fixtures for the differ's per-ID alignment tests."""
+    body = b"".join(mini(mini_id, p) for p in payloads)
+    return chunk(0x101, chunk(0x00, body))
+
+
+def fixture_with_authorized_child_decoded() -> bytes:
+    """Root chunk 0x101 whose body decodes cleanly (terrain_body())."""
+    return chunk(0x101, terrain_body())
+
+
+def fixture_same_child_made_raw() -> bytes:
+    """Same root chunk ID (0x101) as fixture_with_authorized_child_decoded(),
+    but with a body that fails chunk tiling (3 bytes -- short of one 8-byte
+    header) and so degrades to RawBody: a one-sided degradation pair."""
+    return chunk(0x101, b"\x01\x02\x03")
+
+
+def fixture_wide_siblings(n: int, *, mutate_last: bool = False) -> bytes:
+    """`n` zero-length layer children under chunk 0x101's layer-list (0x02)
+    -- the kernel's legal-extreme sibling-count shape (test_ted_parse.py's
+    65,537-chunk fixture), reused here for the differ's adversarial scale
+    budget. Each layer has a distinct type ID and an empty ("minis" kind,
+    zero records) body; with mutate_last, the final layer instead carries
+    one mini record, producing a single localized insert deep in a wide
+    tree."""
+    layers = []
+    for i in range(n):
+        body = mini(1, b"Z") if (mutate_last and i == n - 1) else b""
+        layers.append(chunk(i, body))
+    layer_list = chunk(0x02, b"".join(layers))
+    return chunk(0x101, chunk(0x00, mini(29, b"W")) + layer_list)
+
+
+def fixture_wide_same_id_siblings(n: int, *, insert_mid: bool = False) -> bytes:
+    """`n` ROOT-level chunks sharing ONE type ID (7), each an empty-payload
+    RawBody -- the real per-(kind, id) alignment budget case: one massive
+    align_run group, rather than fixture_wide_siblings' many one-element
+    groups. With insert_mid, one extra same-id chunk (nonempty payload) is
+    spliced into the middle on the B side: a single indel deep inside a
+    65,537-element duplicate run, which align_run must localize via
+    prefix/suffix trim in linear time."""
+    chunks = [chunk(7, b"") for _ in range(n)]
+    if insert_mid:
+        mid = n // 2
+        chunks = chunks[:mid] + [chunk(7, b"Z")] + chunks[mid:]
+    return b"".join(chunks)

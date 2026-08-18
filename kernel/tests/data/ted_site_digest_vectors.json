@@ -1,0 +1,278 @@
+[
+  {
+    "digest": "108dde486550070e8012a8b11bcd0914aff24b9e49d4898a8dd45eeb2ac9d5d3",
+    "record": {
+      "delta": [
+        {
+          "after": "02",
+          "before": "01",
+          "offset": 4
+        }
+      ],
+      "locus": {
+        "path_a": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 29,
+            "kind": "m",
+            "occ": 0
+          }
+        ],
+        "path_b": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 29,
+            "kind": "m",
+            "occ": 0
+          }
+        ],
+        "ranges_a": [
+          {
+            "end": 5,
+            "start": 4
+          }
+        ],
+        "ranges_b": [
+          {
+            "end": 5,
+            "start": 4
+          }
+        ]
+      },
+      "relation": "payload-same-length"
+    }
+  },
+  {
+    "digest": "9115509dbf75438a447e4a0ea1537a10900ea5b2fa0587044967330a96de6831",
+    "record": {
+      "delta": [
+        {
+          "after": "aabb",
+          "before": "",
+          "offset": 2
+        }
+      ],
+      "locus": {
+        "path_a": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 30,
+            "kind": "m",
+            "occ": 0
+          }
+        ],
+        "path_b": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 30,
+            "kind": "m",
+            "occ": 0
+          }
+        ],
+        "ranges_a": [
+          {
+            "end": 2,
+            "start": 2
+          }
+        ],
+        "ranges_b": [
+          {
+            "end": 4,
+            "start": 2
+          }
+        ]
+      },
+      "relation": "payload-length-change"
+    }
+  },
+  {
+    "digest": "9b74dfa43e8e65b984f849d70ad1b8981785faec0a83472f9be319f8bfedb223",
+    "record": {
+      "delta": {
+        "node_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "locus": {
+        "id": 5,
+        "parent_path": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          }
+        ],
+        "pos": 2
+      },
+      "relation": "insert"
+    }
+  },
+  {
+    "digest": "fe4cb27c572cd27e843ca06bd2dd332fc96b0c6ab267d79c0bd52fa8181fb89c",
+    "record": {
+      "delta": {
+        "node_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "locus": {
+        "id": 5,
+        "parent_path": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          }
+        ],
+        "pos": 1
+      },
+      "relation": "delete"
+    }
+  },
+  {
+    "digest": "17617d8ff35db72d5b09bc3a8786261b960b75439a8f8a08b0860cbc50aae41f",
+    "record": {
+      "delta": {
+        "a_kind": "decoded",
+        "b_kind": "raw"
+      },
+      "locus": {
+        "path": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 29,
+            "kind": "m",
+            "occ": 0
+          }
+        ]
+      },
+      "relation": "degradation-boundary"
+    }
+  },
+  {
+    "digest": "54115783d4342258bdae1b236375e6757b3ee27e4646c864c7f7d834b19eee61",
+    "record": {
+      "delta": {
+        "after": 1,
+        "before": 0
+      },
+      "locus": {
+        "path": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          }
+        ],
+        "word": 0
+      },
+      "relation": "header-flag"
+    }
+  },
+  {
+    "digest": "a0f6c6c6fba6cf10fae3c34fd2dd762dda0f0a236d63991d7816c2207e4c5042",
+    "record": {
+      "delta": [
+        {
+          "after": "50",
+          "before": "54",
+          "offset": 3
+        }
+      ],
+      "locus": {
+        "ranges_a": [
+          {
+            "end": 4,
+            "start": 3
+          }
+        ],
+        "ranges_b": [
+          {
+            "end": 4,
+            "start": 3
+          }
+        ],
+        "tail": true
+      },
+      "relation": "tail"
+    }
+  },
+  {
+    "digest": "da873039da0761c4ac7b928dd8d62c550ea581d64f53c76e1dfb5670aba8d118",
+    "record": {
+      "delta": {
+        "a_hashes": [
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        ],
+        "b_hashes": [
+          "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        ]
+      },
+      "locus": {
+        "id": 5,
+        "parent_path": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          }
+        ]
+      },
+      "relation": "ambiguous-segment"
+    }
+  },
+  {
+    "digest": "dd289338949bbfb80da0f289ac5e716bf7bd7aa0766b0c54f5f0fc9231ee5d9a",
+    "record": {
+      "delta": {
+        "a_order": [
+          [
+            "c",
+            5
+          ],
+          [
+            "c",
+            6
+          ]
+        ],
+        "b_order": [
+          [
+            "c",
+            6
+          ],
+          [
+            "c",
+            5
+          ]
+        ]
+      },
+      "locus": {
+        "parent_path": [
+          {
+            "id": 257,
+            "kind": "c",
+            "occ": 0
+          }
+        ]
+      },
+      "relation": "sibling-order"
+    }
+  }
+]
