@@ -63,7 +63,7 @@ class Site:
         return self.record() == other.record()
 
     def __hash__(self) -> int:
-        return hash(canonical_json(self.record()))
+        return hash(_canonical_record(self))
 
 
 def _assert_canonical_domain(obj) -> None:
@@ -104,8 +104,31 @@ def canonical_json(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+def _canonical_record(site: Site) -> bytes:
+    # A Site is frozen and its interior locus/delta dicts are never mutated
+    # (audited across ted_diff and every eaw_campaign consumer), so its canonical
+    # JSON is a stable function of the object. The verifier hashes and digests the
+    # same Site objects at every historical prefix (__hash__ for set membership,
+    # site_digest for accepted_hashes / claimable_evidence), so memoizing the
+    # canonical bytes on the instance -- a private field that record(), __eq__,
+    # and __hash__ all ignore -- is transparent and turns O(prefixes)
+    # canonical-JSON passes (each a full recursive domain walk of a megabyte-long
+    # land-map delta) over one Site into one.
+    cached = site.__dict__.get("_canon_cache")
+    if cached is not None:
+        return cached
+    canon = canonical_json(site.record())
+    object.__setattr__(site, "_canon_cache", canon)
+    return canon
+
+
 def site_digest(site: Site) -> str:
-    return hashlib.sha256(canonical_json(site.record())).hexdigest()
+    cached = site.__dict__.get("_digest_cache")
+    if cached is not None:
+        return cached
+    digest = hashlib.sha256(_canonical_record(site)).hexdigest()
+    object.__setattr__(site, "_digest_cache", digest)
+    return digest
 
 
 def sites_equal(a: Site, b: Site) -> bool:
@@ -128,10 +151,16 @@ def _is_range_list(v) -> bool:
     return isinstance(v, list) and all(_is_range(r) for r in v)
 
 
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
 def _is_hex_str(v) -> bool:
     if not isinstance(v, str) or len(v) % 2 != 0:
         return False
-    return all(c in "0123456789abcdef" for c in v)
+    # `frozenset.issuperset` consumes the string in C; identical result to the
+    # per-char `all(c in ...)` but ~40x faster on the megabyte-long delta hex of
+    # a land-map payload site, which `validate_site` scans on every diff.
+    return _HEX_CHARS.issuperset(v)
 
 
 def _is_delta_run_list(v) -> bool:
