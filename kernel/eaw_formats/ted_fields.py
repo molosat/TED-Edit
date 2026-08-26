@@ -292,10 +292,10 @@ from .ted_format import ANY  # noqa: E402  (keeps codec section tree-agnostic)
 
 _ENV_PATH = (("c", 0x01), ("c", 0x100), ("c", 0x4), ("c", 0x6))
 _PROPS_PATH = (("c", 0x00),)
+# Direct-root terrain placements (former records 6-9) RETIRED to raw 2026-08-26;
+# only the wrapped 0x01->0x101 placements remain grammar-legal.
 _TPROPS_WRAPPED = (("c", 0x01), ("c", 0x101), ("c", 0x00))
-_TPROPS_DIRECT = (("c", 0x101), ("c", 0x00))
 _LAYER_WRAPPED = (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", ANY))
-_LAYER_DIRECT = (("c", 0x101), ("c", 0x02), ("c", ANY))
 _ENV_GRAMMAR = "grammar:Canonical path `c:1:0/c:256:0/c:4:0/c:6:0`"
 _PROPS_GRAMMAR = "grammar:`(('c',0x00),)`"
 _MAP_SITE = "grammar:relation=payload-length-change path=c:0:0"
@@ -305,9 +305,6 @@ _ENV_NUMERIC = "chunks:**Numeric / color fields**"
 _ENV_ANGLES = "chunks:The **sun/fill light** angles"
 _ENV_COLORS = "chunks:**Colors** store as vec3 f32"
 _WRAPPED_TERRAIN_GRAMMAR = "chunks:body wrapper (0x01)"
-_DIRECT_TERRAIN_GRAMMAR = (
-    "chunks:Some files also carry the terrain chunk (`0x101`) directly"
-)
 
 _FINITE = {"finite": True}
 _RGB = {"components": 3, "range": (0.0, 1.0), "finite": True}
@@ -569,8 +566,6 @@ for _slot, _mini, _attempt, _site_terminal, _journal_hash in (
         (
             PlacementSpec(_TPROPS_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR,
                           "cited"),
-            PlacementSpec(_TPROPS_DIRECT, False, _DIRECT_TERRAIN_GRAMMAR,
-                          "THEORY"),
         ),
         _mini, asciiz_or_unset, "asciiz_or_unset",
         {
@@ -608,7 +603,6 @@ for _name, _mini, _evidence in (
         _name,
         (
             PlacementSpec(_LAYER_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR, "cited"),
-            PlacementSpec(_LAYER_DIRECT, False, _DIRECT_TERRAIN_GRAMMAR, "THEORY"),
         ),
         _mini, asciiz, "asciiz", _ASCII, (2, 255), (),
         "land maps: median approximately 33 terrain textures per map",

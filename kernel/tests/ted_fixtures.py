@@ -51,7 +51,11 @@ def wrapped_map() -> bytes:
 
 
 def direct_root_map() -> bytes:
-    """Terrain chunk 0x101 directly at the root."""
+    """Terrain chunk 0x101 directly at the root. Records 6-9 (the direct-root
+    route) were RETIRED to raw 2026-08-26, so this now decodes as an opaque
+    leaf, NOT a terrain container -- used only by the retirement tests that
+    assert that raw behavior. Fixtures that need a cleanly-decoding terrain map
+    use wrapped_map() / the wrapped fixture builders below."""
     return chunk(0x101, terrain_body())
 
 
@@ -92,15 +96,15 @@ def properties_chunk(*minis_: bytes) -> bytes:
 # tools/ted_diff.py's site extraction without any game data.
 
 def fixture_plain() -> bytes:
-    """A minimal valid direct-root map, for tests that append trailing tail
-    bytes after a well-formed root structure."""
-    return direct_root_map()
+    """A minimal valid map (wrapped 0x01->0x101), for tests that append
+    trailing tail bytes after a well-formed root structure."""
+    return wrapped_map()
 
 
 def fixture_with_mini_payload(payload: bytes) -> bytes:
-    """Direct-root terrain map (chunk 0x101) whose terrain-props mini 29
-    payload is `payload`; the rest of terrain_body()'s defaults are kept."""
-    return chunk(0x101, terrain_body(water=payload))
+    """Wrapped terrain map (0x01->0x101) whose terrain-props mini 29 payload
+    is `payload`; the rest of terrain_body()'s defaults are kept."""
+    return chunk(0x01, chunk(0x101, terrain_body(water=payload)))
 
 
 def fixture_with_children(items: list[tuple[str, int, bytes]]) -> bytes:
@@ -120,23 +124,26 @@ def fixture_with_children(items: list[tuple[str, int, bytes]]) -> bytes:
 
 
 def fixture_with_minis(mini_id: int, payloads: list[bytes]) -> bytes:
-    """Direct-root terrain-props chunk (0x101/0x00, "minis" kind) holding
+    """Wrapped terrain-props chunk (0x01/0x101/0x00, "minis" kind) holding
     one mini record per payload, all sharing `mini_id` -- duplicate-mini
     fixtures for the differ's per-ID alignment tests."""
     body = b"".join(mini(mini_id, p) for p in payloads)
-    return chunk(0x101, chunk(0x00, body))
+    return chunk(0x01, chunk(0x101, chunk(0x00, body)))
 
 
 def fixture_with_authorized_child_decoded() -> bytes:
-    """Root chunk 0x101 whose body decodes cleanly (terrain_body())."""
-    return chunk(0x101, terrain_body())
+    """Wrapped terrain chunk (0x01/0x101) whose body decodes cleanly
+    (terrain_body())."""
+    return chunk(0x01, chunk(0x101, terrain_body()))
 
 
 def fixture_same_child_made_raw() -> bytes:
-    """Same root chunk ID (0x101) as fixture_with_authorized_child_decoded(),
-    but with a body that fails chunk tiling (3 bytes -- short of one 8-byte
-    header) and so degrades to RawBody: a one-sided degradation pair."""
-    return chunk(0x101, b"\x01\x02\x03")
+    """Same wrapped terrain chunk (0x01/0x101) as
+    fixture_with_authorized_child_decoded(), but with a body that fails chunk
+    tiling (3 bytes -- short of one 8-byte header) and so degrades to RawBody:
+    a one-sided degradation pair (0x101 is "chunks" under the 0x01 wrapper, so
+    an un-tileable body is a real degradation)."""
+    return chunk(0x01, chunk(0x101, b"\x01\x02\x03"))
 
 
 def fixture_wide_siblings(n: int, *, mutate_last: bool = False) -> bytes:
@@ -152,7 +159,7 @@ def fixture_wide_siblings(n: int, *, mutate_last: bool = False) -> bytes:
         body = mini(1, b"Z") if (mutate_last and i == n - 1) else b""
         layers.append(chunk(i, body))
     layer_list = chunk(0x02, b"".join(layers))
-    return chunk(0x101, chunk(0x00, mini(29, b"W")) + layer_list)
+    return chunk(0x01, chunk(0x101, chunk(0x00, mini(29, b"W")) + layer_list))
 
 
 def fixture_wide_same_id_siblings(n: int, *, insert_mid: bool = False) -> bytes:

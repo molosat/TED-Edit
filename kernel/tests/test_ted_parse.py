@@ -71,17 +71,15 @@ def test_root_properties_bad_tiling_degrades():
     assert ted.degradations == [Degradation((("c", 0x00),), 0)]
 
 
-def test_direct_root_map_same_subtree_shape():
-    # the design notes: both authorised placements produce the same subtree shape
+def test_direct_root_101_decodes_raw_after_retirement():
+    # Records 6-9 RETIRED 2026-08-26: a terrain chunk 0x101 only decodes when
+    # wrapped under 0x01. At the root it is an opaque leaf, NOT terrain.
     wrapped = parse(wrapped_map()).roots[0].body.children[0]
+    assert isinstance(wrapped.body, ChunkBody)          # wrapped 0x101 -> terrain
     direct = parse(direct_root_map()).roots[0]
-    def shape(node):
-        if isinstance(node.body, ChunkBody):
-            return (node.type_id, "chunks", tuple(shape(c) for c in node.body.children))
-        if isinstance(node.body, MiniBody):
-            return (node.type_id, "minis", tuple(m.mini_id for m in node.body.minis))
-        return (node.type_id, "raw", node.body.payload)
-    assert shape(wrapped) == shape(direct)
+    assert direct.type_id == 0x101
+    assert isinstance(direct.body, RawBody)             # direct-root 0x101 -> raw leaf
+    assert direct.body.payload == direct_root_map()[8:]  # whole body is opaque
 
 
 def test_root_overrun_raises():
@@ -221,9 +219,18 @@ def test_257_minis_with_trailing_byte_degrades():
     assert ted.degradations == [Degradation((("c", 0x0B),), 0)]
 
 
-def test_direct_root_degradation_record():
-    ted = parse(chunk(0x101, chunk(0x00, b"") + b"\xFF"))   # direct-root, fails tiling
-    assert ted.degradations == [Degradation((("c", 0x101),), 0)]
+def test_direct_root_101_no_longer_degrades_after_retirement():
+    # Before retirement, direct-root 0x101 was "chunks" and an un-tileable body
+    # was a degradation. Retired to raw 2026-08-26: the body is now authoritative
+    # opaque bytes -- no degradation, whatever the body contains. The SAME bytes
+    # under the 0x01 wrapper still degrade (0x101 stays "chunks" there).
+    body = chunk(0x00, b"") + b"\xFF"                       # fails 8-byte tiling
+    ted = parse(chunk(0x101, body))                        # direct-root -> raw
+    assert ted.degradations == []
+    assert isinstance(ted.roots[0].body, RawBody)
+    wrapped = parse(chunk(0x01, chunk(0x101, body)))       # wrapped -> still degrades
+    assert wrapped.degradations == [
+        Degradation((("c", 0x01), ("c", 0x101)), 8)]
 
 
 def test_zero_byte_body_coincidentally_tiles():

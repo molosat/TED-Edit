@@ -184,10 +184,13 @@ V1_GRAMMAR = Grammar([
     ((("c", 0x01), ("c", 0x101), ("c", 0x00)), "minis"),
     ((("c", 0x01), ("c", 0x101), ("c", 0x02)), "chunks"),
     ((("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", ANY)), "minis"),
-    ((("c", 0x101),), "chunks"),
-    ((("c", 0x101), ("c", 0x00)), "minis"),
-    ((("c", 0x101), ("c", 0x02)), "chunks"),
-    ((("c", 0x101), ("c", 0x02), ("c", ANY)), "minis"),
+    # Direct-root 0x101 (former records 6-9) RETIRED to raw (2026-08-26): zero
+    # witnesses across 2,430 real maps (mod census) and no independent parser
+    # reads it -- ModCheck's loaders both require the 0x01 wrapper first
+    # [format comparison]. Retiring means a top-level 0x101 now decodes as an
+    # opaque leaf; a mod that ever ships a coincidentally-tiling direct-root
+    # 0x101 surfaces as raw rather than being silently mis-structured as terrain.
+    # See docs/the recorded test results "Records 6-9 retired to raw".
     # P1a: wrapped environment routes.
     # Evidence: 101-map/229-record boundary-exact whole-body walk (0 leftover
     # bytes) + controlled mutation experiments at predicted offsets (dome

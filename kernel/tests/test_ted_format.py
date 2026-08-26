@@ -28,17 +28,21 @@ def test_model_construction_and_error_fields():
 
 
 def test_v1_grammar_matches_spec_table():
-    # the design notes: nine entries; everything else raw
+    # Wrapped terrain spine (records 1-5) + env routes + root map-properties;
+    # everything else raw. Direct-root 0x101 (former records 6-9) RETIRED to
+    # raw 2026-08-26 (0 witnesses across 2,430 real maps; no independent parser
+    # reads it) -- see the four "raw" assertions below.
     assert V1_GRAMMAR.kind_for((("c", 0x01),)) == "chunks"
     assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x101))) == "chunks"
     assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x101), ("c", 0x00))) == "minis"
     assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x101), ("c", 0x02))) == "chunks"
     assert V1_GRAMMAR.kind_for(
         (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", 0x1234))) == "minis"  # wildcard
-    assert V1_GRAMMAR.kind_for((("c", 0x101),)) == "chunks"
-    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x00))) == "minis"
-    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x02))) == "chunks"
-    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x02), ("c", 0x99))) == "minis"
+    # direct-root 0x101 is RETIRED -- a top-level terrain chunk now decodes raw
+    assert V1_GRAMMAR.kind_for((("c", 0x101),)) == "raw"
+    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x00))) == "raw"
+    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x02))) == "raw"
+    assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x02), ("c", 0x99))) == "raw"
     # P1a: wrapped environment routes
     assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x100))) == "chunks"
     assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x100), ("c", 0x4))) == "chunks"
