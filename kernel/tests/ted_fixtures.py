@@ -55,6 +55,38 @@ def direct_root_map() -> bytes:
     return chunk(0x101, terrain_body())
 
 
+ENV_LIST_ID = 0x4
+ENV_RECORD_ID = 0x6
+ENV_SENTINEL_ID = 0x5
+
+
+def env_record_body(*minis_: bytes) -> bytes:
+    """One 0x6 env record body: a concatenation of mini() byte-strings."""
+    return b"".join(minis_)
+
+
+def env_body(*records: bytes, global_37: bytes = b"\x00" * 37,
+             const_12: bytes = b"\x00" * 12) -> bytes:
+    """A 0x100 body: 0x4 env-list (records + 0x5 size-0 sentinel) + raw
+    siblings 0x2 (37B per-map global) and 0x8 (12B constant)."""
+    env_list = b"".join(chunk(ENV_RECORD_ID, r) for r in records)
+    env_list += chunk(ENV_SENTINEL_ID, b"")
+    return (chunk(ENV_LIST_ID, env_list)
+            + chunk(0x02, global_37) + chunk(0x08, const_12))
+
+
+def wrapped_env_map(*records: bytes) -> bytes:
+    """A 0x01-wrapped map holding one 0x100 environment chunk."""
+    if not records:
+        records = (env_record_body(mini(0x19, b"DAY_BLUE_SKY\x00")),)
+    return chunk(0x01, chunk(0x100, env_body(*records)))
+
+
+def properties_chunk(*minis_: bytes) -> bytes:
+    """A root-level map-properties chunk (0x00) holding the given minis."""
+    return chunk(0x00, b"".join(minis_))
+
+
 # --- ted_diff (differential-experiment differ) fixture builders -----------
 # These build minimal, hand-assembled .ted byte images to exercise
 # tools/ted_diff.py's site extraction without any game data.

@@ -1,0 +1,152 @@
+"""Codec property tests."""
+import math
+import struct
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from eaw_formats.ted_fields import (
+    CodecInvalid, CODECS, f32, f32_degrees, f32_radians, vec3_f32,
+    vec3_rgb255, u32_enum, u8, asciiz, asciiz_or_unset, raw,
+)
+
+WEATHER = {0: "Clear", 1: "Rain", 2: "Snow", 3: "Sandstorm", 4: "Ash"}
+
+
+def test_f32_payload_roundtrip_bytes():
+    p = struct.pack("<f", 1.5)
+    assert f32.encode(f32.decode(p)) == p        # encode(decode(p)) == p
+
+
+def test_f32_rejects_wrong_width_and_nonfinite():
+    with pytest.raises(CodecInvalid):
+        f32.decode(b"\x00" * 3)
+    with pytest.raises(CodecInvalid):
+        f32.decode(struct.pack("<f", float("nan")))
+    with pytest.raises(CodecInvalid):
+        f32.encode(float("inf"))
+
+
+@pytest.mark.parametrize(("codec", "value"), (
+    (f32, 3.5e38),
+    (f32_radians, 1e308),
+    (vec3_f32, (3.5e38, 0.0, 0.0)),
+))
+def test_float_encode_overflow_is_codec_invalid(codec, value):
+    with pytest.raises(CodecInvalid):
+        codec.encode(value)
+
+
+def test_f32_radians_cli_unit_is_degrees():
+    stored = struct.pack("<f", math.pi / 2)
+    assert abs(f32_radians.decode(stored) - 90.0) < 1e-4
+    assert f32_radians.encode(90.0) == struct.pack("<f", math.radians(90.0))
+
+
+def test_f32_degrees_is_one_to_one():
+    assert f32_degrees.decode(struct.pack("<f", 163.0)) == pytest.approx(163.0)
+
+
+def test_vec3_rgb255_exact_channels():
+    p = struct.pack("<3f", 255 / 255, 128 / 255, 0.0)
+    r, g, b = vec3_rgb255.decode(p)
+    assert (round(r * 255), round(g * 255), round(b * 255)) == (255, 128, 0)
+    assert vec3_rgb255.encode((1.0, 128 / 255, 0.0)) == p
+
+
+def test_vec3_rgb255_rejects_channels_outside_editor_domain():
+    with pytest.raises(CodecInvalid):
+        vec3_rgb255.encode((5.0, -3.0, 0.0))
+
+
+def test_u32_enum_table():
+    weather = u32_enum(WEATHER)
+    assert weather.decode(b"\x01\x00\x00\x00") == "Rain"
+    assert weather.encode("Snow") == b"\x02\x00\x00\x00"
+    with pytest.raises(CodecInvalid):
+        weather.decode(b"\x09\x00\x00\x00")      # not in table -> Ambiguous
+
+
+def test_u32_enum_rejects_duplicate_names_at_construction():
+    with pytest.raises(CodecInvalid):
+        u32_enum({1: "Rain", 2: "Rain"})
+
+
+def test_u32_enum_unhashable_encode_is_codec_invalid():
+    weather = u32_enum(WEATHER)
+    with pytest.raises(CodecInvalid):
+        weather.encode([])
+
+
+def test_asciiz_terminator_and_printability():
+    assert asciiz.decode(b"DAY_BLUE_SKY\x00") == "DAY_BLUE_SKY"
+    assert asciiz.encode("DAY_BLUE_SKY") == b"DAY_BLUE_SKY\x00"
+    for bad in (b"NO_TERMINATOR", b"IN\x00TERIOR\x00", b"\x00", b"\x07x\x00"):
+        with pytest.raises(CodecInvalid):
+            asciiz.decode(bad)
+    with pytest.raises(CodecInvalid):
+        asciiz.encode("")                        # empty illegal (§5.2)
+
+
+def test_asciiz_encode_refusals_are_codec_invalid_without_raw_payload():
+    with pytest.raises(CodecInvalid) as non_ascii:
+        asciiz.encode("café")
+    assert non_ascii.value.raw is None
+    with pytest.raises(CodecInvalid) as non_printable:
+        asciiz.encode("\x07")
+    assert non_printable.value.raw is None
+
+
+def test_asciiz_or_unset_sentinel():
+    assert asciiz_or_unset.is_unset(b"\x00") is True
+    assert asciiz_or_unset.is_unset(b"URBAN_TRAFFIC00\x00") is False
+    assert asciiz_or_unset.decode(b"PLANET_RINGS00\x00") == "PLANET_RINGS00"
+    assert asciiz_or_unset.encode(None) == b"\x00"   # Unset is writable
+    # Views must call is_unset() before decode; the sentinel is not a value.
+    with pytest.raises(CodecInvalid):
+        asciiz_or_unset.decode(b"\x00")
+
+
+def test_u8_rejects_bool():
+    with pytest.raises(CodecInvalid):
+        u8.encode(True)
+
+
+def test_raw_passthrough_and_no_encode():
+    assert raw.decode(b"\x01\x02") == "0102"
+    with pytest.raises(CodecInvalid):
+        raw.encode("0102")                       # unexposed rows never write
+
+
+def test_codecs_registry_closed_set():
+    assert set(CODECS) == {"f32", "f32_degrees", "f32_radians", "vec3_f32",
+                           "vec3_rgb255", "u32_enum", "u8", "asciiz",
+                           "asciiz_or_unset", "utf16z", "raw"}
+
+
+def test_utf16z_measured_framing():
+    from eaw_formats.ted_fields import utf16z
+    p = "Rattatak".encode("utf-16-le") + b"\x00\x00"
+    assert utf16z.decode(p) == "Rattatak"
+    assert utf16z.encode("Rattatak") == p
+    with pytest.raises(CodecInvalid):
+        utf16z.decode(b"\x41\x00")               # no terminator
+    with pytest.raises(CodecInvalid):
+        utf16z.decode("A\x00B".encode("utf-16-le") + b"\x00\x00")  # interior NUL
+
+
+def test_utf16z_encode_rejects_interior_nul_and_unicode_errors():
+    from eaw_formats.ted_fields import utf16z
+    with pytest.raises(CodecInvalid):
+        utf16z.encode("A\x00B")
+    with pytest.raises(CodecInvalid):
+        utf16z.encode("\ud800")
+
+
+def test_utf16z_empty_is_legal():
+    from eaw_formats.ted_fields import utf16z
+    # P3 corpus minimum is 2B (unset/empty names in the 30-file C01 case).
+    assert utf16z.encode("") == b"\x00\x00"
+    assert utf16z.decode(b"\x00\x00") == ""

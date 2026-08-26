@@ -188,6 +188,20 @@ V1_GRAMMAR = Grammar([
     ((("c", 0x101), ("c", 0x00)), "minis"),
     ((("c", 0x101), ("c", 0x02)), "chunks"),
     ((("c", 0x101), ("c", 0x02), ("c", ANY)), "minis"),
+    # P1a: wrapped environment routes.
+    # Evidence: 101-map/229-record boundary-exact whole-body walk (0 leftover
+    # bytes) + controlled mutation experiments at predicted offsets (dome
+    # spinner drives an earlier PR, color-swatch cycles an earlier PR). Direct-root 0x100:
+    # zero witnesses in 439/439 committed manifests -- NOT added.
+    ((("c", 0x01), ("c", 0x100)), "chunks"),
+    ((("c", 0x01), ("c", 0x100), ("c", 0x4)), "chunks"),
+    ((("c", 0x01), ("c", 0x100), ("c", 0x4), ("c", 0x6)), "minis"),
+    # P1b: root map-properties chunk is a mini-list.
+    # Evidence: controlled-experiment proof from the E02 rename pair (both
+    # sides tile end-to-end; exactly mini 0x08 replaced) -- see
+    # docs/the recorded test results "P1b properties-route proof (2026-08-26)".
+    # Root-level 0x00 occurs in 439/439 committed-manifest census keys.
+    ((("c", 0x00),), "minis"),
 ])
 
 

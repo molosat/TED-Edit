@@ -28,6 +28,49 @@ def test_wrapped_map_decodes_to_expected_tree():
     assert ted.degradations == []
 
 
+def test_wrapped_env_map_decodes_env_records():
+    from ted_fixtures import env_record_body, mini as m, wrapped_env_map
+    rec = env_record_body(m(0x19, b"DAY_BLUE_SKY\x00"), m(0x13, b"\x01\x00\x00\x00"))
+    ted = parse(wrapped_env_map(rec, rec))
+    env = ted.roots[0].body.children[0]           # the 0x100 chunk
+    assert env.type_id == 0x100 and isinstance(env.body, ChunkBody)
+    env_list = env.body.children[0]               # the 0x4 list
+    assert env_list.type_id == 0x4
+    kids = env_list.body.children
+    assert [c.type_id for c in kids] == [0x6, 0x6, 0x5]
+    assert isinstance(kids[0].body, MiniBody)
+    assert [mn.mini_id for mn in kids[0].body.minis] == [0x19, 0x13]
+    # raw siblings stay raw
+    assert isinstance(env.body.children[1].body, RawBody)   # 0x2 global
+    assert isinstance(env.body.children[2].body, RawBody)   # 0x8 constant
+    assert ted.degradations == []
+
+
+def test_env_record_bad_mini_tiling_degrades():
+    from ted_fixtures import wrapped_env_map
+    # a 0x6 body that cannot tile as minis (1 stray byte)
+    ted = parse(chunk(0x01, chunk(0x100, chunk(0x4, chunk(0x6, b"\xFF")))))
+    d = ted.degradations
+    assert len(d) == 1
+    assert d[0].path == (("c", 0x01), ("c", 0x100), ("c", 0x4), ("c", 0x6))
+
+
+def test_root_properties_decodes_minis():
+    from ted_fixtures import mini as m, properties_chunk
+    name = "Rattatak".encode("utf-16-le") + b"\x00\x00"
+    ted = parse(properties_chunk(m(0x04, b"\x01\x00\x00\x00"), m(0x08, name)))
+    props = ted.roots[0]
+    assert props.type_id == 0x00 and isinstance(props.body, MiniBody)
+    assert [mn.mini_id for mn in props.body.minis] == [0x04, 0x08]
+    assert props.body.minis[1].payload == name
+    assert ted.degradations == []
+
+
+def test_root_properties_bad_tiling_degrades():
+    ted = parse(chunk(0x00, b"\x04"))   # 1 byte: cannot frame a mini header
+    assert ted.degradations == [Degradation((("c", 0x00),), 0)]
+
+
 def test_direct_root_map_same_subtree_shape():
     # the design notes: both authorised placements produce the same subtree shape
     wrapped = parse(wrapped_map()).roots[0].body.children[0]

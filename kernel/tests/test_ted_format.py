@@ -39,6 +39,19 @@ def test_v1_grammar_matches_spec_table():
     assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x00))) == "minis"
     assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x02))) == "chunks"
     assert V1_GRAMMAR.kind_for((("c", 0x101), ("c", 0x02), ("c", 0x99))) == "minis"
+    # P1a: wrapped environment routes
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x100))) == "chunks"
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x100), ("c", 0x4))) == "chunks"
+    assert V1_GRAMMAR.kind_for(
+        (("c", 0x01), ("c", 0x100), ("c", 0x4), ("c", 0x6))) == "minis"
+    # P1b: root map-properties is a mini-list (proof: the recorded test results
+    # "P1b properties-route proof", E02 pair)
+    assert V1_GRAMMAR.kind_for((("c", 0x00),)) == "minis"
+    # siblings of 0x4 stay raw by omission (0x2 per-map global, 0x8 constant)
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x100), ("c", 0x2))) == "raw"
+    assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x100), ("c", 0x8))) == "raw"
+    # direct-root 0x100 is NOT authorized (0/439 witnesses)
+    assert V1_GRAMMAR.kind_for((("c", 0x100),)) == "raw"
     # unauthorised paths default to raw
     assert V1_GRAMMAR.kind_for((("c", 0x13),)) == "raw"
     assert V1_GRAMMAR.kind_for((("c", 0x01), ("c", 0x101), ("c", 0x05))) == "raw"  # depth-3 exact, no wildcard at this position
