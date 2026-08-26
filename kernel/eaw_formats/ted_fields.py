@@ -550,43 +550,50 @@ REGISTRY["map.name"] = _field(
 )
 
 
-for _slot, _mini, _attempt, _site, _site_terminal, _journal_hash in (
+for _slot, _mini, _attempt, _site_terminal, _journal_hash in (
     (0, 29, "E09a-attempt-001",
-     "notes:relation=payload-same-length path=c:1:0/c:257:0/c:0:0/m:21:0",
      "m:21:0",
      "ca47103ab9c78c7391775d8a87a18b8c4056392d4a3ea2f5e08d2ae72d143d4a"),
     (1, 30, "E09b-attempt-001",
-     "notes:relation=payload-same-length path=c:1:0/c:257:0/c:0:0/m:23:0",
      "m:23:0",
      "f0363ce299666d95cdef1e72f0058d21750ca3fd397c0468c430c7953ca5ae9b"),
     (2, 31, "E09c-attempt-001",
-     "notes:relation=payload-same-length path=c:1:0/c:257:0/c:0:0/m:24:0",
      "m:24:0",
      "ad99bcde7f6fdc5e44ef89b8a6957e56a7b8838a4ffbd75cb8b63dfb8b58e001"),
 ):
     _name = f"terrain.water_texture_{_slot}"
     _fixing = _fx("campaign-attempt", _attempt)
+    _read_fixing = _fx("corpus-survey", "ted.py-parsers")
     REGISTRY[_name] = _field(
         _name,
         (
-            PlacementSpec(_TPROPS_WRAPPED, True, _WRAPPED_TERRAIN_GRAMMAR,
-                          "cited", _fixing, _site),
+            PlacementSpec(_TPROPS_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR,
+                          "cited"),
             PlacementSpec(_TPROPS_DIRECT, False, _DIRECT_TERRAIN_GRAMMAR,
                           "THEORY"),
         ),
-        _mini, asciiz, "asciiz",
+        _mini, asciiz_or_unset, "asciiz_or_unset",
         {
-            **_ASCII,
-            "site_terminal_open_question": (
-                f"campaign site terminal {_site_terminal} may be a positional index; "
-                f"binding to asserted water mini id {_mini} is unresolved; see "
-                "the recorded test results 2026-08-26 Campaign site-claims transcribed"
+            **_ASCII_OR_UNSET,
+            "unset_sentinel_observation": (
+                "C01-attempt-013: mini 31 payload is one-byte 00 while minis 29/30 "
+                "are W_WaterBump00.tga; see the recorded test results 2026-08-26 "
+                "E09 real-pair re-diff invalidates water texture write evidence"
+            ),
+            "write_evidence_reassignment": (
+                f"E09 mutation {_attempt} landed at terrain-props float mini "
+                f"{int(_site_terminal.split(':')[1])} ({_site_terminal}), not texture-name "
+                f"mini {_mini}; real-pair re-diff 2026-08-26; texture-name write "
+                "evidence does not exist; see the recorded test results 2026-08-26 "
+                "E09 real-pair re-diff invalidates water texture write evidence"
             ),
         },
-        (2, 255), (),
-        "land-map terrain-props corpus; one controlled same-length campaign mutation",
-        (_fixing,), "land", "read-write", (), "cited",
-        (f"chunks:| {_mini} | terrain-props", f"notes:{_journal_hash}"),
+        (1, 255), (),
+        "land-map terrain-props corpus; read interpretation from auditor parser; "
+        "no texture-name mutation evidence",
+        (_read_fixing, _fixing), "land", "read-only", (), "cited",
+        (f"chunks:| {_mini} | terrain-props", f"notes:{_journal_hash}",
+         "notes:mini 31 carries the one-byte unset sentinel"),
     )
 
 
