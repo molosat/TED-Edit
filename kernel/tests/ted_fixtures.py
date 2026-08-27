@@ -114,6 +114,30 @@ def object_record(objectid, type_crc, position, rotation):
     return chunk(0x44C, c454 + c459, container_bit=True)
 
 
+OBJ_PTR_MARKER = b"\x00\x00\x01\x08"
+
+
+def object_record_with_454(objectid, minis_454: bytes):
+    """A 0x44C record with a caller-supplied 0x454 mini-body byte string
+    (ASLR-pointer fixture surface); transform minis are fixed defaults."""
+    c454 = chunk(0x454, minis_454)
+    minis_4b0 = (mini(0x00, struct.pack("<I", objectid))
+                 + mini(0x01, struct.pack("<I", 0xC0FFEE))
+                 + mini(0x04, _f32x3((0.0, 0.0, 0.0)))
+                 + mini(0x05, _f32x3((0.0, 0.0, 0.0))))
+    c459 = chunk(0x459, chunk(0x4B0, minis_4b0), container_bit=True)
+    return chunk(0x44C, c454 + c459, container_bit=True)
+
+
+def object_record_with_pointer(objectid, pointer=b"\x02\x00\x00\x00\x00\x02"):
+    """A 0x44C record whose 0x454 carries one marker + 6-byte ASLR pointer
+    field fully inside a mini payload (the normalizable shape)."""
+    assert len(pointer) == 6
+    return object_record_with_454(
+        objectid,
+        mini(0x00, OBJ_PTR_MARKER + pointer) + mini(0x01, b"\x00" * 8))
+
+
 def object_map(*records, team_entries=()):
     obj_list = chunk(0x01, b"".join(records), container_bit=True)
     objects = chunk(0x102, chunk(0x00, b"") + obj_list + chunk(0x08, b""),
