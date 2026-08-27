@@ -1,0 +1,774 @@
+"""Typed EDIT planning and canonical byte-script derivation for .ted files.
+
+The public operations resolve against a before-image first. Planning validates
+and canonicalizes their owned payload writes without mutation; derivation then
+re-parses that same image, mutates only the fresh tree, and emits disjoint spans
+in before-image coordinates. Verification proves encoded identity and re-parsed
+postconditions; installation uses same-directory temporary files for atomic
+replacement.
+"""
+from __future__ import annotations
+
+import os
+import struct
+import tempfile
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from . import ted_fields
+from .ted_format import (
+    ChunkBody,
+    ChunkNode,
+    MiniBody,
+    MiniNode,
+    RawBody,
+    parse,
+)
+from .ted_views import MapView, _resolve_single
+
+
+class TedEditError(Exception):
+    """Base class for stable, machine-readable EDIT refusals."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.reason = type(self).__name__
+        self.message = message
+
+
+class FieldAbsent(TedEditError):
+    pass
+
+
+class FieldReadOnly(TedEditError):
+    pass
+
+
+class FieldBlocked(TedEditError):
+    pass
+
+
+class FieldInapplicable(TedEditError):
+    pass
+
+
+class CodecMismatch(TedEditError):
+    pass
+
+
+class ConstraintViolation(TedEditError):
+    pass
+
+
+class ConflictingOps(TedEditError):
+    pass
+
+
+class ScriptConflict(TedEditError):
+    pass
+
+
+class UnexpectedBytes(TedEditError):
+    pass
+
+
+class PostconditionFailed(TedEditError):
+    pass
+
+
+class AmbiguousPlacement(TedEditError):
+    pass
+
+
+class DuplicateTarget(TedEditError):
+    pass
+
+
+class TeamTablePresent(TedEditError):
+    pass
+
+
+class BackupFailed(TedEditError):
+    pass
+
+
+class InstallFailed(TedEditError):
+    pass
+
+
+class WriterBounds(TedEditError):
+    pass
+
+
+class DegradedRegion(TedEditError):
+    pass
+
+
+@dataclass(frozen=True)
+class SetField:
+    field_name: str
+    target: object
+    value: object
+
+
+@dataclass(frozen=True)
+class DeleteObject:
+    objectid: int
+
+
+@dataclass(frozen=True)
+class OpResult:
+    """Small, JSON-friendly result row for one requested operation."""
+
+    field_name: str | None
+    status: Literal["applied", "applied(already-satisfied)"]
+    target: object | None = None
+    objectid: int | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedWrite:
+    placement: object
+    occurrence: dict
+
+
+@dataclass(frozen=True)
+class Replace:
+    """Replace one half-open before-image span with ``new_bytes``."""
+
+    start: int
+    end: int
+    new_bytes: bytes
+
+
+@dataclass(frozen=True)
+class Delete:
+    """Delete one half-open before-image span."""
+
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class PlannedWrite:
+    """One payload owned by an operation, primary or concomitant."""
+
+    resolved: ResolvedWrite
+    new_payload: bytes
+
+
+@dataclass(frozen=True)
+class PlannedOp:
+    """A validated op plus its primary resolution and all payload writes."""
+
+    op: SetField | DeleteObject
+    resolved: ResolvedWrite
+    writes: tuple[PlannedWrite, ...]
+
+
+def resolve_write(
+        view: MapView, op: SetField | DeleteObject, kind: str) -> ResolvedWrite:
+    """Resolve and validate an existing writable occurrence without mutation."""
+    if isinstance(op, DeleteObject):
+        raise FieldBlocked(
+            "cannot delete objects: object operations are P2-blocked in v1")
+    row = ted_fields.REGISTRY[op.field_name]
+    resolved = _resolve_single(view, row, op.target)
+    tag = resolved[0]
+
+    refusal = {
+        "unknown-blocked": FieldBlocked,
+        "degraded": DegradedRegion,
+        "duplicate": DuplicateTarget,
+        "absent": FieldAbsent,
+        "multiple": AmbiguousPlacement,
+    }.get(tag)
+    if refusal is not None:
+        raise refusal(
+            f"cannot set {op.field_name!r}: structural resolution is {tag}")
+
+    placement, occurrence = resolved[1], resolved[2]
+    if not placement.writable:
+        raise FieldReadOnly(
+            f"cannot set {op.field_name!r}: resolved placement is read-only")
+    if row.access != "read-write":
+        raise FieldReadOnly(
+            f"cannot set {op.field_name!r}: field access is {row.access!r}")
+    if (row.applicability != "both"
+            and (kind == "Unknown" or kind != row.applicability)):
+        raise FieldInapplicable(
+            f"cannot set {op.field_name!r} for map kind {kind!r}; "
+            f"select the matching map type with --kind")
+
+    payload = occurrence["payload"]
+    try:
+        if not row.codec.is_unset(payload):
+            row.codec.decode(payload)
+    except ted_fields.CodecInvalid as exc:
+        raise CodecMismatch(
+            f"cannot set {op.field_name!r}: stored payload fails "
+            f"codec {row.codec_name!r}: {exc}") from exc
+
+    return ResolvedWrite(placement, occurrence)
+
+
+def _locate_occurrence(ted, occurrence_path):
+    """Locate one occurrence-bearing path and its chunk ancestors.
+
+    Returns ``(node, ancestors, owning_list)``. ``ancestors`` excludes a
+    chunk target itself (for deletion) and includes the owning chunk for a
+    mini target. ``owning_list`` is the mutable list containing ``node``.
+    """
+    nodes = ted.roots
+    ancestors = []
+    node = None
+    owning_list = nodes
+    for index, ((kind, ident), occurrence) in enumerate(occurrence_path):
+        if kind == "c":
+            matches = [candidate for candidate in nodes
+                       if candidate.type_id == ident]
+            if occurrence < 0 or occurrence >= len(matches):
+                raise ScriptConflict(
+                    f"resolved chunk occurrence no longer exists: "
+                    f"{occurrence_path!r}")
+            node = matches[occurrence]
+            owning_list = nodes
+            if index == len(occurrence_path) - 1:
+                return node, tuple(ancestors), owning_list
+            ancestors.append(node)
+            next_kind = occurrence_path[index + 1][0][0]
+            if next_kind == "m" and isinstance(node.body, MiniBody):
+                continue
+            if not isinstance(node.body, ChunkBody):
+                raise ScriptConflict(
+                    f"resolved path does not descend through chunks: "
+                    f"{occurrence_path!r}")
+            nodes = node.body.children
+            continue
+
+        if kind != "m" or index != len(occurrence_path) - 1:
+            raise ScriptConflict(
+                f"invalid resolved occurrence path: {occurrence_path!r}")
+        if node is None or not isinstance(node.body, MiniBody):
+            raise ScriptConflict(
+                f"resolved mini has no mini-list owner: {occurrence_path!r}")
+        matches = [candidate for candidate in node.body.minis
+                   if candidate.mini_id == ident]
+        if occurrence < 0 or occurrence >= len(matches):
+            raise ScriptConflict(
+                f"resolved mini occurrence no longer exists: "
+                f"{occurrence_path!r}")
+        return matches[occurrence], tuple(ancestors), node.body.minis
+
+    raise ScriptConflict(f"empty resolved occurrence path: {occurrence_path!r}")
+
+
+def _encoded_payload(row, value) -> bytes:
+    try:
+        payload = row.codec.encode(value)
+    except ted_fields.CodecInvalid as exc:
+        raise ConstraintViolation(
+            f"cannot encode {row.name!r} value: {exc}") from exc
+    if len(payload) > 255:
+        raise WriterBounds(
+            f"cannot encode {row.name!r}: mini payload exceeds 255 bytes")
+    return payload
+
+
+def _concomitant_writes(view, row, op, primary):
+    writes = []
+    for declaration in row.concomitants:
+        if declaration.get("encoding") != "decoded":
+            raise FieldReadOnly(
+                f"cannot set {row.name!r}: concomitant encoding is not decoded")
+        try:
+            path = tuple(declaration["path"])
+            mini_id = declaration["mini_id"]
+        except (KeyError, TypeError) as exc:
+            raise FieldReadOnly(
+                f"cannot set {row.name!r}: malformed concomitant declaration") from exc
+
+        placement = replace(primary.placement, path=path)
+        if view._placement_is_degraded(placement):
+            raise DegradedRegion(
+                f"cannot set {row.name!r}: concomitant lies in a degraded region")
+        occurrences = view._placement_occurrences(
+            placement, mini_id, op.target)
+        if not occurrences:
+            raise FieldAbsent(
+                f"cannot set {row.name!r}: concomitant mini {mini_id:#x} is absent")
+        if len(occurrences) > 1:
+            raise DuplicateTarget(
+                f"cannot set {row.name!r}: concomitant mini {mini_id:#x} is duplicated")
+        occurrence = occurrences[0]
+        payload = occurrence["payload"]
+        try:
+            if not row.codec.is_unset(payload):
+                row.codec.decode(payload)
+        except ted_fields.CodecInvalid as exc:
+            raise CodecMismatch(
+                f"cannot set {row.name!r}: concomitant payload fails "
+                f"codec {row.codec_name!r}: {exc}") from exc
+        writes.append(PlannedWrite(
+            ResolvedWrite(placement, occurrence),
+            _encoded_payload(row, op.value),
+        ))
+    return writes
+
+
+def _owned_span(ted, planned_write):
+    node, _, _ = _locate_occurrence(
+        ted, planned_write.resolved.occurrence["path"])
+    if not isinstance(node, MiniNode):
+        raise ScriptConflict("planned payload write does not resolve to a mini")
+    return (node.src_span.offset + 1,
+            node.src_span.offset + node.src_span.length)
+
+
+def _delete_span(ted, planned):
+    node, _, _ = _locate_occurrence(
+        ted, planned.resolved.occurrence["path"])
+    if not isinstance(node, ChunkNode):
+        raise ScriptConflict("planned deletion does not resolve to a framed chunk")
+    return node.src_span.offset, node.src_span.offset + node.src_span.length
+
+
+def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[SetField]]:
+    """Validate operations, reject conflicts, and split remaining/satisfied.
+
+    Satisfaction is deliberately byte-based: every payload owned by a
+    ``SetField`` must already equal the codec's target encoding.
+    """
+    ted = parse(before)
+    view = MapView(ted, kind=kind)
+    planned = []
+
+    for op in ops:
+        resolved = resolve_write(view, op, kind)
+        if isinstance(op, DeleteObject):
+            planned.append(PlannedOp(op, resolved, ()))
+            continue
+        if not isinstance(op, SetField):
+            raise ConstraintViolation(f"unsupported edit operation: {op!r}")
+
+        row = ted_fields.REGISTRY[op.field_name]
+        writes = [PlannedWrite(
+            resolved, _encoded_payload(row, op.value))]
+        writes.extend(_concomitant_writes(view, row, op, resolved))
+        planned.append(PlannedOp(op, resolved, tuple(writes)))
+
+    seen_targets = []
+    for item in planned:
+        if not isinstance(item.op, SetField):
+            continue
+        key = (item.op.field_name, item.op.target)
+        if any(field_name == key[0] and target == key[1]
+               for field_name, target in seen_targets):
+            raise ConflictingOps(
+                f"more than one op addresses ({key[0]!r}, {key[1]!r})")
+        seen_targets.append(key)
+
+    owned_by_op = []
+    deletes = []
+    for index, item in enumerate(planned):
+        if isinstance(item.op, DeleteObject):
+            span = _delete_span(ted, item)
+            deletes.append((index, span))
+            owned_by_op.append((span,))
+        else:
+            owned_by_op.append(tuple(_owned_span(ted, write)
+                                     for write in item.writes))
+
+    for delete_index, (delete_start, delete_end) in deletes:
+        for op_index, spans in enumerate(owned_by_op):
+            if op_index == delete_index:
+                continue
+            if any(delete_start <= start and end <= delete_end
+                   for start, end in spans):
+                raise ConflictingOps(
+                    "an operation owns bytes inside a deleted record")
+
+    remaining = []
+    satisfied = []
+    for item in planned:
+        if (isinstance(item.op, SetField)
+                and all(write.resolved.occurrence["payload"] == write.new_payload
+                        for write in item.writes)):
+            satisfied.append(item.op)
+        else:
+            remaining.append(item)
+    return remaining, satisfied
+
+
+def _body_length(body) -> int:
+    if isinstance(body, RawBody):
+        return len(body.payload)
+    if isinstance(body, MiniBody):
+        total = 0
+        for mini in body.minis:
+            if len(mini.payload) > 255:
+                raise WriterBounds("mini payload exceeds 255 bytes")
+            total += 2 + len(mini.payload)
+        return total
+    total = sum(8 + _body_length(child.body) for child in body.children)
+    if total >= 0x80000000:
+        raise WriterBounds("chunk body length would collide with bit 31")
+    return total
+
+
+def _derive_script_and_after(
+        before: bytes, remaining_ops) -> tuple[list[Replace | Delete], bytes]:
+    """Derive a script and encode the exact tree mutated to produce it."""
+    if not remaining_ops:
+        return [], before
+    ted = parse(before)
+    located = []
+    for planned in remaining_ops:
+        if isinstance(planned.op, DeleteObject):
+            node, ancestors, owning_list = _locate_occurrence(
+                ted, planned.resolved.occurrence["path"])
+            if not isinstance(node, ChunkNode):
+                raise ScriptConflict(
+                    "planned deletion does not resolve to a framed chunk")
+            located.append((planned, node, ancestors, owning_list))
+            continue
+
+        payload_targets = []
+        for write in planned.writes:
+            node, ancestors, _ = _locate_occurrence(
+                ted, write.resolved.occurrence["path"])
+            if not isinstance(node, MiniNode):
+                raise ScriptConflict(
+                    "planned payload write does not resolve to a mini")
+            if len(write.new_payload) > 255:
+                raise WriterBounds("mini payload exceeds 255 bytes")
+            payload_targets.append((write, node, ancestors))
+        located.append((planned, payload_targets))
+
+    script = []
+    affected_ancestors = {}
+    for item in located:
+        planned = item[0]
+        if isinstance(planned.op, DeleteObject):
+            _, node, ancestors, owning_list = item
+            script.append(Delete(
+                node.src_span.offset,
+                node.src_span.offset + node.src_span.length,
+            ))
+            try:
+                owning_list.remove(node)
+            except ValueError as exc:
+                raise ScriptConflict("overlapping planned deletions") from exc
+            for ancestor in ancestors:
+                affected_ancestors[id(ancestor)] = ancestor
+            continue
+
+        for write, node, ancestors in item[1]:
+            node.payload = write.new_payload
+            script.append(Replace(
+                node.src_span.offset + 1,
+                node.src_span.offset + node.src_span.length,
+                bytes((len(write.new_payload),)) + write.new_payload,
+            ))
+            for ancestor in ancestors:
+                affected_ancestors[id(ancestor)] = ancestor
+
+    for ancestor in affected_ancestors.values():
+        body_length = _body_length(ancestor.body)
+        word = (ancestor.raw_size_word & 0x80000000) | body_length
+        script.append(Replace(
+            ancestor.src_span.offset + 4,
+            ancestor.src_span.offset + 8,
+            struct.pack("<I", word),
+        ))
+
+    script.sort(key=lambda entry: entry.start)
+    for left, right in zip(script, script[1:]):
+        if left.end > right.start:
+            raise ScriptConflict(
+                f"derived script spans overlap: "
+                f"[{left.start}, {left.end}) and [{right.start}, {right.end})")
+    return script, ted.to_bytes(use_cache=False)
+
+
+def derive_script(before: bytes, remaining_ops) -> list[Replace | Delete]:
+    """Mutate a fresh parse and derive a canonical disjoint edit script."""
+    script, _ = _derive_script_and_after(before, remaining_ops)
+    return script
+
+
+def _script_delta(entry: Replace | Delete) -> int:
+    replaced_length = entry.end - entry.start
+    if isinstance(entry, Replace):
+        return len(entry.new_bytes) - replaced_length
+    return -replaced_length
+
+
+def _after_offset(script, before_offset: int) -> int:
+    """Map one before-image offset through entries wholly before it."""
+    return before_offset + sum(
+        _script_delta(entry) for entry in script
+        if entry.end <= before_offset
+    )
+
+
+def verify_identity(before: bytes, after: bytes, script) -> None:
+    """Verify exact encoded identity inside and outside a frozen edit script."""
+    if not script:
+        if after != before:
+            raise UnexpectedBytes(
+                "zero-op structural re-encode differs from the before image")
+        return
+
+    expected_length = len(before) + sum(_script_delta(entry) for entry in script)
+    if len(after) != expected_length:
+        raise UnexpectedBytes(
+            f"encoded length {len(after)} does not match planned length "
+            f"{expected_length}")
+
+    before_cursor = 0
+    for entry in script:
+        gap_after_start = _after_offset(script, before_cursor)
+        gap_after_end = _after_offset(script, entry.start)
+        if (after[gap_after_start:gap_after_end]
+                != before[before_cursor:entry.start]):
+            raise UnexpectedBytes(
+                f"untouched before interval [{before_cursor}, {entry.start}) "
+                "changed during encoding")
+
+        mapped_start = _after_offset(script, entry.start)
+        if isinstance(entry, Replace):
+            mapped_end = mapped_start + len(entry.new_bytes)
+            if after[mapped_start:mapped_end] != entry.new_bytes:
+                raise UnexpectedBytes(
+                    f"replacement at before interval [{entry.start}, "
+                    f"{entry.end}) differs from the planned bytes")
+        elif _after_offset(script, entry.end) != mapped_start:
+            raise UnexpectedBytes(
+                f"deletion at before interval [{entry.start}, {entry.end}) "
+                "contributed bytes to the after image")
+        before_cursor = entry.end
+
+    tail_after_start = _after_offset(script, before_cursor)
+    if after[tail_after_start:] != before[before_cursor:]:
+        raise UnexpectedBytes(
+            f"untouched trailing interval [{before_cursor}, {len(before)}) "
+            "changed during encoding")
+
+
+def _matching_child_count(ted, occurrence_path) -> int:
+    """Count the terminal record type in its re-parsed parent roster."""
+    parent_path = occurrence_path[:-1]
+    (_, record_type), _ = occurrence_path[-1]
+    if not parent_path:
+        return sum(node.type_id == record_type for node in ted.roots)
+    parent, _, _ = _locate_occurrence(ted, parent_path)
+    if not isinstance(parent, ChunkNode) or not isinstance(parent.body, ChunkBody):
+        raise ScriptConflict(
+            f"deleted record parent is not a chunk roster: {parent_path!r}")
+    return sum(node.type_id == record_type for node in parent.body.children)
+
+
+def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
+    """Re-parse encoded bytes and verify every planned semantic postcondition."""
+    try:
+        before_ted = parse(before)
+        after_ted = parse(after)
+
+        for planned in remaining_ops:
+            if isinstance(planned.op, DeleteObject):
+                continue
+            for write in planned.writes:
+                node, _, _ = _locate_occurrence(
+                    after_ted, write.resolved.occurrence["path"])
+                if not isinstance(node, MiniNode):
+                    raise ScriptConflict(
+                        "planned read-back payload does not resolve to a mini")
+                if node.payload != write.new_payload:
+                    raise PostconditionFailed(
+                        f"read-back payload differs for "
+                        f"{write.resolved.occurrence['path']!r}")
+
+        delete_groups = {}
+        for planned in remaining_ops:
+            if not isinstance(planned.op, DeleteObject):
+                continue
+            path = planned.resolved.occurrence["path"]
+            key = (path[:-1], path[-1][0])
+            delete_groups[key] = delete_groups.get(key, 0) + 1
+        for (parent_path, record_element), deleted_count in delete_groups.items():
+            representative = parent_path + ((record_element, 0),)
+            before_count = _matching_child_count(before_ted, representative)
+            after_count = _matching_child_count(after_ted, representative)
+            if after_count != before_count - deleted_count:
+                raise PostconditionFailed(
+                    f"deleted record roster still contains an unexpected "
+                    f"{record_element!r} occurrence under {parent_path!r}")
+
+        expected_degradations = [
+            (degradation.path, _after_offset(script, degradation.offset))
+            for degradation in before_ted.degradations
+        ]
+        actual_degradations = [
+            (degradation.path, degradation.offset)
+            for degradation in after_ted.degradations
+        ]
+        if actual_degradations != expected_degradations:
+            raise PostconditionFailed(
+                "re-parsed degradations differ from offset-mapped before records")
+    except PostconditionFailed:
+        raise
+    except Exception as exc:
+        raise PostconditionFailed(
+            f"could not verify the re-parsed edit postconditions: {exc}") from exc
+
+
+def _op_result(op, status) -> OpResult:
+    if isinstance(op, SetField):
+        return OpResult(
+            field_name=op.field_name,
+            target=op.target,
+            status=status,
+        )
+    if isinstance(op, DeleteObject):
+        return OpResult(
+            field_name=None,
+            objectid=op.objectid,
+            status=status,
+        )
+    raise ConstraintViolation(f"unsupported edit operation: {op!r}")
+
+
+def apply_edits(
+        before: bytes, ops, kind: str = "Unknown",
+) -> tuple[bytes, list[OpResult]]:
+    """Plan, derive, encode, and verify edits without touching the filesystem."""
+    requested_ops = list(ops)
+    remaining, satisfied = plan_ops(before, requested_ops, kind)
+    script, after = _derive_script_and_after(before, remaining)
+    verify_identity(before, after, script)
+    verify_readback(before, after, remaining, script)
+
+    satisfied_ids = {id(op) for op in satisfied}
+    results = [
+        _op_result(
+            op,
+            ("applied(already-satisfied)"
+             if id(op) in satisfied_ids else "applied"),
+        )
+        for op in requested_ops
+    ]
+    return after, results
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _format_timestamp(value) -> str:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        value = value.astimezone(timezone.utc)
+        return value.strftime("%Y%m%dT%H%M%SZ")
+    return str(value)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("temporary-file write made no progress")
+        view = view[written:]
+
+
+def _remove_temp(path: str | None) -> None:
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _backup_destination(path: Path, timestamp: str) -> Path:
+    candidate = path.with_name(f"{path.name}.{timestamp}.bak")
+    collision = 0
+    while candidate.exists():
+        collision += 1
+        candidate = path.with_name(
+            f"{path.name}.{timestamp}-{collision}.bak")
+    return candidate
+
+
+def install(
+        path: Path, after: bytes, *, backup: bool,
+        _utcnow=_utc_timestamp,
+) -> None:
+    """Atomically install bytes, optionally preserving the on-disk original."""
+    path = Path(path)
+
+    if backup:
+        backup_temp = None
+        backup_fd = None
+        try:
+            original = path.read_bytes()
+            destination = _backup_destination(
+                path, _format_timestamp(_utcnow()))
+            backup_fd, backup_temp = tempfile.mkstemp(
+                dir=path.parent,
+                prefix=f".{path.name}.backup-",
+                suffix=".tmp",
+            )
+            _write_all(backup_fd, original)
+            os.fsync(backup_fd)
+            os.close(backup_fd)
+            backup_fd = None
+            os.replace(backup_temp, destination)
+            backup_temp = None
+        except Exception as exc:
+            if backup_fd is not None:
+                try:
+                    os.close(backup_fd)
+                except OSError:
+                    pass
+            _remove_temp(backup_temp)
+            raise BackupFailed(f"could not create backup for {path}: {exc}") from exc
+
+    install_temp = None
+    install_fd = None
+    try:
+        install_fd, install_temp = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.install-",
+            suffix=".tmp",
+        )
+        _write_all(install_fd, after)
+        os.fsync(install_fd)
+        os.close(install_fd)
+        install_fd = None
+        os.replace(install_temp, path)
+        install_temp = None
+    except Exception as exc:
+        if install_fd is not None:
+            try:
+                os.close(install_fd)
+            except OSError:
+                pass
+        _remove_temp(install_temp)
+        raise InstallFailed(f"could not install edited bytes to {path}: {exc}") from exc
+
+
+def apply_file(
+        path: Path, ops, *, kind: str, backup: bool,
+        _utcnow=_utc_timestamp,
+) -> list[OpResult]:
+    """Apply and atomically install edits through the shared file write path."""
+    path = Path(path)
+    before = path.read_bytes()
+    after, results = apply_edits(before, ops, kind)
+    install(path, after, backup=backup, _utcnow=_utcnow)
+    return results
