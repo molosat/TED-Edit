@@ -12,7 +12,8 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 
-# The ten §4 relation tokens, verbatim and in spec order.
+# The ten §4 relation tokens plus the four Piece-2 object relations
+#, verbatim and in spec order.
 RELATIONS: tuple[str, ...] = (
     "payload-same-length",
     "payload-length-change",
@@ -24,10 +25,20 @@ RELATIONS: tuple[str, ...] = (
     "tail",
     "ambiguous-segment",
     "sibling-order",
+    "object-insert",
+    "object-delete",
+    "object-transform",
+    "object-mutate",
 )
 
 # All relations except the DERIVED one.
 PRIMARY_RELATIONS: frozenset[str] = frozenset(RELATIONS) - {"derived-size-word"}
+
+# The OBJECTID-keyed object-list relations. Their
+# locus is {parent_path, objectid}; overlap between two of them requires
+# BOTH coordinates equal.
+OBJECT_RELATIONS: frozenset[str] = frozenset(
+    {"object-insert", "object-delete", "object-transform", "object-mutate"})
 
 
 def seg(kind: str, id_: int, occ: int) -> dict:
@@ -163,6 +174,10 @@ def _is_hex_str(v) -> bool:
     return _HEX_CHARS.issuperset(v)
 
 
+def _is_sha256_hex(v) -> bool:
+    return isinstance(v, str) and len(v) == 64 and _is_hex_str(v)
+
+
 def _is_delta_run_list(v) -> bool:
     if not isinstance(v, list):
         return False
@@ -270,6 +285,32 @@ def validate_site(site: Site) -> None:
         _check(_is_kind_id_pair_list(delta["a_order"]) and _is_kind_id_pair_list(delta["b_order"]),
                "validate_site[sibling-order]: a_order/b_order must be lists of [kind, id] pairs")
 
+    elif rel in ("object-insert", "object-delete"):
+        _check(set(locus.keys()) == {"parent_path", "objectid"},
+               f"validate_site[{rel}]: locus keys must be parent_path/objectid")
+        _check(_is_path(locus["parent_path"]),
+               f"validate_site[{rel}]: parent_path must be an occurrence path")
+        _check(_is_int(locus["objectid"]) and locus["objectid"] >= 0,
+               f"validate_site[{rel}]: objectid must be a non-negative int")
+        _check(isinstance(delta, dict) and set(delta.keys()) == {"node_sha256"},
+               f"validate_site[{rel}]: delta must be {{node_sha256}}")
+        _check(_is_sha256_hex(delta["node_sha256"]),
+               f"validate_site[{rel}]: node_sha256 must be 64 lowercase hex chars")
+
+    elif rel in ("object-transform", "object-mutate"):
+        _check(set(locus.keys()) == {"parent_path", "objectid"},
+               f"validate_site[{rel}]: locus keys must be parent_path/objectid")
+        _check(_is_path(locus["parent_path"]),
+               f"validate_site[{rel}]: parent_path must be an occurrence path")
+        _check(_is_int(locus["objectid"]) and locus["objectid"] >= 0,
+               f"validate_site[{rel}]: objectid must be a non-negative int")
+        _check(isinstance(delta, dict)
+               and set(delta.keys()) == {"node_sha256_a", "node_sha256_b"},
+               f"validate_site[{rel}]: delta must be {{node_sha256_a, node_sha256_b}}")
+        _check(_is_sha256_hex(delta["node_sha256_a"])
+               and _is_sha256_hex(delta["node_sha256_b"]),
+               f"validate_site[{rel}]: node_sha256_a/b must be 64 lowercase hex chars")
+
     else:  # pragma: no cover - unreachable, RELATIONS is exhaustive
         raise ValueError(f"validate_site: unhandled relation {rel!r}")
 
@@ -338,4 +379,10 @@ def sites_overlap(a: Site, b: Site) -> bool:
                     return True
             return False
         return a.locus == b.locus
+    if a.relation in OBJECT_RELATIONS and b.relation in OBJECT_RELATIONS:
+        # Object sites are record-granular: different OBJECTIDs under the
+        # same container are disjoint records.
+        return (canonical_json(a.locus["parent_path"])
+                == canonical_json(b.locus["parent_path"])
+                and a.locus["objectid"] == b.locus["objectid"])
     return bool(_mentioned_paths(a) & _mentioned_paths(b))

@@ -274,5 +274,103 @@
       },
       "relation": "sibling-order"
     }
+  },
+  {
+    "digest": "e299b072b0fefede998b5834c4dc85f84e8f37d2c20bca3d7888b0ba47600431",
+    "record": {
+      "delta": {
+        "node_sha256": "abababababababababababababababababababababababababababababababab"
+      },
+      "locus": {
+        "objectid": 1100,
+        "parent_path": [
+          {
+            "id": 1,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 258,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 1,
+            "kind": "c",
+            "occ": 0
+          }
+        ]
+      },
+      "relation": "object-insert"
+    }
+  },
+  {
+    "digest": "86ad2ed0a92e3542eb2e9a5aac1678a374994dfa2dbbc96ad699c439645e6937",
+    "record": {
+      "delta": {
+        "node_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      "locus": {
+        "objectid": 7,
+        "parent_path": [
+          {
+            "id": 2,
+            "kind": "c",
+            "occ": 0
+          }
+        ]
+      },
+      "relation": "object-delete"
+    }
+  },
+  {
+    "digest": "d83b750a05d77649aca570ac88fd8eacf60ddf1829c3f0f7d004772bce93fd8c",
+    "record": {
+      "delta": {
+        "node_sha256_a": "abababababababababababababababababababababababababababababababab",
+        "node_sha256_b": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      "locus": {
+        "objectid": 161,
+        "parent_path": [
+          {
+            "id": 1,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 258,
+            "kind": "c",
+            "occ": 0
+          },
+          {
+            "id": 1,
+            "kind": "c",
+            "occ": 0
+          }
+        ]
+      },
+      "relation": "object-transform"
+    }
+  },
+  {
+    "digest": "1e90a5d46528c70a176a831fa8500618b017db30b79ea08537f91c006778fbb2",
+    "record": {
+      "delta": {
+        "node_sha256_a": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+        "node_sha256_b": "0101010101010101010101010101010101010101010101010101010101010101"
+      },
+      "locus": {
+        "objectid": 161,
+        "parent_path": [
+          {
+            "id": 2,
+            "kind": "c",
+            "occ": 0
+          }
+        ]
+      },
+      "relation": "object-mutate"
+    }
   }
 ]
