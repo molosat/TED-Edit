@@ -91,6 +91,41 @@ def properties_chunk(*minis_: bytes) -> bytes:
     return chunk(0x00, b"".join(minis_))
 
 
+def _f32x3(v):
+    return struct.pack("<3f", *v)
+
+
+def team_entry(objectid, *, key=0, vec=(0.0, 0.0)):
+    body = (mini(0x0C, struct.pack("<I", objectid))
+            + mini(0x0D, struct.pack("<I", key))
+            + mini(0x0E, struct.pack("<f", vec[0]))
+            + mini(0x0F, struct.pack("<f", vec[1])))
+    return chunk(0x0B, body)
+
+
+def object_record(objectid, type_crc, position, rotation):
+    minis = (mini(0x00, struct.pack("<I", objectid))
+             + mini(0x01, struct.pack("<I", type_crc))
+             + mini(0x04, _f32x3(position))
+             + mini(0x05, _f32x3(rotation)))
+    inner = chunk(0x4B0, minis)                        # mini body
+    c459 = chunk(0x459, inner, container_bit=True)     # container
+    c454 = chunk(0x454, mini(0x00, b"\x00" * 8) + mini(0x01, b"\x00" * 8))
+    return chunk(0x44C, c454 + c459, container_bit=True)
+
+
+def object_map(*records, team_entries=()):
+    obj_list = chunk(0x01, b"".join(records), container_bit=True)
+    objects = chunk(0x102, chunk(0x00, b"") + obj_list + chunk(0x08, b""),
+                    container_bit=True)
+    body = objects
+    roots = [properties_chunk(mini(0x08, b"\x00\x00")), chunk(0x01, body, container_bit=True)]
+    if team_entries:
+        team = chunk(0x02, b"".join(team_entries), container_bit=True)
+        roots.insert(1, team)
+    return file(*roots)
+
+
 # --- ted_diff (differential-experiment differ) fixture builders -----------
 # These build minimal, hand-assembled .ted byte images to exercise
 # tools/ted_diff.py's site extraction without any game data.

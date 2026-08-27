@@ -8,6 +8,8 @@ from ted_fixtures import (
     env_record_body,
     file,
     mini,
+    object_map,
+    object_record,
     properties_chunk,
     wrapped_env_map,
     wrapped_map,
@@ -61,8 +63,16 @@ def test_get_absent_when_mini_missing():
         "env.fog_start", target={"env": 0}).state == "absent"
 
 
-def test_get_unknown_when_row_blocked():
-    assert _view(wrapped_map()).get("object.position").state == "unknown"
+def test_get_object_position_without_target_is_duplicate():
+    data = object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0)),
+        object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 45.0)),
+    )
+
+    result = _view(data, kind="land").get("object.position")
+
+    assert result.state == "ambiguous"
+    assert result.ambiguous_kind == "duplicate-target"
 
 
 def test_get_unknown_precedence_over_valid_when_placement_degraded():
@@ -124,8 +134,28 @@ def test_multi_env_addresses_by_index():
     assert view.envs[1].get("env.fog_start").value == pytest.approx(10.0)
 
 
-def test_objects_roster_blocked():
-    assert _view(wrapped_map()).objects.state == "blocked"
+def test_get_rotation_by_objectid_target():
+    data = object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0)),
+        object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 45.0)),
+    )
+
+    result = _view(data, kind="land").get(
+        "object.rotation", target={"objectid": 1002})
+
+    assert result.state == "value"
+    assert result.value == (0.0, 0.0, 45.0)
+
+
+def test_get_position_by_objectid_target():
+    data = object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0)),
+        object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 45.0)),
+    )
+    v = MapView(parse(data), kind="land")
+    r = v.get("object.position", target={"objectid": 1002})
+    assert r.state == "value"
+    assert r.value == (4.0, 5.0, 6.0)
 
 
 def test_map_name_reads_utf16():

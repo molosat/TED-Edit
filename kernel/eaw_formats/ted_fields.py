@@ -249,8 +249,10 @@ CODECS = {
 # --- part 2: the registry-as-report --------------------------
 
 MUTATION_KINDS = {"editor-control-cycle", "campaign-attempt"}
-EXPERIMENT_KINDS = MUTATION_KINDS | {"editor-value-correlation", "corpus-survey"}
-ACCESS_VALUES = {"read-write", "read-only", "blocked", "unexposed"}
+EXPERIMENT_KINDS = MUTATION_KINDS | {
+    "editor-value-correlation", "corpus-survey", "editor-oracle"}
+ACCESS_VALUES = {
+    "read-write", "read-write-oracle", "read-only", "blocked", "unexposed"}
 
 
 @dataclass(frozen=True)
@@ -291,12 +293,17 @@ class FieldSpec:
 from .ted_format import ANY  # noqa: E402  (keeps codec section tree-agnostic)
 
 _ENV_PATH = (("c", 0x01), ("c", 0x100), ("c", 0x4), ("c", 0x6))
+_OBJ_XFORM_PATH = ((
+    ("c", 0x01), ("c", 0x102), ("c", 0x01), ("c", 0x44C),
+    ("c", 0x459), ("c", 0x4B0),
+),)
 _PROPS_PATH = (("c", 0x00),)
 # Direct-root terrain placements (former records 6-9) RETIRED to raw 2026-08-26;
 # only the wrapped 0x01->0x101 placements remain grammar-legal.
 _TPROPS_WRAPPED = (("c", 0x01), ("c", 0x101), ("c", 0x00))
 _LAYER_WRAPPED = (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", ANY))
 _ENV_GRAMMAR = "grammar:Canonical path `c:1:0/c:256:0/c:4:0/c:6:0`"
+_OBJ_GRAMMAR = "grammar:object 0x44C/0x459/0x4B0 (spec #3 §2)"
 _PROPS_GRAMMAR = "grammar:`(('c',0x00),)`"
 _MAP_SITE = "grammar:relation=payload-length-change path=c:0:0"
 _ENV_SCHEMA = "chunks:## Environment record (0x100 → 0x4 → 0x6) field schema"
@@ -628,12 +635,16 @@ for _name, _mini, _codec, _codec_name, _candidates, _evidence in (
      (("f32_radians", "E08c stores three float32 degrees 1:1"),),
      "chunks:**Angle encoding: degrees, 1:1 — not radians.**"),
 ):
-    _fixing = _fx("campaign-attempt", "E08c")
     REGISTRY[_name] = _field(
-        _name, (), _mini, _codec, _codec_name,
+        _name, (
+            PlacementSpec(
+                _OBJ_XFORM_PATH[0], True, _OBJ_GRAMMAR, "OBSERVED",
+                _fx("editor-oracle", "P2"), _OBJ_GRAMMAR,
+            ),
+        ), _mini, _codec, _codec_name,
         {"components": 3, "finite": True, "unit": "degrees" if _mini == 0x05 else "world"},
         12, _candidates,
         "one E08c editor-save treatment; vanilla object framing inconclusive",
-        (_fixing,), "land", "blocked", (), "OBSERVED",
-        (_evidence, "spec:E08c stays BLOCKED"),
+        (_fx("editor-oracle", "P2"),), "land", "read-write-oracle", (), "OBSERVED",
+        (_evidence, _OBJ_GRAMMAR),
     )

@@ -24,9 +24,14 @@ from .ted_format import (
     MiniBody,
     MiniNode,
     RawBody,
+    TedParseError,
     parse,
 )
 from .ted_views import MapView, _resolve_single
+
+
+OBJECT_WRITES_VERIFIED = False  # flipped only after the attended editor-oracle
+OBJECT_DELETE_VERIFIED = False  # flipped only after the attended DELETE editor-oracle
 
 
 class TedEditError(Exception):
@@ -47,6 +52,10 @@ class FieldReadOnly(TedEditError):
 
 
 class FieldBlocked(TedEditError):
+    pass
+
+
+class ObjectWriteBlocked(TedEditError):
     pass
 
 
@@ -86,8 +95,19 @@ class DuplicateTarget(TedEditError):
     pass
 
 
-class TeamTablePresent(TedEditError):
+class ObjectCouplingAmbiguous(TedEditError):
     pass
+
+
+class ObjectCouplingUndecodable(TedEditError):
+    pass
+
+
+class ObjectResolutionError(TedEditError):
+    pass
+
+
+TeamTablePresent = ObjectCouplingUndecodable  # back-compat alias
 
 
 class BackupFailed(TedEditError):
@@ -106,6 +126,17 @@ class DegradedRegion(TedEditError):
     pass
 
 
+def _resolve_object_edit(fn, *args, **kwargs):
+    """Convert object-reader errors to the stable edit-engine contract."""
+    from . import ted_objects
+    try:
+        return fn(*args, **kwargs)
+    except ted_objects.ObjectListUnreadable as exc:
+        raise TedParseError(str(exc), 0, ()) from exc
+    except ted_objects.ObjectError as exc:
+        raise ObjectResolutionError(str(exc)) from exc
+
+
 @dataclass(frozen=True)
 class SetField:
     field_name: str
@@ -116,6 +147,26 @@ class SetField:
 @dataclass(frozen=True)
 class DeleteObject:
     objectid: int
+
+
+@dataclass(frozen=True)
+class MoveObject:
+    objectid: int
+    to: tuple | None = None
+    by: tuple | None = None
+
+
+@dataclass(frozen=True)
+class RotateObject:
+    objectid: int
+    to: tuple | None = None
+    by: tuple | None = None
+
+
+_OBJECT_XFORM = {
+    "MoveObject": ("object.position", 0x04),
+    "RotateObject": ("object.rotation", 0x05),
+}
 
 
 @dataclass(frozen=True)
@@ -172,10 +223,29 @@ def resolve_write(
         view: MapView, op: SetField | DeleteObject, kind: str) -> ResolvedWrite:
     """Resolve and validate an existing writable occurrence without mutation."""
     if isinstance(op, DeleteObject):
-        raise FieldBlocked(
-            "cannot delete objects: object operations are P2-blocked in v1")
+        from . import ted_objects
+        idx = _resolve_object_edit(
+            ted_objects.resolve_objectid, view.ted, op.objectid)
+        if not OBJECT_DELETE_VERIFIED:
+            raise ObjectWriteBlocked(
+                f"cannot delete OBJECTID {op.objectid}: object deletes are blocked "
+                f"until the attended DELETE editor-oracle")
+        rec_path = (
+            (("c", 0x01), 0),
+            (("c", 0x102), 0),
+            (("c", 0x01), 0),
+            (("c", 0x44C), idx),
+        )
+        return ResolvedWrite(
+            placement=None,
+            occurrence={
+                "path": rec_path,
+                "payload": b"",
+                "objectid": op.objectid,
+            },
+        )
     row = ted_fields.REGISTRY[op.field_name]
-    resolved = _resolve_single(view, row, op.target)
+    resolved = _resolve_object_edit(_resolve_single, view, row, op.target)
     tag = resolved[0]
 
     refusal = {
@@ -193,7 +263,12 @@ def resolve_write(
     if not placement.writable:
         raise FieldReadOnly(
             f"cannot set {op.field_name!r}: resolved placement is read-only")
-    if row.access != "read-write":
+    if row.access == "read-write-oracle":
+        if not OBJECT_WRITES_VERIFIED:
+            raise ObjectWriteBlocked(
+                f"cannot set {op.field_name!r}: object writes are blocked until the "
+                f"editor-oracle verifies this op class")
+    elif row.access != "read-write":
         raise FieldReadOnly(
             f"cannot set {op.field_name!r}: field access is {row.access!r}")
     if (row.applicability != "both"
@@ -335,21 +410,66 @@ def _delete_span(ted, planned):
     return node.src_span.offset, node.src_span.offset + node.src_span.length
 
 
+def _normalize_object_op(before, op, kind):
+    if not isinstance(op, (MoveObject, RotateObject)):
+        return op
+    if (op.to is None) == (op.by is None):
+        raise ConstraintViolation("exactly one of --to / --by is required")
+    field_name, mini_id = _OBJECT_XFORM[type(op).__name__]
+    target = {"objectid": op.objectid}
+    if op.to is not None:
+        final = tuple(float(x) for x in op.to)
+    else:
+        view = MapView(parse(before), kind=kind)
+        cur = _resolve_object_edit(view.get, field_name, target=target)
+        if cur.state != "value":
+            raise FieldAbsent(
+                f"cannot apply relative {type(op).__name__}: current value is {cur.state}")
+        final = tuple(c + float(d) for c, d in zip(cur.value, op.by))
+    return SetField(field_name, target, final)
+
+
 def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[SetField]]:
     """Validate operations, reject conflicts, and split remaining/satisfied.
 
     Satisfaction is deliberately byte-based: every payload owned by a
     ``SetField`` must already equal the codec's target encoding.
     """
+    ops = [_normalize_object_op(before, op, kind) for op in ops]
     ted = parse(before)
     view = MapView(ted, kind=kind)
     planned = []
 
     for op in ops:
-        resolved = resolve_write(view, op, kind)
         if isinstance(op, DeleteObject):
-            planned.append(PlannedOp(op, resolved, ()))
+            from . import ted_objects
+            _resolve_object_edit(ted_objects.resolve_objectid, ted, op.objectid)
+            try:
+                entries = ted_objects.team_entry_indices(ted, op.objectid)
+            except ted_objects.TeamEntryUndecodable as exc:
+                raise ObjectCouplingUndecodable(
+                    f"cannot couple delete for OBJECTID {op.objectid}: {exc}") from exc
+            if len(entries) > 1:
+                raise ObjectCouplingAmbiguous(
+                    f"OBJECTID {op.objectid} keys {len(entries)} team entries")
+            resolved = resolve_write(view, op, kind)
+            extra = ()
+            if entries:
+                team_path = (
+                    (("c", 0x02), 0),
+                    (("c", 0x0B), entries[0]),
+                )
+                extra = (PlannedWrite(
+                    ResolvedWrite(None, {
+                        "path": team_path,
+                        "payload": b"",
+                        "objectid": op.objectid,
+                    }),
+                    b"",
+                ),)
+            planned.append(PlannedOp(op, resolved, extra))
             continue
+        resolved = resolve_write(view, op, kind)
         if not isinstance(op, SetField):
             raise ConstraintViolation(f"unsupported edit operation: {op!r}")
 
@@ -374,9 +494,20 @@ def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[SetFi
     deletes = []
     for index, item in enumerate(planned):
         if isinstance(item.op, DeleteObject):
-            span = _delete_span(ted, item)
-            deletes.append((index, span))
-            owned_by_op.append((span,))
+            spans = [_delete_span(ted, item)]
+            for write in item.writes:
+                node, _, _ = _locate_occurrence(
+                    ted, write.resolved.occurrence["path"])
+                if not isinstance(node, ChunkNode):
+                    raise ScriptConflict(
+                        "planned concomitant deletion does not resolve to a "
+                        "framed chunk")
+                spans.append((
+                    node.src_span.offset,
+                    node.src_span.offset + node.src_span.length,
+                ))
+            deletes.extend((index, span) for span in spans)
+            owned_by_op.append(tuple(spans))
         else:
             owned_by_op.append(tuple(_owned_span(ted, write)
                                      for write in item.writes))
@@ -427,12 +558,17 @@ def _derive_script_and_after(
     located = []
     for planned in remaining_ops:
         if isinstance(planned.op, DeleteObject):
-            node, ancestors, owning_list = _locate_occurrence(
-                ted, planned.resolved.occurrence["path"])
-            if not isinstance(node, ChunkNode):
-                raise ScriptConflict(
-                    "planned deletion does not resolve to a framed chunk")
-            located.append((planned, node, ancestors, owning_list))
+            delete_targets = []
+            paths = [planned.resolved.occurrence["path"]]
+            paths.extend(
+                write.resolved.occurrence["path"] for write in planned.writes)
+            for path in paths:
+                node, ancestors, owning_list = _locate_occurrence(ted, path)
+                if not isinstance(node, ChunkNode):
+                    raise ScriptConflict(
+                        "planned deletion does not resolve to a framed chunk")
+                delete_targets.append((node, ancestors, owning_list))
+            located.append((planned, delete_targets))
             continue
 
         payload_targets = []
@@ -452,17 +588,17 @@ def _derive_script_and_after(
     for item in located:
         planned = item[0]
         if isinstance(planned.op, DeleteObject):
-            _, node, ancestors, owning_list = item
-            script.append(Delete(
-                node.src_span.offset,
-                node.src_span.offset + node.src_span.length,
-            ))
-            try:
-                owning_list.remove(node)
-            except ValueError as exc:
-                raise ScriptConflict("overlapping planned deletions") from exc
-            for ancestor in ancestors:
-                affected_ancestors[id(ancestor)] = ancestor
+            for node, ancestors, owning_list in item[1]:
+                script.append(Delete(
+                    node.src_span.offset,
+                    node.src_span.offset + node.src_span.length,
+                ))
+                try:
+                    owning_list.remove(node)
+                except ValueError as exc:
+                    raise ScriptConflict("overlapping planned deletions") from exc
+                for ancestor in ancestors:
+                    affected_ancestors[id(ancestor)] = ancestor
             continue
 
         for write, node, ancestors in item[1]:
@@ -607,6 +743,20 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
                     f"deleted record roster still contains an unexpected "
                     f"{record_element!r} occurrence under {parent_path!r}")
 
+        from . import ted_objects
+        if any(isinstance(planned.op, DeleteObject) for planned in remaining_ops):
+            roster = ted_objects.objects_roster(after_ted)
+            for planned in remaining_ops:
+                if not isinstance(planned.op, DeleteObject):
+                    continue
+                if any(o.objectid == planned.op.objectid for o in roster):
+                    raise PostconditionFailed(
+                        f"deleted OBJECTID {planned.op.objectid} still present in "
+                        f"record list")
+                if ted_objects.team_entry_indices(after_ted, planned.op.objectid):
+                    raise PostconditionFailed(
+                        f"deleted OBJECTID {planned.op.objectid} still keyed in team table")
+
         expected_degradations = [
             (degradation.path, _after_offset(script, degradation.offset))
             for degradation in before_ted.degradations
@@ -645,7 +795,7 @@ def apply_edits(
         before: bytes, ops, kind: str = "Unknown",
 ) -> tuple[bytes, list[OpResult]]:
     """Plan, derive, encode, and verify edits without touching the filesystem."""
-    requested_ops = list(ops)
+    requested_ops = [_normalize_object_op(before, op, kind) for op in ops]
     remaining, satisfied = plan_ops(before, requested_ops, kind)
     script, after = _derive_script_and_after(before, remaining)
     verify_identity(before, after, script)

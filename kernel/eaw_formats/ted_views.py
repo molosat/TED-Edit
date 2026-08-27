@@ -196,6 +196,17 @@ class MapView:
                 if 0 <= slot < len(candidates) else []
             )
 
+        if target is not None and "objectid" in target:
+            from . import ted_objects
+            idx = ted_objects.resolve_objectid(self.ted, target["objectid"])
+            candidates = [
+                candidate for candidate in candidates
+                if any(
+                    element == ("c", 0x44C) and occurrence == idx
+                    for element, occurrence in candidate[1]
+                )
+            ]
+
         occurrences = []
         for node, occurrence_path in candidates:
             if not isinstance(node.body, MiniBody):

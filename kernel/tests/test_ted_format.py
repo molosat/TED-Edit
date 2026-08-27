@@ -4,8 +4,9 @@ import pytest
 from eaw_formats.ted_format import (
     ANY, Grammar, V1_GRAMMAR,
     ChunkBody, ChunkNode, Degradation, MiniBody, MiniNode, RawBody,
-    SrcSpan, TedFile, TedParseError, TedWriteError,
+    SrcSpan, TedFile, TedParseError, TedWriteError, parse,
 )
+import ted_fixtures as fx
 
 
 def test_model_construction_and_error_fields():
@@ -86,7 +87,6 @@ def test_load_time_rejections():
         Grammar([((), "chunks")])
 
 
-from eaw_formats.ted_format import parse
 from ted_fixtures import LAYER_ID, wrapped_map
 
 
@@ -100,3 +100,31 @@ def test_find_all_addresses_chunks_and_minis():
     assert ted.find_all((("c", 0x99),)) == []
     # exact-length: a prefix of a real path matches only the node at that depth
     assert [n.type_id for n in ted.find_all((("c", 0x01),))] == [0x01]
+
+
+def test_object_subtree_frames_as_nodes():
+    data = fx.object_map(
+        fx.object_record(1001, 0xAABBCCDD, (10.0, 20.0, 30.0), (0.0, 0.0, 90.0)),
+        team_entries=(fx.team_entry(1001),),
+    )
+    ted = parse(data)
+    # 0x44C list body frames as chunks
+    lst = ted.find_all((("c", 0x01), ("c", 0x102), ("c", 0x01)))[0]
+    assert isinstance(lst.body, ChunkBody)
+    assert [c.type_id for c in lst.body.children] == [0x44C]
+    # 0x4B0 frames as a mini body
+    b0 = ted.find_all((("c", 0x01), ("c", 0x102), ("c", 0x01),
+                       ("c", 0x44C), ("c", 0x459), ("c", 0x4B0)))[0]
+    assert isinstance(b0.body, MiniBody)
+    assert {m.mini_id for m in b0.body.minis} >= {0x00, 0x01, 0x04, 0x05}
+    # root 0x02 team entries frame as minis
+    entry = ted.find_all((("c", 0x02), ("c", 0x0B)))[0]
+    assert isinstance(entry.body, MiniBody)
+
+
+def test_object_map_round_trips_byte_identical():
+    data = fx.object_map(
+        fx.object_record(1001, 0xAABBCCDD, (10.0, 20.0, 30.0), (0.0, 0.0, 90.0)),
+        team_entries=(fx.team_entry(1001),),
+    )
+    assert parse(data).to_bytes(use_cache=False) == data

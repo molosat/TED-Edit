@@ -205,6 +205,19 @@ V1_GRAMMAR = Grammar([
     # docs/the recorded test results "P1b properties-route proof (2026-08-26)".
     # Root-level 0x00 occurs in 439/439 committed-manifest census keys.
     ((("c", 0x00),), "minis"),
+    # The design notes object ops (2026-08-26): framing verified on pristine maps.meg
+    # extracts (3,002 records) + independent re-parse. See
+    # the design notes and
+    # skills/format reference/references/the recorded test results.
+    ((("c", 0x01), ("c", 0x102)), "chunks"),
+    ((("c", 0x01), ("c", 0x102), ("c", 0x01)), "chunks"),
+    ((("c", 0x01), ("c", 0x102), ("c", 0x01), ("c", 0x44C)), "chunks"),
+    ((("c", 0x01), ("c", 0x102), ("c", 0x01), ("c", 0x44C), ("c", 0x454)), "minis"),
+    ((("c", 0x01), ("c", 0x102), ("c", 0x01), ("c", 0x44C), ("c", 0x459)), "chunks"),
+    ((("c", 0x01), ("c", 0x102), ("c", 0x01), ("c", 0x44C), ("c", 0x459),
+      ("c", 0x4B0)), "minis"),
+    ((("c", 0x02),), "chunks"),
+    ((("c", 0x02), ("c", 0x0B)), "minis"),
 ])
 
 

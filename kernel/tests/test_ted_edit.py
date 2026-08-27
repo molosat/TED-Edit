@@ -2,8 +2,9 @@ from dataclasses import replace
 import struct
 
 import pytest
+import ted_fixtures
 
-from eaw_formats import ted_fields
+from eaw_formats import ted_edit, ted_fields, ted_objects
 from eaw_formats.ted_edit import (
     AmbiguousPlacement,
     BackupFailed,
@@ -19,15 +20,20 @@ from eaw_formats.ted_edit import (
     FieldInapplicable,
     FieldReadOnly,
     InstallFailed,
+    MoveObject,
+    ObjectCouplingAmbiguous,
+    ObjectCouplingUndecodable,
+    ObjectResolutionError,
+    ObjectWriteBlocked,
     OpResult,
     PostconditionFailed,
     PlannedOp,
     PlannedWrite,
     Replace,
     ResolvedWrite,
+    RotateObject,
     ScriptConflict,
     SetField,
-    TeamTablePresent,
     TedEditError,
     UnexpectedBytes,
     WriterBounds,
@@ -46,6 +52,8 @@ from ted_fixtures import (
     env_record_body,
     file,
     mini,
+    object_map,
+    object_record,
     properties_chunk,
     wrapped_env_map,
     wrapped_map,
@@ -56,6 +64,10 @@ REFUSALS = (
     FieldAbsent,
     FieldReadOnly,
     FieldBlocked,
+    ObjectWriteBlocked,
+    ObjectCouplingAmbiguous,
+    ObjectCouplingUndecodable,
+    ObjectResolutionError,
     FieldInapplicable,
     CodecMismatch,
     ConstraintViolation,
@@ -65,7 +77,6 @@ REFUSALS = (
     PostconditionFailed,
     AmbiguousPlacement,
     DuplicateTarget,
-    TeamTablePresent,
     BackupFailed,
     InstallFailed,
     WriterBounds,
@@ -110,14 +121,14 @@ def test_operation_types_are_frozen_value_objects():
         delete_op.objectid = 456
 
 
-def test_apply_edits_refuses_delete_object_with_typed_field_blocked():
-    before = wrapped_map()
+def test_delete_refused_until_oracle():
+    before = object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0)),
+        team_entries=(ted_fixtures.team_entry(1001),),
+    )
 
-    with pytest.raises(FieldBlocked) as caught:
-        apply_edits(before, [DeleteObject(123)], kind="land")
-
-    assert isinstance(caught.value, TedEditError)
-    assert "object operations are P2-blocked in v1" in str(caught.value)
+    with pytest.raises(ObjectWriteBlocked):
+        apply_edits(before, [DeleteObject(1001)], kind="land")
 
 
 def test_resolve_write_refuses_read_only_field_without_mutation():
@@ -132,12 +143,16 @@ def test_resolve_write_refuses_read_only_field_without_mutation():
     )
 
 
-def test_resolve_write_refuses_blocked_field_without_mutation():
+def test_resolve_write_refuses_untargeted_object_position_as_duplicate():
+    data = object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0)),
+        object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 45.0)),
+    )
     _assert_refusal(
-        wrapped_map(),
+        data,
         SetField("object.position", None, (1.0, 2.0, 3.0)),
         "land",
-        FieldBlocked,
+        DuplicateTarget,
     )
 
 
@@ -285,8 +300,10 @@ def test_resolve_write_returns_frozen_placement_and_occurrence_without_mutation(
 @pytest.mark.parametrize(
     ("field_name", "target", "data", "tag", "state", "ambiguous_kind"),
     [
-        ("object.position", None, wrapped_map(),
-         "unknown-blocked", "unknown", None),
+        ("object.position", None, object_map(
+            object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0)),
+            object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 45.0))),
+         "duplicate", "ambiguous", "duplicate-target"),
         ("terrain.water_texture_0", None,
          chunk(0x01, chunk(0x101, chunk(0x00, b"\xff"))),
          "degraded", "unknown", None),
@@ -306,7 +323,7 @@ def test_resolve_write_returns_frozen_placement_and_occurrence_without_mutation(
             mini(0x1D, b"\xff\xff\x80\x7f"))),
          "one", "ambiguous", "codec-invalid"),
     ],
-    ids=("blocked", "degraded", "duplicate", "absent", "value", "unset", "codec-invalid"),
+    ids=("object-duplicate", "degraded", "duplicate", "absent", "value", "unset", "codec-invalid"),
 )
 def test_resolve_single_tag_matches_map_view_get_state(
         field_name, target, data, tag, state, ambiguous_kind):
@@ -372,6 +389,11 @@ def _encode_planned_after(before, remaining_ops):
             parent = _node_at(tree, path[:-1])
             target = _node_at(tree, path)
             parent.body.children.remove(target)
+            for write in planned.writes:
+                path = write.resolved.occurrence["path"]
+                parent = _node_at(tree, path[:-1])
+                target = _node_at(tree, path)
+                parent.body.children.remove(target)
             continue
         for write in planned.writes:
             target = _node_at(tree, write.resolved.occurrence["path"])
@@ -449,15 +471,181 @@ def test_plan_refuses_duplicate_field_target_even_when_values_differ():
         ], "land")
 
 
-def test_plan_refuses_delete_object_before_span_conflict_derivation():
-    data = wrapped_env_map(env_record_body(
-        mini(0x1D, struct.pack("<f", 12.0))))
+def test_plan_refuses_object_write_inside_deleted_record(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", True)
+    monkeypatch.setattr(ted_edit, "OBJECT_DELETE_VERIFIED", True)
+    data = object_map(
+        object_record(42, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0)))
 
-    with pytest.raises(FieldBlocked):
+    with pytest.raises(ConflictingOps):
         plan_ops(data, [
-            SetField("env.dome1_tilt", {"env": 0}, 15.0),
+            MoveObject(42, to=(7.0, 8.0, 9.0)),
             DeleteObject(42),
         ], "land")
+
+
+def _one():
+    return object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0)))
+
+
+def _delete_map(team=()):
+    return object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0)),
+        object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 0.0)),
+        team_entries=team,
+    )
+
+
+def test_delete_object_removes_record_and_keyed_team_entry(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_DELETE_VERIFIED", True)
+    data = _delete_map(team=(
+        ted_fixtures.team_entry(1001), ted_fixtures.team_entry(1002)))
+
+    remaining, _ = plan_ops(data, [DeleteObject(1001)], "land")
+    script = derive_script(data, remaining)
+    before_tree = parse(data)
+    record_path = remaining[0].resolved.occurrence["path"]
+    team_path = remaining[0].writes[0].resolved.occurrence["path"]
+    record = _node_at(before_tree, record_path)
+    team_entry = _node_at(before_tree, team_path)
+    expected_ancestors = {
+        _node_at(before_tree, record_path[:depth]).src_span.offset
+        for depth in range(1, len(record_path))
+    } | {
+        _node_at(before_tree, team_path[:depth]).src_span.offset
+        for depth in range(1, len(team_path))
+    }
+
+    assert {
+        (entry.start, entry.end) for entry in script
+        if isinstance(entry, Delete)
+    } == {
+        (record.src_span.offset,
+         record.src_span.offset + record.src_span.length),
+        (team_entry.src_span.offset,
+         team_entry.src_span.offset + team_entry.src_span.length),
+    }
+    assert {
+        entry.start - 4 for entry in script
+        if isinstance(entry, Replace)
+    } == expected_ancestors
+
+    after, _ = apply_edits(data, [DeleteObject(1001)], kind="land")
+
+    ids = [o.objectid for o in ted_objects.objects_roster(parse(after))]
+    assert ids == [1002]
+    assert ted_objects.team_entry_indices(parse(after), 1001) == []
+    assert ted_objects.team_entry_indices(parse(after), 1002) != []
+
+
+def test_delete_absent_team_table_is_zero_coupling(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_DELETE_VERIFIED", True)
+
+    after, _ = apply_edits(
+        _delete_map(), [DeleteObject(1002)], kind="land")
+
+    assert [o.objectid for o in ted_objects.objects_roster(parse(after))] == [1001]
+
+
+def test_delete_refuses_present_but_opaque_team_table(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_DELETE_VERIFIED", True)
+    data = file(_delete_map(), chunk(0x02, b"\xAA\xAA\xAA\xAA\xAA"))
+    root_02 = [root for root in parse(data).roots if root.type_id == 0x02]
+
+    assert len(root_02) == 1
+    assert not isinstance(root_02[0].body, ChunkBody)
+    with pytest.raises(ObjectCouplingUndecodable):
+        apply_edits(data, [DeleteObject(1001)], kind="land")
+
+
+def test_delete_duplicate_team_entry_refuses():
+    data = _delete_map(team=(
+        ted_fixtures.team_entry(1001), ted_fixtures.team_entry(1001)))
+
+    with pytest.raises(ObjectCouplingAmbiguous):
+        apply_edits(data, [DeleteObject(1001)], kind="land")
+
+
+def test_delete_missing_object_refuses_before_open_gate(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_DELETE_VERIFIED", True)
+
+    with pytest.raises(ObjectResolutionError, match="no object with OBJECTID 7777"):
+        apply_edits(_delete_map(), [DeleteObject(7777)], kind="land")
+
+
+@pytest.mark.parametrize(
+    ("deleted", "expected_ids"),
+    [
+        (1002, [1001, 1003]),
+        (1003, [1001, 1002]),
+    ],
+)
+def test_delete_nonfirst_team_entry_preserves_keyed_roster(
+        monkeypatch, deleted, expected_ids):
+    monkeypatch.setattr(ted_edit, "OBJECT_DELETE_VERIFIED", True)
+    data = object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0)),
+        object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 0.0)),
+        object_record(1003, 0xCC, (7.0, 8.0, 9.0), (0.0, 0.0, 0.0)),
+        team_entries=(
+            ted_fixtures.team_entry(1001),
+            ted_fixtures.team_entry(1002),
+            ted_fixtures.team_entry(1003),
+        ),
+    )
+
+    after, _ = apply_edits(data, [DeleteObject(deleted)], kind="land")
+    roundtrip = parse(parse(after).to_bytes(use_cache=False))
+
+    assert [obj.objectid for obj in ted_objects.objects_roster(roundtrip)] == expected_ids
+    assert ted_objects.team_entry_indices(roundtrip, deleted) == []
+    assert {
+        objectid: ted_objects.team_entry_indices(roundtrip, objectid)
+        for objectid in expected_ids
+    } == {objectid: [index] for index, objectid in enumerate(expected_ids)}
+
+
+def test_delete_undecodable_team_entry_refuses():
+    malformed = chunk(0x0B, mini(0x0D, struct.pack("<I", 7)))
+    data = _delete_map(team=(malformed,))
+
+    with pytest.raises(ObjectCouplingUndecodable):
+        apply_edits(data, [DeleteObject(1001)], kind="land")
+
+
+def test_move_object_absolute_sets_position(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", True)
+    after, results = apply_edits(
+        _one(), [MoveObject(1001, to=(7.0, 8.0, 9.0))], kind="land")
+    roster = ted_objects.objects_roster(parse(after))
+    assert roster[0].position == (7.0, 8.0, 9.0)
+    assert results[0].status == "applied"
+
+
+def test_move_object_relative_adds_delta(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", True)
+    after, _ = apply_edits(
+        _one(), [MoveObject(1001, by=(1.0, 1.0, 1.0))], kind="land")
+    assert ted_objects.objects_roster(parse(after))[0].position == (2.0, 3.0, 4.0)
+
+
+def test_rotate_object_absolute_sets_rotation(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", True)
+    after, _ = apply_edits(
+        _one(), [RotateObject(1001, to=(0.0, 0.0, 180.0))], kind="land")
+    assert ted_objects.objects_roster(parse(after))[0].rotation == (0.0, 0.0, 180.0)
+
+
+def test_relative_move_requires_exactly_one_vector():
+    with pytest.raises(ConstraintViolation):
+        apply_edits(_one(), [MoveObject(1001)], kind="land")
+
+
+def test_object_write_refused_until_oracle():
+    with pytest.raises(ObjectWriteBlocked):
+        apply_edits(
+            _one(), [MoveObject(1001, to=(7.0, 8.0, 9.0))], kind="land")
 
 
 def test_length_change_owns_mini_length_cell_and_every_ancestor_size_word():
@@ -605,6 +793,22 @@ def test_verify_readback_rejects_encoder_noop_that_keeps_old_payload():
 
     with pytest.raises(PostconditionFailed):
         verify_readback(before, after, remaining, script)
+
+
+def test_env_edit_verify_readback_skips_object_roster(monkeypatch):
+    def fail_if_called(_ted):
+        raise AssertionError("pure env edit must not read the object roster")
+
+    monkeypatch.setattr(ted_objects, "objects_roster", fail_if_called)
+    before = wrapped_env_map(env_record_body(
+        mini(0x1D, struct.pack("<f", 12.0))))
+
+    after, results = apply_edits(before, [
+        SetField("env.dome1_tilt", {"env": 0}, 15.0),
+    ], kind="land")
+
+    assert after != before
+    assert results[0].status == "applied"
 
 
 def test_verify_readback_requires_deleted_record_absent_from_reparsed_roster():
