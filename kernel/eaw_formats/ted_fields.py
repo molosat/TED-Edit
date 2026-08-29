@@ -766,9 +766,11 @@ for _name, _mini, _evidence in (
 # Chunk-payload placements: the payload IS the grid; dims come from the
 # terrain-props minis via context bindings. Both grids decode as uninterpreted u32
 # words: f32 was refuted corpus-wide (0.29% sane magnitudes), and the
-# s16.16 fixed-point mechanism stays THEORY (family-3 PGSpeedSpin
-# fallback; the recorded test results 2026-08-28), so the honest codec is
-# grid_u32 with the fixed-point candidate recorded, per §5.2's
+# s16.16 single-value mechanism was later REFUTED for the editor
+# renderer too — the element is a dual s16 pair (low s16 x 25/512 =
+# rendered world height, OBSERVED; high s16 semantics UNVERIFIED;
+# the recorded test results 2026-08-29) — so the honest codec is
+# grid_u32 with the dual-field decode recorded, per §5.2's
 # narrowed-u32 outcome. Layouts are the Stage 2 measured laws — the two
 # grids are TRANSPOSED (opposite fast axes); y_reversed=True is relative
 # to the spec's visible frame (top-down view, y increasing downward;
