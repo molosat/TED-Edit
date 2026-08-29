@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from eaw_formats import ted_fields
 from eaw_formats.ted_fields import (
     CodecInvalid, CODECS, f32, f32_degrees, f32_radians, vec3_f32,
     vec3_rgb255, u32_enum, u8, asciiz, asciiz_or_unset, raw,
@@ -114,6 +115,78 @@ def test_u8_rejects_bool():
         u8.encode(True)
 
 
+class TestU32:
+    def test_decode_le(self):
+        assert ted_fields.u32.decode(b"\xf9\x00\x00\x00") == 249
+
+    def test_decode_wrong_length(self):
+        with pytest.raises(ted_fields.CodecInvalid):
+            ted_fields.u32.decode(b"\x01\x02")
+
+    def test_encode_round_trip(self):
+        assert ted_fields.u32.encode(62001) == b"\x31\xf2\x00\x00"
+        assert ted_fields.u32.decode(ted_fields.u32.encode(0)) == 0
+        assert ted_fields.u32.decode(ted_fields.u32.encode(2**32 - 1)) == 2**32 - 1
+
+    def test_encode_refusals(self):
+        for bad in (-1, 2**32, 1.5, "9", True, None):
+            with pytest.raises(ted_fields.CodecInvalid):
+                ted_fields.u32.encode(bad)
+
+    def test_never_unset(self):
+        assert ted_fields.u32.is_unset(b"\x00\x00\x00\x00") is False
+
+    def test_in_closed_set(self):
+        assert ted_fields.CODECS["u32"] is ted_fields.u32
+
+
+class TestGridCodecs:
+    def _payload(self, values, fmt):
+        return b"".join(struct.pack(fmt, v) for v in values)
+
+    def test_grid_u32_decode_flat_storage_order(self):
+        payload = self._payload([7, 0, 5, 9, 2, 1], "<I")
+        got = ted_fields.grid_u32.decode(payload, {"nx": 3, "ny": 2})
+        assert got == {"nx": 3, "ny": 2, "elements": [7, 0, 5, 9, 2, 1]}
+
+    def test_grid_f32_round_trip(self):
+        payload = self._payload([0.0, 1.5, -200.0, 500.0], "<f")
+        ctx = {"nx": 2, "ny": 2}
+        value = ted_fields.grid_f32.decode(payload, ctx)
+        assert ted_fields.grid_f32.encode(value, ctx) == payload
+
+    def test_encode_decode_canonical(self):
+        ctx = {"nx": 2, "ny": 1}
+        value = {"nx": 2, "ny": 1, "elements": [3, 4]}
+        assert ted_fields.grid_u32.decode(
+            ted_fields.grid_u32.encode(value, ctx), ctx) == value
+
+    def test_decode_length_law_refusal(self):
+        with pytest.raises(ted_fields.CodecInvalid):
+            ted_fields.grid_u32.decode(b"\x00" * 12, {"nx": 2, "ny": 2})
+
+    def test_grid_f32_nonfinite_element_refused(self):
+        nan = struct.pack("<f", 1.0)[:2] + b"\xc0\x7f"   # float32 NaN
+        with pytest.raises(ted_fields.CodecInvalid):
+            ted_fields.grid_f32.decode(nan + struct.pack("<f", 0.0),
+                                       {"nx": 2, "ny": 1})
+
+    def test_encode_refusals(self):
+        ctx = {"nx": 2, "ny": 1}
+        bad = [
+            {"nx": 3, "ny": 1, "elements": [1, 2]},        # dims disagree with ctx
+            {"nx": 2, "ny": 1, "elements": [1]},           # wrong element count
+            {"nx": 2, "ny": 1, "elements": [1, -5]},       # invalid element (u32)
+            {"nx": 2, "ny": 1},                            # missing elements
+        ]
+        for value in bad:
+            with pytest.raises(ted_fields.CodecInvalid):
+                ted_fields.grid_u32.encode(value, ctx)
+
+    def test_context_closed_set(self):
+        assert set(ted_fields.CONTEXT_CODECS) == {"grid_f32", "grid_u32"}
+
+
 def test_raw_passthrough_and_no_encode():
     assert raw.decode(b"\x01\x02") == "0102"
     with pytest.raises(CodecInvalid):
@@ -122,7 +195,7 @@ def test_raw_passthrough_and_no_encode():
 
 def test_codecs_registry_closed_set():
     assert set(CODECS) == {"f32", "f32_degrees", "f32_radians", "vec3_f32",
-                           "vec3_rgb255", "u32_enum", "u8", "asciiz",
+                           "vec3_rgb255", "u32", "u32_enum", "u8", "asciiz",
                            "asciiz_or_unset", "utf16z", "raw"}
 
 

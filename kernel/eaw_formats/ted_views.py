@@ -2,12 +2,25 @@
 via a two-phase algorithm; no writes, no heuristics. Stdlib only."""
 from __future__ import annotations
 from dataclasses import dataclass
+import hashlib
+import struct
 
 from . import ted_fields
 from .ted_format import ANY, ChunkBody, MiniBody, RawBody
+from .ted_fields import layout_is_valid
 
 def _hex(b: bytes) -> str:
     return b.hex()  # lowercase, no separators
+
+
+def _raw_json(raw):
+    """Serialize inline bytes while preserving bounded raw-byte objects."""
+    return raw if isinstance(raw, dict) else _hex(raw)
+
+
+def _bounded_raw(payload: bytes) -> dict:
+    return {"sha256": hashlib.sha256(payload).hexdigest(),
+            "length": len(payload)}
 
 def path_str(path) -> str:
     """Campaign string form. `path` is a tuple of (element, occurrence) pairs
@@ -22,12 +35,18 @@ class FieldRead:
     state: str
     row: object = None
     value: object = None
-    raw_bytes: "bytes | None" = None
+    raw_bytes: "bytes | dict | None" = None
     ambiguous_kind: "str | None" = None
     occurrences: tuple = ()
+    context: "dict | None" = None
+    at_info: "dict | None" = None
 
     @classmethod
     def value_(cls, value, raw, row): return cls("value", row, value=value, raw_bytes=raw)
+    @classmethod
+    def value_at(cls, value, element_raw, row, at_info):
+        return cls("value", row, value=value, raw_bytes=element_raw,
+                   at_info=at_info)
     @classmethod
     def unset(cls, row): return cls("unset", row)
     @classmethod
@@ -35,20 +54,36 @@ class FieldRead:
     @classmethod
     def unknown(cls, row): return cls("unknown", row)
     @classmethod
-    def ambiguous(cls, kind, row, raw=None, occurrences=()):
+    def ambiguous(cls, kind, row, raw=None, occurrences=(), context=None):
         return cls("ambiguous", row, raw_bytes=raw, ambiguous_kind=kind,
-                   occurrences=tuple(occurrences))
+                   occurrences=tuple(occurrences), context=context)
 
     def to_json(self) -> dict:
         if self.state == "value":
-            return {"state": "value", "value": self.value, "raw_bytes": _hex(self.raw_bytes)}
+            if self.at_info is not None:
+                return {"state": "value", "value": self.value,
+                        "at": self.at_info,
+                        "raw_bytes": _raw_json(self.raw_bytes)}
+            return {"state": "value", "value": self.value,
+                    "raw_bytes": _raw_json(self.raw_bytes)}
         if self.state == "ambiguous":
             out = {"state": "ambiguous", "ambiguous_kind": self.ambiguous_kind}
             if self.ambiguous_kind == "codec-invalid":
-                out["raw_bytes"] = _hex(self.raw_bytes)
+                out["raw_bytes"] = _raw_json(self.raw_bytes)
+            elif self.ambiguous_kind in {
+                    "context-missing", "context-invalid", "context-duplicate"}:
+                out["context"] = self.context
+                if self.ambiguous_kind == "context-invalid":
+                    out["raw_bytes"] = _raw_json(self.raw_bytes)
+                elif self.ambiguous_kind == "context-duplicate":
+                    out["occurrences"] = [
+                        {"path": o["path"],
+                         "raw_bytes": _raw_json(o["raw_bytes"])}
+                        for o in self.occurrences]
             else:
                 out["occurrences"] = [
-                    {"path": o["path"], "raw_bytes": _hex(o["raw_bytes"])}
+                    {"path": o["path"],
+                     "raw_bytes": _raw_json(o["raw_bytes"])}
                     for o in self.occurrences]
             return out
         return {"state": self.state}  # unset | absent | unknown
@@ -91,8 +126,11 @@ def _resolve_single(view, row, target):
 
     matched = []
     for placement in placements:
-        occurrences = view._placement_occurrences(
-            placement, row.mini_id, target)
+        occurrences = (
+            view._chunk_occurrences(placement)
+            if row.mini_id is None
+            else view._placement_occurrences(placement, row.mini_id, target)
+        )
         if len(occurrences) > 1:
             return ("duplicate", tuple(occurrences))
         if occurrences:
@@ -120,8 +158,7 @@ class MapView:
             if expected_id == ANY or node.type_id == expected_id:
                 yield node, occurrence
 
-    def _placement_is_degraded(self, placement):
-        path = placement.path
+    def _path_is_degraded(self, path):
         if not path:
             return False
 
@@ -150,6 +187,9 @@ class MapView:
                     ))
             candidates = next_candidates
         return False
+
+    def _placement_is_degraded(self, placement):
+        return self._path_is_degraded(placement.path)
 
     def _placement_occurrences(self, placement, mini_id, target):
         path = placement.path
@@ -223,8 +263,288 @@ class MapView:
 
         return occurrences
 
-    def get(self, field_name, target=None):
+    def _chunk_occurrences(self, placement):
+        """Return raw chunk nodes at a chunk-payload placement."""
+        path = placement.path
+        if not path:
+            return []
+
+        candidates = []
+        for node, occurrence in self._matching_chunks(
+                self.ted.roots, path[0][1]):
+            candidates.append((
+                node,
+                ((("c", node.type_id), occurrence),),
+            ))
+
+        for depth in range(1, len(path)):
+            next_candidates = []
+            expected_id = path[depth][1]
+            for node, occurrence_path in candidates:
+                if not isinstance(node.body, ChunkBody):
+                    continue
+                for child, occurrence in self._matching_chunks(
+                        node.body.children, expected_id):
+                    next_candidates.append((
+                        child,
+                        occurrence_path + ((("c", child.type_id), occurrence),),
+                    ))
+            candidates = next_candidates
+
+        return [
+            {"path": occurrence_path, "node": node}
+            for node, occurrence_path in candidates
+            if isinstance(node.body, RawBody)
+        ]
+
+    @staticmethod
+    def _bare_path(path):
+        return tuple(element for element, _ in path)
+
+    def _node_at_occurrence_path(self, path):
+        """Find a chunk node by its canonical occurrence-qualified path."""
+        if not path:
+            return None
+
+        siblings = self.ted.roots
+        node = None
+        for index, (element, occurrence) in enumerate(path):
+            kind, expected_id = element
+            if kind != "c":
+                return None
+            matching = [child for child in siblings
+                        if child.type_id == expected_id]
+            if occurrence < 0 or occurrence >= len(matching):
+                return None
+            node = matching[occurrence]
+            if index + 1 < len(path):
+                if not isinstance(node.body, ChunkBody):
+                    return None
+                siblings = node.body.children
+        return node
+
+    def _node_body_payload(self, node):
+        """Return a node's body bytes, excluding its eight-byte header."""
+        source = getattr(self.ted, "_source", None)
+        if source is not None:
+            start = node.src_span.offset + 8
+            end = node.src_span.offset + node.src_span.length
+            return bytes(source[start:end])
+        if isinstance(node.body, RawBody):
+            return node.body.payload
+        if isinstance(node.body, MiniBody):
+            return b"".join(
+                bytes((mini.mini_id, len(mini.payload))) + mini.payload
+                for mini in node.body.minis
+            )
+        return b"".join(
+            struct.pack("<II", child.type_id, child.raw_size_word)
+            + self._node_body_payload(child)
+            for child in node.body.children
+        )
+
+    @staticmethod
+    def _context_info(binding, intended, resolved_prefix):
+        return {
+            "name": binding["name"],
+            "mini_id": binding["mini_id"],
+            "intended_path": path_str(tuple(intended)),
+            "resolved_prefix": path_str(tuple(resolved_prefix)),
+        }
+
+    def _resolve_context_binding(self, binding, anchor_path, anchor_node):
+        rel_path = tuple(binding["rel_path"])
+        intended = list(anchor_path)
+        intended.extend((element, 0) for element in rel_path)
+        intended.append((("m", binding["mini_id"]), 0))
+
+        current = anchor_node
+        resolved_prefix = list(anchor_path)
+        if current is None:
+            info = self._context_info(binding, intended, resolved_prefix)
+            return ("context-missing", binding, info)
+        for rel_index, element in enumerate(rel_path):
+            kind, expected_id = element
+            if kind != "c" or not isinstance(current.body, ChunkBody):
+                info = self._context_info(binding, intended, resolved_prefix)
+                return ("context-missing", binding, info)
+            matches = [
+                (child, occurrence)
+                for child, occurrence in self._matching_chunks(
+                    current.body.children, expected_id)
+            ]
+            if not matches:
+                info = self._context_info(binding, intended, resolved_prefix)
+                return ("context-missing", binding, info)
+            if len(matches) > 1:
+                occurrences = []
+                for child, occurrence in matches:
+                    child_path = tuple(resolved_prefix) + (
+                        (("c", child.type_id), occurrence),)
+                    occurrences.append({
+                        "path": path_str(child_path),
+                        "raw_bytes": _bounded_raw(
+                            self._node_body_payload(child)),
+                    })
+                info = self._context_info(binding, intended, resolved_prefix)
+                return ("context-duplicate", binding, info, occurrences)
+
+            child, occurrence = matches[0]
+            actual_path = tuple(resolved_prefix) + (
+                (("c", child.type_id), occurrence),)
+            intended[len(anchor_path) + rel_index] = (
+                ("c", child.type_id), occurrence)
+            current = child
+            resolved_prefix = list(actual_path)
+
+        if not isinstance(current.body, MiniBody):
+            info = self._context_info(binding, intended, resolved_prefix)
+            return ("context-missing", binding, info)
+
+        mini_matches = [
+            (mini, occurrence)
+            for mini, occurrence in self._matching_minis(
+                current.body.minis, binding["mini_id"])
+        ]
+        if not mini_matches:
+            info = self._context_info(binding, intended, resolved_prefix)
+            return ("context-missing", binding, info)
+        if len(mini_matches) > 1:
+            occurrences = []
+            for mini, occurrence in mini_matches:
+                mini_path = tuple(resolved_prefix) + (
+                    (("m", mini.mini_id), occurrence),)
+                occurrences.append({
+                    "path": path_str(mini_path),
+                    "raw_bytes": mini.payload,
+                })
+            info = self._context_info(binding, intended, resolved_prefix)
+            return ("context-duplicate", binding, info, occurrences)
+
+        mini, occurrence = mini_matches[0]
+        mini_path = tuple(resolved_prefix) + (
+            (("m", mini.mini_id), occurrence),)
+        intended[-1] = (("m", mini.mini_id), occurrence)
+        resolved_prefix = list(mini_path)
+        info = self._context_info(binding, intended, resolved_prefix)
+        codec = ted_fields.CODECS[binding["codec_name"]]
+        try:
+            value = codec.decode(mini.payload)
+        except ted_fields.CodecInvalid:
+            return ("context-invalid", binding, info, mini.payload)
+        return ("ok", binding["name"], value)
+
+    @staticmethod
+    def _matching_minis(minis, expected_id):
+        occurrence = 0
+        for mini in minis:
+            if mini.mini_id == expected_id:
+                yield mini, occurrence
+                occurrence += 1
+
+    def _resolve_context(self, row, grid_occurrence):
+        """Resolve all grid dimensions from the matched grid's anchor."""
+        grid_path = grid_occurrence["path"]
+
+        # Degradation has global precedence over every binding failure.  The
+        # kernel degradation paths are occurrence-free, so the selected
+        # occurrence path is reduced to the same representation here.
+        for binding in row.context:
+            anchor_path = grid_path[:binding["anchor_depth"]]
+            context_path = self._bare_path(anchor_path) + tuple(
+                binding["rel_path"])
+            if self._path_is_degraded(context_path):
+                return ("unknown",)
+
+        context = {}
+        for binding in row.context:
+            anchor_path = grid_path[:binding["anchor_depth"]]
+            anchor_node = self._node_at_occurrence_path(anchor_path)
+            result = self._resolve_context_binding(
+                binding, anchor_path, anchor_node)
+            if result[0] != "ok":
+                return result
+            context[result[1]] = result[2]
+        return ("ok", context)
+
+    @staticmethod
+    def _addressed_grid_read(row, payload, value, at):
+        """Build an addressed read from a successfully decoded grid.
+
+        The grid codec's flat value is in storage order.  This view-layer
+        operation applies the independently recorded visible-axis mapping to
+        select one element without changing that codec value.
+        """
+        if row.mini_id is not None:
+            raise ValueError("at is only valid for grid fields")
+
+        layout = row.layout
+        if not layout_is_valid(layout):
+            raise ValueError("grid layout is invalid")
+        if (layout is None
+                or any(layout[key] is None for key in (
+                    "x_axis_storage", "y_axis_storage",
+                    "x_reversed", "y_reversed"))
+                or {layout["x_axis_storage"],
+                    layout["y_axis_storage"]} != {"fast", "slow"}):
+            raise ValueError("grid layout is unavailable for addressed reads")
+
+        try:
+            x, y = at
+        except (TypeError, ValueError):
+            raise ValueError("at must be a two-element (x, y) pair") from None
+        if (type(x) is not int or type(y) is not int):
+            raise ValueError("at coordinates must be integers")
+
+        nx, ny = value["nx"], value["ny"]
+        fast_axis_mini = layout["fast_axis_mini"]
+        if fast_axis_mini is None:
+            if nx != ny:
+                raise ValueError(
+                    "addressed reads need fast_axis_mini for non-square grids")
+            fast_count = slow_count = nx
+        else:
+            dimensions = (nx, ny)
+            fast_count = dimensions[fast_axis_mini]
+            slow_count = dimensions[1 - fast_axis_mini]
+
+        x_count = (fast_count if layout["x_axis_storage"] == "fast"
+                    else slow_count)
+        y_count = (fast_count if layout["y_axis_storage"] == "fast"
+                    else slow_count)
+        if not (0 <= x < x_count and 0 <= y < y_count):
+            raise ValueError("at coordinate is out of bounds")
+
+        x_index = x_count - 1 - x if layout["x_reversed"] else x
+        y_index = y_count - 1 - y if layout["y_reversed"] else y
+        if layout["x_axis_storage"] == "fast":
+            fast, slow = x_index, None
+        else:
+            slow, fast = x_index, None
+        if layout["y_axis_storage"] == "fast":
+            fast = y_index
+        else:
+            slow = y_index
+
+        index = slow * fast_count + fast
+        byte_offset = index * 4
+        element_raw = payload[byte_offset:byte_offset + 4]
+        return FieldRead.value_at(
+            value["elements"][index],
+            element_raw,
+            row,
+            {"x": x, "y": y, "index": index,
+             "byte_offset": byte_offset},
+        )
+
+    def get(self, field_name, target=None, at=None):
         row = ted_fields.REGISTRY[field_name]
+
+        # An addressed read is a grid-only API.  Check this independently of
+        # placement resolution so a scalar field cannot silently return
+        # Absent when the caller supplied an invalid addressed-read request.
+        if at is not None and row.mini_id is not None:
+            raise ValueError("at is only valid for grid fields")
 
         # Phase A: resolve one structurally certain occurrence.
         resolved = _resolve_single(self, row, target)
@@ -244,7 +564,10 @@ class MapView:
                 occurrences=[
                     {
                         "path": path_str(o["path"]),
-                        "raw_bytes": o["payload"],
+                        "raw_bytes": (
+                            o["payload"] if row.mini_id is not None
+                            else _bounded_raw(o["node"].body.payload)
+                        ),
                     }
                     for o in resolved[1]
                 ],
@@ -252,6 +575,39 @@ class MapView:
 
         # Phase B: decode only the uniquely resolved payload.
         occurrence = resolved[2]
+        if row.mini_id is None:
+            context_result = self._resolve_context(row, occurrence)
+            context_tag = context_result[0]
+            if context_tag == "unknown":
+                return FieldRead.unknown(row)
+            if context_tag != "ok":
+                raw = context_result[3] if len(context_result) > 3 else None
+                occurrences = (
+                    context_result[3]
+                    if context_tag == "context-duplicate" else ()
+                )
+                info_index = 2
+                return FieldRead.ambiguous(
+                    context_tag,
+                    row,
+                    raw=raw if context_tag == "context-invalid" else None,
+                    occurrences=occurrences,
+                    context=context_result[info_index],
+                )
+            ctx = context_result[1]
+            payload = occurrence["node"].body.payload
+            if len(payload) != ctx["nx"] * ctx["ny"] * row.payload_lengths:
+                return FieldRead.ambiguous(
+                    "codec-invalid", row, raw=_bounded_raw(payload))
+            try:
+                value = row.codec.decode(payload, ctx)
+            except ted_fields.CodecInvalid:
+                return FieldRead.ambiguous(
+                    "codec-invalid", row, raw=_bounded_raw(payload))
+            if at is not None:
+                return self._addressed_grid_read(row, payload, value, at)
+            return FieldRead.value_(value, _bounded_raw(payload), row)
+
         payload = occurrence["payload"]
         if row.codec.is_unset(payload):
             return FieldRead.unset(row)

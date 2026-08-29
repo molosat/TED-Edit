@@ -144,6 +144,21 @@ class _U8:
     def is_unset(self, payload: bytes) -> bool: return False
 
 
+class _U32:
+    def decode(self, payload: bytes) -> int:
+        if len(payload) != 4:
+            raise CodecInvalid(f"u32 needs 4 bytes, got {len(payload)}", payload)
+        return struct.unpack("<I", payload)[0]
+
+    def encode(self, value: object) -> bytes:
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not 0 <= value <= 0xFFFFFFFF):
+            raise CodecInvalid(f"u32 out of range: {value!r}")
+        return struct.pack("<I", value)
+
+    def is_unset(self, payload: bytes) -> bool: return False
+
+
 def _check_ascii(body: bytes, raw_payload: bytes | None = None) -> str:
     if not body or any(b < 0x20 or b > 0x7E for b in body):
         raise CodecInvalid("not printable ASCII (or empty)", raw_payload)
@@ -228,10 +243,63 @@ f32_radians = _F32Radians()
 vec3_f32 = _Vec3F32()
 vec3_rgb255 = _Vec3Rgb255()
 u8 = _U8()
+u32 = _U32()
 asciiz = _Asciiz()
 asciiz_or_unset = _AsciizOrUnset()
 utf16z = _Utf16z()
 raw = _Raw()
+
+
+class _Grid:
+    """Context codec: flat storage-order elements; the codec
+    never reshapes into rows and needs no layout knowledge."""
+
+    def _check_ctx(self, ctx: dict) -> tuple[int, int]:
+        try:
+            nx, ny = ctx["nx"], ctx["ny"]
+        except (TypeError, KeyError):
+            raise CodecInvalid(f"grid ctx needs nx and ny: {ctx!r}") from None
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0
+               for v in (nx, ny)):
+            raise CodecInvalid(f"grid ctx dims invalid: {ctx!r}")
+        return nx, ny
+
+    def decode(self, payload: bytes, ctx: dict) -> dict:
+        nx, ny = self._check_ctx(ctx)
+        if len(payload) != nx * ny * 4:
+            raise CodecInvalid(
+                f"grid length law violated: {len(payload)} != {nx}*{ny}*4",
+                payload)
+        return {"nx": nx, "ny": ny,
+                "elements": [self._element_from(payload[i:i + 4])
+                             for i in range(0, len(payload), 4)]}
+
+    def encode(self, value: object, ctx: dict) -> bytes:
+        nx, ny = self._check_ctx(ctx)
+        if (not isinstance(value, dict)
+                or value.get("nx") != nx or value.get("ny") != ny
+                or not isinstance(value.get("elements"), list)):
+            raise CodecInvalid(f"grid value shape invalid: {value!r}")
+        elements = value["elements"]
+        if len(elements) != nx * ny:
+            raise CodecInvalid(
+                f"grid needs {nx * ny} elements, got {len(elements)}")
+        return b"".join(self._element_to(v) for v in elements)
+
+
+class _GridF32(_Grid):
+    def _element_from(self, chunk: bytes) -> float: return _f32_from(chunk)
+    def _element_to(self, value: object) -> bytes: return _f32_to(value)
+
+
+class _GridU32(_Grid):
+    def _element_from(self, chunk: bytes) -> int: return u32.decode(chunk)
+    def _element_to(self, value: object) -> bytes: return u32.encode(value)
+
+
+grid_f32 = _GridF32()
+grid_u32 = _GridU32()
+CONTEXT_CODECS = {"grid_f32": grid_f32, "grid_u32": grid_u32}
 
 
 def u32_enum(table: dict[int, str]) -> _U32Enum:
@@ -241,7 +309,7 @@ def u32_enum(table: dict[int, str]) -> _U32Enum:
 CODECS = {
     "f32": f32, "f32_degrees": f32_degrees, "f32_radians": f32_radians,
     "vec3_f32": vec3_f32, "vec3_rgb255": vec3_rgb255, "u32_enum": u32_enum,
-    "u8": u8, "asciiz": asciiz, "asciiz_or_unset": asciiz_or_unset,
+    "u8": u8, "u32": u32, "asciiz": asciiz, "asciiz_or_unset": asciiz_or_unset,
     "utf16z": utf16z, "raw": raw,
 }
 
@@ -275,7 +343,7 @@ class PlacementSpec:
 class FieldSpec:
     name: str
     paths: tuple
-    mini_id: int
+    mini_id: int | None
     codec: object
     codec_name: str
     constraints: dict
@@ -288,6 +356,80 @@ class FieldSpec:
     concomitants: tuple              # ({"path":..., "mini_id":..., "encoding": "decoded"|"undecoded", "note":...},)
     grade: str
     evidence: tuple
+    context: tuple = ()              # ({"name","anchor_depth","rel_path","mini_id","codec_name"},)
+    layout: "dict | None" = None     # the design notes layout schema; every token nullable
+
+
+_LAYOUT_KEYS = {"fast_axis_mini", "x_axis_storage", "y_axis_storage",
+                "x_reversed", "y_reversed"}
+
+
+def layout_is_valid(layout: "dict | None") -> bool:
+    if layout is None:
+        return True
+    if set(layout) != _LAYOUT_KEYS:
+        return False
+    fast_axis_mini = layout["fast_axis_mini"]
+    if (fast_axis_mini is not None
+            and (type(fast_axis_mini) is not int
+                 or fast_axis_mini not in (0, 1))):
+        return False
+    if layout["x_axis_storage"] not in ("fast", "slow", None):
+        return False
+    if layout["y_axis_storage"] not in ("fast", "slow", None):
+        return False
+    if not all(layout[k] is None or type(layout[k]) is bool
+               for k in ("x_reversed", "y_reversed")):
+        return False
+    xs, ys = layout["x_axis_storage"], layout["y_axis_storage"]
+    if xs is not None and ys is not None and {xs, ys} != {"fast", "slow"}:
+        return False                 # complement invariant
+    return True
+
+
+def grid_constraints_valid(constraints: dict) -> bool:
+    has_values = "known_values" in constraints
+    has_flags = "known_flags" in constraints
+    if has_values and has_flags:
+        return False                 # XOR
+    if not has_values and not has_flags:
+        return True
+    table = (constraints["known_values"] if has_values
+             else constraints["known_flags"])
+    return (isinstance(table, dict)
+            and all(isinstance(k, int) and not isinstance(k, bool)
+                    and isinstance(v, str) for k, v in table.items()))
+
+
+_CONTEXT_KEYS = {"name", "anchor_depth", "rel_path", "mini_id", "codec_name"}
+
+
+def context_bindings_are_valid(context: tuple) -> bool:
+    """Schema gate for FieldSpec.context: every binding is a
+    dict with exactly the five keys, typed as the resolver assumes, naming
+    a scalar mini codec; binding names are unique."""
+    if type(context) is not tuple:
+        return False
+    names = []
+    for binding in context:
+        if not isinstance(binding, dict) or set(binding) != _CONTEXT_KEYS:
+            return False
+        if not (isinstance(binding["name"], str) and binding["name"]):
+            return False
+        if type(binding["anchor_depth"]) is not int \
+                or binding["anchor_depth"] < 0:
+            return False
+        rel = binding["rel_path"]
+        if type(rel) is not tuple or not all(
+                type(seg) is tuple and len(seg) == 2 and seg[0] == "c"
+                and type(seg[1]) is int for seg in rel):
+            return False
+        if type(binding["mini_id"]) is not int:
+            return False
+        if binding["codec_name"] not in CODECS:
+            return False
+        names.append(binding["name"])
+    return len(names) == len(set(names))
 
 
 from .ted_format import ANY  # noqa: E402  (keeps codec section tree-agnostic)
@@ -340,7 +482,7 @@ def _env_placement(fixing: FixingExperiment, writable: bool) -> PlacementSpec:
 def _field(
     name: str,
     paths: tuple,
-    mini_id: int,
+    mini_id: int | None,
     codec: object,
     codec_name: str,
     constraints: dict,
@@ -353,11 +495,14 @@ def _field(
     concomitants: tuple,
     grade: str,
     evidence: tuple,
+    *,
+    context: tuple = (),
+    layout: "dict | None" = None,
 ) -> FieldSpec:
     return FieldSpec(
         name, paths, mini_id, codec, codec_name, constraints, payload_lengths,
         candidate_codecs, distribution, fixing_experiment, applicability,
-        access, concomitants, grade, evidence,
+        access, concomitants, grade, evidence, context, layout,
     )
 
 
@@ -617,14 +762,72 @@ for _name, _mini, _evidence in (
     )
 
 
-for _name, _attempt, _evidence in (
-    ("terrain.height", "E06", "spec:- E06 raise one height vertex (B0)."),
-    ("terrain.passability", "E07", "spec:- E07 toggle one passability cell (B0)."),
+# Terrain grids (terrain-depth spec Stage 3 promotion, 2026-08-28).
+# Chunk-payload placements: the payload IS the grid; dims come from the
+# terrain-props minis via context bindings. Both grids decode as uninterpreted u32
+# words: f32 was refuted corpus-wide (0.29% sane magnitudes), and the
+# s16.16 fixed-point mechanism stays THEORY (family-3 PGSpeedSpin
+# fallback; the recorded test results 2026-08-28), so the honest codec is
+# grid_u32 with the fixed-point candidate recorded, per §5.2's
+# narrowed-u32 outcome. Layouts are the Stage 2 measured laws — the two
+# grids are TRANSPOSED (opposite fast axes); y_reversed=True is relative
+# to the spec's visible frame (top-down view, y increasing downward;
+# world Y increases up-screen). Passability is an enum-like single-slot
+# code set: authoring REPLACES the whole code (two recorded composition
+# placements; never a bitwise OR), hence known_values, not known_flags.
+_HEIGHT_GRID_WRAPPED = (("c", 0x01), ("c", 0x101), ("c", 0x05))
+_PASSABILITY_WRAPPED = (("c", 0x01), ("c", 0x10A))
+_GRID_DISTRIBUTION = (
+    "210/439 base maps carry BOTH grids, 229 neither, zero one-only; "
+    "single occurrence each; len == m0*m1*4 on 210/210 (corpus census "
+    "2026-08-28, manifest identity binding 439/439)"
+)
+
+for _name, _placement, _anchor_depth, _rel, _codec, _codec_name, \
+        _constraints, _candidates, _layout, _evidence in (
+    ("terrain.height", _HEIGHT_GRID_WRAPPED, 2, (("c", 0x00),),
+     grid_u32, "grid_u32", {},
+     (("s16_16_fixed", "corpus round values -200.0/-256.0/-512.0 at 2^16; "
+       "monotonic raises + 0xffff plateau (Stage 2 family 3, THEORY)"),),
+     {"fast_axis_mini": 0, "x_axis_storage": "fast",
+      "y_axis_storage": "slow", "x_reversed": False, "y_reversed": True},
+     "notes:height index = round(y/20)·125 + round(x/20)"),
+    ("terrain.passability", _PASSABILITY_WRAPPED, 1,
+     (("c", 0x101), ("c", 0x00)),
+     grid_u32, "grid_u32",
+     {"known_values": {
+         0x1: "Clear", 0x2: "Steep", 0x20: "Water",
+         0x80: "InfantryOnly", 0x100: "Impassable",
+         0x4: "corpus-observed (EaW archives only); not offered by the "
+              "FoC editor, name unverified"}},
+     (),
+     {"fast_axis_mini": 1, "x_axis_storage": "slow",
+      "y_axis_storage": "fast", "x_reversed": False, "y_reversed": True},
+     "notes:passability index = round(x/20)·94 + round(y/20)"),
 ):
-    _fixing = _fx("campaign-attempt", _attempt)
     REGISTRY[_name] = _field(
-        _name, (), -1, raw, "raw", _RAW, None, (), "unsampled",
-        (_fixing,), "land", "unexposed", (), "working-theory", (_evidence,),
+        _name,
+        (PlacementSpec(_placement, False, _WRAPPED_TERRAIN_GRAMMAR,
+                       "OBSERVED"),),
+        None, _codec, _codec_name, _constraints, 4, _candidates,
+        _GRID_DISTRIBUTION,
+        (_fx("editor-oracle", "terrain-depth-stage2"),
+         _fx("campaign-attempt", "E06" if _name == "terrain.height"
+             else "E07")),
+        "land", "read-only", (), "OBSERVED",
+        (_evidence,
+         "grammar:210 maps carry BOTH grids",
+         "notes:m:0x0 = width vertices, m:0x1 = height vertices",
+         *(("notes:enum-like single-slot codes with",
+            "grammar:observed value is a single-bit power of two")
+           if _name == "terrain.passability" else ())),
+        context=(
+            {"name": "nx", "anchor_depth": _anchor_depth, "rel_path": _rel,
+             "mini_id": 0x0, "codec_name": "u32"},
+            {"name": "ny", "anchor_depth": _anchor_depth, "rel_path": _rel,
+             "mini_id": 0x1, "codec_name": "u32"},
+        ),
+        layout=_layout,
     )
 
 
