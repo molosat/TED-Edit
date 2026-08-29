@@ -767,10 +767,15 @@ for _name, _mini, _evidence in (
 # terrain-props minis via context bindings. Both grids decode as uninterpreted u32
 # words: f32 was refuted corpus-wide (0.29% sane magnitudes), and the
 # s16.16 single-value mechanism was later REFUTED for the editor
-# renderer too — the element is a dual s16 pair (low s16 x 25/512 =
-# rendered world height, OBSERVED; high s16 semantics UNVERIFIED;
-# the recorded test results 2026-08-29) — so the honest codec is
-# grid_u32 with the dual-field decode recorded, per §5.2's
+# renderer too. The height element decodes as [low s16 | b2 u8 | b3 u8]:
+# low s16 x 25/512 = rendered world height (OBSERVED, editor + in-game);
+# b2 = baked per-vertex texture-layer index into c:1/c:101/c:2, always
+# < 64 (OBSERVED: corpus invariant on 106/106 land maps + in-game
+# texture-swap; out-of-range b2 crashes the game loader); b3 = baked
+# per-vertex terrain lighting, unsigned brightness (OBSERVED: map-wide
+# 0x00 renders near-black, 0xFF full daylight ~ retail 0xFE baseline;
+# the recorded test results 2026-08-29 entries). The honest
+# registry codec stays grid_u32 with this decode recorded, per §5.2's
 # narrowed-u32 outcome. Layouts are the Stage 2 measured laws — the two
 # grids are TRANSPOSED (opposite fast axes); y_reversed=True is relative
 # to the spec's visible frame (top-down view, y increasing downward;
