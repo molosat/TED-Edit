@@ -858,3 +858,174 @@ for _name, _mini, _codec, _codec_name, _candidates, _evidence in (
         (_fx("editor-oracle", "P2"),), "land", "read-write-oracle", (), "OBSERVED",
         (_evidence, _OBJ_GRAMMAR),
     )
+
+
+# --- 2026-08-29 decode-tail promotion (engine-notes 2026-08-29 entries) ----
+# Read-only typed reads for the fields named by the decode-tail editor
+# differential session, the small-sites corpus wave (an earlier PR), and the
+# object-record census (an earlier PR). All placements are grammar-legal mini
+# routes; the c:103 playable-bounds pair and the c:10C camera record stay
+# out of the registry because the kernel keeps those chunks raw leaves
+# (registering them is a deliberate future grammar extension). Rows are
+# read-only pending a write-promotion pass; the mutation evidence exists
+# (each cites its editor-control-cycle capture).
+
+_TAIL_CHUNKS = "chunks:**UPDATE (2026-08-29, decode tail closed"
+_TAIL_NOTES = ("notes:## 2026-08-29 — Decode tail closed: c:0 header named, "
+               "c:103 playable bounds, all layer minis, all tprops water fields")
+_CENSUS_CHUNKS = ("chunks:resolves against game XML `Name` values at "
+                  "**100.0%**")
+
+# Root c:0 map header (Map Context Information dialog).
+for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
+        _distribution in (
+    ("map.num_players", 0x02, u32, "u32", {}, 4, "tail-drive-ta3",
+     "212/212 maps; isolated dialog edit 3->7 (ta2->ta3)"),
+    ("map.levels", 0x03, u32, "u32", {}, 4, "tail-drive-ta1",
+     "212 maps: 5 on 200, 0 on 12; dialog edit 5->3 (ta0->ta1)"),
+    ("map.faction_owner", 0x05, u32, "u32", {}, 4, "tail-drive-ta2",
+     "212 maps, 5 distinct; dropdown +2 items moved 3 (Branched) -> 5 "
+     "(Hutts); full enum table unenumerated"),
+    ("map.type", 0x06, u32, "u32", {}, 4, "tail-drive-ta4",
+     "212 maps, 8 distinct; isolated dropdown +1 moved 3->4; Desert=2, "
+     "Forest=3; full enum table unenumerated"),
+    ("map.planet_name", 0x09, utf16z, "utf16z",
+     {"encoding": "utf-16-le", "terminator": "0000", "interior_nul": False},
+     (2, 80), "tail-drive-ta1",
+     "210/212 maps present; dialog Planet Name typed ZZPLANET (ta0->ta1)"),
+    ("map.game_types", 0x0A, utf16z, "utf16z",
+     {"encoding": "utf-16-le", "terminator": "0000", "interior_nul": False},
+     (2, 80), "tail-drive-ta1",
+     "210/212 maps present (2 or 16 B); dialog MP Game Types typed "
+     "ZZGAMETYPE (ta0->ta1)"),
+    ("map.custom", 0x0B, u8, "u8", {"values": (0, 1)}, 1, "tail-drive-ta2",
+     "205/212 maps present, all 0 (retail = not custom); checkbox uncheck "
+     "moved 1->0 (ta1->ta2)"),
+):
+    _fixing = _fx("editor-control-cycle", _fx_id)
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_PROPS_PATH, False, _PROPS_GRAMMAR, "OBSERVED"),),
+        _mini, _codec, _codec_name, _constraints, _lengths, (),
+        _distribution, (_fixing,), "both", "read-only", (), "OBSERVED",
+        (_TAIL_CHUNKS, _TAIL_NOTES),
+    )
+
+
+# Texture-layer material fields (Texture-mode Material Settings panel).
+_SURFACE_TYPE_TABLE = {
+    0: "Default", 1: "Grass", 2: "Dirt", 3: "Snow", 4: "Water",
+    5: "Concrete", 6: "Mud", 7: "Ice", 8: "Lava", 9: "Forest Floor",
+    10: "Shrubbery", 11: "Tall Grass", 12: "Good_Ground", 13: "High_Ground",
+    14: "Slow_Ground", 15: "Damage_Ground", 16: "Infantry_Ground",
+}
+_SURFACE_TYPE_CODEC = u32_enum(_SURFACE_TYPE_TABLE)
+
+for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
+        _distribution in (
+    ("terrain.layer_shininess", 0x06, f32, "f32", _FINITE, 4,
+     "tail-drive-panel",
+     "6,784 slots / 106 land maps; byte-exact 64.0 / 64.24 / 123.4; panel "
+     "label Material Shininess (field greyed; per-slot authored)"),
+    ("terrain.layer_texture_scale", 0x07, f32, "f32", _FINITE, 4,
+     "tail-drive-tb1",
+     "6,784 slots; modes 215.0 and 100.0; isolated panel edit 215->333 "
+     "(ta5->tb1)"),
+    ("terrain.layer_z_angle", 0x08, f32_radians, "f32_radians", _FINITE, 4,
+     "tail-drive-tb1", "panel Z Angle 45 deg stored 0.785398 rad (tb1)"),
+    ("terrain.layer_tilt_angle", 0x09, f32_radians, "f32_radians", _FINITE,
+     4, "tail-drive-tb1",
+     "panel Tilt Angle 30 deg stored 0.523599 rad (tb1)"),
+    ("terrain.layer_diffuse", 0x0A, vec3_f32, "vec3_f32",
+     {"components": 3, "finite": True}, 12, "tail-drive-panel",
+     "panel Material Diffuse Color swatch; corpus commonly (1,1,1)"),
+    ("terrain.layer_specular", 0x0B, vec3_f32, "vec3_f32",
+     {"components": 3, "finite": True}, 12, "tail-drive-panel",
+     "panel Material Specular Color swatch; corpus commonly ~0.326 grey"),
+    ("terrain.layer_lock", 0x0D, u8, "u8", {"values": (0, 1)}, 1,
+     "tail-drive-tb4",
+     "38/6,784 slots nonzero (Mnt00/Mnt03 textures); isolated checkbox "
+     "0->1 (tb3->tb4)"),
+    ("terrain.layer_hard_edge", 0x12, u8, "u8", {"values": (0, 1)}, 1,
+     "tail-drive-tb2",
+     "413/6,784 slots nonzero (urban/paved set); checkbox 0->1 (tb1->tb2)"),
+    ("terrain.layer_surface_type", 0x14, _SURFACE_TYPE_CODEC, "u32_enum",
+     {"values": _SURFACE_TYPE_TABLE}, 4, "tail-drive-tb2",
+     "6,784 slots; combo index = stored value (headless CB_GETLBTEXT dump); "
+     "corpus clusters match (Snow=3 snow/ice, Lava=8, Concrete=5); dropdown "
+     "Dirt->Snow moved 2->3 (tb1->tb2)"),
+    ("terrain.layer_hole", 0x23, u8, "u8", {"values": (0, 1)}, 1,
+     "tail-drive-tb3",
+     "29/6,784 slots nonzero, positional (slots 56/63, mostly empty); "
+     "isolated checkbox 0->1 (tb2->tb3)"),
+):
+    _fixing = _fx("editor-control-cycle", _fx_id)
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_LAYER_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR,
+                       "cited"),),
+        _mini, _codec, _codec_name, _constraints, _lengths, (),
+        _distribution, (_fixing,), "land", "read-only", (), "OBSERVED",
+        (_TAIL_CHUNKS, _TAIL_NOTES),
+    )
+
+
+# Terrain-props water rendering fields (Height + Water mode panels).
+for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
+        _distribution in (
+    ("terrain.water_table_height", 0x15, f32, "f32", _FINITE, 4,
+     "tail-drive-tc1",
+     "106 land maps, 44 distinct; isolated panel edit -200 -> -123 "
+     "(tb4->tc1)"),
+    ("terrain.water_opacity", 0x17, f32, "f32", _FINITE, 4,
+     "tail-drive-tc2", "sentinel 0.11 landed (tc1->tc2)"),
+    ("terrain.water_reflection_distortion", 0x18, f32, "f32", _FINITE, 4,
+     "tail-drive-tc2", "sentinel 0.33 landed (tc1->tc2)"),
+    ("terrain.water_refraction_distortion", 0x19, f32, "f32", _FINITE, 4,
+     "tail-drive-tc2", "sentinel 0.44 landed (tc1->tc2)"),
+    ("terrain.water_fallback_opacity", 0x20, f32, "f32", _FINITE, 4,
+     "tail-drive-tc2", "sentinel 0.22 landed (tc1->tc2)"),
+    ("terrain.water_edge_fade_depth", 0x21, f32, "f32", _FINITE, 4,
+     "tail-drive-panel",
+     "value-match: 10.0 = Water panel Edge Fade Depth (not directly "
+     "mutated; every neighbor field sentinel-named)"),
+    ("terrain.water_edge_fade_opacity", 0x22, f32, "f32", _FINITE, 4,
+     "tail-drive-tc2", "sentinel 0.66 landed (tc1->tc2)"),
+    ("terrain.cloud_texture", 0x0E, asciiz, "asciiz", _ASCII, (2, 255),
+     "tail-drive-panel",
+     "106 land maps; W_Clouds00.tga on the probe substrate; Height/Water "
+     "panel cloud texture"),
+    ("terrain.water_bump_high", 0x1D, asciiz, "asciiz", _ASCII, (2, 255),
+     "tail-drive-panel", "Water panel High LOD bump texture"),
+    ("terrain.water_bump_low", 0x1E, asciiz, "asciiz", _ASCII, (2, 255),
+     "tail-drive-panel", "Water panel Low LOD bump texture"),
+):
+    _fixing = _fx("editor-control-cycle", _fx_id)
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_TPROPS_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR,
+                       "cited"),),
+        _mini, _codec, _codec_name, _constraints, _lengths, (),
+        _distribution, (_fixing,), "land", "read-only", (), "OBSERVED",
+        (_TAIL_CHUNKS, _TAIL_NOTES),
+    )
+
+
+# Object identity minis (census an earlier PR: id unique per map; type CRC =
+# zlib CRC-32 of the UPPERCASED GameObject Name, 100.0% resolution).
+for _name, _mini, _distribution in (
+    ("object.id", 0x00,
+     "128,977 records / 211 maps; per-map unique OBJECTID (zero duplicate "
+     "ids corpus-wide)"),
+    ("object.type_crc", 0x01,
+     "128,977 records / 211 maps; eaw_crc32(upper(type name)); resolves "
+     "against game XML Name values at 100.0%"),
+):
+    _fixing = _fx("corpus-survey", "object-census-2026-08-29")
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_OBJ_XFORM_PATH[0], False, _OBJ_GRAMMAR, "OBSERVED"),),
+        _mini, u32, "u32", {}, 4, (),
+        _distribution, (_fixing,), "land", "read-only", (), "OBSERVED",
+        (_CENSUS_CHUNKS, _OBJ_GRAMMAR),
+    )

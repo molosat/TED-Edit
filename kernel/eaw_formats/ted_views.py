@@ -669,6 +669,23 @@ class MapView:
             for index in range(self._placement_count(placement))
         ]
 
+    def layer_materials(self) -> list[dict]:
+        """Per-slot roster of every registered layer material field
+        (2026-08-29 decode-tail promotion) plus the two texture strings."""
+        names = (
+            "terrain.layer_color", "terrain.layer_normal",
+            "terrain.layer_shininess", "terrain.layer_texture_scale",
+            "terrain.layer_z_angle", "terrain.layer_tilt_angle",
+            "terrain.layer_diffuse", "terrain.layer_specular",
+            "terrain.layer_lock", "terrain.layer_hard_edge",
+            "terrain.layer_surface_type", "terrain.layer_hole",
+        )
+        placement = ted_fields.REGISTRY[names[0]].paths[0]
+        return [
+            {name: self.get(name, target={"slot": index}) for name in names}
+            for index in range(self._placement_count(placement))
+        ]
+
     def show(self) -> dict:
         fields = []
         envs = self.envs
