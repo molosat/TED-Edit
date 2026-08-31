@@ -861,14 +861,13 @@ for _name, _mini, _codec, _codec_name, _candidates, _evidence in (
 
 
 # --- 2026-08-29 decode-tail promotion (engine-notes 2026-08-29 entries) ----
-# Read-only typed reads for the fields named by the decode-tail editor
-# differential session, the small-sites corpus wave (an earlier PR), and the
-# object-record census (an earlier PR). All placements are grammar-legal mini
-# routes; the c:103 playable-bounds pair and the c:10C camera record stay
-# out of the registry because the kernel keeps those chunks raw leaves
-# (registering them is a deliberate future grammar extension). Rows are
-# read-only pending a write-promotion pass; the mutation evidence exists
-# (each cites its editor-control-cycle capture).
+# Typed rows for the fields named by the decode-tail editor differential
+# session, the small-sites corpus wave (an earlier PR), and the object-record
+# census (an earlier PR). All placements are grammar-legal mini routes (the
+# c:103/c:10C routes since grammar g3). The write-promotion pass
+# (2026-08-29) flipped rows with an isolated mutation cycle and a
+# projectable placement to read-write; partial enums, wildcard-path layer
+# rows, and value-matched or un-mutated fields stay read-only.
 
 _TAIL_CHUNKS = "chunks:**UPDATE (2026-08-29, decode tail closed"
 _TAIL_NOTES = ("notes:## 2026-08-29 — Decode tail closed: c:0 header named, "
@@ -876,38 +875,46 @@ _TAIL_NOTES = ("notes:## 2026-08-29 — Decode tail closed: c:0 header named, "
 _CENSUS_CHUNKS = ("chunks:resolves against game XML `Name` values at "
                   "**100.0%**")
 
-# Root c:0 map header (Map Context Information dialog).
+# Root c:0 map header (Map Context Information dialog). Rows with a clean
+# isolated mutation cycle and no partially-enumerated value domain are
+# read-write (2026-08-29 write-promotion pass); the two partial enums stay
+# read-only until their tables are enumerated.
 for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
-        _distribution in (
-    ("map.num_players", 0x02, u32, "u32", {}, 4, "tail-drive-ta3",
+        _writable, _distribution in (
+    ("map.num_players", 0x02, u32, "u32", {}, 4, "tail-drive-ta3", True,
      "212/212 maps; isolated dialog edit 3->7 (ta2->ta3)"),
-    ("map.levels", 0x03, u32, "u32", {}, 4, "tail-drive-ta1",
+    ("map.levels", 0x03, u32, "u32", {}, 4, "tail-drive-ta1", True,
      "212 maps: 5 on 200, 0 on 12; dialog edit 5->3 (ta0->ta1)"),
-    ("map.faction_owner", 0x05, u32, "u32", {}, 4, "tail-drive-ta2",
+    ("map.faction_owner", 0x05, u32, "u32", {}, 4, "tail-drive-ta2", False,
      "212 maps, 5 distinct; dropdown +2 items moved 3 (Branched) -> 5 "
      "(Hutts); full enum table unenumerated"),
-    ("map.type", 0x06, u32, "u32", {}, 4, "tail-drive-ta4",
+    ("map.type", 0x06, u32, "u32", {}, 4, "tail-drive-ta4", False,
      "212 maps, 8 distinct; isolated dropdown +1 moved 3->4; Desert=2, "
      "Forest=3; full enum table unenumerated"),
     ("map.planet_name", 0x09, utf16z, "utf16z",
      {"encoding": "utf-16-le", "terminator": "0000", "interior_nul": False},
-     (2, 80), "tail-drive-ta1",
+     (2, 80), "tail-drive-ta1", True,
      "210/212 maps present; dialog Planet Name typed ZZPLANET (ta0->ta1)"),
     ("map.game_types", 0x0A, utf16z, "utf16z",
      {"encoding": "utf-16-le", "terminator": "0000", "interior_nul": False},
-     (2, 80), "tail-drive-ta1",
+     (2, 80), "tail-drive-ta1", True,
      "210/212 maps present (2 or 16 B); dialog MP Game Types typed "
      "ZZGAMETYPE (ta0->ta1)"),
     ("map.custom", 0x0B, u8, "u8", {"values": (0, 1)}, 1, "tail-drive-ta2",
+     True,
      "205/212 maps present, all 0 (retail = not custom); checkbox uncheck "
      "moved 1->0 (ta1->ta2)"),
 ):
     _fixing = _fx("editor-control-cycle", _fx_id)
     REGISTRY[_name] = _field(
         _name,
-        (PlacementSpec(_PROPS_PATH, False, _PROPS_GRAMMAR, "OBSERVED"),),
+        (PlacementSpec(_PROPS_PATH, _writable, _PROPS_GRAMMAR, "OBSERVED",
+                       _fixing if _writable else None,
+                       _MAP_SITE if _writable else None),),
         _mini, _codec, _codec_name, _constraints, _lengths, (),
-        _distribution, (_fixing,), "both", "read-only", (), "OBSERVED",
+        _distribution, (_fixing,), "both",
+        "read-write" if _writable else "read-only", (),
+        "cited" if _writable else "OBSERVED",
         (_TAIL_CHUNKS, _TAIL_NOTES),
     )
 
@@ -971,42 +978,50 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
 
 
 # Terrain-props water rendering fields (Height + Water mode panels).
+# Sentinel-cycled f32 scalars are read-write (2026-08-29 write-promotion
+# pass); the value-matched depth and the un-mutated texture strings stay
+# read-only.
+_WATER_SITE = "grammar:Water-parameter writes land at"
 for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
-        _distribution in (
+        _writable, _distribution in (
     ("terrain.water_table_height", 0x15, f32, "f32", _FINITE, 4,
-     "tail-drive-tc1",
+     "tail-drive-tc1", True,
      "106 land maps, 44 distinct; isolated panel edit -200 -> -123 "
      "(tb4->tc1)"),
     ("terrain.water_opacity", 0x17, f32, "f32", _FINITE, 4,
-     "tail-drive-tc2", "sentinel 0.11 landed (tc1->tc2)"),
+     "tail-drive-tc2", True, "sentinel 0.11 landed (tc1->tc2)"),
     ("terrain.water_reflection_distortion", 0x18, f32, "f32", _FINITE, 4,
-     "tail-drive-tc2", "sentinel 0.33 landed (tc1->tc2)"),
+     "tail-drive-tc2", True, "sentinel 0.33 landed (tc1->tc2)"),
     ("terrain.water_refraction_distortion", 0x19, f32, "f32", _FINITE, 4,
-     "tail-drive-tc2", "sentinel 0.44 landed (tc1->tc2)"),
+     "tail-drive-tc2", True, "sentinel 0.44 landed (tc1->tc2)"),
     ("terrain.water_fallback_opacity", 0x20, f32, "f32", _FINITE, 4,
-     "tail-drive-tc2", "sentinel 0.22 landed (tc1->tc2)"),
+     "tail-drive-tc2", True, "sentinel 0.22 landed (tc1->tc2)"),
     ("terrain.water_edge_fade_depth", 0x21, f32, "f32", _FINITE, 4,
-     "tail-drive-panel",
+     "tail-drive-panel", False,
      "value-match: 10.0 = Water panel Edge Fade Depth (not directly "
      "mutated; every neighbor field sentinel-named)"),
     ("terrain.water_edge_fade_opacity", 0x22, f32, "f32", _FINITE, 4,
-     "tail-drive-tc2", "sentinel 0.66 landed (tc1->tc2)"),
+     "tail-drive-tc2", True, "sentinel 0.66 landed (tc1->tc2)"),
     ("terrain.cloud_texture", 0x0E, asciiz, "asciiz", _ASCII, (2, 255),
-     "tail-drive-panel",
+     "tail-drive-panel", False,
      "106 land maps; W_Clouds00.tga on the probe substrate; Height/Water "
      "panel cloud texture"),
     ("terrain.water_bump_high", 0x1D, asciiz, "asciiz", _ASCII, (2, 255),
-     "tail-drive-panel", "Water panel High LOD bump texture"),
+     "tail-drive-panel", False, "Water panel High LOD bump texture"),
     ("terrain.water_bump_low", 0x1E, asciiz, "asciiz", _ASCII, (2, 255),
-     "tail-drive-panel", "Water panel Low LOD bump texture"),
+     "tail-drive-panel", False, "Water panel Low LOD bump texture"),
 ):
     _fixing = _fx("editor-control-cycle", _fx_id)
     REGISTRY[_name] = _field(
         _name,
-        (PlacementSpec(_TPROPS_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR,
-                       "cited"),),
+        (PlacementSpec(_TPROPS_WRAPPED, _writable,
+                       _WRAPPED_TERRAIN_GRAMMAR, "cited",
+                       _fixing if _writable else None,
+                       _WATER_SITE if _writable else None),),
         _mini, _codec, _codec_name, _constraints, _lengths, (),
-        _distribution, (_fixing,), "land", "read-only", (), "OBSERVED",
+        _distribution, (_fixing,), "land",
+        "read-write" if _writable else "read-only", (),
+        "cited" if _writable else "OBSERVED",
         (_TAIL_CHUNKS, _TAIL_NOTES),
     )
 
@@ -1028,4 +1043,69 @@ for _name, _mini, _distribution in (
         _mini, u32, "u32", {}, 4, (),
         _distribution, (_fixing,), "land", "read-only", (), "OBSERVED",
         (_CENSUS_CHUNKS, _OBJ_GRAMMAR),
+    )
+
+
+# --- g3 grammar promotion rows (2026-08-29): playable area + camera --------
+# The c:103 and c:10C mini routes became grammar-legal at revision g3
+# (the design notes "g3 — playable-area (0x103) and camera
+# (0x10C) mini routes"; zero-degradation census over all six shipped
+# archives). Every row below carries a gesture-isolated
+# editor-control-cycle mutation, so all promote to read-write; the
+# camera distance field dual-writes its byte-duplicate mini 0x04.
+
+_BOUNDS_PATH = (("c", 0x01), ("c", 0x103))
+_CAMERA_PATH = (("c", 0x01), ("c", 0x10C))
+_G3_GRAMMAR = "grammar:## g3 — playable-area (0x103) and camera (0x10C) mini routes"
+_G3_SITE = "grammar:camera reads sit at c:1:0/c:268:0 and bounds at c:1:0/c:259:0"
+_CAMERA_CHUNKS = "chunks:**UPDATE (2026-08-29, camera drive + layer cross-tab):**"
+
+for _name, _mini, _distribution in (
+    ("map.playable_min", 0x05,
+     "212/212 maps; (LeftBounds, BottomBounds, 0) — sentinel bounds "
+     "400/430 landed exactly (decode-tail ta1)"),
+    ("map.playable_max", 0x06,
+     "212/212 maps; (20*m0 - RightBounds, 20*m1 - TopBounds, 0) — "
+     "sentinels 410/420 landed as 4570/4560 on the 249-vertex substrate"),
+):
+    _fixing = _fx("editor-control-cycle", "tail-drive-ta1")
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_BOUNDS_PATH, True, _G3_GRAMMAR, "OBSERVED",
+                       _fixing, _G3_SITE),),
+        _mini, vec3_f32, "vec3_f32", {"components": 3, "finite": True},
+        12, (), _distribution, (_fixing,), "both", "read-write", (),
+        "cited", (_G3_GRAMMAR, _TAIL_CHUNKS, _TAIL_NOTES),
+    )
+
+_CAMERA_NOTES = ("notes:## 2026-08-29 — c:1/c:10C decoded: the editor "
+                 "camera/view-state record")
+for _name, _mini, _codec, _codec_name, _lengths, _fx_id, _concom, \
+        _distribution in (
+    ("camera.pitch", 0x00, f32, "f32", 4, "camera-drive-cap5", (),
+     "106/106 land maps; Ctrl+UP probe 50 -> 24.5 isolated; reset default "
+     "50 = constants 0x12/0x22; corpus 32.3-80"),
+    ("camera.yaw", 0x01, f32, "f32", 4, "camera-drive-cap4", (),
+     "rotate probe 0 -> 28.5 isolated; reset default 0; corpus -26.6-89"),
+    ("camera.target", 0x02, vec3_f32, "vec3_f32", 12, "camera-drive-cap3",
+     (),
+     "arrow-pan moved it isolated; RESTORED from file on load; world "
+     "(x, y, 0)"),
+    ("camera.distance", 0x03, f32, "f32", 4, "camera-drive-cap2",
+     ({"path": _CAMERA_PATH, "mini_id": 0x04, "encoding": "decoded",
+       "note": "byte-duplicate distance pair; every capture holds "
+               "0x03 == 0x04, so a write must update both"},),
+     "wheel exactly +-50/notch (460 -> 710); reset default 460 = mini "
+     "0x14; mini 0x04 is a byte-duplicate of this field"),
+):
+    _fixing = _fx("editor-control-cycle", _fx_id)
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_CAMERA_PATH, True, _G3_GRAMMAR, "OBSERVED",
+                       _fixing, _G3_SITE),),
+        _mini, _codec, _codec_name,
+        {"components": 3, "finite": True} if _codec_name == "vec3_f32"
+        else _FINITE,
+        _lengths, (), _distribution, (_fixing,), "land", "read-write",
+        _concom, "cited", (_G3_GRAMMAR, _CAMERA_CHUNKS, _CAMERA_NOTES),
     )

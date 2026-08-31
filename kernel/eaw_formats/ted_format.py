@@ -218,6 +218,16 @@ V1_GRAMMAR = Grammar([
       ("c", 0x4B0)), "minis"),
     ((("c", 0x02),), "chunks"),
     ((("c", 0x02), ("c", 0x0B)), "minis"),
+    # g3 (2026-08-29 decode-tail promotion): playable-area and camera records.
+    # c:103 = playable map area (minis 0x05 min corner / 0x06 max corner,
+    # vec3 f32 each — sentinel bounds landed exactly; engine-notes 2026-08-29
+    # decode-tail entry). c:10C = the editor camera/view-state record (42-mini
+    # stream ids 0x00–0x29 complete on 106/106 retail land maps; gesture-
+    # isolated pitch/yaw/target/distance; engine-notes 2026-08-29 camera
+    # entry). Zero-degradation gate: g3 census snapshots over all six shipped
+    # archives plus the campaign-attempt and editor-capture corpora.
+    ((("c", 0x01), ("c", 0x103)), "minis"),
+    ((("c", 0x01), ("c", 0x10C)), "minis"),
 ])
 
 
