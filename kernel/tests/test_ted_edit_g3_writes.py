@@ -10,7 +10,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
 from eaw_formats.ted_edit import (      # noqa: E402
-    FieldReadOnly, SetField, apply_edits, resolve_write)
+    ConstraintViolation, SetField, apply_edits)
 from eaw_formats.ted_format import parse  # noqa: E402
 from eaw_formats.ted_views import MapView  # noqa: E402
 from ted_fixtures import LAYER_ID, chunk, file, mini, properties_chunk  # noqa: E402
@@ -30,6 +30,7 @@ def _header_map() -> bytes:
         mini(0x02, struct.pack("<I", 3)),
         mini(0x03, struct.pack("<I", 5)),
         mini(0x05, struct.pack("<I", 3)),
+        mini(0x06, struct.pack("<I", 2)),
         mini(0x0B, b"\x00"),
     )
     body = chunk(0x01, chunk(0x101, chunk(0x00, mini(29, b"W.TGA\x00"))))
@@ -73,10 +74,21 @@ def test_map_header_writes_apply_and_read_back():
     assert _value(after, "map.custom") == 1
 
 
-def test_partial_enum_header_row_still_refuses():
-    view = MapView(parse(_header_map()), kind="land")
-    with pytest.raises(FieldReadOnly):
-        resolve_write(view, SetField("map.faction_owner", None, 5), "land")
+def test_header_enum_rows_write_by_name_and_reject_out_of_table():
+    # 2026-08-31 writemap promotion: both header enums carry the full
+    # UI-derived tables (identity index->value, f14/f15 A/B) and read/write
+    # by NAME via the u32_enum codec, like layer_surface_type.
+    before = _header_map()
+    after, results = apply_edits(
+        before,
+        [SetField("map.faction_owner", None, "Empire"),
+         SetField("map.type", None, "Volcanic")],
+        kind="land")
+    assert [r.status for r in results] == ["applied"] * 2
+    assert _value(after, "map.faction_owner") == "Empire"
+    assert _value(after, "map.type") == "Volcanic"
+    with pytest.raises(ConstraintViolation):
+        apply_edits(before, [SetField("map.type", None, "Ocean")], kind="land")
 
 
 def test_playable_bounds_write_applies():
@@ -115,16 +127,15 @@ def test_camera_distance_write_updates_byte_duplicate_mini_0x04():
     assert after.count(_f32(460.0)) == 0
 
 
-def test_water_scalar_write_applies_and_value_matched_depth_refuses():
+def test_water_scalar_and_edge_fade_depth_writes_apply():
+    # edge_fade_depth joined the read-write set 2026-08-31 (writemap g4:
+    # direct isolated Water-panel mutation 10->15 on m:21).
     before = _g3_map()
     after, results = apply_edits(
-        before, [SetField("terrain.water_table_height", None, -123.0)],
+        before,
+        [SetField("terrain.water_table_height", None, -123.0),
+         SetField("terrain.water_edge_fade_depth", None, 15.0)],
         kind="land")
-    assert [r.status for r in results] == ["applied"]
+    assert [r.status for r in results] == ["applied"] * 2
     assert _value(after, "terrain.water_table_height") == -123.0
-
-    view = MapView(parse(before), kind="land")
-    with pytest.raises(FieldReadOnly):
-        resolve_write(
-            view, SetField("terrain.water_edge_fade_depth", None, 5.0),
-            "land")
+    assert _value(after, "terrain.water_edge_fade_depth") == 15.0

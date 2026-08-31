@@ -748,21 +748,37 @@ for _slot, _mini, _attempt, _site_terminal, _journal_hash in (
     )
 
 
-for _name, _mini, _evidence in (
-    ("terrain.layer_color", 12,
+_LAYER_SITE = "grammar:Layer-material writes land per-slot at"
+
+# layer_normal is read-write since the 2026-08-31 e-series: the Bump
+# Texture picker mutated exactly m:19:0 (writemap e3->e4). layer_color
+# stays read-only: its only known editor mutation path (the Color Texture
+# picker) ALSO rewrites mini 0x13 to "<name>_b" — a value-transforming
+# concomitant the same-value concomitant writer cannot express — so a
+# promotion needs either an isolation re-drive or new coupled-write
+# machinery (the design notes).
+for _name, _mini, _writable, _fixing, _distribution, _evidence in (
+    ("terrain.layer_color", 12, False, _fx("corpus-survey", "ted.py-parsers"),
+     "land maps: median approximately 33 terrain textures per map",
      "chunks:| 12 | layer chunk (under layer-list `0x02`) | color/diffuse terrain texture |"),
-    ("terrain.layer_normal", 19,
+    ("terrain.layer_normal", 19, True, _fx("editor-control-cycle", "writemap-e4"),
+     "land maps: median approximately 33 terrain textures per map; "
+     "isolated e-series Bump Texture pick -> single site m:19:0 "
+     "(writemap e3->e4); picker-stored names omit the .tga extension",
      "chunks:| 19 | layer chunk (under layer-list `0x02`) | normal map texture |"),
 ):
-    _fixing = _fx("corpus-survey", "ted.py-parsers")
     REGISTRY[_name] = _field(
         _name,
         (
-            PlacementSpec(_LAYER_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR, "cited"),
+            PlacementSpec(_LAYER_WRAPPED, _writable, _WRAPPED_TERRAIN_GRAMMAR,
+                          "cited",
+                          _fixing if _writable else None,
+                          _LAYER_SITE if _writable else None),
         ),
         _mini, asciiz, "asciiz", _ASCII, (2, 255), (),
-        "land maps: median approximately 33 terrain textures per map",
-        (_fixing,), "land", "read-only", (), "cited", (_evidence,),
+        _distribution,
+        (_fixing,), "land",
+        "read-write" if _writable else "read-only", (), "cited", (_evidence,),
     )
 
 
@@ -880,21 +896,38 @@ _CENSUS_CHUNKS = ("chunks:resolves against game XML `Name` values at "
                   "**100.0%**")
 
 # Root c:0 map header (Map Context Information dialog). Rows with a clean
-# isolated mutation cycle and no partially-enumerated value domain are
-# read-write (2026-08-29 write-promotion pass); the two partial enums stay
-# read-only until their tables are enumerated.
+# isolated mutation cycle and a fully-known value domain are read-write
+# (2026-08-29 write-promotion pass; the two enum rows joined 2026-08-31
+# once the write-map f-series enumerated their combo tables and confirmed
+# identity index->value mapping with a two-point A/B: f14 Desert/Empire,
+# f15 Volcanic/Underworld, each landing on exactly c:0 m:5/m:6).
+_FACTION_OWNER_TABLE = {
+    0: "Rebel", 1: "Empire", 2: "Pirate", 3: "Branched",
+    4: "Underworld", 5: "Hutts",
+}
+_FACTION_OWNER_CODEC = u32_enum(_FACTION_OWNER_TABLE)
+_MAP_TYPE_TABLE = {
+    0: "Temperate", 1: "Arctic", 2: "Desert", 3: "Forest", 4: "Swamp",
+    5: "Volcanic", 6: "Urban", 7: "Space",
+}
+_MAP_TYPE_CODEC = u32_enum(_MAP_TYPE_TABLE)
+
 for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
         _writable, _distribution in (
     ("map.num_players", 0x02, u32, "u32", {}, 4, "tail-drive-ta3", True,
      "212/212 maps; isolated dialog edit 3->7 (ta2->ta3)"),
     ("map.levels", 0x03, u32, "u32", {}, 4, "tail-drive-ta1", True,
      "212 maps: 5 on 200, 0 on 12; dialog edit 5->3 (ta0->ta1)"),
-    ("map.faction_owner", 0x05, u32, "u32", {}, 4, "tail-drive-ta2", False,
-     "212 maps, 5 distinct; dropdown +2 items moved 3 (Branched) -> 5 "
-     "(Hutts); full enum table unenumerated"),
-    ("map.type", 0x06, u32, "u32", {}, 4, "tail-drive-ta4", False,
-     "212 maps, 8 distinct; isolated dropdown +1 moved 3->4; Desert=2, "
-     "Forest=3; full enum table unenumerated"),
+    ("map.faction_owner", 0x05, _FACTION_OWNER_CODEC, "u32_enum",
+     {"values": _FACTION_OWNER_TABLE}, 4, "writemap-f14", True,
+     "212 maps, 5 distinct; Map Properties combo dump = full 6-entry table, "
+     "identity index->value (writemap f14 Rebel->Empire = m:5 0->1, f15 "
+     "Empire->Underworld = 1->4; the design notes)"),
+    ("map.type", 0x06, _MAP_TYPE_CODEC, "u32_enum",
+     {"values": _MAP_TYPE_TABLE}, 4, "writemap-f14", True,
+     "212 maps, 8 distinct; Map Properties combo dump = full 8-entry table, "
+     "identity index->value (writemap f14 Temperate->Desert = m:6 0->2, f15 "
+     "Desert->Volcanic = 2->5; the design notes)"),
     ("map.planet_name", 0x09, utf16z, "utf16z",
      {"encoding": "utf-16-le", "terminator": "0000", "interior_nul": False},
      (2, 80), "tail-drive-ta1", True,
@@ -932,7 +965,6 @@ _SURFACE_TYPE_TABLE = {
 }
 _SURFACE_TYPE_CODEC = u32_enum(_SURFACE_TYPE_TABLE)
 
-_LAYER_SITE = "grammar:Layer-material writes land per-slot at"
 _E05A_FX = _fx("campaign-attempt", "E05a-attempt-001")
 
 for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
@@ -940,7 +972,8 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
     ("terrain.layer_shininess", 0x06, f32, "f32", _FINITE, 4,
      "tail-drive-panel", False,
      "6,784 slots / 106 land maps; byte-exact 64.0 / 64.24 / 123.4; panel "
-     "label Material Shininess (field greyed; per-slot authored)"),
+     "label Material Shininess (spinner permanently DISABLED per the "
+     "2026-08-31 e-series probe: no editor write path exists)"),
     ("terrain.layer_texture_scale", 0x07, f32, "f32", _FINITE, 4,
      "tail-drive-tb1", True,
      "6,784 slots; modes 215.0 and 100.0; sentinel-identified within the "
@@ -955,11 +988,15 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
      "panel Tilt Angle 30 deg stored 0.523599 rad (tb1); per-control "
      "d-series pair d1b->d2 single-site m:9 (15 deg)"),
     ("terrain.layer_diffuse", 0x0A, vec3_f32, "vec3_f32",
-     {"components": 3, "finite": True}, 12, "tail-drive-panel", False,
-     "panel Material Diffuse Color swatch; corpus commonly (1,1,1)"),
+     {"components": 3, "finite": True}, 12, "writemap-e1", True,
+     "panel Material Diffuse Color swatch; corpus commonly (1,1,1); "
+     "isolated e-series Color-dialog cycle RGB 255,0,0 -> single site "
+     "m:10:0 vec3 (1,0,0), exact value/255 (writemap e0->e1)"),
     ("terrain.layer_specular", 0x0B, vec3_f32, "vec3_f32",
-     {"components": 3, "finite": True}, 12, "tail-drive-panel", False,
-     "panel Material Specular Color swatch; corpus commonly ~0.326 grey"),
+     {"components": 3, "finite": True}, 12, "writemap-e2", True,
+     "panel Material Specular Color swatch; corpus commonly ~0.326 grey; "
+     "isolated e-series cycle RGB 0,0,255 -> single site m:11:0 vec3 "
+     "(0,0,1) (writemap e1->e2)"),
     ("terrain.layer_lock", 0x0D, u8, "u8", {"values": (0, 1)}, 1,
      "tail-drive-tb4", True,
      "38/6,784 slots nonzero (Mnt00/Mnt03 textures); isolated checkbox "
@@ -1022,9 +1059,10 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
     ("terrain.water_fallback_opacity", 0x20, f32, "f32", _FINITE, 4,
      "tail-drive-tc2", True, "sentinel 0.22 landed (tc1->tc2)"),
     ("terrain.water_edge_fade_depth", 0x21, f32, "f32", _FINITE, 4,
-     "tail-drive-panel", False,
-     "value-match: 10.0 = Water panel Edge Fade Depth (not directly "
-     "mutated; every neighbor field sentinel-named)"),
+     "writemap-g4", True,
+     "10.0 = Water panel Edge Fade Depth; direct isolated mutation 10->15 "
+     "landed on m:21 in the 2026-08-31 g-series Water-panel drive "
+     "(writemap g3->g4; the design notes)"),
     ("terrain.water_edge_fade_opacity", 0x22, f32, "f32", _FINITE, 4,
      "tail-drive-tc2", True, "sentinel 0.66 landed (tc1->tc2)"),
     ("terrain.cloud_texture", 0x0E, asciiz, "asciiz", _ASCII, (2, 255),

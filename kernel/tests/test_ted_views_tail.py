@@ -46,8 +46,11 @@ def test_map_header_fields_decode():
 
     assert view.get("map.num_players").value == 6
     assert view.get("map.levels").value == 5
-    assert view.get("map.faction_owner").value == 3
-    assert view.get("map.type").value == 2
+    # u32_enum reads decode to the UI names since the 2026-08-31 enum
+    # promotion (identity index->value; tables from the Map Properties
+    # combo dumps).
+    assert view.get("map.faction_owner").value == "Branched"
+    assert view.get("map.type").value == "Desert"
     assert view.get("map.planet_name").value == "ZED"
     assert view.get("map.custom").value == 0
     assert view.get("map.game_types").state == "absent"

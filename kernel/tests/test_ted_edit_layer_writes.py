@@ -154,7 +154,7 @@ def test_u8_flag_and_enum_write_round_trip():
     assert view.get("terrain.layer_surface_type", target={"slot": 0}).value == "Snow"
 
 
-# --- §4.6 the five unpromoted rows still refuse ---------------------------
+# --- §4.6 the still-unpromoted rows refuse; the e-series rows write -------
 
 def _all_minis_layer() -> bytes:
     return _layer(_full_layer_minis()
@@ -166,16 +166,37 @@ def _all_minis_layer() -> bytes:
 
 
 @pytest.mark.parametrize("name,value", [
+    # shininess: the panel spinner is permanently disabled (e-series probe);
+    # color: its only editor mutation path couples to mini 0x13.
     ("terrain.layer_shininess", 64.0),
-    ("terrain.layer_diffuse", (1.0, 1.0, 1.0)),
-    ("terrain.layer_specular", (0.3, 0.3, 0.3)),
     ("terrain.layer_color", "X.TGA"),
-    ("terrain.layer_normal", "XN.TGA"),
 ])
 def test_unpromoted_layer_rows_refuse(name, value):
     view = _view(_layer_map(_all_minis_layer(), _all_minis_layer()))
     with pytest.raises(FieldReadOnly):
         resolve_write(view, SetField(name, {"slot": 0}, value), "land")
+
+
+def test_eseries_layer_rows_write_round_trip():
+    # 2026-08-31 e-series promotion: diffuse/specular (isolated Color-dialog
+    # cycles, m:10/m:11) and normal (isolated Bump Texture pick, m:19).
+    before = _layer_map(_all_minis_layer(), _all_minis_layer())
+    after, results = apply_edits(
+        before,
+        [SetField("terrain.layer_diffuse", {"slot": 0}, (1.0, 0.0, 0.0)),
+         SetField("terrain.layer_specular", {"slot": 0}, (0.0, 0.0, 1.0)),
+         SetField("terrain.layer_normal", {"slot": 0}, "w_512temperategrnd01_b")],
+        kind="land")
+    assert [r.status for r in results] == ["applied"] * 3
+    view = _view(after)
+    assert view.get("terrain.layer_diffuse", target={"slot": 0}).value == (1.0, 0.0, 0.0)
+    assert view.get("terrain.layer_specular", target={"slot": 0}).value == (0.0, 0.0, 1.0)
+    assert view.get("terrain.layer_normal", target={"slot": 0}).value == "w_512temperategrnd01_b"
+    # slot 1 untouched
+    assert view.get("terrain.layer_diffuse", target={"slot": 1}).value == (1.0, 1.0, 1.0)
+    # a normal-texture write must NOT touch the color texture (no editor-style
+    # 0x0C/0x13 coupling in the CLI writer)
+    assert view.get("terrain.layer_color", target={"slot": 0}).value == "X.TGA"
 
 
 # --- §4.2 codec-aware constraint enforcement ------------------------------
