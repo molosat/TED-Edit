@@ -534,35 +534,51 @@ for _name, _mini, _experiment in (
     )
 
 
-# OCR/value-correlated scalars are typed reads, but lack a mutation-kind
-# fixing experiment and therefore stay read-only under the §5.3 gate.
-for _name, _mini in (
-    ("env.sun_intensity", 0x05),
-    ("env.fill1_intensity", 0x06),
-    ("env.fill2_intensity", 0x07),
+# Scene-panel light scalars. The 2026-08-31 h-series drove each control in
+# isolation (Force Fill Light Alignment OFF, scenario NONE) against _PILOT_B0
+# and captured a single-site env-record write per field
+# (the design notes; captures pc_drive_h). Sun
+# intensity earned a clean isolated landing and is read-write; fill1/fill2
+# intensity stay read-only — the editor derives them (no isolated site, §2
+# open item) so they keep the value-correlation (non-mutation) fixing.
+for _name, _mini, _writable, _hid, _note in (
+    ("env.sun_intensity", 0x05, True, "writemap-h1",
+     "isolated h-series Sun Intensity spin cycle -> single site m:5:0 "
+     "(editor-clamped to 0.75)"),
+    ("env.fill1_intensity", 0x06, False, "PR#56-ocr",
+     "editor-derived; no isolated site (h-series open item)"),
+    ("env.fill2_intensity", 0x07, False, "PR#56-ocr",
+     "editor-derived; no isolated site (h-series open item)"),
 ):
-    _fixing = _fx("editor-value-correlation", "PR#56-ocr")
+    _fixing = _fx(
+        "editor-control-cycle" if _writable else "editor-value-correlation",
+        _hid)
     REGISTRY[_name] = _field(
-        _name, (_env_placement(_fixing, False),), _mini,
+        _name, (_env_placement(_fixing, _writable),), _mini,
         f32, "f32", _FINITE, 4, (),
-        "229 records / 101 land maps; editor-value correlation",
-        (_fixing,), "land", "read-only", (), "cited", (_ENV_NUMERIC,),
+        "229 records / 101 land maps; " + _note,
+        (_fixing,), "land", "read-write" if _writable else "read-only",
+        (), "cited", (_ENV_NUMERIC,),
     )
 
-for _name, _mini in (
-    ("env.sun_z", 0x08),
-    ("env.fill1_z", 0x09),
-    ("env.fill2_z", 0x0A),
-    ("env.sun_tilt", 0x0B),
-    ("env.fill1_tilt", 0x0C),
-    ("env.fill2_tilt", 0x0D),
+# Sun/fill light angles: all six earned a clean single-site landing in the
+# h-series with alignment OFF (writemap h2-h7). With alignment ON the sun
+# angles rewrite the fill angles too, so isolation requires the checkbox off.
+for _name, _mini, _hid in (
+    ("env.sun_z", 0x08, "writemap-h2"),
+    ("env.fill1_z", 0x09, "writemap-h4"),
+    ("env.fill2_z", 0x0A, "writemap-h6"),
+    ("env.sun_tilt", 0x0B, "writemap-h3"),
+    ("env.fill1_tilt", 0x0C, "writemap-h5"),
+    ("env.fill2_tilt", 0x0D, "writemap-h7"),
 ):
-    _fixing = _fx("editor-value-correlation", "PR#56-ocr")
+    _fixing = _fx("editor-control-cycle", _hid)
     REGISTRY[_name] = _field(
-        _name, (_env_placement(_fixing, False),), _mini,
+        _name, (_env_placement(_fixing, True),), _mini,
         f32_radians, "f32_radians", _FINITE, 4, (),
-        "229 records / 101 land maps; radians in TED, degrees in editor",
-        (_fixing,), "land", "read-only", (), "cited", (_ENV_ANGLES,),
+        "229 records / 101 land maps; radians in TED, degrees in editor; "
+        "isolated h-series spin cycle (alignment OFF) -> single site",
+        (_fixing,), "land", "read-write", (), "cited", (_ENV_ANGLES,),
     )
 
 _fixing = _fx("editor-value-correlation", "PR#54-panel")
@@ -640,21 +656,38 @@ for _name, _mini in (
     )
 
 
-for _name, _mini in (
-    ("env.bloom_strength", 0x23),
-    ("env.bloom_size", 0x28),
-    ("env.weather_cutoff", 0x24),
-    ("env.wind_heading", 0x2B),
-    ("env.wind_speed", 0x2C),
-    ("env.wind_size", 0x2D),
-    ("env.wind_speed2", 0x2E),
+# Bloom/cutoff scalars earned clean h-series landings (writemap h8-h10;
+# bloom_strength/weather_cutoff editor-clamp to 1.0, bloom_size to [0,1]).
+# The wind/cloud spins stay read-only: they COUPLE to the terrain-props
+# c:101/c:0/m:0x10 wind vector = wind_speed*(cos,sin)(heading) — confirmed in
+# the h-series at 137deg (-21.94, 20.46) and 200deg (-28.19, -10.26) — a
+# value-transforming concomitant the same-value writer cannot express.
+for _name, _mini, _writable, _hid, _note in (
+    ("env.bloom_strength", 0x23, True, "writemap-h8",
+     "isolated h-series Bloom Strength cycle -> single site m:23:0 "
+     "(editor-clamped to 1.0)"),
+    ("env.bloom_size", 0x28, True, "writemap-h9",
+     "isolated h-series Bloom Size cycle -> single site m:28:0 (clamped [0,1])"),
+    ("env.weather_cutoff", 0x24, True, "writemap-h10",
+     "isolated h-series Cutoff cycle -> single site m:24:0 (clamped to 1.0)"),
+    ("env.wind_heading", 0x2B, False, "PR#56-ocr",
+     "couples to tprops wind vector c:101/c:0/m:0x10 (h-series)"),
+    ("env.wind_speed", 0x2C, False, "PR#56-ocr",
+     "wind-vector magnitude; couples to tprops c:101/c:0/m:0x10"),
+    ("env.wind_size", 0x2D, False, "PR#56-ocr",
+     "cloud-vector field; couples like the wind pair"),
+    ("env.wind_speed2", 0x2E, False, "PR#56-ocr",
+     "cloud-vector field; couples like the wind pair"),
 ):
-    _fixing = _fx("editor-value-correlation", "PR#56-ocr")
+    _fixing = _fx(
+        "editor-control-cycle" if _writable else "editor-value-correlation",
+        _hid)
     REGISTRY[_name] = _field(
-        _name, (_env_placement(_fixing, False),), _mini,
+        _name, (_env_placement(_fixing, _writable),), _mini,
         f32, "f32", _FINITE, 4, (),
-        "229 records / 101 land maps; editor-value correlation",
-        (_fixing,), "land", "read-only", (), "cited", (_ENV_NUMERIC,),
+        "229 records / 101 land maps; " + _note,
+        (_fixing,), "land", "read-write" if _writable else "read-only",
+        (), "cited", (_ENV_NUMERIC,),
     )
 
 _fixing = _fx("corpus-survey", "env-0x100-101map")

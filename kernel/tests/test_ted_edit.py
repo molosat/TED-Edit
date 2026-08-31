@@ -1038,3 +1038,49 @@ def test_apply_edits_zero_ops_return_exact_before_image():
 
     assert after is before
     assert results == []
+
+
+def test_h_series_scene_scalars_round_trip():
+    """The 2026-08-31 h-series promoted 10 Scene-panel scalars to read-write:
+    sun intensity, the six sun/fill angles, two bloom fields, and the weather
+    cutoff. Each is a single-site env-record write (captures
+    pc_drive_h)."""
+    before = wrapped_env_map(env_record_body(
+        mini(0x05, struct.pack("<f", 0.0))   # sun_intensity
+        + mini(0x08, struct.pack("<f", 0.0))  # sun_z (radians codec)
+        + mini(0x0B, struct.pack("<f", 0.0))  # sun_tilt
+        + mini(0x23, struct.pack("<f", 0.0))  # bloom_strength
+        + mini(0x28, struct.pack("<f", 0.0))  # bloom_size
+        + mini(0x24, struct.pack("<f", 0.0))  # weather_cutoff
+    ))
+
+    after, results = apply_edits(before, [
+        SetField("env.sun_intensity", {"env": 0}, 0.5),
+        SetField("env.sun_z", {"env": 0}, 60.0),
+        SetField("env.sun_tilt", {"env": 0}, 22.0),
+        SetField("env.bloom_strength", {"env": 0}, 0.8),
+        SetField("env.bloom_size", {"env": 0}, 0.3),
+        SetField("env.weather_cutoff", {"env": 0}, 0.4),
+    ], kind="land")
+
+    assert all(r.status == "applied" for r in results)
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.sun_intensity").value == pytest.approx(0.5)
+    # f32_radians rows accept/surface degrees.
+    assert view.get("env.sun_z").value == pytest.approx(60.0, abs=1e-4)
+    assert view.get("env.sun_tilt").value == pytest.approx(22.0, abs=1e-4)
+    assert view.get("env.bloom_strength").value == pytest.approx(0.8)
+    assert view.get("env.bloom_size").value == pytest.approx(0.3)
+    assert view.get("env.weather_cutoff").value == pytest.approx(0.4)
+
+
+def test_coupled_wind_field_write_refuses():
+    """wind_heading stays read-only (couples to the tprops wind vector), so
+    the CLI must refuse to write it."""
+    before = wrapped_env_map(env_record_body(
+        mini(0x2B, struct.pack("<f", 0.0))))
+
+    with pytest.raises(FieldReadOnly):
+        apply_edits(before, [
+            SetField("env.wind_heading", {"env": 0}, 137.0),
+        ], kind="land")
