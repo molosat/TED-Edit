@@ -194,9 +194,9 @@ def test_layer_strings_are_keyed_by_field_name():
 
 
 def test_layer_strings_address_missing_minis_by_layer_node():
-    layer_a = chunk(0x05, mini(0x0C, b"COLOR_A.TGA\x00"))
+    layer_a = chunk(0x03, mini(0x0C, b"COLOR_A.TGA\x00"))
     layer_b = chunk(
-        0x07,
+        0x03,
         mini(0x0C, b"COLOR_B.TGA\x00")
         + mini(0x13, b"NORMAL_B.TGA\x00"),
     )

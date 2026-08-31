@@ -4,7 +4,15 @@ import pytest
 from eaw_formats.ted_format import (
     ChunkBody, Grammar, TedWriteError, parse, _parse,
 )
-from ted_fixtures import LAYER_ID, chunk, direct_root_map, mini, terrain_body, wrapped_map
+from ted_fixtures import (
+    FOREIGN_LAYER_ID,
+    chunk,
+    direct_root_map,
+    foreign_wrapped_map,
+    mini,
+    terrain_body,
+    wrapped_map,
+)
 
 
 def test_roundtrip_worked_example():
@@ -66,10 +74,10 @@ def test_oracle1_forced_reencode_identity(blob):
 
 
 def test_oracle2_same_length_mutation_localises():
-    data = wrapped_map()
+    data = foreign_wrapped_map()
     ted = parse(data)
     (color,) = ted.find_all(
-        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", LAYER_ID), ("m", 12)))
+        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID), ("m", 12)))
     assert color.payload == b"GRASS.TGA\x00"
     color.payload = b"SNOWY.TGA\x00"                  # same length
     out = ted.to_bytes()
@@ -81,15 +89,15 @@ def test_oracle2_same_length_mutation_localises():
     # and the result reparses to an otherwise identical tree
     again = parse(out)
     (c2,) = again.find_all(
-        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", LAYER_ID), ("m", 12)))
+        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID), ("m", 12)))
     assert c2.payload == b"SNOWY.TGA\x00"
 
 
 def test_oracle2_growing_mutation_updates_ancestor_lengths():
-    data = wrapped_map()
+    data = foreign_wrapped_map()
     ted = parse(data)
     (color,) = ted.find_all(
-        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", LAYER_ID), ("m", 12)))
+        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID), ("m", 12)))
     old_len = len(color.payload)          # capture BEFORE mutating
     color.payload = b"MUCH_LONGER_NAME.TGA\x00"
     growth = len(color.payload) - old_len
@@ -99,5 +107,5 @@ def test_oracle2_growing_mutation_updates_ancestor_lengths():
     again = parse(out)
     assert again.degradations == []                    # every ancestor length updated
     (c2,) = again.find_all(
-        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", LAYER_ID), ("m", 12)))
+        (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID), ("m", 12)))
     assert c2.payload == b"MUCH_LONGER_NAME.TGA\x00"

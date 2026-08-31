@@ -1,0 +1,308 @@
+"""Layer write-promotion: concretized 0x03 placement,
+seven promoted rows, codec-aware constraint enforcement."""
+import os
+import struct
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+from eaw_formats.ted_edit import (      # noqa: E402
+    ConstraintViolation, DuplicateTarget, FieldAbsent, FieldReadOnly,
+    SetField, apply_edits, resolve_write)
+from eaw_formats.ted_format import MiniBody, parse  # noqa: E402
+from eaw_formats.ted_views import MapView  # noqa: E402
+from ted_fixtures import (              # noqa: E402
+    FOREIGN_LAYER_ID, LAYER_ID, chunk, file, mini, properties_chunk)
+
+
+def _f32(v):
+    return struct.pack("<f", v)
+
+
+def _layer(minis: bytes) -> bytes:
+    """One concrete 0x03 layer chunk holding the given mini bytes."""
+    return chunk(LAYER_ID, minis)
+
+
+def _full_layer_minis(scale=215.0, z=0.0, tilt=0.0, lock=0, hard=0,
+                      surface=2, hole=0) -> bytes:
+    """All seven promoted minis with authorable defaults (surface 2 = Dirt)."""
+    return (mini(0x07, _f32(scale)) + mini(0x08, _f32(z))
+            + mini(0x09, _f32(tilt)) + mini(0x0D, bytes((lock,)))
+            + mini(0x12, bytes((hard,))) + mini(0x14, struct.pack("<I", surface))
+            + mini(0x23, bytes((hole,))))
+
+
+def _layer_map(*layers: bytes) -> bytes:
+    """Wrapped land map: props (water mini) + layer-list with the given
+    layer chunk byte-strings as children."""
+    props = chunk(0x00, mini(29, b"W.TGA\x00"))
+    body = chunk(0x01, chunk(0x101, props + chunk(0x02, b"".join(layers))))
+    return file(properties_chunk(mini(0x08, b"\x00\x00")), body)
+
+
+def _view(data: bytes) -> MapView:
+    return MapView(parse(data), kind="land")
+
+
+# --- §2.1 regressions: concrete typed semantics vs wildcard routing -------
+
+def test_mixed_children_typed_reads_see_only_0x03():
+    data = _layer_map(
+        _layer(_full_layer_minis(scale=111.0)),
+        chunk(FOREIGN_LAYER_ID, mini(0x07, _f32(999.0))),
+        _layer(_full_layer_minis(scale=222.0)),
+    )
+    view = _view(data)
+    slot0 = view.get("terrain.layer_texture_scale", target={"slot": 0})
+    slot1 = view.get("terrain.layer_texture_scale", target={"slot": 1})
+    assert slot0.value == 111.0
+    assert slot1.value == 222.0          # foreign child does NOT occupy a slot
+    # And the file round-trips byte-identically with the foreign child intact.
+    assert parse(data).to_bytes() == data
+
+    foreign = chunk(FOREIGN_LAYER_ID, mini(0x07, _f32(999.0)))
+    after, results = apply_edits(
+        data,
+        [SetField("terrain.layer_texture_scale", {"slot": 1}, 444.0)],
+        kind="land")
+    assert [r.status for r in results] == ["applied"]
+    view_after = _view(after)
+    assert view_after.get("terrain.layer_texture_scale",
+                          target={"slot": 1}).value == 444.0
+    assert view_after.get("terrain.layer_texture_scale",
+                          target={"slot": 0}).value == 111.0
+    assert foreign in after
+
+
+def test_foreign_child_still_decodes_as_mini_body():
+    # Wildcard ROUTING is untouched: a foreign layer-list child decodes as a
+    # MiniBody, not RawBody (byte round-trip alone cannot distinguish this).
+    data = _layer_map(chunk(FOREIGN_LAYER_ID, mini(0x07, _f32(5.0))))
+    ted = parse(data)
+    wrapper = next(n for n in ted.roots if n.type_id == 0x01)
+    terrain = next(n for n in wrapper.body.children if n.type_id == 0x101)
+    layer_list = next(n for n in terrain.body.children if n.type_id == 0x02)
+    (foreign,) = layer_list.body.children
+    assert foreign.type_id == FOREIGN_LAYER_ID
+    assert isinstance(foreign.body, MiniBody)
+
+
+def test_degraded_foreign_child_does_not_poison_concrete_placement():
+    # A malformed foreign child (mini tiling overrun: declared length runs
+    # past the body) records a degradation, but the CONCRETE 0x03 layer
+    # still resolves for typed read AND write, and the foreign raw bytes
+    # pass through unchanged.
+    malformed = chunk(FOREIGN_LAYER_ID, bytes((0x07, 200)) + b"\x01\x02")
+    data = _layer_map(_layer(_full_layer_minis()), malformed)
+    ted = parse(data)
+    assert ted.degradations, "fixture must actually record a degradation"
+
+    view = MapView(ted, kind="land")
+    read = view.get("terrain.layer_texture_scale", target={"slot": 0})
+    assert read.state == "value" and read.value == 215.0
+
+    after, results = apply_edits(
+        data,
+        [SetField("terrain.layer_texture_scale", {"slot": 0}, 333.0)],
+        kind="land")
+    assert [r.status for r in results] == ["applied"]
+    assert malformed in after            # foreign bytes byte-preserved
+
+
+# --- §4.1 slot-targeted round-trips per codec class -----------------------
+
+def _two_slot_map() -> bytes:
+    return _layer_map(_layer(_full_layer_minis()),
+                      _layer(_full_layer_minis()))
+
+
+def test_f32_scale_and_radians_angle_write_round_trip():
+    after, results = apply_edits(
+        _two_slot_map(),
+        [SetField("terrain.layer_texture_scale", {"slot": 1}, 333.0),
+         SetField("terrain.layer_z_angle", {"slot": 1}, 60.0),
+         SetField("terrain.layer_tilt_angle", {"slot": 1}, 15.0)],
+        kind="land")
+    assert [r.status for r in results] == ["applied"] * 3
+    view = _view(after)
+    assert view.get("terrain.layer_texture_scale", target={"slot": 1}).value == 333.0
+    # f32_radians codec: API value is DEGREES, storage radians (60° ≈ 1.0472).
+    assert view.get("terrain.layer_z_angle", target={"slot": 1}).value == pytest.approx(60.0)
+    assert view.get("terrain.layer_tilt_angle", target={"slot": 1}).value == pytest.approx(15.0)
+    assert struct.pack("<f", 1.0471975511965976) in after   # radians on disk
+    # slot 0 untouched
+    assert view.get("terrain.layer_texture_scale", target={"slot": 0}).value == 215.0
+
+
+def test_u8_flag_and_enum_write_round_trip():
+    after, results = apply_edits(
+        _two_slot_map(),
+        [SetField("terrain.layer_hole", {"slot": 0}, 1),
+         SetField("terrain.layer_lock", {"slot": 0}, 1),
+         SetField("terrain.layer_hard_edge", {"slot": 0}, 1),
+         SetField("terrain.layer_surface_type", {"slot": 0}, "Snow")],
+        kind="land")
+    assert [r.status for r in results] == ["applied"] * 4
+    view = _view(after)
+    assert view.get("terrain.layer_hole", target={"slot": 0}).value == 1
+    assert view.get("terrain.layer_lock", target={"slot": 0}).value == 1
+    assert view.get("terrain.layer_hard_edge", target={"slot": 0}).value == 1
+    assert view.get("terrain.layer_surface_type", target={"slot": 0}).value == "Snow"
+
+
+# --- §4.6 the five unpromoted rows still refuse ---------------------------
+
+def _all_minis_layer() -> bytes:
+    return _layer(_full_layer_minis()
+                  + mini(0x06, _f32(64.0))
+                  + mini(0x0A, struct.pack('<3f', 1.0, 1.0, 1.0))
+                  + mini(0x0B, struct.pack('<3f', 0.3, 0.3, 0.3))
+                  + mini(0x0C, b'X.TGA\x00')
+                  + mini(0x13, b'XN.TGA\x00'))
+
+
+@pytest.mark.parametrize("name,value", [
+    ("terrain.layer_shininess", 64.0),
+    ("terrain.layer_diffuse", (1.0, 1.0, 1.0)),
+    ("terrain.layer_specular", (0.3, 0.3, 0.3)),
+    ("terrain.layer_color", "X.TGA"),
+    ("terrain.layer_normal", "XN.TGA"),
+])
+def test_unpromoted_layer_rows_refuse(name, value):
+    view = _view(_layer_map(_all_minis_layer(), _all_minis_layer()))
+    with pytest.raises(FieldReadOnly):
+        resolve_write(view, SetField(name, {"slot": 0}, value), "land")
+
+
+# --- §4.2 codec-aware constraint enforcement ------------------------------
+
+@pytest.mark.parametrize("name", [
+    "terrain.layer_hole", "terrain.layer_lock", "terrain.layer_hard_edge",
+])
+def test_u8_flag_rows_refuse_out_of_set_values(name):
+    before = _two_slot_map()
+    with pytest.raises(ConstraintViolation):
+        apply_edits(before, [SetField(name, {"slot": 0}, 2)], kind="land")
+    # refusal leaves the map untouched (apply_edits raised before writing)
+
+
+def test_map_custom_2_refused_red_to_green():
+    # map.custom carries {"values": (0, 1)} but a 2 write encodes today —
+    # this is the spec's red→green hardening regression for the already-
+    # promoted u8 flag row.
+    props = properties_chunk(mini(0x0B, b"\x00"))
+    body = chunk(0x01, chunk(0x101, chunk(0x00, mini(29, b"W.TGA\x00"))))
+    data = file(props, body)
+    with pytest.raises(ConstraintViolation):
+        apply_edits(data, [SetField("map.custom", None, 2)], kind="land")
+
+
+def test_surface_type_snow_accepted_and_out_of_table_rejected():
+    before = _two_slot_map()
+    after, results = apply_edits(
+        before, [SetField("terrain.layer_surface_type", {"slot": 0}, "Snow")],
+        kind="land")
+    assert [r.status for r in results] == ["applied"]
+    # Enum enforcement stays codec-owned: out-of-table NAME rejected by
+    # encode; the blank editor index 17 has no name so it is unreachable
+    #.
+    with pytest.raises(ConstraintViolation):
+        apply_edits(before,
+                    [SetField("terrain.layer_surface_type", {"slot": 0},
+                              "Blank17")],
+                    kind="land")
+
+
+# --- §4.3 byte-surgical invariance ----------------------------------------
+
+def test_write_touches_only_the_targeted_mini_payload():
+    before = _two_slot_map()
+    after, _ = apply_edits(
+        before, [SetField("terrain.layer_hole", {"slot": 1}, 1)],
+        kind="land")
+    assert len(after) == len(before)
+    diffs = [i for i, (a, b) in enumerate(zip(before, after)) if a != b]
+    assert len(diffs) == 1               # a u8 flag flip is one byte
+
+
+# --- §4.4 slot-less semantics: the three classes --------------------------
+
+def test_slotless_write_multi_slot_refuses_duplicate_target():
+    with pytest.raises(DuplicateTarget):
+        apply_edits(_two_slot_map(),
+                    [SetField("terrain.layer_hole", None, 1)], kind="land")
+
+
+def test_slotless_write_single_carrier_resolves():
+    # Two layers, but only slot 1 carries mini 0x23: resolution filters
+    # candidates to mini-carrying slots (ted_views mini-scoped ambiguity).
+    bare = _layer(mini(0x07, _f32(100.0)))
+    carrier = _layer(_full_layer_minis())
+    after, results = apply_edits(
+        _layer_map(bare, carrier),
+        [SetField("terrain.layer_hole", None, 1)], kind="land")
+    assert [r.status for r in results] == ["applied"]
+    assert _view(after).get("terrain.layer_hole", target={"slot": 1}).value == 1
+
+
+def test_slotless_write_absent_mini_reports_absence():
+    bare = _layer(mini(0x07, _f32(100.0)))
+    with pytest.raises(FieldAbsent):
+        apply_edits(_layer_map(bare),
+                    [SetField("terrain.layer_hole", None, 1)], kind="land")
+
+
+# --- §4.5 out-of-range slot -----------------------------------------------
+
+def test_out_of_range_slot_refuses():
+    before = _two_slot_map()
+    with pytest.raises(FieldAbsent):
+        apply_edits(before,
+                    [SetField("terrain.layer_hole", {"slot": 7}, 1)],
+                    kind="land")
+
+
+# --- §4.9 guarded real-map integration (auto-skip without an install) -----
+
+_INSTALL = Path(os.environ.get(
+    'EAW_INSTALL',
+    r'C:\Program Files (x86)\Steam\steamapps\common\Star Wars Empire at War'))
+_MAPS_MEG = _INSTALL / 'corruption' / 'Data' / 'maps.meg'
+
+
+@pytest.mark.skipif(not _MAPS_MEG.exists(),
+                    reason='no EaW installation with maps.meg available')
+def test_real_map_write_revert_cycle():
+    from eaw_formats import meg_format
+    archive = meg_format.parse(_MAPS_MEG.read_bytes())
+    before = None
+    for entry in archive.entries:
+        if not entry.name.upper().endswith('.TED'):
+            continue
+        data = archive.read(entry)
+        try:
+            view = MapView(parse(data), kind='land')
+        except Exception:
+            continue
+        read = view.get('terrain.layer_texture_scale', target={'slot': 0})
+        if read.state == 'value':
+            before, original = data, read
+            break
+    if before is None:
+        pytest.fail('installed maps.meg contains no map with a slot-0 '
+                    'texture-scale mini — TED reader or registry regressed')
+    after, results = apply_edits(
+        before,
+        [SetField('terrain.layer_texture_scale', {'slot': 0}, 333.25)],
+        kind='land')
+    assert [r.status for r in results] == ['applied']
+    reverted, results = apply_edits(
+        after,
+        [SetField('terrain.layer_texture_scale', {'slot': 0}, original.value)],
+        kind='land')
+    assert [r.status for r in results] == ['applied']
+    assert reverted == before

@@ -341,6 +341,14 @@ def _locate_occurrence(ted, occurrence_path):
 
 
 def _encoded_payload(row, value) -> bytes:
+    if (row.codec_name == "u8" and "values" in row.constraints
+            and value not in tuple(row.constraints["values"])):
+        raise ConstraintViolation(
+            f"cannot set {row.name!r}: value {value!r} outside constrained "
+            f"set {tuple(row.constraints['values'])!r}")
+    # u32_enum rows also carry "values" (the int->name table), but their
+    # enforcement is codec-owned: _U32Enum.encode accepts the string NAME
+    # and rejects out-of-table names itself.
     try:
         payload = row.codec.encode(value)
     except ted_fields.CodecInvalid as exc:

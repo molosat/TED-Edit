@@ -7,9 +7,14 @@ import struct
 
 _CHUNK = struct.Struct("<II")
 
-# Arbitrary terrain-layer type id. The v1 grammar reaches layers through the
-# final-position wildcard, so ANY id here must decode.
-LAYER_ID = 0x05
+# Concrete terrain-layer type id: the only layer-list child type in the
+# shipped corpus (g3 census: 13,440/13,440 children are 0x03 across 439
+# files). Typed-registry fixtures use this.
+LAYER_ID = 0x03
+# Foreign layer id for wildcard grammar-ROUTING coverage (spec: layer-list
+# children reach the parser through the final-position wildcard, so ANY id
+# must still decode). Routing fixtures use foreign_wrapped_map() below.
+FOREIGN_LAYER_ID = 0x05
 
 
 def chunk(type_id: int, body: bytes, *, container_bit: bool = False) -> bytes:
@@ -32,10 +37,11 @@ def terrain_body(
     water: bytes = b"WATER0.TGA\x00",
     color: bytes = b"GRASS.TGA\x00",
     normal: bytes = b"GRASSN.TGA\x00",
+    layer_id: int = LAYER_ID,
 ) -> bytes:
     """terrain-props (0x00, water minis) + layer-list (0x02, one layer)."""
     props = chunk(0x00, mini(29, water))
-    layer = chunk(LAYER_ID, mini(12, color) + mini(19, normal))
+    layer = chunk(layer_id, mini(12, color) + mini(19, normal))
     return props + chunk(0x02, layer)
 
 
@@ -48,6 +54,14 @@ def file(*chunks: bytes) -> bytes:
 def wrapped_map() -> bytes:
     """Terrain wrapped under the 0x01 body wrapper."""
     return chunk(0x01, chunk(0x101, terrain_body()))
+
+
+def foreign_wrapped_map() -> bytes:
+    """Wrapped map whose single layer child carries FOREIGN_LAYER_ID —
+    wildcard grammar-routing coverage. Deliberately a SEPARATE builder from
+    wrapped_map() so an edit to the concrete fixture cannot silently erase
+    foreign-id coverage."""
+    return chunk(0x01, chunk(0x101, terrain_body(layer_id=FOREIGN_LAYER_ID)))
 
 
 def direct_root_map() -> bytes:

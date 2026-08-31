@@ -4,7 +4,15 @@ import pytest
 from eaw_formats.ted_format import (
     ChunkBody, Degradation, Grammar, MiniBody, RawBody, TedParseError, parse, _parse,
 )
-from ted_fixtures import chunk, chunk_with_word, direct_root_map, mini, wrapped_map, LAYER_ID
+from ted_fixtures import (
+    FOREIGN_LAYER_ID,
+    chunk,
+    chunk_with_word,
+    direct_root_map,
+    foreign_wrapped_map,
+    mini,
+    wrapped_map,
+)
 
 
 def test_empty_file():
@@ -13,7 +21,7 @@ def test_empty_file():
 
 
 def test_wrapped_map_decodes_to_expected_tree():
-    ted = parse(wrapped_map())
+    ted = parse(foreign_wrapped_map())
     assert len(ted.roots) == 1
     root = ted.roots[0]
     assert root.type_id == 0x01 and isinstance(root.body, ChunkBody)
@@ -23,7 +31,7 @@ def test_wrapped_map_decodes_to_expected_tree():
     assert props.type_id == 0x00 and isinstance(props.body, MiniBody)
     assert [m.mini_id for m in props.body.minis] == [29]
     (layer,) = layer_list.body.children
-    assert layer.type_id == LAYER_ID and isinstance(layer.body, MiniBody)
+    assert layer.type_id == FOREIGN_LAYER_ID and isinstance(layer.body, MiniBody)
     assert [m.mini_id for m in layer.body.minis] == [12, 19]
     assert ted.degradations == []
 

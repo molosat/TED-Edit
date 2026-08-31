@@ -432,8 +432,6 @@ def context_bindings_are_valid(context: tuple) -> bool:
     return len(names) == len(set(names))
 
 
-from .ted_format import ANY  # noqa: E402  (keeps codec section tree-agnostic)
-
 _ENV_PATH = (("c", 0x01), ("c", 0x100), ("c", 0x4), ("c", 0x6))
 _OBJ_XFORM_PATH = ((
     ("c", 0x01), ("c", 0x102), ("c", 0x01), ("c", 0x44C),
@@ -443,7 +441,13 @@ _PROPS_PATH = (("c", 0x00),)
 # Direct-root terrain placements (former records 6-9) RETIRED to raw 2026-08-26;
 # only the wrapped 0x01->0x101 placements remain grammar-legal.
 _TPROPS_WRAPPED = (("c", 0x01), ("c", 0x101), ("c", 0x00))
-_LAYER_WRAPPED = (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", ANY))
+# Concrete layer child type. Census: 13,440/13,440 layer-list children are
+# 0x03 across all 439 shipped files (a local evidence script).
+# V1_GRAMMAR deliberately keeps its wildcard child entry: the grammar names
+# the tiling rule, the registry names the observed type. Typed layer
+# semantics bind to 0x03; a foreign child is
+# structural content typed views make no claims about.
+_LAYER_WRAPPED = (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", 0x03))
 _ENV_GRAMMAR = "grammar:Canonical path `c:1:0/c:256:0/c:4:0/c:6:0`"
 _OBJ_GRAMMAR = "grammar:object 0x44C/0x459/0x4B0 (spec #3 §2)"
 _PROPS_GRAMMAR = "grammar:`(('c',0x00),)`"
@@ -928,51 +932,72 @@ _SURFACE_TYPE_TABLE = {
 }
 _SURFACE_TYPE_CODEC = u32_enum(_SURFACE_TYPE_TABLE)
 
+_LAYER_SITE = "grammar:Layer-material writes land per-slot at"
+_E05A_FX = _fx("campaign-attempt", "E05a-attempt-001")
+
 for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
-        _distribution in (
+        _writable, _distribution in (
     ("terrain.layer_shininess", 0x06, f32, "f32", _FINITE, 4,
-     "tail-drive-panel",
+     "tail-drive-panel", False,
      "6,784 slots / 106 land maps; byte-exact 64.0 / 64.24 / 123.4; panel "
      "label Material Shininess (field greyed; per-slot authored)"),
     ("terrain.layer_texture_scale", 0x07, f32, "f32", _FINITE, 4,
-     "tail-drive-tb1",
-     "6,784 slots; modes 215.0 and 100.0; isolated panel edit 215->333 "
-     "(ta5->tb1)"),
+     "tail-drive-tb1", True,
+     "6,784 slots; modes 215.0 and 100.0; sentinel-identified within the "
+     "3-control tb1 batch save (215->333, ta5->tb1); single-site campaign "
+     "proof E05a-attempt-001 (VALID)"),
     ("terrain.layer_z_angle", 0x08, f32_radians, "f32_radians", _FINITE, 4,
-     "tail-drive-tb1", "panel Z Angle 45 deg stored 0.785398 rad (tb1)"),
+     "tail-drive-tb1",
+     True, "panel Z Angle 45 deg stored 0.785398 rad (tb1); per-control "
+     "d-series pair d0->d1b single-site m:8 (60 deg)"),
     ("terrain.layer_tilt_angle", 0x09, f32_radians, "f32_radians", _FINITE,
-     4, "tail-drive-tb1",
-     "panel Tilt Angle 30 deg stored 0.523599 rad (tb1)"),
+     4, "tail-drive-tb1", True,
+     "panel Tilt Angle 30 deg stored 0.523599 rad (tb1); per-control "
+     "d-series pair d1b->d2 single-site m:9 (15 deg)"),
     ("terrain.layer_diffuse", 0x0A, vec3_f32, "vec3_f32",
-     {"components": 3, "finite": True}, 12, "tail-drive-panel",
+     {"components": 3, "finite": True}, 12, "tail-drive-panel", False,
      "panel Material Diffuse Color swatch; corpus commonly (1,1,1)"),
     ("terrain.layer_specular", 0x0B, vec3_f32, "vec3_f32",
-     {"components": 3, "finite": True}, 12, "tail-drive-panel",
+     {"components": 3, "finite": True}, 12, "tail-drive-panel", False,
      "panel Material Specular Color swatch; corpus commonly ~0.326 grey"),
     ("terrain.layer_lock", 0x0D, u8, "u8", {"values": (0, 1)}, 1,
-     "tail-drive-tb4",
+     "tail-drive-tb4", True,
      "38/6,784 slots nonzero (Mnt00/Mnt03 textures); isolated checkbox "
      "0->1 (tb3->tb4)"),
     ("terrain.layer_hard_edge", 0x12, u8, "u8", {"values": (0, 1)}, 1,
-     "tail-drive-tb2",
-     "413/6,784 slots nonzero (urban/paved set); checkbox 0->1 (tb1->tb2)"),
+     "tail-drive-tb2", True,
+     "413/6,784 slots nonzero (urban/paved set); checkbox 0->1 (tb1->tb2); "
+     "per-control d-series pair d2->d3 single-site m:18"),
     ("terrain.layer_surface_type", 0x14, _SURFACE_TYPE_CODEC, "u32_enum",
-     {"values": _SURFACE_TYPE_TABLE}, 4, "tail-drive-tb2",
+     {"values": _SURFACE_TYPE_TABLE}, 4, "tail-drive-tb2", True,
      "6,784 slots; combo index = stored value (headless CB_GETLBTEXT dump); "
      "corpus clusters match (Snow=3 snow/ice, Lava=8, Concrete=5); dropdown "
-     "Dirt->Snow moved 2->3 (tb1->tb2)"),
+     "Dirt->Snow moved 2->3 (tb1->tb2); per-control d-series pair d3->d4 "
+     "single-site m:20"),
     ("terrain.layer_hole", 0x23, u8, "u8", {"values": (0, 1)}, 1,
-     "tail-drive-tb3",
+     "tail-drive-tb3", True,
      "29/6,784 slots nonzero, positional (slots 56/63, mostly empty); "
      "isolated checkbox 0->1 (tb2->tb3)"),
 ):
     _fixing = _fx("editor-control-cycle", _fx_id)
+    if _name == "terrain.layer_texture_scale":
+        # E05a's single-site campaign diff is this row's strongest isolation
+        # evidence; the tb1 batch stays as supporting sentinel evidence.
+        _experiments = (_E05A_FX, _fixing)
+        _write_ref = _E05A_FX
+    else:
+        _experiments = (_fixing,)
+        _write_ref = _fixing
     REGISTRY[_name] = _field(
         _name,
-        (PlacementSpec(_LAYER_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR,
-                       "cited"),),
+        (PlacementSpec(_LAYER_WRAPPED, _writable, _WRAPPED_TERRAIN_GRAMMAR,
+                       "cited",
+                       _write_ref if _writable else None,
+                       _LAYER_SITE if _writable else None),),
         _mini, _codec, _codec_name, _constraints, _lengths, (),
-        _distribution, (_fixing,), "land", "read-only", (), "OBSERVED",
+        _distribution, _experiments, "land",
+        "read-write" if _writable else "read-only", (),
+        "cited" if _writable else "OBSERVED",
         (_TAIL_CHUNKS, _TAIL_NOTES),
     )
 
