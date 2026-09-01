@@ -536,28 +536,33 @@ for _name, _mini, _experiment in (
 
 # Scene-panel light scalars. The 2026-08-31 h-series drove each control in
 # isolation (Force Fill Light Alignment OFF, scenario NONE) against _PILOT_B0
-# and captured a single-site env-record write per field
-# (the design notes; captures pc_drive_h). Sun
-# intensity earned a clean isolated landing and is read-write; fill1/fill2
-# intensity stay read-only — the editor derives them (no isolated site, §2
-# open item) so they keep the value-correlation (non-mutation) fixing.
-for _name, _mini, _writable, _hid, _note in (
-    ("env.sun_intensity", 0x05, True, "writemap-h1",
+# (the design notes; captures pc_drive_h). The
+# fill intensities' earlier "editor-derived; no isolated site" reading was
+# REFUTED by the n-series clamp discovery (pc_drive_n): the
+# intensity spins accept typed commits but silently CLAMP to UI maxima
+# (fills [0, 0.5]; sun [0, 0.75]) — every prior fill sentinel was above
+# 0.5 and collapsed to the unchanged current value, producing zero byte
+# change. Below-clamp sentinels land as isolated single-site writes. The
+# clamps are UI-only: one vanilla record carries fill intensity 1.0, and
+# kernel writes are not range-restricted (finite only).
+for _name, _mini, _hid, _note in (
+    ("env.sun_intensity", 0x05, "writemap-h1",
      "isolated h-series Sun Intensity spin cycle -> single site m:5:0 "
-     "(editor-clamped to 0.75)"),
-    ("env.fill1_intensity", 0x06, False, "PR#56-ocr",
-     "editor-derived; no isolated site (h-series open item)"),
-    ("env.fill2_intensity", 0x07, False, "PR#56-ocr",
-     "editor-derived; no isolated site (h-series open item)"),
+     "(editor UI clamps to [0, 0.75]; corpus max exactly 0.75 in 624 "
+     "records)"),
+    ("env.fill1_intensity", 0x06, "writemap-n1",
+     "isolated n-series spin commit (0.2) -> single site m:6:0; editor UI "
+     "clamps to [0, 0.5], corpus max 1.0 (one record)"),
+    ("env.fill2_intensity", 0x07, "writemap-n2",
+     "isolated n-series spin commit (0.35) -> single site m:7:0; editor UI "
+     "clamps to [0, 0.5], corpus max 1.0 (one record)"),
 ):
-    _fixing = _fx(
-        "editor-control-cycle" if _writable else "editor-value-correlation",
-        _hid)
+    _fixing = _fx("editor-control-cycle", _hid)
     REGISTRY[_name] = _field(
-        _name, (_env_placement(_fixing, _writable),), _mini,
+        _name, (_env_placement(_fixing, True),), _mini,
         f32, "f32", _FINITE, 4, (),
         "229 records / 101 land maps; " + _note,
-        (_fixing,), "land", "read-write" if _writable else "read-only",
+        (_fixing,), "land", "read-write",
         (), "cited", (_ENV_NUMERIC,),
     )
 

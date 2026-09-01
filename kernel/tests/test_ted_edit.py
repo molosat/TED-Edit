@@ -136,14 +136,14 @@ def test_delete_gate_mechanism_still_refuses_when_unverified(monkeypatch):
 
 
 def test_resolve_write_refuses_read_only_field_without_mutation():
-    # env.fill1_intensity has no mutation-kind fixing (editor-derived, no
-    # isolated site), so it stays read-only and any write refuses.
+    # env.name has no mutation-kind fixing (the name edit only creates NEW
+    # sets via Add), so it stays read-only and any write refuses.
     data = wrapped_env_map(
-        env_record_body(mini(0x06, struct.pack("<f", 0.5))))
+        env_record_body(mini(0x14, b"OLD_NAME\x00")))
 
     _assert_refusal(
         data,
-        SetField("env.fill1_intensity", {"env": 0}, 0.9),
+        SetField("env.name", {"env": 0}, "NEW_NAME"),
         "land",
         FieldReadOnly,
     )
@@ -1057,17 +1057,17 @@ def test_idempotent_reapply_reports_satisfied_and_preserves_bytes(tmp_path):
 
 
 def test_refused_apply_file_never_writes_target_or_backup(tmp_path):
-    # env.fill1_intensity stays read-only (editor-derived), so the apply
-    # must refuse without touching disk.
+    # env.name stays read-only (no rename write path), so the apply must
+    # refuse without touching disk.
     original = wrapped_env_map(env_record_body(
-        mini(0x06, struct.pack("<f", 0.5))))
+        mini(0x14, b"OLD_NAME\x00")))
     path = tmp_path / "map.ted"
     path.write_bytes(original)
 
     with pytest.raises(FieldReadOnly):
         apply_file(
             path,
-            [SetField("env.fill1_intensity", {"env": 0}, 0.9)],
+            [SetField("env.name", {"env": 0}, "NEW_NAME")],
             kind="land",
             backup=True,
             _utcnow=lambda: "20260826T120000Z",
@@ -1138,6 +1138,28 @@ def test_h_series_scene_scalars_round_trip():
     assert view.get("env.bloom_strength").value == pytest.approx(0.8)
     assert view.get("env.bloom_size").value == pytest.approx(0.3)
     assert view.get("env.weather_cutoff").value == pytest.approx(0.4)
+
+
+def test_n_series_fill_intensities_round_trip():
+    """The 2026-08-31 n-series promoted the two fill intensities: the editor's
+    spins silently clamp typed values to [0, 0.5], which is why every earlier
+    probe saw "no isolated site". Below-clamp commits are plain single-site
+    env-record writes (m:0x06 / m:0x07, captures pc_drive_n); the
+    CLI imposes no clamp (vanilla carries values up to 1.0)."""
+    before = wrapped_env_map(env_record_body(
+        mini(0x06, struct.pack("<f", 0.5))
+        + mini(0x07, struct.pack("<f", 0.5))
+    ))
+
+    after, results = apply_edits(before, [
+        SetField("env.fill1_intensity", {"env": 0}, 0.2),
+        SetField("env.fill2_intensity", {"env": 0}, 0.9),
+    ], kind="land")
+
+    assert all(r.status == "applied" for r in results)
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.fill1_intensity").value == pytest.approx(0.2)
+    assert view.get("env.fill2_intensity").value == pytest.approx(0.9)
 
 
 def _tprops_mini(data, mini_id):
