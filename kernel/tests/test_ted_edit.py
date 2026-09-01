@@ -259,12 +259,15 @@ def test_resolve_write_maps_synthetic_multiple_to_ambiguous_without_mutation(
 
 
 def test_resolve_write_applicability_precedes_stored_codec_check_and_names_kind_flag():
+    # env.wind_heading stays land-only after the q-series applicability
+    # audit (no tprops on space maps), so it still exercises the
+    # kind-mismatch refusal; env.dome1_tilt flipped to "both".
     invalid = b"\xff\xff\x80\x7f"
-    data = wrapped_env_map(env_record_body(mini(0x1D, invalid)))
+    data = wrapped_env_map(env_record_body(mini(0x2B, invalid)))
 
     error = _assert_refusal(
         data,
-        SetField("env.dome1_tilt", {"env": 0}, 12.0),
+        SetField("env.wind_heading", {"env": 0}, 12.0),
         "space",
         FieldInapplicable,
     )
@@ -1522,3 +1525,36 @@ def test_fog_write_refuses_when_blob_chunk_absent():
     with pytest.raises(FieldAbsent):
         apply_edits(before, [
             SetField("env.fog_start", {"env": 0}, 777.0)], kind="land")
+
+
+def test_fog_color_write_couples_the_blob_tag0_cell():
+    """q-series 2026-09-01 (q2 space + q3 land micro-drive): the fog-color
+    swatch dual-writes env m:0x0F AND the c:100/c:2 blob tag0 color cell in
+    lockstep on both kinds, so env.fog_color carries the same raw-offset
+    concomitant as the fog scalars (value at offset 10, guard 00 0C)."""
+    before = wrapped_env_map(env_record_body(
+        mini(0x0F, struct.pack("<fff", 1.0, 1.0, 1.0))),
+        global_37=ted_fixtures.fog_blob())
+
+    for kind in ("land", "space"):
+        after, results = apply_edits(before, [
+            SetField("env.fog_color", {"env": 0}, (0.2, 0.4, 0.6)),
+        ], kind=kind)
+        assert results[0].status == "applied", kind
+        view = MapView(parse(after), kind=kind)
+        assert view.get("env.fog_color").value == pytest.approx((0.2, 0.4, 0.6))
+        blob = _fog_blob_payload(after)
+        assert len(blob) == 37
+        assert struct.unpack("<3f", bytes(blob[10:22])) == \
+            pytest.approx((0.2, 0.4, 0.6))
+
+
+def test_fog_color_write_refuses_on_blob_guard_mismatch():
+    before = wrapped_env_map(env_record_body(
+        mini(0x0F, struct.pack("<fff", 1.0, 1.0, 1.0))),
+        global_37=b"\x00" * 37)  # zero header/guards, not the fog TLV shape
+
+    with pytest.raises(CodecMismatch):
+        apply_edits(before, [
+            SetField("env.fog_color", {"env": 0}, (0.2, 0.4, 0.6)),
+        ], kind="land")

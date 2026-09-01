@@ -235,16 +235,18 @@ def test_show_empty_env_roster_emits_plain_env_field_entry():
 
 
 def test_show_space_tags_land_field_without_suppressing_read():
+    # env.wind_speed stayed land-only through the q-series applicability
+    # audit (no tprops on space maps); env.fog_start flipped to "both".
     data = wrapped_env_map(
-        env_record_body(mini(0x11, b"\x00\x00\xa0\x42")))
+        env_record_body(mini(0x2C, b"\x00\x00\xa0\x42")))
 
     shown = _view(data, kind="space").show()
-    fog = next(field for field in shown["fields"]
-               if field["name"] == "env.fog_start")
+    wind = next(field for field in shown["fields"]
+                if field["name"] == "env.wind_speed")
 
     assert shown["kind"] == "space"
-    assert fog["grade_limited"] is True
-    assert fog["read"]["state"] == "value"
+    assert wind["grade_limited"] is True
+    assert wind["read"]["state"] == "value"
 
 
 def test_show_unknown_tags_non_both_but_not_map_name():

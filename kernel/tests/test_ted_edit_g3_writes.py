@@ -10,10 +10,13 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
 from eaw_formats.ted_edit import (      # noqa: E402
-    CodecMismatch, ConstraintViolation, SetField, apply_edits)
+    CodecMismatch, ConstraintViolation, FieldInapplicable, SetField,
+    apply_edits)
 from eaw_formats.ted_format import parse  # noqa: E402
 from eaw_formats.ted_views import MapView  # noqa: E402
-from ted_fixtures import LAYER_ID, chunk, file, mini, properties_chunk  # noqa: E402
+from ted_fixtures import (  # noqa: E402
+    LAYER_ID, chunk, env_record_body, file, fog_blob, mini, properties_chunk,
+    wrapped_env_map)
 
 
 def _f32(v):
@@ -89,6 +92,45 @@ def test_header_enum_rows_write_by_name_and_reject_out_of_table():
     assert _value(after, "map.type") == "Volcanic"
     with pytest.raises(ConstraintViolation):
         apply_edits(before, [SetField("map.type", None, "Ocean")], kind="land")
+
+
+def test_q_series_space_applicability_flips():
+    """q-series 2026-09-01: the space Scene-panel drives certified the env
+    Scene family on space maps (same minis, same shapes, fog blob included),
+    while weather (space editor skips the mask rewrite), the wind/cloud
+    family (no tprops on space), and the playable bounds (divergent space
+    c:103 layout) stay land-only."""
+    before = wrapped_env_map(env_record_body(
+        mini(0x05, _f32(0.5))
+        + mini(0x11, _f32(1000.0))
+        + mini(0x13, struct.pack("<I", 0))
+        + mini(0x1D, _f32(0.0))
+        + mini(0x2B, _f32(0.0))),
+        global_37=fog_blob())
+
+    after, results = apply_edits(before, [
+        SetField("env.sun_intensity", {"env": 0}, 0.31),
+        SetField("env.dome1_tilt", {"env": 0}, 43.0),
+        SetField("env.fog_start", {"env": 0}, 42.0),
+    ], kind="space")
+    assert [r.status for r in results] == ["applied"] * 3
+    view = MapView(parse(after), kind="space")
+    assert view.get("env.sun_intensity").value == pytest.approx(0.31)
+    assert view.get("env.dome1_tilt").value == pytest.approx(43.0)
+    assert view.get("env.fog_start").value == pytest.approx(42.0)
+    blob = parse(after).find_all(
+        (("c", 0x01), ("c", 0x100), ("c", 0x02)))[0].body.payload
+    assert struct.unpack("<f", bytes(blob[27:31]))[0] == pytest.approx(42.0)
+
+    for name, value in (("env.weather", "Rain"),
+                        ("env.wind_heading", 90.0)):
+        with pytest.raises(FieldInapplicable):
+            apply_edits(before, [SetField(name, {"env": 0}, value)],
+                        kind="space")
+    with pytest.raises(FieldInapplicable):
+        apply_edits(_g3_map(), [
+            SetField("map.playable_min", None, (430.0, 420.0, 0.0)),
+        ], kind="space")
 
 
 def test_playable_bounds_write_applies():

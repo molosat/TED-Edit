@@ -545,21 +545,38 @@ REGISTRY: dict[str, FieldSpec] = {}
 
 # Controlled color mutations: every writable placement is the canonical,
 # wrapped environment record proven by P1 and cited by the an earlier PR cycles.
-for _name, _mini, _experiment in (
-    ("env.sun_diffuse", 0x00, "PR#58-swatch-1075"),
-    ("env.fill1_diffuse", 0x01, "PR#58-swatch-1077"),
-    ("env.fill2_diffuse", 0x02, "PR#58-swatch-1078"),
-    ("env.sun_specular", 0x03, "PR#58-swatch-1076"),
-    ("env.sun_ambient", 0x04, "PR#58-swatch-1074"),
-    ("env.fog_color", 0x0F, "PR#58-swatch-1057"),
-    ("env.shadow_color", 0x17, "PR#58-swatch-1079"),
+# Applicability "both" since the q-series (2026-09-01): every swatch was
+# re-driven on the space work map (q2) and landed on the same mini, single
+# site. The fog-color swatch is the exception in shape: on BOTH kinds it
+# dual-writes the c:100/c:2 fog-record TLV tag0 color cell in lockstep
+# (space q2 + land q3 micro-drive), so env.fog_color carries the same
+# raw-offset concomitant as the fog scalars below (value at offset 10,
+# guarded by its 00 0C tag+length prefix).
+for _name, _mini, _experiment, _conc in (
+    ("env.sun_diffuse", 0x00, "PR#58-swatch-1075", ()),
+    ("env.fill1_diffuse", 0x01, "PR#58-swatch-1077", ()),
+    ("env.fill2_diffuse", 0x02, "PR#58-swatch-1078", ()),
+    ("env.sun_specular", 0x03, "PR#58-swatch-1076", ()),
+    ("env.sun_ambient", 0x04, "PR#58-swatch-1074", ()),
+    ("env.fog_color", 0x0F, "PR#58-swatch-1057",
+     ({"path": (("c", 0x1), ("c", 0x100), ("c", 0x2)),
+       "encoding": "raw-offset", "byte_offset": 10, "byte_length": 12,
+       "guard_prefix": (0x00, 0x0C),
+       "note": "c:100/c:2 fog-record TLV tag0 color cell; the swatch "
+               "writes mini and blob in lockstep on both kinds (q2 space "
+               "+ q3 land drives 2026-09-01; vanilla drift is one-way, "
+               "blob stale vs env)"},)),
+    ("env.shadow_color", 0x17, "PR#58-swatch-1079", ()),
 ):
     _fixing = _fx("editor-control-cycle", _experiment)
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         vec3_rgb255, "vec3_rgb255", _RGB, 12, (),
-        "229 records / 101 land maps; controlled an earlier PR sentinel cycle",
-        (_fixing,), "land", "read-write", (), "cited",
+        "229 records / 101 land maps + 208/208 space records (q-series "
+        "census); controlled an earlier PR sentinel cycle; space swatch re-drive "
+        "q2 2026-09-01",
+        (_fixing, _fx("editor-control-cycle", "writemap-q2")),
+        "both", "read-write", _conc, "cited",
         (_ENV_SCHEMA, _ENV_COLORS),
     )
 
@@ -591,14 +608,17 @@ for _name, _mini, _hid, _note in (
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         f32, "f32", _FINITE, 4, (),
-        "229 records / 101 land maps; " + _note,
-        (_fixing,), "land", "read-write",
+        "229 records / 101 land maps + 208/208 space records; " + _note,
+        (_fixing, _fx("editor-control-cycle", "writemap-q1")),
+        "both", "read-write",
         (), "cited", (_ENV_NUMERIC,),
     )
 
 # Sun/fill light angles: all six earned a clean single-site landing in the
 # h-series with alignment OFF (writemap h2-h7). With alignment ON the sun
 # angles rewrite the fill angles too, so isolation requires the checkbox off.
+# Applicability "both": the q1/q2 space drives re-landed every angle on the
+# same mini with the same degree->radian conversion, single site.
 for _name, _mini, _hid in (
     ("env.sun_z", 0x08, "writemap-h2"),
     ("env.fill1_z", 0x09, "writemap-h4"),
@@ -611,9 +631,11 @@ for _name, _mini, _hid in (
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         f32_radians, "f32_radians", _FINITE, 4, (),
-        "229 records / 101 land maps; radians in TED, degrees in editor; "
-        "isolated h-series spin cycle (alignment OFF) -> single site",
-        (_fixing,), "land", "read-write", (), "cited", (_ENV_ANGLES,),
+        "229 records / 101 land maps + 208/208 space records; radians in "
+        "TED, degrees in editor; isolated h-series spin cycle (alignment "
+        "OFF) -> single site; space re-drive q1/q2 identical",
+        (_fixing, _fx("editor-control-cycle", "writemap-q2")),
+        "both", "read-write", (), "cited", (_ENV_ANGLES,),
     )
 
 # Fog fields (h-series drives writemap-h11/h12/h13, promoted 2026-09-01):
@@ -625,6 +647,9 @@ for _name, _mini, _hid in (
 # offsets (24/27/33) guarded by their tag+length prefixes. A CLI fog write
 # dual-writes mini + blob cell (raw-offset concomitant), repairing the
 # one-way drift 74 vanilla maps carry (blob stale vs env; never the reverse).
+# Applicability "both": the c:2 record exists on 193/193 space maps with the
+# same 37-byte shape, and the q1/q2 space drives reproduced the exact 2-site
+# mini+blob lockstep for enabled, start, and end.
 _FOG_BLOB_PATH = (("c", 0x1), ("c", 0x100), ("c", 0x2))
 
 for _name, _mini, _codec, _codec_name, _constraints, _len, _off, _guard, \
@@ -649,7 +674,8 @@ for _name, _mini, _codec, _codec_name, _constraints, _len, _off, _guard, \
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         _codec, _codec_name, _constraints, _len, (),
-        _dist, (_fixing,), "land", "read-write",
+        _dist, (_fixing, _fx("editor-control-cycle", "writemap-q1")),
+        "both", "read-write",
         ({"path": _FOG_BLOB_PATH, "encoding": "raw-offset",
           "byte_offset": _off, "byte_length": _len, "guard_prefix": _guard,
           "note": "c:100/c:2 fog-record TLV value cell; the editor writes "
@@ -668,6 +694,11 @@ for _name, _mini, _codec, _codec_name, _constraints, _len, _off, _guard, \
 # the derived concomitant replicates that exactly. The Map Context
 # Information dialog's "Map Supports Weather Types" checkboxes are inert in
 # this build (toggle + OK = 0 sites, state does not persist).
+# Applicability stays "land": the q2 space drive showed the space editor
+# writes ONLY m:0x13 on a combo change (single site; the c:0/m:0x04 mask
+# kept its stale value 1 while weather went to Rain), so the mask
+# concomitant models land-only behavior and a "both" flip would diverge
+# from the space editor. Revisit if concomitants ever grow kind gates.
 _fixing = _fx("editor-control-cycle", "writemap-j1")
 REGISTRY["env.weather"] = _field(
     "env.weather", (_env_placement(_fixing, True),), 0x13,
@@ -689,8 +720,9 @@ _fixing = _fx("corpus-survey", "env-0x100-101map")
 REGISTRY["env.name"] = _field(
     "env.name", (_env_placement(_fixing, False),), 0x14,
     asciiz, "asciiz", _ASCII, (2, 255), (),
-    "present in 229/229 records across 101 land maps",
-    (_fixing,), "land", "read-only", (), "cited", (_ENV_STRINGS,),
+    "present in 229/229 records across 101 land maps and 208/208 space "
+    "records (q-series census); read-only, so \"both\" rests on presence",
+    (_fixing,), "both", "read-only", (), "cited", (_ENV_STRINGS,),
 )
 
 
@@ -700,8 +732,10 @@ _fixing = _fx("campaign-attempt", "E04-attempt-003")
 REGISTRY["env.skydome_primary"] = _field(
     "env.skydome_primary", (_env_placement(_fixing, True),), 0x19,
     asciiz, "asciiz", _ASCII, (2, 255), (),
-    "present in 229/229 records across 101 land maps",
-    (_fixing,), "land", "read-write", (), "cited",
+    "present in 229/229 records across 101 land maps + 208/208 space "
+    "records; q1 space combo drive -> same single-site m:0x19 write",
+    (_fixing, _fx("editor-control-cycle", "writemap-q1")),
+    "both", "read-write", (), "cited",
     (_ENV_STRINGS, "notes:E04-attempt-003"),
 )
 
@@ -709,8 +743,10 @@ _fixing = _fx("editor-control-cycle", "PR#57-combo-1106")
 REGISTRY["env.skydome_secondary"] = _field(
     "env.skydome_secondary", (_env_placement(_fixing, True),), 0x1A,
     asciiz_or_unset, "asciiz_or_unset", _ASCII_OR_UNSET, (1, 255), (),
-    "229 records / 101 land maps: set 23, unset 206",
-    (_fixing,), "land", "read-write", (), "cited", (_ENV_STRINGS,),
+    "229 records / 101 land maps: set 23, unset 206; q2 space combo drive "
+    "-> same single-site m:0x1A write (space lists star backdrops)",
+    (_fixing, _fx("editor-control-cycle", "writemap-q2")),
+    "both", "read-write", (), "cited", (_ENV_STRINGS,),
 )
 
 for _name, _mini in (
@@ -724,8 +760,10 @@ for _name, _mini in (
         _name, (_env_placement(_fixing, True),), _mini,
         f32_degrees, "f32_degrees", _FINITE, 4,
         (("f32_radians", "dome angles store 1:1 degrees — PR#57 measured"),),
-        "229 records / 101 land maps; an earlier PR one-spinner mutation",
-        (_fixing,), "land", "read-write", (), "cited", (_ENV_ANGLES,),
+        "229 records / 101 land maps + 208/208 space records; an earlier PR "
+        "one-spinner mutation; q2 space spins landed 1:1 degrees, same mini",
+        (_fixing, _fx("editor-control-cycle", "writemap-q2")),
+        "both", "read-write", (), "cited", (_ENV_ANGLES,),
     )
 
 
@@ -744,12 +782,18 @@ for _name, _mini, _hid, _note in (
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         f32, "f32", _FINITE, 4, (),
-        "229 records / 101 land maps; " + _note,
-        (_fixing,), "land", "read-write",
+        "229 records / 101 land maps + 208/208 space records; " + _note,
+        (_fixing, _fx("editor-control-cycle", "writemap-q1")),
+        "both", "read-write",
         (), "cited", (_ENV_NUMERIC,),
     )
 
 # Wind/cloud spins (i-series drives writemap-i1..i4, promoted 2026-08-31).
+# Applicability stays "land": space maps carry no c:101 terrain props, so
+# the tprops wind-vector/mirror concomitants cannot resolve there, and the
+# space Scene panel hides every wind/cloud control (q0 inventory) — there
+# is no space editor write path to model. 29 older space env records lack
+# minis 0x2B-0x2F entirely (q-series census).
 # Per-control isolation (pc_drive_i):
 #   heading (0x2B, stored in DEGREES, unlike the radian sun/fill angles) and
 #   speed2 (0x2E, the Cloud Speed spin) each dual-write the tprops
@@ -815,9 +859,11 @@ REGISTRY["env.weather_scenario"] = _field(
     "env.weather_scenario", (_env_placement(_fixing, True),), 0x29,
     asciiz_or_unset, "asciiz_or_unset", _ASCII_OR_UNSET, (1, 255), (),
     "229 records / 101 land maps: set 117, unset 112; isolated k-series "
-    "combo-1097 cycle -> single asciiz site per step",
-    (_fixing, _fx("corpus-survey", "env-0x100-101map")),
-    "land", "read-write", (), "cited", (_ENV_STRINGS,),
+    "combo-1097 cycle -> single asciiz site per step; q1 space combo drive "
+    "-> same single-site m:0x29 write",
+    (_fixing, _fx("corpus-survey", "env-0x100-101map"),
+     _fx("editor-control-cycle", "writemap-q1")),
+    "both", "read-write", (), "cited", (_ENV_STRINGS,),
 )
 # Cloud texture (promoted 2026-08-31, l-series writemap-l1): the Cloud
 # Texture picker (button 1045 -> Available Resources ListBox) is the only
@@ -828,6 +874,9 @@ REGISTRY["env.weather_scenario"] = _field(
 # extensionless (w_clouds01); vanilla payloads carry W_Clouds00.tga — both
 # load. terrain.cloud_texture itself stays read-only: it has no
 # independent editor control.
+# Applicability stays "land": no c:101 on space maps means the tprops
+# m:0x0E mirror cannot resolve, and the space editor exposes no cloud
+# picker (q0 inventory) — same reasoning as the wind spins above.
 _fixing = _fx("editor-control-cycle", "writemap-l1")
 REGISTRY["env.cloud_texture"] = _field(
     "env.cloud_texture", (_env_placement(_fixing, True),), 0x2F,
@@ -848,6 +897,9 @@ REGISTRY["env.cloud_texture"] = _field(
 # isolated drive settled the long-standing env.unknown_0x15 as the water sky
 # color ((70,80,90) -> vec3 RGB/255, single site, no couplings; corpus
 # 188/188 present, all components in [0, 1], vanilla default (0.3, 0.3, 0.7)).
+# Applicability stays "land": the mini exists on space records too, but the
+# space build has no Water panel (the water toolbar mode shows the Objects
+# panel, q0), so there is no space editor write path to certify against.
 _fixing = _fx("editor-control-cycle", "writemap-o5")
 REGISTRY["env.water_sky_color"] = _field(
     "env.water_sky_color", (_env_placement(_fixing, True),), 0x15,
@@ -864,15 +916,18 @@ REGISTRY["env.water_sky_color"] = _field(
 # (env.unknown_0x15 left this list 2026-08-31: o-series identified it as
 # env.water_sky_color, promoted above.)
 for _name, _mini, _distribution in (
-    ("env.unknown_0x21", 0x21, "229 records / 101 land maps: 0 in vanilla survey"),
-    ("env.const_0x1b", 0x1B, "229 records / 101 land maps: constant 1.0"),
-    ("env.const_0x1c", 0x1C, "229 records / 101 land maps: constant 1.0"),
+    ("env.unknown_0x21", 0x21,
+     "229 records / 101 land maps: 0 in vanilla survey; 208/208 space"),
+    ("env.const_0x1b", 0x1B,
+     "229 records / 101 land maps: constant 1.0; 208/208 space"),
+    ("env.const_0x1c", 0x1C,
+     "229 records / 101 land maps: constant 1.0; 208/208 space"),
 ):
     _fixing = _fx("corpus-survey", "env-0x100-101map")
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, False),), _mini,
         raw, "raw", _RAW, 4, (),
-        _distribution, (_fixing,), "land", "unexposed", (),
+        _distribution, (_fixing,), "both", "unexposed", (),
         "working-theory", (_ENV_NUMERIC,),
     )
 
@@ -1401,13 +1456,21 @@ _G3_GRAMMAR = "grammar:## g3 — playable-area (0x103) and camera (0x10C) mini r
 _G3_SITE = "grammar:camera reads sit at c:1:0/c:268:0 and bounds at c:1:0/c:259:0"
 _CAMERA_CHUNKS = "chunks:**UPDATE (2026-08-29, camera drive + layer cross-tab):**"
 
+# Applicability corrected "both" -> "land" (q-series 2026-09-01): space
+# c:103 records use a DIFFERENT mini layout — m:0x04/m:0x05 are the outer
+# bounds pair (+-5000-shaped) and m:0x07/m:0x08 the playable pair
+# (+-4600-shaped); m:0x06 is absent. A "both" write of map.playable_min on
+# a space map would silently overwrite an outer-bound corner. The space
+# quartet stays unpromoted until a space bounds-dialog drive certifies it.
 for _name, _mini, _distribution in (
     ("map.playable_min", 0x05,
-     "212/212 maps; (LeftBounds, BottomBounds, 0) — sentinel bounds "
-     "400/430 landed exactly (decode-tail ta1)"),
+     "212/212 land maps; (LeftBounds, BottomBounds, 0) — sentinel bounds "
+     "400/430 landed exactly (decode-tail ta1); on SPACE c:103 m:0x05 is "
+     "an outer-bounds corner, hence land-only"),
     ("map.playable_max", 0x06,
-     "212/212 maps; (20*m0 - RightBounds, 20*m1 - TopBounds, 0) — "
-     "sentinels 410/420 landed as 4570/4560 on the 249-vertex substrate"),
+     "212/212 land maps; (20*m0 - RightBounds, 20*m1 - TopBounds, 0) — "
+     "sentinels 410/420 landed as 4570/4560 on the 249-vertex substrate; "
+     "absent from space c:103 records"),
 ):
     _fixing = _fx("editor-control-cycle", "tail-drive-ta1")
     REGISTRY[_name] = _field(
@@ -1415,7 +1478,7 @@ for _name, _mini, _distribution in (
         (PlacementSpec(_BOUNDS_PATH, True, _G3_GRAMMAR, "OBSERVED",
                        _fixing, _G3_SITE),),
         _mini, vec3_f32, "vec3_f32", {"components": 3, "finite": True},
-        12, (), _distribution, (_fixing,), "both", "read-write", (),
+        12, (), _distribution, (_fixing,), "land", "read-write", (),
         "cited", (_G3_GRAMMAR, _TAIL_CHUNKS, _TAIL_NOTES),
     )
 
