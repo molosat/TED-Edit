@@ -133,6 +133,82 @@ def test_q_series_space_applicability_flips():
         ], kind="space")
 
 
+# The canonical 42-entry c:105/c:10C camera record sequence (r-series
+# census: identical on 177/177 space maps and 172/172 land carriers).
+_C105_SEQ = ((0x00, 4), (0x01, 4), (0x02, 12), (0x03, 4), (0x04, 4),
+             (0x05, 4), (0x06, 4), (0x07, 4), (0x08, 4), (0x09, 4),
+             (0x0A, 4), (0x0B, 4), (0x0C, 4), (0x0D, 4), (0x0E, 4),
+             (0x0F, 4), (0x10, 4), (0x11, 4), (0x12, 4), (0x13, 4),
+             (0x14, 4), (0x15, 4), (0x16, 12), (0x17, 1), (0x28, 4),
+             (0x18, 4), (0x19, 4), (0x1A, 4), (0x1B, 4), (0x29, 4),
+             (0x1C, 1), (0x1D, 4), (0x1E, 4), (0x1F, 4), (0x20, 4),
+             (0x21, 4), (0x22, 4), (0x23, 4), (0x24, 4), (0x25, 4),
+             (0x26, 4), (0x27, 12))
+
+
+def _c105_payload(pitch=34.0, yaw=0.0, target=(0.0, 0.0, 0.0),
+                  distance=900.0) -> bytes:
+    values = {0x00: _f32(pitch), 0x01: _f32(yaw), 0x02: _vec3(target),
+              0x03: _f32(distance), 0x04: _f32(distance)}
+    out = b""
+    for tid, ln in _C105_SEQ:
+        out += bytes((tid, ln)) + values.get(tid, b"\x00" * ln)
+    assert len(out) == 270
+    return out
+
+
+def _space_camera_map(payload=None) -> bytes:
+    return chunk(0x01, chunk(0x105, payload if payload is not None
+                             else _c105_payload()))
+
+
+def test_t_series_space_camera_reads_and_writes_via_blob_window():
+    """t-series 2026-09-01: camera.* applies to both kinds — the space
+    c:105 record is served by per-placement blob windows, and the distance
+    byte-duplicate concomitant is placement-gated (the c:105 offset-34
+    cell on space, the c:10C mini 0x04 on land)."""
+    before = _space_camera_map()
+    view = MapView(parse(before), kind="space")
+    assert view.get("camera.pitch").value == 34.0
+    assert view.get("camera.distance").value == 900.0
+    assert view.get("camera.target").value == (0.0, 0.0, 0.0)
+
+    after, results = apply_edits(before, [
+        SetField("camera.pitch", None, 50.0),
+        SetField("camera.distance", None, 1900.0),
+    ], kind="space")
+    assert [r.status for r in results] == ["applied"] * 2
+    pay = bytes(parse(after).find_all(
+        (("c", 0x01), ("c", 0x105)))[0].body.payload)
+    assert pay[2:6] == _f32(50.0)
+    assert pay[28:32] == _f32(1900.0)
+    # The placement-gated concomitant kept the byte-duplicate cell paired.
+    assert pay[34:38] == _f32(1900.0)
+    assert MapView(parse(after), kind="space").get(
+        "camera.distance").value == 1900.0
+
+
+def test_t_series_land_267_byte_c105_variant_refuses():
+    """The 16 EaW-era land planet maps carry a DIFFERENT 267-byte c:105;
+    the blob_length guard refuses it instead of writing blind."""
+    before = _space_camera_map(payload=_c105_payload()[:267])
+    read = MapView(parse(before), kind="space").get("camera.pitch")
+    assert read.state == "ambiguous"
+    with pytest.raises(CodecMismatch):
+        apply_edits(before, [SetField("camera.pitch", None, 50.0)],
+                    kind="space")
+
+
+def test_t_series_camera_refuses_when_both_records_present():
+    """A map carrying BOTH c:10C and c:105 (never shipped) is ambiguous —
+    multi-placement resolution refuses rather than picking one."""
+    both = chunk(0x01,
+                 chunk(0x10C, mini(0x00, _f32(50.0)))
+                 + chunk(0x105, _c105_payload()))
+    read = MapView(parse(both), kind="space").get("camera.pitch")
+    assert read.state == "ambiguous"
+
+
 def _space_bounds_map() -> bytes:
     """A space-shaped body wrapper: c:103 with the four-corner layout the
     s-series decoded (outer pair m:4/m:5, playable pair m:7/m:8)."""

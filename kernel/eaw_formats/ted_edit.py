@@ -284,10 +284,11 @@ def resolve_write(
             f"cannot set {op.field_name!r} for map kind {kind!r}; "
             f"select the matching map type with --kind")
 
-    window = row.blob_window
-    if row.mini_id is None and window is not None:
-        # Blob-window primary (p-series scrolling banks): resolve to a
-        # guarded raw-offset occurrence; the raw-offset apply machinery
+    window = placement.blob_window
+    if window is not None:
+        # Blob-window placement (p-series scrolling banks; per-placement
+        # since the t-series space camera): resolve to a guarded
+        # raw-offset occurrence; the raw-offset apply machinery
         # (fog concomitant, 2026-09-01) carries it from here.
         payload = bytes(occurrence["node"].body.payload)
         off = window["byte_offset"]
@@ -596,6 +597,14 @@ def _derived_concomitant_write(view, row, op, primary, declaration):
 def _concomitant_writes(view, row, op, primary):
     writes = []
     for declaration in row.concomitants:
+        # Placement-gated concomitant (t-series): applies only when the
+        # primary write resolved the named placement path — the
+        # camera.distance byte-duplicate lives at c:10C/m:0x04 on land
+        # maps and at a c:105 cell on space maps.
+        when = declaration.get("when_path")
+        if (when is not None and primary.placement is not None
+                and tuple(when) != tuple(primary.placement.path)):
+            continue
         if declaration.get("encoding") == "raw-offset":
             writes.append(_raw_offset_concomitant_write(
                 view, row, op, primary, declaration))

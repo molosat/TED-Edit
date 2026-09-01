@@ -126,9 +126,12 @@ def _resolve_single(view, row, target):
 
     matched = []
     for placement in placements:
+        # A blob-window placement addresses a cell inside a raw leaf, so
+        # it resolves the chunk itself even when the row has a mini_id
+        # (t-series: the land c:10C mini vs space c:105 cell pairing).
         occurrences = (
             view._chunk_occurrences(placement)
-            if row.mini_id is None
+            if row.mini_id is None or placement.blob_window is not None
             else view._placement_occurrences(placement, row.mini_id, target)
         )
         if len(occurrences) > 1:
@@ -565,7 +568,7 @@ class MapView:
                     {
                         "path": path_str(o["path"]),
                         "raw_bytes": (
-                            o["payload"] if row.mini_id is not None
+                            o["payload"] if "payload" in o
                             else _bounded_raw(o["node"].body.payload)
                         ),
                     }
@@ -574,13 +577,14 @@ class MapView:
             )
 
         # Phase B: decode only the uniquely resolved payload.
-        occurrence = resolved[2]
-        if row.mini_id is None and row.blob_window is not None:
-            # Blob-window primary (p-series scrolling banks): a fixed
-            # guarded byte offset inside a raw-leaf chunk payload.
+        placement, occurrence = resolved[1], resolved[2]
+        if placement.blob_window is not None:
+            # Blob-window placement (p-series scrolling banks; per-
+            # placement since the t-series space camera): a fixed guarded
+            # byte offset inside a raw-leaf chunk payload.
             if at is not None:
                 raise ValueError("at is only valid for grid fields")
-            window = row.blob_window
+            window = placement.blob_window
             payload = bytes(occurrence["node"].body.payload)
             off = window["byte_offset"]
             length = window["byte_length"]

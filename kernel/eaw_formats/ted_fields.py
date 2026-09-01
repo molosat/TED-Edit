@@ -337,6 +337,10 @@ class PlacementSpec:
     grammar_grade: str               # transcribed: OBSERVED / cited / THEORY
     fixing_experiment_ref: FixingExperiment | None = None
     placement_citation: str | None = None
+    # t-series (2026-09-01): the blob window moved from FieldSpec to the
+    # placement so one row can pair a mini placement with a guarded-cell
+    # placement in a raw leaf (land c:10C mini vs space c:105 cell).
+    blob_window: "dict | None" = None
 
 
 @dataclass(frozen=True)
@@ -358,7 +362,6 @@ class FieldSpec:
     evidence: tuple
     context: tuple = ()              # ({"name","anchor_depth","rel_path","mini_id","codec_name"},)
     layout: "dict | None" = None     # the design notes layout schema; every token nullable
-    blob_window: "dict | None" = None  # fixed-offset scalar inside a raw leaf (p-series)
 
 
 _LAYOUT_KEYS = {"fast_axis_mini", "x_axis_storage", "y_axis_storage",
@@ -368,11 +371,12 @@ _BLOB_WINDOW_KEYS = {"byte_offset", "byte_length", "guard_prefix",
 
 
 def blob_window_is_valid(window: "dict | None") -> bool:
-    """Schema gate for FieldSpec.blob_window (p-series scrolling banks):
-    a mini-less scalar addressed at a fixed byte offset inside a raw-leaf
-    chunk payload. ``guard_prefix`` pins the bytes immediately before the
-    offset (the bank's TLV id+len header); ``blob_length`` pins the whole
-    payload length. Both guards are nullable but recommended."""
+    """Schema gate for PlacementSpec.blob_window (p-series scrolling banks;
+    per-placement since the t-series): a scalar addressed at a fixed byte
+    offset inside a raw-leaf chunk payload. ``guard_prefix`` pins the bytes
+    immediately before the offset (the record's id+len header);
+    ``blob_length`` pins the whole payload length. Both guards are nullable
+    but recommended."""
     if window is None:
         return True
     if not isinstance(window, dict) or set(window) != _BLOB_WINDOW_KEYS:
@@ -531,12 +535,11 @@ def _field(
     *,
     context: tuple = (),
     layout: "dict | None" = None,
-    blob_window: "dict | None" = None,
 ) -> FieldSpec:
     return FieldSpec(
         name, paths, mini_id, codec, codec_name, constraints, payload_lengths,
         candidate_codecs, distribution, fixing_experiment, applicability,
-        access, concomitants, grade, evidence, context, layout, blob_window,
+        access, concomitants, grade, evidence, context, layout,
     )
 
 
@@ -1408,19 +1411,19 @@ for _bank, _chunk_id, _bank_label in (
             _name,
             (PlacementSpec(
                 (("c", 0x01), ("c", 0x101), ("c", _chunk_id)), True,
-                _BANK_GRAMMAR[_chunk_id], "cited", _fixing, _BANK_SITE),),
+                _BANK_GRAMMAR[_chunk_id], "cited", _fixing, _BANK_SITE,
+                blob_window={
+                    "byte_offset": 10 + _idx * 6,
+                    "byte_length": 4,
+                    "guard_prefix": bytes((_idx, 4)),
+                    "blob_length": 32,
+                }),),
             None, _codec, _codec_name, _FINITE, 4, (),
             f"188/188 land maps carry the fixed TLV layout; {_range_note}; "
             f"isolated p-series spin cycle ({_bank_label})",
             (_fixing, _fx("corpus-survey", "bank-tlv-census-2026-08-31")),
             "land", "read-write", (), "cited",
             (_BANK_EVIDENCE, _BANK_CHUNKS),
-            blob_window={
-                "byte_offset": 10 + _idx * 6,
-                "byte_length": 4,
-                "guard_prefix": bytes((_idx, 4)),
-                "blob_length": 32,
-            },
         )
 
 
@@ -1550,41 +1553,74 @@ for _name, _mini, _distribution in (
     )
 
 
-# r-series (2026-09-01): space maps store the SAME 42-entry camera record
-# under chunk id c:105 (identical id/len sequence 177/177; reset defaults
-# pitch 50 both kinds, distance 460 land / 1900 space; a headless Reset
-# Camera on a space map wrote exactly c:105). Promotion to "both" is
-# pending kernel support for per-placement blob windows — c:105 cannot be
-# a grammar mini route because 16 EaW-era LAND planet maps carry a
-# different 267-byte c:105 that would degrade under mini tiling.
+# r/t-series (2026-09-01): space maps store the SAME 42-entry camera
+# record under chunk id c:105 (identical id/len sequence 177/177; reset
+# defaults pitch 50 both kinds, distance 460 land / 1900 space; a
+# headless Reset Camera on a space map wrote exactly c:105 —
+# writemap-r1). c:105 cannot be a grammar mini route (16 EaW-era LAND
+# planet maps carry a different 267-byte c:105 that would degrade under
+# mini tiling), so the space placement is a per-placement blob window:
+# each camera field's cell sits at a fixed offset in the 270-byte record,
+# guarded by its id+len header. Exactly one of c:10C / c:105 exists per
+# map, so multi-placement resolution stays unique; the 16 land 267-byte
+# variants refuse via the blob_length guard. The distance byte-duplicate
+# concomitant is placement-gated ("when_path"): the mini 0x04 mirror
+# applies on c:10C maps, the offset-34 cell on c:105 maps.
+_SPACE_CAMERA_PATH = (("c", 0x01), ("c", 0x105))
+_SPACE_CAMERA_EVIDENCE = ("grammar:## Space camera record c:105 + "
+                          "kind-census correction (2026-09-01 r-series)")
+_SPACE_CAMERA_SITE = ("grammar:32791) on `_PILOT_S0` wrote exactly ONE "
+                      "site, `c:1:0/c:261:0`")
 _CAMERA_NOTES = ("notes:## 2026-08-29 — c:1/c:10C decoded: the editor "
                  "camera/view-state record")
-for _name, _mini, _codec, _codec_name, _lengths, _fx_id, _concom, \
-        _distribution in (
-    ("camera.pitch", 0x00, f32, "f32", 4, "camera-drive-cap5", (),
+
+
+def _c105_window(offset, length, guard_id):
+    return {"byte_offset": offset, "byte_length": length,
+            "guard_prefix": bytes((guard_id, length)), "blob_length": 270}
+
+
+for _name, _mini, _codec, _codec_name, _lengths, _fx_id, _c105_off, \
+        _concom, _distribution in (
+    ("camera.pitch", 0x00, f32, "f32", 4, "camera-drive-cap5", 2, (),
      "106/106 land maps; Ctrl+UP probe 50 -> 24.5 isolated; reset default "
-     "50 = constants 0x12/0x22; corpus 32.3-80"),
-    ("camera.yaw", 0x01, f32, "f32", 4, "camera-drive-cap4", (),
+     "50 = constants 0x12/0x22; corpus 32.3-80; space cell proven by the "
+     "r1 reset drive (34 -> 50)"),
+    ("camera.yaw", 0x01, f32, "f32", 4, "camera-drive-cap4", 8, (),
      "rotate probe 0 -> 28.5 isolated; reset default 0; corpus -26.6-89"),
     ("camera.target", 0x02, vec3_f32, "vec3_f32", 12, "camera-drive-cap3",
-     (),
+     14, (),
      "arrow-pan moved it isolated; RESTORED from file on load; world "
      "(x, y, 0)"),
-    ("camera.distance", 0x03, f32, "f32", 4, "camera-drive-cap2",
+    ("camera.distance", 0x03, f32, "f32", 4, "camera-drive-cap2", 28,
      ({"path": _CAMERA_PATH, "mini_id": 0x04, "encoding": "decoded",
+       "when_path": _CAMERA_PATH,
        "note": "byte-duplicate distance pair; every capture holds "
-               "0x03 == 0x04, so a write must update both"},),
+               "0x03 == 0x04, so a write must update both"},
+      {"path": _SPACE_CAMERA_PATH, "encoding": "raw-offset",
+       "byte_offset": 34, "byte_length": 4, "guard_prefix": (0x04, 0x04),
+       "when_path": _SPACE_CAMERA_PATH,
+       "note": "the same byte-duplicate pair inside the space c:105 "
+               "record (r1 reset drive moved both cells 900 -> 1900)"},),
      "wheel exactly +-50/notch (460 -> 710); reset default 460 = mini "
-     "0x14; mini 0x04 is a byte-duplicate of this field"),
+     "0x14 (1900 on space); mini 0x04 is a byte-duplicate of this field"),
 ):
     _fixing = _fx("editor-control-cycle", _fx_id)
+    _r1_fixing = _fx("editor-control-cycle", "writemap-r1")
     REGISTRY[_name] = _field(
         _name,
         (PlacementSpec(_CAMERA_PATH, True, _G3_GRAMMAR, "OBSERVED",
-                       _fixing, _G3_SITE),),
+                       _fixing, _G3_SITE),
+         PlacementSpec(_SPACE_CAMERA_PATH, True, _SPACE_CAMERA_EVIDENCE,
+                       "OBSERVED", _r1_fixing, _SPACE_CAMERA_SITE,
+                       blob_window=_c105_window(
+                           _c105_off, _lengths, _mini))),
         _mini, _codec, _codec_name,
         {"components": 3, "finite": True} if _codec_name == "vec3_f32"
         else _FINITE,
-        _lengths, (), _distribution, (_fixing,), "land", "read-write",
-        _concom, "cited", (_G3_GRAMMAR, _CAMERA_CHUNKS, _CAMERA_NOTES),
+        _lengths, (), _distribution, (_fixing, _r1_fixing), "both",
+        "read-write",
+        _concom, "cited",
+        (_G3_GRAMMAR, _CAMERA_CHUNKS, _CAMERA_NOTES,
+         _SPACE_CAMERA_EVIDENCE),
     )
