@@ -135,12 +135,14 @@ def test_delete_gate_mechanism_still_refuses_when_unverified(monkeypatch):
 
 
 def test_resolve_write_refuses_read_only_field_without_mutation():
+    # env.wind_heading has no mutation-kind fixing (tprops coupling), so it
+    # stays read-only and any write refuses.
     data = wrapped_env_map(
-        env_record_body(mini(0x11, struct.pack("<f", 80.0))))
+        env_record_body(mini(0x2B, struct.pack("<f", 80.0))))
 
     _assert_refusal(
         data,
-        SetField("env.fog_start", {"env": 0}, 90.0),
+        SetField("env.wind_heading", {"env": 0}, 90.0),
         "land",
         FieldReadOnly,
     )
@@ -1054,15 +1056,17 @@ def test_idempotent_reapply_reports_satisfied_and_preserves_bytes(tmp_path):
 
 
 def test_refused_apply_file_never_writes_target_or_backup(tmp_path):
+    # env.wind_heading stays read-only (tprops wind-vector coupling), so the
+    # apply must refuse without touching disk.
     original = wrapped_env_map(env_record_body(
-        mini(0x11, struct.pack("<f", 80.0))))
+        mini(0x2B, struct.pack("<f", 80.0))))
     path = tmp_path / "map.ted"
     path.write_bytes(original)
 
     with pytest.raises(FieldReadOnly):
         apply_file(
             path,
-            [SetField("env.fog_start", {"env": 0}, 90.0)],
+            [SetField("env.wind_heading", {"env": 0}, 90.0)],
             kind="land",
             backup=True,
             _utcnow=lambda: "20260826T120000Z",
@@ -1145,3 +1149,82 @@ def test_coupled_wind_field_write_refuses():
         apply_edits(before, [
             SetField("env.wind_heading", {"env": 0}, 137.0),
         ], kind="land")
+
+
+def _fog_map(blob=None, enabled=1, start=1000.0, end=5000.0):
+    return wrapped_env_map(env_record_body(
+        mini(0x10, bytes((enabled,)))
+        + mini(0x11, struct.pack("<f", start))
+        + mini(0x12, struct.pack("<f", end))),
+        global_37=blob if blob is not None else ted_fixtures.fog_blob(
+            enabled=enabled, start=start, end=end))
+
+
+def _fog_blob_payload(data):
+    return parse(data).find_all(
+        (("c", 0x01), ("c", 0x100), ("c", 0x02)))[0].body.payload
+
+
+def test_fog_writes_couple_the_blob_cells():
+    """The editor writes each fog control to the env mini AND the c:100/c:2
+    fog-record TLV in lockstep (h-series 2-site drives); the CLI dual-writes
+    via the raw-offset concomitant, preserving the blob's length."""
+    before = _fog_map()
+
+    after, results = apply_edits(before, [
+        SetField("env.fog_enabled", {"env": 0}, 0),
+        SetField("env.fog_start", {"env": 0}, 777.0),
+        SetField("env.fog_end", {"env": 0}, 4321.0),
+    ], kind="land")
+
+    assert all(r.status == "applied" for r in results)
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.fog_enabled").value == 0
+    assert view.get("env.fog_start").value == pytest.approx(777.0)
+    assert view.get("env.fog_end").value == pytest.approx(4321.0)
+    blob = _fog_blob_payload(after)
+    assert len(blob) == 37
+    assert blob[24] == 0
+    assert struct.unpack("<f", blob[27:31])[0] == pytest.approx(777.0)
+    assert struct.unpack("<f", blob[33:37])[0] == pytest.approx(4321.0)
+
+
+def test_fog_write_repairs_stale_blob_cell():
+    """A vanilla map whose blob drifted from the env mini (74/381 in the
+    corpus) gets both locations set to the written value."""
+    before = _fog_map(blob=ted_fixtures.fog_blob(start=9999.0))
+
+    remaining, satisfied = plan_ops(before, [
+        SetField("env.fog_start", {"env": 0}, 1000.0)], "land")
+
+    # primary mini already holds 1000.0, but the stale blob keeps the op live
+    assert satisfied == []
+    assert len(remaining) == 1
+    assert len(remaining[0].writes) == 2
+    after, results = apply_edits(before, [
+        SetField("env.fog_start", {"env": 0}, 1000.0)], kind="land")
+    assert results[0].status == "applied"
+    blob = _fog_blob_payload(after)
+    assert struct.unpack("<f", blob[27:31])[0] == pytest.approx(1000.0)
+
+
+def test_fog_write_refuses_on_blob_layout_mismatch():
+    """A blob whose TLV tag/length guard bytes do not match the corpus
+    shape refuses cleanly instead of writing blind."""
+    before = _fog_map(blob=ted_fixtures.fog_blob(start_tag=0x07))
+
+    with pytest.raises(CodecMismatch):
+        apply_edits(before, [
+            SetField("env.fog_start", {"env": 0}, 777.0)], kind="land")
+
+
+def test_fog_write_refuses_when_blob_chunk_absent():
+    before = ted_fixtures.chunk(
+        0x01, ted_fixtures.chunk(0x100, ted_fixtures.chunk(
+            0x04, ted_fixtures.chunk(0x06, env_record_body(
+                mini(0x11, struct.pack("<f", 1000.0))))
+            + ted_fixtures.chunk(0x05, b""))))
+
+    with pytest.raises(FieldAbsent):
+        apply_edits(before, [
+            SetField("env.fog_start", {"env": 0}, 777.0)], kind="land")

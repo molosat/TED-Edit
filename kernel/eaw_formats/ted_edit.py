@@ -381,9 +381,79 @@ def _apply_value_transform(spec, value):
     raise FieldReadOnly(f"unknown concomitant value_transform: {spec!r}")
 
 
+def _raw_offset_concomitant_write(view, row, op, primary, declaration):
+    """Plan a fixed-length write at a byte offset inside a RawBody chunk.
+
+    Used for editor-maintained mirrors that live inside an opaque blob
+    rather than a mini (the c:100/c:2 fog record). The write is always
+    length-preserving, so it never cascades ancestor sizes. An optional
+    ``guard_prefix`` pins the bytes immediately before the offset (the
+    blob's TLV tag+length cell) so a layout-drifted blob refuses cleanly.
+    """
+    try:
+        path = tuple(declaration["path"])
+        byte_offset = declaration["byte_offset"]
+        byte_length = declaration["byte_length"]
+    except (KeyError, TypeError) as exc:
+        raise FieldReadOnly(
+            f"cannot set {row.name!r}: malformed raw-offset concomitant "
+            f"declaration") from exc
+    placement = replace(primary.placement, path=path)
+    if view._placement_is_degraded(placement):
+        raise DegradedRegion(
+            f"cannot set {row.name!r}: concomitant lies in a degraded region")
+    occurrences = view._chunk_occurrences(placement)
+    if not occurrences:
+        raise FieldAbsent(
+            f"cannot set {row.name!r}: concomitant blob chunk is absent")
+    if len(occurrences) > 1:
+        raise DuplicateTarget(
+            f"cannot set {row.name!r}: concomitant blob chunk is duplicated")
+    node = occurrences[0]["node"]
+    payload = node.body.payload
+    if byte_offset + byte_length > len(payload):
+        raise CodecMismatch(
+            f"cannot set {row.name!r}: concomitant blob is shorter than the "
+            f"declared offset window")
+    guard = declaration.get("guard_prefix")
+    if guard is not None:
+        expected = bytes(guard)
+        actual = payload[byte_offset - len(expected):byte_offset]
+        if actual != expected:
+            raise CodecMismatch(
+                f"cannot set {row.name!r}: concomitant blob layout mismatch "
+                f"(guard {expected.hex()} != {actual.hex()})")
+    current = payload[byte_offset:byte_offset + byte_length]
+    try:
+        if not row.codec.is_unset(current):
+            row.codec.decode(current)
+    except ted_fields.CodecInvalid as exc:
+        raise CodecMismatch(
+            f"cannot set {row.name!r}: concomitant blob bytes fail codec "
+            f"{row.codec_name!r}: {exc}") from exc
+    new_payload = _encoded_payload(row, op.value)
+    if len(new_payload) != byte_length:
+        raise CodecMismatch(
+            f"cannot set {row.name!r}: encoded value length "
+            f"{len(new_payload)} != declared window {byte_length}")
+    return PlannedWrite(
+        ResolvedWrite(placement, {
+            "path": occurrences[0]["path"],
+            "raw_offset": byte_offset,
+            "raw_length": byte_length,
+            "payload": current,
+        }),
+        new_payload,
+    )
+
+
 def _concomitant_writes(view, row, op, primary):
     writes = []
     for declaration in row.concomitants:
+        if declaration.get("encoding") == "raw-offset":
+            writes.append(_raw_offset_concomitant_write(
+                view, row, op, primary, declaration))
+            continue
         if declaration.get("encoding") != "decoded":
             raise FieldReadOnly(
                 f"cannot set {row.name!r}: concomitant encoding is not decoded")
@@ -425,6 +495,14 @@ def _concomitant_writes(view, row, op, primary):
 
 
 def _owned_span(ted, planned_write):
+    occurrence = planned_write.resolved.occurrence
+    if "raw_offset" in occurrence:
+        node, _, _ = _locate_occurrence(ted, occurrence["path"])
+        if not isinstance(node, ChunkNode) or not isinstance(node.body, RawBody):
+            raise ScriptConflict(
+                "planned raw-offset write does not resolve to a raw chunk")
+        start = node.src_span.offset + 8 + occurrence["raw_offset"]
+        return (start, start + occurrence["raw_length"])
     node, _, _ = _locate_occurrence(
         ted, planned_write.resolved.occurrence["path"])
     if not isinstance(node, MiniNode):
@@ -606,6 +684,15 @@ def _derive_script_and_after(
         for write in planned.writes:
             node, ancestors, _ = _locate_occurrence(
                 ted, write.resolved.occurrence["path"])
+            if "raw_offset" in write.resolved.occurrence:
+                if (not isinstance(node, ChunkNode)
+                        or not isinstance(node.body, RawBody)):
+                    raise ScriptConflict(
+                        "planned raw-offset write does not resolve to a "
+                        "raw chunk")
+                # length-preserving: no ancestor size words to rewrite
+                payload_targets.append((write, node, ()))
+                continue
             if not isinstance(node, MiniNode):
                 raise ScriptConflict(
                     "planned payload write does not resolve to a mini")
@@ -633,6 +720,16 @@ def _derive_script_and_after(
             continue
 
         for write, node, ancestors in item[1]:
+            occurrence = write.resolved.occurrence
+            if "raw_offset" in occurrence:
+                off = occurrence["raw_offset"]
+                ln = occurrence["raw_length"]
+                payload = node.body.payload
+                node.body.payload = (
+                    payload[:off] + write.new_payload + payload[off + ln:])
+                start = node.src_span.offset + 8 + off
+                script.append(Replace(start, start + ln, write.new_payload))
+                continue
             node.payload = write.new_payload
             script.append(Replace(
                 node.src_span.offset + 1,
@@ -748,8 +845,21 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
             if isinstance(planned.op, DeleteObject):
                 continue
             for write in planned.writes:
-                node, _, _ = _locate_occurrence(
-                    after_ted, write.resolved.occurrence["path"])
+                occurrence = write.resolved.occurrence
+                node, _, _ = _locate_occurrence(after_ted, occurrence["path"])
+                if "raw_offset" in occurrence:
+                    if (not isinstance(node, ChunkNode)
+                            or not isinstance(node.body, RawBody)):
+                        raise ScriptConflict(
+                            "planned raw-offset read-back does not resolve "
+                            "to a raw chunk")
+                    off = occurrence["raw_offset"]
+                    ln = occurrence["raw_length"]
+                    if node.body.payload[off:off + ln] != write.new_payload:
+                        raise PostconditionFailed(
+                            f"read-back raw-offset bytes differ for "
+                            f"{occurrence['path']!r}@{off}")
+                    continue
                 if not isinstance(node, MiniNode):
                     raise ScriptConflict(
                         "planned read-back payload does not resolve to a mini")

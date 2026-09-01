@@ -93,11 +93,24 @@ def env_body(*records: bytes, global_37: bytes = b"\x00" * 37,
             + chunk(0x02, global_37) + chunk(0x08, const_12))
 
 
-def wrapped_env_map(*records: bytes) -> bytes:
+def fog_blob(color=(0.9, 0.58, 0.29), enabled=1, start=1000.0, end=5000.0,
+             enabled_tag=0x01, start_tag=0x02, end_tag=0x03) -> bytes:
+    """The 37-byte 0x100/0x02 fog record: [u32 0][u32 29] then TLV fields
+    tag0=color vec3, tag1=enabled u8, tag2=start f32, tag3=end f32 —
+    the corpus-universal shape (381/381 maps, 2026-09-01 census). Tag
+    overrides let tests model a layout-drifted blob."""
+    body = (bytes((0x00, 0x0C)) + struct.pack("<3f", *color)
+            + bytes((enabled_tag, 0x01, enabled))
+            + bytes((start_tag, 0x04)) + struct.pack("<f", start)
+            + bytes((end_tag, 0x04)) + struct.pack("<f", end))
+    return struct.pack("<II", 0, len(body)) + body
+
+
+def wrapped_env_map(*records: bytes, global_37: bytes = b"\x00" * 37) -> bytes:
     """A 0x01-wrapped map holding one 0x100 environment chunk."""
     if not records:
         records = (env_record_body(mini(0x19, b"DAY_BLUE_SKY\x00")),)
-    return chunk(0x01, chunk(0x100, env_body(*records)))
+    return chunk(0x01, chunk(0x100, env_body(*records, global_37=global_37)))
 
 
 def properties_chunk(*minis_: bytes) -> bytes:

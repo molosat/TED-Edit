@@ -581,23 +581,46 @@ for _name, _mini, _hid in (
         (_fixing,), "land", "read-write", (), "cited", (_ENV_ANGLES,),
     )
 
-_fixing = _fx("editor-value-correlation", "PR#54-panel")
-REGISTRY["env.fog_enabled"] = _field(
-    "env.fog_enabled", (_env_placement(_fixing, False),), 0x10,
-    u8, "u8", {"values": (0, 1)}, 1, (),
-    "229 records / 101 land maps: 213 on / 16 off",
-    (_fixing,), "land", "read-only", (), "cited",
-    ("chunks:| `0x10` u8 | Fog Enabled (213 on / 16 off) | cited |",),
-)
+# Fog fields (h-series drives writemap-h11/h12/h13, promoted 2026-09-01):
+# each editor fog control writes the env mini AND the c:1/c:100/c:2 blob in
+# lockstep (exactly 2 sites per isolated drive). The blob decoded as the
+# canonical fog TLV — [u32 0][u32 29] then tag0=color vec3, tag1=enabled u8,
+# tag2=start f32, tag3=end f32 — with the SAME 37-byte shape in 381/381
+# corpus maps (2026-09-01 census), so the value cells sit at fixed byte
+# offsets (24/27/33) guarded by their tag+length prefixes. A CLI fog write
+# dual-writes mini + blob cell (raw-offset concomitant), repairing the
+# one-way drift 74 vanilla maps carry (blob stale vs env; never the reverse).
+_FOG_BLOB_PATH = (("c", 0x1), ("c", 0x100), ("c", 0x2))
 
-for _name, _mini in (("env.fog_start", 0x11), ("env.fog_end", 0x12)):
-    _fixing = _fx("editor-value-correlation", "PR#53-correlation")
+for _name, _mini, _codec, _codec_name, _constraints, _len, _off, _guard, \
+        _hid, _dist, _ev in (
+    ("env.fog_enabled", 0x10, u8, "u8", {"values": (0, 1)}, 1,
+     24, (0x01, 0x01), "writemap-h11",
+     "229 records / 101 land maps: 213 on / 16 off; isolated h-series "
+     "toggle (ctrl 1098) -> env mini + blob tag1 in lockstep",
+     "chunks:| `0x10` u8 | Fog Enabled (213 on / 16 off)"),
+    ("env.fog_start", 0x11, f32, "f32", _FINITE, 4,
+     27, (0x02, 0x04), "writemap-h12",
+     "229 records / 101 land maps; fog start <= end in 229/229; isolated "
+     "h-series spin (ctrl 1017) -> env mini + blob tag2 in lockstep",
+     "chunks:| `0x11`/`0x12` f32 | Fog Start / Fog End"),
+    ("env.fog_end", 0x12, f32, "f32", _FINITE, 4,
+     33, (0x03, 0x04), "writemap-h13",
+     "229 records / 101 land maps; fog start <= end in 229/229; isolated "
+     "h-series spin (ctrl 1018) -> env mini + blob tag3 in lockstep",
+     "chunks:| `0x11`/`0x12` f32 | Fog Start / Fog End"),
+):
+    _fixing = _fx("editor-control-cycle", _hid)
     REGISTRY[_name] = _field(
-        _name, (_env_placement(_fixing, False),), _mini,
-        f32, "f32", _FINITE, 4, (),
-        "229 records / 101 land maps; fog start <= end in 229/229",
-        (_fixing,), "land", "read-only", (), "cited",
-        ("chunks:| `0x11`/`0x12` f32 | Fog Start / Fog End",),
+        _name, (_env_placement(_fixing, True),), _mini,
+        _codec, _codec_name, _constraints, _len, (),
+        _dist, (_fixing,), "land", "read-write",
+        ({"path": _FOG_BLOB_PATH, "encoding": "raw-offset",
+          "byte_offset": _off, "byte_length": _len, "guard_prefix": _guard,
+          "note": "c:100/c:2 fog-record TLV value cell; the editor writes "
+                  "mini and blob in lockstep (h-series 2-site drives; "
+                  "381/381 corpus shape census 2026-09-01)"},),
+        "cited", (_ev,),
     )
 
 _fixing = _fx("editor-control-cycle", "PR#58-combo-1103")
