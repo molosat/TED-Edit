@@ -127,6 +127,42 @@ def test_camera_distance_write_updates_byte_duplicate_mini_0x04():
     assert after.count(_f32(460.0)) == 0
 
 
+def test_o_series_water_panel_writes_apply():
+    """o-series 2026-08-31: the Water panel promoted render mode (u32_enum
+    by NAME, index == stored value), both water colors (vec3 RGB/255), the
+    High/Low LOD texture names (formerly the duplicate water_texture_0/1
+    rows), the lava-gated third texture slot, and the env-side sky color
+    (formerly env.unknown_0x15)."""
+    props = chunk(0x00, mini(0x16, struct.pack("<I", 1))
+                  + mini(0x1A, _vec3((1.0, 1.0, 1.0)))
+                  + mini(0x1B, _vec3((1.0, 1.0, 1.0)))
+                  + mini(0x1D, b"W_WaterBump00.tga\x00")
+                  + mini(0x1E, b"W_WaterBump00.tga\x00")
+                  + mini(0x1F, b"\x00"))
+    before = chunk(0x01, chunk(0x101, props))
+    after, results = apply_edits(
+        before,
+        [SetField("terrain.water_render_mode", None, "Lava"),
+         SetField("terrain.water_color_1", None, (0.2, 0.4, 0.6)),
+         SetField("terrain.water_color_2", None, (0.1, 0.3, 0.5)),
+         SetField("terrain.water_bump_high", None, "w_waterbump01"),
+         SetField("terrain.water_bump_low", None, "w_waterbump02"),
+         SetField("terrain.water_texture_2", None, "w_lava00_bc")],
+        kind="land")
+    assert [r.status for r in results] == ["applied"] * 6
+    assert _value(after, "terrain.water_render_mode") == "Lava"
+    assert _value(after, "terrain.water_color_1") == \
+        pytest.approx((0.2, 0.4, 0.6))
+    assert _value(after, "terrain.water_color_2") == \
+        pytest.approx((0.1, 0.3, 0.5))
+    assert _value(after, "terrain.water_bump_high") == "w_waterbump01"
+    assert _value(after, "terrain.water_bump_low") == "w_waterbump02"
+    assert _value(after, "terrain.water_texture_2") == "w_lava00_bc"
+    with pytest.raises(ConstraintViolation):
+        apply_edits(before, [SetField("terrain.water_render_mode", None,
+                                      "Swamp")], kind="land")
+
+
 def test_water_scalar_and_edge_fade_depth_writes_apply():
     # edge_fade_depth joined the read-write set 2026-08-31 (writemap g4:
     # direct isolated Water-panel mutation 10->15 on m:21).

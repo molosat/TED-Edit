@@ -87,7 +87,7 @@ def test_get_unknown_precedence_over_valid_when_placement_degraded():
 
     assert [d.path for d in ted.degradations] == [
         (("c", 0x01), ("c", 0x101), ("c", 0x00))]
-    assert MapView(ted).get("terrain.water_texture_0").state == "unknown"
+    assert MapView(ted).get("terrain.water_bump_high").state == "unknown"
 
 
 def test_get_ambiguous_duplicate_target_two_matching_minis():
@@ -178,8 +178,8 @@ def test_space_only_terrain_strings_are_absent():
     reads = _view(space_only).terrain_strings()
 
     assert set(reads) == {
-        "terrain.water_texture_0",
-        "terrain.water_texture_1",
+        "terrain.water_bump_high",
+        "terrain.water_bump_low",
         "terrain.water_texture_2",
     }
     assert all(read.state == "absent" for read in reads.values())

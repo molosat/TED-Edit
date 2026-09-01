@@ -814,10 +814,26 @@ REGISTRY["env.cloud_texture"] = _field(
 )
 
 
+# The Water panel's Sky Color swatch (1160) writes env m:0x15 — the o-series
+# isolated drive settled the long-standing env.unknown_0x15 as the water sky
+# color ((70,80,90) -> vec3 RGB/255, single site, no couplings; corpus
+# 188/188 present, all components in [0, 1], vanilla default (0.3, 0.3, 0.7)).
+_fixing = _fx("editor-control-cycle", "writemap-o5")
+REGISTRY["env.water_sky_color"] = _field(
+    "env.water_sky_color", (_env_placement(_fixing, True),), 0x15,
+    vec3_rgb255, "vec3_rgb255", _RGB, 12, (),
+    "188/188 land maps; 28 distinct colors, all in [0, 1]; isolated o-series "
+    "Water-panel swatch cycle (formerly env.unknown_0x15)",
+    (_fixing, _fx("corpus-survey", "env-0x100-101map")), "land", "read-write",
+    (), "cited", (_ENV_SCHEMA, _ENV_COLORS),
+)
+
+
 # Unknown/constant env minis remain visible in the report without exposing a
 # typed read. Their placements are grammar-proven, but semantics are not.
+# (env.unknown_0x15 left this list 2026-08-31: o-series identified it as
+# env.water_sky_color, promoted above.)
 for _name, _mini, _distribution in (
-    ("env.unknown_0x15", 0x15, "229 records / 101 land maps; semantics unknown"),
     ("env.unknown_0x21", 0x21, "229 records / 101 land maps: 0 in vanilla survey"),
     ("env.const_0x1b", 0x1B, "229 records / 101 land maps: constant 1.0"),
     ("env.const_0x1c", 0x1C, "229 records / 101 land maps: constant 1.0"),
@@ -825,7 +841,7 @@ for _name, _mini, _distribution in (
     _fixing = _fx("corpus-survey", "env-0x100-101map")
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, False),), _mini,
-        raw, "raw", _RAW, 4 if _mini in (0x21, 0x1B, 0x1C) else 12, (),
+        raw, "raw", _RAW, 4, (),
         _distribution, (_fixing,), "land", "unexposed", (),
         "working-theory", (_ENV_NUMERIC,),
     )
@@ -845,49 +861,13 @@ REGISTRY["map.name"] = _field(
 )
 
 
-for _slot, _mini, _attempt, _site_terminal, _journal_hash in (
-    (0, 29, "E09a-attempt-001",
-     "m:21:0",
-     "ca47103ab9c78c7391775d8a87a18b8c4056392d4a3ea2f5e08d2ae72d143d4a"),
-    (1, 30, "E09b-attempt-001",
-     "m:23:0",
-     "f0363ce299666d95cdef1e72f0058d21750ca3fd397c0468c430c7953ca5ae9b"),
-    (2, 31, "E09c-attempt-001",
-     "m:24:0",
-     "ad99bcde7f6fdc5e44ef89b8a6957e56a7b8838a4ffbd75cb8b63dfb8b58e001"),
-):
-    _name = f"terrain.water_texture_{_slot}"
-    _fixing = _fx("campaign-attempt", _attempt)
-    _read_fixing = _fx("corpus-survey", "ted.py-parsers")
-    REGISTRY[_name] = _field(
-        _name,
-        (
-            PlacementSpec(_TPROPS_WRAPPED, False, _WRAPPED_TERRAIN_GRAMMAR,
-                          "cited"),
-        ),
-        _mini, asciiz_or_unset, "asciiz_or_unset",
-        {
-            **_ASCII_OR_UNSET,
-            "unset_sentinel_observation": (
-                "C01-attempt-013: mini 31 payload is one-byte 00 while minis 29/30 "
-                "are W_WaterBump00.tga; see the recorded test results 2026-08-26 "
-                "E09 real-pair re-diff invalidates water texture write evidence"
-            ),
-            "write_evidence_reassignment": (
-                f"E09 mutation {_attempt} landed at terrain-props float mini "
-                f"{int(_site_terminal.split(':')[1])} ({_site_terminal}), not texture-name "
-                f"mini {_mini}; real-pair re-diff 2026-08-26; texture-name write "
-                "evidence does not exist; see the recorded test results 2026-08-26 "
-                "E09 real-pair re-diff invalidates water texture write evidence"
-            ),
-        },
-        (1, 255), (),
-        "land-map terrain-props corpus; read interpretation from auditor parser; "
-        "no texture-name mutation evidence",
-        (_read_fixing, _fixing), "land", "read-only", (), "cited",
-        (f"chunks:| {_mini} | terrain-props", f"notes:{_journal_hash}",
-         "notes:mini 31 carries the one-byte unset sentinel"),
-    )
+# The E09-era terrain.water_texture_0/1 rows (minis 29/30) were duplicate
+# names for the same byte sites as terrain.water_bump_high/low — the o-series
+# Water-panel drive settled the semantics (High/Low LOD texture buttons
+# 1159/1033) and the duplicates were removed 2026-08-31; the third slot
+# (mini 31 = 0x1F) keeps its terrain.water_texture_2 name and is promoted in
+# the water loop below (its button 1034 enables only under Render Mode =
+# Lava, and vanilla payloads are lava base-color textures).
 
 
 _LAYER_SITE = "grammar:Layer-material writes land per-slot at"
@@ -1219,8 +1199,14 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
 
 # Terrain-props water rendering fields (Height + Water mode panels).
 # Sentinel-cycled f32 scalars are read-write (2026-08-29 write-promotion
-# pass); the value-matched depth and the un-mutated texture strings stay
-# read-only.
+# pass); the 2026-08-31 o-series Water-panel drive (toolbar mode 32831)
+# promoted the rest with isolated single-attribution cycles: render mode
+# (combo 1147, index == stored u32), the two water colors (swatches
+# 1158/1078, vec3 RGB/255), and the three texture buttons (1159 High LOD ->
+# 0x1D, 1033 Low LOD -> 0x1E, 1034 -> 0x1F, lava-gated). Only the cloud
+# texture stays read-only here (its write path is the env-side concomitant).
+_WATER_RENDER_MODE_TABLE = {0: "None", 1: "Water", 2: "Lava", 3: "Ice"}
+_WATER_RENDER_MODE_CODEC = u32_enum(_WATER_RENDER_MODE_TABLE)
 _WATER_SITE = "grammar:Water-parameter writes land at"
 for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
         _writable, _distribution in (
@@ -1247,10 +1233,39 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
      "tail-drive-panel", False,
      "106 land maps; W_Clouds00.tga on the probe substrate; Height/Water "
      "panel cloud texture"),
+    ("terrain.water_render_mode", 0x16, _WATER_RENDER_MODE_CODEC, "u32_enum",
+     {"values": _WATER_RENDER_MODE_TABLE}, 4, "writemap-o1", True,
+     "188/188 land maps: {None: 41, Water: 127, Lava: 11, Ice: 9}; isolated "
+     "o-series combo-1147 cycle (Water -> Lava -> Water), combo index == "
+     "stored value"),
+    ("terrain.water_color_1", 0x1A, vec3_rgb255, "vec3_rgb255", _RGB, 12,
+     "writemap-o3", True,
+     "188/188 land maps, 34 distinct colors (white 125); isolated o-series "
+     "swatch-1158 cycle (10,20,30) -> single site"),
+    ("terrain.water_color_2", 0x1B, vec3_rgb255, "vec3_rgb255", _RGB, 12,
+     "writemap-o4", True,
+     "188/188 land maps: constant white in every vanilla record; isolated "
+     "o-series swatch-1078 cycle (40,50,60) -> single site"),
     ("terrain.water_bump_high", 0x1D, asciiz, "asciiz", _ASCII, (2, 255),
-     "tail-drive-panel", False, "Water panel High LOD bump texture"),
+     "writemap-o6", True,
+     "188/188 land maps, 11 distinct names (W_WaterBump00.tga 152); "
+     "isolated o-series High-LOD picker cycle (button 1159) -> m:0x1D only; "
+     "replaces the removed duplicate terrain.water_texture_0 row"),
     ("terrain.water_bump_low", 0x1E, asciiz, "asciiz", _ASCII, (2, 255),
-     "tail-drive-panel", False, "Water panel Low LOD bump texture"),
+     "writemap-o7", True,
+     "188/188 land maps, 12 distinct names (fallback textures dominate); "
+     "isolated o-series Low-LOD picker cycle (button 1033) -> m:0x1E only; "
+     "replaces the removed duplicate terrain.water_texture_1 row"),
+    ("terrain.water_texture_2", 0x1F, asciiz_or_unset, "asciiz_or_unset",
+     {**_ASCII_OR_UNSET,
+      "enable_rule_observation": (
+          "button 1034 enables ONLY under Render Mode = Lava (o-series "
+          "probe: tex1/tex2 enabled under Water/Lava/Ice, all disabled "
+          "under None); vanilla payloads are lava base-color textures")},
+     (1, 255), "writemap-o8", True,
+     "188/188 land maps: empty sentinel on 171, lava base-color names "
+     "(w_lava00_bc) on the lava maps; isolated o-series lava-mode picker "
+     "cycle (button 1034) -> m:0x1F only"),
 ):
     _fixing = _fx("editor-control-cycle", _fx_id)
     REGISTRY[_name] = _field(

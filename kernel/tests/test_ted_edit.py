@@ -184,7 +184,7 @@ def test_resolve_write_degraded_precedes_all_later_resolution_and_read_only_gate
     with pytest.raises(DegradedRegion):
         resolve_write(
             view,
-            SetField("terrain.water_texture_0", None, "NEW.TGA"),
+            SetField("terrain.water_bump_high", None, "NEW.TGA"),
             "land",
         )
 
@@ -310,7 +310,7 @@ def test_resolve_write_returns_frozen_placement_and_occurrence_without_mutation(
             object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0)),
             object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 45.0))),
          "duplicate", "ambiguous", "duplicate-target"),
-        ("terrain.water_texture_0", None,
+        ("terrain.water_bump_high", None,
          chunk(0x01, chunk(0x101, chunk(0x00, b"\xff"))),
          "degraded", "unknown", None),
         ("env.fog_start", {"env": 0}, wrapped_env_map(env_record_body(
@@ -1160,6 +1160,24 @@ def test_n_series_fill_intensities_round_trip():
     view = MapView(parse(after), kind="land")
     assert view.get("env.fill1_intensity").value == pytest.approx(0.2)
     assert view.get("env.fill2_intensity").value == pytest.approx(0.9)
+
+
+def test_o_series_water_sky_color_round_trip():
+    """o-series 2026-08-31: the Water panel's Sky Color swatch (1160)
+    writes env m:0x15 — the long-unexposed env.unknown_0x15 is the water
+    sky color (vec3 RGB/255, isolated single site, no couplings)."""
+    before = wrapped_env_map(env_record_body(
+        mini(0x15, struct.pack("<fff", 0.3, 0.3, 0.7))))
+
+    after, results = apply_edits(before, [
+        SetField("env.water_sky_color", {"env": 0},
+                 (70 / 255, 80 / 255, 90 / 255)),
+    ], kind="land")
+
+    assert all(r.status == "applied" for r in results)
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.water_sky_color").value == pytest.approx(
+        (70 / 255, 80 / 255, 90 / 255))
 
 
 def _tprops_mini(data, mini_id):

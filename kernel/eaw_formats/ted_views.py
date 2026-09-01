@@ -655,8 +655,8 @@ class MapView:
 
     def terrain_strings(self) -> dict[str, FieldRead]:
         names = (
-            "terrain.water_texture_0",
-            "terrain.water_texture_1",
+            "terrain.water_bump_high",
+            "terrain.water_bump_low",
             "terrain.water_texture_2",
         )
         return {name: self.get(name) for name in names}
