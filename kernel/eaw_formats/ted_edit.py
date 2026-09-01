@@ -9,6 +9,7 @@ replacement.
 """
 from __future__ import annotations
 
+import math
 import os
 import struct
 import tempfile
@@ -447,11 +448,100 @@ def _raw_offset_concomitant_write(view, row, op, primary, declaration):
     )
 
 
+def _f32(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def _wind_vector_payload(values, current: bytes) -> bytes:
+    """tprops c:101/c:0/m:0x10 = speed2*(cos,sin)(radians(heading)), z=0.
+
+    Every arithmetic step rounds to f32, matching the live editor's saves
+    bit-exactly (i-series drives at heading 90deg/45deg; vanilla-era maps
+    carry <=3 ULP trig noise from the original toolchain). Heading is the
+    raw mini value in DEGREES; z is 0.0 in 188/188 corpus vectors and is
+    rewritten to 0.0.
+    """
+    if len(current) != 12:
+        raise CodecMismatch(
+            f"tprops wind-vector payload is {len(current)} bytes, expected "
+            f"a 12-byte vec3")
+    heading_deg, speed2 = (float(v) for v in values)
+    rad = _f32(_f32(heading_deg) * _f32(math.pi / 180.0))
+    x = _f32(_f32(speed2) * _f32(math.cos(rad)))
+    y = _f32(_f32(speed2) * _f32(math.sin(rad)))
+    return struct.pack("<fff", x, y, 0.0)
+
+
+# Derivation functions for "derived" concomitants: (source values, current
+# payload) -> new payload. Sources arrive in the declaration's order.
+_DERIVATIONS = {
+    "wind-vector": _wind_vector_payload,
+}
+
+
+def _derived_concomitant_write(view, row, op, primary, declaration):
+    """Plan a cross-field derived mini write (e.g. the tprops wind vector).
+
+    Unlike a decoded mirror, the concomitant payload is COMPUTED from
+    several source fields: the op's own new value plus the current map
+    values of its co-sources. The mini lives outside the primary's target
+    scope (terrain props, not the env record), so resolution ignores the
+    op target.
+    """
+    try:
+        path = tuple(declaration["path"])
+        mini_id = declaration["mini_id"]
+        derive = declaration["derive"]
+        sources = tuple(declaration["sources"])
+    except (KeyError, TypeError) as exc:
+        raise FieldReadOnly(
+            f"cannot set {row.name!r}: malformed derived concomitant "
+            f"declaration") from exc
+    try:
+        compute = _DERIVATIONS[derive]
+    except KeyError as exc:
+        raise FieldReadOnly(
+            f"cannot set {row.name!r}: unknown derivation {derive!r}") from exc
+
+    values = []
+    for source in sources:
+        if source == row.name:
+            values.append(op.value)
+            continue
+        read = view.get(source, target=op.target)
+        if read.state != "value":
+            raise FieldAbsent(
+                f"cannot set {row.name!r}: derivation source {source!r} "
+                f"is {read.state}")
+        values.append(read.value)
+
+    placement = replace(primary.placement, path=path)
+    if view._placement_is_degraded(placement):
+        raise DegradedRegion(
+            f"cannot set {row.name!r}: concomitant lies in a degraded region")
+    occurrences = view._placement_occurrences(placement, mini_id, None)
+    if not occurrences:
+        raise FieldAbsent(
+            f"cannot set {row.name!r}: concomitant mini {mini_id:#x} is absent")
+    if len(occurrences) > 1:
+        raise DuplicateTarget(
+            f"cannot set {row.name!r}: concomitant mini {mini_id:#x} is duplicated")
+    occurrence = occurrences[0]
+    return PlannedWrite(
+        ResolvedWrite(placement, occurrence),
+        compute(values, occurrence["payload"]),
+    )
+
+
 def _concomitant_writes(view, row, op, primary):
     writes = []
     for declaration in row.concomitants:
         if declaration.get("encoding") == "raw-offset":
             writes.append(_raw_offset_concomitant_write(
+                view, row, op, primary, declaration))
+            continue
+        if declaration.get("encoding") == "derived":
+            writes.append(_derived_concomitant_write(
                 view, row, op, primary, declaration))
             continue
         if declaration.get("encoding") != "decoded":
@@ -470,8 +560,12 @@ def _concomitant_writes(view, row, op, primary):
         if view._placement_is_degraded(placement):
             raise DegradedRegion(
                 f"cannot set {row.name!r}: concomitant lies in a degraded region")
+        # A mirror outside the primary's target scope (e.g. terrain props
+        # for an env field) resolves without the op target: an {"env": N}
+        # filter would empty a non-env candidate list.
         occurrences = view._placement_occurrences(
-            placement, mini_id, op.target)
+            placement, mini_id,
+            None if declaration.get("ignore_target") else op.target)
         if not occurrences:
             raise FieldAbsent(
                 f"cannot set {row.name!r}: concomitant mini {mini_id:#x} is absent")
@@ -629,6 +723,24 @@ def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[SetFi
                    for start, end in spans):
                 raise ConflictingOps(
                     "an operation owns bytes inside a deleted record")
+
+    # Two SetField ops may not own overlapping byte spans. Distinct fields
+    # can collide through shared concomitants (wind_heading and wind_speed2
+    # both derive the tprops wind vector); refusing here keeps the plan
+    # deterministic instead of failing late at script derivation.
+    write_spans = sorted(
+        (span, index)
+        for index, item in enumerate(planned)
+        if not isinstance(item.op, DeleteObject)
+        for span in owned_by_op[index]
+    )
+    for (left, left_index), (right, right_index) in zip(
+            write_spans, write_spans[1:]):
+        if left_index != right_index and left[1] > right[0]:
+            raise ConflictingOps(
+                f"operations {planned[left_index].op.field_name!r} and "
+                f"{planned[right_index].op.field_name!r} own overlapping "
+                f"byte spans; apply them in separate edits")
 
     remaining = []
     satisfied = []

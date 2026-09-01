@@ -118,6 +118,34 @@ def properties_chunk(*minis_: bytes) -> bytes:
     return chunk(0x00, b"".join(minis_))
 
 
+def wind_env_map(*, heading=0.0, speed=2.0, size=500.0, speed2=30.0,
+                 vector=(30.0, 0.0, 0.0), mirror=500.0,
+                 tprops_minis: bytes | None = None,
+                 include_terrain: bool = True) -> bytes:
+    """A 0x01-wrapped map with a 0x100 env chunk carrying the four wind
+    minis (0x2B..0x2E) and a 0x101 terrain chunk whose props (0x00) carry
+    the tprops wind vector (m:0x10 vec3) and cloud-size mirror (m:0x0F) —
+    the i-series coupling shape. `tprops_minis` overrides the props body
+    verbatim (absence / wrong-length fixtures); `include_terrain=False`
+    drops the 0x101 chunk entirely."""
+    record = env_record_body(
+        mini(0x2B, struct.pack("<f", heading)),
+        mini(0x2C, struct.pack("<f", speed)),
+        mini(0x2D, struct.pack("<f", size)),
+        mini(0x2E, struct.pack("<f", speed2)),
+    )
+    body = chunk(0x100, env_body(record))
+    if include_terrain:
+        if tprops_minis is None:
+            tprops_minis = (mini(0x0F, struct.pack("<f", mirror))
+                            + mini(0x10, struct.pack("<3f", *vector))
+                            + mini(29, b"WATER0.TGA\x00"))
+        layer = chunk(LAYER_ID, mini(12, b"GRASS.TGA\x00")
+                      + mini(19, b"GRASSN.TGA\x00"))
+        body += chunk(0x101, chunk(0x00, tprops_minis) + chunk(0x02, layer))
+    return chunk(0x01, body)
+
+
 def _f32x3(v):
     return struct.pack("<3f", *v)
 

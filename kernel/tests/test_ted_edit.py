@@ -55,6 +55,7 @@ from ted_fixtures import (
     object_map,
     object_record,
     properties_chunk,
+    wind_env_map,
     wrapped_env_map,
     wrapped_map,
 )
@@ -135,14 +136,14 @@ def test_delete_gate_mechanism_still_refuses_when_unverified(monkeypatch):
 
 
 def test_resolve_write_refuses_read_only_field_without_mutation():
-    # env.wind_heading has no mutation-kind fixing (tprops coupling), so it
-    # stays read-only and any write refuses.
+    # env.fill1_intensity has no mutation-kind fixing (editor-derived, no
+    # isolated site), so it stays read-only and any write refuses.
     data = wrapped_env_map(
-        env_record_body(mini(0x2B, struct.pack("<f", 80.0))))
+        env_record_body(mini(0x06, struct.pack("<f", 0.5))))
 
     _assert_refusal(
         data,
-        SetField("env.wind_heading", {"env": 0}, 90.0),
+        SetField("env.fill1_intensity", {"env": 0}, 0.9),
         "land",
         FieldReadOnly,
     )
@@ -1056,17 +1057,17 @@ def test_idempotent_reapply_reports_satisfied_and_preserves_bytes(tmp_path):
 
 
 def test_refused_apply_file_never_writes_target_or_backup(tmp_path):
-    # env.wind_heading stays read-only (tprops wind-vector coupling), so the
-    # apply must refuse without touching disk.
+    # env.fill1_intensity stays read-only (editor-derived), so the apply
+    # must refuse without touching disk.
     original = wrapped_env_map(env_record_body(
-        mini(0x2B, struct.pack("<f", 80.0))))
+        mini(0x06, struct.pack("<f", 0.5))))
     path = tmp_path / "map.ted"
     path.write_bytes(original)
 
     with pytest.raises(FieldReadOnly):
         apply_file(
             path,
-            [SetField("env.wind_heading", {"env": 0}, 90.0)],
+            [SetField("env.fill1_intensity", {"env": 0}, 0.9)],
             kind="land",
             backup=True,
             _utcnow=lambda: "20260826T120000Z",
@@ -1139,16 +1140,147 @@ def test_h_series_scene_scalars_round_trip():
     assert view.get("env.weather_cutoff").value == pytest.approx(0.4)
 
 
-def test_coupled_wind_field_write_refuses():
-    """wind_heading stays read-only (couples to the tprops wind vector), so
-    the CLI must refuse to write it."""
-    before = wrapped_env_map(env_record_body(
-        mini(0x2B, struct.pack("<f", 0.0))))
+def _tprops_mini(data, mini_id):
+    node = parse(data).find_all((("c", 0x01), ("c", 0x101), ("c", 0x00)))[0]
+    for m in node.body.minis:
+        if m.mini_id == mini_id:
+            return m.payload
+    return None
 
-    with pytest.raises(FieldReadOnly):
+
+# Live-editor wind vectors from the i-series drives (pc_drive_i):
+# the editor computes speed2*(cos,sin)(radians(heading)) with every step
+# rounded to f32, and these captured payloads are its bit-exact output.
+_VEC_H90_S30 = struct.pack("<fff", -1.3113416343912832e-06, 30.0, 0.0)
+_VEC_H90_S12 = struct.pack("<fff", -5.245366310191457e-07, 12.0, 0.0)
+
+
+def test_wind_speed_write_is_isolated():
+    """wind_speed (0x2C) is a single-site write: the tprops vector and the
+    cloud-size mirror stay byte-identical (i-series isolation drive)."""
+    before = wind_env_map()
+
+    after, results = apply_edits(before, [
+        SetField("env.wind_speed", {"env": 0}, 7.5),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.wind_speed").value == pytest.approx(7.5)
+    assert _tprops_mini(after, 0x10) == _tprops_mini(before, 0x10)
+    assert _tprops_mini(after, 0x0F) == _tprops_mini(before, 0x0F)
+
+
+def test_wind_heading_write_derives_the_tprops_vector():
+    """A heading write dual-writes the env mini and the tprops m:0x10 vector
+    computed from the NEW heading and the CURRENT speed2 — bit-exact against
+    the live editor's save at heading 90 / speed2 30."""
+    before = wind_env_map(heading=0.0, speed2=30.0, vector=(30.0, 0.0, 0.0))
+
+    after, results = apply_edits(before, [
+        SetField("env.wind_heading", {"env": 0}, 90.0),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.wind_heading").value == pytest.approx(90.0)
+    assert _tprops_mini(after, 0x10) == _VEC_H90_S30
+
+
+def test_wind_speed2_write_derives_with_current_heading():
+    """A speed2 (Cloud Speed) write recomputes the vector from the CURRENT
+    heading — bit-exact against the live editor at heading 90 / speed2 12."""
+    before = wind_env_map(heading=90.0, speed2=30.0,
+                          vector=struct.unpack("<fff", _VEC_H90_S30))
+
+    after, results = apply_edits(before, [
+        SetField("env.wind_speed2", {"env": 0}, 12.0),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.wind_speed2").value == pytest.approx(12.0)
+    assert _tprops_mini(after, 0x10) == _VEC_H90_S12
+
+
+def test_wind_size_write_mirrors_into_tprops():
+    """wind_size (Cloud Size) dual-writes a same-value mirror at tprops
+    m:0xF (byte-identical i-series dual site; 172/172 corpus lockstep)."""
+    before = wind_env_map(size=500.0, mirror=500.0)
+
+    after, results = apply_edits(before, [
+        SetField("env.wind_size", {"env": 0}, 150.0),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.wind_size").value == pytest.approx(150.0)
+    assert _tprops_mini(after, 0x0F) == struct.pack("<f", 150.0)
+
+
+def test_wind_write_repairs_stale_vector():
+    """Re-asserting the stored heading still repairs a drifted tprops vector
+    (the plan is unsatisfied while any owned payload differs)."""
+    before = wind_env_map(heading=0.0, speed2=30.0, vector=(999.0, 0.0, 0.0))
+
+    after, results = apply_edits(before, [
+        SetField("env.wind_heading", {"env": 0}, 0.0),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    assert _tprops_mini(after, 0x10) == struct.pack("<fff", 30.0, 0.0, 0.0)
+
+
+def test_wind_heading_and_speed2_conflict_in_one_edit():
+    """heading and speed2 both derive the same tprops vector span; one edit
+    set carrying both refuses deterministically."""
+    before = wind_env_map()
+
+    with pytest.raises(ConflictingOps, match="overlapping"):
         apply_edits(before, [
-            SetField("env.wind_heading", {"env": 0}, 137.0),
+            SetField("env.wind_heading", {"env": 0}, 90.0),
+            SetField("env.wind_speed2", {"env": 0}, 12.0),
         ], kind="land")
+
+
+def test_wind_write_refuses_when_tprops_absent():
+    before = wind_env_map(include_terrain=False)
+
+    with pytest.raises(FieldAbsent):
+        apply_edits(before, [
+            SetField("env.wind_heading", {"env": 0}, 90.0)], kind="land")
+
+
+def test_wind_write_refuses_on_bad_vector_length():
+    before = wind_env_map(tprops_minis=(
+        mini(0x0F, struct.pack("<f", 500.0))
+        + mini(0x10, struct.pack("<ff", 30.0, 0.0))))  # 8 bytes, not vec3
+
+    with pytest.raises(CodecMismatch):
+        apply_edits(before, [
+            SetField("env.wind_heading", {"env": 0}, 90.0)], kind="land")
+
+
+def test_wind_size_write_refuses_when_mirror_absent():
+    before = wind_env_map(tprops_minis=(
+        mini(0x10, struct.pack("<fff", 30.0, 0.0, 0.0))))  # no m:0xF
+
+    with pytest.raises(FieldAbsent):
+        apply_edits(before, [
+            SetField("env.wind_size", {"env": 0}, 150.0)], kind="land")
+
+
+def test_wind_heading_write_refuses_when_speed2_source_absent():
+    record = env_record_body(
+        mini(0x2B, struct.pack("<f", 0.0)))  # heading only, no speed2
+    before = chunk(0x01, chunk(0x100, ted_fixtures.env_body(record))
+                   + chunk(0x101, chunk(0x00,
+                       mini(0x0F, struct.pack("<f", 500.0))
+                       + mini(0x10, struct.pack("<fff", 30.0, 0.0, 0.0)))))
+
+    with pytest.raises(FieldAbsent):
+        apply_edits(before, [
+            SetField("env.wind_heading", {"env": 0}, 90.0)], kind="land")
 
 
 def _fog_map(blob=None, enabled=1, start=1000.0, end=5000.0):

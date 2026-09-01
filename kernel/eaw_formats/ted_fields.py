@@ -681,36 +681,74 @@ for _name, _mini in (
 
 # Bloom/cutoff scalars earned clean h-series landings (writemap h8-h10;
 # bloom_strength/weather_cutoff editor-clamp to 1.0, bloom_size to [0,1]).
-# The wind/cloud spins stay read-only: they COUPLE to the terrain-props
-# c:101/c:0/m:0x10 wind vector = wind_speed*(cos,sin)(heading) — confirmed in
-# the h-series at 137deg (-21.94, 20.46) and 200deg (-28.19, -10.26) — a
-# value-transforming concomitant the same-value writer cannot express.
-for _name, _mini, _writable, _hid, _note in (
-    ("env.bloom_strength", 0x23, True, "writemap-h8",
+for _name, _mini, _hid, _note in (
+    ("env.bloom_strength", 0x23, "writemap-h8",
      "isolated h-series Bloom Strength cycle -> single site m:23:0 "
      "(editor-clamped to 1.0)"),
-    ("env.bloom_size", 0x28, True, "writemap-h9",
+    ("env.bloom_size", 0x28, "writemap-h9",
      "isolated h-series Bloom Size cycle -> single site m:28:0 (clamped [0,1])"),
-    ("env.weather_cutoff", 0x24, True, "writemap-h10",
+    ("env.weather_cutoff", 0x24, "writemap-h10",
      "isolated h-series Cutoff cycle -> single site m:24:0 (clamped to 1.0)"),
-    ("env.wind_heading", 0x2B, False, "PR#56-ocr",
-     "couples to tprops wind vector c:101/c:0/m:0x10 (h-series)"),
-    ("env.wind_speed", 0x2C, False, "PR#56-ocr",
-     "wind-vector magnitude; couples to tprops c:101/c:0/m:0x10"),
-    ("env.wind_size", 0x2D, False, "PR#56-ocr",
-     "cloud-vector field; couples like the wind pair"),
-    ("env.wind_speed2", 0x2E, False, "PR#56-ocr",
-     "cloud-vector field; couples like the wind pair"),
 ):
-    _fixing = _fx(
-        "editor-control-cycle" if _writable else "editor-value-correlation",
-        _hid)
+    _fixing = _fx("editor-control-cycle", _hid)
     REGISTRY[_name] = _field(
-        _name, (_env_placement(_fixing, _writable),), _mini,
+        _name, (_env_placement(_fixing, True),), _mini,
         f32, "f32", _FINITE, 4, (),
         "229 records / 101 land maps; " + _note,
-        (_fixing,), "land", "read-write" if _writable else "read-only",
+        (_fixing,), "land", "read-write",
         (), "cited", (_ENV_NUMERIC,),
+    )
+
+# Wind/cloud spins (i-series drives writemap-i1..i4, promoted 2026-08-31).
+# Per-control isolation (pc_drive_i):
+#   heading (0x2B, stored in DEGREES, unlike the radian sun/fill angles) and
+#   speed2 (0x2E, the Cloud Speed spin) each dual-write the tprops
+#   c:1/c:101/c:0/m:0x10 wind vector = speed2*(cos,sin)(radians(heading)),
+#   z=0, every arithmetic step rounded to f32 — bit-exact against live
+#   editor saves at 90deg and 45deg; 26 vanilla nonzero-heading maps carry
+#   <=3 ULP trig noise from the original toolchain. Magnitude tracks speed2,
+#   NOT wind_speed (corrected attribution: 0/172 corpus magnitude matches
+#   for wind_speed; the h-series 137deg/200deg vectors had magnitude 30 =
+#   speed2 while wind_speed was 2.0).
+#   wind_size (0x2D, Cloud Size; editor UI clamps below 100) dual-writes a
+#   same-value mirror at tprops m:0xF (172/172 corpus lockstep).
+#   wind_speed (0x2C) is an isolated single-site write.
+_TPROPS_PATH = (("c", 0x1), ("c", 0x101), ("c", 0x0))
+_WIND_VECTOR_CONCOMITANT = {
+    "path": _TPROPS_PATH, "mini_id": 0x10, "encoding": "derived",
+    "derive": "wind-vector",
+    "sources": ("env.wind_heading", "env.wind_speed2"),
+    "note": "tprops wind vector; the editor recomputes it from heading + "
+            "speed2 on every wind-control edit (i-series 2-site drives, "
+            "pc_drive_i; f32-chain arithmetic bit-exact live)"}
+
+for _name, _mini, _hid, _dist, _conc in (
+    ("env.wind_heading", 0x2B, "writemap-i1",
+     "229 records / 101 land maps; stored in degrees (raw 90.0 after typing "
+     "90); isolated i-series spin -> env mini + tprops m:0x10 vector",
+     (_WIND_VECTOR_CONCOMITANT,)),
+    ("env.wind_speed", 0x2C, "writemap-i2",
+     "229 records / 101 land maps; isolated i-series spin -> single site "
+     "(does NOT feed the tprops wind vector: 0/172 corpus magnitude matches)",
+     ()),
+    ("env.wind_size", 0x2D, "writemap-i3",
+     "229 records / 101 land maps; editor UI clamps below 100; isolated "
+     "i-series spin -> env mini + byte-identical tprops m:0xF mirror",
+     ({"path": _TPROPS_PATH, "mini_id": 0x0F, "encoding": "decoded",
+       "ignore_target": True,
+       "note": "same-value cloud-size mirror in terrain props (i-series "
+               "byte-identical dual site; 172/172 corpus lockstep)"},)),
+    ("env.wind_speed2", 0x2E, "writemap-i4",
+     "229 records / 101 land maps; the Cloud Speed spin; isolated i-series "
+     "spin -> env mini + tprops m:0x10 vector (magnitude source)",
+     (_WIND_VECTOR_CONCOMITANT,)),
+):
+    _fixing = _fx("editor-control-cycle", _hid)
+    REGISTRY[_name] = _field(
+        _name, (_env_placement(_fixing, True),), _mini,
+        f32, "f32", _FINITE, 4, (),
+        _dist, (_fixing,), "land", "read-write",
+        _conc, "cited", (_ENV_NUMERIC,),
     )
 
 _fixing = _fx("corpus-survey", "env-0x100-101map")
