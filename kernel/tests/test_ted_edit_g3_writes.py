@@ -189,8 +189,9 @@ def test_t_series_space_camera_reads_and_writes_via_blob_window():
 
 
 def test_t_series_land_267_byte_c105_variant_refuses():
-    """The 16 EaW-era land planet maps carry a DIFFERENT 267-byte c:105;
-    the blob_length guard refuses it instead of writing blind."""
+    """The 16 EaW-era land planet maps carry a DIFFERENT 267-byte c:105
+    (the legacy cloud-layers record, decoded by the x-series); the
+    blob_length guard refuses it instead of writing blind."""
     before = _space_camera_map(payload=_c105_payload()[:267])
     read = MapView(parse(before), kind="space").get("camera.pitch")
     assert read.state == "ambiguous"

@@ -1558,8 +1558,9 @@ for _name, _mini, _distribution in (
 # defaults pitch 50 both kinds, distance 460 land / 1900 space; a
 # headless Reset Camera on a space map wrote exactly c:105 —
 # writemap-r1). c:105 cannot be a grammar mini route (16 EaW-era LAND
-# planet maps carry a different 267-byte c:105 that would degrade under
-# mini tiling), so the space placement is a per-placement blob window:
+# planet maps carry a different 267-byte c:105 — the legacy cloud-layers
+# record, decoded by the x-series — that would degrade under mini
+# tiling), so the space placement is a per-placement blob window:
 # each camera field's cell sits at a fixed offset in the 270-byte record,
 # guarded by its id+len header. Exactly one of c:10C / c:105 exists per
 # map, so multi-placement resolution stays unique; the 16 land 267-byte
