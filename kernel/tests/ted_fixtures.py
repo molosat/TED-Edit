@@ -117,11 +117,19 @@ def team_entry(objectid, *, key=0, vec=(0.0, 0.0)):
     return chunk(0x0B, body)
 
 
-def object_record(objectid, type_crc, position, rotation):
+def object_record(objectid, type_crc, position, rotation, rot_mirror=True):
+    """A 0x44C object record. ``rot_mirror`` models the editor's 0x12
+    rotation display mirror (byte-equal to 0x05 on every editor save):
+    True mirrors ``rotation``, a tuple sets an explicit (stale) value, and
+    None omits the mini entirely."""
     minis = (mini(0x00, struct.pack("<I", objectid))
              + mini(0x01, struct.pack("<I", type_crc))
              + mini(0x04, _f32x3(position))
              + mini(0x05, _f32x3(rotation)))
+    if rot_mirror is True:
+        minis += mini(0x12, _f32x3(rotation))
+    elif rot_mirror is not None:
+        minis += mini(0x12, _f32x3(rot_mirror))
     inner = chunk(0x4B0, minis)                        # mini body
     c459 = chunk(0x459, inner, container_bit=True)     # container
     c454 = chunk(0x454, mini(0x00, b"\x00" * 8) + mini(0x01, b"\x00" * 8))

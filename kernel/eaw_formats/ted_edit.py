@@ -30,8 +30,14 @@ from .ted_format import (
 from .ted_views import MapView, _resolve_single
 
 
-OBJECT_WRITES_VERIFIED = False  # flipped only after the attended editor-oracle
-OBJECT_DELETE_VERIFIED = False  # flipped only after the attended DELETE editor-oracle
+# Flipped 2026-09-01 after the attended editor-oracle:
+# kernel round-trips, fresh-process editor load+resave (0 degradations against
+# a 0-degradation baseline control, values preserved), delete's 0x2 coupling
+# verified dangling-free on the editor's canonical resave, and owner-attested
+# editor-rendered before/after captures of each op class. The rotate oracle
+# additionally surfaced and gated the 0x12 rotation display-mirror dual-write.
+OBJECT_WRITES_VERIFIED = True
+OBJECT_DELETE_VERIFIED = True
 
 
 class TedEditError(Exception):

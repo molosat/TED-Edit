@@ -121,7 +121,10 @@ def test_operation_types_are_frozen_value_objects():
         delete_op.objectid = 456
 
 
-def test_delete_refused_until_oracle():
+def test_delete_gate_mechanism_still_refuses_when_unverified(monkeypatch):
+    # The oracle passed 2026-09-01 (flags default True), but the gate stays
+    # the pattern for future op classes: an unverified flag must refuse.
+    monkeypatch.setattr(ted_edit, "OBJECT_DELETE_VERIFIED", False)
     before = object_map(
         object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0)),
         team_entries=(ted_fixtures.team_entry(1001),),
@@ -630,11 +633,68 @@ def test_move_object_relative_adds_delta(monkeypatch):
     assert ted_objects.objects_roster(parse(after))[0].position == (2.0, 3.0, 4.0)
 
 
-def test_rotate_object_absolute_sets_rotation(monkeypatch):
+def _record_mini_vec3(data, objectid, mini_id):
+    for rec in ted_objects._object_records(parse(data)):
+        minis = ted_objects._transform_minis(rec)
+        if minis is None or ted_objects._u32(minis, 0x00) != objectid:
+            continue
+        for m in minis:
+            if m.mini_id == mini_id:
+                return struct.unpack("<3f", m.payload)
+    return None
+
+
+def test_rotate_object_absolute_sets_rotation_and_display_mirror(monkeypatch):
+    # The editor renders rotation from the 0x12 mirror, not 0x05 (render A/B
+    # 2026-09-01), so a rotate write must update both minis together.
     monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", True)
     after, _ = apply_edits(
         _one(), [RotateObject(1001, to=(0.0, 0.0, 180.0))], kind="land")
     assert ted_objects.objects_roster(parse(after))[0].rotation == (0.0, 0.0, 180.0)
+    assert _record_mini_vec3(after, 1001, 0x12) == (0.0, 0.0, 180.0)
+
+
+def test_rotate_object_repairs_stale_display_mirror(monkeypatch):
+    # A record whose mirror already drifted from 0x05 gets both minis set to
+    # the target value (mixed display/roster state is never left behind).
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", True)
+    data = object_map(object_record(
+        1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0),
+        rot_mirror=(0.0, 0.0, 30.0)))
+    after, _ = apply_edits(
+        data, [RotateObject(1001, to=(0.0, 0.0, 180.0))], kind="land")
+    assert _record_mini_vec3(after, 1001, 0x05) == (0.0, 0.0, 180.0)
+    assert _record_mini_vec3(after, 1001, 0x12) == (0.0, 0.0, 180.0)
+
+
+def test_rotate_object_refuses_when_display_mirror_absent(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", True)
+    data = object_map(object_record(
+        1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0), rot_mirror=None))
+    with pytest.raises(FieldAbsent):
+        apply_edits(data, [RotateObject(1001, to=(0.0, 0.0, 180.0))], kind="land")
+
+
+def test_move_object_leaves_mini_0x15_alone(monkeypatch):
+    # m:0x15 is NOT a position mirror in evolved maps (baseline holds
+    # 0x15 != 0x04); display position follows 0x04 (render A/B 2026-09-01),
+    # so a move must not touch 0x15.
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", True)
+    minis = (mini(0x00, struct.pack("<I", 1001))
+             + mini(0x01, struct.pack("<I", 0xAA))
+             + mini(0x04, struct.pack("<3f", 1.0, 2.0, 3.0))
+             + mini(0x05, struct.pack("<3f", 0.0, 0.0, 90.0))
+             + mini(0x12, struct.pack("<3f", 0.0, 0.0, 90.0))
+             + mini(0x15, struct.pack("<3f", 111.0, 222.0, 333.0)))
+    rec = chunk(0x44C,
+                chunk(0x454, mini(0x00, b"\x00" * 8) + mini(0x01, b"\x00" * 8))
+                + chunk(0x459, chunk(0x4B0, minis), container_bit=True),
+                container_bit=True)
+    data = object_map(rec)
+    after, _ = apply_edits(
+        data, [MoveObject(1001, to=(7.0, 8.0, 9.0))], kind="land")
+    assert _record_mini_vec3(after, 1001, 0x04) == (7.0, 8.0, 9.0)
+    assert _record_mini_vec3(after, 1001, 0x15) == (111.0, 222.0, 333.0)
 
 
 def test_relative_move_requires_exactly_one_vector():
@@ -642,7 +702,8 @@ def test_relative_move_requires_exactly_one_vector():
         apply_edits(_one(), [MoveObject(1001)], kind="land")
 
 
-def test_object_write_refused_until_oracle():
+def test_object_write_gate_mechanism_still_refuses_when_unverified(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", False)
     with pytest.raises(ObjectWriteBlocked):
         apply_edits(
             _one(), [MoveObject(1001, to=(7.0, 8.0, 9.0))], kind="land")

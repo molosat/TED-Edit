@@ -900,26 +900,53 @@ for _name, _placement, _anchor_depth, _rel, _codec, _codec_name, \
     )
 
 
-for _name, _mini, _codec, _codec_name, _candidates, _evidence in (
-    ("object.position", 0x04, vec3_f32, "vec3_f32", (),
-     "chunks:exactly one pair, positionally:"),
-    ("object.rotation", 0x05, vec3_f32, "vec3_f32",
-     (("f32_radians", "E08c stores three float32 degrees 1:1"),),
-     "chunks:**Angle encoding: degrees, 1:1 — not radians.**"),
-):
-    REGISTRY[_name] = _field(
-        _name, (
-            PlacementSpec(
-                _OBJ_XFORM_PATH[0], True, _OBJ_GRAMMAR, "OBSERVED",
-                _fx("editor-oracle", "P2"), _OBJ_GRAMMAR,
-            ),
-        ), _mini, _codec, _codec_name,
-        {"components": 3, "finite": True, "unit": "degrees" if _mini == 0x05 else "world"},
-        12, _candidates,
-        "one E08c editor-save treatment; vanilla object framing inconclusive",
-        (_fx("editor-oracle", "P2"),), "land", "read-write-oracle", (), "OBSERVED",
-        (_evidence, _OBJ_GRAMMAR),
-    )
+# object.position: display position is m:0x04 (editor-render A/B 2026-09-01:
+# a CLI move of m:0x04 alone visibly relocated the model, 21.5k px). m:0x15 is
+# NOT a byte-mirror in evolved maps — baseline records hold m:0x15 != m:0x04
+# (e.g. obj 1508 delta (-135.8, +3.5, +21.4)); equality holds only at placement
+# time (g-series). Semantics of 0x15 unknown; a position write leaves it alone.
+REGISTRY["object.position"] = _field(
+    "object.position", (
+        PlacementSpec(
+            _OBJ_XFORM_PATH[0], True, _OBJ_GRAMMAR, "OBSERVED",
+            _fx("editor-oracle", "P2"), _OBJ_GRAMMAR,
+        ),
+    ), 0x04, vec3_f32, "vec3_f32",
+    {"components": 3, "finite": True, "unit": "world"},
+    12, (),
+    "one E08c editor-save treatment; vanilla object framing inconclusive; "
+    "editor renders position from m:0x04 (render A/B 2026-09-01); m:0x15 is "
+    "NOT a mirror in evolved maps (baseline holds 0x15 != 0x04)",
+    (_fx("editor-oracle", "P2"),), "land", "read-write-oracle", (), "OBSERVED",
+    ("chunks:exactly one pair, positionally:", _OBJ_GRAMMAR),
+)
+
+# object.rotation: the editor RENDERS rotation from the byte-mirror m:0x12,
+# not m:0x05 (editor-render A/B 2026-09-01: a CLI write of m:0x05 alone was
+# visually inert — 17 px noise — while every baseline record holds
+# 0x12 == 0x05 byte-equal). A rotation write must therefore dual-write the
+# mirror, or the editor displays the stale value while the roster reads the
+# new one (mixed state). Same-value concomitant, the camera.distance pattern.
+REGISTRY["object.rotation"] = _field(
+    "object.rotation", (
+        PlacementSpec(
+            _OBJ_XFORM_PATH[0], True, _OBJ_GRAMMAR, "OBSERVED",
+            _fx("editor-oracle", "P2"), _OBJ_GRAMMAR,
+        ),
+    ), 0x05, vec3_f32, "vec3_f32",
+    {"components": 3, "finite": True, "unit": "degrees"},
+    12, (("f32_radians", "E08c stores three float32 degrees 1:1"),),
+    "one E08c editor-save treatment; vanilla object framing inconclusive; "
+    "editor renders rotation from the m:0x12 mirror (render A/B 2026-09-01: "
+    "m:0x05-only write visually inert; corpus 0x12 == 0x05 byte-equal)",
+    (_fx("editor-oracle", "P2"),), "land", "read-write-oracle",
+    ({"path": _OBJ_XFORM_PATH[0], "mini_id": 0x12, "encoding": "decoded",
+      "note": "rotation display mirror; the editor renders from 0x12 and "
+              "keeps 0x12 == 0x05 on every save, so a write must update both "
+              "(editor-render A/B 2026-09-01)"},),
+    "OBSERVED",
+    ("chunks:**Angle encoding: degrees, 1:1 — not radians.**", _OBJ_GRAMMAR),
+)
 
 
 # --- 2026-08-29 decode-tail promotion (engine-notes 2026-08-29 entries) ----
