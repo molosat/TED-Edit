@@ -1360,6 +1360,38 @@ def test_weather_scenario_write_is_single_site():
     assert _props_mask(after) == 1
 
 
+def test_cloud_texture_write_mirrors_into_tprops():
+    """l-series: a cloud-texture write sets env m:0x2F AND the byte-identical
+    terrain-props m:0x0E mirror — a length-changing dual asciiz write."""
+    before = chunk(0x01,
+        chunk(0x100, ted_fixtures.env_body(env_record_body(
+            mini(0x2F, b"W_Clouds00.tga\x00"))))
+        + chunk(0x101, chunk(0x00,
+            mini(0x0E, b"W_Clouds00.tga\x00")
+            + mini(29, b"WATER0.TGA\x00"))))
+
+    after, results = apply_edits(before, [
+        SetField("env.cloud_texture", {"env": 0}, "w_clouds01"),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.cloud_texture").value == "w_clouds01"
+    assert _tprops_mini(after, 0x0E) == b"w_clouds01\x00"
+
+
+def test_cloud_texture_write_refuses_when_mirror_absent():
+    before = chunk(0x01,
+        chunk(0x100, ted_fixtures.env_body(env_record_body(
+            mini(0x2F, b"W_Clouds00.tga\x00"))))
+        + chunk(0x101, chunk(0x00, mini(29, b"WATER0.TGA\x00"))))  # no 0x0E
+
+    with pytest.raises(FieldAbsent):
+        apply_edits(before, [
+            SetField("env.cloud_texture", {"env": 0}, "w_clouds01")],
+            kind="land")
+
+
 def test_wind_heading_write_refuses_when_speed2_source_absent():
     record = env_record_body(
         mini(0x2B, struct.pack("<f", 0.0)))  # heading only, no speed2

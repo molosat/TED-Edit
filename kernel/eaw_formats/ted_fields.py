@@ -784,11 +784,28 @@ REGISTRY["env.weather_scenario"] = _field(
     (_fixing, _fx("corpus-survey", "env-0x100-101map")),
     "land", "read-write", (), "cited", (_ENV_STRINGS,),
 )
+# Cloud texture (promoted 2026-08-31, l-series writemap-l1): the Cloud
+# Texture picker (button 1045 -> Available Resources ListBox) is the only
+# editor write path, and an isolated pick writes exactly 2 sites — env
+# m:0x2F AND a byte-identical terrain-props m:0x0E mirror (172/172 corpus
+# lockstep where env 0x2F exists; 16 older maps lack the env mini and keep
+# only the tprops copy). Picker-written names are lowercase and
+# extensionless (w_clouds01); vanilla payloads carry W_Clouds00.tga — both
+# load. terrain.cloud_texture itself stays read-only: it has no
+# independent editor control.
+_fixing = _fx("editor-control-cycle", "writemap-l1")
 REGISTRY["env.cloud_texture"] = _field(
-    "env.cloud_texture", (_env_placement(_fixing, False),), 0x2F,
+    "env.cloud_texture", (_env_placement(_fixing, True),), 0x2F,
     asciiz, "asciiz", _ASCII, (2, 255), (),
-    "229 records / 101 land maps: W_Clouds00.tga in every sampled record",
-    (_fixing,), "land", "read-only", (), "cited", (_ENV_STRINGS,),
+    "229 records / 101 land maps: W_Clouds00.tga in every sampled record; "
+    "isolated l-series picker cycle -> env mini + byte-identical tprops "
+    "m:0x0E mirror",
+    (_fixing, _fx("corpus-survey", "env-0x100-101map")), "land", "read-write",
+    ({"path": _TPROPS_PATH, "mini_id": 0x0E, "encoding": "decoded",
+      "ignore_target": True,
+      "note": "same-value cloud-texture mirror in terrain props; the picker "
+              "writes both (l-series 2-site pick; 172/172 corpus lockstep)"},),
+    "cited", (_ENV_STRINGS,),
 )
 
 
