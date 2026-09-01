@@ -572,7 +572,7 @@ for _name, _mini, _experiment, _conc in (
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         vec3_rgb255, "vec3_rgb255", _RGB, 12, (),
-        "229 records / 101 land maps + 208/208 space records (q-series "
+        "229 records / 101 land maps + 179/179 space records (q-series "
         "census); controlled an earlier PR sentinel cycle; space swatch re-drive "
         "q2 2026-09-01",
         (_fixing, _fx("editor-control-cycle", "writemap-q2")),
@@ -608,7 +608,7 @@ for _name, _mini, _hid, _note in (
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         f32, "f32", _FINITE, 4, (),
-        "229 records / 101 land maps + 208/208 space records; " + _note,
+        "229 records / 101 land maps + 179/179 space records; " + _note,
         (_fixing, _fx("editor-control-cycle", "writemap-q1")),
         "both", "read-write",
         (), "cited", (_ENV_NUMERIC,),
@@ -631,7 +631,7 @@ for _name, _mini, _hid in (
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         f32_radians, "f32_radians", _FINITE, 4, (),
-        "229 records / 101 land maps + 208/208 space records; radians in "
+        "229 records / 101 land maps + 179/179 space records; radians in "
         "TED, degrees in editor; isolated h-series spin cycle (alignment "
         "OFF) -> single site; space re-drive q1/q2 identical",
         (_fixing, _fx("editor-control-cycle", "writemap-q2")),
@@ -647,7 +647,7 @@ for _name, _mini, _hid in (
 # offsets (24/27/33) guarded by their tag+length prefixes. A CLI fog write
 # dual-writes mini + blob cell (raw-offset concomitant), repairing the
 # one-way drift 74 vanilla maps carry (blob stale vs env; never the reverse).
-# Applicability "both": the c:2 record exists on 193/193 space maps with the
+# Applicability "both": the c:2 record exists on 177/177 space maps with the
 # same 37-byte shape, and the q1/q2 space drives reproduced the exact 2-site
 # mini+blob lockstep for enabled, start, and end.
 _FOG_BLOB_PATH = (("c", 0x1), ("c", 0x100), ("c", 0x2))
@@ -720,7 +720,7 @@ _fixing = _fx("corpus-survey", "env-0x100-101map")
 REGISTRY["env.name"] = _field(
     "env.name", (_env_placement(_fixing, False),), 0x14,
     asciiz, "asciiz", _ASCII, (2, 255), (),
-    "present in 229/229 records across 101 land maps and 208/208 space "
+    "present in 229/229 records across 101 land maps and 179/179 space "
     "records (q-series census); read-only, so \"both\" rests on presence",
     (_fixing,), "both", "read-only", (), "cited", (_ENV_STRINGS,),
 )
@@ -732,7 +732,7 @@ _fixing = _fx("campaign-attempt", "E04-attempt-003")
 REGISTRY["env.skydome_primary"] = _field(
     "env.skydome_primary", (_env_placement(_fixing, True),), 0x19,
     asciiz, "asciiz", _ASCII, (2, 255), (),
-    "present in 229/229 records across 101 land maps + 208/208 space "
+    "present in 229/229 records across 101 land maps + 179/179 space "
     "records; q1 space combo drive -> same single-site m:0x19 write",
     (_fixing, _fx("editor-control-cycle", "writemap-q1")),
     "both", "read-write", (), "cited",
@@ -760,7 +760,7 @@ for _name, _mini in (
         _name, (_env_placement(_fixing, True),), _mini,
         f32_degrees, "f32_degrees", _FINITE, 4,
         (("f32_radians", "dome angles store 1:1 degrees — PR#57 measured"),),
-        "229 records / 101 land maps + 208/208 space records; an earlier PR "
+        "229 records / 101 land maps + 179/179 space records; an earlier PR "
         "one-spinner mutation; q2 space spins landed 1:1 degrees, same mini",
         (_fixing, _fx("editor-control-cycle", "writemap-q2")),
         "both", "read-write", (), "cited", (_ENV_ANGLES,),
@@ -782,7 +782,7 @@ for _name, _mini, _hid, _note in (
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, True),), _mini,
         f32, "f32", _FINITE, 4, (),
-        "229 records / 101 land maps + 208/208 space records; " + _note,
+        "229 records / 101 land maps + 179/179 space records; " + _note,
         (_fixing, _fx("editor-control-cycle", "writemap-q1")),
         "both", "read-write",
         (), "cited", (_ENV_NUMERIC,),
@@ -792,8 +792,10 @@ for _name, _mini, _hid, _note in (
 # Applicability stays "land": space maps carry no c:101 terrain props, so
 # the tprops wind-vector/mirror concomitants cannot resolve there, and the
 # space Scene panel hides every wind/cloud control (q0 inventory) — there
-# is no space editor write path to model. 29 older space env records lack
-# minis 0x2B-0x2F entirely (q-series census).
+# is no space editor write path to model. (r-series correction: all
+# 179/179 true space env records DO carry minis 0x2B-0x2F; the 29
+# mini-less records the q census attributed to space belong to 16
+# EaW-era land planet maps a c:105-first classifier had misgrouped.)
 # Per-control isolation (pc_drive_i):
 #   heading (0x2B, stored in DEGREES, unlike the radian sun/fill angles) and
 #   speed2 (0x2E, the Cloud Speed spin) each dual-write the tprops
@@ -917,11 +919,11 @@ REGISTRY["env.water_sky_color"] = _field(
 # env.water_sky_color, promoted above.)
 for _name, _mini, _distribution in (
     ("env.unknown_0x21", 0x21,
-     "229 records / 101 land maps: 0 in vanilla survey; 208/208 space"),
+     "229 records / 101 land maps: 0 in vanilla survey; 179/179 space"),
     ("env.const_0x1b", 0x1B,
-     "229 records / 101 land maps: constant 1.0; 208/208 space"),
+     "229 records / 101 land maps: constant 1.0; 179/179 space"),
     ("env.const_0x1c", 0x1C,
-     "229 records / 101 land maps: constant 1.0; 208/208 space"),
+     "229 records / 101 land maps: constant 1.0; 179/179 space"),
 ):
     _fixing = _fx("corpus-survey", "env-0x100-101map")
     REGISTRY[_name] = _field(
@@ -1482,6 +1484,13 @@ for _name, _mini, _distribution in (
         "cited", (_G3_GRAMMAR, _TAIL_CHUNKS, _TAIL_NOTES),
     )
 
+# r-series (2026-09-01): space maps store the SAME 42-entry camera record
+# under chunk id c:105 (identical id/len sequence 177/177; reset defaults
+# pitch 50 both kinds, distance 460 land / 1900 space; a headless Reset
+# Camera on a space map wrote exactly c:105). Promotion to "both" is
+# pending kernel support for per-placement blob windows — c:105 cannot be
+# a grammar mini route because 16 EaW-era LAND planet maps carry a
+# different 267-byte c:105 that would degrade under mini tiling.
 _CAMERA_NOTES = ("notes:## 2026-08-29 — c:1/c:10C decoded: the editor "
                  "camera/view-state record")
 for _name, _mini, _codec, _codec_name, _lengths, _fx_id, _concom, \
