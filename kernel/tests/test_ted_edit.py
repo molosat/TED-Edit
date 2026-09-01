@@ -1338,6 +1338,28 @@ def test_weather_write_refuses_on_bad_mask_length():
             SetField("env.weather", {"env": 0}, "Rain")], kind="land")
 
 
+def test_weather_scenario_write_is_single_site():
+    """k-series: a scenario change writes only env m:0x29 (asciiz +
+    ancestor size words); the weather enum, props mask, and fog state are
+    untouched."""
+    before = ted_fixtures.file(
+        properties_chunk(mini(0x04, struct.pack("<I", 1))),
+        wrapped_env_map(env_record_body(
+            mini(0x13, struct.pack("<I", 0))
+            + mini(0x29, b"\x00"))),  # unset sentinel
+    )
+
+    after, results = apply_edits(before, [
+        SetField("env.weather_scenario", {"env": 0}, "RAIN_CONSTANT"),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.weather_scenario").value == "RAIN_CONSTANT"
+    assert view.get("env.weather").value == "Clear"
+    assert _props_mask(after) == 1
+
+
 def test_wind_heading_write_refuses_when_speed2_source_absent():
     record = env_record_body(
         mini(0x2B, struct.pack("<f", 0.0)))  # heading only, no speed2

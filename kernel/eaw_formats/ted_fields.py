@@ -766,12 +766,23 @@ for _name, _mini, _hid, _dist, _conc in (
         _conc, "cited", (_ENV_NUMERIC,),
     )
 
-_fixing = _fx("corpus-survey", "env-0x100-101map")
+# Weather scenario (promoted 2026-08-31, k-series writemap-k1): driving
+# combo 1097 through RAIN_CONSTANT -> BLIZZARD_CONSTANT -> ASH_CONSTANT ->
+# NONE wrote ONLY env m:0x29 each step (asciiz payload + normal ancestor
+# size-word cascades; weather enum, props mask, fog minis, and fog blob all
+# untouched; NONE = the 1-byte 00 unset sentinel; warm-pair determinism 0
+# sites). Same single-site asciiz-or-unset shape as skydome_secondary.
+# The editor's 14-item list: NONE, {RAIN, SNOW, ASH, SANDSTORM, BLIZZARD}
+# x {_CONSTANT, _RANDOM}-ish, RAIN_JABIIM, DEFAULT_ALWAYS_CLEAR,
+# SANDSTORM_TUTORIAL — values are XML scenario names, not enum-restricted.
+_fixing = _fx("editor-control-cycle", "writemap-k1")
 REGISTRY["env.weather_scenario"] = _field(
-    "env.weather_scenario", (_env_placement(_fixing, False),), 0x29,
+    "env.weather_scenario", (_env_placement(_fixing, True),), 0x29,
     asciiz_or_unset, "asciiz_or_unset", _ASCII_OR_UNSET, (1, 255), (),
-    "229 records / 101 land maps: set 117, unset 112; combo 1097 not driven",
-    (_fixing,), "land", "read-only", (), "cited", (_ENV_STRINGS,),
+    "229 records / 101 land maps: set 117, unset 112; isolated k-series "
+    "combo-1097 cycle -> single asciiz site per step",
+    (_fixing, _fx("corpus-survey", "env-0x100-101map")),
+    "land", "read-write", (), "cited", (_ENV_STRINGS,),
 )
 REGISTRY["env.cloud_texture"] = _field(
     "env.cloud_texture", (_env_placement(_fixing, False),), 0x2F,
