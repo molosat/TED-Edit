@@ -783,36 +783,45 @@ for _slot, _mini, _attempt, _site_terminal, _journal_hash in (
 
 _LAYER_SITE = "grammar:Layer-material writes land per-slot at"
 
-# layer_normal is read-write since the 2026-08-31 e-series: the Bump
-# Texture picker mutated exactly m:19:0 (writemap e3->e4). layer_color
-# stays read-only: its only known editor mutation path (the Color Texture
-# picker) ALSO rewrites mini 0x13 to "<name>_b" — a value-transforming
-# concomitant the same-value concomitant writer cannot express — so a
-# promotion needs either an isolation re-drive or new coupled-write
-# machinery (the design notes).
-for _name, _mini, _writable, _fixing, _distribution, _evidence in (
-    ("terrain.layer_color", 12, False, _fx("corpus-survey", "ted.py-parsers"),
-     "land maps: median approximately 33 terrain textures per map",
-     "chunks:| 12 | layer chunk (under layer-list `0x02`) | color/diffuse terrain texture |"),
-    ("terrain.layer_normal", 19, True, _fx("editor-control-cycle", "writemap-e4"),
-     "land maps: median approximately 33 terrain textures per map; "
-     "isolated e-series Bump Texture pick -> single site m:19:0 "
-     "(writemap e3->e4); picker-stored names omit the .tga extension",
-     "chunks:| 19 | layer chunk (under layer-list `0x02`) | normal map texture |"),
-):
-    REGISTRY[_name] = _field(
-        _name,
-        (
-            PlacementSpec(_LAYER_WRAPPED, _writable, _WRAPPED_TERRAIN_GRAMMAR,
-                          "cited",
-                          _fixing if _writable else None,
-                          _LAYER_SITE if _writable else None),
-        ),
-        _mini, asciiz, "asciiz", _ASCII, (2, 255), (),
-        _distribution,
-        (_fixing,), "land",
-        "read-write" if _writable else "read-only", (), "cited", (_evidence,),
-    )
+# layer_normal is read-write since the 2026-08-31 e-series: the Bump Texture
+# picker mutated exactly m:19:0 (writemap e3->e4).
+_LAYER_NORMAL_FX = _fx("editor-control-cycle", "writemap-e4")
+REGISTRY["terrain.layer_normal"] = _field(
+    "terrain.layer_normal",
+    (PlacementSpec(_LAYER_WRAPPED, True, _WRAPPED_TERRAIN_GRAMMAR, "cited",
+                   _LAYER_NORMAL_FX, _LAYER_SITE),),
+    19, asciiz, "asciiz", _ASCII, (2, 255), (),
+    "land maps: median approximately 33 terrain textures per map; isolated "
+    "e-series Bump Texture pick -> single site m:19:0 (writemap e3->e4); "
+    "picker-stored names omit the .tga extension",
+    (_LAYER_NORMAL_FX,), "land", "read-write", (), "cited",
+    ("chunks:| 19 | layer chunk (under layer-list `0x02`) | normal map texture |",),
+)
+
+# layer_color is read-write since the 2026-08-31 coupled-write machinery: the
+# Color Texture picker is the ONLY editor path that changes a layer's color,
+# and it ALWAYS derives the bump = "<color>_b" into mini 0x13 (e-series e3:
+# color w_512temperategrnd00 -> bump ...00_b). A CLI write must replicate that
+# to stay editor-valid, so 0x0C carries a value-transforming concomitant that
+# writes 0x13 = color + "_b" in the same edit (the design notes
+# §4/§6; the append-suffix transform lives in ted_edit._apply_value_transform).
+_LAYER_COLOR_FX = _fx("editor-control-cycle", "writemap-e3")
+REGISTRY["terrain.layer_color"] = _field(
+    "terrain.layer_color",
+    (PlacementSpec(_LAYER_WRAPPED, True, _WRAPPED_TERRAIN_GRAMMAR, "cited",
+                   _LAYER_COLOR_FX, _LAYER_SITE),),
+    12, asciiz, "asciiz", _ASCII, (2, 255), (),
+    "land maps: median approximately 33 terrain textures per map; Color "
+    "Texture pick captured 0x0C=color AND 0x13=color+'_b' (writemap e2->e3); "
+    "picker-stored names omit the .tga extension",
+    (_LAYER_COLOR_FX,), "land", "read-write",
+    ({"path": _LAYER_WRAPPED, "mini_id": 19, "encoding": "decoded",
+      "value_transform": ("append_suffix", "_b"),
+      "note": "Color Texture picker derives bump 0x13 = color + '_b' "
+              "(e-series e3); a color write couples this bump in the same edit"},),
+    "cited",
+    ("chunks:| 12 | layer chunk (under layer-list `0x02`) | color/diffuse terrain texture |",),
+)
 
 
 # Terrain grids (terrain-depth spec Stage 3 promotion, 2026-08-28).

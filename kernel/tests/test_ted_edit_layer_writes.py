@@ -166,10 +166,9 @@ def _all_minis_layer() -> bytes:
 
 
 @pytest.mark.parametrize("name,value", [
-    # shininess: the panel spinner is permanently disabled (e-series probe);
-    # color: its only editor mutation path couples to mini 0x13.
+    # shininess: the panel spinner is permanently disabled (e-series probe).
+    # (layer_color is now read-write via the coupled-bump machinery.)
     ("terrain.layer_shininess", 64.0),
-    ("terrain.layer_color", "X.TGA"),
 ])
 def test_unpromoted_layer_rows_refuse(name, value):
     view = _view(_layer_map(_all_minis_layer(), _all_minis_layer()))
@@ -194,9 +193,41 @@ def test_eseries_layer_rows_write_round_trip():
     assert view.get("terrain.layer_normal", target={"slot": 0}).value == "w_512temperategrnd01_b"
     # slot 1 untouched
     assert view.get("terrain.layer_diffuse", target={"slot": 1}).value == (1.0, 1.0, 1.0)
-    # a normal-texture write must NOT touch the color texture (no editor-style
-    # 0x0C/0x13 coupling in the CLI writer)
+    # the coupling is one-directional: a normal (bump) write must NOT touch the
+    # color texture — only a layer_color write derives the bump (0x0C -> 0x13).
     assert view.get("terrain.layer_color", target={"slot": 0}).value == "X.TGA"
+
+
+def test_layer_color_write_couples_derived_bump():
+    # Promoting layer_color replicates the editor's Color Texture picker: the
+    # picker is the ONLY way to change a layer's color, and it always derives
+    # the bump = color + "_b" into mini 0x13 (e-series e3: color
+    # w_512temperategrnd00 -> bump w_512temperategrnd00_b). So a faithful,
+    # editor-valid write couples the bump via a value-transforming concomitant.
+    before = _layer_map(_all_minis_layer(), _all_minis_layer())
+    after, results = apply_edits(
+        before,
+        [SetField("terrain.layer_color", {"slot": 0}, "w_myterrain")],
+        kind="land")
+    assert [r.status for r in results] == ["applied"]
+    view = _view(after)
+    assert view.get("terrain.layer_color", target={"slot": 0}).value == "w_myterrain"
+    # the derived bump concomitant landed on mini 0x13
+    assert view.get("terrain.layer_normal", target={"slot": 0}).value == "w_myterrain_b"
+    # slot 1 untouched (both color and its bump)
+    assert view.get("terrain.layer_color", target={"slot": 1}).value == "X.TGA"
+    assert view.get("terrain.layer_normal", target={"slot": 1}).value == "XN.TGA"
+
+
+def test_layer_color_bump_coupling_needs_the_bump_mini_present():
+    # The concomitant targets an existing mini 0x13; if the layer carries no
+    # bump mini the write refuses cleanly (absent concomitant) rather than
+    # silently dropping the derived bump.
+    color_only = _layer(_full_layer_minis() + mini(0x0C, b"X.TGA\x00"))
+    with pytest.raises(FieldAbsent):
+        apply_edits(_layer_map(color_only),
+                    [SetField("terrain.layer_color", {"slot": 0}, "w_new")],
+                    kind="land")
 
 
 # --- §4.2 codec-aware constraint enforcement ------------------------------

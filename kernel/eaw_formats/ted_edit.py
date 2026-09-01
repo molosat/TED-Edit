@@ -360,6 +360,21 @@ def _encoded_payload(row, value) -> bytes:
     return payload
 
 
+def _apply_value_transform(spec, value):
+    """Map a primary op value to its concomitant value.
+
+    ``spec`` is a small serializable declaration; ``None`` means the
+    concomitant mirrors the same value (the camera.distance byte-duplicate
+    case). Supported: ``("append_suffix", "<suffix>")`` — the editor's Color
+    Texture picker derives the bump texture as ``<color>_b``.
+    """
+    if spec is None:
+        return value
+    if isinstance(spec, (tuple, list)) and spec and spec[0] == "append_suffix":
+        return str(value) + spec[1]
+    raise FieldReadOnly(f"unknown concomitant value_transform: {spec!r}")
+
+
 def _concomitant_writes(view, row, op, primary):
     writes = []
     for declaration in row.concomitants:
@@ -372,6 +387,8 @@ def _concomitant_writes(view, row, op, primary):
         except (KeyError, TypeError) as exc:
             raise FieldReadOnly(
                 f"cannot set {row.name!r}: malformed concomitant declaration") from exc
+        conc_value = _apply_value_transform(
+            declaration.get("value_transform"), op.value)
 
         placement = replace(primary.placement, path=path)
         if view._placement_is_degraded(placement):
@@ -396,7 +413,7 @@ def _concomitant_writes(view, row, op, primary):
                 f"codec {row.codec_name!r}: {exc}") from exc
         writes.append(PlannedWrite(
             ResolvedWrite(placement, occurrence),
-            _encoded_payload(row, op.value),
+            _encoded_payload(row, conc_value),
         ))
     return writes
 
