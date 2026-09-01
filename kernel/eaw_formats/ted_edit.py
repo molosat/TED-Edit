@@ -284,6 +284,44 @@ def resolve_write(
             f"cannot set {op.field_name!r} for map kind {kind!r}; "
             f"select the matching map type with --kind")
 
+    window = row.blob_window
+    if row.mini_id is None and window is not None:
+        # Blob-window primary (p-series scrolling banks): resolve to a
+        # guarded raw-offset occurrence; the raw-offset apply machinery
+        # (fog concomitant, 2026-09-01) carries it from here.
+        payload = bytes(occurrence["node"].body.payload)
+        off = window["byte_offset"]
+        length = window["byte_length"]
+        if (window["blob_length"] is not None
+                and len(payload) != window["blob_length"]):
+            raise CodecMismatch(
+                f"cannot set {op.field_name!r}: blob length {len(payload)} "
+                f"!= declared {window['blob_length']}")
+        if off + length > len(payload):
+            raise CodecMismatch(
+                f"cannot set {op.field_name!r}: blob is shorter than the "
+                f"declared offset window")
+        guard = window["guard_prefix"]
+        if guard is not None and payload[off - len(guard):off] != guard:
+            raise CodecMismatch(
+                f"cannot set {op.field_name!r}: blob layout mismatch "
+                f"(guard {guard.hex()} != "
+                f"{payload[off - len(guard):off].hex()})")
+        cell = payload[off:off + length]
+        try:
+            if not row.codec.is_unset(cell):
+                row.codec.decode(cell)
+        except ted_fields.CodecInvalid as exc:
+            raise CodecMismatch(
+                f"cannot set {op.field_name!r}: stored blob cell fails "
+                f"codec {row.codec_name!r}: {exc}") from exc
+        return ResolvedWrite(placement, {
+            "path": occurrence["path"],
+            "raw_offset": off,
+            "raw_length": length,
+            "payload": cell,
+        })
+
     payload = occurrence["payload"]
     try:
         if not row.codec.is_unset(payload):
@@ -701,6 +739,13 @@ def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[SetFi
         row = ted_fields.REGISTRY[op.field_name]
         writes = [PlannedWrite(
             resolved, _encoded_payload(row, op.value))]
+        if ("raw_offset" in resolved.occurrence
+                and len(writes[0].new_payload)
+                != resolved.occurrence["raw_length"]):
+            raise CodecMismatch(
+                f"cannot set {op.field_name!r}: encoded value length "
+                f"{len(writes[0].new_payload)} != blob window "
+                f"{resolved.occurrence['raw_length']}")
         writes.extend(_concomitant_writes(view, row, op, resolved))
         planned.append(PlannedOp(op, resolved, tuple(writes)))
 

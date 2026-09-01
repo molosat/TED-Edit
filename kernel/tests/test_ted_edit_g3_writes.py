@@ -10,7 +10,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
 from eaw_formats.ted_edit import (      # noqa: E402
-    ConstraintViolation, SetField, apply_edits)
+    CodecMismatch, ConstraintViolation, SetField, apply_edits)
 from eaw_formats.ted_format import parse  # noqa: E402
 from eaw_formats.ted_views import MapView  # noqa: E402
 from ted_fixtures import LAYER_ID, chunk, file, mini, properties_chunk  # noqa: E402
@@ -161,6 +161,66 @@ def test_o_series_water_panel_writes_apply():
     with pytest.raises(ConstraintViolation):
         apply_edits(before, [SetField("terrain.water_render_mode", None,
                                       "Swamp")], kind="land")
+
+
+def _bank_payload(size=150.0, tilt=0.0, velocity=0.05, direction=0.0):
+    """A scrolling bank's fixed TLV stream (p-series): header cd5ba40a,
+    u32 length 0x18, then 4x [id u8, len u8=4, f32 payload]."""
+    out = bytes.fromhex("cd5ba40a") + struct.pack("<I", 0x18)
+    for i, v in enumerate((size, tilt, velocity, direction)):
+        out += bytes((i, 4)) + _f32(v)
+    return out
+
+
+def _banks_map(bump=None, water=None):
+    return chunk(0x01, chunk(
+        0x101,
+        chunk(0x07, bump if bump is not None else _bank_payload())
+        + chunk(0x08, water if water is not None else _bank_payload())))
+
+
+def test_p_series_scrolling_bank_writes_apply():
+    """p-series 2026-08-31: the first blob-window primaries — guarded
+    fixed offsets inside the two 32-byte TLV bank leaves. Angles use the
+    f32_radians codec (surface degrees, stored radians)."""
+    before = _banks_map()
+    after, results = apply_edits(
+        before,
+        [SetField("terrain.bump_scroll_size", None, 200.0),
+         SetField("terrain.bump_scroll_tilt", None, 33.0),
+         SetField("terrain.water_scroll_velocity", None, 0.07),
+         SetField("terrain.water_scroll_direction", None, 90.0)],
+        kind="land")
+    assert [r.status for r in results] == ["applied"] * 4
+    assert _value(after, "terrain.bump_scroll_size") == 200.0
+    assert _value(after, "terrain.bump_scroll_tilt") == \
+        pytest.approx(33.0, abs=1e-4)
+    assert _value(after, "terrain.water_scroll_velocity") == \
+        pytest.approx(0.07)
+    assert _value(after, "terrain.water_scroll_direction") == \
+        pytest.approx(90.0, abs=1e-4)
+    # Untouched fields keep their bytes; the other bank's stream is intact.
+    assert _value(after, "terrain.bump_scroll_velocity") == \
+        pytest.approx(0.05)
+    assert _value(after, "terrain.water_scroll_size") == 150.0
+
+
+def test_scrolling_bank_write_refuses_on_tlv_guard_mismatch():
+    # Corrupt the bump bank's TLV1 id byte (offset 14: 0x01 -> 0x09): the
+    # tilt write must refuse on the guard, not write into a drifted layout.
+    bank = bytearray(_bank_payload())
+    bank[14] = 0x09
+    before = _banks_map(bump=bytes(bank))
+    with pytest.raises(CodecMismatch, match="guard"):
+        apply_edits(before, [SetField("terrain.bump_scroll_tilt", None, 10.0)],
+                    kind="land")
+
+
+def test_scrolling_bank_write_refuses_on_blob_length_drift():
+    before = _banks_map(bump=_bank_payload() + b"\x00")
+    with pytest.raises(CodecMismatch, match="blob length"):
+        apply_edits(before, [SetField("terrain.bump_scroll_size", None, 99.0)],
+                    kind="land")
 
 
 def test_water_scalar_and_edge_fade_depth_writes_apply():

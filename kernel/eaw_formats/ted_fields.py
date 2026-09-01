@@ -358,10 +358,39 @@ class FieldSpec:
     evidence: tuple
     context: tuple = ()              # ({"name","anchor_depth","rel_path","mini_id","codec_name"},)
     layout: "dict | None" = None     # the design notes layout schema; every token nullable
+    blob_window: "dict | None" = None  # fixed-offset scalar inside a raw leaf (p-series)
 
 
 _LAYOUT_KEYS = {"fast_axis_mini", "x_axis_storage", "y_axis_storage",
                 "x_reversed", "y_reversed"}
+_BLOB_WINDOW_KEYS = {"byte_offset", "byte_length", "guard_prefix",
+                     "blob_length"}
+
+
+def blob_window_is_valid(window: "dict | None") -> bool:
+    """Schema gate for FieldSpec.blob_window (p-series scrolling banks):
+    a mini-less scalar addressed at a fixed byte offset inside a raw-leaf
+    chunk payload. ``guard_prefix`` pins the bytes immediately before the
+    offset (the bank's TLV id+len header); ``blob_length`` pins the whole
+    payload length. Both guards are nullable but recommended."""
+    if window is None:
+        return True
+    if not isinstance(window, dict) or set(window) != _BLOB_WINDOW_KEYS:
+        return False
+    off, length = window["byte_offset"], window["byte_length"]
+    if type(off) is not int or off < 0:
+        return False
+    if type(length) is not int or length <= 0:
+        return False
+    guard = window["guard_prefix"]
+    if guard is not None:
+        if not isinstance(guard, bytes) or not guard or len(guard) > off:
+            return False
+    blob_length = window["blob_length"]
+    if blob_length is not None and (
+            type(blob_length) is not int or off + length > blob_length):
+        return False
+    return True
 
 
 def layout_is_valid(layout: "dict | None") -> bool:
@@ -502,11 +531,12 @@ def _field(
     *,
     context: tuple = (),
     layout: "dict | None" = None,
+    blob_window: "dict | None" = None,
 ) -> FieldSpec:
     return FieldSpec(
         name, paths, mini_id, codec, codec_name, constraints, payload_lengths,
         candidate_codecs, distribution, fixing_experiment, applicability,
-        access, concomitants, grade, evidence, context, layout,
+        access, concomitants, grade, evidence, context, layout, blob_window,
     )
 
 
@@ -1280,6 +1310,61 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
         "cited" if _writable else "OBSERVED",
         (_TAIL_CHUNKS, _TAIL_NOTES),
     )
+
+
+# Water scrolling banks (p-series 2026-08-31): the two 32-byte raw leaves
+# under the body wrapper are fixed TLV mini-streams (header cd5ba40a, u32
+# length 0x18, then 4x [id u8, len u8=4, f32]): id 0 Size (raw), 1 Tilt
+# (radians), 2 Velocity (raw; the spin UI clamps to [0, 0.1] and the
+# corpus max is exactly 0.1 -- engine tolerance above that unverified),
+# 3 Direction (radians). Spins 1016-1019 = "Bump scrolling" -> c:7;
+# 1020-1023 = "Water Texture scrolling" -> c:8 (label-adjacency probe).
+# Layout holds 188/188 corpus maps in both banks, so each field is a
+# blob-window primary: a fixed guarded offset inside the raw leaf,
+# refusing cleanly on layout drift.
+_BANK_SITE = "grammar:Scrolling-bank writes land at"
+_BANK_GRAMMAR = {
+    0x7: "chunks:**`c:1/c:101/c:7`** = water scrolling",
+    0x8: "chunks:**`c:1/c:101/c:7`** = water scrolling",
+}
+_BANK_CHUNKS = "chunks:**`c:1/c:101/c:7`** = water scrolling"
+_BANK_EVIDENCE = "grammar:## Water scrolling-bank decode + promotion"
+for _bank, _chunk_id, _bank_label in (
+    ("bump", 0x7, "Bump scrolling (spins 1016-1019)"),
+    ("water", 0x8, "Water Texture scrolling (spins 1020-1023)"),
+):
+    for _idx, (_fld, _codec, _codec_name, _range_note) in enumerate((
+        ("size", f32, "f32", "corpus 31-1000 across banks; default 150"),
+        ("tilt", f32_radians, "f32_radians",
+         "stored radians, surfaced degrees like the sun/fill angles"),
+        ("velocity", f32, "f32",
+         "editor spin clamps commits to [0, 0.1]; corpus max exactly 0.1 "
+         "on both banks -- engine tolerance above 0.1 unverified; the CLI "
+         "does not clamp"),
+        ("direction", f32_radians, "f32_radians",
+         "stored radians, surfaced degrees"),
+    )):
+        _name = f"terrain.{_bank}_scroll_{_fld}"
+        _fixing = _fx("editor-control-cycle",
+                      f"writemap-p{_idx + 1 + (4 if _bank == 'water' else 0)}")
+        REGISTRY[_name] = _field(
+            _name,
+            (PlacementSpec(
+                (("c", 0x01), ("c", 0x101), ("c", _chunk_id)), True,
+                _BANK_GRAMMAR[_chunk_id], "cited", _fixing, _BANK_SITE),),
+            None, _codec, _codec_name, _FINITE, 4, (),
+            f"188/188 land maps carry the fixed TLV layout; {_range_note}; "
+            f"isolated p-series spin cycle ({_bank_label})",
+            (_fixing, _fx("corpus-survey", "bank-tlv-census-2026-08-31")),
+            "land", "read-write", (), "cited",
+            (_BANK_EVIDENCE, _BANK_CHUNKS),
+            blob_window={
+                "byte_offset": 10 + _idx * 6,
+                "byte_length": 4,
+                "guard_prefix": bytes((_idx, 4)),
+                "blob_length": 32,
+            },
+        )
 
 
 # Object identity minis (census an earlier PR: id unique per map; type CRC =

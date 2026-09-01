@@ -575,6 +575,32 @@ class MapView:
 
         # Phase B: decode only the uniquely resolved payload.
         occurrence = resolved[2]
+        if row.mini_id is None and row.blob_window is not None:
+            # Blob-window primary (p-series scrolling banks): a fixed
+            # guarded byte offset inside a raw-leaf chunk payload.
+            if at is not None:
+                raise ValueError("at is only valid for grid fields")
+            window = row.blob_window
+            payload = bytes(occurrence["node"].body.payload)
+            off = window["byte_offset"]
+            length = window["byte_length"]
+            ok = (window["blob_length"] is None
+                  or len(payload) == window["blob_length"])
+            ok = ok and off + length <= len(payload)
+            guard = window["guard_prefix"]
+            if ok and guard is not None:
+                ok = payload[off - len(guard):off] == guard
+            if not ok:
+                return FieldRead.ambiguous(
+                    "codec-invalid", row, raw=_bounded_raw(payload))
+            cell = payload[off:off + length]
+            if row.codec.is_unset(cell):
+                return FieldRead.unset(row)
+            try:
+                value = row.codec.decode(cell)
+            except ted_fields.CodecInvalid:
+                return FieldRead.ambiguous("codec-invalid", row, raw=cell)
+            return FieldRead.value_(value, cell, row)
         if row.mini_id is None:
             context_result = self._resolve_context(row, occurrence)
             context_tag = context_result[0]
