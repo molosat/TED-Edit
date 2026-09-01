@@ -1484,6 +1484,72 @@ for _name, _mini, _distribution in (
         "cited", (_G3_GRAMMAR, _TAIL_CHUNKS, _TAIL_NOTES),
     )
 
+# --- s-series space bounds + world dims (2026-09-01) ----------------------
+# Space c:103 layout (s1 dialog drives, captures pc_drive_q):
+# m:0x04/m:0x05 = the outer-bounds pair (= -+world dim / 2, z fixed
+# -+5000; outer.x == width/2 on 103/103 dim-carrying space maps) and
+# m:0x07/m:0x08 = the playable pair (outer inset by the Map Context
+# Information dialog's Left/Right/Top/Bottom Bounds Size spins). Each
+# bounds spin writes ONLY its playable corner component — four isolated
+# single-site drives: Left->m:7.x, Bottom->m:7.y, Right->m:8.x,
+# Top->m:8.y. The Space Width/Height spins instead bake a 5-site rescale
+# (c:0 m:0x10/0x11 world dims + all four c:103 minis, insets preserved),
+# so the outer pair promotes read-only: its only editor write path is
+# that bake, and an isolated outer write has no editor precedent.
+_S1_FX = _fx("editor-control-cycle", "writemap-s1")
+_S_BOUNDS_EVIDENCE = "grammar:## Space bounds decode + promotion (2026-09-01 s-series)"
+for _name, _mini, _writable, _distribution in (
+    ("map.space_outer_min", 0x04, False,
+     "177/177 space maps; (-width/2, -height/2, -5000); rewritten only by "
+     "the Space Width/Height 5-site bake (s1)"),
+    ("map.space_outer_max", 0x05, False,
+     "177/177 space maps; (width/2, height/2, 5000); rewritten only by "
+     "the Space Width/Height 5-site bake (s1)"),
+    ("map.space_playable_min", 0x07, True,
+     "177/177 space maps; outer_min + (LeftBounds, BottomBounds, 0); s1 "
+     "isolated dialog drives (Left 430 -> x -3070, Bottom 370 -> y -3130) "
+     "each a single m:0x07 site"),
+    ("map.space_playable_max", 0x08, True,
+     "177/177 space maps; outer_max - (RightBounds, TopBounds, 0); s1 "
+     "isolated dialog drives (Right 410 -> x 3090, Top 390 -> y 3110) "
+     "each a single m:0x08 site"),
+):
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_BOUNDS_PATH, _writable, _G3_GRAMMAR, "OBSERVED",
+                       _S1_FX if _writable else None,
+                       _G3_SITE if _writable else None),),
+        _mini, vec3_f32, "vec3_f32", {"components": 3, "finite": True},
+        12, (), _distribution, (_S1_FX,), "space",
+        "read-write" if _writable else "read-only", (),
+        "cited" if _writable else "OBSERVED",
+        (_S_BOUNDS_EVIDENCE, _G3_GRAMMAR),
+    )
+
+# c:0 header minis 0x10/0x11 decoded by the same s1 drives: the map's
+# world WIDTH and HEIGHT in world units, on BOTH kinds (present on the
+# FoC-era subset). Land values equal the grid world size 20*(n-1); space
+# values are the Space Dimensions dialog entries. Read-only: the only
+# editor write is the space 5-site bake, and land derives them from the
+# grid — an isolated CLI dim write would desync the baked bounds.
+for _name, _mini, _distribution in (
+    ("map.world_width", 0x10,
+     "present 106/188 land / 103/177 space (FoC-era subset); land = 20*(nx-1) "
+     "grid world size; space = Space Width dialog value (10000 dominant)"),
+    ("map.world_height", 0x11,
+     "present 106/188 land / 103/177 space (FoC-era subset); land = 20*(ny-1) "
+     "grid world size; space = Space Height dialog value"),
+):
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_PROPS_PATH, False, _PROPS_GRAMMAR, "OBSERVED",
+                       None, None),),
+        _mini, f32, "f32", _FINITE, 4, (),
+        _distribution, (_S1_FX,), "both", "read-only", (),
+        "OBSERVED", (_S_BOUNDS_EVIDENCE, _TAIL_CHUNKS),
+    )
+
+
 # r-series (2026-09-01): space maps store the SAME 42-entry camera record
 # under chunk id c:105 (identical id/len sequence 177/177; reset defaults
 # pitch 50 both kinds, distance 460 land / 1900 space; a headless Reset

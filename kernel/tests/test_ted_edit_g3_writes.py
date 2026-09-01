@@ -10,8 +10,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
 from eaw_formats.ted_edit import (      # noqa: E402
-    CodecMismatch, ConstraintViolation, FieldInapplicable, SetField,
-    apply_edits)
+    CodecMismatch, ConstraintViolation, FieldInapplicable, FieldReadOnly,
+    SetField, apply_edits)
 from eaw_formats.ted_format import parse  # noqa: E402
 from eaw_formats.ted_views import MapView  # noqa: E402
 from ted_fixtures import (  # noqa: E402
@@ -131,6 +131,59 @@ def test_q_series_space_applicability_flips():
         apply_edits(_g3_map(), [
             SetField("map.playable_min", None, (430.0, 420.0, 0.0)),
         ], kind="space")
+
+
+def _space_bounds_map() -> bytes:
+    """A space-shaped body wrapper: c:103 with the four-corner layout the
+    s-series decoded (outer pair m:4/m:5, playable pair m:7/m:8)."""
+    bounds = chunk(0x103, mini(0x04, _vec3((-3500.0, -3500.0, -5000.0)))
+                   + mini(0x05, _vec3((3500.0, 3500.0, 5000.0)))
+                   + mini(0x07, _vec3((-3100.0, -3100.0, -5000.0)))
+                   + mini(0x08, _vec3((3100.0, 3100.0, 5000.0))))
+    return chunk(0x01, bounds)
+
+
+def test_s_series_space_playable_bounds_write_applies():
+    """s-series 2026-09-01: the space playable pair is read-write (isolated
+    single-site dialog drives); the outer pair and world dims stay
+    read-only (their only editor write path is the Width/Height bake)."""
+    before = _space_bounds_map()
+    after, results = apply_edits(before, [
+        SetField("map.space_playable_min", None, (-3070.0, -3130.0, -5000.0)),
+        SetField("map.space_playable_max", None, (3090.0, 3110.0, 5000.0)),
+    ], kind="space")
+    assert [r.status for r in results] == ["applied"] * 2
+    view = MapView(parse(after), kind="space")
+    assert view.get("map.space_playable_min").value == \
+        (-3070.0, -3130.0, -5000.0)
+    assert view.get("map.space_playable_max").value == \
+        (3090.0, 3110.0, 5000.0)
+    # The outer pair is untouched by the playable writes.
+    assert view.get("map.space_outer_min").value == (-3500.0, -3500.0, -5000.0)
+    assert view.get("map.space_outer_max").value == (3500.0, 3500.0, 5000.0)
+
+    with pytest.raises(FieldReadOnly):
+        apply_edits(before, [
+            SetField("map.space_outer_min", None, (-4900.0, -4700.0, -5000.0)),
+        ], kind="space")
+    with pytest.raises(FieldInapplicable):
+        apply_edits(before, [
+            SetField("map.space_playable_min", None,
+                     (-3070.0, -3130.0, -5000.0)),
+        ], kind="land")
+
+
+def test_s_series_world_dims_read_only_on_both_kinds():
+    data = file(
+        properties_chunk(mini(0x10, _f32(10000.0)), mini(0x11, _f32(9400.0))),
+        chunk(0x01, b""))
+    for kind in ("land", "space"):
+        view = MapView(parse(data), kind=kind)
+        assert view.get("map.world_width").value == 10000.0
+        assert view.get("map.world_height").value == 9400.0
+    with pytest.raises(FieldReadOnly):
+        apply_edits(data, [SetField("map.world_width", None, 8000.0)],
+                    kind="space")
 
 
 def test_playable_bounds_write_applies():
