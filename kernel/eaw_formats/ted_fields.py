@@ -623,15 +623,30 @@ for _name, _mini, _codec, _codec_name, _constraints, _len, _off, _guard, \
         "cited", (_ev,),
     )
 
-_fixing = _fx("editor-control-cycle", "PR#58-combo-1103")
+# Weather (promoted 2026-08-31, j-series writemap-j1): the full combo-1103
+# cycle Clear->Rain->Snow->Sandstorm->Ash->Clear wrote exactly 2 sites per
+# step — env m:0x13 = index AND map-props c:0/m:0x04 = 1 << index (1, 2, 4,
+# 8, 16), settling the companion as a BITMASK and refuting the +1-index
+# theory. m:0x04 is a genuine supported-weather mask in vanilla data (63/381
+# maps carry multi-bit masks, e.g. Alderaan Clear|Rain), but the editor
+# rewrites it to the current weather's single bit on every combo change —
+# the derived concomitant replicates that exactly. The Map Context
+# Information dialog's "Map Supports Weather Types" checkboxes are inert in
+# this build (toggle + OK = 0 sites, state does not persist).
+_fixing = _fx("editor-control-cycle", "writemap-j1")
 REGISTRY["env.weather"] = _field(
-    "env.weather", (_env_placement(_fixing, False),), 0x13,
+    "env.weather", (_env_placement(_fixing, True),), 0x13,
     _WEATHER_CODEC, "u32_enum", {"values": _WEATHER_TABLE}, 4, (),
-    "editor list ordering plus PR#58 combo-1103 cycle: Clear=0, Rain=1, "
-    "Snow=2, Sandstorm=3, Ash=4; corpus counts not asserted",
-    (_fixing,), "land", "read-only",
-    ({"path": _PROPS_PATH, "mini_id": 0x04, "encoding": "undecoded",
-      "note": "editor-maintained weather companion; index-vs-bitmask unresolved"},),
+    "editor list ordering plus PR#58/j-series combo-1103 cycles: Clear=0, "
+    "Rain=1, Snow=2, Sandstorm=3, Ash=4; every j-series step 2-site "
+    "(mini + mask)",
+    (_fixing, _fx("editor-control-cycle", "PR#58-combo-1103")),
+    "land", "read-write",
+    ({"path": _PROPS_PATH, "mini_id": 0x04, "encoding": "derived",
+      "derive": "weather-mask", "sources": ("env.weather",),
+      "note": "supported-weather bitmask; the editor rewrites it to "
+              "1 << weather on every combo change (j-series 2-site cycle; "
+              "multi-bit vanilla masks are rewritten, matching the editor)"},),
     "cited", ("chunks:| `0x13` u32 | Weather enum, list-ordered:",),
 )
 

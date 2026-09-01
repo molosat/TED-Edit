@@ -1270,6 +1270,74 @@ def test_wind_size_write_refuses_when_mirror_absent():
             SetField("env.wind_size", {"env": 0}, 150.0)], kind="land")
 
 
+def _weather_map(weather=0, mask=1, mask_payload=None):
+    if mask_payload is None:
+        mask_payload = struct.pack("<I", mask)
+    return ted_fixtures.file(
+        properties_chunk(mini(0x04, mask_payload)),
+        wrapped_env_map(env_record_body(
+            mini(0x13, struct.pack("<I", weather)))),
+    )
+
+
+def _props_mask(data):
+    node = parse(data).find_all(((("c", 0x00)),))[0]
+    for m in node.body.minis:
+        if m.mini_id == 0x04:
+            return struct.unpack("<I", m.payload)[0]
+    return None
+
+
+def test_weather_write_derives_the_props_mask():
+    """A weather write sets env m:0x13 AND rewrites the map-props mask
+    c:0/m:0x04 to 1 << index — the j-series 2-site combo cycle."""
+    before = _weather_map(weather=0, mask=1)
+
+    after, results = apply_edits(before, [
+        SetField("env.weather", {"env": 0}, "Snow"),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    view = MapView(parse(after), kind="land")
+    assert view.get("env.weather").value == "Snow"
+    assert _props_mask(after) == 4
+
+
+def test_weather_write_rewrites_multibit_mask_like_the_editor():
+    """63/381 vanilla maps carry multi-bit supported-weather masks; the
+    editor rewrites the mask to the current weather's single bit on every
+    combo change, and the derived concomitant replicates that exactly —
+    re-asserting the stored weather also repairs the mask."""
+    before = _weather_map(weather=1, mask=0b11)  # Rain + Clear|Rain mask
+
+    after, results = apply_edits(before, [
+        SetField("env.weather", {"env": 0}, "Rain"),
+    ], kind="land")
+
+    assert results[0].status == "applied"
+    assert _props_mask(after) == 2
+
+
+def test_weather_write_refuses_when_mask_mini_absent():
+    before = ted_fixtures.file(
+        properties_chunk(mini(0x02, struct.pack("<I", 1))),  # no m:0x04
+        wrapped_env_map(env_record_body(
+            mini(0x13, struct.pack("<I", 0)))),
+    )
+
+    with pytest.raises(FieldAbsent):
+        apply_edits(before, [
+            SetField("env.weather", {"env": 0}, "Rain")], kind="land")
+
+
+def test_weather_write_refuses_on_bad_mask_length():
+    before = _weather_map(weather=0, mask_payload=b"\x01")  # 1 byte, not u32
+
+    with pytest.raises(CodecMismatch):
+        apply_edits(before, [
+            SetField("env.weather", {"env": 0}, "Rain")], kind="land")
+
+
 def test_wind_heading_write_refuses_when_speed2_source_absent():
     record = env_record_body(
         mini(0x2B, struct.pack("<f", 0.0)))  # heading only, no speed2

@@ -472,10 +472,32 @@ def _wind_vector_payload(values, current: bytes) -> bytes:
     return struct.pack("<fff", x, y, 0.0)
 
 
+def _weather_mask_payload(values, current: bytes) -> bytes:
+    """map-props c:0/m:0x04 = 1 << weather enum index.
+
+    The j-series combo cycle (2026-08-31) settled the encoding: every
+    weather change writes env m:0x13 = index AND rewrites m:0x04 to the
+    single bit 1 << index (Clear 1, Rain 2, Snow 4, Sandstorm 8, Ash 16),
+    refuting the older +1-index theory. The mini is a genuine
+    supported-weather bitmask in vanilla data (63/381 maps carry multi-bit
+    masks) — the editor, and therefore this writer, rewrites it to the
+    current weather's bit alone.
+    """
+    if len(current) != 4:
+        raise CodecMismatch(
+            f"weather-mask payload is {len(current)} bytes, expected a u32")
+    (weather,) = values
+    for index, name in ted_fields._WEATHER_TABLE.items():
+        if name == weather:
+            return struct.pack("<I", 1 << index)
+    raise CodecMismatch(f"unknown weather name {weather!r}")
+
+
 # Derivation functions for "derived" concomitants: (source values, current
 # payload) -> new payload. Sources arrive in the declaration's order.
 _DERIVATIONS = {
     "wind-vector": _wind_vector_payload,
+    "weather-mask": _weather_mask_payload,
 }
 
 
