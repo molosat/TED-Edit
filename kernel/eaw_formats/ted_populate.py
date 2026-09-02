@@ -27,6 +27,15 @@ from .ted_format import (
 # unverified).
 E2_TRANSPLANT_VERIFIED = True
 
+# S2 evidence flag (phase 2A): editor-driven per-placement diffs on three
+# space targets plus one synthesizer --editor-verify cycle per named input
+# have NOT proved root c:2 creation yet. While False, a team-owning
+# placement on a map without root c:2 refuses placement-bookkeeping-
+# unverified (phase-1 behaviour); when True, synthesis inserts an empty
+# root c:2 immediately before the object-list root c:1. Flip only after
+# the S2 report section lands.
+S2_TABLE_CREATION_VERIFIED = False
+
 PLAN_SCHEMA_ID = "ted-population-plan/1"
 SCATTER_ATTEMPTS_PER_POINT = 64
 F32_MAX = struct.unpack("<f", b"\xff\xff\x7f\x7f")[0]
@@ -35,6 +44,9 @@ U32_MAX = 0xFFFFFFFF
 OBJECT_LIST_PATH = ted_objects.OBJECT_LIST_PATH
 _HEADER_PATH = (("c", 0x00),)
 _KIND_NAMES = {1: "land", 2: "space"}
+_DIM_MINIS = (0x10, 0x11)   # c:0 header world width/height (binary32)
+_BOUNDS_CHUNK = 0x103       # c:1/c:103 space bounds (s-series)
+_OUTER_MIN, _OUTER_MAX = 0x04, 0x05
 
 _ROOT_KEYS = ("schema", "seed", "placements", "scatters")
 _PLACEMENT_KEYS = ("type", "at", "z", "rotate")
@@ -437,11 +449,11 @@ def _is_modern_generation(record) -> bool:
     return len(matches) == 1 and len(matches[0].payload) == 8
 
 
-def preflight(ted, kind_assert=None):
-    """The design notes structural preflight. Order: header structure, kind
-    assertion, land-only, object-list count (absent/empty ->
-    generation-unobservable FIRST), child validity, generation gate.
-    Returns the sole c:102/c:1 object-list node."""
+def header_kind(ted):
+    """Header structure only: exactly one c:0 with
+    exactly one 4-byte kind mini m:0x01, else structure-ambiguous.
+    Returns "land", "space", or None for any other value (the caller
+    decides between kind-mismatch and unsupported-kind)."""
     headers = ted.find_all(_HEADER_PATH)
     if len(headers) != 1 or not isinstance(headers[0].body, MiniBody):
         raise PopulateRefusal(
@@ -452,17 +464,143 @@ def preflight(ted, kind_assert=None):
         raise PopulateRefusal(
             "structure-ambiguous",
             "expected exactly one 4-byte kind mini (c:0 m:0x01)")
-    kind_value = struct.unpack("<I", kind_minis[0].payload)[0]
-    kind = _KIND_NAMES.get(kind_value)
+    return _KIND_NAMES.get(struct.unpack("<I", kind_minis[0].payload)[0])
+
+
+@dataclass(frozen=True)
+class Preflight:
+    """What preflight proved about the target: the sole object list, the
+    header kind, and the root c:1 that carries that list (located by
+    identity; there is no parent pointer)."""
+
+    object_list: ChunkNode
+    kind: str
+    list_root: ChunkNode
+
+
+def _locate_list_root(ted, obj_list):
+    for root in ted.roots:
+        if root.type_id != 0x01 or not isinstance(root.body, ChunkBody):
+            continue
+        for objects in root.body.children:
+            if objects.type_id != 0x102 or not isinstance(objects.body, ChunkBody):
+                continue
+            if any(node is obj_list for node in objects.body.children):
+                return root
+    raise PopulateRefusal(
+        "structure-ambiguous",
+        "the object list is not carried by a root c:1/c:102 chunk")
+
+
+def _f32(value):
+    """The binary32 value actually written for a float64 input."""
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _inconsistent(detail):
+    return PopulateRefusal(
+        "structure-ambiguous", f"inconsistent space bounds: {detail}")
+
+
+def _vec3_xy(node, what):
+    if len(node.payload) != 12:
+        raise _inconsistent(f"{what} is {len(node.payload)} bytes, not a vec3")
+    x, y, _z = struct.unpack("<fff", node.payload)   # z is never read
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise _inconsistent(f"{what} carries a non-finite x or y")
+    return x, y
+
+
+def _outer_pair(candidate):
+    """The c:103 outer pair (m:0x04 min corner, m:0x05 max corner) with the
+    s-series sign rule min < 0 < max on x and y."""
+    if not isinstance(candidate.body, MiniBody):
+        raise _inconsistent("c:103 did not decode as minis")
+    lows = [m for m in candidate.body.minis if m.mini_id == _OUTER_MIN]
+    highs = [m for m in candidate.body.minis if m.mini_id == _OUTER_MAX]
+    if len(lows) != 1 or len(highs) != 1:
+        raise _inconsistent(
+            f"expected exactly one m:0x04 and one m:0x05, found "
+            f"{len(lows)} and {len(highs)}")
+    low = _vec3_xy(lows[0], "c:103 m:0x04")
+    high = _vec3_xy(highs[0], "c:103 m:0x05")
+    if not (low[0] < 0 < high[0] and low[1] < 0 < high[1]):
+        raise _inconsistent("outer pair is not min < 0 < max on x and y")
+    return low, high
+
+
+def space_extent(ted, list_root):
+    """The SPACE extent (w, h) as binary32 values:
+    header route (c:0 m:0x10/0x11) with an exact c:103 cross-check when
+    a candidate exists, else the c:103 outer-pair fallback. Only c:103
+    children of ``list_root`` are consulted."""
+    header = ted.find_all(_HEADER_PATH)[0]
+    dim_minis = [m for m in header.body.minis if m.mini_id in _DIM_MINIS]
+    candidates = ([c for c in list_root.body.children
+                   if c.type_id == _BOUNDS_CHUNK]
+                  if isinstance(list_root.body, ChunkBody) else [])
+    if dim_minis:
+        if (sorted(m.mini_id for m in dim_minis) != list(_DIM_MINIS)
+                or any(len(m.payload) != 4 for m in dim_minis)):
+            raise PopulateRefusal(
+                "structure-ambiguous",
+                "malformed world dims: c:0 m:0x10/0x11 must each occur "
+                "exactly once as a 4-byte binary32")
+        dims = {m.mini_id: struct.unpack("<f", m.payload)[0]
+                for m in dim_minis}
+        width, height = dims[0x10], dims[0x11]
+        if not (math.isfinite(width) and math.isfinite(height)
+                and width > 0 and height > 0):
+            raise PopulateRefusal(
+                "structure-ambiguous",
+                f"malformed world dims: {width}x{height} must be finite "
+                "and positive")
+        if len(candidates) > 1:
+            raise _inconsistent(f"{len(candidates)} c:103 chunks under the list root")
+        if candidates:
+            low, high = _outer_pair(candidates[0])
+            if (low[0] != -width / 2 or low[1] != -height / 2
+                    or high[0] != width / 2 or high[1] != height / 2):
+                raise _inconsistent(
+                    f"c:103 outer pair {low}/{high} does not equal "
+                    f"-/+({width / 2}, {height / 2})")
+        return width, height
+    if not candidates:
+        raise PopulateRefusal(
+            "structure-ambiguous",
+            "space extent unobservable: no header world dims and no c:103")
+    if len(candidates) > 1:
+        raise _inconsistent(f"{len(candidates)} c:103 chunks under the list root")
+    low, high = _outer_pair(candidates[0])
+    if high[0] != -low[0] or high[1] != -low[1]:
+        raise _inconsistent(f"outer pair {low}/{high} is not an exact negation")
+    extent = []
+    for corner in high:
+        doubled = 2.0 * corner
+        if not math.isfinite(doubled) or abs(doubled) > F32_MAX:
+            raise _inconsistent(f"doubled corner {corner} overflows binary32")
+        extent.append(_f32(doubled))
+    return extent[0], extent[1]
+
+
+def preflight(ted, kind_assert=None) -> Preflight:
+    """The design notes structural preflight, kind-generalized. Order: header structure -> --kind assertion -> unknown kind
+    -> S1 gate for space -> object-list count (absent/empty ->
+    generation-unobservable FIRST) -> child validity -> generation gate.
+    Returns Preflight(object_list, kind, list_root)."""
+    kind = header_kind(ted)
     if kind_assert is not None and kind_assert != kind:
         raise PlanError(
             "kind-mismatch",
             f"--kind {kind_assert} contradicts the header kind "
-            f"{kind or kind_value} (the header is the source of truth)")
-    if kind != "land":
+            f"{kind or 'unknown'} (the header is the source of truth)")
+    if kind is None:
+        raise PopulateRefusal(
+            "unsupported-kind", "header kind is neither land (1) nor space (2)")
+    if kind == "space" and not ted_templates.S1_SPACE_TEMPLATES_VERIFIED:
         raise PopulateRefusal(
             "unsupported-kind",
-            f"phase 1 is land-only; header kind is {kind or kind_value}")
+            "space targets are not verified until S1 (space mint pilot)")
     lists = ted.find_all(OBJECT_LIST_PATH)
     if not lists:
         raise PopulateRefusal(
@@ -509,7 +647,8 @@ def preflight(ted, kind_assert=None):
                     "mixed-generation-unverified",
                     "existing records are not proven modern-generation and "
                     "the E2 transplant oracle has not passed")
-    return obj_list
+    return Preflight(object_list=obj_list, kind=kind,
+                     list_root=_locate_list_root(ted, obj_list))
 
 
 def allocate_ids(existing_ids, count, evidence=None):
@@ -533,8 +672,9 @@ def allocate_ids(existing_ids, count, evidence=None):
 def _team_table(ted):
     """The sole root c:2 team table in the census-proven shape (every
     child a mini-bodied c:0B carrying exactly the four proven minis), or a
-    placement-bookkeeping-unverified refusal. Phase 1 does not create the
-    table: fresh maps without c:2 refuse for team-owning classes."""
+    placement-bookkeeping-unverified refusal. Phase 2A creates the table
+    only through _team_table_or_create (S2-gated); this helper still verifies
+    exactly one existing table."""
     roots = [r for r in ted.roots if r.type_id == _TEAM_ROOT]
     if len(roots) != 1 or not isinstance(roots[0].body, ChunkBody):
         raise PopulateRefusal(
@@ -563,6 +703,52 @@ def _team_table(ted):
                 f"root c:2 entry {index} carries unproven mini "
                 f"m:{extras[0]:#04x}; the table shape is not the proven one")
     return roots[0]
+
+
+def _root_index(ted, node):
+    for index, root in enumerate(ted.roots):
+        if root is node:
+            return index
+    raise PopulateRefusal(
+        "structure-ambiguous", "the object-list root is not a root chunk")
+
+
+def _team_table_or_create(ted, list_root):
+    """The design notes, the three table branches on the first
+    team-owning job: (a) two or more root c:2 refuse; (b) none while
+    S2_TABLE_CREATION_VERIFIED is False refuses; (c) none while True
+    inserts an empty container root c:2 immediately before the
+    object-list root. Exactly one takes the phase-1 shape check.
+    Returns (table node, created)."""
+    roots = [r for r in ted.roots if r.type_id == _TEAM_ROOT]
+    if len(roots) > 1:
+        raise PopulateRefusal(
+            "placement-bookkeeping-unverified",
+            f"a team-owning class needs exactly one root c:2 team table; "
+            f"found {len(roots)}")
+    if not roots:
+        if not S2_TABLE_CREATION_VERIFIED:
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                "a team-owning class needs a root c:2 team table and table "
+                "creation is unverified until S2")
+        created = ChunkNode(type_id=_TEAM_ROOT, raw_size_word=0x80000000,
+                            body=ChunkBody([]), src_span=SrcSpan(0, 0))
+        ted.roots.insert(_root_index(ted, list_root), created)
+        return created, True
+    return _team_table(ted), False
+
+
+def _check_space_bounds(position, extent):
+    """Inclusive binary32 bounds: |f32(x)| <= w/2 and
+    |f32(y)| <= h/2; w/2 and h/2 are exact halves of binary32 values."""
+    width, height = extent
+    fx, fy = _f32(position[0]), _f32(position[1])
+    if abs(fx) > width / 2 or abs(fy) > height / 2:
+        raise PopulateRefusal(
+            "position-outside-bounds",
+            f"position ({fx}, {fy}) lies outside the space extent "
+            f"+/-({width / 2}, {height / 2})")
 
 
 def _team_denominators(ted):
@@ -599,12 +785,59 @@ def _team_denominators(ted):
     return wx, wy
 
 
-def _team_entry_payloads(objectid, type_crc, position, denominators):
-    wx, wy = denominators
+@dataclass(frozen=True)
+class Frame:
+    """Kind-conditional team-entry NORMALIZATION only;
+    bounds and terrain are separate per-job checks. LAND: origin-0
+    x / (20 * w_vertices) on the float64 input (phase-1 byte identity).
+    SPACE: centred (f32(x) + w/2) / w on the binary32 value written."""
+
+    kind: str
+    extent: tuple
+
+    def normalize(self, x, y):
+        wx, wy = self.extent
+        if self.kind == "space":
+            return (_f32(x) + wx / 2) / wx, (_f32(y) + wy / 2) / wy
+        return x / wx, y / wy
+
+
+def frame_for_kind(kind, ted, extent=None) -> Frame:
+    """Build the frame lazily on the first team-owning job. SPACE callers
+    pass the derived space_extent(ted, list_root); LAND derives
+    _team_denominators(ted). A missing SPACE extent or a supplied LAND
+    extent is a programming error (ValueError), never a refusal."""
+    if kind == "space":
+        if extent is None:
+            raise ValueError("the space frame requires the derived extent")
+        return Frame("space", (float(extent[0]), float(extent[1])))
+    if kind == "land":
+        if extent is not None:
+            raise ValueError("the land frame derives its own denominators")
+        return Frame("land", _team_denominators(ted))
+    raise ValueError(f"unknown map kind {kind!r}")
+
+
+def _gate_frame(ted, obj_list) -> Frame:
+    """Gate-side frame from the gate's OWN parsed tree, derived only when
+    a team placement is validated: header kind (None
+    is a header failure), list root by identity, extent, frame."""
+    kind = header_kind(ted)
+    if kind is None:
+        raise PopulateRefusal(
+            "structure-ambiguous", "header kind is neither land nor space")
+    if kind == "land":
+        return frame_for_kind("land", ted)
+    list_root = _locate_list_root(ted, obj_list)
+    return frame_for_kind("space", ted, extent=space_extent(ted, list_root))
+
+
+def _team_entry_payloads(objectid, type_crc, position, frame):
+    u, v = frame.normalize(position[0], position[1])
     return {0x0C: struct.pack("<I", objectid),
             0x0D: struct.pack("<I", type_crc),
-            0x0E: struct.pack("<f", position[0] / wx),
-            0x0F: struct.pack("<f", position[1] / wy)}
+            0x0E: struct.pack("<f", u),
+            0x0F: struct.pack("<f", v)}
 
 
 def _team_entry_node(payloads):
@@ -631,6 +864,7 @@ class StagedResult:
     placed: tuple     # PlacedRecord per appended record, placement order
     prior_count: int  # object-list children before the append
     prior_team_count: int | None = None  # root c:2 entries before, if sole
+    table_created: bool = False  # synthesis inserted root c:2 (S2 path)
 
 
 def _f32x3(vec) -> bytes:
@@ -652,12 +886,13 @@ def _record_objectid_payloads(children):
 
 def synthesize(map_bytes, resolved, index, *, evidence=None,
                kind_assert=None) -> StagedResult:
-    """The pure synthesis/write transaction core: one
-    in-memory tree, one forced re-encode, gates on the staged bytes.
-    Raises PlanError (exit 2), PopulateRefusal or NoTemplate (exit 1),
-    or TedParseError (unreadable map, exit 2). Never touches files."""
+    """The pure synthesis/write transaction core: one in-memory tree, one forced re-encode, gates
+    on the staged bytes. Raises PlanError (exit 2), PopulateRefusal or
+    NoTemplate (exit 1), or TedParseError (unreadable map, exit 2). Never
+    touches files."""
     ted = parse(map_bytes)
-    obj_list = preflight(ted, kind_assert=kind_assert)
+    pre = preflight(ted, kind_assert=kind_assert)
+    obj_list, kind, list_root = pre.object_list, pre.kind, pre.list_root
     prior_count = len(obj_list.body.children)
     existing_ids = _record_objectid_payloads(obj_list.body.children)
     ids = allocate_ids(existing_ids, len(resolved), evidence=evidence)
@@ -667,13 +902,25 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
         if len(team_roots) == 1 and isinstance(team_roots[0].body, ChunkBody)
         else None)
     team_table = None
-    denominators = None
+    frame = None
+    extent = None          # SPACE extent, derived at the first bounds check
+    table_created = False
 
     placed = []
     for placement_job, objectid in zip(resolved, ids):
         template = ted_templates.get_template(index, placement_job.type_name)
+        if template.kind != kind:
+            raise PopulateRefusal(
+                "template-kind-mismatch",
+                f"template {template.type_name} was minted on a "
+                f"{template.kind} map; the target is {kind}")
         z = placement_job.z
         if z == "terrain":
+            if kind == "space":
+                raise PopulateRefusal(
+                    "terrain-unavailable",
+                    "space maps carry no heightfield; z: terrain is "
+                    "unavailable, use a numeric z")
             try:
                 z = ted_terrain.terrain_z(ted, placement_job.x, placement_job.y)
             except ted_terrain.TerrainRefusal as exc:
@@ -681,6 +928,10 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
         position = (placement_job.x, placement_job.y, float(z))
         for value in position + placement_job.rotate:
             _check_f32(value, "synthesized transform value")
+        if kind == "space":
+            if extent is None:
+                extent = space_extent(ted, list_root)
+            _check_space_bounds(position, extent)
         _, record = ted_templates.parse_record(template.record_bytes)
         payloads = {
             0x00: struct.pack("<I", objectid),
@@ -698,11 +949,14 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
             # E3 bookkeeping: the team entry is appended at the table END,
             # mirroring the record appended at the list END.
             if team_table is None:
-                team_table = _team_table(ted)
-                denominators = _team_denominators(ted)
+                team_table, created = _team_table_or_create(ted, list_root)
+                if created:
+                    table_created = True
+                    prior_team_count = 0
+                frame = frame_for_kind(
+                    kind, ted, extent=extent if kind == "space" else None)
             team_table.body.children.append(_team_entry_node(
-                _team_entry_payloads(objectid, type_crc, position,
-                                     denominators)))
+                _team_entry_payloads(objectid, type_crc, position, frame)))
         placed.append(PlacedRecord(
             type_name=placement_job.type_name,
             type_crc=type_crc,
@@ -720,10 +974,12 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
         # gate refuses: the staged records and ids existed before the
         # gate failed. promoted=false marks them as never landing.
         exc.placed = tuple(placed)
+        exc.table_created = table_created
         raise
     return StagedResult(staged_bytes=staged, placed=tuple(placed),
                         prior_count=prior_count,
-                        prior_team_count=prior_team_count)
+                        prior_team_count=prior_team_count,
+                        table_created=table_created)
 
 
 def kernel_gate(original_bytes, staged_bytes) -> None:
@@ -844,11 +1100,10 @@ def registry_gate(staged_bytes, placed, prior_count,
                 f"root c:2 team table has {len(entries)} entries; expected "
                 f"{prior_team_count + len(team_placed)}")
         if team_placed:
-            denominators = _team_denominators(ted)
+            frame = _gate_frame(ted, lists[0])
             for entry, expect in zip(entries[prior_team_count:], team_placed):
                 want = _team_entry_payloads(
-                    expect.objectid, expect.type_crc, expect.position,
-                    denominators)
+                    expect.objectid, expect.type_crc, expect.position, frame)
                 got = {m.mini_id: m.payload for m in entry.body.minis}
                 for mini_id, payload in want.items():
                     if got.get(mini_id) != payload:
@@ -911,7 +1166,7 @@ def editor_survival_check(after_bytes, placed) -> None:
                 "editor-gate",
                 f"object {expect.objectid}: m:0x12 mirror is not byte-equal "
                 "to m:0x05 after the editor save")
-    _team_entries_survived(ted, placed)
+    _team_entries_survived(ted, placed, lists[0])
 
 
 def _team_entries_after_editor(ted):
@@ -948,11 +1203,13 @@ def _team_entries_after_editor(ted):
     return entries
 
 
-def _team_entries_survived(ted, placed) -> None:
+def _team_entries_survived(ted, placed, obj_list) -> None:
     """Every team placement keeps exactly one entry whose type CRC and
-    normalized position still describe it; no other placement gained one."""
+    normalized position still describe it; no other placement gained one.
+    The frame comes from the resave's OWN tree and is derived only when a
+    team placement is validated."""
     entries = _team_entries_after_editor(ted)
-    denominators = None
+    frame = None
     for expect in placed:
         found = entries.get(expect.objectid, [])
         if not expect.team_entry:
@@ -967,13 +1224,13 @@ def _team_entries_survived(ted, placed) -> None:
                 "editor-gate",
                 f"object {expect.objectid}: expected exactly one root c:2 "
                 f"team entry after the editor save, found {len(found)}")
-        if denominators is None:
+        if frame is None:
             try:
-                denominators = _team_denominators(ted)
+                frame = _gate_frame(ted, obj_list)
             except PopulateRefusal as exc:
                 raise PopulateRefusal(
                     "editor-gate",
-                    f"editor resave team denominators: {exc}") from exc
+                    f"editor resave team frame: {exc}") from exc
         crc, x, y = found[0]
         if crc != expect.type_crc:
             raise PopulateRefusal(
@@ -981,7 +1238,7 @@ def _team_entries_survived(ted, placed) -> None:
                 f"object {expect.objectid}: team entry type CRC changed in "
                 "the editor save")
         want = _team_entry_payloads(
-            expect.objectid, expect.type_crc, expect.position, denominators)
+            expect.objectid, expect.type_crc, expect.position, frame)
         wx = struct.unpack("<f", want[0x0E])[0]
         wy = struct.unpack("<f", want[0x0F])[0]
         # NaN never fails an abs(a - b) > tol test: require finite first.

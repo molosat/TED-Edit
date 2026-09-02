@@ -75,7 +75,7 @@ BUILD = "Version 1.1, Copyright 2023 Petroglyph"
 
 
 def make_index_doc(records=None, *, build=BUILD, schema=ted_templates.SCHEMA_ID,
-                   team_entry=False):
+                   team_entry=False, kind="land"):
     if records is None:
         records = {CLASS_NAME: normalized_record()}
     return {
@@ -84,7 +84,7 @@ def make_index_doc(records=None, *, build=BUILD, schema=ted_templates.SCHEMA_ID,
         "session_id": "mint_test",
         "templates": {
             name: {
-                "kind": "land",
+                "kind": kind,
                 "editor_build": build,
                 "team_entry": team_entry,
                 "record_b64": base64.b64encode(data).decode("ascii"),
@@ -170,6 +170,7 @@ def test_write_index_records_team_entry_flags(tmp_path):
     path = tmp_path / "index.json"
     ted_templates.write_index(
         path, editor_build=BUILD, session_id="mint_test",
+        kind="land",
         records={"PROP_A": normalized_record(eaw_crc32("PROP_A")),
                  "MARKER_B": normalized_record(eaw_crc32("MARKER_B"))},
         team_entries={"MARKER_B"})
@@ -351,6 +352,7 @@ def test_write_index_round_trips_through_load(tmp_path):
     path = tmp_path / "written.json"
     ted_templates.write_index(
         path, editor_build=BUILD, session_id="mint_test",
+        kind="land",
         records={CLASS_NAME: normalized_record()}, team_entries=set())
     index = ted_templates.load_index(path, proven_build=BUILD)
     assert set(index.templates) == {CLASS_NAME}
@@ -363,8 +365,114 @@ def test_write_index_requires_an_explicit_team_entries_set(tmp_path):
     with pytest.raises(TypeError, match="team_entries"):
         ted_templates.write_index(
             tmp_path / "written.json", editor_build=BUILD,
-            session_id="mint_test", records={CLASS_NAME: normalized_record()})
+            session_id="mint_test", kind="land",
+            records={CLASS_NAME: normalized_record()})
     assert not (tmp_path / "written.json").exists()
+
+
+def test_declared_space_kind_refusal_names_the_s1_gate(tmp_path):
+    path = write_doc(tmp_path, make_index_doc(kind="space"))
+    with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
+        ted_templates.load_index(path, proven_build=BUILD)
+    assert excinfo.value.check == "kind"
+    assert "space entries are not verified until S1" in str(excinfo.value)
+
+
+def test_declared_space_kind_loads_once_s1_is_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    path = write_doc(tmp_path, make_index_doc(kind="space"))
+    index = ted_templates.load_index(path, proven_build=BUILD)
+    assert index.templates[CLASS_NAME].kind == "space"
+
+
+def test_space_entries_still_need_the_effective_proven_build(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    path = write_doc(tmp_path, make_index_doc(kind="space"))
+    with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
+        ted_templates.load_index(path, proven_build="another build")
+    assert excinfo.value.check == "editor-build"
+
+
+def test_unknown_declared_kind_refuses_kind(tmp_path):
+    path = write_doc(tmp_path, make_index_doc(kind="orbital"))
+    with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
+        ted_templates.load_index(path, proven_build=BUILD)
+    assert excinfo.value.check == "kind"
+
+
+def test_missing_per_entry_kind_refuses_kind(tmp_path):
+    doc = make_index_doc()
+    del doc["templates"][CLASS_NAME]["kind"]
+    path = write_doc(tmp_path, doc)
+    with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
+        ted_templates.load_index(path, proven_build=BUILD)
+    assert excinfo.value.check == "kind"
+
+
+def test_mixed_kinds_in_one_index_refuse_after_all_entries(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    doc = make_index_doc(records={
+        "PROP_A": normalized_record(eaw_crc32("PROP_A")),
+        "PROP_B": normalized_record(eaw_crc32("PROP_B"))})
+    doc["templates"]["PROP_B"]["kind"] = "space"
+    path = write_doc(tmp_path, doc)
+    with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
+        ted_templates.load_index(path, proven_build=BUILD)
+    assert excinfo.value.check == "kind"
+    assert "templates do not all share one kind" in str(excinfo.value)
+
+
+def test_empty_templates_object_loads_as_an_empty_index(tmp_path):
+    path = write_doc(tmp_path, make_index_doc(records={}))
+    index = ted_templates.load_index(path, proven_build=BUILD)
+    assert index.templates == {}
+
+
+def test_write_index_requires_a_valid_kind_and_writes_it(tmp_path):
+    with pytest.raises(TypeError, match="kind"):
+        ted_templates.write_index(
+            tmp_path / "written.json", editor_build=BUILD,
+            session_id="mint_test",
+            records={CLASS_NAME: normalized_record()}, team_entries=set())
+    with pytest.raises(ValueError):
+        ted_templates.write_index(
+            tmp_path / "written.json", editor_build=BUILD,
+            session_id="mint_test", kind="orbital",
+            records={CLASS_NAME: normalized_record()}, team_entries=set())
+    assert not (tmp_path / "written.json").exists()
+    path = tmp_path / "space.json"
+    ted_templates.write_index(
+        path, editor_build=BUILD, session_id="mint_test", kind="space",
+        records={CLASS_NAME: normalized_record()}, team_entries=set())
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["templates"][CLASS_NAME]["kind"] == "space"
+
+
+def test_write_index_round_trips_space_entries_through_load(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    path = tmp_path / "space.json"
+    record = normalized_record()
+    ted_templates.write_index(
+        path, editor_build=BUILD, session_id="mint_test", kind="space",
+        records={CLASS_NAME: record}, team_entries={CLASS_NAME})
+    index = ted_templates.load_index(path, proven_build=BUILD)
+    template = index.templates[CLASS_NAME]
+    assert template.kind == "space"
+    assert template.record_bytes == record
+    assert template.team_entry is True
+
+
+def test_no_template_message_names_the_local_harvester(tmp_path):
+    path = write_doc(tmp_path, make_index_doc())
+    index = ted_templates.load_index(path, proven_build=BUILD)
+    with pytest.raises(ted_templates.NoTemplate) as excinfo:
+        ted_templates.get_template(index, "PROP_MISSING")
+    message = str(excinfo.value)
+    assert "local evidence scripts" in message
+    assert "ted_editor_drive" not in message
 
 
 def test_extract_new_record_attributes_by_new_id():

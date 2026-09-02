@@ -34,6 +34,15 @@ E2_PROVEN_EDITOR_BUILD = (
     "EAW Terrain Editor 1.6.1.8 sha256:"
     "5c7ba53e47059c95dd67ead673a091f07207c7e05f394d5b725efbf1eb10e04c")
 
+# S1 evidence flag (phase 2A): the space mint pilot (seven classes, replay
+# and transplant oracles on the proven build) has NOT passed yet. While
+# False the loader refuses every kind=space entry (invalid-template-index,
+# check "kind") and ted_populate.preflight refuses kind-2 space headers
+# (unsupported-kind). Flip only after the S1 report section lands.
+S1_SPACE_TEMPLATES_VERIFIED = False
+
+_TEMPLATE_KINDS = ("land", "space")
+
 RECORD_TYPE = 0x44C
 _CHUNK = struct.Struct("<II")
 _CONTAINER_BIT = 0x80000000
@@ -71,14 +80,15 @@ class NoTemplate(Exception):
     def __init__(self, type_name: str) -> None:
         super().__init__(
             f"no template for {type_name}; mint one with the attended "
-            "harvester (tools/ted_editor_drive.py)")
+            "harvester (local evidence scripts; see the E2/S1 report "
+            "sections)")
         self.type_name = type_name
 
 
 @dataclass(frozen=True)
 class Template:
     type_name: str       # canonical (uppercase)
-    kind: str            # provenance metadata; phase 1 requires "land"
+    kind: str            # provenance metadata: "land" or "space" (mint-session kind)
     record_bytes: bytes  # normalized full c:44C subtree bytes (framed)
     # E3 bookkeeping field: the class's placement also appends a root
     # c:2/c:0B team entry (harvester-observed on the minting placement).
@@ -194,9 +204,12 @@ def validate_template(ted, record, canonical_key, declared_kind,
                       declared_build, proven_build) -> None:
     """All per-template checks; raises TemplateIndexError
     naming the failed check."""
-    if declared_kind != "land":
+    if declared_kind not in _TEMPLATE_KINDS:
         raise TemplateIndexError(
-            "kind", f"declared kind {declared_kind!r}; phase 1 is land-only")
+            "kind", f"declared kind {declared_kind!r} is not land or space")
+    if declared_kind == "space" and not S1_SPACE_TEMPLATES_VERIFIED:
+        raise TemplateIndexError(
+            "kind", "space entries are not verified until S1")
     if proven_build is None or declared_build != proven_build:
         raise TemplateIndexError(
             "editor-build",
@@ -320,6 +333,9 @@ def load_index(path, proven_build=None) -> TemplateIndex:
         templates[canonical] = Template(
             type_name=canonical, kind=entry["kind"], record_bytes=record,
             team_entry=team_entry)
+    kinds = {template.kind for template in templates.values()}
+    if len(kinds) > 1:
+        raise TemplateIndexError("kind", "templates do not all share one kind")
     return TemplateIndex(editor_build=build, templates=templates)
 
 
@@ -333,13 +349,16 @@ def get_template(index: TemplateIndex, type_name: str) -> Template:
         raise NoTemplate(canonical)
 
 
-def write_index(path, *, editor_build, session_id, records,
+def write_index(path, *, editor_build, session_id, kind, records,
                 team_entries) -> None:
-    """Serialize a ted-template-index/1 index.
-    ``records`` maps canonical (uppercase) names to NORMALIZED framed
-    record bytes; ``team_entries`` names the classes whose minting
-    placement appended a root c:2 team entry. The harvester writes indexes
-    only to the local artifact root."""
+    """Serialize a ted-template-index/1 index. ``records`` maps canonical
+    (uppercase) names to NORMALIZED framed record bytes; ``team_entries``
+    names the classes whose minting placement appended a root c:2 team
+    entry; ``kind`` is the mint session's map kind ("land" or "space",
+    one session = one kind) and is written into every entry. The
+    harvester writes indexes only to the local artifact root."""
+    if kind not in _TEMPLATE_KINDS:
+        raise ValueError(f"kind must be one of {_TEMPLATE_KINDS}, not {kind!r}")
     team = {canonical_type_name(name) for name in team_entries}
     doc = {
         "schema": SCHEMA_ID,
@@ -347,7 +366,7 @@ def write_index(path, *, editor_build, session_id, records,
         "session_id": session_id,
         "templates": {
             name: {
-                "kind": "land",
+                "kind": kind,
                 "editor_build": editor_build,
                 "team_entry": name in team,
                 "record_b64": base64.b64encode(data).decode("ascii"),

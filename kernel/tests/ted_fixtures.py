@@ -280,6 +280,83 @@ def land_map(*records, kind=1, grid=None, team_entries=()):
     return file(*roots)
 
 
+# --- the design notes (space placement) fixture builders -------------------
+
+SPACE_CAMERA_BYTES = 270
+
+
+def space_header(kind=2, dims=(10000.0, 10000.0)):
+    """Root map-properties chunk with the kind mini and, when ``dims`` is
+    given, the c:0 m:0x10/0x11 world dims (binary32). ``dims=None`` omits
+    both; a ``None`` member omits that one mini (partial-header fixtures)."""
+    body = mini(0x01, struct.pack("<I", kind))
+    if dims is not None:
+        width, height = dims
+        if width is not None:
+            body += mini(0x10, struct.pack("<f", width))
+        if height is not None:
+            body += mini(0x11, struct.pack("<f", height))
+    return properties_chunk(body)
+
+
+def space_bounds(outer=(5000.0, 5000.0), inset=(400.0, 400.0), z=5000.0):
+    """The New Space c:103 bounds chunk (s-series): m:0x04/0x05 = the
+    outer pair -/+(ox, oy, z); m:0x07/0x08 = the playable pair, outer
+    inset by ``inset``. Callers override ``outer`` for asymmetric or
+    disagreeing fixtures."""
+    ox, oy = outer
+    ix, iy = inset
+    return chunk(0x103,
+                 mini(0x04, _f32x3((-ox, -oy, -z)))
+                 + mini(0x05, _f32x3((ox, oy, z)))
+                 + mini(0x07, _f32x3((-ox + ix, -oy + iy, 0.0)))
+                 + mini(0x08, _f32x3((ox - ix, oy - iy, 0.0))))
+
+
+def space_camera(payload=None):
+    """The raw 270-byte FoC space camera record c:1/c:105 (a raw grammar
+    leaf; the kernel must carry it byte-identical)."""
+    if payload is None:
+        payload = bytes(range(256)) + b"\x00" * (SPACE_CAMERA_BYTES - 256)
+    assert len(payload) == SPACE_CAMERA_BYTES
+    return chunk(0x105, payload)
+
+
+def raw_root_c3(payload=b"\x00" * 20):
+    """The undecoded root c:3 raw record every retail _MP_SPACE_* map
+    carries (20 or 28 bytes)."""
+    return chunk(0x03, payload)
+
+
+def space_map(*records, kind=2, dims=(10000.0, 10000.0), bounds="match",
+              team_entries=(), root_c3=None, camera=True, extra_c1=b""):
+    """A full synthetic space map: kind-2 header (with world dims by
+    default) + 0x01 wrapper holding the c:102 object chunk (c:0 + c:1
+    list + c:8), the c:103 bounds, the raw c:105 camera, and ``extra_c1``
+    bytes verbatim; NO c:101 terrain. ``bounds="match"`` derives the outer
+    pair from ``dims`` (w/2, h/2) when both are present and omits the
+    chunk otherwise; ``bounds=b""`` omits it; other bytes are inserted
+    verbatim. Optional root c:2 (``team_entries``) and raw root c:3."""
+    if bounds == "match":
+        if dims is not None and dims[0] is not None and dims[1] is not None:
+            bounds = space_bounds(outer=(dims[0] / 2.0, dims[1] / 2.0))
+        else:
+            bounds = b""
+    obj_list = chunk(0x01, b"".join(records), container_bit=True)
+    objects = chunk(0x102, chunk(0x00, b"") + obj_list + chunk(0x08, b""),
+                    container_bit=True)
+    body = objects + bounds + (space_camera() if camera else b"") + extra_c1
+    roots = [space_header(kind, dims), chunk(0x01, body, container_bit=True)]
+    if root_c3 is not None:
+        roots.insert(1, root_c3)
+    if team_entries:
+        # Immediately before the object-list root: the same slot the S2
+        # creation path uses, so c:0,c:3,c:2,c:1 with both present.
+        roots.insert(len(roots) - 1, chunk(0x02, b"".join(team_entries),
+                                           container_bit=True))
+    return file(*roots)
+
+
 # --- ted_diff (differential-experiment differ) fixture builders -----------
 # These build minimal, hand-assembled .ted byte images to exercise
 # tools/ted_diff.py's site extraction without any game data.

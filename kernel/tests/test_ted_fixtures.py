@@ -5,7 +5,8 @@ from eaw_formats import ted_objects
 from eaw_formats.ted_format import parse
 from ted_fixtures import (
     chunk, chunk_with_word, direct_root_map, height_grid, kind_header,
-    land_map, mini, modern_object_record, wrapped_map,
+    land_map, mini, modern_object_record, object_record, raw_root_c3,
+    space_bounds, space_camera, space_header, space_map, team_entry, wrapped_map,
 )
 
 
@@ -81,3 +82,52 @@ def test_land_map_header_and_height_grid_shape():
     assert len(cells) == 1
     assert len(cells[0].body.payload) == 3 * 2 * 4
     assert kind_header(1) == kind_header()
+
+
+def test_space_map_layout_and_raw_leaves_round_trip():
+    record = object_record(1, 111, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))  # legacy
+    data = space_map(record, root_c3=raw_root_c3(b"\x11" * 20))
+    ted = parse(data)
+    assert ted.degradations == []
+    assert ted.tail == b""
+    assert [r.type_id for r in ted.roots] == [0x00, 0x03, 0x01]
+    header = ted.roots[0]
+    minis = {m.mini_id: m.payload for m in header.body.minis}
+    assert minis[0x01] == (2).to_bytes(4, "little")
+    assert struct.unpack("<f", minis[0x10])[0] == 10000.0
+    assert struct.unpack("<f", minis[0x11])[0] == 10000.0
+    assert ted.roots[1].body.payload == b"\x11" * 20
+    bounds = ted.find_all((("c", 0x01), ("c", 0x103)))
+    assert len(bounds) == 1
+    outer = {m.mini_id: struct.unpack("<fff", m.payload)
+             for m in bounds[0].body.minis}
+    assert outer[0x04] == (-5000.0, -5000.0, -5000.0)
+    assert outer[0x05] == (5000.0, 5000.0, 5000.0)
+    assert outer[0x07] == (-4600.0, -4600.0, 0.0)
+    assert outer[0x08] == (4600.0, 4600.0, 0.0)
+    camera = ted.find_all((("c", 0x01), ("c", 0x105)))
+    assert len(camera) == 1 and len(camera[0].body.payload) == 270
+    assert ted.find_all((("c", 0x01), ("c", 0x101))) == []
+    assert len(ted_objects.objects_roster(ted)) == 1
+    assert ted.to_bytes(use_cache=False) == data
+
+
+def test_space_map_variants():
+    record = object_record(1, 111, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))  # legacy
+    no_dims = parse(space_map(record, dims=None, bounds=b""))
+    header_ids = [m.mini_id for m in no_dims.roots[0].body.minis]
+    assert header_ids == [0x01]
+    assert no_dims.find_all((("c", 0x01), ("c", 0x103))) == []
+    partial = parse(space_map(record, dims=(10000.0, None), bounds=b""))
+    assert [m.mini_id for m in partial.roots[0].body.minis] == [0x01, 0x10]
+    fallback = parse(space_map(
+        record, dims=None, bounds=space_bounds(outer=(4000.0, 3000.0))))
+    assert [m.mini_id for m in fallback.roots[0].body.minis] == [0x01]
+    assert len(fallback.find_all((("c", 0x01), ("c", 0x103)))) == 1
+    with_team = parse(space_map(record, team_entries=(team_entry(1),)))
+    assert [r.type_id for r in with_team.roots] == [0x00, 0x02, 0x01]
+    both = parse(space_map(record, team_entries=(team_entry(1),),
+                           root_c3=raw_root_c3()))
+    assert [r.type_id for r in both.roots] == [0x00, 0x03, 0x02, 0x01]
+    assert space_header() == space_header(kind=2, dims=(10000.0, 10000.0))
+    assert len(space_camera()) == 8 + 270

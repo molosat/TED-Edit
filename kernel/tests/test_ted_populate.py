@@ -382,8 +382,10 @@ def _refuses(ted_or_bytes, error_class, kind_assert=None):
 
 def test_preflight_happy_path_returns_sole_object_list():
     ted = parse(land_map(BASE_RECORD))
-    obj_list = ted_populate.preflight(ted)
-    assert len(obj_list.body.children) == 1
+    pre = ted_populate.preflight(ted)
+    assert len(pre.object_list.body.children) == 1
+    assert pre.kind == "land"
+    assert pre.list_root is ted.roots[1]
 
 
 def test_preflight_kind_assertion_and_space_refusals():
@@ -450,6 +452,65 @@ def test_preflight_generation_gate_refuses_when_flag_is_off(monkeypatch):
     _refuses(land_map(four_byte), "mixed-generation-unverified")
     # One legacy record among modern ones still refuses.
     _refuses(land_map(BASE_RECORD, legacy), "mixed-generation-unverified")
+
+
+from ted_fixtures import (  # noqa: E402
+    raw_root_c3, space_bounds, space_header, space_map, team_entry,
+)
+
+
+def test_header_kind_returns_land_space_or_none():
+    assert ted_populate.header_kind(parse(land_map(BASE_RECORD))) == "land"
+    assert ted_populate.header_kind(parse(space_map(BASE_RECORD))) == "space"
+    assert ted_populate.header_kind(parse(land_map(BASE_RECORD, kind=7))) is None
+
+
+def test_header_kind_refuses_header_structure_only():
+    two_headers = kind_header() + land_map(BASE_RECORD)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.header_kind(parse(two_headers))
+    assert excinfo.value.error_class == "structure-ambiguous"
+    short_kind = chunk(0x00, mini(0x01, b"\x02\x00")) + land_map(BASE_RECORD)[
+        len(kind_header()):]
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.header_kind(parse(short_kind))
+    assert excinfo.value.error_class == "structure-ambiguous"
+
+
+def test_preflight_space_refuses_at_the_s1_gate_before_object_list_checks(
+        monkeypatch):
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", False)
+    # An EMPTY object list would refuse generation-unobservable after the
+    # S1 gate; the S1 gate fires first.
+    _refuses(space_map(), "unsupported-kind")
+    _refuses(space_map(BASE_RECORD), "unsupported-kind")
+    # The assertion still precedes the S1 gate.
+    _refuses(space_map(BASE_RECORD), "kind-mismatch", kind_assert="land")
+
+
+def test_preflight_space_passes_once_s1_is_on(monkeypatch):
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    ted = parse(space_map(BASE_RECORD, root_c3=raw_root_c3()))
+    pre = ted_populate.preflight(ted, kind_assert="space")
+    assert pre.kind == "space"
+    assert len(pre.object_list.body.children) == 1
+    assert pre.list_root is ted.roots[2]
+    _refuses(space_map(), "generation-unobservable")
+    _refuses(space_map(BASE_RECORD, kind=7), "unsupported-kind")
+    _refuses(space_map(BASE_RECORD, kind=7), "kind-mismatch",
+             kind_assert="space")
+
+
+def test_preflight_list_root_ignores_extra_root_c1_chunks(monkeypatch):
+    # Preflight accepts extra root c:1 chunks that carry no object list;
+    # list_root must be the one that carries it, matched by identity.
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    extra = chunk(0x01, chunk(0x103, mini(0x04, b"\x00" * 12)),
+                  container_bit=True)
+    ted = parse(space_map(BASE_RECORD) + extra)
+    pre = ted_populate.preflight(ted)
+    assert pre.list_root is ted.roots[1]
+    assert pre.list_root is not ted.roots[2]
 
 
 def test_allocate_ids_default_policy_is_e3_max_plus_one():
@@ -836,7 +897,8 @@ def test_editor_survival_check_rejects_an_entry_for_a_non_team_placement():
         prop = [p for p in placed if not p.team_entry][0]
         root.body.children.append(ted_populate._team_entry_node(
             ted_populate._team_entry_payloads(
-                prop.objectid, prop.type_crc, prop.position, (80.0, 80.0))))
+                prop.objectid, prop.type_crc, prop.position,
+                ted_populate.Frame("land", (80.0, 80.0)))))
     assert "unexpected" in _survival_case(add_prop_entry)
 
 
@@ -1011,6 +1073,7 @@ def cli_env(monkeypatch, tmp_path):
     index_path = tmp_path / "index.json"
     ted_templates.write_index(
         index_path, editor_build=BUILD, session_id="test",
+        kind="land",
         records={name: normalized_template(name).record_bytes
                  for name in ("PROP_X", "PROP_ROCK_A", "PROP_ROCK_B")},
         team_entries=set())
@@ -1046,6 +1109,9 @@ def test_cli_populate_happy_path_with_report(cli_env, tmp_path):
     assert receipt["operation"] == "populate"
     assert receipt["map"] == str(map_path)
     assert receipt["promoted"] is True
+    assert receipt["table_created"] is False
+    assert set(receipt) == {"operation", "map", "placements", "gates",
+                            "error_class", "promoted", "table_created"}
     assert receipt["error_class"] is None
     assert receipt["gates"] == {
         "kernel": "pass", "registry": "pass", "editor": "skipped"}
@@ -1098,7 +1164,8 @@ def test_exit_class_inventories_match_spec():
         "position-outside-terrain", "scatter-budget-exhausted",
         "object-id-exhausted", "placement-bookkeeping-unverified",
         "structure-ambiguous", "kernel-gate", "registry-gate",
-        "editor-gate"})
+        "editor-gate", "template-kind-mismatch", "terrain-unavailable",
+        "position-outside-bounds"})
 
 
 def test_cli_exit2_writes_no_report_and_leaves_map_identical(
@@ -1157,6 +1224,7 @@ def test_cli_gate_failure_leaves_target_map_byte_identical(
     assert receipt["error_class"] == "registry-gate"
     assert receipt["gates"]["registry"] == "fail"
     assert receipt["promoted"] is False
+    assert receipt["table_created"] is False
     assert len(receipt["placements"]) == 5
 
 
@@ -1224,6 +1292,7 @@ def test_cli_create_team_class_writes_entry_and_receipt(cli_env, tmp_path):
     index_path, map_path = cli_env
     ted_templates.write_index(
         index_path, editor_build=BUILD, session_id="test",
+        kind="land",
         records={"PROP_X": normalized_template("PROP_X").record_bytes,
                  "MARKER_M": team_template("MARKER_M").record_bytes},
         team_entries={"MARKER_M"})
@@ -1401,3 +1470,785 @@ def test_preflight_undecodable_object_list_refuses_structure_ambiguous():
     data = kind_header() + chunk(
         0x01, height_grid(4, 4) + objects, container_bit=True)
     _refuses(data, "structure-ambiguous")
+
+
+def _space_ted(data, monkeypatch):
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    ted = parse(data)
+    pre = ted_populate.preflight(ted)
+    return ted, pre.list_root
+
+
+def _extent(data, monkeypatch):
+    ted, list_root = _space_ted(data, monkeypatch)
+    return ted_populate.space_extent(ted, list_root)
+
+
+def _extent_refuses(data, monkeypatch, message):
+    ted, list_root = _space_ted(data, monkeypatch)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.space_extent(ted, list_root)
+    assert excinfo.value.error_class == "structure-ambiguous"
+    assert message in str(excinfo.value)
+
+
+def test_space_extent_header_route_with_matching_cross_check(monkeypatch):
+    assert _extent(space_map(BASE_RECORD), monkeypatch) == (10000.0, 10000.0)
+    assert _extent(space_map(BASE_RECORD, dims=(8000.0, 6000.0)),
+                   monkeypatch) == (8000.0, 6000.0)
+    # No c:103 candidate: header route, no cross-check.
+    assert _extent(space_map(BASE_RECORD, bounds=b""), monkeypatch) == (
+        10000.0, 10000.0)
+
+
+def test_space_extent_fallback_route_from_outer_pair(monkeypatch):
+    data = space_map(BASE_RECORD, dims=None,
+                     bounds=space_bounds(outer=(4000.0, 3000.0)))
+    assert _extent(data, monkeypatch) == (8000.0, 6000.0)
+
+
+def test_space_extent_ignores_the_z_component(monkeypatch):
+    nan = float("nan")
+    data = space_map(BASE_RECORD, dims=None,
+                     bounds=space_bounds(outer=(4000.0, 3000.0), z=nan))
+    assert _extent(data, monkeypatch) == (8000.0, 6000.0)
+    data = space_map(BASE_RECORD, bounds=space_bounds(z=float("inf")))
+    assert _extent(data, monkeypatch) == (10000.0, 10000.0)
+
+
+@pytest.mark.parametrize("dims", [
+    (10000.0, None), (None, 10000.0), (0.0, 10000.0), (-1.0, 10000.0),
+    (float("nan"), 10000.0), (float("inf"), 10000.0)])
+def test_space_extent_partial_or_invalid_header_never_falls_back(
+        dims, monkeypatch):
+    data = space_map(BASE_RECORD, dims=dims, bounds=space_bounds())
+    _extent_refuses(data, monkeypatch, "malformed world dims")
+
+
+def test_space_extent_duplicate_or_short_header_dim_is_malformed(monkeypatch):
+    header = chunk(0x00, mini(0x01, struct.pack("<I", 2))
+                   + mini(0x10, struct.pack("<f", 10000.0))
+                   + mini(0x10, struct.pack("<f", 10000.0))
+                   + mini(0x11, struct.pack("<f", 10000.0)))
+    data = space_map(BASE_RECORD)
+    data = header + data[len(space_header()):]
+    _extent_refuses(data, monkeypatch, "malformed world dims")
+    header = chunk(0x00, mini(0x01, struct.pack("<I", 2))
+                   + mini(0x10, b"\x00\x00") + mini(0x11, struct.pack("<f", 1.0)))
+    data = header + space_map(BASE_RECORD)[len(space_header()):]
+    _extent_refuses(data, monkeypatch, "malformed world dims")
+
+
+@pytest.mark.parametrize("label,bounds", [
+    ("asymmetric-x", chunk(0x103, mini(0x04, struct.pack("<fff", -4999.0, -5000.0, 0.0))
+                           + mini(0x05, struct.pack("<fff", 5000.0, 5000.0, 0.0)))),
+    ("wrong-sign", chunk(0x103, mini(0x04, struct.pack("<fff", 5000.0, -5000.0, 0.0))
+                         + mini(0x05, struct.pack("<fff", -5000.0, 5000.0, 0.0)))),
+    ("zero-corner", chunk(0x103, mini(0x04, struct.pack("<fff", 0.0, -5000.0, 0.0))
+                          + mini(0x05, struct.pack("<fff", 0.0, 5000.0, 0.0)))),
+    ("magnitude-off", space_bounds(outer=(5000.0, 4999.0))),
+    # Each of the four exact equations broken independently.
+    ("low-x-off", chunk(0x103, mini(0x04, struct.pack("<fff", -5001.0, -5000.0, 0.0))
+                        + mini(0x05, struct.pack("<fff", 5000.0, 5000.0, 0.0)))),
+    ("low-y-off", chunk(0x103, mini(0x04, struct.pack("<fff", -5000.0, -4999.0, 0.0))
+                        + mini(0x05, struct.pack("<fff", 5000.0, 5000.0, 0.0)))),
+    ("high-x-off", chunk(0x103, mini(0x04, struct.pack("<fff", -5000.0, -5000.0, 0.0))
+                         + mini(0x05, struct.pack("<fff", 4999.0, 5000.0, 0.0)))),
+    ("high-y-off", chunk(0x103, mini(0x04, struct.pack("<fff", -5000.0, -5000.0, 0.0))
+                         + mini(0x05, struct.pack("<fff", 5000.0, 5001.0, 0.0)))),
+    ("non-finite-low-y", chunk(0x103, mini(0x04, struct.pack("<fff", -5000.0, float("inf"), 0.0))
+                               + mini(0x05, struct.pack("<fff", 5000.0, 5000.0, 0.0)))),
+    ("non-finite-high-y", chunk(0x103, mini(0x04, struct.pack("<fff", -5000.0, -5000.0, 0.0))
+                                + mini(0x05, struct.pack("<fff", 5000.0, float("nan"), 0.0)))),
+    ("lone-corner", chunk(0x103, mini(0x05, struct.pack("<fff", 5000.0, 5000.0, 0.0)))),
+    ("duplicate-corner", chunk(0x103, mini(0x04, struct.pack("<fff", -5000.0, -5000.0, 0.0))
+                               + mini(0x04, struct.pack("<fff", -5000.0, -5000.0, 0.0))
+                               + mini(0x05, struct.pack("<fff", 5000.0, 5000.0, 0.0)))),
+    ("no-outer-minis", chunk(0x103, mini(0x07, b"\x00" * 12) + mini(0x08, b"\x00" * 12))),
+    ("wrong-size", chunk(0x103, mini(0x04, b"\x00" * 8)
+                         + mini(0x05, struct.pack("<fff", 5000.0, 5000.0, 0.0)))),
+    ("non-finite-x", chunk(0x103, mini(0x04, struct.pack("<fff", float("nan"), -5000.0, 0.0))
+                           + mini(0x05, struct.pack("<fff", 5000.0, 5000.0, 0.0)))),
+    ("duplicate-c103", space_bounds() + space_bounds()),
+])
+def test_space_extent_header_route_cross_check_defects(label, bounds, monkeypatch):
+    _extent_refuses(space_map(BASE_RECORD, bounds=bounds), monkeypatch,
+                    "inconsistent space bounds")
+
+
+def test_space_extent_cross_check_requires_exact_binary32_equality(monkeypatch):
+    # 10000.0 / 2 = 5000.0 exactly; the next binary32 above 5000 is
+    # 5000.00048828125 and must refuse.
+    above = struct.unpack("<f", struct.pack("<f", 5000.00048828125))[0]
+    bounds = chunk(0x103, mini(0x04, struct.pack("<fff", -5000.0, -5000.0, 0.0))
+                   + mini(0x05, struct.pack("<fff", above, 5000.0, 0.0)))
+    _extent_refuses(space_map(BASE_RECORD, bounds=bounds), monkeypatch,
+                    "inconsistent space bounds")
+
+
+def test_space_extent_fallback_route_defects(monkeypatch):
+    _extent_refuses(space_map(BASE_RECORD, dims=None, bounds=b""), monkeypatch,
+                    "space extent unobservable")
+    two = space_bounds(outer=(4000.0, 3000.0)) + space_bounds(outer=(4000.0, 3000.0))
+    _extent_refuses(space_map(BASE_RECORD, dims=None, bounds=two), monkeypatch,
+                    "inconsistent space bounds")
+    asym = chunk(0x103, mini(0x04, struct.pack("<fff", -4000.0, -3000.0, 0.0))
+                 + mini(0x05, struct.pack("<fff", 4000.0, 3001.0, 0.0)))
+    _extent_refuses(space_map(BASE_RECORD, dims=None, bounds=asym), monkeypatch,
+                    "inconsistent space bounds")
+    f32_max = ted_populate.F32_MAX
+    huge = chunk(0x103, mini(0x04, struct.pack("<fff", -f32_max, -f32_max, 0.0))
+                 + mini(0x05, struct.pack("<fff", f32_max, f32_max, 0.0)))
+    _extent_refuses(space_map(BASE_RECORD, dims=None, bounds=huge), monkeypatch,
+                    "inconsistent space bounds")
+
+
+@pytest.mark.parametrize("label,bounds", [
+    ("lone-max", chunk(0x103, mini(0x05, struct.pack("<fff", 4000.0, 3000.0, 0.0)))),
+    ("lone-min", chunk(0x103, mini(0x04, struct.pack("<fff", -4000.0, -3000.0, 0.0)))),
+    ("short-min", chunk(0x103, mini(0x04, b"\x00" * 8)
+                        + mini(0x05, struct.pack("<fff", 4000.0, 3000.0, 0.0)))),
+    ("playable-only", chunk(0x103, mini(0x07, b"\x00" * 12) + mini(0x08, b"\x00" * 12))),
+])
+def test_space_extent_fallback_partial_corners_refuse(label, bounds, monkeypatch):
+    _extent_refuses(space_map(BASE_RECORD, dims=None, bounds=bounds), monkeypatch,
+                    "inconsistent space bounds")
+
+
+def test_space_extent_consults_only_c103_under_the_list_root(monkeypatch):
+    other = chunk(0x01, space_bounds(outer=(1.0, 1.0)), container_bit=True)
+    data = space_map(BASE_RECORD, dims=None,
+                     bounds=space_bounds(outer=(4000.0, 3000.0))) + other
+    assert _extent(data, monkeypatch) == (8000.0, 6000.0)
+
+
+def test_frame_normalize_land_is_origin_zero_on_float64_inputs():
+    frame = ted_populate.Frame("land", (80.0, 80.0))
+    assert frame.normalize(40.0, 20.0) == (0.5, 0.25)
+    # float64 input, no binary32 rounding on land (phase-1 byte identity)
+    x = 5000.0002
+    assert frame.normalize(x, 0.0)[0] == x / 80.0
+
+
+def test_frame_normalize_space_is_centred_on_binary32_inputs():
+    frame = ted_populate.Frame("space", (10000.0, 10000.0))
+    assert frame.normalize(0.0, 0.0) == (0.5, 0.5)
+    assert frame.normalize(2500.0, -5000.0) == (0.75, 0.0)
+    assert frame.normalize(5000.0, 5000.0) == (1.0, 1.0)
+    # -5000.0000001 rounds to -5000.0 in binary32 and normalizes to exactly 0
+    assert frame.normalize(-5000.0000001, 0.0)[0] == 0.0
+    # f32 is idempotent: pre-rounded inputs give the same value
+    f32 = ted_populate._f32
+    assert frame.normalize(f32(123.456), f32(-7.5)) == frame.normalize(123.456, -7.5)
+
+
+def test_frame_for_kind_contract(monkeypatch):
+    land = parse(land_map(BASE_RECORD))
+    frame = ted_populate.frame_for_kind("land", land)
+    assert frame == ted_populate.Frame("land", (80.0, 80.0))
+    with pytest.raises(ValueError):
+        ted_populate.frame_for_kind("land", land, extent=(1.0, 1.0))
+    space, list_root = _space_ted(space_map(BASE_RECORD), monkeypatch)
+    extent = ted_populate.space_extent(space, list_root)
+    assert ted_populate.frame_for_kind("space", space, extent=extent) == \
+        ted_populate.Frame("space", (10000.0, 10000.0))
+    with pytest.raises(ValueError):
+        ted_populate.frame_for_kind("space", space)
+    with pytest.raises(ValueError):
+        ted_populate.frame_for_kind("orbital", space)
+
+
+def test_team_entry_payloads_take_a_frame():
+    frame = ted_populate.Frame("space", (10000.0, 10000.0))
+    payloads = ted_populate._team_entry_payloads(
+        7, 111, (2500.0, -5000.0, -100.0), frame)
+    assert payloads[0x0C] == struct.pack("<I", 7)
+    assert payloads[0x0D] == struct.pack("<I", 111)
+    assert struct.unpack("<f", payloads[0x0E])[0] == 0.75
+    assert struct.unpack("<f", payloads[0x0F])[0] == 0.0
+    land = ted_populate.Frame("land", (80.0, 80.0))
+    assert ted_populate._team_entry_payloads(1, 2, (40.0, 20.0, 0.0), land)[0x0E] \
+        == struct.pack("<f", 0.5)
+
+
+def space_template(name, team_entry=False):
+    record = modern_object_record(
+        0, eaw_crc32(name), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    return ted_templates.Template(
+        type_name=name, kind="space", record_bytes=record,
+        team_entry=team_entry)
+
+
+SPACE_INDEX = ted_templates.TemplateIndex(
+    editor_build=BUILD,
+    templates={"ASTEROID_A": space_template("ASTEROID_A"),
+               "MARKER_S": space_template("MARKER_S", team_entry=True)})
+# The space fixture's resident record is LEGACY; the
+# generation gate accepts it because E2_TRANSPLANT_VERIFIED is True.
+SPACE_RECORD = object_record(1, 111, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+
+@pytest.fixture
+def s1_on(monkeypatch):
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+
+
+@pytest.fixture
+def s2_on(monkeypatch):
+    monkeypatch.setattr(ted_populate, "S2_TABLE_CREATION_VERIFIED", True)
+
+
+def _synth_refuses(data, jobs, index, error_class, **kwargs):
+    with pytest.raises((ted_populate.PopulateRefusal, ted_populate.PlanError,
+                        ted_templates.NoTemplate)) as excinfo:
+        ted_populate.synthesize(data, jobs, index, evidence=EVIDENCE, **kwargs)
+    assert excinfo.value.error_class == error_class
+    return excinfo.value
+
+
+@pytest.fixture
+def space_cli_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(ted_templates, "E2_PROVEN_EDITOR_BUILD", BUILD)
+    monkeypatch.setattr(ted_populate, "E3_PLACEMENT_EVIDENCE", EVIDENCE)
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    index_path = tmp_path / "space-index.json"
+    ted_templates.write_index(
+        index_path, editor_build=BUILD, session_id="test", kind="space",
+        records={"ASTEROID_A": space_template("ASTEROID_A").record_bytes,
+                 "MARKER_S": space_template("MARKER_S", True).record_bytes},
+        team_entries={"MARKER_S"})
+    map_path = tmp_path / "space.ted"
+    map_path.write_bytes(space_map(SPACE_RECORD, root_c3=raw_root_c3()))
+    return index_path, map_path
+
+
+def space_plan(placements, scatters=()):
+    return {"schema": ted_populate.PLAN_SCHEMA_ID, "seed": 7,
+            "placements": list(placements), "scatters": list(scatters)}
+
+
+def _receipt(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def test_cli_populate_space_happy_path(space_cli_env, tmp_path):
+    index_path, map_path = space_cli_env
+    plan_path = write_plan(tmp_path, space_plan(
+        [{"type": "asteroid_a", "at": [100, -200, -100]}],
+        [{"types": {"ASTEROID_A": 1}, "region": {"rect": [-1000, -1000, 1000, 1000]},
+          "count": 4, "z": -100, "yaw": 0, "min_spacing": 50}]))
+    report = tmp_path / "r.json"
+    rc = tedmap.main(["populate", str(plan_path), str(map_path),
+                      "--templates", str(index_path), "--report", str(report),
+                      "--kind", "space"])
+    assert rc == 0
+    receipt = _receipt(report)
+    assert receipt["promoted"] is True
+    assert receipt["table_created"] is False
+    assert len(receipt["placements"]) == 5
+    assert receipt["gates"] == {"kernel": "pass", "registry": "pass",
+                                "editor": "skipped"}
+    staged = parse(map_path.read_bytes())
+    assert [r.type_id for r in staged.roots] == [0x00, 0x03, 0x01]
+    assert len(objects_roster(staged)) == 6
+
+
+def test_cli_space_refuses_before_s1_and_the_index_gate_is_independent(
+        space_cli_env, tmp_path, monkeypatch, capsys):
+    index_path, map_path = space_cli_env
+    before = map_path.read_bytes()
+    plan_path = write_plan(tmp_path, space_plan([]))
+    report = tmp_path / "r.json"
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", False)
+    # Index load precedes the map read: the space index refuses exit 2.
+    rc = tedmap.main(["populate", str(plan_path), str(map_path),
+                      "--templates", str(index_path), "--report", str(report)])
+    assert rc == 2
+    assert "invalid-template-index" in capsys.readouterr().err
+    assert not report.exists()
+    # A land index with the space map reaches preflight: unsupported-kind,
+    # exit 1, even for an empty plan.
+    land_index = tmp_path / "land.json"
+    ted_templates.write_index(
+        land_index, editor_build=BUILD, session_id="test", kind="land",
+        records={"PROP_X": normalized_template("PROP_X").record_bytes},
+        team_entries=set())
+    rc = tedmap.main(["populate", str(plan_path), str(map_path),
+                      "--templates", str(land_index), "--report", str(report)])
+    assert rc == 1
+    assert _receipt(report)["error_class"] == "unsupported-kind"
+    rc = tedmap.main(["populate", str(plan_path), str(map_path),
+                      "--templates", str(land_index), "--kind", "land"])
+    assert rc == 2
+    assert map_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("placement,error_class", [
+    ({"type": "ASTEROID_A", "at": [100, 100], "z": "terrain"}, "terrain-unavailable"),
+    ({"type": "ASTEROID_A", "at": [5001, 0, 0]}, "position-outside-bounds"),
+])
+def test_cli_new_exit1_classes_write_receipts_and_preserve_the_map(
+        space_cli_env, tmp_path, placement, error_class):
+    index_path, map_path = space_cli_env
+    before = map_path.read_bytes()
+    plan_path = write_plan(tmp_path, space_plan([placement]))
+    report = tmp_path / "r.json"
+    rc = tedmap.main(["populate", str(plan_path), str(map_path),
+                      "--templates", str(index_path), "--report", str(report)])
+    assert rc == 1
+    assert map_path.read_bytes() == before
+    receipt = _receipt(report)
+    assert receipt["error_class"] == error_class
+    assert receipt["placements"] == []
+    assert receipt["table_created"] is False
+
+
+def test_cli_template_kind_mismatch_exit1(cli_env, tmp_path, monkeypatch):
+    # A land map with a space index (S1 on): the loader accepts the index,
+    # the job refuses template-kind-mismatch.
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    _, map_path = cli_env
+    index_path = tmp_path / "space-index.json"
+    ted_templates.write_index(
+        index_path, editor_build=BUILD, session_id="test", kind="space",
+        records={"ASTEROID_A": space_template("ASTEROID_A").record_bytes},
+        team_entries=set())
+    report = tmp_path / "r.json"
+    before = map_path.read_bytes()
+    rc = tedmap.main(["object", "create", str(map_path), "--type", "ASTEROID_A",
+                      "--at", "1,2", "--z", "0", "--templates", str(index_path),
+                      "--report", str(report)])
+    assert rc == 1
+    assert _receipt(report)["error_class"] == "template-kind-mismatch"
+    assert _receipt(report)["placements"] == []
+    assert map_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("argv", [
+    ["populate", "plan.json", "map.ted", "--templates", "i.json", "--kind", "orbital"],
+    ["object", "create", "map.ted", "--type", "X", "--at", "1,2",
+     "--templates", "i.json", "--kind", "orbital"],
+])
+def test_cli_kind_accepts_only_land_or_space(argv):
+    # argparse choices reject before any file is read: exit 2, no report.
+    with pytest.raises(SystemExit) as excinfo:
+        tedmap.main(argv)
+    assert excinfo.value.code == 2
+
+
+def test_cli_table_created_matrix(space_cli_env, tmp_path, monkeypatch):
+    index_path, map_path = space_cli_env
+    monkeypatch.setattr(ted_populate, "S2_TABLE_CREATION_VERIFIED", True)
+    before = map_path.read_bytes()
+    report = tmp_path / "r.json"
+    marker = {"type": "MARKER_S", "at": [0, 0, 0]}
+    # success with a created root -> true
+    rc = tedmap.main(["populate", str(write_plan(tmp_path, space_plan([marker]))),
+                      str(map_path), "--templates", str(index_path),
+                      "--report", str(report)])
+    assert rc == 0
+    assert _receipt(report)["table_created"] is True
+    assert _receipt(report)["placements"][0]["team_entry"] is True
+    assert [r.type_id for r in parse(map_path.read_bytes()).roots] == [0x00, 0x03, 0x02, 0x01]
+    map_path.write_bytes(before)
+    # job 1 creates, job 2 refuses before serialization -> false, map untouched
+    outside = {"type": "ASTEROID_A", "at": [9000, 0, 0]}
+    rc = tedmap.main(["populate", str(write_plan(tmp_path, space_plan([marker, outside]))),
+                      str(map_path), "--templates", str(index_path),
+                      "--report", str(report)])
+    assert rc == 1
+    receipt = _receipt(report)
+    assert receipt["error_class"] == "position-outside-bounds"
+    assert receipt["table_created"] is False
+    assert receipt["placements"] == []
+    assert map_path.read_bytes() == before
+    # registry failure after serialization with a created root -> true
+    def fail_gate(staged_bytes, placed, prior_count, **kwargs):
+        raise ted_populate.PopulateRefusal("registry-gate", "injected failure")
+    monkeypatch.setattr(ted_populate, "registry_gate", fail_gate)
+    rc = tedmap.main(["populate", str(write_plan(tmp_path, space_plan([marker]))),
+                      str(map_path), "--templates", str(index_path),
+                      "--report", str(report)])
+    assert rc == 1
+    receipt = _receipt(report)
+    assert receipt["table_created"] is True
+    assert receipt["gates"]["registry"] == "fail"
+    assert len(receipt["placements"]) == 1
+    assert map_path.read_bytes() == before
+    # kernel failure after serialization with a created root -> true
+    def fail_kernel(original_bytes, staged_bytes):
+        raise ted_populate.PopulateRefusal("kernel-gate", "injected failure")
+    monkeypatch.setattr(ted_populate, "kernel_gate", fail_kernel)
+    rc = tedmap.main(["populate", str(write_plan(tmp_path, space_plan([marker]))),
+                      str(map_path), "--templates", str(index_path),
+                      "--report", str(report)])
+    assert rc == 1
+    receipt = _receipt(report)
+    assert receipt["table_created"] is True
+    assert receipt["gates"] == {"kernel": "fail", "registry": "not-run",
+                                "editor": "skipped"}
+    assert len(receipt["placements"]) == 1
+    assert map_path.read_bytes() == before
+
+
+def test_cli_scatter_budget_exhaustion_precedes_every_synthesis_refusal(
+        space_cli_env, tmp_path):
+    index_path, map_path = space_cli_env
+    # A kind-7 header would refuse unsupported-kind in preflight; the
+    # scatter budget trips inside resolve_plan first (min_spacing larger
+    # than the region diagonal, as the phase-1 unit test).
+    map_path.write_bytes(space_map(SPACE_RECORD, kind=7))
+    before = map_path.read_bytes()
+    plan_path = write_plan(tmp_path, space_plan([], [
+        {"types": {"ASTEROID_A": 1}, "region": {"rect": [0, 0, 10, 10]},
+         "count": 2, "z": 0, "yaw": 0, "min_spacing": 1000}]))
+    report = tmp_path / "r.json"
+    rc = tedmap.main(["populate", str(plan_path), str(map_path),
+                      "--templates", str(index_path), "--report", str(report)])
+    assert rc == 1
+    receipt = _receipt(report)
+    assert receipt["error_class"] == "scatter-budget-exhausted"
+    assert receipt["placements"] == []
+    assert receipt["table_created"] is False
+    assert map_path.read_bytes() == before
+
+
+def test_cli_editor_gate_failure_reports_table_created(
+        space_cli_env, tmp_path, monkeypatch):
+    index_path, map_path = space_cli_env
+    monkeypatch.setattr(ted_populate, "S2_TABLE_CREATION_VERIFIED", True)
+    monkeypatch.setattr(tedmap, "_editor_available", lambda: True)
+    monkeypatch.setattr(tedmap, "_editor_resave",
+                        lambda path: space_map(SPACE_RECORD, root_c3=raw_root_c3()))
+    before = map_path.read_bytes()
+    report = tmp_path / "r.json"
+    rc = tedmap.main(["populate",
+                      str(write_plan(tmp_path, space_plan([{"type": "MARKER_S", "at": [0, 0, 0]}]))),
+                      str(map_path), "--templates", str(index_path),
+                      "--report", str(report), "--editor-verify"])
+    assert rc == 1
+    receipt = _receipt(report)
+    assert receipt["error_class"] == "editor-gate"
+    assert receipt["gates"] == {"kernel": "pass", "registry": "pass",
+                                "editor": "fail"}
+    assert receipt["table_created"] is True
+    # editor-gate failures carry the StagedResult placements
+    assert len(receipt["placements"]) == 1
+    assert map_path.read_bytes() == before
+
+
+def test_cli_space_editor_verify_pass_promotes(space_cli_env, monkeypatch):
+    index_path, map_path = space_cli_env
+    monkeypatch.setattr(tedmap, "_editor_available", lambda: True)
+    monkeypatch.setattr(tedmap, "_editor_resave", lambda path: Path(path).read_bytes())
+    rc = tedmap.main(["object", "create", str(map_path), "--type", "ASTEROID_A",
+                      "--at", "10,20", "--z", "-100", "--templates", str(index_path),
+                      "--editor-verify"])
+    assert rc == 0
+    assert len(objects_roster(parse(map_path.read_bytes()))) == 2
+
+
+def test_cli_top_level_help_no_longer_says_land_map(capsys):
+    # The populate subparser's help= string is rendered in the TOP-LEVEL
+    # command listing (argparse add_parser help), not under populate --help.
+    with pytest.raises(SystemExit):
+        tedmap.main(["--help"])
+    # argparse wraps the listing at the terminal width ("to a\n   map"):
+    # compare on whitespace-normalized text.
+    out = " ".join(capsys.readouterr().out.split())
+    assert "population plan to a map" in out
+    assert "land map" not in out
+    assert "land-only" not in out
+
+
+def test_synthesize_space_prop_places_and_preserves_raw_leaves(s1_on):
+    original = space_map(SPACE_RECORD, root_c3=raw_root_c3(b"\x22" * 28))
+    result = ted_populate.synthesize(
+        original, [job("ASTEROID_A", x=100.0, y=-200.0, z=-100.0)],
+        SPACE_INDEX, evidence=EVIDENCE)
+    staged = parse(result.staged_bytes)
+    assert [r.type_id for r in staged.roots] == [0x00, 0x03, 0x01]
+    assert staged.roots[1].body.payload == b"\x22" * 28
+    camera = staged.find_all((("c", 0x01), ("c", 0x105)))[0].body.payload
+    assert camera == parse(original).find_all((("c", 0x01), ("c", 0x105)))[0].body.payload
+    roster = objects_roster(staged)
+    assert [o.objectid for o in roster] == [1, 2]
+    assert roster[1].position == (100.0, -200.0, -100.0)
+    assert result.table_created is False
+    assert result.placed[0].team_entry is False
+
+
+def test_synthesize_template_kind_mismatch_is_per_job_after_lookup(s1_on):
+    # A land-minted template on a space target; lookup precedes the kind
+    # check, so a missing template still refuses no-template first.
+    _synth_refuses(space_map(SPACE_RECORD), [job("PROP_X")], INDEX,
+                   "template-kind-mismatch")
+    _synth_refuses(space_map(SPACE_RECORD), [job("PROP_MISSING")], INDEX,
+                   "no-template")
+    # A space-minted template on a land target.
+    _synth_refuses(land_map(BASE_RECORD), [job("ASTEROID_A")], SPACE_INDEX,
+                   "template-kind-mismatch")
+
+
+def test_synthesize_space_terrain_z_refuses_terrain_unavailable(s1_on):
+    original = space_map(SPACE_RECORD)
+    _synth_refuses(original, [job("ASTEROID_A", z="terrain")], SPACE_INDEX,
+                   "terrain-unavailable")
+    # Multi-job: a valid first job then a terrain job; the map is untouched
+    # because refusal discards the in-memory tree (synthesize never writes).
+    _synth_refuses(original, [job("ASTEROID_A", z=0.0),
+                              job("ASTEROID_A", z="terrain")],
+                   SPACE_INDEX, "terrain-unavailable")
+    # Lookup precedes z resolution.
+    _synth_refuses(original, [job("PROP_MISSING", z="terrain")], SPACE_INDEX,
+                   "no-template")
+    # invalid-number precedes the bounds check.
+    exc = _synth_refuses(original, [job("ASTEROID_A", x=float("inf"))],
+                         SPACE_INDEX, "invalid-number")
+    assert isinstance(exc, ted_populate.PlanError)
+
+
+@pytest.mark.parametrize("x,y,accepted", [
+    (5000.0, 0.0, True),
+    (0.0, 5000.0, True),
+    (-5000.0, -5000.0, True),
+    (5001.0, 0.0, False),
+    (0.0, -5001.0, False),
+    # 5000.0000001 rounds to 5000.0 in binary32: accepted
+    (5000.0000001, 0.0, True),
+    # 5000.001 rounds to 5000.0009765625: refused
+    (5000.001, 0.0, False),
+    # the smallest binary32 above 5000
+    (5000.00048828125, 0.0, False),
+])
+def test_synthesize_space_bounds_are_inclusive_on_binary32(s1_on, x, y, accepted):
+    original = space_map(SPACE_RECORD)
+    jobs = [job("ASTEROID_A", x=x, y=y, z=0.0)]
+    if accepted:
+        result = ted_populate.synthesize(original, jobs, SPACE_INDEX,
+                                         evidence=EVIDENCE)
+        assert len(result.placed) == 1
+    else:
+        _synth_refuses(original, jobs, SPACE_INDEX, "position-outside-bounds")
+
+
+def test_numeric_z_land_prop_never_reads_the_heightfield(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("heightfield read for a numeric-z prop")
+    monkeypatch.setattr(ted_terrain, "read_height_grid", forbidden)
+    monkeypatch.setattr(ted_terrain, "terrain_z", forbidden)
+    # Land positions stay unrestricted: far outside the 4x4 grid.
+    result = ted_populate.synthesize(
+        land_map(BASE_RECORD), [job("PROP_X", x=1.0e6, y=-1.0e6, z=5.0)],
+        INDEX, evidence=EVIDENCE)
+    assert result.placed[0].position == (1.0e6, -1.0e6, 5.0)
+
+
+def test_numeric_z_land_team_job_reads_the_grid_only_for_normalization(
+        monkeypatch):
+    calls = []
+    real_read = ted_terrain.read_height_grid
+
+    def counting(ted):
+        calls.append(1)
+        return real_read(ted)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("terrain sampled for a numeric-z job")
+    monkeypatch.setattr(ted_terrain, "read_height_grid", counting)
+    monkeypatch.setattr(ted_terrain, "terrain_z", forbidden)
+    result = ted_populate.synthesize(
+        _team_map(BASE_RECORD), [job("MARKER_M", x=40.0, y=20.0, z=5.0)],
+        TEAM_INDEX, evidence=EVIDENCE)
+    assert calls  # the grid was read for the denominators (synthesis + gate)
+    assert _team_entries(result.staged_bytes)[-1] == (
+        2, eaw_crc32("MARKER_M"), 0.5, 0.25)
+
+
+def test_space_team_job_just_below_the_edge_rounds_onto_it(s1_on):
+    original = space_map(SPACE_RECORD, team_entries=(team_entry(1, key=111),))
+    result = ted_populate.synthesize(
+        original, [job("MARKER_S", x=-5000.0000001, y=0.0, z=0.0)],
+        SPACE_INDEX, evidence=EVIDENCE)
+    roster = objects_roster(parse(result.staged_bytes))
+    assert roster[-1].position[0] == -5000.0   # the binary32 value written
+    assert _team_entries(result.staged_bytes)[-1] == (
+        2, eaw_crc32("MARKER_S"), 0.0, 0.5)
+
+
+def test_synthesize_space_bounds_apply_to_scatter_draws(s1_on):
+    scatter = ted_populate.Scatter(
+        types={"ASTEROID_A": 1}, region_kind="rect",
+        region=(4000.0, 4000.0, 9000.0, 9000.0), count=3, z=-100.0,
+        yaw=0.0, min_spacing=0.0)
+    resolved = ted_populate.scatter_points(random.Random(1), scatter)
+    assert any(p.x > 5000.0 or p.y > 5000.0 for p in resolved)
+    _synth_refuses(space_map(SPACE_RECORD), resolved, SPACE_INDEX,
+                   "position-outside-bounds")
+    inside = ted_populate.Scatter(
+        types={"ASTEROID_A": 1}, region_kind="rect",
+        region=(-1000.0, -1000.0, 1000.0, 1000.0), count=3, z=-100.0,
+        yaw=0.0, min_spacing=0.0)
+    result = ted_populate.synthesize(
+        space_map(SPACE_RECORD),
+        ted_populate.scatter_points(random.Random(1), inside),
+        SPACE_INDEX, evidence=EVIDENCE)
+    assert len(result.placed) == 3
+
+
+def test_synthesize_extent_is_lazy_observably(s1_on):
+    unobservable = space_map(SPACE_RECORD, dims=None, bounds=b"")
+    result = ted_populate.synthesize(unobservable, [], SPACE_INDEX,
+                                     evidence=EVIDENCE)
+    assert result.placed == ()
+    assert result.staged_bytes == parse(unobservable).to_bytes(use_cache=False)
+    exc = _synth_refuses(unobservable, [job("ASTEROID_A", z=0.0)], SPACE_INDEX,
+                         "structure-ambiguous")
+    assert "space extent unobservable" in str(exc)
+    partial = space_map(SPACE_RECORD, dims=(10000.0, None), bounds=b"")
+    ted_populate.synthesize(partial, [], SPACE_INDEX, evidence=EVIDENCE)
+    exc = _synth_refuses(partial, [job("ASTEROID_A", z=0.0)], SPACE_INDEX,
+                         "structure-ambiguous")
+    assert "malformed world dims" in str(exc)
+    disagreeing = space_map(SPACE_RECORD, bounds=space_bounds(outer=(4999.0, 5000.0)))
+    ted_populate.synthesize(disagreeing, [], SPACE_INDEX, evidence=EVIDENCE)
+    _synth_refuses(disagreeing, [job("ASTEROID_A", z=0.0)], SPACE_INDEX,
+                   "structure-ambiguous")
+
+
+def test_synthesize_space_team_entry_appends_centred_entry(s1_on):
+    original = space_map(SPACE_RECORD, team_entries=(team_entry(1, key=111, vec=(0.1, 0.2)),))
+    jobs = [job("MARKER_S", x=2500.0, y=-5000.0, z=0.0),
+            job("ASTEROID_A", x=0.0, y=0.0, z=-100.0)]
+    result = ted_populate.synthesize(original, jobs, SPACE_INDEX, evidence=EVIDENCE)
+    assert [p.team_entry for p in result.placed] == [True, False]
+    entries = _team_entries(result.staged_bytes)
+    assert entries[0][:2] == (1, 111)
+    assert entries[1] == (2, eaw_crc32("MARKER_S"), 0.75, 0.0)
+    assert result.prior_team_count == 1
+    assert result.table_created is False
+    ted_populate.editor_survival_check(result.staged_bytes, result.placed)
+
+
+def test_synthesize_creation_refuses_while_s2_is_off(s1_on, monkeypatch):
+    monkeypatch.setattr(ted_populate, "S2_TABLE_CREATION_VERIFIED", False)
+    exc = _synth_refuses(space_map(SPACE_RECORD), [job("MARKER_S", z=0.0)],
+                         SPACE_INDEX, "placement-bookkeeping-unverified")
+    assert getattr(exc, "table_created", False) is False
+    # Land keeps refusing too (phase-1 class unchanged).
+    _synth_refuses(land_map(BASE_RECORD), [job("MARKER_M")], TEAM_INDEX,
+                   "placement-bookkeeping-unverified")
+
+
+@pytest.mark.parametrize("root_c3,expected_roots", [
+    (None, [0x00, 0x02, 0x01]),
+    (raw_root_c3(b"\x00" * 20), [0x00, 0x03, 0x02, 0x01]),
+])
+def test_synthesize_creates_root_c2_before_the_list_root(
+        s1_on, s2_on, root_c3, expected_roots):
+    original = space_map(SPACE_RECORD, root_c3=root_c3)
+    result = ted_populate.synthesize(
+        original, [job("MARKER_S", x=0.0, y=0.0, z=0.0)], SPACE_INDEX,
+        evidence=EVIDENCE)
+    staged = parse(result.staged_bytes)
+    assert [r.type_id for r in staged.roots] == expected_roots
+    created = [r for r in staged.roots if r.type_id == 0x02][0]
+    assert created.raw_size_word & 0x80000000
+    assert result.table_created is True
+    assert result.prior_team_count == 0
+    assert _team_entries(result.staged_bytes) == [
+        (2, eaw_crc32("MARKER_S"), 0.5, 0.5)]
+    ted_populate.editor_survival_check(result.staged_bytes, result.placed)
+    roster = {o.objectid: o for o in objects_roster(staged)}
+    assert roster[2].has_team_entry is True
+
+
+def test_synthesize_creates_root_c2_on_land_under_s2(s2_on):
+    result = ted_populate.synthesize(
+        land_map(BASE_RECORD), [job("MARKER_M", x=40.0, y=20.0, z=0.0)],
+        TEAM_INDEX, evidence=EVIDENCE)
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x02, 0x01]
+    assert _team_entries(result.staged_bytes) == [(2, eaw_crc32("MARKER_M"), 0.5, 0.25)]
+    assert result.table_created is True
+
+
+def test_synthesize_kuat_style_map_gets_entries_only_for_new_placements(
+        s1_on, s2_on):
+    # Three pre-existing team-owning records, no root c:2: the created
+    # table holds exactly the new placement's entry (no backfill).
+    legacy = [modern_object_record(i, eaw_crc32("MARKER_S"),
+                                   (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+              for i in (1, 2, 3)]
+    original = space_map(*legacy)
+    result = ted_populate.synthesize(
+        original, [job("MARKER_S", x=-2500.0, y=2500.0, z=0.0)],
+        SPACE_INDEX, evidence=EVIDENCE)
+    assert result.prior_team_count == 0
+    assert _team_entries(result.staged_bytes) == [
+        (4, eaw_crc32("MARKER_S"), 0.25, 0.75)]
+    ted_populate.editor_survival_check(result.staged_bytes, result.placed)
+
+
+def test_synthesize_two_root_c2_refuse_for_team_classes_only(s1_on):
+    # Two root c:2 tables spliced right after the header (space_map's first
+    # root IS space_header(), so the slice offsets line up).
+    table = chunk(0x02, team_entry(1, key=111), container_bit=True)
+    original = space_map(SPACE_RECORD)
+    doubled = (original[:len(space_header())] + table + table
+               + original[len(space_header()):])
+    _synth_refuses(doubled, [job("MARKER_S", z=0.0)], SPACE_INDEX,
+                   "placement-bookkeeping-unverified")
+    # A prop-only run never reaches the table check; the registry gate's
+    # roster readback still decodes both chunk-bodied root c:2 as phase 1.
+    result = ted_populate.synthesize(doubled, [job("ASTEROID_A", z=0.0)],
+                                     SPACE_INDEX, evidence=EVIDENCE)
+    assert result.table_created is False
+    assert result.prior_team_count is None
+
+
+def test_synthesize_table_created_false_when_a_later_job_refuses(s1_on, s2_on):
+    exc = _synth_refuses(
+        space_map(SPACE_RECORD),
+        [job("MARKER_S", x=0.0, y=0.0, z=0.0),
+         job("ASTEROID_A", x=9000.0, y=0.0, z=0.0)],
+        SPACE_INDEX, "position-outside-bounds")
+    assert getattr(exc, "table_created", False) is False
+    assert not hasattr(exc, "placed")
+
+
+def test_synthesize_table_created_true_on_a_gate_refusal(s1_on, s2_on, monkeypatch):
+    def fail_gate(staged_bytes, placed, prior_count, **kwargs):
+        raise ted_populate.PopulateRefusal("registry-gate", "injected failure")
+    monkeypatch.setattr(ted_populate, "registry_gate", fail_gate)
+    exc = _synth_refuses(space_map(SPACE_RECORD), [job("MARKER_S", z=0.0)],
+                         SPACE_INDEX, "registry-gate")
+    assert exc.table_created is True
+    assert len(exc.placed) == 1
+
+
+def test_registry_and_editor_gates_reject_a_bad_space_header_on_team_runs(s1_on):
+    original = space_map(SPACE_RECORD, team_entries=(team_entry(1, key=111),))
+    result = ted_populate.synthesize(
+        original, [job("MARKER_S", z=0.0)], SPACE_INDEX, evidence=EVIDENCE)
+    ted = parse(result.staged_bytes)
+    kind_mini = [m for m in ted.roots[0].body.minis if m.mini_id == 0x01][0]
+    kind_mini.payload = struct.pack("<I", 7)
+    broken = ted.to_bytes(use_cache=False)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.registry_gate(broken, result.placed, result.prior_count,
+                                   prior_team_count=result.prior_team_count)
+    assert excinfo.value.error_class == "structure-ambiguous"
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.editor_survival_check(broken, result.placed)
+    assert excinfo.value.error_class == "editor-gate"
+    # Prop-only placements never derive the header kind in EITHER gate:
+    # both pass on a corrupted (kind 7) header.
+    prop = ted_populate.synthesize(
+        original, [job("ASTEROID_A", z=0.0)], SPACE_INDEX, evidence=EVIDENCE)
+    prop_ted = parse(prop.staged_bytes)
+    [m for m in prop_ted.roots[0].body.minis if m.mini_id == 0x01][0].payload = \
+        struct.pack("<I", 7)
+    broken_prop = prop_ted.to_bytes(use_cache=False)
+    ted_populate.registry_gate(broken_prop, prop.placed, prop.prior_count,
+                               prior_team_count=prop.prior_team_count)
+    ted_populate.editor_survival_check(broken_prop, prop.placed)
