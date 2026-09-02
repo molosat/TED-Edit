@@ -339,13 +339,26 @@ def test_collision_after_uppercase_refuses_key_collision(tmp_path):
     assert excinfo.value.check == "key-collision"
 
 
-def test_declared_space_kind_refuses(tmp_path):
+def test_declared_space_kind_refuses_while_s1_is_off(tmp_path, monkeypatch):
+    # Explicit flag-off case: the production default
+    # became True with S1 (2026-09-02).
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", False)
     doc = make_index_doc()
     doc["templates"][CLASS_NAME]["kind"] = "space"
     path = write_doc(tmp_path, doc)
     with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
         ted_templates.load_index(path, proven_build=BUILD)
     assert excinfo.value.check == "kind"
+
+
+def test_declared_space_kind_loads_by_default_after_s1(tmp_path):
+    # Flag-on counterpart at the shipped default (no monkeypatch).
+    assert ted_templates.S1_SPACE_TEMPLATES_VERIFIED is True
+    doc = make_index_doc()
+    doc["templates"][CLASS_NAME]["kind"] = "space"
+    path = write_doc(tmp_path, doc)
+    index = ted_templates.load_index(path, proven_build=BUILD)
+    assert index.templates[CLASS_NAME].kind == "space"
 
 
 def test_write_index_round_trips_through_load(tmp_path):
@@ -370,7 +383,10 @@ def test_write_index_requires_an_explicit_team_entries_set(tmp_path):
     assert not (tmp_path / "written.json").exists()
 
 
-def test_declared_space_kind_refusal_names_the_s1_gate(tmp_path):
+def test_declared_space_kind_refusal_names_the_s1_gate(tmp_path, monkeypatch):
+    # Explicit flag-off case: S1 flipped the production
+    # default to True on 2026-09-02; the refusal branch stays covered here.
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", False)
     path = write_doc(tmp_path, make_index_doc(kind="space"))
     with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
         ted_templates.load_index(path, proven_build=BUILD)

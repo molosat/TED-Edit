@@ -34,12 +34,18 @@ E2_PROVEN_EDITOR_BUILD = (
     "EAW Terrain Editor 1.6.1.8 sha256:"
     "5c7ba53e47059c95dd67ead673a091f07207c7e05f394d5b725efbf1eb10e04c")
 
-# S1 evidence flag (phase 2A): the space mint pilot (seven classes, replay
-# and transplant oracles on the proven build) has NOT passed yet. While
-# False the loader refuses every kind=space entry (invalid-template-index,
-# check "kind") and ted_populate.preflight refuses kind-2 space headers
-# (unsupported-kind). Flip only after the S1 report section lands.
-S1_SPACE_TEMPLATES_VERIFIED = False
+# S1 evidence flag (phase 2A): flipped True on 2026-09-02 after the space
+# mint pilot passed on the proven build (seven classes minted twice with
+# byte-identical templates, seven replay forks and the transplant oracle)
+# under the four spec-r24 rulings R1-R4 (a third runtime pointer slot
+# c:4B8 m:0x03, marker load registration, the c:105 m:0x1F view cell,
+# reversed list order on a fresh-process resave); report section
+# "Phase 2A S1 - space mint pilot (2026-09-02)" in
+# docs/the recorded test results. While False (tests monkeypatch it) the
+# loader refuses every kind=space entry (invalid-template-index, check
+# "kind") and ted_populate.preflight refuses kind-2 space headers
+# (unsupported-kind).
+S1_SPACE_TEMPLATES_VERIFIED = True
 
 _TEMPLATE_KINDS = ("land", "space")
 

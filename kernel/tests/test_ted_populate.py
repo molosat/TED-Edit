@@ -388,16 +388,23 @@ def test_preflight_happy_path_returns_sole_object_list():
     assert pre.list_root is ted.roots[1]
 
 
-def test_preflight_kind_assertion_and_space_refusals():
+def test_preflight_kind_assertion_and_space_refusals(monkeypatch):
     land = land_map(BASE_RECORD)
     assert ted_populate.preflight(parse(land), kind_assert="land") is not None
     _refuses(land, "kind-mismatch", kind_assert="space")
     space = land_map(BASE_RECORD, kind=2)
-    _refuses(space, "unsupported-kind")
-    # Assertion is checked BEFORE the land-only refusal.
+    # Flag-on default since S1 (2026-09-02): a kind-2 header passes the
+    # S1 gate; the kind assertion is still checked first.
+    assert ted_templates.S1_SPACE_TEMPLATES_VERIFIED is True
+    assert ted_populate.preflight(parse(space)).kind == "space"
     _refuses(space, "kind-mismatch", kind_assert="land")
     unknown = land_map(BASE_RECORD, kind=7)
     _refuses(unknown, "unsupported-kind")
+    # Explicit flag-off case: the S1 gate refuses a
+    # kind-2 header, and the assertion precedes it.
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", False)
+    _refuses(space, "unsupported-kind")
+    _refuses(space, "kind-mismatch", kind_assert="land")
 
 
 def test_preflight_header_structure_refusals():
