@@ -4,9 +4,9 @@ The c:101/c:5 vertex CODEC is decoded and merged (the design notes
 2026-08-28/29 entries, PRs 83-86): each u32 vertex packs [low s16 | byte 2
 texture layer | byte 3 light]; world height = s16 * 25/512; index law
 iy*m0+ix with m0/m1 from the c:101/c:0 minis 0x00/0x01; 20 world units per
-cell. The stored-object-position -> grid-frame transform is E1-UNVERIFIED:
-world_to_grid refuses (heightfield-unverified) until the E1 wave flips
-E1_OBJECT_FRAME_VERIFIED with evidence.
+cell. The stored-object-position -> grid-frame transform is E1-VERIFIED
+(2026-09-02): stored positions are already in the grid frame with origin 0,
+gx = x / 20 and gy = y / 20 (docs/the recorded test results, E1 section).
 """
 from __future__ import annotations
 
@@ -16,9 +16,12 @@ from dataclasses import dataclass
 
 from .ted_format import MiniBody, RawBody
 
-# E1 evidence flag (pattern: ted_edit.OBJECT_WRITES_VERIFIED). False until
-# the stored-object -> grid-frame mapping is verified on the target maps.
-E1_OBJECT_FRAME_VERIFIED = False
+# E1 evidence flag (pattern: ted_edit.OBJECT_WRITES_VERIFIED). Flipped
+# 2026-09-02 by the corpus census: 252,436 objects on 186 relief maps, the
+# origin frame puts 100% in-bounds with median |dz| 0.00 against the
+# bilinear heightfield sample (94.2% within 1.0 world unit; the competing
+# centered/+half-extent theory: 26% in-bounds, 5% agreement).
+E1_OBJECT_FRAME_VERIFIED = True
 
 HEIGHT_SCALE = 25.0 / 512.0
 CELL_WORLD_UNITS = 20.0
@@ -112,26 +115,27 @@ def sample_height(grid: HeightGrid, gx: float, gy: float) -> float:
 
 
 def world_to_grid(grid: HeightGrid, x: float, y: float):
-    """Stored-object world position -> grid coordinates. E1-GATED.
+    """Stored-object world position -> grid coordinates (E1-verified).
 
-    The candidate transform (THEORY: gx = (x + extent/2) / 20, from the
-    object panel's +1840 display offset, the design notes
-    section 4c) is deliberately NOT implemented: refusal over guessing.
-    The E1 wave supplies the verified transform together with the flag
-    flip; until then every call refuses.
+    The origin frame: gx = x / 20, gy = y / 20. The earlier THEORY of a
+    centered frame (gx = (x + extent/2) / 20, read off the object panel's
+    display offset) was refuted by the E1 census; the panel DISPLAYS
+    centered coordinates (stored + half-extent) while the file stores the
+    origin-0 frame. The flag still gates the transform so a build that
+    resets it refuses rather than guesses.
     """
     if not E1_OBJECT_FRAME_VERIFIED:
         raise TerrainRefusal(
             "heightfield-unverified",
             "stored-object to grid-frame mapping is unverified (E1)")
-    raise TerrainRefusal(
-        "heightfield-unverified",
-        "E1 flag is set but no verified transform is registered")
+    return x / CELL_WORLD_UNITS, y / CELL_WORLD_UNITS
 
 
 def terrain_z(ted, x: float, y: float) -> float:
     """z = "terrain": read grid, transform,
-    bilinear-sample. Refuses heightfield-unverified until E1 lands."""
+    bilinear-sample. The bilinear model is the editor's own placement
+    height (E1: exact to 0.01 on 91.5% of interior corpus objects, versus
+    23% for either triangle split)."""
     grid = read_height_grid(ted)
     gx, gy = world_to_grid(grid, x, y)
     return sample_height(grid, gx, gy)

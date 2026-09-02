@@ -1531,17 +1531,20 @@ for _name, _mini, _writable, _distribution in (
 
 # c:0 header minis 0x10/0x11 decoded by the same s1 drives: the map's
 # world WIDTH and HEIGHT in world units, on BOTH kinds (present on the
-# FoC-era subset). Land values equal the grid world size 20*(n-1); space
-# values are the Space Dimensions dialog entries. Read-only: the only
+# FoC-era subset). Land values equal 20 * the grid VERTEX count (20*n,
+# one cell beyond the 20*(n-1) heightfield extent; E1 census 2026-09-02,
+# 104/104 carriers — the s-series note said 20*(n-1)); space values are
+# the Space Dimensions dialog entries. Read-only: the only
 # editor write is the space 5-site bake, and land derives them from the
 # grid — an isolated CLI dim write would desync the baked bounds.
 for _name, _mini, _distribution in (
     ("map.world_width", 0x10,
-     "present 106/188 land / 103/177 space (FoC-era subset); land = 20*(nx-1) "
-     "grid world size; space = Space Width dialog value (10000 dominant)"),
+     "present 106/188 land / 103/177 space (FoC-era subset); land = 20*nx "
+     "(vertex count; E1 census 104/104); space = Space Width dialog value "
+     "(10000 dominant)"),
     ("map.world_height", 0x11,
-     "present 106/188 land / 103/177 space (FoC-era subset); land = 20*(ny-1) "
-     "grid world size; space = Space Height dialog value"),
+     "present 106/188 land / 103/177 space (FoC-era subset); land = 20*ny "
+     "(vertex count; E1 census 104/104); space = Space Height dialog value"),
 ):
     REGISTRY[_name] = _field(
         _name,

@@ -74,7 +74,8 @@ from ted_fixtures import land_map
 BUILD = "Version 1.1, Copyright 2023 Petroglyph"
 
 
-def make_index_doc(records=None, *, build=BUILD, schema=ted_templates.SCHEMA_ID):
+def make_index_doc(records=None, *, build=BUILD, schema=ted_templates.SCHEMA_ID,
+                   team_entry=False):
     if records is None:
         records = {CLASS_NAME: normalized_record()}
     return {
@@ -85,6 +86,7 @@ def make_index_doc(records=None, *, build=BUILD, schema=ted_templates.SCHEMA_ID)
             name: {
                 "kind": "land",
                 "editor_build": build,
+                "team_entry": team_entry,
                 "record_b64": base64.b64encode(data).decode("ascii"),
                 "sha256": hashlib.sha256(data).hexdigest(),
             }
@@ -118,14 +120,65 @@ def test_get_template_missing_class_raises_no_template(tmp_path):
     assert excinfo.value.type_name == "PROP_MISSING"
 
 
-def test_load_index_refuses_without_proven_build(tmp_path):
-    # Production default: E2_PROVEN_EDITOR_BUILD is None -> every index
-    # refuses until the E2 pilot registers the proven build.
-    assert ted_templates.E2_PROVEN_EDITOR_BUILD is None
+def test_load_index_default_build_is_the_e2_piloted_editor(tmp_path):
+    # E2 (2026-09-02 mint pilot): the proven build is the ted-editor-mod
+    # binary identified by product version AND exe sha256; an index
+    # recorded against any other build string still refuses.
+    proven = ted_templates.E2_PROVEN_EDITOR_BUILD
+    assert proven.startswith("EAW Terrain Editor 1.6.1.8 sha256:")
+    assert len(proven.rsplit(":", 1)[1]) == 64
     path = write_doc(tmp_path, make_index_doc())
     with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
         ted_templates.load_index(path)
     assert excinfo.value.check == "editor-build"
+    path = write_doc(tmp_path, make_index_doc(build=proven))
+    index = ted_templates.load_index(path)
+    assert index.editor_build == proven
+
+
+def test_load_index_refuses_when_no_build_is_proven(tmp_path, monkeypatch):
+    monkeypatch.setattr(ted_templates, "E2_PROVEN_EDITOR_BUILD", None)
+    path = write_doc(tmp_path, make_index_doc())
+    with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
+        ted_templates.load_index(path)
+    assert excinfo.value.check == "editor-build"
+
+
+def test_template_team_entry_field_is_required_and_boolean(tmp_path):
+    # E3 bookkeeping field (schema freeze): every template declares whether
+    # its class carries a root c:2 team entry (harvester-observed).
+    doc = make_index_doc(team_entry=True)
+    index = ted_templates.load_index(write_doc(tmp_path, doc), proven_build=BUILD)
+    assert ted_templates.get_template(index, CLASS_NAME).team_entry is True
+    doc = make_index_doc(team_entry=False)
+    index = ted_templates.load_index(write_doc(tmp_path, doc), proven_build=BUILD)
+    assert ted_templates.get_template(index, CLASS_NAME).team_entry is False
+    for bad in ("true", 1, None):
+        doc = make_index_doc()
+        doc["templates"][CLASS_NAME]["team_entry"] = bad
+        with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
+            ted_templates.load_index(write_doc(tmp_path, doc), proven_build=BUILD)
+        assert excinfo.value.check == "team-entry"
+    doc = make_index_doc()
+    del doc["templates"][CLASS_NAME]["team_entry"]
+    with pytest.raises(ted_templates.TemplateIndexError) as excinfo:
+        ted_templates.load_index(write_doc(tmp_path, doc), proven_build=BUILD)
+    assert excinfo.value.check == "team-entry"
+
+
+def test_write_index_records_team_entry_flags(tmp_path):
+    path = tmp_path / "index.json"
+    ted_templates.write_index(
+        path, editor_build=BUILD, session_id="mint_test",
+        records={"PROP_A": normalized_record(eaw_crc32("PROP_A")),
+                 "MARKER_B": normalized_record(eaw_crc32("MARKER_B"))},
+        team_entries={"MARKER_B"})
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["templates"]["PROP_A"]["team_entry"] is False
+    assert doc["templates"]["MARKER_B"]["team_entry"] is True
+    index = ted_templates.load_index(path, proven_build=BUILD)
+    assert index.templates["MARKER_B"].team_entry is True
+    assert index.templates["PROP_A"].team_entry is False
 
 
 def record_with_transform_minis(mutate):
@@ -298,9 +351,20 @@ def test_write_index_round_trips_through_load(tmp_path):
     path = tmp_path / "written.json"
     ted_templates.write_index(
         path, editor_build=BUILD, session_id="mint_test",
-        records={CLASS_NAME: normalized_record()})
+        records={CLASS_NAME: normalized_record()}, team_entries=set())
     index = ted_templates.load_index(path, proven_build=BUILD)
     assert set(index.templates) == {CLASS_NAME}
+
+
+def test_write_index_requires_an_explicit_team_entries_set(tmp_path):
+    # The bookkeeping flag is a semantic input of the harvester; a caller
+    # that does not say which classes own team entries must not get a
+    # schema-valid index that silently declares none of them do.
+    with pytest.raises(TypeError, match="team_entries"):
+        ted_templates.write_index(
+            tmp_path / "written.json", editor_build=BUILD,
+            session_id="mint_test", records={CLASS_NAME: normalized_record()})
+    assert not (tmp_path / "written.json").exists()
 
 
 def test_extract_new_record_attributes_by_new_id():

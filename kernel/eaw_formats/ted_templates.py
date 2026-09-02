@@ -25,10 +25,14 @@ from .ted_format import ChunkBody, MiniBody, TedParseError, parse
 SCHEMA_ID = "ted-template-index/1"
 
 # E2 evidence value (pattern: ted_edit.OBJECT_WRITES_VERIFIED): the exact
-# editor build string the E2 minting pilot proves synthesis against. None
-# until E2 lands; the loader then refuses every index (synthesis is proven
-# only for the piloted build). Tests inject proven_build explicitly.
-E2_PROVEN_EDITOR_BUILD = None
+# editor build string the E2 minting pilot (2026-09-02, mint)
+# proved synthesis against -- the safe ted-editor-mod binary, identified by
+# its product version AND exe sha256 so a rebuilt or patched editor never
+# matches. The loader refuses every index recorded against another build.
+# Tests inject proven_build explicitly.
+E2_PROVEN_EDITOR_BUILD = (
+    "EAW Terrain Editor 1.6.1.8 sha256:"
+    "5c7ba53e47059c95dd67ead673a091f07207c7e05f394d5b725efbf1eb10e04c")
 
 RECORD_TYPE = 0x44C
 _CHUNK = struct.Struct("<II")
@@ -76,6 +80,9 @@ class Template:
     type_name: str       # canonical (uppercase)
     kind: str            # provenance metadata; phase 1 requires "land"
     record_bytes: bytes  # normalized full c:44C subtree bytes (framed)
+    # E3 bookkeeping field: the class's placement also appends a root
+    # c:2/c:0B team entry (harvester-observed on the minting placement).
+    team_entry: bool = False
 
 
 @dataclass(frozen=True)
@@ -303,8 +310,16 @@ def load_index(path, proven_build=None) -> TemplateIndex:
         ted, node = parse_record(record)
         validate_template(ted, node, canonical, entry.get("kind"),
                           entry.get("editor_build"), proven_build)
+        team_entry = entry.get("team_entry")
+        if not isinstance(team_entry, bool):
+            raise TemplateIndexError(
+                "team-entry",
+                f"template {key}: team_entry must be a JSON boolean (the "
+                "E3 bookkeeping field every ted-template-index/1 entry "
+                "declares)")
         templates[canonical] = Template(
-            type_name=canonical, kind=entry["kind"], record_bytes=record)
+            type_name=canonical, kind=entry["kind"], record_bytes=record,
+            team_entry=team_entry)
     return TemplateIndex(editor_build=build, templates=templates)
 
 
@@ -318,10 +333,14 @@ def get_template(index: TemplateIndex, type_name: str) -> Template:
         raise NoTemplate(canonical)
 
 
-def write_index(path, *, editor_build, session_id, records) -> None:
-    """Serialize a draft-schema index. ``records`` maps
-    canonical (uppercase) names to NORMALIZED framed record bytes. The
-    harvester writes indexes only to the local artifact root."""
+def write_index(path, *, editor_build, session_id, records,
+                team_entries) -> None:
+    """Serialize a ted-template-index/1 index.
+    ``records`` maps canonical (uppercase) names to NORMALIZED framed
+    record bytes; ``team_entries`` names the classes whose minting
+    placement appended a root c:2 team entry. The harvester writes indexes
+    only to the local artifact root."""
+    team = {canonical_type_name(name) for name in team_entries}
     doc = {
         "schema": SCHEMA_ID,
         "editor_build": editor_build,
@@ -330,6 +349,7 @@ def write_index(path, *, editor_build, session_id, records) -> None:
             name: {
                 "kind": "land",
                 "editor_build": editor_build,
+                "team_entry": name in team,
                 "record_b64": base64.b64encode(data).decode("ascii"),
                 "sha256": hashlib.sha256(data).hexdigest(),
             }

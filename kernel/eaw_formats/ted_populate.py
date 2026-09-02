@@ -16,18 +16,16 @@ from dataclasses import dataclass
 
 from . import ted_objects, ted_templates, ted_terrain
 from .crc import eaw_crc32
-from .ted_format import ChunkBody, MiniBody, TedParseError, parse
+from .ted_format import (
+    ChunkBody, ChunkNode, MiniBody, MiniNode, SrcSpan, TedParseError, parse)
 
-# E2 evidence flag: the mixed-generation transplant oracle. While False,
-# target maps whose existing records are not proven modern-generation
-# refuse (mixed-generation-unverified).
-E2_TRANSPLANT_VERIFIED = False
-
-# E3 evidence value: the placement-bookkeeping wave's proven ID-allocation
-# policy. None -> every placement refuses placement-bookkeeping-unverified.
-# Tests inject PlacementEvidence(policy="max-plus-one") through function
-# parameters; production stays None until E3 lands.
-E3_PLACEMENT_EVIDENCE = None
+# E2 evidence flag: the mixed-generation transplant oracle PASSED
+# 2026-09-02 (a normalized minted record kernel-inserted into a shipping-era
+# retail map survived editor load + warm-save with all legacy records; the
+# editor migrated the whole list). While False, target maps whose existing
+# records are not proven modern-generation refuse (mixed-generation-
+# unverified).
+E2_TRANSPLANT_VERIFIED = True
 
 PLAN_SCHEMA_ID = "ted-population-plan/1"
 SCATTER_ATTEMPTS_PER_POINT = 64
@@ -65,6 +63,28 @@ class PlacementEvidence:
     policy, anything else refuses placement-bookkeeping-unverified."""
 
     policy: str
+
+
+# E3 evidence value (2026-09-02 mint sessions + 379-map census): the first
+# placement on an empty map got id 1, ids are unique-only (378/379 corpus
+# maps non-contiguous, never reused), and no counter site exists outside the
+# object list -- max(existing, default 0) + 1, refusing at the u32 boundary.
+# The editor's own runtime counter may skip ids (observed on a retail copy);
+# those gaps carry no on-disk state. None -> every placement refuses
+# placement-bookkeeping-unverified (tests monkeypatch it back to None).
+E3_PLACEMENT_EVIDENCE = PlacementEvidence(policy="max-plus-one")
+
+# E3 bookkeeping (root c:2 team table): a team-owning class placement
+# appends exactly one c:2/c:0B entry; entry order mirrors object-list order
+# (100/100 corpus maps), so records appended at the list END get entries
+# appended at the table END. Entry shape (3198/3198 corpus entries):
+# m:0x0C objectid u32, m:0x0D type CRC u32, m:0x0E x / (20 * width vertices)
+# f32, m:0x0F y / (20 * height vertices) f32 -- the denominators equal the
+# c:0 m:0x10/0x11 header world dims wherever those are present.
+_TEAM_ROOT = 0x02
+_TEAM_ENTRY = 0x0B
+_TEAM_MINIS = ((0x0C, 4), (0x0D, 4), (0x0E, 4), (0x0F, 4))
+_TEAM_MINI_IDS = frozenset(mini_id for mini_id, _ in _TEAM_MINIS)
 
 
 @dataclass(frozen=True)
@@ -510,6 +530,91 @@ def allocate_ids(existing_ids, count, evidence=None):
             "object-id-exhausted",
             f"allocating {count} ids from {start} exceeds the u32 boundary")
     return list(range(start, start + count))
+def _team_table(ted):
+    """The sole root c:2 team table in the census-proven shape (every
+    child a mini-bodied c:0B carrying exactly the four proven minis), or a
+    placement-bookkeeping-unverified refusal. Phase 1 does not create the
+    table: fresh maps without c:2 refuse for team-owning classes."""
+    roots = [r for r in ted.roots if r.type_id == _TEAM_ROOT]
+    if len(roots) != 1 or not isinstance(roots[0].body, ChunkBody):
+        raise PopulateRefusal(
+            "placement-bookkeeping-unverified",
+            f"a team-owning class needs exactly one existing root c:2 team "
+            f"table to append its entry to; found {len(roots)}")
+    for index, entry in enumerate(roots[0].body.children):
+        if entry.type_id != _TEAM_ENTRY or not isinstance(entry.body, MiniBody):
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"root c:2 child {index} is not a mini-bodied c:0B entry")
+        for mini_id, size in _TEAM_MINIS:
+            matches = [m for m in entry.body.minis if m.mini_id == mini_id]
+            if len(matches) != 1 or len(matches[0].payload) != size:
+                raise PopulateRefusal(
+                    "placement-bookkeeping-unverified",
+                    f"root c:2 entry {index} lacks exactly one {size}-byte "
+                    f"m:{mini_id:#04x}; the table shape is not the proven one")
+        # The proven shape is EXACTLY the four minis (3401/3401 corpus
+        # entries); anything else is a table we have no evidence for.
+        extras = [m.mini_id for m in entry.body.minis
+                  if m.mini_id not in _TEAM_MINI_IDS]
+        if extras:
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"root c:2 entry {index} carries unproven mini "
+                f"m:{extras[0]:#04x}; the table shape is not the proven one")
+    return roots[0]
+
+
+def _team_denominators(ted):
+    """(20 * width vertices, 20 * height vertices), cross-checked against
+    the c:0 m:0x10/0x11 header world dims when the header carries them."""
+    try:
+        grid = ted_terrain.read_height_grid(ted)
+    except ted_terrain.TerrainRefusal as exc:
+        raise PopulateRefusal(exc.error_class, str(exc))
+    wx = ted_terrain.CELL_WORLD_UNITS * grid.width
+    wy = ted_terrain.CELL_WORLD_UNITS * grid.height
+    header = ted.find_all(_HEADER_PATH)[0]
+    dim_minis = [m for m in header.body.minis if m.mini_id in (0x10, 0x11)]
+    if dim_minis:
+        # Exactly one of each (a duplicated mini is an ambiguous header,
+        # not a value to pick from) and both binary32.
+        if (sorted(m.mini_id for m in dim_minis) != [0x10, 0x11]
+                or any(len(m.payload) != 4 for m in dim_minis)):
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                "header world dims (c:0 m:0x10/0x11) are malformed")
+        dims = {m.mini_id: m.payload for m in dim_minis}
+        hx = struct.unpack("<f", dims[0x10])[0]
+        hy = struct.unpack("<f", dims[0x11])[0]
+        if not (math.isfinite(hx) and math.isfinite(hy)):
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"header world dims {hx}x{hy} are not finite")
+        if abs(hx - wx) > 1e-3 or abs(hy - wy) > 1e-3:
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"header world dims {hx}x{hy} do not equal 20 * grid "
+                f"vertices {wx}x{wy}; team-entry denominators are ambiguous")
+    return wx, wy
+
+
+def _team_entry_payloads(objectid, type_crc, position, denominators):
+    wx, wy = denominators
+    return {0x0C: struct.pack("<I", objectid),
+            0x0D: struct.pack("<I", type_crc),
+            0x0E: struct.pack("<f", position[0] / wx),
+            0x0F: struct.pack("<f", position[1] / wy)}
+
+
+def _team_entry_node(payloads):
+    minis = [MiniNode(mini_id=mini_id, payload=payloads[mini_id],
+                      src_span=SrcSpan(0, 0))
+             for mini_id, _ in _TEAM_MINIS]
+    return ChunkNode(type_id=_TEAM_ENTRY, raw_size_word=0,
+                     body=MiniBody(minis), src_span=SrcSpan(0, 0))
+
+
 @dataclass(frozen=True)
 class PlacedRecord:
     type_name: str
@@ -517,6 +622,7 @@ class PlacedRecord:
     objectid: int
     position: tuple  # (x, y, z) float64 inputs; compare through f32 packs
     rotation: tuple
+    team_entry: bool = False  # E3: a root c:2 entry was appended for it
 
 
 @dataclass(frozen=True)
@@ -524,6 +630,7 @@ class StagedResult:
     staged_bytes: bytes
     placed: tuple     # PlacedRecord per appended record, placement order
     prior_count: int  # object-list children before the append
+    prior_team_count: int | None = None  # root c:2 entries before, if sole
 
 
 def _f32x3(vec) -> bytes:
@@ -554,6 +661,13 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
     prior_count = len(obj_list.body.children)
     existing_ids = _record_objectid_payloads(obj_list.body.children)
     ids = allocate_ids(existing_ids, len(resolved), evidence=evidence)
+    team_roots = [r for r in ted.roots if r.type_id == _TEAM_ROOT]
+    prior_team_count = (
+        len(team_roots[0].body.children)
+        if len(team_roots) == 1 and isinstance(team_roots[0].body, ChunkBody)
+        else None)
+    team_table = None
+    denominators = None
 
     placed = []
     for placement_job, objectid in zip(resolved, ids):
@@ -579,16 +693,28 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
             if m.mini_id in payloads:
                 m.payload = payloads[m.mini_id]
         obj_list.body.children.append(record)
+        type_crc = eaw_crc32(placement_job.type_name)
+        if template.team_entry:
+            # E3 bookkeeping: the team entry is appended at the table END,
+            # mirroring the record appended at the list END.
+            if team_table is None:
+                team_table = _team_table(ted)
+                denominators = _team_denominators(ted)
+            team_table.body.children.append(_team_entry_node(
+                _team_entry_payloads(objectid, type_crc, position,
+                                     denominators)))
         placed.append(PlacedRecord(
             type_name=placement_job.type_name,
-            type_crc=eaw_crc32(placement_job.type_name),
+            type_crc=type_crc,
             objectid=objectid, position=position,
-            rotation=placement_job.rotate))
+            rotation=placement_job.rotate,
+            team_entry=template.team_entry))
 
     staged = ted.to_bytes(use_cache=False)
     try:
         kernel_gate(map_bytes, staged)
-        registry_gate(staged, tuple(placed), prior_count)
+        registry_gate(staged, tuple(placed), prior_count,
+                      prior_team_count=prior_team_count)
     except PopulateRefusal as exc:
         # The receipt contract reports per-placement outcomes even when a
         # gate refuses: the staged records and ids existed before the
@@ -596,7 +722,8 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
         exc.placed = tuple(placed)
         raise
     return StagedResult(staged_bytes=staged, placed=tuple(placed),
-                        prior_count=prior_count)
+                        prior_count=prior_count,
+                        prior_team_count=prior_team_count)
 
 
 def kernel_gate(original_bytes, staged_bytes) -> None:
@@ -616,10 +743,15 @@ def kernel_gate(original_bytes, staged_bytes) -> None:
             f"{len(after.degradations)}")
 
 
-def registry_gate(staged_bytes, placed, prior_count) -> None:
+def registry_gate(staged_bytes, placed, prior_count,
+                  prior_team_count=None) -> None:
     """Gate 2: typed-view roster readback (requested type
     CRC, unique ids, position/rotation round-trip) PLUS the mandatory raw
-    readback of ALL FIVE rewritten minis with both mirror equalities."""
+    readback of ALL FIVE rewritten minis with both mirror equalities, PLUS
+    the E3 team-entry readback (every placed record's has_team_entry equals
+    its template's declaration; with ``prior_team_count`` the root c:2
+    table grew by exactly the team placements, appended in order with the
+    proven payloads)."""
     ted = parse(staged_bytes)
     try:
         roster = ted_objects.objects_roster(ted)
@@ -696,6 +828,34 @@ def registry_gate(staged_bytes, placed, prior_count) -> None:
                 "registry-gate",
                 f"object {expect.objectid} position/rotation does not "
                 "round-trip through the registry codecs")
+        if obj.has_team_entry != expect.team_entry:
+            raise PopulateRefusal(
+                "registry-gate",
+                f"object {expect.objectid}: team entry readback "
+                f"{obj.has_team_entry} contradicts the template "
+                f"declaration {expect.team_entry}")
+
+    team_placed = [p for p in placed if p.team_entry]
+    if prior_team_count is not None:
+        entries = ted.find_all((("c", _TEAM_ROOT), ("c", _TEAM_ENTRY)))
+        if len(entries) != prior_team_count + len(team_placed):
+            raise PopulateRefusal(
+                "registry-gate",
+                f"root c:2 team table has {len(entries)} entries; expected "
+                f"{prior_team_count + len(team_placed)}")
+        if team_placed:
+            denominators = _team_denominators(ted)
+            for entry, expect in zip(entries[prior_team_count:], team_placed):
+                want = _team_entry_payloads(
+                    expect.objectid, expect.type_crc, expect.position,
+                    denominators)
+                got = {m.mini_id: m.payload for m in entry.body.minis}
+                for mini_id, payload in want.items():
+                    if got.get(mini_id) != payload:
+                        raise PopulateRefusal(
+                            "registry-gate",
+                            f"object {expect.objectid}: team entry "
+                            f"m:{mini_id:#04x} readback mismatch")
 
 
 def editor_survival_check(after_bytes, placed) -> None:
@@ -751,3 +911,83 @@ def editor_survival_check(after_bytes, placed) -> None:
                 "editor-gate",
                 f"object {expect.objectid}: m:0x12 mirror is not byte-equal "
                 "to m:0x05 after the editor save")
+    _team_entries_survived(ted, placed)
+
+
+def _team_entries_after_editor(ted):
+    """objectid -> list of (type CRC, x, y) for every root c:2/c:0B entry
+    in the editor's resave. The editor keeps a proven table proven (replay
+    oracle: 0 sites), so any child that is not EXACTLY the four proven
+    minis is an editor-gate refusal, never skipped — a malformed entry
+    could otherwise hide bookkeeping for a placed object."""
+    entries = {}
+    for root in ted.roots:
+        if root.type_id != _TEAM_ROOT or not isinstance(root.body, ChunkBody):
+            continue
+        for index, entry in enumerate(root.body.children):
+            if (entry.type_id != _TEAM_ENTRY
+                    or not isinstance(entry.body, MiniBody)):
+                raise PopulateRefusal(
+                    "editor-gate",
+                    f"root c:2 child {index} after the editor save is not a "
+                    "mini-bodied c:0B entry (unproven table shape)")
+            ids = [m.mini_id for m in entry.body.minis]
+            sizes = {m.mini_id: len(m.payload) for m in entry.body.minis}
+            if (sorted(ids) != sorted(_TEAM_MINI_IDS)
+                    or any(sizes[mid] != size for mid, size in _TEAM_MINIS)):
+                raise PopulateRefusal(
+                    "editor-gate",
+                    f"root c:2 entry {index} after the editor save is not "
+                    "the proven four-mini shape")
+            minis = {m.mini_id: m.payload for m in entry.body.minis}
+            objectid = struct.unpack("<I", minis[0x0C])[0]
+            entries.setdefault(objectid, []).append((
+                struct.unpack("<I", minis[0x0D])[0],
+                struct.unpack("<f", minis[0x0E])[0],
+                struct.unpack("<f", minis[0x0F])[0]))
+    return entries
+
+
+def _team_entries_survived(ted, placed) -> None:
+    """Every team placement keeps exactly one entry whose type CRC and
+    normalized position still describe it; no other placement gained one."""
+    entries = _team_entries_after_editor(ted)
+    denominators = None
+    for expect in placed:
+        found = entries.get(expect.objectid, [])
+        if not expect.team_entry:
+            if found:
+                raise PopulateRefusal(
+                    "editor-gate",
+                    f"object {expect.objectid}: unexpected root c:2 team "
+                    "entry after the editor save (not a team-owning class)")
+            continue
+        if len(found) != 1:
+            raise PopulateRefusal(
+                "editor-gate",
+                f"object {expect.objectid}: expected exactly one root c:2 "
+                f"team entry after the editor save, found {len(found)}")
+        if denominators is None:
+            try:
+                denominators = _team_denominators(ted)
+            except PopulateRefusal as exc:
+                raise PopulateRefusal(
+                    "editor-gate",
+                    f"editor resave team denominators: {exc}") from exc
+        crc, x, y = found[0]
+        if crc != expect.type_crc:
+            raise PopulateRefusal(
+                "editor-gate",
+                f"object {expect.objectid}: team entry type CRC changed in "
+                "the editor save")
+        want = _team_entry_payloads(
+            expect.objectid, expect.type_crc, expect.position, denominators)
+        wx = struct.unpack("<f", want[0x0E])[0]
+        wy = struct.unpack("<f", want[0x0F])[0]
+        # NaN never fails an abs(a - b) > tol test: require finite first.
+        if (not (math.isfinite(x) and math.isfinite(y))
+                or abs(x - wx) > 1e-6 or abs(y - wy) > 1e-6):
+            raise PopulateRefusal(
+                "editor-gate",
+                f"object {expect.objectid}: team entry normalized position "
+                f"changed in the editor save ({x}, {y}) != ({wx}, {wy})")

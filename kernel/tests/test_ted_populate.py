@@ -425,8 +425,21 @@ def test_preflight_object_list_refusals():
     _refuses(data, "structure-ambiguous")
 
 
-def test_preflight_generation_gate():
-    assert ted_populate.E2_TRANSPLANT_VERIFIED is False
+def test_preflight_generation_gate_open_after_e2_transplant_oracle():
+    # E2 (2026-09-02): the mixed-generation transplant oracle passed (a
+    # normalized minted record inserted into a shipping-era retail map
+    # survived editor load + warm-save with all legacy records), so
+    # shipping-era targets are accepted.
+    assert ted_populate.E2_TRANSPLANT_VERIFIED is True
+    legacy = object_record(1, 111, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    assert ted_populate.preflight(parse(land_map(legacy))) is not None
+    four_byte = modern_object_record(
+        1, 111, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ptr_4b0=b"\x00" * 4)
+    assert ted_populate.preflight(parse(land_map(four_byte))) is not None
+
+
+def test_preflight_generation_gate_refuses_when_flag_is_off(monkeypatch):
+    monkeypatch.setattr(ted_populate, "E2_TRANSPLANT_VERIFIED", False)
     # Legacy fixture record: 8-byte c:454 slots but NO c:4B0 m:0x06 and no
     # modern minis -> no complete width signal -> not proven modern.
     legacy = object_record(1, 111, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
@@ -439,8 +452,18 @@ def test_preflight_generation_gate():
     _refuses(land_map(BASE_RECORD, legacy), "mixed-generation-unverified")
 
 
-def test_allocate_ids_refuses_without_e3_evidence():
-    assert ted_populate.E3_PLACEMENT_EVIDENCE is None
+def test_allocate_ids_default_policy_is_e3_max_plus_one():
+    # E3 (2026-09-02): first placement on an empty map got id 1 and ids
+    # are unique-only (never contiguous) across the corpus; no counter
+    # site exists outside the object list -> max+1, never reuse.
+    assert ted_populate.E3_PLACEMENT_EVIDENCE == \
+        ted_populate.PlacementEvidence(policy="max-plus-one")
+    assert ted_populate.allocate_ids([1, 2], 1) == [3]
+    assert ted_populate.allocate_ids([], 1) == [1]
+
+
+def test_allocate_ids_refuses_without_e3_evidence(monkeypatch):
+    monkeypatch.setattr(ted_populate, "E3_PLACEMENT_EVIDENCE", None)
     with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
         ted_populate.allocate_ids([1, 2], 1)
     assert excinfo.value.error_class == "placement-bookkeeping-unverified"
@@ -571,12 +594,293 @@ def test_full_pipeline_determinism_same_seed_same_bytes():
     assert run(ted_populate.validate_plan(other_doc)) != first
 
 
-def test_synthesize_terrain_z_refuses_heightfield_unverified():
+def test_synthesize_terrain_z_samples_the_heightfield():
+    # 2x2 grid rows [0, 25] / [50, 100]; (10, 10) is the cell center.
+    original = land_map(BASE_RECORD, grid=height_grid(2, 2, [0, 512, 1024, 2048]))
+    result = ted_populate.synthesize(
+        original, [job(x=10.0, y=10.0, z="terrain")], INDEX, evidence=EVIDENCE)
+    assert result.placed[0].position == (10.0, 10.0, pytest.approx(43.75))
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.synthesize(
+            original, [job(x=25.0, y=0.0, z="terrain")], INDEX, evidence=EVIDENCE)
+    assert excinfo.value.error_class == "position-outside-terrain"
+
+
+def test_synthesize_terrain_z_refuses_when_e1_flag_is_off(monkeypatch):
+    monkeypatch.setattr(ted_terrain, "E1_OBJECT_FRAME_VERIFIED", False)
     with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
         ted_populate.synthesize(
             land_map(BASE_RECORD), [job(z="terrain")], INDEX,
             evidence=EVIDENCE)
     assert excinfo.value.error_class == "heightfield-unverified"
+
+
+# --- E3 placement bookkeeping: root c:2 team entries -----------------------
+from eaw_formats.ted_objects import objects_roster  # noqa: E402
+
+# Harvester evidence (2026-09-02 sessions A/C + 3198-entry corpus census):
+# a team-owning class placement appends ONE c:2/c:0B entry {m:0x0C objectid,
+# m:0x0D type CRC, m:0x0E x/(20*w), m:0x0F y/(20*h)} with w/h the grid
+# VERTEX counts (== the c:0 m:0x10/0x11 header dims when present); c:2 entry
+# order mirrors object-list order, so appended records get appended entries.
+
+def team_template(name):
+    record = modern_object_record(
+        0, eaw_crc32(name), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    return ted_templates.Template(
+        type_name=name, kind="land", record_bytes=record, team_entry=True)
+
+
+TEAM_INDEX = ted_templates.TemplateIndex(
+    editor_build=BUILD,
+    templates={"PROP_X": normalized_template("PROP_X"),
+               "MARKER_M": team_template("MARKER_M")})
+
+
+def _team_entries(data):
+    ted = parse(data)
+    out = []
+    for node in ted.find_all((("c", 0x02), ("c", 0x0B))):
+        minis = {m.mini_id: m.payload for m in node.body.minis}
+        out.append((struct.unpack("<I", minis[0x0C])[0],
+                    struct.unpack("<I", minis[0x0D])[0],
+                    struct.unpack("<f", minis[0x0E])[0],
+                    struct.unpack("<f", minis[0x0F])[0]))
+    return out
+
+
+def _team_map(*records, grid=None):
+    from ted_fixtures import team_entry
+    return land_map(*records, grid=grid,
+                    team_entries=(team_entry(1, key=111, vec=(0.1, 0.2)),))
+
+
+def test_synthesize_team_entry_appends_c2_entry_in_placement_order():
+    # 4x4 vertex grid -> denominators 20*4 = 80 on both axes.
+    original = _team_map(BASE_RECORD)
+    jobs = [job("MARKER_M", x=40.0, y=20.0, z=0.0),
+            job("PROP_X", x=1.0, y=1.0, z=0.0),
+            job("MARKER_M", x=80.0, y=0.0, z=0.0)]
+    result = ted_populate.synthesize(original, jobs, TEAM_INDEX, evidence=EVIDENCE)
+    assert [p.team_entry for p in result.placed] == [True, False, True]
+    entries = _team_entries(result.staged_bytes)
+    assert entries[0] == (1, 111, pytest.approx(0.1), pytest.approx(0.2))
+    assert entries[1:] == [(2, eaw_crc32("MARKER_M"), 0.5, 0.25),
+                           (4, eaw_crc32("MARKER_M"), 1.0, 0.0)]
+    roster = {o.objectid: o for o in objects_roster(parse(result.staged_bytes))}
+    assert [roster[i].has_team_entry for i in (2, 3, 4)] == [True, False, True]
+
+
+def test_synthesize_prop_leaves_c2_untouched():
+    original = _team_map(BASE_RECORD)
+    result = ted_populate.synthesize(original, [job()], TEAM_INDEX, evidence=EVIDENCE)
+    assert _team_entries(result.staged_bytes) == _team_entries(original)
+    assert result.placed[0].team_entry is False
+
+
+def test_synthesize_team_entry_refuses_without_root_c2():
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.synthesize(
+            land_map(BASE_RECORD), [job("MARKER_M")], TEAM_INDEX, evidence=EVIDENCE)
+    assert excinfo.value.error_class == "placement-bookkeeping-unverified"
+    assert "c:2" in str(excinfo.value)
+
+
+def test_synthesize_team_entry_uses_header_dims_cross_check():
+    # Header world dims (c:0 m:0x10/0x11) must equal 20 * vertex count.
+    header = kind_header() + b""
+    good = chunk(0x00, mini(0x01, struct.pack("<I", 1))
+                 + mini(0x10, struct.pack("<f", 80.0))
+                 + mini(0x11, struct.pack("<f", 80.0)))
+    bad = chunk(0x00, mini(0x01, struct.pack("<I", 1))
+                + mini(0x10, struct.pack("<f", 60.0))
+                + mini(0x11, struct.pack("<f", 80.0)))
+    base = _team_map(BASE_RECORD)
+    result = ted_populate.synthesize(
+        base.replace(header, good, 1), [job("MARKER_M", x=40.0, y=40.0, z=0.0)],
+        TEAM_INDEX, evidence=EVIDENCE)
+    assert _team_entries(result.staged_bytes)[-1][2:] == (0.5, 0.5)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.synthesize(
+            base.replace(header, bad, 1), [job("MARKER_M")], TEAM_INDEX,
+            evidence=EVIDENCE)
+    assert excinfo.value.error_class == "placement-bookkeeping-unverified"
+
+
+def test_synthesize_team_entry_refuses_unproven_entry_shape():
+    # An existing entry lacking one of the four proven minis means the
+    # table shape is not the census-proven one.
+    odd = chunk(0x0B, mini(0x0C, struct.pack("<I", 1))
+                + mini(0x0D, struct.pack("<I", 111)))
+    original = land_map(BASE_RECORD, team_entries=(odd,))
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.synthesize(
+            original, [job("MARKER_M")], TEAM_INDEX, evidence=EVIDENCE)
+    assert excinfo.value.error_class == "placement-bookkeeping-unverified"
+
+
+def test_registry_gate_reads_back_the_team_entry():
+    original = _team_map(BASE_RECORD)
+    result = ted_populate.synthesize(
+        original, [job("MARKER_M", x=40.0, y=20.0, z=0.0)], TEAM_INDEX,
+        evidence=EVIDENCE)
+    ted = parse(result.staged_bytes)
+    entry = ted.find_all((("c", 0x02), ("c", 0x0B)))[-1]
+    for m in entry.body.minis:
+        if m.mini_id == 0x0E:
+            m.payload = struct.pack("<f", 0.75)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.registry_gate(
+            ted.to_bytes(use_cache=False), result.placed, result.prior_count,
+            prior_team_count=1)
+    assert excinfo.value.error_class == "registry-gate"
+    assert "team" in str(excinfo.value)
+    # The unmodified staged bytes pass with the same prior count.
+    ted_populate.registry_gate(result.staged_bytes, result.placed,
+                               result.prior_count, prior_team_count=1)
+    # A wrong prior count (an entry vanished) fails.
+    with pytest.raises(ted_populate.PopulateRefusal):
+        ted_populate.registry_gate(result.staged_bytes, result.placed,
+                                   result.prior_count, prior_team_count=0)
+
+
+def test_editor_survival_check_requires_the_team_entry():
+    original = _team_map(BASE_RECORD)
+    result = ted_populate.synthesize(
+        original, [job("MARKER_M", x=40.0, y=20.0, z=0.0)], TEAM_INDEX,
+        evidence=EVIDENCE)
+    ted_populate.editor_survival_check(result.staged_bytes, result.placed)
+    ted = parse(result.staged_bytes)
+    root = [r for r in ted.roots if r.type_id == 0x02][0]
+    root.body.children.pop()
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.editor_survival_check(
+            ted.to_bytes(use_cache=False), result.placed)
+    assert excinfo.value.error_class == "editor-gate"
+    assert "team" in str(excinfo.value)
+
+
+def test_synthesize_team_entry_refuses_extra_minis_in_entry():
+    # Corpus shape is EXACTLY the four minis (3401/3401 entries); an
+    # entry carrying anything else is an unproven table shape.
+    extra = chunk(0x0B, mini(0x0C, struct.pack("<I", 1))
+                  + mini(0x0D, struct.pack("<I", 111))
+                  + mini(0x0E, struct.pack("<f", 0.1))
+                  + mini(0x0F, struct.pack("<f", 0.2))
+                  + mini(0x10, struct.pack("<I", 0)))
+    original = land_map(BASE_RECORD, team_entries=(extra,))
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.synthesize(
+            original, [job("MARKER_M")], TEAM_INDEX, evidence=EVIDENCE)
+    assert excinfo.value.error_class == "placement-bookkeeping-unverified"
+    assert "m:0x10" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("dims", [
+    # duplicate m:0x10 (an ambiguous header must not collapse to one value)
+    mini(0x10, struct.pack("<f", 80.0)) + mini(0x10, struct.pack("<f", 80.0))
+    + mini(0x11, struct.pack("<f", 80.0)),
+    # NaN never compares unequal through abs(a - b) > tol
+    mini(0x10, struct.pack("<f", float("nan")))
+    + mini(0x11, struct.pack("<f", 80.0)),
+    # infinity is not a world dimension either
+    mini(0x10, struct.pack("<f", 80.0))
+    + mini(0x11, struct.pack("<f", float("inf"))),
+])
+def test_synthesize_team_entry_refuses_duplicate_or_non_finite_header_dims(dims):
+    header = kind_header() + b""
+    bad = chunk(0x00, mini(0x01, struct.pack("<I", 1)) + dims)
+    base = _team_map(BASE_RECORD)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.synthesize(
+            base.replace(header, bad, 1), [job("MARKER_M")], TEAM_INDEX,
+            evidence=EVIDENCE)
+    assert excinfo.value.error_class == "placement-bookkeeping-unverified"
+    assert "world dims" in str(excinfo.value)
+
+
+def _survival_case(mutate):
+    original = _team_map(BASE_RECORD)
+    result = ted_populate.synthesize(
+        original, [job("MARKER_M", x=40.0, y=20.0, z=0.0), job("PROP_X")],
+        TEAM_INDEX, evidence=EVIDENCE)
+    ted_populate.editor_survival_check(result.staged_bytes, result.placed)
+    ted = parse(result.staged_bytes)
+    root = [r for r in ted.roots if r.type_id == 0x02][0]
+    mutate(root, result.placed)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.editor_survival_check(
+            ted.to_bytes(use_cache=False), result.placed)
+    assert excinfo.value.error_class == "editor-gate"
+    return str(excinfo.value)
+
+
+def test_editor_survival_check_rejects_a_corrupted_entry_crc():
+    def corrupt_crc(root, placed):
+        for m in root.body.children[-1].body.minis:
+            if m.mini_id == 0x0D:
+                m.payload = struct.pack("<I", 0xDEADBEEF)
+    assert "type" in _survival_case(corrupt_crc)
+
+
+def test_editor_survival_check_rejects_a_corrupted_entry_position():
+    def corrupt_pos(root, placed):
+        for m in root.body.children[-1].body.minis:
+            if m.mini_id == 0x0F:
+                m.payload = struct.pack("<f", 0.75)
+    assert "position" in _survival_case(corrupt_pos)
+
+
+def test_editor_survival_check_rejects_an_entry_for_a_non_team_placement():
+    def add_prop_entry(root, placed):
+        prop = [p for p in placed if not p.team_entry][0]
+        root.body.children.append(ted_populate._team_entry_node(
+            ted_populate._team_entry_payloads(
+                prop.objectid, prop.type_crc, prop.position, (80.0, 80.0))))
+    assert "unexpected" in _survival_case(add_prop_entry)
+
+
+def test_editor_survival_check_rejects_a_duplicated_entry():
+    def duplicate(root, placed):
+        root.body.children.append(root.body.children[-1])
+    assert "exactly one" in _survival_case(duplicate)
+
+
+def test_editor_survival_check_rejects_a_duplicated_mini_inside_the_entry():
+    # A second m:0x0E must not be collapsed into "the" position.
+    def duplicate_mini(root, placed):
+        entry = root.body.children[-1]
+        entry.body.minis.append(ted_populate.MiniNode(
+            mini_id=0x0E, payload=struct.pack("<f", 0.5),
+            src_span=ted_populate.SrcSpan(0, 0)))
+    assert "shape" in _survival_case(duplicate_mini)
+
+
+def test_editor_survival_check_rejects_a_nan_entry_position():
+    def nan_pos(root, placed):
+        for m in root.body.children[-1].body.minis:
+            if m.mini_id == 0x0E:
+                m.payload = struct.pack("<f", float("nan"))
+    assert "position" in _survival_case(nan_pos)
+
+
+def test_editor_survival_check_rejects_a_malformed_entry_for_any_placement():
+    # An entry of an unproven shape carrying a placed id is a refusal, not
+    # something to skip (it would otherwise hide an entry for a prop).
+    def malformed_prop_entry(root, placed):
+        prop = [p for p in placed if not p.team_entry][0]
+        root.body.children.append(chunk_node(0x0B, [
+            ted_populate.MiniNode(
+                mini_id=0x0C, payload=struct.pack("<I", prop.objectid),
+                src_span=ted_populate.SrcSpan(0, 0))]))
+    assert "shape" in _survival_case(malformed_prop_entry)
+
+
+def chunk_node(type_id, minis):
+    return ted_populate.ChunkNode(
+        type_id=type_id, raw_size_word=0,
+        body=ted_populate.MiniBody(list(minis)),
+        src_span=ted_populate.SrcSpan(0, 0))
 
 
 def test_synthesize_missing_template_raises_no_template():
@@ -587,7 +891,8 @@ def test_synthesize_missing_template_raises_no_template():
     assert excinfo.value.error_class == "no-template"
 
 
-def test_synthesize_without_evidence_refuses_before_any_rewrite():
+def test_synthesize_without_evidence_refuses_before_any_rewrite(monkeypatch):
+    monkeypatch.setattr(ted_populate, "E3_PLACEMENT_EVIDENCE", None)
     with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
         ted_populate.synthesize(land_map(BASE_RECORD), [job()], INDEX)
     assert excinfo.value.error_class == "placement-bookkeeping-unverified"
@@ -707,7 +1012,8 @@ def cli_env(monkeypatch, tmp_path):
     ted_templates.write_index(
         index_path, editor_build=BUILD, session_id="test",
         records={name: normalized_template(name).record_bytes
-                 for name in ("PROP_X", "PROP_ROCK_A", "PROP_ROCK_B")})
+                 for name in ("PROP_X", "PROP_ROCK_A", "PROP_ROCK_B")},
+        team_entries=set())
     map_path = tmp_path / "map.ted"
     map_path.write_bytes(land_map(BASE_RECORD))
     return index_path, map_path
@@ -836,7 +1142,7 @@ def test_cli_gate_failure_leaves_target_map_byte_identical(
     index_path, map_path = cli_env
     before = map_path.read_bytes()
 
-    def fail_gate(staged_bytes, placed, prior_count):
+    def fail_gate(staged_bytes, placed, prior_count, **kwargs):
         raise ted_populate.PopulateRefusal("registry-gate", "injected failure")
 
     monkeypatch.setattr(ted_populate, "registry_gate", fail_gate)
@@ -884,7 +1190,25 @@ def test_cli_create_two_z_sources_exits_2(cli_env, capsys):
     assert "invalid-z-source" in capsys.readouterr().err
 
 
-def test_cli_create_terrain_z_refuses_exit_1(cli_env, capsys):
+def test_cli_create_terrain_z_places_on_the_sampled_height(cli_env, tmp_path):
+    index_path, map_path = cli_env
+    map_path.write_bytes(land_map(
+        BASE_RECORD, grid=height_grid(2, 2, [0, 512, 1024, 2048])))
+    report = tmp_path / "receipt.json"
+    rc = tedmap.main([
+        "object", "create", str(map_path), "--type", "PROP_X",
+        "--at", "10,10", "--z", "terrain", "--templates", str(index_path),
+        "--report", str(report)])
+    assert rc == 0
+    receipt = json.loads(report.read_text(encoding="utf-8"))
+    assert receipt["placements"][0]["position"] == [10.0, 10.0, pytest.approx(43.75)]
+    assert receipt["placements"][0]["team_entry"] is False
+    roster = {o.objectid: o for o in objects_roster(parse(map_path.read_bytes()))}
+    assert roster[2].position[2] == pytest.approx(43.75)
+
+
+def test_cli_create_terrain_z_refuses_exit_1_when_e1_is_off(cli_env, capsys, monkeypatch):
+    monkeypatch.setattr(ted_terrain, "E1_OBJECT_FRAME_VERIFIED", False)
     index_path, map_path = cli_env
     before = map_path.read_bytes()
     rc = tedmap.main([
@@ -893,6 +1217,28 @@ def test_cli_create_terrain_z_refuses_exit_1(cli_env, capsys):
     assert rc == 1
     assert "heightfield-unverified" in capsys.readouterr().err
     assert map_path.read_bytes() == before
+
+
+def test_cli_create_team_class_writes_entry_and_receipt(cli_env, tmp_path):
+    from ted_fixtures import team_entry
+    index_path, map_path = cli_env
+    ted_templates.write_index(
+        index_path, editor_build=BUILD, session_id="test",
+        records={"PROP_X": normalized_template("PROP_X").record_bytes,
+                 "MARKER_M": team_template("MARKER_M").record_bytes},
+        team_entries={"MARKER_M"})
+    map_path.write_bytes(land_map(
+        BASE_RECORD, team_entries=(team_entry(1, key=111, vec=(0.1, 0.2)),)))
+    report = tmp_path / "receipt.json"
+    rc = tedmap.main([
+        "object", "create", str(map_path), "--type", "marker_m",
+        "--at", "40,20", "--z", "0", "--templates", str(index_path),
+        "--report", str(report)])
+    assert rc == 0
+    receipt = json.loads(report.read_text(encoding="utf-8"))
+    assert receipt["placements"][0]["team_entry"] is True
+    assert _team_entries(map_path.read_bytes())[-1] == \
+        (2, eaw_crc32("MARKER_M"), 0.5, 0.25)
 
 
 def test_cli_backup_preserves_original_bytes(cli_env):

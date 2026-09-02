@@ -91,31 +91,41 @@ def test_sample_height_outside_grid_refuses_position_outside_terrain():
         assert excinfo.value.error_class == "position-outside-terrain"
 
 
-def test_world_to_grid_refuses_heightfield_unverified_until_e1():
+def test_world_to_grid_is_the_e1_origin_frame():
+    # E1 (2026-09-02 corpus census, 252k objects on 186 relief maps):
+    # stored positions are ALREADY in the grid frame with origin 0 --
+    # gx = x / 20, gy = y / 20. The "centered / +half-extent" theory was
+    # refused by the same census (26% in-bounds, 5% agreement).
+    assert ted_terrain.E1_OBJECT_FRAME_VERIFIED is True
+    ted = _grid_map(3, 2, [0] * 6)
+    grid = ted_terrain.read_height_grid(ted)
+    assert ted_terrain.world_to_grid(grid, 0.0, 0.0) == (0.0, 0.0)
+    assert ted_terrain.world_to_grid(grid, 30.0, 10.0) == (1.5, 0.5)
+    assert ted_terrain.world_to_grid(grid, 40.0, 20.0) == (2.0, 1.0)
+
+
+def test_world_to_grid_refuses_heightfield_unverified_when_flag_is_off(monkeypatch):
+    # The evidence flag still gates the transform: a downstream build that
+    # resets it refuses rather than guessing.
+    monkeypatch.setattr(ted_terrain, "E1_OBJECT_FRAME_VERIFIED", False)
     ted = _grid_map(2, 2, [0, 0, 0, 0])
     grid = ted_terrain.read_height_grid(ted)
-    assert ted_terrain.E1_OBJECT_FRAME_VERIFIED is False
     with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
         ted_terrain.world_to_grid(grid, 100.0, 100.0)
     assert excinfo.value.error_class == "heightfield-unverified"
 
 
-def test_world_to_grid_still_refuses_with_flag_but_no_transform(monkeypatch):
-    # Refusal over guessing: flipping the flag WITHOUT registering a
-    # verified transform must still refuse, never guess the THEORY mapping.
-    monkeypatch.setattr(ted_terrain, "E1_OBJECT_FRAME_VERIFIED", True)
-    ted = _grid_map(2, 2, [0, 0, 0, 0])
-    grid = ted_terrain.read_height_grid(ted)
-    with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
-        ted_terrain.world_to_grid(grid, 100.0, 100.0)
-    assert excinfo.value.error_class == "heightfield-unverified"
-
-
-def test_terrain_z_refuses_heightfield_unverified():
-    ted = _grid_map(2, 2, [0, 0, 0, 0])
-    with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
-        ted_terrain.terrain_z(ted, 0.0, 0.0)
-    assert excinfo.value.error_class == "heightfield-unverified"
+def test_terrain_z_samples_bilinear_in_the_origin_frame():
+    # Rows [0, 25] / [50, 100] world units on a 2x2 grid (one 20-unit cell).
+    ted = _grid_map(2, 2, [0, 512, 1024, 2048])
+    assert ted_terrain.terrain_z(ted, 0.0, 0.0) == 0.0
+    assert ted_terrain.terrain_z(ted, 20.0, 0.0) == 25.0
+    assert ted_terrain.terrain_z(ted, 10.0, 10.0) == pytest.approx(43.75)
+    assert ted_terrain.terrain_z(ted, 20.0, 20.0) == 100.0
+    for x, y in ((-0.5, 0.0), (0.0, -0.5), (20.5, 0.0), (0.0, 20.5)):
+        with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
+            ted_terrain.terrain_z(ted, x, y)
+        assert excinfo.value.error_class == "position-outside-terrain"
 
 
 def test_terrain_z_surfaces_grid_structure_refusals_first():
