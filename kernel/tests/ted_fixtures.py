@@ -213,6 +213,73 @@ def object_map(*records, team_entries=()):
     return file(*roots)
 
 
+# --- the design notes (procedural builder) fixture builders -----------------
+
+def kind_header(kind=1):
+    """Root map-properties chunk carrying the kind mini (c:0 m:0x01;
+    1 = land, 2 = space; 2026-08-29 small-sites decode, 212/212 corpus)."""
+    return properties_chunk(mini(0x01, struct.pack("<I", kind)))
+
+
+def height_grid(width, height, samples=None):
+    """A c:101 terrain chunk holding dims minis (c:0 m:0x00 = width
+    vertices, m:0x01 = height vertices) and the c:5 heightfield (one u32
+    vertex per sample; world height = low s16 * 25/512, row-major
+    iy*width+ix). ``samples`` are raw s16 values; default all zero."""
+    if samples is None:
+        samples = [0] * (width * height)
+    assert len(samples) == width * height
+    cells = b"".join(struct.pack("<I", s & 0xFFFF) for s in samples)
+    dims = chunk(0x00, mini(0x00, struct.pack("<I", width))
+                 + mini(0x01, struct.pack("<I", height)))
+    return chunk(0x101, dims + chunk(0x05, cells))
+
+
+def modern_object_record(objectid, type_crc, position, rotation, *,
+                         pos_mirror=True, rot_mirror=True,
+                         ptr_454=(b"\x00" * 8, b"\x00" * 8),
+                         ptr_4b0=b"\x00" * 8):
+    """A modern-generation (editor-migrated) 0x44C record: 8-byte pointer
+    slots (c:454 m:0x00/0x01 and c:4B0 m:0x06) plus the v-series minis
+    0x36/0x37/0x3B. ``pos_mirror``/``rot_mirror``: True mirrors the
+    respective transform mini, a tuple sets an explicit (stale) value,
+    and None omits the mirror mini entirely."""
+    minis_ = (mini(0x00, struct.pack("<I", objectid))
+              + mini(0x01, struct.pack("<I", type_crc))
+              + mini(0x04, _f32x3(position))
+              + mini(0x05, _f32x3(rotation)))
+    if rot_mirror is True:
+        minis_ += mini(0x12, _f32x3(rotation))
+    elif rot_mirror is not None:
+        minis_ += mini(0x12, _f32x3(rot_mirror))
+    if pos_mirror is True:
+        minis_ += mini(0x15, _f32x3(position))
+    elif pos_mirror is not None:
+        minis_ += mini(0x15, _f32x3(pos_mirror))
+    minis_ += (mini(0x06, ptr_4b0) + mini(0x36, b"\x00" * 4)
+               + mini(0x37, b"\x00" * 4) + mini(0x3B, b"\x00" * 4))
+    c459 = chunk(0x459, chunk(0x4B0, minis_), container_bit=True)
+    c454 = chunk(0x454, mini(0x00, ptr_454[0]) + mini(0x01, ptr_454[1]))
+    return chunk(0x44C, c454 + c459, container_bit=True)
+
+
+def land_map(*records, kind=1, grid=None, team_entries=()):
+    """A full synthetic land map: kind header + 0x01 wrapper holding a
+    c:101 height grid and the c:102 object chunk (c:0 + c:1 list + c:8),
+    with an optional root c:2 team chunk."""
+    if grid is None:
+        grid = height_grid(4, 4)
+    obj_list = chunk(0x01, b"".join(records), container_bit=True)
+    objects = chunk(0x102, chunk(0x00, b"") + obj_list + chunk(0x08, b""),
+                    container_bit=True)
+    roots = [kind_header(kind),
+             chunk(0x01, grid + objects, container_bit=True)]
+    if team_entries:
+        roots.insert(1, chunk(0x02, b"".join(team_entries),
+                              container_bit=True))
+    return file(*roots)
+
+
 # --- ted_diff (differential-experiment differ) fixture builders -----------
 # These build minimal, hand-assembled .ted byte images to exercise
 # tools/ted_diff.py's site extraction without any game data.
