@@ -724,7 +724,7 @@ def _team_map(*records, grid=None):
                     team_entries=(team_entry(1, key=111, vec=(0.1, 0.2)),))
 
 
-def test_synthesize_team_entry_appends_c2_entry_in_placement_order():
+def test_synthesize_team_entry_appends_c2_entry_in_placement_order(tt_off):
     # 4x4 vertex grid -> denominators 20*4 = 80 on both axes.
     original = _team_map(BASE_RECORD)
     jobs = [job("MARKER_M", x=40.0, y=20.0, z=0.0),
@@ -740,14 +740,14 @@ def test_synthesize_team_entry_appends_c2_entry_in_placement_order():
     assert [roster[i].has_team_entry for i in (2, 3, 4)] == [True, False, True]
 
 
-def test_synthesize_prop_leaves_c2_untouched():
+def test_synthesize_prop_leaves_c2_untouched(tt_off):
     original = _team_map(BASE_RECORD)
     result = ted_populate.synthesize(original, [job()], TEAM_INDEX, evidence=EVIDENCE)
     assert _team_entries(result.staged_bytes) == _team_entries(original)
     assert result.placed[0].team_entry is False
 
 
-def test_synthesize_team_entry_refuses_without_root_c2_while_s2_is_off(monkeypatch):
+def test_synthesize_team_entry_refuses_without_root_c2_while_s2_is_off(tt_off, monkeypatch):
     # The design notes flag-off case: converted when
     # S2_TABLE_CREATION_VERIFIED flipped True (2026-09-02). Flag-on
     # counterparts: test_synthesize_creates_root_c2_on_land_by_default
@@ -1118,7 +1118,7 @@ def numeric_z_plan():
     return doc
 
 
-def test_cli_populate_happy_path_with_report(cli_env, tmp_path):
+def test_cli_populate_happy_path_with_report(tt_off, cli_env, tmp_path):
     index_path, map_path = cli_env
     plan_path = write_plan(tmp_path, numeric_z_plan())
     report_path = tmp_path / "report.json"
@@ -2140,7 +2140,7 @@ def test_synthesize_extent_is_lazy_observably(s1_on):
                    "structure-ambiguous")
 
 
-def test_synthesize_space_team_entry_appends_centred_entry(s1_on):
+def test_synthesize_space_team_entry_appends_centred_entry(s1_on, tt_off):
     original = space_map(SPACE_RECORD, team_entries=(team_entry(1, key=111, vec=(0.1, 0.2)),))
     jobs = [job("MARKER_S", x=2500.0, y=-5000.0, z=0.0),
             job("ASTEROID_A", x=0.0, y=0.0, z=-100.0)]
@@ -2154,7 +2154,7 @@ def test_synthesize_space_team_entry_appends_centred_entry(s1_on):
     ted_populate.editor_survival_check(result.staged_bytes, result.placed)
 
 
-def test_synthesize_creation_refuses_while_s2_is_off(s1_on, monkeypatch):
+def test_synthesize_creation_refuses_while_s2_is_off(s1_on, tt_off, monkeypatch):
     monkeypatch.setattr(ted_populate, "S2_TABLE_CREATION_VERIFIED", False)
     exc = _synth_refuses(space_map(SPACE_RECORD), [job("MARKER_S", z=0.0)],
                          SPACE_INDEX, "placement-bookkeeping-unverified")
@@ -2169,7 +2169,7 @@ def test_synthesize_creation_refuses_while_s2_is_off(s1_on, monkeypatch):
     (raw_root_c3(b"\x00" * 20), [0x00, 0x03, 0x02, 0x01]),
 ])
 def test_synthesize_creates_root_c2_before_the_list_root(
-        s1_on, s2_on, root_c3, expected_roots):
+        s1_on, s2_on, tt_off, root_c3, expected_roots):
     original = space_map(SPACE_RECORD, root_c3=root_c3)
     result = ted_populate.synthesize(
         original, [job("MARKER_S", x=0.0, y=0.0, z=0.0)], SPACE_INDEX,
@@ -2197,7 +2197,7 @@ def test_synthesize_creates_root_c2_on_land_under_s2(s2_on):
 
 
 def test_synthesize_kuat_style_map_gets_entries_only_for_new_placements(
-        s1_on, s2_on):
+        s1_on, s2_on, tt_off):
     # Three pre-existing team-owning records, no root c:2: the created
     # table holds exactly the new placement's entry (no backfill). S2
     # observed that the EDITOR backfills such entries when it creates the
@@ -2216,7 +2216,7 @@ def test_synthesize_kuat_style_map_gets_entries_only_for_new_placements(
     ted_populate.editor_survival_check(result.staged_bytes, result.placed)
 
 
-def test_synthesize_two_root_c2_refuse_for_team_classes_only(s1_on):
+def test_synthesize_two_root_c2_refuse_for_team_classes_only(s1_on, tt_off):
     # Two root c:2 tables spliced right after the header (space_map's first
     # root IS space_header(), so the slice offsets line up).
     table = chunk(0x02, team_entry(1, key=111), container_bit=True)
@@ -2253,7 +2253,7 @@ def test_synthesize_table_created_true_on_a_gate_refusal(s1_on, s2_on, monkeypat
     assert len(exc.placed) == 1
 
 
-def test_registry_and_editor_gates_reject_a_bad_space_header_on_team_runs(s1_on):
+def test_registry_and_editor_gates_reject_a_bad_space_header_on_team_runs(s1_on, tt_off):
     original = space_map(SPACE_RECORD, team_entries=(team_entry(1, key=111),))
     result = ted_populate.synthesize(
         original, [job("MARKER_S", z=0.0)], SPACE_INDEX, evidence=EVIDENCE)
@@ -2311,8 +2311,9 @@ T0_CLASS_CRCS = {
 }
 
 
-def test_team_table_flag_ships_false_and_the_census_is_pinned():
-    assert ted_populate.TEAM_TABLE_REGENERATION_VERIFIED is False
+def test_team_table_flag_ships_true_and_the_census_is_pinned():
+    assert ted_populate.TEAM_TABLE_REGENERATION_VERIFIED is True
+    assert ted_populate.S2_TABLE_CREATION_VERIFIED is True
     assert ted_populate.TEAM_ASSIGNABLE_CLASSES == tuple(T0_CLASS_CRCS)
     assert len(ted_populate.TEAM_ASSIGNABLE_CLASSES) == 24
     assert {name: eaw_crc32(name)
@@ -2616,7 +2617,7 @@ BASELINE_JOBS = [job("MARKER_M", x=5000.0002, y=2500.0002, z=0.0),
 LAND_BASELINE_SHA256 = "81cbb3ef07301dbdf00557f8c81aeb3c3a10ed6567158deb48b608914626733c"
 
 
-def test_land_byte_compatibility_baseline_flag_off():
+def test_land_byte_compatibility_baseline_flag_off(tt_off):
     assert ted_populate.TEAM_TABLE_REGENERATION_VERIFIED is False
     result = ted_populate.synthesize(BASELINE_MAP, BASELINE_JOBS, TEAM_INDEX,
                                      evidence=EVIDENCE)
@@ -2732,6 +2733,11 @@ def tt_on(monkeypatch):
     monkeypatch.setattr(ted_populate, "TEAM_TABLE_REGENERATION_VERIFIED", True)
 
 
+@pytest.fixture
+def tt_off(monkeypatch):
+    monkeypatch.setattr(ted_populate, "TEAM_TABLE_REGENERATION_VERIFIED", False)
+
+
 KUAT_LAND = land_map(pad_record(1, 40.0, 20.0), pad_record(2, 80.0, 0.0), pad_record(3, 0.0, 80.0))
 UTAPAU_LAND = _splice_roots(
     land_map(pad_record(1, 40.0, 20.0), team_entries=(team_entry(1, key=PAD, vec=(0.1, 0.2)),)),
@@ -2822,6 +2828,21 @@ def test_synthesize_flag_on_no_owner_no_root_writes_no_table(tt_on):
     assert result.table_created is False and result.team_entries == 0
     assert result.expected_table == {}
     assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x01]
+
+
+def test_synthesize_flag_on_creation_supersedes_the_s2_gate(tt_on, monkeypatch):
+    # With the regeneration flag on, table creation is unconditional (spec
+    # section 3) and supersedes the S2_TABLE_CREATION_VERIFIED gate of
+    # _team_table_or_create: a team placement on a c:2-less map still
+    # creates the root even while S2 is off. Flag-off counterpart:
+    # test_synthesize_team_entry_refuses_without_root_c2_while_s2_is_off.
+    monkeypatch.setattr(ted_populate, "S2_TABLE_CREATION_VERIFIED", False)
+    result = ted_populate.synthesize(
+        land_map(BASE_RECORD), [job("MARKER_M", x=40.0, y=20.0, z=0.0)],
+        TEAM_INDEX, evidence=EVIDENCE)
+    assert result.table_created is True
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x02, 0x01]
+    assert _team_entries(result.staged_bytes) == [(2, eaw_crc32("MARKER_M"), 0.5, 0.25)]
 
 
 def test_synthesize_flag_on_shape_refusals_precede_placement(tt_on):
@@ -2921,7 +2942,7 @@ def test_synthesize_flag_on_registry_gate_receives_owner_mode(tt_on, monkeypatch
     assert PAD in seen["owner_crcs"] and eaw_crc32("MARKER_M") in seen["owner_crcs"]
 
 
-def test_synthesize_flag_off_is_unchanged_on_the_kuat_fixture():
+def test_synthesize_flag_off_is_unchanged_on_the_kuat_fixture(tt_off):
     # Flag off: no backfill (phase 2A), prior_team_count/table_created as
     # shipped, team_entries and expected_table None.
     result = ted_populate.synthesize(KUAT_LAND, [job("MARKER_M", x=40.0, y=20.0, z=0.0)],
@@ -3014,7 +3035,7 @@ def test_editor_gate_fidelity_refusals():
         added_empty_root, data=land_map(BASE_RECORD), jobs=[job("PROP_X", z=0.0)])
 
 
-def test_editor_gate_without_expected_table_keeps_the_phase1_check():
+def test_editor_gate_without_expected_table_keeps_the_phase1_check(tt_off):
     # Flag off: the phase-1 per-placement survival check, unchanged.
     original = _team_map(BASE_RECORD)
     result = ted_populate.synthesize(original, [job("MARKER_M", x=40.0, y=20.0, z=0.0)],
@@ -3055,7 +3076,7 @@ def _run(tmp_path, map_path, index_path, placements, *extra):
     return rc, _receipt(report)
 
 
-def test_cli_team_entries_key_absent_with_the_flag_off(kuat_cli_env, tmp_path):
+def test_cli_team_entries_key_absent_with_the_flag_off(tt_off, kuat_cli_env, tmp_path):
     index_path, map_path = kuat_cli_env
     rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY)
     assert rc == 0 and "team_entries" not in receipt

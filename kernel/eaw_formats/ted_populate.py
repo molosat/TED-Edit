@@ -53,11 +53,14 @@ S2_TABLE_CREATION_VERIFIED = True
 # record, list order, Frame.normalize_editor arithmetic; the root created
 # when a c:2-less map carries such records), the registry gate recomputes
 # the whole table (owner_crcs mode) and the editor gate requires the
-# editor's resave to reproduce every entry (expected_table mode). Ships
-# False: the T2 attended wave has not run. While False every code path,
-# byte, receipt key and refusal is phase 2A's. Reset with the other
-# evidence flags on a new editor binary.
-TEAM_TABLE_REGENERATION_VERIFIED = False
+# editor's resave to reproduce every entry (expected_table mode). Flipped
+# True after the T2 attended wave of 2026-09-03 (report section
+# "Team-table regeneration T2 — attended wave (2026-09-03)" in
+# docs/the recorded test results). Resets with the other editor-build flags
+# on a new editor binary.
+TEAM_TABLE_REGENERATION_VERIFIED = True
+assert not TEAM_TABLE_REGENERATION_VERIFIED or S2_TABLE_CREATION_VERIFIED, (
+    "team-table regeneration requires the S2 creation gate to be verified")
 
 # The team-assignable classes (T0 census 2026-09-02: the 24 classes that own
 # root c:2 entries across the 169 maps.meg-era corpus maps carrying the
