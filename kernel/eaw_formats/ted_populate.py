@@ -28,13 +28,20 @@ from .ted_format import (
 E2_TRANSPLANT_VERIFIED = True
 
 # S2 evidence flag (phase 2A): editor-driven per-placement diffs on three
-# space targets plus one synthesizer --editor-verify cycle per named input
-# have NOT proved root c:2 creation yet. While False, a team-owning
-# placement on a map without root c:2 refuses placement-bookkeeping-
-# unverified (phase-1 behaviour); when True, synthesis inserts an empty
-# root c:2 immediately before the object-list root c:1. Flip only after
-# the S2 report section lands.
-S2_TABLE_CREATION_VERIFIED = False
+# space targets (a fresh New Space map, the Patch _MP_SPACE_HYPORI copy
+# with root c:3, the maps.meg _SPACE_PLANET_KUAT_01 copy with three legacy
+# markers) plus one synthesizer --editor-verify cycle per named input (the
+# three space inputs and the g-series land prop save) PASSED 2026-09-02 on
+# the proven build (report section "Phase 2A S2 - table creation
+# (2026-09-02)"). The design notes re-scoped predicate (iv): when the EDITOR creates
+# the table it backfills one entry per pre-existing marker, while this
+# synthesizer writes entries only for its own placements (open owner
+# design item). When True, a team-owning placement on a map without root
+# c:2 inserts an empty container root c:2 immediately before the
+# object-list root c:1; while False it refused placement-bookkeeping-
+# unverified (phase-1 behaviour). Reset with the other evidence flags on a
+# new editor binary.
+S2_TABLE_CREATION_VERIFIED = True
 
 PLAN_SCHEMA_ID = "ted-population-plan/1"
 SCATTER_ATTEMPTS_PER_POINT = 64

@@ -746,12 +746,28 @@ def test_synthesize_prop_leaves_c2_untouched():
     assert result.placed[0].team_entry is False
 
 
-def test_synthesize_team_entry_refuses_without_root_c2():
+def test_synthesize_team_entry_refuses_without_root_c2_while_s2_is_off(monkeypatch):
+    # The design notes flag-off case: converted when
+    # S2_TABLE_CREATION_VERIFIED flipped True (2026-09-02). Flag-on
+    # counterparts: test_synthesize_creates_root_c2_on_land_by_default
+    # below and test_synthesize_creates_root_c2_on_land_under_s2.
+    monkeypatch.setattr(ted_populate, "S2_TABLE_CREATION_VERIFIED", False)
     with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
         ted_populate.synthesize(
             land_map(BASE_RECORD), [job("MARKER_M")], TEAM_INDEX, evidence=EVIDENCE)
     assert excinfo.value.error_class == "placement-bookkeeping-unverified"
     assert "c:2" in str(excinfo.value)
+
+
+def test_synthesize_creates_root_c2_on_land_by_default():
+    # The shipped default after S2 (no fixture): the same land input now
+    # creates the table.
+    assert ted_populate.S2_TABLE_CREATION_VERIFIED is True
+    result = ted_populate.synthesize(
+        land_map(BASE_RECORD), [job("MARKER_M")], TEAM_INDEX, evidence=EVIDENCE)
+    assert result.table_created is True
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x02, 0x01]
+    assert len(_team_entries(result.staged_bytes)) == 1
 
 
 def test_synthesize_team_entry_uses_header_dims_cross_check():
@@ -2182,7 +2198,10 @@ def test_synthesize_creates_root_c2_on_land_under_s2(s2_on):
 def test_synthesize_kuat_style_map_gets_entries_only_for_new_placements(
         s1_on, s2_on):
     # Three pre-existing team-owning records, no root c:2: the created
-    # table holds exactly the new placement's entry (no backfill).
+    # table holds exactly the new placement's entry (no backfill). S2
+    # observed that the EDITOR backfills such entries when it creates the
+    # table itself; whether the synthesizer should is an open
+    # owner design item, so the shipped no-backfill behaviour is pinned.
     legacy = [modern_object_record(i, eaw_crc32("MARKER_S"),
                                    (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
               for i in (1, 2, 3)]
