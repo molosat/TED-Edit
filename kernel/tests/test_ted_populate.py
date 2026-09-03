@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import math
 import os
@@ -2278,3 +2279,967 @@ def test_registry_and_editor_gates_reject_a_bad_space_header_on_team_runs(s1_on)
     ted_populate.registry_gate(broken_prop, prop.placed, prop.prior_count,
                                prior_team_count=prop.prior_team_count)
     ted_populate.editor_survival_check(broken_prop, prop.placed)
+
+
+# --- team-table regeneration (2026-09-02 design) ---------------------------
+
+T0_CLASS_CRCS = {
+    "BASE SHIELD STRUCTURE POSITION": 0x5AA37424,
+    "DEFENDING FORCES POSITION": 0x4BABBCFA,
+    "GARRISON_BUNKER_CAPTURABLE": 0x35DF71A4,
+    "IN BASE SPECIAL STRUCTURE POSITION": 0x5F826E22,
+    "OUT BASE SPECIAL STRUCTURE POSITION": 0xAA88FFEB,
+    "PIRATE SHIELD STRUCTURE POSITION": 0x29B493BB,
+    "POWER GENERATOR STRUCTURE POSITION": 0x16414420,
+    "REINFORCEMENT_POINT": 0x8552FDD4,
+    "REINFORCEMENT_POINT_EMPIRE": 0xE3AE8510,
+    "REINFORCEMENT_POINT_PLUS10_CAP": 0x1E7FF1D0,
+    "REINFORCEMENT_POINT_PLUS1_CAP": 0x5F9637D5,
+    "REINFORCEMENT_POINT_PLUS2_CAP": 0x18364D05,
+    "REINFORCEMENT_POINT_PLUS3_CAP": 0x255664B5,
+    "REINFORCEMENT_POINT_PLUS4_CAP": 0x9776B8A5,
+    "REINFORCEMENT_POINT_PLUS5_CAP": 0xAA169115,
+    "REINFORCEMENT_POINT_REBEL": 0x9C8814E7,
+    "SKIRMISH_BUILD_PAD": 0x09964BDA,
+    "SKIRMISH_BUILD_PAD_DEFENSE": 0x8756366A,
+    "TEAM_00_BASE SHIELD": 0xB332A3AE,
+    "TEAM_00_BASE_SHIELD_SMALL": 0x1C068835,
+    "TEAM_01_BASE SHIELD": 0x6EA47A2B,
+    "TEAM_01_BASE_SHIELD_SMALL": 0xCBE4086D,
+    "TEAM_02_BASE SHIELD": 0xD36E16E5,
+    "TURBOLASER STRUCTURE POSITION": 0xB7DF79FC,
+}
+
+
+def test_team_table_flag_ships_false_and_the_census_is_pinned():
+    assert ted_populate.TEAM_TABLE_REGENERATION_VERIFIED is False
+    assert ted_populate.TEAM_ASSIGNABLE_CLASSES == tuple(T0_CLASS_CRCS)
+    assert len(ted_populate.TEAM_ASSIGNABLE_CLASSES) == 24
+    assert {name: eaw_crc32(name)
+            for name in ted_populate.TEAM_ASSIGNABLE_CLASSES} == T0_CLASS_CRCS
+    assert ted_populate.TEAM_ASSIGNABLE_CRCS == frozenset(T0_CLASS_CRCS.values())
+
+
+def _hex_pair(u, v):
+    return struct.pack("<f", u).hex(), struct.pack("<f", v).hex()
+
+
+@pytest.mark.parametrize("kind,extent,x,y,want", [
+    # Kuat objectid 27465 (S2 (vii) resave)
+    ("space", (10000.0, 10000.0), 959.0134887695312, -1217.3369140625,
+     ("fe8c183f", "1facc13e")),
+    # the S1 mint entry
+    ("space", (10000.0, 10000.0), 307.2604675292969, 489.920654296875,
+     ("a9dd073f", "bf8a0c3f")),
+    # land session A, A_04_REINFORCEMENT_POINT.ted objectid 4 on 3120 x 3120
+    ("land", (3120.0, 3120.0), 639.851318359375, 640.4644165039062,
+     ("a300523e", "2634523e")),
+])
+def test_frame_normalize_editor_reproduces_the_t0_vectors(kind, extent, x, y, want):
+    frame = ted_populate.Frame(kind, extent)
+    assert _hex_pair(*frame.normalize_editor(x, y)) == want
+
+
+def test_frame_normalize_editor_rounds_the_input_first_and_normalize_does_not():
+    frame = ted_populate.Frame("land", (80.0, 80.0))
+    x = 5000.0002  # not binary32-representable: f32(x) == 5000.0
+    assert frame.normalize(x, 0.0)[0] == x / 80        # unchanged phase-1 rule
+    assert frame.normalize_editor(x, 0.0)[0] == \
+        ted_populate._f32(ted_populate._f32(x) / 80)
+    assert struct.pack("<f", frame.normalize(x, 0.0)[0]).hex() == "01007a42"
+    assert struct.pack("<f", frame.normalize_editor(x, 0.0)[0]).hex() == "00007a42"
+    # The returned floats are binary32-representable (packing is exact).
+    for value in frame.normalize_editor(x, 20.0002):
+        assert ted_populate._f32(value) == value
+    space = ted_populate.Frame("space", (10000.0, 10000.0))
+    for value in space.normalize_editor(2500.0002, -5000.0002):
+        assert ted_populate._f32(value) == value
+
+
+def test_frame_normalize_editor_refuses_a_subnormal_space_half():
+    frame = ted_populate.Frame("space", (2e-38, 2e-38))  # half = 1e-38 < 2**-126
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        frame.normalize_editor(0.0, 0.0)
+    assert excinfo.value.error_class == "structure-ambiguous"
+    # Land has no half and is unaffected.
+    assert ted_populate.Frame("land", (80.0, 80.0)).normalize_editor(40.0, 20.0) == (0.5, 0.25)
+
+
+PAD = eaw_crc32("SKIRMISH_BUILD_PAD")            # pinned census class
+DFP = eaw_crc32("DEFENDING FORCES POSITION")     # the only space owner
+PBU = "placement-bookkeeping-unverified"
+
+
+def pad_record(objectid, x=0.0, y=0.0):
+    return modern_object_record(objectid, PAD, (x, y, 0.0), (0.0, 0.0, 0.0))
+
+
+def _splice_roots(data, header, *raw_roots):
+    """Insert raw root chunks right after the header root (the fixture's
+    first root is the header, so the slice offsets line up)."""
+    return data[:len(header)] + b"".join(raw_roots) + data[len(header):]
+
+
+def _raw_root_bytes(data):
+    """(type_id, complete framed source bytes) of every raw root c:3 / c:13,
+    in root order -- header word included, so a changed bit 31 shows."""
+    ted = parse(data)
+    return [(r.type_id, data[r.src_span.offset:r.src_span.offset + r.src_span.length])
+            for r in ted.roots if r.type_id in (0x03, 0x13)]
+
+
+def test_team_table_shape_returns_none_the_sole_root_or_refuses():
+    assert ted_populate._team_table_shape(parse(land_map(BASE_RECORD))) is None
+    ted = parse(_team_map(BASE_RECORD))
+    assert ted_populate._team_table_shape(ted) is ted.roots[1]
+    table = chunk(0x02, team_entry(1, key=111), container_bit=True)
+    doubled = _splice_roots(land_map(BASE_RECORD), kind_header(), table, table)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate._team_table_shape(parse(doubled))
+    assert excinfo.value.error_class == PBU
+    opaque = _splice_roots(land_map(BASE_RECORD), kind_header(),
+                           chunk(0x02, b"\x01\x02\x03"))   # does not tile
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate._team_table_shape(parse(opaque))
+    assert excinfo.value.error_class == PBU
+    odd = chunk(0x0B, mini(0x0C, struct.pack("<I", 1)) + mini(0x0D, struct.pack("<I", 111)))
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate._team_table_shape(parse(land_map(BASE_RECORD, team_entries=(odd,))))
+    assert excinfo.value.error_class == PBU
+    extra = chunk(0x0B, mini(0x0C, struct.pack("<I", 1)) + mini(0x0D, struct.pack("<I", 111))
+                  + mini(0x0E, struct.pack("<f", 0.1)) + mini(0x0F, struct.pack("<f", 0.2))
+                  + mini(0x10, struct.pack("<I", 0)))
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate._team_table_shape(parse(land_map(BASE_RECORD, team_entries=(extra,))))
+    assert excinfo.value.error_class == PBU
+    # The phase-2A helper keeps its behaviour after the refactor.
+    with pytest.raises(ted_populate.PopulateRefusal):
+        ted_populate._team_table(parse(land_map(BASE_RECORD)))
+    assert ted_populate._team_table(ted) is ted.roots[1]
+
+
+def test_owner_crcs_union_rule():
+    ted = parse(_team_map(BASE_RECORD))                 # table entry key 111
+    table = ted_populate._team_table_shape(ted)
+    assert ted_populate._table_crcs(table) == frozenset({111})
+    assert ted_populate._table_crcs(None) == frozenset()
+    owners = ted_populate.owner_crcs_for(TEAM_INDEX, table)
+    assert PAD in owners                                # pinned census
+    assert eaw_crc32("MARKER_M") in owners              # index team_entry: true
+    assert 111 in owners                                # learned from the table
+    assert eaw_crc32("PROP_X") not in owners            # index team_entry: false
+    assert ted_populate.owner_crcs_for(INDEX, None) == ted_populate.TEAM_ASSIGNABLE_CRCS
+
+
+def _records_of(data):
+    return parse(data).find_all(ted_populate.OBJECT_LIST_PATH)[0].body.children
+
+
+def test_team_record_inputs_decode_in_list_order():
+    data = land_map(BASE_RECORD, pad_record(7, 40.0, -20.0))
+    assert ted_populate._team_record_inputs(_records_of(data)) == [
+        (1, 111, 0.0, 0.0), (7, PAD, 40.0, -20.0)]
+
+
+def _mutate_first_record(data, mini_id, payload):
+    ted = parse(data)
+    record = ted.find_all(ted_populate.OBJECT_LIST_PATH)[0].body.children[0]
+    for m in ted_templates.record_minis(record):
+        if m.mini_id == mini_id:
+            m.payload = payload
+    return ted.to_bytes(use_cache=False)
+
+
+@pytest.mark.parametrize("label,data", [
+    ("crc-wrong-size", _mutate_first_record(land_map(BASE_RECORD), 0x01, b"\x00\x00")),
+    ("position-wrong-size", _mutate_first_record(land_map(BASE_RECORD), 0x04, b"\x00" * 8)),
+    ("position-nan", _mutate_first_record(
+        land_map(BASE_RECORD), 0x04, struct.pack("<fff", math.nan, 0.0, 0.0))),
+    ("position-inf-y", _mutate_first_record(
+        land_map(BASE_RECORD), 0x04, struct.pack("<fff", 0.0, math.inf, 0.0))),
+    ("duplicate-objectid", land_map(BASE_RECORD, modern_object_record(
+        1, 222, (1.0, 1.0, 0.0), (0.0, 0.0, 0.0)))),
+])
+def test_team_record_inputs_refusals(label, data):
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate._team_record_inputs(_records_of(data))
+    assert excinfo.value.error_class == PBU
+    assert "cannot rebuild the team table from record" in str(excinfo.value)
+
+
+def test_rebuilt_entry_payloads_use_the_editor_rule():
+    frame = ted_populate.Frame("land", (80.0, 80.0))
+    payloads = ted_populate._rebuilt_entry_payloads(9, PAD, 5000.0002, 20.0, frame)
+    assert list(payloads) == [0x0C, 0x0D, 0x0E, 0x0F]
+    assert payloads[0x0C] == struct.pack("<I", 9)
+    assert payloads[0x0D] == struct.pack("<I", PAD)
+    assert payloads[0x0E].hex() == "00007a42"           # round-first
+    assert payloads[0x0F] == struct.pack("<f", 0.25)
+
+
+LAND_FRAME = ted_populate.Frame("land", (80.0, 80.0))
+SPACE_FRAME = ted_populate.Frame("space", (10000.0, 10000.0))
+PINNED = ted_populate.TEAM_ASSIGNABLE_CRCS
+
+
+def _rebuild(data, frame=LAND_FRAME, owner_crcs=PINNED):
+    ted = parse(data)
+    rebuilt = ted_populate.rebuild_team_table(ted, frame, owner_crcs)
+    return ted, rebuilt
+
+
+@pytest.mark.parametrize("raw_roots,expected_roots", [
+    ((), [0x00, 0x02, 0x01]),
+    ((raw_root_c3(b"\x11" * 20),), [0x00, 0x03, 0x02, 0x01]),
+    ((chunk(0x13, b"\x07" * 16), raw_root_c3(b"\x11" * 20)), [0x00, 0x13, 0x03, 0x02, 0x01]),
+])
+def test_rebuild_creates_the_root_before_the_list_root(raw_roots, expected_roots):
+    data = _splice_roots(land_map(pad_record(1, 40.0, 20.0)), kind_header(), *raw_roots)
+    ted, rebuilt = _rebuild(data)
+    assert rebuilt.created is True
+    assert rebuilt.root is not None and rebuilt.root.raw_size_word == 0x80000000
+    assert [r.type_id for r in ted.roots] == expected_roots
+    assert ted.roots[-2] is rebuilt.root
+    out = ted.to_bytes(use_cache=False)
+    assert _team_entries(out) == [(1, PAD, 0.5, 0.25)]
+    # Other roots keep their places and their complete framed bytes.
+    assert _raw_root_bytes(out) == _raw_root_bytes(data)
+    assert len(_raw_root_bytes(out)) == len(raw_roots)
+    assert [e.raw_size_word for e in rebuilt.entries] == [0]
+    assert [m.mini_id for m in rebuilt.entries[0].body.minis] == [0x0C, 0x0D, 0x0E, 0x0F]
+
+
+def test_rebuild_creates_a_space_root_with_the_centred_editor_rule():
+    record = modern_object_record(1, DFP, (2500.0, -5000.0, 0.0), (0.0, 0.0, 0.0))
+    ted, rebuilt = _rebuild(space_map(record, root_c3=raw_root_c3()), frame=SPACE_FRAME)
+    assert [r.type_id for r in ted.roots] == [0x00, 0x03, 0x02, 0x01]
+    assert _team_entries(ted.to_bytes(use_cache=False)) == [(1, DFP, 0.75, 0.0)]
+
+
+def test_rebuild_keeps_and_refreshes_an_existing_root():
+    # The existing entry names record 1 (CRC 111, learned from the table)
+    # with a stale payload; the rebuild rewrites it in place.
+    data = _team_map(BASE_RECORD)
+    ted = parse(data)
+    root = ted.roots[1]
+    rebuilt = ted_populate.rebuild_team_table(ted, LAND_FRAME, PINNED | {111})
+    assert rebuilt.created is False and rebuilt.root is root
+    assert [r.type_id for r in ted.roots] == [0x00, 0x02, 0x01]
+    assert _team_entries(ted.to_bytes(use_cache=False)) == [(1, 111, 0.0, 0.0)]
+
+
+def test_rebuild_returns_nothing_for_a_map_without_owners_or_root():
+    for frame in (None, LAND_FRAME):
+        ted, rebuilt = _rebuild(land_map(BASE_RECORD), frame=frame)
+        assert rebuilt == (None, False, ())
+        assert [r.type_id for r in ted.roots] == [0x00, 0x01]
+
+
+def test_rebuild_refuses_an_existing_root_whose_rebuild_is_empty():
+    # A dangling entry (objectid 99) on a map whose only record is not an
+    # owner; and an already-empty root. Both with frame=None (trigger false).
+    dangling = land_map(BASE_RECORD, team_entries=(team_entry(99, key=PAD),))
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        _rebuild(dangling, frame=None)
+    assert excinfo.value.error_class == PBU
+    assert "empty" in str(excinfo.value)
+    empty_root = _splice_roots(land_map(BASE_RECORD), kind_header(),
+                               chunk(0x02, b"", container_bit=True))
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        _rebuild(empty_root, frame=None)
+    assert excinfo.value.error_class == PBU
+
+
+def test_rebuild_drops_dangling_and_duplicate_entries():
+    data = land_map(pad_record(1, 40.0, 20.0), team_entries=(
+        team_entry(99, key=PAD), team_entry(1, key=PAD, vec=(0.9, 0.9)),
+        team_entry(1, key=PAD)))
+    ted, rebuilt = _rebuild(data)
+    assert rebuilt.created is False
+    assert _team_entries(ted.to_bytes(use_cache=False)) == [(1, PAD, 0.5, 0.25)]
+
+
+def test_rebuild_refuses_unproven_tables_and_undecodable_records():
+    table = chunk(0x02, team_entry(1, key=PAD), container_bit=True)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        _rebuild(_splice_roots(land_map(pad_record(1)), kind_header(), table, table))
+    assert excinfo.value.error_class == PBU
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        _rebuild(_mutate_first_record(
+            land_map(pad_record(1)), 0x04, struct.pack("<fff", math.nan, 0.0, 0.0)))
+    assert excinfo.value.error_class == PBU
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        _rebuild(land_map(pad_record(1), pad_record(1)))
+    assert excinfo.value.error_class == PBU
+
+
+def test_rebuild_without_a_frame_for_an_owner_record_is_a_programming_error():
+    with pytest.raises(ValueError):
+        _rebuild(land_map(pad_record(1)), frame=None)
+
+
+def test_rebuild_union_rule_and_list_order():
+    records = [pad_record(1, 40.0, 20.0),                                    # pinned
+               modern_object_record(2, 111, (80.0, 0.0, 0.0), (0.0, 0.0, 0.0)),  # table-learned
+               modern_object_record(3, eaw_crc32("MARKER_M"), (0.0, 80.0, 0.0),
+                                    (0.0, 0.0, 0.0)),                        # index
+               modern_object_record(4, eaw_crc32("PROP_X"), (8.0, 8.0, 0.0),
+                                    (0.0, 0.0, 0.0))]                        # nobody
+    data = land_map(*records, team_entries=(team_entry(2, key=111, vec=(0.3, 0.3)),))
+    ted = parse(data)
+    owners = ted_populate.owner_crcs_for(TEAM_INDEX, ted_populate._team_table_shape(ted))
+    rebuilt = ted_populate.rebuild_team_table(ted, LAND_FRAME, owners)
+    assert len(rebuilt.entries) == 3
+    assert _team_entries(ted.to_bytes(use_cache=False)) == [
+        (1, PAD, 0.5, 0.25), (2, 111, 1.0, 0.0), (3, eaw_crc32("MARKER_M"), 0.0, 1.0)]
+
+
+def test_entry_bytes_and_expected_team_table():
+    ted, rebuilt = _rebuild(land_map(pad_record(1, 40.0, 20.0), pad_record(5, 80.0, 80.0)))
+    expected = ted_populate.expected_team_table(rebuilt)
+    assert expected == {1: team_entry(1, key=PAD, vec=(0.5, 0.25)),
+                        5: team_entry(5, key=PAD, vec=(1.0, 1.0))}
+    assert ted_populate._entry_bytes(rebuilt.entries[0]) == expected[1]
+    # A parsed entry re-encodes to the same bytes (framing word + minis).
+    reparsed = parse(ted.to_bytes(use_cache=False))
+    root = [r for r in reparsed.roots if r.type_id == 0x02][0]
+    assert ted_populate._entry_bytes(root.body.children[1]) == expected[5]
+    assert ted_populate.expected_team_table(ted_populate.RebuiltTable(None, False, ())) == {}
+
+
+# Land byte-compatibility baseline (regeneration design section 7): pinned
+# from the phase-2A implementation BEFORE the rebuild landed in synthesize.
+BASELINE_MAP = land_map(BASE_RECORD,
+                        team_entries=(team_entry(1, key=111, vec=(0.0, 0.0)),))
+BASELINE_JOBS = [job("MARKER_M", x=5000.0002, y=2500.0002, z=0.0),
+                 job("PROP_X", x=1.0, y=1.0, z=0.0)]
+LAND_BASELINE_SHA256 = "81cbb3ef07301dbdf00557f8c81aeb3c3a10ed6567158deb48b608914626733c"
+
+
+def test_land_byte_compatibility_baseline_flag_off():
+    assert ted_populate.TEAM_TABLE_REGENERATION_VERIFIED is False
+    result = ted_populate.synthesize(BASELINE_MAP, BASELINE_JOBS, TEAM_INDEX,
+                                     evidence=EVIDENCE)
+    assert hashlib.sha256(result.staged_bytes).hexdigest() == LAND_BASELINE_SHA256
+    entries = _team_entries(result.staged_bytes)
+    assert [e[:2] for e in entries] == [(1, 111), (2, eaw_crc32("MARKER_M"))]
+    assert entries[1][2:] == (pytest.approx(5000.0002 / 80), pytest.approx(2500.0002 / 80))
+    assert result.prior_team_count == 1
+    assert result.table_created is False
+
+
+def _staged_rebuilt(records, owner_crcs=PINNED, frame=LAND_FRAME, kind="land"):
+    data = land_map(*records) if kind == "land" else space_map(*records)
+    ted = parse(data)
+    ted_populate.rebuild_team_table(ted, frame, owner_crcs)
+    return ted
+
+
+def _gate_refuses(ted, owner_crcs=PINNED, placed=(), prior_count=None, phrase=None):
+    if prior_count is None:
+        prior_count = len(ted.find_all(ted_populate.OBJECT_LIST_PATH)[0].body.children)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.registry_gate(ted.to_bytes(use_cache=False), placed,
+                                   prior_count, owner_crcs=owner_crcs)
+    assert excinfo.value.error_class == "registry-gate"
+    if phrase:
+        assert phrase in str(excinfo.value)
+
+
+def test_registry_gate_owner_mode_passes_a_faithful_rebuild():
+    ted = _staged_rebuilt([BASE_RECORD, pad_record(2, 40.0, 20.0)])
+    ted_populate.registry_gate(ted.to_bytes(use_cache=False), (), 2, owner_crcs=PINNED)
+    placed = (ted_populate.PlacedRecord(
+        type_name="SKIRMISH_BUILD_PAD", type_crc=PAD, objectid=2,
+        position=(40.0, 20.0, 0.0), rotation=(0.0, 0.0, 0.0), team_entry=True),)
+    ted_populate.registry_gate(ted.to_bytes(use_cache=False), placed, 1, owner_crcs=PINNED)
+    # The phase-1 per-placement has_team_entry readback stays in this mode.
+    contradicted = (ted_populate.PlacedRecord(
+        type_name="SKIRMISH_BUILD_PAD", type_crc=PAD, objectid=2,
+        position=(40.0, 20.0, 0.0), rotation=(0.0, 0.0, 0.0), team_entry=False),)
+    _gate_refuses(ted, placed=contradicted, prior_count=1)
+    # No owners and no root: passes; no owners with a root: refuses.
+    ted_populate.registry_gate(land_map(BASE_RECORD), (), 1, owner_crcs=PINNED)
+    _gate_refuses(parse(_team_map(BASE_RECORD)), phrase="no record is team-assignable")
+
+
+def test_registry_gate_owner_mode_refusals():
+    def staged():
+        return _staged_rebuilt([BASE_RECORD, pad_record(2, 40.0, 20.0), pad_record(3, 0.0, 80.0)])
+
+    ted = staged()
+    ted.roots[1].body.children.pop()
+    _gate_refuses(ted, phrase="entries")
+    ted = staged()
+    for m in ted.roots[1].body.children[0].body.minis:
+        if m.mini_id == 0x0E:
+            m.payload = struct.pack("<f", 0.75)
+    _gate_refuses(ted, phrase="m:0x0e")
+    ted = staged()
+    ted.roots.insert(0, ted.roots.pop(1))                 # root c:2 before the header
+    _gate_refuses(ted, phrase="immediately before")
+    ted = staged()
+    ted.roots[1].raw_size_word = 0                         # container bit cleared
+    _gate_refuses(ted, phrase="container bit")
+    ted = staged()
+    ted.roots.insert(1, chunk_node(0x02, []))              # a second (empty) root c:2
+    _gate_refuses(ted)
+    ted = staged()
+    for m in ted.roots[1].body.children[0].body.minis:     # entry 0 claims objectid 3
+        if m.mini_id == 0x0C:
+            m.payload = struct.pack("<I", 3)
+    _gate_refuses(ted, phrase="m:0x0c")
+    # Shape strictness: an extra mini, a duplicated mini (same final
+    # value) and reordered minis all refuse even though the four payloads
+    # are present.
+    ted = staged()
+    ted.roots[1].body.children[0].body.minis.append(
+        ted_populate.MiniNode(mini_id=0x10, payload=b"\x00" * 4,
+                              src_span=ted_populate.SrcSpan(0, 0)))
+    _gate_refuses(ted, phrase="four-mini")
+    ted = staged()
+    minis = ted.roots[1].body.children[0].body.minis
+    minis.insert(0, copy.deepcopy(minis[0]))
+    _gate_refuses(ted, phrase="four-mini")
+    ted = staged()
+    ted.roots[1].body.children[0].body.minis.reverse()
+    _gate_refuses(ted, phrase="four-mini")
+
+
+def test_registry_gate_owner_mode_refuses_owners_present_zero_root_c2():
+    # Owners present but the sole root c:2 removed: the root-count check
+    # must fire (and must fire before frame derivation -- item 4 of the
+    # final-review fix wave).
+    ted = _staged_rebuilt([BASE_RECORD, pad_record(2, 40.0, 20.0), pad_record(3, 0.0, 80.0)])
+    ted.roots.pop(1)                                       # remove the sole c:2 root
+    _gate_refuses(ted, phrase="root c:2 chunks")
+
+
+def test_registry_gate_owner_mode_on_space_uses_the_gate_side_extent():
+    record = modern_object_record(1, DFP, (2500.0, -5000.0, 0.0), (0.0, 0.0, 0.0))
+    ted = _staged_rebuilt([record], frame=SPACE_FRAME, kind="space")
+    ted_populate.registry_gate(ted.to_bytes(use_cache=False), (), 1, owner_crcs=PINNED)
+
+
+def test_registry_gate_rejects_both_keyword_modes():
+    with pytest.raises(ValueError):
+        ted_populate.registry_gate(land_map(BASE_RECORD), (), 1,
+                                   prior_team_count=0, owner_crcs=PINNED)
+
+
+@pytest.fixture
+def tt_on(monkeypatch):
+    monkeypatch.setattr(ted_populate, "TEAM_TABLE_REGENERATION_VERIFIED", True)
+
+
+KUAT_LAND = land_map(pad_record(1, 40.0, 20.0), pad_record(2, 80.0, 0.0), pad_record(3, 0.0, 80.0))
+UTAPAU_LAND = _splice_roots(
+    land_map(pad_record(1, 40.0, 20.0), team_entries=(team_entry(1, key=PAD, vec=(0.1, 0.2)),)),
+    kind_header(), chunk(0x13, b"\x07" * 16), raw_root_c3(b"\x11" * 20))
+KUAT_SPACE = space_map(*[modern_object_record(i, eaw_crc32("MARKER_S"), (0.0, 0.0, 0.0),
+                                              (0.0, 0.0, 0.0)) for i in (1, 2, 3)],
+                       root_c3=raw_root_c3())
+
+
+def test_land_byte_compatibility_baseline_flag_on_differs_only_in_the_marker_payloads(tt_on):
+    on = ted_populate.synthesize(BASELINE_MAP, BASELINE_JOBS, TEAM_INDEX, evidence=EVIDENCE)
+    assert on.team_entries == 2 and on.prior_team_count is None and on.table_created is False
+    assert set(on.expected_table) == {1, 2}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ted_populate, "TEAM_TABLE_REGENERATION_VERIFIED", False)
+        off_bytes = ted_populate.synthesize(BASELINE_MAP, BASELINE_JOBS, TEAM_INDEX,
+                                            evidence=EVIDENCE).staged_bytes
+    assert hashlib.sha256(off_bytes).hexdigest() == LAND_BASELINE_SHA256
+    assert on.staged_bytes != off_bytes
+    on_tree, off_tree = parse(on.staged_bytes), parse(off_bytes)
+    on_entries = on_tree.find_all((("c", 0x02), ("c", 0x0B)))
+    off_entries = off_tree.find_all((("c", 0x02), ("c", 0x0B)))
+    assert len(on_entries) == len(off_entries) == 2
+    got = {m.mini_id: m.payload for m in on_entries[1].body.minis}
+    want = {m.mini_id: m.payload for m in off_entries[1].body.minis}
+    assert got[0x0E].hex() == "00007a42" and want[0x0E].hex() == "01007a42"
+    assert got[0x0F].hex() == "0200fa41" and want[0x0F].hex() == "0100fa41"
+    # Restoring the two payloads makes the flag-on bytes identical to the
+    # flag-off bytes: nothing else differs.
+    for m in on_entries[1].body.minis:
+        if m.mini_id in (0x0E, 0x0F):
+            m.payload = want[m.mini_id]
+    assert on_tree.to_bytes(use_cache=False) == off_bytes
+
+
+def test_synthesize_flag_on_prop_only_creates_the_table_with_legacy_entries(tt_on):
+    result = ted_populate.synthesize(KUAT_LAND, [job("PROP_X", z=0.0)], TEAM_INDEX,
+                                     evidence=EVIDENCE)
+    assert result.table_created is True and result.team_entries == 3
+    assert result.prior_team_count is None
+    assert result.placed[0].team_entry is False
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x02, 0x01]
+    assert _team_entries(result.staged_bytes) == [
+        (1, PAD, 0.5, 0.25), (2, PAD, 1.0, 0.0), (3, PAD, 0.0, 1.0)]
+    assert set(result.expected_table) == {1, 2, 3}
+
+
+def test_synthesize_flag_on_rewrites_an_existing_table_and_keeps_raw_roots(tt_on):
+    result = ted_populate.synthesize(
+        UTAPAU_LAND, [job("MARKER_M", x=80.0, y=80.0, z=0.0), job("PROP_X", z=0.0)],
+        TEAM_INDEX, evidence=EVIDENCE)
+    assert result.table_created is False and result.team_entries == 2
+    assert [p.team_entry for p in result.placed] == [True, False]
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x13, 0x03, 0x02, 0x01]
+    assert _raw_root_bytes(result.staged_bytes) == _raw_root_bytes(UTAPAU_LAND)
+    assert _team_entries(result.staged_bytes) == [
+        (1, PAD, 0.5, 0.25), (2, eaw_crc32("MARKER_M"), 1.0, 1.0)]
+
+
+def test_synthesize_flag_on_space_marker_and_prop(tt_on, s1_on):
+    result = ted_populate.synthesize(
+        KUAT_SPACE, [job("MARKER_S", x=2500.0, y=-5000.0, z=0.0),
+                     job("ASTEROID_A", x=1000.0, y=1000.0, z=-100.0)],
+        SPACE_INDEX, evidence=EVIDENCE)
+    assert result.table_created is True and result.team_entries == 4
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x03, 0x02, 0x01]
+    assert _team_entries(result.staged_bytes)[3] == (4, eaw_crc32("MARKER_S"), 0.75, 0.0)
+
+
+def test_synthesize_flag_on_empty_resolved_list_derives_the_space_extent(tt_on, s1_on):
+    result = ted_populate.synthesize(KUAT_SPACE, [], SPACE_INDEX, evidence=EVIDENCE)
+    assert result.placed == () and result.table_created is True
+    assert result.team_entries == 3
+    assert _team_entries(result.staged_bytes) == [
+        (i, eaw_crc32("MARKER_S"), 0.5, 0.5) for i in (1, 2, 3)]
+    # A malformed extent still refuses (the trigger derives it with the
+    # same refusals as a job's bounds check).
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.synthesize(space_map(*[modern_object_record(
+            i, eaw_crc32("MARKER_S"), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)) for i in (1, 2)],
+            dims=None, bounds=b""), [], SPACE_INDEX, evidence=EVIDENCE)
+    assert excinfo.value.error_class == "structure-ambiguous"
+
+
+def test_synthesize_flag_on_no_owner_no_root_writes_no_table(tt_on):
+    result = ted_populate.synthesize(land_map(BASE_RECORD), [job("PROP_X", z=0.0)],
+                                     TEAM_INDEX, evidence=EVIDENCE)
+    assert result.table_created is False and result.team_entries == 0
+    assert result.expected_table == {}
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x01]
+
+
+def test_synthesize_flag_on_shape_refusals_precede_placement(tt_on):
+    table = chunk(0x02, team_entry(1, key=PAD), container_bit=True)
+    doubled = _splice_roots(KUAT_LAND, kind_header(), table, table)
+    exc = _synth_refuses(doubled, [job("PROP_X", z=0.0)], TEAM_INDEX, PBU)
+    assert not hasattr(exc, "placed") and getattr(exc, "team_entries", None) is None
+    opaque = _splice_roots(KUAT_LAND, kind_header(), chunk(0x02, b"\x01\x02\x03"))
+    _synth_refuses(opaque, [job("PROP_X", z=0.0)], TEAM_INDEX, PBU)
+    odd = chunk(0x0B, mini(0x0C, struct.pack("<I", 1)) + mini(0x0D, struct.pack("<I", PAD)))
+    _synth_refuses(land_map(pad_record(1), team_entries=(odd,)), [job("PROP_X", z=0.0)],
+                   TEAM_INDEX, PBU)
+
+
+def test_synthesize_flag_on_template_contradiction_refuses_at_its_job(tt_on):
+    contradicting = ted_templates.TemplateIndex(
+        editor_build=BUILD,
+        templates={"PROP_X": normalized_template("PROP_X"),
+                   "SKIRMISH_BUILD_PAD": normalized_template("SKIRMISH_BUILD_PAD")})
+    exc = _synth_refuses(land_map(BASE_RECORD), [job("SKIRMISH_BUILD_PAD", z=0.0)],
+                         contradicting, PBU)
+    assert "team_entry" in str(exc)
+    # Per-job precedence: a missing template at job 1 wins over the
+    # contradiction at job 2, and vice versa.
+    _synth_refuses(land_map(BASE_RECORD),
+                   [job("NOPE", z=0.0), job("SKIRMISH_BUILD_PAD", z=0.0)],
+                   contradicting, "no-template")
+    _synth_refuses(land_map(BASE_RECORD),
+                   [job("SKIRMISH_BUILD_PAD", z=0.0), job("NOPE", z=0.0)],
+                   contradicting, PBU)
+    # The contradiction is checked against the COMPLETE union: a class the
+    # map's existing table names (PROP_X's CRC on record 1) contradicts
+    # the index's team_entry false for PROP_X, at its job and before terrain
+    # sampling, f32 checks or bounds (terrain_z is never reached).
+    learned = land_map(
+        modern_object_record(1, eaw_crc32("PROP_X"), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        team_entries=(team_entry(1, key=eaw_crc32("PROP_X")),))
+    calls = []
+    monkeypatch_terrain = pytest.MonkeyPatch()
+    monkeypatch_terrain.setattr(ted_terrain, "terrain_z",
+                                lambda *args: calls.append(args) or 0.0)
+    try:
+        exc = _synth_refuses(learned, [job("PROP_X", z="terrain")], TEAM_INDEX, PBU)
+    finally:
+        monkeypatch_terrain.undo()
+    assert "team_entry" in str(exc) and calls == []
+    # A pinned class declared team_entry true is consistent and places.
+    consistent = ted_templates.TemplateIndex(
+        editor_build=BUILD,
+        templates={"SKIRMISH_BUILD_PAD": team_template("SKIRMISH_BUILD_PAD")})
+    result = ted_populate.synthesize(land_map(BASE_RECORD), [job("SKIRMISH_BUILD_PAD", x=40.0, y=20.0, z=0.0)],
+                                     consistent, evidence=EVIDENCE)
+    assert result.placed[0].team_entry is True and result.team_entries == 1
+
+
+def test_type_name_canonicalization_matches_the_pinned_crc():
+    """The step-4c contradiction check compares eaw_crc32(job.type_name)
+    against owner_crcs learned from (upper-case) template names, so a
+    lower-case placement type name must canonicalize to the same CRC as
+    its upper-case template. job() builds a ResolvedPlacement directly and
+    does not canonicalize; a real plan-sourced ResolvedPlacement does, via
+    ted_populate._validate_type_name (== ted_templates.canonical_type_name,
+    an uppercase) -- that is the canonicalization used here."""
+    canonical = ted_populate._validate_type_name(
+        "skirmish_build_pad", "test.type")
+    assert eaw_crc32(job(canonical).type_name) == PAD
+
+
+def test_synthesize_flag_on_rebuild_refusals_at_step_6(tt_on):
+    nan_record = _mutate_first_record(KUAT_LAND, 0x04, struct.pack("<fff", math.nan, 0.0, 0.0))
+    exc = _synth_refuses(nan_record, [job("PROP_X", z=0.0)], TEAM_INDEX, PBU)
+    assert "cannot rebuild the team table from record 0" in str(exc)
+    dangling = land_map(BASE_RECORD, team_entries=(team_entry(99, key=PAD),))
+    exc = _synth_refuses(dangling, [job("PROP_X", z=0.0)], TEAM_INDEX, PBU)
+    assert "empty" in str(exc)
+    assert not hasattr(exc, "placed")
+
+
+def test_synthesize_flag_on_gate_refusals_carry_team_entries(tt_on, monkeypatch):
+    def fail_gate(staged_bytes, placed, prior_count, **kwargs):
+        raise ted_populate.PopulateRefusal("registry-gate", "injected failure")
+    monkeypatch.setattr(ted_populate, "registry_gate", fail_gate)
+    exc = _synth_refuses(KUAT_LAND, [job("PROP_X", z=0.0)], TEAM_INDEX, "registry-gate")
+    assert exc.team_entries == 3 and exc.table_created is True and len(exc.placed) == 1
+
+
+def test_synthesize_flag_on_registry_gate_receives_owner_mode(tt_on, monkeypatch):
+    seen = {}
+    real = ted_populate.registry_gate
+
+    def spy(staged_bytes, placed, prior_count, **kwargs):
+        seen.update(kwargs)
+        return real(staged_bytes, placed, prior_count, **kwargs)
+    monkeypatch.setattr(ted_populate, "registry_gate", spy)
+    ted_populate.synthesize(KUAT_LAND, [job("PROP_X", z=0.0)], TEAM_INDEX, evidence=EVIDENCE)
+    assert "owner_crcs" in seen and "prior_team_count" not in seen
+    assert PAD in seen["owner_crcs"] and eaw_crc32("MARKER_M") in seen["owner_crcs"]
+
+
+def test_synthesize_flag_off_is_unchanged_on_the_kuat_fixture():
+    # Flag off: no backfill (phase 2A), prior_team_count/table_created as
+    # shipped, team_entries and expected_table None.
+    result = ted_populate.synthesize(KUAT_LAND, [job("MARKER_M", x=40.0, y=20.0, z=0.0)],
+                                     TEAM_INDEX, evidence=EVIDENCE)
+    assert result.team_entries is None and result.expected_table is None
+    assert result.prior_team_count == 0 and result.table_created is True
+    assert _team_entries(result.staged_bytes) == [(4, eaw_crc32("MARKER_M"), 0.5, 0.25)]
+
+
+def _fidelity_case(mutate, data=KUAT_LAND, jobs=None):
+    """Synthesize flag-on, prove the staged bytes pass the fidelity gate,
+    apply ``mutate(ted, placed)`` to a parsed copy (the 'resave'), and
+    return the editor-gate refusal message."""
+    jobs = jobs if jobs is not None else [job("MARKER_M", x=80.0, y=80.0, z=0.0), job("PROP_X", z=0.0)]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ted_populate, "TEAM_TABLE_REGENERATION_VERIFIED", True)
+        result = ted_populate.synthesize(data, jobs, TEAM_INDEX, evidence=EVIDENCE)
+    ted_populate.editor_survival_check(result.staged_bytes, result.placed,
+                                       expected_table=result.expected_table)
+    ted = parse(result.staged_bytes)
+    mutate(ted, result.placed)
+    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
+        ted_populate.editor_survival_check(ted.to_bytes(use_cache=False), result.placed,
+                                           expected_table=result.expected_table)
+    assert excinfo.value.error_class == "editor-gate"
+    return str(excinfo.value)
+
+
+def _table_root(ted):
+    return [r for r in ted.roots if r.type_id == 0x02][0]
+
+
+def test_editor_gate_fidelity_accepts_a_reversed_resave_order():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ted_populate, "TEAM_TABLE_REGENERATION_VERIFIED", True)
+        result = ted_populate.synthesize(KUAT_LAND, [job("PROP_X", z=0.0)], TEAM_INDEX,
+                                         evidence=EVIDENCE)
+    ted = parse(result.staged_bytes)
+    _table_root(ted).body.children.reverse()           # R4: fresh-process resave order
+    ted_populate.editor_survival_check(ted.to_bytes(use_cache=False), result.placed,
+                                       expected_table=result.expected_table)
+
+
+def test_editor_gate_fidelity_refusals():
+    def changed_payload(ted, placed):
+        for m in _table_root(ted).body.children[0].body.minis:
+            if m.mini_id == 0x0E:
+                m.payload = struct.pack("<f", 0.75)
+    assert "objectid 1" in _fidelity_case(changed_payload)
+
+    def changed_framing(ted, placed):
+        _table_root(ted).body.children[0].raw_size_word = 0x80000000
+    _fidelity_case(changed_framing)
+
+    def missing_id(ted, placed):
+        _table_root(ted).body.children.pop()
+    _fidelity_case(missing_id)
+
+    def added_id(ted, placed):
+        prop = [p for p in placed if not p.team_entry][0]
+        extra = parse(chunk(0x02, team_entry(prop.objectid, key=prop.type_crc),
+                            container_bit=True)).roots[0].body.children[0]
+        _table_root(ted).body.children.append(extra)
+    _fidelity_case(added_id)
+
+    def duplicate_id(ted, placed):
+        root = _table_root(ted)
+        root.body.children.append(copy.deepcopy(root.body.children[0]))
+    _fidelity_case(duplicate_id)
+
+    def moved_root(ted, placed):
+        ted.roots.insert(0, ted.roots.pop(ted.roots.index(_table_root(ted))))
+    assert "immediately before" in _fidelity_case(moved_root)
+
+    def bit_cleared(ted, placed):
+        _table_root(ted).raw_size_word = 0
+    _fidelity_case(bit_cleared)
+
+    def second_root(ted, placed):
+        ted.roots.insert(1, chunk_node(0x02, []))
+    _fidelity_case(second_root)
+
+    def unproven_entry(ted, placed):
+        _table_root(ted).body.children[0].body.minis.pop()
+    _fidelity_case(unproven_entry)
+
+    def added_empty_root(ted, placed):
+        ted.roots.insert(1, chunk_node(0x02, []))
+    assert "although the staged map has none" in _fidelity_case(
+        added_empty_root, data=land_map(BASE_RECORD), jobs=[job("PROP_X", z=0.0)])
+
+
+def test_editor_gate_without_expected_table_keeps_the_phase1_check():
+    # Flag off: the phase-1 per-placement survival check, unchanged.
+    original = _team_map(BASE_RECORD)
+    result = ted_populate.synthesize(original, [job("MARKER_M", x=40.0, y=20.0, z=0.0)],
+                                     TEAM_INDEX, evidence=EVIDENCE)
+    assert result.expected_table is None
+    ted_populate.editor_survival_check(result.staged_bytes, result.placed)
+    ted_populate.editor_survival_check(result.staged_bytes, result.placed, expected_table=None)
+
+
+@pytest.fixture
+def kuat_cli_env(monkeypatch, tmp_path):
+    """Kuat-style SPACE target (three legacy MARKER_S records, root c:3, no
+    root c:2) with the S1-style space index; the flag stays off unless the
+    test turns it on."""
+    monkeypatch.setattr(ted_templates, "E2_PROVEN_EDITOR_BUILD", BUILD)
+    monkeypatch.setattr(ted_populate, "E3_PLACEMENT_EVIDENCE", EVIDENCE)
+    monkeypatch.setattr(ted_templates, "S1_SPACE_TEMPLATES_VERIFIED", True)
+    index_path = tmp_path / "space-index.json"
+    ted_templates.write_index(
+        index_path, editor_build=BUILD, session_id="test", kind="space",
+        records={"ASTEROID_A": space_template("ASTEROID_A").record_bytes,
+                 "MARKER_S": space_template("MARKER_S", True).record_bytes},
+        team_entries={"MARKER_S"})
+    map_path = tmp_path / "kuat.ted"
+    map_path.write_bytes(KUAT_SPACE)
+    return index_path, map_path
+
+
+PROP_ONLY = [{"type": "ASTEROID_A", "at": [1000, 1000, -100]}]
+MARKER_AND_PROP = [{"type": "MARKER_S", "at": [0, 0, 0]}] + PROP_ONLY
+
+
+def _run(tmp_path, map_path, index_path, placements, *extra):
+    report = tmp_path / "r.json"
+    rc = tedmap.main(["populate", str(write_plan(tmp_path, space_plan(placements))),
+                      str(map_path), "--templates", str(index_path),
+                      "--report", str(report), *extra])
+    return rc, _receipt(report)
+
+
+def test_cli_team_entries_key_absent_with_the_flag_off(kuat_cli_env, tmp_path):
+    index_path, map_path = kuat_cli_env
+    rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY)
+    assert rc == 0 and "team_entries" not in receipt
+    assert receipt["table_created"] is False
+    assert _team_entries(map_path.read_bytes()) == []
+
+
+def test_cli_team_entries_receipt_matrix(kuat_cli_env, tmp_path, monkeypatch, tt_on):
+    index_path, map_path = kuat_cli_env
+    before = map_path.read_bytes()
+    # success, prop-only: the created table holds the three legacy entries
+    rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY)
+    assert rc == 0
+    assert receipt["table_created"] is True and receipt["team_entries"] == 3
+    assert receipt["placements"][0]["team_entry"] is False
+    assert [r.type_id for r in parse(map_path.read_bytes()).roots] == [0x00, 0x03, 0x02, 0x01]
+    assert _team_entries(map_path.read_bytes()) == [
+        (i, eaw_crc32("MARKER_S"), 0.5, 0.5) for i in (1, 2, 3)]
+    assert set(receipt) == {"operation", "map", "placements", "gates", "error_class",
+                            "promoted", "table_created", "team_entries"}
+    map_path.write_bytes(before)
+    # success, marker + prop
+    rc, receipt = _run(tmp_path, map_path, index_path, MARKER_AND_PROP)
+    assert rc == 0 and receipt["team_entries"] == 4
+    assert [p["team_entry"] for p in receipt["placements"]] == [True, False]
+    map_path.write_bytes(before)
+    # refusal before serialization: null, table_created false, map untouched
+    rc, receipt = _run(tmp_path, map_path, index_path,
+                       MARKER_AND_PROP + [{"type": "ASTEROID_A", "at": [9000, 0, 0]}])
+    assert rc == 1 and receipt["error_class"] == "position-outside-bounds"
+    assert receipt["team_entries"] is None and receipt["table_created"] is False
+    assert receipt["placements"] == [] and map_path.read_bytes() == before
+    # registry-gate refusal after the rebuild: the rebuilt count
+    def fail_gate(staged_bytes, placed, prior_count, **kwargs):
+        raise ted_populate.PopulateRefusal("registry-gate", "injected failure")
+    monkeypatch.setattr(ted_populate, "registry_gate", fail_gate)
+    rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY)
+    assert rc == 1 and receipt["gates"]["registry"] == "fail"
+    assert receipt["team_entries"] == 3 and receipt["table_created"] is True
+    assert map_path.read_bytes() == before
+    # kernel-gate refusal: likewise
+    def fail_kernel(original_bytes, staged_bytes):
+        raise ted_populate.PopulateRefusal("kernel-gate", "injected failure")
+    monkeypatch.setattr(ted_populate, "kernel_gate", fail_kernel)
+    rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY)
+    assert rc == 1 and receipt["gates"]["kernel"] == "fail"
+    assert receipt["team_entries"] == 3 and map_path.read_bytes() == before
+
+
+def test_cli_team_entries_on_editor_gate_outcomes(kuat_cli_env, tmp_path, monkeypatch, tt_on):
+    index_path, map_path = kuat_cli_env
+    before = map_path.read_bytes()
+    monkeypatch.setattr(tedmap, "_editor_available", lambda: True)
+    seen = []
+    real_check = ted_populate.editor_survival_check
+
+    def spy(after_bytes, placed, **kwargs):
+        seen.append(kwargs)
+        return real_check(after_bytes, placed, **kwargs)
+    monkeypatch.setattr(ted_populate, "editor_survival_check", spy)
+    # a faithful "resave" (the staged bytes themselves) passes and promotes
+    monkeypatch.setattr(tedmap, "_editor_resave", lambda path: Path(path).read_bytes())
+    rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY, "--editor-verify")
+    assert rc == 0 and receipt["gates"]["editor"] == "pass"
+    assert receipt["team_entries"] == 3 and receipt["promoted"] is True
+    assert set(seen[-1]["expected_table"]) == {1, 2, 3}     # the staged table reached the gate
+    map_path.write_bytes(before)
+    # a resave that keeps the placed prop (the phase-1 survival check passes)
+    # but rewrites one legacy entry's payload fails ONLY the fidelity check
+    def drift_one_entry(path):
+        ted = parse(Path(path).read_bytes())
+        root = [r for r in ted.roots if r.type_id == 0x02][0]
+        for m in root.body.children[0].body.minis:
+            if m.mini_id == 0x0E:
+                m.payload = struct.pack("<f", 0.75)
+        return ted.to_bytes(use_cache=False)
+    monkeypatch.setattr(tedmap, "_editor_resave", drift_one_entry)
+    rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY, "--editor-verify")
+    assert rc == 1 and receipt["error_class"] == "editor-gate"
+    assert receipt["gates"] == {"kernel": "pass", "registry": "pass", "editor": "fail"}
+    assert receipt["team_entries"] == 3 and receipt["table_created"] is True
+    assert map_path.read_bytes() == before
+    # The same drifted resave passes the legacy check (no expected table):
+    # the refusal above came from the fidelity mode, not from phase 1.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ted_populate, "TEAM_TABLE_REGENERATION_VERIFIED", True)
+        staged = ted_populate.synthesize(
+            KUAT_SPACE, [ted_populate.ResolvedPlacement("ASTEROID_A", 1000.0, 1000.0, -100.0,
+                                                        (0.0, 0.0, 0.0))],
+            ted_templates.load_index(index_path, proven_build=BUILD), evidence=EVIDENCE)
+    drifted_path = tmp_path / "drifted.ted"
+    drifted_path.write_bytes(staged.staged_bytes)
+    real_check(drift_one_entry(drifted_path), staged.placed)
+    with pytest.raises(ted_populate.PopulateRefusal):
+        real_check(drift_one_entry(drifted_path), staged.placed,
+                   expected_table=staged.expected_table)
+
+
+def test_cli_step6_rebuild_refusal_receipt_row(kuat_cli_env, tmp_path, tt_on):
+    # An existing table whose rebuild would be EMPTY (a dangling entry for
+    # objectid 99 of the DEFENDING FORCES class; the sole record is class
+    # 111, nobody's owner): the prop job places, the step-6 rebuild refuses,
+    # and the receipt takes the "refusal before serialization" row.
+    index_path, map_path = kuat_cli_env
+    map_path.write_bytes(space_map(SPACE_RECORD, team_entries=(team_entry(99, key=DFP),),
+                                   root_c3=raw_root_c3()))
+    before = map_path.read_bytes()
+    rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY)
+    assert rc == 1 and receipt["error_class"] == PBU
+    assert receipt["table_created"] is False and receipt["team_entries"] is None
+    assert receipt["placements"] == [] and receipt["promoted"] is False
+    assert receipt["gates"] == {"kernel": "not-run", "registry": "not-run", "editor": "skipped"}
+    assert map_path.read_bytes() == before
+
+
+def test_cli_object_create_shares_the_team_entries_receipt(kuat_cli_env, tmp_path, tt_on):
+    index_path, map_path = kuat_cli_env
+    report = tmp_path / "create.json"
+    rc = tedmap.main(["object", "create", str(map_path), "--type", "ASTEROID_A",
+                      "--at", "1000,1000", "--z", "-100", "--templates", str(index_path),
+                      "--report", str(report)])
+    assert rc == 0
+    receipt = _receipt(report)
+    assert receipt["operation"] == "object-create"
+    assert receipt["team_entries"] == 3 and receipt["table_created"] is True
+
+
+def test_cli_utapau_style_land_run_rewrites_the_table_and_keeps_raw_roots(cli_env, tmp_path, tt_on):
+    index_path, map_path = cli_env
+    ted_templates.write_index(
+        index_path, editor_build=BUILD, session_id="test", kind="land",
+        records={"PROP_X": normalized_template("PROP_X").record_bytes,
+                 "MARKER_M": team_template("MARKER_M").record_bytes},
+        team_entries={"MARKER_M"})
+    map_path.write_bytes(UTAPAU_LAND)
+    report = tmp_path / "u.json"
+    plan_path = write_plan(tmp_path, {
+        "schema": ted_populate.PLAN_SCHEMA_ID, "seed": 1, "scatters": [],
+        "placements": [{"type": "PROP_X", "at": [1, 1], "z": 0.0}]})
+    rc = tedmap.main(["populate", str(plan_path), str(map_path),
+                      "--templates", str(index_path), "--report", str(report)])
+    assert rc == 0
+    receipt = _receipt(report)
+    assert receipt["team_entries"] == 1 and receipt["table_created"] is False
+    after = map_path.read_bytes()
+    assert [r.type_id for r in parse(after).roots] == [0x00, 0x13, 0x03, 0x02, 0x01]
+    assert _raw_root_bytes(after) == _raw_root_bytes(UTAPAU_LAND)
+    assert _team_entries(after) == [(1, PAD, 0.5, 0.25)]    # renormalized from (0.1, 0.2)
+
+
+def test_cli_no_receipt_rows_with_the_flag_on(kuat_cli_env, tmp_path, capsys, monkeypatch, tt_on):
+    # Section 5 key matrix, first row: exit 2 (validation inside synthesize,
+    # a failed promotion write, a failed report write) and exit 4 (editor
+    # unavailable) write no receipt at all -- unchanged by the flag.
+    index_path, map_path = kuat_cli_env
+    before = map_path.read_bytes()
+    report = tmp_path / "none.json"
+    plan_path = write_plan(tmp_path, space_plan(PROP_ONLY))
+    rc = tedmap.main(["populate", str(plan_path), str(map_path), "--templates",
+                      str(index_path), "--report", str(report), "--kind", "land"])
+    assert rc == 2 and not report.exists()
+    assert "kind-mismatch" in capsys.readouterr().err
+    # exit 4: editor unavailable, before the input is read
+    monkeypatch.setattr(tedmap, "_editor_available", lambda: False)
+    rc = tedmap.main(["populate", str(plan_path), str(map_path), "--templates",
+                      str(index_path), "--report", str(report), "--editor-verify"])
+    assert rc == 4 and not report.exists()
+    monkeypatch.setattr(tedmap, "_editor_available", lambda: True)
+    # exit 2: the promotion write fails after every gate passed
+    real_install = tedmap.ted_edit.install
+
+    def failing_install(path, after, *, backup):
+        raise tedmap.ted_edit.TedEditError("injected promotion failure")
+    monkeypatch.setattr(tedmap.ted_edit, "install", failing_install)
+    rc = tedmap.main(["populate", str(plan_path), str(map_path), "--templates",
+                      str(index_path), "--report", str(report)])
+    assert rc == 2 and not report.exists()
+    assert "cannot write" in capsys.readouterr().err
+    assert map_path.read_bytes() == before
+    monkeypatch.setattr(tedmap.ted_edit, "install", real_install)
+    # exit 2: the report write fails after a promotion (never rolled back)
+    bad_report = tmp_path / "no_such_dir" / "r.json"
+    rc = tedmap.main(["populate", str(plan_path), str(map_path), "--templates",
+                      str(index_path), "--report", str(bad_report)])
+    assert rc == 2 and not bad_report.exists()
+    assert "cannot write report" in capsys.readouterr().err
+    assert map_path.read_bytes() != before

@@ -13,11 +13,12 @@ import math
 import random
 import struct
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from . import ted_objects, ted_templates, ted_terrain
 from .crc import eaw_crc32
 from .ted_format import (
-    ChunkBody, ChunkNode, MiniBody, MiniNode, SrcSpan, TedParseError, parse)
+    ChunkBody, ChunkNode, MiniBody, MiniNode, SrcSpan, TedFile, TedParseError, parse)
 
 # E2 evidence flag: the mixed-generation transplant oracle PASSED
 # 2026-09-02 (a normalized minted record kernel-inserted into a shipping-era
@@ -34,18 +35,70 @@ E2_TRANSPLANT_VERIFIED = True
 # three space inputs and the g-series land prop save) PASSED 2026-09-02 on
 # the proven build (report section "Phase 2A S2 - table creation
 # (2026-09-02)"). The design notes re-scoped predicate (iv): when the EDITOR creates
-# the table it backfills one entry per pre-existing marker, while this
-# synthesizer writes entries only for its own placements (open owner
-# design item). When True, a team-owning placement on a map without root
+# the table it backfills one entry per pre-existing marker, while this flag-off
+# synthesizer writes entries only for its own placements; the 2026-09-02
+# team-table regeneration design resolves that item
+# (TEAM_TABLE_REGENERATION_VERIFIED below rebuilds the whole table). When True,
+# a team-owning placement on a map without root
 # c:2 inserts an empty container root c:2 immediately before the
 # object-list root c:1; while False it refused placement-bookkeeping-
 # unverified (phase-1 behaviour). Reset with the other evidence flags on a
 # new editor binary.
 S2_TABLE_CREATION_VERIFIED = True
 
+# Team-table regeneration flag (2026-09-02 team-table regeneration design,
+# section 5). When True, every populate / object-create run that reaches
+# serialization rebuilds the root c:2 team table from the object list the
+# way editor 1.6.1.8 does on every save (one entry per team-assignable
+# record, list order, Frame.normalize_editor arithmetic; the root created
+# when a c:2-less map carries such records), the registry gate recomputes
+# the whole table (owner_crcs mode) and the editor gate requires the
+# editor's resave to reproduce every entry (expected_table mode). Ships
+# False: the T2 attended wave has not run. While False every code path,
+# byte, receipt key and refusal is phase 2A's. Reset with the other
+# evidence flags on a new editor binary.
+TEAM_TABLE_REGENERATION_VERIFIED = False
+
+# The team-assignable classes (T0 census 2026-09-02: the 24 classes that own
+# root c:2 entries across the 169 maps.meg-era corpus maps carrying the
+# table; CRC = eaw_crc32(name), entry counts corpus-wide). Editor-internal
+# (the game XML does not discriminate owners from non-owners), so pinned
+# from the census rather than derived; extended only with fidelity-gate
+# evidence (design section 10). Only DEFENDING FORCES POSITION owns entries
+# on space maps; the set is global to both kinds.
+TEAM_ASSIGNABLE_CLASSES = (
+    "BASE SHIELD STRUCTURE POSITION",        # 0x5aa37424, 58
+    "DEFENDING FORCES POSITION",             # 0x4babbcfa, 759 (575 land + 184 space)
+    "GARRISON_BUNKER_CAPTURABLE",            # 0x35df71a4, 230
+    "IN BASE SPECIAL STRUCTURE POSITION",    # 0x5f826e22, 219
+    "OUT BASE SPECIAL STRUCTURE POSITION",   # 0xaa88ffeb, 144
+    "PIRATE SHIELD STRUCTURE POSITION",      # 0x29b493bb, 25
+    "POWER GENERATOR STRUCTURE POSITION",    # 0x16414420, 57
+    "REINFORCEMENT_POINT",                   # 0x8552fdd4, 73
+    "REINFORCEMENT_POINT_EMPIRE",            # 0xe3ae8510, 2
+    "REINFORCEMENT_POINT_PLUS10_CAP",        # 0x1e7ff1d0, 5
+    "REINFORCEMENT_POINT_PLUS1_CAP",         # 0x5f9637d5, 1
+    "REINFORCEMENT_POINT_PLUS2_CAP",         # 0x18364d05, 43
+    "REINFORCEMENT_POINT_PLUS3_CAP",         # 0x255664b5, 62
+    "REINFORCEMENT_POINT_PLUS4_CAP",         # 0x9776b8a5, 19
+    "REINFORCEMENT_POINT_PLUS5_CAP",         # 0xaa169115, 32
+    "REINFORCEMENT_POINT_REBEL",             # 0x9c8814e7, 2
+    "SKIRMISH_BUILD_PAD",                    # 0x09964bda, 1346
+    "SKIRMISH_BUILD_PAD_DEFENSE",            # 0x8756366a, 2
+    "TEAM_00_BASE SHIELD",                   # 0xb332a3ae, 12
+    "TEAM_00_BASE_SHIELD_SMALL",             # 0x1c068835, 6
+    "TEAM_01_BASE SHIELD",                   # 0x6ea47a2b, 11
+    "TEAM_01_BASE_SHIELD_SMALL",             # 0xcbe4086d, 7
+    "TEAM_02_BASE SHIELD",                   # 0xd36e16e5, 2
+    "TURBOLASER STRUCTURE POSITION",         # 0xb7df79fc, 222
+)
+TEAM_ASSIGNABLE_CRCS = frozenset(
+    eaw_crc32(name) for name in TEAM_ASSIGNABLE_CLASSES)
+
 PLAN_SCHEMA_ID = "ted-population-plan/1"
 SCATTER_ATTEMPTS_PER_POINT = 64
 F32_MAX = struct.unpack("<f", b"\xff\xff\x7f\x7f")[0]
+_F32_MIN_NORMAL = struct.unpack("<f", b"\x00\x00\x80\x00")[0]   # 2 ** -126
 U32_MAX = 0xFFFFFFFF
 
 OBJECT_LIST_PATH = ted_objects.OBJECT_LIST_PATH
@@ -676,6 +729,36 @@ def allocate_ids(existing_ids, count, evidence=None):
             "object-id-exhausted",
             f"allocating {count} ids from {start} exceeds the u32 boundary")
     return list(range(start, start + count))
+
+
+def _check_team_entry(entry, index):
+    """One root c:2 child in the census-proven shape (every entry of the
+    E3/S0 censuses and of the T0 corpus census, 3,339/3,339): a
+    mini-bodied c:0B carrying exactly the four 4-byte minis
+    0x0C/0x0D/0x0E/0x0F, else placement-bookkeeping-unverified."""
+    if entry.type_id != _TEAM_ENTRY or not isinstance(entry.body, MiniBody):
+        raise PopulateRefusal(
+            "placement-bookkeeping-unverified",
+            f"root c:2 child {index} is not a mini-bodied c:0B entry")
+    for mini_id, size in _TEAM_MINIS:
+        matches = [m for m in entry.body.minis if m.mini_id == mini_id]
+        if len(matches) != 1 or len(matches[0].payload) != size:
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"root c:2 entry {index} lacks exactly one {size}-byte "
+                f"m:{mini_id:#04x}; the table shape is not the proven one")
+    # The proven shape is EXACTLY the four minis (3,339/3,339 T0 corpus
+    # entries; 3401/3401 at phase 1); anything else is a table we have no
+    # evidence for.
+    extras = [m.mini_id for m in entry.body.minis
+              if m.mini_id not in _TEAM_MINI_IDS]
+    if extras:
+        raise PopulateRefusal(
+            "placement-bookkeeping-unverified",
+            f"root c:2 entry {index} carries unproven mini "
+            f"m:{extras[0]:#04x}; the table shape is not the proven one")
+
+
 def _team_table(ted):
     """The sole root c:2 team table in the census-proven shape (every
     child a mini-bodied c:0B carrying exactly the four proven minis), or a
@@ -689,26 +772,7 @@ def _team_table(ted):
             f"a team-owning class needs exactly one existing root c:2 team "
             f"table to append its entry to; found {len(roots)}")
     for index, entry in enumerate(roots[0].body.children):
-        if entry.type_id != _TEAM_ENTRY or not isinstance(entry.body, MiniBody):
-            raise PopulateRefusal(
-                "placement-bookkeeping-unverified",
-                f"root c:2 child {index} is not a mini-bodied c:0B entry")
-        for mini_id, size in _TEAM_MINIS:
-            matches = [m for m in entry.body.minis if m.mini_id == mini_id]
-            if len(matches) != 1 or len(matches[0].payload) != size:
-                raise PopulateRefusal(
-                    "placement-bookkeeping-unverified",
-                    f"root c:2 entry {index} lacks exactly one {size}-byte "
-                    f"m:{mini_id:#04x}; the table shape is not the proven one")
-        # The proven shape is EXACTLY the four minis (3401/3401 corpus
-        # entries); anything else is a table we have no evidence for.
-        extras = [m.mini_id for m in entry.body.minis
-                  if m.mini_id not in _TEAM_MINI_IDS]
-        if extras:
-            raise PopulateRefusal(
-                "placement-bookkeeping-unverified",
-                f"root c:2 entry {index} carries unproven mini "
-                f"m:{extras[0]:#04x}; the table shape is not the proven one")
+        _check_team_entry(entry, index)
     return roots[0]
 
 
@@ -744,6 +808,103 @@ def _team_table_or_create(ted, list_root):
         ted.roots.insert(_root_index(ted, list_root), created)
         return created, True
     return _team_table(ted), False
+
+
+def _team_table_shape(ted):
+    """Regeneration design sections 3 and 5 (step 2): the map's sole root
+    c:2 in the proven shape, or None when the map has no root c:2. Two or
+    more roots, an opaque sole root, or any child outside the proven shape
+    refuse placement-bookkeeping-unverified -- the table is never rebuilt
+    from a shape the census did not prove."""
+    roots = [r for r in ted.roots if r.type_id == _TEAM_ROOT]
+    if not roots:
+        return None
+    if len(roots) > 1:
+        raise PopulateRefusal(
+            "placement-bookkeeping-unverified",
+            f"the team table cannot be rebuilt: {len(roots)} root c:2 "
+            "chunks, expected at most one")
+    if not isinstance(roots[0].body, ChunkBody):
+        raise PopulateRefusal(
+            "placement-bookkeeping-unverified",
+            "the team table cannot be rebuilt: root c:2 is opaque (it did "
+            "not decode as c:0B entries)")
+    for index, entry in enumerate(roots[0].body.children):
+        _check_team_entry(entry, index)
+    return roots[0]
+
+
+def _table_crcs(table):
+    """The m:0x0D type CRCs of a shape-checked table (None -> empty)."""
+    if table is None:
+        return frozenset()
+    return frozenset(
+        struct.unpack("<I", m.payload)[0]
+        for entry in table.body.children
+        for m in entry.body.minis if m.mini_id == 0x0D)
+
+
+def owner_crcs_for(index, table):
+    """Section 3: the CRCs of TEAM_ASSIGNABLE_CLASSES, of every index
+    template declaring team_entry true (the whole index), and of every
+    entry of the map's shape-checked existing table. The union can add or
+    renormalize entries; it never drops a class the editor or the index has
+    already declared."""
+    declared = frozenset(
+        eaw_crc32(template.type_name)
+        for template in index.templates.values() if template.team_entry)
+    return TEAM_ASSIGNABLE_CRCS | declared | _table_crcs(table)
+
+
+def _first_u32(minis, mini_id):
+    """The roster decoder's rule (ted_objects): the first mini of the id
+    with the right size, else None."""
+    for m in minis:
+        if m.mini_id == mini_id and len(m.payload) == 4:
+            return struct.unpack("<I", m.payload)[0]
+    return None
+
+
+def _first_vec3(minis, mini_id):
+    for m in minis:
+        if m.mini_id == mini_id and len(m.payload) == 12:
+            return struct.unpack("<fff", m.payload)
+    return None
+
+
+def _team_record_inputs(children):
+    """Section 3 record reading: (objectid, type CRC, x, y) per record in
+    list order, read with the roster decoder's rules -- objectid m:0x00,
+    type CRC c:4B0 m:0x01, position m:0x04 (mirrors and rotation are not
+    consulted). A record whose CRC or position does not decode, whose x or
+    y is non-finite, or whose objectid occurs on more than one record
+    refuses placement-bookkeeping-unverified."""
+    out = []
+    seen = set()
+    for index, record in enumerate(children):
+        minis = ted_templates.record_minis(record) or []
+        objectid = _first_u32(minis, 0x00)
+        type_crc = _first_u32(minis, 0x01)
+        position = _first_vec3(minis, 0x04)
+        if objectid is None or type_crc is None or position is None:
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"cannot rebuild the team table from record {index}: its "
+                "objectid, type CRC or position does not decode")
+        x, y = position[0], position[1]
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"cannot rebuild the team table from record {index}: its "
+                "position x or y is not finite")
+        if objectid in seen:
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"cannot rebuild the team table from record {index}: "
+                f"objectid {objectid} occurs on more than one record")
+        seen.add(objectid)
+        out.append((objectid, type_crc, x, y))
+    return out
 
 
 def _check_space_bounds(position, extent):
@@ -795,18 +956,43 @@ def _team_denominators(ted):
 @dataclass(frozen=True)
 class Frame:
     """Kind-conditional team-entry NORMALIZATION only;
-    bounds and terrain are separate per-job checks. LAND: origin-0
-    x / (20 * w_vertices) on the float64 input (phase-1 byte identity).
-    SPACE: centred (f32(x) + w/2) / w on the binary32 value written."""
+    bounds and terrain are separate per-job checks. Two normalizations
+    coexist (regeneration design section 4): ``normalize`` is the phase-1 /
+    phase-2A rule every flag-off path uses; ``normalize_editor`` is the
+    editor-1.6.1.8 rule the table rebuild and the flag-on gates use."""
 
     kind: str
     extent: tuple
 
     def normalize(self, x, y):
+        """UNCHANGED phase-2A rule. LAND: origin-0 x / (20 * w_vertices)
+        on the float64 input (phase-1 byte identity). SPACE: centred
+        (f32(x) + w/2) / w on the binary32 value written."""
         wx, wy = self.extent
         if self.kind == "space":
             return (_f32(x) + wx / 2) / wx, (_f32(y) + wy / 2) / wy
         return x / wx, y / wy
+
+    def normalize_editor(self, x, y):
+        """The editor-1.6.1.8 rule (T0: 16/16 space saves, 3/3 + 174/174 +
+        86/86 land captures bit-exact): binary32 steps rounded to nearest
+        on the binary32 value the record stores. LAND f32(f32(x) / w);
+        SPACE f32(f32(f32(x) + w/2) / w) with the half computed in float64
+        from the binary32 extent -- exact for every normal binary32 w; a
+        subnormal half refuses structure-ambiguous. Both results are
+        binary32-representable, so packing with <f is exact."""
+        wx, wy = self.extent
+        xs, ys = _f32(x), _f32(y)
+        if self.kind == "space":
+            half_x, half_y = wx / 2, wy / 2
+            if abs(half_x) < _F32_MIN_NORMAL or abs(half_y) < _F32_MIN_NORMAL:
+                raise PopulateRefusal(
+                    "structure-ambiguous",
+                    f"space extent half ({half_x}, {half_y}) is subnormal "
+                    "in binary32; the editor arithmetic is undefined there")
+            return (_f32(_f32(xs + half_x) / wx),
+                    _f32(_f32(ys + half_y) / wy))
+        return _f32(xs / wx), _f32(ys / wy)
 
 
 def frame_for_kind(kind, ted, extent=None) -> Frame:
@@ -855,6 +1041,95 @@ def _team_entry_node(payloads):
                      body=MiniBody(minis), src_span=SrcSpan(0, 0))
 
 
+def _rebuilt_entry_payloads(objectid, type_crc, x, y, frame):
+    """The four proven payloads of a rebuilt entry, in mini order, with the
+    editor arithmetic (regeneration design section 4)."""
+    u, v = frame.normalize_editor(x, y)
+    return {0x0C: struct.pack("<I", objectid),
+            0x0D: struct.pack("<I", type_crc),
+            0x0E: struct.pack("<f", u),
+            0x0F: struct.pack("<f", v)}
+
+
+class RebuiltTable(NamedTuple):
+    """What rebuild_team_table did: the root c:2 now carrying the entries
+    (None when the map has none and needs none), whether this call
+    inserted it, and the entry nodes in list order."""
+
+    root: object          # ChunkNode | None
+    created: bool
+    entries: tuple        # ChunkNode per rebuilt entry
+
+
+def rebuild_team_table(ted, frame, owner_crcs) -> RebuiltTable:
+    """Regeneration design section 3: rebuild the root c:2 team table from
+    the object list, in place. One entry per record whose type CRC is in
+    ``owner_crcs``, in list order, editor arithmetic. No root and no entry
+    -> (None, False, ()); no root and entries -> a new container root
+    inserted immediately before the object-list root; the sole proven root
+    -> its children replaced (bit 31 carried verbatim); an existing root
+    whose rebuild would be EMPTY refuses (the editor's handling of a table
+    that becomes empty is unmeasured, T2 (c)). ``frame`` may be None only
+    when no record is team-assignable (the caller's trigger); an owner
+    record without a frame is a programming error."""
+    table = _team_table_shape(ted)
+    lists = ted.find_all(OBJECT_LIST_PATH)
+    if len(lists) != 1 or not isinstance(lists[0].body, ChunkBody):
+        raise PopulateRefusal(
+            "structure-ambiguous",
+            "the team table needs exactly one chunk-bodied c:102/c:1 "
+            "object list to rebuild from")
+    entries = []
+    for objectid, type_crc, x, y in _team_record_inputs(lists[0].body.children):
+        if type_crc not in owner_crcs:
+            continue
+        if frame is None:
+            raise ValueError(
+                "rebuild_team_table needs a frame when a record is "
+                "team-assignable (the caller evaluates the trigger)")
+        entries.append(_team_entry_node(
+            _rebuilt_entry_payloads(objectid, type_crc, x, y, frame)))
+    entries = tuple(entries)
+    if not entries:
+        if table is not None:
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                "the team table cannot be rebuilt: the existing root c:2 "
+                "would become empty and the editor's handling of an empty "
+                "table is unmeasured")
+        return RebuiltTable(None, False, ())
+    if table is None:
+        list_root = _locate_list_root(ted, lists[0])
+        table = ChunkNode(type_id=_TEAM_ROOT, raw_size_word=0x80000000,
+                          body=ChunkBody(list(entries)), src_span=SrcSpan(0, 0))
+        # With the flag on, this creation path is unconditional (spec section
+        # 3) and supersedes the S2_TABLE_CREATION_VERIFIED gate of
+        # _team_table_or_create; the two flags roll over together on a new
+        # editor binary.
+        ted.roots.insert(_root_index(ted, list_root), table)
+        return RebuiltTable(table, True, entries)
+    table.body.children[:] = list(entries)
+    return RebuiltTable(table, False, entries)
+
+
+def _entry_bytes(entry):
+    """The serialized bytes of one c:0B entry node -- its framing word plus
+    its minis -- exactly as TedFile.to_bytes(use_cache=False) emits them
+    (the node re-encoded on its own)."""
+    return TedFile(roots=[entry], tail=b"", degradations=[]).to_bytes(
+        use_cache=False)
+
+
+def expected_team_table(rebuilt):
+    """objectid -> serialized entry bytes of a rebuilt table; empty when no
+    root was written. The editor gate's ``expected_table``."""
+    out = {}
+    for entry in rebuilt.entries:
+        objectid = _first_u32(entry.body.minis, 0x0C)
+        out[objectid] = _entry_bytes(entry)
+    return out
+
+
 @dataclass(frozen=True)
 class PlacedRecord:
     type_name: str
@@ -862,7 +1137,10 @@ class PlacedRecord:
     objectid: int
     position: tuple  # (x, y, z) float64 inputs; compare through f32 packs
     rotation: tuple
-    team_entry: bool = False  # E3: a root c:2 entry was appended for it
+    # Flag off: the template's declaration (E3: an entry was appended for
+    # it). Flag on: type_crc in owner_crcs, which the contradiction check
+    # keeps equal to the declaration.
+    team_entry: bool = False
 
 
 @dataclass(frozen=True)
@@ -870,8 +1148,13 @@ class StagedResult:
     staged_bytes: bytes
     placed: tuple     # PlacedRecord per appended record, placement order
     prior_count: int  # object-list children before the append
-    prior_team_count: int | None = None  # root c:2 entries before, if sole
-    table_created: bool = False  # synthesis inserted root c:2 (S2 path)
+    # root c:2 entries before, if sole (flag off; None flag on)
+    prior_team_count: int | None = None
+    table_created: bool = False  # synthesis inserted root c:2 and reached serialization
+    # rebuilt entry count (flag on; None flag off)
+    team_entries: int | None = None
+    # objectid -> serialized c:0B bytes (flag on; None flag off)
+    expected_table: dict | None = None
 
 
 def _f32x3(vec) -> bytes:
@@ -893,7 +1176,8 @@ def _record_objectid_payloads(children):
 
 def synthesize(map_bytes, resolved, index, *, evidence=None,
                kind_assert=None) -> StagedResult:
-    """The pure synthesis/write transaction core: one in-memory tree, one forced re-encode, gates
+    """The pure synthesis/write transaction core: one
+    in-memory tree, one forced re-encode, gates
     on the staged bytes. Raises PlanError (exit 2), PopulateRefusal or
     NoTemplate (exit 1), or TedParseError (unreadable map, exit 2). Never
     touches files."""
@@ -903,6 +1187,7 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
     prior_count = len(obj_list.body.children)
     existing_ids = _record_objectid_payloads(obj_list.body.children)
     ids = allocate_ids(existing_ids, len(resolved), evidence=evidence)
+    regen = TEAM_TABLE_REGENERATION_VERIFIED
     team_roots = [r for r in ted.roots if r.type_id == _TEAM_ROOT]
     prior_team_count = (
         len(team_roots[0].body.children)
@@ -912,6 +1197,15 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
     frame = None
     extent = None          # SPACE extent, derived at the first bounds check
     table_created = False
+    owner_crcs = None
+    team_entries = None
+    expected = None
+    if regen:
+        # Regeneration design section 5, steps 2 and 3: the shape check
+        # before any placement (no record is placed on a map whose table
+        # cannot be rebuilt), then the owner union.
+        prior_team_count = None
+        owner_crcs = owner_crcs_for(index, _team_table_shape(ted))
 
     placed = []
     for placement_job, objectid in zip(resolved, ids):
@@ -921,6 +1215,15 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
                 "template-kind-mismatch",
                 f"template {template.type_name} was minted on a "
                 f"{template.kind} map; the target is {kind}")
+        type_crc = eaw_crc32(placement_job.type_name)
+        if regen and not template.team_entry and type_crc in owner_crcs:
+            # Step 4c: the index contradicts the census or the map.
+            raise PopulateRefusal(
+                "placement-bookkeeping-unverified",
+                f"template {template.type_name} declares team_entry false "
+                "but its class is team-assignable (pinned census, index or "
+                "the map's table); re-mint the index or revise "
+                "TEAM_ASSIGNABLE_CLASSES")
         z = placement_job.z
         if z == "terrain":
             if kind == "space":
@@ -951,42 +1254,68 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
             if m.mini_id in payloads:
                 m.payload = payloads[m.mini_id]
         obj_list.body.children.append(record)
-        type_crc = eaw_crc32(placement_job.type_name)
-        if template.team_entry:
-            # E3 bookkeeping: the team entry is appended at the table END,
-            # mirroring the record appended at the list END.
-            if team_table is None:
-                team_table, created = _team_table_or_create(ted, list_root)
-                if created:
-                    table_created = True
-                    prior_team_count = 0
-                frame = frame_for_kind(
-                    kind, ted, extent=extent if kind == "space" else None)
-            team_table.body.children.append(_team_entry_node(
-                _team_entry_payloads(objectid, type_crc, position, frame)))
+        if regen:
+            team_entry = type_crc in owner_crcs
+        else:
+            team_entry = template.team_entry
+            if template.team_entry:
+                # E3 bookkeeping (flag off): the team entry is appended at
+                # the table END, mirroring the record appended at the list
+                # END.
+                if team_table is None:
+                    team_table, created = _team_table_or_create(ted, list_root)
+                    if created:
+                        table_created = True
+                        prior_team_count = 0
+                    frame = frame_for_kind(
+                        kind, ted, extent=extent if kind == "space" else None)
+                team_table.body.children.append(_team_entry_node(
+                    _team_entry_payloads(objectid, type_crc, position, frame)))
         placed.append(PlacedRecord(
             type_name=placement_job.type_name,
             type_crc=type_crc,
             objectid=objectid, position=position,
             rotation=placement_job.rotate,
-            team_entry=template.team_entry))
+            team_entry=team_entry))
+
+    if regen:
+        # Step 6: the frame trigger (a record CRC in the owner set), then
+        # one rebuild. The SPACE extent is reused from the jobs' bounds
+        # checks or derived here when no job derived one.
+        inputs = _team_record_inputs(obj_list.body.children)
+        if any(type_crc in owner_crcs for _, type_crc, _, _ in inputs):
+            if kind == "space" and extent is None:
+                extent = space_extent(ted, list_root)
+            frame = frame_for_kind(
+                kind, ted, extent=extent if kind == "space" else None)
+        rebuilt = rebuild_team_table(ted, frame, owner_crcs)
+        table_created = rebuilt.created
+        team_entries = len(rebuilt.entries)
+        expected = expected_team_table(rebuilt)
 
     staged = ted.to_bytes(use_cache=False)
     try:
         kernel_gate(map_bytes, staged)
-        registry_gate(staged, tuple(placed), prior_count,
-                      prior_team_count=prior_team_count)
+        if regen:
+            registry_gate(staged, tuple(placed), prior_count,
+                          owner_crcs=owner_crcs)
+        else:
+            registry_gate(staged, tuple(placed), prior_count,
+                          prior_team_count=prior_team_count)
     except PopulateRefusal as exc:
         # The receipt contract reports per-placement outcomes even when a
         # gate refuses: the staged records and ids existed before the
         # gate failed. promoted=false marks them as never landing.
         exc.placed = tuple(placed)
         exc.table_created = table_created
+        exc.team_entries = team_entries
         raise
     return StagedResult(staged_bytes=staged, placed=tuple(placed),
                         prior_count=prior_count,
                         prior_team_count=prior_team_count,
-                        table_created=table_created)
+                        table_created=table_created,
+                        team_entries=team_entries,
+                        expected_table=expected)
 
 
 def kernel_gate(original_bytes, staged_bytes) -> None:
@@ -1007,14 +1336,21 @@ def kernel_gate(original_bytes, staged_bytes) -> None:
 
 
 def registry_gate(staged_bytes, placed, prior_count,
-                  prior_team_count=None) -> None:
+                  prior_team_count=None, owner_crcs=None) -> None:
     """Gate 2: typed-view roster readback (requested type
     CRC, unique ids, position/rotation round-trip) PLUS the mandatory raw
     readback of ALL FIVE rewritten minis with both mirror equalities, PLUS
     the E3 team-entry readback (every placed record's has_team_entry equals
-    its template's declaration; with ``prior_team_count`` the root c:2
-    table grew by exactly the team placements, appended in order with the
-    proven payloads)."""
+    its template's declaration). Two exclusive table modes: with
+    ``prior_team_count`` (flag off, phase 2A) the root c:2 table grew by
+    exactly the team placements, appended in order with the proven
+    payloads; with ``owner_crcs`` (TEAM_TABLE_REGENERATION_VERIFIED on) the
+    whole table is recomputed from this gate's own roster and must match
+    entry by entry. Passing both is a programming error."""
+    if prior_team_count is not None and owner_crcs is not None:
+        raise ValueError(
+            "registry_gate takes prior_team_count (flag off) or owner_crcs "
+            "(flag on), never both")
     ted = parse(staged_bytes)
     try:
         roster = ted_objects.objects_roster(ted)
@@ -1118,13 +1454,95 @@ def registry_gate(staged_bytes, placed, prior_count,
                             "registry-gate",
                             f"object {expect.objectid}: team entry "
                             f"m:{mini_id:#04x} readback mismatch")
+    if owner_crcs is not None:
+        _registry_gate_rebuilt_table(ted, lists[0], owner_crcs)
 
 
-def editor_survival_check(after_bytes, placed) -> None:
+def _registry_gate_rebuilt_table(ted, obj_list, owner_crcs) -> None:
+    """Flag-on gate 2 (regeneration design section 6): recompute the
+    expected table from the gate's OWN roster -- gate-side frame,
+    normalize_editor, list order, the section-3 decoding rules -- and
+    require the staged table to equal it: the same entry count and, entry
+    by entry, the same four payloads byte for byte. No root c:2 when the
+    expectation is empty; otherwise the sole root c:2, immediately before
+    the object-list root, bit 31 set."""
+    try:
+        records = _team_record_inputs(obj_list.body.children)
+    except PopulateRefusal as exc:
+        raise PopulateRefusal(
+            "registry-gate",
+            f"staged records do not decode for the team table: {exc}") from exc
+    owners = [r for r in records if r[1] in owner_crcs]
+    roots = [r for r in ted.roots if r.type_id == _TEAM_ROOT]
+    if not owners:
+        if roots:
+            raise PopulateRefusal(
+                "registry-gate",
+                f"staged map carries {len(roots)} root c:2 but no record is "
+                "team-assignable")
+        return
+    if len(roots) != 1 or not isinstance(roots[0].body, ChunkBody):
+        raise PopulateRefusal(
+            "registry-gate",
+            f"staged map has {len(roots)} root c:2 chunks; expected exactly "
+            "one chunk-bodied table")
+    root = roots[0]
+    if not root.raw_size_word & 0x80000000:
+        raise PopulateRefusal(
+            "registry-gate", "staged root c:2 lacks the container bit")
+    index = _root_index(ted, root)
+    list_root = _locate_list_root(ted, obj_list)
+    if index + 1 >= len(ted.roots) or ted.roots[index + 1] is not list_root:
+        raise PopulateRefusal(
+            "registry-gate",
+            "staged root c:2 is not immediately before the object-list root")
+    # Frame derivation runs only after root count/container-bit/position are
+    # proven, so a wrong root count reports "root c:2 chunks" before any
+    # frame-derivation refusal can fire.
+    frame = _gate_frame(ted, obj_list)
+    expected = [_rebuilt_entry_payloads(objectid, type_crc, x, y, frame)
+                for objectid, type_crc, x, y in owners]
+    entries = root.body.children
+    if len(entries) != len(expected):
+        raise PopulateRefusal(
+            "registry-gate",
+            f"root c:2 team table has {len(entries)} entries; the rebuild "
+            f"expects {len(expected)}")
+    for position, (entry, want) in enumerate(zip(entries, expected)):
+        if entry.type_id != _TEAM_ENTRY or not isinstance(entry.body, MiniBody):
+            raise PopulateRefusal(
+                "registry-gate",
+                f"root c:2 child {position} is not a mini-bodied c:0B entry")
+        # Exactly the four proven minis, in the pinned order, 4 bytes each:
+        # an extra, duplicated or reordered mini is not the rebuilt entry
+        # even when the four payloads can be found. Deliberately
+        # order-SENSITIVE (unlike _editor_entry_shape_or_refuse) -- this
+        # gate checks OUR OWN rebuild output, which is pinned-order by
+        # construction, so it is not the shared helper.
+        shape = [(m.mini_id, len(m.payload)) for m in entry.body.minis]
+        if shape != list(_TEAM_MINIS):
+            raise PopulateRefusal(
+                "registry-gate",
+                f"root c:2 entry {position} is not the ordered four-mini "
+                f"shape: {shape}")
+        for m in entry.body.minis:
+            if m.payload != want[m.mini_id]:
+                raise PopulateRefusal(
+                    "registry-gate",
+                    f"root c:2 entry {position}: m:{m.mini_id:#04x} does not "
+                    "equal the rebuilt payload")
+
+
+def editor_survival_check(after_bytes, placed, expected_table=None) -> None:
     """Gate 3 semantic-survival core: every placed record
     still present with its id/type/position, the REQUESTED rotation, and
-    mirror m:0x12 byte-equal to m:0x05. Byte-identity is NOT the bar —
-    the editor legitimately rewrites pointer minis on save."""
+    mirror m:0x12 byte-equal to m:0x05. Byte-identity is NOT the bar --
+    the editor legitimately rewrites pointer minis on save. Table check:
+    without ``expected_table`` (flag off) the phase-1 per-placement entry
+    survival; with it (TEAM_TABLE_REGENERATION_VERIFIED on) the fidelity
+    check of the regeneration design section 6 -- root topology, then the
+    resaved entries equal the staged entries as complete serialized c:0B
+    bytes keyed by objectid (inter-entry order excluded)."""
     try:
         ted = parse(after_bytes)
         roster = ted_objects.objects_roster(ted)
@@ -1173,7 +1591,33 @@ def editor_survival_check(after_bytes, placed) -> None:
                 "editor-gate",
                 f"object {expect.objectid}: m:0x12 mirror is not byte-equal "
                 "to m:0x05 after the editor save")
-    _team_entries_survived(ted, placed, lists[0])
+    if expected_table is None:
+        _team_entries_survived(ted, placed, lists[0])
+    else:
+        _team_table_fidelity(ted, lists[0], expected_table)
+
+
+def _editor_entry_shape_or_refuse(entry, index):
+    """Shared order-insensitive four-mini entry shape check used by both
+    _team_entries_after_editor and _team_table_fidelity: refuse unless
+    ``entry`` is a mini-bodied c:0B child carrying exactly the four proven
+    minis, in any order. (The order-SENSITIVE check in
+    _registry_gate_rebuilt_table is deliberately separate -- see the
+    comment there.)"""
+    if (entry.type_id != _TEAM_ENTRY
+            or not isinstance(entry.body, MiniBody)):
+        raise PopulateRefusal(
+            "editor-gate",
+            f"root c:2 child {index} after the editor save is not a "
+            "mini-bodied c:0B entry (unproven table shape)")
+    ids = [m.mini_id for m in entry.body.minis]
+    sizes = {m.mini_id: len(m.payload) for m in entry.body.minis}
+    if (sorted(ids) != sorted(_TEAM_MINI_IDS)
+            or any(sizes[mid] != size for mid, size in _TEAM_MINIS)):
+        raise PopulateRefusal(
+            "editor-gate",
+            f"root c:2 entry {index} after the editor save is not "
+            "the proven four-mini shape")
 
 
 def _team_entries_after_editor(ted):
@@ -1187,20 +1631,7 @@ def _team_entries_after_editor(ted):
         if root.type_id != _TEAM_ROOT or not isinstance(root.body, ChunkBody):
             continue
         for index, entry in enumerate(root.body.children):
-            if (entry.type_id != _TEAM_ENTRY
-                    or not isinstance(entry.body, MiniBody)):
-                raise PopulateRefusal(
-                    "editor-gate",
-                    f"root c:2 child {index} after the editor save is not a "
-                    "mini-bodied c:0B entry (unproven table shape)")
-            ids = [m.mini_id for m in entry.body.minis]
-            sizes = {m.mini_id: len(m.payload) for m in entry.body.minis}
-            if (sorted(ids) != sorted(_TEAM_MINI_IDS)
-                    or any(sizes[mid] != size for mid, size in _TEAM_MINIS)):
-                raise PopulateRefusal(
-                    "editor-gate",
-                    f"root c:2 entry {index} after the editor save is not "
-                    "the proven four-mini shape")
+            _editor_entry_shape_or_refuse(entry, index)
             minis = {m.mini_id: m.payload for m in entry.body.minis}
             objectid = struct.unpack("<I", minis[0x0C])[0]
             entries.setdefault(objectid, []).append((
@@ -1255,3 +1686,65 @@ def _team_entries_survived(ted, placed, obj_list) -> None:
                 "editor-gate",
                 f"object {expect.objectid}: team entry normalized position "
                 f"changed in the editor save ({x}, {y}) != ({wx}, {wy})")
+
+
+def _team_table_fidelity(ted, obj_list, expected_table) -> None:
+    """Regeneration design section 6: the editor's resave must reproduce
+    the staged table. Empty expectation -> no root c:2 (the editor writes
+    none for a map without team-assignable objects; a resave that adds an
+    empty root is a finding). Otherwise exactly one root c:2, immediately
+    before the object-list root, bit 31 set, every child in the proven
+    four-mini shape, the same objectid set with no objectid twice, and per
+    objectid the identical serialized entry bytes. The editor adding an
+    entry means a team-assignable class outside the pinned set; a changed
+    payload means the arithmetic drifted."""
+    roots = [r for r in ted.roots if r.type_id == _TEAM_ROOT]
+    if not expected_table:
+        if roots:
+            raise PopulateRefusal(
+                "editor-gate",
+                f"the editor resave carries {len(roots)} root c:2 although "
+                "the staged map has none")
+        return
+    if len(roots) != 1 or not isinstance(roots[0].body, ChunkBody):
+        raise PopulateRefusal(
+            "editor-gate",
+            f"the editor resave has {len(roots)} root c:2 chunks; expected "
+            "exactly one chunk-bodied table")
+    root = roots[0]
+    if not root.raw_size_word & 0x80000000:
+        raise PopulateRefusal(
+            "editor-gate", "root c:2 after the editor save lacks the container bit")
+    try:
+        list_root = _locate_list_root(ted, obj_list)
+    except PopulateRefusal as exc:
+        raise PopulateRefusal("editor-gate", f"editor resave: {exc}") from exc
+    index = _root_index(ted, root)
+    if index + 1 >= len(ted.roots) or ted.roots[index + 1] is not list_root:
+        raise PopulateRefusal(
+            "editor-gate",
+            "root c:2 after the editor save is not immediately before the "
+            "object-list root")
+    got = {}
+    for position, entry in enumerate(root.body.children):
+        _editor_entry_shape_or_refuse(entry, position)
+        objectid = _first_u32(entry.body.minis, 0x0C)
+        if objectid in got:
+            raise PopulateRefusal(
+                "editor-gate",
+                f"objectid {objectid} has two root c:2 entries after the "
+                "editor save")
+        got[objectid] = _entry_bytes(entry)
+    missing = sorted(set(expected_table) - set(got))
+    added = sorted(set(got) - set(expected_table))
+    if missing or added:
+        raise PopulateRefusal(
+            "editor-gate",
+            f"root c:2 entry set changed in the editor save: missing "
+            f"objectids {missing}, added objectids {added}")
+    for objectid, want in expected_table.items():
+        if got[objectid] != want:
+            raise PopulateRefusal(
+                "editor-gate",
+                f"root c:2 entry for objectid {objectid} changed in the "
+                "editor save (payload or framing)")
