@@ -1,3 +1,5 @@
+import math
+import struct
 import sys
 from pathlib import Path
 
@@ -6,14 +8,19 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from eaw_formats import ted_terrain
-from eaw_formats.ted_format import parse
+from eaw_formats.ted_format import RawBody, parse
 from ted_fixtures import height_grid, land_map, modern_object_record
 
 RECORD = modern_object_record(1, 1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+_CELLS = (("c", 0x01), ("c", 0x101), ("c", 0x05))
 
 
 def _grid_map(width, height, samples):
     return parse(land_map(RECORD, grid=height_grid(width, height, samples)))
+
+
+def _land_bytes(width, height, samples):
+    return land_map(grid=height_grid(width, height, samples))
 
 
 def test_read_height_grid_decodes_dims_and_world_heights():
@@ -135,3 +142,136 @@ def test_terrain_z_surfaces_grid_structure_refusals_first():
     with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
         ted_terrain.terrain_z(ted, 0.0, 0.0)
     assert excinfo.value.error_class == "structure-ambiguous"
+
+
+def test_read_height_grid_exposes_signed_and_packed_planes():
+    ted = _grid_map(2, 2, [-1, 0, 1, 32767])
+    grid = ted_terrain.read_height_grid(ted)
+    assert grid.s16_values == (-1, 0, 1, 32767)
+    assert grid.cells_u32 == (0xFFFF, 0, 1, 32767)
+
+
+def test_write_height_grid_identity_and_non_mutation():
+    source = _land_bytes(2, 2, [1, -2, 3, -4])
+    ted = parse(source)
+    grid = ted_terrain.read_height_grid(ted)
+    out = ted_terrain.write_height_grid(ted, grid, grid.s16_values)
+    assert out is not ted
+    assert out.to_bytes(use_cache=False) == source
+    assert ted.to_bytes(use_cache=False) == source
+    assert grid.s16_values == (1, -2, 3, -4)
+
+
+@pytest.mark.parametrize("new_s16", [
+    (1, 2, 3),
+    (1, 2, 3, 4.0),
+    (1, 2, 3, True),
+    (1, 2, 3, 32768),
+    (1, 2, 3, -32769),
+])
+def test_write_height_grid_rejects_invalid_s16_plane(new_s16):
+    ted = _grid_map(2, 2, [0, 0, 0, 0])
+    grid = ted_terrain.read_height_grid(ted)
+    with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
+        ted_terrain.write_height_grid(ted, grid, new_s16)
+    assert excinfo.value.error_class == "invalid-s16"
+
+
+def test_write_height_grid_rejects_different_payload_same_dimensions():
+    snapshot = ted_terrain.read_height_grid(_grid_map(2, 2, [1, 2, 3, 4]))
+    target = _grid_map(2, 2, [5, 6, 7, 8])
+    with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
+        ted_terrain.write_height_grid(target, snapshot, [1, 2, 3, 4])
+    assert excinfo.value.error_class == "height-snapshot-mismatch"
+
+
+def test_write_height_grid_preserves_distinctive_bytes_2_and_3():
+    ted = parse(_land_bytes(2, 2, [1, 2, 3, 4]))
+    cells = ted.find_all(_CELLS)[0]
+    assert isinstance(cells.body, RawBody)
+    cells.body.payload = b"".join(
+        struct.pack("<I", (0xAB << 24) | (0xCD << 16) | low)
+        for low in (1, 2, 3, 4))
+    grid = ted_terrain.read_height_grid(ted)
+    out = ted_terrain.write_height_grid(ted, grid, [-1, -2, -3, -4])
+    out_grid = ted_terrain.read_height_grid(out)
+    assert out_grid.s16_values == (-1, -2, -3, -4)
+    assert all((value >> 16) == 0xABCD for value in out_grid.cells_u32)
+
+
+def test_write_height_grid_payload_binding_cannot_distinguish_other_map():
+    grid_bytes = height_grid(2, 2, [7, 8, 9, 10])
+    first = parse(land_map(grid=grid_bytes))
+    second = parse(land_map(
+        modern_object_record(1, 0x12345678, (0.0, 0.0, 0.0),
+                             (0.0, 0.0, 0.0)),
+        grid=grid_bytes))
+    snapshot = ted_terrain.read_height_grid(first)
+    out = ted_terrain.write_height_grid(second, snapshot, [1, 2, 3, 4])
+    assert ted_terrain.read_height_grid(out).s16_values == (1, 2, 3, 4)
+
+
+def test_world_z_to_s16_round_half_to_even_ties():
+    scale = ted_terrain.HEIGHT_SCALE
+    assert ted_terrain.world_z_to_s16((2 + 0.5) * scale) == (2, False)
+    assert ted_terrain.world_z_to_s16((3 + 0.5) * scale) == (4, False)
+    assert ted_terrain.world_z_to_s16((-2 - 0.5) * scale) == (-2, False)
+    assert ted_terrain.world_z_to_s16((-3 - 0.5) * scale) == (-4, False)
+
+
+def test_world_z_to_s16_rejects_nan_and_clamps_extremes():
+    with pytest.raises(ValueError):
+        ted_terrain.world_z_to_s16(math.nan)
+    assert ted_terrain.world_z_to_s16(math.inf) == (32767, True)
+    assert ted_terrain.world_z_to_s16(-math.inf) == (-32768, True)
+    assert ted_terrain.world_z_to_s16(10 ** 10000) == (32767, True)
+    assert ted_terrain.world_z_to_s16(-(10 ** 10000)) == (-32768, True)
+
+
+def test_world_z_to_s16_finite_division_overflow_saturates():
+    # A FINITE world height whose division by HEIGHT_SCALE overflows to
+    # inf must still saturate. This reaches the scaled-non-finite guard
+    # from a finite argument, distinct from the inf/huge-int inputs that
+    # short-circuit earlier; a guard that only inspected the input z would
+    # miss it.
+    assert math.isfinite(1e308)
+    assert ted_terrain.world_z_to_s16(1e308) == (32767, True)
+    assert ted_terrain.world_z_to_s16(-1e308) == (-32768, True)
+
+
+def test_world_z_to_s16_finite_post_round_clamp_boundary():
+    # The finite round-then-clamp branch: a value rounding exactly one step
+    # past the s16 range saturates with clamped True, while the exact
+    # endpoints round in-range with clamped False. The inf/huge-int extremes
+    # never reach this finite branch, so the clamped=True side of it is
+    # otherwise unproven. HEIGHT_SCALE is dyadic, so every product below is
+    # exact: 32768*scale == 1600.0 and 32767*scale/scale == 32767.
+    scale = ted_terrain.HEIGHT_SCALE
+    assert ted_terrain.world_z_to_s16(32768 * scale) == (32767, True)
+    assert ted_terrain.world_z_to_s16(-32769 * scale) == (-32768, True)
+    assert ted_terrain.world_z_to_s16(32767 * scale) == (32767, False)
+    assert ted_terrain.world_z_to_s16(-32768 * scale) == (-32768, False)
+
+
+def test_grid_to_world_inverts_world_to_grid():
+    grid = ted_terrain.read_height_grid(_grid_map(3, 2, [0] * 6))
+    assert ted_terrain.grid_to_world(grid, 0, 0) == (0.0, 0.0)
+    assert ted_terrain.grid_to_world(grid, 2, 1) == (40.0, 20.0)
+    assert ted_terrain.world_to_grid(grid, *ted_terrain.grid_to_world(grid, 1, 1)) == (1.0, 1.0)
+
+
+@pytest.mark.parametrize("ix,iy", [(-1, 0), (0, -1), (2, 0), (0, 2),
+                                     (True, 0), (0, True), (0.0, 0)])
+def test_grid_to_world_rejects_invalid_indices(ix, iy):
+    grid = ted_terrain.read_height_grid(_grid_map(2, 2, [0] * 4))
+    with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
+        ted_terrain.grid_to_world(grid, ix, iy)
+    assert excinfo.value.error_class == "invalid-grid-index"
+
+
+def test_grid_to_world_refuses_heightfield_unverified_when_flag_is_off(monkeypatch):
+    monkeypatch.setattr(ted_terrain, "E1_OBJECT_FRAME_VERIFIED", False)
+    grid = ted_terrain.read_height_grid(_grid_map(2, 2, [0] * 4))
+    with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
+        ted_terrain.grid_to_world(grid, 0, 0)
+    assert excinfo.value.error_class == "heightfield-unverified"

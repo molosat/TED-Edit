@@ -10,11 +10,13 @@ gx = x / 20 and gy = y / 20 (docs/the recorded test results, E1 section).
 """
 from __future__ import annotations
 
+import copy
 import math
 import struct
 from dataclasses import dataclass
+from typing import Sequence
 
-from .ted_format import MiniBody, RawBody
+from .ted_format import MiniBody, RawBody, TedFile
 
 # E1 evidence flag (pattern: ted_edit.OBJECT_WRITES_VERIFIED). Flipped
 # 2026-09-02 by the corpus census: 252,436 objects on 186 relief maps, the
@@ -22,6 +24,9 @@ from .ted_format import MiniBody, RawBody
 # bilinear heightfield sample (94.2% within 1.0 world unit; the competing
 # centered/+half-extent theory: 26% in-bounds, 5% agreement).
 E1_OBJECT_FRAME_VERIFIED = True
+TERRAIN_HEIGHT_WRITE_VERIFIED = False
+assert (not TERRAIN_HEIGHT_WRITE_VERIFIED
+        or E1_OBJECT_FRAME_VERIFIED)
 
 HEIGHT_SCALE = 25.0 / 512.0
 CELL_WORLD_UNITS = 20.0
@@ -43,6 +48,8 @@ class HeightGrid:
     width: int      # m0: vertices per row
     height: int     # m1: rows
     heights: tuple  # world-unit floats, row-major iy * width + ix
+    s16_values: tuple  # original signed plane, row-major iy * width + ix
+    cells_u32: tuple  # original packed u32 samples, row-major iy * width + ix
 
 
 def _sole(nodes, what):
@@ -61,7 +68,7 @@ def _sole_u32_mini(minis, mini_id, what):
     return struct.unpack("<I", matches[0].payload)[0]
 
 
-def read_height_grid(ted) -> HeightGrid:
+def read_height_grid(ted: TedFile) -> HeightGrid:
     dims = _sole(ted.find_all(_DIMS_PATH),
                  "terrain properties chunk (c:101/c:0)")
     if not isinstance(dims.body, MiniBody):
@@ -84,12 +91,15 @@ def read_height_grid(ted) -> HeightGrid:
             "structure-ambiguous",
             f"heightfield payload is {len(payload)} bytes; expected "
             f"{width * height * 4} for {width}x{height}")
-    values = struct.unpack(f"<{width * height}I", payload)
-    heights = tuple(
-        (((v & 0xFFFF) - 0x10000) if (v & 0x8000) else (v & 0xFFFF))
-        * HEIGHT_SCALE
-        for v in values)
-    return HeightGrid(width=width, height=height, heights=heights)
+    cells_u32 = struct.unpack(f"<{width * height}I", payload)
+    s16_values = tuple(
+        ((value & 0xFFFF) - 0x10000) if (value & 0x8000)
+        else (value & 0xFFFF)
+        for value in cells_u32)
+    heights = tuple(value * HEIGHT_SCALE for value in s16_values)
+    return HeightGrid(
+        width=width, height=height, heights=heights,
+        s16_values=s16_values, cells_u32=cells_u32)
 
 
 def sample_height(grid: HeightGrid, gx: float, gy: float) -> float:
@@ -114,7 +124,8 @@ def sample_height(grid: HeightGrid, gx: float, gy: float) -> float:
     return top * (1.0 - fy) + bottom * fy
 
 
-def world_to_grid(grid: HeightGrid, x: float, y: float):
+def world_to_grid(
+        grid: HeightGrid, x: float, y: float) -> tuple[float, float]:
     """Stored-object world position -> grid coordinates (E1-verified).
 
     The origin frame: gx = x / 20, gy = y / 20. The earlier THEORY of a
@@ -129,6 +140,65 @@ def world_to_grid(grid: HeightGrid, x: float, y: float):
             "heightfield-unverified",
             "stored-object to grid-frame mapping is unverified (E1)")
     return x / CELL_WORLD_UNITS, y / CELL_WORLD_UNITS
+
+
+def world_z_to_s16(z: float) -> tuple[int, bool]:
+    if isinstance(z, float) and math.isnan(z):
+        raise ValueError("world height must not be NaN")
+    try:
+        scaled = z / HEIGHT_SCALE
+    except OverflowError:
+        return (-32768 if z < 0 else 32767), True
+    if not math.isfinite(scaled):
+        return (-32768 if scaled < 0 else 32767), True
+    q = round(scaled)
+    clamped = q < -32768 or q > 32767
+    return max(-32768, min(32767, q)), clamped
+
+
+def grid_to_world(
+        grid: HeightGrid, ix: int, iy: int) -> tuple[float, float]:
+    if not E1_OBJECT_FRAME_VERIFIED:
+        raise TerrainRefusal(
+            "heightfield-unverified",
+            "stored-object to grid-frame mapping is unverified (E1)")
+    if (isinstance(ix, bool) or not isinstance(ix, int)
+            or isinstance(iy, bool) or not isinstance(iy, int)
+            or not (0 <= ix < grid.width and 0 <= iy < grid.height)):
+        raise TerrainRefusal("invalid-grid-index", "sample index is outside the grid")
+    return ix * CELL_WORLD_UNITS, iy * CELL_WORLD_UNITS
+
+
+def write_height_grid(
+        ted: TedFile, grid: HeightGrid,
+        new_s16: Sequence[int]) -> TedFile:
+    expected_length = grid.width * grid.height
+    if len(new_s16) != expected_length:
+        raise TerrainRefusal(
+            "invalid-s16",
+            f"height plane has {len(new_s16)} entries; expected {expected_length}")
+    for value in new_s16:
+        if type(value) is not int or not -32768 <= value <= 32767:
+            raise TerrainRefusal(
+                "invalid-s16",
+                "height plane entries must be signed 16-bit integers")
+
+    target = read_height_grid(ted)
+    if (target.width != grid.width or target.height != grid.height
+            or target.cells_u32 != grid.cells_u32):
+        raise TerrainRefusal(
+            "height-snapshot-mismatch",
+            "target heightfield does not match the supplied snapshot")
+
+    out = copy.deepcopy(ted)
+    cells = _sole(out.find_all(_CELLS_PATH), "heightfield chunk (c:101/c:5)")
+    assert isinstance(cells.body, RawBody)
+    cells.body.payload = b"".join(
+        struct.pack(
+            "<I", (grid.cells_u32[i] & 0xFFFF0000)
+            | (new_s16[i] & 0xFFFF))
+        for i in range(expected_length))
+    return out
 
 
 def terrain_z(ted, x: float, y: float) -> float:

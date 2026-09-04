@@ -1,0 +1,361 @@
+"""Heightfield sculpt plan grammar, rasterization, and application.
+
+This module validates world-space sculpt plans, rasterizes their regions, and
+applies ordered set, raise, and lower operations to a height grid while
+returning complete selection, change, clamp, and range accounting.
+"""
+from __future__ import annotations
+
+import json
+import hashlib
+import math
+import struct
+from dataclasses import dataclass
+from typing import Sequence
+
+from eaw_formats.ted_format import ChunkNode, RawBody, TedParseError, parse
+from eaw_formats.ted_populate import (
+    PlanError,
+    PopulateRefusal,
+    kernel_gate as population_kernel_gate,
+)
+from eaw_formats.ted_terrain import (
+    HEIGHT_SCALE,
+    HeightGrid,
+    TerrainRefusal,
+    grid_to_world,
+    read_height_grid,
+    world_z_to_s16,
+)
+
+
+@dataclass(frozen=True)
+class RectRegion:
+    x_min: float
+    y_min: float
+    x_max: float
+    y_max: float
+
+
+@dataclass(frozen=True)
+class CircleRegion:
+    x: float
+    y: float
+    radius: float
+
+
+Region = RectRegion | CircleRegion
+
+
+@dataclass(frozen=True)
+class Operation:
+    op: str
+    region: Region
+    height: float
+
+
+@dataclass(frozen=True)
+class SculptPlan:
+    operations: tuple[Operation, ...]
+
+
+@dataclass(frozen=True)
+class OperationResult:
+    op: str
+    region: Region
+    height: float
+    cells_selected: int
+    cells_changed: int
+    clamped: int
+
+
+@dataclass(frozen=True)
+class SculptResult:
+    new_s16: tuple[int, ...]
+    selected: frozenset[int]
+    cells_selected: int
+    cells_changed: int
+    clamped_cells: int
+    before_range: tuple[float, float]
+    after_range: tuple[float, float]
+    operations: tuple[OperationResult, ...]
+
+    @property
+    def height_world_range_before(self) -> tuple[float, float]:
+        """Compatibility spelling for the pre-operation world-height range."""
+        return self.before_range
+
+    @property
+    def height_world_range_after(self) -> tuple[float, float]:
+        """Compatibility spelling for the post-operation world-height range."""
+        return self.after_range
+
+
+@dataclass(frozen=True)
+class EditorChangeSummary:
+    texture_index_changed: int
+    light_changed: int
+    texture_index_sha256: str
+    light_sha256: str
+
+
+_ROOT_KEYS = frozenset({"operations"})
+_OPERATION_KEYS = frozenset({"op", "region", "height"})
+_RECT_KEYS = frozenset({"shape", "x_min", "y_min", "x_max", "y_max"})
+_CIRCLE_KEYS = frozenset({"shape", "x", "y", "radius"})
+_OP_NAMES = frozenset({"set", "raise", "lower"})
+_SHAPES = frozenset({"rect", "circle"})
+_CELLS_PATH = (("c", 0x01), ("c", 0x101), ("c", 0x05))
+
+
+def _invalid(message: str) -> PlanError:
+    return PlanError("invalid-plan", message)
+
+
+def _finite_number(value: object, where: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise _invalid(f"{where} must be a finite number")
+    try:
+        converted = float(value)
+    except (OverflowError, ValueError):
+        raise _invalid(f"{where} must be a finite number") from None
+    if not math.isfinite(converted):
+        raise _invalid(f"{where} must be a finite number")
+    return converted
+
+
+def _validate_region(region_doc: object, where: str) -> Region:
+    if not isinstance(region_doc, dict):
+        raise _invalid(f"{where}.region must be a JSON object")
+    shape = region_doc.get("shape")
+    if not isinstance(shape, str) or shape not in _SHAPES:
+        raise _invalid(f"{where}.region.shape must be 'rect' or 'circle'")
+    expected_keys = _RECT_KEYS if shape == "rect" else _CIRCLE_KEYS
+    if set(region_doc) != expected_keys:
+        raise _invalid(
+            f"{where}.region with shape {shape!r} must contain exactly "
+            f"the required keys")
+    if shape == "rect":
+        x_min = _finite_number(region_doc["x_min"], f"{where}.region.x_min")
+        y_min = _finite_number(region_doc["y_min"], f"{where}.region.y_min")
+        x_max = _finite_number(region_doc["x_max"], f"{where}.region.x_max")
+        y_max = _finite_number(region_doc["y_max"], f"{where}.region.y_max")
+        if x_min > x_max or y_min > y_max:
+            raise _invalid(
+                f"{where}.region rectangle requires x_min <= x_max and "
+                "y_min <= y_max")
+        return RectRegion(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max)
+
+    x = _finite_number(region_doc["x"], f"{where}.region.x")
+    y = _finite_number(region_doc["y"], f"{where}.region.y")
+    radius = _finite_number(region_doc["radius"], f"{where}.region.radius")
+    if radius <= 0:
+        raise _invalid(f"{where}.region.radius must be strictly positive")
+    return CircleRegion(x=x, y=y, radius=radius)
+
+
+def validate_plan(doc: object) -> SculptPlan:
+    """Validate a decoded sculpt-plan document and convert numbers to float64."""
+    if not isinstance(doc, dict):
+        raise _invalid("plan must be a JSON object")
+    if set(doc) != _ROOT_KEYS:
+        raise _invalid("plan must contain exactly the key 'operations'")
+    operations_doc = doc["operations"]
+    if not isinstance(operations_doc, list):
+        raise _invalid("plan.operations must be a JSON array")
+    if not operations_doc:
+        raise _invalid("plan.operations must be non-empty")
+
+    operations = []
+    for index, operation_doc in enumerate(operations_doc):
+        where = f"operations[{index}]"
+        if not isinstance(operation_doc, dict):
+            raise _invalid(f"{where} must be a JSON object")
+        if set(operation_doc) != _OPERATION_KEYS:
+            raise _invalid(f"{where} must contain exactly op, region, and height")
+        op = operation_doc["op"]
+        if not isinstance(op, str) or op not in _OP_NAMES:
+            raise _invalid(f"{where}.op must be 'set', 'raise', or 'lower'")
+        region = _validate_region(operation_doc["region"], where)
+        height = _finite_number(operation_doc["height"], f"{where}.height")
+        operations.append(Operation(op=op, region=region, height=height))
+    return SculptPlan(operations=tuple(operations))
+
+
+def rasterize_region(grid: HeightGrid, region: Region) -> frozenset[int]:
+    """Return row-major samples whose world positions are in *region*."""
+    selected = set()
+    for iy in range(grid.height):
+        for ix in range(grid.width):
+            x, y = grid_to_world(grid, ix, iy)
+            if isinstance(region, RectRegion):
+                contains = (region.x_min <= x <= region.x_max
+                            and region.y_min <= y <= region.y_max)
+            else:
+                contains = math.hypot(x - region.x, y - region.y) <= region.radius
+            if contains:
+                selected.add(iy * grid.width + ix)
+    return frozenset(selected)
+
+
+def apply_operations(grid: HeightGrid, plan: SculptPlan) -> SculptResult:
+    """Apply *plan* in order and return the resulting height plane/accounting."""
+    working = list(grid.s16_values)
+    selected = set()
+    final_clamped = {}
+    operation_results = []
+
+    for operation in plan.operations:
+        selection = rasterize_region(grid, operation.region)
+        selected.update(selection)
+        operation_changed = 0
+        operation_clamped = 0
+
+        for index in selection:
+            previous = working[index]
+            if operation.op == "set":
+                target_world_height = operation.height
+            elif operation.op == "raise":
+                target_world_height = previous * HEIGHT_SCALE + operation.height
+            else:
+                target_world_height = previous * HEIGHT_SCALE - operation.height
+            target, clamped = world_z_to_s16(target_world_height)
+            if target != previous:
+                operation_changed += 1
+            if clamped:
+                operation_clamped += 1
+            working[index] = target
+            final_clamped[index] = clamped
+
+        operation_results.append(OperationResult(
+            op=operation.op,
+            region=operation.region,
+            height=operation.height,
+            cells_selected=len(selection),
+            cells_changed=operation_changed,
+            clamped=operation_clamped,
+        ))
+
+    new_s16 = tuple(working)
+    return SculptResult(
+        new_s16=new_s16,
+        selected=frozenset(selected),
+        cells_selected=len(selected),
+        cells_changed=sum(
+            after != before for before, after in zip(grid.s16_values, new_s16)),
+        clamped_cells=sum(final_clamped.values()),
+        before_range=(min(grid.heights), max(grid.heights)),
+        after_range=(min(new_s16) * HEIGHT_SCALE, max(new_s16) * HEIGHT_SCALE),
+        operations=tuple(operation_results),
+    )
+
+
+def differential_gate(
+        original_bytes: bytes, staged_bytes: bytes, selected: frozenset[int],
+        expected_s16: Sequence[int]) -> None:
+    """Prove that staging changed only intended low s16 sample bytes."""
+    try:
+        original = parse(original_bytes)
+        cells = original.find_all(_CELLS_PATH)
+        if (len(cells) != 1 or not isinstance(cells[0], ChunkNode)
+                or not isinstance(cells[0].body, RawBody)):
+            raise TerrainRefusal(
+                "structure-ambiguous",
+                "expected exactly one raw heightfield chunk (c:101/c:5)")
+        off = cells[0].src_span.offset + 8
+    except (TedParseError, TerrainRefusal) as exc:
+        raise PopulateRefusal(
+            "differential-gate",
+            f"could not validate original heightfield: {exc}") from exc
+
+    expected = bytearray(original_bytes)
+    for index in selected:
+        expected[off + 4 * index:off + 4 * index + 2] = struct.pack(
+            "<h", expected_s16[index])
+    if bytes(expected) != staged_bytes:
+        raise PopulateRefusal(
+            "differential-gate",
+            "staged bytes differ outside selected height low bytes")
+
+
+def kernel_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
+    """Run the population kernel gate after chaining parse failures locally."""
+    try:
+        parse(original_bytes)
+        parse(staged_bytes)
+    except (TedParseError, TerrainRefusal) as exc:
+        raise PopulateRefusal(
+            "kernel-gate", f"kernel input does not parse: {exc}") from exc
+    population_kernel_gate(original_bytes, staged_bytes)
+
+
+def registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
+    """Read both heightfields back and require matching dimensions."""
+    try:
+        original_grid = read_height_grid(parse(original_bytes))
+        staged_grid = read_height_grid(parse(staged_bytes))
+        staged_grid.s16_values
+    except (TedParseError, TerrainRefusal) as exc:
+        raise PopulateRefusal(
+            "registry-gate", f"could not read staged heightfield: {exc}") from exc
+    if (original_grid.width, original_grid.height) != (
+            staged_grid.width, staged_grid.height):
+        raise PopulateRefusal(
+            "registry-gate", "staged heightfield dimensions changed")
+
+
+def editor_survival_check(
+        staged_bytes: bytes,
+        editor_resaved_bytes: bytes) -> EditorChangeSummary:
+    """Verify editor height survival and report high-byte change evidence."""
+    try:
+        staged = parse(staged_bytes)
+        staged_grid = read_height_grid(staged)
+        editor_resaved = parse(editor_resaved_bytes)
+        editor_grid = read_height_grid(editor_resaved)
+        staged_cells = staged.find_all(_CELLS_PATH)
+        editor_cells = editor_resaved.find_all(_CELLS_PATH)
+        if (len(staged_cells) != 1 or len(editor_cells) != 1
+                or not isinstance(staged_cells[0].body, RawBody)
+                or not isinstance(editor_cells[0].body, RawBody)):
+            raise TerrainRefusal(
+                "structure-ambiguous", "expected exactly one raw heightfield chunk")
+        staged_payload = staged_cells[0].body.payload
+        editor_payload = editor_cells[0].body.payload
+    except (TedParseError, TerrainRefusal) as exc:
+        raise PopulateRefusal(
+            "editor-gate", f"could not read editor-resaved heightfield: {exc}") from exc
+
+    if (staged_grid.width, staged_grid.height) != (
+            editor_grid.width, editor_grid.height):
+        raise PopulateRefusal("editor-gate", "editor changed heightfield dimensions")
+    if staged_grid.s16_values != editor_grid.s16_values:
+        raise PopulateRefusal("editor-gate", "editor changed height samples")
+
+    staged_texture_index = staged_payload[2::4]
+    staged_light = staged_payload[3::4]
+    texture_index = editor_payload[2::4]
+    light = editor_payload[3::4]
+    return EditorChangeSummary(
+        texture_index_changed=sum(
+            before != after
+            for before, after in zip(staged_texture_index, texture_index)),
+        light_changed=sum(
+            before != after for before, after in zip(staged_light, light)),
+        texture_index_sha256=hashlib.sha256(texture_index).hexdigest(),
+        light_sha256=hashlib.sha256(light).hexdigest(),
+    )
+
+
+def reject_constant(value: str) -> None:
+    raise _invalid(f"JSON numeric constant {value!r} is not permitted")
+
+
+def load_plan(path):
+    """Read, decode, and validate a UTF-8 sculpt plan."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle, parse_constant=reject_constant)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, PlanError) as exc:
+        raise _invalid(f"could not load sculpt plan: {exc}") from exc
+    return validate_plan(doc)
