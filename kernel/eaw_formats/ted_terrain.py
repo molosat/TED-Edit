@@ -24,7 +24,12 @@ from .ted_format import MiniBody, RawBody, TedFile
 # bilinear heightfield sample (94.2% within 1.0 world unit; the competing
 # centered/+half-extent theory: 26% in-bounds, 5% agreement).
 E1_OBJECT_FRAME_VERIFIED = True
-TERRAIN_HEIGHT_WRITE_VERIFIED = False
+# Heightfield sculpt write gate (phase 2B slice 1 design section 7). Flipped
+# True after the attended waves: T1 editor survival (2026-09-04) and T2 FoC
+# load (2026-09-04/05) on all three manifest rows (report sections
+# "Heightfield sculpt T1/T2" in docs/the recorded test results). Resets with
+# the other editor-build flags on a new editor or game binary.
+TERRAIN_HEIGHT_WRITE_VERIFIED = True
 assert (not TERRAIN_HEIGHT_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 
