@@ -221,10 +221,11 @@ def kind_header(kind=1):
     return properties_chunk(mini(0x01, struct.pack("<I", kind)))
 
 
-def height_grid(width, height, samples=None, *, cells=None):
+def height_grid(width, height, samples=None, *, cells=None, layers=None):
     """A c:101 terrain chunk holding dims minis (c:0 m:0x00 = width
-    vertices, m:0x01 = height vertices) and the c:5 heightfield (one u32
-    vertex per sample; world height = low s16 * 25/512, row-major
+    vertices, m:0x01 = height vertices), an optional layer-list chunk
+    (``layers``, raw bytes from layer_list()), and the c:5 heightfield (one
+    u32 vertex per sample; world height = low s16 * 25/512, row-major
     iy*width+ix). ``samples`` are raw s16 values; default all zero. When
     ``cells`` is supplied, it contains full u32 samples and is packed
     verbatim, including texture and baked-light bytes."""
@@ -240,7 +241,36 @@ def height_grid(width, height, samples=None, *, cells=None):
             struct.pack("<I", sample & 0xFFFF) for sample in samples)
     dims = chunk(0x00, mini(0x00, struct.pack("<I", width))
                  + mini(0x01, struct.pack("<I", height)))
-    return chunk(0x101, dims + chunk(0x05, packed_cells))
+    body = dims
+    if layers is not None:
+        body += layers
+    return chunk(0x101, body + chunk(0x05, packed_cells))
+
+
+def layer_list(names, *, lock=None, hole=None, layer_id=LAYER_ID):
+    """The c:101/c:2 layer-list container with one child per entry of
+    ``names`` (retail: exactly 64). A ``str`` name is the m:0x0C color-texture
+    ASCIIZ (the empty string writes an empty mini); ``None`` omits the mini.
+    ``lock``/``hole`` are optional per-slot u8 sequences (None = omit)."""
+    children = []
+    for index, name in enumerate(names):
+        minis = b""
+        if name is not None:
+            minis += mini(0x0C, name.encode("ascii") + b"\x00")
+        if lock is not None and lock[index] is not None:
+            minis += mini(0x0D, bytes((lock[index],)))
+        if hole is not None and hole[index] is not None:
+            minis += mini(0x23, bytes((hole[index],)))
+        children.append(chunk(layer_id, minis))
+    return chunk(0x02, b"".join(children), container_bit=True)
+
+
+def retail_like_names(*overrides):
+    """64 names 'L00'..'L63'; ``overrides`` are (index, value) pairs."""
+    names = [f"L{i:02d}" for i in range(64)]
+    for index, value in overrides:
+        names[index] = value
+    return names
 
 
 def modern_object_record(objectid, type_crc, position, rotation, *,
@@ -449,3 +479,116 @@ def fixture_wide_same_id_siblings(n: int, *, insert_mid: bool = False) -> bytes:
         mid = n // 2
         chunks = chunks[:mid] + [chunk(7, b"Z")] + chunks[mid:]
     return b"".join(chunks)
+
+
+# --- the design notes (texture-layer paint) evidence fixture -------
+
+def paint_evidence_docs(tmp_path):
+    """Synthetic three-run paint manifest + source archive written under
+    tmp_path (maps/first.ted 4x4, maps/second.ted 3x6). Returns
+    (manifest_path, source_archive_path, first_map_path, manifest_doc)."""
+    import base64, hashlib, json  # local: fixtures stay stdlib-only
+    from eaw_formats import ted_paint, ted_terrain
+    from eaw_formats.ted_format import parse
+    from eaw_formats.ted_sculpt_evidence import canonical_json_bytes, canonical_json_sha256
+
+    names = retail_like_names((0, "W_Snow_Sm"), (2, "W_Mnt00"), (5, "W_Ice_00"))
+    first = land_map(grid=height_grid(4, 4, cells=[
+        ((0xDD if i % 2 == 0 else 0xEE) << 24) | ((0 if i != 5 else 3) << 16) | i
+        for i in range(16)], layers=layer_list(names)))
+    second = land_map(grid=height_grid(3, 6, samples=[0] * 18, layers=layer_list(names)))
+    maps_dir = tmp_path / "maps"
+    maps_dir.mkdir()
+    (maps_dir / "first.ted").write_bytes(first)
+    (maps_dir / "second.ted").write_bytes(second)
+
+    plans = [
+        {"operations": [
+            {"op": "paint", "region": {"shape": "rect", "x_min": 0, "y_min": 0,
+                                       "x_max": 40, "y_max": 40}, "layer": "W_Mnt00"},
+            {"op": "paint", "region": {"shape": "circle", "x": 20, "y": 20,
+                                       "radius": 21}, "layer": 0}]},
+        {"operations": [
+            {"op": "replace", "region": {"shape": "circle", "x": 20, "y": 20,
+                                         "radius": 30}, "layer": 5, "from": 0}]},
+        {"operations": [
+            {"op": "paint", "region": {"shape": "circle", "x": 20, "y": 40,
+                                       "radius": 25}, "layer": "W_Ice_00"}]},
+    ]
+
+    def run_doc(run_id, raw, width, height, plan_doc, source_path):
+        plan_bytes = canonical_json_bytes(plan_doc)
+        ted = parse(raw)
+        grid = ted_terrain.read_height_grid(ted)
+        table = ted_paint.read_layer_table(ted)
+        result = ted_paint.apply_operations(grid, table, ted_paint.validate_plan(plan_doc))
+        staged = ted_terrain.write_layer_indices(ted, grid, result.new_b2).to_bytes(use_cache=False)
+        changed = [i for i in range(len(grid.layer_indices)) if grid.layer_indices[i] != result.new_b2[i]]
+        control = next(i for i in range(len(grid.layer_indices)) if i not in result.selected)
+        probe = changed[0]
+        return {
+            "run_id": run_id, "artifact_id": f"artifact-{run_id}", "plan_id": f"plan-{run_id}",
+            "map_family": "synthetic", "provenance": "synthetic test fixture",
+            "source_path": source_path, "source_byte_length": len(raw),
+            "pristine_sha256": hashlib.sha256(raw).hexdigest(),
+            "width": width, "height": height, "sample_count": width * height,
+            "plan_json_base64": base64.b64encode(plan_bytes).decode("ascii"),
+            "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+            "layer_table_sha256": table.sha256,
+            "expected_layers": [{"slot": op.layer.index, "texture": op.layer.color_texture}
+                                for op in result.operations],
+            "expected_counts": {"cells_selected": result.cells_selected,
+                                "cells_changed": result.cells_changed,
+                                "cells_already_target": result.cells_already_target},
+            "expected_layers_written": list(result.layers_written),
+            "expected_staged_sha256": hashlib.sha256(staged).hexdigest(),
+            "expected_promoted_sha256": hashlib.sha256(staged).hexdigest(),
+            "t2": {
+                "canonical_artifact_name": f"artifact-{run_id}.ted",
+                "probes": [{"name": "p", "x": (probe % width) * 20.0, "y": (probe // width) * 20.0,
+                            "sample_index": probe,
+                            "expected_pristine_slot": grid.layer_indices[probe],
+                            "expected_slot": result.new_b2[probe]}],
+                "control_probes": [{"name": "c", "x": (control % width) * 20.0,
+                                    "y": (control // width) * 20.0, "sample_index": control}],
+                "capture_procedure": {"kind": "foreground-verified-postmessage-capture/1",
+                                      "steps": ["load", "capture"]},
+                "oracle": {"load": "must-succeed", "capture": "must-succeed",
+                           "visual_texture_confirmation": "target texture over unchanged geometry",
+                           "recomputed_layer_relations": "all-must-pass"},
+            },
+        }
+
+    rows = [run_doc("overlap", first, 4, 4, plans[0], "maps/first.ted"),
+            run_doc("replace", first, 4, 4, plans[1], "maps/first.ted"),
+            run_doc("nonsquare", second, 3, 6, plans[2], "maps/second.ted")]
+    source_archive_doc = {
+        "schema": "ted-heightfield-sculpt-source-archive/1",
+        "maps": [
+            {"pristine_sha256": hashlib.sha256(first).hexdigest(), "source_path": "maps/first.ted",
+             "source_byte_length": len(first), "map_family": "synthetic",
+             "provenance": "synthetic test fixture"},
+            {"pristine_sha256": hashlib.sha256(second).hexdigest(), "source_path": "maps/second.ted",
+             "source_byte_length": len(second), "map_family": "synthetic",
+             "provenance": "synthetic test fixture"}]}
+    manifest_doc = {
+        "schema": "ted-layer-paint-manifest/1",
+        "minimum_sample_count": 16,
+        "editor": {"version": "synthetic-editor", "executable_path": "C:/synthetic/editor.exe",
+                   "executable_sha256": "a" * 64},
+        "game": {"foc_executable_path": "C:/synthetic/foc.exe", "foc_executable_sha256": "b" * 64,
+                 "product_or_build_version": "synthetic-build", "launch_arguments": [],
+                 "mod_root": "C:/synthetic/mod", "map_installation_path": "C:/synthetic/maps",
+                 "scenario_or_menu_identity": "synthetic-scenario"},
+        "source_archive_manifest_sha256": canonical_json_sha256(source_archive_doc),
+        "coverage_contract": {k: True for k in (
+            "paint_and_replace", "rect_and_circle", "name_and_index_addressing",
+            "replace_unchanged_samples", "overlap_and_order", "multi_slot",
+            "distinct_pristine_maps", "non_square_map", "byte013_preserved")},
+        "runs": rows,
+    }
+    manifest_path = tmp_path / "manifest.json"
+    archive_path = tmp_path / "source_archive.json"
+    manifest_path.write_bytes(canonical_json_bytes(manifest_doc))
+    archive_path.write_bytes(canonical_json_bytes(source_archive_doc))
+    return manifest_path, archive_path, maps_dir / "first.ted", manifest_doc

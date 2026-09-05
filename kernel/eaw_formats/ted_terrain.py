@@ -33,6 +33,14 @@ TERRAIN_HEIGHT_WRITE_VERIFIED = True
 assert (not TERRAIN_HEIGHT_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 
+# Texture-layer paint write gate (phase 2B slice 2 design section 7). Ships
+# False until the attended T1 (editor survival) and T2 (FoC load) waves pass;
+# flipped in a separate owner-authorized commit. Resets with the other
+# editor-build flags on a new editor or game binary.
+TERRAIN_LAYER_WRITE_VERIFIED = False
+assert (not TERRAIN_LAYER_WRITE_VERIFIED
+        or E1_OBJECT_FRAME_VERIFIED)
+
 HEIGHT_SCALE = 25.0 / 512.0
 CELL_WORLD_UNITS = 20.0
 
@@ -55,6 +63,7 @@ class HeightGrid:
     heights: tuple  # world-unit floats, row-major iy * width + ix
     s16_values: tuple  # original signed plane, row-major iy * width + ix
     cells_u32: tuple  # original packed u32 samples, row-major iy * width + ix
+    layer_indices: tuple = ()  # byte 2 of each sample (texture-layer slot), row-major
 
 
 def _sole(nodes, what):
@@ -102,9 +111,11 @@ def read_height_grid(ted: TedFile) -> HeightGrid:
         else (value & 0xFFFF)
         for value in cells_u32)
     heights = tuple(value * HEIGHT_SCALE for value in s16_values)
+    layer_indices = tuple((value >> 16) & 0xFF for value in cells_u32)
     return HeightGrid(
         width=width, height=height, heights=heights,
-        s16_values=s16_values, cells_u32=cells_u32)
+        s16_values=s16_values, cells_u32=cells_u32,
+        layer_indices=layer_indices)
 
 
 def sample_height(grid: HeightGrid, gx: float, gy: float) -> float:
@@ -202,6 +213,42 @@ def write_height_grid(
         struct.pack(
             "<I", (grid.cells_u32[i] & 0xFFFF0000)
             | (new_s16[i] & 0xFFFF))
+        for i in range(expected_length))
+    return out
+
+
+LAYER_INDEX_MAX = 63  # loader bound: b2 >= 64 kills the FoC map loader
+
+
+def write_layer_indices(
+        ted: TedFile, grid: HeightGrid,
+        new_b2: Sequence[int]) -> TedFile:
+    """Stage a byte-2 (texture-layer index) plane; bytes 0-1 and 3 preserved."""
+    expected_length = grid.width * grid.height
+    if len(new_b2) != expected_length:
+        raise TerrainRefusal(
+            "invalid-layer-index",
+            f"layer plane has {len(new_b2)} entries; expected {expected_length}")
+    for value in new_b2:
+        if type(value) is not int or not 0 <= value <= LAYER_INDEX_MAX:
+            raise TerrainRefusal(
+                "invalid-layer-index",
+                f"layer plane entries must be integers in [0, {LAYER_INDEX_MAX}]")
+
+    target = read_height_grid(ted)
+    if (target.width != grid.width or target.height != grid.height
+            or target.cells_u32 != grid.cells_u32):
+        raise TerrainRefusal(
+            "height-snapshot-mismatch",
+            "target heightfield does not match the supplied snapshot")
+
+    out = copy.deepcopy(ted)
+    cells = _sole(out.find_all(_CELLS_PATH), "heightfield chunk (c:101/c:5)")
+    assert isinstance(cells.body, RawBody)
+    cells.body.payload = b"".join(
+        struct.pack(
+            "<I", (grid.cells_u32[i] & 0xFF00FFFF)
+            | (new_b2[i] << 16))
         for i in range(expected_length))
     return out
 

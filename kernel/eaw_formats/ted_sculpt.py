@@ -252,8 +252,12 @@ def apply_operations(grid: HeightGrid, plan: SculptPlan) -> SculptResult:
 
 def differential_gate(
         original_bytes: bytes, staged_bytes: bytes, selected: frozenset[int],
-        expected_s16: Sequence[int]) -> None:
-    """Prove that staging changed only intended low s16 sample bytes."""
+        expected: Sequence[int], *, byte_mask: int = 0x0000FFFF) -> None:
+    """Prove that staging changed only the masked bytes of selected samples.
+
+    Default mask = the low s16 (slice 1 height writes). Slice 2 passes
+    ``byte_mask=0x00FF0000`` with ``expected[i] = layer_index << 16``.
+    """
     try:
         original = parse(original_bytes)
         cells = original.find_all(_CELLS_PATH)
@@ -268,14 +272,17 @@ def differential_gate(
             "differential-gate",
             f"could not validate original heightfield: {exc}") from exc
 
-    expected = bytearray(original_bytes)
+    expected_file = bytearray(original_bytes)
     for index in selected:
-        expected[off + 4 * index:off + 4 * index + 2] = struct.pack(
-            "<h", expected_s16[index])
-    if bytes(expected) != staged_bytes:
+        start = off + 4 * index
+        (original_u32,) = struct.unpack("<I", original_bytes[start:start + 4])
+        value = ((original_u32 & ~byte_mask & 0xFFFFFFFF)
+                 | ((expected[index] & 0xFFFFFFFF) & byte_mask))
+        expected_file[start:start + 4] = struct.pack("<I", value)
+    if bytes(expected_file) != staged_bytes:
         raise PopulateRefusal(
             "differential-gate",
-            "staged bytes differ outside selected height low bytes")
+            "staged bytes differ outside the selected masked sample bytes")
 
 
 def kernel_gate(original_bytes: bytes, staged_bytes: bytes) -> None:

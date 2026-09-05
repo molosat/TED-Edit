@@ -1,0 +1,25 @@
+{
+  "schema": "ted-layer-paint-pins/1",
+  "synthetic_mirror": {
+    "manifest_sha256": "b1cb0fe9027f9c5f7d835e481c86f846ebda1e90d9d2898d69bda906d0e644c9",
+    "source_archive_sha256": "949aa57f4529ab73b4d7592568a7111f5abd3b5706a2892a2dba0cd78703dcaf",
+    "runs": {
+      "overlap": {
+        "pristine_sha256": "73a05e36c843491911a4a4315cb78fefe7c3e7da6d5cfcb358268846643959b7",
+        "plan_sha256": "0fcf700298e82215690b56bcc8d28155185f2bfe0873178063c447deff643af3",
+        "expected_staged_sha256": "e8273b9447450aeba489f0a2c8af7e7a045ddf106e5c8028117862128fa41cd9"
+      },
+      "replace": {
+        "pristine_sha256": "73a05e36c843491911a4a4315cb78fefe7c3e7da6d5cfcb358268846643959b7",
+        "plan_sha256": "44e2824bf60f343b00e3664fd6c7f733cad738728c659875d8b53397c2b53fd0",
+        "expected_staged_sha256": "ac814323a3584fd896b905cda17a3068c0ae66c52982df89fe380d33d1219e3e"
+      },
+      "nonsquare": {
+        "pristine_sha256": "9417a0b1b36cda351b3397ecb53b881aeeed429fce766f6e33108e1d04b9280f",
+        "plan_sha256": "7ef90d4ce696a1fed4626cd5f7e9faea16eddf5fde6dc55991bd2e91f4297c1a",
+        "expected_staged_sha256": "3c842a9442d1c6f84c50197c685a1749f73ecae16abab9e4a97b6edd58306af8"
+      }
+    }
+  },
+  "local_artifacts": null
+}

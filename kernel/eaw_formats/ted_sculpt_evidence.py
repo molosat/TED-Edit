@@ -1206,3 +1206,20 @@ def t2_precheck(
         changed_samples=computed.changed_samples,
         relations=relations,
     )
+
+
+# ---- Public aliases for sibling evidence modules (slice 2 ruling 2) ----------
+evidence_error = _error
+expect_object = _object
+expect_exact_keys = _exact_keys
+expect_string = _string
+expect_sha256 = _sha256
+expect_integer = _integer
+expect_boolean_true = _boolean_true
+expect_nonempty_list = _nonempty_list
+decode_plan_bytes = _plan_bytes
+parse_editor = _parse_editor
+parse_game = _parse_game
+lookup_bytes = _lookup_bytes
+read_grid_bytes = _read_grid_bytes
+reject_plan_constant = _reject_plan_constant

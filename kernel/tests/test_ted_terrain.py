@@ -1,3 +1,4 @@
+import copy
 import math
 import struct
 import sys
@@ -275,3 +276,88 @@ def test_grid_to_world_refuses_heightfield_unverified_when_flag_is_off(monkeypat
     with pytest.raises(ted_terrain.TerrainRefusal) as excinfo:
         ted_terrain.grid_to_world(grid, 0, 0)
     assert excinfo.value.error_class == "heightfield-unverified"
+
+
+# Layer-index tests (Phase 2B slice 2, verification criteria)
+def _cells_map():
+    # 2x2: heights 1..4, layer bytes 0x00,0x02,0x3F,0x05, light 0xFE/0xFF
+    cells = [
+        (0xFE << 24) | (0x00 << 16) | 1,
+        (0xFF << 24) | (0x02 << 16) | 2,
+        (0xFE << 24) | (0x3F << 16) | 3,
+        (0xFF << 24) | (0x05 << 16) | (0x10000 - 4),  # s16 -4
+    ]
+    return land_map(grid=height_grid(2, 2, cells=cells))
+
+
+def test_read_height_grid_exposes_layer_indices():
+    grid = ted_terrain.read_height_grid(parse(_cells_map()))
+    assert grid.layer_indices == (0, 2, 63, 5)
+    assert grid.s16_values == (1, 2, 3, -4)
+
+
+def test_layer_flag_ships_false_and_is_coupled_to_e1():
+    assert ted_terrain.TERRAIN_LAYER_WRITE_VERIFIED is False
+    assert ted_terrain.E1_OBJECT_FRAME_VERIFIED is True
+    # Unchanged neighbour: the height flag is not this slice's business.
+    assert ted_terrain.TERRAIN_HEIGHT_WRITE_VERIFIED is True
+
+
+def test_write_layer_indices_round_trip_identity():
+    raw = _cells_map()
+    ted = parse(raw)
+    grid = ted_terrain.read_height_grid(ted)
+    out = ted_terrain.write_layer_indices(ted, grid, grid.layer_indices)
+    assert out.to_bytes(use_cache=False) == raw
+
+
+def test_write_layer_indices_changes_only_byte_2():
+    raw = _cells_map()
+    ted = parse(raw)
+    grid = ted_terrain.read_height_grid(ted)
+    out = ted_terrain.write_layer_indices(ted, grid, (7, 2, 63, 0))
+    new = ted_terrain.read_height_grid(out)
+    assert new.layer_indices == (7, 2, 63, 0)
+    assert new.s16_values == grid.s16_values
+    assert [c >> 24 for c in new.cells_u32] == [c >> 24 for c in grid.cells_u32]
+    # Every non-grid byte identical: diff is confined to the c:5 payload.
+    before, after = raw, out.to_bytes(use_cache=False)
+    assert len(before) == len(after)
+    diff = [i for i, (a, b) in enumerate(zip(before, after)) if a != b]
+    off = ted.find_all(ted_terrain._CELLS_PATH)[0].src_span.offset + 8
+    assert diff and all(off <= i < off + 16 and (i - off) % 4 == 2 for i in diff)
+
+
+def test_write_layer_indices_does_not_mutate_inputs():
+    ted = parse(_cells_map())
+    grid = ted_terrain.read_height_grid(ted)
+    snapshot = copy.deepcopy(ted)
+    ted_terrain.write_layer_indices(ted, grid, (1, 1, 1, 1))
+    assert ted.to_bytes(use_cache=False) == snapshot.to_bytes(use_cache=False)
+    assert grid.layer_indices == (0, 2, 63, 5)
+
+
+@pytest.mark.parametrize("plane", [
+    (0, 0, 0),                 # wrong length
+    (0, 0, 0, True),           # bool
+    (0, 0, 0, 64),             # above loader bound
+    (0, 0, 0, 255),            # u8 but unloadable
+    (0, 0, 0, -1),
+    (0, 0, 0, 1.0),
+])
+def test_write_layer_indices_refuses_invalid_planes(plane):
+    ted = parse(_cells_map())
+    grid = ted_terrain.read_height_grid(ted)
+    with pytest.raises(ted_terrain.TerrainRefusal) as info:
+        ted_terrain.write_layer_indices(ted, grid, plane)
+    assert info.value.error_class == "invalid-layer-index"
+
+
+def test_write_layer_indices_refuses_snapshot_mismatch():
+    ted = parse(_cells_map())
+    grid = ted_terrain.read_height_grid(ted)
+    other = ted_terrain.read_height_grid(parse(
+        land_map(grid=height_grid(2, 2, [9, 9, 9, 9]))))
+    with pytest.raises(ted_terrain.TerrainRefusal) as info:
+        ted_terrain.write_layer_indices(ted, other, (0, 0, 0, 0))
+    assert info.value.error_class == "height-snapshot-mismatch"
