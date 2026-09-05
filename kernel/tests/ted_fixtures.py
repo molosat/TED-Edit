@@ -221,18 +221,26 @@ def kind_header(kind=1):
     return properties_chunk(mini(0x01, struct.pack("<I", kind)))
 
 
-def height_grid(width, height, samples=None):
+def height_grid(width, height, samples=None, *, cells=None):
     """A c:101 terrain chunk holding dims minis (c:0 m:0x00 = width
     vertices, m:0x01 = height vertices) and the c:5 heightfield (one u32
     vertex per sample; world height = low s16 * 25/512, row-major
-    iy*width+ix). ``samples`` are raw s16 values; default all zero."""
-    if samples is None:
-        samples = [0] * (width * height)
-    assert len(samples) == width * height
-    cells = b"".join(struct.pack("<I", s & 0xFFFF) for s in samples)
+    iy*width+ix). ``samples`` are raw s16 values; default all zero. When
+    ``cells`` is supplied, it contains full u32 samples and is packed
+    verbatim, including texture and baked-light bytes."""
+    expected = width * height
+    if cells is not None:
+        assert len(cells) == expected
+        packed_cells = b"".join(struct.pack("<I", cell) for cell in cells)
+    else:
+        if samples is None:
+            samples = [0] * expected
+        assert len(samples) == expected
+        packed_cells = b"".join(
+            struct.pack("<I", sample & 0xFFFF) for sample in samples)
     dims = chunk(0x00, mini(0x00, struct.pack("<I", width))
                  + mini(0x01, struct.pack("<I", height)))
-    return chunk(0x101, dims + chunk(0x05, cells))
+    return chunk(0x101, dims + chunk(0x05, packed_cells))
 
 
 def modern_object_record(objectid, type_crc, position, rotation, *,

@@ -1,0 +1,63 @@
+{
+  "schema": "ted-heightfield-sculpt-pins/1",
+  "note": "The local_artifacts block records reference hashes for sculpt validation. The synthetic_mirror block independently checks canonical serialization and fixture construction.",
+  "local_artifacts": {
+    "captures_root": "evidence\\heightfield_sculpt",
+    "manifest_file": "t1_input_manifest.json",
+    "source_archive_file": "source_archive.json",
+    "manifest_sha256": "9582060506741060eb08ff94de81fa1a3caf94730dad57de8ca4532844dcfa28",
+    "source_archive_sha256": "4fcb78dd242bff0c371b497e8432bf66d5fa640ef8fcc8c8fc1297e43a1d2011",
+    "pristine": {
+      "hoth_218.ted": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+      "nonsquare_saleucami_218x249.ted": "1988023c7c0d9c0e2d7c3fb0e43cec0a68e982d81bd7a7780fe7dc89d334db08"
+    },
+    "plans": {
+      "hoth-overlap-saturate": "686c6baf425e0908d9fbbed632f1b4dac00319cc09e00f712ddf4ef34d8ca560",
+      "hoth-unchanged": "d419e6a1a9892a490c38384c0c6e909e94992fee1fde19f111c8fe5c0506ebf6",
+      "nonsq-lower": "4dfce793000fd5b66081e727f27d57fe3b9156c91d4c01a04ae5a5479591fdec"
+    },
+    "runs": {
+      "hoth-overlap-saturate": {
+        "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+        "plan_sha256": "686c6baf425e0908d9fbbed632f1b4dac00319cc09e00f712ddf4ef34d8ca560",
+        "expected_staged_sha256": "9266432e228e7eb12105857cbf33c514b6ff646d8cdc5f24f827c507d4d814dd"
+      },
+      "hoth-unchanged": {
+        "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+        "plan_sha256": "d419e6a1a9892a490c38384c0c6e909e94992fee1fde19f111c8fe5c0506ebf6",
+        "expected_staged_sha256": "52a282e0e66ecf2c6a780703f30f189ad6318e97d2a0b2d1efec26838d53cb5c"
+      },
+      "nonsq-lower": {
+        "pristine_sha256": "1988023c7c0d9c0e2d7c3fb0e43cec0a68e982d81bd7a7780fe7dc89d334db08",
+        "plan_sha256": "4dfce793000fd5b66081e727f27d57fe3b9156c91d4c01a04ae5a5479591fdec",
+        "expected_staged_sha256": "1b30bb4e197a3b6153b435925988bd6af248977953a65acecc63b82493fa81de"
+      }
+    }
+  },
+  "synthetic_mirror": {
+    "builder": "test_tedmap._write_sculpt_evidence_fixture",
+    "manifest_sha256": "2f3c5575f441d0010fd6dbeaa514d64e16678fc1e527e8f75ca3e9c423889070",
+    "source_archive_sha256": "e5695a8ecdcb816e830ab8c8fc23ee997d608dc2cb9a47aeb9601b27b1acf5cd",
+    "pristine": {
+      "first.ted": "e13e1f92fb1b7d643898d264635a8330d04430c99e60a5b2e57160d3d498fa0d",
+      "second.ted": "34e54a838cb73649964e124dc46ae19347fb40d08f76c4bb7ab5ec32d7242c82"
+    },
+    "runs": {
+      "overlap": {
+        "pristine_sha256": "e13e1f92fb1b7d643898d264635a8330d04430c99e60a5b2e57160d3d498fa0d",
+        "plan_sha256": "b59c3e1ee210a93460e787202740594d5f4c0c0e8db186c6f6cf7ecd3074f62e",
+        "expected_staged_sha256": "f7b39da200ff1f43b3c818cc271752d1a463a19c07340df38cdfd28fb3c0eb96"
+      },
+      "unchanged": {
+        "pristine_sha256": "e13e1f92fb1b7d643898d264635a8330d04430c99e60a5b2e57160d3d498fa0d",
+        "plan_sha256": "9560c323a406c085c13bb434099432853b2e6073b7aebcd5e12ad59f0f95d716",
+        "expected_staged_sha256": "31fc6296ba2b40e5f5a716e37384fa4433f0aa189abeea1f54b10cdffdb6b3a2"
+      },
+      "nonsquare": {
+        "pristine_sha256": "34e54a838cb73649964e124dc46ae19347fb40d08f76c4bb7ab5ec32d7242c82",
+        "plan_sha256": "d46b8ab74f5568113b94827a989097829afcf328839820b2546e13623e7a065f",
+        "expected_staged_sha256": "62e828d573908d588794b3ea5bb09b2a1bde7b787b0b6896688b9ebcce1a60b2"
+      }
+    }
+  }
+}
