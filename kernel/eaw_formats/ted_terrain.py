@@ -42,6 +42,14 @@ TERRAIN_LAYER_WRITE_VERIFIED = True
 assert (not TERRAIN_LAYER_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 
+# Passability write gate (phase 2B slice 4 design section 7). Ships False;
+# flips only after this slice's T0/T1/T2 waves AND the follow-on movement
+# oracle spec's wave pass, by a separate owner-authorized commit. Resets
+# with the other editor-build flags on a new editor or game binary.
+TERRAIN_PASSABILITY_WRITE_VERIFIED = False
+assert (not TERRAIN_PASSABILITY_WRITE_VERIFIED
+        or E1_OBJECT_FRAME_VERIFIED)
+
 HEIGHT_SCALE = 25.0 / 512.0
 CELL_WORLD_UNITS = 20.0
 

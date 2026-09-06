@@ -254,27 +254,40 @@ def apply_operations(grid: HeightGrid, plan: SculptPlan) -> SculptResult:
     )
 
 
+def _path_label(path) -> str:
+    return "/".join(f"{kind}:{ident:X}" for kind, ident in path)
+
+
 def differential_gate(
         original_bytes: bytes, staged_bytes: bytes, selected: frozenset[int],
-        expected: Sequence[int], *, byte_mask: int = 0x0000FFFF) -> None:
+        expected: Sequence[int], *, byte_mask: int = 0x0000FFFF,
+        chunk_path=None) -> None:
     """Prove that staging changed only the masked bytes of selected samples.
 
     Default mask = the low s16 (slice 1 height writes). Slice 2 passes
     ``byte_mask=0x00FF0000`` with ``expected[i] = layer_index << 16``.
+    ``chunk_path=None`` means the heightfield chunk; slice 4 passes the
+    passability path with ``byte_mask=0xFFFFFFFF`` (whole u32 elements).
     """
+    path = _CELLS_PATH if chunk_path is None else tuple(chunk_path)
+    label = "heightfield" if chunk_path is None else f"chunk at {_path_label(path)}"
     try:
         original = parse(original_bytes)
-        cells = original.find_all(_CELLS_PATH)
+        cells = original.find_all(path)
         if (len(cells) != 1 or not isinstance(cells[0], ChunkNode)
                 or not isinstance(cells[0].body, RawBody)):
+            if chunk_path is None:
+                raise TerrainRefusal(
+                    "structure-ambiguous",
+                    "expected exactly one raw heightfield chunk (c:101/c:5)")
             raise TerrainRefusal(
                 "structure-ambiguous",
-                "expected exactly one raw heightfield chunk (c:101/c:5)")
+                f"expected exactly one raw chunk at {_path_label(path)}")
         off = cells[0].src_span.offset + 8
     except (TedParseError, TerrainRefusal) as exc:
         raise PopulateRefusal(
             "differential-gate",
-            f"could not validate original heightfield: {exc}") from exc
+            f"could not validate original {label}: {exc}") from exc
 
     expected_file = bytearray(original_bytes)
     for index in selected:

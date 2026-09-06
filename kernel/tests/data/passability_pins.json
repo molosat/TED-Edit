@@ -1,0 +1,25 @@
+{
+  "schema": "ted-passability-pins/1",
+  "synthetic_mirror": {
+    "manifest_sha256": "4829b5346d4283d9ab458182beb6ac89897b75a75a5292b5ff1a90bb475d1e8f",
+    "source_archive_sha256": "e6c7823b96463271b18a2b40e0dda0afee799d5a78c0fd97a995ec8d436235a1",
+    "runs": {
+      "overlap": {
+        "pristine_sha256": "8d0af720b9a7c05dab485811dd439fff73b32eb97be536a393a66c762c52f80f",
+        "plan_sha256": "ce2d2c7c2322bf1685c7fd633a1bd0a2c82c531fc76d079fd23fa9d34124bccb",
+        "expected_staged_sha256": "1d10363f73a023a18e718d48221836259d7c010f792118ae94fbfd11100b458b"
+      },
+      "replace": {
+        "pristine_sha256": "8d0af720b9a7c05dab485811dd439fff73b32eb97be536a393a66c762c52f80f",
+        "plan_sha256": "14eee3fb562de38077e241365da8403c0c7af8e18183763a42efeab66614b9eb",
+        "expected_staged_sha256": "1b3c19d7322c2a66953a6e460735f67904f70e24c8716568c46c71ea78fe401c"
+      },
+      "nonsquare": {
+        "pristine_sha256": "4299552da12e9c9faf35676ecbe7a8c046372eebd380e73847e397bff7d5b2d0",
+        "plan_sha256": "a99c0c813a401cb09702add1c8e01ba04923a668d80cb2f41f6cb04e2fb01c99",
+        "expected_staged_sha256": "350e4a1769efb16f671269d7a007281a9a15eec3ad59d40ac019d852da6ac68e"
+      }
+    }
+  },
+  "local_artifacts": null
+}

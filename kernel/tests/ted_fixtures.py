@@ -301,21 +301,46 @@ def modern_object_record(objectid, type_crc, position, rotation, *,
     return chunk(0x44C, c454 + c459, container_bit=True)
 
 
-def land_map(*records, kind=1, grid=None, team_entries=()):
+def land_map(*records, kind=1, grid=None, team_entries=(), extra_terrain=b""):
     """A full synthetic land map: kind header + 0x01 wrapper holding a
     c:101 height grid and the c:102 object chunk (c:0 + c:1 list + c:8),
-    with an optional root c:2 team chunk."""
+    with an optional root c:2 team chunk. ``extra_terrain`` is raw chunk
+    bytes spliced between the height grid and the object container (slice
+    4: the c:10A passability grid, a sibling of c:101 in corpus order)."""
     if grid is None:
         grid = height_grid(4, 4)
     obj_list = chunk(0x01, b"".join(records), container_bit=True)
     objects = chunk(0x102, chunk(0x00, b"") + obj_list + chunk(0x08, b""),
                     container_bit=True)
     roots = [kind_header(kind),
-             chunk(0x01, grid + objects, container_bit=True)]
+             chunk(0x01, grid + extra_terrain + objects, container_bit=True)]
     if team_entries:
         roots.insert(1, chunk(0x02, b"".join(team_entries),
                               container_bit=True))
     return file(*roots)
+
+
+# --- the design notes (passability) fixture builders ----------------
+
+def passability_chunk(codes):
+    """The c:10A raw chunk: u32 LE codes in STORAGE order (ix*height+iy)."""
+    return chunk(0x10A, b"".join(struct.pack("<I", c) for c in codes))
+
+
+def passability_map(codes=None, width=2, height=2, *, cells=None, extra_terrain=None):
+    """A land map with a width x height heightfield and a c:1/c:10A grid of
+    ``width*height`` codes (default all Clear 0x1). ``extra_terrain``
+    overrides the passability chunk bytes entirely (b"" = no chunk; a short
+    payload; two chunks) for structural refusal tests."""
+    n = width * height
+    if cells is None:
+        cells = [(0xFE << 24) | i for i in range(n)]
+    if extra_terrain is None:
+        if codes is None:
+            codes = [0x1] * n
+        assert len(codes) == n
+        extra_terrain = passability_chunk(codes)
+    return land_map(grid=height_grid(width, height, cells=cells), extra_terrain=extra_terrain)
 
 
 # --- the design notes (space placement) fixture builders -------------------
@@ -585,6 +610,130 @@ def paint_evidence_docs(tmp_path):
             "paint_and_replace", "rect_and_circle", "name_and_index_addressing",
             "replace_unchanged_samples", "overlap_and_order", "multi_slot",
             "distinct_pristine_maps", "non_square_map", "byte013_preserved")},
+        "runs": rows,
+    }
+    manifest_path = tmp_path / "manifest.json"
+    archive_path = tmp_path / "source_archive.json"
+    manifest_path.write_bytes(canonical_json_bytes(manifest_doc))
+    archive_path.write_bytes(canonical_json_bytes(source_archive_doc))
+    return manifest_path, archive_path, maps_dir / "first.ted", manifest_doc
+
+
+# --- the design notes (passability) evidence fixture --------------
+
+def passability_evidence_docs(tmp_path, *, target_name="Impassable", target_value=256):
+    """Synthetic three-run passability manifest + source archive under
+    tmp_path (maps/first.ted 4x4 with mixed codes, maps/second.ted 3x6 all
+    Clear). Returns (manifest_path, source_archive_path, first_map_path,
+    manifest_doc). ``target_name``/``target_value`` swap the Impassable
+    target for the impassable_written negative."""
+    import base64, hashlib, json  # local: fixtures stay stdlib-only
+    from eaw_formats import ted_passability as tp, ted_terrain
+    from eaw_formats.ted_format import parse
+    from eaw_formats.ted_sculpt_evidence import canonical_json_bytes, canonical_json_sha256
+
+    first_codes = [1] * 16
+    first_codes[5] = 2      # vertex (1,1) Steep: op A of "overlap" changes it to Clear
+    first_codes[15] = 32    # vertex (3,3) Water: outside every selection
+    first = passability_map(first_codes, 4, 4, cells=[(0xDD << 24) | i for i in range(16)])
+    second = passability_map([1] * 18, 3, 6)
+    maps_dir = tmp_path / "maps"
+    maps_dir.mkdir()
+    (maps_dir / "first.ted").write_bytes(first)
+    (maps_dir / "second.ted").write_bytes(second)
+
+    plans = [
+        {"operations": [
+            {"op": "paint", "region": {"shape": "circle", "x": 20, "y": 20, "radius": 21},
+             "code": "clear"},
+            {"op": "paint", "region": {"shape": "rect", "x_min": 0, "y_min": 20,
+                                       "x_max": 60, "y_max": 40}, "code": target_name}]},
+        {"operations": [
+            {"op": "replace", "region": {"shape": "circle", "x": 20, "y": 20, "radius": 30},
+             "code": target_value, "from": 1}]},
+        {"operations": [
+            {"op": "paint", "region": {"shape": "circle", "x": 20, "y": 40, "radius": 25},
+             "code": target_name}]},
+    ]
+
+    def code_doc(value):
+        return None if value is None else {"value": value, "name": tp.KNOWN_CODES[value]}
+
+    def run_doc(run_id, raw, width, height, plan_doc, source_path):
+        plan_bytes = canonical_json_bytes(plan_doc)
+        ted = parse(raw)
+        hgrid = ted_terrain.read_height_grid(ted)
+        pgrid = tp.read_passability_grid(ted, hgrid)
+        result = tp.apply_operations(hgrid, pgrid, tp.validate_plan(plan_doc))
+        staged = tp.write_passability_grid(ted, pgrid, result.new_codes).to_bytes(use_cache=False)
+        changed = [p for p in range(len(pgrid.codes)) if pgrid.codes[p] != result.new_codes[p]]
+        control = next(p for p in range(len(pgrid.codes)) if p not in result.selected)
+        probe = changed[0]
+
+        def xy(p):   # storage index -> world position (transposed law)
+            return (p // height) * 20.0, (p % height) * 20.0
+
+        return {
+            "run_id": run_id, "artifact_id": f"artifact-{run_id}", "plan_id": f"plan-{run_id}",
+            "map_family": "synthetic", "provenance": "synthetic test fixture",
+            "source_path": source_path, "source_byte_length": len(raw),
+            "pristine_sha256": hashlib.sha256(raw).hexdigest(),
+            "width": width, "height": height, "sample_count": width * height,
+            "plan_json_base64": base64.b64encode(plan_bytes).decode("ascii"),
+            "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+            "passability_sha256": hashlib.sha256(tp.payload_bytes(pgrid)).hexdigest(),
+            "expected_operations": [{"op": op.op, "code": code_doc(op.code),
+                                     "from": code_doc(op.from_code)}
+                                    for op in result.operations],
+            "expected_counts": {"cells_selected": result.cells_selected,
+                                "cells_changed": result.cells_changed,
+                                "cells_already_target": result.cells_already_target},
+            "expected_codes_written": [code_doc(c) for c in result.codes_written],
+            "expected_staged_sha256": hashlib.sha256(staged).hexdigest(),
+            "expected_promoted_sha256": hashlib.sha256(staged).hexdigest(),
+            "t2": {
+                "canonical_artifact_name": f"artifact-{run_id}.ted",
+                "probes": [{"name": "p", "x": xy(probe)[0], "y": xy(probe)[1],
+                            "sample_index": probe,
+                            "expected_pristine_code": pgrid.codes[probe],
+                            "expected_code": result.new_codes[probe]}],
+                "control_probes": [{"name": "c", "x": xy(control)[0], "y": xy(control)[1],
+                                    "sample_index": control}],
+                "capture_procedure": {"kind": "foreground-verified-postmessage-capture/1",
+                                      "steps": ["load", "capture"]},
+                "oracle": {"load": "must-succeed", "capture": "must-succeed",
+                           "recomputed_code_relations": "all-must-pass",
+                           "movement_oracle": "deferred-to-movement-spec"},
+            },
+        }
+
+    rows = [run_doc("overlap", first, 4, 4, plans[0], "maps/first.ted"),
+            run_doc("replace", first, 4, 4, plans[1], "maps/first.ted"),
+            run_doc("nonsquare", second, 3, 6, plans[2], "maps/second.ted")]
+    source_archive_doc = {
+        "schema": "ted-heightfield-sculpt-source-archive/1",
+        "maps": [
+            {"pristine_sha256": hashlib.sha256(first).hexdigest(), "source_path": "maps/first.ted",
+             "source_byte_length": len(first), "map_family": "synthetic",
+             "provenance": "synthetic test fixture"},
+            {"pristine_sha256": hashlib.sha256(second).hexdigest(), "source_path": "maps/second.ted",
+             "source_byte_length": len(second), "map_family": "synthetic",
+             "provenance": "synthetic test fixture"}]}
+    manifest_doc = {
+        "schema": "ted-passability-manifest/1",
+        "minimum_sample_count": 16,
+        "editor": {"version": "synthetic-editor", "executable_path": "C:/synthetic/editor.exe",
+                   "executable_sha256": "a" * 64},
+        "game": {"foc_executable_path": "C:/synthetic/foc.exe", "foc_executable_sha256": "b" * 64,
+                 "product_or_build_version": "synthetic-build", "launch_arguments": [],
+                 "mod_root": "C:/synthetic/mod", "map_installation_path": "C:/synthetic/maps",
+                 "scenario_or_menu_identity": "synthetic-scenario"},
+        "source_archive_manifest_sha256": canonical_json_sha256(source_archive_doc),
+        "coverage_contract": {k: True for k in (
+            "paint_and_replace", "rect_and_circle", "name_and_value_addressing",
+            "replace_unchanged_samples", "overlap_and_order", "multi_code",
+            "impassable_written", "distinct_pristine_maps", "non_square_map",
+            "heightfield_preserved")},
         "runs": rows,
     }
     manifest_path = tmp_path / "manifest.json"

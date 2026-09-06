@@ -10,6 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import ted_fixtures as fx
 from eaw_formats import ted_sculpt, ted_terrain
 from eaw_formats.ted_format import RawBody, TedParseError, parse
 from eaw_formats.ted_populate import PlanError, PopulateRefusal
@@ -556,3 +557,41 @@ def test_validate_operation_uses_the_supplied_where_label():
     with pytest.raises(PlanError) as info:
         ted_sculpt.validate_operation(42, "operations[3]")
     assert str(info.value) == "operations[3] must be a JSON object"
+
+
+def test_differential_gate_chunk_path_selects_a_non_heightfield_chunk():
+    import struct
+    codes = [1, 1, 1, 1]
+    pass_chunk = fx.chunk(0x10A, b"".join(struct.pack("<I", c) for c in codes))
+    original = fx.land_map(grid=fx.height_grid(2, 2), extra_terrain=pass_chunk)
+    staged_codes = [1, 256, 1, 1]
+    staged = fx.land_map(grid=fx.height_grid(2, 2), extra_terrain=fx.chunk(
+        0x10A, b"".join(struct.pack("<I", c) for c in staged_codes)))
+    path = (("c", 0x01), ("c", 0x10A))
+    # correct staged file passes under the whole-element mask
+    ted_sculpt.differential_gate(original, staged, frozenset({1}), staged_codes,
+                                 byte_mask=0xFFFFFFFF, chunk_path=path)
+    # a staged file whose PASSABILITY plane is correct but whose heightfield
+    # changed one byte fails: the gate reconstructs the whole file
+    cells = parse(staged).find_all((("c", 1), ("c", 0x101), ("c", 5)))[0]
+    off = cells.src_span.offset + 8
+    bad = bytearray(staged); bad[off] ^= 0x01
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate(original, bytes(bad), frozenset({1}), staged_codes,
+                                     byte_mask=0xFFFFFFFF, chunk_path=path)
+    assert info.value.error_class == "differential-gate"
+    # an unselected element changed fails
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate(original, staged, frozenset(), staged_codes,
+                                     byte_mask=0xFFFFFFFF, chunk_path=path)
+    assert info.value.error_class == "differential-gate"
+    # missing chunk at the path: labelled wrapper + inner message, path in colon form
+    no_chunk = fx.land_map(grid=fx.height_grid(2, 2))
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate(no_chunk, no_chunk, frozenset(), [], chunk_path=path)
+    assert str(info.value) == ("could not validate original chunk at c:1/c:10A: "
+                               "expected exactly one raw chunk at c:1/c:10A")
+    # default path message unchanged
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate(b"", b"", frozenset(), [])
+    assert str(info.value).startswith("could not validate original heightfield: ")
