@@ -23,7 +23,8 @@ from eaw_formats.ted_terrain import (
 
 __all__ = [
     "LayerSlot", "LayerTable", "LayerRefusal", "read_layer_table",
-    "resolve_layer", "Operation", "PaintPlan", "validate_plan", "load_plan",
+    "resolve_layer", "Operation", "PaintPlan", "validate_operation",
+    "validate_plan", "load_plan",
     "OperationResult", "PaintResult", "apply_operations", "registry_gate",
     "PaintEditorSummary", "paint_survival_check", "kernel_gate",
     "RectRegion", "CircleRegion", "rasterize_region",
@@ -179,6 +180,26 @@ def _layer_ref(value: object, where: str) -> int | str:
     raise _invalid(f"{where} must be a slot integer or a non-empty texture name")
 
 
+def validate_operation(operation_doc: object, where: str) -> Operation:
+    """Validate one paint operation document; *where* labels messages."""
+    if not isinstance(operation_doc, dict):
+        raise _invalid(f"{where} must be a JSON object")
+    op = operation_doc.get("op")
+    if not isinstance(op, str) or op not in _OP_NAMES:
+        raise _invalid(f"{where}.op must be 'paint' or 'replace'")
+    expected = _PAINT_KEYS if op == "paint" else _REPLACE_KEYS
+    if set(operation_doc) != expected:
+        raise _invalid(
+            f"{where} with op {op!r} must contain exactly "
+            f"{sorted(expected)} ('from' only on replace)")
+    region = _validate_region(operation_doc["region"], where)
+    layer = _layer_ref(operation_doc["layer"], f"{where}.layer")
+    from_layer = None
+    if op == "replace":
+        from_layer = _layer_ref(operation_doc["from"], f"{where}.from")
+    return Operation(op=op, region=region, layer=layer, from_layer=from_layer)
+
+
 def validate_plan(doc: object) -> PaintPlan:
     """Validate a decoded paint-plan document."""
     if not isinstance(doc, dict):
@@ -190,26 +211,9 @@ def validate_plan(doc: object) -> PaintPlan:
         raise _invalid("plan.operations must be a JSON array")
     if not operations_doc:
         raise _invalid("plan.operations must be non-empty")
-    operations = []
-    for index, operation_doc in enumerate(operations_doc):
-        where = f"operations[{index}]"
-        if not isinstance(operation_doc, dict):
-            raise _invalid(f"{where} must be a JSON object")
-        op = operation_doc.get("op")
-        if not isinstance(op, str) or op not in _OP_NAMES:
-            raise _invalid(f"{where}.op must be 'paint' or 'replace'")
-        expected = _PAINT_KEYS if op == "paint" else _REPLACE_KEYS
-        if set(operation_doc) != expected:
-            raise _invalid(
-                f"{where} with op {op!r} must contain exactly "
-                f"{sorted(expected)} ('from' only on replace)")
-        region = _validate_region(operation_doc["region"], where)
-        layer = _layer_ref(operation_doc["layer"], f"{where}.layer")
-        from_layer = None
-        if op == "replace":
-            from_layer = _layer_ref(operation_doc["from"], f"{where}.from")
-        operations.append(Operation(
-            op=op, region=region, layer=layer, from_layer=from_layer))
+    operations = [
+        validate_operation(operation_doc, f"operations[{index}]")
+        for index, operation_doc in enumerate(operations_doc)]
     return PaintPlan(operations=tuple(operations))
 
 

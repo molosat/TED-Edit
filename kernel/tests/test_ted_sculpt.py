@@ -541,3 +541,18 @@ def test_editor_summary_reports_byte_2_and_byte_3_counts_and_hashes():
     assert summary.light_changed == 2
     assert summary.texture_index_sha256 == hashlib.sha256(bytes((0, 0x20, 0x30, 0))).hexdigest()
     assert summary.light_sha256 == hashlib.sha256(bytes((0x10, 0, 0x30, 0))).hexdigest()
+
+
+def test_validate_operation_uses_the_supplied_where_label():
+    op = ted_sculpt.validate_operation(
+        {"op": "raise", "region": {"shape": "circle", "x": 0, "y": 0, "radius": 5},
+         "height": 1.5}, "operations[7]")
+    assert op.op == "raise" and op.height == 1.5
+    assert isinstance(op.region, ted_sculpt.CircleRegion)
+    with pytest.raises(PlanError) as info:
+        ted_sculpt.validate_operation({"op": "raise"}, "operations[7]")
+    assert info.value.error_class == "invalid-plan"
+    assert str(info.value) == "operations[7] must contain exactly op, region, and height"
+    with pytest.raises(PlanError) as info:
+        ted_sculpt.validate_operation(42, "operations[3]")
+    assert str(info.value) == "operations[3] must be a JSON object"

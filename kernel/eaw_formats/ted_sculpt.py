@@ -154,6 +154,20 @@ def _validate_region(region_doc: object, where: str) -> Region:
     return CircleRegion(x=x, y=y, radius=radius)
 
 
+def validate_operation(operation_doc: object, where: str) -> Operation:
+    """Validate one sculpt operation document; *where* labels messages."""
+    if not isinstance(operation_doc, dict):
+        raise _invalid(f"{where} must be a JSON object")
+    if set(operation_doc) != _OPERATION_KEYS:
+        raise _invalid(f"{where} must contain exactly op, region, and height")
+    op = operation_doc["op"]
+    if not isinstance(op, str) or op not in _OP_NAMES:
+        raise _invalid(f"{where}.op must be 'set', 'raise', or 'lower'")
+    region = _validate_region(operation_doc["region"], where)
+    height = _finite_number(operation_doc["height"], f"{where}.height")
+    return Operation(op=op, region=region, height=height)
+
+
 def validate_plan(doc: object) -> SculptPlan:
     """Validate a decoded sculpt-plan document and convert numbers to float64."""
     if not isinstance(doc, dict):
@@ -166,19 +180,9 @@ def validate_plan(doc: object) -> SculptPlan:
     if not operations_doc:
         raise _invalid("plan.operations must be non-empty")
 
-    operations = []
-    for index, operation_doc in enumerate(operations_doc):
-        where = f"operations[{index}]"
-        if not isinstance(operation_doc, dict):
-            raise _invalid(f"{where} must be a JSON object")
-        if set(operation_doc) != _OPERATION_KEYS:
-            raise _invalid(f"{where} must contain exactly op, region, and height")
-        op = operation_doc["op"]
-        if not isinstance(op, str) or op not in _OP_NAMES:
-            raise _invalid(f"{where}.op must be 'set', 'raise', or 'lower'")
-        region = _validate_region(operation_doc["region"], where)
-        height = _finite_number(operation_doc["height"], f"{where}.height")
-        operations.append(Operation(op=op, region=region, height=height))
+    operations = [
+        validate_operation(operation_doc, f"operations[{index}]")
+        for index, operation_doc in enumerate(operations_doc)]
     return SculptPlan(operations=tuple(operations))
 
 

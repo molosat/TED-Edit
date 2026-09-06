@@ -385,3 +385,21 @@ def test_paint_survival_check_pass_and_refusals():
         assert info.value.error_class == "editor-gate"
     with pytest.raises(PopulateRefusal):
         ted_paint.paint_survival_check(staged, _map(width=3, height=6))
+
+
+def test_validate_operation_uses_the_supplied_where_label():
+    op = ted_paint.validate_operation(
+        {"op": "replace", "region": {"shape": "rect", "x_min": 0, "y_min": 0,
+                                     "x_max": 10, "y_max": 10},
+         "layer": "W_Mnt00", "from": 0}, "operations[9]")
+    assert op.op == "replace" and op.layer == "W_Mnt00" and op.from_layer == 0
+    with pytest.raises(PlanError) as info:
+        ted_paint.validate_operation(
+            {"op": "paint", "region": {"shape": "rect", "x_min": 0, "y_min": 0,
+                                       "x_max": 10, "y_max": 10},
+             "layer": 1, "from": 0}, "operations[9]")
+    assert info.value.error_class == "invalid-plan"
+    assert str(info.value).startswith("operations[9] with op 'paint' must contain exactly")
+    with pytest.raises(PlanError) as info:
+        ted_paint.validate_operation("x", "operations[2]")
+    assert str(info.value) == "operations[2] must be a JSON object"
