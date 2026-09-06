@@ -21,5 +21,44 @@
       }
     }
   },
-  "local_artifacts": null
+  "local_artifacts": {
+    "captures_root": "evidence\\passability",
+    "manifest_file": "t1_input_manifest.json",
+    "source_archive_file": "source_archive.json",
+    "manifest_sha256": "0c3e23190820c1385c9f34841cd21f20c4308ceb0ab44a3961e0faa7f453cc09",
+    "source_archive_sha256": "4fcb78dd242bff0c371b497e8432bf66d5fa640ef8fcc8c8fc1297e43a1d2011",
+    "pristine": {
+      "hoth_218.ted": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+      "nonsquare_saleucami_218x249.ted": "1988023c7c0d9c0e2d7c3fb0e43cec0a68e982d81bd7a7780fe7dc89d334db08"
+    },
+    "plans": {
+      "hoth-impassable-band-by-name": "cdef0259f69384b4dd454c9e530d912c9c8a9eecc84ec5666457e8f51d2c73c8",
+      "hoth-replace-clear-to-impassable-circle": "894a61f61969bb4f4699f26a1dc80f65463e4ae2c2a90cb4c345f39888097740",
+      "nonsq-saleucami-impassable-circle": "e4a45d22236fc8240eadaa14f41ed2fc4157b563ebf3aee6bbf491e97aefab01"
+    },
+    "runs": {
+      "hoth-impassable-band-by-name": {
+        "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+        "plan_sha256": "cdef0259f69384b4dd454c9e530d912c9c8a9eecc84ec5666457e8f51d2c73c8",
+        "expected_staged_sha256": "83a8cd7f00efb295668b0b55b071b7ca7aa465ef10c4980bd666dd47b3a509d4"
+      },
+      "hoth-replace-clear-to-impassable-circle": {
+        "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+        "plan_sha256": "894a61f61969bb4f4699f26a1dc80f65463e4ae2c2a90cb4c345f39888097740",
+        "expected_staged_sha256": "4fcbb596122d933593569ee0dd31c0644e64f1866e4fda1fd57b1a495814db53"
+      },
+      "nonsq-saleucami-impassable-circle": {
+        "pristine_sha256": "1988023c7c0d9c0e2d7c3fb0e43cec0a68e982d81bd7a7780fe7dc89d334db08",
+        "plan_sha256": "e4a45d22236fc8240eadaa14f41ed2fc4157b563ebf3aee6bbf491e97aefab01",
+        "expected_staged_sha256": "375e133d2d2f309bf98f0d590773846fe5b047dcb6283c89d3e2a9dfe5d64101"
+      }
+    },
+    "ledgers": {
+      "initial_census.json": "a1c6644f5c635fdf04056f641fd82389e27df7f155b0561416fc960c39a1c7c3",
+      "verify_report.json": "7b2468d1e7b65d40191d4a37820a6402dd7d248c739d9691a287624d04d7732e",
+      "t1_report.json": "92b5c11248135a045fd8aeba7c25a607661c7a6555959458274c57e805b714a7",
+      "overlay/overlay_report.json": "6fc388a1b5343c78eda6700d44e0f44e40f4eb06b20099d2380132cac4557c58",
+      "t2_report.json": "5d14a1320c0747601f8c807df49aa99002fc93f92d67f5d000ddc0ff7e8bcb1a"
+    }
+  }
 }
