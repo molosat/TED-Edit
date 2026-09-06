@@ -33,11 +33,12 @@ TERRAIN_HEIGHT_WRITE_VERIFIED = True
 assert (not TERRAIN_HEIGHT_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 
-# Texture-layer paint write gate (phase 2B slice 2 design section 7). Ships
-# False until the attended T1 (editor survival) and T2 (FoC load) waves pass;
-# flipped in a separate owner-authorized commit. Resets with the other
-# editor-build flags on a new editor or game binary.
-TERRAIN_LAYER_WRITE_VERIFIED = False
+# Texture-layer paint write gate (phase 2B slice 2 design section 7). Flipped
+# True after the attended waves: T1 editor survival (2026-09-05) and T2 FoC
+# load (2026-09-05) on all three manifest rows (report sections
+# "Texture-layer paint T1/T2" in docs/the recorded test results). Resets with
+# the other editor-build flags on a new editor or game binary.
+TERRAIN_LAYER_WRITE_VERIFIED = True
 assert (not TERRAIN_LAYER_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 

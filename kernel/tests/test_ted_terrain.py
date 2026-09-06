@@ -296,8 +296,10 @@ def test_read_height_grid_exposes_layer_indices():
     assert grid.s16_values == (1, 2, 3, -4)
 
 
-def test_layer_flag_ships_false_and_is_coupled_to_e1():
-    assert ted_terrain.TERRAIN_LAYER_WRITE_VERIFIED is False
+def test_layer_flag_ships_true_after_the_attended_waves_and_is_coupled_to_e1():
+    # The shipped value, no monkeypatch: the flip commit of 2026-09-05 after
+    # the T1 (editor survival) and T2 (FoC load) waves.
+    assert ted_terrain.TERRAIN_LAYER_WRITE_VERIFIED is True
     assert ted_terrain.E1_OBJECT_FRAME_VERIFIED is True
     # Unchanged neighbour: the height flag is not this slice's business.
     assert ted_terrain.TERRAIN_HEIGHT_WRITE_VERIFIED is True
