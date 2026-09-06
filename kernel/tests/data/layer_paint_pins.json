@@ -21,5 +21,37 @@
       }
     }
   },
-  "local_artifacts": null
+  "local_artifacts": {
+    "captures_root": "evidence\\layer_paint",
+    "manifest_file": "t1_input_manifest.json",
+    "source_archive_file": "source_archive.json",
+    "manifest_sha256": "7e202b995e1f57720287df368ccb304c49eedfd05127abace4de01fcd6ab7820",
+    "source_archive_sha256": "4fcb78dd242bff0c371b497e8432bf66d5fa640ef8fcc8c8fc1297e43a1d2011",
+    "pristine": {
+      "hoth_218.ted": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+      "nonsquare_saleucami_218x249.ted": "1988023c7c0d9c0e2d7c3fb0e43cec0a68e982d81bd7a7780fe7dc89d334db08"
+    },
+    "plans": {
+      "hoth-paint-rect-by-name": "7f3355de886127252e9b27c156c384fabb3a04a314b74ea3e94b71f3b5590850",
+      "hoth-replace-circle-by-index": "758f640df2c51de8612714905e557f1bf26b1ea6a5a021fbb1c442d2fb7f22ce",
+      "nonsq-paint-circle": "134a6f4b6a40fda069134725b63eab24e8db22ca8cdcacc6a966565715cc2a27"
+    },
+    "runs": {
+      "hoth-paint-rect-by-name": {
+        "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+        "plan_sha256": "7f3355de886127252e9b27c156c384fabb3a04a314b74ea3e94b71f3b5590850",
+        "expected_staged_sha256": "fb91f53764fc8e73bc2ca279818d66064f9dc452f5b0fd5120b81979abe2fd05"
+      },
+      "hoth-replace-circle-by-index": {
+        "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9",
+        "plan_sha256": "758f640df2c51de8612714905e557f1bf26b1ea6a5a021fbb1c442d2fb7f22ce",
+        "expected_staged_sha256": "8092accdd1ef5c3b4a3a1fb2f5f63d113af905e773340ba08f7ec731cbc0f9be"
+      },
+      "nonsq-paint-circle": {
+        "pristine_sha256": "1988023c7c0d9c0e2d7c3fb0e43cec0a68e982d81bd7a7780fe7dc89d334db08",
+        "plan_sha256": "134a6f4b6a40fda069134725b63eab24e8db22ca8cdcacc6a966565715cc2a27",
+        "expected_staged_sha256": "0accf15b0391a136f30b63f6370b6312a9452721415b9ebf09d50fb8a2962082"
+      }
+    }
+  }
 }
