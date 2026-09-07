@@ -8,6 +8,7 @@ import json
 from dataclasses import dataclass
 from typing import Mapping
 
+from eaw_formats import ted_movement_evidence
 from eaw_formats import ted_passability, ted_terrain
 from eaw_formats.ted_format import TedParseError, parse
 from eaw_formats.ted_populate import PlanError, PopulateRefusal
@@ -17,9 +18,12 @@ from eaw_formats.ted_sculpt_evidence import (
     expect_object, expect_sha256, expect_string, lookup_bytes, parse_editor,
     parse_game, read_grid_bytes, reject_plan_constant)
 
-MANIFEST_SCHEMA = "ted-passability-manifest/1"
+MANIFEST_SCHEMAS = ("ted-passability-manifest/1", "ted-passability-manifest/2")
+MANIFEST_SCHEMA = MANIFEST_SCHEMAS[0]     # the shipped /1 name, unchanged
 LEDGER_SCHEMA = "ted-passability-evidence-ledger/1"
 _CAPTURE_KIND = "foreground-verified-postmessage-capture/1"
+_MOVEMENT_ORACLE = {MANIFEST_SCHEMAS[0]: "deferred-to-movement-spec",
+                    MANIFEST_SCHEMAS[1]: "minimap-track/1"}
 COVERAGE_ORDER = (
     "paint_and_replace", "rect_and_circle", "name_and_value_addressing",
     "replace_unchanged_samples", "overlap_and_order", "multi_code",
@@ -29,12 +33,14 @@ _COVERAGE_KEYS = frozenset(COVERAGE_ORDER)
 _MANIFEST_KEYS = frozenset({
     "schema", "minimum_sample_count", "editor", "game",
     "source_archive_manifest_sha256", "coverage_contract", "runs"})
+_MANIFEST_KEYS_V2 = _MANIFEST_KEYS | {"calibrations"}
 _RUN_KEYS = frozenset({
     "run_id", "artifact_id", "plan_id", "map_family", "provenance", "source_path",
     "source_byte_length", "pristine_sha256", "width", "height", "sample_count",
     "plan_json_base64", "plan_sha256", "passability_sha256", "expected_operations",
     "expected_counts", "expected_codes_written", "expected_staged_sha256",
     "expected_promoted_sha256", "t2"})
+_RUN_KEYS_V2 = _RUN_KEYS | {"movement"}
 _COUNT_KEYS = frozenset({"cells_selected", "cells_changed", "cells_already_target"})
 _CODE_KEYS = frozenset({"value", "name"})
 _OPERATION_KEYS = frozenset({"op", "code", "from"})
@@ -119,6 +125,7 @@ class Run:
     expected_staged_sha256: str
     expected_promoted_sha256: str
     t2: T2
+    movement: ted_movement_evidence.Movement | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +137,8 @@ class Manifest:
     source_archive_manifest_sha256: str
     coverage_contract: CoverageContract
     runs: tuple[Run, ...]
+    calibrations: tuple[ted_movement_evidence.Calibration, ...] = ()
+    movement_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,6 +176,7 @@ class T2Precheck:
     codes_written: tuple[int, ...]
     changed_samples: frozenset[int]
     relations: tuple[RelationResult, ...]
+    staged_bytes: bytes = b""
 
 
 def _expected_code(value: object, where: str) -> ExpectedCode:
@@ -208,7 +218,7 @@ def _probe_position(doc: dict, where: str, width: int, height: int) -> tuple[flo
     return float(x), float(y), index
 
 
-def _parse_t2(value: object, where: str, width: int, height: int) -> T2:
+def _parse_t2(value: object, where: str, width: int, height: int, schema: str) -> T2:
     doc = expect_object(value, where)
     expect_exact_keys(doc, _T2_KEYS, where)
     probes_doc = doc["probes"]
@@ -248,17 +258,19 @@ def _parse_t2(value: object, where: str, width: int, height: int) -> T2:
     expect_exact_keys(oracle, _ORACLE_KEYS, f"{where}.oracle")
     if (oracle["load"] != "must-succeed" or oracle["capture"] != "must-succeed"
             or oracle["recomputed_code_relations"] != "all-must-pass"
-            or oracle["movement_oracle"] != "deferred-to-movement-spec"):
+            or oracle["movement_oracle"] != _MOVEMENT_ORACLE[schema]):
         raise evidence_error("invalid-oracle", f"{where}.oracle", "fixed oracle values required")
     return T2(canonical_artifact_name=expect_string(doc["canonical_artifact_name"],
                                                     f"{where}.canonical_artifact_name"),
               probes=tuple(probes), control_probes=tuple(controls), capture_steps=steps)
 
 
-def _parse_run(value: object, index: int, minimum_sample_count: int) -> Run:
+def _parse_run(value: object, index: int, minimum_sample_count: int, schema: str,
+               calibration_by_sha) -> Run:
     where = f"runs[{index}]"
     doc = expect_object(value, where)
-    expect_exact_keys(doc, _RUN_KEYS, where)
+    expect_exact_keys(doc, _RUN_KEYS_V2 if schema == MANIFEST_SCHEMAS[1] else _RUN_KEYS,
+                      where)
     width = expect_integer(doc["width"], f"{where}.width", minimum=2)
     height = expect_integer(doc["height"], f"{where}.height", minimum=2)
     sample_count = expect_integer(doc["sample_count"], f"{where}.sample_count", minimum=4)
@@ -285,6 +297,16 @@ def _parse_run(value: object, index: int, minimum_sample_count: int) -> Run:
         raise evidence_error("invalid-run", f"{where}.expected_codes_written",
                              "must be sorted ascending by value and distinct")
     decode_plan_bytes(doc["plan_json_base64"], f"{where}.plan_json_base64")
+    pristine_sha256 = expect_sha256(doc["pristine_sha256"], f"{where}.pristine_sha256")
+    movement = None
+    if schema == MANIFEST_SCHEMAS[1]:
+        calibration = calibration_by_sha.get(pristine_sha256)
+        if calibration is None:
+            raise evidence_error(
+                "calibration-missing", where,
+                f"no calibrations entry for pristine map {pristine_sha256}")
+        movement = ted_movement_evidence.parse_movement(
+            doc["movement"], f"{where}.movement", calibration)
     return Run(
         run_id=expect_string(doc["run_id"], f"{where}.run_id"),
         artifact_id=expect_string(doc["artifact_id"], f"{where}.artifact_id"),
@@ -293,7 +315,7 @@ def _parse_run(value: object, index: int, minimum_sample_count: int) -> Run:
         provenance=expect_string(doc["provenance"], f"{where}.provenance"),
         source_path=expect_string(doc["source_path"], f"{where}.source_path"),
         source_byte_length=expect_integer(doc["source_byte_length"], f"{where}.source_byte_length", minimum=1),
-        pristine_sha256=expect_sha256(doc["pristine_sha256"], f"{where}.pristine_sha256"),
+        pristine_sha256=pristine_sha256,
         width=width, height=height, sample_count=sample_count,
         plan_json_base64=doc["plan_json_base64"],
         plan_sha256=expect_sha256(doc["plan_sha256"], f"{where}.plan_sha256"),
@@ -306,29 +328,57 @@ def _parse_run(value: object, index: int, minimum_sample_count: int) -> Run:
         expected_codes_written=written,
         expected_staged_sha256=expect_sha256(doc["expected_staged_sha256"], f"{where}.expected_staged_sha256"),
         expected_promoted_sha256=expect_sha256(doc["expected_promoted_sha256"], f"{where}.expected_promoted_sha256"),
-        t2=_parse_t2(doc["t2"], f"{where}.t2", width, height))
+        t2=_parse_t2(doc["t2"], f"{where}.t2", width, height, schema),
+        movement=movement)
 
 
 def parse_manifest(doc: object) -> Manifest:
     root = expect_object(doc, "manifest")
-    expect_exact_keys(root, _MANIFEST_KEYS, "manifest")
-    if root["schema"] != MANIFEST_SCHEMA:
-        raise evidence_error("invalid-schema", "manifest.schema", f"must be {MANIFEST_SCHEMA}")
+    schema = root.get("schema")
+    if schema not in MANIFEST_SCHEMAS:
+        raise evidence_error("invalid-schema", "manifest.schema",
+                             f"must be one of {list(MANIFEST_SCHEMAS)}")
+    movement_enabled = schema == MANIFEST_SCHEMAS[1]
+    expect_exact_keys(root, _MANIFEST_KEYS_V2 if movement_enabled else _MANIFEST_KEYS,
+                      "manifest")
     minimum = expect_integer(root["minimum_sample_count"], "manifest.minimum_sample_count", minimum=4)
     contract = expect_object(root["coverage_contract"], "manifest.coverage_contract")
     expect_exact_keys(contract, _COVERAGE_KEYS, "manifest.coverage_contract")
     values = tuple(expect_boolean_true(contract[key], f"manifest.coverage_contract.{key}")
                    for key in COVERAGE_ORDER)
-    runs = tuple(_parse_run(run, i, minimum)
+    calibrations: tuple[ted_movement_evidence.Calibration, ...] = ()
+    calibration_by_sha: dict[str, ted_movement_evidence.Calibration] = {}
+    if movement_enabled:
+        entries = []
+        for index, entry in enumerate(
+                expect_nonempty_list(root["calibrations"], "manifest.calibrations")):
+            parsed = ted_movement_evidence.parse_calibration(
+                entry, f"manifest.calibrations[{index}]")
+            if parsed.pristine_sha256 in calibration_by_sha:
+                raise evidence_error(
+                    "calibration-duplicate", f"manifest.calibrations[{index}]",
+                    f"a second entry for pristine map {parsed.pristine_sha256}")
+            calibration_by_sha[parsed.pristine_sha256] = parsed
+            entries.append(parsed)
+        calibrations = tuple(entries)
+    runs = tuple(_parse_run(run, i, minimum, schema, calibration_by_sha)
                  for i, run in enumerate(expect_nonempty_list(root["runs"], "manifest.runs")))
     if len({run.run_id for run in runs}) != len(runs):
         raise evidence_error("invalid-run", "manifest.runs", "run_id values must be distinct")
+    if movement_enabled:
+        used = {run.pristine_sha256 for run in runs}
+        extra = sorted(set(calibration_by_sha) - used)
+        if extra:
+            raise evidence_error(
+                "calibration-missing", "manifest.calibrations",
+                f"entries for pristine maps no run uses: {extra}")
     return Manifest(
-        schema=MANIFEST_SCHEMA, minimum_sample_count=minimum,
+        schema=schema, minimum_sample_count=minimum,
         editor=parse_editor(root["editor"]), game=parse_game(root["game"]),
         source_archive_manifest_sha256=expect_sha256(
             root["source_archive_manifest_sha256"], "manifest.source_archive_manifest_sha256"),
-        coverage_contract=CoverageContract(values), runs=runs)
+        coverage_contract=CoverageContract(values), runs=runs,
+        calibrations=calibrations, movement_enabled=movement_enabled)
 
 
 def _compute_run(run: Run, pristine_bytes: bytes, plan_bytes: bytes) -> RunPredicates:
@@ -472,4 +522,5 @@ def t2_precheck(run: Run, pristine_bytes: bytes, plan_bytes: bytes) -> T2Prechec
         computed_staged_sha256=computed_sha,
         cells_selected=r.cells_selected, cells_changed=r.cells_changed,
         cells_already_target=r.cells_already_target, codes_written=r.codes_written,
-        changed_samples=row.changed_samples, relations=tuple(relations))
+        changed_samples=row.changed_samples, relations=tuple(relations),
+        staged_bytes=row.staged_bytes)

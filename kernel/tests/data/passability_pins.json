@@ -19,6 +19,31 @@
         "plan_sha256": "a99c0c813a401cb09702add1c8e01ba04923a668d80cb2f41f6cb04e2fb01c99",
         "expected_staged_sha256": "350e4a1769efb16f671269d7a007281a9a15eec3ad59d40ac019d852da6ac68e"
       }
+    },
+    "movement": {
+      "manifest_sha256": "3e69c9dcf491daef87a9f7f6935a3ac4596d13f46a1130fcfec7460fbf3c3a7d",
+      "source_archive_sha256": "e377aec469c005632dee39cd5a130573476900e58cd6c49c817835782a33f19b",
+      "runs": {
+        "syn-barrier": {
+          "pristine_sha256": "73c0b4dab11dfa6fb140d48f32e09fe199a3c80b5160d8968dbe5c6df68971db",
+          "plan_sha256": "8e90969d29bdd08bd26e582bd694de2ff5967f301a0ce068abc480d616711d52",
+          "expected_staged_sha256": "594d82d62467e64c0a1e28bfbd31781172659535265bf90662a9740947f8638c"
+        },
+        "syn-obstacle": {
+          "pristine_sha256": "73c0b4dab11dfa6fb140d48f32e09fe199a3c80b5160d8968dbe5c6df68971db",
+          "plan_sha256": "0f7b7ea1871b8d2c1acfac091c10b5f1f90b1ae5248072dc4acf00c11e750992",
+          "expected_staged_sha256": "cfe931c7e584cce0859af0b5ed657fd9feb4e0000cb93764931d2bb420a9cc48"
+        },
+        "syn-nonsquare-obstacle": {
+          "pristine_sha256": "c97bc04e0ba3abb14e900a354f2fd00eb8b41c90b85eb5a0b8670f2ad119d0c2",
+          "plan_sha256": "5338feca1950a29f90f30603498a94837bbfe1b06fd7b605d7d61a4cc3ef07d2",
+          "expected_staged_sha256": "759993cddb6d4287beeb98b6791d7da6ced6bfdabbf06ee917b267e0a66e4a94"
+        }
+      },
+      "marks_artifact_sha256": {
+        "73c0b4dab11dfa6fb140d48f32e09fe199a3c80b5160d8968dbe5c6df68971db": "afe64d0839ca439b6a184facfd2a692aaae7ae4114f04b9c399db60731e29a3a",
+        "c97bc04e0ba3abb14e900a354f2fd00eb8b41c90b85eb5a0b8670f2ad119d0c2": "2fd4a6a82ea90557132970a54ba6ae53df5004a614320a13bda4a0aba0b52216"
+      }
     }
   },
   "local_artifacts": {
@@ -59,6 +84,16 @@
       "t1_report.json": "92b5c11248135a045fd8aeba7c25a607661c7a6555959458274c57e805b714a7",
       "overlay/overlay_report.json": "6fc388a1b5343c78eda6700d44e0f44e40f4eb06b20099d2380132cac4557c58",
       "t2_report.json": "5d14a1320c0747601f8c807df49aa99002fc93f92d67f5d000ddc0ff7e8bcb1a"
+    },
+    "movement": {
+      "manifest_sha256": null,
+      "source_archive_sha256": null,
+      "captures_sha256": null,
+      "ledger_sha256": null,
+      "marks_artifact_sha256": {
+        "hoth_218.ted": null,
+        "nonsquare_saleucami_218x249.ted": null
+      }
     }
   }
 }

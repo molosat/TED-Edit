@@ -8,6 +8,7 @@ from eaw_formats import ted_passability as tp
 from eaw_formats import ted_passability_evidence as pe
 from eaw_formats.ted_sculpt_evidence import EvidenceError
 from ted_fixtures import passability_evidence_docs
+from ted_fixtures import passability_movement_docs
 
 
 def _only_runs(manifest, run_ids):
@@ -184,3 +185,11 @@ def test_t2_precheck_control_on_a_selected_but_unchanged_vertex_fails(tmp_path):
     # the same vertex is in the selection but not in the changed set
     row = pe._compute_run(run, pristine[run.pristine_sha256], plans[run.plan_sha256])
     assert 4 in row.result.selected and 4 not in row.changed_samples
+
+
+def test_shipped_v1_fixture_still_parses_and_reports_no_movement(tmp_path):
+    manifest, _p, _q, _doc = _inputs(tmp_path)
+    assert manifest.schema == "ted-passability-manifest/1"
+    assert manifest.movement_enabled is False
+    assert manifest.calibrations == ()
+    assert all(run.movement is None for run in manifest.runs)
