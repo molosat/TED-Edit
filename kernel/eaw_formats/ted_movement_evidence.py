@@ -61,6 +61,45 @@ _MARK_MAX = 8
 _HALF_RANGE = (2, 8)
 _MARK_VISIBLE_FRACTION = 0.70
 _IMPASSABLE = 0x100
+_CLEAR = 0x1
+_STEEP = 0x2
+_WATER = 0x20
+_INFANTRY_ONLY = 0x80
+# Design section 4 (r13): the codes a locomotor cannot enter. Measured in the
+# 2026-09-07 dry run: ground infantry walks Clear and InfantryOnly and is
+# blocked by Steep (both pinned maps) and Impassable; Water is untested and
+# blocked conservatively. A vehicle cannot use InfantryOnly by definition.
+# Legacy 0x4 is neither: the movement MODEL treats it as passable (as r1-r12
+# did), but it is not in the MEASURED passable set below, so a pristine 0x4
+# vertex beside a stop still confounds (movement-barrier-confound / rule 1c).
+BLOCKED_BY_LOCOMOTOR = {
+    "ground-infantry": frozenset({_STEEP, _WATER, _IMPASSABLE}),
+    "ground-vehicle": frozenset({_STEEP, _WATER, _INFANTRY_ONLY, _IMPASSABLE}),
+}
+# The codes a locomotor was MEASURED to cross. The confound rules (the barrier
+# corridor precheck and verdict rule 1c) treat every other pristine code as a
+# possible natural stop, so an unmeasured code (legacy 0x4, an unknown value)
+# can only make a row SKIP, never PASS.
+PASSABLE_BY_LOCOMOTOR = {
+    "ground-infantry": frozenset({_CLEAR, _INFANTRY_ONLY}),
+    "ground-vehicle": frozenset({_CLEAR}),
+}
+
+
+def blocked_codes(locomotor: str) -> frozenset[int]:
+    """The blocked set of design section 4 for a manifest locomotor."""
+    if locomotor not in BLOCKED_BY_LOCOMOTOR:
+        raise evidence_error("invalid-run", "movement.unit.locomotor",
+                             f"must be one of {sorted(BLOCKED_BY_LOCOMOTOR)}")
+    return BLOCKED_BY_LOCOMOTOR[locomotor]
+
+
+def passable_codes(locomotor: str) -> frozenset[int]:
+    """The measured passable set of design section 4 for a manifest locomotor."""
+    if locomotor not in PASSABLE_BY_LOCOMOTOR:
+        raise evidence_error("invalid-run", "movement.unit.locomotor",
+                             f"must be one of {sorted(PASSABLE_BY_LOCOMOTOR)}")
+    return PASSABLE_BY_LOCOMOTOR[locomotor]
 _UNIT = ted_terrain.CELL_WORLD_UNITS      # 20.0
 
 
@@ -417,12 +456,14 @@ def _inside(width: int, height: int, ix: int, iy: int) -> bool:
     return 0 <= ix < width and 0 <= iy < height
 
 
-def _fill(codes, width: int, height: int, start, neighbours) -> set[tuple[int, int]]:
-    """Iterative flood fill over vertices whose code is not 0x100. An explicit
-    deque, never recursion: a 218 x 249 plane recurses far too deep."""
+def _fill(codes, width: int, height: int, start, neighbours,
+          blocked: frozenset[int]) -> set[tuple[int, int]]:
+    """Iterative flood fill over vertices whose code is not in `blocked` (the
+    locomotor's set, design section 4). An explicit deque, never recursion: a
+    218 x 249 plane recurses far too deep."""
     start = (int(start[0]), int(start[1]))
     if (not _inside(width, height, *start)
-            or codes[_index(width, height, *start)] == _IMPASSABLE):
+            or codes[_index(width, height, *start)] in blocked):
         return set()
     seen = {start}
     queue = deque([start])
@@ -432,36 +473,42 @@ def _fill(codes, width: int, height: int, start, neighbours) -> set[tuple[int, i
             nix, niy = ix + dix, iy + diy
             if not _inside(width, height, nix, niy) or (nix, niy) in seen:
                 continue
-            if codes[_index(width, height, nix, niy)] == _IMPASSABLE:
+            if codes[_index(width, height, nix, niy)] in blocked:
                 continue
             seen.add((nix, niy))
             queue.append((nix, niy))
     return seen
 
 
-def separates(codes, width: int, height: int, a, b) -> bool:
-    """True iff no 4-connected non-0x100 path runs from `a` to `b`. Every code
-    other than 0x100 -- legacy 0x4 included -- is passable: this oracle tests
-    Impassable only. Per-column existence of 0x100 is NOT separation."""
-    return (int(b[0]), int(b[1])) not in _fill(codes, width, height, a, _ORTHOGONAL)
+def separates(codes, width: int, height: int, a, b, *,
+              blocked: frozenset[int]) -> bool:
+    """True iff no 4-connected path over non-blocked vertices runs from `a` to
+    `b`. `blocked` is the locomotor's set (blocked_codes); the oracle's SUBJECT
+    is still authored 0x100 -- the walk counts below read 0x100 only -- but
+    movement is modelled over what the engine actually walks. Per-column
+    existence of a blocked code is NOT separation."""
+    return (int(b[0]), int(b[1])) not in _fill(codes, width, height, a, _ORTHOGONAL,
+                                               blocked)
 
 
-def separates_8(codes, width: int, height: int, a, b) -> bool:
+def separates_8(codes, width: int, height: int, a, b, *,
+                blocked: frozenset[int]) -> bool:
     """separates over 8 neighbours: the barrier rows must not assume the
     engine cannot slip between diagonal neighbours."""
-    return (int(b[0]), int(b[1])) not in _fill(codes, width, height, a, _EIGHT)
+    return (int(b[0]), int(b[1])) not in _fill(codes, width, height, a, _EIGHT, blocked)
 
 
-def label_components(codes, width: int, height: int) -> tuple[int | None, ...]:
-    """4-connected component label per vertex; None on every 0x100 vertex."""
+def label_components(codes, width: int, height: int, *,
+                     blocked: frozenset[int]) -> tuple[int | None, ...]:
+    """4-connected component label per vertex; None on every blocked vertex."""
     labels: list[int | None] = [None] * (width * height)
     next_label = 0
     for ix in range(width):
         for iy in range(height):
             p = _index(width, height, ix, iy)
-            if codes[p] == _IMPASSABLE or labels[p] is not None:
+            if codes[p] in blocked or labels[p] is not None:
                 continue
-            for vix, viy in _fill(codes, width, height, (ix, iy), _ORTHOGONAL):
+            for vix, viy in _fill(codes, width, height, (ix, iy), _ORTHOGONAL, blocked):
                 labels[_index(width, height, vix, viy)] = next_label
             next_label += 1
     return tuple(labels)
@@ -482,18 +529,20 @@ def line_walk(a, b) -> tuple[tuple[int, int], ...]:
                  for k in range(n + 1))
 
 
-def shortest_path(codes, width: int, height: int, a, b) -> ShortestPath | None:
-    """Dijkstra over non-0x100 vertices. Orthogonal steps are ALWAYS allowed
-    (length 20); a diagonal step is allowed only when both of its orthogonal
-    neighbours are non-0x100 (length 20*sqrt(2)) -- no corner cutting. Because
-    every 4-connected path is admissible, a path exists whenever `separates`
-    is False; None means the caller refuses movement-path-unreachable."""
+def shortest_path(codes, width: int, height: int, a, b, *,
+                  blocked: frozenset[int]) -> ShortestPath | None:
+    """Dijkstra over non-blocked vertices (the locomotor's set). Orthogonal
+    steps are ALWAYS allowed (length 20); a diagonal step is allowed only when
+    both of its orthogonal neighbours are non-blocked (length 20*sqrt(2)) --
+    no corner cutting. Because every 4-connected path is admissible, a path
+    exists whenever `separates` is False; None means the caller refuses
+    movement-path-unreachable."""
     import heapq
     source = (int(a[0]), int(a[1]))
     sink = (int(b[0]), int(b[1]))
     if (not _inside(width, height, *source) or not _inside(width, height, *sink)
-            or codes[_index(width, height, *source)] == _IMPASSABLE
-            or codes[_index(width, height, *sink)] == _IMPASSABLE):
+            or codes[_index(width, height, *source)] in blocked
+            or codes[_index(width, height, *sink)] in blocked):
         return None
     best = {source: 0.0}
     previous: dict[tuple[int, int], tuple[int, int]] = {}
@@ -511,11 +560,11 @@ def shortest_path(codes, width: int, height: int, a, b) -> ShortestPath | None:
             nix, niy = ix + dix, iy + diy
             if not _inside(width, height, nix, niy):
                 continue
-            if codes[_index(width, height, nix, niy)] == _IMPASSABLE:
+            if codes[_index(width, height, nix, niy)] in blocked:
                 continue
             if dix and diy:
-                if (codes[_index(width, height, nix, iy)] == _IMPASSABLE
-                        or codes[_index(width, height, ix, niy)] == _IMPASSABLE):
+                if (codes[_index(width, height, nix, iy)] in blocked
+                        or codes[_index(width, height, ix, niy)] in blocked):
                     continue
                 step = _DIAGONAL_UNITS
             else:
@@ -568,11 +617,13 @@ def core_depth(authored, width: int, height: int) -> tuple[int, ...]:
                           width, height)
 
 
-def clearance(codes, width: int, height: int) -> tuple[int, ...]:
-    """Chebyshev distance to the nearest PROMOTED 0x100 vertex -- a superset of
-    the authored set, hence the stricter field used by every clearance rule."""
+def clearance(codes, width: int, height: int, *,
+              blocked: frozenset[int]) -> tuple[int, ...]:
+    """Chebyshev distance to the nearest PROMOTED blocked vertex (the
+    locomotor's set) -- a superset of the authored set, hence the stricter
+    field used by every clearance rule."""
     return _chebyshev_bfs([p for p in range(width * height)
-                           if codes[p] == _IMPASSABLE], width, height)
+                           if codes[p] in blocked], width, height)
 
 
 def authored_distance(authored, width: int, height: int) -> tuple[int, ...]:
@@ -685,6 +736,8 @@ class MovementFields:
     core_depth: tuple[int, ...]
     clearance: tuple[int, ...]
     authored: frozenset[int]
+    blocked: frozenset[int]
+    passable: frozenset[int]
 
 
 @dataclass(frozen=True)
@@ -802,6 +855,8 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     tolerances = movement.tolerances
     ceiling = envelope_ceiling(calibration)
     envelope = envelope_vertices(calibration)
+    blocked = blocked_codes(movement.unit.locomotor)
+    passable = passable_codes(movement.unit.locomotor)
 
     playable = read_playable_rect(pristine_bytes, f"{where}.pristine")
     staged_playable = read_playable_rect(staged_bytes, f"{where}.staged")
@@ -820,14 +875,15 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
 
     changed = frozenset(changed)
     authored = frozenset(p for p in changed if promoted_codes[p] == _IMPASSABLE)
-    components = label_components(promoted_codes, width, height)
+    components = label_components(promoted_codes, width, height, blocked=blocked)
     core = core_depth(authored, width, height)
-    clear = clearance(promoted_codes, width, height)
+    clear = clearance(promoted_codes, width, height, blocked=blocked)
     fields = MovementFields(width=width, height=height,
                             promoted_codes=tuple(promoted_codes),
                             pristine_codes=tuple(pristine_codes),
                             components=components, core_depth=core,
-                            clearance=clear, authored=authored)
+                            clearance=clear, authored=authored, blocked=blocked,
+                            passable=passable)
 
     # --- points -----------------------------------------------------------
     vertices = {}
@@ -842,9 +898,9 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
             raise evidence_error("movement-endpoint", f"{where}.{name}",
                                  "must lie inside the playable rect inset by one vertex")
         p = _index(width, height, ix, iy)
-        if promoted_codes[p] == _IMPASSABLE or pristine_codes[p] == _IMPASSABLE:
+        if promoted_codes[p] in blocked or pristine_codes[p] in blocked:
             raise evidence_error("movement-endpoint", f"{where}.{name}",
-                                 "must be non-0x100 on both planes")
+                                 "must be passable for the locomotor on both planes")
         if p in changed:
             raise evidence_error("movement-endpoint", f"{where}.{name}",
                                  "must lie outside the changed set")
@@ -873,7 +929,7 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     # --- balls -------------------------------------------------------------
     for vertex in _ball(start, tolerances.start, width, height):
         p = _index(width, height, *vertex)
-        if promoted_codes[p] == _IMPASSABLE or p in region_indices:
+        if promoted_codes[p] in blocked or p in region_indices:
             continue                       # design section 4 excludes both
         if p in changed or components[p] != start_component:
             raise evidence_error(
@@ -882,13 +938,13 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
                 "start's promoted component")
     for vertex in _ball(stage, tolerances.arrival, width, height):
         p = _index(width, height, *vertex)
-        if (promoted_codes[p] == _IMPASSABLE or pristine_codes[p] == _IMPASSABLE
+        if (promoted_codes[p] in blocked or pristine_codes[p] in blocked
                 or p in changed or components[p] != start_component):
             raise evidence_error("movement-stage-ball", where,
                                  f"vertex {vertex} violates the stage ball rule")
     for vertex in _ball(target, tolerances.arrival, width, height):
         p = _index(width, height, *vertex)
-        if (promoted_codes[p] == _IMPASSABLE or pristine_codes[p] == _IMPASSABLE
+        if (promoted_codes[p] in blocked or pristine_codes[p] in blocked
                 or p in changed):
             raise evidence_error("movement-target-ball", where,
                                  f"vertex {vertex} violates the target ball rule")
@@ -907,11 +963,14 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
         raise evidence_error(
             "movement-stage-near", where,
             "dist(start, stage) must be at least start + arrival + min_travel")
-    separates_pristine = separates(pristine_codes, width, height, stage, target)
-    separates_promoted = separates(promoted_codes, width, height, stage, target)
-    separates_8_promoted = separates_8(promoted_codes, width, height, stage, target)
+    separates_pristine = separates(pristine_codes, width, height, stage, target,
+                                   blocked=blocked)
+    separates_promoted = separates(promoted_codes, width, height, stage, target,
+                                   blocked=blocked)
+    separates_8_promoted = separates_8(promoted_codes, width, height, stage, target,
+                                       blocked=blocked)
     for plane, label in ((pristine_codes, "pristine"), (promoted_codes, "promoted")):
-        if separates(plane, width, height, start, stage):
+        if separates(plane, width, height, start, stage, blocked=blocked):
             raise evidence_error("movement-stage-unreachable", where,
                                  f"the stage is not in the start's {label} component")
 
@@ -919,13 +978,14 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     walk = line_walk(stage, target)
     walk_indices = [_index(width, height, *vertex) for vertex in walk]
     for p, vertex in zip(walk_indices, walk):
-        if pristine_codes[p] == _IMPASSABLE:
-            raise evidence_error("movement-pristine-blocked", where,
-                                 f"walk vertex {vertex} is 0x100 on the pristine plane")
+        if pristine_codes[p] in blocked:
+            raise evidence_error(
+                "movement-pristine-blocked", where,
+                f"walk vertex {vertex} is blocked for the locomotor on the pristine "
+                f"plane (code 0x{pristine_codes[p]:X})")
     walk_pristine_codes = _code_histogram(pristine_codes, walk_indices)
-    line_run = sum(1 for p in walk_indices if promoted_codes[p] == _IMPASSABLE)
-    authored_line_run = sum(1 for p in walk_indices if p in authored)
-    max_run = _longest_run(promoted_codes[p] == _IMPASSABLE for p in walk_indices)
+    line_run, max_run, authored_line_run = walk_counts(promoted_codes, authored,
+                                                       walk_indices)
     core_run = None
     if movement.cls == "obstacle":
         core_run = _longest_run(core[p] >= tolerances.crossing_margin
@@ -1016,11 +1076,11 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
                     if _inside(width, height, ix, iy):
                         corridor.add(_index(width, height, ix, iy))
         corridor_pristine_codes = _code_histogram(pristine_codes, sorted(corridor))
-        if set(corridor_pristine_codes) - {"Clear"}:
+        if any(pristine_codes[p] not in passable for p in corridor):
             raise evidence_error(
                 "movement-barrier-confound", where,
-                f"the approach corridor is not all pristine Clear: "
-                f"{corridor_pristine_codes}")
+                f"the approach corridor holds pristine codes the locomotor was not "
+                f"measured to cross: {corridor_pristine_codes}")
         if clear[_index(width, height, *target)] < (
                 tolerances.crossing_margin + math.ceil(tolerances.arrival / _UNIT)):
             raise evidence_error(
@@ -1028,10 +1088,13 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
                 "the barrier target's clearance must admit a FAIL-eligible arrival")
 
     # --- shortest paths, deviations and deadlines ---------------------------
-    stage_path = shortest_path(promoted_codes, width, height, start, stage)
+    stage_path = shortest_path(promoted_codes, width, height, start, stage,
+                               blocked=blocked)
     detour_plane = promoted_codes if movement.cls == "obstacle" else pristine_codes
-    detour_path = shortest_path(detour_plane, width, height, stage, target)
-    control_path = shortest_path(pristine_codes, width, height, stage, target)
+    detour_path = shortest_path(detour_plane, width, height, stage, target,
+                                blocked=blocked)
+    control_path = shortest_path(pristine_codes, width, height, stage, target,
+                                 blocked=blocked)
     if stage_path is None or detour_path is None or control_path is None:
         raise evidence_error("movement-path-unreachable", where,
                              "a pinned shortest path does not exist")
@@ -1039,7 +1102,8 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     detour_units = round(detour_path.length_units)
     control_max_dev = promoted_max_dev = None
     if movement.cls == "obstacle":
-        promoted_path = shortest_path(promoted_codes, width, height, stage, target)
+        promoted_path = shortest_path(promoted_codes, width, height, stage, target,
+                                      blocked=blocked)
         if promoted_path is None:
             raise evidence_error("movement-path-unreachable", where,
                                  "the promoted detour path does not exist")
@@ -1103,6 +1167,19 @@ def _longest_run(flags) -> int:
     return best
 
 
+def walk_counts(promoted_codes, authored, walk_indices) -> tuple[int, int, int]:
+    """The SUBJECT counts of design section 4 over a walk: `line_run` (walk
+    vertices whose promoted code is Impassable `0x100`), `max_run` (the longest
+    consecutive such run) and `authored_line_run` (walk vertices in the authored
+    set). Counts `0x100` and nothing else -- the locomotor's blocked set (Steep,
+    Water, InfantryOnly) never enters these (r13)."""
+    walk_indices = list(walk_indices)
+    line_run = sum(1 for p in walk_indices if promoted_codes[p] == _IMPASSABLE)
+    max_run = _longest_run(promoted_codes[p] == _IMPASSABLE for p in walk_indices)
+    authored_line_run = sum(1 for p in walk_indices if p in authored)
+    return line_run, max_run, authored_line_run
+
+
 def _plane_codes(map_bytes: bytes, where: str) -> tuple[int, ...]:
     try:
         ted = parse(map_bytes)
@@ -1118,13 +1195,15 @@ def pinned_paths(precheck: MovementPrecheck, fields: MovementFields):
     promoted stage leg, the pristine control leg, and on obstacle rows the
     promoted detour (design section 5)."""
     args = (fields.width, fields.height)
+    blocked = fields.blocked
     paths = [shortest_path(fields.promoted_codes, *args,
-                           precheck.start_vertex, precheck.stage_vertex),
+                           precheck.start_vertex, precheck.stage_vertex, blocked=blocked),
              shortest_path(fields.pristine_codes, *args,
-                           precheck.stage_vertex, precheck.target_vertex)]
+                           precheck.stage_vertex, precheck.target_vertex, blocked=blocked)]
     if precheck.cls == "obstacle":
         paths.append(shortest_path(fields.promoted_codes, *args,
-                                   precheck.stage_vertex, precheck.target_vertex))
+                                   precheck.stage_vertex, precheck.target_vertex,
+                                   blocked=blocked))
     if any(path is None for path in paths):
         raise evidence_error("movement-path-unreachable", precheck.run_id,
                              "a pinned path does not exist")
@@ -1829,15 +1908,16 @@ class Verdict:
 
 def component_at(fields: MovementFields, fx: float, fy: float) -> int | None:
     """The component rule of design section 3. The nearest vertex is
-    (round(fx), round(fy)). Inside the grid and not 0x100 -> its component.
-    Otherwise the candidates are the non-0x100 vertices inside the grid within
-    Chebyshev 2; one component -> that component, anything else -> None. Never
-    a tie-break, and never a second parse: `fields` alone answers."""
+    (round(fx), round(fy)). Inside the grid and not blocked for the locomotor
+    -> its component. Otherwise the candidates are the non-blocked vertices
+    inside the grid within Chebyshev 2; one component -> that component,
+    anything else -> None. Never a tie-break, and never a second parse:
+    `fields` alone answers."""
     ix, iy = round(fx), round(fy)
     if not _inside(fields.width, fields.height, ix, iy):
         return None
     p = _index(fields.width, fields.height, ix, iy)
-    if fields.promoted_codes[p] != _IMPASSABLE:
+    if fields.promoted_codes[p] not in fields.blocked:
         return fields.components[p]
     labels = set()
     for cix in range(ix - _CANDIDATE_REACH, ix + _CANDIDATE_REACH + 1):
@@ -1845,7 +1925,7 @@ def component_at(fields: MovementFields, fx: float, fy: float) -> int | None:
             if not _inside(fields.width, fields.height, cix, ciy):
                 continue
             cp = _index(fields.width, fields.height, cix, ciy)
-            if fields.promoted_codes[cp] != _IMPASSABLE:
+            if fields.promoted_codes[cp] not in fields.blocked:
                 labels.add(fields.components[cp])
     return labels.pop() if len(labels) == 1 else None
 
@@ -2015,6 +2095,7 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
     away: tuple[int, ...] = ()
     labels: list[dict] = []
     band_approach = stop_pristine_codes = None
+    stop_blocked = False
     fail_predicate = False
     if precheck.cls == "barrier":
         away = authored_distance(fields.authored, fields.width, fields.height) \
@@ -2038,6 +2119,10 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
                 _neighbourhood_indices(fields, entry["vertex"], ceiling + 2))
         stop_pristine_codes = _code_histogram(fields.pristine_codes,
                                               sorted(neighbourhood))
+        # rule 1c: any pristine code the locomotor was NOT measured to cross
+        # (not merely the blocked set) can explain a stop away
+        stop_blocked = any(fields.pristine_codes[p] not in fields.passable
+                           for p in neighbourhood)
         fail_predicate = _barrier_fail(labels, tolerances, ceiling)
 
     core_run_observed = core_witnesses = None
@@ -2087,7 +2172,7 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
                 continue
             if sample.hostile_nearest_px * units_per_pixel < tolerances.blip_spread_max:
                 return outcome("skip", "contact-at-band")
-        if stop_pristine_codes and set(stop_pristine_codes) - {"Clear"}:
+        if stop_blocked:
             return outcome("skip", "barrier-confounded")
 
     # --- rules 2 to 5: instrument sanity ------------------------------------

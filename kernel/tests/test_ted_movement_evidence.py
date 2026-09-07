@@ -15,6 +15,9 @@ from eaw_formats.ted_sculpt_evidence import EvidenceError
 import ted_fixtures as fx
 from ted_fixtures import _DROP, passability_movement_docs
 
+_INF = me.BLOCKED_BY_LOCOMOTOR["ground-infantry"]
+_VEH = me.BLOCKED_BY_LOCOMOTOR["ground-vehicle"]
+
 
 def _manifest(tmp_path, **kw):
     manifest_path, _archive, _maps, doc = passability_movement_docs(tmp_path, **kw)
@@ -357,37 +360,52 @@ def _band(width, height, rows, *, gap=None, diagonal_gap=None):
 
 def test_separates_on_a_full_band_a_gap_and_a_diagonal_gap():
     codes = _band(12, 12, range(5, 8))
-    assert me.separates(codes, 12, 12, (3, 2), (3, 10)) is True
-    assert me.separates_8(codes, 12, 12, (3, 2), (3, 10)) is True
+    assert me.separates(codes, 12, 12, (3, 2), (3, 10), blocked=_INF) is True
+    assert me.separates_8(codes, 12, 12, (3, 2), (3, 10), blocked=_INF) is True
     holed = _band(12, 12, range(5, 8), gap=6)
-    assert me.separates(holed, 12, 12, (3, 2), (3, 10)) is False
+    assert me.separates(holed, 12, 12, (3, 2), (3, 10), blocked=_INF) is False
     # a staircase hole: no 4-connected path, but an 8-connected one exists.
     stair = _band(12, 12, range(5, 8), diagonal_gap=4)
-    assert me.separates(stair, 12, 12, (3, 2), (3, 10)) is True
-    assert me.separates_8(stair, 12, 12, (3, 2), (3, 10)) is False
+    assert me.separates(stair, 12, 12, (3, 2), (3, 10), blocked=_INF) is True
+    assert me.separates_8(stair, 12, 12, (3, 2), (3, 10), blocked=_INF) is False
 
 
-def test_separates_treats_every_non_impassable_code_as_passable():
-    # legacy 0x4, Steep, Water and InfantryOnly are all passable to this
-    # oracle: it tests Impassable only (design section 4).
+@pytest.mark.parametrize("code, infantry, vehicle", [
+    (0x1, False, False), (0x4, False, False), (0x80, False, True),
+    (0x2, True, True), (0x20, True, True), (0x100, True, True)])
+def test_separates_is_decided_by_the_locomotor_blocked_set(code, infantry, vehicle):
+    # r13 (design section 4): a full column of one code separates iff that
+    # code is in the locomotor's blocked set -- legacy 0x4 stays passable to
+    # the MODEL, InfantryOnly blocks vehicles only.
     codes = _plane(6, 6)
-    for index, code in enumerate((0x2, 0x4, 0x20, 0x80)):
-        codes[2 * 6 + index] = code
-    assert me.separates(codes, 6, 6, (0, 0), (5, 5)) is False
+    for iy in range(6):
+        codes[2 * 6 + iy] = code
+    assert me.separates(codes, 6, 6, (0, 0), (5, 5), blocked=_INF) is infantry
+    assert me.separates(codes, 6, 6, (0, 0), (5, 5), blocked=_VEH) is vehicle
+
+
+def test_blocked_and_passable_codes_refuse_an_unknown_locomotor():
+    for fn in (me.blocked_codes, me.passable_codes):
+        with pytest.raises(pe.EvidenceError) as info:
+            fn("hover")
+        assert info.value.error_class == "invalid-run"
+    assert me.blocked_codes("ground-infantry") == _INF
+    assert me.passable_codes("ground-infantry") == frozenset({0x1, 0x80})
+    assert me.passable_codes("ground-vehicle") == frozenset({0x1})
 
 
 def test_per_column_impassable_is_not_separation():
     # every column holds an Impassable vertex, but they are staggered and a
     # 4-connected path threads between them.
     codes = _plane(8, 8, [(ix, 3) if ix % 2 == 0 else (ix, 5) for ix in range(8)])
-    assert me.separates(codes, 8, 8, (0, 0), (0, 7)) is False
+    assert me.separates(codes, 8, 8, (0, 0), (0, 7), blocked=_INF) is False
 
 
 def test_flood_fill_is_iterative_on_a_218_by_249_plane():
     # a recursive fill blows the stack here; the module uses an explicit deque.
     codes = [0x1] * (218 * 249)
-    assert me.separates(codes, 218, 249, (0, 0), (217, 248)) is False
-    assert me.separates_8(codes, 218, 249, (0, 0), (217, 248)) is False
+    assert me.separates(codes, 218, 249, (0, 0), (217, 248), blocked=_INF) is False
+    assert me.separates_8(codes, 218, 249, (0, 0), (217, 248), blocked=_INF) is False
 
 
 def test_line_walk_length_and_round_parity():
@@ -411,7 +429,7 @@ def test_shortest_path_returns_world_units_not_vertex_counts():
     # a 27 x 25 diagonal path: 25 diagonal steps (20*sqrt(2)) plus 2
     # orthogonal (20) = 747.1 world units, NOT 28 vertices (design section 10).
     codes = _plane(40, 40)
-    path = me.shortest_path(codes, 40, 40, (0, 0), (27, 25))
+    path = me.shortest_path(codes, 40, 40, (0, 0), (27, 25), blocked=_INF)
     assert path.length_units == pytest.approx(25 * 20 * math.sqrt(2) + 2 * 20, abs=0.5)
     assert round(path.length_units) == 747
     assert len(path.vertices) == 28
@@ -421,7 +439,7 @@ def test_shortest_path_returns_world_units_not_vertex_counts():
 def test_shortest_path_forbids_corner_cutting():
     # the diagonal step (0,0)->(1,1) needs BOTH (1,0) and (0,1) passable.
     blocked = _plane(3, 3, [(1, 0), (0, 1)])
-    assert me.shortest_path(blocked, 3, 3, (0, 0), (1, 1)) is None
+    assert me.shortest_path(blocked, 3, 3, (0, 0), (1, 1), blocked=_INF) is None
     # ADAPTATION (task-2, brief pinned length_units == 20*sqrt(2)): only
     # ONE of the two corner cells is open here, so the AND rule ("both
     # orthogonal neighbours non-0x100") still forbids the direct diagonal
@@ -429,13 +447,13 @@ def test_shortest_path_forbids_corner_cutting():
     # The shortest admissible path detours through the one open corner,
     # (0,0) -> (0,1) -> (1,1), two orthogonal steps of 20 each = 40.
     open_codes = _plane(3, 3, [(1, 0)])
-    assert me.shortest_path(open_codes, 3, 3, (0, 0), (1, 1)).length_units == \
+    assert me.shortest_path(open_codes, 3, 3, (0, 0), (1, 1), blocked=_INF).length_units == \
         pytest.approx(40.0)
 
 
 def test_shortest_path_returns_none_when_unreachable():
     codes = _band(8, 12, range(5, 8))
-    assert me.shortest_path(codes, 8, 12, (2, 2), (2, 10)) is None
+    assert me.shortest_path(codes, 8, 12, (2, 2), (2, 10), blocked=_INF) is None
 
 
 def test_core_depth_clearance_and_authored_distance_are_chebyshev():
@@ -448,7 +466,7 @@ def test_core_depth_clearance_and_authored_distance_are_chebyshev():
     assert depth[5 * height + 9] == 2
     assert depth[5 * height + 8] == 1
     assert depth[5 * height + 7] == 0           # a non-authored vertex is a source
-    clear = me.clearance(codes, width, height)
+    clear = me.clearance(codes, width, height, blocked=_INF)
     assert clear[5 * height + 5] == 3           # iy 5: nearest 0x100 at iy 8
     assert clear[5 * height + 10] == 0
     away = me.authored_distance(authored, width, height)
@@ -482,13 +500,13 @@ def test_clearance_is_the_stricter_superset_field():
     width = height = 12
     codes = _plane(width, height, [(2, 2), (9, 9)])
     authored = frozenset({9 * height + 9})
-    assert me.clearance(codes, width, height)[4 * height + 4] == 2
+    assert me.clearance(codes, width, height, blocked=_INF)[4 * height + 4] == 2
     assert me.authored_distance(authored, width, height)[4 * height + 4] == 5
 
 
 def test_label_components_partitions_the_passable_vertices():
     codes = _band(10, 12, range(5, 8))
-    components = me.label_components(codes, 10, 12)
+    components = me.label_components(codes, 10, 12, blocked=_INF)
     assert components[3 * 12 + 2] == components[7 * 12 + 0]
     assert components[3 * 12 + 2] != components[3 * 12 + 10]
     assert components[3 * 12 + 6] is None            # an Impassable vertex
@@ -505,7 +523,7 @@ def test_storage_law_tripwire_on_a_218_by_249_plane():
     codes = _plane(width, height, [(100, 200)])
     assert codes[100 * height + 200] == 0x100
     assert codes[200 * height + 100] == 0x1
-    clear = me.clearance(codes, width, height)
+    clear = me.clearance(codes, width, height, blocked=_INF)
     assert clear[100 * height + 200] == 0
     assert clear[103 * height + 200] == 3
     assert clear[100 * height + 203] == 3
@@ -875,23 +893,56 @@ def test_movement_stage_unreachable(tmp_path):
 
 
 def test_movement_pristine_blocked_and_the_walk_histogram(tmp_path):
-    # a pristine 0x100 vertex ON the walk refuses; a pristine STEEP vertex on
-    # the walk only shows in walk_pristine_codes.
-    # ADAPTATION (task-3): (10, 12) sits inside the confound corridor (ix
-    # 7..13 x iy 9..18, see test_movement_barrier_confound_by_walk_order) --
-    # it is itself one of the approach-side walk vertices the corridor is
-    # built around, so a pristine Steep there trips
-    # "movement-barrier-confound" before this test's own assertions run.
-    # (10, 20), past the band on the target side, is on the walk but
-    # outside the corridor.
+    # r13: the walk must be passable for the LOCOMOTOR on the pristine plane.
+    # A pristine InfantryOnly vertex on an infantry walk only shows in
+    # walk_pristine_codes; a pristine Steep vertex refuses exactly like a
+    # natural 0x100 (the 2026-09-07 dry run measured Steep blocking infantry).
+    # (10, 20), past the band on the target side, is on the walk but outside
+    # the confound corridor (ix 7..13 x iy 9..18), so the walk rule fires first.
     codes = [0x1] * 1200
     codes[2 * 30 + 2] = 0x2
-    codes[10 * 30 + 20] = 0x2                     # Steep on the barrier walk
+    codes[10 * 30 + 20] = 0x80                    # InfantryOnly on the barrier walk
     precheck, _f = _run_precheck(tmp_path, "syn-barrier", map_a_codes=codes)
-    assert precheck.walk_pristine_codes == {"Clear": 14, "Steep": 1}
+    assert precheck.walk_pristine_codes == {"Clear": 14, "InfantryOnly": 1}
+    codes[10 * 30 + 20] = 0x2                     # natural Steep on the walk
+    _refuses_precheck(tmp_path / "s", "syn-barrier", "movement-pristine-blocked",
+                      map_a_codes=codes)
     codes[10 * 30 + 20] = 0x100                   # natural Impassable on the walk
     _refuses_precheck(tmp_path / "b", "syn-barrier", "movement-pristine-blocked",
                       map_a_codes=codes)
+
+
+def test_walk_counts_ignore_the_blocked_set(tmp_path):
+    # r13 regression guard on the SUBJECT: `walk_counts` (the function the
+    # precheck calls) counts promoted 0x100 only. A hand-built walk whose
+    # promoted codes hold every blocked code beside the authored band must
+    # count the band alone -- a sweep that switched it to the blocked set
+    # would read line_run / max_run 7 / 6 (infantry) or 8 / 8 (vehicle).
+    #            index:  0    1    2     3     4      5      6      7     8
+    promoted = (0x1, 0x2, 0x20, 0x2, 0x100, 0x100, 0x100, 0x80, 0x2)
+    authored = frozenset({4, 5})          # index 6 is natural 0x100
+    assert me.walk_counts(promoted, authored, iter(range(9))) == (3, 3, 2)
+    for blocked, counts in ((_INF, (7, 6)), (_VEH, (8, 8))):
+        flags = [c in blocked for c in promoted]
+        assert (sum(flags), me._longest_run(flags)) == counts
+    # and the precheck reads it: the fixture's pins reproduce through it
+    precheck, fields = _run_precheck(tmp_path, "syn-barrier")
+    walk = me.line_walk(precheck.stage_vertex, precheck.target_vertex)
+    indices = [v[0] * fields.height + v[1] for v in walk]
+    assert me.walk_counts(fields.promoted_codes, fields.authored, indices) == (
+        precheck.line_run, precheck.max_run, precheck.authored_line_run)
+
+
+def test_movement_pristine_blocked_follows_the_locomotor(tmp_path):
+    # r13: the same InfantryOnly walk vertex refuses a ground-vehicle row
+    # (BLOCKED_BY_LOCOMOTOR adds 0x80 for vehicles).
+    codes = [0x1] * 1200
+    codes[2 * 30 + 2] = 0x2
+    codes[10 * 30 + 20] = 0x80
+    _refuses_precheck(tmp_path, "syn-barrier", "movement-pristine-blocked",
+                      map_a_codes=codes,
+                      overrides={"syn-barrier": {"unit": {"name": "Tank",
+                                                          "locomotor": "ground-vehicle"}}})
 
 
 @pytest.mark.parametrize("key", [
@@ -1100,8 +1151,22 @@ def test_movement_barrier_confound_by_walk_order(tmp_path):
                                  map_a_codes=codes_with_steep(14, 14))  # Chebyshev 4
     assert precheck.corridor_pristine_codes == {"Clear": 70}
     precheck, _f = _run_precheck(tmp_path / "c", "syn-barrier",
-                                 map_a_codes=codes_with_steep(10, 22))  # far side
+                                 map_a_codes=codes_with_steep(13, 22))  # far side
     assert precheck.corridor_pristine_codes == {"Clear": 70}
+    # r13: a pristine InfantryOnly vertex inside the corridor is passable for
+    # infantry and is recorded, not refused.
+    codes = [0x1] * 1200
+    codes[2 * 30 + 2] = 0x2
+    codes[13 * 30 + 14] = 0x80
+    precheck, _f = _run_precheck(tmp_path / "d", "syn-barrier", map_a_codes=codes)
+    assert precheck.corridor_pristine_codes == {"Clear": 69, "InfantryOnly": 1}
+    # ... but a legacy 0x4 vertex there was never measured passable and
+    # refuses, exactly as under r12.
+    codes = [0x1] * 1200
+    codes[2 * 30 + 2] = 0x2
+    codes[13 * 30 + 14] = 0x4
+    _refuses_precheck(tmp_path / "e", "syn-barrier", "movement-barrier-confound",
+                      map_a_codes=codes)
 
 
 def test_movement_obstacle_core_on_a_thin_ring(tmp_path):
@@ -1947,12 +2012,16 @@ def _tolerances(**patch):
 
 
 def _world(width, height, authored_cells, *, natural=(), pristine_steep=(),
+           pristine_infantry_only=(), pristine_legacy=(), locomotor="ground-infantry",
            cls="barrier", start=(10, 1), stage=(10, 32), target=(10, 115),
            tolerances=None, run_id="w"):
     """A synthetic world as (precheck, fields). `authored_cells` become 0x100
     on the promoted plane AND enter the authored set; `natural` become 0x100
-    on BOTH planes and are NOT authored; `pristine_steep` become 0x2 on the
-    pristine plane only."""
+    on BOTH planes and are NOT authored; `pristine_steep` become 0x2,
+    `pristine_infantry_only` 0x80 and `pristine_legacy` 0x4 on the pristine
+    plane only; `locomotor` picks the r13 blocked / measured-passable sets."""
+    blocked = me.blocked_codes(locomotor)
+    passable = me.passable_codes(locomotor)
     tolerances = tolerances or _tolerances(
         **({} if cls == "barrier" else dict(
             core_witnesses_min=2, detour_min=400.0, detour_max_control=200.0,
@@ -1969,13 +2038,18 @@ def _world(width, height, authored_cells, *, natural=(), pristine_steep=(),
         pristine[index(ix, iy)] = 0x100
     for ix, iy in pristine_steep:
         pristine[index(ix, iy)] = 0x2
+    for ix, iy in pristine_infantry_only:
+        pristine[index(ix, iy)] = 0x80
+    for ix, iy in pristine_legacy:
+        pristine[index(ix, iy)] = 0x4
     authored = frozenset(authored)
     fields = me.MovementFields(
         width=width, height=height, promoted_codes=tuple(promoted),
         pristine_codes=tuple(pristine),
-        components=me.label_components(promoted, width, height),
+        components=me.label_components(promoted, width, height, blocked=blocked),
         core_depth=me.core_depth(authored, width, height),
-        clearance=me.clearance(promoted, width, height), authored=authored)
+        clearance=me.clearance(promoted, width, height, blocked=blocked),
+        authored=authored, blocked=blocked, passable=passable)
     walk = me.line_walk(stage, target)
     first_blocked = next((i for i, v in enumerate(walk)
                           if promoted[index(*v)] == 0x100), None)
@@ -2384,6 +2458,56 @@ def test_barrier_confounded_at_the_five_versus_six_boundary(steep_offset, confou
     else:
         assert verdict.outcome == "pass"
         assert verdict.promoted_summary["stop_pristine_codes"] == {"Clear": 165}
+
+
+def test_barrier_confounded_reads_the_measured_passable_set():
+    # r13 rule 1c, the one PASS-easing change of the amendment: a pristine
+    # InfantryOnly vertex beside the stop cannot have stopped an INFANTRY
+    # squad (measured 2026-09-07), so the row PASSes and the histogram
+    # records it; the same world SKIPs for a vehicle, and a legacy 0x4 vertex
+    # (never measured) still confounds either locomotor.
+    stop = _test_walk((10, 32), (10, 84), pad=8)
+    precheck, fields, tolerances = _barrier_world(pristine_infantry_only=[(12, 84)])
+    verdict = _verdict(precheck, fields, tolerances, _load(_stage_walk(), stop))
+    assert verdict.outcome == "pass"
+    assert verdict.promoted_summary["stop_pristine_codes"] == {
+        "Clear": 164, "InfantryOnly": 1}
+    precheck, fields, tolerances = _barrier_world(
+        pristine_infantry_only=[(12, 84)], locomotor="ground-vehicle")
+    verdict = _verdict(precheck, fields, tolerances, _load(_stage_walk(), stop))
+    assert verdict.outcome == "skip" and verdict.reason == "barrier-confounded"
+    for locomotor in ("ground-infantry", "ground-vehicle"):
+        precheck, fields, tolerances = _barrier_world(
+            pristine_legacy=[(12, 84)], locomotor=locomotor)
+        verdict = _verdict(precheck, fields, tolerances, _load(_stage_walk(), stop))
+        assert verdict.outcome == "skip" and verdict.reason == "barrier-confounded"
+        assert "0x4" in str(verdict.promoted_summary["stop_pristine_codes"])
+
+
+def test_component_at_follows_the_locomotor():
+    # a promoted InfantryOnly patch is in the start's component for infantry
+    # and unmapped (None: no passable vertex within Chebyshev 2 of its centre)
+    # for a vehicle.
+    patch = [(ix, iy) for ix in range(8, 13) for iy in range(10, 15)]
+    worlds = {}
+    for locomotor in ("ground-infantry", "ground-vehicle"):
+        precheck, fields, _t = _barrier_world(locomotor=locomotor)
+        promoted = list(fields.promoted_codes)
+        for ix, iy in patch:
+            promoted[ix * fields.height + iy] = 0x80
+        blocked = me.blocked_codes(locomotor)
+        worlds[locomotor] = me.MovementFields(
+            width=fields.width, height=fields.height, promoted_codes=tuple(promoted),
+            pristine_codes=fields.pristine_codes,
+            components=me.label_components(promoted, fields.width, fields.height,
+                                           blocked=blocked),
+            core_depth=fields.core_depth,
+            clearance=me.clearance(promoted, fields.width, fields.height, blocked=blocked),
+            authored=fields.authored, blocked=blocked, passable=me.passable_codes(locomotor))
+    infantry = worlds["ground-infantry"]
+    start = infantry.components[10 * infantry.height + 1]
+    assert me.component_at(infantry, 10.0, 12.0) == start
+    assert me.component_at(worlds["ground-vehicle"], 10.0, 12.0) is None
 
 
 def test_barrier_confounded_never_explains_away_a_crossing():
