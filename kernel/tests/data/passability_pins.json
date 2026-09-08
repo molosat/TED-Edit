@@ -86,13 +86,17 @@
       "t2_report.json": "5d14a1320c0747601f8c807df49aa99002fc93f92d67f5d000ddc0ff7e8bcb1a"
     },
     "movement": {
-      "manifest_sha256": null,
-      "source_archive_sha256": null,
-      "captures_sha256": null,
-      "ledger_sha256": null,
+      "captures_root": "evidence\\passability_movement",
+      "manifest_file": "movement_manifest.json",
+      "captures_file": "movement_captures.json",
+      "ledger_file": "movement_report.json",
+      "manifest_sha256": "82ddbd6f5ec13530a2011256fea263e333b97d3b5cc2ed588e398d2a777e2eda",
+      "source_archive_sha256": "4fcb78dd242bff0c371b497e8432bf66d5fa640ef8fcc8c8fc1297e43a1d2011",
+      "captures_sha256": "e1045c8570291988611c359d5894240544e81ee283966186d383d5cd0358c889",
+      "ledger_sha256": "a684e643b879255c0cc9463f230e7996c41dcea24b3a3bbf549bdd3f5e7d3d31",
       "marks_artifact_sha256": {
-        "hoth_218.ted": null,
-        "nonsquare_saleucami_218x249.ted": null
+        "hoth_218.ted": "dc11a425439e09fd5a127f63962e275295e045f965730a12abe315018978f9ae",
+        "nonsquare_saleucami_218x249.ted": "2192e07c6e5a18aaad714e953466ef767b57d24f4e2c318c07d3a04f2bd388da"
       }
     }
   }
