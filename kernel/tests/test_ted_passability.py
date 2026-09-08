@@ -250,8 +250,12 @@ def test_survival_check_refusals(resaved, message):
     assert info.value.error_class == "editor-gate" and message in str(info.value)
 
 
-def test_passability_flag_ships_false_with_coupling_assertion():
-    assert ted_terrain.TERRAIN_PASSABILITY_WRITE_VERIFIED is False
+def test_passability_flag_ships_true_with_coupling_assertion():
+    # The shipped value, no monkeypatch: the flip commit of 2026-09-07 after
+    # the T1/T2 waves (2026-09-06) and the movement-oracle wave (2026-09-07).
+    # The module-level assert refuses a True flag over an unverified E1 frame.
+    assert ted_terrain.TERRAIN_PASSABILITY_WRITE_VERIFIED is True
+    assert ted_terrain.E1_OBJECT_FRAME_VERIFIED is True
     assert (not ted_terrain.TERRAIN_PASSABILITY_WRITE_VERIFIED
             or ted_terrain.E1_OBJECT_FRAME_VERIFIED)
 

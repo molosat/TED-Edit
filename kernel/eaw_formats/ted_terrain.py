@@ -42,11 +42,18 @@ TERRAIN_LAYER_WRITE_VERIFIED = True
 assert (not TERRAIN_LAYER_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 
-# Passability write gate (phase 2B slice 4 design section 7). Ships False;
-# flips only after this slice's T0/T1/T2 waves AND the follow-on movement
-# oracle spec's wave pass, by a separate owner-authorized commit. Resets
-# with the other editor-build flags on a new editor or game binary.
-TERRAIN_PASSABILITY_WRITE_VERIFIED = False
+# Passability write gate (phase 2B slice 4 design section 7). Flipped True
+# after the attended waves: T1 editor survival + T2 FoC load (2026-09-06,
+# report sections "Passability T1/T2") and the movement-oracle wave
+# (2026-09-07, report section "Passability movement oracle — attended
+# wave"), all three manifest rows PASS and owner-confirmed. Meaning, scoped
+# by the movement-oracle design section 8 to the tested locomotor: authored
+# 0x100 (Impassable) in c:1/c:10A is honoured by ground-infantry pathing in
+# FoC land skirmish (a Stormtrooper Squad is held by a written band and
+# detours written discs while the pristine control crosses); vehicle
+# locomotors and Water (0x20) are untested. Resets with the other
+# editor-build flags on a new editor or game binary.
+TERRAIN_PASSABILITY_WRITE_VERIFIED = True
 assert (not TERRAIN_PASSABILITY_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 
