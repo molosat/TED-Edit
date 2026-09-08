@@ -53,11 +53,11 @@ def test_single_family_plans_leave_the_other_family_none():
     ({"operations": []}, "plan.operations must be non-empty"),
     ({"operations": [RAISE_100, 42]}, "operations[1] must be a JSON object"),
     ({"operations": [{"op": "smooth", "region": RECT_ALL, "height": 1}]},
-     "operations[0].op must be one of 'set', 'raise', 'lower', 'paint', or 'replace'"),
+     "operations[0].op must be one of 'set', 'raise', 'lower', 'paint', 'replace', or 'passability'"),
     ({"operations": [{"region": RECT_ALL, "height": 1}]},
-     "operations[0].op must be one of 'set', 'raise', 'lower', 'paint', or 'replace'"),
+     "operations[0].op must be one of 'set', 'raise', 'lower', 'paint', 'replace', or 'passability'"),
     ({"operations": [{"op": ["raise"], "region": RECT_ALL, "height": 1}]},
-     "operations[0].op must be one of 'set', 'raise', 'lower', 'paint', or 'replace'"),
+     "operations[0].op must be one of 'set', 'raise', 'lower', 'paint', 'replace', or 'passability'"),
     ({"operations": [PAINT_MNT, {"op": "raise", "region": RECT_ALL}]},
      "operations[1] must contain exactly op, region, and height"),
     ({"operations": [RAISE_100, {"op": "paint", "region": RECT_ALL, "layer": 1, "from": 0}]},
@@ -259,3 +259,163 @@ def test_apply_pre_resolves_replace_from_with_the_mixed_index():
         ted_terraform.apply(grid, table, plan)
     assert info.value.error_class == "layer-name-ambiguous"
     assert "operations[2].from" in str(info.value)
+
+
+# --- Phase 2B slice 5: the passability family -------------------------------
+
+from eaw_formats import ted_passability  # noqa: E402
+
+CIRCLE_20 = {"shape": "circle", "x": 20.0, "y": 0.0, "radius": 1.0}
+PASS_ALL = {"op": "passability", "region": RECT_ALL, "code": "Impassable"}
+PASS_REPLACE = {"op": "passability", "region": RECT_ALL, "code": "Water", "from": "Clear"}
+PAINT_20 = {"op": "paint", "region": CIRCLE_20, "layer": "W_Mnt00"}
+PASS_20 = {"op": "passability", "region": CIRCLE_20, "code": "Impassable"}
+
+
+def _three_family_fixture(codes=(1, 1, 1, 1)):
+    names = fx.retail_like_names((2, "W_Mnt00"), (5, ""))
+    cells = [(0xFE << 24) | i for i in range(4)]
+    raw = fx.land_map(grid=fx.height_grid(2, 2, cells=cells, layers=fx.layer_list(names)),
+                      extra_terrain=fx.passability_chunk(list(codes)))
+    ted = parse(raw)
+    grid = ted_terrain.read_height_grid(ted)
+    table = ted_paint.read_layer_table(ted)
+    pgrid = ted_passability.read_passability_grid(ted, grid)
+    return grid, table, pgrid
+
+
+def test_passability_entries_rewrite_to_slice4_paint_and_replace():
+    plan = ted_terraform.validate_plan({"operations": [RAISE_100, PASS_ALL, PAINT_MNT, PASS_REPLACE]})
+    assert plan.family_by_index == ("sculpt", "passability", "paint", "passability")
+    assert isinstance(plan.passability, ted_passability.PassabilityPlan)
+    assert [op.op for op in plan.passability.operations] == ["paint", "replace"]
+    assert plan.passability.operations[0].code == 256
+    assert plan.passability.operations[1].from_code == 1
+    assert plan.passability.operations[1].code == 32
+    assert [op.op for op in plan.sculpt.operations] == ["raise"]
+    assert [op.op for op in plan.paint.operations] == ["paint"]
+
+
+def test_passability_only_plan_validates_and_leaves_the_other_families_none():
+    plan = ted_terraform.validate_plan({"operations": [PASS_ALL]})
+    assert plan.sculpt is None and plan.paint is None
+    assert plan.family_by_index == ("passability",)
+
+
+def test_slice3_plans_have_passability_none():
+    plan = ted_terraform.validate_plan(_mixed_doc())
+    assert plan.passability is None
+
+
+@pytest.mark.parametrize("entry", [
+    {"op": "passability", "region": RECT_ALL, "code": "Impassable", "layer": 1},
+    {"op": "passability", "region": RECT_ALL},
+    {"op": "passability", "region": RECT_ALL, "code": "Impassable", "extra": 0},
+    {"op": "passability", "region": RECT_ALL, "code": "Impassable", "from": "Clear", "x": 1},
+])
+def test_passability_key_set_refusals_name_the_mixed_position(entry):
+    with pytest.raises(PlanError) as info:
+        ted_terraform.validate_plan({"operations": [RAISE_100, entry]})
+    assert info.value.error_class == "invalid-plan"
+    assert str(info.value) == (
+        "operations[1] must have exactly the keys op, region, code (and optionally from)")
+
+
+@pytest.mark.parametrize("entry, prefix", [
+    ({"op": "passability", "region": RECT_ALL, "code": "Lava"},
+     "operations[1].code must be one of Clear, Steep, Water, InfantryOnly, Impassable"),
+    ({"op": "passability", "region": RECT_ALL, "code": 4},
+     "operations[1].code must be one of Clear, Steep, Water, InfantryOnly, Impassable"),
+    ({"op": "passability", "region": RECT_ALL, "code": "Impassable", "from": None},
+     "operations[1].from must be one of Clear, Steep, Water, InfantryOnly, Impassable"),
+    ({"op": "passability", "region": RECT_ALL, "code": "Clear", "from": "Clear"},
+     "operations[1]: replace from and code must differ"),
+    ({"op": "passability", "region": {"shape": "hexagon"}, "code": "Clear"},
+     "operations[1].region"),
+])
+def test_slice4_refusals_surface_with_the_mixed_position(entry, prefix):
+    with pytest.raises(PlanError) as info:
+        ted_terraform.validate_plan({"operations": [RAISE_100, entry]})
+    assert info.value.error_class == "invalid-plan"
+    assert str(info.value).startswith(prefix)
+
+
+def test_paint_entry_with_a_code_key_is_still_slice2s_refusal():
+    with pytest.raises(PlanError) as info:
+        ted_terraform.validate_plan({"operations": [
+            {"op": "paint", "region": RECT_ALL, "layer": 1, "code": "Clear"}]})
+    assert str(info.value) == (
+        "operations[0] with op 'paint' must contain exactly ['layer', 'op', 'region'] "
+        "('from' only on replace)")
+
+
+def test_apply_three_families_matches_the_sibling_kernels():
+    grid, table, pgrid = _three_family_fixture()
+    plan = ted_terraform.validate_plan({"operations": [RAISE_100, PAINT_MNT, PASS_20]})
+    result = ted_terraform.apply(grid, table, plan, pgrid)
+    two = ted_terraform.apply(grid, table, ted_terraform.validate_plan(
+        {"operations": [RAISE_100, PAINT_MNT]}))
+    assert result.expected_u24 == two.expected_u24
+    alone = ted_passability.apply_operations(
+        grid, pgrid, ted_passability.validate_plan({"operations": [
+            {"op": "paint", "region": CIRCLE_20, "code": "Impassable"}]}))
+    assert result.expected_codes == alone.new_codes == (1, 1, 256, 1)
+    assert result.passability.selected == alone.selected == frozenset({2})
+    assert result.passability.cells_changed == 1
+
+
+def test_selected_union_is_over_vertex_identity():
+    # Circle (20,0) is heightfield sample 1 = vertex (1,0) = storage index 2.
+    grid, table, pgrid = _three_family_fixture()
+    plan = ted_terraform.validate_plan({"operations": [PAINT_20, PASS_20]})
+    result = ted_terraform.apply(grid, table, plan, pgrid)
+    assert result.selected_heightfield == frozenset({1})
+    assert result.passability.selected == frozenset({2})
+    assert result.selected_union == frozenset({1})          # same vertex, counted once
+    assert ted_passability.transpose_index(grid.height, grid.width, 2) == 1
+
+
+def test_selected_union_inverse_is_discriminating_on_a_non_square_grid():
+    # On a square grid transpose_index(h, w, p) and transpose_index(w, h, p)
+    # coincide; 3x2 separates them. Circle (20,0) is heightfield sample 1
+    # (ix=1, iy=0) = storage index 1*2+0 = 2 on a 3-wide, 2-high grid.
+    names = fx.retail_like_names((2, "W_Mnt00"), (5, ""))
+    cells = [(0xFE << 24) | i for i in range(6)]
+    raw = fx.land_map(grid=fx.height_grid(3, 2, cells=cells, layers=fx.layer_list(names)),
+                      extra_terrain=fx.passability_chunk([1] * 6))
+    ted = parse(raw)
+    grid = ted_terrain.read_height_grid(ted)
+    table = ted_paint.read_layer_table(ted)
+    pgrid = ted_passability.read_passability_grid(ted, grid)
+    result = ted_terraform.apply(grid, table, ted_terraform.validate_plan(
+        {"operations": [PAINT_20, PASS_20]}), pgrid)
+    assert result.selected_heightfield == frozenset({1})
+    assert result.passability.selected == frozenset({2})
+    assert result.selected_union == frozenset({1})
+    for k in range(6):
+        assert ted_passability.transpose_index(
+            grid.height, grid.width, ted_passability.transpose_index(grid.width, grid.height, k)) == k
+
+
+def test_passability_only_apply_leaves_the_heightfield_plane_pristine():
+    grid, table, pgrid = _three_family_fixture()
+    result = ted_terraform.apply(grid, table, ted_terraform.validate_plan(
+        {"operations": [PASS_ALL]}), pgrid)
+    assert result.sculpt is None and result.paint is None
+    assert result.selected_heightfield == frozenset()
+    assert result.expected_u24 == tuple(c & 0x00FFFFFF for c in grid.cells_u32)
+    assert result.expected_codes == (256, 256, 256, 256)
+    assert result.selected_union == frozenset({0, 1, 2, 3})
+
+
+def test_apply_without_pgrid_keeps_slice3_results_and_none_fields():
+    grid, table, _pgrid = _three_family_fixture()
+    result = ted_terraform.apply(grid, table, ted_terraform.validate_plan(_mixed_doc()))
+    assert result.passability is None and result.expected_codes is None
+    assert result.selected_heightfield == result.selected_union
+
+
+def test_apply_with_a_passability_plan_and_no_pgrid_is_a_contract_error():
+    grid, table, _pgrid = _three_family_fixture()
+    with pytest.raises(ValueError, match="passability plan requires the passability grid"):
+        ted_terraform.apply(grid, table, ted_terraform.validate_plan({"operations": [PASS_ALL]}))

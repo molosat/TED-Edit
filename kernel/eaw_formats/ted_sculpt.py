@@ -258,6 +258,70 @@ def _path_label(path) -> str:
     return "/".join(f"{kind}:{ident:X}" for kind, ident in path)
 
 
+@dataclass(frozen=True)
+class Patch:
+    """One chunk's masked element overwrites for ``differential_gate_multi``
+    (slice 5 design section 5c). ``chunk_path=None`` means the heightfield
+    cells chunk; ``expected`` is indexed in that chunk's own element order."""
+    selected: frozenset
+    expected: Sequence[int]
+    byte_mask: int
+    chunk_path: tuple | None = None
+
+
+def differential_gate_multi(
+        original_bytes: bytes, staged_bytes: bytes, patches: Sequence[Patch]) -> None:
+    """Prove that staging changed only the masked bytes of each patch's
+    selected elements, across every patched chunk, in ONE whole-file
+    equality: the expected file is the original with every patch applied at
+    its own chunk's payload offset (offsets and lengths come from the
+    ORIGINAL parse; every writer replaces payloads in place at the same
+    length, so a length change refuses rather than passes)."""
+    normalised = [(_CELLS_PATH if patch.chunk_path is None else tuple(patch.chunk_path), patch)
+                  for patch in patches]
+    seen = set()
+    for path, _patch in normalised:
+        if path in seen:
+            raise PopulateRefusal("differential-gate", "duplicate chunk path in patch list")
+        seen.add(path)
+
+    original = None
+    located = []
+    for path, patch in normalised:
+        label = "heightfield" if patch.chunk_path is None else f"chunk at {_path_label(path)}"
+        try:
+            if original is None:
+                original = parse(original_bytes)
+            cells = original.find_all(path)
+            if (len(cells) != 1 or not isinstance(cells[0], ChunkNode)
+                    or not isinstance(cells[0].body, RawBody)):
+                if patch.chunk_path is None:
+                    raise TerrainRefusal(
+                        "structure-ambiguous",
+                        "expected exactly one raw heightfield chunk (c:101/c:5)")
+                raise TerrainRefusal(
+                    "structure-ambiguous",
+                    f"expected exactly one raw chunk at {_path_label(path)}")
+            located.append((cells[0].src_span.offset + 8, patch))
+        except (TedParseError, TerrainRefusal) as exc:
+            raise PopulateRefusal(
+                "differential-gate",
+                f"could not validate original {label}: {exc}") from exc
+
+    expected_file = bytearray(original_bytes)
+    for off, patch in located:
+        for index in patch.selected:
+            start = off + 4 * index
+            (original_u32,) = struct.unpack("<I", original_bytes[start:start + 4])
+            value = ((original_u32 & ~patch.byte_mask & 0xFFFFFFFF)
+                     | ((patch.expected[index] & 0xFFFFFFFF) & patch.byte_mask))
+            expected_file[start:start + 4] = struct.pack("<I", value)
+    if bytes(expected_file) != staged_bytes:
+        raise PopulateRefusal(
+            "differential-gate",
+            "staged bytes differ outside the selected masked sample bytes")
+
+
 def differential_gate(
         original_bytes: bytes, staged_bytes: bytes, selected: frozenset[int],
         expected: Sequence[int], *, byte_mask: int = 0x0000FFFF,
@@ -268,38 +332,13 @@ def differential_gate(
     ``byte_mask=0x00FF0000`` with ``expected[i] = layer_index << 16``.
     ``chunk_path=None`` means the heightfield chunk; slice 4 passes the
     passability path with ``byte_mask=0xFFFFFFFF`` (whole u32 elements).
+    Since slice 5 this is the one-patch form of ``differential_gate_multi``
+    (resolved as a module global, so a stub on the multi form intercepts
+    every caller of this function too).
     """
-    path = _CELLS_PATH if chunk_path is None else tuple(chunk_path)
-    label = "heightfield" if chunk_path is None else f"chunk at {_path_label(path)}"
-    try:
-        original = parse(original_bytes)
-        cells = original.find_all(path)
-        if (len(cells) != 1 or not isinstance(cells[0], ChunkNode)
-                or not isinstance(cells[0].body, RawBody)):
-            if chunk_path is None:
-                raise TerrainRefusal(
-                    "structure-ambiguous",
-                    "expected exactly one raw heightfield chunk (c:101/c:5)")
-            raise TerrainRefusal(
-                "structure-ambiguous",
-                f"expected exactly one raw chunk at {_path_label(path)}")
-        off = cells[0].src_span.offset + 8
-    except (TedParseError, TerrainRefusal) as exc:
-        raise PopulateRefusal(
-            "differential-gate",
-            f"could not validate original {label}: {exc}") from exc
-
-    expected_file = bytearray(original_bytes)
-    for index in selected:
-        start = off + 4 * index
-        (original_u32,) = struct.unpack("<I", original_bytes[start:start + 4])
-        value = ((original_u32 & ~byte_mask & 0xFFFFFFFF)
-                 | ((expected[index] & 0xFFFFFFFF) & byte_mask))
-        expected_file[start:start + 4] = struct.pack("<I", value)
-    if bytes(expected_file) != staged_bytes:
-        raise PopulateRefusal(
-            "differential-gate",
-            "staged bytes differ outside the selected masked sample bytes")
+    differential_gate_multi(
+        original_bytes, staged_bytes,
+        (Patch(selected, expected, byte_mask, chunk_path),))
 
 
 def kernel_gate(original_bytes: bytes, staged_bytes: bytes) -> None:

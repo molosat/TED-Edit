@@ -27,6 +27,7 @@ __all__ = [
     "apply_operations", "registry_gate", "PassabilityEditorSummary",
     "passability_survival_check",
     "RectRegion", "CircleRegion", "rasterize_region",
+    "codes_registry_gate", "passability_readable",
 ]
 
 PASSABILITY_PATH = (("c", 0x01), ("c", 0x10A))
@@ -257,23 +258,60 @@ def _read_grids(raw: bytes, label: str, error_class: str):
     return hgrid, pgrid
 
 
-def registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
-    """Typed read-back of the changed surface: dims unchanged, heightfield
-    bit-identical, passability readable with every code preserved."""
-    original_grid, original_pass = _read_grids(original_bytes, "original", "registry-gate")
-    staged_grid, staged_pass = _read_grids(staged_bytes, "staged", "registry-gate")
+def _dims_clause(original_grid: HeightGrid, staged_grid: HeightGrid) -> None:
+    """Clause A of the registry gate."""
     if (original_grid.width, original_grid.height) != (staged_grid.width, staged_grid.height):
         raise PopulateRefusal("registry-gate", "staged heightfield dimensions changed")
+
+
+def _heightfield_identity_clause(original_grid: HeightGrid, staged_grid: HeightGrid) -> None:
+    """Clause B: the standalone command never touches the heightfield."""
     if original_grid.cells_u32 != staged_grid.cells_u32:
         raise PopulateRefusal("registry-gate", "staged heightfield chunk changed")
-    # No length check here: read_passability_grid already refused unless
-    # each grid's payload was exactly width*height*4 bytes, and the dims
-    # check above already forces original_grid and staged_grid to share
-    # width/height, so len(original_pass.codes) == len(staged_pass.codes)
-    # is a structural invariant, not something this gate can observe fail.
+
+
+def _codes_clause(staged_pass: PassabilityGrid) -> None:
+    """Clause C. No length check here: read_passability_grid already refused
+    unless each grid's payload was exactly width*height*4 bytes, and the
+    dims clause forces original and staged to share width/height, so equal
+    plane lengths are a structural invariant this gate cannot observe fail."""
     if any(code not in PRESERVED_CODES for code in staged_pass.codes):
         raise PopulateRefusal(
             "registry-gate", "staged passability code outside the preserved set")
+
+
+def registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
+    """Typed read-back of the changed surface: dims unchanged, heightfield
+    bit-identical, passability readable with every code preserved. Clause
+    order A, B, C is normative (a dimension change also changes cells_u32,
+    so A must run before B to keep its own message)."""
+    original_grid, _original_pass = _read_grids(original_bytes, "original", "registry-gate")
+    staged_grid, staged_pass = _read_grids(staged_bytes, "staged", "registry-gate")
+    _dims_clause(original_grid, staged_grid)
+    _heightfield_identity_clause(original_grid, staged_grid)
+    _codes_clause(staged_pass)
+
+
+def codes_registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
+    """Slice 5: clauses A and C without the heightfield-identity clause, for
+    a composite transaction (terraform) that legitimately rewrote heights
+    and layers in the same staging."""
+    original_grid, _original_pass = _read_grids(original_bytes, "original", "registry-gate")
+    staged_grid, staged_pass = _read_grids(staged_bytes, "staged", "registry-gate")
+    _dims_clause(original_grid, staged_grid)
+    _codes_clause(staged_pass)
+
+
+def passability_readable(file_bytes: bytes) -> bool:
+    """True when *file_bytes* parses and holds a sole, well-formed c:1/c:10A
+    plane for its heightfield; False on any parse or terrain refusal (no
+    chunk, duplicate chunk, wrong payload length). Never raises."""
+    try:
+        ted = parse(file_bytes)
+        read_passability_grid(ted, read_height_grid(ted))
+    except (TedParseError, TerrainRefusal):
+        return False
+    return True
 
 
 @dataclass(frozen=True)

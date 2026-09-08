@@ -595,3 +595,142 @@ def test_differential_gate_chunk_path_selects_a_non_heightfield_chunk():
     with pytest.raises(PopulateRefusal) as info:
         ted_sculpt.differential_gate(b"", b"", frozenset(), [])
     assert str(info.value).startswith("could not validate original heightfield: ")
+
+
+# --- Phase 2B slice 5: multi-patch differential gate ------------------------
+
+from eaw_formats import ted_passability  # noqa: E402
+
+_PASS = (("c", 0x01), ("c", 0x10A))
+
+
+def _sole_pass_offset(image):
+    nodes = parse(image).find_all(_PASS)
+    assert len(nodes) == 1 and isinstance(nodes[0].body, RawBody)
+    return nodes[0].src_span.offset + 8
+
+
+def _two_chunk_pair(new_codes=(1, 256, 1, 1)):
+    """A 2x2 map with a c:10A plane; staged = heights (5,0,0,0) via the
+    height writer then codes via the passability writer."""
+    original = fx.land_map(grid=height_grid(2, 2, [0, 0, 0, 0]),
+                           extra_terrain=fx.passability_chunk([1, 1, 1, 1])) + b"tail"
+    ted = parse(original)
+    grid = ted_terrain.read_height_grid(ted)
+    pgrid = ted_passability.read_passability_grid(ted, grid)
+    staged_ted = ted_terrain.write_height_grid(ted, grid, (5, 0, 0, 0))
+    staged_ted = ted_passability.write_passability_grid(staged_ted, pgrid, new_codes)
+    staged = staged_ted.to_bytes(use_cache=False)
+    patches = (ted_sculpt.Patch(frozenset({0}), (5, 0, 0, 0), 0x0000FFFF, None),
+               ted_sculpt.Patch(frozenset({1}), (1, 256, 1, 1), 0xFFFFFFFF, _PASS))
+    return original, staged, patches
+
+
+def test_patch_is_a_frozen_dataclass_with_a_default_heightfield_path():
+    patch = ted_sculpt.Patch(frozenset({0}), (5,), 0x0000FFFF)
+    assert patch.chunk_path is None
+    with pytest.raises(Exception):
+        patch.byte_mask = 0
+
+
+def test_multi_gate_accepts_a_two_chunk_staging():
+    original, staged, patches = _two_chunk_pair()
+    ted_sculpt.differential_gate_multi(original, staged, patches)
+
+
+def test_multi_gate_with_one_patch_equals_the_single_gate_on_a_pass():
+    original, staged, _grid = _pair()
+    ted_sculpt.differential_gate(original, staged, frozenset({0, 1, 2, 3}), (5, 5, 5, 5))
+    ted_sculpt.differential_gate_multi(
+        original, staged, (ted_sculpt.Patch(frozenset({0, 1, 2, 3}), (5, 5, 5, 5), 0x0000FFFF),))
+
+
+@pytest.mark.parametrize("label, selected, patch", [
+    ("selected-byte-2", frozenset({0}), lambda b, off: b.__setitem__(off + 2, b[off + 2] ^ 1)),
+    ("selected-byte-3", frozenset({0}), lambda b, off: b.__setitem__(off + 3, b[off + 3] ^ 1)),
+    ("unselected-low", frozenset({0}), lambda b, off: b.__setitem__(off + 4, b[off + 4] ^ 1)),
+    ("chunk-framing", frozenset({0}), lambda b, off: b.__setitem__(off - 4, b[off - 4] ^ 1)),
+    ("file-tail", frozenset({0}), lambda b, off: b.__setitem__(-1, b[-1] ^ 1)),
+])
+def test_single_gate_and_one_patch_multi_gate_refuse_identically(label, selected, patch):
+    original, staged, grid = _pair(new_s16=(5, 0, 0, 0))
+    bad = bytearray(staged)
+    patch(bad, _sole_cells_offset(staged))
+    with pytest.raises(PopulateRefusal) as single:
+        ted_sculpt.differential_gate(original, bytes(bad), selected, (5, 0, 0, 0))
+    with pytest.raises(PopulateRefusal) as multi:
+        ted_sculpt.differential_gate_multi(
+            original, bytes(bad), (ted_sculpt.Patch(selected, (5, 0, 0, 0), 0x0000FFFF, None),))
+    assert (single.value.error_class, str(single.value)) == (multi.value.error_class, str(multi.value))
+    assert single.value.error_class == "differential-gate"
+
+
+def test_single_gate_missing_chunk_message_is_unchanged():
+    original, staged, _grid = _pair()
+    no_pass = original  # _pair's map has no c:10A
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate(no_pass, staged, frozenset(), (0, 0, 0, 0),
+                                     byte_mask=0xFFFFFFFF, chunk_path=_PASS)
+    assert str(info.value) == (
+        "could not validate original chunk at c:1/c:10A: "
+        "expected exactly one raw chunk at c:1/c:10A")
+
+
+@pytest.mark.parametrize("label, mutate", [
+    ("heightfield-outside-union", lambda b, h, p: b.__setitem__(h + 4, b[h + 4] ^ 1)),
+    ("selected-heightfield-byte-3", lambda b, h, p: b.__setitem__(h + 3, b[h + 3] ^ 1)),
+    ("passability-outside-selection", lambda b, h, p: b.__setitem__(p, b[p] ^ 1)),
+    ("file-tail", lambda b, h, p: b.__setitem__(-1, b[-1] ^ 1)),
+])
+def test_multi_gate_rejects_each_forbidden_byte_class_in_either_chunk(label, mutate):
+    original, staged, patches = _two_chunk_pair()
+    bad = bytearray(staged)
+    mutate(bad, _sole_cells_offset(staged), _sole_pass_offset(staged))
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate_multi(original, bytes(bad), patches)
+    assert info.value.error_class == "differential-gate"
+    assert str(info.value) == "staged bytes differ outside the selected masked sample bytes"
+
+
+def test_multi_gate_rejects_a_wrong_code_at_a_selected_passability_element():
+    # Staged holds 128 at element 1; the patch expects 256: a real-but-wrong write.
+    original, staged, patches = _two_chunk_pair(new_codes=(1, 128, 1, 1))
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate_multi(original, staged, patches)
+    assert info.value.error_class == "differential-gate"
+
+
+def test_multi_gate_refuses_a_patch_whose_chunk_the_original_lacks():
+    original, staged, _grid = _pair()
+    patches = (ted_sculpt.Patch(frozenset({0, 1, 2, 3}), (5, 5, 5, 5), 0x0000FFFF, None),
+               ted_sculpt.Patch(frozenset(), (), 0xFFFFFFFF, _PASS))
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate_multi(original, staged, patches)
+    assert info.value.error_class == "differential-gate"
+    assert str(info.value) == (
+        "could not validate original chunk at c:1/c:10A: "
+        "expected exactly one raw chunk at c:1/c:10A")
+
+
+def test_multi_gate_refuses_duplicate_chunk_paths_after_normalisation():
+    original, staged, _grid = _pair()
+    patches = (ted_sculpt.Patch(frozenset({0, 1, 2, 3}), (5, 5, 5, 5), 0x0000FFFF, None),
+               ted_sculpt.Patch(frozenset(), (5, 5, 5, 5), 0x0000FFFF, _CELLS))
+    with pytest.raises(PopulateRefusal) as info:
+        ted_sculpt.differential_gate_multi(original, staged, patches)
+    assert info.value.error_class == "differential-gate"
+    assert str(info.value) == "duplicate chunk path in patch list"
+
+
+def test_multi_gate_with_no_heightfield_patch_requires_the_heightfield_byte_identical():
+    # Passability-only plans hand the runner one patch; any heightfield byte
+    # change must then refuse, byte 3 included.
+    original, staged, patches = _two_chunk_pair()
+    only_pass = (patches[1],)
+    with pytest.raises(PopulateRefusal):
+        ted_sculpt.differential_gate_multi(original, staged, only_pass)
+    ted = parse(original)
+    grid = ted_terrain.read_height_grid(ted)
+    pgrid = ted_passability.read_passability_grid(ted, grid)
+    codes_only = ted_passability.write_passability_grid(ted, pgrid, (1, 256, 1, 1)).to_bytes(use_cache=False)
+    ted_sculpt.differential_gate_multi(original, codes_only, only_pass)

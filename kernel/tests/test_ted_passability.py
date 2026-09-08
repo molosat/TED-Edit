@@ -343,3 +343,78 @@ def test_survival_check_names_the_buffer_that_failed_to_read():
     assert info.value.error_class == "editor-gate"
     assert str(info.value).startswith("could not read editor-resaved map: ")
     assert "passability chunk (c:1/c:10A)" in str(info.value)
+
+
+# --- Phase 2B slice 5: codes-only registry gate + readability -------------
+
+def _cells_with(height_low=0, layer=0, count=4):
+    return [(0xFE << 24) | (layer << 16) | (height_low + i) for i in range(count)]
+
+
+def test_registry_gate_clause_order_is_dims_then_heightfield_then_codes():
+    raw = fx.passability_map([1, 1, 1, 1])
+    # A: a dimension change also changes cells_u32; the dims message must win.
+    wider = fx.passability_map([1] * 6, width=3, height=2)
+    with pytest.raises(PopulateRefusal) as info:
+        tp.registry_gate(raw, wider)
+    assert str(info.value) == "staged heightfield dimensions changed"
+    # B: same dims, one heightfield byte changed, codes preserved.
+    sculpted = fx.passability_map([1, 1, 1, 1], cells=_cells_with(height_low=9))
+    with pytest.raises(PopulateRefusal) as info:
+        tp.registry_gate(raw, sculpted)
+    assert str(info.value) == "staged heightfield chunk changed"
+    # C: identical heightfield, one code outside the preserved set.
+    with pytest.raises(PopulateRefusal) as info:
+        tp.registry_gate(raw, fx.passability_map([1, 0x777, 1, 1]))
+    assert str(info.value) == "staged passability code outside the preserved set"
+    # A wins over C too.
+    with pytest.raises(PopulateRefusal) as info:
+        tp.registry_gate(raw, fx.passability_map([1, 0x777, 1, 1, 1, 1], width=3, height=2))
+    assert str(info.value) == "staged heightfield dimensions changed"
+
+
+def test_codes_registry_gate_passes_a_sculpted_and_repainted_heightfield():
+    raw = fx.passability_map([1, 1, 1, 1])
+    staged = fx.passability_map([1, 256, 1, 1], cells=_cells_with(height_low=100, layer=2))
+    tp.codes_registry_gate(raw, staged)                       # heightfield agnostic
+    with pytest.raises(PopulateRefusal) as info:
+        tp.registry_gate(raw, staged)                          # the standalone gate is not
+    assert str(info.value) == "staged heightfield chunk changed"
+
+
+@pytest.mark.parametrize("staged, message", [
+    (fx.passability_map([1] * 6, width=3, height=2), "staged heightfield dimensions changed"),
+    (fx.passability_map([1, 0x777, 1, 1]), "staged passability code outside the preserved set"),
+    (fx.passability_map(extra_terrain=fx.passability_chunk([1, 1, 1])),
+     "could not read staged map: passability payload is 12 bytes; expected 16"),
+    (fx.passability_map(extra_terrain=b""),
+     "could not read staged map: expected exactly one raw passability chunk (c:1/c:10A)"),
+])
+def test_codes_registry_gate_refusals(staged, message):
+    raw = fx.passability_map([1, 1, 1, 1])
+    with pytest.raises(PopulateRefusal) as info:
+        tp.codes_registry_gate(raw, staged)
+    assert info.value.error_class == "registry-gate"
+    assert str(info.value) == message
+
+
+def test_codes_registry_gate_names_an_unreadable_original():
+    with pytest.raises(PopulateRefusal) as info:
+        tp.codes_registry_gate(fx.passability_map(extra_terrain=b""), fx.passability_map())
+    assert str(info.value).startswith("could not read original map: ")
+
+
+@pytest.mark.parametrize("image, readable", [
+    (fx.passability_map(), True),
+    (fx.passability_map([1, 0x777, 1, 1]), True),                        # readable, not valid
+    (fx.passability_map(extra_terrain=b""), False),                       # no chunk
+    (fx.passability_map(extra_terrain=fx.passability_chunk([1, 1, 1])), False),  # wrong length
+    (fx.passability_map(extra_terrain=fx.passability_chunk([1, 1, 1, 1]) * 2), False),  # duplicate
+    (b"not a ted file", False),                                           # unparseable
+])
+def test_passability_readable_never_raises(image, readable):
+    assert tp.passability_readable(image) is readable
+
+
+def test_slice5_names_are_exported():
+    assert {"codes_registry_gate", "passability_readable"} <= set(tp.__all__)
