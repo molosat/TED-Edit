@@ -10,10 +10,11 @@ codes[ix * height + iy] (ted_passability.storage_index); the inverse is
 from __future__ import annotations
 
 import hashlib
+import heapq
 import math
 from collections import deque
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Sequence
 
 from eaw_formats import ted_passability, ted_populate, ted_terrain, ted_views
 from eaw_formats.ted_format import TedParseError, parse
@@ -537,7 +538,6 @@ def shortest_path(codes, width: int, height: int, a, b, *,
     no corner cutting. Because every 4-connected path is admissible, a path
     exists whenever `separates` is False; None means the caller refuses
     movement-path-unreachable."""
-    import heapq
     source = (int(a[0]), int(a[1]))
     sink = (int(b[0]), int(b[1]))
     if (not _inside(width, height, *source) or not _inside(width, height, *sink)
@@ -1102,11 +1102,13 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     detour_units = round(detour_path.length_units)
     control_max_dev = promoted_max_dev = None
     if movement.cls == "obstacle":
-        promoted_path = shortest_path(promoted_codes, width, height, stage, target,
-                                      blocked=blocked)
-        if promoted_path is None:
-            raise evidence_error("movement-path-unreachable", where,
-                                 "the promoted detour path does not exist")
+        # M57: detour_plane IS promoted_codes on an obstacle row, so this is
+        # the exact same Dijkstra call as detour_path above (same plane,
+        # same stage/target, same blocked set); shortest_path is pure, so
+        # reusing the already-computed result is behaviour-preserving (see
+        # test_shortest_path_is_pure_so_the_obstacle_detour_dedup_is_safe).
+        # detour_path is already known non-None by the check above.
+        promoted_path = detour_path
         control_max_dev = _deviation(control_path.vertices, stage, target)
         promoted_max_dev = _deviation(promoted_path.vertices, stage, target)
         if control_max_dev > tolerances.detour_max_control:
@@ -1325,7 +1327,6 @@ def _score_hypothesis(calibration, kept, sx, x0, sy, y0):
     rms = math.sqrt(total / (2 * len(assignment)))
     return {"matched": len(assignment), "rms": rms,
             "sx": fit_x[0], "x0": fit_x[1], "sy": fit_y[0], "y0": fit_y[1],
-            "assignment": tuple(sorted(assignment)),
             "keys": tuple(sorted((m, kept[s][0]) for m, s in assignment))}
 
 
@@ -1806,9 +1807,11 @@ def parse_captures(doc, manifest, precheck_by_run, fields_by_run,
             lw = f"{where}.{role}"
             ld = _captures_object(rd[role], _LOAD_KEYS, lw)
             if ld["slot_sha256"] != expected_slot:
+                slot_label = ("expected_promoted_sha256" if role == "promoted"
+                             else "pristine_sha256")
                 raise evidence_error(
                     "captures-slot-mismatch", f"{lw}.slot_sha256",
-                    f"must equal the run's {'expected_promoted_sha256' if role == 'promoted' else 'pristine_sha256'}")
+                    f"must equal the run's {slot_label}")
             window_rect = _captures_rect(ld["window_rect"], f"{lw}.window_rect")
             # ADAPTATION (task-5, arithmetic): the brief's own order (drift
             # before park-inset) contradicts its test_captures_visible_rect
@@ -2196,9 +2199,12 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
         deadline = load_obj.deadline_s if name == "test" else load_obj.stage_deadline_s
         destination = target_world if name == "test" else stage_world
         points = [_sample_world(sample, fit) for sample in samples]
+        # M82: no `and not load_obj.squad_lost` guard here -- rule 1 above
+        # already returns "squad-lost" before this loop runs, so both loads'
+        # squad_lost is unconditionally False by this point (see
+        # test_squad_lost_always_wins_before_track_truncated_is_ever_checked).
         if (samples[-1].t_s < deadline - load_obj.sample_interval_s
-                and not _leg_arrived(points, destination, tolerances.arrival)
-                and not load_obj.squad_lost):
+                and not _leg_arrived(points, destination, tolerances.arrival)):
             return outcome("skip", "track-truncated")
     for _load_obj, _name, samples in legs:
         for sample in samples:

@@ -199,8 +199,10 @@ def _probe_code(value: object, where: str) -> int:
 
 
 def _probe_position(doc: dict, where: str, width: int, height: int) -> tuple[float, float, int]:
-    x = doc.get("x")
-    y = doc.get("y")
+    # doc's key set was already checked exact (_PROBE_KEYS / _CONTROL_KEYS)
+    # by the caller, so "x", "y" and "sample_index" are guaranteed present.
+    x = doc["x"]
+    y = doc["y"]
     if (isinstance(x, bool) or isinstance(y, bool)
             or not isinstance(x, (int, float)) or not isinstance(y, (int, float))):
         raise evidence_error("invalid-probe", where, "x and y must be numbers")
@@ -210,7 +212,7 @@ def _probe_position(doc: dict, where: str, width: int, height: int) -> tuple[flo
     ix, iy = int(x // unit), int(y // unit)
     if ix >= width or iy >= height:
         raise evidence_error("invalid-probe", where, "probe is outside the grid")
-    index = expect_integer(doc.get("sample_index"), f"{where}.sample_index", minimum=0)
+    index = expect_integer(doc["sample_index"], f"{where}.sample_index", minimum=0)
     # the transposed law: passability storage is ix*height+iy
     if index != ix * height + iy:
         raise evidence_error("probe-index-mismatch", where,
@@ -266,7 +268,7 @@ def _parse_t2(value: object, where: str, width: int, height: int, schema: str) -
 
 
 def _parse_run(value: object, index: int, minimum_sample_count: int, schema: str,
-               calibration_by_sha) -> Run:
+               calibration_by_sha: Mapping[str, ted_movement_evidence.Calibration]) -> Run:
     where = f"runs[{index}]"
     doc = expect_object(value, where)
     expect_exact_keys(doc, _RUN_KEYS_V2 if schema == MANIFEST_SCHEMAS[1] else _RUN_KEYS,
@@ -293,7 +295,7 @@ def _parse_run(value: object, index: int, minimum_sample_count: int, schema: str
     written = tuple(_expected_code(w, f"{where}.expected_codes_written[{i}]")
                     for i, w in enumerate(written_doc))
     values = [w.value for w in written]
-    if values != sorted(values, key=int) or len(set(values)) != len(values):
+    if values != sorted(values) or len(set(values)) != len(values):
         raise evidence_error("invalid-run", f"{where}.expected_codes_written",
                              "must be sorted ascending by value and distinct")
     decode_plan_bytes(doc["plan_json_base64"], f"{where}.plan_json_base64")
@@ -471,6 +473,11 @@ def recompute_coverage(manifest: Manifest, pristine_by_sha: Mapping[str, bytes],
 
 def coverage_passes(manifest: Manifest, pristine_by_sha: Mapping[str, bytes],
                     plan_by_sha: Mapping[str, bytes]) -> bool:
+    # Declared-contract check kept for parity with the sculpt and paint
+    # siblings: parse_manifest already refuses any coverage_contract value
+    # that is not True (invalid-coverage-contract), so on every Manifest
+    # built by parse_manifest this is a no-op; a hand-built Manifest with a
+    # False value fails closed here exactly as the siblings do.
     if not all(v is True for v in manifest.coverage_contract.values):
         return False
     try:

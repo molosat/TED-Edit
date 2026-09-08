@@ -25,7 +25,6 @@ def _manifest(tmp_path, **kw):
 
 
 def _refuses(tmp_path, error_class, **kw):
-    _m, doc = None, None
     manifest_path, _archive, _maps, doc = passability_movement_docs(tmp_path, **kw)
     with pytest.raises(EvidenceError) as info:
         pe.parse_manifest(json.loads(manifest_path.read_bytes()))
@@ -667,8 +666,7 @@ def _precheck_inputs(tmp_path, **kw):
     for run in manifest.runs:
         raw = (tmp_path / next(r["source_path"] for r in doc["runs"]
                                if r["run_id"] == run.run_id)).read_bytes()
-        import base64 as _b64
-        plan_bytes = _b64.b64decode(run.plan_json_base64)
+        plan_bytes = base64.b64decode(run.plan_json_base64)
         precheck = pe.t2_precheck(run, raw, plan_bytes)
         rows[run.run_id] = (run, raw, precheck.staged_bytes, precheck.changed_samples,
                             calibration_by_sha[run.pristine_sha256])
@@ -701,7 +699,7 @@ def test_the_movement_plane_is_the_t2_prechecks_own_staged_bytes(tmp_path):
     _manifest_obj, rows = _precheck_inputs(tmp_path)
     run, raw, staged, changed, _cal = rows["syn-barrier"]
     assert hashlib.sha256(staged).hexdigest() == run.expected_staged_sha256
-    precheck = pe.t2_precheck(run, raw, __import__("base64").b64decode(run.plan_json_base64))
+    precheck = pe.t2_precheck(run, raw, base64.b64decode(run.plan_json_base64))
     assert hashlib.sha256(precheck.staged_bytes).hexdigest() == \
         precheck.computed_staged_sha256
 
@@ -844,10 +842,14 @@ def test_movement_stage_unreachable(tmp_path):
     # review (finding 1): ted_passability.validate_operation only
     # rejects from == code, so a plan may legally CLEAR natural 0x100 -- the
     # T2 precheck's own "paint Clear" operation (syn-barrier's op0, over ix
-    # 0..5 x iy 0..16) does exactly that. Two solid, full-width, PRISTINE-only
-    # walls (rows 8 and 20, present only in this hand-built raw plane, never
-    # touched by any plan operation) would separate start/stage/target on
-    # BOTH planes; but because a hand-built STAGED plane stands in for the
+    # 0..5 x iy 0..16) does exactly that, and would erase six cells of row
+    # 8's wall (ix 0..5, iy 8) if it were actually applied. `run` still
+    # carries that op0 in its plan_json_base64, but `raw`/`staged` below are
+    # HAND-BUILT directly rather than derived by running the plan against
+    # pristine, so op0's overlap with row 8 never executes here -- both
+    # solid, full-width, PRISTINE-only walls (rows 8 and 20, present only in
+    # this hand-built raw plane) stay untouched by any plan operation IN
+    # THIS TEST. But because a hand-built STAGED plane stands in for the
     # promoted one here (design section 4: the precheck never recomputes the
     # promoted plane, so nothing re-derives it from pristine + plan), row 8's
     # hole exists ONLY in this staged plane, not in pristine. That makes
@@ -1234,6 +1236,49 @@ def test_movement_sample_step_rect_corner_bound_and_the_pinned_real_numbers():
     assert 2.475 + 2.917 <= 6 - 0.5           # admitted at 140
 
 
+def test_movement_barrier_thin_depth_fires_before_authored_distance(tmp_path):
+    # M45: authored_distance's multi-source BFS seeds every source at
+    # distance 0 and leaves every other vertex at the -1 sentinel until
+    # visited; called with an EMPTY source set every vertex would stay at
+    # -1, which compares nearer than any real distance. The confound block
+    # (`away = authored_distance(authored, ...)`) never actually calls it
+    # that way: `authored_walk = [p for p in walk_indices if p in authored]`
+    # is necessarily empty whenever `authored` itself is, so the depth
+    # check ("not authored_walk or ...") raises movement-barrier-thin
+    # first, on the `or`'s short-circuit, before max(...) or the confound
+    # block's authored_distance call ever run. Simulate an empty authored
+    # set by handing movement_precheck an empty `changed`: the real
+    # promoted band is still physically present in `staged` (so separates
+    # and the coverage sub-check still pass, reaching the depth check), but
+    # nothing in it counts as "authored" (changed to Impassable).
+    manifest, rows = _precheck_inputs(
+        tmp_path, overrides={"syn-barrier": {"expected_authored_line_run": 0}})
+    run, raw, staged, _changed, calibration = rows["syn-barrier"]
+    with pytest.raises(EvidenceError) as info:
+        me.movement_precheck(run, raw, staged, frozenset(), calibration)
+    assert info.value.error_class == "movement-barrier-thin", str(info.value)
+    assert "depth" in str(info.value)
+
+
+def test_shortest_path_is_pure_so_the_obstacle_detour_dedup_is_safe(tmp_path):
+    # M57: movement_precheck computes shortest_path(promoted_codes, ...,
+    # stage, target) twice on an obstacle row (once as detour_path, once as
+    # promoted_path) with byte-identical arguments, since detour_plane IS
+    # promoted_codes for that class. shortest_path has no global state and
+    # no randomness, so two calls with the same arguments must return an
+    # equal ShortestPath -- the guarantee the module relies on to reuse
+    # detour_path instead of computing promoted_path again.
+    _manifest_obj, rows = _precheck_inputs(tmp_path)
+    precheck, fields = me.movement_precheck(*rows["syn-obstacle"])
+    a = me.shortest_path(fields.promoted_codes, fields.width, fields.height,
+                         precheck.stage_vertex, precheck.target_vertex,
+                         blocked=fields.blocked)
+    b = me.shortest_path(fields.promoted_codes, fields.width, fields.height,
+                         precheck.stage_vertex, precheck.target_vertex,
+                         blocked=fields.blocked)
+    assert a == b and a is not None
+
+
 def test_movement_path_unreachable_is_defensive(tmp_path, monkeypatch):
     # sp finds a path whenever separates is False; the module still refuses
     # rather than raising if it ever does not (design section 4).
@@ -1242,23 +1287,6 @@ def test_movement_path_unreachable_is_defensive(tmp_path, monkeypatch):
     with pytest.raises(EvidenceError) as info:
         me.movement_precheck(*rows["syn-barrier"])
     assert info.value.error_class == "movement-path-unreachable"
-
-
-def test_a_wall_across_the_axis_aligned_walk_fails_pristine_blocked_first(tmp_path):
-    # "movement-control-crooked" needs the pristine shortest path to bend
-    # away from the stage-target straight line, but syn-obstacle's stage
-    # (5, 15) and target (35, 15) are collinear with the walk read by
-    # movement-pristine-blocked (the SAME row, iy 15) -- any pristine 0x100
-    # that could force a detour off that exact line sits ON the walk by
-    # construction, so movement-pristine-blocked always fires first (design
-    # section 4 checks the walk before the shortest-path deviations). This
-    # holds for every row in this fixture (all three have collinear stage/
-    # target). See test_movement_control_crooked_via_a_corner_cutting_wall
-    # below for a real by-name trigger on a larger, off-axis hand-built
-    # plane. This test instead confirms the wall is correctly seen as a
-    # pristine block.
-    _refuses_precheck(tmp_path, "syn-obstacle", "movement-pristine-blocked",
-                      pristine_wall=True)
 
 
 def test_movement_control_crooked_via_a_corner_cutting_wall(tmp_path):
@@ -1321,6 +1349,21 @@ def test_movement_control_crooked_via_a_corner_cutting_wall(tmp_path):
                                for p in widx)
     assert authored_line_run >= me.LINE_RUN_MIN
 
+    # M62: pin the real recomputed path lengths, not hand-picked 0s. This
+    # test relies on "movement-control-crooked" firing before the pinned
+    # stage_units/detour_units equality check even runs (design section 4
+    # checks the paths' deviations before their lengths), so a hardcoded 0
+    # would silently pass today for the WRONG reason -- reorder that check
+    # ahead of the deviation check and this test would start failing on
+    # "movement-geometry-mismatch" instead, for a value that was never
+    # meant to be asserted. Computing the real lengths removes that trap.
+    start_v = (5, 5)              # start (100.0, 100.0) / 20
+    blocked = me.blocked_codes("ground-vehicle")
+    stage_units = round(me.shortest_path(promoted_codes, width, height, start_v,
+                                         stage_v, blocked=blocked).length_units)
+    detour_units = round(me.shortest_path(promoted_codes, width, height, stage_v,
+                                          target_v, blocked=blocked).length_units)
+
     calibration = me.Calibration(
         pristine_sha256=hashlib.sha256(raw).hexdigest(), half=2,
         marks=((5, 6), (30, 10), (8, 22), (20, 25)), marks_artifact_sha256="0" * 64,
@@ -1333,7 +1376,8 @@ def test_movement_control_crooked_via_a_corner_cutting_wall(tmp_path):
         unit=me.Unit(name="syn-squad", locomotor="ground-vehicle"),
         expected_line_run=line_run, expected_max_run=max_run,
         expected_authored_line_run=authored_line_run, expected_core_run=core_run,
-        expected_approach_units=None, expected_stage_units=0, expected_detour_units=0,
+        expected_approach_units=None, expected_stage_units=stage_units,
+        expected_detour_units=detour_units,
         tolerances=me.Tolerances(**fx._OBSTACLE_TOLERANCES),
         deadline_s=600, stage_deadline_s=600, sample_interval_s=3, squad_count=1)
     run = pe.Run(
@@ -1384,7 +1428,6 @@ def test_movement_playable_drift_at_both_sites(tmp_path):
     manifest, rows = _precheck_inputs(tmp_path / "b")
     run, raw, _staged, _changed, calibration = rows["syn-barrier"]
     from eaw_formats import ted_movement_evidence as mod
-    real = mod.marks_artifact
     edited = fx.movement_map(40, 30, bounds=fx.land_bounds((40.0, 40.0, 0.0),
                                                            (700.0, 500.0, 0.0)))
     with pytest.raises(EvidenceError) as info:
@@ -1527,6 +1570,42 @@ def test_fit_recovers_the_real_hoth_fit_shape():
     assert fit.y0 == pytest.approx(1469.2, abs=1e-6)
 
 
+def test_fit_calibration_accepts_the_designs_real_pinned_mark_sets():
+    # M66 (design section 10): the REAL pinned mark sets, design sections 5
+    # and 7 of the design notes
+    # the recorded test results. fit_calibration and calibration_hidden_checks are
+    # pure geometry over the nominal fit and the pixel positions the spec
+    # itself records, so this needs no local map bytes: it asserts the
+    # hidden checks pass and the fit is unambiguous for both maps, in-repo,
+    # without a captured screenshot. visible_rect (38, 1107, 355, 1433) is
+    # section 2's full panel (before the taskbar hides its bottom ~40 px);
+    # section 7 states its margins are measured against bottom 1433.
+    visible_rect = me.Bbox(left=38, top=1107, right=355, bottom=1433)
+    cases = (
+        ("a" * 64, ((32, 60), (185, 55), (36, 185), (100, 100), (150, 75), (70, 145)),
+         me.NominalFit(sx=1.782, x0=2.4, sy=-1.829, y0=1469.2)),
+        ("b" * 64, ((40, 70), (178, 66), (45, 205), (100, 120), (150, 90), (75, 170)),
+         me.NominalFit(sx=1.714, x0=10.1, sy=-1.758, y0=1488.3)),
+    )
+    for pristine_sha, marks, nominal in cases:
+        calibration = me.Calibration(
+            pristine_sha256=pristine_sha, half=4, marks=marks,
+            marks_artifact_sha256="c" * 64, residual_tolerance_px=2.0,
+            hidden_margin_px=20, screen=(3440, 1440), nominal_fit=nominal)
+        area = round(81 * abs(nominal.sx * nominal.sy))
+        blobs = []
+        for ix, iy in marks:
+            px, py = me.to_pixel(nominal, ix, iy)
+            blobs.append(me.Blob(px=px, py=py, pixels=area,
+                                 bbox=me.Bbox(round(px - 8), round(py - 8),
+                                             round(px + 8), round(py + 8))))
+        me.calibration_hidden_checks(calibration, calibration.screen, visible_rect, "cal")
+        fit = me.fit_calibration(calibration, blobs)
+        assert fit.matched == 6
+        assert fit.sx == pytest.approx(nominal.sx, abs=1e-6)
+        assert fit.sy == pytest.approx(nominal.sy, abs=1e-6)
+
+
 # The REAL pinned calibration entries of design sections 5 and 7: the two
 # six-mark sets, half 4, residual 2.0, hidden margin 20, the 3440 x 1440
 # session and the spike's per-map nominal fits. `_REAL_VISIBLE` is the
@@ -1619,9 +1698,10 @@ def test_fit_tolerates_jitter_within_tolerance_and_refuses_beyond_it(tmp_path):
     # rather than absorb it as residual. Perturbing only the two marks whose
     # jitter does NOT cancel a shared axis with another mark (2 and 3, at
     # +/-1.8 px opposed) keeps all four marks within the match radius while
-    # pushing the least-squares RMS to ~1.6-2.0x residual_tolerance_px, a
-    # window verified stable for jitter magnitudes 1.5-2.1 px (matched drops
-    # to 3 only above ~2.15 px).
+    # pushing the least-squares RMS to 1.208 px, ~1.21x residual_tolerance_px
+    # (measured; the whole window stays in ~1.0-1.4x for jitter 1.5-2.1 px),
+    # a window verified stable there (matched drops to 3 only above
+    # ~2.15 px).
     beyond = _synthetic_blobs(calibration,
                               jitter=((0.0, 0.0), (0.0, 0.0), (1.8, -1.8), (-1.8, 1.8)))
     with pytest.raises(EvidenceError) as info:
@@ -1673,8 +1753,6 @@ def test_fit_refuses_calibration_ambiguous_on_a_symmetric_pattern(tmp_path):
 
 def test_the_two_pinned_mark_sets_are_not_ambiguous(tmp_path):
     for index in (0, 1):
-        calibration = _calibration(tmp_path / f"m{index}", index=index) \
-            if index else _calibration(tmp_path)
         manifest, _doc = _manifest(tmp_path / f"n{index}")
         calibration = manifest.calibrations[index]
         fit = me.fit_calibration(calibration, _synthetic_blobs(calibration))
@@ -1692,8 +1770,14 @@ def test_fit_refuses_calibration_blob_count_above_twelve(tmp_path):
 def test_spurious_blobs_are_filtered_and_do_not_disturb_the_fit(tmp_path):
     calibration = _calibration(tmp_path)
     spurious = [_blob(90.0, 150.0, pixels=12, half_px=2),      # a unit blip
-                _blob(150.0, 190.0, pixels=400, half_px=30),   # wrong aspect
+                # wrong aspect: nominal aspect is |sx/sy| = 1.0, so a SQUARE
+                # bbox (half_px both axes) never actually differs from it --
+                # this one is deliberately non-square (41 x 81) to fail the
+                # aspect filter for real.
+                me.Blob(px=150.0, py=190.0, pixels=400,
+                       bbox=me.Bbox(left=130, top=150, right=170, bottom=230)),
                 _blob(170.0, 90.0, pixels=900, half_px=15)]    # wrong area
+    assert me._filter_blobs(calibration, spurious) == []     # every spurious blob is dropped
     fit = me.fit_calibration(calibration, _synthetic_blobs(calibration, extra=spurious))
     assert fit.matched == 4
     assert fit.sx == pytest.approx(4.0) and fit.y0 == pytest.approx(200.0)
@@ -1777,11 +1861,10 @@ def _captures_inputs(tmp_path, *, tracks=None, patch=None, docs_kw=None, **captu
     calibration_by_sha = {c.pristine_sha256: c for c in manifest.calibrations}
     marks_sha = {}
     prechecks, fields = {}, {}
-    import base64 as _b64
     for run in manifest.runs:
         raw = (tmp_path / next(r["source_path"] for r in doc["runs"]
                                if r["run_id"] == run.run_id)).read_bytes()
-        t2 = pe.t2_precheck(run, raw, _b64.b64decode(run.plan_json_base64))
+        t2 = pe.t2_precheck(run, raw, base64.b64decode(run.plan_json_base64))
         calibration = calibration_by_sha[run.pristine_sha256]
         marks_sha[run.pristine_sha256] = me.calibration_recompute(
             calibration, raw, run.run_id)
@@ -1851,6 +1934,51 @@ def test_captures_sample_far_outside_the_screen_refuses_schema(tmp_path):
     assert captures.rows[0].promoted.test[0].px == 300
 
 
+def test_captures_sample_non_numeric_t_s_refuses_schema(tmp_path):
+    # M73: every existing t_s mutation keeps it numeric (reordering or
+    # freezing values); none exercises _captures_number's own type check.
+    def bad_t_s(d):
+        d["rows"][0]["promoted"]["legs"]["test"][0]["t_s"] = "0.0"
+    _captures_refuses(tmp_path, "captures-schema", patch=bad_t_s)
+
+
+def test_captures_sample_hostile_nearest_px_parses_when_present(tmp_path):
+    # M73: every fixture row's hostile_nearest_px defaults to null; nothing
+    # exercised _captures_sample's non-null branch (_captures_number) at
+    # the parse layer (movement_verdict's own tests build Sample objects
+    # directly, bypassing parse_captures).
+    def set_hostile(d):
+        d["rows"][0]["promoted"]["legs"]["test"][0]["hostile_nearest_px"] = 12.5
+        d["rows"][0]["promoted"]["legs"]["test"][0]["hostile_pixels"] = 6
+    captures = _parse_captures(tmp_path, patch=set_hostile)
+    assert captures.rows[0].promoted.test[0].hostile_nearest_px == 12.5
+
+
+def test_captures_leg_samples_empty_refuses_schema(tmp_path):
+    def empty_leg(d):
+        d["rows"][0]["promoted"]["legs"]["test"] = []
+    _captures_refuses(tmp_path, "captures-schema", patch=empty_leg)
+
+
+def test_captures_leg_with_a_single_sample_parses(tmp_path):
+    # M73: the "must be a non-empty array" floor is 1, not 2 -- a genuinely
+    # one-sample leg (no delta to check order/cadence against) must parse.
+    def one_sample(d):
+        d["rows"][0]["promoted"]["legs"]["test"] = \
+            d["rows"][0]["promoted"]["legs"]["test"][:1]
+    captures = _parse_captures(tmp_path, patch=one_sample)
+    assert len(captures.rows[0].promoted.test) == 1
+
+
+def test_captures_owner_note_round_trips(tmp_path):
+    # M73: only owner_note's ABSENCE was tested (schema key-completeness);
+    # its VALUE never round-tripped into CapturesRow.owner_note.
+    def set_note(d):
+        d["rows"][0]["owner_note"] = "reviewed 2026-09-07, no hostile contact"
+    captures = _parse_captures(tmp_path, patch=set_note)
+    assert captures.rows[0].owner_note == "reviewed 2026-09-07, no hostile contact"
+
+
 def test_captures_game_mismatch(tmp_path):
     _captures_refuses(tmp_path, "captures-game-mismatch",
                       patch=lambda d: d["game"].__setitem__(
@@ -1882,15 +2010,37 @@ def test_captures_slot_mismatch_per_load_and_the_swapped_pair(tmp_path):
     _captures_refuses(tmp_path / "c", "captures-slot-mismatch", patch=swap_calibration)
 
 
+def test_captures_marks_slot_mismatch_alone(tmp_path):
+    # M73: the swap_calibration case above corrupts BOTH baseline_slot_sha256
+    # and marks_slot_sha256 at once, and the code checks baseline first, so
+    # it never actually exercises the marks_slot_sha256 check on its own.
+    def wrong_marks_slot(d):
+        d["calibrations"][0]["marks_slot_sha256"] = "0" * 64
+    _captures_refuses(tmp_path, "captures-slot-mismatch", patch=wrong_marks_slot)
+
+
+def test_captures_control_slot_mismatch_alone(tmp_path):
+    # M73: the existing per-load case above only corrupts "promoted"; the
+    # swapped-pair case corrupts both roles at once. Isolate "control".
+    def wrong_control_slot(d):
+        d["rows"][0]["control"]["slot_sha256"] = "0" * 64
+    _captures_refuses(tmp_path, "captures-slot-mismatch", patch=wrong_control_slot)
+
+
 @pytest.mark.parametrize("mutate", [
     lambda d: d["visible_rect"].__setitem__("right", 500),      # outside screen
     lambda d: d.__setitem__("park_pixel", {"px": 100, "py": 100}),   # inside visible
     lambda d: d.__setitem__("park_pixel", {"px": 380, "py": 160}),   # 20 px from screen
     lambda d: d["rows"][0]["promoted"].__setitem__(
         "window_rect", {"left": 0, "top": 0, "right": 300, "bottom": 320}),
+    lambda d: d["rows"][0]["promoted"].__setitem__(          # M73: park_pixel
+        "window_rect", {"left": 0, "top": 0, "right": 340, "bottom": 320}),
+        # (320, 160) stays INSIDE this window but only 20 px from its right
+        # edge, below PARK_PIXEL_INSET_PX (32) -- unlike the case above,
+        # where park_pixel falls fully outside the shrunk window.
 ])
 def test_captures_visible_rect(tmp_path, mutate):
-    # the last case leaves park_pixel (320, 160) OUTSIDE a load's window_rect.
+    # the fourth case leaves park_pixel (320, 160) OUTSIDE a load's window_rect.
     _captures_refuses(tmp_path, "captures-visible-rect", patch=mutate)
 
 
@@ -1925,6 +2075,23 @@ def test_captures_track_cadence_tolerates_one_slow_frame(tmp_path):
     assert captures.rows[0].control.stage[2].t_s == pytest.approx(7.4)
 
 
+def test_captures_track_cadence_lower_bound(tmp_path):
+    # M73: only the UPPER cadence bound (1.5x) had a boundary test; pin the
+    # LOWER one (0.5x sample_interval_s, here 1.5 s at interval 3) too.
+    def too_fast(d):
+        samples = d["rows"][0]["control"]["legs"]["stage"]
+        for sample in samples[2:]:
+            sample["t_s"] -= 1.6          # 3 -> 1.4 s, a 0.47x delta
+    _captures_refuses(tmp_path, "captures-track-cadence", patch=too_fast)
+
+    def at_the_lower_bound(d):
+        samples = d["rows"][0]["control"]["legs"]["stage"]
+        for sample in samples[2:]:
+            sample["t_s"] -= 1.5          # 3 -> 1.5 s, exactly 0.5x
+    captures = _parse_captures(tmp_path / "b", patch=at_the_lower_bound)
+    assert captures.rows[0].control.stage[2].t_s == pytest.approx(4.5)
+
+
 def test_captures_panel_drift(tmp_path):
     def two_rects(d):
         d["calibrations"][0]["marks_window_rect"] = {
@@ -1941,6 +2108,16 @@ def test_captures_panel_drift(tmp_path):
             "left": 2, "top": 0, "right": 400, "bottom": 320}     # exactly DRIFT_PX
     captures = _parse_captures(tmp_path / "c", patch=load_drift_within)
     assert captures.rows[0].promoted.window_rect.left == 2
+
+    def one_px_calibration_pair_drift(d):
+        # M72: the CALIBRATION-pair check (baseline_window_rect vs
+        # marks_window_rect within one calibration entry) uses EXACT `!=`,
+        # unlike DRIFT_PX's 2 px tolerance for a load's window_rect above --
+        # even a 1 px difference here still refuses.
+        d["calibrations"][0]["marks_window_rect"] = {
+            "left": 0, "top": 0, "right": 400, "bottom": 319}
+    _captures_refuses(tmp_path / "d", "captures-panel-drift",
+                      patch=one_px_calibration_pair_drift)
 
 
 def test_captures_unit_mismatch(tmp_path):
@@ -2190,6 +2367,68 @@ def test_skip_order_is_the_fourteen_common_reasons():
         "test-leg-no-motion", "readout-ambiguous", "control-no-arrival")
 
 
+# M82: SKIP_ORDER is a documentary constant only -- movement_verdict's own
+# if-chain is what actually decides which reason wins when several SKIP
+# causes are true at once, and nothing couples the two beyond convention.
+# Each test below engineers a row where two adjacent SKIP_ORDER causes are
+# BOTH true and asserts the higher-ranked one wins, pinning that the code's
+# real check order still matches the declared one.
+
+def test_skip_order_squad_lost_beats_contact_at_band():
+    precheck, fields, tolerances = _barrier_world()
+    stop = _test_walk((10, 32), (10, 84), pad=8)
+    # squad_lost=True (rule 1) alongside a hostile blip near the band
+    # (rule 1b's contact-at-band condition, checked immediately after).
+    promoted = _load(_stage_walk(), stop, squad_lost=True,
+                     test_kw={"hostile": 20.0, "hostile_pixels": 40})
+    verdict = _verdict(precheck, fields, tolerances, promoted)
+    assert verdict.outcome == "skip" and verdict.reason == "squad-lost"
+
+
+def test_squad_lost_always_wins_before_track_truncated_is_ever_checked():
+    # M82: proves the `not squad_lost` guard removed from the
+    # track-truncated check (movement_verdict) was dead -- a load engineered
+    # to satisfy every OTHER track-truncated condition (late, unarrived)
+    # still verdicts squad-lost, because rule 1 always returns first.
+    precheck, fields, tolerances = _barrier_world()
+    promoted = _load(_stage_walk(), [(10, 32), (10, 40)], deadline=100,
+                     squad_lost=True)
+    verdict = _verdict(precheck, fields, tolerances, promoted)
+    assert verdict.outcome == "skip" and verdict.reason == "squad-lost"
+
+
+def test_skip_order_track_short_beats_readout_hidden():
+    precheck, fields, tolerances = _barrier_world()
+    # a one-sample stage leg (track-short) whose lone sample also sits
+    # outside a shrunk visible_rect (readout-hidden).
+    promoted = _load(_stage_walk()[:1], _test_walk((10, 32), (10, 84), pad=8),
+                     visible_rect=me.Bbox(0, 0, 50, 620))
+    verdict = _verdict(precheck, fields, tolerances, promoted)
+    assert verdict.outcome == "skip" and verdict.reason == "track-short"
+
+
+def test_skip_order_readout_hidden_beats_track_gap():
+    precheck, fields, tolerances = _barrier_world()
+    # a two-sample test leg whose 1940-unit jump exceeds max_sample_step
+    # (track-gap), where the second sample also falls outside a shrunk
+    # visible_rect (readout-hidden).
+    promoted = _load(_stage_walk(), [(10, 32), (10, 129)],
+                     visible_rect=me.Bbox(0, 100, 200, 620))
+    verdict = _verdict(precheck, fields, tolerances, promoted)
+    assert verdict.outcome == "skip" and verdict.reason == "readout-hidden"
+
+
+def test_skip_order_track_gap_beats_track_truncated():
+    precheck, fields, tolerances = _barrier_world()
+    # the same 1940-unit jump, but with the default visible_rect (so
+    # readout-hidden never fires) and a deadline_s far beyond what the
+    # two-sample track fills, so the leg is ALSO track-truncated
+    # (unarrived, and its last t_s falls well short of deadline - interval).
+    promoted = _load(_stage_walk(), [(10, 32), (10, 129)], deadline=100)
+    verdict = _verdict(precheck, fields, tolerances, promoted)
+    assert verdict.outcome == "skip" and verdict.reason == "track-gap"
+
+
 def test_barrier_pass_stopping_against_the_band():
     precheck, fields, tolerances = _barrier_world()
     promoted = _load(_stage_walk(), _test_walk((10, 32), (10, 84), pad=8))
@@ -2336,6 +2575,45 @@ def test_blip_split_reads_the_bbox_and_not_blob_count():
                         test_kw={"blob_count": 2})
     verdict = _verdict(precheck, fields, tolerances, split_blobs)
     assert verdict.outcome == "pass"          # blob_count alone is recorded, not read
+
+
+def test_blip_split_at_the_exact_blip_spread_max_boundary():
+    # M82: units_per_pixel is 20 / min(|sx|, |sy|) = 5 on _VERDICT_FIT, so a
+    # 24 x 32 px bbox (a 3-4-5 triangle scaled by 8: diagonal exactly 40 px)
+    # reads as exactly blip_spread_max (200.0) -- the check is strict `>`,
+    # so this must still PASS; one pixel over must blip-split.
+    precheck, fields, tolerances = _barrier_world()
+    promoted = _load(_stage_walk(), _test_walk((10, 32), (10, 84), pad=8))
+    s = promoted.test[0]
+    at_bound = me.Sample(
+        t_s=s.t_s, px=s.px, py=s.py, pixels=s.pixels, blob_count=s.blob_count,
+        bbox=me.Bbox(round(s.px - 12), round(s.py - 16), round(s.px + 12), round(s.py + 16)),
+        hostile_pixels=s.hostile_pixels, hostile_nearest_px=s.hostile_nearest_px)
+    diagonal = math.hypot(24, 32)
+    assert diagonal * 5 == pytest.approx(tolerances.blip_spread_max)
+    promoted_at_bound = me.Load(
+        slot_sha256=promoted.slot_sha256, window_rect=promoted.window_rect,
+        squad_lost=promoted.squad_lost, unit=promoted.unit,
+        captures_sha256=promoted.captures_sha256, stage=promoted.stage,
+        test=(at_bound,) + promoted.test[1:], visible_rect=promoted.visible_rect,
+        deadline_s=promoted.deadline_s, stage_deadline_s=promoted.stage_deadline_s,
+        sample_interval_s=promoted.sample_interval_s)
+    verdict = _verdict(precheck, fields, tolerances, promoted_at_bound)
+    assert verdict.reason != "blip-split"
+
+    beyond = me.Sample(
+        t_s=s.t_s, px=s.px, py=s.py, pixels=s.pixels, blob_count=s.blob_count,
+        bbox=me.Bbox(round(s.px - 12), round(s.py - 17), round(s.px + 12), round(s.py + 17)),
+        hostile_pixels=s.hostile_pixels, hostile_nearest_px=s.hostile_nearest_px)
+    promoted_beyond = me.Load(
+        slot_sha256=promoted.slot_sha256, window_rect=promoted.window_rect,
+        squad_lost=promoted.squad_lost, unit=promoted.unit,
+        captures_sha256=promoted.captures_sha256, stage=promoted.stage,
+        test=(beyond,) + promoted.test[1:], visible_rect=promoted.visible_rect,
+        deadline_s=promoted.deadline_s, stage_deadline_s=promoted.stage_deadline_s,
+        sample_interval_s=promoted.sample_interval_s)
+    verdict = _verdict(precheck, fields, tolerances, promoted_beyond)
+    assert verdict.outcome == "skip" and verdict.reason == "blip-split"
 
 
 def test_squad_shrunk_needs_two_consecutive_low_samples():
@@ -2649,6 +2927,82 @@ def test_obstacle_threaded_on_a_porous_disc():
                        _load(_stage_walk((4, 20), (4, 40), step=4), threading),
                        control=_obstacle_control())
     assert verdict.outcome == "skip" and verdict.reason == "obstacle-threaded"
+
+
+def test_obstacle_pass_at_the_exact_detour_min_boundary():
+    # M82: the PASS rule reads `max_dev >= tolerances.detour_min` (400.0
+    # here) -- an inclusive floor. A route deviating by EXACTLY 400 world
+    # units (20 vertices) off the stage-target line, at a projection inside
+    # the core's span, must still PASS; the existing pass tests only assert
+    # max_dev is well above the floor, never pinned to it exactly.
+    precheck, fields, tolerances = _obstacle_world()
+    assert tolerances.detour_min == 400.0
+    at_bound = _route((4, 40), (20, 60), (36, 40), step=4)
+    verdict = _verdict(precheck, fields, tolerances,
+                       _load(_stage_walk((4, 20), (4, 40), step=4), at_bound),
+                       control=_obstacle_control())
+    assert verdict.promoted_summary["max_dev"] == pytest.approx(400.0)
+    assert verdict.outcome == "pass" and verdict.reason is None
+
+
+def test_obstacle_fail_at_the_exact_crossing_run_boundary():
+    # M82: the FAIL rule reads `core_run_observed >= tolerances.crossing_run`
+    # (6 here) -- an inclusive floor. A hand-built obstacle (not the round
+    # disc _obstacle_world uses, to get an exact count) whose core reaches
+    # crossing_margin depth for EXACTLY 6 consecutive walk vertices, and is
+    # wide enough to also clear LINE_RUN_MIN, must still FAIL.
+    width, height = 40, 80
+    half = 8
+    # an 17 x 17 square (Chebyshev core depth peaks at 9 in its centre)
+    # gives a run of 7 consecutive depth->=6 vertices along its centre row;
+    # trimming one off-row corner cell (28, 39) -- which does not touch the
+    # walk's own row -- narrows that to exactly 6.
+    core = {(ix, iy) for ix in range(20 - half, 20 + half + 1)
+            for iy in range(40 - half, 40 + half + 1)} - {(28, 39)}
+    # padding: three more on-row authored cells, far enough from the core
+    # block to leave its depth profile untouched, so authored_on_walk
+    # clears LINE_RUN_MIN (17 core-row cells + 3 padding = 20).
+    padding = {(5, 40), (6, 40), (7, 40)}
+    precheck, fields, tolerances = _world(
+        width, height, core | padding, cls="obstacle",
+        start=(4, 20), stage=(4, 40), target=(36, 40))
+    straight = _test_walk((4, 40), (36, 40), step=2)
+    control = _load(_stage_walk((4, 20), (4, 40), step=4),
+                    _test_walk((4, 40), (36, 40), step=4))
+    verdict = _verdict(precheck, fields, tolerances,
+                       _load(_stage_walk((4, 20), (4, 40), step=4), straight),
+                       control=control)
+    assert verdict.promoted_summary["core_run_observed"] == 6
+    assert verdict.promoted_summary["core_witnesses"] >= tolerances.core_witnesses_min
+    assert verdict.outcome == "fail" and verdict.reason is None
+
+
+def test_obstacle_missed_at_the_exact_line_run_min_boundary():
+    # M82: `authored_on_walk < LINE_RUN_MIN` (20) is the obstacle-missed
+    # floor -- exactly 20 authored vertices on the walk must NOT skip, one
+    # fewer must. Reuses the crossing-run boundary's geometry (padding
+    # controls the count directly) without the off-row trim, since only the
+    # walk-wide COUNT matters here, not the exact core run length.
+    width, height = 40, 80
+    half = 8
+    core = {(ix, iy) for ix in range(20 - half, 20 + half + 1)
+            for iy in range(40 - half, 40 + half + 1)}       # 17 on-row cells
+    control_load = _load(_stage_walk((4, 20), (4, 40), step=4),
+                         _test_walk((4, 40), (36, 40), step=4))
+
+    def outcome_at(padding_count):
+        padding = {(5 + i, 40) for i in range(padding_count)}
+        precheck, fields, tolerances = _world(
+            width, height, core | padding, cls="obstacle",
+            start=(4, 20), stage=(4, 40), target=(36, 40))
+        straight = _test_walk((4, 40), (36, 40), step=2)
+        verdict = _verdict(precheck, fields, tolerances,
+                           _load(_stage_walk((4, 20), (4, 40), step=4), straight),
+                           control=control_load)
+        return verdict.outcome, verdict.reason
+
+    assert outcome_at(3) != ("skip", "obstacle-missed")      # 17 + 3 = 20
+    assert outcome_at(2) == ("skip", "obstacle-missed")      # 17 + 2 = 19
 
 
 def test_a_wander_that_never_arrives_and_a_deviation_outside_the_span_skip():

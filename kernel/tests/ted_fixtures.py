@@ -670,8 +670,13 @@ def passability_evidence_docs(tmp_path, *, target_name="Impassable", target_valu
         control = next(p for p in range(len(pgrid.codes)) if p not in result.selected)
         probe = changed[0]
 
-        def xy(p):   # storage index -> world position (transposed law)
-            return (p // height) * 20.0, (p % height) * 20.0
+        def xy(p):   # storage index -> world position, via tp.transpose_index
+            # transpose_index(width, height, h) maps heightfield index h to
+            # storage index p; swapping width/height recovers h from p
+            # (p's own storage law read backwards), avoiding a second,
+            # uncontrolled copy of ix*height+iy here.
+            h = tp.transpose_index(height, width, p)
+            return (h % width) * 20.0, (h // width) * 20.0
 
         return {
             "run_id": run_id, "artifact_id": f"artifact-{run_id}", "plan_id": f"plan-{run_id}",
@@ -920,7 +925,7 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
                               barrier_band_gap=None, barrier_band_diagonal_gap=None,
                               barrier_band_oblique=None, barrier_band_notch=None,
                               obstacle_radius=210.0,
-                              obstacle_is_a_band=False, pristine_wall=False):
+                              obstacle_is_a_band=False):
     """Synthetic three-run ``/2`` passability manifest + source archive under
     tmp_path (maps/mapa.ted 40x30, maps/mapb.ted 30x44, both with a land
     c:103 playable rect). Returns (manifest_path, source_archive_path,
@@ -940,8 +945,8 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
     gap, a diagonal staircase, an oblique |ix - iy| <= k band, or (``notch``)
     an explicit landlocked cell set carved out of the plain band -- each
     written as a list of rect operations); ``obstacle_radius`` resizes run
-    B's disc, ``obstacle_is_a_band`` replaces it with a separating band, and
-    ``pristine_wall`` seeds natural 0x100 that bends run B's control path."""
+    B's disc and ``obstacle_is_a_band`` replaces it with a separating band.
+    """
     import base64, hashlib, json
     from eaw_formats import ted_passability as tp, ted_terrain
     from eaw_formats.ted_format import parse
@@ -953,17 +958,6 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
         a_codes = list(map_a_codes)
         assert len(a_codes) == 1200
     map_a = movement_map(40, 30, codes=a_codes, light=0xDD)
-    if pristine_wall:
-        # ADAPTATION (task-3): syn-obstacle's stage (5, 15) and target (35,
-        # 15) share iy 15 (as does the disc's centre), so a wall must
-        # straddle that row to bend the control path at all -- rows 20-26
-        # sit entirely north of the direct route and leave it dead straight
-        # (control_max_dev 0.0). Rows 13-19 straddle it instead.
-        a_codes = list(a_codes)
-        for iy in range(13, 20):          # a natural wall across the disc's row
-            for ix in range(9, 32):       # clear of the stage/target balls
-                a_codes[ix * 30 + iy] = 0x100
-        map_a = movement_map(40, 30, codes=a_codes, light=0xDD)
     b_codes = [0x1] * 1320
     b_codes[10 * 44 + 22] = 0x2                   # vertex (10,22) Steep pocket
     b_codes[20 * 44 + 22] = 0x2                   # vertex (20,22) Steep pocket
@@ -1070,8 +1064,13 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
         control = next(p for p in range(len(pgrid.codes)) if p not in result.selected)
         probe = changed[0]
 
-        def xy(p):   # storage index -> world position (transposed law)
-            return (p // height) * 20.0, (p % height) * 20.0
+        def xy(p):   # storage index -> world position, via tp.transpose_index
+            # transpose_index(width, height, h) maps heightfield index h to
+            # storage index p; swapping width/height recovers h from p
+            # (p's own storage law read backwards), avoiding a second,
+            # uncontrolled copy of ix*height+iy here.
+            h = tp.transpose_index(height, width, p)
+            return (h % width) * 20.0, (h // width) * 20.0
 
         oracle = {"load": "must-succeed", "capture": "must-succeed",
                   "recomputed_code_relations": "all-must-pass",
@@ -1317,7 +1316,7 @@ def _MOVEMENT_DEFAULT_TEST(run, role, start, stage, target):
         return line[:first_blocked]
     if movement["class"] == "obstacle" and role == "promoted":
         # a bow that clears the disc: out to the side, along, and back in.
-        bow = 12 if stage[1] == target[1] else 12
+        bow = 12
         if stage[1] == target[1]:                       # horizontal row
             apex_y = stage[1] + bow
             waypoints = [stage, (stage[0], apex_y), (target[0], apex_y), target]

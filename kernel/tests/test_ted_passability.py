@@ -1,3 +1,4 @@
+import hashlib
 import struct
 
 import pytest
@@ -176,6 +177,19 @@ def test_kernel_replace_touches_only_from_matches_and_counts_already_target():
     assert [o.cells_changed for o in result.operations] == [3, 1]
 
 
+def test_kernel_replace_region_matches_but_no_vertex_holds_from():
+    # every vertex is Clear; a replace with from=Steep selects the region
+    # geometrically but the from-filter drops every candidate -> 0 selected.
+    _t, hgrid, pgrid = _grids(fx.passability_map([1, 1, 1, 1]))
+    doc = {"operations": [
+        {"op": "replace", "code": 256, "from": 2, "region": _circle(10, 10, 100)}]}
+    result = tp.apply_operations(hgrid, pgrid, tp.validate_plan(doc))
+    assert result.cells_selected == 0 and result.cells_changed == 0
+    assert result.new_codes == pgrid.codes
+    assert result.codes_written == ()
+    assert result.operations[0].cells_selected == 0
+
+
 def test_kernel_last_write_wins_and_codes_written_omits_unchanged():
     _t, hgrid, pgrid = _grids(fx.passability_map([1, 1, 1, 1]))
     a = {"op": "paint", "code": "Water", "region": _circle(0, 0, 1)}
@@ -231,7 +245,6 @@ def test_survival_check_passes_counts_light_and_reports_digest():
     resaved = fx.passability_map([1, 256, 1, 1], cells=cells)
     summary = tp.passability_survival_check(staged, resaved)
     assert summary.light_changed == 4
-    import hashlib
     assert summary.resaved_passability_sha256 == hashlib.sha256(
         tp.payload_bytes(tp.PassabilityGrid(2, 2, (1, 256, 1, 1)))).hexdigest()
 
@@ -242,12 +255,59 @@ def test_survival_check_passes_counts_light_and_reports_digest():
     (fx.passability_map([1, 1, 1, 1]), "editor changed 1 passability codes; the passability write did not survive"),
     (fx.passability_map(extra_terrain=b""), "passability chunk"),
     (fx.passability_map(extra_terrain=fx.passability_chunk([1, 1, 1])), "expected 16"),
+    # duplicated c:10A: the reader's structure-ambiguous refusal propagates
+    # through the editor-gate under its own error class (P45).
+    (fx.passability_map(extra_terrain=fx.passability_chunk([1, 1, 1, 1]) * 2),
+     "passability chunk (c:1/c:10A)"),
 ])
 def test_survival_check_refusals(resaved, message):
     staged = _staged(fx.passability_map([1, 1, 1, 1]), [1, 256, 1, 1])
     with pytest.raises(PopulateRefusal) as info:
         tp.passability_survival_check(staged, resaved)
     assert info.value.error_class == "editor-gate" and message in str(info.value)
+
+
+def test_registry_gate_dimension_mismatch():
+    raw = fx.passability_map([1, 1, 1, 1])                       # 2x2
+    staged = fx.passability_map([1, 1, 1, 1, 1, 1], width=3, height=2)
+    with pytest.raises(PopulateRefusal) as info:
+        tp.registry_gate(raw, staged)
+    assert info.value.error_class == "registry-gate"
+    assert "staged heightfield dimensions changed" in str(info.value)
+
+
+def test_survival_check_dimension_mismatch():
+    staged = _staged(fx.passability_map([1, 1, 1, 1]), [1, 256, 1, 1])   # 2x2
+    resaved = fx.passability_map([1] * 6, width=3, height=2)
+    with pytest.raises(PopulateRefusal) as info:
+        tp.passability_survival_check(staged, resaved)
+    assert info.value.error_class == "editor-gate"
+    assert "editor changed heightfield dimensions" in str(info.value)
+
+
+def test_survival_check_precedence_on_a_multi_violation_row():
+    # staged: heights (0,1,2,3), layers all 0, codes (1, 256, 1, 1).
+    staged = _staged(fx.passability_map([1, 1, 1, 1]), [1, 256, 1, 1])
+    # heights, layers AND passability codes all differ from staged at once:
+    # height precedence must win (checked first).
+    resaved_all_differ = fx.passability_map(
+        [1, 1, 1, 1],
+        cells=[(0xFE << 24) | 99, (0xFE << 24) | (7 << 16) | 1,
+               (0xFE << 24) | 2, (0xFE << 24) | 3])
+    with pytest.raises(PopulateRefusal) as info:
+        tp.passability_survival_check(staged, resaved_all_differ)
+    assert info.value.error_class == "editor-gate"
+    assert "editor changed height samples" in str(info.value)
+    # heights now match staged exactly, but layers AND codes still both
+    # differ: layer precedence must win over the passability check.
+    resaved_layer_and_codes_differ = fx.passability_map(
+        [1, 1, 1, 1],
+        cells=[(0xFE << 24) | 0, (0xFE << 24) | (7 << 16) | 1,
+               (0xFE << 24) | 2, (0xFE << 24) | 3])
+    with pytest.raises(PopulateRefusal) as info:
+        tp.passability_survival_check(staged, resaved_layer_and_codes_differ)
+    assert info.value.error_class == "editor-gate"
+    assert "texture-layer indices" in str(info.value)
 
 
 def test_passability_flag_ships_true_with_coupling_assertion():

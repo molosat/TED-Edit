@@ -7,6 +7,7 @@ import pytest
 from eaw_formats import ted_passability as tp
 from eaw_formats import ted_passability_evidence as pe
 from eaw_formats.ted_sculpt_evidence import EvidenceError
+import ted_fixtures as fx
 from ted_fixtures import passability_evidence_docs
 from ted_fixtures import passability_movement_docs
 
@@ -61,6 +62,14 @@ def test_parse_manifest_round_trips_the_fixture(tmp_path):
     (lambda d: d["runs"][1]["expected_operations"][0]["from"].__setitem__("value", 288), "invalid-run"),
     (lambda d: d["runs"][0]["expected_operations"][0].pop("from"), "invalid-schema"),
     (lambda d: d["coverage_contract"].__setitem__("multi_code", False), "invalid-coverage-contract"),
+    (lambda d: d["runs"][0]["t2"]["probes"][0].__setitem__("x", "bad"), "invalid-probe"),
+    (lambda d: d["runs"][0]["t2"]["probes"][0].__setitem__("x", 5), "invalid-probe"),
+    # run[0] is 4x4 (world 0..60 by 20): x=80 -> ix=4 is outside the grid
+    (lambda d: d["runs"][0]["t2"]["probes"][0].__setitem__("x", 80.0), "invalid-probe"),
+    (lambda d: d["runs"][0]["t2"]["capture_procedure"].__setitem__("kind", "bogus-capture/1"),
+     "invalid-capture-procedure"),
+    (lambda d: d["runs"].__setitem__(1, {**d["runs"][1], "run_id": d["runs"][0]["run_id"]}),
+     "invalid-run"),
 ])
 def test_parse_manifest_refusals(tmp_path, mutate, error_class):
     _m, _p, _q, doc = _inputs(tmp_path)
@@ -68,6 +77,74 @@ def test_parse_manifest_refusals(tmp_path, mutate, error_class):
     with pytest.raises(EvidenceError) as info:
         pe.parse_manifest(doc)
     assert info.value.error_class == error_class
+
+
+def test_parse_manifest_refuses_a_duplicate_run_id_by_message(tmp_path):
+    # invalid-run is shared by several branches; pin the duplicate-run_id one.
+    _m, _p, _q, doc = _inputs(tmp_path)
+    doc["runs"][1] = {**doc["runs"][1], "run_id": doc["runs"][0]["run_id"]}
+    with pytest.raises(EvidenceError) as info:
+        pe.parse_manifest(doc)
+    assert info.value.error_class == "invalid-run"
+    assert "run_id values must be distinct" in str(info.value)
+
+
+def test_parse_manifest_admits_legacy_code_on_a_probe(tmp_path):
+    # KNOWN_CODES (used by _expected_code) excludes the legacy code 0x4, but
+    # _probe_code admits the whole PRESERVED_CODES set, legacy included: a
+    # probe's expected_pristine_code of 4 must parse, not refuse.
+    _m, _p, _q, doc = _inputs(tmp_path)
+    doc["runs"][0]["t2"]["probes"][0]["expected_pristine_code"] = 4
+    manifest = pe.parse_manifest(doc)
+    assert manifest.runs[0].t2.probes[0].expected_pristine_code == 4
+
+
+def test_compute_run_error_classes(tmp_path):
+    manifest, pristine, plans, _doc = _inputs(tmp_path)
+    run = manifest.runs[0]
+    pristine_bytes = pristine[run.pristine_sha256]
+    plan_bytes = plans[run.plan_sha256]
+
+    with pytest.raises(EvidenceError) as info:
+        pe._compute_run(run, bytes(len(pristine_bytes)), plan_bytes)
+    assert info.value.error_class == "pristine-hash-mismatch"
+
+    with pytest.raises(EvidenceError) as info:
+        pe._compute_run(
+            pe.Run(**{**run.__dict__, "source_byte_length": run.source_byte_length + 1}),
+            pristine_bytes, plan_bytes)
+    assert info.value.error_class == "source-length-mismatch"
+
+    with pytest.raises(EvidenceError) as info:
+        pe._compute_run(run, pristine_bytes, b"{}")
+    assert info.value.error_class == "plan-hash-mismatch"
+
+    with pytest.raises(EvidenceError) as info:
+        pe._compute_run(
+            pe.Run(**{**run.__dict__, "width": run.width + 1}),
+            pristine_bytes, plan_bytes)
+    assert info.value.error_class == "grid-dimensions-mismatch"
+
+    broken = fx.passability_map(width=run.width, height=run.height, extra_terrain=b"")
+    broken_run = pe.Run(**{
+        **run.__dict__,
+        "pristine_sha256": hashlib.sha256(broken).hexdigest(),
+        "source_byte_length": len(broken)})
+    with pytest.raises(EvidenceError) as info:
+        pe._compute_run(broken_run, broken, plan_bytes)
+    assert info.value.error_class == "passability-grid-unreadable"
+
+    # decode_plan_bytes already requires generic UTF-8 JSON, so a plan that
+    # fails only the passability grammar (validate_plan) is what actually
+    # exercises this except clause rather than the earlier decode step.
+    bad_plan_bytes = b'{"operations": []}'
+    bad_plan_run = pe.Run(**{
+        **run.__dict__,
+        "plan_json_base64": base64.b64encode(bad_plan_bytes).decode("ascii"),
+        "plan_sha256": hashlib.sha256(bad_plan_bytes).hexdigest()})
+    with pytest.raises(EvidenceError) as info:
+        pe._compute_run(bad_plan_run, pristine_bytes, bad_plan_bytes)
+    assert info.value.error_class == "passability-recompute-failed"
 
 
 def test_recompute_coverage_all_true(tmp_path):

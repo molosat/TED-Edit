@@ -266,8 +266,11 @@ def registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
         raise PopulateRefusal("registry-gate", "staged heightfield dimensions changed")
     if original_grid.cells_u32 != staged_grid.cells_u32:
         raise PopulateRefusal("registry-gate", "staged heightfield chunk changed")
-    if len(original_pass.codes) != len(staged_pass.codes):
-        raise PopulateRefusal("registry-gate", "staged passability length changed")
+    # No length check here: read_passability_grid already refused unless
+    # each grid's payload was exactly width*height*4 bytes, and the dims
+    # check above already forces original_grid and staged_grid to share
+    # width/height, so len(original_pass.codes) == len(staged_pass.codes)
+    # is a structural invariant, not something this gate can observe fail.
     if any(code not in PRESERVED_CODES for code in staged_pass.codes):
         raise PopulateRefusal(
             "registry-gate", "staged passability code outside the preserved set")
