@@ -13,19 +13,20 @@ import hashlib
 import heapq
 import math
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Sequence
 
 from eaw_formats import ted_passability, ted_populate, ted_terrain, ted_views
 from eaw_formats.ted_format import TedParseError, parse
-from eaw_formats.ted_populate import PopulateRefusal
+from eaw_formats.ted_populate import PlanError, PopulateRefusal
 from eaw_formats.ted_sculpt_evidence import (
     evidence_error, expect_exact_keys, expect_integer, expect_nonempty_list,
     expect_object, expect_sha256, expect_string)
 from eaw_formats.ted_terrain import TerrainRefusal
 
 CAPTURES_SCHEMA = "ted-passability-movement-captures/1"
-LEDGER_SCHEMA = "ted-passability-movement-ledger/1"
 LINE_RUN_MIN = 20
 SPEED_FLOOR = 25.0
 DEADLINE_SLACK_S = 15.0
@@ -49,6 +50,10 @@ MOVEMENT_KEYS = frozenset({
     "expected_approach_units", "expected_stage_units", "expected_detour_units",
     "tolerances", "deadline_s", "stage_deadline_s", "sample_interval_s",
     "squad_count"})
+MOVEMENT_KEYS_V3 = MOVEMENT_KEYS | {"subject"}       # scope-extension design 5.1
+_SUBJECT_KEYS = frozenset({"code"})
+_MODEL_KEYS = frozenset({"blocked", "passable"})
+MODEL_SCHEMA = "ted-passability-manifest/3"          # the only schema whose model is author-supplied
 CALIBRATION_KEYS = frozenset({
     "pristine_sha256", "half", "marks", "marks_artifact_sha256",
     "residual_tolerance_px", "hidden_margin_px", "screen", "nominal_fit"})
@@ -66,6 +71,9 @@ _CLEAR = 0x1
 _STEEP = 0x2
 _WATER = 0x20
 _INFANTRY_ONLY = 0x80
+# scope-extension design 5.1: the codes a /3 row may test; Steep is a probe,
+# Clear is not a barrier
+SUBJECT_CODES = frozenset({_WATER, _INFANTRY_ONLY, _IMPASSABLE})
 # Design section 4 (r13): the codes a locomotor cannot enter. Measured in the
 # 2026-09-07 dry run: ground infantry walks Clear and InfantryOnly and is
 # blocked by Steep (both pinned maps) and Impassable. The vehicle/Water Stage
@@ -73,6 +81,8 @@ _INFANTRY_ONLY = 0x80
 # below: Water blocks the squad (P-H3) and the walker (P-H4); the walker is
 # blocked by Impassable (P-H1), InfantryOnly (P-H2 natural pass, P-H2b
 # authored band) and Steep (P-H5). Sets unchanged by rA.
+# The oracle never reads these two directly: a manifest carries its own
+# Model (MODEL_V2 for /2), and code_model() serves check_model_drift alone.
 # Legacy 0x4 is neither: the movement MODEL treats it as passable (as r1-r12
 # did), but it is not in the MEASURED passable set below, so a pristine 0x4
 # vertex beside a stop still confounds (movement-barrier-confound / rule 1c).
@@ -104,6 +114,123 @@ def passable_codes(locomotor: str) -> frozenset[int]:
         raise evidence_error("invalid-run", "movement.unit.locomotor",
                              f"must be one of {sorted(PASSABLE_BY_LOCOMOTOR)}")
     return PASSABLE_BY_LOCOMOTOR[locomotor]
+
+
+@dataclass(frozen=True)
+class Model:
+    """The movement model a manifest was authored against (scope-extension
+    design 5.1 / 5.2): per locomotor, the codes it cannot enter and the codes
+    it was MEASURED to cross. Read-only mappings. The code's live statement
+    is BLOCKED_BY_LOCOMOTOR / PASSABLE_BY_LOCOMOTOR (code_model()); a /2
+    document is pinned to MODEL_V2; a /3 document carries its own."""
+    blocked: Mapping[str, frozenset[int]]
+    passable: Mapping[str, frozenset[int]]
+
+    @property
+    def locomotors(self) -> frozenset[str]:
+        return frozenset(self.blocked)
+
+    def as_names(self) -> dict:
+        """The model by code NAME, each list sorted by code value: the report
+        header form (design 5.3)."""
+        def names(codes):
+            return [ted_passability.KNOWN_CODES[c] for c in sorted(codes)]
+        return {"blocked": {loc: names(self.blocked[loc]) for loc in sorted(self.blocked)},
+                "passable": {loc: names(self.passable[loc]) for loc in sorted(self.passable)}}
+
+
+def _frozen_model(blocked: dict, passable: dict) -> Model:
+    return Model(blocked=MappingProxyType({k: frozenset(v) for k, v in blocked.items()}),
+                 passable=MappingProxyType({k: frozenset(v) for k, v in passable.items()}))
+
+
+# FROZEN LITERAL (scope-extension design 5.1): the r15 sets as they stood when
+# the /2 schema was pinned (2026-09-07). Every /2 document parses to THIS
+# model, so an amendment of BLOCKED_BY_LOCOMOTOR / PASSABLE_BY_LOCOMOTOR can
+# never change how the pinned 2026-09-07 manifest parses or what its report
+# reproduces. Hex values on purpose -- not references to the names above.
+MODEL_V2 = _frozen_model(
+    {"ground-infantry": {0x2, 0x20, 0x100},
+     "ground-vehicle": {0x2, 0x20, 0x80, 0x100}},
+    {"ground-infantry": {0x1, 0x80},
+     "ground-vehicle": {0x1}})
+
+
+def code_model() -> Model:
+    """The code's CURRENT model (the two module constants) as a Model. Read
+    by check_model_drift alone; the oracle never reads it."""
+    return _frozen_model(BLOCKED_BY_LOCOMOTOR, PASSABLE_BY_LOCOMOTOR)
+
+
+def _code_list(value: object, where: str) -> frozenset[int]:
+    if not isinstance(value, list) or not value:
+        raise evidence_error("invalid-model", where,
+                             "must be a non-empty array of passability codes")
+    codes = []
+    for i, ref in enumerate(value):
+        try:
+            codes.append(ted_passability.resolve_code(ref, f"{where}[{i}]"))
+        except PlanError as exc:
+            raise evidence_error("invalid-model", f"{where}[{i}]", str(exc)) from exc
+    if len(set(codes)) != len(codes):
+        raise evidence_error("invalid-model", where, "codes must be distinct")
+    return frozenset(codes)
+
+
+def parse_model(value: object, where: str) -> Model:
+    """The root `model` object of a /3 manifest (design 5.1): `blocked` and
+    `passable` over the same locomotors, every code through resolve_code."""
+    doc = expect_object(value, where)
+    expect_exact_keys(doc, _MODEL_KEYS, where)
+    blocked_doc = expect_object(doc["blocked"], f"{where}.blocked")
+    passable_doc = expect_object(doc["passable"], f"{where}.passable")
+    if set(blocked_doc) != set(passable_doc):
+        raise evidence_error("invalid-model", where,
+                             "blocked and passable must name the same locomotors")
+    if not blocked_doc:
+        raise evidence_error("invalid-model", where, "must name at least one locomotor")
+    unknown = sorted(set(blocked_doc) - LOCOMOTORS)
+    if unknown:
+        raise evidence_error("invalid-model", where,
+                             f"unknown locomotors {unknown}; must be among {sorted(LOCOMOTORS)}")
+    blocked = {loc: _code_list(blocked_doc[loc], f"{where}.blocked.{loc}") for loc in blocked_doc}
+    passable = {loc: _code_list(passable_doc[loc], f"{where}.passable.{loc}") for loc in passable_doc}
+    for loc in blocked:
+        both = blocked[loc] & passable[loc]
+        if both:
+            raise evidence_error(
+                "invalid-model", f"{where}.{loc}",
+                f"codes {[ted_passability.KNOWN_CODES[c] for c in sorted(both)]} are both "
+                "blocked and passable")
+    return _frozen_model(blocked, passable)
+
+
+def check_model_drift(manifest) -> None:
+    """Design 5.2 `model-drift`: a /3 document must be authored against the
+    model the code currently states. Called under --verify-only ONLY (never
+    under --movement, whose report must stay a pure function of its pinned
+    inputs). A /2 document carries MODEL_V2, not an author's model, so there
+    is nothing to check and it returns at once."""
+    if manifest.schema != MODEL_SCHEMA:
+        return
+    current = code_model()
+    for locomotor in sorted(manifest.model.locomotors):
+        for field in ("blocked", "passable"):
+            pinned = getattr(manifest.model, field)[locomotor]
+            live = getattr(current, field).get(locomotor)
+            if live is None:
+                raise evidence_error(
+                    "model-drift", f"manifest.model.{field}.{locomotor}",
+                    "the code no longer states a model for this locomotor; "
+                    "author the /3 manifest against the current model")
+            if pinned != live:
+                names = lambda codes: [ted_passability.KNOWN_CODES[c] for c in sorted(codes)]
+                raise evidence_error(
+                    "model-drift", f"manifest.model.{field}.{locomotor}",
+                    f"the manifest pins {names(pinned)} but the code states {names(live)}; "
+                    "author the /3 manifest against the current model")
+
+
 _UNIT = ted_terrain.CELL_WORLD_UNITS      # 20.0
 
 
@@ -168,6 +295,7 @@ class Movement:
     stage_deadline_s: int
     sample_interval_s: int
     squad_count: int
+    subject: int = _IMPASSABLE   # the code the row tests (design 5.1); 0x100 on every /2 row
 
 
 def envelope_vertices(calibration: Calibration) -> float:
@@ -279,12 +407,34 @@ def _expected_count(value: object, where: str, *, nullable: bool,
     return _run_int(value, where, minimum=minimum)
 
 
-def parse_movement(value: object, where: str, calibration: Calibration) -> Movement:
+def _subject(value: object, where: str) -> int:
+    doc = expect_object(value, where)
+    expect_exact_keys(doc, _SUBJECT_KEYS, where)
+    try:
+        code = ted_passability.resolve_code(doc["code"], f"{where}.code")
+    except PlanError as exc:
+        raise evidence_error("invalid-run", f"{where}.code", str(exc)) from exc
+    if code not in SUBJECT_CODES:
+        raise evidence_error(
+            "invalid-run", f"{where}.code",
+            f"{ted_passability.KNOWN_CODES[code]} is not a Stage B subject: must be one of "
+            "Water, InfantryOnly, Impassable (Steep is measured by probe, never authored; "
+            "Clear is not a barrier -- scope-extension design 5.1)")
+    return code
+
+
+def parse_movement(value: object, where: str, calibration: Calibration, *,
+                   schema: str) -> Movement:
     """Parse-time rules of design sections 4, 5 and 9. `calibration` is the
     entry for the run's pristine map: the margin rule reads its nominal fit,
-    which is why parse_manifest parses `calibrations` BEFORE `runs`."""
+    which is why parse_manifest parses `calibrations` BEFORE `runs`. `schema`
+    selects the key set: MOVEMENT_KEYS_V3 (with `subject`) for
+    ted-passability-manifest/3, MOVEMENT_KEYS otherwise; a /2 row's subject
+    is 0x100 (design 5.1)."""
     doc = expect_object(value, where)
-    expect_exact_keys(doc, MOVEMENT_KEYS, where)
+    v3 = schema == MODEL_SCHEMA
+    expect_exact_keys(doc, MOVEMENT_KEYS_V3 if v3 else MOVEMENT_KEYS, where)
+    subject = _subject(doc["subject"], f"{where}.subject") if v3 else _IMPASSABLE
     cls = expect_string(doc["class"], f"{where}.class")
     if cls not in CLASSES:
         raise evidence_error("invalid-run", f"{where}.class",
@@ -335,7 +485,7 @@ def parse_movement(value: object, where: str, calibration: Calibration) -> Movem
             doc["expected_detour_units"], f"{where}.expected_detour_units", minimum=1),
         tolerances=tolerances, deadline_s=deadlines["deadline_s"],
         stage_deadline_s=deadlines["stage_deadline_s"],
-        sample_interval_s=interval, squad_count=squad_count)
+        sample_interval_s=interval, squad_count=squad_count, subject=subject)
 
 
 def _nominal_fit(value: object, where: str) -> NominalFit:
@@ -730,7 +880,9 @@ def marks_artifact(pristine_bytes: bytes, calibration: Calibration) -> bytes:
 class MovementFields:
     """The six grid-sized arrays plus the grid shape. NEVER serialised: the
     verdict resolves every vertex through this object alone, with no bytes and
-    no second parse (design section 4)."""
+    no second parse (design section 4). `subject` is the code the row tests
+    (design 5.2); the verdict reads `authored`, which the precheck built from
+    it."""
     width: int
     height: int
     promoted_codes: tuple[int, ...]
@@ -741,6 +893,7 @@ class MovementFields:
     authored: frozenset[int]
     blocked: frozenset[int]
     passable: frozenset[int]
+    subject: int = _IMPASSABLE
 
 
 @dataclass(frozen=True)
@@ -829,9 +982,9 @@ def chord_sag(radius_world: float | None, max_sample_step: float) -> float:
     return r - math.sqrt(r * r - half_chord * half_chord)
 
 
-def _impassable_regions(run):
-    """The plan's operation regions that write Impassable, decoded from the
-    run's own pinned plan bytes."""
+def _subject_regions(run, subject: int):
+    """The plan's operation regions that write the row's SUBJECT, decoded from
+    the run's own pinned plan bytes (design 5.2)."""
     import json as _json
     from eaw_formats.ted_sculpt_evidence import decode_plan_bytes, reject_plan_constant
     where = f"run[{run.run_id!r}].plan_json_base64"
@@ -842,14 +995,18 @@ def _impassable_regions(run):
     except Exception as exc:                       # PlanError, JSONDecodeError, ...
         raise evidence_error("movement-class-mismatch", where,
                              f"could not decode the pinned plan: {exc}") from exc
-    return tuple(op.region for op in plan.operations if op.code == _IMPASSABLE)
+    return tuple(op.region for op in plan.operations if op.code == subject)
 
 
 def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
-                      changed, calibration: Calibration):
+                      changed, calibration: Calibration, *, model: Model):
     """Design section 4, in the spec's own order. `staged_bytes` is the T2
     precheck's own recomputed plane (never a promoted artifact) and `changed`
-    its changed set. Returns (MovementPrecheck, MovementFields)."""
+    its changed set. `model` is the DOCUMENT's model (Manifest.model): every
+    blocked / passable read below comes from it, never from the module
+    constants, so precheck and verdict run under one model and a pinned
+    report survives a later amendment (design 5.2). Returns (MovementPrecheck,
+    MovementFields)."""
     movement = run.movement
     where = f"run[{run.run_id!r}].movement"
     if movement is None:
@@ -858,8 +1015,13 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     tolerances = movement.tolerances
     ceiling = envelope_ceiling(calibration)
     envelope = envelope_vertices(calibration)
-    blocked = blocked_codes(movement.unit.locomotor)
-    passable = passable_codes(movement.unit.locomotor)
+    locomotor = movement.unit.locomotor
+    if locomotor not in model.blocked:
+        raise evidence_error("invalid-model", where,
+                             f"the document model names no entry for locomotor {locomotor!r}")
+    blocked = model.blocked[locomotor]
+    passable = model.passable[locomotor]
+    subject = movement.subject
 
     playable = read_playable_rect(pristine_bytes, f"{where}.pristine")
     staged_playable = read_playable_rect(staged_bytes, f"{where}.staged")
@@ -877,7 +1039,7 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
                              "plane length does not match the run's grid")
 
     changed = frozenset(changed)
-    authored = frozenset(p for p in changed if promoted_codes[p] == _IMPASSABLE)
+    authored = frozenset(p for p in changed if promoted_codes[p] == subject)
     components = label_components(promoted_codes, width, height, blocked=blocked)
     core = core_depth(authored, width, height)
     clear = clearance(promoted_codes, width, height, blocked=blocked)
@@ -886,7 +1048,7 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
                             pristine_codes=tuple(pristine_codes),
                             components=components, core_depth=core,
                             clearance=clear, authored=authored, blocked=blocked,
-                            passable=passable)
+                            passable=passable, subject=subject)
 
     # --- points -----------------------------------------------------------
     vertices = {}
@@ -919,13 +1081,13 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     if movement.cls == "obstacle":
         from eaw_formats.ted_format import parse as _parse
         hgrid = ted_terrain.read_height_grid(_parse(pristine_bytes))
-        regions = _impassable_regions(run)
+        regions = _subject_regions(run, subject)
         samples = set()
         for region in regions:
             samples |= region_samples(hgrid, region)
         region_indices = frozenset(
             ted_passability.transpose_index(width, height, h) for h in samples)
-        pockets = [p for p in region_indices if promoted_codes[p] != _IMPASSABLE]
+        pockets = [p for p in region_indices if promoted_codes[p] != subject]
         pocket_vertices = len(pockets)
         pockets_reachable = sum(1 for p in pockets if components[p] == start_component)
 
@@ -988,7 +1150,7 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
                 f"plane (code 0x{pristine_codes[p]:X})")
     walk_pristine_codes = _code_histogram(pristine_codes, walk_indices)
     line_run, max_run, authored_line_run = walk_counts(promoted_codes, authored,
-                                                       walk_indices)
+                                                       walk_indices, subject=subject)
     core_run = None
     if movement.cls == "obstacle":
         core_run = _longest_run(core[p] >= tolerances.crossing_margin
@@ -999,10 +1161,11 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     approach_units = None
     if movement.cls == "barrier":
         first = next((i for i, p in enumerate(walk_indices)
-                      if promoted_codes[p] == _IMPASSABLE), None)
+                      if promoted_codes[p] == subject), None)
         if first is None or first == 0:
             raise evidence_error("movement-class-mismatch", where,
-                                 "a barrier walk must cross promoted 0x100 after the stage")
+                                 "a barrier walk must cross the promoted subject after "
+                                 "the stage")
         approach_units = round(straight - _distance(walk[first - 1], target))
 
     # --- pinned walk-count equalities (design section 4, Line walk bullet) --
@@ -1172,15 +1335,17 @@ def _longest_run(flags) -> int:
     return best
 
 
-def walk_counts(promoted_codes, authored, walk_indices) -> tuple[int, int, int]:
-    """The SUBJECT counts of design section 4 over a walk: `line_run` (walk
-    vertices whose promoted code is Impassable `0x100`), `max_run` (the longest
-    consecutive such run) and `authored_line_run` (walk vertices in the authored
-    set). Counts `0x100` and nothing else -- the locomotor's blocked set (Steep,
-    Water, InfantryOnly) never enters these (r13)."""
+def walk_counts(promoted_codes, authored, walk_indices, *,
+                subject: int) -> tuple[int, int, int]:
+    """The SUBJECT counts of design section 4 over a walk, generalised by the
+    scope extension (5.2): `line_run` (walk vertices whose promoted code is
+    `subject`), `max_run` (the longest consecutive such run) and
+    `authored_line_run` (walk vertices in the authored set). Counts the
+    subject and nothing else -- the locomotor's blocked set never enters
+    these."""
     walk_indices = list(walk_indices)
-    line_run = sum(1 for p in walk_indices if promoted_codes[p] == _IMPASSABLE)
-    max_run = _longest_run(promoted_codes[p] == _IMPASSABLE for p in walk_indices)
+    line_run = sum(1 for p in walk_indices if promoted_codes[p] == subject)
+    max_run = _longest_run(promoted_codes[p] == subject for p in walk_indices)
     authored_line_run = sum(1 for p in walk_indices if p in authored)
     return line_run, max_run, authored_line_run
 

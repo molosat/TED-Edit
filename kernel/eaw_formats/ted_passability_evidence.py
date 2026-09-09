@@ -18,12 +18,14 @@ from eaw_formats.ted_sculpt_evidence import (
     expect_object, expect_sha256, expect_string, lookup_bytes, parse_editor,
     parse_game, read_grid_bytes, reject_plan_constant)
 
-MANIFEST_SCHEMAS = ("ted-passability-manifest/1", "ted-passability-manifest/2")
+MANIFEST_SCHEMAS = ("ted-passability-manifest/1", "ted-passability-manifest/2",
+                    "ted-passability-manifest/3")
 MANIFEST_SCHEMA = MANIFEST_SCHEMAS[0]     # the shipped /1 name, unchanged
 LEDGER_SCHEMA = "ted-passability-evidence-ledger/1"
 _CAPTURE_KIND = "foreground-verified-postmessage-capture/1"
 _MOVEMENT_ORACLE = {MANIFEST_SCHEMAS[0]: "deferred-to-movement-spec",
-                    MANIFEST_SCHEMAS[1]: "minimap-track/1"}
+                    MANIFEST_SCHEMAS[1]: "minimap-track/1",
+                    MANIFEST_SCHEMAS[2]: "minimap-track/1"}
 COVERAGE_ORDER = (
     "paint_and_replace", "rect_and_circle", "name_and_value_addressing",
     "replace_unchanged_samples", "overlap_and_order", "multi_code",
@@ -34,6 +36,10 @@ _MANIFEST_KEYS = frozenset({
     "schema", "minimum_sample_count", "editor", "game",
     "source_archive_manifest_sha256", "coverage_contract", "runs"})
 _MANIFEST_KEYS_V2 = _MANIFEST_KEYS | {"calibrations"}
+_MANIFEST_KEYS_V3 = (_MANIFEST_KEYS_V2 - {"coverage_contract"}) | {"model"}
+_MANIFEST_KEYS_BY_SCHEMA = {MANIFEST_SCHEMAS[0]: _MANIFEST_KEYS,
+                            MANIFEST_SCHEMAS[1]: _MANIFEST_KEYS_V2,
+                            MANIFEST_SCHEMAS[2]: _MANIFEST_KEYS_V3}
 _RUN_KEYS = frozenset({
     "run_id", "artifact_id", "plan_id", "map_family", "provenance", "source_path",
     "source_byte_length", "pristine_sha256", "width", "height", "sample_count",
@@ -135,10 +141,12 @@ class Manifest:
     editor: Editor
     game: Game
     source_archive_manifest_sha256: str
-    coverage_contract: CoverageContract
+    coverage_contract: CoverageContract | None
     runs: tuple[Run, ...]
     calibrations: tuple[ted_movement_evidence.Calibration, ...] = ()
     movement_enabled: bool = False
+    # None on /1; MODEL_V2 on /2; the author's model on /3 (scope-extension design 5.1)
+    model: ted_movement_evidence.Model | None = None
 
 
 @dataclass(frozen=True)
@@ -268,10 +276,11 @@ def _parse_t2(value: object, where: str, width: int, height: int, schema: str) -
 
 
 def _parse_run(value: object, index: int, minimum_sample_count: int, schema: str,
-               calibration_by_sha: Mapping[str, ted_movement_evidence.Calibration]) -> Run:
+               calibration_by_sha: Mapping[str, ted_movement_evidence.Calibration],
+               model: ted_movement_evidence.Model | None) -> Run:
     where = f"runs[{index}]"
     doc = expect_object(value, where)
-    expect_exact_keys(doc, _RUN_KEYS_V2 if schema == MANIFEST_SCHEMAS[1] else _RUN_KEYS,
+    expect_exact_keys(doc, _RUN_KEYS_V2 if schema in MANIFEST_SCHEMAS[1:] else _RUN_KEYS,
                       where)
     width = expect_integer(doc["width"], f"{where}.width", minimum=2)
     height = expect_integer(doc["height"], f"{where}.height", minimum=2)
@@ -301,14 +310,25 @@ def _parse_run(value: object, index: int, minimum_sample_count: int, schema: str
     decode_plan_bytes(doc["plan_json_base64"], f"{where}.plan_json_base64")
     pristine_sha256 = expect_sha256(doc["pristine_sha256"], f"{where}.pristine_sha256")
     movement = None
-    if schema == MANIFEST_SCHEMAS[1]:
+    if schema in MANIFEST_SCHEMAS[1:]:
         calibration = calibration_by_sha.get(pristine_sha256)
         if calibration is None:
             raise evidence_error(
                 "calibration-missing", where,
                 f"no calibrations entry for pristine map {pristine_sha256}")
         movement = ted_movement_evidence.parse_movement(
-            doc["movement"], f"{where}.movement", calibration)
+            doc["movement"], f"{where}.movement", calibration, schema=schema)
+        locomotor = movement.unit.locomotor
+        if locomotor not in model.blocked:
+            raise evidence_error(
+                "invalid-model", "manifest.model",
+                f"names no entry for locomotor {locomotor!r} used by {where}")
+        if movement.subject not in model.blocked[locomotor]:
+            raise evidence_error(
+                "movement-subject-not-blocked", f"{where}.movement.subject",
+                f"{ted_passability.KNOWN_CODES[movement.subject]} is not in "
+                f"model.blocked[{locomotor!r}]; a row can only test a hypothesis its "
+                "model states (scope-extension design 5.1)")
     return Run(
         run_id=expect_string(doc["run_id"], f"{where}.run_id"),
         artifact_id=expect_string(doc["artifact_id"], f"{where}.artifact_id"),
@@ -340,14 +360,21 @@ def parse_manifest(doc: object) -> Manifest:
     if schema not in MANIFEST_SCHEMAS:
         raise evidence_error("invalid-schema", "manifest.schema",
                              f"must be one of {list(MANIFEST_SCHEMAS)}")
-    movement_enabled = schema == MANIFEST_SCHEMAS[1]
-    expect_exact_keys(root, _MANIFEST_KEYS_V2 if movement_enabled else _MANIFEST_KEYS,
-                      "manifest")
+    movement_enabled = schema in MANIFEST_SCHEMAS[1:]
+    expect_exact_keys(root, _MANIFEST_KEYS_BY_SCHEMA[schema], "manifest")
     minimum = expect_integer(root["minimum_sample_count"], "manifest.minimum_sample_count", minimum=4)
-    contract = expect_object(root["coverage_contract"], "manifest.coverage_contract")
-    expect_exact_keys(contract, _COVERAGE_KEYS, "manifest.coverage_contract")
-    values = tuple(expect_boolean_true(contract[key], f"manifest.coverage_contract.{key}")
-                   for key in COVERAGE_ORDER)
+    contract = None
+    if schema != MANIFEST_SCHEMAS[2]:
+        contract_doc = expect_object(root["coverage_contract"], "manifest.coverage_contract")
+        expect_exact_keys(contract_doc, _COVERAGE_KEYS, "manifest.coverage_contract")
+        contract = CoverageContract(tuple(
+            expect_boolean_true(contract_doc[key], f"manifest.coverage_contract.{key}")
+            for key in COVERAGE_ORDER))
+    model = None
+    if schema == MANIFEST_SCHEMAS[1]:
+        model = ted_movement_evidence.MODEL_V2
+    elif schema == MANIFEST_SCHEMAS[2]:
+        model = ted_movement_evidence.parse_model(root["model"], "manifest.model")
     calibrations: tuple[ted_movement_evidence.Calibration, ...] = ()
     calibration_by_sha: dict[str, ted_movement_evidence.Calibration] = {}
     if movement_enabled:
@@ -363,7 +390,7 @@ def parse_manifest(doc: object) -> Manifest:
             calibration_by_sha[parsed.pristine_sha256] = parsed
             entries.append(parsed)
         calibrations = tuple(entries)
-    runs = tuple(_parse_run(run, i, minimum, schema, calibration_by_sha)
+    runs = tuple(_parse_run(run, i, minimum, schema, calibration_by_sha, model)
                  for i, run in enumerate(expect_nonempty_list(root["runs"], "manifest.runs")))
     if len({run.run_id for run in runs}) != len(runs):
         raise evidence_error("invalid-run", "manifest.runs", "run_id values must be distinct")
@@ -374,13 +401,20 @@ def parse_manifest(doc: object) -> Manifest:
             raise evidence_error(
                 "calibration-missing", "manifest.calibrations",
                 f"entries for pristine maps no run uses: {extra}")
+    if schema == MANIFEST_SCHEMAS[2]:
+        named = {run.movement.unit.locomotor for run in runs}
+        if model.locomotors != named:
+            raise evidence_error(
+                "invalid-model", "manifest.model",
+                f"names locomotors {sorted(model.locomotors)} but the runs use "
+                f"{sorted(named)}; the two sets must be equal (design 5.1)")
     return Manifest(
         schema=schema, minimum_sample_count=minimum,
         editor=parse_editor(root["editor"]), game=parse_game(root["game"]),
         source_archive_manifest_sha256=expect_sha256(
             root["source_archive_manifest_sha256"], "manifest.source_archive_manifest_sha256"),
-        coverage_contract=CoverageContract(values), runs=runs,
-        calibrations=calibrations, movement_enabled=movement_enabled)
+        coverage_contract=contract, runs=runs,
+        calibrations=calibrations, movement_enabled=movement_enabled, model=model)
 
 
 def _compute_run(run: Run, pristine_bytes: bytes, plan_bytes: bytes) -> RunPredicates:
@@ -473,6 +507,11 @@ def recompute_coverage(manifest: Manifest, pristine_by_sha: Mapping[str, bytes],
 
 def coverage_passes(manifest: Manifest, pristine_by_sha: Mapping[str, bytes],
                     plan_by_sha: Mapping[str, bytes]) -> bool:
+    if manifest.coverage_contract is None:
+        # A /3 manifest declares no write-coverage contract (design 5.1);
+        # neither runner may evaluate coverage for it, so reaching here is a
+        # caller-side programming error, never a True.
+        raise ValueError("a ted-passability-manifest/3 document has no coverage contract")
     # Declared-contract check kept for parity with the sculpt and paint
     # siblings: parse_manifest already refuses any coverage_contract value
     # that is not True (invalid-coverage-contract), so on every Manifest

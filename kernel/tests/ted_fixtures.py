@@ -918,7 +918,17 @@ def _movement_marks_artifact(raw, marks, half):
     return tp.write_passability_grid(ted, pgrid, codes).to_bytes(use_cache=False)
 
 
+MOVEMENT_MODEL_V2_DOC = {
+    "blocked": {"ground-infantry": ["Steep", "Water", "Impassable"],
+                "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"]},
+    "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
+                 "ground-vehicle": ["Clear"]}}
+_MOVEMENT_SCHEMAS = ("ted-passability-manifest/2", "ted-passability-manifest/3")
+
+
 def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
+                              subjects=None, model=None, barrier_code="Impassable",
+                              obstacle_code="Impassable",
                               overrides=None, calibration_overrides=None,
                               drop_calibrations=False, map_a_codes=None,
                               barrier_band_rows=range(15, 20),
@@ -938,6 +948,14 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
     after it is built; ``calibration_overrides`` is a {pristine_sha256_index:
     {...}} patch keyed by 0 (map A) or 1 (map B); ``drop_calibrations`` removes
     the top-level array from a ".../2" document.
+
+    ``schema`` ".../3" emits the Stage B document: each run's movement gains
+    `subject` (`subjects` = {run_id: code name}, default every run
+    "Impassable"), the root gains `model` (`model` = a names document, default
+    MOVEMENT_MODEL_V2_DOC) and DROPS coverage_contract. `barrier_code` is the
+    code NAME run A's band operation writes; `obstacle_code` the code both
+    obstacle discs write (run B by VALUE, run C by NAME, preserving the
+    name/value addressing shape).
 
     The remaining keywords reshape the synthetic geometry for the precheck
     refusal tests: ``map_a_codes`` replaces map A's pristine plane;
@@ -995,6 +1013,11 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
                                          "radius": 210.0},
              "code": "Impassable", "from": "Clear"}]},
     }
+    movement_schema = schema in _MOVEMENT_SCHEMAS
+    v3 = schema == "ted-passability-manifest/3"
+    subjects = {"syn-barrier": "Impassable", "syn-obstacle": "Impassable",
+                "syn-nonsquare-obstacle": "Impassable", **(subjects or {})}
+    model = MOVEMENT_MODEL_V2_DOC if model is None else model
     if barrier_band_gap is not None or barrier_band_diagonal_gap is not None \
             or barrier_band_oblique is not None or barrier_band_notch is not None:
         cells = _barrier_band_cells(barrier_band_rows, barrier_band_gap,
@@ -1015,6 +1038,11 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
              "code": 256, "from": 1}]
     elif obstacle_radius != 210.0:
         plans["syn-obstacle"]["operations"][0]["region"]["radius"] = obstacle_radius
+
+    for op in plans["syn-barrier"]["operations"][1:]:
+        op["code"] = barrier_code                                   # by NAME
+    plans["syn-obstacle"]["operations"][0]["code"] = tp.resolve_code(obstacle_code, "obstacle_code")   # by VALUE
+    plans["syn-nonsquare-obstacle"]["operations"][0]["code"] = obstacle_code                          # by NAME
 
     movements = {
         "syn-barrier": {
@@ -1044,6 +1072,8 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
     }
     for run_id, movement in movements.items():
         movement.update(_MOVEMENT_GEOMETRY[run_id])
+        if v3:
+            movement["subject"] = {"code": subjects[run_id]}
         if overrides and run_id in overrides:
             movement.update(overrides[run_id])
             movement = {k: v for k, v in movement.items() if v is not _DROP}
@@ -1074,7 +1104,7 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
 
         oracle = {"load": "must-succeed", "capture": "must-succeed",
                   "recomputed_code_relations": "all-must-pass",
-                  "movement_oracle": ("minimap-track/1" if schema.endswith("/2")
+                  "movement_oracle": ("minimap-track/1" if movement_schema
                                       else "deferred-to-movement-spec")}
         doc = {
             "run_id": run_id, "artifact_id": f"artifact-{run_id}",
@@ -1107,7 +1137,7 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
                        "steps": ["load", "capture"]},
                    "oracle": oracle},
         }
-        if schema.endswith("/2"):
+        if movement_schema:
             doc["movement"] = movements[run_id]
         return doc
 
@@ -1143,7 +1173,10 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
             "heightfield_preserved")},
         "runs": rows,
     }
-    if schema.endswith("/2") and not drop_calibrations:
+    if v3:
+        del manifest_doc["coverage_contract"]
+        manifest_doc["model"] = model
+    if movement_schema and not drop_calibrations:
         calibrations = []
         for index, (raw, marks, fit) in enumerate((
                 (map_a, _MAP_A_MARKS, _MAP_A_FIT), (map_b, _MAP_B_MARKS, _MAP_B_FIT))):

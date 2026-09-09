@@ -34,7 +34,6 @@ def _refuses(tmp_path, error_class, **kw):
 
 def test_module_constants_are_the_pinned_values():
     assert me.CAPTURES_SCHEMA == "ted-passability-movement-captures/1"
-    assert me.LEDGER_SCHEMA == "ted-passability-movement-ledger/1"
     assert me.LINE_RUN_MIN == 20
     assert me.SPEED_FLOOR == 25.0
     assert me.DEADLINE_SLACK_S == 15.0
@@ -50,11 +49,16 @@ def test_module_constants_are_the_pinned_values():
     assert me.OBSTACLE_ONLY_TOLERANCES == frozenset({
         "core_witnesses_min", "detour_min", "detour_max_control",
         "crossing_run", "locality_slack"})
+    assert me.SUBJECT_CODES == frozenset({0x20, 0x80, 0x100})
+    assert me.MOVEMENT_KEYS_V3 == me.MOVEMENT_KEYS | {"subject"}
+    assert me.MODEL_SCHEMA == "ted-passability-manifest/3"
+    assert not hasattr(me, "LEDGER_SCHEMA")
 
 
 def test_manifest_schemas_and_both_schemas_parse(tmp_path):
     assert pe.MANIFEST_SCHEMAS == ("ted-passability-manifest/1",
-                                   "ted-passability-manifest/2")
+                                   "ted-passability-manifest/2",
+                                   "ted-passability-manifest/3")
     assert pe.MANIFEST_SCHEMA == "ted-passability-manifest/1"
     two, _doc = _manifest(tmp_path)
     assert two.schema == "ted-passability-manifest/2"
@@ -90,6 +94,7 @@ def test_v1_forbids_calibrations_and_movement(tmp_path):
 @pytest.mark.parametrize("schema, sentinel", [
     ("ted-passability-manifest/1", "minimap-track/1"),
     ("ted-passability-manifest/2", "deferred-to-movement-spec"),
+    ("ted-passability-manifest/3", "deferred-to-movement-spec"),
 ])
 def test_oracle_sentinel_cross_refusal(tmp_path, schema, sentinel):
     _mp, _a, _m, doc = passability_movement_docs(tmp_path, schema=schema)
@@ -393,6 +398,110 @@ def test_blocked_and_passable_codes_refuse_an_unknown_locomotor():
     assert me.passable_codes("ground-vehicle") == frozenset({0x1})
 
 
+def test_model_v2_is_a_frozen_literal_of_the_r15_sets(monkeypatch):
+    # the design notes: a /2 document is pinned to THIS model, so amending the live
+    # constants must not move it.
+    assert me.MODEL_V2.blocked["ground-infantry"] == frozenset({0x2, 0x20, 0x100})
+    assert me.MODEL_V2.blocked["ground-vehicle"] == frozenset({0x2, 0x20, 0x80, 0x100})
+    assert me.MODEL_V2.passable["ground-infantry"] == frozenset({0x1, 0x80})
+    assert me.MODEL_V2.passable["ground-vehicle"] == frozenset({0x1})
+    assert me.MODEL_V2.locomotors == frozenset({"ground-infantry", "ground-vehicle"})
+    monkeypatch.setitem(me.BLOCKED_BY_LOCOMOTOR, "ground-infantry", frozenset({0x100}))
+    monkeypatch.setitem(me.PASSABLE_BY_LOCOMOTOR, "ground-infantry", frozenset({0x1, 0x2, 0x20, 0x80}))
+    assert me.MODEL_V2.blocked["ground-infantry"] == frozenset({0x2, 0x20, 0x100})
+    assert me.code_model().blocked["ground-infantry"] == frozenset({0x100})
+    with pytest.raises(TypeError):
+        me.MODEL_V2.blocked["ground-infantry"] = frozenset()      # read-only mapping
+    assert me.MODEL_V2.as_names() == {
+        "blocked": {"ground-infantry": ["Steep", "Water", "Impassable"],
+                    "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"]},
+        "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
+                     "ground-vehicle": ["Clear"]}}
+
+
+def test_code_model_equals_model_v2_today():
+    # rA: nothing was refuted, so the live constants still equal the frozen
+    # snapshot. A future amendment breaks THIS assertion on purpose: update
+    # it together with the test record entry that justifies the amendment.
+    assert me.code_model() == me.MODEL_V2
+
+
+_MODEL_DOC = {
+    "blocked": {"ground-infantry": ["Steep", "Water", "Impassable"],
+                "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"]},
+    "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
+                 "ground-vehicle": ["Clear"]}}
+
+
+def _model_doc(**patch):
+    import copy
+    doc = copy.deepcopy(_MODEL_DOC)
+    for path, value in patch.items():
+        section, locomotor = path.split(".")
+        if value is None:
+            del doc[section][locomotor]
+        else:
+            doc[section][locomotor] = value
+    return doc
+
+
+def test_parse_model_accepts_names_values_and_case():
+    doc = _model_doc(**{"blocked.ground-vehicle": ["steep", 32, "InfantryOnly", 256]})
+    model = me.parse_model(doc, "manifest.model")
+    assert model == me.MODEL_V2
+    assert model.as_names() == _MODEL_DOC
+
+
+@pytest.mark.parametrize("doc, error_class, fragment", [
+    ({"blocked": _MODEL_DOC["blocked"]}, "invalid-schema", "exactly"),
+    (_model_doc(**{"blocked.hover": ["Water"]}), "invalid-model", "same locomotors"),
+    (_model_doc(**{"blocked.hover": ["Water"], "passable.hover": ["Clear"]}),
+     "invalid-model", "unknown locomotors"),
+    (_model_doc(**{"blocked.ground-infantry": ["Steep", "Lava"]}), "invalid-model", "must be one of Clear"),
+    (_model_doc(**{"blocked.ground-infantry": ["Steep", "Steep"]}), "invalid-model", "distinct"),
+    (_model_doc(**{"blocked.ground-infantry": []}), "invalid-model", "non-empty"),
+    (_model_doc(**{"blocked.ground-infantry": ["Steep", "Water", "Impassable", "InfantryOnly"]}),
+     "invalid-model", "both blocked and passable"),
+    ({"blocked": {}, "passable": {}}, "invalid-model", "at least one"),
+])
+def test_parse_model_refusals(doc, error_class, fragment):
+    with pytest.raises(EvidenceError) as info:
+        me.parse_model(doc, "manifest.model")
+    assert info.value.error_class == error_class, str(info.value)
+    assert fragment in str(info.value)
+
+
+class _ManifestStub:
+    def __init__(self, schema, model):
+        self.schema, self.model = schema, model
+
+
+def test_check_model_drift_is_v3_only_and_names_the_locomotor(monkeypatch):
+    drifted = me._frozen_model(
+        {"ground-infantry": {0x2, 0x100}, "ground-vehicle": {0x2, 0x20, 0x80, 0x100}},
+        {"ground-infantry": {0x1, 0x80, 0x20}, "ground-vehicle": {0x1}})
+    me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+    me.check_model_drift(_ManifestStub("ted-passability-manifest/2", me.MODEL_V2))
+    with pytest.raises(EvidenceError) as info:
+        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", drifted))
+    assert info.value.error_class == "model-drift"
+    assert "ground-infantry" in str(info.value) and "blocked" in str(info.value)
+    # the live constants are what drift is measured against: amend them and
+    # MODEL_V2 itself drifts on a /3 stub, while a /2 stub is never checked.
+    monkeypatch.setitem(me.BLOCKED_BY_LOCOMOTOR, "ground-vehicle", frozenset({0x100}))
+    with pytest.raises(EvidenceError):
+        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+    me.check_model_drift(_ManifestStub("ted-passability-manifest/2", me.MODEL_V2))
+
+
+def test_check_model_drift_refuses_when_the_code_drops_a_locomotor(monkeypatch):
+    monkeypatch.delitem(me.BLOCKED_BY_LOCOMOTOR, "ground-vehicle")
+    with pytest.raises(EvidenceError) as info:
+        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+    assert info.value.error_class == "model-drift"
+    assert "no longer states" in str(info.value)
+
+
 def test_per_column_impassable_is_not_separation():
     # every column holds an Impassable vertex, but they are staggered and a
     # 4-connected path threads between them.
@@ -684,8 +793,8 @@ def _precheck_inputs(tmp_path, **kw):
 
 
 def _run_precheck(tmp_path, run_id, **kw):
-    _manifest_obj, rows = _precheck_inputs(tmp_path, **kw)
-    return me.movement_precheck(*rows[run_id])
+    manifest, rows = _precheck_inputs(tmp_path, **kw)
+    return me.movement_precheck(*rows[run_id], model=manifest.model)
 
 
 def _refuses_precheck(tmp_path, run_id, error_class, **kw):
@@ -710,7 +819,8 @@ def test_movement_precheck_reproduces_the_fixture_geometry(tmp_path):
     approach units and 747/1969/2682-scale path lengths (design section 7);
     those are exercised by --verify-only on the local /2 manifest (verification criteria)."""
     _manifest_obj, rows = _precheck_inputs(tmp_path)
-    barrier, _fields = me.movement_precheck(*rows["syn-barrier"])
+    barrier, _fields = me.movement_precheck(*rows["syn-barrier"],
+                                            model=_manifest_obj.model)
     assert barrier.cls == "barrier"
     assert (barrier.start_vertex, barrier.stage_vertex, barrier.target_vertex) == \
         ((10, 5), (10, 10), (10, 24))
@@ -728,7 +838,7 @@ def test_movement_precheck_reproduces_the_fixture_geometry(tmp_path):
     assert barrier.playable == (1, 38, 1, 28)
     assert barrier.envelope_vertices == pytest.approx(1.0)
 
-    obstacle, _f = me.movement_precheck(*rows["syn-obstacle"])
+    obstacle, _f = me.movement_precheck(*rows["syn-obstacle"], model=_manifest_obj.model)
     assert obstacle.cls == "obstacle"
     assert obstacle.separates_promoted is False and obstacle.separates_pristine is False
     assert obstacle.authored_line_run >= me.LINE_RUN_MIN
@@ -739,7 +849,8 @@ def test_movement_precheck_reproduces_the_fixture_geometry(tmp_path):
     assert obstacle.pocket_vertices == 0 and obstacle.pockets_reachable == 0
     assert obstacle.target_component_size is None
 
-    nonsquare, fields = me.movement_precheck(*rows["syn-nonsquare-obstacle"])
+    nonsquare, fields = me.movement_precheck(*rows["syn-nonsquare-obstacle"],
+                                             model=_manifest_obj.model)
     assert (fields.width, fields.height) == (30, 44)          # storage-law tripwire
     assert nonsquare.pocket_vertices == 2                     # two Steep vertices
     assert nonsquare.pockets_reachable == 0                   # enclosed by the disc
@@ -748,7 +859,7 @@ def test_movement_precheck_reproduces_the_fixture_geometry(tmp_path):
 
 def test_movement_precheck_returns_the_fields_the_verdict_reads(tmp_path):
     _manifest_obj, rows = _precheck_inputs(tmp_path)
-    precheck, fields = me.movement_precheck(*rows["syn-barrier"])
+    precheck, fields = me.movement_precheck(*rows["syn-barrier"], model=_manifest_obj.model)
     assert (fields.width, fields.height) == (40, 30)
     assert len(fields.promoted_codes) == len(fields.pristine_codes) == 1200
     assert len(fields.components) == len(fields.core_depth) == len(fields.clearance) == 1200
@@ -889,7 +1000,8 @@ def test_movement_stage_unreachable(tmp_path):
     raw = fx.movement_map(width, height, codes=pristine_codes, light=0xDD)
     staged = fx.movement_map(width, height, codes=promoted_codes, light=0xDD)
     with pytest.raises(EvidenceError) as info:
-        me.movement_precheck(run, raw, staged, changed, calibration)
+        me.movement_precheck(run, raw, staged, changed, calibration,
+                             model=_manifest_obj.model)
     assert info.value.error_class == "movement-stage-unreachable", str(info.value)
     assert "pristine" in str(info.value)
 
@@ -923,7 +1035,7 @@ def test_walk_counts_ignore_the_blocked_set(tmp_path):
     #            index:  0    1    2     3     4      5      6      7     8
     promoted = (0x1, 0x2, 0x20, 0x2, 0x100, 0x100, 0x100, 0x80, 0x2)
     authored = frozenset({4, 5})          # index 6 is natural 0x100
-    assert me.walk_counts(promoted, authored, iter(range(9))) == (3, 3, 2)
+    assert me.walk_counts(promoted, authored, iter(range(9)), subject=0x100) == (3, 3, 2)
     for blocked, counts in ((_INF, (7, 6)), (_VEH, (8, 8))):
         flags = [c in blocked for c in promoted]
         assert (sum(flags), me._longest_run(flags)) == counts
@@ -931,7 +1043,8 @@ def test_walk_counts_ignore_the_blocked_set(tmp_path):
     precheck, fields = _run_precheck(tmp_path, "syn-barrier")
     walk = me.line_walk(precheck.stage_vertex, precheck.target_vertex)
     indices = [v[0] * fields.height + v[1] for v in walk]
-    assert me.walk_counts(fields.promoted_codes, fields.authored, indices) == (
+    assert me.walk_counts(fields.promoted_codes, fields.authored, indices,
+                          subject=0x100) == (
         precheck.line_run, precheck.max_run, precheck.authored_line_run)
 
 
@@ -945,6 +1058,79 @@ def test_movement_pristine_blocked_follows_the_locomotor(tmp_path):
                       map_a_codes=codes,
                       overrides={"syn-barrier": {"unit": {"name": "Tank",
                                                           "locomotor": "ground-vehicle"}}})
+
+
+def test_walk_counts_follow_the_subject_and_require_it():
+    #            index:  0    1     2     3     4      5      6      7     8
+    promoted = (0x1, 0x2, 0x20, 0x20, 0x100, 0x100, 0x100, 0x80, 0x20)
+    assert me.walk_counts(promoted, frozenset({2, 3, 8}), range(9), subject=0x20) == (3, 2, 3)
+    assert me.walk_counts(promoted, frozenset({4, 5}), range(9), subject=0x100) == (3, 3, 2)
+    assert me.walk_counts(promoted, frozenset({7}), range(9), subject=0x80) == (1, 1, 1)
+    with pytest.raises(TypeError):
+        me.walk_counts(promoted, frozenset(), range(9))
+
+
+_V3 = {"schema": "ted-passability-manifest/3"}
+
+
+def test_movement_precheck_requires_the_model_keyword(tmp_path):
+    _manifest, rows = _precheck_inputs(tmp_path)
+    with pytest.raises(TypeError):
+        me.movement_precheck(*rows["syn-barrier"])
+
+
+def test_the_document_model_drives_the_precheck(tmp_path):
+    # the design notes: the same /3 row under two models. MODEL_V2 blocks Water for the
+    # squad -> the Water band separates; a model that lets the squad WALK
+    # Water puts start and target in one component -> the target ball rule
+    # refuses. The reads at the top of movement_precheck follow `model`.
+    manifest, rows = _precheck_inputs(
+        tmp_path, **_V3, barrier_code="Water", subjects={"syn-barrier": "Water"})
+    precheck, fields = me.movement_precheck(*rows["syn-barrier"], model=manifest.model)
+    assert precheck.separates_promoted and precheck.separates_8_promoted
+    assert not precheck.separates_pristine
+    assert fields.subject == 0x20 and fields.blocked == me.MODEL_V2.blocked["ground-infantry"]
+    assert fields.authored and all(fields.promoted_codes[p] == 0x20 for p in fields.authored)
+    assert (precheck.line_run, precheck.max_run, precheck.authored_line_run,
+            precheck.approach_units) == (5, 5, 5, 80)
+    water_walks = me._frozen_model(
+        {"ground-infantry": {0x2, 0x100}, "ground-vehicle": {0x2, 0x20, 0x80, 0x100}},
+        {"ground-infantry": {0x1, 0x80, 0x20}, "ground-vehicle": {0x1}})
+    with pytest.raises(EvidenceError) as info:
+        me.movement_precheck(*rows["syn-barrier"], model=water_walks)
+    assert info.value.error_class == "movement-target-ball"
+
+
+def test_a_0x100_band_under_subject_water_is_a_class_mismatch(tmp_path):
+    info = _refuses_precheck(tmp_path, "syn-barrier", "movement-class-mismatch",
+                             **_V3, subjects={"syn-barrier": "Water"})
+    assert "must cross the promoted subject after the stage" in str(info)
+
+
+def test_obstacle_pockets_and_occupancy_follow_the_subject(tmp_path):
+    manifest, rows = _precheck_inputs(
+        tmp_path, **_V3, obstacle_code="Water",
+        subjects={"syn-obstacle": "Water", "syn-nonsquare-obstacle": "Water"})
+    precheck, fields = me.movement_precheck(*rows["syn-nonsquare-obstacle"],
+                                            model=manifest.model)
+    assert fields.subject == 0x20
+    assert (precheck.pocket_vertices, precheck.pockets_reachable) == (2, 0)
+    assert (precheck.line_run, precheck.max_run, precheck.core_run) == (21, 21, 19)
+    # the same plan under subject Impassable: _subject_regions(run, 0x100)
+    # returns no regions, so pocket_vertices is 0, and the refusal comes from
+    # the pinned walk-count equalities (expected_line_run pinned 21,
+    # recomputed 0).
+    err = _refuses_precheck(tmp_path / "b", "syn-nonsquare-obstacle", "movement-geometry-mismatch",
+                             **_V3, obstacle_code="Water")
+    assert "expected_line_run" in str(err)
+
+
+def test_v2_precheck_is_unchanged_by_a_monkeypatched_model(tmp_path, monkeypatch):
+    before = _run_precheck(tmp_path, "syn-barrier")[0]
+    monkeypatch.setitem(me.BLOCKED_BY_LOCOMOTOR, "ground-infantry", frozenset({0x100}))
+    monkeypatch.setitem(me.PASSABLE_BY_LOCOMOTOR, "ground-infantry", frozenset({0x1, 0x2, 0x20, 0x80}))
+    after = _run_precheck(tmp_path / "again", "syn-barrier")[0]
+    assert after == before
 
 
 @pytest.mark.parametrize("key", [
@@ -1255,7 +1441,8 @@ def test_movement_barrier_thin_depth_fires_before_authored_distance(tmp_path):
         tmp_path, overrides={"syn-barrier": {"expected_authored_line_run": 0}})
     run, raw, staged, _changed, calibration = rows["syn-barrier"]
     with pytest.raises(EvidenceError) as info:
-        me.movement_precheck(run, raw, staged, frozenset(), calibration)
+        me.movement_precheck(run, raw, staged, frozenset(), calibration,
+                             model=manifest.model)
     assert info.value.error_class == "movement-barrier-thin", str(info.value)
     assert "depth" in str(info.value)
 
@@ -1269,7 +1456,7 @@ def test_shortest_path_is_pure_so_the_obstacle_detour_dedup_is_safe(tmp_path):
     # equal ShortestPath -- the guarantee the module relies on to reuse
     # detour_path instead of computing promoted_path again.
     _manifest_obj, rows = _precheck_inputs(tmp_path)
-    precheck, fields = me.movement_precheck(*rows["syn-obstacle"])
+    precheck, fields = me.movement_precheck(*rows["syn-obstacle"], model=_manifest_obj.model)
     a = me.shortest_path(fields.promoted_codes, fields.width, fields.height,
                          precheck.stage_vertex, precheck.target_vertex,
                          blocked=fields.blocked)
@@ -1285,7 +1472,7 @@ def test_movement_path_unreachable_is_defensive(tmp_path, monkeypatch):
     _manifest_obj, rows = _precheck_inputs(tmp_path)
     monkeypatch.setattr(me, "shortest_path", lambda *a, **k: None)
     with pytest.raises(EvidenceError) as info:
-        me.movement_precheck(*rows["syn-barrier"])
+        me.movement_precheck(*rows["syn-barrier"], model=_manifest_obj.model)
     assert info.value.error_class == "movement-path-unreachable"
 
 
@@ -1394,7 +1581,7 @@ def test_movement_control_crooked_via_a_corner_cutting_wall(tmp_path):
         movement=movement)
 
     with pytest.raises(EvidenceError) as info:
-        me.movement_precheck(run, raw, staged, changed, calibration)
+        me.movement_precheck(run, raw, staged, changed, calibration, model=me.MODEL_V2)
     assert info.value.error_class == "movement-control-crooked", str(info.value)
     assert "detour_max_control" in str(info.value)
 
@@ -1497,10 +1684,10 @@ def test_calibration_artifact_mismatch(tmp_path):
 
 def test_pinned_paths_are_the_three_the_hidden_checks_read(tmp_path):
     _manifest_obj, rows = _precheck_inputs(tmp_path)
-    barrier, fields = me.movement_precheck(*rows["syn-barrier"])
+    barrier, fields = me.movement_precheck(*rows["syn-barrier"], model=_manifest_obj.model)
     paths = me.pinned_paths(barrier, fields)
     assert len(paths) == 2               # start->stage (promoted), stage->target (pristine)
-    obstacle, ofields = me.movement_precheck(*rows["syn-obstacle"])
+    obstacle, ofields = me.movement_precheck(*rows["syn-obstacle"], model=_manifest_obj.model)
     assert len(me.pinned_paths(obstacle, ofields)) == 3      # plus the promoted detour
 
 
@@ -1825,7 +2012,7 @@ def test_calibration_mark_hidden_against_a_shrunk_visible_rect(tmp_path):
 def test_endpoint_hidden_checks_pass_on_every_synthetic_row(tmp_path):
     manifest, rows = _precheck_inputs(tmp_path)
     for run in manifest.runs:
-        precheck, fields = me.movement_precheck(*rows[run.run_id])
+        precheck, fields = me.movement_precheck(*rows[run.run_id], model=manifest.model)
         calibration = rows[run.run_id][4]
         me.endpoint_hidden_checks(run.movement, precheck, fields, calibration,
                                   _VISIBLE, run.run_id)
@@ -1834,7 +2021,7 @@ def test_endpoint_hidden_checks_pass_on_every_synthetic_row(tmp_path):
 def test_movement_endpoint_hidden_on_an_endpoint_and_on_a_path_vertex(tmp_path):
     manifest, rows = _precheck_inputs(tmp_path)
     run = next(r for r in manifest.runs if r.run_id == "syn-barrier")
-    precheck, fields = me.movement_precheck(*rows["syn-barrier"])
+    precheck, fields = me.movement_precheck(*rows["syn-barrier"], model=manifest.model)
     calibration = rows["syn-barrier"][4]
     # the target sits at py 104; the required margin is hidden_margin_px 20 +
     # arrival * max(|sx|, |sy|) / 20 = 20 + 4 = 24, so a top edge at 90 leaves 14.
@@ -1869,7 +2056,8 @@ def _captures_inputs(tmp_path, *, tracks=None, patch=None, docs_kw=None, **captu
         marks_sha[run.pristine_sha256] = me.calibration_recompute(
             calibration, raw, run.run_id)
         prechecks[run.run_id], fields[run.run_id] = me.movement_precheck(
-            run, raw, t2.staged_bytes, t2.changed_samples, calibration)
+            run, raw, t2.staged_bytes, t2.changed_samples, calibration,
+            model=manifest.model)
     captures = fx.movement_captures_doc(doc, marks_sha=marks_sha, tracks=tracks,
                                         patch=patch, **captures_kw)
     return manifest, captures, prechecks, fields, marks_sha
@@ -2191,12 +2379,14 @@ def _tolerances(**patch):
 def _world(width, height, authored_cells, *, natural=(), pristine_steep=(),
            pristine_infantry_only=(), pristine_legacy=(), locomotor="ground-infantry",
            cls="barrier", start=(10, 1), stage=(10, 32), target=(10, 115),
-           tolerances=None, run_id="w"):
-    """A synthetic world as (precheck, fields). `authored_cells` become 0x100
-    on the promoted plane AND enter the authored set; `natural` become 0x100
-    on BOTH planes and are NOT authored; `pristine_steep` become 0x2,
-    `pristine_infantry_only` 0x80 and `pristine_legacy` 0x4 on the pristine
-    plane only; `locomotor` picks the r13 blocked / measured-passable sets."""
+           tolerances=None, run_id="w", subject=0x100):
+    """A synthetic world as (precheck, fields). `authored_cells` become
+    `subject` on the promoted plane AND enter the authored set; `natural`
+    become 0x100 on BOTH planes and are NOT authored; `pristine_steep` become
+    0x2, `pristine_infantry_only` 0x80 and `pristine_legacy` 0x4 on the
+    pristine plane only; `locomotor` picks the r13 blocked / measured-passable
+    sets. `subject` is the code `authored_cells` are written as (0x100 on
+    every r15 world)."""
     blocked = me.blocked_codes(locomotor)
     passable = me.passable_codes(locomotor)
     tolerances = tolerances or _tolerances(
@@ -2208,7 +2398,7 @@ def _world(width, height, authored_cells, *, natural=(), pristine_steep=(),
     pristine = [0x1] * (width * height)
     authored = set()
     for ix, iy in authored_cells:
-        promoted[index(ix, iy)] = 0x100
+        promoted[index(ix, iy)] = subject
         authored.add(index(ix, iy))
     for ix, iy in natural:
         promoted[index(ix, iy)] = 0x100
@@ -2226,10 +2416,10 @@ def _world(width, height, authored_cells, *, natural=(), pristine_steep=(),
         components=me.label_components(promoted, width, height, blocked=blocked),
         core_depth=me.core_depth(authored, width, height),
         clearance=me.clearance(promoted, width, height, blocked=blocked),
-        authored=authored, blocked=blocked, passable=passable)
+        authored=authored, blocked=blocked, passable=passable, subject=subject)
     walk = me.line_walk(stage, target)
     first_blocked = next((i for i, v in enumerate(walk)
-                          if promoted[index(*v)] == 0x100), None)
+                          if promoted[index(*v)] == subject), None)
     approach = None
     if cls == "barrier" and first_blocked:
         distance = lambda a, b: math.hypot((a[0] - b[0]) * 20.0, (a[1] - b[1]) * 20.0)
@@ -2762,6 +2952,25 @@ def test_barrier_confounded_reads_the_measured_passable_set():
         assert "0x4" in str(verdict.promoted_summary["stop_pristine_codes"])
 
 
+def test_vehicle_water_row_verdicts_read_the_authored_set():
+    # the design notes: movement_verdict end to end on a ground-vehicle Water row --
+    # PASS on the honouring stall, FAIL on a watched crossing, and
+    # barrier-confounded on a pristine 0x80 beside the stop (the vehicle was
+    # never measured to cross InfantryOnly).
+    stall = _load(_stage_walk(), _test_walk((10, 32), (10, 84), pad=8))
+    precheck, fields, tolerances = _barrier_world(locomotor="ground-vehicle", subject=0x20)
+    assert fields.subject == 0x20
+    assert all(fields.promoted_codes[p] == 0x20 for p in fields.authored)
+    assert _verdict(precheck, fields, tolerances, stall).outcome == "pass"
+    crossing = _load(_stage_walk(),
+                     _test_walk((10, 32), (10, 84)) + [(10, 90), (10, 96), (10, 98)])
+    assert _verdict(precheck, fields, tolerances, crossing).outcome == "fail"
+    precheck, fields, tolerances = _barrier_world(
+        locomotor="ground-vehicle", subject=0x20, pristine_infantry_only=[(12, 84)])
+    verdict = _verdict(precheck, fields, tolerances, stall)
+    assert verdict.outcome == "skip" and verdict.reason == "barrier-confounded"
+
+
 def test_component_at_follows_the_locomotor():
     # a promoted InfantryOnly patch is in the start's component for infantry
     # and unmapped (None: no passable vertex within Chebyshev 2 of its centre)
@@ -3103,3 +3312,90 @@ def test_summaries_carry_the_recorded_fields():
     assert verdict.promoted_summary["first_point"] == (200.0, 640.0)
     assert verdict.promoted_summary["arrived"] is False
     assert verdict.control_summary["arrived"] is True
+
+
+V3 = "ted-passability-manifest/3"
+
+
+def test_v3_parses_to_subject_and_model(tmp_path):
+    manifest, doc = _manifest(tmp_path, schema=V3,
+                              subjects={"syn-barrier": "water", "syn-obstacle": 128})
+    assert manifest.schema == V3 and manifest.movement_enabled
+    assert manifest.coverage_contract is None
+    assert manifest.model == me.MODEL_V2
+    by_id = {run.run_id: run.movement.subject for run in manifest.runs}
+    assert by_id == {"syn-barrier": 0x20, "syn-obstacle": 0x80,
+                     "syn-nonsquare-obstacle": 0x100}
+    assert "coverage_contract" not in doc and doc["model"] == fx.MOVEMENT_MODEL_V2_DOC
+    assert all(run["t2"]["oracle"]["movement_oracle"] == "minimap-track/1"
+               for run in doc["runs"])
+
+
+def test_v2_parses_to_impassable_and_model_v2(tmp_path, monkeypatch):
+    monkeypatch.setitem(me.BLOCKED_BY_LOCOMOTOR, "ground-infantry", frozenset({0x100}))
+    manifest, _doc = _manifest(tmp_path)
+    assert manifest.model is me.MODEL_V2
+    assert manifest.coverage_contract is not None
+    assert {run.movement.subject for run in manifest.runs} == {0x100}
+    one, _ = _manifest(tmp_path / "v1", schema="ted-passability-manifest/1")
+    assert one.model is None and one.coverage_contract is not None
+
+
+@pytest.mark.parametrize("kw, error_class", [
+    ({"subjects": {"syn-barrier": "Steep"}}, "invalid-run"),
+    ({"subjects": {"syn-barrier": "Clear"}}, "invalid-run"),
+    ({"subjects": {"syn-barrier": "Lava"}}, "invalid-run"),
+    ({"subjects": {"syn-barrier": 4}}, "invalid-run"),
+    ({"overrides": {"syn-barrier": {"subject": fx._DROP}}}, "invalid-schema"),
+    ({"overrides": {"syn-barrier": {"subject": {"code": "Water", "name": "x"}}}}, "invalid-schema"),
+    ({"model": {"blocked": {"ground-infantry": ["Steep", "Water", "Impassable"]},
+                "passable": {"ground-infantry": ["Clear", "InfantryOnly"]}}}, "invalid-model"),
+    ({"model": {"blocked": {"ground-infantry": ["Steep", "Impassable"],
+                            "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"]},
+                "passable": {"ground-infantry": ["Clear", "InfantryOnly", "Water"],
+                             "ground-vehicle": ["Clear"]}},
+      "subjects": {"syn-barrier": "Water"}}, "movement-subject-not-blocked"),
+])
+def test_v3_refusals(tmp_path, kw, error_class):
+    _refuses(tmp_path, error_class, schema=V3, **kw)
+
+
+def test_v3_refuses_a_coverage_contract_and_v2_requires_it(tmp_path):
+    manifest_path, _a, _m, doc = passability_movement_docs(tmp_path, schema=V3)
+    doc["coverage_contract"] = {k: True for k in pe.COVERAGE_ORDER}
+    with pytest.raises(EvidenceError) as info:
+        pe.parse_manifest(doc)
+    assert info.value.error_class == "invalid-schema"
+    _p, _a, _m, two = passability_movement_docs(tmp_path / "v2")
+    del two["coverage_contract"]
+    with pytest.raises(EvidenceError) as info:
+        pe.parse_manifest(two)
+    assert info.value.error_class == "invalid-schema"
+    del two["calibrations"]
+    two["model"] = fx.MOVEMENT_MODEL_V2_DOC
+    with pytest.raises(EvidenceError):
+        pe.parse_manifest(two)
+    # the design notes: root `model` is required on /3.
+    _mp, _a, _m, three = passability_movement_docs(tmp_path / "v3b", schema=V3)
+    del three["model"]
+    with pytest.raises(EvidenceError) as info:
+        pe.parse_manifest(three)
+    assert info.value.error_class == "invalid-schema"
+
+
+def test_model_locomotors_must_equal_the_runs_locomotors(tmp_path):
+    # every run on ground-infantry, but the model still names the vehicle
+    manifest_path, _a, _m, doc = passability_movement_docs(
+        tmp_path, schema=V3,
+        overrides={rid: {"unit": {"name": "syn-squad", "locomotor": "ground-infantry"}}
+                   for rid in ("syn-obstacle", "syn-nonsquare-obstacle")})
+    with pytest.raises(EvidenceError) as info:
+        pe.parse_manifest(doc)
+    assert info.value.error_class == "invalid-model"
+    assert "ground-vehicle" in str(info.value)
+
+
+def test_coverage_passes_raises_on_a_v3_manifest(tmp_path):
+    manifest, _doc = _manifest(tmp_path, schema=V3)
+    with pytest.raises(ValueError):
+        pe.coverage_passes(manifest, {}, {})
