@@ -68,8 +68,11 @@ _WATER = 0x20
 _INFANTRY_ONLY = 0x80
 # Design section 4 (r13): the codes a locomotor cannot enter. Measured in the
 # 2026-09-07 dry run: ground infantry walks Clear and InfantryOnly and is
-# blocked by Steep (both pinned maps) and Impassable; Water is untested and
-# blocked conservatively. A vehicle cannot use InfantryOnly by definition.
+# blocked by Steep (both pinned maps) and Impassable. The vehicle/Water Stage
+# A probes (scope-extension design rA, 2026-09-09) confirmed every entry
+# below: Water blocks the squad (P-H3) and the walker (P-H4); the walker is
+# blocked by Impassable (P-H1), InfantryOnly (P-H2 natural pass, P-H2b
+# authored band) and Steep (P-H5). Sets unchanged by rA.
 # Legacy 0x4 is neither: the movement MODEL treats it as passable (as r1-r12
 # did), but it is not in the MEASURED passable set below, so a pristine 0x4
 # vertex beside a stop still confounds (movement-barrier-confound / rule 1c).
