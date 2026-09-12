@@ -50,14 +50,18 @@ assert (not TERRAIN_LAYER_WRITE_VERIFIED
 # by the movement-oracle design section 8 to the tested locomotor: authored
 # 0x100 (Impassable) in c:1/c:10A is honoured by ground-infantry pathing in
 # FoC land skirmish (a Stormtrooper Squad is held by a written band and
-# detours written discs while the pristine control crosses). Measured in
-# the vehicle/Water Stage A probes (2026-09-09, design rA; Stage B rows
-# pending): authored 0x100 is honoured by an AT-ST walker (probe P-H1),
-# authored 0x20 (Water) by the squad (P-H3) and the walker (P-H4), authored
-# 0x80 (InfantryOnly) by the walker (P-H2b, with the natural pass P-H2), and
-# natural 0x2 (Steep) by the walker (P-H5). Hover and air locomotors are
-# untested. Resets with the other editor-build flags on a new editor or game
-# binary.
+# detours written discs while the pristine control crosses). Measured scope
+# after the vehicle/Water Stage B wave (2026-09-12, design rB; report section
+# "Passability movement oracle — vehicle / Water wave"): authored Impassable
+# (0x100) is honoured by ground-infantry (2026-09-07) and by AT-ST walker
+# pathing (Stage B row h1-impassable-walker, 2026-09-12); authored Water
+# (0x20) by the squad (h3-water-squad) and the walker (h4-water-walker);
+# authored InfantryOnly (0x80) by the walker (h2-infantryonly-walker; the
+# natural Hoth 0x80 pass is skirted, Stage A probe P-H2, 2026-09-09);
+# natural Steep (0x2) stops the walker (Stage A probe P-H5, 2026-09-09).
+# Untested: hover and air locomotors, natural Water, and any subject x
+# locomotor pair not listed. Resets with the other editor-build flags on a
+# new editor or game binary.
 TERRAIN_PASSABILITY_WRITE_VERIFIED = True
 assert (not TERRAIN_PASSABILITY_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)

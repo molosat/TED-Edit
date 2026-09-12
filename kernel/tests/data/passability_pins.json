@@ -124,6 +124,46 @@
         "nonsquare_saleucami_218x249.ted": "2192e07c6e5a18aaad714e953466ef767b57d24f4e2c318c07d3a04f2bd388da"
       }
     },
-    "movement_vehicle_water": null
+    "movement_vehicle_water": {
+      "captures_root": "evidence\\passability_movement_vehicle",
+      "manifest_file": "movement_manifest.json",
+      "captures_file": "movement_captures.json",
+      "ledger_file": "movement_report.json",
+      "manifest_sha256": "5af6f50d1d822617bd7422a8be596574b2851348234cfbc9dcf2d70f3b55c961",
+      "source_archive_sha256": "affcf4ae401be81f748ee134854f687a053b6b65f7f682a5c19964189079f4b7",
+      "captures_sha256": "3e1d4a2a17b4504dd82fbcf62ab490dfb52b64713d544a962b94bbfcae3b9556",
+      "ledger_sha256": "68308fd6d756fbbcfbd3275ce811f74e260f567c4957676bda6a28463f90a430",
+      "marks_artifact_sha256": {
+        "hoth_218.ted": "d5c5a891307eb54dc7594bd0000282af681b4514e90967ae889c2954d648dc90"
+      },
+      "plans": {
+        "h1-impassable-walker": "b2fa6fd7f6407625301b08c8a0e38cfad46c3cbbfa0a24f3db219818cf6606e2",
+        "h2-infantryonly-walker": "86077d050a094bdcde54a3468303e4291be81f49f3a37fc08c4a8650efbb44aa",
+        "h3-water-squad": "949d079d5071436d19b33ff32406ac8ec47ee11927a6f8be69a03640e433f4e1",
+        "h4-water-walker": "949d079d5071436d19b33ff32406ac8ec47ee11927a6f8be69a03640e433f4e1"
+      },
+      "runs": {
+        "h1-impassable-walker": {
+          "expected_staged_sha256": "51945158c040ebcfc1db7cafc4da5f3517dfbceed959ef4b444bc8acdff9082d",
+          "plan_sha256": "b2fa6fd7f6407625301b08c8a0e38cfad46c3cbbfa0a24f3db219818cf6606e2",
+          "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9"
+        },
+        "h2-infantryonly-walker": {
+          "expected_staged_sha256": "fc7137b1a198dfbdc33ed08e3436578ae349de3c979e6526efd319099b16e39f",
+          "plan_sha256": "86077d050a094bdcde54a3468303e4291be81f49f3a37fc08c4a8650efbb44aa",
+          "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9"
+        },
+        "h3-water-squad": {
+          "expected_staged_sha256": "834a6be21508af39096eb0e518986c2a71b29ac35135b6d491423e9999bdc5b7",
+          "plan_sha256": "949d079d5071436d19b33ff32406ac8ec47ee11927a6f8be69a03640e433f4e1",
+          "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9"
+        },
+        "h4-water-walker": {
+          "expected_staged_sha256": "834a6be21508af39096eb0e518986c2a71b29ac35135b6d491423e9999bdc5b7",
+          "plan_sha256": "949d079d5071436d19b33ff32406ac8ec47ee11927a6f8be69a03640e433f4e1",
+          "pristine_sha256": "42e22dc8c2a51b0ea1db3650f54db2bc1cbefc714d3d784b343fd4996b5fdca9"
+        }
+      }
+    }
   }
 }
