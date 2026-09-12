@@ -122,6 +122,16 @@
       "marks_artifact_sha256": {
         "hoth_218.ted": "dc11a425439e09fd5a127f63962e275295e045f965730a12abe315018978f9ae",
         "nonsquare_saleucami_218x249.ted": "2192e07c6e5a18aaad714e953466ef767b57d24f4e2c318c07d3a04f2bd388da"
+      },
+      "marks": {
+        "hoth_218.ted": {
+          "half": 4,
+          "marks": [[32, 60], [185, 55], [36, 185], [100, 100], [150, 75], [70, 145]]
+        },
+        "nonsquare_saleucami_218x249.ted": {
+          "half": 4,
+          "marks": [[40, 70], [178, 66], [45, 205], [100, 120], [150, 90], [75, 170]]
+        }
       }
     },
     "movement_vehicle_water": {
@@ -135,6 +145,12 @@
       "ledger_sha256": "68308fd6d756fbbcfbd3275ce811f74e260f567c4957676bda6a28463f90a430",
       "marks_artifact_sha256": {
         "hoth_218.ted": "d5c5a891307eb54dc7594bd0000282af681b4514e90967ae889c2954d648dc90"
+      },
+      "marks": {
+        "hoth_218.ted": {
+          "half": 4,
+          "marks": [[70, 145], [100, 100], [150, 75], [110, 170], [170, 130], [130, 110]]
+        }
       },
       "plans": {
         "h1-impassable-walker": "b2fa6fd7f6407625301b08c8a0e38cfad46c3cbbfa0a24f3db219818cf6606e2",
