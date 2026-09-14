@@ -68,8 +68,11 @@ assert (not TERRAIN_LAYER_WRITE_VERIFIED
 # Hover measured next (Dagobah, 2026-09-14, one probe P-Hv): a hover Scout
 # Trooper CROSSES natural Water straight (does NOT honour 0x20 -- it floats
 # over the lake), in contrast to the ground infantry / vehicle that route
-# around. Untested: the air locomotor (no Empire air unit; the Rebel
-# Snowspeeder is Tech-3 locked), and any subject x
+# around. Air measured too (Dagobah, 2026-09-14, probe P-Air): a Rebel
+# Snowspeeder company (Flying) FLIES straight over natural Water -- does NOT
+# honour 0x20, like hover; it was unlocked at Tech 1 by a mod that removed only
+# its skirmish build-gate (Tactical_Build_Prerequisites), pathfinding unchanged.
+# Untested: any subject x
 # locomotor pair not listed. Resets with the other editor-build flags on a
 # new editor or game binary.
 TERRAIN_PASSABILITY_WRITE_VERIFIED = True
