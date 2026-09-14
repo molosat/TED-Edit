@@ -65,7 +65,11 @@ assert (not TERRAIN_LAYER_WRITE_VERIFIED
 # code to Clear (heightfield and 0.0 water table byte-identical) opens the lake
 # to both, which then cross the bed (P-W3i / P-W3v); the passability code is the
 # sole authority over ground movement across natural Water on this map.
-# Untested: hover and air locomotors, and any subject x
+# Hover measured next (Dagobah, 2026-09-14, one probe P-Hv): a hover Scout
+# Trooper CROSSES natural Water straight (does NOT honour 0x20 -- it floats
+# over the lake), in contrast to the ground infantry / vehicle that route
+# around. Untested: the air locomotor (no Empire air unit; the Rebel
+# Snowspeeder is Tech-3 locked), and any subject x
 # locomotor pair not listed. Resets with the other editor-build flags on a
 # new editor or game binary.
 TERRAIN_PASSABILITY_WRITE_VERIFIED = True
