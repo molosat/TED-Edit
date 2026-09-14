@@ -59,7 +59,13 @@ assert (not TERRAIN_LAYER_WRITE_VERIFIED
 # authored InfantryOnly (0x80) by the walker (h2-infantryonly-walker; the
 # natural Hoth 0x80 pass is skirted, Stage A probe P-H2, 2026-09-09);
 # natural Steep (0x2) stops the walker (Stage A probe P-H5, 2026-09-09).
-# Untested: hover and air locomotors, natural Water, and any subject x
+# Measured after the natural-Water dry run (Dagobah, 2026-09-13, design rA):
+# natural Water (0x20) is honoured by the squad (probe P-W1) and the AT-ST
+# walker (P-W2) -- both route around the shipped lake -- and clearing the 0x20
+# code to Clear (heightfield and 0.0 water table byte-identical) opens the lake
+# to both, which then cross the bed (P-W3i / P-W3v); the passability code is the
+# sole authority over ground movement across natural Water on this map.
+# Untested: hover and air locomotors, and any subject x
 # locomotor pair not listed. Resets with the other editor-build flags on a
 # new editor or game binary.
 TERRAIN_PASSABILITY_WRITE_VERIFIED = True
