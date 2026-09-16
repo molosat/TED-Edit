@@ -388,7 +388,7 @@ def parse_manifest(doc: object) -> Manifest:
         for index, entry in enumerate(
                 expect_nonempty_list(root["calibrations"], "manifest.calibrations")):
             parsed = ted_movement_evidence.parse_calibration(
-                entry, f"manifest.calibrations[{index}]")
+                entry, f"manifest.calibrations[{index}]", schema=schema)
             if parsed.pristine_sha256 in calibration_by_sha:
                 raise evidence_error(
                     "calibration-duplicate", f"manifest.calibrations[{index}]",

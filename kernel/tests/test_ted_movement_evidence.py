@@ -3601,3 +3601,80 @@ def test_subject_regions_follow_the_from_code_on_a_natural_row(tmp_path):
                                     subjects={"syn-nonsquare-obstacle": "Water"})[1][
         "syn-nonsquare-obstacle"][0]
     assert me._subject_regions(authored_run, 0x20) == regions
+
+
+# --- /4: an optional pinned calibration visible_rect (offline hidden checks) --
+# natural-water verification criteria (2026-09-16): Stage 2 lost an
+# attended load to calibration-mark-hidden because --verify-only cannot see the
+# minimap rect; a /4 entry may now pin it, moving the mark-inset rule to parse
+# time and the endpoint rule to precheck time, and binding the captures rect.
+
+_PINNED_RECT = dict(fx.MOVEMENT_VISIBLE_RECT)
+_PINNED = {0: {"visible_rect": dict(_PINNED_RECT)}, 1: {"visible_rect": dict(_PINNED_RECT)}}
+
+
+def test_v4_calibration_may_pin_the_visible_rect(tmp_path):
+    manifest, _doc = _manifest(tmp_path, schema=V4, calibration_overrides=_PINNED)
+    assert all(c.visible_rect == me.Bbox(0, 20, 220, 260) for c in manifest.calibrations)
+    # absent on /4, and on every older schema, the field is None and nothing changes
+    plain, _doc = _manifest(tmp_path / "plain", schema=V4)
+    assert all(c.visible_rect is None for c in plain.calibrations)
+    three, _doc = _manifest(tmp_path / "three", schema=V3)
+    assert all(c.visible_rect is None for c in three.calibrations)
+    # the key is refused on /3 and /2 (their calibration key sets are unchanged)
+    _refuses(tmp_path / "v3", "invalid-schema", schema=V3, calibration_overrides=_PINNED)
+    _refuses(tmp_path / "v2", "invalid-schema", calibration_overrides=_PINNED)
+
+
+def test_pinned_visible_rect_must_enclose_an_area_inside_the_screen(tmp_path):
+    def pinned(rect):
+        return {0: {"visible_rect": rect}}
+    _refuses(tmp_path / "a", "calibration-visible-rect", schema=V4, calibration_overrides=pinned(
+        {"left": 100, "top": 20, "right": 100, "bottom": 260}))      # zero width
+    _refuses(tmp_path / "b", "calibration-visible-rect", schema=V4, calibration_overrides=pinned(
+        {"left": 0, "top": 260, "right": 220, "bottom": 20}))        # inverted
+    _refuses(tmp_path / "c", "calibration-visible-rect", schema=V4, calibration_overrides=pinned(
+        {"left": 0, "top": 20, "right": 401, "bottom": 260}))        # past the 400 px screen
+    _refuses(tmp_path / "d", "calibration-visible-rect", schema=V4, calibration_overrides=pinned(
+        {"left": 0, "top": 20, "right": 220, "bottom": 321}))        # past the 320 px screen
+    with pytest.raises(EvidenceError):                                # malformed shape
+        _manifest(tmp_path / "e", schema=V4, calibration_overrides=pinned(
+            {"left": 0, "top": 20, "right": 220}))
+
+
+def test_pinned_visible_rect_refuses_a_hidden_mark_offline(tmp_path):
+    # the same geometry test_calibration_mark_hidden_against_a_shrunk_visible_rect
+    # drives at captures time: mark (20, 25) sits at py 100 and the required
+    # inset is half * axis + 8 = 2*4 + 8 = 16 px, so a top edge at 90 hides it.
+    # With the rect PINNED the refusal is raised by parse_manifest itself.
+    shrunk = {"left": 0, "top": 90, "right": 220, "bottom": 260}
+    info = _refuses(tmp_path, "calibration-mark-hidden", schema=V4,
+                    calibration_overrides={0: {"visible_rect": shrunk}})
+    assert "(20, 25)" in str(info)
+
+
+def test_pinned_visible_rect_binds_the_captures_rect(tmp_path):
+    docs_kw = {"schema": V4, "calibration_overrides": _PINNED}
+    captures = _parse_captures(tmp_path, docs_kw=docs_kw)           # equal: passes
+    assert captures.visible_rect == me.Bbox(0, 20, 220, 260)
+    _captures_refuses(tmp_path / "b", "calibration-visible-rect-mismatch", docs_kw=docs_kw,
+                      visible_rect={"left": 0, "top": 21, "right": 220, "bottom": 260})
+    # screen-mismatch still wins the ordering (design section 5's first rule)
+    _captures_refuses(tmp_path / "c", "calibration-screen-mismatch", docs_kw=docs_kw,
+                      screen={"width": 1920, "height": 1080},
+                      patch=lambda d: d["visible_rect"].update(
+                          {"left": 0, "top": 21, "right": 220, "bottom": 260}))
+
+
+def test_calibration_hidden_checks_are_unchanged_without_a_pinned_rect(tmp_path):
+    # the captures-time rules on an unpinned entry read exactly as before
+    manifest, _doc = _manifest(tmp_path, schema=V4)
+    for calibration in manifest.calibrations:
+        assert calibration.visible_rect is None
+        me.calibration_hidden_checks(calibration, (400, 320), _VISIBLE, "cal")
+        me.calibration_hidden_checks(calibration, (400, 320),
+                                     me.Bbox(0, 21, 220, 260), "cal")   # no binding
+    with pytest.raises(EvidenceError) as info:
+        me.calibration_hidden_checks(manifest.calibrations[0], (400, 320),
+                                     me.Bbox(0, 90, 220, 260), "cal")
+    assert info.value.error_class == "calibration-mark-hidden"

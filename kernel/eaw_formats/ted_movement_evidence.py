@@ -62,6 +62,9 @@ MODEL_SCHEMAS = frozenset({MODEL_SCHEMA, NATURAL_SCHEMA})
 CALIBRATION_KEYS = frozenset({
     "pristine_sha256", "half", "marks", "marks_artifact_sha256",
     "residual_tolerance_px", "hidden_margin_px", "screen", "nominal_fit"})
+# natural-water verification criteria: a /4 entry MAY pin the session's
+# minimap `visible_rect`, which moves the hidden-edge rules offline.
+CALIBRATION_KEYS_V4 = CALIBRATION_KEYS | {"visible_rect"}
 _POINT_KEYS = frozenset({"x", "y"})
 _UNIT_KEYS = frozenset({"name", "locomotor"})
 _NOMINAL_FIT_KEYS = frozenset({"sx", "x0", "sy", "y0"})
@@ -279,6 +282,7 @@ class Calibration:
     hidden_margin_px: int
     screen: tuple[int, int]
     nominal_fit: NominalFit
+    visible_rect: "Bbox | None" = None     # /4 only; the pinned minimap rect
 
 
 @dataclass(frozen=True)
@@ -543,12 +547,34 @@ def _collinear(marks: Sequence[tuple[int, int]]) -> bool:
     return True
 
 
-def parse_calibration(value: object, where: str) -> Calibration:
+def _calibration_rect(value: object, where: str, screen) -> "Bbox":
+    """A /4 entry's pinned minimap rect: four non-negative integers enclosing
+    a positive area inside the entry's `screen` (`calibration-visible-rect`)."""
+    doc = expect_object(value, where)
+    expect_exact_keys(doc, _RECT_KEYS, where)
+    edges = {key: expect_integer(doc[key], f"{where}.{key}", minimum=0)
+             for key in ("left", "top", "right", "bottom")}
+    if edges["left"] >= edges["right"] or edges["top"] >= edges["bottom"]:
+        raise evidence_error("calibration-visible-rect", where,
+                             "must enclose a positive area")
+    if edges["right"] > screen[0] or edges["bottom"] > screen[1]:
+        raise evidence_error("calibration-visible-rect", where,
+                             f"must lie inside the {screen[0]} x {screen[1]} screen")
+    return Bbox(**edges)
+
+
+def parse_calibration(value: object, where: str, *,
+                      schema: str | None = None) -> Calibration:
     """Parse-time calibration rules (design section 5). The recompute-time
     rules (square inset, 70% visibility, marks_artifact_sha256) need the
-    pristine bytes and live in calibration_recompute."""
+    pristine bytes and live in calibration_recompute. A /4 entry may pin the
+    session's minimap `visible_rect` (verification criteria): the
+    captures-time mark-inset rule (`calibration-mark-hidden`) is then ALSO
+    evaluated here, offline, so a mark set the panel would hide is refused
+    before any attended load. The key is refused on /2 and /3."""
     doc = expect_object(value, where)
-    expect_exact_keys(doc, CALIBRATION_KEYS, where)
+    pins_rect = schema == NATURAL_SCHEMA and "visible_rect" in doc
+    expect_exact_keys(doc, CALIBRATION_KEYS_V4 if pins_rect else CALIBRATION_KEYS, where)
     half = expect_integer(doc["half"], f"{where}.half", minimum=0)
     if not _HALF_RANGE[0] <= half <= _HALF_RANGE[1]:
         raise evidence_error("calibration-marks", f"{where}.half",
@@ -594,6 +620,11 @@ def parse_calibration(value: object, where: str) -> Calibration:
     if residual <= 0:
         raise evidence_error("calibration-marks", f"{where}.residual_tolerance_px",
                              "must be positive")
+    fit = _nominal_fit(doc["nominal_fit"], f"{where}.nominal_fit")
+    visible_rect = None
+    if pins_rect:
+        visible_rect = _calibration_rect(doc["visible_rect"], f"{where}.visible_rect", screen)
+        _marks_hidden_checks(half, marks, fit, visible_rect, where)
     return Calibration(
         pristine_sha256=expect_sha256(doc["pristine_sha256"], f"{where}.pristine_sha256"),
         half=half, marks=tuple(marks),
@@ -602,7 +633,7 @@ def parse_calibration(value: object, where: str) -> Calibration:
         residual_tolerance_px=residual,
         hidden_margin_px=expect_integer(
             doc["hidden_margin_px"], f"{where}.hidden_margin_px", minimum=0),
-        screen=screen, nominal_fit=_nominal_fit(doc["nominal_fit"], f"{where}.nominal_fit"))
+        screen=screen, nominal_fit=fit, visible_rect=visible_rect)
 
 
 # ---- geometry primitives (design section 4) --------------------------------
@@ -1682,28 +1713,46 @@ def _inset(px: float, py: float, rect: Bbox) -> float:
     return min(px - rect.left, rect.right - px, py - rect.top, rect.bottom - py)
 
 
-def calibration_hidden_checks(calibration: Calibration, screen, visible_rect: Bbox,
-                              where: str) -> None:
-    """The two captures-time calibration rules of design section 5:
-    the captures document's screen must equal the entry's (nominal_fit is a
-    session-class constant and this binds it to the session), and every mark's
-    nominal pixel must lie at least half * max(|sx|, |sy|) + 8 px inside every
-    visible_rect edge."""
-    if tuple(screen) != tuple(calibration.screen):
-        raise evidence_error(
-            "calibration-screen-mismatch", where,
-            f"captures screen {tuple(screen)} differs from the calibration's "
-            f"{tuple(calibration.screen)}")
-    fit = calibration.nominal_fit
+def _marks_hidden_checks(half: int, marks, fit, visible_rect: Bbox, where: str) -> None:
+    """Every mark's nominal pixel must lie at least half * max(|sx|, |sy|) + 8
+    px inside every visible_rect edge (`calibration-mark-hidden`). Shared by
+    the captures-time rule and a /4 entry's parse-time pinned-rect rule."""
     axis = max(abs(fit.sx), abs(fit.sy))
-    required = calibration.half * axis + 8
-    for ix, iy in calibration.marks:
+    required = half * axis + 8
+    for ix, iy in marks:
         px, py = to_pixel(fit, ix, iy)
         if _inset(px, py, visible_rect) < required:
             raise evidence_error(
                 "calibration-mark-hidden", where,
                 f"mark ({ix}, {iy}) at ({px:.1f}, {py:.1f}) is less than "
                 f"{required:.1f} px inside the visible rect")
+
+
+def _rect_tuple(rect: Bbox) -> tuple[int, int, int, int]:
+    return (rect.left, rect.top, rect.right, rect.bottom)
+
+
+def calibration_hidden_checks(calibration: Calibration, screen, visible_rect: Bbox,
+                              where: str) -> None:
+    """The captures-time calibration rules of design section 5: the captures
+    document's screen must equal the entry's (nominal_fit is a session-class
+    constant and this binds it to the session); when the entry pins a
+    `visible_rect` (/4, verification criteria) the captures rect must
+    equal it (`calibration-visible-rect-mismatch`); and every mark's nominal
+    pixel must lie at least half * max(|sx|, |sy|) + 8 px inside every
+    visible_rect edge."""
+    if tuple(screen) != tuple(calibration.screen):
+        raise evidence_error(
+            "calibration-screen-mismatch", where,
+            f"captures screen {tuple(screen)} differs from the calibration's "
+            f"{tuple(calibration.screen)}")
+    if calibration.visible_rect is not None and visible_rect != calibration.visible_rect:
+        raise evidence_error(
+            "calibration-visible-rect-mismatch", where,
+            f"captures visible_rect {_rect_tuple(visible_rect)} differs from the "
+            f"calibration's pinned {_rect_tuple(calibration.visible_rect)}")
+    _marks_hidden_checks(calibration.half, calibration.marks, calibration.nominal_fit,
+                         visible_rect, where)
 
 
 def endpoint_hidden_checks(movement: Movement, precheck: MovementPrecheck,
