@@ -19,13 +19,18 @@ from eaw_formats.ted_sculpt_evidence import (
     parse_game, read_grid_bytes, reject_plan_constant)
 
 MANIFEST_SCHEMAS = ("ted-passability-manifest/1", "ted-passability-manifest/2",
-                    "ted-passability-manifest/3")
+                    "ted-passability-manifest/3", "ted-passability-manifest/4")
 MANIFEST_SCHEMA = MANIFEST_SCHEMAS[0]     # the shipped /1 name, unchanged
+# The schemas whose model is author-supplied and whose rows carry `subject`:
+# /3 (scope-extension design 5.1) and /4 (= /3 + movement.code_source,
+# natural-water verification criteria).
+MODEL_SCHEMAS = MANIFEST_SCHEMAS[2:]
 LEDGER_SCHEMA = "ted-passability-evidence-ledger/1"
 _CAPTURE_KIND = "foreground-verified-postmessage-capture/1"
 _MOVEMENT_ORACLE = {MANIFEST_SCHEMAS[0]: "deferred-to-movement-spec",
                     MANIFEST_SCHEMAS[1]: "minimap-track/1",
-                    MANIFEST_SCHEMAS[2]: "minimap-track/1"}
+                    MANIFEST_SCHEMAS[2]: "minimap-track/1",
+                    MANIFEST_SCHEMAS[3]: "minimap-track/1"}
 COVERAGE_ORDER = (
     "paint_and_replace", "rect_and_circle", "name_and_value_addressing",
     "replace_unchanged_samples", "overlap_and_order", "multi_code",
@@ -39,7 +44,8 @@ _MANIFEST_KEYS_V2 = _MANIFEST_KEYS | {"calibrations"}
 _MANIFEST_KEYS_V3 = (_MANIFEST_KEYS_V2 - {"coverage_contract"}) | {"model"}
 _MANIFEST_KEYS_BY_SCHEMA = {MANIFEST_SCHEMAS[0]: _MANIFEST_KEYS,
                             MANIFEST_SCHEMAS[1]: _MANIFEST_KEYS_V2,
-                            MANIFEST_SCHEMAS[2]: _MANIFEST_KEYS_V3}
+                            MANIFEST_SCHEMAS[2]: _MANIFEST_KEYS_V3,
+                            MANIFEST_SCHEMAS[3]: _MANIFEST_KEYS_V3}
 _RUN_KEYS = frozenset({
     "run_id", "artifact_id", "plan_id", "map_family", "provenance", "source_path",
     "source_byte_length", "pristine_sha256", "width", "height", "sample_count",
@@ -364,7 +370,7 @@ def parse_manifest(doc: object) -> Manifest:
     expect_exact_keys(root, _MANIFEST_KEYS_BY_SCHEMA[schema], "manifest")
     minimum = expect_integer(root["minimum_sample_count"], "manifest.minimum_sample_count", minimum=4)
     contract = None
-    if schema != MANIFEST_SCHEMAS[2]:
+    if schema not in MODEL_SCHEMAS:
         contract_doc = expect_object(root["coverage_contract"], "manifest.coverage_contract")
         expect_exact_keys(contract_doc, _COVERAGE_KEYS, "manifest.coverage_contract")
         contract = CoverageContract(tuple(
@@ -373,7 +379,7 @@ def parse_manifest(doc: object) -> Manifest:
     model = None
     if schema == MANIFEST_SCHEMAS[1]:
         model = ted_movement_evidence.MODEL_V2
-    elif schema == MANIFEST_SCHEMAS[2]:
+    elif schema in MODEL_SCHEMAS:
         model = ted_movement_evidence.parse_model(root["model"], "manifest.model")
     calibrations: tuple[ted_movement_evidence.Calibration, ...] = ()
     calibration_by_sha: dict[str, ted_movement_evidence.Calibration] = {}
@@ -401,7 +407,7 @@ def parse_manifest(doc: object) -> Manifest:
             raise evidence_error(
                 "calibration-missing", "manifest.calibrations",
                 f"entries for pristine maps no run uses: {extra}")
-    if schema == MANIFEST_SCHEMAS[2]:
+    if schema in MODEL_SCHEMAS:
         named = {run.movement.unit.locomotor for run in runs}
         if model.locomotors != named:
             raise evidence_error(

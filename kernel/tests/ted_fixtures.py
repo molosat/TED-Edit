@@ -923,7 +923,9 @@ MOVEMENT_MODEL_V2_DOC = {
                 "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"]},
     "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
                  "ground-vehicle": ["Clear"]}}
-_MOVEMENT_SCHEMAS = ("ted-passability-manifest/2", "ted-passability-manifest/3")
+_MOVEMENT_SCHEMAS = ("ted-passability-manifest/2", "ted-passability-manifest/3",
+                     "ted-passability-manifest/4")
+_MODEL_SCHEMAS = _MOVEMENT_SCHEMAS[1:]
 
 
 def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
@@ -931,11 +933,13 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
                               obstacle_code="Impassable",
                               overrides=None, calibration_overrides=None,
                               drop_calibrations=False, map_a_codes=None,
+                              map_b_codes=None,
                               barrier_band_rows=range(15, 20),
                               barrier_band_gap=None, barrier_band_diagonal_gap=None,
                               barrier_band_oblique=None, barrier_band_notch=None,
                               obstacle_radius=210.0,
-                              obstacle_is_a_band=False):
+                              obstacle_is_a_band=False,
+                              code_sources=None):
     """Synthetic three-run ``/2`` passability manifest + source archive under
     tmp_path (maps/mapa.ted 40x30, maps/mapb.ted 30x44, both with a land
     c:103 playable rect). Returns (manifest_path, source_archive_path,
@@ -957,8 +961,19 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
     obstacle discs write (run B by VALUE, run C by NAME, preserving the
     name/value addressing shape).
 
+    ``schema`` ".../4" emits the natural-water document: /3 plus each run's
+    movement ``code_source`` (``code_sources`` = {run_id: "authored" |
+    "natural"}, default every run "authored"). A "natural" run is supported
+    for ``syn-nonsquare-obstacle`` only (map B is its own): the obstacle disc
+    is BAKED into map B's pristine plane and the run's plan becomes
+    ``replace <obstacle_code> -> Clear`` over the same disc, so the promoted
+    artifact is the cleared map; the pinned geometry is unchanged because the
+    barrier plane (pristine) equals the authored row's promoted plane and the
+    control plane (staged) the authored row's pristine plane.
+
     The remaining keywords reshape the synthetic geometry for the precheck
-    refusal tests: ``map_a_codes`` replaces map A's pristine plane;
+    refusal tests: ``map_a_codes`` replaces map A's pristine plane and
+    ``map_b_codes`` map B's (applied BEFORE a natural disc is baked);
     ``barrier_band_*`` reshape run A's second operation (rows, a one-column
     gap, a diagonal staircase, an oblique |ix - iy| <= k band, or (``notch``)
     an explicit landlocked cell set carved out of the plain band -- each
@@ -979,13 +994,18 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
     b_codes = [0x1] * 1320
     b_codes[10 * 44 + 22] = 0x2                   # vertex (10,22) Steep pocket
     b_codes[20 * 44 + 22] = 0x2                   # vertex (20,22) Steep pocket
-    map_b = movement_map(30, 44, codes=b_codes,
-                         bounds=land_bounds((20.0, 20.0, 0.0), (560.0, 840.0, 0.0)),
-                         light=0xCC)
-    maps_dir = tmp_path / "maps"
-    maps_dir.mkdir(parents=True)
-    (maps_dir / "mapa.ted").write_bytes(map_a)
-    (maps_dir / "mapb.ted").write_bytes(map_b)
+    if map_b_codes is not None:
+        b_codes = list(map_b_codes)
+        assert len(b_codes) == 1320
+    b_bounds = land_bounds((20.0, 20.0, 0.0), (560.0, 840.0, 0.0))
+    map_b = movement_map(30, 44, codes=b_codes, bounds=b_bounds, light=0xCC)
+    v4 = schema == "ted-passability-manifest/4"
+    code_sources = {"syn-barrier": "authored", "syn-obstacle": "authored",
+                    "syn-nonsquare-obstacle": "authored", **(code_sources or {})}
+    natural_runs = {run_id for run_id, source in code_sources.items()
+                    if source == "natural"}
+    assert natural_runs <= {"syn-nonsquare-obstacle"}, \
+        "a natural fixture row is supported for syn-nonsquare-obstacle only (map B)"
 
     plans = {
         # run A (barrier): op0 paints Clear by NAME over ix 0..5, iy 0..16 --
@@ -1014,7 +1034,7 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
              "code": "Impassable", "from": "Clear"}]},
     }
     movement_schema = schema in _MOVEMENT_SCHEMAS
-    v3 = schema == "ted-passability-manifest/3"
+    v3 = schema in _MODEL_SCHEMAS
     subjects = {"syn-barrier": "Impassable", "syn-obstacle": "Impassable",
                 "syn-nonsquare-obstacle": "Impassable", **(subjects or {})}
     model = MOVEMENT_MODEL_V2_DOC if model is None else model
@@ -1043,6 +1063,22 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
         op["code"] = barrier_code                                   # by NAME
     plans["syn-obstacle"]["operations"][0]["code"] = tp.resolve_code(obstacle_code, "obstacle_code")   # by VALUE
     plans["syn-nonsquare-obstacle"]["operations"][0]["code"] = obstacle_code                          # by NAME
+    if "syn-nonsquare-obstacle" in natural_runs:
+        # bake the authored disc into map B's pristine plane, then invert the
+        # plan: the natural row CLEARS the body the pristine map carries.
+        ted_b = parse(map_b)
+        hgrid_b = ted_terrain.read_height_grid(ted_b)
+        pgrid_b = tp.read_passability_grid(ted_b, hgrid_b)
+        baked = tp.apply_operations(
+            hgrid_b, pgrid_b, tp.validate_plan(plans["syn-nonsquare-obstacle"]))
+        map_b = movement_map(30, 44, codes=list(baked.new_codes), bounds=b_bounds,
+                             light=0xCC)
+        op = plans["syn-nonsquare-obstacle"]["operations"][0]
+        op["code"], op["from"] = "Clear", obstacle_code
+    maps_dir = tmp_path / "maps"
+    maps_dir.mkdir(parents=True)
+    (maps_dir / "mapa.ted").write_bytes(map_a)
+    (maps_dir / "mapb.ted").write_bytes(map_b)
 
     movements = {
         "syn-barrier": {
@@ -1074,6 +1110,8 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
         movement.update(_MOVEMENT_GEOMETRY[run_id])
         if v3:
             movement["subject"] = {"code": subjects[run_id]}
+        if v4:
+            movement["code_source"] = code_sources[run_id]
         if overrides and run_id in overrides:
             movement.update(overrides[run_id])
             movement = {k: v for k, v in movement.items() if v is not _DROP}
@@ -1338,7 +1376,11 @@ def _MOVEMENT_DEFAULT_TEST(run, role, start, stage, target):
     stall (the honouring PASS shape). Everything else: walk to the target,
     the obstacle promoted leg bowing around the disc."""
     movement = run["movement"]
-    if movement["class"] == "barrier" and role == "promoted":
+    # The BARRIER-role slot is the one driven with the subject body standing:
+    # "promoted" on an authored row, "control" (the pristine map) on a /4
+    # natural row -- the slot binding itself never changes.
+    barrier_role = "control" if movement.get("code_source") == "natural" else "promoted"
+    if movement["class"] == "barrier" and role == barrier_role:
         line = _movement_line(stage, target)
         stop = movement["expected_max_run"]
         first_blocked = len(line) - 1
@@ -1347,7 +1389,7 @@ def _MOVEMENT_DEFAULT_TEST(run, role, start, stage, target):
                 first_blocked = index
                 break
         return line[:first_blocked]
-    if movement["class"] == "obstacle" and role == "promoted":
+    if movement["class"] == "obstacle" and role == barrier_role:
         # a bow that clears the disc: out to the side, along, and back in.
         bow = 12
         if stage[1] == target[1]:                       # horizontal row

@@ -58,8 +58,12 @@ def test_module_constants_are_the_pinned_values():
 def test_manifest_schemas_and_both_schemas_parse(tmp_path):
     assert pe.MANIFEST_SCHEMAS == ("ted-passability-manifest/1",
                                    "ted-passability-manifest/2",
-                                   "ted-passability-manifest/3")
+                                   "ted-passability-manifest/3",
+                                   "ted-passability-manifest/4")
     assert pe.MANIFEST_SCHEMA == "ted-passability-manifest/1"
+    assert pe.MODEL_SCHEMAS == ("ted-passability-manifest/3", "ted-passability-manifest/4")
+    assert me.MODEL_SCHEMAS == frozenset(pe.MODEL_SCHEMAS)
+    assert me.NATURAL_SCHEMA == "ted-passability-manifest/4"
     two, _doc = _manifest(tmp_path)
     assert two.schema == "ted-passability-manifest/2"
     assert two.movement_enabled is True and len(two.calibrations) == 2
@@ -861,14 +865,16 @@ def test_movement_precheck_returns_the_fields_the_verdict_reads(tmp_path):
     _manifest_obj, rows = _precheck_inputs(tmp_path)
     precheck, fields = me.movement_precheck(*rows["syn-barrier"], model=_manifest_obj.model)
     assert (fields.width, fields.height) == (40, 30)
-    assert len(fields.promoted_codes) == len(fields.pristine_codes) == 1200
+    assert len(fields.barrier_codes) == len(fields.control_codes) == 1200
     assert len(fields.components) == len(fields.core_depth) == len(fields.clearance) == 1200
     assert fields.authored == frozenset(ix * 30 + iy for ix in range(40)
                                         for iy in range(15, 20))
     # the (2,2) Steep vertex was CHANGED to Clear but is not authored 0x100.
     assert 2 * 30 + 2 not in fields.authored
-    assert fields.pristine_codes[2 * 30 + 2] == 0x2
-    assert fields.promoted_codes[2 * 30 + 2] == 0x1
+    # authored row: barrier plane = promoted, control plane = pristine
+    assert fields.code_source == "authored"
+    assert fields.control_codes[2 * 30 + 2] == 0x2
+    assert fields.barrier_codes[2 * 30 + 2] == 0x1
     assert fields.core_depth[10 * 30 + 17] == 3
     assert fields.clearance[precheck.target_vertex[0] * 30
                             + precheck.target_vertex[1]] == 5
@@ -1003,11 +1009,14 @@ def test_movement_stage_unreachable(tmp_path):
         me.movement_precheck(run, raw, staged, changed, calibration,
                              model=_manifest_obj.model)
     assert info.value.error_class == "movement-stage-unreachable", str(info.value)
-    assert "pristine" in str(info.value)
+    # the control plane (the pristine plane of this authored row) is named
+    assert "control-plane" in str(info.value)
 
 
-def test_movement_pristine_blocked_and_the_walk_histogram(tmp_path):
-    # r13: the walk must be passable for the LOCOMOTOR on the pristine plane.
+def test_movement_control_blocked_and_the_walk_histogram(tmp_path):
+    # r13: the walk must be passable for the LOCOMOTOR on the control plane
+    # (the pristine plane of an authored row; refusal renamed from
+    # movement-pristine-blocked by the natural-water verification criteria).
     # A pristine InfantryOnly vertex on an infantry walk only shows in
     # walk_pristine_codes; a pristine Steep vertex refuses exactly like a
     # natural 0x100 (the 2026-09-07 dry run measured Steep blocking infantry).
@@ -1019,11 +1028,20 @@ def test_movement_pristine_blocked_and_the_walk_histogram(tmp_path):
     precheck, _f = _run_precheck(tmp_path, "syn-barrier", map_a_codes=codes)
     assert precheck.walk_pristine_codes == {"Clear": 14, "InfantryOnly": 1}
     codes[10 * 30 + 20] = 0x2                     # natural Steep on the walk
-    _refuses_precheck(tmp_path / "s", "syn-barrier", "movement-pristine-blocked",
+    _refuses_precheck(tmp_path / "s", "syn-barrier", "movement-control-blocked",
                       map_a_codes=codes)
     codes[10 * 30 + 20] = 0x100                   # natural Impassable on the walk
-    _refuses_precheck(tmp_path / "b", "syn-barrier", "movement-pristine-blocked",
+    _refuses_precheck(tmp_path / "b", "syn-barrier", "movement-control-blocked",
                       map_a_codes=codes)
+
+
+def test_the_old_pristine_blocked_spelling_is_gone_from_the_taxonomy():
+    # natural-water verification criteria: the rename is total.
+    import inspect
+    from eaw_formats import ted_movement_evidence as module
+    source = inspect.getsource(module)
+    assert "movement-control-blocked" in source
+    assert '"movement-pristine-blocked"' not in source
 
 
 def test_walk_counts_ignore_the_blocked_set(tmp_path):
@@ -1043,18 +1061,18 @@ def test_walk_counts_ignore_the_blocked_set(tmp_path):
     precheck, fields = _run_precheck(tmp_path, "syn-barrier")
     walk = me.line_walk(precheck.stage_vertex, precheck.target_vertex)
     indices = [v[0] * fields.height + v[1] for v in walk]
-    assert me.walk_counts(fields.promoted_codes, fields.authored, indices,
+    assert me.walk_counts(fields.barrier_codes, fields.authored, indices,
                           subject=0x100) == (
         precheck.line_run, precheck.max_run, precheck.authored_line_run)
 
 
-def test_movement_pristine_blocked_follows_the_locomotor(tmp_path):
+def test_movement_control_blocked_follows_the_locomotor(tmp_path):
     # r13: the same InfantryOnly walk vertex refuses a ground-vehicle row
     # (BLOCKED_BY_LOCOMOTOR adds 0x80 for vehicles).
     codes = [0x1] * 1200
     codes[2 * 30 + 2] = 0x2
     codes[10 * 30 + 20] = 0x80
-    _refuses_precheck(tmp_path, "syn-barrier", "movement-pristine-blocked",
+    _refuses_precheck(tmp_path, "syn-barrier", "movement-control-blocked",
                       map_a_codes=codes,
                       overrides={"syn-barrier": {"unit": {"name": "Tank",
                                                           "locomotor": "ground-vehicle"}}})
@@ -1090,7 +1108,7 @@ def test_the_document_model_drives_the_precheck(tmp_path):
     assert precheck.separates_promoted and precheck.separates_8_promoted
     assert not precheck.separates_pristine
     assert fields.subject == 0x20 and fields.blocked == me.MODEL_V2.blocked["ground-infantry"]
-    assert fields.authored and all(fields.promoted_codes[p] == 0x20 for p in fields.authored)
+    assert fields.authored and all(fields.barrier_codes[p] == 0x20 for p in fields.authored)
     assert (precheck.line_run, precheck.max_run, precheck.authored_line_run,
             precheck.approach_units) == (5, 5, 5, 80)
     water_walks = me._frozen_model(
@@ -1457,10 +1475,10 @@ def test_shortest_path_is_pure_so_the_obstacle_detour_dedup_is_safe(tmp_path):
     # detour_path instead of computing promoted_path again.
     _manifest_obj, rows = _precheck_inputs(tmp_path)
     precheck, fields = me.movement_precheck(*rows["syn-obstacle"], model=_manifest_obj.model)
-    a = me.shortest_path(fields.promoted_codes, fields.width, fields.height,
+    a = me.shortest_path(fields.barrier_codes, fields.width, fields.height,
                          precheck.stage_vertex, precheck.target_vertex,
                          blocked=fields.blocked)
-    b = me.shortest_path(fields.promoted_codes, fields.width, fields.height,
+    b = me.shortest_path(fields.barrier_codes, fields.width, fields.height,
                          precheck.stage_vertex, precheck.target_vertex,
                          blocked=fields.blocked)
     assert a == b and a is not None
@@ -2411,8 +2429,8 @@ def _world(width, height, authored_cells, *, natural=(), pristine_steep=(),
         pristine[index(ix, iy)] = 0x4
     authored = frozenset(authored)
     fields = me.MovementFields(
-        width=width, height=height, promoted_codes=tuple(promoted),
-        pristine_codes=tuple(pristine),
+        width=width, height=height, barrier_codes=tuple(promoted),
+        control_codes=tuple(pristine),
         components=me.label_components(promoted, width, height, blocked=blocked),
         core_depth=me.core_depth(authored, width, height),
         clearance=me.clearance(promoted, width, height, blocked=blocked),
@@ -2960,7 +2978,7 @@ def test_vehicle_water_row_verdicts_read_the_authored_set():
     stall = _load(_stage_walk(), _test_walk((10, 32), (10, 84), pad=8))
     precheck, fields, tolerances = _barrier_world(locomotor="ground-vehicle", subject=0x20)
     assert fields.subject == 0x20
-    assert all(fields.promoted_codes[p] == 0x20 for p in fields.authored)
+    assert all(fields.barrier_codes[p] == 0x20 for p in fields.authored)
     assert _verdict(precheck, fields, tolerances, stall).outcome == "pass"
     crossing = _load(_stage_walk(),
                      _test_walk((10, 32), (10, 84)) + [(10, 90), (10, 96), (10, 98)])
@@ -2979,13 +2997,13 @@ def test_component_at_follows_the_locomotor():
     worlds = {}
     for locomotor in ("ground-infantry", "ground-vehicle"):
         precheck, fields, _t = _barrier_world(locomotor=locomotor)
-        promoted = list(fields.promoted_codes)
+        promoted = list(fields.barrier_codes)
         for ix, iy in patch:
             promoted[ix * fields.height + iy] = 0x80
         blocked = me.blocked_codes(locomotor)
         worlds[locomotor] = me.MovementFields(
-            width=fields.width, height=fields.height, promoted_codes=tuple(promoted),
-            pristine_codes=fields.pristine_codes,
+            width=fields.width, height=fields.height, barrier_codes=tuple(promoted),
+            control_codes=fields.control_codes,
             components=me.label_components(promoted, fields.width, fields.height,
                                            blocked=blocked),
             core_depth=fields.core_depth,
@@ -3399,3 +3417,187 @@ def test_coverage_passes_raises_on_a_v3_manifest(tmp_path):
     manifest, _doc = _manifest(tmp_path, schema=V3)
     with pytest.raises(ValueError):
         pe.coverage_passes(manifest, {}, {})
+
+
+# --- /4: code_source and the dual-plane reading -------------------------------
+# natural-water verification criteria (2026-09-14) sections 4 and 6.
+
+V4 = "ted-passability-manifest/4"
+_NATURAL = {"schema": V4, "obstacle_code": "Water",
+            "subjects": {"syn-obstacle": "Water", "syn-nonsquare-obstacle": "Water"},
+            "code_sources": {"syn-nonsquare-obstacle": "natural"}}
+_MAP_B_BOUNDS = fx.land_bounds((20.0, 20.0, 0.0), (560.0, 840.0, 0.0))
+
+
+def test_v4_parses_and_requires_code_source(tmp_path):
+    four, _doc = _manifest(tmp_path, schema=V4)
+    assert four.schema == V4 and four.movement_enabled and four.coverage_contract is None
+    assert four.model == me.MODEL_V2 and len(four.calibrations) == 2
+    assert all(run.movement.code_source == "authored" for run in four.runs)
+    assert all(run.movement.subject == 0x100 for run in four.runs)
+    # the key is required on /4 and forbidden on /3 (the /3 key set is unchanged)
+    _refuses(tmp_path / "a", "invalid-schema", schema=V4,
+             overrides={"syn-barrier": {"code_source": _DROP}})
+    _refuses(tmp_path / "b", "invalid-schema", schema=V3,
+             overrides={"syn-barrier": {"code_source": "authored"}})
+    _refuses(tmp_path / "c", "invalid-run", schema=V4,
+             overrides={"syn-barrier": {"code_source": "measured"}})
+    _refuses(tmp_path / "d", "invalid-schema", schema=V4,
+             overrides={"syn-barrier": {"code_source": 1}})
+
+
+def test_a_natural_row_must_be_class_obstacle(tmp_path):
+    # the class restriction: a lake with a land detour never separates
+    _refuses(tmp_path, "movement-class-mismatch", **_NATURAL,
+             overrides={"syn-nonsquare-obstacle": {"class": "barrier"}})
+
+
+def test_a_natural_row_parses_to_its_subject_and_source(tmp_path):
+    manifest, doc = _manifest(tmp_path, **_NATURAL)
+    by_id = {run.run_id: (run.movement.subject, run.movement.code_source)
+             for run in manifest.runs}
+    assert by_id == {"syn-barrier": (0x100, "authored"),
+                     "syn-obstacle": (0x20, "authored"),
+                     "syn-nonsquare-obstacle": (0x20, "natural")}
+    run = next(r for r in doc["runs"] if r["run_id"] == "syn-nonsquare-obstacle")
+    plan = json.loads(base64.b64decode(run["plan_json_base64"]))
+    assert plan["operations"][0]["code"] == "Clear"
+    assert plan["operations"][0]["from"] == "Water"
+
+
+def test_check_model_drift_covers_v4(monkeypatch):
+    me.check_model_drift(_ManifestStub(V4, me.MODEL_V2))
+    monkeypatch.setitem(me.BLOCKED_BY_LOCOMOTOR, "ground-vehicle", frozenset({0x100}))
+    with pytest.raises(EvidenceError) as info:
+        me.check_model_drift(_ManifestStub(V4, me.MODEL_V2))
+    assert info.value.error_class == "model-drift"
+
+
+def test_an_authored_v4_row_prechecks_exactly_like_its_v3_row(tmp_path):
+    three, rows3 = _precheck_inputs(tmp_path / "3", schema=V3)
+    four, rows4 = _precheck_inputs(tmp_path / "4", schema=V4)
+    for run_id in rows3:
+        p3, f3 = me.movement_precheck(*rows3[run_id], model=three.model)
+        p4, f4 = me.movement_precheck(*rows4[run_id], model=four.model)
+        assert p3 == p4
+        assert f3 == f4 and f4.code_source == "authored"
+
+
+def test_a_natural_row_reads_the_barrier_plane_from_the_pristine_map(tmp_path):
+    manifest, rows = _precheck_inputs(tmp_path, **_NATURAL)
+    run, raw, staged, changed, calibration = rows["syn-nonsquare-obstacle"]
+    assert run.movement.code_source == "natural" and run.movement.subject == 0x20
+    precheck, fields = me.movement_precheck(run, raw, staged, changed, calibration,
+                                            model=manifest.model)
+    pristine = tuple(me._plane_codes(raw, "t"))
+    cleared = tuple(me._plane_codes(staged, "t"))
+    assert fields.code_source == "natural"
+    assert fields.barrier_codes == pristine and fields.control_codes == cleared
+    assert fields.authored == frozenset(changed) and len(changed) > 300
+    assert all(pristine[p] == 0x20 and cleared[p] == 0x1 for p in changed)
+    # the pinned geometry is the authored row's: the barrier plane is the same disc
+    geo = fx._MOVEMENT_GEOMETRY["syn-nonsquare-obstacle"]
+    assert (precheck.line_run, precheck.max_run, precheck.authored_line_run,
+            precheck.core_run, precheck.stage_units, precheck.detour_units) == (
+        geo["expected_line_run"], geo["expected_max_run"],
+        geo["expected_authored_line_run"], geo["expected_core_run"],
+        geo["expected_stage_units"], geo["expected_detour_units"])
+    assert precheck.pocket_vertices == 2 and precheck.pockets_reachable == 0
+    assert precheck.walk_pristine_codes == {"Clear": 35}     # the CONTROL plane's walk
+    # detour_units is the Dijkstra with the lake STANDING (barrier = pristine
+    # plane); control_max_dev is the cleared plane's walk (straight)
+    args = (fields.width, fields.height, precheck.stage_vertex, precheck.target_vertex)
+    standing = me.shortest_path(pristine, *args, blocked=fields.blocked)
+    assert standing.length_units == pytest.approx(precheck.detour_units, abs=1.0)
+    cleared_path = me.shortest_path(cleared, *args, blocked=fields.blocked)
+    assert me._deviation(cleared_path.vertices, precheck.stage_vertex,
+                         precheck.target_vertex) == pytest.approx(0.0, abs=1.0)
+    assert precheck.control_max_dev == pytest.approx(0.0, abs=1.0)
+    tolerances = run.movement.tolerances
+    assert precheck.promoted_max_dev >= tolerances.detour_min + tolerances.arrival
+    assert not precheck.separates_pristine and not precheck.separates_promoted
+
+
+def test_reading_a_natural_row_as_authored_refuses_on_the_lake(tmp_path):
+    # the design's motivating case, from the other side: read with the planes
+    # the wrong way round, the "control" walk crosses the standing lake.
+    import dataclasses
+    manifest, rows = _precheck_inputs(tmp_path, **_NATURAL)
+    run, raw, staged, changed, calibration = rows["syn-nonsquare-obstacle"]
+    wrong = dataclasses.replace(
+        run, movement=dataclasses.replace(run.movement, code_source="authored"))
+    with pytest.raises(EvidenceError) as info:
+        me.movement_precheck(wrong, raw, staged, changed, calibration,
+                             model=manifest.model)
+    assert info.value.error_class == "movement-control-blocked"
+    assert "control plane" in str(info.value)
+
+
+def _natural_row(tmp_path, **kw):
+    manifest, rows = _precheck_inputs(tmp_path, **{**_NATURAL, **kw})
+    return manifest, rows["syn-nonsquare-obstacle"]
+
+
+def _map_b(codes):
+    return fx.movement_map(30, 44, codes=list(codes), bounds=_MAP_B_BOUNDS, light=0xCC)
+
+
+def test_movement_natural_plan_refusals_and_the_single_body_case(tmp_path):
+    manifest, (run, raw, staged, changed, calibration) = _natural_row(tmp_path)
+    pristine = list(me._plane_codes(raw, "t"))
+    cleared = list(me._plane_codes(staged, "t"))
+    body = sorted(changed)
+
+    def refuses(pristine_bytes, staged_codes, changed_set):
+        with pytest.raises(EvidenceError) as info:
+            me.movement_precheck(run, pristine_bytes, _map_b(staged_codes),
+                                 frozenset(changed_set), calibration,
+                                 model=manifest.model)
+        assert info.value.error_class == "movement-natural-plan", str(info.value)
+        return str(info.value)
+
+    # (a) a partial clearing leaves half the body standing
+    half = body[: len(body) // 2]
+    partial = list(pristine)
+    for p in half:
+        partial[p] = 0x1
+    assert "not exactly one" in refuses(raw, partial, half)
+    # (b) a body cell written to Impassable rather than Clear
+    wrong = list(cleared)
+    wrong[body[0]] = 0x100
+    assert "0x20 -> 0x100" in refuses(raw, wrong, changed)
+    # (c) two bodies: a second, separate Water cell cleared with the disc
+    far = me._index(30, 44, 2, 40)
+    two = list(pristine)
+    two[far] = 0x20
+    assert "not exactly one" in refuses(_map_b(two), cleared, set(changed) | {far})
+    # (d) nothing cleared at all
+    assert "empty" in refuses(raw, pristine, set())
+    # and the single-body case (the fixture itself) is accepted
+    precheck, _fields = me.movement_precheck(run, raw, staged, changed, calibration,
+                                             model=manifest.model)
+    assert precheck.cls == "obstacle"
+
+
+def test_a_natural_row_whose_control_plane_is_blocked_refuses_control_blocked(tmp_path):
+    # a Steep vertex at the disc centre, ON the walk: enclosed by the lake on
+    # the barrier plane, a stop on the cleared (control) plane.
+    codes = [0x1] * 1320
+    codes[10 * 44 + 22] = 0x2
+    codes[20 * 44 + 22] = 0x2
+    codes[15 * 44 + 22] = 0x2
+    err = _refuses_precheck(tmp_path, "syn-nonsquare-obstacle",
+                            "movement-control-blocked", map_b_codes=codes, **_NATURAL)
+    assert "control plane" in str(err)
+
+
+def test_subject_regions_follow_the_from_code_on_a_natural_row(tmp_path):
+    _manifest_obj, (run, _raw, _staged, _changed, _cal) = _natural_row(tmp_path)
+    assert me._subject_regions(run, 0x20) == ()
+    regions = me._subject_regions(run, 0x20, natural=True)
+    assert len(regions) == 1
+    authored_run = _precheck_inputs(tmp_path / "authored", schema=V4,
+                                    obstacle_code="Water",
+                                    subjects={"syn-nonsquare-obstacle": "Water"})[1][
+        "syn-nonsquare-obstacle"][0]
+    assert me._subject_regions(authored_run, 0x20) == regions

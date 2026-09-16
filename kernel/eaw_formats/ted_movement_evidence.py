@@ -51,9 +51,14 @@ MOVEMENT_KEYS = frozenset({
     "tolerances", "deadline_s", "stage_deadline_s", "sample_interval_s",
     "squad_count"})
 MOVEMENT_KEYS_V3 = MOVEMENT_KEYS | {"subject"}       # scope-extension design 5.1
+# natural-water verification criteria: /4 = /3 + `code_source`
+MOVEMENT_KEYS_V4 = MOVEMENT_KEYS_V3 | {"code_source"}
+CODE_SOURCES = frozenset({"authored", "natural"})
 _SUBJECT_KEYS = frozenset({"code"})
 _MODEL_KEYS = frozenset({"blocked", "passable"})
-MODEL_SCHEMA = "ted-passability-manifest/3"          # the only schema whose model is author-supplied
+MODEL_SCHEMA = "ted-passability-manifest/3"          # the first schema whose model is author-supplied
+NATURAL_SCHEMA = "ted-passability-manifest/4"        # /3 + movement.code_source
+MODEL_SCHEMAS = frozenset({MODEL_SCHEMA, NATURAL_SCHEMA})
 CALIBRATION_KEYS = frozenset({
     "pristine_sha256", "half", "marks", "marks_artifact_sha256",
     "residual_tolerance_px", "hidden_margin_px", "screen", "nominal_fit"})
@@ -211,7 +216,7 @@ def check_model_drift(manifest) -> None:
     under --movement, whose report must stay a pure function of its pinned
     inputs). A /2 document carries MODEL_V2, not an author's model, so there
     is nothing to check and it returns at once."""
-    if manifest.schema != MODEL_SCHEMA:
+    if manifest.schema not in MODEL_SCHEMAS:
         return
     current = code_model()
     for locomotor in sorted(manifest.model.locomotors):
@@ -222,13 +227,13 @@ def check_model_drift(manifest) -> None:
                 raise evidence_error(
                     "model-drift", f"manifest.model.{field}.{locomotor}",
                     "the code no longer states a model for this locomotor; "
-                    "author the /3 manifest against the current model")
+                    "author the /3 or /4 manifest against the current model")
             if pinned != live:
                 names = lambda codes: [ted_passability.KNOWN_CODES[c] for c in sorted(codes)]
                 raise evidence_error(
                     "model-drift", f"manifest.model.{field}.{locomotor}",
                     f"the manifest pins {names(pinned)} but the code states {names(live)}; "
-                    "author the /3 manifest against the current model")
+                    "author the /3 or /4 manifest against the current model")
 
 
 _UNIT = ted_terrain.CELL_WORLD_UNITS      # 20.0
@@ -296,6 +301,12 @@ class Movement:
     sample_interval_s: int
     squad_count: int
     subject: int = _IMPASSABLE   # the code the row tests (design 5.1); 0x100 on every /2 row
+    # natural-water verification criteria: where the subject body
+    # comes from. "authored" (every /2 and /3 row): the plan WRITES the body
+    # and the promoted artifact carries it. "natural" (/4 only, class
+    # obstacle): the PRISTINE map carries the body and the plan CLEARS it, so
+    # the promoted artifact is the cleared control map.
+    code_source: str = "authored"
 
 
 def envelope_vertices(calibration: Calibration) -> float:
@@ -432,13 +443,27 @@ def parse_movement(value: object, where: str, calibration: Calibration, *,
     ted-passability-manifest/3, MOVEMENT_KEYS otherwise; a /2 row's subject
     is 0x100 (design 5.1)."""
     doc = expect_object(value, where)
-    v3 = schema == MODEL_SCHEMA
-    expect_exact_keys(doc, MOVEMENT_KEYS_V3 if v3 else MOVEMENT_KEYS, where)
+    v3 = schema in MODEL_SCHEMAS
+    v4 = schema == NATURAL_SCHEMA
+    expect_exact_keys(doc, MOVEMENT_KEYS_V4 if v4 else MOVEMENT_KEYS_V3 if v3
+                      else MOVEMENT_KEYS, where)
     subject = _subject(doc["subject"], f"{where}.subject") if v3 else _IMPASSABLE
     cls = expect_string(doc["class"], f"{where}.class")
     if cls not in CLASSES:
         raise evidence_error("invalid-run", f"{where}.class",
                              f"must be one of {sorted(CLASSES)}")
+    code_source = "authored"
+    if v4:
+        code_source = expect_string(doc["code_source"], f"{where}.code_source")
+        if code_source not in CODE_SOURCES:
+            raise evidence_error("invalid-run", f"{where}.code_source",
+                                 f"must be one of {sorted(CODE_SOURCES)}")
+        if code_source == "natural" and cls != "obstacle":
+            # the class restriction (natural-water verification criteria
+            # section 4): a natural lake with any land detour never separates,
+            # so a natural BARRIER row can never be authored honestly.
+            raise evidence_error("movement-class-mismatch", f"{where}.class",
+                                 "a natural row must be class obstacle")
     start = _point(doc["start"], f"{where}.start")
     stage = _point(doc["stage"], f"{where}.stage")
     target = _point(doc["target"], f"{where}.target")
@@ -485,7 +510,8 @@ def parse_movement(value: object, where: str, calibration: Calibration, *,
             doc["expected_detour_units"], f"{where}.expected_detour_units", minimum=1),
         tolerances=tolerances, deadline_s=deadlines["deadline_s"],
         stage_deadline_s=deadlines["stage_deadline_s"],
-        sample_interval_s=interval, squad_count=squad_count, subject=subject)
+        sample_interval_s=interval, squad_count=squad_count, subject=subject,
+        code_source=code_source)
 
 
 def _nominal_fit(value: object, where: str) -> NominalFit:
@@ -882,11 +908,17 @@ class MovementFields:
     verdict resolves every vertex through this object alone, with no bytes and
     no second parse (design section 4). `subject` is the code the row tests
     (design 5.2); the verdict reads `authored`, which the precheck built from
-    it."""
+    it.
+
+    The two planes are held by ROLE (natural-water verification criteria
+    section 4): `barrier_codes` is the plane with the subject body STANDING
+    and `control_codes` the plane without it. On an `authored` row that is
+    (promoted, pristine); on a `natural` row (pristine, promoted) -- the
+    promoted artifact is the cleared map. `code_source` records which."""
     width: int
     height: int
-    promoted_codes: tuple[int, ...]
-    pristine_codes: tuple[int, ...]
+    barrier_codes: tuple[int, ...]
+    control_codes: tuple[int, ...]
     components: tuple[int | None, ...]
     core_depth: tuple[int, ...]
     clearance: tuple[int, ...]
@@ -894,6 +926,7 @@ class MovementFields:
     blocked: frozenset[int]
     passable: frozenset[int]
     subject: int = _IMPASSABLE
+    code_source: str = "authored"
 
 
 @dataclass(frozen=True)
@@ -982,9 +1015,11 @@ def chord_sag(radius_world: float | None, max_sample_step: float) -> float:
     return r - math.sqrt(r * r - half_chord * half_chord)
 
 
-def _subject_regions(run, subject: int):
+def _subject_regions(run, subject: int, *, natural: bool = False):
     """The plan's operation regions that write the row's SUBJECT, decoded from
-    the run's own pinned plan bytes (design 5.2)."""
+    the run's own pinned plan bytes (design 5.2). On a natural row the plan
+    CLEARS the subject instead, so the regions are the operations whose
+    `from` is the subject (natural-water verification criteria)."""
     import json as _json
     from eaw_formats.ted_sculpt_evidence import decode_plan_bytes, reject_plan_constant
     where = f"run[{run.run_id!r}].plan_json_base64"
@@ -995,7 +1030,51 @@ def _subject_regions(run, subject: int):
     except Exception as exc:                       # PlanError, JSONDecodeError, ...
         raise evidence_error("movement-class-mismatch", where,
                              f"could not decode the pinned plan: {exc}") from exc
+    if natural:
+        return tuple(op.region for op in plan.operations
+                     if getattr(op, "from_code", None) == subject)
     return tuple(op.region for op in plan.operations if op.code == subject)
+
+
+def _natural_body_check(pristine_codes, staged_codes, changed, subject: int,
+                        width: int, height: int, where: str) -> None:
+    """The `movement-natural-plan` rule (natural-water verification criteria
+    section 4): on a natural row the plan's changed set must be exactly ONE
+    4-connected body of the pristine plane's subject cells, every changed
+    cell going subject -> Clear. Anything else (a partial clearing, two
+    bodies, a cell written to another code, a non-subject cell touched)
+    would make the barrier plane and the control plane differ somewhere other
+    than the body the row claims to test."""
+    if not changed:
+        raise evidence_error("movement-natural-plan", where,
+                             "a natural row's plan must clear the subject body; "
+                             "the changed set is empty")
+    for p in changed:
+        if pristine_codes[p] != subject or staged_codes[p] != _CLEAR:
+            raise evidence_error(
+                "movement-natural-plan", where,
+                f"changed vertex ({p // height}, {p % height}) goes "
+                f"0x{pristine_codes[p]:X} -> 0x{staged_codes[p]:X}; a natural plan "
+                f"may only replace the subject 0x{subject:X} with Clear")
+    seed = min(changed)
+    body = {seed}
+    frontier = [seed]
+    while frontier:
+        p = frontier.pop()
+        ix, iy = p // height, p % height
+        for nix, niy in ((ix + 1, iy), (ix - 1, iy), (ix, iy + 1), (ix, iy - 1)):
+            if not _inside(width, height, nix, niy):
+                continue
+            q = _index(width, height, nix, niy)
+            if pristine_codes[q] == subject and q not in body:
+                body.add(q)
+                frontier.append(q)
+    if body != changed:
+        raise evidence_error(
+            "movement-natural-plan", where,
+            f"the changed set ({len(changed)} vertices) is not exactly one "
+            f"4-connected subject body of the pristine plane ({len(body)} vertices "
+            "in the body the seed belongs to)")
 
 
 def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
@@ -1031,24 +1110,42 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
             f"pristine playable rect {playable} differs from the staged "
             f"{staged_playable}")
 
-    pristine_codes = _plane_codes(pristine_bytes, f"{where}.pristine")
-    promoted_codes = _plane_codes(staged_bytes, f"{where}.staged")
+    pristine_plane = _plane_codes(pristine_bytes, f"{where}.pristine")
+    staged_plane = _plane_codes(staged_bytes, f"{where}.staged")
     width, height = run.width, run.height
-    if len(promoted_codes) != width * height or len(pristine_codes) != width * height:
+    if len(staged_plane) != width * height or len(pristine_plane) != width * height:
         raise evidence_error("movement-geometry-mismatch", where,
                              "plane length does not match the run's grid")
 
     changed = frozenset(changed)
+    natural = movement.code_source == "natural"
+    if natural:
+        _natural_body_check(pristine_plane, staged_plane, changed, subject,
+                            width, height, where)
+    # Plane ROLES (natural-water verification criteria). From here
+    # on `promoted_codes` is the BARRIER plane (the subject body standing) and
+    # `pristine_codes` the CONTROL plane (the body absent): on an authored row
+    # those are the staged and pristine planes as always; on a natural row
+    # they swap, because the plan cleared the pristine body. The local names
+    # keep the r13 rule text below readable against the design; the precheck
+    # keys `separates_pristine` / `walk_pristine_codes` / ... therefore read
+    # "control plane" and `separates_promoted` / `promoted_max_dev` "barrier
+    # plane" on a natural row.
+    if natural:
+        promoted_codes, pristine_codes = pristine_plane, staged_plane
+    else:
+        promoted_codes, pristine_codes = staged_plane, pristine_plane
     authored = frozenset(p for p in changed if promoted_codes[p] == subject)
     components = label_components(promoted_codes, width, height, blocked=blocked)
     core = core_depth(authored, width, height)
     clear = clearance(promoted_codes, width, height, blocked=blocked)
     fields = MovementFields(width=width, height=height,
-                            promoted_codes=tuple(promoted_codes),
-                            pristine_codes=tuple(pristine_codes),
+                            barrier_codes=tuple(promoted_codes),
+                            control_codes=tuple(pristine_codes),
                             components=components, core_depth=core,
                             clearance=clear, authored=authored, blocked=blocked,
-                            passable=passable, subject=subject)
+                            passable=passable, subject=subject,
+                            code_source=movement.code_source)
 
     # --- points -----------------------------------------------------------
     vertices = {}
@@ -1081,7 +1178,7 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
     if movement.cls == "obstacle":
         from eaw_formats.ted_format import parse as _parse
         hgrid = ted_terrain.read_height_grid(_parse(pristine_bytes))
-        regions = _subject_regions(run, subject)
+        regions = _subject_regions(run, subject, natural=natural)
         samples = set()
         for region in regions:
             samples |= region_samples(hgrid, region)
@@ -1134,19 +1231,22 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
                                    blocked=blocked)
     separates_8_promoted = separates_8(promoted_codes, width, height, stage, target,
                                        blocked=blocked)
-    for plane, label in ((pristine_codes, "pristine"), (promoted_codes, "promoted")):
+    for plane, label in ((pristine_codes, "control"), (promoted_codes, "barrier")):
         if separates(plane, width, height, start, stage, blocked=blocked):
             raise evidence_error("movement-stage-unreachable", where,
-                                 f"the stage is not in the start's {label} component")
+                                 f"the stage is not in the start's {label}-plane component")
 
     # --- the walk -----------------------------------------------------------
     walk = line_walk(stage, target)
     walk_indices = [_index(width, height, *vertex) for vertex in walk]
     for p, vertex in zip(walk_indices, walk):
         if pristine_codes[p] in blocked:
+            # renamed from movement-pristine-blocked (natural-water
+            # verification criteria): the walk must be unblocked on
+            # the plane WITHOUT the subject, whichever artifact carries it.
             raise evidence_error(
-                "movement-pristine-blocked", where,
-                f"walk vertex {vertex} is blocked for the locomotor on the pristine "
+                "movement-control-blocked", where,
+                f"walk vertex {vertex} is blocked for the locomotor on the control "
                 f"plane (code 0x{pristine_codes[p]:X})")
     walk_pristine_codes = _code_histogram(pristine_codes, walk_indices)
     line_run, max_run, authored_line_run = walk_counts(promoted_codes, authored,
@@ -1280,12 +1380,12 @@ def movement_precheck(run, pristine_bytes: bytes, staged_bytes: bytes,
         if control_max_dev > tolerances.detour_max_control:
             raise evidence_error(
                 "movement-control-crooked", where,
-                f"the pristine path deviates {control_max_dev:.1f} units, above "
+                f"the control-plane path deviates {control_max_dev:.1f} units, above "
                 f"detour_max_control {tolerances.detour_max_control}")
         if promoted_max_dev < tolerances.detour_min + tolerances.arrival:
             raise evidence_error(
                 "movement-detour-small", where,
-                f"the promoted path deviates only {promoted_max_dev:.1f} units, below "
+                f"the barrier-plane path deviates only {promoted_max_dev:.1f} units, below "
                 f"detour_min + arrival {tolerances.detour_min + tolerances.arrival}")
 
     # --- pinned path-length equalities and deadlines ------------------------
@@ -1366,12 +1466,12 @@ def pinned_paths(precheck: MovementPrecheck, fields: MovementFields):
     promoted detour (design section 5)."""
     args = (fields.width, fields.height)
     blocked = fields.blocked
-    paths = [shortest_path(fields.promoted_codes, *args,
+    paths = [shortest_path(fields.barrier_codes, *args,
                            precheck.start_vertex, precheck.stage_vertex, blocked=blocked),
-             shortest_path(fields.pristine_codes, *args,
+             shortest_path(fields.control_codes, *args,
                            precheck.stage_vertex, precheck.target_vertex, blocked=blocked)]
     if precheck.cls == "obstacle":
-        paths.append(shortest_path(fields.promoted_codes, *args,
+        paths.append(shortest_path(fields.barrier_codes, *args,
                                    precheck.stage_vertex, precheck.target_vertex,
                                    blocked=blocked))
     if any(path is None for path in paths):
@@ -2073,8 +2173,13 @@ class Verdict:
     cls: str
     outcome: str                 # "pass" | "fail" | "skip"
     reason: str | None
-    promoted_summary: dict
-    control_summary: dict
+    promoted_summary: dict       # the BARRIER-role load's summary (see barrier_load)
+    control_summary: dict        # the CONTROL-role load's summary
+    # natural-water verification criteria: which captures SLOT the
+    # barrier-role load came from -- "promoted" on an authored row, "control"
+    # (the pristine map, lake standing) on a natural row.
+    code_source: str = "authored"
+    barrier_load: str = "promoted"
 
 
 def component_at(fields: MovementFields, fx: float, fy: float) -> int | None:
@@ -2088,7 +2193,7 @@ def component_at(fields: MovementFields, fx: float, fy: float) -> int | None:
     if not _inside(fields.width, fields.height, ix, iy):
         return None
     p = _index(fields.width, fields.height, ix, iy)
-    if fields.promoted_codes[p] not in fields.blocked:
+    if fields.barrier_codes[p] not in fields.blocked:
         return fields.components[p]
     labels = set()
     for cix in range(ix - _CANDIDATE_REACH, ix + _CANDIDATE_REACH + 1):
@@ -2096,7 +2201,7 @@ def component_at(fields: MovementFields, fx: float, fy: float) -> int | None:
             if not _inside(fields.width, fields.height, cix, ciy):
                 continue
             cp = _index(fields.width, fields.height, cix, ciy)
-            if fields.promoted_codes[cp] not in fields.blocked:
+            if fields.barrier_codes[cp] not in fields.blocked:
                 labels.add(fields.components[cp])
     return labels.pop() if len(labels) == 1 else None
 
@@ -2257,7 +2362,17 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
                                                *precheck.start_vertex)]
     target_component = fields.components[_index(fields.width, fields.height,
                                                 *precheck.target_vertex)]
-    promoted_points = [_sample_world(s, fit) for s in promoted_load.test]
+    # Load ROLES (natural-water verification criteria): the
+    # barrier-role load is the one driven on the plane with the subject body
+    # standing. Slot binding is unchanged (`promoted` = the tool-written
+    # artifact, `control` = the pristine map), so on a natural row the
+    # barrier load is the CONTROL slot and the control load the PROMOTED
+    # (cleared) slot; `promoted_points` below is always the barrier track.
+    natural = fields.code_source == "natural"
+    barrier_load = control_load if natural else promoted_load
+    control_load = promoted_load if natural else control_load
+    barrier_slot = "control" if natural else "promoted"
+    promoted_points = [_sample_world(s, fit) for s in barrier_load.test]
     control_points = [_sample_world(s, fit) for s in control_load.test]
     # The authored-distance BFS and the sample labels are BARRIER-ONLY. On an
     # obstacle row every disc vertex is authored, so _barrier_labels would call
@@ -2272,7 +2387,7 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
         away = authored_distance(fields.authored, fields.width, fields.height) \
             if fields.authored else tuple([fields.width + fields.height]
                                           * (fields.width * fields.height))
-        labels = _barrier_labels(promoted_load.test, fit, fields,
+        labels = _barrier_labels(barrier_load.test, fit, fields,
                                  start_component, target_component)
         approaches = []
         for entry in labels:
@@ -2288,30 +2403,30 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
         for entry in engaged:
             neighbourhood.update(
                 _neighbourhood_indices(fields, entry["vertex"], ceiling + 2))
-        stop_pristine_codes = _code_histogram(fields.pristine_codes,
+        stop_pristine_codes = _code_histogram(fields.control_codes,
                                               sorted(neighbourhood))
-        # rule 1c: any pristine code the locomotor was NOT measured to cross
-        # (not merely the blocked set) can explain a stop away
-        stop_blocked = any(fields.pristine_codes[p] not in fields.passable
+        # rule 1c: any control-plane code the locomotor was NOT measured to
+        # cross (not merely the blocked set) can explain a stop away
+        stop_blocked = any(fields.control_codes[p] not in fields.passable
                            for p in neighbourhood)
         fail_predicate = _barrier_fail(labels, tolerances, ceiling)
 
     core_run_observed = core_witnesses = None
     if precheck.cls == "obstacle":
         margin = tolerances.crossing_margin
-        occupancy = _interpolated_vertices(promoted_load.test, fit)
+        occupancy = _interpolated_vertices(barrier_load.test, fit)
         core_run_observed = _longest_run(
             _inside(fields.width, fields.height, *vertex)
             and fields.core_depth[_index(fields.width, fields.height, *vertex)] >= margin
             for vertex in occupancy)
         core_witnesses = sum(
-            1 for sample in promoted_load.test
+            1 for sample in barrier_load.test
             if _inside(fields.width, fields.height, *_nearest_vertex(sample, fit))
             and fields.core_depth[_index(fields.width, fields.height,
                                          *_nearest_vertex(sample, fit))] >= margin)
 
     def outcome(kind, reason):
-        promoted = _summary(promoted_load.test, fit, target_world,
+        promoted = _summary(barrier_load.test, fit, target_world,
                             tolerances.arrival, labels=labels,
                             band_approach=band_approach,
                             stop_pristine_codes=stop_pristine_codes,
@@ -2320,10 +2435,11 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
         control = _summary(control_load.test, fit, target_world, tolerances.arrival)
         return Verdict(run_id=precheck.run_id, cls=precheck.cls, outcome=kind,
                        reason=reason, promoted_summary=promoted,
-                       control_summary=control)
+                       control_summary=control, code_source=fields.code_source,
+                       barrier_load=barrier_slot)
 
     # --- rule 1: squad-lost -------------------------------------------------
-    if promoted_load.squad_lost or control_load.squad_lost:
+    if barrier_load.squad_lost or control_load.squad_lost:
         return outcome("skip", "squad-lost")
 
     # --- rules 1b and 1c: barrier stop explanations -------------------------
@@ -2332,7 +2448,7 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
     # with hostile blips or natural Steep beside it is a FAIL, not a SKIP --
     # they explain a stop, never a crossing.
     if precheck.cls == "barrier" and not fail_predicate:
-        for entry, sample in zip(labels, promoted_load.test):
+        for entry, sample in zip(labels, barrier_load.test):
             ix, iy = entry["vertex"]
             if not _inside(fields.width, fields.height, ix, iy):
                 continue
@@ -2347,8 +2463,8 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
             return outcome("skip", "barrier-confounded")
 
     # --- rules 2 to 5: instrument sanity ------------------------------------
-    legs = ((promoted_load, "stage", promoted_load.stage),
-            (promoted_load, "test", promoted_load.test),
+    legs = ((barrier_load, "stage", barrier_load.stage),
+            (barrier_load, "test", barrier_load.test),
             (control_load, "stage", control_load.stage),
             (control_load, "test", control_load.test))
     for _load_obj, _name, samples in legs:
@@ -2389,14 +2505,14 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
                 return outcome("skip", "squad-shrunk")
 
     # --- rules 6 and 7: the order mechanism ---------------------------------
-    for load_obj in (promoted_load, control_load):
+    for load_obj in (barrier_load, control_load):
         first = _sample_world(load_obj.stage[0], fit)
         if _point_distance(first, start_world) > tolerances.start:
             return outcome("skip", "start-mismatch")
         fx, fy = to_vertex(fit, load_obj.stage[0].px, load_obj.stage[0].py)
         if component_at(fields, fx, fy) != start_component:
             return outcome("skip", "start-mismatch")
-    for load_obj in (promoted_load, control_load):
+    for load_obj in (barrier_load, control_load):
         points = [_sample_world(sample, fit) for sample in load_obj.stage]
         if not _leg_arrived(points, stage_world, tolerances.arrival):
             return outcome("skip", "stage-no-arrival")
@@ -2438,7 +2554,7 @@ def movement_verdict(precheck: MovementPrecheck, fields: MovementFields, fit,
     control_devs, _projections, _length = _segment_metrics(control_points, target_world)
     if max(control_devs) > tolerances.detour_max_control:
         return outcome("skip", "control-detoured")
-    observed_walk = line_walk(_nearest_vertex(promoted_load.test[0], fit),
+    observed_walk = line_walk(_nearest_vertex(barrier_load.test[0], fit),
                               precheck.target_vertex)
     walk_indices = [(_index(fields.width, fields.height, *vertex), vertex)
                     for vertex in observed_walk
