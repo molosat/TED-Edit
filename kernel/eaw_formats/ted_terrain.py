@@ -91,6 +91,18 @@ TERRAIN_PASSABILITY_WRITE_VERIFIED = True
 assert (not TERRAIN_PASSABILITY_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 
+# Canvas mint gate (phase 2B slice 6 design section 7): the kernel CLI `canvas` verb
+# refuses real runs with `canvas-mint-unverified` until the attended C1
+# (editor survival) and C2 (FoC load) waves pass on the C0 canvases,
+# owner-attended, real bytes local evidence (report sections "Canvas C0/C1/C2"
+# in docs/the recorded test results once run). Resets with the other
+# editor-build flags on a new editor or game binary. `--dry-run` stages and
+# gates regardless of the flag.
+CANVAS_MINT_VERIFIED = False
+assert (not CANVAS_MINT_VERIFIED
+        or (TERRAIN_HEIGHT_WRITE_VERIFIED
+            and TERRAIN_PASSABILITY_WRITE_VERIFIED))
+
 HEIGHT_SCALE = 25.0 / 512.0
 CELL_WORLD_UNITS = 20.0
 

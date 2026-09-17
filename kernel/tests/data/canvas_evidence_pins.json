@@ -1,0 +1,14 @@
+{
+  "schema": "ted-canvas-pins/1",
+  "notes": "Canvas templates known to the mint (phase 2B slice 6 design section 3.1). A full-sha entry pins by sha; a prefix entry pins only when the byte length also matches. The New Land template's bytes are local evidence (retail texture names) and its full sha is re-captured by C1-0 (a); the New Space template has no single sha (its c:105 view-state cell varies run to run) and is pinned by a masked sha once C1-0 (c) pins the cell.",
+  "templates": [
+    {
+      "id": "new-land-156",
+      "kind": "land",
+      "sha256_prefix": "5e0ca8af",
+      "bytes": 201075,
+      "source": "the design notes, Team-table regeneration T2 (A_00_base.ted)"
+    }
+  ],
+  "products": []
+}

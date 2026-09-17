@@ -1407,3 +1407,147 @@ def _MOVEMENT_DEFAULT_TEST(run, role, start, stage, target):
 
 
 _MOVEMENT_BAND_ROWS = (15, 19)
+
+
+# --- the design notes (canvas) fixture builders ---------------------
+# The editor's File > New Land / New Space product shapes (canvas design
+# section 9), hand-assembled so the true tree is known by construction.
+
+CANVAS_CAMERA_IDS = tuple(range(0x2A))
+
+
+def camera_stream(*, target=(0.0, 0.0, 0.0), pitch=50.0, yaw=0.0,
+                  distance=460.0):
+    """The 42-mini editor camera/view-state stream (ids 0x00-0x29;
+    0x02/0x16/0x27 12 B, 0x17/0x1C 1 B, the rest 4 B = 270 B). 0x00 pitch,
+    0x01 yaw, 0x02 target, 0x03/0x04 the distance pair, 0x16 the session
+    copy of the target; every other cell zero."""
+    parts = []
+    for mini_id in CANVAS_CAMERA_IDS:
+        if mini_id in (0x02, 0x16):
+            payload = _f32x3(target)
+        elif mini_id == 0x27:
+            payload = b"\x00" * 12
+        elif mini_id in (0x17, 0x1C):
+            payload = b"\x00"
+        elif mini_id == 0x00:
+            payload = struct.pack("<f", pitch)
+        elif mini_id == 0x01:
+            payload = struct.pack("<f", yaw)
+        elif mini_id in (0x03, 0x04):
+            payload = struct.pack("<f", distance)
+        else:
+            payload = b"\x00" * 4
+        parts.append(mini(mini_id, payload))
+    out = b"".join(parts)
+    assert len(out) == 270
+    return out
+
+
+CANVAS_HEADER_DEFAULT = (0x00, 0x01, 0x02, 0x03, 0x0A, 0x0B, 0x10, 0x11, 0x12)
+
+
+def canvas_header(ids, *, kind=1, world=(0.0, 0.0), num_players=2, levels=5,
+                  flag=0):
+    """The root c:0 header with the given mini ids in that order, encoded
+    as the ted_fields rows do: 0x00 u32 513, 0x01 u32 kind, 0x02 u32,
+    0x03 u32, 0x0A utf16z (empty), 0x0B u8 0, 0x10/0x11 f32, 0x12 u8."""
+    body = b""
+    for mini_id in ids:
+        if mini_id == 0x00:
+            body += mini(0x00, struct.pack("<I", 513))
+        elif mini_id == 0x01:
+            body += mini(0x01, struct.pack("<I", kind))
+        elif mini_id == 0x02:
+            body += mini(0x02, struct.pack("<I", num_players))
+        elif mini_id == 0x03:
+            body += mini(0x03, struct.pack("<I", levels))
+        elif mini_id == 0x0A:
+            body += mini(0x0A, b"\x00\x00")
+        elif mini_id == 0x0B:
+            body += mini(0x0B, b"\x00")
+        elif mini_id == 0x10:
+            body += mini(0x10, struct.pack("<f", world[0]))
+        elif mini_id == 0x11:
+            body += mini(0x11, struct.pack("<f", world[1]))
+        elif mini_id == 0x12:
+            body += mini(0x12, bytes((flag,)))
+        else:
+            raise ValueError(f"no encoding for header mini {mini_id:#04x}")
+    return properties_chunk(body)
+
+
+def canvas_land_template(m0, m1, *, header=CANVAS_HEADER_DEFAULT,
+                         bounds=(640.0, 640.0, 640.0, 640.0), camera="42",
+                         layer_slots=64, zone_list=True, flat=(0, 0, 0),
+                         code=0x1, rim=None, cells=None, codes=None,
+                         records=(), team_entries=(), camera_target=(0.0, 0.0, 0.0)):
+    """The File > New Land product shape at m0 x m1 vertices: c:0 header +
+    c:1{ c:100, c:101{ c:0 [0x00,0x01,0x04,0x05], c:7/c:8 raw 32 B, c:5
+    heightfield, c:2 layer list, c:6/c:9 }, c:10A, c:102{ c:0, c:1, c:8 },
+    c:103 [0x05,0x06], c:10B, c:10C } (+ an optional root c:2).
+    ``flat=(low, b2, b3)`` fills every vertex; ``cells`` (u32, iy*m0+ix)
+    overrides. ``code`` fills the passability plane in STORAGE order
+    (ix*m1+iy); ``rim=(width, code)`` paints a border band; ``codes``
+    overrides. ``bounds=(L, B, R, T)`` are the four margins in world units.
+    ``camera`` is "42" (the stream), "raw28" (an untiling 28-byte body),
+    None (omitted), or explicit body bytes."""
+    n = m0 * m1
+    if cells is None:
+        low, b2, b3 = flat
+        cells = [((b3 & 0xFF) << 24) | ((b2 & 0xFF) << 16) | (low & 0xFFFF)] * n
+    assert len(cells) == n
+    if codes is None:
+        codes = [code] * n
+        if rim is not None:
+            width, rim_code = rim
+            for ix in range(m0):
+                for iy in range(m1):
+                    if min(ix, iy, m0 - 1 - ix, m1 - 1 - iy) < width:
+                        codes[ix * m1 + iy] = rim_code
+    assert len(codes) == n
+    tprops = chunk(0x00, mini(0x00, struct.pack("<I", m0))
+                   + mini(0x01, struct.pack("<I", m1))
+                   + mini(0x04, struct.pack("<I", n))
+                   + mini(0x05, struct.pack("<I", layer_slots)))
+    names = ["GRASS.TGA"] + [""] * (layer_slots - 1)
+    terrain = chunk(0x101, tprops + chunk(0x07, b"\x00" * 32) + chunk(0x08, b"\x00" * 32)
+                    + chunk(0x05, b"".join(struct.pack("<I", c) for c in cells))
+                    + layer_list(names) + chunk(0x06, b"") + chunk(0x09, b""),
+                    container_bit=True)
+    obj_list = chunk(0x01, b"".join(records), container_bit=True)
+    objects = chunk(0x102, chunk(0x00, b"") + obj_list + chunk(0x08, b""),
+                    container_bit=True)
+    left, bottom, right, top = bounds
+    play = land_bounds((left, bottom, 0.0), (20.0 * m0 - right, 20.0 * m1 - top, 0.0))
+    body = chunk(0x100, b"") + terrain + passability_chunk(codes) + objects + play
+    if zone_list:
+        body += chunk(0x10B, b"")
+    if camera == "42":
+        body += chunk(0x10C, camera_stream(target=camera_target))
+    elif camera == "raw28":
+        body += chunk(0x10C, b"\x01" * 28)
+    elif camera is not None:
+        body += chunk(0x10C, camera)
+    roots = [canvas_header(header, kind=1, world=(20.0 * m0, 20.0 * m1))]
+    if team_entries:
+        roots.append(chunk(0x02, b"".join(team_entries), container_bit=True))
+    roots.append(chunk(0x01, body, container_bit=True))
+    return file(*roots)
+
+
+def canvas_space_template(extent=(10000.0, 10000.0), *, inset=(400.0, 400.0),
+                          z=5000.0, camera=None, header=(0x00, 0x01, 0x10, 0x11)):
+    """The File > New Space product shape: c:0 (kind 2, world dims) +
+    c:1{ c:100, c:102{ c:0, c:1, c:8 }, c:103 [0x04,0x05,0x07,0x08], c:105
+    (the 270-byte camera stream as a raw blob) }."""
+    w, h = extent
+    obj_list = chunk(0x01, b"", container_bit=True)
+    objects = chunk(0x102, chunk(0x00, b"") + obj_list + chunk(0x08, b""),
+                    container_bit=True)
+    blob = camera if camera is not None else camera_stream(distance=900.0, pitch=34.0)
+    body = (chunk(0x100, b"") + objects
+            + space_bounds(outer=(w / 2.0, h / 2.0), inset=inset, z=z)
+            + chunk(0x105, blob))
+    return file(canvas_header(header, kind=2, world=(w, h)),
+                chunk(0x01, body, container_bit=True))
