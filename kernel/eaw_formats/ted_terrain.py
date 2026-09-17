@@ -74,7 +74,8 @@ assert (not TERRAIN_LAYER_WRITE_VERIFIED
 # P-V2) and natural Steep (0x2, P-V4), and cross authored Water (P-V3) as
 # they cross the natural lake (P-V5) -- `hover` is a movement-oracle
 # locomotor since that day (blocked {Steep, InfantryOnly, Impassable},
-# passable {Clear, Water}). Air measured too (Dagobah, 2026-09-14, probe P-Air): a Rebel
+# passable {Clear, Water}); its two authored blocked codes were recorded
+# as obstacle rows on 2026-09-17 (verification criteria). Air measured too (Dagobah, 2026-09-14, probe P-Air): a Rebel
 # Snowspeeder company (Flying) FLIES straight over natural Water -- does NOT
 # honour 0x20, like hover; it was unlocked at Tech 1 by a mod that removed only
 # its skirmish build-gate (Tactical_Build_Prerequisites), pathfinding unchanged.
