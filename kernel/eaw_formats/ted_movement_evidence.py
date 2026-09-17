@@ -35,7 +35,7 @@ BLIP_NOISE_PX = 1
 SCALE_DRIFT_MAX = 0.025
 
 CLASSES = frozenset({"barrier", "obstacle"})
-LOCOMOTORS = frozenset({"ground-infantry", "ground-vehicle"})
+LOCOMOTORS = frozenset({"ground-infantry", "ground-vehicle", "hover"})
 TOLERANCE_KEYS = frozenset({
     "start", "arrival", "min_travel", "max_sample_step", "core_witnesses_min",
     "crossing_margin", "detour_min", "detour_max_control", "crossing_run",
@@ -97,6 +97,13 @@ SUBJECT_CODES = frozenset({_WATER, _INFANTRY_ONLY, _IMPASSABLE})
 BLOCKED_BY_LOCOMOTOR = {
     "ground-infantry": frozenset({_STEEP, _WATER, _IMPASSABLE}),
     "ground-vehicle": frozenset({_STEEP, _WATER, _INFANTRY_ONLY, _IMPASSABLE}),
+    # hover (Scout Trooper speeder bikes, MovementClass Hover; verification criteria,
+    # converted Fresia 2026-09-16, two concordant legs per statement): authored
+    # 0x100 routed-around (P-V1), authored 0x80 routed-around (P-V2), natural
+    # Steep routed-around (P-V4, dry-run only: Steep is not a manifest subject).
+    # Water is CROSSED at full speed every time: authored (P-V3), natural
+    # (P-V5 Fresia, P-Hv Dagobah 2026-09-14) -- it sits in the passable set.
+    "hover": frozenset({_STEEP, _INFANTRY_ONLY, _IMPASSABLE}),
 }
 # The codes a locomotor was MEASURED to cross. The confound rules (the barrier
 # corridor precheck and verdict rule 1c) treat every other pristine code as a
@@ -105,6 +112,7 @@ BLOCKED_BY_LOCOMOTOR = {
 PASSABLE_BY_LOCOMOTOR = {
     "ground-infantry": frozenset({_CLEAR, _INFANTRY_ONLY}),
     "ground-vehicle": frozenset({_CLEAR}),
+    "hover": frozenset({_CLEAR, _WATER}),
 }
 
 

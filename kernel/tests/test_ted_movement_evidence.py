@@ -41,7 +41,7 @@ def test_module_constants_are_the_pinned_values():
     assert me.BLIP_NOISE_PX == 1
     assert me.SCALE_DRIFT_MAX == 0.025
     assert me.CLASSES == frozenset({"barrier", "obstacle"})
-    assert me.LOCOMOTORS == frozenset({"ground-infantry", "ground-vehicle"})
+    assert me.LOCOMOTORS == frozenset({"ground-infantry", "ground-vehicle", "hover"})
     assert me.TOLERANCE_KEYS == frozenset({
         "start", "arrival", "min_travel", "max_sample_step", "core_witnesses_min",
         "crossing_margin", "detour_min", "detour_max_control", "crossing_run",
@@ -395,11 +395,16 @@ def test_separates_is_decided_by_the_locomotor_blocked_set(code, infantry, vehic
 def test_blocked_and_passable_codes_refuse_an_unknown_locomotor():
     for fn in (me.blocked_codes, me.passable_codes):
         with pytest.raises(pe.EvidenceError) as info:
-            fn("hover")
+            fn("air")
         assert info.value.error_class == "invalid-run"
     assert me.blocked_codes("ground-infantry") == _INF
     assert me.passable_codes("ground-infantry") == frozenset({0x1, 0x80})
     assert me.passable_codes("ground-vehicle") == frozenset({0x1})
+    # verification criteria (2026-09-16): a ground vehicle's pathing minus Water.
+    assert me.blocked_codes("hover") == frozenset({0x2, 0x80, 0x100})
+    assert me.passable_codes("hover") == frozenset({0x1, 0x20})
+    for locomotor in me.LOCOMOTORS:
+        assert not (me.blocked_codes(locomotor) & me.passable_codes(locomotor))
 
 
 def test_model_v2_is_a_frozen_literal_of_the_r15_sets(monkeypatch):
@@ -423,11 +428,20 @@ def test_model_v2_is_a_frozen_literal_of_the_r15_sets(monkeypatch):
                      "ground-vehicle": ["Clear"]}}
 
 
-def test_code_model_equals_model_v2_today():
-    # rA: nothing was refuted, so the live constants still equal the frozen
-    # snapshot. A future amendment breaks THIS assertion on purpose: update
-    # it together with the test record entry that justifies the amendment.
-    assert me.code_model() == me.MODEL_V2
+def test_code_model_is_model_v2_plus_the_hover_amendment():
+    # The ground sets were never refuted, so the live constants still equal
+    # the frozen /2 snapshot locomotor for locomotor; the verification criteria
+    # (test record 2026-09-16) ADDED a locomotor without touching them. A future
+    # amendment breaks THIS assertion on purpose: update it together with the
+    # test record entry that justifies the amendment.
+    live = me.code_model()
+    assert live != me.MODEL_V2
+    assert live.locomotors == me.MODEL_V2.locomotors | {"hover"}
+    for locomotor in me.MODEL_V2.locomotors:
+        assert live.blocked[locomotor] == me.MODEL_V2.blocked[locomotor]
+        assert live.passable[locomotor] == me.MODEL_V2.passable[locomotor]
+    assert live.as_names()["blocked"]["hover"] == ["Steep", "InfantryOnly", "Impassable"]
+    assert live.as_names()["passable"]["hover"] == ["Clear", "Water"]
 
 
 _MODEL_DOC = {
@@ -459,7 +473,7 @@ def test_parse_model_accepts_names_values_and_case():
 @pytest.mark.parametrize("doc, error_class, fragment", [
     ({"blocked": _MODEL_DOC["blocked"]}, "invalid-schema", "exactly"),
     (_model_doc(**{"blocked.hover": ["Water"]}), "invalid-model", "same locomotors"),
-    (_model_doc(**{"blocked.hover": ["Water"], "passable.hover": ["Clear"]}),
+    (_model_doc(**{"blocked.air": ["Water"], "passable.air": ["Clear"]}),
      "invalid-model", "unknown locomotors"),
     (_model_doc(**{"blocked.ground-infantry": ["Steep", "Lava"]}), "invalid-model", "must be one of Clear"),
     (_model_doc(**{"blocked.ground-infantry": ["Steep", "Steep"]}), "invalid-model", "distinct"),
@@ -496,6 +510,24 @@ def test_check_model_drift_is_v3_only_and_names_the_locomotor(monkeypatch):
     with pytest.raises(EvidenceError):
         me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
     me.check_model_drift(_ManifestStub("ted-passability-manifest/2", me.MODEL_V2))
+
+
+def test_check_model_drift_with_the_hover_locomotor():
+    # verification criteria (2026-09-16): a /3 manifest may pin hover; a manifest
+    # authored before the amendment (MODEL_V2, two locomotors) still passes
+    # because drift is measured over the locomotors the manifest names.
+    with_hover = me.parse_model({
+        "blocked": {"hover": ["Steep", "InfantryOnly", "Impassable"]},
+        "passable": {"hover": ["Clear", "Water"]}}, "manifest.model")
+    me.check_model_drift(_ManifestStub("ted-passability-manifest/3", with_hover))
+    me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+    stale = me.parse_model({                     # the pre-rA guess: hover honours Water
+        "blocked": {"hover": ["Steep", "Water", "InfantryOnly", "Impassable"]},
+        "passable": {"hover": ["Clear"]}}, "manifest.model")
+    with pytest.raises(EvidenceError) as info:
+        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", stale))
+    assert info.value.error_class == "model-drift"
+    assert "hover" in str(info.value) and "Water" in str(info.value)
 
 
 def test_check_model_drift_refuses_when_the_code_drops_a_locomotor(monkeypatch):
@@ -3372,6 +3404,16 @@ def test_v2_parses_to_impassable_and_model_v2(tmp_path, monkeypatch):
                             "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"]},
                 "passable": {"ground-infantry": ["Clear", "InfantryOnly", "Water"],
                              "ground-vehicle": ["Clear"]}},
+      "subjects": {"syn-barrier": "Water"}}, "movement-subject-not-blocked"),
+    # verification criteria (2026-09-16): a hover row on natural Water is not a
+    # barrier row -- the code's hover model passes Water.
+    ({"model": {"blocked": {"ground-infantry": ["Steep", "Water", "Impassable"],
+                            "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"],
+                            "hover": ["Steep", "InfantryOnly", "Impassable"]},
+                "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
+                             "ground-vehicle": ["Clear"],
+                             "hover": ["Clear", "Water"]}},
+      "overrides": {"syn-barrier": {"unit": {"name": "syn-bikes", "locomotor": "hover"}}},
       "subjects": {"syn-barrier": "Water"}}, "movement-subject-not-blocked"),
 ])
 def test_v3_refusals(tmp_path, kw, error_class):

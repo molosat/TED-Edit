@@ -68,7 +68,13 @@ assert (not TERRAIN_LAYER_WRITE_VERIFIED
 # Hover measured next (Dagobah, 2026-09-14, one probe P-Hv): a hover Scout
 # Trooper CROSSES natural Water straight (does NOT honour 0x20 -- it floats
 # over the lake), in contrast to the ground infantry / vehicle that route
-# around. Air measured too (Dagobah, 2026-09-14, probe P-Air): a Rebel
+# around. The hover design's Stage A (converted Fresia, 2026-09-16, two
+# concordant legs per statement, rA) completed the class: the bikes route
+# around authored Impassable (0x100, P-V1), authored InfantryOnly (0x80,
+# P-V2) and natural Steep (0x2, P-V4), and cross authored Water (P-V3) as
+# they cross the natural lake (P-V5) -- `hover` is a movement-oracle
+# locomotor since that day (blocked {Steep, InfantryOnly, Impassable},
+# passable {Clear, Water}). Air measured too (Dagobah, 2026-09-14, probe P-Air): a Rebel
 # Snowspeeder company (Flying) FLIES straight over natural Water -- does NOT
 # honour 0x20, like hover; it was unlocked at Tech 1 by a mod that removed only
 # its skirmish build-gate (Tactical_Build_Prerequisites), pathfinding unchanged.
