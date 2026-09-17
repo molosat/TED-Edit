@@ -79,7 +79,12 @@ assert (not TERRAIN_LAYER_WRITE_VERIFIED
 # Snowspeeder company (Flying) FLIES straight over natural Water -- does NOT
 # honour 0x20, like hover; it was unlocked at Tech 1 by a mod that removed only
 # its skirmish build-gate (Tactical_Build_Prerequisites), pathfinding unchanged.
-# Untested: any subject x
+# The air design's Stage A (converted Fresia, 2026-09-17, r2, two concordant
+# legs per statement, same override) closed the class: the Snowspeeder crosses
+# authored Impassable (A1), authored InfantryOnly (A2), authored Water (A3),
+# natural Steep (A4) and natural Water (A5) in straight lines -- NO code stops
+# a Flying unit, so `air` is NOT a movement-oracle locomotor (empty blocked
+# set; the model refuses the name). Untested: any subject x
 # locomotor pair not listed. Resets with the other editor-build flags on a
 # new editor or game binary.
 TERRAIN_PASSABILITY_WRITE_VERIFIED = True
