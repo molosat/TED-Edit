@@ -109,6 +109,23 @@ def _flag(data):
 
 # --- the transaction ---------------------------------------------------------
 
+def test_stage_clears_map_custom_when_the_header_carries_it():
+    # A File > New canvas carries c:0 m:0x0B = 1 (Custom Maps only, C2 2026-09-17).
+    header = properties_chunk(
+        mini(0x01, struct.pack("<I", 1)) + mini(0x02, struct.pack("<I", 2))
+        + mini(0x03, struct.pack("<I", 0)) + mini(0x08, _utf16z("OLD"))
+        + mini(0x0A, _utf16z("")) + mini(0x0B, bytes([1])) + mini(0x12, bytes([0])))
+    target = _land(TARGET_RECORDS, header=header)
+    result = ted_skirmish.stage(target, _donor(), [(40.0, 20.0)], scale=0.5)
+    view = MapView(parse(result.staged_bytes), kind="land")
+    assert view.get("map.custom", {}).to_json()["value"] == 0
+    assert result.metadata[0] == ("map.custom", 0, "applied")
+    # Without the flag nothing is materialized (the retail shape).
+    plain = ted_skirmish.stage(_land(TARGET_RECORDS), _donor(), [(40.0, 20.0)], scale=0.5)
+    assert [m[0] for m in plain.metadata] == [
+        "map.num_players", "map.levels", "map.game_types"]
+
+
 def test_stage_transplants_families_sets_flag_and_starts():
     target = _land(TARGET_RECORDS)
     result = ted_skirmish.stage(

@@ -15,7 +15,9 @@ Either alone leaves every player at pop 0/0 with no base. The listing/load
 gates found the day before (2026-09-14) are the header fields
 ``map.num_players`` (2 did not list; 6 lists), a root ``c:3`` start-positions
 chunk (``u32 count`` + ``count x (f32 x, f32 y)`` world units), plus the
-harmless ``map.levels`` / ``map.game_types`` matches.
+harmless ``map.levels`` / ``map.game_types`` matches, and ``map.custom = 0``
+when the header carries the flag (a File > New canvas ships 1, which lists
+the map only under the lobby's Custom Maps; canvas C2 wave, 2026-09-17).
 
 This module reproduces the passing artifact's recipe as pure functions over
 bytes: header fields through ``ted_edit.apply_edits``; the ``c:3`` root
@@ -218,8 +220,12 @@ def _check_site(value, what):
     return float(value)
 
 
-def _header_ops(name, num_players, levels, game_types):
+def _header_ops(name, num_players, levels, game_types, clear_custom=False):
     ops = []
+    if clear_custom:
+        # C2 (2026-09-17): a File > New product carries map.custom = 1 and the
+        # lobby lists it only under Custom Maps; retail skirmish maps are 0.
+        ops.append(ted_edit.SetField("map.custom", None, 0))
     if num_players is not None:
         ops.append(ted_edit.SetField("map.num_players", None, int(num_players)))
     if levels is not None:
@@ -252,8 +258,13 @@ def stage(map_bytes: bytes, donor_bytes: bytes, sites, *, scale=1.0,
     if scale <= 0.0:
         raise SkirmishRefusal("invalid-site", "scale must be positive")
 
-    # 1. Header fields, through the typed-field byte engine.
-    ops = _header_ops(name, num_players, levels, game_types)
+    # 1. Header fields, through the typed-field byte engine (map.custom is
+    #    cleared only when the header carries it: the engine refuses to
+    #    materialize an absent mini, and retail maps already hold 0).
+    has_custom = any(
+        m.mini_id == 0x0B and len(m.payload) == 1
+        for m in parse(map_bytes).find_all((("c", 0x00),))[0].body.minis)
+    ops = _header_ops(name, num_players, levels, game_types, clear_custom=has_custom)
     edited, results = ted_edit.apply_edits(map_bytes, ops, kind="land") \
         if ops else (map_bytes, [])
     metadata = tuple((op.field_name, op.value, result.status)
