@@ -1015,8 +1015,11 @@ _ASSERTED_LAND = (
     (TERRAIN_DIMS_PATH, (0x00, 0x01, 0x04)),
     (HEADER_PATH, (0x10, 0x11)),
     (BOUNDS_PATH, None),
-    (CAMERA_PATH, (0x02,)),
 )
+# C1 (2026-09-17, eight rows): loading a canvas re-fits the camera -- land
+# 0x02/0x16 := (640, 640, 0), 0x12/0x14/0x15 := 50/460/55 (space: the three
+# constants, the c:105 target kept) -- independent of dims. c:10C is editor
+# view state: every changed mini is RECORDED in camera_sites, none asserted.
 _ASSERTED_SPACE = (
     (HEADER_PATH, (0x10, 0x11)),
     (BOUNDS_PATH, None),
@@ -1076,9 +1079,11 @@ def _roster(ted, what):
 def canvas_survival_check(staged_bytes: bytes, resaved_bytes: bytes) -> dict:
     """The ``--editor-verify`` / C1 predicate: the baked payloads byte-equal
     after a fresh-process editor resave, the object roster survives
-    semantically, c:0 insertions only from the allow-list; root c:2,
-    c:10C 0x16/0x1F/0x27 and the space camera cells are ignored. Returns the
-    ``editor_changes`` block; refuses ``editor-gate``."""
+    semantically, c:0 insertions only from the allow-list; root c:2, the
+    whole land c:10C (editor view state: the load re-fits the target and
+    the 0x12/0x14/0x15 constants, C1 2026-09-17) and the space camera cells
+    are ignored and recorded. Returns the ``editor_changes`` block; refuses
+    ``editor-gate``."""
     try:
         staged = parse(staged_bytes)
         resaved = parse(resaved_bytes)
@@ -1114,8 +1119,13 @@ def canvas_survival_check(staged_bytes: bytes, resaved_bytes: bytes) -> dict:
             if _raw_payload(staged, path, "staged") != _raw_payload(resaved, path, "resaved"):
                 raise CanvasRefusal(
                     "editor-gate", f"{_path_label(path)} changed in the editor resave")
-        changes["masked_sites"] = ["c:2", "c:1/c:10C/m:0x16", "c:1/c:10C/m:0x1f",
-                                   "c:1/c:10C/m:0x27"]
+        s_cam = _mini_payloads(staged, CAMERA_PATH, None, "staged")
+        r_cam = _mini_payloads(resaved, CAMERA_PATH, None, "resaved")
+        if [i for i, _ in s_cam] != [i for i, _ in r_cam]:
+            raise CanvasRefusal("editor-gate", "c:1/c:10C changed shape in the editor resave")
+        changes["camera_sites"] = [
+            f"c:1/c:10C/m:{i:#04x}" for (i, a), (_, b) in zip(s_cam, r_cam) if a != b]
+        changes["masked_sites"] = ["c:2", "c:1/c:10C"]
     else:
         s_blob = _raw_payload(staged, SPACE_CAMERA_PATH, "staged")
         r_blob = _raw_payload(resaved, SPACE_CAMERA_PATH, "resaved")

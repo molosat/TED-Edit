@@ -556,6 +556,30 @@ def test_survival_check_tolerates_the_known_editor_churn():
     assert changes["c2_regenerated"] is True
     assert changes["records_reencoded"] == 0
     assert "c:2" in changes["masked_sites"]
+    assert changes["camera_sites"] == ["c:1/c:10C/m:0x1f"]   # the fixture target is already 0
+
+
+def test_survival_check_records_the_load_camera_refit():
+    # C1 (2026-09-17): the load re-fits 0x02/0x16 and the 0x12/0x14/0x15 constants.
+    raw = _template()
+    staged = _mint(raw, dims=(63, 32)).staged_bytes
+
+    def refit(ted):
+        for m in ted.find_all(tc.CAMERA_PATH)[0].body.minis:
+            if m.mini_id in (0x02, 0x16):
+                m.payload = struct.pack("<fff", 640.0, 640.0, 0.0)
+            elif m.mini_id in (0x12, 0x14, 0x15):
+                m.payload = struct.pack("<f", 50.0)
+    changes = tc.canvas_survival_check(staged, _resave(staged, refit))
+    assert changes["camera_sites"] == ["c:1/c:10C/m:0x02", "c:1/c:10C/m:0x12",
+                                       "c:1/c:10C/m:0x14", "c:1/c:10C/m:0x15",
+                                       "c:1/c:10C/m:0x16"]
+    assert changes["masked_sites"] == ["c:2", "c:1/c:10C"]
+
+    def reshape(ted):
+        ted.find_all(tc.CAMERA_PATH)[0].body.minis.pop()
+    with pytest.raises(tc.CanvasRefusal):
+        tc.canvas_survival_check(staged, _resave(staged, reshape))
 
 
 @pytest.mark.parametrize("label, mutate", [
