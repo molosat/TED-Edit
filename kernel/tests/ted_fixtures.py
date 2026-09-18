@@ -1413,13 +1413,17 @@ _MOVEMENT_BAND_ROWS = (15, 19)
 # The editor's File > New Land / New Space product shapes (canvas design
 # section 9), hand-assembled so the true tree is known by construction.
 
-CANVAS_CAMERA_IDS = tuple(range(0x2A))
+# The editor's own id order: 0x28 after 0x17, 0x29 after 0x1B (60/60 corpus
+# maps and every C1-0 product, 2026-09-17).
+CANVAS_CAMERA_IDS = (tuple(range(0x00, 0x18)) + (0x28,) + tuple(range(0x18, 0x1C))
+                     + (0x29,) + tuple(range(0x1C, 0x28)))
 
 
 def camera_stream(*, target=(0.0, 0.0, 0.0), pitch=50.0, yaw=0.0,
                   distance=460.0):
-    """The 42-mini editor camera/view-state stream (ids 0x00-0x29;
-    0x02/0x16/0x27 12 B, 0x17/0x1C 1 B, the rest 4 B = 270 B). 0x00 pitch,
+    """The 42-mini editor camera/view-state stream (ids 0x00-0x29 in the
+    editor's order; 0x02/0x16/0x27 12 B, 0x17/0x1C 1 B, the rest 4 B =
+    270 B). 0x00 pitch,
     0x01 yaw, 0x02 target, 0x03/0x04 the distance pair, 0x16 the session
     copy of the target; every other cell zero."""
     parts = []

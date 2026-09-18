@@ -30,13 +30,13 @@ from .ted_format import (
     ChunkBody, ChunkNode, MiniBody, MiniNode, RawBody, SrcSpan, TedFile,
     TedParseError, parse)
 from .ted_passability import (
-    PRESERVED_CODES, read_passability_grid, transpose_index)
+    PRESERVED_CODES, read_passability_grid)
 from .ted_terrain import CELL_WORLD_UNITS, TerrainRefusal, read_height_grid
 
 __all__ = [
     "RESIZE_FILL_HEIGHT", "RESIZE_FILL_CODE", "RESIZE_ANCHOR", "FRESH_FILL",
     "FreshFill", "CanvasRefusal", "EXIT2_CLASSES", "TemplateFacts",
-    "PlaneFacts", "Site", "MintResult", "CAMERA_STREAM", "CAMERA_STREAM_BYTES",
+    "PlaneFacts", "Site", "MintResult", "CAMERA_STREAM", "CAMERA_STREAM_IDS", "CAMERA_STREAM_BYTES", "VIEW_STATE_MINI",
     "PATCH_VERTICES", "PATCH_CAP",
     "parse_pair", "validate_template", "plan_land_dims", "plan_space_extent",
     "transform_planes", "bake_sites", "mint_canvas",
@@ -58,22 +58,24 @@ RESIZE_ANCHOR = (0, 0)
 
 
 class FreshFill(NamedTuple):
-    """The File > New Land fill law at p x q, pinned by C1-0 (a): the
-    height u32 every vertex carries, the interior passability code, the rim
-    code and the rim width in vertices (an int, or a callable of (m0, m1))."""
+    """The File > New Land fill law at p x q as C1-0 (a) measured it
+    (2026-09-17, thirteen editor products): File > New at p x q IS the
+    editor's default 5 x 5 product put through the Map Context resize --
+    the template block stays anchored at the origin (cropped when an axis
+    shrinks), every vertex outside it carries ``height_u32`` with
+    passability ``code``. There is no fresh rim law of its own: the only
+    rim is the template block's."""
 
     height_u32: int
-    interior_code: int
-    rim_code: int
-    rim_width: object
+    code: int
 
 
-# UNMEASURED: the 125x94 File > New product of 2026-08-28 carried a
-# passability border band ("the pristine border-band structure",
-# engine-notes) and was not kept, so `--mode new` at any dims other than
-# the template's refuses `fresh-fill-unmeasured` until C1-0 (a) pins this
-# (design section 3.3, open question 2).
-FRESH_FILL: FreshFill | None = None
+# OBSERVED 2026-09-17 (C1-0 (a)): F_6x5 (New Land at 6 x 5) is byte-identical
+# to G_6x5 (New Land 5 x 5 then Map Context resize to 6 x 5); F_5x6, F_12x12
+# and the shrink F_4x3 (125 x 94: the template's left/top rim rings survive,
+# the right/bottom ones are cropped) follow the same law. A mismatch on a
+# later product REFUTES this (it changes in its own PR).
+FRESH_FILL: FreshFill | None = FreshFill(RESIZE_FILL_HEIGHT, RESIZE_FILL_CODE)
 
 PATCH_VERTICES = 31          # a dimension is 31 * p + 1 per axis
 PATCH_CAP = 12               # p > 12 per axis needs --allow-large (373 = corpus max)
@@ -91,13 +93,20 @@ CAMERA_PATH = (("c", 0x01), ("c", 0x10C))
 SPACE_CAMERA_PATH = (("c", 0x01), ("c", 0x105))
 TEAM_ROOT = 0x02
 
-# The editor camera/view-state record: a 42-mini stream, ids 0x00-0x29,
+# The editor camera/view-state record: a 42-mini stream of ids 0x00-0x29,
 # 0x02/0x16/0x27 12 B, 0x17/0x1C 1 B, the rest 4 B = 270 B (engine-notes
-# 2026-08-29; the space c:105 is the same stream as a raw blob).
+# 2026-08-29; the space c:105 is the same stream as a raw blob). The editor
+# writes the ids in THIS order -- 0x28 after 0x17 and 0x29 after 0x1B --
+# on 60/60 corpus maps and every C1-0 product (2026-09-17); a sequential
+# 0x00-0x29 stream is not the editor's and refuses template-invalid.
+CAMERA_STREAM_IDS = (
+    tuple(range(0x00, 0x18)) + (0x28,) + tuple(range(0x18, 0x1C)) + (0x29,)
+    + tuple(range(0x1C, 0x28)))
+assert sorted(CAMERA_STREAM_IDS) == list(range(0x2A))
 CAMERA_STREAM = tuple(
     (mini_id, 12 if mini_id in (0x02, 0x16, 0x27)
      else 1 if mini_id in (0x17, 0x1C) else 4)
-    for mini_id in range(0x2A))
+    for mini_id in CAMERA_STREAM_IDS)
 CAMERA_STREAM_BYTES = sum(2 + length for _, length in CAMERA_STREAM)
 assert CAMERA_STREAM_BYTES == 270
 # Raw offsets inside the space c:105 blob (ted_fields camera rows): the
@@ -106,6 +115,12 @@ _C105_TARGET_OFFSET = 14
 _C105_PITCH_OFFSET = 2
 _C105_YAW_OFFSET = 8
 _C105_DISTANCE_OFFSETS = (28, 34)
+# 0x27, the stale/uninitialized vec3 (engine-notes 2026-08-29): the last
+# mini of the stream, the one cell that varies between editor processes on
+# an otherwise identical product (C1-0 (c), 2026-09-17: S_a vs S_b differ
+# only at 258..270; 0x1F was 0 on every product).
+_C105_VIEW_OFFSET = 258
+VIEW_STATE_MINI = 0x27
 
 HEADER_TRIPLE = (0x02, 0x03, 0x0A)   # num_players / levels / game_types
 SKIRMISH_FLAG_MINI = 0x12
@@ -389,7 +404,7 @@ def validate_template(ted: TedFile, kind: str, mode: str,
     if not _is_camera_stream(camera):
         raise CanvasRefusal(
             "template-invalid",
-            "c:1/c:10C is not the 42-mini camera stream (ids 0x00-0x29)")
+            "c:1/c:10C is not the 42-mini camera stream (ids 0x00-0x29 in the editor's order)")
     bounds = _minis_by_id(_sole(ted.find_all(BOUNDS_PATH), "bounds (c:1/c:103)"),
                           "c:1/c:103")
     for mini_id in (0x05, 0x06):
@@ -526,12 +541,11 @@ class Planes:
     fill_codes: frozenset = frozenset()   # every code the fill law may write
 
 
-def _fresh_rim_width(fill: FreshFill, m0: int, m1: int) -> int:
-    width = fill.rim_width(m0, m1) if callable(fill.rim_width) else fill.rim_width
-    return int(width)
-
-
 def transform_planes(ted: TedFile, facts: TemplateFacts, dims, mode, light) -> Planes:
+    """One law for both modes (C1-0 (a), 2026-09-17): the template block is
+    copied anchored at ``RESIZE_ANCHOR`` (cropped on an axis that shrinks --
+    only ``new`` may shrink, the dims rule keeps ``grow`` monotone) and every
+    other vertex carries the fill constants."""
     if light not in ("ff", "replay"):
         raise CanvasRefusal("invalid-arguments", "--light must be ff or replay")
     m0, m1 = facts.dims
@@ -544,40 +558,30 @@ def transform_planes(ted: TedFile, facts: TemplateFacts, dims, mode, light) -> P
         cells = list(grid.cells_u32)
         codes = list(pgrid.codes)
         filled, fill_h, fill_c = 0, None, None
-    elif mode == "new":
-        fill = FRESH_FILL
-        if fill is None:
-            raise CanvasRefusal(
-                "fresh-fill-unmeasured",
-                f"File > New at {n0}x{n1} is unmeasured (the fresh passability "
-                "plane carries a border band of unknown rule); C1-0 (a) pins "
-                "FRESH_FILL before --mode new leaves the template's dims")
-        rim = _fresh_rim_width(fill, n0, n1)
-        cells = [fill.height_u32 & 0xFFFFFFFF] * cells_out
-        codes = [0] * cells_out
-        for ix in range(n0):
-            for iy in range(n1):
-                depth = min(ix, iy, n0 - 1 - ix, n1 - 1 - iy)
-                codes[ix * n1 + iy] = fill.rim_code if depth < rim else fill.interior_code
-        filled, fill_h, fill_c = cells_out, fill.height_u32, fill.interior_code
     else:
-        cells = [RESIZE_FILL_HEIGHT] * cells_out
-        codes = [RESIZE_FILL_CODE] * cells_out
+        if mode == "new":
+            if FRESH_FILL is None:
+                raise CanvasRefusal(
+                    "fresh-fill-unmeasured",
+                    f"File > New at {n0}x{n1} is unmeasured; C1-0 (a) pins FRESH_FILL")
+            fill_h, fill_c = FRESH_FILL.height_u32 & 0xFFFFFFFF, FRESH_FILL.code
+        else:
+            fill_h, fill_c = RESIZE_FILL_HEIGHT, RESIZE_FILL_CODE
+        cells = [fill_h] * cells_out
+        codes = [fill_c] * cells_out
         ax, ay = RESIZE_ANCHOR
-        for iy in range(m1):
+        w, h = min(m0, n0 - ax), min(m1, n1 - ay)
+        for iy in range(h):
             src = iy * m0
             dst = (iy + ay) * n0 + ax
-            cells[dst:dst + m0] = grid.cells_u32[src:src + m0]
-        for h in range(cells_in):
-            ix, iy = h % m0, h // m0
-            codes[(ix + ax) * n1 + (iy + ay)] = pgrid.codes[transpose_index(m0, m1, h)]
-        filled, fill_h, fill_c = cells_out - cells_in, RESIZE_FILL_HEIGHT, RESIZE_FILL_CODE
+            cells[dst:dst + w] = grid.cells_u32[src:src + w]
+        for ix in range(w):
+            for iy in range(h):
+                codes[(ix + ax) * n1 + (iy + ay)] = pgrid.codes[ix * m1 + iy]
+        filled = cells_out - w * h
     if light == "ff":
         cells = [(c & 0x00FFFFFF) | 0xFF000000 for c in cells]
-    fill_codes = frozenset()
-    if fill_c is not None:
-        fill_codes = frozenset({fill_c} | (
-            {FRESH_FILL.rim_code} if mode == "new" and FRESH_FILL is not None else set()))
+    fill_codes = frozenset() if fill_c is None else frozenset({fill_c})
     return Planes(tuple(cells), tuple(codes), cells_in, cells_out, filled, fill_h, fill_c,
                   fill_codes)
 
@@ -602,12 +606,6 @@ class Site:
     @property
     def label(self) -> str:
         return _path_label(self.path, self.mini_id)
-
-
-def _scaled_target(target, old, new):
-    (m0, m1), (n0, n1) = old, new
-    return (_f32(target[0] * (n0 - 1) / (m0 - 1)),
-            _f32(target[1] * (n1 - 1) / (m1 - 1)), target[2])
 
 
 def bake_sites(ted: TedFile, facts: TemplateFacts, dims=None, extent=None,
@@ -644,12 +642,10 @@ def bake_sites(ted: TedFile, facts: TemplateFacts, dims=None, extent=None,
             mini_site(BOUNDS_PATH, bounds, mini_id, struct.pack("<fff", *vec))
         camera = ted.find_all(SPACE_CAMERA_PATH)[0]
         blob = camera.body.payload
-        target = struct.unpack_from("<fff", blob, _C105_TARGET_OFFSET)
-        ow, oh = facts.extent
-        new_target = (_f32(target[0] * w / ow), _f32(target[1] * h / oh), target[2])
-        new_blob = bytearray(blob)
-        new_blob[_C105_TARGET_OFFSET:_C105_TARGET_OFFSET + 12] = struct.pack("<fff", *new_target)
-        sites.append(Site("chunk", SPACE_CAMERA_PATH, None, bytes(new_blob), len(blob)))
+        # The camera target is NOT rescaled (C1-0 (a), 2026-09-17: the land
+        # target 0x02 is the same f32 triple at every dims the editor
+        # produced; the space rule follows the land rule -- design 3.5).
+        new_target = struct.unpack_from("<fff", blob, _C105_TARGET_OFFSET)
         baked.update({
             "world_dims": [w, h],
             "outer_min": list(new_omin), "outer_max": list(new_omax),
@@ -688,8 +684,9 @@ def bake_sites(ted: TedFile, facts: TemplateFacts, dims=None, extent=None,
     mini_site(BOUNDS_PATH, bounds, 0x06, struct.pack("<fff", *new_pmax))
     camera_node = ted.find_all(CAMERA_PATH)[0]
     camera = _minis_by_id(camera_node, "c:1/c:10C")
-    target = _vec3_mini(camera, 0x02, "c:1/c:10C")
-    new_target = _scaled_target(target, (m0, m1), (n0, n1))
+    # Not rescaled: the editor keeps 0x02 at every dims (C1-0 (a),
+    # 2026-09-17, (448.125, 489.456, 0) on all thirteen products); 0x16 := 0x02.
+    new_target = _vec3_mini(camera, 0x02, "c:1/c:10C")
     packed_target = struct.pack("<fff", *new_target)
     mini_site(CAMERA_PATH, camera, 0x02, packed_target)
     mini_site(CAMERA_PATH, camera, 0x16, packed_target)
@@ -1080,7 +1077,7 @@ def canvas_survival_check(staged_bytes: bytes, resaved_bytes: bytes) -> dict:
     """The ``--editor-verify`` / C1 predicate: the baked payloads byte-equal
     after a fresh-process editor resave, the object roster survives
     semantically, c:0 insertions only from the allow-list; root c:2,
-    c:10C 0x16/0x1F and the space camera cells are ignored. Returns the
+    c:10C 0x16/0x1F/0x27 and the space camera cells are ignored. Returns the
     ``editor_changes`` block; refuses ``editor-gate``."""
     try:
         staged = parse(staged_bytes)
@@ -1117,7 +1114,8 @@ def canvas_survival_check(staged_bytes: bytes, resaved_bytes: bytes) -> dict:
             if _raw_payload(staged, path, "staged") != _raw_payload(resaved, path, "resaved"):
                 raise CanvasRefusal(
                     "editor-gate", f"{_path_label(path)} changed in the editor resave")
-        changes["masked_sites"] = ["c:2", "c:1/c:10C/m:0x16", "c:1/c:10C/m:0x1f"]
+        changes["masked_sites"] = ["c:2", "c:1/c:10C/m:0x16", "c:1/c:10C/m:0x1f",
+                                   "c:1/c:10C/m:0x27"]
     else:
         s_blob = _raw_payload(staged, SPACE_CAMERA_PATH, "staged")
         r_blob = _raw_payload(resaved, SPACE_CAMERA_PATH, "resaved")
@@ -1125,16 +1123,16 @@ def canvas_survival_check(staged_bytes: bytes, resaved_bytes: bytes) -> dict:
             raise CanvasRefusal("editor-gate", "the space camera record changed length")
         mask = bytearray(len(s_blob))
         for off, length in ((_C105_PITCH_OFFSET, 4), (_C105_YAW_OFFSET, 4),
-                            (_C105_DISTANCE_OFFSETS[0], 4), (_C105_DISTANCE_OFFSETS[1], 4)):
+                            (_C105_DISTANCE_OFFSETS[0], 4), (_C105_DISTANCE_OFFSETS[1], 4),
+                            (_C105_VIEW_OFFSET, 12)):
             mask[off:off + length] = b"\xff" * length
         for off, length in ((_C105_PITCH_OFFSET, 4), (_C105_YAW_OFFSET, 4),
                             (_C105_DISTANCE_OFFSETS[0], 4), (_C105_DISTANCE_OFFSETS[1], 4)):
             if s_blob[off:off + length] != r_blob[off:off + length]:
                 changes["camera_sites"].append(f"c:1/c:105+{off}")
-        # The view-state cell varies run to run (grammar-evidence R3); its
-        # exact raw offset is pinned by C1-0 (c). Until then every 4-byte
-        # cell that differs outside the camera cells is recorded, and the
-        # target cell (offset 14..26) is asserted.
+        # The view-state cell (0x27 at 258..270, pinned by C1-0 (c)) is
+        # masked; every other byte that differs outside the camera cells is
+        # recorded, and the target cell (offset 14..26) is asserted.
         if s_blob[_C105_TARGET_OFFSET:_C105_TARGET_OFFSET + 12] != \
                 r_blob[_C105_TARGET_OFFSET:_C105_TARGET_OFFSET + 12]:
             raise CanvasRefusal("editor-gate", "the space camera target changed")

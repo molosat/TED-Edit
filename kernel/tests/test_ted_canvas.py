@@ -69,6 +69,9 @@ def test_fixture_round_trips_and_validates_at_law_dims(dims):
 def test_camera_stream_fixture_is_270_bytes_and_recognised():
     assert len(fx.camera_stream()) == 270
     assert tc.CAMERA_STREAM_BYTES == 270
+    assert fx.CANVAS_CAMERA_IDS == tc.CAMERA_STREAM_IDS
+    assert tc.CAMERA_STREAM_IDS[0x18] == 0x28 and tc.CAMERA_STREAM_IDS[0x1D] == 0x29
+    assert tc.CAMERA_STREAM_IDS[-1] == 0x27
     ted = parse(_template())
     assert tc._is_camera_stream(ted.find_all(tc.CAMERA_PATH)[0])
 
@@ -214,26 +217,34 @@ def test_new_at_template_dims_is_identity_under_replay_and_ff_rewrites_b3():
     _all_gates(raw, result_ff)
 
 
-def test_new_at_other_dims_refuses_until_fresh_fill_is_pinned(monkeypatch):
-    raw = _template()
-    with pytest.raises(tc.CanvasRefusal) as info:
-        _mint(raw, mode="new", dims=(63, 32))
-    assert info.value.error_class == "fresh-fill-unmeasured"
-    monkeypatch.setattr(tc, "FRESH_FILL", tc.FreshFill(0x00050007, 0x1, 0x100, 2))
+def test_new_at_other_dims_is_the_template_block_resized(monkeypatch):
+    # C1-0 (a), 2026-09-17: File > New at p x q is the default product
+    # resized -- grow on one axis, crop on the other, one law.
+    raw = _template(32, 32, rim=(2, 0x100))
     result = _mint(raw, mode="new", dims=(63, 32), light="replay")
     _all_gates(raw, result)
     staged = parse(result.staged_bytes)
     grid = ted_terrain.read_height_grid(staged)
     assert (grid.width, grid.height) == (63, 32)
-    assert set(grid.cells_u32) == {0x00050007}
+    assert set(grid.cells_u32[:32]) == {grid.cells_u32[0]}
+    assert grid.cells_u32[32:63] == (tc.RESIZE_FILL_HEIGHT,) * 31
     codes = read_passability_grid(staged, grid).codes
-    assert codes[0] == 0x100 and codes[2 * 32 + 2] == 0x1 and codes[1 * 32 + 5] == 0x100
-    assert result.transform["cells_filled"] == 63 * 32
-    monkeypatch.setattr(tc, "FRESH_FILL", tc.FreshFill(0, 0x1, 0x100, lambda m0, m1: 1))
-    result = _mint(raw, mode="new", dims=(63, 32), light="replay")
-    codes = read_passability_grid(parse(result.staged_bytes),
-                                  ted_terrain.read_height_grid(parse(result.staged_bytes))).codes
-    assert codes[1 * 32 + 1] == 0x1 and codes[0] == 0x100
+    assert codes[0] == 0x100 and codes[2 * 32 + 2] == 0x1 and codes[31 * 32 + 5] == 0x100
+    assert codes[32 * 32] == 0x1 and set(codes[32 * 32:]) == {0x1}
+    assert result.transform["cells_filled"] == 31 * 32
+    # Shrink on x, grow on y: the left/top rim survives, the right rim is cropped.
+    result = _mint(raw, mode="new", dims=(16, 63), light="replay")
+    _all_gates(raw, result)
+    staged = parse(result.staged_bytes)
+    grid = ted_terrain.read_height_grid(staged)
+    codes = read_passability_grid(staged, grid).codes
+    assert codes[0] == 0x100 and codes[15 * 63 + 5] == 0x1 and codes[5 * 63 + 31] == 0x100
+    assert codes[5 * 63 + 32] == 0x1
+    assert result.transform["cells_filled"] == 16 * 63 - 16 * 32
+    monkeypatch.setattr(tc, "FRESH_FILL", None)
+    with pytest.raises(tc.CanvasRefusal) as info:
+        _mint(raw, mode="new", dims=(63, 32))
+    assert info.value.error_class == "fresh-fill-unmeasured"
 
 
 def test_grow_copies_the_origin_region_and_fills_by_the_measured_constants():
@@ -295,7 +306,7 @@ def test_bakes_dims_world_margins_and_camera():
     assert _mini(staged, tc.HEADER_PATH, 0x11) == [struct.pack("<f", 1880.0)]
     assert _mini(staged, tc.BOUNDS_PATH, 0x05) == [struct.pack("<fff", 40.0, 60.0, 0.0)]
     assert _mini(staged, tc.BOUNDS_PATH, 0x06) == [struct.pack("<fff", 1180.0, 1780.0, 0.0)]
-    target = struct.pack("<fff", 310.0 * 62 / 31, 155.0 * 93 / 31, 0.0)
+    target = struct.pack("<fff", 310.0, 155.0, 0.0)   # never rescaled (C1-0 (a))
     assert _mini(staged, tc.CAMERA_PATH, 0x02) == [target]
     assert _mini(staged, tc.CAMERA_PATH, 0x16) == [target]
     assert _mini(staged, tc.CAMERA_PATH, 0x03) == _mini(raw, tc.CAMERA_PATH, 0x03)
@@ -491,8 +502,7 @@ def test_space_mint_bakes_dims_bounds_and_camera_target():
     assert _mini(staged, tc.BOUNDS_PATH, 0x07) == [struct.pack("<fff", -5600.0, -3400.0, 0.0)]
     assert _mini(staged, tc.BOUNDS_PATH, 0x08) == [struct.pack("<fff", 5600.0, 3400.0, 0.0)]
     new_blob = parse(staged).find_all(tc.SPACE_CAMERA_PATH)[0].body.payload
-    assert struct.unpack_from("<fff", new_blob, 14) == (1200.0, -400.0, 0.0)
-    assert new_blob[:14] == bytes(blob[:14]) and new_blob[26:] == bytes(blob[26:])
+    assert new_blob == bytes(blob)   # the target is never rescaled (C1-0 (a))
     identity = tc.mint_canvas(raw, mode="new", kind="space", extent=(10000.0, 10000.0))
     assert identity.staged_bytes == raw
 
@@ -595,6 +605,6 @@ def test_survival_check_space_masks_the_camera_cells():
 
 def test_flag_ships_false_with_the_coupling_assert():
     assert ted_terrain.CANVAS_MINT_VERIFIED is False
-    assert tc.FRESH_FILL is None
+    assert tc.FRESH_FILL == tc.FreshFill(0xFF000000, 0x1)
     assert tc.RESIZE_FILL_HEIGHT == 0xFF000000 and tc.RESIZE_FILL_CODE == 0x1
     assert tc.RESIZE_ANCHOR == (0, 0)

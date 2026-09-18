@@ -326,10 +326,12 @@ def build_ledger(manifest: Manifest, reader: Callable[[str], bytes]) -> dict:
     }
 
 
-def template_pin(pins: dict, sha256: str, length: int) -> bool:
-    """Whether a template is pinned: a full-sha entry, or a prefix entry
-    whose byte length also matches (the New Land template's full sha is
-    recorded only by its prefix until C1-0 re-captures it)."""
+def template_pin(pins: dict, sha256: str, length: int, raw: bytes | None = None) -> bool:
+    """Whether a template is pinned: a full-sha entry; a prefix entry whose
+    byte length also matches (the 2026-09-03 New Land capture); or, given
+    the bytes, a masked entry whose sha of the bytes with its mask windows
+    zeroed matches (the New Space template: its `c:105` 0x27 view cell
+    varies per editor process, C1-0 (c))."""
     if pins.get("schema") != PINS_SCHEMA:
         return False
     for entry in pins.get("templates", ()):
@@ -341,4 +343,12 @@ def template_pin(pins: dict, sha256: str, length: int) -> bool:
         if (isinstance(prefix, str) and prefix and sha256.startswith(prefix)
                 and entry.get("bytes") == length):
             return True
+        masked = entry.get("sha256_masked")
+        if (raw is not None and isinstance(masked, str) and entry.get("bytes") == length
+                and isinstance(entry.get("mask"), list)):
+            try:
+                if hashlib.sha256(_masked(raw, entry["mask"])).hexdigest() == masked:
+                    return True
+            except (EvidenceError, TedParseError):
+                continue
     return False

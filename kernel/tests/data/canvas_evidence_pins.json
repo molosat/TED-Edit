@@ -1,13 +1,34 @@
 {
   "schema": "ted-canvas-pins/1",
-  "notes": "Canvas templates known to the mint (phase 2B slice 6 design section 3.1). A full-sha entry pins by sha; a prefix entry pins only when the byte length also matches. The New Land template's bytes are local evidence (retail texture names) and its full sha is re-captured by C1-0 (a); the New Space template has no single sha (its c:105 view-state cell varies run to run) and is pinned by a masked sha once C1-0 (c) pins the cell.",
+  "notes": "Canvas templates known to the mint (phase 2B slice 6 design section 3.1). A full-sha entry pins by sha; a prefix entry pins only when the byte length also matches; a masked entry pins when the sha of the bytes with its mask windows zeroed matches (the New Space template's c:105 view cell 0x27 varies per editor process). Real map bytes are local evidence and never committed.",
   "templates": [
     {
       "id": "new-land-156",
       "kind": "land",
+      "sha256": "5bd793b8943060c165f3efbbb35f02307c97dce823eee6c8154c5f7e563e79a6",
+      "bytes": 201075,
+      "source": "the design notes, Canvas C1-0 (2026-09-17): L_5x5_a == L_5x5_b across two editor processes, warm saves identical"
+    },
+    {
+      "id": "new-land-156-2026-09-03",
+      "kind": "land",
       "sha256_prefix": "5e0ca8af",
       "bytes": 201075,
-      "source": "the design notes, Team-table regeneration T2 (A_00_base.ted)"
+      "source": "the design notes, Team-table regeneration T2 (A_00_base.ted); an earlier editor-mod staging of the same length, kept for old receipts"
+    },
+    {
+      "id": "new-space-10000",
+      "kind": "space",
+      "sha256_masked": "5ac20d39bb817954e17aa641dcfeea984bffe045ba53e87ed575eeed1c30497d",
+      "mask": [
+        {
+          "path": "c:1/c:105",
+          "offset": 258,
+          "length": 12
+        }
+      ],
+      "bytes": 874,
+      "source": "the design notes, Canvas C1-0 (2026-09-17): S_a / S_b differ only in the c:105 0x27 window"
     }
   ],
   "products": []
