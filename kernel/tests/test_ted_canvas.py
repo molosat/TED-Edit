@@ -221,7 +221,7 @@ def test_new_at_other_dims_is_the_template_block_resized(monkeypatch):
     # C1-0 (a), 2026-09-17: File > New at p x q is the default product
     # resized -- grow on one axis, crop on the other, one law.
     raw = _template(32, 32, rim=(2, 0x100))
-    result = _mint(raw, mode="new", dims=(63, 32), light="replay")
+    result = _mint(raw, mode="new", dims=(63, 32), light="replay", rim="keep")
     _all_gates(raw, result)
     staged = parse(result.staged_bytes)
     grid = ted_terrain.read_height_grid(staged)
@@ -233,7 +233,7 @@ def test_new_at_other_dims_is_the_template_block_resized(monkeypatch):
     assert codes[32 * 32] == 0x1 and set(codes[32 * 32:]) == {0x1}
     assert result.transform["cells_filled"] == 31 * 32
     # Shrink on x, grow on y: the left/top rim survives, the right rim is cropped.
-    result = _mint(raw, mode="new", dims=(16, 63), light="replay")
+    result = _mint(raw, mode="new", dims=(16, 63), light="replay", rim="keep")
     _all_gates(raw, result)
     staged = parse(result.staged_bytes)
     grid = ted_terrain.read_height_grid(staged)
@@ -272,8 +272,49 @@ def test_grow_copies_the_origin_region_and_fills_by_the_measured_constants():
     assert result.transform == {
         "cells_in": 1024, "cells_out": 3969, "cells_filled": 2945,
         "fill_height_u32": tc.RESIZE_FILL_HEIGHT, "fill_code": tc.RESIZE_FILL_CODE,
-        "c2_rebuilt": False}
+        "c2_rebuilt": False,
+        "rim": {"policy": "clear", "cells_cleared": 0, "from_code": None, "to_code": None}}
     assert result.light["output_b3_values"] == [0x10, 0xFF]
+
+
+def test_rim_clear_opens_the_interior_ring_and_keeps_the_output_border():
+    # OBSERVED 2026-09-18 (C2 residuals): the editor leaves the template rim
+    # in place on a grow, an interior ring a squad cannot cross. `clear` (the
+    # default) rewrites the now-interior band to the interior code; the band
+    # cells still within rim_width of the OUTPUT border stay.
+    raw = _template(32, 32, rim=(2, 0x100))
+    kept = _mint(raw, dims=(63, 63), rim="keep")
+    cleared = _mint(raw, dims=(63, 63))
+    _all_gates(raw, kept)
+    _all_gates(raw, cleared)
+    k = read_passability_grid(parse(kept.staged_bytes),
+                              ted_terrain.read_height_grid(parse(kept.staged_bytes))).codes
+    c = read_passability_grid(parse(cleared.staged_bytes),
+                              ted_terrain.read_height_grid(parse(cleared.staged_bytes))).codes
+    at = lambda ix, iy: ix * 63 + iy                       # noqa: E731
+    assert k[at(31, 10)] == 0x100 and k[at(10, 30)] == 0x100   # editor law: the ring stays
+    assert c[at(31, 10)] == 0x1 and c[at(30, 10)] == 0x1       # right ring opened
+    assert c[at(10, 31)] == 0x1 and c[at(10, 30)] == 0x1       # top ring opened
+    assert c[at(0, 10)] == 0x100 and c[at(10, 1)] == 0x100     # still the output border
+    assert c[at(31, 0)] == 0x100 and c[at(1, 31)] == 0x100     # band cells on the border
+    expected = sum(1 for ix in range(32) for iy in range(32)
+                   if min(ix, iy, 31 - ix, 31 - iy) < 2 and min(ix, iy) >= 2)
+    assert cleared.transform["rim"] == {"policy": "clear", "cells_cleared": expected,
+                                        "from_code": 0x100, "to_code": 0x1}
+    assert kept.transform["rim"] == {"policy": "keep", "cells_cleared": 0,
+                                     "from_code": None, "to_code": None}
+    assert sum(1 for a, b in zip(k, c) if a != b) == expected
+    # one axis grows: only that axis' ring turns interior
+    one = _mint(raw, dims=(63, 32))
+    o = read_passability_grid(parse(one.staged_bytes),
+                              ted_terrain.read_height_grid(parse(one.staged_bytes))).codes
+    assert o[31 * 32 + 10] == 0x1 and o[10 * 32 + 31] == 0x100 and o[31 * 32 + 31] == 0x100
+    # identity and a pure shrink clear nothing
+    assert _mint(raw, dims=(32, 32)).transform["rim"]["cells_cleared"] == 0
+    assert _mint(raw, mode="new", dims=(16, 16)).transform["rim"]["cells_cleared"] == 0
+    with pytest.raises(tc.CanvasRefusal) as info:
+        _mint(raw, dims=(63, 63), rim="move")
+    assert info.value.error_class == "invalid-arguments"
 
 
 def test_grow_at_template_dims_is_identity_under_replay():

@@ -62,6 +62,7 @@ class Row:
     dims: str | None
     extent: str | None
     fields: dict
+    rim: str = "keep"     # optional manifest key on C1/C2 rows; C0 replays the editor law
 
 
 @dataclass(frozen=True)
@@ -106,7 +107,11 @@ def parse_manifest(doc: object) -> Manifest:
         dims_keys = keys & {"dims", "extent"}
         if len(dims_keys) != 1:
             raise _error("invalid-manifest", where, "exactly one of dims or extent")
-        if keys - dims_keys != _ROW_KEYS[wave]:
+        rim = row.get("rim", "keep")
+        if "rim" in row and (wave == "C0" or rim not in ("clear", "keep")):
+            raise _error("invalid-manifest", where,
+                         "rim is 'clear' or 'keep', on C1/C2 rows only")
+        if keys - dims_keys - {"rim"} != _ROW_KEYS[wave]:
             raise _error("invalid-manifest", where,
                          f"keys must be {sorted(_ROW_KEYS[wave] | {'dims|extent'})}")
         if not isinstance(row["id"], str) or not row["id"] or row["id"] in seen:
@@ -166,7 +171,7 @@ def parse_manifest(doc: object) -> Manifest:
             fields.update(outcome=row["outcome"], attested_by=row["attested_by"],
                           date=row["date"])
         rows.append(Row(row["id"], row["kind"], row["mode"], row["light"], template,
-                        dims, extent, fields))
+                        dims, extent, fields, rim))
     return Manifest(wave, tuple(rows), doc)
 
 
@@ -212,6 +217,12 @@ def _masked(raw: bytes, mask) -> bytes:
     return bytes(out)
 
 
+def row_rim(row) -> str:
+    """Evidence rows replay the EDITOR's bytes (rim kept in place) unless the
+    row says otherwise (``"rim": "clear"`` on a C1/C2 manifest row)."""
+    return row.rim
+
+
 def _row_mint(row: Row, template_bytes: bytes):
     ted = ted_canvas.oracle_identity_gate(template_bytes)
     facts = ted_canvas.validate_template(ted, row.kind, row.mode, raw=template_bytes)
@@ -220,11 +231,11 @@ def _row_mint(row: Row, template_bytes: bytes):
                                                    allow_large=True)
         return ted_canvas.mint_canvas(
             template_bytes, mode=row.mode, kind="land", dims=dims,
-            light=row.light, facts=facts, ted=ted)
+            light=row.light, facts=facts, ted=ted, rim=row_rim(row))
     extent = ted_canvas.plan_space_extent(row.extent)
     return ted_canvas.mint_canvas(
         template_bytes, mode="new", kind="space", extent=extent,
-        light=row.light, facts=facts, ted=ted)
+        light=row.light, facts=facts, ted=ted, rim=row_rim(row))
 
 
 def _read(reader: Callable[[str], bytes], ref: FileRef, what: str):

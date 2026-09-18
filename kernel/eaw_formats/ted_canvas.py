@@ -539,15 +539,31 @@ class Planes:
     fill_height_u32: int | None
     fill_code: int | None
     fill_codes: frozenset = frozenset()   # every code the fill law may write
+    rim_policy: str = "keep"
+    rim_cells_cleared: int = 0
+    rim_from_code: int | None = None
+    rim_to_code: int | None = None
 
 
-def transform_planes(ted: TedFile, facts: TemplateFacts, dims, mode, light) -> Planes:
+def transform_planes(ted: TedFile, facts: TemplateFacts, dims, mode, light,
+                     rim: str = "clear") -> Planes:
     """One law for both modes (C1-0 (a), 2026-09-17): the template block is
     copied anchored at ``RESIZE_ANCHOR`` (cropped on an axis that shrinks --
     only ``new`` may shrink, the dims rule keeps ``grow`` monotone) and every
-    other vertex carries the fill constants."""
+    other vertex carries the fill constants.
+
+    ``rim``: the editor keeps the template's passability rim IN PLACE, so on
+    an axis that grows it ends up inside the map -- an interior ring no
+    ground unit crosses (OBSERVED 2026-09-18, C2 residuals: on 373 x 373 a
+    squad halts at the old 156-cell boundary and reaches the far corner once
+    the ring is Clear). ``clear`` (the default, a documented deviation from
+    the editor's bytes) rewrites every copied rim-band cell that is no
+    longer within ``rim_width`` of the OUTPUT border to the template's
+    interior code; ``keep`` is the editor law (C0 replay)."""
     if light not in ("ff", "replay"):
         raise CanvasRefusal("invalid-arguments", "--light must be ff or replay")
+    if rim not in ("clear", "keep"):
+        raise CanvasRefusal("invalid-arguments", "--rim must be clear or keep")
     m0, m1 = facts.dims
     n0, n1 = dims
     grid = read_height_grid(ted)
@@ -579,11 +595,29 @@ def transform_planes(ted: TedFile, facts: TemplateFacts, dims, mode, light) -> P
             for iy in range(h):
                 codes[(ix + ax) * n1 + (iy + ay)] = pgrid.codes[ix * m1 + iy]
         filled = cells_out - w * h
+    cleared, rim_from, rim_to = 0, None, None
+    pf = facts.planes
+    if (rim == "clear" and (n0, n1) != (m0, m1) and pf is not None and pf.rim_width
+            and pf.rim_value is not None and pf.interior_value is not None
+            and pf.rim_value != pf.interior_value):
+        rw, rim_from, rim_to = pf.rim_width, pf.rim_value, pf.interior_value
+        ax, ay = RESIZE_ANCHOR
+        for ix in range(min(m0, n0 - ax)):
+            for iy in range(min(m1, n1 - ay)):
+                if min(ix, iy, m0 - 1 - ix, m1 - 1 - iy) >= rw:
+                    continue                      # not in the template's rim band
+                ox, oy = ix + ax, iy + ay
+                if min(ox, oy, n0 - 1 - ox, n1 - 1 - oy) < rw:
+                    continue                      # still on the output border
+                at = ox * n1 + oy
+                if codes[at] == rim_from:
+                    codes[at] = rim_to
+                    cleared += 1
     if light == "ff":
         cells = [(c & 0x00FFFFFF) | 0xFF000000 for c in cells]
     fill_codes = frozenset() if fill_c is None else frozenset({fill_c})
     return Planes(tuple(cells), tuple(codes), cells_in, cells_out, filled, fill_h, fill_c,
-                  fill_codes)
+                  fill_codes, rim, cleared, rim_from, rim_to)
 
 
 # --- bakes (design section 3.5) ---------------------------------------------
@@ -744,7 +778,7 @@ class MintResult:
 
 def mint_canvas(template_bytes: bytes, *, mode: str, kind: str, dims=None,
                 extent=None, light: str = "ff", facts: TemplateFacts | None = None,
-                ted: TedFile | None = None) -> MintResult:
+                ted: TedFile | None = None, rim: str = "clear") -> MintResult:
     """Validate, transform, bake, rebuild the team table when a root c:2 is
     present, and re-serialize. ``dims`` is (m0', m1') for land, ``extent``
     (w, h) for space -- already planned by the dims rule."""
@@ -758,7 +792,7 @@ def mint_canvas(template_bytes: bytes, *, mode: str, kind: str, dims=None,
     if kind == "land":
         if dims is None:
             raise CanvasRefusal("invalid-arguments", "land dims are required")
-        planes = transform_planes(ted, facts, dims, mode, light)
+        planes = transform_planes(ted, facts, dims, mode, light, rim)
         sites, baked = bake_sites(ted, facts, dims=dims, planes=planes)
     else:
         if extent is None:
@@ -794,12 +828,16 @@ def mint_canvas(template_bytes: bytes, *, mode: str, kind: str, dims=None,
             "cells_in": planes.cells_in, "cells_out": planes.cells_out,
             "cells_filled": planes.cells_filled,
             "fill_height_u32": planes.fill_height_u32, "fill_code": planes.fill_code,
-            "c2_rebuilt": team_table == "rebuilt"}
+            "c2_rebuilt": team_table == "rebuilt",
+            "rim": {"policy": planes.rim_policy, "cells_cleared": planes.rim_cells_cleared,
+                    "from_code": planes.rim_from_code, "to_code": planes.rim_to_code}}
         codes_allowed = facts.passability_codes | planes.fill_codes
         light_block = {"policy": light, "output_b3_values": output_b3}
     else:
         transform = {"cells_in": 0, "cells_out": 0, "cells_filled": 0,
-                     "fill_height_u32": None, "fill_code": None, "c2_rebuilt": False}
+                     "fill_height_u32": None, "fill_code": None, "c2_rebuilt": False,
+                     "rim": {"policy": rim, "cells_cleared": 0, "from_code": None,
+                             "to_code": None}}
         codes_allowed = frozenset()
         light_block = {"policy": light, "output_b3_values": []}
     return MintResult(staged, sites, baked, transform, light_block, facts,
