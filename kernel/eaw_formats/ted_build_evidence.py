@@ -21,14 +21,33 @@ plus an optional ``names``. They are enforced in ``recompute_row`` (a FAIL
 row with a detail), NOT in ``parse_manifest``, so the manifest layer keeps
 the shape slice B2 shipped and a role fault still fails CLOSED.
 
-NOT implemented: design section 5.5's tolerant P3-0a comparison -- pairing
-records by objectid and zeroing the two editor pointer slots before
-comparing (clauses ii and iii). A ``seed`` row compares STAGED against
-``expected`` byte for byte, exactly as a ``build`` row does. That is the
-fail-closed reading: an over-strict comparison FAILs loudly, where a
-tolerant one could pass bytes it should not. A real-byte P3-0a replay
-against an editor-minted artifact will therefore need that comparison
-added (and its own design ruling) before it can PASS.
+A ``seed`` row is compared under design section 5.5's own rule, not byte
+for byte: (i) root order and every non-list, non-camera site byte-identical
+-- which covers the header ``m:0x12``, the root ``c:3`` bytes and placement
+and the object list's own size word, bit 31 included; (ii) records paired
+by objectid and equal once the TWO editor pointer slots are zeroed (ids,
+positions and CRCs are compared RAW); (iii) the object list's order
+REPORTED in ``recomputed``, never asserted. Everything else is a FAIL with
+a precise detail -- a missing, added or reordered root, any other site
+byte, a record on one side only, an objectid mismatch or a duplicate, or a
+record byte outside the two slots. Nothing is re-serialized and no
+canonicalized view is consulted: every site and every record is compared as
+RAW source bytes (``ted_diff`` canonicalizes the object list, which is how
+design r1's F3 came to claim a byte identity that did not hold).
+
+The two slots are the ``c:454`` pointer minis ``m:0x00`` and ``m:0x01``
+(``ted_templates._ZERO_IDS_454``, the same pair ``normalize_record``
+zeroes); ``normalize_record`` itself is NOT used, because it also zeroes
+the ids, positions, rotations and mirrors section 5.5 compares raw. The
+``c:4B0 m:0x06`` runtime slot is NOT masked: F3 measured the editor's
+per-process noise in those two ``c:454`` payloads only.
+
+Still UNVERIFIED against real editor bytes: P3-0a has not been run, so no
+row of this shape has ever been recomputed against an editor-minted
+artifact. A ``seed`` row whose staged bytes equal ``expected`` exactly
+still PASSes on the byte comparison alone, and only then does
+``recomputed`` keep slice C's exact key set; the section 5.5 report keys
+are added when the tolerant comparison actually runs.
 
 This module is a leaf like ``ted_build``: it imports the builder and never
 the kernel CLI, performs no printing and takes no argparse namespace. The CLI
@@ -37,15 +56,17 @@ wrapper owns the flags, the report write and the exit routing.
 from __future__ import annotations
 
 import hashlib
+import struct
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import ted_build, ted_populate, ted_stages, ted_templates
+from . import ted_build, ted_canvas, ted_objects, ted_populate, ted_stages, ted_templates
 from .ted_canvas_evidence import (
     EvidenceError, FileRef, canonical_json_sha256, is_sha256,
 )
+from .ted_format import ChunkBody, MiniBody, TedParseError, parse
 
 __all__ = [
     "MANIFEST_SCHEMA", "LEDGER_SCHEMA", "WAVES", "ROW_KINDS",
@@ -73,6 +94,33 @@ _BUILD_ROLES = {"plan"}
 # `parse_manifest` (see the module docstring).
 _SEED_ROLES = {"map", "templates", "layout"}
 _SEED_OPTIONAL_ROLES = {"names"}
+
+# --- design section 5.5's comparison surface ---------------------------------
+# The object list (clauses ii and iii) and the one site the design excludes
+# because the editor rewrites it: the SPACE camera. A `seed` row is a space
+# row by construction (`stage_space`), so the land camera `c:1/c:10C` is NOT
+# excluded -- the narrowest reading of "non-camera".
+_LIST_PATH = ted_objects.OBJECT_LIST_PATH          # c:1 / c:102 / c:1
+_CAMERA_PATH = ted_canvas.SPACE_CAMERA_PATH        # c:1 / c:105
+# Paths the walk must descend into rather than compare raw: the ancestors of
+# the list and of the camera. Their size words are DERIVED from bodies this
+# comparison does not assert byte-for-byte, so only their container bit and
+# their child order are compared; every other node is raw bytes.
+_DESCEND = frozenset(
+    path[:i] for path in (_LIST_PATH, _CAMERA_PATH)
+    for i in range(1, len(path)))
+_CONTAINER_BIT = 0x80000000
+# The two 8-byte editor pointer slots: `c:454 m:0x00` and `m:0x01`, taken from
+# the module that owns them (`normalize_record` zeroes exactly this pair) so
+# no offset is re-derived here. Design section 2's F3 quotes record offsets
+# 18-23 and 28-33; those are the bytes that DIFFERED on the measured chain,
+# inside the payload spans this mask locates structurally (18-25 and 28-35 on
+# a record whose `c:454` is its first child).
+_SLOT_CHUNK = 0x454
+_SLOT_MINI_IDS = frozenset(ted_templates._ZERO_IDS_454)
+_MINI_HEADER = 2                                   # mini id + length byte
+_RECORD_TYPE = ted_templates.RECORD_TYPE           # 0x44C
+_OBJECTID_MINI = 0x00                              # c:459 / c:4B0 m:0x00
 
 
 def _error(error_class, where, message):
@@ -252,16 +300,214 @@ def _staged_seed(row: Row, resolve: Callable[[str], Path], out: dict):
     return result.staged_bytes, None
 
 
-def _compare(out: dict, staged: bytes, expected: bytes):
-    """The shared byte comparison: length, then first differing offset."""
-    out["recomputed"]["staged_sha256"] = hashlib.sha256(staged).hexdigest()
-    if len(staged) != len(expected):
-        return (f"length {len(staged)} (recomputed) != {len(expected)} "
-                "(expected)")
-    if staged != expected:
-        first = next(i for i in range(len(staged)) if staged[i] != expected[i])
-        out["recomputed"]["first_difference_offset"] = first
-        return f"recomputed and expected bytes differ at {first}"
+def _show(path) -> str:
+    return "/".join(f"c:{ident:#x}" for _tag, ident in path)
+
+
+def _first_difference(left: bytes, right: bytes) -> int:
+    """The first differing offset of two EQUAL-LENGTH byte strings."""
+    return next(i for i in range(len(left)) if left[i] != right[i])
+
+
+def _compare_raw(path, a, b, staged: bytes, expected: bytes):
+    """One site, compared as RAW source bytes -- header word included."""
+    span_a, span_b = a.src_span, b.src_span
+    left = staged[span_a.offset:span_a.offset + span_a.length]
+    right = expected[span_b.offset:span_b.offset + span_b.length]
+    if len(left) != len(right):
+        return (f"site {_show(path)}: {len(left)} bytes (recomputed) != "
+                f"{len(right)} (expected)")
+    if left != right:
+        return (f"site {_show(path)}: bytes differ at site offset "
+                f"{_first_difference(left, right)}")
+    return None
+
+
+def _objectid(record):
+    """One record's objectid (``c:459/c:4B0 m:0x00``), or None."""
+    minis = ted_templates.record_minis(record)
+    if minis is None:
+        return None
+    for m in minis:
+        if m.mini_id == _OBJECTID_MINI and len(m.payload) == 4:
+            return struct.unpack("<I", m.payload)[0]
+    return None
+
+
+def _mask_record(data: bytes, record):
+    """RAW record bytes with the TWO ``c:454`` pointer slots zeroed.
+
+    Returns ``(masked, spans, fault)``. ``spans`` are ``(offset relative to
+    the record, length)`` pairs; the caller compares them across the two
+    sides, so a slot that moved or resized is a FAIL rather than a wider
+    mask. A record that does not carry exactly the two slots is a FAIL too:
+    nothing is masked on a guess.
+    """
+    start = record.src_span.offset
+    raw = bytearray(data[start:start + record.src_span.length])
+    spans = []
+    if isinstance(record.body, ChunkBody):
+        for child in record.body.children:
+            if (child.type_id != _SLOT_CHUNK
+                    or not isinstance(child.body, MiniBody)):
+                continue
+            for m in child.body.minis:
+                if m.mini_id in _SLOT_MINI_IDS:
+                    spans.append((m.src_span.offset + _MINI_HEADER - start,
+                                  len(m.payload)))
+    if len(spans) != len(_SLOT_MINI_IDS):
+        return None, (), (f"expected {len(_SLOT_MINI_IDS)} c:454 pointer "
+                          f"slots, found {len(spans)}")
+    for offset, length in spans:
+        raw[offset:offset + length] = b"\x00" * length
+    return bytes(raw), tuple(spans), None
+
+
+def _list_ids(node, side):
+    """``(objectids in list order, fault)`` for one object list."""
+    if not isinstance(node.body, ChunkBody):
+        return None, f"the {side} object list is not chunk-framed"
+    ids = []
+    for index, child in enumerate(node.body.children):
+        if child.type_id != _RECORD_TYPE:
+            return None, (f"the {side} object list holds a non-record child "
+                          f"c:{child.type_id:#x} at index {index}")
+        objectid = _objectid(child)
+        if objectid is None:
+            return None, (f"the {side} object list record at index {index} "
+                          "carries no u32 objectid")
+        ids.append(objectid)
+    return ids, None
+
+
+def _compare_list(a, b, staged: bytes, expected: bytes, report: dict):
+    """Design section 5.5 clauses ii and iii over the object list.
+
+    The list's own size word is asserted RAW (bit 31 included, clause i);
+    the records are paired by objectid and compared with the two pointer
+    slots zeroed; the two orders are REPORTED and never asserted. The size
+    word is checked LAST so that a record dropped, added or renumbered --
+    which moves the derived word too -- reports the objectid fault that
+    caused it rather than the word.
+    """
+    staged_ids, fault = _list_ids(a, "recomputed")
+    if fault:
+        return fault
+    expected_ids, fault = _list_ids(b, "expected")
+    if fault:
+        return fault
+    report["list_order_staged"] = list(staged_ids)
+    report["list_order_expected"] = list(expected_ids)
+    report["list_order_identical"] = staged_ids == expected_ids
+    for side, ids in (("recomputed", staged_ids), ("expected", expected_ids)):
+        repeated = next((i for i in ids if ids.count(i) > 1), None)
+        if repeated is not None:
+            return f"the {side} object list repeats objectid {repeated}"
+    if set(staged_ids) != set(expected_ids):
+        parts = []
+        surplus = sorted(set(staged_ids) - set(expected_ids))
+        missing = sorted(set(expected_ids) - set(staged_ids))
+        if surplus:
+            parts.append(f"{surplus} recomputed only")
+        if missing:
+            parts.append(f"{missing} expected only")
+        return "object list: objectid(s) " + "; ".join(parts)
+    report["records_paired"] = len(staged_ids)
+    by_id = {
+        "recomputed": dict(zip(staged_ids, a.body.children)),
+        "expected": dict(zip(expected_ids, b.body.children)),
+    }
+    for objectid in staged_ids:
+        masked_s, spans_s, fault = _mask_record(
+            staged, by_id["recomputed"][objectid])
+        if fault:
+            return f"object {objectid} (recomputed): {fault}"
+        masked_e, spans_e, fault = _mask_record(
+            expected, by_id["expected"][objectid])
+        if fault:
+            return f"object {objectid} (expected): {fault}"
+        if spans_s != spans_e:
+            return (f"object {objectid}: the pointer slots sit at {spans_s} "
+                    f"(recomputed) and {spans_e} (expected)")
+        if len(masked_s) != len(masked_e):
+            return (f"object {objectid}: {len(masked_s)} bytes (recomputed) "
+                    f"!= {len(masked_e)} (expected)")
+        if masked_s != masked_e:
+            return (f"object {objectid}: bytes differ at record offset "
+                    f"{_first_difference(masked_s, masked_e)}, outside the "
+                    "two pointer slots")
+    if a.raw_size_word != b.raw_size_word:
+        return (f"object list size word {a.raw_size_word:#010x} (recomputed) "
+                f"!= {b.raw_size_word:#010x} (expected), bit 31 included")
+    return None
+
+
+def _compare_node(path, a, b, staged: bytes, expected: bytes, report: dict):
+    """One node pair at the same path; returns the FAIL detail or None."""
+    if a.type_id != b.type_id:
+        return (f"site {_show(path)}: type c:{a.type_id:#x} (recomputed) != "
+                f"c:{b.type_id:#x} (expected)")
+    if path == _CAMERA_PATH:
+        return None  # excluded by design section 5.5: the editor rewrites it
+    if path == _LIST_PATH:
+        return _compare_list(a, b, staged, expected, report)
+    if path in _DESCEND:
+        if not (isinstance(a.body, ChunkBody)
+                and isinstance(b.body, ChunkBody)):
+            return (f"site {_show(path)}: the body is not chunk-framed on "
+                    "both sides")
+        if (a.raw_size_word ^ b.raw_size_word) & _CONTAINER_BIT:
+            return f"site {_show(path)}: the size word's bit 31 differs"
+        staged_children = [c.type_id for c in a.body.children]
+        expected_children = [c.type_id for c in b.body.children]
+        if staged_children != expected_children:
+            return (f"site {_show(path)}: child order "
+                    f"{[hex(i) for i in staged_children]} (recomputed) != "
+                    f"{[hex(i) for i in expected_children]} (expected)")
+        for child_a, child_b in zip(a.body.children, b.body.children):
+            fault = _compare_node(path + (("c", child_a.type_id),),
+                                  child_a, child_b, staged, expected, report)
+            if fault:
+                return fault
+        return None
+    return _compare_raw(path, a, b, staged, expected)
+
+
+def _compare_seed(report: dict, staged: bytes, expected: bytes):
+    """Design section 5.5's P3-0a comparison; the FAIL detail or None.
+
+    Byte identity still PASSes on the bytes alone, and only then does
+    ``recomputed`` keep the key set slice C shipped. Otherwise the tolerant
+    walk runs and adds the section 5.5 report keys.
+    """
+    report["staged_sha256"] = hashlib.sha256(staged).hexdigest()
+    if staged == expected:
+        return None
+    report["byte_identical"] = False
+    trees = {}
+    for side, raw in (("recomputed", staged), ("expected", expected)):
+        try:
+            trees[side] = parse(raw)
+        except TedParseError as exc:
+            return f"the {side} bytes do not parse: {exc}"
+        lists = trees[side].find_all(_LIST_PATH)
+        if len(lists) != 1:
+            return (f"the {side} bytes carry {len(lists)} object lists at "
+                    f"{_show(_LIST_PATH)}; expected exactly one")
+    left, right = trees["recomputed"], trees["expected"]
+    staged_roots = [root.type_id for root in left.roots]
+    expected_roots = [root.type_id for root in right.roots]
+    if staged_roots != expected_roots:
+        return ("recomputed and expected root orders differ: "
+                f"{[hex(i) for i in staged_roots]} != "
+                f"{[hex(i) for i in expected_roots]}")
+    if left.tail != right.tail:
+        return "the bytes trailing the last root differ"
+    for root_a, root_b in zip(left.roots, right.roots):
+        fault = _compare_node((("c", root_a.type_id),), root_a, root_b,
+                              staged, expected, report)
+        if fault:
+            return fault
     return None
 
 
@@ -280,7 +526,7 @@ def recompute_row(row: Row, resolve: Callable[[str], Path]) -> dict:
             out["detail"] = fault
             return out
         out["recomputed"]["expected_sha256"] = row.expected.sha256
-        out["detail"] = _compare(out, staged, expected)
+        out["detail"] = _compare_seed(out["recomputed"], staged, expected)
         if out["detail"] is None:
             out["verdict"] = "PASS"
         return out

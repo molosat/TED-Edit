@@ -6,8 +6,10 @@ section 6, modelled on the ``canvas-evidence`` suite. Synthetic fixtures
 only: every byte comes from ``test_ted_build.build_env``, never from a real
 game map. The CLI rows live in the kernel CLI tests.
 """
+import copy
 import hashlib
 import json
+import struct
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,7 @@ from eaw_formats import (
     ted_build, ted_build_evidence, ted_edit, ted_skirmish, ted_templates,
     ted_terrain,
 )
+from eaw_formats.ted_format import parse
 
 
 def sha256_of(path) -> str:
@@ -450,3 +453,207 @@ def test_the_harness_never_imports_tedmap():
     assert "import argparse" not in source
     assert "print(" not in source
     assert ted_build_evidence.ted_build is ted_build
+
+
+# --- a seed row's section 5.5 comparison --------------------------------------
+# (i) root order and every non-list, non-camera site byte-identical; (ii)
+# records paired by objectid, equal once the TWO c:454 pointer slots are
+# zeroed; (iii) list order reported, not asserted. Synthetic only: every
+# `expected` artifact below is the staged seed output with one deliberate
+# mutation, so what each row asserts is exactly what was mutated. NOT a
+# replay against editor-minted bytes -- P3-0a is still pending.
+
+
+def edited(raw, mutate):
+    """``raw`` parsed, mutated and re-encoded. The re-encode is byte-neutral
+    on an untouched tree (pinned below), so the only difference from the
+    staged bytes is ``mutate``'s."""
+    ted = parse(raw)
+    mutate(ted)
+    return ted.to_bytes(use_cache=False)
+
+
+def object_list(ted):
+    return ted.find_all(ted_build_evidence._LIST_PATH)[0]
+
+
+def records(ted):
+    return object_list(ted).body.children
+
+
+def transform_mini(record, mini_id):
+    for m in ted_templates.record_minis(record):
+        if m.mini_id == mini_id:
+            return m
+    raise AssertionError(f"record carries no c:4B0 m:{mini_id:#04x}")
+
+
+def pointer_slots(record):
+    for child in record.body.children:
+        if child.type_id == 0x454:
+            return child.body.minis
+    raise AssertionError("record carries no c:454 pointer-slot body")
+
+
+def fill_the_pointer_slots(ted):
+    """Design section 2, F3's per-process editor noise: both 8-byte ``c:454``
+    slots of every record carry a live pointer in an editor-minted save."""
+    for index, record in enumerate(records(ted)):
+        for m in pointer_slots(record):
+            m.payload = bytes([index + 1]) * len(m.payload)
+
+
+def reverse_the_list(ted):
+    """Design section 2, F3: the editor's list order is not the tool's."""
+    node = object_list(ted)
+    node.body.children = list(reversed(node.body.children))
+
+
+def noise_and_reorder(ted):
+    fill_the_pointer_slots(ted)
+    reverse_the_list(ted)
+
+
+def rewrite_the_camera(ted):
+    camera = ted.find_all(ted_build_evidence._CAMERA_PATH)[0]
+    camera.body.payload = b"\xcd" * len(camera.body.payload)
+
+
+def move_a_position(ted):
+    transform_mini(records(ted)[0], 0x04).payload = struct.pack(
+        "<3f", 1.0, 2.0, 3.0)
+
+
+def change_a_type_crc(ted):
+    transform_mini(records(ted)[0], 0x01).payload = struct.pack("<I", 0xDEAD)
+
+
+def change_an_objectid(ted):
+    transform_mini(records(ted)[0], 0x00).payload = struct.pack("<I", 77)
+
+
+def drop_a_record(ted):
+    records(ted).pop()
+
+
+def add_a_record(ted):
+    node = object_list(ted)
+    extra = copy.deepcopy(node.body.children[0])
+    transform_mini(extra, 0x00).payload = struct.pack("<I", 99)
+    node.body.children.append(extra)
+
+
+def duplicate_an_objectid(ted):
+    kids = records(ted)
+    transform_mini(kids[1], 0x00).payload = transform_mini(
+        kids[0], 0x00).payload
+
+
+def clear_the_lists_bit_31(ted):
+    object_list(ted).raw_size_word &= 0x7FFFFFFF
+
+
+def clear_the_skirmish_flag(ted):
+    ted.find_all((("c", 0x00), ("m", 0x12)))[0].payload = b"\x00"
+
+
+def change_a_start_position(ted):
+    root = next(r for r in ted.roots if r.type_id == 0x03)
+    payload = bytearray(root.body.payload)
+    payload[-1] ^= 0xFF
+    root.body.payload = bytes(payload)
+
+
+def reorder_the_roots(ted):
+    ted.roots[1], ted.roots[2] = ted.roots[2], ted.roots[1]
+
+
+def seed_variant(tmp_path, monkeypatch, mutate):
+    """``(report row, staged bytes)`` for an ``expected`` artifact built from
+    the staged seed bytes by ``mutate``."""
+    root, map_path, index_path, layout_path, expected = seed_env(
+        tmp_path, monkeypatch)
+    staged = expected.read_bytes()
+    variant = root / "variant.ted"
+    variant.write_bytes(edited(staged, mutate))
+    row = only_row(root, [seed_row(map_path, index_path, layout_path,
+                                   variant)])
+    return row, staged
+
+
+def test_the_synthetic_expected_artifacts_are_re_encoded_byte_neutrally(
+        tmp_path, monkeypatch):
+    """The fixture helper's premise: an untouched tree re-encodes to its own
+    source bytes (the spec's oracle-1 identity), so each row below differs
+    from the staged bytes only by its mutation."""
+    root, _map, _index, _layout, expected = seed_env(tmp_path, monkeypatch)
+    staged = expected.read_bytes()
+    assert edited(staged, lambda ted: None) == staged
+    assert root.exists()
+
+
+def test_the_two_pointer_slots_are_masked_and_the_row_passes(
+        tmp_path, monkeypatch):
+    """Clause (ii): the only tolerated record difference. The staged bytes
+    are no longer byte-identical, so the section 5.5 report keys appear."""
+    row, staged = seed_variant(tmp_path, monkeypatch, fill_the_pointer_slots)
+    assert (row["verdict"], row["detail"]) == ("PASS", None)
+    recomputed = row["recomputed"]
+    assert recomputed["byte_identical"] is False
+    assert recomputed["staged_sha256"] == hashlib.sha256(staged).hexdigest()
+    assert recomputed["records_paired"] == sp.RECORDS_PER_RUN
+    assert recomputed["list_order_identical"] is True
+    assert recomputed["list_order_staged"] == list(
+        range(1, sp.RECORDS_PER_RUN + 1))
+    assert (recomputed["list_order_expected"]
+            == recomputed["list_order_staged"])
+
+
+def test_a_permuted_list_order_passes_and_both_orders_are_reported(
+        tmp_path, monkeypatch):
+    """Clause (iii): the editor's order is reported, never asserted."""
+    row, _staged = seed_variant(tmp_path, monkeypatch, reverse_the_list)
+    assert (row["verdict"], row["detail"]) == ("PASS", None)
+    staged_order = list(range(1, sp.RECORDS_PER_RUN + 1))
+    assert row["recomputed"]["list_order_staged"] == staged_order
+    assert row["recomputed"]["list_order_expected"] == staged_order[::-1]
+    assert row["recomputed"]["list_order_identical"] is False
+    assert row["recomputed"]["records_paired"] == sp.RECORDS_PER_RUN
+
+
+def test_pointer_noise_and_a_permuted_order_together_pass(
+        tmp_path, monkeypatch):
+    """Both tolerated differences at once -- the shape design section 2's F3
+    measured against the editor chain."""
+    row, _staged = seed_variant(tmp_path, monkeypatch, noise_and_reorder)
+    assert (row["verdict"], row["detail"]) == ("PASS", None)
+    assert row["recomputed"]["list_order_identical"] is False
+
+
+def test_a_differing_camera_site_passes(tmp_path, monkeypatch):
+    """Clause (i) excludes the camera, and nothing else: the editor rewrites
+    ``c:1/c:105`` on every save."""
+    row, _staged = seed_variant(tmp_path, monkeypatch, rewrite_the_camera)
+    assert (row["verdict"], row["detail"]) == ("PASS", None)
+
+
+@pytest.mark.parametrize("label, mutate, fragment", [
+    ("a position byte", move_a_position, "outside the two pointer slots"),
+    ("a type CRC", change_a_type_crc, "outside the two pointer slots"),
+    ("an objectid", change_an_objectid, "object list: objectid(s)"),
+    ("a dropped record", drop_a_record, "recomputed only"),
+    ("an added record", add_a_record, "expected only"),
+    ("a duplicate objectid", duplicate_an_objectid, "repeats objectid"),
+    ("the list's bit 31", clear_the_lists_bit_31,
+     "object list size word 0x80"),
+    ("the header m:0x12", clear_the_skirmish_flag, "site c:0x0: bytes differ"),
+    ("a root c:3 byte", change_a_start_position, "site c:0x3: bytes differ"),
+    ("the root order", reorder_the_roots, "root orders differ"),
+])
+def test_everything_else_is_a_fail_with_a_precise_detail(
+        tmp_path, monkeypatch, label, mutate, fragment):
+    """The comparison is narrow: only the two pointer slots are masked and
+    only record order inside the object list is tolerated."""
+    row, _staged = seed_variant(tmp_path, monkeypatch, mutate)
+    assert row["verdict"] == "FAIL"
+    assert fragment in row["detail"]
