@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import random
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 from . import ted_objects, ted_templates, ted_terrain
@@ -238,6 +238,37 @@ def _validate_z_value(value, where):
     return value
 
 
+def validate_seed(value):
+    """The plan header's seed rules, reusable (phase 3 design section 4.1).
+
+    Extracted from ``validate_plan`` unchanged -- same classes, same
+    messages -- so a kernel CLI ``build`` verb ``populate.seed`` override refuses
+    with the loader's own ``invalid-seed`` (not a non-negative integer) or
+    ``invalid-number`` (not a finite binary32 value).
+    """
+    if (value is None or not isinstance(value, int) or isinstance(value, bool)
+            or value < 0):
+        raise PlanError("invalid-seed", "seed must be a non-negative integer")
+    _check_f32(value, "seed")
+    return value
+
+
+def override_seed(plan, value):
+    """Replace a validated ``Plan``'s seed (phase 3 design section 4.1).
+
+    The one synthetic build arg: the value is validated by ``validate_seed``
+    first, then a plan with no scatters -- where the seed decides nothing --
+    refuses ``seed-inert``. Returns a new frozen ``Plan``; the original is
+    untouched, so a cached plan object stays reusable.
+    """
+    validate_seed(value)
+    if not plan.scatters:
+        raise PlanError(
+            "seed-inert",
+            "seed has no effect on a population plan without scatters")
+    return replace(plan, seed=value)
+
+
 def validate_plan(doc) -> Plan:
     """The design notes validation contract: the first failing check in document
     order wins. Plan-header ruling: the placements/scatters array-type
@@ -259,11 +290,12 @@ def validate_plan(doc) -> Plan:
     if not seed_present and scatters_doc:
         raise PlanError(
             "seed-required", "seed is required when scatters is non-empty")
-    if seed_present and (
-            seed is None or not isinstance(seed, int)
-            or isinstance(seed, bool) or seed < 0):
-        raise PlanError("invalid-seed", "seed must be a non-negative integer")
-    _check_f32(seed if seed is not None else 0, "seed")
+    # `validate_seed` is the same pair of checks in the same order; an absent
+    # seed still takes the 0 binary32 check the header always ran.
+    if seed_present:
+        validate_seed(seed)
+    else:
+        _check_f32(0, "seed")
     for key in doc:
         if key not in _ROOT_KEYS:
             raise PlanError("unsupported-key", f"unknown plan key {key!r}")
