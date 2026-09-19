@@ -19,7 +19,9 @@ file-transaction field (section 3.3); ``restore_terrain_transaction_fields``
 puts those keys back, at the positions ``json.dumps`` must still emit them
 in, for the CLI wrapper to fill.
 
-Slice A covers the terrain verbs (sculpt, paint, terraform, passability).
+Slice A covers the terrain verbs (sculpt, paint, terraform, passability),
+``canvas``, ``populate`` / ``object create``, ``skirmish-enable`` and the new
+``stage_apply`` (section 3.4).
 
 This module is a leaf: it imports the verb modules and NEVER the kernel CLI, so
 the import graph stays acyclic.
@@ -40,8 +42,9 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from eaw_formats import (
-    ted_canvas, ted_canvas_evidence, ted_paint, ted_passability, ted_populate,
-    ted_sculpt, ted_templates, ted_terraform, ted_terrain,
+    ted_canvas, ted_canvas_evidence, ted_edit, ted_fields, ted_paint,
+    ted_passability, ted_populate, ted_sculpt, ted_skirmish, ted_templates,
+    ted_terraform, ted_terrain,
 )
 from eaw_formats.ted_format import TedParseError, parse
 
@@ -58,6 +61,12 @@ __all__ = [
     "load_populate_plan", "load_populate_index", "load_populate_input",
     "populate_placement_rows", "stage_populate",
     "restore_populate_transaction_fields", "POPULATE_TRANSACTION_KEYS",
+    "SkirmishArguments", "load_skirmish_arguments", "load_skirmish_input",
+    "load_skirmish_donor", "load_skirmish_names", "stage_skirmish",
+    "restore_skirmish_transaction_fields", "SKIRMISH_TRANSACTION_KEYS",
+    "ApplyArguments", "InvalidEditSet", "parse_editset",
+    "load_apply_editset", "load_apply_input", "load_apply_arguments",
+    "apply_op_row", "stage_apply",
 ]
 
 
@@ -1196,3 +1205,383 @@ def stage_populate(input_bytes: bytes, arguments: PopulateArguments, *,
         receipt["team_entries"] = team_entries
     return StageResult(staged, receipt, error_class, message,
                        editor_inputs=editor_inputs)
+
+
+# ================================================== the skirmish verb (A4)
+
+
+@dataclass(frozen=True)
+class SkirmishArguments:
+    """Already-loaded inputs and scalar options for ``skirmish-enable``.
+
+    Section 3.2: the target map is the kernel's ``input_bytes``, the other
+    loaded inputs are the DONOR bytes and the ``--names`` extra-name tuple
+    (the CLI reads a text file for it), and the rest are the scalar options
+    the handler hands ``ted_skirmish.stage`` unchanged.
+    """
+    donor: bytes
+    extra_names: tuple
+    sites: Any
+    scale: Any
+    name: Any
+    num_players: Any
+    levels: Any
+    game_types: Any
+
+
+# ------------------------------------------------------------------ loaders
+
+
+def load_skirmish_input(map_path) -> bytes:
+    """Read the target map bytes (raises ``OSError``).
+
+    Like the populate loader this does NOT parse: ``ted_skirmish.stage``
+    parses, so an unparsable map is the kernel's classless exit 2 and the
+    wrapper owns the message it prints.
+    """
+    return Path(map_path).read_bytes()
+
+
+def load_skirmish_donor(donor_path) -> bytes:
+    """Read the donor map bytes (raises ``OSError``)."""
+    return Path(donor_path).read_bytes()
+
+
+def load_skirmish_names(names_path) -> tuple:
+    """The ``--names`` extra-name tuple, or ``()`` when the flag is absent.
+
+    Blank lines are dropped and every name is stripped, exactly as the
+    handler did. Raises ``OSError``; a file that is not UTF-8 raises
+    ``UnicodeDecodeError`` and propagates, as it does today.
+    """
+    if names_path is None:
+        return ()
+    return tuple(
+        line.strip() for line in
+        Path(names_path).read_text(encoding="utf-8").splitlines()
+        if line.strip())
+
+
+def load_skirmish_arguments(map_path, donor_path, names_path=None, *, sites,
+                            scale, name, num_players, levels, game_types):
+    """``(input_bytes, arguments)`` for ``skirmish-enable`` (section 3.1).
+
+    The reads keep the verb's order: map, donor, ``--names`` (section 3.3);
+    all three raise the single ``OSError`` the wrapper reports as today's
+    ``cannot read input``.
+    """
+    input_bytes = load_skirmish_input(map_path)
+    donor = load_skirmish_donor(donor_path)
+    extra_names = load_skirmish_names(names_path)
+    return input_bytes, SkirmishArguments(
+        donor=donor, extra_names=extra_names, sites=sites, scale=scale,
+        name=name, num_players=num_players, levels=levels,
+        game_types=game_types)
+
+
+# ------------------------------------------------- the file-transaction seam
+
+
+# Section 3.3's MINUS list for this verb, read off the handler's receipt
+# literal: the two input paths and the promotion flag. This receipt has no
+# `gates`, no `artifact_sha256`, no `overwritten_sha256`, no `editor_changes`
+# and no `dry_run` -- and no editor gate key either, the verb having no
+# `--editor-verify` and no exit-4 route.
+_SKIRMISH_TRANSACTION_ANCHORS = (
+    ("map", "operation"),
+    ("donor", "operation"),
+    ("promoted", "error_class"),
+)
+SKIRMISH_TRANSACTION_KEYS = frozenset({"map", "donor", "promoted"})
+
+
+def restore_skirmish_transaction_fields(stage_receipt: dict) -> dict:
+    """Re-add the wrapper-owned receipt fields at their unchanged positions.
+
+    ``map`` and ``donor`` follow ``operation`` in that order and ``promoted``
+    follows ``error_class``, which is where the handler's dict literal put
+    them, so the serialized report keeps its byte order.
+    """
+    receipt: dict = {}
+    for key, value in stage_receipt.items():
+        receipt[key] = value
+        for field, anchor in _SKIRMISH_TRANSACTION_ANCHORS:
+            if anchor == key:
+                receipt[field] = False if field == "promoted" else None
+    return receipt
+
+
+# --------------------------------------------------------------- the kernel
+
+
+def stage_skirmish(input_bytes: bytes, arguments: SkirmishArguments, *,
+                   dry_run: bool) -> StageResult:
+    """Stage one ``skirmish-enable`` run (section 3.1).
+
+    ``ted_skirmish.stage`` is already pure; what moves here is its exception
+    mapping and the receipt CONTENT. The ``--report`` alias guard, the path
+    handling, the backup, the install, the report and the printing stay in
+    the CLI wrapper (section 3.3).
+
+    ``dry_run`` is accepted for signature uniformity only: this verb has no
+    ``--dry-run`` and no write flag today (slice C adds the flag), the
+    extracted region holds nothing to exempt, and the CLI always passes
+    ``False``.
+    """
+    error_class = None
+    message = None
+    staged = None
+    try:
+        # Resolved on the module AT CALL TIME, like every other kernel here.
+        staged = ted_skirmish.stage(
+            input_bytes, arguments.donor, arguments.sites,
+            scale=arguments.scale, name=arguments.name,
+            num_players=arguments.num_players, levels=arguments.levels,
+            game_types=arguments.game_types,
+            extra_names=arguments.extra_names)
+    except TedParseError as exc:
+        # Either map failed to parse: the classless exit 2 whose text the
+        # wrapper prints. No receipt, as today.
+        return StageResult(None, None, None, str(exc), True)
+    except ted_skirmish.SkirmishRefusal as exc:
+        error_class, message = exc.error_class, str(exc)
+    except ted_edit.TedEditError as exc:
+        error_class, message = exc.reason, exc.message
+    except ted_populate.PopulateRefusal as exc:
+        error_class, message = exc.error_class, str(exc)
+
+    # The receipt is built unconditionally here, where the handler built it
+    # only under `--report`. Every member is a plain read off the staged
+    # result, so no run without `--report` can start failing.
+    receipt = {
+        "operation": "skirmish-enable",
+        "sites": [list(site) for site in arguments.sites],
+        "scale": arguments.scale,
+        "error_class": error_class,
+    }
+    if staged is not None:
+        receipt.update({
+            "metadata": [
+                {"field": f, "value": v, "status": s}
+                for f, v, s in staged.metadata],
+            "start_positions": staged.start_positions,
+            "skirmish_flag": staged.skirmish_flag,
+            "teams": [
+                {"team": t.team, "site": list(t.site),
+                 "records": t.records, "kinds": t.kinds,
+                 "objectids": list(t.objectids)}
+                for t in staged.teams],
+            "team_table": staged.team_table,
+            "prior_count": staged.prior_count,
+            "sha256_before": hashlib.sha256(input_bytes).hexdigest(),
+            "sha256_after": hashlib.sha256(staged.staged_bytes).hexdigest(),
+        })
+    return StageResult(None if staged is None else staged.staged_bytes,
+                       receipt, error_class, message)
+
+
+# ===================================================== the apply stage (A5)
+
+
+class InvalidEditSet(ValueError):
+    """An edit-set file that is unreadable or not the v1 shape (exit 2).
+
+    Section 3.4 / r3-m8: the CLI's untyped refusal gains the named class
+    ``invalid-editset`` so an apply stage can report a class like every
+    other verb. The message text is unchanged, so the CLI's
+    ``invalid edit-set: {exc}`` line is byte-for-byte what it was.
+    """
+
+    error_class = "invalid-editset"
+
+
+def _invalid_edit(index: int, message: str) -> InvalidEditSet:
+    return InvalidEditSet(f"edit {index}: {message}")
+
+
+def _edit_target(edit: dict, index: int) -> dict | None:
+    if "target" not in edit:
+        raise _invalid_edit(index, "missing target")
+    target = edit["target"]
+    if target is None:
+        return None
+    if not isinstance(target, dict) or not target:
+        raise _invalid_edit(
+            index, "target must be null or a non-empty env/slot object")
+    if set(target) - {"env", "slot"}:
+        raise _invalid_edit(index, "target keys must be env and/or slot")
+    if any(not isinstance(value, int) or isinstance(value, bool)
+           for value in target.values()):
+        raise _invalid_edit(index, "target values must be integers")
+    return target
+
+
+def parse_editset(path) -> list:
+    """Load the v1 JSON edit-set into typed operations without encoding values.
+
+    Set edits have exactly ``field``, ``target``, and ``value`` keys. Object
+    deletion uses ``{"delete_object": <int>}``; the edit gate currently refuses
+    that P2-blocked operation with ``FieldBlocked``.
+
+    Moved here from the kernel CLI in slice A5 so the stage layer owns it (the
+    CLI keeps thin ``_parse_editset`` / ``_InvalidEditSet`` names bound to
+    this code); the messages are unchanged.
+    """
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise InvalidEditSet(f"cannot read or parse {path}: {exc}") from exc
+
+    if not isinstance(document, dict) or not isinstance(document.get("edits"), list):
+        raise InvalidEditSet("top level must be an object with an edits list")
+
+    ops: list = []
+    for index, edit in enumerate(document["edits"]):
+        if not isinstance(edit, dict):
+            raise _invalid_edit(index, "must be an object")
+
+        if "delete_object" in edit:
+            objectid = edit["delete_object"]
+            if set(edit) != {"delete_object"}:
+                raise _invalid_edit(
+                    index, "delete_object edit accepts no other keys")
+            if not isinstance(objectid, int) or isinstance(objectid, bool):
+                raise _invalid_edit(index, "delete_object must be an integer")
+            ops.append(ted_edit.DeleteObject(objectid))
+            continue
+
+        missing = {"field", "target", "value"} - set(edit)
+        if missing:
+            raise _invalid_edit(index, f"missing {', '.join(sorted(missing))}")
+        extra = set(edit) - {"field", "target", "value"}
+        if extra:
+            raise _invalid_edit(index, f"unknown keys: {', '.join(sorted(extra))}")
+
+        field = edit["field"]
+        if not isinstance(field, str) or field not in ted_fields.REGISTRY:
+            raise _invalid_edit(index, f"unknown field {field!r}")
+        ops.append(ted_edit.SetField(
+            field, _edit_target(edit, index), edit["value"]))
+    return ops
+
+
+@dataclass(frozen=True)
+class ApplyArguments:
+    """Already-loaded inputs for the apply stage (section 3.4).
+
+    The map is the kernel's ``input_bytes``; the only other input is the
+    parsed edit-set operation list, whose digest the receipt carries (the
+    loader records it, section 3.1). ``kind`` is the ``--kind`` assertion
+    ``ted_edit.apply_edits`` takes.
+    """
+    ops: tuple
+    kind: str
+    editset_sha256: str
+
+
+# ------------------------------------------------------------------ loaders
+
+
+def load_apply_editset(editset_path, *, kind: str = "Unknown") -> ApplyArguments:
+    """Read + parse the edit-set (raises ``InvalidEditSet``, exit 2).
+
+    The file is read twice -- once as text for the parse, once as bytes for
+    the receipt's digest -- so ``parse_editset`` keeps exactly the CLI's
+    message for every failure it already had.
+    """
+    path = Path(editset_path)
+    ops = parse_editset(path)
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise InvalidEditSet(f"cannot read or parse {path}: {exc}") from exc
+    return ApplyArguments(ops=tuple(ops), kind=kind, editset_sha256=digest)
+
+
+def load_apply_input(map_path) -> bytes:
+    """Read the map bytes (raises ``OSError``).
+
+    No parse here: ``apply_edits`` parses, so an unparsable map is the
+    kernel's classless exit 2.
+    """
+    return Path(map_path).read_bytes()
+
+
+def load_apply_arguments(map_path, editset_path, *, kind: str = "Unknown"):
+    """``(input_bytes, arguments)`` for an apply stage (section 3.1).
+
+    The reads keep the CLI's order: edit-set first (its failure is the one
+    that precedes any map read today), then the map.
+    """
+    arguments = load_apply_editset(editset_path, kind=kind)
+    return load_apply_input(map_path), arguments
+
+
+# ---------------------------------------------------------- receipt content
+
+
+def apply_op_row(result) -> dict:
+    """One ``ops`` row: exactly what the CLI reports per edit today.
+
+    the kernel CLI ``_op_result_dict`` -- the renderer behind both the single-map
+    text line and the ``--maps`` report -- is bound to this function, so the
+    stage receipt's rows cannot drift from the CLI's (section 3.4).
+    """
+    rendered = {"status": result.status}
+    if result.field_name is not None:
+        rendered["field"] = result.field_name
+    if isinstance(result.target, dict):
+        rendered.update(result.target)
+    elif result.target is not None:
+        rendered["target"] = result.target
+    if result.objectid is not None:
+        rendered["delete_object"] = result.objectid
+    return rendered
+
+
+# --------------------------------------------------------------- the kernel
+
+
+def stage_apply(input_bytes: bytes, arguments: ApplyArguments, *,
+                dry_run: bool) -> StageResult:
+    """Stage one edit-set application (section 3.4).
+
+    NEW code, not an extraction: the CLI ``apply`` verb has no handler and no
+    receipt of its own and is NOT rewritten in slice A -- it keeps running
+    the file API ``ted_edit.apply_file``. This kernel runs the pure
+    ``ted_edit.apply_edits`` (resolved on the module at call time) over the
+    given bytes and returns the staged bytes plus a
+    ``ted-apply-stage-receipt/1``.
+
+    ``dry_run`` is accepted for signature uniformity only and has NO effect:
+    the verb has no write flag and this kernel never writes.
+    """
+    error_class = None
+    message = None
+    staged = None
+    rows: list = []
+    try:
+        staged, results = ted_edit.apply_edits(
+            input_bytes, arguments.ops, arguments.kind)
+        rows = [apply_op_row(result) for result in results]
+    except TedParseError as exc:
+        # The map did not parse: the classless exit 2 the CLI prints as
+        # `cannot read {path}` (`_apply_one`'s "unreadable" outcome).
+        return StageResult(None, None, None, str(exc), True)
+    except ted_edit.TedEditError as exc:
+        # The refusal the CLI reports as `refused({reason})`, exit 1; the
+        # class is the exception type's name, exactly as `_apply_one` uses
+        # it. `apply_edits` is atomic, so no row survives a refusal.
+        error_class, message = exc.reason, exc.message
+
+    receipt = {
+        "schema": "ted-apply-stage-receipt/1",
+        "editset_sha256": arguments.editset_sha256,
+        "kind": arguments.kind,
+        "input_sha256": hashlib.sha256(input_bytes).hexdigest(),
+        "output_sha256": (None if staged is None
+                          else hashlib.sha256(staged).hexdigest()),
+        "ops": rows,
+        "error_class": error_class,
+    }
+    return StageResult(staged, receipt, error_class, message)
