@@ -41,7 +41,7 @@ from typing import Any, Callable, Sequence
 
 from eaw_formats import (
     ted_canvas, ted_canvas_evidence, ted_paint, ted_passability, ted_populate,
-    ted_sculpt, ted_terraform, ted_terrain,
+    ted_sculpt, ted_templates, ted_terraform, ted_terrain,
 )
 from eaw_formats.ted_format import TedParseError, parse
 
@@ -54,6 +54,10 @@ __all__ = [
     "TERRAIN_TRANSACTION_KEYS",
     "CanvasArguments", "load_canvas_arguments", "stage_canvas",
     "restore_canvas_transaction_fields", "CANVAS_TRANSACTION_KEYS",
+    "PopulateArguments", "PopulateEditorInputs", "load_populate_arguments",
+    "load_populate_plan", "load_populate_index", "load_populate_input",
+    "populate_placement_rows", "stage_populate",
+    "restore_populate_transaction_fields", "POPULATE_TRANSACTION_KEYS",
 ]
 
 
@@ -72,12 +76,18 @@ class StageResult:
     ``exit2`` with a null ``error_class`` is the one classless exit-2
     outcome: the input bytes did not parse. ``message`` is then the parse
     error and the wrapper owns the path-bearing text it prints.
+
+    ``editor_inputs`` (slice A3) carries the staging outputs a wrapper's
+    editor gate needs and that nothing else can recompute -- populate's
+    placed records and expected team table. It is never a class, a verdict
+    or a receipt field; the wrapper still owns the whole editor route.
     """
     staged_bytes: bytes | None
     receipt: dict | None
     error_class: str | None = None
     message: str | None = None
     exit2: bool = False
+    editor_inputs: Any = None
 
 
 # ---------------------------------------------------------------- arguments
@@ -960,3 +970,229 @@ def stage_canvas(input_bytes: bytes, arguments: CanvasArguments, *,
             receipt["gates"][failed_gate] = "fail"
 
     return StageResult(staged, receipt, error_class, message)
+
+
+# ==================================================== the populate verbs (A3)
+
+
+@dataclass(frozen=True)
+class PopulateArguments:
+    """Already-loaded inputs for ``populate`` and ``object create``.
+
+    Section 3.2: the map is the kernel's ``input_bytes``; the other inputs
+    are the template index and one of the two placement sources -- the
+    validated ``Plan`` (``populate``, resolved INSIDE the kernel so a
+    ``resolve_plan`` refusal still reaches the receipt) or the one-job
+    resolved list the CLI's ``_create_resolved`` builds out of ``--type`` /
+    ``--at`` / ``--z`` / ``--rotate``. ``operation`` is the receipt's verb
+    label and ``kind`` the ``--kind`` assertion the header check takes.
+    """
+    operation: str
+    plan: Any
+    resolved: Any
+    index: Any
+    kind: str | None = None
+
+
+@dataclass(frozen=True)
+class PopulateEditorInputs:
+    """What ``StageResult.editor_inputs`` carries for these two verbs: the
+    two synthesis outputs ``ted_populate.editor_survival_check`` takes and
+    the wrapper cannot rebuild from the receipt."""
+    placed: tuple
+    expected_table: dict | None
+
+
+# ------------------------------------------------------------------ loaders
+
+
+def load_populate_plan(plan_path):
+    """Read + validate a population plan (raises ``PlanError``, exit 2).
+
+    The plan third of ``load_populate_arguments``. ``object create`` skips
+    it entirely: its placements come from validated argparse values, which
+    stay in the CLI so they keep their precedence over the index load
+    (section 3.3).
+    """
+    try:
+        text = plan_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ted_populate.PlanError(
+            "invalid-plan-shape", f"cannot read plan {plan_path}: {exc}")
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ted_populate.PlanError(
+            "invalid-plan-shape", f"plan is not JSON: {exc}")
+    return ted_populate.validate_plan(doc)
+
+
+def load_populate_index(templates_path, operation: str, *, plan=None,
+                        resolved=None, kind=None) -> PopulateArguments:
+    """Load the template index (raises ``TemplateIndexError``, exit 2) and
+    assemble the arguments around it -- the index is the last input read
+    before the map, so this half completes the object."""
+    index = ted_templates.load_index(templates_path)
+    return PopulateArguments(operation=operation, plan=plan, resolved=resolved,
+                             index=index, kind=kind)
+
+
+def load_populate_input(map_path) -> bytes:
+    """Read the map bytes (raises ``OSError``).
+
+    Unlike the terrain loader this does NOT parse: these verbs parse inside
+    ``synthesize``, so an unparsable map is the kernel's classless exit 2 and
+    the wrapper decorates its message with the path, exactly as today.
+    """
+    return map_path.read_bytes()
+
+
+def load_populate_arguments(operation: str, map_path, templates_path, *,
+                            plan_path=None, resolved=None, kind=None):
+    """``(input_bytes, arguments)`` for populate / object create (3.1).
+
+    The reads keep the verb's order: plan, template index, map.
+    """
+    plan = None if plan_path is None else load_populate_plan(plan_path)
+    arguments = load_populate_index(
+        templates_path, operation, plan=plan, resolved=resolved, kind=kind)
+    return load_populate_input(map_path), arguments
+
+
+# ---------------------------------------------------------- receipt content
+
+
+def populate_placement_rows(placed) -> list:
+    """The receipt's ``placements`` rows, one per placed record.
+
+    Exported because the wrapper's editor gate must re-render them if a
+    refusal arrives carrying its own accounting, the way the synthesis gate
+    failures attach theirs.
+    """
+    return [{"type": p.type_name, "id": p.objectid,
+             "position": list(p.position), "rotation": list(p.rotation),
+             "team_entry": p.team_entry}
+            for p in placed]
+
+
+# ------------------------------------------------- the file-transaction seam
+
+
+# Section 3.3's MINUS list for these two verbs, read off the handler's
+# receipt literal: the map path, the promotion flag and the editor gate.
+# `overwritten_sha256`, `artifact_sha256` and `editor_changes` are not
+# populate receipt keys at all.
+_POPULATE_TRANSACTION_ANCHORS = (
+    ("map", "operation"),
+    ("promoted", "error_class"),
+)
+# The one nested wrapper-owned member: `gates.editor`, appended last.
+_POPULATE_TRANSACTION_NESTED = ("gates", "editor")
+POPULATE_TRANSACTION_KEYS = frozenset({"map", "promoted", "gates.editor"})
+
+
+def restore_populate_transaction_fields(stage_receipt: dict, *,
+                                        editor_verify: bool = False) -> dict:
+    """Re-add the wrapper-owned receipt fields at their unchanged positions.
+
+    The values are the defaults the CLI receipt starts a run with; the
+    wrapper overwrites them as the transaction proceeds. ``gates.editor``
+    has no single default: it is ``"not-run"`` under ``--editor-verify`` and
+    ``"skipped"`` without it.
+    """
+    parent, member = _POPULATE_TRANSACTION_NESTED
+    receipt: dict = {}
+    for key, value in stage_receipt.items():
+        if key == parent:
+            value = {**value,
+                     member: "not-run" if editor_verify else "skipped"}
+        receipt[key] = value
+        for field, anchor in _POPULATE_TRANSACTION_ANCHORS:
+            if anchor == key:
+                receipt[field] = False if field == "promoted" else None
+    return receipt
+
+
+# --------------------------------------------------------------- the kernel
+
+
+def stage_populate(input_bytes: bytes, arguments: PopulateArguments, *,
+                   dry_run: bool) -> StageResult:
+    """Stage one ``populate`` / ``object create`` run (section 3.1).
+
+    Holds plan resolution, ``synthesize`` (whose kernel and registry gates
+    run inside it), the gate bookkeeping and the receipt CONTENT. The editor
+    gate with its exit-4 route, the install, the report and the printing stay
+    in the CLI wrapper (section 3.3).
+
+    ``dry_run`` is accepted for signature uniformity only: neither verb has
+    ``--dry-run`` today (slice C adds it) and the extracted region holds no
+    write flag to exempt -- E2/S1/S2 are checked inside ``synthesize`` and
+    ``ted_templates``, which a dry run would reach unchanged.
+    """
+    error_class = None
+    message = None
+    placed = ()
+    staged = None
+    table_created = False
+    team_entries = None
+    editor_inputs = None
+    # Read once, before synthesis, exactly as the handler did: the key's
+    # presence must not depend on a flag rebound mid-run.
+    regenerate = ted_populate.TEAM_TABLE_REGENERATION_VERIFIED
+    gates = {"kernel": "not-run", "registry": "not-run"}
+    try:
+        resolved = arguments.resolved
+        if resolved is None:
+            resolved = ted_populate.resolve_plan(arguments.plan)
+        result = ted_populate.synthesize(
+            input_bytes, resolved, arguments.index, kind_assert=arguments.kind)
+        gates["kernel"] = "pass"
+        gates["registry"] = "pass"
+        staged = result.staged_bytes
+        placed = result.placed
+        table_created = result.table_created
+        team_entries = result.team_entries
+        editor_inputs = PopulateEditorInputs(placed, result.expected_table)
+    except TedParseError as exc:
+        # The map did not parse: the classless exit 2 whose path-bearing
+        # message the wrapper prints. No receipt, as today.
+        return StageResult(None, None, None, str(exc), True)
+    except ted_populate.PlanError as exc:
+        # kind-mismatch (and any other exit-2 class raised inside the
+        # transaction) stays exit 2 and writes no report.
+        return StageResult(None, None, exc.error_class, str(exc), True)
+    except (ted_populate.PopulateRefusal, ted_templates.NoTemplate) as exc:
+        placed = getattr(exc, "placed", placed)
+        table_created = getattr(exc, "table_created", table_created)
+        team_entries = getattr(exc, "team_entries", team_entries)
+        error_class = exc.error_class
+        message = str(exc)
+        if error_class == "kernel-gate":
+            gates["kernel"] = "fail"
+        elif error_class == "registry-gate":
+            gates["kernel"] = "pass"
+            gates["registry"] = "fail"
+        elif error_class == "editor-gate":
+            # Unreachable from synthesis today; kept because the handler's
+            # single shared try marked these two for the class. The wrapper
+            # owns the `editor` key and marks it itself.
+            gates["kernel"] = "pass"
+            gates["registry"] = "pass"
+
+    # The receipt is built unconditionally here, where the handler built it
+    # only under `--report`. Every member is a plain read off the records
+    # synthesis produced, so no run without `--report` can start failing.
+    receipt = {
+        "operation": arguments.operation,
+        "placements": populate_placement_rows(placed),
+        "gates": gates,
+        "error_class": error_class,
+        "table_created": table_created,
+    }
+    if regenerate:
+        # Regeneration design section 5 key matrix: present only with the
+        # flag on; None until synthesis completed a rebuilt table.
+        receipt["team_entries"] = team_entries
+    return StageResult(staged, receipt, error_class, message,
+                       editor_inputs=editor_inputs)
