@@ -34,14 +34,16 @@ module objects.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from eaw_formats import (
-    ted_paint, ted_passability, ted_populate, ted_sculpt, ted_terraform,
-    ted_terrain,
+    ted_canvas, ted_canvas_evidence, ted_paint, ted_passability, ted_populate,
+    ted_sculpt, ted_terraform, ted_terrain,
 )
-from eaw_formats.ted_format import parse
+from eaw_formats.ted_format import TedParseError, parse
 
 __all__ = [
     "StageResult", "TerrainArguments", "TerrainStrategy",
@@ -50,6 +52,8 @@ __all__ = [
     "load_terrain_arguments", "load_terrain_plan", "load_terrain_input",
     "stage_terrain", "restore_terrain_transaction_fields",
     "TERRAIN_TRANSACTION_KEYS",
+    "CanvasArguments", "load_canvas_arguments", "stage_canvas",
+    "restore_canvas_transaction_fields", "CANVAS_TRANSACTION_KEYS",
 ]
 
 
@@ -64,6 +68,10 @@ class StageResult:
     other non-null ``error_class`` is the verb's refusal class (exit 1). The
     three editor classes are never carried here -- the CLI wrapper owns them
     and the exit-4 route (section 3.3).
+
+    ``exit2`` with a null ``error_class`` is the one classless exit-2
+    outcome: the input bytes did not parse. ``message`` is then the parse
+    error and the wrapper owns the path-bearing text it prints.
     """
     staged_bytes: bytes | None
     receipt: dict | None
@@ -725,5 +733,230 @@ def stage_terrain(command: str, input_bytes: bytes, arguments: TerrainArguments,
             receipt["gates"]["kernel"] = "fail"
         elif error_class == "registry-gate":
             receipt["gates"]["registry"] = "fail"
+
+    return StageResult(staged, receipt, error_class, message)
+
+
+# ============================================================ the canvas verb
+
+
+@dataclass(frozen=True)
+class CanvasArguments:
+    """Already-loaded inputs and scalar options for the kernel CLI ``canvas`` verb.
+
+    Section 3.2: canvas has NO input map -- the kernel's ``input_bytes`` is
+    the TEMPLATE -- and every other input is a scalar option, except the
+    evidence pin table, which the loader reads (it only ever decides the
+    receipt's ``template.pinned``).
+    """
+    kind: str
+    mode: str
+    patches: Any
+    dims: Any
+    extent: Any
+    light: Any
+    rim: Any
+    allow_large: Any
+    pins: dict
+
+
+_CANVAS_PINS_PATH = (Path(__file__).resolve().parent.parent / "tests" / "data"
+                     / "canvas_evidence_pins.json")
+
+
+def _canvas_pins() -> dict:
+    try:
+        return json.loads(_CANVAS_PINS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def load_canvas_arguments(template_path, *, kind, mode, patches=None, dims=None,
+                          extent=None, light=None, rim=None, allow_large=False):
+    """``(template_bytes, arguments)`` for ``canvas`` (section 3.1).
+
+    Raises ``OSError`` for an unreadable template; the template's PARSE is
+    the kernel's own first step (``oracle_identity_gate``), which is why this
+    loader does not parse.
+    """
+    input_bytes = template_path.read_bytes()
+    return input_bytes, CanvasArguments(
+        kind=kind, mode=mode, patches=patches, dims=dims, extent=extent,
+        light=light, rim=rim, allow_large=allow_large, pins=_canvas_pins())
+
+
+def _canvas_init_receipt(arguments: CanvasArguments, facts, dims, patches,
+                         extent, dry_run, raw=None) -> dict:
+    planes = None
+    if facts.planes is not None:
+        planes = {
+            "height_flat": facts.planes.height_flat,
+            "height_low": facts.planes.height_low,
+            "layer": facts.planes.layer,
+            "light_values": list(facts.planes.light_values),
+            "passability_values": {
+                f"{code:#x}": count
+                for code, count in sorted(facts.planes.passability_histogram.items())},
+            "rim_width": facts.planes.rim_width,
+            "rim_value": facts.planes.rim_value,
+            "interior_value": facts.planes.interior_value,
+        }
+    template = {
+        "sha256": facts.sha256,
+        "bytes": facts.length,
+        "pinned": ted_canvas_evidence.template_pin(
+            arguments.pins, facts.sha256, facts.length, raw),
+        "planes": planes,
+        "header_minis": [f"{mini_id:#04x}" for mini_id in facts.header_minis],
+        "team_table": facts.has_team_table,
+        "object_records": facts.object_records,
+    }
+    requested = {"allow_large": bool(arguments.allow_large)}
+    if facts.kind == "land":
+        template["dims"] = list(facts.dims)
+        requested["patches"] = list(patches)
+        requested["dims"] = list(dims)
+    else:
+        template["extent"] = list(facts.extent)
+        requested["extent"] = list(extent)
+    return {
+        "schema": "ted-canvas-receipt/1",
+        "operation": "canvas",
+        "mode": arguments.mode,
+        "kind": arguments.kind,
+        "template": template,
+        "requested": requested,
+        "transform": None,
+        "light": {"policy": arguments.light, "output_b3_values": None},
+        "baked": None,
+        "sites": None,
+        "artifact_sha256": {"staged": None},
+        "gates": {"kernel": None, "registry": None, "differential": None,
+                  "template_invariants": None},
+        "error_class": None,
+        "dry_run": bool(dry_run),
+        "flag": {"CANVAS_MINT_VERIFIED": ted_terrain.CANVAS_MINT_VERIFIED},
+    }
+
+
+# Section 3.3's MINUS list for canvas, read off ``_canvas_init_receipt``: the
+# output path, the template's own path, the promotion pair, the overwrite
+# digest and the editor gate's two fields. ``map`` is not among them --
+# canvas has no input map.
+_CANVAS_TRANSACTION_ANCHORS = (
+    ("out", "kind"),
+    ("overwritten_sha256", "artifact_sha256"),
+    ("editor_changes", "gates"),
+    ("promoted", "error_class"),
+)
+# (member, default, leading): ``template.path`` is the template block's FIRST
+# key, the other two are appended to their sub-objects.
+_CANVAS_TRANSACTION_NESTED = {
+    "template": ("path", None, True),
+    "artifact_sha256": ("promoted", None, False),
+    "gates": ("editor_survival", None, False),
+}
+CANVAS_TRANSACTION_KEYS = frozenset(
+    {"out", "template.path", "promoted", "artifact_sha256.promoted",
+     "overwritten_sha256", "gates.editor_survival", "editor_changes"})
+
+
+def restore_canvas_transaction_fields(stage_receipt: dict) -> dict:
+    """Re-add canvas's wrapper-owned receipt fields at their unchanged
+    positions, with the values the CLI receipt starts a run with."""
+    receipt: dict = {}
+    for key, value in stage_receipt.items():
+        nested = _CANVAS_TRANSACTION_NESTED.get(key)
+        if nested is not None:
+            member, default, leading = nested
+            value = ({member: default, **value} if leading
+                     else {**value, member: default})
+        receipt[key] = value
+        for field, anchor in _CANVAS_TRANSACTION_ANCHORS:
+            if anchor == key:
+                receipt[field] = False if field == "promoted" else None
+    return receipt
+
+
+def stage_canvas(input_bytes: bytes, arguments: CanvasArguments, *,
+                 dry_run: bool) -> StageResult:
+    """Stage one mint of the kernel CLI ``canvas`` verb (section 3.1).
+
+    Holds the oracle identity gate, template validation, dims / extent
+    planning with its ``EXIT2_CLASSES`` split, the ``CANVAS_MINT_VERIFIED``
+    check (``dry_run`` exempts it exactly as the verb does today), the mint
+    itself, the four gates and the receipt CONTENT. The output path, the
+    install, the editor gate, the report and the printing stay in the CLI
+    wrapper, which is also where canvas's install-BEFORE-editor-verify order
+    is kept (section 3.3).
+    """
+    # The identity gate is the template's parse: a parse failure is the
+    # classless exit 2 whose message the wrapper decorates with the template
+    # path, and a refusal here precedes the receipt checkpoint (exit 1, and
+    # never the EXIT2_CLASSES split).
+    try:
+        ted = ted_canvas.oracle_identity_gate(input_bytes)
+    except TedParseError as exc:
+        return StageResult(None, None, None, str(exc), True)
+    except ted_canvas.CanvasRefusal as exc:
+        return StageResult(None, None, exc.error_class, str(exc))
+
+    dims = patches = extent = None
+    try:
+        facts = ted_canvas.validate_template(
+            ted, arguments.kind, arguments.mode, raw=input_bytes)
+        if arguments.kind == "land":
+            dims, patches = ted_canvas.plan_land_dims(
+                arguments.patches, arguments.dims, arguments.mode, facts,
+                allow_large=arguments.allow_large)
+        else:
+            extent = ted_canvas.plan_space_extent(arguments.extent)
+    except ted_canvas.CanvasRefusal as exc:
+        return StageResult(None, None, exc.error_class, str(exc),
+                           exc.error_class in ted_canvas.EXIT2_CLASSES)
+
+    receipt = _canvas_init_receipt(
+        arguments, facts, dims, patches, extent, dry_run, raw=input_bytes)
+    error_class = None
+    message = None
+    staged = None
+    try:
+        if not dry_run and not ted_terrain.CANVAS_MINT_VERIFIED:
+            raise ted_canvas.CanvasRefusal(
+                "canvas-mint-unverified",
+                "the canvas mint is unverified (C1/C2 pending); use --dry-run")
+        result = ted_canvas.mint_canvas(
+            input_bytes, mode=arguments.mode, kind=arguments.kind, dims=dims,
+            extent=extent, light=arguments.light, facts=facts, ted=ted,
+            rim=arguments.rim)
+        staged = result.staged_bytes
+        receipt["artifact_sha256"]["staged"] = hashlib.sha256(staged).hexdigest()
+        receipt["transform"] = result.transform
+        receipt["light"] = result.light
+        receipt["baked"] = result.baked
+        receipt["sites"] = [
+            {"path": site.label, "before_len": site.before_len,
+             "after_len": len(site.payload)} for site in result.sites]
+        try:
+            ted_populate.kernel_gate(input_bytes, staged)
+        except ted_populate.PopulateRefusal as exc:
+            raise ted_canvas.CanvasRefusal("kernel-gate", str(exc)) from exc
+        receipt["gates"]["kernel"] = "pass"
+        ted_canvas.readback_gate(staged, result)
+        receipt["gates"]["registry"] = "pass"
+        ted_canvas.canvas_differential_gate(input_bytes, staged, result.sites)
+        receipt["gates"]["differential"] = "pass"
+        ted_canvas.template_invariants_gate(input_bytes, staged, result)
+        receipt["gates"]["template_invariants"] = "pass"
+    except ted_canvas.CanvasRefusal as exc:
+        error_class = exc.error_class
+        message = str(exc)
+        failed_gate = {
+            "kernel-gate": "kernel", "registry-gate": "registry",
+            "differential-gate": "differential",
+            "template-invariants": "template_invariants",
+        }.get(error_class)
+        if failed_gate is not None:
+            receipt["gates"][failed_gate] = "fail"
 
     return StageResult(staged, receipt, error_class, message)
