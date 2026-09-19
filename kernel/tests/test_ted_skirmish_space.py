@@ -10,8 +10,9 @@ never read from a game map. The LAND skirmish suite (`test_ted_skirmish.py`)
 is untouched: it is the regression proof for the `_insert_start_positions`
 and `team_name_table` extractions of section 5.2.
 
-Both section 5 write flags ship False. Rows that need a real promotion
-monkeypatch them; nothing here flips a flag in the source.
+Both section 5 write flags ship True since 2026-09-19 (P3-0a + P3-1 + P3-2
+space). Rows that must exercise a REFUSAL monkeypatch the flag back to False;
+nothing here flips a flag in the source.
 """
 import json
 import struct
@@ -234,8 +235,10 @@ def test_e2_false_still_refuses_an_empty_space_list(tmp_path, gates):
 
 def test_the_first_record_flag_refuses_a_real_run_and_exempts_a_dry_run(
         tmp_path, gates):
-    """Section 5.1's gate: FIRST_RECORD_VERIFIED ships False."""
-    assert ted_populate.FIRST_RECORD_VERIFIED is False
+    """Section 5.1's gate: FIRST_RECORD_VERIFIED ships True since 2026-09-19;
+    forced False here, a real run still refuses first-record-unverified."""
+    assert ted_populate.FIRST_RECORD_VERIFIED is True
+    gates.setattr(ted_populate, "FIRST_RECORD_VERIFIED", False)
     index = load_space_index(tmp_path)
     resolved = ted_populate.resolve_plan(ted_populate.validate_plan(
         _numeric_plan(SPACE_CLASSES[0])))
@@ -419,8 +422,10 @@ def test_stage_space_refuses_when_the_index_lacks_a_team_class(
 
 def test_the_space_seed_flag_refuses_a_real_run_and_exempts_a_dry_run(
         tmp_path, gates):
-    """Section 5.2's gate: SPACE_SKIRMISH_SEED_VERIFIED ships False."""
-    assert ted_skirmish.SPACE_SKIRMISH_SEED_VERIFIED is False
+    """Section 5.2's gate: SPACE_SKIRMISH_SEED_VERIFIED ships True since
+    2026-09-19; forced False here, a real run still refuses."""
+    assert ted_skirmish.SPACE_SKIRMISH_SEED_VERIFIED is True
+    gates.setattr(ted_skirmish, "SPACE_SKIRMISH_SEED_VERIFIED", False)
     index = load_space_index(tmp_path)
     with pytest.raises(ted_skirmish.SkirmishRefusal) as exc:
         ted_skirmish.stage_space(space_map(), layout(), index)
@@ -430,9 +435,10 @@ def test_the_space_seed_flag_refuses_a_real_run_and_exempts_a_dry_run(
 
 
 def test_a_real_run_needs_both_flags(tmp_path, gates):
-    """With the space flag on but FIRST_RECORD_VERIFIED still off, a blank
+    """With the space flag on but FIRST_RECORD_VERIFIED forced off, a blank
     mint refuses the populate engine's own gate."""
     gates.setattr(ted_skirmish, "SPACE_SKIRMISH_SEED_VERIFIED", True)
+    gates.setattr(ted_populate, "FIRST_RECORD_VERIFIED", False)
     index = load_space_index(tmp_path)
     with pytest.raises(ted_skirmish.SkirmishRefusal) as exc:
         ted_skirmish.stage_space(space_map(), layout(), index)
@@ -606,7 +612,8 @@ def test_a_space_run_requires_its_own_pair(tmp_path, capsys, label, argv):
 
 def test_the_space_cli_refuses_the_unflipped_flag_with_a_receipt(
         tmp_path, gates, capsys):
-    """Both section 5 flags ship False, so a REAL space run refuses."""
+    """The space seed flag forced False, so a REAL space run refuses."""
+    gates.setattr(ted_skirmish, "SPACE_SKIRMISH_SEED_VERIFIED", False)
     map_path, index_path, layout_path = space_cli_env(tmp_path, gates)
     original = map_path.read_bytes()
     report = tmp_path / "r.json"
@@ -701,7 +708,8 @@ def test_the_populate_dry_run_writes_nothing_and_exempts_the_write_flag(
     argv = ["populate", str(plan_path), str(map_path), "--templates",
             str(index_path), "--kind", "space", "--report", str(report)]
 
-    # The real run refuses while FIRST_RECORD_VERIFIED is False.
+    # The real run refuses while FIRST_RECORD_VERIFIED is forced False.
+    gates.setattr(ted_populate, "FIRST_RECORD_VERIFIED", False)
     assert tedmap.main(argv) == 1
     assert "refused(first-record-unverified)" in capsys.readouterr().err
     assert map_path.read_bytes() == original

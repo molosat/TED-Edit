@@ -436,8 +436,9 @@ def test_a_space_skirmish_stage_builds_through_stage_space(
         tmp_path, monkeypatch):
     """Slice C replaces slice B's preflight seam: the stage now runs
     `ted_skirmish.stage_space` (design section 5.2) over the variant's bytes.
-    Both section 5 write flags ship False, so the real run fails THAT variant
+    With the space seed flag forced False, the real run fails THAT variant
     (exit 1, nothing written) and `--dry-run` is exempt."""
+    monkeypatch.setattr(ted_skirmish, "SPACE_SKIRMISH_SEED_VERIFIED", False)
     root, out, doc = space_build_env(tmp_path, monkeypatch)
 
     result = run(root, out, doc)

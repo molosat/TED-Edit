@@ -36,9 +36,9 @@ extend the universe.
 
 Phase 3 slice C adds the SPACE sibling ``stage_space``: no donor, every
 record minted from a template index at the positions of a
-``ted-space-layout/1`` document. UNVERIFIED -- it is gated by
-``SPACE_SKIRMISH_SEED_VERIFIED`` (False) and nothing it writes has been
-loaded by the editor or by the game (waves P3-0a / P3-1 / P3-2 pending).
+``ted-space-layout/1`` document. VERIFIED 2026-09-19 by the three-wave gate
+``SPACE_SKIRMISH_SEED_VERIFIED`` (True) -- P3-0a (offline replay) + P3-1
+(editor survival) + P3-2 (attended FoC load); see docs/the recorded test results.
 
 OBSERVED (2026-09-16, attended loads of this tool's output): the lobby
 preview's faction markers follow the ``c:3`` order, the pre-built base
@@ -89,12 +89,13 @@ SPACE_FAMILY_KINDS = (
     "Spawn_Point_Marker",
 )
 
-# Space-seed write flag (design sections 5.2 and 6). UNVERIFIED: no editor
-# load (P3-1) and no FoC load (P3-2) of a tool-seeded space map has been run,
-# and the offline P3-0a replay is still pending. While False a real run
-# refuses space-seed-unverified; a --dry-run is exempt (design 5.3). Resets
-# with the other editor-build flags on a new editor binary.
-SPACE_SKIRMISH_SEED_VERIFIED = False
+# Space-seed write flag (design sections 5.2 and 6). VERIFIED 2026-09-19 by
+# the three-wave gate P3-0a (offline replay) + P3-1 (editor survival) + P3-2
+# (attended FoC load: the tool-seeded map listed as a 2-player row and both
+# seeded teams instantiated), see docs/the recorded test results. While False a
+# real run refuses space-seed-unverified; a --dry-run is exempt (design 5.3).
+# Resets with the other editor-build flags on a new editor binary.
+SPACE_SKIRMISH_SEED_VERIFIED = True
 
 SPACE_LAYOUT_SCHEMA = "ted-space-layout/1"
 _SPACE_STATION_KIND = "Space_Station"

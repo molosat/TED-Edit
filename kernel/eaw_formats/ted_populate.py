@@ -66,12 +66,12 @@ assert not TEAM_TABLE_REGENERATION_VERIFIED or S2_TABLE_CREATION_VERIFIED, (
 # first object on a blank SPACE mint sets bit 31 on the object list's size
 # word and takes objectid 1 (design section 2, F1, OBSERVED on ONE editor
 # chain 2026-09-18); the serializer carries that bit verbatim (F7), so the
-# synthesizer must set it explicitly. UNVERIFIED by this tool: no editor load
-# and no in-game load of a tool-written first record has been run (waves
-# P3-0a / P3-1 / P3-2 pending, design section 6). While False a real run
-# refuses first-record-unverified; a --dry-run is exempt (design 5.3).
+# synthesizer must set it explicitly. VERIFIED 2026-09-19 by the three-wave
+# gate P3-0a (offline replay) + P3-1 (editor survival) + P3-2 (attended FoC
+# load), see docs/the recorded test results. While False a real run refuses
+# first-record-unverified; a --dry-run is exempt (design 5.3).
 # Resets with the other editor-build flags on a new editor binary.
-FIRST_RECORD_VERIFIED = False
+FIRST_RECORD_VERIFIED = True
 
 # The team-assignable classes (T0 census 2026-09-02: the 24 classes that own
 # root c:2 entries across the 169 maps.meg-era corpus maps carrying the
