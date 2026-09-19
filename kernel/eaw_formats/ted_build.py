@@ -842,12 +842,17 @@ def _preflight(plan: BuildPlan, out_dir: Path, *, only, dry_run, force,
     return batch, planned
 
 
-def _run_variant(item: _Planned, *, dry_run: bool) -> dict:
+def _run_variant(item: _Planned, *, dry_run: bool, staged_sink=None) -> dict:
     """One variant, sequentially and in memory (section 4.2).
 
     Returns its receipt row. A refusal or gate failure fails THAT variant
     with the stage id and the verb's class; nothing is written for it, and a
     pre-existing file of that name is left untouched and recorded ``stale``.
+
+    ``staged_sink`` is the read-only observation seam ``ted_build_evidence``
+    needs (section 6): when given, it is called ``(variant id, staged bytes)``
+    for every variant that passes the final gate, just before the install
+    decision. It changes neither the receipt nor any other behaviour.
     """
     row = {
         "id": item.variant.id,
@@ -898,6 +903,8 @@ def _run_variant(item: _Planned, *, dry_run: bool) -> dict:
 
     row["output"] = str(item.out_path)
     row["output_sha256"] = _digest(current)
+    if staged_sink is not None:
+        staged_sink(item.variant.id, current)
     if dry_run:
         return row
     try:
@@ -915,13 +922,18 @@ def _run_variant(item: _Planned, *, dry_run: bool) -> dict:
 
 
 def run_build(plan_path, out_dir, *, only=None, dry_run=False, force=False,
-              fail_fast=False, allow_many=False, report=None) -> BuildResult:
+              fail_fast=False, allow_many=False, report=None,
+              staged_sink=None) -> BuildResult:
     """Build every selected variant of one plan (design section 4).
 
     Raises ``BuildError`` for every preflight class (exit 2, nothing run and
     nothing written) and otherwise returns the ``ted-build-receipt/1`` plus
     the batch verdict. ``dry_run`` runs every stage and gate, ignores the
     write flags exactly as the verbs' dry-runs do, and installs nothing.
+
+    ``staged_sink`` (defaulted, additive) observes each passing variant's
+    staged bytes for ``ted_build_evidence`` (section 6); it changes nothing
+    else and the CLI never passes it.
     """
     out_dir = Path(out_dir)
     plan = load_build_plan(plan_path)
@@ -932,7 +944,7 @@ def run_build(plan_path, out_dir, *, only=None, dry_run=False, force=False,
     rows = []
     failed = False
     for item in planned:
-        row = _run_variant(item, dry_run=dry_run)
+        row = _run_variant(item, dry_run=dry_run, staged_sink=staged_sink)
         rows.append(row)
         if row["error_class"] is not None:
             failed = True
