@@ -92,13 +92,17 @@ assert (not TERRAIN_PASSABILITY_WRITE_VERIFIED
         or E1_OBJECT_FRAME_VERIFIED)
 
 # Canvas mint gate (phase 2B slice 6 design section 7): the kernel CLI `canvas` verb
-# refuses real runs with `canvas-mint-unverified` until the attended C1
-# (editor survival) and C2 (FoC load) waves pass on the C0 canvases,
-# owner-attended, real bytes local evidence (report sections "Canvas C0/C1/C2"
-# in docs/the recorded test results once run). Resets with the other
-# editor-build flags on a new editor or game binary. `--dry-run` stages and
-# gates regardless of the flag.
-CANVAS_MINT_VERIFIED = False
+# refuses real runs with `canvas-mint-unverified` while this is False.
+# VERIFIED 2026-09-18 (docs/the recorded test results "Canvas C1-0", "Canvas
+# C0" 13/13, "Canvas C1" 8/8 editor survival, "Canvas C2" 2/2 FoC land
+# skirmish loads, "Canvas C2 residuals": far-corner walk on both sizes -- the
+# interior Steep rim it found is why the mint defaults to `--rim clear` --
+# populate on a canvas with a RECOVERED land index, and the editor-seeded
+# space canvas in a FoC space skirmish). Real bytes local evidence. Not covered:
+# a space seeding verb (none exists), `--mode new` fills at dims the C1-0
+# products did not pin. Resets with the other editor-build flags on a new
+# editor or game binary. `--dry-run` stages and gates regardless of the flag.
+CANVAS_MINT_VERIFIED = True
 assert (not CANVAS_MINT_VERIFIED
         or (TERRAIN_HEIGHT_WRITE_VERIFIED
             and TERRAIN_PASSABILITY_WRITE_VERIFIED))

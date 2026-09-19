@@ -668,8 +668,9 @@ def test_survival_check_space_masks_the_camera_cells():
         tc.canvas_survival_check(staged, _resave(staged, move_target))
 
 
-def test_flag_ships_false_with_the_coupling_assert():
-    assert ted_terrain.CANVAS_MINT_VERIFIED is False
+def test_flag_is_on_with_the_coupling_assert():
+    assert ted_terrain.CANVAS_MINT_VERIFIED is True
+    assert ted_terrain.TERRAIN_HEIGHT_WRITE_VERIFIED and ted_terrain.TERRAIN_PASSABILITY_WRITE_VERIFIED
     assert tc.FRESH_FILL == tc.FreshFill(0xFF000000, 0x1)
     assert tc.RESIZE_FILL_HEIGHT == 0xFF000000 and tc.RESIZE_FILL_CODE == 0x1
     assert tc.RESIZE_ANCHOR == (0, 0)
