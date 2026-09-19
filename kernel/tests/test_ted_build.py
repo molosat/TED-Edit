@@ -19,8 +19,11 @@ import ted_fixtures as fx
 # The skirmish suite's synthetic campaign map and donor, reused rather than
 # rebuilt so every suite stages the same bytes.
 import test_ted_skirmish as sk
+# Slice C's synthetic space map, template index and layout (section 5.2).
+import test_ted_skirmish_space as sp
 from eaw_formats import (
-    ted_build, ted_edit, ted_populate, ted_stages, ted_templates, ted_terrain,
+    ted_build, ted_edit, ted_populate, ted_skirmish, ted_stages, ted_templates,
+    ted_terrain,
 )
 from eaw_formats.crc import eaw_crc32
 
@@ -413,22 +416,78 @@ def test_every_preflight_exit_two_class_refuses_before_anything_runs(
     assert list(out.iterdir()) == []
 
 
-def test_a_space_skirmish_stage_is_refused_until_slice_c(tmp_path, monkeypatch):
-    """Ruling 2026-09-18: the closed table admits the space keys, but
-    `ted_skirmish.stage_space` (design section 5.2) does not exist yet, so a
-    space skirmish-enable stage refuses `invalid-arguments` at preflight."""
+def space_build_env(tmp_path, monkeypatch):
+    """`build_env` plus a space base map, a space template index and a
+    `ted-space-layout/1`, for the section 5.2 `skirmish-enable --kind space`
+    stage. Returns `(root, out, plan document)`."""
     root, out = build_env(tmp_path, monkeypatch)
-    (root / "layout.json").write_text(json.dumps({"teams": []}), encoding="utf-8")
-    (root / "s.ted").write_bytes(fx.canvas_space_template())
-    doc = plan_doc(base={"canvas": {"template": "s.ted", "kind": "space",
-                                    "extent": "12000x8000"}},
+    (root / "space.ted").write_bytes(sp.space_map())
+    sp.write_space_index(root / "space_index.json")
+    (root / "layout.json").write_text(json.dumps(sp.LAYOUT_DOC),
+                                      encoding="utf-8")
+    doc = plan_doc(base={"map": {"path": "space.ted"}},
                    stages=[{"id": "teams", "verb": "skirmish-enable",
-                            "args": {"templates": "index.json",
+                            "args": {"templates": "space_index.json",
                                      "layout": "layout.json"}}])
-    refusal = _refusal(root, out, doc)
-    assert refusal.error_class == "invalid-arguments"
-    assert "space skirmish seeding is not available yet" in str(refusal)
+    return root, out, doc
+
+
+def test_a_space_skirmish_stage_builds_through_stage_space(
+        tmp_path, monkeypatch):
+    """Slice C replaces slice B's preflight seam: the stage now runs
+    `ted_skirmish.stage_space` (design section 5.2) over the variant's bytes.
+    Both section 5 write flags ship False, so the real run fails THAT variant
+    (exit 1, nothing written) and `--dry-run` is exempt."""
+    root, out, doc = space_build_env(tmp_path, monkeypatch)
+
+    result = run(root, out, doc)
+    assert result.failed is True
+    row = result.receipt["variants"][0]
+    assert row["error_class"] == "space-seed-unverified"
+    assert row["error_stage"] == "teams" and row["promoted"] is False
     assert list(out.iterdir()) == []
+
+    staged: dict = {}
+    dry = run(root, out, doc, dry_run=True, force=True,
+              staged_sink=staged.__setitem__)
+    assert dry.failed is False
+    assert list(out.iterdir()) == []
+    stage_row = dry.receipt["variants"][0]["stages"][0]
+    assert stage_row["receipt"]["kind"] == "space"
+    assert stage_row["receipt"]["layout"] == {
+        "teams": 2, "records": sp.RECORDS_PER_RUN}
+    # The staged bytes are what `stage_space` alone produces from the base.
+    assert staged["default"] == ted_skirmish.stage_space(
+        (root / "space.ted").read_bytes(), sp.layout(),
+        sp.load_space_index(root), dry_run=True).staged_bytes
+
+
+def test_a_space_skirmish_stage_still_refuses_the_land_keys(tmp_path,
+                                                            monkeypatch):
+    """The closed table's land/space pairing survives slice C."""
+    root, out, doc = space_build_env(tmp_path, monkeypatch)
+    doc["stages"][0]["args"]["donor"] = "donor.ted"
+    assert _refusal(root, out, doc).error_class == "invalid-arguments"
+
+    root, out, doc = space_build_env(tmp_path / "b", monkeypatch)
+    del doc["stages"][0]["args"]["layout"]
+    assert _refusal(root, out, doc).error_class == "missing-argument"
+
+
+def test_a_space_stages_layout_is_loaded_once_in_preflight(tmp_path,
+                                                           monkeypatch):
+    """Section 4.2's read-once rule reaches the new space inputs: a layout
+    rewritten after preflight cannot change an output."""
+    root, out, doc = space_build_env(tmp_path, monkeypatch)
+    doc["variants"] = copy.deepcopy(TWO_VARIANTS)
+    loads = []
+    real = ted_stages.load_skirmish_layout
+    monkeypatch.setattr(ted_stages, "load_skirmish_layout",
+                        lambda path: (loads.append(path), real(path))[1])
+    staged: dict = {}
+    run(root, out, doc, dry_run=True, staged_sink=staged.__setitem__)
+    assert len(loads) == 1
+    assert staged["s1"] == staged["s2"]
 
 
 def test_a_build_plan_that_is_absent_or_not_json_refuses(tmp_path, monkeypatch):

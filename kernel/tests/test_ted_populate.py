@@ -503,7 +503,13 @@ def test_preflight_space_passes_once_s1_is_on(monkeypatch):
     assert pre.kind == "space"
     assert len(pre.object_list.body.children) == 1
     assert pre.list_root is ted.roots[2]
-    _refuses(space_map(), "generation-unobservable")
+    # Phase 3 section 5.1: an EMPTY space list proceeds while E2 is on and
+    # still refuses with E2 off.
+    assert ted_populate.preflight(
+        parse(space_map()), kind_assert="space").kind == "space"
+    with monkeypatch.context() as m:
+        m.setattr(ted_populate, "E2_TRANSPLANT_VERIFIED", False)
+        _refuses(space_map(), "generation-unobservable")
     _refuses(space_map(BASE_RECORD, kind=7), "unsupported-kind")
     _refuses(space_map(BASE_RECORD, kind=7), "kind-mismatch",
              kind_assert="space")
@@ -1135,7 +1141,9 @@ def test_cli_populate_happy_path_with_report(tt_off, cli_env, tmp_path):
     assert receipt["promoted"] is True
     assert receipt["table_created"] is False
     assert set(receipt) == {"operation", "map", "placements", "gates",
-                            "error_class", "promoted", "table_created"}
+                            "error_class", "promoted", "table_created",
+                            "dry_run"}
+    assert receipt["dry_run"] is False
     assert receipt["error_class"] is None
     assert receipt["gates"] == {
         "kernel": "pass", "registry": "pass", "editor": "skipped"}
@@ -3096,7 +3104,8 @@ def test_cli_team_entries_receipt_matrix(kuat_cli_env, tmp_path, monkeypatch, tt
     assert _team_entries(map_path.read_bytes()) == [
         (i, eaw_crc32("MARKER_S"), 0.5, 0.5) for i in (1, 2, 3)]
     assert set(receipt) == {"operation", "map", "placements", "gates", "error_class",
-                            "promoted", "table_created", "team_entries"}
+                            "promoted", "table_created", "team_entries",
+                            "dry_run"}
     map_path.write_bytes(before)
     # success, marker + prop
     rc, receipt = _run(tmp_path, map_path, index_path, MARKER_AND_PROP)

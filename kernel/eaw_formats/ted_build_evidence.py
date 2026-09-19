@@ -11,8 +11,24 @@ file or a sha mismatch is a FAIL row with a detail, never a silent pass. A
 ``build`` row drives ``ted_build.run_build`` with ``dry_run=True`` and
 compares the variant's STAGED bytes with the row's ``expected`` file, so the
 harness promotes nothing and runs while the section 5 write flags are still
-``False`` (design section 5.3). The P3-0a ``seed`` rows wait on slice C's
-``ted_skirmish.stage_space``; see the SLICE C SEAM below.
+``False`` (design section 5.3). A ``seed`` row (design section 5.5's P3-0a
+oracle) drives ``ted_stages.stage_skirmish`` over a SPACE map with
+``dry_run=True`` and compares the same way.
+
+Slice C decision, recorded here because design section 6 left it open: a
+``seed`` row's ``inputs`` roles are ``map``, ``templates`` and ``layout``,
+plus an optional ``names``. They are enforced in ``recompute_row`` (a FAIL
+row with a detail), NOT in ``parse_manifest``, so the manifest layer keeps
+the shape slice B2 shipped and a role fault still fails CLOSED.
+
+NOT implemented: design section 5.5's tolerant P3-0a comparison -- pairing
+records by objectid and zeroing the two editor pointer slots before
+comparing (clauses ii and iii). A ``seed`` row compares STAGED against
+``expected`` byte for byte, exactly as a ``build`` row does. That is the
+fail-closed reading: an over-strict comparison FAILs loudly, where a
+tolerant one could pass bytes it should not. A real-byte P3-0a replay
+against an editor-minted artifact will therefore need that comparison
+added (and its own design ruling) before it can PASS.
 
 This module is a leaf like ``ted_build``: it imports the builder and never
 the kernel CLI, performs no printing and takes no argparse namespace. The CLI
@@ -26,7 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import ted_build
+from . import ted_build, ted_populate, ted_stages, ted_templates
 from .ted_canvas_evidence import (
     EvidenceError, FileRef, canonical_json_sha256, is_sha256,
 )
@@ -51,6 +67,12 @@ _OPTIONAL_ROW_KEYS = {"variant"}
 # not the roles). A `build` row is driven by exactly one document: the
 # `ted-build-plan/1` the builder runs.
 _BUILD_ROLES = {"plan"}
+# A `seed` row (design section 5.5's P3-0a) replays the offline space seed
+# over one map: the base .ted, the template index and the layout, plus an
+# optional extra-name file. These are checked in `recompute_row`, not in
+# `parse_manifest` (see the module docstring).
+_SEED_ROLES = {"map", "templates", "layout"}
+_SEED_OPTIONAL_ROLES = {"names"}
 
 
 def _error(error_class, where, message):
@@ -189,22 +211,78 @@ def _staged_variant(row: Row, plan_path: Path, out: dict):
     return staged[target["id"]], None
 
 
+def _staged_seed(row: Row, resolve: Callable[[str], Path], out: dict):
+    """Replay one ``seed`` row's offline space seed and return its staged
+    bytes (design sections 5.1, 5.2 and 5.5's P3-0a).
+
+    Returns ``(staged_bytes, detail)``: the detail is the row's FAIL reason
+    and is never an exception. ``dry_run=True`` exempts the two section 5
+    write flags, so the row runs while both are ``False``, and the kernel
+    installs nothing.
+    """
+    roles = set(row.inputs)
+    if not _SEED_ROLES <= roles or roles - _SEED_ROLES - _SEED_OPTIONAL_ROLES:
+        return None, (f"a seed row's roles are {sorted(_SEED_ROLES)} plus "
+                      f"optional {sorted(_SEED_OPTIONAL_ROLES)}, got "
+                      f"{sorted(roles)}")
+    if row.variant is not None:
+        return None, "a seed row has no variants; drop the `variant` key"
+    for role in sorted(roles):
+        _raw, fault = _read(resolve, row.inputs[role], role)
+        if fault:
+            return None, fault
+        out[f"{role}_sha256"] = row.inputs[role].sha256
+    names = row.inputs.get("names")
+    try:
+        input_bytes, arguments = ted_stages.load_skirmish_space_arguments(
+            resolve(row.inputs["map"].path),
+            resolve(row.inputs["templates"].path),
+            resolve(row.inputs["layout"].path),
+            None if names is None else resolve(names.path))
+    except (ted_populate.PlanError, ted_templates.TemplateIndexError) as exc:
+        return None, f"seed inputs refused ({exc.error_class}): {exc}"
+    except OSError as exc:
+        return None, f"seed inputs: cannot read {exc}"
+    result = ted_stages.stage_skirmish(input_bytes, arguments, dry_run=True)
+    if result.staged_bytes is None:
+        where = f" ({result.error_class})" if result.error_class else ""
+        return None, f"seed refused{where}: {result.message}"
+    out["teams"] = result.receipt["layout"]["teams"]
+    out["records"] = result.receipt["layout"]["records"]
+    return result.staged_bytes, None
+
+
+def _compare(out: dict, staged: bytes, expected: bytes):
+    """The shared byte comparison: length, then first differing offset."""
+    out["recomputed"]["staged_sha256"] = hashlib.sha256(staged).hexdigest()
+    if len(staged) != len(expected):
+        return (f"length {len(staged)} (recomputed) != {len(expected)} "
+                "(expected)")
+    if staged != expected:
+        first = next(i for i in range(len(staged)) if staged[i] != expected[i])
+        out["recomputed"]["first_difference_offset"] = first
+        return f"recomputed and expected bytes differ at {first}"
+    return None
+
+
 def recompute_row(row: Row, resolve: Callable[[str], Path]) -> dict:
     """One report row, recomputed from bytes; never raises on an evidence
     fault (it becomes a FAIL row with a detail)."""
     out = {"id": row.id, "kind": row.kind, "verdict": "FAIL", "detail": None,
            "recomputed": {}}
     if row.kind == "seed":
-        # ------------------------------------------------------------------
-        # SLICE C SEAM (ruling, 2026-09-18). A `seed` row replays design
-        # section 5.5's P3-0a oracle through `ted_skirmish.stage_space`
-        # (design section 5.2), which does not exist yet. The kind is admitted
-        # by `parse_manifest` so a manifest can be written today, and the row
-        # is evaluated here, in ONE place, as a FAIL carrying
-        # `seed-unavailable`. Slice C replaces this block with the real run.
-        # ------------------------------------------------------------------
-        out["detail"] = ("seed-unavailable: offline space skirmish seeding "
-                         "(design section 5, slice C) is not implemented yet")
+        staged, fault = _staged_seed(row, resolve, out["recomputed"])
+        if fault:
+            out["detail"] = fault
+            return out
+        expected, fault = _read(resolve, row.expected, "expected")
+        if fault:
+            out["detail"] = fault
+            return out
+        out["recomputed"]["expected_sha256"] = row.expected.sha256
+        out["detail"] = _compare(out, staged, expected)
+        if out["detail"] is None:
+            out["verdict"] = "PASS"
         return out
 
     plan_ref = row.inputs["plan"]

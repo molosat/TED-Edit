@@ -34,6 +34,12 @@ engine hashes). A donor family member of a kind outside that list is
 invisible to the census and is NOT transplanted; pass ``extra_names`` to
 extend the universe.
 
+Phase 3 slice C adds the SPACE sibling ``stage_space``: no donor, every
+record minted from a template index at the positions of a
+``ted-space-layout/1`` document. UNVERIFIED -- it is gated by
+``SPACE_SKIRMISH_SEED_VERIFIED`` (False) and nothing it writes has been
+loaded by the editor or by the game (waves P3-0a / P3-1 / P3-2 pending).
+
 OBSERVED (2026-09-16, attended loads of this tool's output): the lobby
 preview's faction markers follow the ``c:3`` order, the pre-built base
 binds to the ``Team_NN`` numbering (slot 1 -> Team_00 even with ``c:3``
@@ -72,6 +78,28 @@ TEAM_FAMILY_KINDS = (
 TEAM_COUNT_MAX = 8
 _ANCHOR_KIND = "Base_Position_Marker"
 
+# Phase 3 slice C, design section 5.2: the three space classes the harvested
+# C2S chain minted (design section 2, F2 -- station, base marker, spawn
+# markers, OBSERVED on ONE editor chain 2026-09-18). Retail space maps also
+# carry neutral pads; which other kinds a space skirmish honours is
+# UNVERIFIED and deferred (design section 8.2).
+SPACE_FAMILY_KINDS = (
+    "Space_Station",
+    "Base_Position_Marker",
+    "Spawn_Point_Marker",
+)
+
+# Space-seed write flag (design sections 5.2 and 6). UNVERIFIED: no editor
+# load (P3-1) and no FoC load (P3-2) of a tool-seeded space map has been run,
+# and the offline P3-0a replay is still pending. While False a real run
+# refuses space-seed-unverified; a --dry-run is exempt (design 5.3). Resets
+# with the other editor-build flags on a new editor binary.
+SPACE_SKIRMISH_SEED_VERIFIED = False
+
+SPACE_LAYOUT_SCHEMA = "ted-space-layout/1"
+_SPACE_STATION_KIND = "Space_Station"
+_SPACE_SPAWN_KIND = "Spawn_Point_Marker"
+
 DEFAULT_NUM_PLAYERS = 6
 DEFAULT_LEVELS = 5
 DEFAULT_GAME_TYPES = "control"
@@ -94,11 +122,17 @@ def team_prefix(index: int) -> str:
     return f"Team_{index:02d}"
 
 
-def team_name_table(extra_names=()) -> dict:
+def team_name_table(extra_names=(), *, kinds=TEAM_FAMILY_KINDS) -> dict:
     """type CRC -> canonical ``Team_NN_<kind>`` name for every team-family
-    spelling the engine may have hashed (as written and upper-cased)."""
+    spelling the engine may have hashed (as written and upper-cased).
+
+    ``kinds`` is KEYWORD-ONLY (design section 5.2, r4-M2): both in-module
+    callers and the suite pass ``extra_names`` POSITIONALLY, so a leading
+    ``kinds`` parameter would silently rebind them and empty the land donor
+    census. The space census passes ``kinds=SPACE_FAMILY_KINDS``.
+    """
     names = [f"{team_prefix(i)}_{kind}"
-             for i in range(TEAM_COUNT_MAX) for kind in TEAM_FAMILY_KINDS]
+             for i in range(TEAM_COUNT_MAX) for kind in kinds]
     names.extend(str(name) for name in extra_names)
     table = {}
     for name in names:
@@ -237,6 +271,35 @@ def _header_ops(name, num_players, levels, game_types, clear_custom=False):
     return ops
 
 
+def _insert_start_positions(ted, sites) -> str:
+    """The root ``c:3`` start-positions chunk, directly after ``c:0``.
+
+    ``u32 count`` + ``count x (f32 x, f32 y)``, size word WITHOUT bit 31 --
+    the framing design section 2 (F4) measured on the editor chain and the
+    one this module has always written for land. Returns ``"inserted"`` or
+    ``"replaced"``; extracted unchanged in slice C so ``stage_space`` shares
+    it (design section 5.2). ``stage_space`` refuses ``already-teamed`` on an
+    existing root c:3 BEFORE calling this, so the ``"replaced"`` branch is
+    reachable only from the land transaction, whose behaviour is untouched.
+    """
+    payload = struct.pack("<I", len(sites)) + b"".join(
+        struct.pack("<ff", s.x, s.y) for s in sites)
+    starts = [r for r in ted.roots if r.type_id == _START_ROOT]
+    if len(starts) > 1:
+        raise SkirmishRefusal(
+            "structure-ambiguous",
+            f"{len(starts)} root c:3 start-position chunks; expected at most one")
+    if starts:
+        starts[0].body = RawBody(payload)
+        return "replaced"
+    header_index = next(
+        i for i, r in enumerate(ted.roots) if r.type_id == _HEADER_ROOT)
+    ted.roots.insert(header_index + 1, ChunkNode(
+        type_id=_START_ROOT, raw_size_word=0, body=RawBody(payload),
+        src_span=SrcSpan(0, 0)))
+    return "inserted"
+
+
 def stage(map_bytes: bytes, donor_bytes: bytes, sites, *, scale=1.0,
           name=None, num_players=DEFAULT_NUM_PLAYERS, levels=DEFAULT_LEVELS,
           game_types=DEFAULT_GAME_TYPES, extra_names=(),
@@ -291,23 +354,7 @@ def stage(map_bytes: bytes, donor_bytes: bytes, sites, *, scale=1.0,
             "records; the tool does not merge or replace a base set")
 
     # 3. Start positions: one c:3 root directly after c:0.
-    payload = struct.pack("<I", len(sites)) + b"".join(
-        struct.pack("<ff", s.x, s.y) for s in sites)
-    starts = [r for r in ted.roots if r.type_id == _START_ROOT]
-    if len(starts) > 1:
-        raise SkirmishRefusal(
-            "structure-ambiguous",
-            f"{len(starts)} root c:3 start-position chunks; expected at most one")
-    if starts:
-        starts[0].body = RawBody(payload)
-        start_action = "replaced"
-    else:
-        header_index = next(
-            i for i, r in enumerate(ted.roots) if r.type_id == _HEADER_ROOT)
-        ted.roots.insert(header_index + 1, ChunkNode(
-            type_id=_START_ROOT, raw_size_word=0, body=RawBody(payload),
-            src_span=SrcSpan(0, 0)))
-        start_action = "inserted"
+    start_action = _insert_start_positions(ted, sites)
 
     # 4. Transplant one family per site.
     existing_ids = []
@@ -431,3 +478,269 @@ def _readback(staged: bytes, expected_records: int, expected_starts: int):
     if ted.roots[0].type_id != _HEADER_ROOT or ted.roots[1] is not starts[0]:
         raise SkirmishRefusal(
             "readback-gate", "the staged root c:3 does not follow root c:0")
+
+
+# ==================== offline space skirmish seeding (slice C, section 5.2)
+
+
+@dataclass(frozen=True)
+class SpaceTeam:
+    """One ``ted-space-layout/1`` team: world units CENTRED ON THE MAP ORIGIN.
+
+    This is NOT the land 0..w frame the ``--site`` anchors use; it is the
+    frame ``ted_populate._check_space_bounds`` enforces
+    (``|f32(x)| <= w/2``). ``station`` and ``base`` are (x, y) pairs and
+    ``spawns`` holds at least one.
+    """
+
+    base: tuple
+    station: tuple
+    spawns: tuple
+
+
+def _layout_error(message: str):
+    return ted_populate.PlanError("invalid-layout", message)
+
+
+def _layout_point(value, where: str) -> tuple:
+    if not isinstance(value, list) or len(value) != 2:
+        raise _layout_error(f"{where} must be a two-number [x, y] list")
+    out = []
+    for axis, item in zip("xy", value):
+        if not isinstance(item, (int, float)) or isinstance(item, bool) \
+                or not math.isfinite(float(item)) \
+                or abs(float(item)) > ted_populate.F32_MAX:
+            raise _layout_error(
+                f"{where} {axis} must be a finite binary32 number, "
+                f"got {item!r}")
+        out.append(float(item))
+    return tuple(out)
+
+
+def validate_space_layout(doc) -> tuple:
+    """Validate a ``ted-space-layout/1`` document (design section 5.2).
+
+    ``{"teams": [{"base": [x, y], "station": [x, y], "spawns": [[x, y], ...]},
+    ...]}``: team 0 first, 2..8 teams, at least one spawn each, every
+    coordinate a finite binary32 world unit centred on the map origin. A
+    ``schema`` key is optional -- the design writes the document without one
+    -- but must equal ``ted-space-layout/1`` when present. Raises
+    ``ted_populate.PlanError("invalid-layout")`` (exit 2); the BOUNDS are not
+    checked here (they need the map's extent) but by the placement engine.
+    """
+    if not isinstance(doc, dict):
+        raise _layout_error("the layout document must be a JSON object")
+    extra = set(doc) - {"schema", "teams"}
+    if extra:
+        raise _layout_error(
+            f"unknown layout keys: {', '.join(sorted(extra))}")
+    if "schema" in doc and doc["schema"] != SPACE_LAYOUT_SCHEMA:
+        raise _layout_error(f"layout schema must be {SPACE_LAYOUT_SCHEMA}")
+    entries = doc.get("teams")
+    if not isinstance(entries, list):
+        raise _layout_error("teams must be a JSON list, team 0 first")
+    if not 2 <= len(entries) <= TEAM_COUNT_MAX:
+        raise _layout_error(
+            f"a space skirmish layout needs 2..{TEAM_COUNT_MAX} teams, "
+            f"got {len(entries)}")
+    teams = []
+    for index, entry in enumerate(entries):
+        where = f"teams[{index}]"
+        if not isinstance(entry, dict) or set(entry) != {
+                "base", "station", "spawns"}:
+            raise _layout_error(
+                f"{where} keys are exactly base, station, spawns")
+        spawns = entry["spawns"]
+        if not isinstance(spawns, list) or not spawns:
+            raise _layout_error(f"{where}.spawns needs at least one point")
+        teams.append(SpaceTeam(
+            base=_layout_point(entry["base"], f"{where}.base"),
+            station=_layout_point(entry["station"], f"{where}.station"),
+            spawns=tuple(_layout_point(point, f"{where}.spawns[{n}]")
+                         for n, point in enumerate(spawns))))
+    return tuple(teams)
+
+
+def _require_space(ted, what):
+    try:
+        kind = ted_populate.header_kind(ted)
+    except ted_populate.PopulateRefusal as exc:
+        raise SkirmishRefusal(exc.error_class, f"{what}: {exc}")
+    if kind != "space":
+        raise SkirmishRefusal(
+            "kind-mismatch",
+            f"the {what} header kind is {kind or 'unknown'}; "
+            "--kind space seeds a space map")
+
+
+def space_placements(teams) -> list:
+    """The synthesis jobs for one layout, TEAM-MAJOR: station, base marker,
+    then the spawns (design section 5.2 step 2; the C2S chain's own click
+    order, F2/F3, so the ids line up with the editor's). z = 0.0 and
+    rotation (0, 0, 0), both measured on every record of that chain (F2)."""
+    jobs = []
+    for index, team in enumerate(teams):
+        prefix = team_prefix(index)
+        points = [(_SPACE_STATION_KIND, team.station),
+                  (_ANCHOR_KIND, team.base)]
+        points.extend((_SPACE_SPAWN_KIND, spawn) for spawn in team.spawns)
+        for kind, (x, y) in points:
+            jobs.append(ted_populate.ResolvedPlacement(
+                type_name=f"{prefix}_{kind}", x=x, y=y, z=0.0,
+                rotate=(0.0, 0.0, 0.0)))
+    return jobs
+
+
+def stage_space(map_bytes: bytes, layout, index, *, name=None,
+                num_players=None, levels=DEFAULT_LEVELS,
+                game_types=DEFAULT_GAME_TYPES, extra_names=(), evidence=None,
+                dry_run: bool = False) -> StagedSkirmish:
+    """The sibling of ``stage`` for SPACE maps (design section 5.2).
+
+    No donor: every record is minted from the template ``index``, team-major,
+    from a validated ``ted-space-layout/1``. The write order is the land
+    transaction's: the five ``map.*`` header fields, then ``synthesize`` over
+    those bytes, then ONE parse carrying both remaining tree writes (the
+    ``m:0x12`` skirmish flag and the root ``c:3``) and one serialization,
+    then ``kernel_gate`` against the ORIGINAL bytes, then the readback.
+
+    ``num_players`` defaults to the team count (design section 5.2 step 1,
+    F5); ``map.type`` is NOT written (UNVERIFIED, design section 2).
+    ``dry_run`` exempts SPACE_SKIRMISH_SEED_VERIFIED and the populate
+    engine's FIRST_RECORD_VERIFIED, exactly as the terrain verbs exempt
+    theirs. Raises SkirmishRefusal, ted_edit.TedEditError or TedParseError;
+    never touches files.
+    """
+    teams = tuple(layout)
+    if not 2 <= len(teams) <= TEAM_COUNT_MAX:
+        raise SkirmishRefusal(
+            "invalid-layout",
+            f"a space skirmish layout needs 2..{TEAM_COUNT_MAX} teams, "
+            f"got {len(teams)}")
+
+    # 0. Everything that refuses before a byte is written.
+    original = parse(map_bytes)
+    _require_space(original, "target")
+    obj_list = _sole_object_list(original, "target")
+    prior_count = len(obj_list.body.children)
+    flag_before = _skirmish_flag(original).payload[0]
+    table = team_name_table(extra_names, kinds=SPACE_FAMILY_KINDS)
+    present = sorted({
+        table[crc][:7] for crc in (
+            _u32(_minis_by_id(r), _CRC_MINI) for r in obj_list.body.children)
+        if crc in table})
+    if present:
+        raise SkirmishRefusal(
+            "already-teamed",
+            f"the target already carries {', '.join(present)} family "
+            "records; the tool does not merge or replace a base set")
+    if any(r.type_id == _START_ROOT for r in original.roots):
+        # The land transaction replaces a root c:3; this one refuses, so
+        # `_insert_start_positions`' "replaced" branch is unreachable here.
+        raise SkirmishRefusal(
+            "already-teamed",
+            "the target already carries a root c:3 start-positions chunk")
+    if not dry_run and not SPACE_SKIRMISH_SEED_VERIFIED:
+        raise SkirmishRefusal(
+            "space-seed-unverified",
+            "offline space skirmish seeding is unverified in the editor and "
+            "in game (P3-0a/P3-1/P3-2 pending); use --dry-run")
+
+    # 1. The five map.* header fields, through the typed-field byte engine.
+    has_custom = any(
+        m.mini_id == 0x0B and len(m.payload) == 1
+        for m in original.find_all((("c", _HEADER_ROOT),))[0].body.minis)
+    ops = _header_ops(name, len(teams) if num_players is None else num_players,
+                      levels, game_types, clear_custom=has_custom)
+    edited, results = ted_edit.apply_edits(map_bytes, ops, kind="space") \
+        if ops else (map_bytes, [])
+    metadata = tuple((op.field_name, op.value, result.status)
+                     for op, result in zip(ops, results))
+
+    # 2. The records, through the populate synthesis path (its own kernel and
+    #    registry gates run inside). Its input MUST be step 1's bytes.
+    jobs = space_placements(teams)
+    try:
+        synthesized = ted_populate.synthesize(
+            edited, jobs, index, evidence=evidence, kind_assert="space",
+            dry_run=dry_run)
+    except ted_templates.NoTemplate as exc:
+        raise SkirmishRefusal(exc.error_class, str(exc))
+    except ted_populate.PopulateRefusal as exc:
+        raise SkirmishRefusal(exc.error_class, str(exc))
+
+    # 3. ONE parse carrying both remaining tree writes, then one encode. The
+    #    relative order of (a) and (b) is byte-neutral (disjoint nodes).
+    ted = parse(synthesized.staged_bytes)
+    flag = _skirmish_flag(ted)
+    flag.payload = b"\x01"
+    sites = [TeamSite(team.base[0], team.base[1]) for team in teams]
+    start_action = _insert_start_positions(ted, sites)
+    staged = ted.to_bytes(use_cache=False)
+
+    # 4. The kernel gate against the ORIGINAL bytes.
+    try:
+        ted_populate.kernel_gate(map_bytes, staged)
+    except ted_populate.PopulateRefusal as exc:
+        raise SkirmishRefusal(exc.error_class, str(exc))
+
+    # 5. The shared readback plus the space-only additions.
+    _readback_space(staged, jobs, prior_count, len(teams))
+
+    placed = list(synthesized.placed)
+    cursor = 0
+    transplanted = []
+    for team_index, team in enumerate(teams):
+        count = 2 + len(team.spawns)
+        members = placed[cursor:cursor + count]
+        kinds: dict = {}
+        for member in members:
+            kind = member.type_name[8:]
+            kinds[kind] = kinds.get(kind, 0) + 1
+        transplanted.append(TransplantedTeam(
+            team=team_prefix(team_index), site=team.base, records=count,
+            kinds=kinds,
+            objectids=tuple(member.objectid for member in members)))
+        cursor += count
+
+    return StagedSkirmish(
+        staged_bytes=staged, metadata=metadata,
+        start_positions={"count": len(teams), "action": start_action},
+        skirmish_flag={"before": flag_before, "after": 1},
+        teams=tuple(transplanted),
+        team_table="created" if synthesized.table_created else "unchanged",
+        prior_count=prior_count)
+
+
+def _readback_space(staged: bytes, jobs, prior_count: int,
+                    expected_starts: int) -> None:
+    """``_readback`` (flag, c:3 count/order/placement, record count) plus the
+    space-only additions of design section 5.2 step 5: one record per layout
+    entry, of the requested class, and every position inside the playable
+    space bounds."""
+    _readback(staged, prior_count + len(jobs), expected_starts)
+    ted = parse(staged)
+    obj_list = _sole_object_list(ted, "staged map")
+    list_root = ted_populate._locate_list_root(ted, obj_list)
+    try:
+        extent = ted_populate.space_extent(ted, list_root)
+    except ted_populate.PopulateRefusal as exc:
+        raise SkirmishRefusal(exc.error_class, str(exc))
+    for job, record in zip(jobs, obj_list.body.children[prior_count:]):
+        minis = _minis_by_id(record)
+        canonical = ted_templates.canonical_type_name(job.type_name)
+        if _u32(minis, _CRC_MINI) != eaw_crc32(canonical):
+            raise SkirmishRefusal(
+                "readback-gate",
+                f"the staged record for {canonical} does not read back its "
+                "requested type CRC")
+        position = _vec3(minis, _POS_MINI)
+        if position is None:
+            raise SkirmishRefusal(
+                "readback-gate",
+                f"the staged record for {canonical} carries no decodable "
+                "position")
+        try:
+            ted_populate._check_space_bounds(position, extent)
+        except ted_populate.PopulateRefusal as exc:
+            raise SkirmishRefusal(exc.error_class, f"{canonical}: {exc}")

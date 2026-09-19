@@ -648,7 +648,7 @@ class _Batch:
             if verb == "apply":
                 return ted_stages.load_apply_editset(
                     self.resolve_path(args["editset"]), kind=kind)
-            return self._skirmish_arguments(args, where)
+            return self._skirmish_arguments(args, kind, where)
         except (ted_populate.PlanError, ted_templates.TemplateIndexError,
                 ted_stages.InvalidEditSet) as exc:
             error_class = getattr(exc, "error_class", None)
@@ -669,13 +669,29 @@ class _Batch:
             str(self.resolve_path(args["templates"])), "populate",
             plan=plan, kind=kind)
 
-    def _skirmish_arguments(self, args: dict, where: str):
+    def _skirmish_arguments(self, args: dict, kind: str, where: str):
         names = args.get("names")
+        extra_names = ted_stages.load_skirmish_names(
+            None if names is None else self.resolve_path(names))
+        if kind == "space":
+            # Design section 5.2: the template index and the layout are
+            # loaded ONCE here, in preflight, like every other stage input;
+            # `num-players` omitted means the layout's team count.
+            return ted_stages.SkirmishArguments(
+                donor=b"", extra_names=extra_names, sites=(), scale=None,
+                name=args.get("name"), num_players=args.get("num-players"),
+                levels=args.get("levels", ted_skirmish.DEFAULT_LEVELS),
+                game_types=args.get("game-types",
+                                    ted_skirmish.DEFAULT_GAME_TYPES),
+                kind="space",
+                index=ted_stages.load_skirmish_index(
+                    str(self.resolve_path(args["templates"]))),
+                layout=ted_stages.load_skirmish_layout(
+                    self.resolve_path(args["layout"])))
         return ted_stages.SkirmishArguments(
             donor=ted_stages.load_skirmish_donor(
                 self.resolve_path(args["donor"])),
-            extra_names=ted_stages.load_skirmish_names(
-                None if names is None else self.resolve_path(names)),
+            extra_names=extra_names,
             sites=_parse_sites(args["site"], where),
             scale=args.get("scale", 1.0),
             name=args.get("name"),
@@ -708,19 +724,6 @@ def _check_skirmish_args(args: dict, kind: str, where: str) -> None:
             raise BuildError(
                 "missing-argument",
                 f"{where}: a {kind} skirmish-enable needs {key}")
-    if kind == "space":
-        # ------------------------------------------------------------------
-        # SLICE C SEAM (ruling, 2026-09-18). The space transaction
-        # `ted_skirmish.stage_space` is design section 5.2 and does not exist
-        # yet, so the closed args table admits `templates` / `layout` but a
-        # space skirmish-enable stage is refused here, in ONE place, which
-        # slice C replaces with the real stage call.
-        # ------------------------------------------------------------------
-        raise BuildError(
-            "invalid-arguments",
-            f"{where}: space skirmish seeding is not available yet "
-            "(design section 5, slice C); only land skirmish-enable stages "
-            "can be built today")
 
 
 def _stage_call(verb: str, input_bytes: bytes, arguments, *, dry_run: bool):

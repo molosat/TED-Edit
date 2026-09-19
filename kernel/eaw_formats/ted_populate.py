@@ -62,6 +62,17 @@ TEAM_TABLE_REGENERATION_VERIFIED = True
 assert not TEAM_TABLE_REGENERATION_VERIFIED or S2_TABLE_CREATION_VERIFIED, (
     "team-table regeneration requires the S2 creation gate to be verified")
 
+# First-record flag (phase 3 slice C, design section 5.1). The editor's own
+# first object on a blank SPACE mint sets bit 31 on the object list's size
+# word and takes objectid 1 (design section 2, F1, OBSERVED on ONE editor
+# chain 2026-09-18); the serializer carries that bit verbatim (F7), so the
+# synthesizer must set it explicitly. UNVERIFIED by this tool: no editor load
+# and no in-game load of a tool-written first record has been run (waves
+# P3-0a / P3-1 / P3-2 pending, design section 6). While False a real run
+# refuses first-record-unverified; a --dry-run is exempt (design 5.3).
+# Resets with the other editor-build flags on a new editor binary.
+FIRST_RECORD_VERIFIED = False
+
 # The team-assignable classes (T0 census 2026-09-02: the 24 classes that own
 # root c:2 entries across the 169 maps.meg-era corpus maps carrying the
 # table; CRC = eaw_crc32(name), entry counts corpus-wide). Editor-internal
@@ -711,9 +722,17 @@ def preflight(ted, kind_assert=None) -> Preflight:
             "structure-ambiguous",
             "object list body did not decode as chunks")
     if not obj_list.body.children:
-        raise PopulateRefusal(
-            "generation-unobservable",
-            "cannot observe record generation: the object list is empty")
+        # Phase 3 slice C, design section 5.1: a PRESENT but EMPTY list on a
+        # SPACE map is the editor's own first-record case (F1). There is
+        # nothing to observe, but there is also nothing legacy to migrate,
+        # and E2 proved the transplant, so preflight proceeds; the
+        # FIRST_RECORD_VERIFIED gate in `synthesize` is what still guards the
+        # real write. An ABSENT list, a LAND map (no land oracle exists) and
+        # E2 False all keep refusing.
+        if kind != "space" or not E2_TRANSPLANT_VERIFIED:
+            raise PopulateRefusal(
+                "generation-unobservable",
+                "cannot observe record generation: the object list is empty")
     for child in obj_list.body.children:
         if child.type_id != ted_templates.RECORD_TYPE:
             raise PopulateRefusal(
@@ -1210,16 +1229,29 @@ def _record_objectid_payloads(children):
 
 
 def synthesize(map_bytes, resolved, index, *, evidence=None,
-               kind_assert=None) -> StagedResult:
+               kind_assert=None, dry_run=False) -> StagedResult:
     """The pure synthesis/write transaction core: one
     in-memory tree, one forced re-encode, gates
     on the staged bytes. Raises PlanError (exit 2), PopulateRefusal or
     NoTemplate (exit 1), or TedParseError (unreadable map, exit 2). Never
-    touches files."""
+    touches files.
+
+    ``dry_run`` exempts the FIRST_RECORD_VERIFIED write flag of design
+    section 5.1, exactly as the terrain verbs exempt theirs; it changes
+    nothing else (no other flag on this path is a write flag)."""
     ted = parse(map_bytes)
     pre = preflight(ted, kind_assert=kind_assert)
     obj_list, kind, list_root = pre.object_list, pre.kind, pre.list_root
     prior_count = len(obj_list.body.children)
+    if prior_count == 0 and resolved and not dry_run \
+            and not FIRST_RECORD_VERIFIED:
+        # Design section 5.1: the first record on an empty list is the one
+        # case that writes bit 31 on the list's size word, and no editor or
+        # in-game load has confirmed it yet.
+        raise PopulateRefusal(
+            "first-record-unverified",
+            "placing the FIRST record on an empty object list is unverified "
+            "(P3-0a/P3-1/P3-2 pending); use --dry-run")
     existing_ids = _record_objectid_payloads(obj_list.body.children)
     ids = allocate_ids(existing_ids, len(resolved), evidence=evidence)
     regen = TEAM_TABLE_REGENERATION_VERIFIED
@@ -1313,6 +1345,15 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
             rotation=placement_job.rotate,
             team_entry=team_entry))
 
+    if prior_count == 0 and placed:
+        # Design section 5.1 (F1 + F7): the editor's first object turns the
+        # empty list's size word from `01000000 00000000` into
+        # `01000000 <len>|0x80000000`. `_encode_chunk` recomputes the length
+        # and carries bit 31 of `raw_size_word` verbatim, so the bit must be
+        # set here, on the live node. Scoped to `prior_count == 0`: nothing
+        # measures bit 31 on a list that already had children.
+        obj_list.raw_size_word |= 0x80000000
+
     if regen:
         # Step 6: the frame trigger (a record CRC in the owner set), then
         # one rebuild. The SPACE extent is reused from the jobs' bounds
@@ -1400,6 +1441,17 @@ def registry_gate(staged_bytes, placed, prior_count,
     if len(lists) != 1:
         raise PopulateRefusal(
             "registry-gate", "staged object list is not unique")
+    if prior_count == 0 and placed \
+            and not lists[0].raw_size_word & 0x80000000:
+        # Design section 5.1's ONE readback clause, scoped to the empty-list
+        # case: the editor's first record sets bit 31 on the list's size word
+        # (F1). It is NOT asserted on a list that already had children --
+        # nothing measures the bit there, and this gate runs on every
+        # populate and object create of either kind.
+        raise PopulateRefusal(
+            "registry-gate",
+            "the staged object list took its first record without setting "
+            "bit 31 on its size word")
     children = lists[0].body.children
     if len(children) != prior_count + len(placed):
         raise PopulateRefusal(

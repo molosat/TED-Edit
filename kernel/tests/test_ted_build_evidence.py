@@ -13,7 +13,11 @@ from pathlib import Path
 import pytest
 
 import test_ted_build as tb
-from eaw_formats import ted_build, ted_build_evidence, ted_edit, ted_terrain
+import test_ted_skirmish_space as sp
+from eaw_formats import (
+    ted_build, ted_build_evidence, ted_edit, ted_skirmish, ted_templates,
+    ted_terrain,
+)
 
 
 def sha256_of(path) -> str:
@@ -255,23 +259,111 @@ def test_an_output_of_the_plans_name_in_the_source_tree_is_not_touched(
     assert decoy.read_bytes() == b"decoy"
 
 
-# --- the slice C seam ---------------------------------------------------------
+# --- seed rows (design sections 5.1, 5.2, 5.5's P3-0a) ------------------------
 
 
-def test_a_seed_row_is_admitted_and_fails_with_seed_unavailable(
+def seed_env(tmp_path, monkeypatch):
+    """A blank space mint, a space template index and a layout in ``root``,
+    plus the bytes ``stage_space`` stages from them under ``dry_run=True``.
+
+    Returns ``(root, map path, index path, layout path, expected path)``.
+    """
+    root, _out = tb.build_env(tmp_path, monkeypatch)
+    map_path = root / "space.ted"
+    map_path.write_bytes(sp.space_map())
+    index_path = sp.write_space_index(root / "space_index.json")
+    layout_path = root / "layout.json"
+    layout_path.write_text(json.dumps(sp.LAYOUT_DOC), encoding="utf-8")
+    staged = ted_skirmish.stage_space(
+        map_path.read_bytes(), sp.layout(),
+        ted_templates.load_index(index_path, sp.BUILD), dry_run=True)
+    expected = root / "expected-seed.ted"
+    expected.write_bytes(staged.staged_bytes)
+    return root, map_path, index_path, layout_path, expected
+
+
+def seed_row(map_path, index_path, layout_path, expected, *, row_id="P3-0a",
+             **overrides) -> dict:
+    row = {"id": row_id, "kind": "seed",
+           "inputs": {"map": file_ref(map_path),
+                      "templates": file_ref(index_path),
+                      "layout": file_ref(layout_path)},
+           "expected": file_ref(expected)}
+    row.update(overrides)
+    return row
+
+
+def test_a_seed_row_whose_staged_bytes_match_expected_passes(
         tmp_path, monkeypatch):
-    """Ruling 2026-09-18: ``kind: "seed"`` is a valid manifest kind, but
-    slice C's ``stage_space`` does not exist, so the row is a FAIL carrying
-    ``seed-unavailable`` until slice C replaces the seam."""
-    root, _out, plan, expected = evidence_env(tmp_path, monkeypatch)
-    row = {"id": "P3-0a", "kind": "seed",
-           "inputs": {"layout": file_ref(plan), "templates": file_ref(plan)},
-           "expected": file_ref(expected["default"])}
-    report = ledger_for(root, [row])
-    assert report["verdict"] == "FAIL"
-    assert report["rows"][0]["kind"] == "seed"
-    assert report["rows"][0]["detail"].startswith("seed-unavailable:")
-    assert report["rows"][0]["recomputed"] == {}
+    """Slice C replaces slice B2's ``seed-unavailable`` seam: the row drives
+    ``stage_skirmish`` over the space map with ``dry_run=True``, so it runs
+    while both section 5 write flags are still False, and compares the staged
+    bytes with ``expected``."""
+    root, map_path, index_path, layout_path, expected = seed_env(
+        tmp_path, monkeypatch)
+    row = only_row(root, [seed_row(map_path, index_path, layout_path,
+                                   expected)])
+    assert row == {
+        "id": "P3-0a", "kind": "seed", "verdict": "PASS", "detail": None,
+        "recomputed": {
+            "layout_sha256": sha256_of(layout_path),
+            "map_sha256": sha256_of(map_path),
+            "templates_sha256": sha256_of(index_path),
+            "teams": 2, "records": sp.RECORDS_PER_RUN,
+            "expected_sha256": sha256_of(expected),
+            "staged_sha256": sha256_of(expected)}}
+
+
+def test_a_seed_row_fails_closed_on_a_sha_mismatch_and_on_wrong_bytes(
+        tmp_path, monkeypatch):
+    root, map_path, index_path, layout_path, expected = seed_env(
+        tmp_path, monkeypatch)
+    pinned = seed_row(map_path, index_path, layout_path, expected)
+    pinned["inputs"]["layout"]["sha256"] = "0" * 64
+    assert only_row(root, [pinned])["detail"].startswith("layout: sha256 ")
+
+    other = root / "other.ted"
+    other.write_bytes(sp.space_map() + b"")
+    wrong = seed_row(map_path, index_path, layout_path, other)
+    detail = only_row(root, [wrong])["detail"]
+    assert detail.startswith("length ") or detail.startswith("recomputed and ")
+
+
+@pytest.mark.parametrize("label, mutate, fragment", [
+    ("a missing role", lambda row: row["inputs"].pop("templates"),
+     "a seed row's roles are"),
+    ("an unknown role",
+     lambda row: row["inputs"].update(plan=row["inputs"]["map"]),
+     "a seed row's roles are"),
+    ("a variant key", lambda row: row.update(variant="s1"),
+     "a seed row has no variants"),
+])
+def test_a_seed_row_with_the_wrong_shape_fails_closed(
+        tmp_path, monkeypatch, label, mutate, fragment):
+    root, map_path, index_path, layout_path, expected = seed_env(
+        tmp_path, monkeypatch)
+    row = seed_row(map_path, index_path, layout_path, expected)
+    mutate(row)
+    assert fragment in only_row(root, [row])["detail"]
+
+
+def test_a_seed_row_reports_a_refusing_stage(tmp_path, monkeypatch):
+    """A layout the map cannot hold FAILs with the kernel's own class."""
+    root, map_path, index_path, layout_path, expected = seed_env(
+        tmp_path, monkeypatch)
+    doc = json.loads(json.dumps(sp.LAYOUT_DOC))
+    doc["teams"][1]["station"] = [9000.0, 3100.0]
+    layout_path.write_text(json.dumps(doc), encoding="utf-8")
+    row = seed_row(map_path, index_path, layout_path, expected)
+    assert "position-outside-bounds" in only_row(root, [row])["detail"]
+
+
+def test_a_seed_row_reports_an_invalid_layout(tmp_path, monkeypatch):
+    root, map_path, index_path, layout_path, expected = seed_env(
+        tmp_path, monkeypatch)
+    layout_path.write_text(json.dumps({"teams": []}), encoding="utf-8")
+    row = seed_row(map_path, index_path, layout_path, expected)
+    assert "invalid-layout" in only_row(root, [row])["detail"]
 
 
 def test_one_failing_row_fails_the_whole_ledger(tmp_path, monkeypatch):

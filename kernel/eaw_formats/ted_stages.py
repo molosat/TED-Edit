@@ -62,7 +62,8 @@ __all__ = [
     "populate_placement_rows", "stage_populate",
     "restore_populate_transaction_fields", "POPULATE_TRANSACTION_KEYS",
     "SkirmishArguments", "load_skirmish_arguments", "load_skirmish_input",
-    "load_skirmish_donor", "load_skirmish_names", "stage_skirmish",
+    "load_skirmish_donor", "load_skirmish_names", "load_skirmish_layout",
+    "load_skirmish_index", "load_skirmish_space_arguments", "stage_skirmish",
     "restore_skirmish_transaction_fields", "SKIRMISH_TRANSACTION_KEYS",
     "ApplyArguments", "InvalidEditSet", "parse_editset",
     "load_apply_editset", "load_apply_input", "load_apply_arguments",
@@ -1134,10 +1135,10 @@ def stage_populate(input_bytes: bytes, arguments: PopulateArguments, *,
     gate with its exit-4 route, the install, the report and the printing stay
     in the CLI wrapper (section 3.3).
 
-    ``dry_run`` is accepted for signature uniformity only: neither verb has
-    ``--dry-run`` today (slice C adds it) and the extracted region holds no
-    write flag to exempt -- E2/S1/S2 are checked inside ``synthesize`` and
-    ``ted_templates``, which a dry run would reach unchanged.
+    Slice C: ``dry_run`` now reaches ``synthesize``, where it exempts the
+    one write flag on this path -- ``FIRST_RECORD_VERIFIED``, the first
+    record on an empty SPACE list (section 5.1). E2/S1/S2 are evidence
+    gates, not write flags, and a dry run still reaches them unchanged.
     """
     error_class = None
     message = None
@@ -1155,7 +1156,8 @@ def stage_populate(input_bytes: bytes, arguments: PopulateArguments, *,
         if resolved is None:
             resolved = ted_populate.resolve_plan(arguments.plan)
         result = ted_populate.synthesize(
-            input_bytes, resolved, arguments.index, kind_assert=arguments.kind)
+            input_bytes, resolved, arguments.index, kind_assert=arguments.kind,
+            dry_run=dry_run)
         gates["kernel"] = "pass"
         gates["registry"] = "pass"
         staged = result.staged_bytes
@@ -1203,6 +1205,8 @@ def stage_populate(input_bytes: bytes, arguments: PopulateArguments, *,
         # Regeneration design section 5 key matrix: present only with the
         # flag on; None until synthesis completed a rebuilt table.
         receipt["team_entries"] = team_entries
+    # Section 5.3: present ALWAYS, not only under --dry-run.
+    receipt["dry_run"] = bool(dry_run)
     return StageResult(staged, receipt, error_class, message,
                        editor_inputs=editor_inputs)
 
@@ -1218,6 +1222,12 @@ class SkirmishArguments:
     loaded inputs are the DONOR bytes and the ``--names`` extra-name tuple
     (the CLI reads a text file for it), and the rest are the scalar options
     the handler hands ``ted_skirmish.stage`` unchanged.
+
+    Slice C adds the SPACE row of section 3.2 in the same object, as three
+    DEFAULTED trailing fields so every existing construction is unchanged:
+    ``kind`` selects the transaction, and a space one carries the loaded
+    template ``index`` and the validated ``ted-space-layout/1`` ``layout``
+    where a land one carries ``donor``, ``sites`` and ``scale``.
     """
     donor: bytes
     extra_names: tuple
@@ -1227,6 +1237,9 @@ class SkirmishArguments:
     num_players: Any
     levels: Any
     game_types: Any
+    kind: str = "land"
+    index: Any = None
+    layout: Any = None
 
 
 # ------------------------------------------------------------------ loaders
@@ -1279,14 +1292,65 @@ def load_skirmish_arguments(map_path, donor_path, names_path=None, *, sites,
         game_types=game_types)
 
 
+def load_skirmish_layout(layout_path):
+    """Read + validate a ``ted-space-layout/1`` document (section 5.2).
+
+    Raises ``ted_populate.PlanError("invalid-layout")`` (exit 2) for an
+    unreadable file, a non-JSON file and every shape violation, so the layout
+    has exactly one exit-2 class the way a population plan does.
+    """
+    path = Path(layout_path)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ted_populate.PlanError(
+            "invalid-layout", f"cannot read layout {path}: {exc}")
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ted_populate.PlanError(
+            "invalid-layout", f"layout is not JSON: {exc}")
+    return ted_skirmish.validate_space_layout(doc)
+
+
+def load_skirmish_index(templates_path):
+    """Load the space template index (raises ``TemplateIndexError``, exit 2)."""
+    return ted_templates.load_index(templates_path)
+
+
+def load_skirmish_space_arguments(map_path, templates_path, layout_path,
+                                  names_path=None, *, name=None,
+                                  num_players=None,
+                                  levels=None, game_types=None):
+    """``(input_bytes, arguments)`` for ``skirmish-enable --kind space``.
+
+    The reads keep this verb's order: map, then the loaded documents in flag
+    order -- template index, layout, ``--names``. ``num_players=None`` means
+    "the layout's team count" (section 5.2 step 1), unlike the land
+    transaction where ``None`` means "do not write the field".
+    """
+    input_bytes = load_skirmish_input(map_path)
+    index = load_skirmish_index(templates_path)
+    layout = load_skirmish_layout(layout_path)
+    extra_names = load_skirmish_names(names_path)
+    return input_bytes, SkirmishArguments(
+        donor=b"", extra_names=extra_names, sites=(), scale=None, name=name,
+        num_players=num_players,
+        levels=ted_skirmish.DEFAULT_LEVELS if levels is None else levels,
+        game_types=(ted_skirmish.DEFAULT_GAME_TYPES if game_types is None
+                    else game_types),
+        kind="space", index=index, layout=layout)
+
+
 # ------------------------------------------------- the file-transaction seam
 
 
 # Section 3.3's MINUS list for this verb, read off the handler's receipt
 # literal: the two input paths and the promotion flag. This receipt has no
-# `gates`, no `artifact_sha256`, no `overwritten_sha256`, no `editor_changes`
-# and no `dry_run` -- and no editor gate key either, the verb having no
-# `--editor-verify` and no exit-4 route.
+# `gates`, no `artifact_sha256`, no `overwritten_sha256` and no
+# `editor_changes` -- and no editor gate key either, the verb having no
+# `--editor-verify` and no exit-4 route. Slice C adds the always-present
+# `dry_run` key (section 5.3), which is STAGE-owned, not wrapper-owned.
 _SKIRMISH_TRANSACTION_ANCHORS = (
     ("map", "operation"),
     ("donor", "operation"),
@@ -1323,22 +1387,32 @@ def stage_skirmish(input_bytes: bytes, arguments: SkirmishArguments, *,
     handling, the backup, the install, the report and the printing stay in
     the CLI wrapper (section 3.3).
 
-    ``dry_run`` is accepted for signature uniformity only: this verb has no
-    ``--dry-run`` and no write flag today (slice C adds the flag), the
-    extracted region holds nothing to exempt, and the CLI always passes
-    ``False``.
+    Slice C: ``arguments.kind`` selects the transaction -- ``ted_skirmish``'s
+    land ``stage`` or its space ``stage_space`` (section 5.2) -- and
+    ``dry_run`` now exempts the space path's two write flags
+    (``SPACE_SKIRMISH_SEED_VERIFIED`` and the populate engine's
+    ``FIRST_RECORD_VERIFIED``). The land transaction still has no write flag,
+    so ``dry_run`` changes nothing on it.
     """
     error_class = None
     message = None
     staged = None
+    space = arguments.kind == "space"
     try:
         # Resolved on the module AT CALL TIME, like every other kernel here.
-        staged = ted_skirmish.stage(
-            input_bytes, arguments.donor, arguments.sites,
-            scale=arguments.scale, name=arguments.name,
-            num_players=arguments.num_players, levels=arguments.levels,
-            game_types=arguments.game_types,
-            extra_names=arguments.extra_names)
+        if space:
+            staged = ted_skirmish.stage_space(
+                input_bytes, arguments.layout, arguments.index,
+                name=arguments.name, num_players=arguments.num_players,
+                levels=arguments.levels, game_types=arguments.game_types,
+                extra_names=arguments.extra_names, dry_run=dry_run)
+        else:
+            staged = ted_skirmish.stage(
+                input_bytes, arguments.donor, arguments.sites,
+                scale=arguments.scale, name=arguments.name,
+                num_players=arguments.num_players, levels=arguments.levels,
+                game_types=arguments.game_types,
+                extra_names=arguments.extra_names)
     except TedParseError as exc:
         # Either map failed to parse: the classless exit 2 whose text the
         # wrapper prints. No receipt, as today.
@@ -1353,12 +1427,25 @@ def stage_skirmish(input_bytes: bytes, arguments: SkirmishArguments, *,
     # The receipt is built unconditionally here, where the handler built it
     # only under `--report`. Every member is a plain read off the staged
     # result, so no run without `--report` can start failing.
-    receipt = {
-        "operation": "skirmish-enable",
-        "sites": [list(site) for site in arguments.sites],
-        "scale": arguments.scale,
-        "error_class": error_class,
-    }
+    if space:
+        # The space receipt names the layout where the land one names the
+        # `--site` anchors and `--scale`, which a space run has neither of.
+        receipt = {
+            "operation": "skirmish-enable",
+            "kind": "space",
+            "layout": {"teams": len(arguments.layout or ()),
+                       "records": len(
+                           ted_skirmish.space_placements(arguments.layout))
+                       if arguments.layout else 0},
+            "error_class": error_class,
+        }
+    else:
+        receipt = {
+            "operation": "skirmish-enable",
+            "sites": [list(site) for site in arguments.sites],
+            "scale": arguments.scale,
+            "error_class": error_class,
+        }
     if staged is not None:
         receipt.update({
             "metadata": [
@@ -1376,6 +1463,8 @@ def stage_skirmish(input_bytes: bytes, arguments: SkirmishArguments, *,
             "sha256_before": hashlib.sha256(input_bytes).hexdigest(),
             "sha256_after": hashlib.sha256(staged.staged_bytes).hexdigest(),
         })
+    # Section 5.3: present ALWAYS, not only under --dry-run.
+    receipt["dry_run"] = bool(dry_run)
     return StageResult(None if staged is None else staged.staged_bytes,
                        receipt, error_class, message)
 
