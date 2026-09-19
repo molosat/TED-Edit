@@ -104,6 +104,15 @@ DEFAULT_NUM_PLAYERS = 6
 DEFAULT_LEVELS = 5
 DEFAULT_GAME_TYPES = "control"
 
+# The header fields a caller may ask a seed to leave UNWRITTEN, in the order
+# `_header_ops` emits them. Design section 5.2 step 1 writes all five; the
+# first offline P3-0a run (2026-09-19) measured an editor chain save whose
+# root `c:0` equalled the blank's except `m:0x12`, so a row that must
+# reproduce THAT header pins the five away. `m:0x12` and the root `c:3` are
+# NOT skippable -- they are the seed itself.
+HEADER_FIELDS = ("custom", "num_players", "levels", "game_types", "name")
+HEADER_SKIPPABLE = frozenset(HEADER_FIELDS)
+
 _HEADER_ROOT = 0x00
 _START_ROOT = 0x03
 _SKIRMISH_FLAG_MINI = 0x12
@@ -169,6 +178,9 @@ class StagedSkirmish:
     team_table: str           # "unchanged" | "rebuilt" | "created"
     prior_count: int
     warnings: tuple = field(default_factory=tuple)
+    # The header fields this transaction was asked to leave UNWRITTEN, in
+    # HEADER_FIELDS order; always empty on the land transaction.
+    header_skipped: tuple = ()
 
 
 def _minis_by_id(record):
@@ -254,19 +266,59 @@ def _check_site(value, what):
     return float(value)
 
 
-def _header_ops(name, num_players, levels, game_types, clear_custom=False):
+def _check_header_skip(header_skip) -> tuple:
+    """Validate a per-field "leave this header field unwritten" request.
+
+    Returns the requested names in ``HEADER_FIELDS`` order, so the receipt
+    and the report report one canonical spelling. Raises
+    ``SkirmishRefusal("invalid-header-skip")`` for anything outside the closed
+    set -- nothing is skipped on a guess, and ``m:0x12`` / the root ``c:3``
+    are not in the set at all.
+    """
+    if isinstance(header_skip, str):
+        raise SkirmishRefusal(
+            "invalid-header-skip",
+            "header_skip is a collection of field names, not a single string")
+    try:
+        names = {name for name in header_skip}
+    except TypeError:
+        raise SkirmishRefusal(
+            "invalid-header-skip",
+            f"header_skip must be an iterable of hashable field names, got "
+            f"{header_skip!r}")
+    unknown = sorted(
+        repr(name) for name in names
+        if not isinstance(name, str) or name not in HEADER_SKIPPABLE)
+    if unknown:
+        raise SkirmishRefusal(
+            "invalid-header-skip",
+            f"unknown header field(s) {', '.join(unknown)}; the skippable "
+            f"fields are {sorted(HEADER_SKIPPABLE)}")
+    return tuple(field_name for field_name in HEADER_FIELDS
+                 if field_name in names)
+
+
+def _header_ops(name, num_players, levels, game_types, clear_custom=False,
+                skip=()):
+    """The header edits, minus every field named in ``skip``.
+
+    ``skip`` is already validated (``_check_header_skip``); a field in it is
+    left exactly as the input map carries it, which is how a ``seed`` row
+    reproduces a save the editor made without touching these fields.
+    ``name=None`` has always meant "do not write" and still does.
+    """
     ops = []
-    if clear_custom:
+    if clear_custom and "custom" not in skip:
         # C2 (2026-09-17): a File > New product carries map.custom = 1 and the
         # lobby lists it only under Custom Maps; retail skirmish maps are 0.
         ops.append(ted_edit.SetField("map.custom", None, 0))
-    if num_players is not None:
+    if num_players is not None and "num_players" not in skip:
         ops.append(ted_edit.SetField("map.num_players", None, int(num_players)))
-    if levels is not None:
+    if levels is not None and "levels" not in skip:
         ops.append(ted_edit.SetField("map.levels", None, int(levels)))
-    if game_types is not None:
+    if game_types is not None and "game_types" not in skip:
         ops.append(ted_edit.SetField("map.game_types", None, str(game_types)))
-    if name is not None:
+    if name is not None and "name" not in skip:
         ops.append(ted_edit.SetField("map.name", None, str(name)))
     return ops
 
@@ -594,7 +646,8 @@ def space_placements(teams) -> list:
 def stage_space(map_bytes: bytes, layout, index, *, name=None,
                 num_players=None, levels=DEFAULT_LEVELS,
                 game_types=DEFAULT_GAME_TYPES, extra_names=(), evidence=None,
-                dry_run: bool = False) -> StagedSkirmish:
+                dry_run: bool = False,
+                header_skip=frozenset()) -> StagedSkirmish:
     """The sibling of ``stage`` for SPACE maps (design section 5.2).
 
     No donor: every record is minted from the template ``index``, team-major,
@@ -610,7 +663,15 @@ def stage_space(map_bytes: bytes, layout, index, *, name=None,
     engine's FIRST_RECORD_VERIFIED, exactly as the terrain verbs exempt
     theirs. Raises SkirmishRefusal, ted_edit.TedEditError or TedParseError;
     never touches files.
+
+    ``header_skip`` (KEYWORD-ONLY, default empty, so every existing caller is
+    byte-identical) names header fields to leave UNWRITTEN -- any subset of
+    ``HEADER_SKIPPABLE``. It exists for the P3-0a evidence replay, whose
+    editor-made oracle carries the BLANK's header: with all five skipped the
+    root ``c:0`` this transaction emits is the input's, except ``m:0x12``.
+    The flag and the root ``c:3`` are not skippable; they are the seed.
     """
+    skipped = _check_header_skip(header_skip)
     teams = tuple(layout)
     if not 2 <= len(teams) <= TEAM_COUNT_MAX:
         raise SkirmishRefusal(
@@ -651,7 +712,8 @@ def stage_space(map_bytes: bytes, layout, index, *, name=None,
         m.mini_id == 0x0B and len(m.payload) == 1
         for m in original.find_all((("c", _HEADER_ROOT),))[0].body.minis)
     ops = _header_ops(name, len(teams) if num_players is None else num_players,
-                      levels, game_types, clear_custom=has_custom)
+                      levels, game_types, clear_custom=has_custom,
+                      skip=skipped)
     edited, results = ted_edit.apply_edits(map_bytes, ops, kind="space") \
         if ops else (map_bytes, [])
     metadata = tuple((op.field_name, op.value, result.status)
@@ -709,7 +771,7 @@ def stage_space(map_bytes: bytes, layout, index, *, name=None,
         skirmish_flag={"before": flag_before, "after": 1},
         teams=tuple(transplanted),
         team_table="created" if synthesized.table_created else "unchanged",
-        prior_count=prior_count)
+        prior_count=prior_count, header_skipped=skipped)
 
 
 def _readback_space(staged: bytes, jobs, prior_count: int,

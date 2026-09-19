@@ -1228,6 +1228,13 @@ class SkirmishArguments:
     ``kind`` selects the transaction, and a space one carries the loaded
     template ``index`` and the validated ``ted-space-layout/1`` ``layout``
     where a land one carries ``donor``, ``sites`` and ``scale``.
+
+    ``header_skip`` (a fourth DEFAULTED trailing field, so every existing
+    construction is unchanged) names the header fields the SPACE seed must
+    leave unwritten -- ``ted_skirmish.HEADER_SKIPPABLE``. It is an
+    evidence-harness capability: no CLI flag and no build-plan key sets it,
+    only ``ted_build_evidence``'s ``seed`` row. The land transaction has no
+    such parameter and ignores this field.
     """
     donor: bytes
     extra_names: tuple
@@ -1240,6 +1247,7 @@ class SkirmishArguments:
     kind: str = "land"
     index: Any = None
     layout: Any = None
+    header_skip: Any = frozenset()
 
 
 # ------------------------------------------------------------------ loaders
@@ -1321,13 +1329,18 @@ def load_skirmish_index(templates_path):
 def load_skirmish_space_arguments(map_path, templates_path, layout_path,
                                   names_path=None, *, name=None,
                                   num_players=None,
-                                  levels=None, game_types=None):
+                                  levels=None, game_types=None,
+                                  header_skip=frozenset()):
     """``(input_bytes, arguments)`` for ``skirmish-enable --kind space``.
 
     The reads keep this verb's order: map, then the loaded documents in flag
     order -- template index, layout, ``--names``. ``num_players=None`` means
     "the layout's team count" (section 5.2 step 1), unlike the land
     transaction where ``None`` means "do not write the field".
+
+    ``header_skip`` is carried through unvalidated -- ``stage_space`` owns the
+    closed set and its ``invalid-header-skip`` refusal. Its default keeps the
+    CLI's loader call byte-identical.
     """
     input_bytes = load_skirmish_input(map_path)
     index = load_skirmish_index(templates_path)
@@ -1339,7 +1352,7 @@ def load_skirmish_space_arguments(map_path, templates_path, layout_path,
         levels=ted_skirmish.DEFAULT_LEVELS if levels is None else levels,
         game_types=(ted_skirmish.DEFAULT_GAME_TYPES if game_types is None
                     else game_types),
-        kind="space", index=index, layout=layout)
+        kind="space", index=index, layout=layout, header_skip=header_skip)
 
 
 # ------------------------------------------------- the file-transaction seam
@@ -1405,7 +1418,8 @@ def stage_skirmish(input_bytes: bytes, arguments: SkirmishArguments, *,
                 input_bytes, arguments.layout, arguments.index,
                 name=arguments.name, num_players=arguments.num_players,
                 levels=arguments.levels, game_types=arguments.game_types,
-                extra_names=arguments.extra_names, dry_run=dry_run)
+                extra_names=arguments.extra_names, dry_run=dry_run,
+                header_skip=arguments.header_skip)
         else:
             staged = ted_skirmish.stage(
                 input_bytes, arguments.donor, arguments.sites,
@@ -1463,6 +1477,12 @@ def stage_skirmish(input_bytes: bytes, arguments: SkirmishArguments, *,
             "sha256_before": hashlib.sha256(input_bytes).hexdigest(),
             "sha256_after": hashlib.sha256(staged.staged_bytes).hexdigest(),
         })
+        if staged.header_skipped:
+            # Receipt honesty: a header field this run left UNWRITTEN is
+            # invisible in `metadata` (it has no op there), so it is named
+            # here. Present only when non-empty, so every default run's
+            # receipt keys are exactly what they were.
+            receipt["header_skipped"] = list(staged.header_skipped)
     # Section 5.3: present ALWAYS, not only under --dry-run.
     receipt["dry_run"] = bool(dry_run)
     return StageResult(None if staged is None else staged.staged_bytes,

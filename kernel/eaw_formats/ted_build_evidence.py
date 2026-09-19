@@ -21,6 +21,19 @@ plus an optional ``names``. They are enforced in ``recompute_row`` (a FAIL
 row with a detail), NOT in ``parse_manifest``, so the manifest layer keeps
 the shape slice B2 shipped and a role fault still fails CLOSED.
 
+A ``seed`` row also admits an optional ``header`` object, which PINS design
+section 5.2 step 1's header writes (a design decision, after
+the first offline P3-0a run). The editor chain's own save wrote NONE of
+``map.name`` / ``map.num_players`` / ``map.levels`` / ``map.game_types`` /
+``map.custom`` -- its root ``c:0`` equals the blank's except ``m:0x12`` --
+while the seed writes all five, so clause (i) below could never hold. Rather
+than loosen the comparison, a row says what the seed should write: a value
+is passed through, and JSON ``null`` means LEAVE THE FIELD UNWRITTEN
+(``custom`` admits only ``null``; omitted still clears it to 0). The
+admitted keys are a closed set and anything else is ``invalid-manifest`` at
+parse time, as a ``header`` key on a ``build`` row is. ``m:0x12`` and the
+root ``c:3`` can never be pinned away -- they are the seed itself.
+
 A ``seed`` row is compared under design section 5.5's own rule, not byte
 for byte: (i) root order and every non-list, non-camera site byte-identical
 -- which covers the header ``m:0x12``, the root ``c:3`` bytes and placement
@@ -83,7 +96,19 @@ WAVES = ("P3-0",)
 ROW_KINDS = ("seed", "build")
 
 _ROW_KEYS = {"id", "kind", "inputs", "expected"}
-_OPTIONAL_ROW_KEYS = {"variant"}
+_OPTIONAL_ROW_KEYS = {"variant", "header"}
+# A `seed` row's optional `header` object: manifest key -> (admitted JSON
+# type, the `ted_skirmish.HEADER_SKIPPABLE` field it names). The manifest
+# spells the fields the way the CLI flags do (`num-players`), not the way the
+# kernel's keyword arguments do. `None` as the type means the key admits only
+# JSON `null` -- `custom` is a clear-to-0, never a value.
+_HEADER_KEYS = {
+    "name": (str, "name"),
+    "num-players": (int, "num_players"),
+    "levels": (int, "levels"),
+    "game-types": (str, "game_types"),
+    "custom": (None, "custom"),
+}
 # The `inputs` roles each row kind admits (design section 6 names the shape,
 # not the roles). A `build` row is driven by exactly one document: the
 # `ted-build-plan/1` the builder runs.
@@ -141,13 +166,47 @@ class Row:
 
     ``inputs`` maps a role name to a pinned file; ``variant`` names which
     variant of a ``build`` row's plan the ``expected`` bytes belong to and may
-    be omitted when the plan expands to exactly one variant.
+    be omitted when the plan expands to exactly one variant. ``header`` is a
+    ``seed`` row's header pin (see the module docstring), already validated
+    against the closed key set and carried verbatim so the report can echo it.
     """
     id: str
     kind: str
     inputs: dict
     expected: FileRef
     variant: str | None = None
+    header: dict | None = None
+
+
+def _header_pin(value, where) -> dict:
+    """Validate a ``seed`` row's ``header`` object (``invalid-manifest``).
+
+    Closed key set, one admitted JSON type per key plus ``null`` (= leave the
+    field unwritten). Booleans are refused where an integer is wanted: JSON
+    ``true`` is an ``int`` in Python and would silently write 1.
+    """
+    if not isinstance(value, dict) or not value:
+        raise _error("invalid-manifest", where,
+                     "must be a non-empty object of header field -> value "
+                     "or null")
+    unknown = sorted(set(value) - set(_HEADER_KEYS))
+    if unknown:
+        raise _error("invalid-manifest", where,
+                     f"unknown field(s) {unknown}; admits "
+                     f"{sorted(_HEADER_KEYS)}")
+    for key in sorted(value):
+        item = value[key]
+        if item is None:
+            continue
+        wanted = _HEADER_KEYS[key][0]
+        if wanted is None:
+            raise _error("invalid-manifest", f"{where}.{key}",
+                         "admits only null (leave the field unwritten); omit "
+                         "the key to clear it to 0")
+        if isinstance(item, bool) or not isinstance(item, wanted):
+            raise _error("invalid-manifest", f"{where}.{key}",
+                         f"must be null or a JSON {wanted.__name__}")
+    return dict(value)
 
 
 @dataclass(frozen=True)
@@ -205,9 +264,15 @@ def parse_manifest(doc: object) -> Manifest:
         if "variant" in row and (not isinstance(variant, str) or not variant):
             raise _error("invalid-manifest", f"{where}.variant",
                          "must be a non-empty string")
+        header = None
+        if "header" in row:
+            if row["kind"] != "seed":
+                raise _error("invalid-manifest", f"{where}.header",
+                             "only a seed row pins header fields")
+            header = _header_pin(row["header"], f"{where}.header")
         rows.append(Row(row["id"], row["kind"], inputs,
                         _file_ref(row["expected"], f"{where}.expected"),
-                        variant))
+                        variant, header))
     return Manifest(wave, tuple(rows), doc)
 
 
@@ -267,6 +332,10 @@ def _staged_seed(row: Row, resolve: Callable[[str], Path], out: dict):
     and is never an exception. ``dry_run=True`` exempts the two section 5
     write flags, so the row runs while both are ``False``, and the kernel
     installs nothing.
+
+    The row's ``header`` pin is split here into the seed's explicit values
+    and its ``header_skip`` set; with no ``header`` key both are empty and
+    the call is exactly the one slice C shipped.
     """
     roles = set(row.inputs)
     if not _SEED_ROLES <= roles or roles - _SEED_ROLES - _SEED_OPTIONAL_ROLES:
@@ -280,13 +349,21 @@ def _staged_seed(row: Row, resolve: Callable[[str], Path], out: dict):
         if fault:
             return None, fault
         out[f"{role}_sha256"] = row.inputs[role].sha256
+    header = row.header or {}
+    if row.header is not None:
+        out["header"] = dict(row.header)
+    header_skip = frozenset(
+        _HEADER_KEYS[key][1] for key, value in header.items() if value is None)
+    values = {_HEADER_KEYS[key][1]: value
+              for key, value in header.items() if value is not None}
     names = row.inputs.get("names")
     try:
         input_bytes, arguments = ted_stages.load_skirmish_space_arguments(
             resolve(row.inputs["map"].path),
             resolve(row.inputs["templates"].path),
             resolve(row.inputs["layout"].path),
-            None if names is None else resolve(names.path))
+            None if names is None else resolve(names.path),
+            header_skip=header_skip, **values)
     except (ted_populate.PlanError, ted_templates.TemplateIndexError) as exc:
         return None, f"seed inputs refused ({exc.error_class}): {exc}"
     except OSError as exc:
