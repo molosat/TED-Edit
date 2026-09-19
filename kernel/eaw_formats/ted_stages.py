@@ -1,0 +1,729 @@
+"""Phase 3 slice A: the pure staging kernels behind the kernel CLI's write verbs.
+
+Design: the design notes
+section 3. Three layers live here:
+
+1. **Arguments** -- one frozen dataclass per verb holding only ALREADY-LOADED
+   inputs (parsed documents and scalar options). No paths, no file handles,
+   no argparse namespace.
+2. **Loaders** -- ``load_<verb>_arguments`` is the only code that touches the
+   disk on an input's behalf. It raises that verb's exit-2 loader classes
+   unchanged, and it may be called in PARTS so a CLI wrapper keeps its verb's
+   current refusal precedence (section 3.3).
+3. **Kernels** -- ``stage_terrain(command, input_bytes, arguments, *,
+   dry_run)`` returns a ``StageResult``; it performs no disk access, no
+   printing, no argparse and reads no environment.
+
+The stage receipt is the verb receipt MINUS every path-valued and
+file-transaction field (section 3.3); ``restore_terrain_transaction_fields``
+puts those keys back, at the positions ``json.dumps`` must still emit them
+in, for the CLI wrapper to fill.
+
+Slice A covers the terrain verbs (sculpt, paint, terraform, passability).
+
+This module is a leaf: it imports the verb modules and NEVER the kernel CLI, so
+the import graph stays acyclic.
+
+Every callable member that reaches a verb-module function MUST resolve that
+function on its module AT CALL TIME (``ted_terrain.write_height_grid``, or a
+lambda over ``ted_sculpt.x``), never a function object captured at import:
+the kernel CLI ``_run_t1_wave`` rebinds the write-verified flags in-process and the
+test suite monkeypatches the per-module gate/writer attributes on the shared
+module objects.
+"""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+from eaw_formats import (
+    ted_paint, ted_passability, ted_populate, ted_sculpt, ted_terraform,
+    ted_terrain,
+)
+from eaw_formats.ted_format import parse
+
+__all__ = [
+    "StageResult", "TerrainArguments", "TerrainStrategy",
+    "TERRAIN_STRATEGIES", "SCULPT_STRATEGY", "PAINT_STRATEGY",
+    "PASSABILITY_STRATEGY", "TERRAFORM_STRATEGY",
+    "load_terrain_arguments", "load_terrain_plan", "load_terrain_input",
+    "stage_terrain", "restore_terrain_transaction_fields",
+    "TERRAIN_TRANSACTION_KEYS",
+]
+
+
+@dataclass(frozen=True)
+class StageResult:
+    """One kernel outcome (section 3.1).
+
+    ``receipt`` is the verb receipt minus the file-transaction fields, or
+    ``None`` for the refusals that precede the verb's receipt checkpoint and
+    for the exit-2 validation class, neither of which ever persists a
+    receipt. ``exit2`` marks the validation class (the CLI's exit 2); every
+    other non-null ``error_class`` is the verb's refusal class (exit 1). The
+    three editor classes are never carried here -- the CLI wrapper owns them
+    and the exit-4 route (section 3.3).
+    """
+    staged_bytes: bytes | None
+    receipt: dict | None
+    error_class: str | None = None
+    message: str | None = None
+    exit2: bool = False
+
+
+# ---------------------------------------------------------------- arguments
+
+
+@dataclass(frozen=True)
+class TerrainArguments:
+    """Already-loaded inputs for sculpt / paint / terraform / passability.
+
+    Section 3.2: the map is the kernel's ``input_bytes``, the only other
+    input is the validated plan, and ``operation`` is the receipt's verb
+    label (the CLI passes the command name).
+    """
+    operation: str
+    plan: Any
+
+
+# ------------------------------------------------------------------ loaders
+
+
+def load_terrain_plan(command: str, plan_path, operation: str | None = None
+                      ) -> TerrainArguments:
+    """Validate the plan file for ``command`` (raises ``PlanError``, exit 2).
+
+    The plan half of ``load_terrain_arguments``; a wrapper calls the halves
+    separately so the plan read keeps its position ahead of the map read
+    (section 3.3). ``operation`` is the receipt's verb label and defaults to
+    ``command``.
+    """
+    plan = TERRAIN_STRATEGIES[command].load_plan(plan_path)
+    return TerrainArguments(
+        operation=command if operation is None else operation, plan=plan)
+
+
+def load_terrain_input(map_path) -> bytes:
+    """Read and validate the map bytes (raises ``OSError`` / ``TedParseError``).
+
+    The parse result is discarded: the kernel is handed bytes and parses them
+    itself, so nothing but the path-bearing exit-2 message depends on this
+    parse.
+    """
+    original = map_path.read_bytes()
+    parse(original)
+    return original
+
+
+def load_terrain_arguments(command: str, map_path, plan_path,
+                           operation: str | None = None):
+    """``(input_bytes, arguments)`` for one terrain verb (section 3.1)."""
+    arguments = load_terrain_plan(command, plan_path, operation)
+    return load_terrain_input(map_path), arguments
+
+
+# ---------------------------------------------------------- receipt content
+
+
+def _sculpt_region_receipt(region) -> dict:
+    if isinstance(region, ted_sculpt.RectRegion):
+        return {
+            "shape": "rect", "x_min": region.x_min, "y_min": region.y_min,
+            "x_max": region.x_max, "y_max": region.y_max,
+        }
+    return {"shape": "circle", "x": region.x, "y": region.y,
+            "radius": region.radius}
+
+
+def _sculpt_operation_receipt(operation) -> dict:
+    return {"op": operation.op, "height": operation.height,
+            "region": _sculpt_region_receipt(operation.region),
+            "cells_selected": operation.cells_selected,
+            "cells_changed": operation.cells_changed,
+            "clamped": operation.clamped}
+
+
+def _sculpt_result_receipt(receipt: dict, result) -> None:
+    """Transfer complete application accounting after it is known."""
+    receipt["operations"] = [
+        _sculpt_operation_receipt(operation) for operation in result.operations]
+    receipt["cells_selected"] = result.cells_selected
+    receipt["cells_changed"] = result.cells_changed
+    receipt["clamped_cells"] = result.clamped_cells
+    if result.cells_selected:
+        receipt["height_world_range"] = {
+            "before": {"minimum": result.before_range[0],
+                       "maximum": result.before_range[1]},
+            "after": {"minimum": result.after_range[0],
+                      "maximum": result.after_range[1]},
+        }
+
+
+def _layer_slot_receipt(slot) -> dict | None:
+    if slot is None:
+        return None
+    return {"slot": slot.index, "texture": slot.color_texture,
+            "lock": slot.lock, "hole": slot.hole}
+
+
+def _paint_operation_receipt(operation) -> dict:
+    return {"op": operation.op,
+            "region": _sculpt_region_receipt(operation.region),
+            "layer": _layer_slot_receipt(operation.layer),
+            "from": _layer_slot_receipt(operation.from_layer),
+            "cells_selected": operation.cells_selected,
+            "cells_changed": operation.cells_changed}
+
+
+def _paint_result_receipt(receipt: dict, result) -> None:
+    receipt["operations"] = [
+        _paint_operation_receipt(operation) for operation in result.operations]
+    receipt["cells_selected"] = result.cells_selected
+    receipt["cells_changed"] = result.cells_changed
+    receipt["cells_already_target"] = result.cells_already_target
+    receipt["layers_written"] = list(result.layers_written)
+
+
+def _passability_code_receipt(value) -> dict | None:
+    """{value, name} for a passability code, or None for `from` on a paint
+    op. `value` always comes from an Operation/Result built via
+    ted_passability.resolve_code, which admits only KNOWN_CODES entries, so
+    the KNOWN_CODES lookup below can never raise KeyError."""
+    if value is None:
+        return None
+    return {"value": value, "name": ted_passability.KNOWN_CODES[value]}
+
+
+def _passability_operation_receipt(operation) -> dict:
+    return {"op": operation.op,
+            "region": _sculpt_region_receipt(operation.region),
+            "code": _passability_code_receipt(operation.code),
+            "from": _passability_code_receipt(operation.from_code),
+            "cells_selected": operation.cells_selected,
+            "cells_changed": operation.cells_changed}
+
+
+def _passability_result_receipt(receipt: dict, result) -> None:
+    receipt["operations"] = [_passability_operation_receipt(o) for o in result.operations]
+    receipt["cells_selected"] = result.cells_selected
+    receipt["cells_changed"] = result.cells_changed
+    receipt["cells_already_target"] = result.cells_already_target
+    receipt["codes_written"] = [_passability_code_receipt(c) for c in result.codes_written]
+
+
+def _terraform_passability_operation_receipt(operation) -> dict:
+    """Slice 4's per-operation entry with ``op`` overridden to the mixed-plan
+    verb: the result object holds the rewritten paint/replace, and
+    ``from: null`` is the receipt's marker for the paint form."""
+    return {**_passability_operation_receipt(operation), "op": "passability"}
+
+
+def _terraform_result_receipt(receipt: dict, plan, result) -> None:
+    """Transfer every present family's accounting once ``apply`` has returned."""
+    sculpt_entries = iter(result.sculpt.operations if result.sculpt is not None else ())
+    paint_entries = iter(result.paint.operations if result.paint is not None else ())
+    passability_entries = iter(
+        result.passability.operations if result.passability is not None else ())
+    operations = []
+    for family in plan.family_by_index:
+        if family == "sculpt":
+            entry = _sculpt_operation_receipt(next(sculpt_entries))
+        elif family == "paint":
+            entry = _paint_operation_receipt(next(paint_entries))
+        else:
+            entry = _terraform_passability_operation_receipt(next(passability_entries))
+        operations.append({"family": family, **entry})
+    receipt["operations"] = operations
+    if result.sculpt is not None:
+        sculpt = result.sculpt
+        block = {"cells_selected": sculpt.cells_selected,
+                 "cells_changed": sculpt.cells_changed,
+                 "clamped_cells": sculpt.clamped_cells,
+                 "height_world_range": None}
+        if sculpt.cells_selected:
+            block["height_world_range"] = {
+                "before": {"minimum": sculpt.before_range[0],
+                           "maximum": sculpt.before_range[1]},
+                "after": {"minimum": sculpt.after_range[0],
+                          "maximum": sculpt.after_range[1]},
+            }
+        receipt["sculpt"] = block
+    if result.paint is not None:
+        paint = result.paint
+        receipt["paint"] = {"cells_selected": paint.cells_selected,
+                            "cells_changed": paint.cells_changed,
+                            "cells_already_target": paint.cells_already_target,
+                            "layers_written": list(paint.layers_written)}
+    if result.passability is not None:
+        passability = result.passability
+        receipt["passability"] = {
+            "cells_selected": passability.cells_selected,
+            "cells_changed": passability.cells_changed,
+            "cells_already_target": passability.cells_already_target,
+            "codes_written": [_passability_code_receipt(c) for c in passability.codes_written]}
+    receipt["cells_selected_union"] = len(result.selected_union)
+
+
+# ------------------------------------------------- per-command stage members
+
+
+@dataclass(frozen=True)
+class _Staging:
+    """What a strategy's ``stage`` hands the kernel for the differential gate.
+
+    ``patches`` (slice 5) is a tuple of ``ted_sculpt.Patch``; when set the
+    kernel proves the staged file with ``differential_gate_multi`` and the
+    four gate-argument fields (``selected``, ``expected``, ``byte_mask``,
+    ``chunk_path``) are informational only (terraform fills them with the
+    heightfield patch's values)."""
+    staged: bytes
+    selected: frozenset
+    expected: Sequence[int]
+    byte_mask: int
+    chunk_path: tuple | None = None
+    patches: tuple | None = None
+
+
+@dataclass(frozen=True)
+class TerrainStrategy:
+    """Per-command members of the shared terrain transaction (slice 3, 5a).
+
+    Every callable member that reaches a module function must resolve that
+    function on its module AT CALL TIME (a lambda over ``ted_sculpt.x`` /
+    ``ted_paint.x``), never a function object captured here at import:
+    the kernel CLI ``_run_t1_wave`` rebinds module globals in-process and the test
+    suite monkeypatches the per-module gate/writer attributes separately.
+    """
+    command: str
+    success_message: str
+    load_plan: Callable
+    preflight: Callable
+    init_receipt: Callable
+    stage: Callable
+    kernel_gate: Callable
+    registry_gate: Callable
+    survival_check: Callable
+
+
+def _sculpt_init_receipt(operation, grid, preflight, plan, dry_run) -> dict:
+    return {
+        "schema": "ted-sculpt-receipt/1",
+        "operation": operation,
+        "grid": {"width": grid.width, "height": grid.height,
+                 "sample_count": grid.width * grid.height},
+        "operations": None,
+        "cells_selected": None,
+        "cells_changed": None,
+        "clamped_cells": None,
+        "height_world_range": None,
+        "artifact_sha256": {"staged": None},
+        "gates": {"kernel": "not-run", "registry": "not-run",
+                  "differential": "not-run"},
+        "error_class": None,
+        "dry_run": dry_run,
+    }
+
+
+def _sculpt_stage(ted, grid, preflight, plan, receipt, dry_run) -> _Staging:
+    result = ted_sculpt.apply_operations(grid, plan)
+    _sculpt_result_receipt(receipt, result)
+    if result.cells_selected == 0:
+        raise ted_populate.PopulateRefusal(
+            "empty-sculpt", "sculpt plan selected zero height samples")
+    if not dry_run and not getattr(ted_terrain, "TERRAIN_HEIGHT_WRITE_VERIFIED"):
+        raise ted_populate.PopulateRefusal(
+            "terrain-height-write-unverified",
+            "terrain height writes are not verified")
+    staged_ted = ted_terrain.write_height_grid(ted, grid, result.new_s16)
+    return _Staging(staged_ted.to_bytes(use_cache=False), result.selected,
+                    result.new_s16, 0x0000FFFF)
+
+
+def _sculpt_survival(staged: bytes, resaved: bytes) -> dict:
+    summary = ted_sculpt.editor_survival_check(staged, resaved)
+    return {
+        "texture_index_changed": summary.texture_index_changed,
+        "light_changed": summary.light_changed,
+        "texture_index_sha256": summary.texture_index_sha256,
+        "light_sha256": summary.light_sha256,
+    }
+
+
+SCULPT_STRATEGY = TerrainStrategy(
+    command="sculpt",
+    success_message="sculpted heightfield in {map_path}",
+    load_plan=lambda path: ted_sculpt.load_plan(path),
+    preflight=lambda ted, grid: None,
+    init_receipt=_sculpt_init_receipt,
+    stage=_sculpt_stage,
+    kernel_gate=lambda o, s: ted_sculpt.kernel_gate(o, s),
+    registry_gate=lambda o, s: ted_sculpt.registry_gate(o, s),
+    survival_check=_sculpt_survival,
+)
+
+
+def _paint_init_receipt(operation, grid, table, plan, dry_run) -> dict:
+    return {
+        "schema": "ted-paint-receipt/1",
+        "operation": operation,
+        "grid": {"width": grid.width, "height": grid.height,
+                 "sample_count": grid.width * grid.height},
+        "layer_table_sha256": table.sha256,
+        "operations": None,
+        "cells_selected": None,
+        "cells_changed": None,
+        "cells_already_target": None,
+        "layers_written": None,
+        "artifact_sha256": {"staged": None},
+        "gates": {"kernel": "not-run", "registry": "not-run",
+                  "differential": "not-run"},
+        "error_class": None,
+        "dry_run": dry_run,
+    }
+
+
+def _paint_stage(ted, grid, table, plan, receipt, dry_run) -> _Staging:
+    result = ted_paint.apply_operations(grid, table, plan)
+    _paint_result_receipt(receipt, result)
+    if result.cells_selected == 0:
+        raise ted_populate.PopulateRefusal(
+            "empty-paint", "paint plan selected zero samples")
+    if not dry_run and not getattr(ted_terrain, "TERRAIN_LAYER_WRITE_VERIFIED"):
+        raise ted_populate.PopulateRefusal(
+            "terrain-layer-write-unverified",
+            "terrain layer-index writes are not verified")
+    staged_ted = ted_terrain.write_layer_indices(ted, grid, result.new_b2)
+    return _Staging(staged_ted.to_bytes(use_cache=False), result.selected,
+                    [value << 16 for value in result.new_b2], 0x00FF0000)
+
+
+def _paint_survival(staged: bytes, resaved: bytes) -> dict:
+    summary = ted_paint.paint_survival_check(staged, resaved)
+    return {"light_changed": summary.light_changed,
+            "light_sha256": summary.light_sha256}
+
+
+PAINT_STRATEGY = TerrainStrategy(
+    command="paint",
+    success_message="painted texture layers in {map_path}",
+    load_plan=lambda path: ted_paint.load_plan(path),
+    preflight=lambda ted, grid: ted_paint.read_layer_table(ted),
+    init_receipt=_paint_init_receipt,
+    stage=_paint_stage,
+    kernel_gate=lambda o, s: ted_paint.kernel_gate(o, s),
+    registry_gate=lambda o, s: ted_paint.registry_gate(o, s),
+    survival_check=_paint_survival,
+)
+
+
+def _passability_init_receipt(operation, grid, pgrid, plan, dry_run) -> dict:
+    return {
+        "schema": "ted-passability-receipt/1",
+        "operation": operation,
+        "grid": {"width": grid.width, "height": grid.height,
+                 "sample_count": grid.width * grid.height},
+        "passability_sha256": hashlib.sha256(
+            ted_passability.payload_bytes(pgrid)).hexdigest(),
+        "operations": None,
+        "cells_selected": None,
+        "cells_changed": None,
+        "cells_already_target": None,
+        "codes_written": None,
+        "artifact_sha256": {"staged": None},
+        "gates": {"kernel": "not-run", "registry": "not-run",
+                  "differential": "not-run"},
+        "error_class": None,
+        "dry_run": dry_run,
+    }
+
+
+def _passability_stage(ted, grid, pgrid, plan, receipt, dry_run) -> _Staging:
+    result = ted_passability.apply_operations(grid, pgrid, plan)
+    _passability_result_receipt(receipt, result)
+    if result.cells_selected == 0:
+        raise ted_populate.PopulateRefusal(
+            "empty-passability", "passability plan selected zero samples")
+    if not dry_run and not getattr(ted_terrain, "TERRAIN_PASSABILITY_WRITE_VERIFIED"):
+        raise ted_populate.PopulateRefusal(
+            "terrain-passability-write-unverified",
+            "terrain passability writes are not verified")
+    staged_ted = ted_passability.write_passability_grid(ted, pgrid, result.new_codes)
+    return _Staging(staged_ted.to_bytes(use_cache=False), result.selected,
+                    result.new_codes, 0xFFFFFFFF,
+                    chunk_path=ted_passability.PASSABILITY_PATH)
+
+
+def _passability_survival(staged: bytes, resaved: bytes) -> dict:
+    summary = ted_passability.passability_survival_check(staged, resaved)
+    return {"light_changed": summary.light_changed,
+            "light_sha256": summary.light_sha256,
+            "resaved_passability_sha256": summary.resaved_passability_sha256}
+
+
+PASSABILITY_STRATEGY = TerrainStrategy(
+    command="passability",
+    success_message="wrote passability codes in {map_path}",
+    load_plan=lambda path: ted_passability.load_plan(path),
+    preflight=lambda ted, grid: ted_passability.read_passability_grid(ted, grid),
+    init_receipt=_passability_init_receipt,
+    stage=_passability_stage,
+    kernel_gate=lambda o, s: ted_sculpt.kernel_gate(o, s),
+    registry_gate=lambda o, s: ted_passability.registry_gate(o, s),
+    survival_check=_passability_survival,
+)
+
+
+def _terraform_init_receipt(operation, grid, table, plan, dry_run) -> dict:
+    return {
+        "schema": "ted-terraform-receipt/2",
+        "operation": operation,
+        "grid": {"width": grid.width, "height": grid.height,
+                 "sample_count": grid.width * grid.height},
+        "layer_table_sha256": table.sha256,
+        "passability_sha256": None,
+        "families": {"sculpt": plan.sculpt is not None,
+                     "paint": plan.paint is not None,
+                     "passability": plan.passability is not None},
+        "operations": None,
+        "sculpt": None,
+        "paint": None,
+        "passability": None,
+        "cells_selected_union": None,
+        "artifact_sha256": {"staged": None},
+        "gates": {"kernel": "not-run", "registry": "not-run",
+                  "differential": "not-run"},
+        "error_class": None,
+        "dry_run": dry_run,
+    }
+
+
+def _terraform_stage(ted, grid, table, plan, receipt, dry_run) -> _Staging:
+    pgrid = None
+    if plan.passability is not None:
+        # Slice 5 step 1: the pristine plane is read HERE, not in preflight
+        # (a documented divergence from the kernel CLI `passability` verb); the reader's
+        # structure-ambiguous TerrainRefusal propagates to the kernel, so the
+        # receipt exists with passability_sha256 still null.
+        pgrid = ted_passability.read_passability_grid(ted, grid)
+        receipt["passability_sha256"] = hashlib.sha256(
+            ted_passability.payload_bytes(pgrid)).hexdigest()
+    result = ted_terraform.apply(grid, table, plan, pgrid)
+    _terraform_result_receipt(receipt, plan, result)
+    if result.sculpt is not None and result.sculpt.cells_selected == 0:
+        raise ted_populate.PopulateRefusal(
+            "empty-sculpt",
+            "terraform plan's sculpt operations selected zero height samples")
+    if result.paint is not None and result.paint.cells_selected == 0:
+        raise ted_populate.PopulateRefusal(
+            "empty-paint",
+            "terraform plan's paint operations selected zero samples")
+    if result.passability is not None and result.passability.cells_selected == 0:
+        raise ted_populate.PopulateRefusal(
+            "empty-passability",
+            "terraform plan's passability operations selected zero samples")
+    if not dry_run:
+        if (result.sculpt is not None
+                and not getattr(ted_terrain, "TERRAIN_HEIGHT_WRITE_VERIFIED")):
+            raise ted_populate.PopulateRefusal(
+                "terrain-height-write-unverified",
+                "terrain height writes are not verified")
+        if (result.paint is not None
+                and not getattr(ted_terrain, "TERRAIN_LAYER_WRITE_VERIFIED")):
+            raise ted_populate.PopulateRefusal(
+                "terrain-layer-write-unverified",
+                "terrain layer-index writes are not verified")
+        if (result.passability is not None
+                and not getattr(ted_terrain, "TERRAIN_PASSABILITY_WRITE_VERIFIED")):
+            raise ted_populate.PopulateRefusal(
+                "terrain-passability-write-unverified",
+                "terrain passability writes are not verified")
+    # The design notes: chain the verified writers in a fixed order; the
+    # heightfield re-read between the first two is load-bearing (both insist
+    # on a matching snapshot). The passability writer compares its own plane
+    # against the grid read off the pristine file, which the first two
+    # writers did not touch.
+    staged_ted, staged_grid = ted, grid
+    if result.sculpt is not None:
+        staged_ted = ted_terrain.write_height_grid(ted, grid, result.sculpt.new_s16)
+        staged_grid = ted_terrain.read_height_grid(staged_ted)
+    if result.paint is not None:
+        staged_ted = ted_terrain.write_layer_indices(
+            staged_ted, staged_grid, result.paint.new_b2)
+    if result.passability is not None:
+        staged_ted = ted_passability.write_passability_grid(
+            staged_ted, pgrid, result.passability.new_codes)
+    patches = []
+    if result.sculpt is not None or result.paint is not None:
+        patches.append(ted_sculpt.Patch(
+            result.selected_heightfield, result.expected_u24, 0x00FFFFFF, None))
+    if result.passability is not None:
+        patches.append(ted_sculpt.Patch(
+            result.passability.selected, result.expected_codes, 0xFFFFFFFF,
+            ted_passability.PASSABILITY_PATH))
+    return _Staging(staged_ted.to_bytes(use_cache=False), result.selected_heightfield,
+                    result.expected_u24, 0x00FFFFFF, patches=tuple(patches))
+
+
+def _terraform_registry_gate(original: bytes, staged: bytes) -> None:
+    """Slice 2's registry gate always; the codes clauses whenever the
+    ORIGINAL plane is readable.
+    A readable pristine plane holding a non-preserved code therefore refuses
+    even a sculpt/paint-only plan -- the slice 3 byte-2 precedent. Costs up
+    to four extra full parses per run (readability + the codes gate's own
+    reads on top of the paint gate's); accepted for a gate that runs once."""
+    ted_paint.registry_gate(original, staged)
+    if ted_passability.passability_readable(original):
+        ted_passability.codes_registry_gate(original, staged)
+
+
+def _terraform_survival(staged: bytes, resaved: bytes) -> dict:
+    """Slice 4's survival check (codes must survive too) whenever the STAGED
+    plane is readable, else slice 2's with a null passability digest."""
+    if ted_passability.passability_readable(staged):
+        return _passability_survival(staged, resaved)
+    return {**_paint_survival(staged, resaved), "resaved_passability_sha256": None}
+
+
+TERRAFORM_STRATEGY = TerrainStrategy(
+    command="terraform",
+    success_message="applied terraform plan to {map_path}",
+    load_plan=lambda path: ted_terraform.load_plan(path),
+    preflight=lambda ted, grid: ted_paint.read_layer_table(ted),
+    init_receipt=_terraform_init_receipt,
+    stage=_terraform_stage,
+    kernel_gate=lambda o, s: ted_paint.kernel_gate(o, s),
+    registry_gate=_terraform_registry_gate,
+    survival_check=_terraform_survival,
+)
+
+
+TERRAIN_STRATEGIES = {
+    strategy.command: strategy for strategy in (
+        SCULPT_STRATEGY, PAINT_STRATEGY, PASSABILITY_STRATEGY,
+        TERRAFORM_STRATEGY)
+}
+
+
+# ------------------------------------------------- the file-transaction seam
+
+
+# Section 3.3: the stage receipt is the verb receipt MINUS these keys, which
+# the CLI wrapper owns and fills. Each entry maps a wrapper-owned key to the
+# stage-receipt key it must follow, so a restored receipt serializes in the
+# order it always has.
+_TERRAIN_TRANSACTION_ANCHORS = (
+    ("map", "operation"),
+    ("editor_changes", "gates"),
+    ("promoted", "error_class"),
+)
+# The two nested wrapper-owned members, each appended to its own sub-object.
+_TERRAIN_TRANSACTION_NESTED = {
+    "artifact_sha256": ("promoted", None),
+    "gates": ("editor_survival", "not-run"),
+}
+TERRAIN_TRANSACTION_KEYS = frozenset(
+    {"map", "editor_changes", "promoted", "artifact_sha256.promoted",
+     "gates.editor_survival"})
+
+# `sculpt` is the one terrain verb whose untouched `editor_changes` is a
+# typed block of nulls rather than a bare null.
+_SCULPT_EDITOR_CHANGES = {
+    "texture_index_changed": None, "light_changed": None,
+    "texture_index_sha256": None, "light_sha256": None,
+}
+
+
+def _terrain_transaction_default(command: str, key: str):
+    if key == "editor_changes":
+        return dict(_SCULPT_EDITOR_CHANGES) if command == "sculpt" else None
+    if key == "promoted":
+        return False
+    return None
+
+
+def restore_terrain_transaction_fields(command: str, stage_receipt: dict) -> dict:
+    """Re-add the wrapper-owned receipt fields, at their unchanged positions.
+
+    The values are the defaults the CLI receipt starts a run with; the
+    wrapper overwrites them as the transaction proceeds.
+    """
+    receipt: dict = {}
+    for key, value in stage_receipt.items():
+        nested = _TERRAIN_TRANSACTION_NESTED.get(key)
+        if nested is not None:
+            value = {**value, nested[0]: nested[1]}
+        receipt[key] = value
+        for field, anchor in _TERRAIN_TRANSACTION_ANCHORS:
+            if anchor == key:
+                receipt[field] = _terrain_transaction_default(command, field)
+    return receipt
+
+
+# ------------------------------------------------------------- the kernel
+
+
+def stage_terrain(command: str, input_bytes: bytes, arguments: TerrainArguments,
+                  *, dry_run: bool) -> StageResult:
+    """Stage one sculpt / paint / terraform / passability run (section 3.1).
+
+    The land-kind refusal, the structural preflight, the ``empty-*``
+    refusals, the write-flag checks (``dry_run`` exempts the flag exactly as
+    the verbs do today), terraform's writer chaining, the differential-gate
+    choice, the kernel and registry gates and the receipt CONTENT all live
+    here. The editor gate, the install, the report and the printing stay in
+    the CLI wrapper (section 3.3).
+    """
+    strategy = TERRAIN_STRATEGIES[command]
+    ted = parse(input_bytes)
+
+    # Header and terrain structural preflight intentionally precede the
+    # receipt checkpoint: neither kind nor terrain ambiguity creates one.
+    try:
+        if ted_populate.header_kind(ted) != "land":
+            raise ted_populate.PopulateRefusal(
+                "not-a-land-terrain-map",
+                f"{strategy.command} requires a land map")
+        grid = ted_terrain.read_height_grid(ted)
+        preflight = strategy.preflight(ted, grid)
+    except (ted_populate.PopulateRefusal, ted_terrain.TerrainRefusal) as exc:
+        return StageResult(None, None, exc.error_class, str(exc))
+
+    receipt = strategy.init_receipt(
+        arguments.operation, grid, preflight, arguments.plan, dry_run)
+    error_class = None
+    message = None
+    staged = None
+
+    try:
+        staging = strategy.stage(
+            ted, grid, preflight, arguments.plan, receipt, dry_run)
+        staged = staging.staged
+        receipt["artifact_sha256"]["staged"] = hashlib.sha256(staged).hexdigest()
+
+        if staging.patches is None:
+            ted_sculpt.differential_gate(
+                input_bytes, staged, staging.selected, staging.expected,
+                byte_mask=staging.byte_mask, chunk_path=staging.chunk_path)
+        else:
+            ted_sculpt.differential_gate_multi(input_bytes, staged, staging.patches)
+        receipt["gates"]["differential"] = "pass"
+        strategy.kernel_gate(input_bytes, staged)
+        receipt["gates"]["kernel"] = "pass"
+        strategy.registry_gate(input_bytes, staged)
+        receipt["gates"]["registry"] = "pass"
+    except ted_populate.PlanError as exc:
+        # Plan errors are the exit-2 validation class even if a defensive
+        # downstream helper raises one; they never persist a receipt.
+        return StageResult(None, None, exc.error_class, str(exc), True)
+    except (ted_populate.PopulateRefusal, ted_terrain.TerrainRefusal) as exc:
+        error_class = exc.error_class
+        message = str(exc)
+        if error_class == "differential-gate":
+            receipt["gates"]["differential"] = "fail"
+        elif error_class == "kernel-gate":
+            receipt["gates"]["kernel"] = "fail"
+        elif error_class == "registry-gate":
+            receipt["gates"]["registry"] = "fail"
+
+    return StageResult(staged, receipt, error_class, message)
