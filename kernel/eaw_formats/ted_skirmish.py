@@ -13,7 +13,8 @@ The FoC skirmish base spawner pre-builds bases only when a map carries BOTH
 
 Either alone leaves every player at pop 0/0 with no base. The listing/load
 gates found the day before (2026-09-14) are the header fields
-``map.num_players`` (2 did not list; 6 lists), a root ``c:3`` start-positions
+``map.num_players`` (LAND: 2 did not list, 6 lists; the SPACE sibling below
+lists at 2 -- F5 and P3-2, 2026-09-19), a root ``c:3`` start-positions
 chunk (``u32 count`` + ``count x (f32 x, f32 y)`` world units), plus the
 harmless ``map.levels`` / ``map.game_types`` matches, and ``map.custom = 0``
 when the header carries the flag (a File > New canvas ships 1, which lists
