@@ -22,7 +22,8 @@ __all__ = [
     "PASSABILITY_PATH", "KNOWN_CODES", "LEGACY_CODE", "PRESERVED_CODES",
     "PassabilityGrid", "storage_index", "transpose_index",
     "read_passability_grid", "write_passability_grid", "payload_bytes",
-    "resolve_code", "Operation", "PassabilityPlan", "validate_operation",
+    "resolve_code", "resolve_model_code", "MODEL_CODE_NAMES", "LEGACY_NAME",
+    "Operation", "PassabilityPlan", "validate_operation",
     "validate_plan", "load_plan", "OperationResult", "PassabilityResult",
     "apply_operations", "registry_gate", "PassabilityEditorSummary",
     "passability_survival_check",
@@ -34,7 +35,13 @@ PASSABILITY_PATH = (("c", 0x01), ("c", 0x10A))
 KNOWN_CODES = {0x001: "Clear", 0x002: "Steep", 0x020: "Water",
                0x080: "InfantryOnly", 0x100: "Impassable"}
 LEGACY_CODE = 0x004
+LEGACY_NAME = "Legacy"
 PRESERVED_CODES = frozenset(KNOWN_CODES) | {LEGACY_CODE}
+# Names for the movement MODEL only (a superset of KNOWN_CODES with the legacy
+# 0x4). The legacy code is measured-passable for ground-infantry (probe
+# 2026-09-20) so a manifest MODEL may name it, but it is NOT a KNOWN_CODE: no
+# plan may paint it and resolve_code still rejects it (see resolve_model_code).
+MODEL_CODE_NAMES = {**KNOWN_CODES, LEGACY_CODE: LEGACY_NAME}
 _CHUNK_LABEL = "passability chunk (c:1/c:10A)"
 
 
@@ -104,6 +111,7 @@ def write_passability_grid(
 
 
 _NAME_TO_CODE = {name.lower(): value for value, name in KNOWN_CODES.items()}
+_MODEL_NAME_TO_CODE = {name.lower(): value for value, name in MODEL_CODE_NAMES.items()}
 _ROOT_KEYS = frozenset({"operations"})
 _PAINT_KEYS = frozenset({"op", "region", "code"})
 _REPLACE_KEYS = frozenset({"op", "region", "code", "from"})
@@ -126,6 +134,23 @@ def resolve_code(value: object, where: str) -> int:
     raise _invalid(
         f"{where} must be one of Clear, Steep, Water, InfantryOnly, Impassable "
         "(case-insensitive) or its value (1, 2, 32, 128, 256)")
+
+
+def resolve_model_code(value: object, where: str) -> int:
+    """A movement-MODEL code reference: the five plan codes plus the legacy
+    0x4 ("Legacy" / 4), which is measured-passable for ground-infantry but is
+    NOT authorable -- resolve_code still rejects it, so no plan and no kernel CLI
+    verb can paint 0x4. Used only for a manifest model's blocked/passable
+    lists (ted_movement_evidence.parse_model)."""
+    if isinstance(value, bool):
+        pass
+    elif isinstance(value, int) and value in MODEL_CODE_NAMES:
+        return value
+    elif isinstance(value, str) and value.strip().lower() in _MODEL_NAME_TO_CODE:
+        return _MODEL_NAME_TO_CODE[value.strip().lower()]
+    raise _invalid(
+        f"{where} must be one of Clear, Steep, Water, InfantryOnly, Impassable, "
+        "Legacy (case-insensitive) or its value (1, 2, 32, 128, 256, 4)")
 
 
 @dataclass(frozen=True)
