@@ -79,7 +79,6 @@ _CLEAR = 0x1
 _STEEP = 0x2
 _WATER = 0x20
 _INFANTRY_ONLY = 0x80
-_LEGACY = 0x4
 # scope-extension design 5.1: the codes a /3 row may test; Steep is a probe,
 # Clear is not a barrier
 SUBJECT_CODES = frozenset({_WATER, _INFANTRY_ONLY, _IMPASSABLE})
@@ -92,6 +91,9 @@ SUBJECT_CODES = frozenset({_WATER, _INFANTRY_ONLY, _IMPASSABLE})
 # authored band) and Steep (P-H5). Sets unchanged by rA.
 # The oracle never reads these two directly: a manifest carries its own
 # Model (MODEL_V2 for /2), and code_model() serves check_model_drift alone.
+# Legacy 0x4 is neither: the movement MODEL treats it as passable (as r1-r12
+# did), but it is not in the MEASURED passable set below, so a pristine 0x4
+# vertex beside a stop still confounds (movement-barrier-confound / rule 1c).
 BLOCKED_BY_LOCOMOTOR = {
     "ground-infantry": frozenset({_STEEP, _WATER, _IMPASSABLE}),
     "ground-vehicle": frozenset({_STEEP, _WATER, _INFANTRY_ONLY, _IMPASSABLE}),
@@ -105,18 +107,10 @@ BLOCKED_BY_LOCOMOTOR = {
 }
 # The codes a locomotor was MEASURED to cross. The confound rules (the barrier
 # corridor precheck and verdict rule 1c) treat every other pristine code as a
-# possible natural stop, so an unmeasured code (an unknown value) can only make
-# a row SKIP, never PASS.
-# Legacy 0x4 amendment (probe 2026-09-20, local evidence; recorded in
-# skills/format reference/references/the recorded test results, the 0x4 row): a
-# single squad crossed a full-corridor 0x4 band that globally severs the only
-# route (north, south, north; arriving at each target), so 0x4 is PASSABLE for
-# ground-infantry -- it joins that locomotor's set. It is
-# NOT authorable (resolve_code rejects it; only resolve_model_code names it for a
-# manifest MODEL), so no plan can paint a 0x4 band. It stays UNMEASURED for
-# ground-vehicle and hover, where a pristine 0x4 beside a stop still confounds.
+# possible natural stop, so an unmeasured code (legacy 0x4, an unknown value)
+# can only make a row SKIP, never PASS.
 PASSABLE_BY_LOCOMOTOR = {
-    "ground-infantry": frozenset({_CLEAR, _INFANTRY_ONLY, _LEGACY}),
+    "ground-infantry": frozenset({_CLEAR, _INFANTRY_ONLY}),
     "ground-vehicle": frozenset({_CLEAR}),
     "hover": frozenset({_CLEAR, _WATER}),
 }
@@ -156,7 +150,7 @@ class Model:
         """The model by code NAME, each list sorted by code value: the report
         header form (design 5.3)."""
         def names(codes):
-            return [ted_passability.MODEL_CODE_NAMES[c] for c in sorted(codes)]
+            return [ted_passability.KNOWN_CODES[c] for c in sorted(codes)]
         return {"blocked": {loc: names(self.blocked[loc]) for loc in sorted(self.blocked)},
                 "passable": {loc: names(self.passable[loc]) for loc in sorted(self.passable)}}
 
@@ -191,9 +185,7 @@ def _code_list(value: object, where: str) -> frozenset[int]:
     codes = []
     for i, ref in enumerate(value):
         try:
-            # resolve_model_code (not resolve_code): a model list may name the
-            # legacy 0x4 ("Legacy"), measured-passable but not plan-authorable.
-            codes.append(ted_passability.resolve_model_code(ref, f"{where}[{i}]"))
+            codes.append(ted_passability.resolve_code(ref, f"{where}[{i}]"))
         except PlanError as exc:
             raise evidence_error("invalid-model", f"{where}[{i}]", str(exc)) from exc
     if len(set(codes)) != len(codes):
@@ -224,7 +216,7 @@ def parse_model(value: object, where: str) -> Model:
         if both:
             raise evidence_error(
                 "invalid-model", f"{where}.{loc}",
-                f"codes {[ted_passability.MODEL_CODE_NAMES[c] for c in sorted(both)]} are both "
+                f"codes {[ted_passability.KNOWN_CODES[c] for c in sorted(both)]} are both "
                 "blocked and passable")
     return _frozen_model(blocked, passable)
 
@@ -248,7 +240,7 @@ def check_model_drift(manifest) -> None:
                     "the code no longer states a model for this locomotor; "
                     "author the /3 or /4 manifest against the current model")
             if pinned != live:
-                names = lambda codes: [ted_passability.MODEL_CODE_NAMES[c] for c in sorted(codes)]
+                names = lambda codes: [ted_passability.KNOWN_CODES[c] for c in sorted(codes)]
                 raise evidence_error(
                     "model-drift", f"manifest.model.{field}.{locomotor}",
                     f"the manifest pins {names(pinned)} but the code states {names(live)}; "
