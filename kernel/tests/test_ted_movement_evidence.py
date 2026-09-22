@@ -379,12 +379,13 @@ def test_separates_on_a_full_band_a_gap_and_a_diagonal_gap():
 
 
 @pytest.mark.parametrize("code, infantry, vehicle", [
-    (0x1, False, False), (0x4, False, False), (0x80, False, True),
+    (0x1, False, False), (0x4, True, True), (0x80, False, True),
     (0x2, True, True), (0x20, True, True), (0x100, True, True)])
 def test_separates_is_decided_by_the_locomotor_blocked_set(code, infantry, vehicle):
     # r13 (design section 4): a full column of one code separates iff that
-    # code is in the locomotor's blocked set -- legacy 0x4 stays passable to
-    # the MODEL, InfantryOnly blocks vehicles only.
+    # code is in the locomotor's blocked set -- legacy 0x4 blocks both ground
+    # locomotors since the 2026-09-21 amendment, InfantryOnly blocks vehicles
+    # only.
     codes = _plane(6, 6)
     for iy in range(6):
         codes[2 * 6 + iy] = code
@@ -398,11 +399,17 @@ def test_blocked_and_passable_codes_refuse_an_unknown_locomotor():
             fn("air")
         assert info.value.error_class == "invalid-run"
     assert me.blocked_codes("ground-infantry") == _INF
+    # 0x4 amendment (probe + pristine control, 2026-09-21): legacy 0x4 joined
+    # both ground blocked sets; the passable sets are unchanged and hover
+    # names 0x4 in neither set.
+    assert _INF == frozenset({0x2, 0x4, 0x20, 0x100})
+    assert _VEH == frozenset({0x2, 0x4, 0x20, 0x80, 0x100})
     assert me.passable_codes("ground-infantry") == frozenset({0x1, 0x80})
     assert me.passable_codes("ground-vehicle") == frozenset({0x1})
     # verification criteria (2026-09-16): a ground vehicle's pathing minus Water.
     assert me.blocked_codes("hover") == frozenset({0x2, 0x80, 0x100})
     assert me.passable_codes("hover") == frozenset({0x1, 0x20})
+    assert 0x4 not in me.blocked_codes("hover") | me.passable_codes("hover")
     for locomotor in me.LOCOMOTORS:
         assert not (me.blocked_codes(locomotor) & me.passable_codes(locomotor))
 
@@ -428,18 +435,23 @@ def test_model_v2_is_a_frozen_literal_of_the_r15_sets(monkeypatch):
                      "ground-vehicle": ["Clear"]}}
 
 
-def test_code_model_is_model_v2_plus_the_hover_amendment():
-    # The ground sets were never refuted, so the live constants still equal
-    # the frozen /2 snapshot locomotor for locomotor; the verification criteria
-    # (test record 2026-09-16) ADDED a locomotor without touching them. A future
-    # amendment breaks THIS assertion on purpose: update it together with the
-    # test record entry that justifies the amendment.
+def test_code_model_is_model_v2_plus_the_hover_and_legacy_amendments():
+    # The verification criteria (test record 2026-09-16) ADDED a locomotor; the 0x4
+    # amendment (probe + pristine control 2026-09-21, recorded in the
+    # passability-matrix reference) ADDED legacy 0x4 to BOTH ground blocked
+    # sets. Every ground passable set still equals the frozen /2 snapshot. A
+    # future amendment breaks THIS assertion on purpose: update it together
+    # with the matrix entry that justifies the amendment.
     live = me.code_model()
     assert live != me.MODEL_V2
     assert live.locomotors == me.MODEL_V2.locomotors | {"hover"}
     for locomotor in me.MODEL_V2.locomotors:
-        assert live.blocked[locomotor] == me.MODEL_V2.blocked[locomotor]
+        assert live.blocked[locomotor] == me.MODEL_V2.blocked[locomotor] | {0x4}
         assert live.passable[locomotor] == me.MODEL_V2.passable[locomotor]
+    assert live.as_names()["blocked"]["ground-infantry"] == [
+        "Steep", "Legacy", "Water", "Impassable"]
+    assert live.as_names()["blocked"]["ground-vehicle"] == [
+        "Steep", "Legacy", "Water", "InfantryOnly", "Impassable"]
     assert live.as_names()["blocked"]["hover"] == ["Steep", "InfantryOnly", "Impassable"]
     assert live.as_names()["passable"]["hover"] == ["Clear", "Water"]
 
@@ -470,6 +482,31 @@ def test_parse_model_accepts_names_values_and_case():
     assert model.as_names() == _MODEL_DOC
 
 
+def test_parse_model_accepts_legacy_in_a_blocked_list_by_name_and_value():
+    # 0x4 amendment: a MODEL (not a plan) may name the legacy code as "Legacy"
+    # (any case) or its value 4; it round-trips through as_names as "Legacy".
+    for ref in ("Legacy", "legacy", 4):
+        doc = _model_doc(**{"blocked.ground-infantry": ["Steep", ref, "Water", "Impassable"]})
+        model = me.parse_model(doc, "manifest.model")
+        assert model.blocked["ground-infantry"] == frozenset({0x2, 0x4, 0x20, 0x100})
+        assert model.as_names()["blocked"]["ground-infantry"] == [
+            "Steep", "Legacy", "Water", "Impassable"]
+
+
+def test_legacy_stays_unauthorable_by_a_plan():
+    # The amendment does NOT make 0x4 a plan code: resolve_code (and therefore
+    # every kernel CLI paint/replace verb) still rejects it, so no plan can paint a
+    # 0x4 band. Only resolve_model_code names it, and only for a manifest model.
+    import eaw_formats.ted_passability as P
+    with pytest.raises(P.PlanError):
+        P.resolve_code("Legacy", "op.code")
+    with pytest.raises(P.PlanError):
+        P.resolve_code(4, "op.code")
+    assert P.resolve_model_code("Legacy", "model") == 0x4
+    assert P.resolve_model_code(4, "model") == 0x4
+    assert P.MODEL_CODE_NAMES == {**P.KNOWN_CODES, 0x4: "Legacy"}
+
+
 @pytest.mark.parametrize("doc, error_class, fragment", [
     ({"blocked": _MODEL_DOC["blocked"]}, "invalid-schema", "exactly"),
     (_model_doc(**{"blocked.hover": ["Water"]}), "invalid-model", "same locomotors"),
@@ -494,21 +531,43 @@ class _ManifestStub:
         self.schema, self.model = schema, model
 
 
+# The current code model for the two ground locomotors: MODEL_V2 plus the 0x4
+# amendment (legacy 0x4 measured-BLOCKED for both, 2026-09-21). A /3 manifest
+# must be authored against THIS to avoid model-drift; MODEL_V2 is now stale for
+# both ground locomotors (its blocked sets lack 0x4).
+_CURRENT_GROUND = me._frozen_model(
+    {"ground-infantry": {0x2, 0x4, 0x20, 0x100},
+     "ground-vehicle": {0x2, 0x4, 0x20, 0x80, 0x100}},
+    {"ground-infantry": {0x1, 0x80}, "ground-vehicle": {0x1}})
+
+
+def test_model_v2_now_drifts_for_both_ground_locomotors_on_a_v3_stub():
+    # The 0x4 amendment made MODEL_V2 stale: a /3 (or /4) manifest pinning the
+    # frozen /2 model drifts on the ground blocked sets, while a /2 manifest
+    # (which carries MODEL_V2 by definition) is never checked.
+    with pytest.raises(EvidenceError) as info:
+        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+    assert info.value.error_class == "model-drift"
+    assert "ground-" in str(info.value) and "blocked" in str(info.value)
+    assert "Legacy" in str(info.value)
+    me.check_model_drift(_ManifestStub("ted-passability-manifest/2", me.MODEL_V2))
+
+
 def test_check_model_drift_is_v3_only_and_names_the_locomotor(monkeypatch):
     drifted = me._frozen_model(
-        {"ground-infantry": {0x2, 0x100}, "ground-vehicle": {0x2, 0x20, 0x80, 0x100}},
+        {"ground-infantry": {0x2, 0x100}, "ground-vehicle": {0x2, 0x4, 0x20, 0x80, 0x100}},
         {"ground-infantry": {0x1, 0x80, 0x20}, "ground-vehicle": {0x1}})
-    me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+    me.check_model_drift(_ManifestStub("ted-passability-manifest/3", _CURRENT_GROUND))
     me.check_model_drift(_ManifestStub("ted-passability-manifest/2", me.MODEL_V2))
     with pytest.raises(EvidenceError) as info:
         me.check_model_drift(_ManifestStub("ted-passability-manifest/3", drifted))
     assert info.value.error_class == "model-drift"
     assert "ground-infantry" in str(info.value) and "blocked" in str(info.value)
     # the live constants are what drift is measured against: amend them and
-    # MODEL_V2 itself drifts on a /3 stub, while a /2 stub is never checked.
+    # even the current model drifts on a /3 stub, while a /2 stub is never checked.
     monkeypatch.setitem(me.BLOCKED_BY_LOCOMOTOR, "ground-vehicle", frozenset({0x100}))
     with pytest.raises(EvidenceError):
-        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", _CURRENT_GROUND))
     me.check_model_drift(_ManifestStub("ted-passability-manifest/2", me.MODEL_V2))
 
 
@@ -520,7 +579,7 @@ def test_check_model_drift_with_the_hover_locomotor():
         "blocked": {"hover": ["Steep", "InfantryOnly", "Impassable"]},
         "passable": {"hover": ["Clear", "Water"]}}, "manifest.model")
     me.check_model_drift(_ManifestStub("ted-passability-manifest/3", with_hover))
-    me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+    me.check_model_drift(_ManifestStub("ted-passability-manifest/3", _CURRENT_GROUND))
     stale = me.parse_model({                     # the pre-rA guess: hover honours Water
         "blocked": {"hover": ["Steep", "Water", "InfantryOnly", "Impassable"]},
         "passable": {"hover": ["Clear"]}}, "manifest.model")
@@ -532,8 +591,10 @@ def test_check_model_drift_with_the_hover_locomotor():
 
 def test_check_model_drift_refuses_when_the_code_drops_a_locomotor(monkeypatch):
     monkeypatch.delitem(me.BLOCKED_BY_LOCOMOTOR, "ground-vehicle")
+    # _CURRENT_GROUND pins the current infantry model, so infantry does NOT
+    # drift and the refusal is the dropped ground-vehicle ("no longer states").
     with pytest.raises(EvidenceError) as info:
-        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
+        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", _CURRENT_GROUND))
     assert info.value.error_class == "model-drift"
     assert "no longer states" in str(info.value)
 
@@ -1139,7 +1200,7 @@ def test_the_document_model_drives_the_precheck(tmp_path):
     precheck, fields = me.movement_precheck(*rows["syn-barrier"], model=manifest.model)
     assert precheck.separates_promoted and precheck.separates_8_promoted
     assert not precheck.separates_pristine
-    assert fields.subject == 0x20 and fields.blocked == me.MODEL_V2.blocked["ground-infantry"]
+    assert fields.subject == 0x20 and fields.blocked == _CURRENT_GROUND.blocked["ground-infantry"]
     assert fields.authored and all(fields.barrier_codes[p] == 0x20 for p in fields.authored)
     assert (precheck.line_run, precheck.max_run, precheck.authored_line_run,
             precheck.approach_units) == (5, 5, 5, 80)
@@ -2983,7 +3044,9 @@ def test_barrier_confounded_reads_the_measured_passable_set():
     # InfantryOnly vertex beside the stop cannot have stopped an INFANTRY
     # squad (measured 2026-09-07), so the row PASSes and the histogram
     # records it; the same world SKIPs for a vehicle, and a legacy 0x4 vertex
-    # (never measured) still confounds either locomotor.
+    # (measured BLOCKED for both ground locomotors, 2026-09-21, so never in a
+    # passable set) still confounds either locomotor: a natural 0x4 beside a
+    # stop can explain the stop, exactly as natural Water can.
     stop = _test_walk((10, 32), (10, 84), pad=8)
     precheck, fields, tolerances = _barrier_world(pristine_infantry_only=[(12, 84)])
     verdict = _verdict(precheck, fields, tolerances, _load(_stage_walk(), stop))
@@ -3372,11 +3435,13 @@ def test_v3_parses_to_subject_and_model(tmp_path):
                               subjects={"syn-barrier": "water", "syn-obstacle": 128})
     assert manifest.schema == V3 and manifest.movement_enabled
     assert manifest.coverage_contract is None
-    assert manifest.model == me.MODEL_V2
+    # the default /3 fixture now pins the CURRENT ground model (MODEL_V2 plus
+    # the 0x4 amendment), so it verifies without model-drift.
+    assert manifest.model == _CURRENT_GROUND
     by_id = {run.run_id: run.movement.subject for run in manifest.runs}
     assert by_id == {"syn-barrier": 0x20, "syn-obstacle": 0x80,
                      "syn-nonsquare-obstacle": 0x100}
-    assert "coverage_contract" not in doc and doc["model"] == fx.MOVEMENT_MODEL_V2_DOC
+    assert "coverage_contract" not in doc and doc["model"] == fx.MOVEMENT_MODEL_CURRENT_DOC
     assert all(run["t2"]["oracle"]["movement_oracle"] == "minimap-track/1"
                for run in doc["runs"])
 
@@ -3474,7 +3539,8 @@ _MAP_B_BOUNDS = fx.land_bounds((20.0, 20.0, 0.0), (560.0, 840.0, 0.0))
 def test_v4_parses_and_requires_code_source(tmp_path):
     four, _doc = _manifest(tmp_path, schema=V4)
     assert four.schema == V4 and four.movement_enabled and four.coverage_contract is None
-    assert four.model == me.MODEL_V2 and len(four.calibrations) == 2
+    # default /4 fixture pins the CURRENT ground model (MODEL_V2 + 0x4 amendment)
+    assert four.model == _CURRENT_GROUND and len(four.calibrations) == 2
     assert all(run.movement.code_source == "authored" for run in four.runs)
     assert all(run.movement.subject == 0x100 for run in four.runs)
     # the key is required on /4 and forbidden on /3 (the /3 key set is unchanged)
@@ -3508,10 +3574,10 @@ def test_a_natural_row_parses_to_its_subject_and_source(tmp_path):
 
 
 def test_check_model_drift_covers_v4(monkeypatch):
-    me.check_model_drift(_ManifestStub(V4, me.MODEL_V2))
+    me.check_model_drift(_ManifestStub(V4, _CURRENT_GROUND))
     monkeypatch.setitem(me.BLOCKED_BY_LOCOMOTOR, "ground-vehicle", frozenset({0x100}))
     with pytest.raises(EvidenceError) as info:
-        me.check_model_drift(_ManifestStub(V4, me.MODEL_V2))
+        me.check_model_drift(_ManifestStub(V4, _CURRENT_GROUND))
     assert info.value.error_class == "model-drift"
 
 

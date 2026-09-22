@@ -923,6 +923,16 @@ MOVEMENT_MODEL_V2_DOC = {
                 "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"]},
     "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
                  "ground-vehicle": ["Clear"]}}
+# The CURRENT ground model = the frozen /2 model plus the 0x4 amendment (legacy
+# 0x4 measured-BLOCKED for ground infantry and vehicles, 2026-09-21). A /3 or
+# /4 manifest must pin THIS to pass check_model_drift under --verify-only; it is
+# the default fixture model so a default fixture is a valid, non-drifting
+# manifest.
+MOVEMENT_MODEL_CURRENT_DOC = {
+    "blocked": {"ground-infantry": ["Steep", "Legacy", "Water", "Impassable"],
+                "ground-vehicle": ["Steep", "Legacy", "Water", "InfantryOnly", "Impassable"]},
+    "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
+                 "ground-vehicle": ["Clear"]}}
 _MOVEMENT_SCHEMAS = ("ted-passability-manifest/2", "ted-passability-manifest/3",
                      "ted-passability-manifest/4")
 _MODEL_SCHEMAS = _MOVEMENT_SCHEMAS[1:]
@@ -956,7 +966,7 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
     ``schema`` ".../3" emits the Stage B document: each run's movement gains
     `subject` (`subjects` = {run_id: code name}, default every run
     "Impassable"), the root gains `model` (`model` = a names document, default
-    MOVEMENT_MODEL_V2_DOC) and DROPS coverage_contract. `barrier_code` is the
+    MOVEMENT_MODEL_CURRENT_DOC) and DROPS coverage_contract. `barrier_code` is the
     code NAME run A's band operation writes; `obstacle_code` the code both
     obstacle discs write (run B by VALUE, run C by NAME, preserving the
     name/value addressing shape).
@@ -1037,7 +1047,7 @@ def passability_movement_docs(tmp_path, *, schema="ted-passability-manifest/2",
     v3 = schema in _MODEL_SCHEMAS
     subjects = {"syn-barrier": "Impassable", "syn-obstacle": "Impassable",
                 "syn-nonsquare-obstacle": "Impassable", **(subjects or {})}
-    model = MOVEMENT_MODEL_V2_DOC if model is None else model
+    model = MOVEMENT_MODEL_CURRENT_DOC if model is None else model
     if barrier_band_gap is not None or barrier_band_diagonal_gap is not None \
             or barrier_band_oblique is not None or barrier_band_notch is not None:
         cells = _barrier_band_cells(barrier_band_rows, barrier_band_gap,
