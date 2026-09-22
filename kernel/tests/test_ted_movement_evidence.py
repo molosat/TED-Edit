@@ -400,16 +400,15 @@ def test_blocked_and_passable_codes_refuse_an_unknown_locomotor():
         assert info.value.error_class == "invalid-run"
     assert me.blocked_codes("ground-infantry") == _INF
     # 0x4 amendment (probe + pristine control, 2026-09-21): legacy 0x4 joined
-    # both ground blocked sets; the passable sets are unchanged and hover
-    # names 0x4 in neither set.
+    # both ground blocked sets and, on the routed-around read of the same day,
+    # the hover blocked set; the passable sets are unchanged.
     assert _INF == frozenset({0x2, 0x4, 0x20, 0x100})
     assert _VEH == frozenset({0x2, 0x4, 0x20, 0x80, 0x100})
     assert me.passable_codes("ground-infantry") == frozenset({0x1, 0x80})
     assert me.passable_codes("ground-vehicle") == frozenset({0x1})
     # verification criteria (2026-09-16): a ground vehicle's pathing minus Water.
-    assert me.blocked_codes("hover") == frozenset({0x2, 0x80, 0x100})
+    assert me.blocked_codes("hover") == frozenset({0x2, 0x4, 0x80, 0x100})
     assert me.passable_codes("hover") == frozenset({0x1, 0x20})
-    assert 0x4 not in me.blocked_codes("hover") | me.passable_codes("hover")
     for locomotor in me.LOCOMOTORS:
         assert not (me.blocked_codes(locomotor) & me.passable_codes(locomotor))
 
@@ -439,7 +438,8 @@ def test_code_model_is_model_v2_plus_the_hover_and_legacy_amendments():
     # The verification criteria (test record 2026-09-16) ADDED a locomotor; the 0x4
     # amendment (probe + pristine control 2026-09-21, recorded in the
     # passability-matrix reference) ADDED legacy 0x4 to BOTH ground blocked
-    # sets. Every ground passable set still equals the frozen /2 snapshot. A
+    # sets and to the hover blocked set. Every ground passable set still
+    # equals the frozen /2 snapshot. A
     # future amendment breaks THIS assertion on purpose: update it together
     # with the matrix entry that justifies the amendment.
     live = me.code_model()
@@ -452,7 +452,7 @@ def test_code_model_is_model_v2_plus_the_hover_and_legacy_amendments():
         "Steep", "Legacy", "Water", "Impassable"]
     assert live.as_names()["blocked"]["ground-vehicle"] == [
         "Steep", "Legacy", "Water", "InfantryOnly", "Impassable"]
-    assert live.as_names()["blocked"]["hover"] == ["Steep", "InfantryOnly", "Impassable"]
+    assert live.as_names()["blocked"]["hover"] == ["Steep", "Legacy", "InfantryOnly", "Impassable"]
     assert live.as_names()["passable"]["hover"] == ["Clear", "Water"]
 
 
@@ -576,7 +576,7 @@ def test_check_model_drift_with_the_hover_locomotor():
     # authored before the amendment (MODEL_V2, two locomotors) still passes
     # because drift is measured over the locomotors the manifest names.
     with_hover = me.parse_model({
-        "blocked": {"hover": ["Steep", "InfantryOnly", "Impassable"]},
+        "blocked": {"hover": ["Steep", "Legacy", "InfantryOnly", "Impassable"]},
         "passable": {"hover": ["Clear", "Water"]}}, "manifest.model")
     me.check_model_drift(_ManifestStub("ted-passability-manifest/3", with_hover))
     me.check_model_drift(_ManifestStub("ted-passability-manifest/3", _CURRENT_GROUND))
@@ -587,6 +587,13 @@ def test_check_model_drift_with_the_hover_locomotor():
         me.check_model_drift(_ManifestStub("ted-passability-manifest/3", stale))
     assert info.value.error_class == "model-drift"
     assert "hover" in str(info.value) and "Water" in str(info.value)
+    # the rA hover model (no Legacy) drifts too since the 0x4 hover amendment
+    pre_0x4 = me.parse_model({
+        "blocked": {"hover": ["Steep", "InfantryOnly", "Impassable"]},
+        "passable": {"hover": ["Clear", "Water"]}}, "manifest.model")
+    with pytest.raises(EvidenceError) as info:
+        me.check_model_drift(_ManifestStub("ted-passability-manifest/3", pre_0x4))
+    assert "hover" in str(info.value) and "Legacy" in str(info.value)
 
 
 def test_check_model_drift_refuses_when_the_code_drops_a_locomotor(monkeypatch):

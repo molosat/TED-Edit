@@ -101,7 +101,11 @@ SUBJECT_CODES = frozenset({_WATER, _INFANTRY_ONLY, _IMPASSABLE})
 # as passable; the frozen MODEL_V2 still does). It is NOT authorable
 # (resolve_code rejects it; only resolve_model_code names it, as "Legacy", for
 # a manifest MODEL), so no plan can paint a 0x4 band and it is never a
-# subject. It stays UNMEASURED for hover (in neither hover set).
+# subject. Hover (probe + pristine control, later the same day): the bikes
+# ROUTED AROUND the same band twice through the Water gap at its end (Water is
+# hover-passable, so the band is not a global cut for hover) and ran straight
+# through the same cells on the pristine map -- 0x4 joins the hover blocked set
+# on the stage-A routed-around read. Air stays unmeasured.
 BLOCKED_BY_LOCOMOTOR = {
     "ground-infantry": frozenset({_STEEP, _LEGACY, _WATER, _IMPASSABLE}),
     "ground-vehicle": frozenset({_STEEP, _LEGACY, _WATER, _INFANTRY_ONLY, _IMPASSABLE}),
@@ -111,12 +115,12 @@ BLOCKED_BY_LOCOMOTOR = {
     # Steep routed-around (P-V4, dry-run only: Steep is not a manifest subject).
     # Water is CROSSED at full speed every time: authored (P-V3), natural
     # (P-V5 Fresia, P-Hv Dagobah 2026-09-14) -- it sits in the passable set.
-    "hover": frozenset({_STEEP, _INFANTRY_ONLY, _IMPASSABLE}),
+    "hover": frozenset({_STEEP, _LEGACY, _INFANTRY_ONLY, _IMPASSABLE}),
 }
 # The codes a locomotor was MEASURED to cross. The confound rules (the barrier
 # corridor precheck and verdict rule 1c) treat every other pristine code as a
-# possible natural stop, so an unmeasured code (legacy 0x4 for hover, an
-# unknown value) can only make a row SKIP, never PASS.
+# possible natural stop, so an unmeasured code (an unknown value) can only
+# make a row SKIP, never PASS.
 PASSABLE_BY_LOCOMOTOR = {
     "ground-infantry": frozenset({_CLEAR, _INFANTRY_ONLY}),
     "ground-vehicle": frozenset({_CLEAR}),
