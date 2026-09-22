@@ -1046,8 +1046,9 @@ for _name, _placement, _anchor_depth, _rel, _codec, _codec_name, \
      {"known_values": {
          0x1: "Clear", 0x2: "Steep", 0x20: "Water",
          0x80: "InfantryOnly", 0x100: "Impassable",
-         0x4: "corpus-observed (EaW archives only); not offered by the "
-              "FoC editor, name unverified"}},
+         0x4: "Obstacle (name OBSERVED 2026-09-22, editor-binary enum); "
+              "corpus-observed in EaW archives only, not offered by the "
+              "FoC editor combo"}},
      (),
      {"fast_axis_mini": 1, "x_axis_storage": "slow",
       "y_axis_storage": "fast", "x_reversed": False, "y_reversed": True},

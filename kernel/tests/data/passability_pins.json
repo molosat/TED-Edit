@@ -46,7 +46,7 @@
       }
     },
     "movement_vehicle_water": {
-      "manifest_sha256": "41061fedca7dd55a478ad999321b55aa779e8914c5af9f7d4cf1db6645607e76",
+      "manifest_sha256": "b52bc9fb227674e3f6f83453a496fddfe71c697ea71f3d4b15bd01aeab5f8579",
       "source_archive_sha256": "e377aec469c005632dee39cd5a130573476900e58cd6c49c817835782a33f19b",
       "runs": {
         "syn-barrier": {

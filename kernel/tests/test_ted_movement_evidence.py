@@ -383,7 +383,7 @@ def test_separates_on_a_full_band_a_gap_and_a_diagonal_gap():
     (0x2, True, True), (0x20, True, True), (0x100, True, True)])
 def test_separates_is_decided_by_the_locomotor_blocked_set(code, infantry, vehicle):
     # r13 (design section 4): a full column of one code separates iff that
-    # code is in the locomotor's blocked set -- legacy 0x4 blocks both ground
+    # code is in the locomotor's blocked set -- Obstacle 0x4 blocks both ground
     # locomotors since the 2026-09-21 amendment, InfantryOnly blocks vehicles
     # only.
     codes = _plane(6, 6)
@@ -399,7 +399,7 @@ def test_blocked_and_passable_codes_refuse_an_unknown_locomotor():
             fn("air")
         assert info.value.error_class == "invalid-run"
     assert me.blocked_codes("ground-infantry") == _INF
-    # 0x4 amendment (probe + pristine control, 2026-09-21): legacy 0x4 joined
+    # 0x4 amendment (probe + pristine control, 2026-09-21): Obstacle 0x4 joined
     # both ground blocked sets and, on the routed-around read of the same day,
     # the hover blocked set; the passable sets are unchanged.
     assert _INF == frozenset({0x2, 0x4, 0x20, 0x100})
@@ -434,10 +434,10 @@ def test_model_v2_is_a_frozen_literal_of_the_r15_sets(monkeypatch):
                      "ground-vehicle": ["Clear"]}}
 
 
-def test_code_model_is_model_v2_plus_the_hover_and_legacy_amendments():
+def test_code_model_is_model_v2_plus_the_hover_and_obstacle_amendments():
     # The verification criteria (test record 2026-09-16) ADDED a locomotor; the 0x4
     # amendment (probe + pristine control 2026-09-21, recorded in the
-    # passability-matrix reference) ADDED legacy 0x4 to BOTH ground blocked
+    # passability-matrix reference) ADDED Obstacle 0x4 to BOTH ground blocked
     # sets and to the hover blocked set. Every ground passable set still
     # equals the frozen /2 snapshot. A
     # future amendment breaks THIS assertion on purpose: update it together
@@ -449,10 +449,10 @@ def test_code_model_is_model_v2_plus_the_hover_and_legacy_amendments():
         assert live.blocked[locomotor] == me.MODEL_V2.blocked[locomotor] | {0x4}
         assert live.passable[locomotor] == me.MODEL_V2.passable[locomotor]
     assert live.as_names()["blocked"]["ground-infantry"] == [
-        "Steep", "Legacy", "Water", "Impassable"]
+        "Steep", "Obstacle", "Water", "Impassable"]
     assert live.as_names()["blocked"]["ground-vehicle"] == [
-        "Steep", "Legacy", "Water", "InfantryOnly", "Impassable"]
-    assert live.as_names()["blocked"]["hover"] == ["Steep", "Legacy", "InfantryOnly", "Impassable"]
+        "Steep", "Obstacle", "Water", "InfantryOnly", "Impassable"]
+    assert live.as_names()["blocked"]["hover"] == ["Steep", "Obstacle", "InfantryOnly", "Impassable"]
     assert live.as_names()["passable"]["hover"] == ["Clear", "Water"]
 
 
@@ -482,29 +482,30 @@ def test_parse_model_accepts_names_values_and_case():
     assert model.as_names() == _MODEL_DOC
 
 
-def test_parse_model_accepts_legacy_in_a_blocked_list_by_name_and_value():
-    # 0x4 amendment: a MODEL (not a plan) may name the legacy code as "Legacy"
-    # (any case) or its value 4; it round-trips through as_names as "Legacy".
-    for ref in ("Legacy", "legacy", 4):
+def test_parse_model_accepts_obstacle_in_a_blocked_list_by_name_alias_and_value():
+    # 0x4 amendment: a MODEL (not a plan) may name the archive-only code as
+    # "Obstacle" (the name OBSERVED 2026-09-22 in the editor binary), as the
+    # pre-2026-09-22 alias "Legacy" (either, any case) or as its value 4; it
+    # round-trips through as_names as "Obstacle".
+    for ref in ("Obstacle", "obstacle", "Legacy", "legacy", 4):
         doc = _model_doc(**{"blocked.ground-infantry": ["Steep", ref, "Water", "Impassable"]})
         model = me.parse_model(doc, "manifest.model")
         assert model.blocked["ground-infantry"] == frozenset({0x2, 0x4, 0x20, 0x100})
         assert model.as_names()["blocked"]["ground-infantry"] == [
-            "Steep", "Legacy", "Water", "Impassable"]
+            "Steep", "Obstacle", "Water", "Impassable"]
 
 
-def test_legacy_stays_unauthorable_by_a_plan():
+def test_obstacle_stays_unauthorable_by_a_plan():
     # The amendment does NOT make 0x4 a plan code: resolve_code (and therefore
     # every kernel CLI paint/replace verb) still rejects it, so no plan can paint a
     # 0x4 band. Only resolve_model_code names it, and only for a manifest model.
     import eaw_formats.ted_passability as P
-    with pytest.raises(P.PlanError):
-        P.resolve_code("Legacy", "op.code")
-    with pytest.raises(P.PlanError):
-        P.resolve_code(4, "op.code")
-    assert P.resolve_model_code("Legacy", "model") == 0x4
-    assert P.resolve_model_code(4, "model") == 0x4
-    assert P.MODEL_CODE_NAMES == {**P.KNOWN_CODES, 0x4: "Legacy"}
+    for ref in ("Obstacle", "Legacy", 4):
+        with pytest.raises(P.PlanError):
+            P.resolve_code(ref, "op.code")
+        assert P.resolve_model_code(ref, "model") == 0x4
+    assert P.MODEL_CODE_NAMES == {**P.KNOWN_CODES, 0x4: "Obstacle"}
+    assert P.LEGACY_NAME == "Obstacle" and P.LEGACY_NAME_ALIAS == "Legacy"
 
 
 @pytest.mark.parametrize("doc, error_class, fragment", [
@@ -532,7 +533,7 @@ class _ManifestStub:
 
 
 # The current code model for the two ground locomotors: MODEL_V2 plus the 0x4
-# amendment (legacy 0x4 measured-BLOCKED for both, 2026-09-21). A /3 manifest
+# amendment (Obstacle 0x4 measured-BLOCKED for both, 2026-09-21). A /3 manifest
 # must be authored against THIS to avoid model-drift; MODEL_V2 is now stale for
 # both ground locomotors (its blocked sets lack 0x4).
 _CURRENT_GROUND = me._frozen_model(
@@ -549,7 +550,7 @@ def test_model_v2_now_drifts_for_both_ground_locomotors_on_a_v3_stub():
         me.check_model_drift(_ManifestStub("ted-passability-manifest/3", me.MODEL_V2))
     assert info.value.error_class == "model-drift"
     assert "ground-" in str(info.value) and "blocked" in str(info.value)
-    assert "Legacy" in str(info.value)
+    assert "Obstacle" in str(info.value)
     me.check_model_drift(_ManifestStub("ted-passability-manifest/2", me.MODEL_V2))
 
 
@@ -575,7 +576,7 @@ def test_check_model_drift_with_the_hover_locomotor():
     # verification criteria (2026-09-16): a /3 manifest may pin hover; a manifest
     # authored before the amendment (MODEL_V2, two locomotors) still passes
     # because drift is measured over the locomotors the manifest names.
-    with_hover = me.parse_model({
+    with_hover = me.parse_model({     # "Legacy": the accepted pre-2026-09-22 alias for 0x4
         "blocked": {"hover": ["Steep", "Legacy", "InfantryOnly", "Impassable"]},
         "passable": {"hover": ["Clear", "Water"]}}, "manifest.model")
     me.check_model_drift(_ManifestStub("ted-passability-manifest/3", with_hover))
@@ -587,13 +588,13 @@ def test_check_model_drift_with_the_hover_locomotor():
         me.check_model_drift(_ManifestStub("ted-passability-manifest/3", stale))
     assert info.value.error_class == "model-drift"
     assert "hover" in str(info.value) and "Water" in str(info.value)
-    # the rA hover model (no Legacy) drifts too since the 0x4 hover amendment
+    # the rA hover model (no Obstacle) drifts too since the 0x4 hover amendment
     pre_0x4 = me.parse_model({
         "blocked": {"hover": ["Steep", "InfantryOnly", "Impassable"]},
         "passable": {"hover": ["Clear", "Water"]}}, "manifest.model")
     with pytest.raises(EvidenceError) as info:
         me.check_model_drift(_ManifestStub("ted-passability-manifest/3", pre_0x4))
-    assert "hover" in str(info.value) and "Legacy" in str(info.value)
+    assert "hover" in str(info.value) and "Obstacle" in str(info.value)
 
 
 def test_check_model_drift_refuses_when_the_code_drops_a_locomotor(monkeypatch):
@@ -1466,7 +1467,7 @@ def test_movement_barrier_confound_by_walk_order(tmp_path):
     codes[13 * 30 + 14] = 0x80
     precheck, _f = _run_precheck(tmp_path / "d", "syn-barrier", map_a_codes=codes)
     assert precheck.corridor_pristine_codes == {"Clear": 69, "InfantryOnly": 1}
-    # ... but a legacy 0x4 vertex there was never measured passable and
+    # ... but an Obstacle 0x4 vertex there was never measured passable and
     # refuses, exactly as under r12.
     codes = [0x1] * 1200
     codes[2 * 30 + 2] = 0x2
@@ -3050,7 +3051,7 @@ def test_barrier_confounded_reads_the_measured_passable_set():
     # r13 rule 1c, the one PASS-easing change of the amendment: a pristine
     # InfantryOnly vertex beside the stop cannot have stopped an INFANTRY
     # squad (measured 2026-09-07), so the row PASSes and the histogram
-    # records it; the same world SKIPs for a vehicle, and a legacy 0x4 vertex
+    # records it; the same world SKIPs for a vehicle, and an Obstacle 0x4 vertex
     # (measured BLOCKED for both ground locomotors, 2026-09-21, so never in a
     # passable set) still confounds either locomotor: a natural 0x4 beside a
     # stop can explain the stop, exactly as natural Water can.

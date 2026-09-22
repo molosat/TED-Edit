@@ -923,14 +923,14 @@ MOVEMENT_MODEL_V2_DOC = {
                 "ground-vehicle": ["Steep", "Water", "InfantryOnly", "Impassable"]},
     "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
                  "ground-vehicle": ["Clear"]}}
-# The CURRENT ground model = the frozen /2 model plus the 0x4 amendment (legacy
-# 0x4 measured-BLOCKED for ground infantry and vehicles, 2026-09-21). A /3 or
+# The CURRENT ground model = the frozen /2 model plus the 0x4 amendment
+# (Obstacle 0x4 measured-BLOCKED for ground infantry and vehicles, 2026-09-21). A /3 or
 # /4 manifest must pin THIS to pass check_model_drift under --verify-only; it is
 # the default fixture model so a default fixture is a valid, non-drifting
 # manifest.
 MOVEMENT_MODEL_CURRENT_DOC = {
-    "blocked": {"ground-infantry": ["Steep", "Legacy", "Water", "Impassable"],
-                "ground-vehicle": ["Steep", "Legacy", "Water", "InfantryOnly", "Impassable"]},
+    "blocked": {"ground-infantry": ["Steep", "Obstacle", "Water", "Impassable"],
+                "ground-vehicle": ["Steep", "Obstacle", "Water", "InfantryOnly", "Impassable"]},
     "passable": {"ground-infantry": ["Clear", "InfantryOnly"],
                  "ground-vehicle": ["Clear"]}}
 _MOVEMENT_SCHEMAS = ("ted-passability-manifest/2", "ted-passability-manifest/3",

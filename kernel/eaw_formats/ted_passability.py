@@ -23,6 +23,7 @@ __all__ = [
     "PassabilityGrid", "storage_index", "transpose_index",
     "read_passability_grid", "write_passability_grid", "payload_bytes",
     "resolve_code", "resolve_model_code", "MODEL_CODE_NAMES", "LEGACY_NAME",
+    "LEGACY_NAME_ALIAS",
     "Operation", "PassabilityPlan", "validate_operation",
     "validate_plan", "load_plan", "OperationResult", "PassabilityResult",
     "apply_operations", "registry_gate", "PassabilityEditorSummary",
@@ -35,13 +36,19 @@ PASSABILITY_PATH = (("c", 0x01), ("c", 0x10A))
 KNOWN_CODES = {0x001: "Clear", 0x002: "Steep", 0x020: "Water",
                0x080: "InfantryOnly", 0x100: "Impassable"}
 LEGACY_CODE = 0x004
-LEGACY_NAME = "Legacy"
+# OBSERVED 2026-09-22: Petroglyph's name for 0x004 is "Obstacle" -- "EAW
+# Terrain Editor.exe" (x64, VERSIONINFO 1.6.1.8, linked 2024-10-21) registers
+# the whole CellPassabilityType name/value list in one function at VA
+# 0x14050EC40. "Legacy" was this repository's placeholder for the unknown name
+# and stays accepted as an alias (documents authored before 2026-09-22).
+LEGACY_NAME = "Obstacle"
+LEGACY_NAME_ALIAS = "Legacy"
 PRESERVED_CODES = frozenset(KNOWN_CODES) | {LEGACY_CODE}
-# Names for the movement MODEL only (a superset of KNOWN_CODES with the legacy
-# 0x4). The legacy code is measured-BLOCKED for ground infantry and ground
-# vehicles (probe + pristine control, 2026-09-21) so a manifest MODEL may name
-# it, but it is NOT a KNOWN_CODE: no plan may paint it and resolve_code still
-# rejects it (see resolve_model_code).
+# Names for the movement MODEL only (a superset of KNOWN_CODES with the
+# archive-only 0x4). That code is measured-BLOCKED for ground infantry and
+# ground vehicles (probe + pristine control, 2026-09-21) so a manifest MODEL
+# may name it, but it is NOT a KNOWN_CODE: no plan may paint it and
+# resolve_code still rejects it (see resolve_model_code).
 MODEL_CODE_NAMES = {**KNOWN_CODES, LEGACY_CODE: LEGACY_NAME}
 _CHUNK_LABEL = "passability chunk (c:1/c:10A)"
 
@@ -113,6 +120,7 @@ def write_passability_grid(
 
 _NAME_TO_CODE = {name.lower(): value for value, name in KNOWN_CODES.items()}
 _MODEL_NAME_TO_CODE = {name.lower(): value for value, name in MODEL_CODE_NAMES.items()}
+_MODEL_NAME_TO_CODE[LEGACY_NAME_ALIAS.lower()] = LEGACY_CODE   # pre-2026-09-22 spelling
 _ROOT_KEYS = frozenset({"operations"})
 _PAINT_KEYS = frozenset({"op", "region", "code"})
 _REPLACE_KEYS = frozenset({"op", "region", "code", "from"})
@@ -138,11 +146,12 @@ def resolve_code(value: object, where: str) -> int:
 
 
 def resolve_model_code(value: object, where: str) -> int:
-    """A movement-MODEL code reference: the five plan codes plus the legacy
-    0x4 ("Legacy" / 4), which is measured-blocked for the ground locomotors
-    but is NOT authorable -- resolve_code still rejects it, so no plan and no
-    the kernel CLI verb can paint 0x4. Used only for a manifest model's
-    blocked/passable lists (ted_movement_evidence.parse_model)."""
+    """A movement-MODEL code reference: the five plan codes plus the
+    archive-only 0x4 ("Obstacle", the legacy alias "Legacy", or 4), which is
+    measured-blocked for the ground locomotors but is NOT authorable --
+    resolve_code still rejects it, so no plan and no kernel CLI verb can paint
+    0x4. Used only for a manifest model's blocked/passable lists
+    (ted_movement_evidence.parse_model)."""
     if isinstance(value, bool):
         pass
     elif isinstance(value, int) and value in MODEL_CODE_NAMES:
@@ -151,7 +160,8 @@ def resolve_model_code(value: object, where: str) -> int:
         return _MODEL_NAME_TO_CODE[value.strip().lower()]
     raise _invalid(
         f"{where} must be one of Clear, Steep, Water, InfantryOnly, Impassable, "
-        "Legacy (case-insensitive) or its value (1, 2, 32, 128, 256, 4)")
+        "Obstacle (alias Legacy; case-insensitive) or its value "
+        "(1, 2, 32, 128, 256, 4)")
 
 
 @dataclass(frozen=True)

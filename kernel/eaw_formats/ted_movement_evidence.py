@@ -92,15 +92,16 @@ SUBJECT_CODES = frozenset({_WATER, _INFANTRY_ONLY, _IMPASSABLE})
 # authored band) and Steep (P-H5). Sets unchanged by rA.
 # The oracle never reads these two directly: a manifest carries its own
 # Model (MODEL_V2 for /2), and code_model() serves check_model_drift alone.
-# Legacy 0x4 amendment (probe + pristine control, 2026-09-21; recorded in
+# Obstacle 0x4 amendment (probe + pristine control, 2026-09-21; recorded in
 # skills/format reference/references/the recorded test results, the 0x4 row):
 # a full-corridor 0x4 band that globally severs the only route stopped a
 # Stormtrooper squad (two loads) and an AT-ST walker at its face, while both
 # crossed the same cells on the pristine map. So 0x4 is BLOCKED for the two
 # ground locomotors: it joins their blocked sets (the model r1-r12 treated it
 # as passable; the frozen MODEL_V2 still does). It is NOT authorable
-# (resolve_code rejects it; only resolve_model_code names it, as "Legacy", for
-# a manifest MODEL), so no plan can paint a 0x4 band and it is never a
+# (resolve_code rejects it; only resolve_model_code names it, as "Obstacle" --
+# the name OBSERVED 2026-09-22 in the editor binary, with "Legacy" kept as an
+# alias -- for a manifest MODEL), so no plan can paint a 0x4 band and it is never a
 # subject. Hover (probe + pristine control, later the same day): the bikes
 # ROUTED AROUND the same band twice through the Water gap at its end (Water is
 # hover-passable, so the band is not a global cut for hover) and ran straight
@@ -198,7 +199,8 @@ def _code_list(value: object, where: str) -> frozenset[int]:
     for i, ref in enumerate(value):
         try:
             # resolve_model_code (not resolve_code): a model list may name the
-            # legacy 0x4 ("Legacy"), measured-blocked but not plan-authorable.
+            # archive-only 0x4 ("Obstacle", alias "Legacy"), measured-blocked
+            # but not plan-authorable.
             codes.append(ted_passability.resolve_model_code(ref, f"{where}[{i}]"))
         except PlanError as exc:
             raise evidence_error("invalid-model", f"{where}[{i}]", str(exc)) from exc
