@@ -93,3 +93,22 @@ def parse_bytes(data: bytes) -> Node:
 
 def parse_string(text: str) -> Node:
     return parse_bytes(text.encode("utf-8"))
+
+
+def parse_bytes_lenient(data: bytes) -> tuple[Node, XmlParseError | None]:
+    """Strict parse first; on failure, fall back to the tolerant reader.
+
+    Returns (root, None) for well-formed XML and (root, strict_error) when only the
+    tolerant reader could build the tree, so callers can report the malformation
+    without dropping the file (shipped game XML includes such files and loads).
+    Raises the strict `XmlParseError` when the tolerant reader finds no element either.
+    """
+    try:
+        return parse_bytes(data), None
+    except XmlParseError as strict_error:
+        from eaw_formats import xml_tolerant  # local import: xml_tolerant imports this module
+        try:
+            root, _warnings = xml_tolerant.parse_bytes(data)
+        except XmlParseError:
+            raise strict_error
+        return root, strict_error
