@@ -775,11 +775,13 @@ for _name, _mini in (
 for _name, _mini, _hid, _note in (
     ("env.bloom_strength", 0x23, "writemap-h8",
      "isolated h-series Bloom Strength cycle -> single site m:23:0 "
-     "(editor-clamped to 1.0)"),
+     "(editor spin clamps [0, 1]; UI census 2026-09-22)"),
     ("env.bloom_size", 0x28, "writemap-h9",
-     "isolated h-series Bloom Size cycle -> single site m:28:0 (clamped [0,1])"),
+     "isolated h-series Bloom Size cycle -> single site m:28:0 (editor spin "
+     "clamps [0.1, 1] -- the minimum is 0.1, not 0; UI census 2026-09-22)"),
     ("env.weather_cutoff", 0x24, "writemap-h10",
-     "isolated h-series Cutoff cycle -> single site m:24:0 (clamped to 1.0)"),
+     "isolated h-series Cutoff cycle -> single site m:24:0 (editor spin "
+     "clamps [0, 1]; UI census 2026-09-22)"),
 ):
     _fixing = _fx("editor-control-cycle", _hid)
     REGISTRY[_name] = _field(
@@ -809,7 +811,7 @@ for _name, _mini, _hid, _note in (
 #   NOT wind_speed (corrected attribution: 0/172 corpus magnitude matches
 #   for wind_speed; the h-series 137deg/200deg vectors had magnitude 30 =
 #   speed2 while wind_speed was 2.0).
-#   wind_size (0x2D, Cloud Size; editor UI clamps below 100) dual-writes a
+#   wind_size (0x2D, Cloud Size; editor UI clamps to [100, 1000]) dual-writes a
 #   same-value mirror at tprops m:0xF (172/172 corpus lockstep).
 #   wind_speed (0x2C) is an isolated single-site write.
 _TPROPS_PATH = (("c", 0x1), ("c", 0x101), ("c", 0x0))
@@ -828,17 +830,20 @@ for _name, _mini, _hid, _dist, _conc in (
      (_WIND_VECTOR_CONCOMITANT,)),
     ("env.wind_speed", 0x2C, "writemap-i2",
      "229 records / 101 land maps; isolated i-series spin -> single site "
-     "(does NOT feed the tprops wind vector: 0/172 corpus magnitude matches)",
+     "(does NOT feed the tprops wind vector: 0/172 corpus magnitude "
+     "matches); editor spin clamps [0, 10] (UI census 2026-09-22)",
      ()),
     ("env.wind_size", 0x2D, "writemap-i3",
-     "229 records / 101 land maps; editor UI clamps below 100; isolated "
-     "i-series spin -> env mini + byte-identical tprops m:0xF mirror",
+     "229 records / 101 land maps; editor UI clamps to [100, 1000] -- a "
+     "below-range typed value clamps UP to 100 (UI census 2026-09-22); "
+     "isolated i-series spin -> env mini + byte-identical tprops m:0xF mirror",
      ({"path": _TPROPS_PATH, "mini_id": 0x0F, "encoding": "decoded",
        "ignore_target": True,
        "note": "same-value cloud-size mirror in terrain props (i-series "
                "byte-identical dual site; 172/172 corpus lockstep)"},)),
     ("env.wind_speed2", 0x2E, "writemap-i4",
-     "229 records / 101 land maps; the Cloud Speed spin; isolated i-series "
+     "229 records / 101 land maps; the Cloud Speed spin (editor spin "
+     "clamps [0, 100]; UI census 2026-09-22); isolated i-series "
      "spin -> env mini + tprops m:0x10 vector (magnitude source)",
      (_WIND_VECTOR_CONCOMITANT,)),
 ):
@@ -1047,8 +1052,9 @@ for _name, _placement, _anchor_depth, _rel, _codec, _codec_name, \
          0x1: "Clear", 0x2: "Steep", 0x20: "Water",
          0x80: "InfantryOnly", 0x100: "Impassable",
          0x4: "Obstacle (name OBSERVED 2026-09-22, editor-binary enum); "
-              "corpus-observed in EaW archives only, not offered by the "
-              "FoC editor combo"}},
+              "corpus-observed in EaW archives only, absent from the FoC "
+              "editor's paint palette (its AI-zone Connection Type combo "
+              "does list it)"}},
      (),
      {"fast_axis_mini": 1, "x_axis_storage": "slow",
       "y_axis_storage": "fast", "x_reversed": False, "y_reversed": True},
@@ -1304,7 +1310,8 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
     ("terrain.water_table_height", 0x15, f32, "f32", _FINITE, 4,
      "tail-drive-tc1", True,
      "106 land maps, 44 distinct; isolated panel edit -200 -> -123 "
-     "(tb4->tc1)"),
+     "(tb4->tc1); TWO editor clamps for one locus (UI census "
+     "2026-09-22): Height panel [-1000, 1000], Water panel [-200, 500]"),
     ("terrain.water_opacity", 0x17, f32, "f32", _FINITE, 4,
      "tail-drive-tc2", True, "sentinel 0.11 landed (tc1->tc2)"),
     ("terrain.water_reflection_distortion", 0x18, f32, "f32", _FINITE, 4,
