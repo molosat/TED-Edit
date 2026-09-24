@@ -60,12 +60,23 @@ def _getglobal(a: int, bx: int) -> int:
 
 
 def _gettable(a: int, b: int, c_is_const: bool, c_val: int) -> int:
-    c = c_val | (0x100 if c_is_const else 0)
+    # Lua 5.0 RK encoding (lcode.c luaK_exp2RK): constant k is stored as
+    # k + MAXSTACK (250); a value below MAXSTACK names a register. The 0x100
+    # bit test is Lua 5.1's BITRK and does not apply here.
+    c = c_val + 250 if c_is_const else c_val
     return lup.OP_GETTABLE | (c << 6) | (b << 15) | (a << 24)
 
 
 def _call(a: int) -> int:
     return lup.OP_CALL | (a << 24)
+
+
+def _abc(op: int, a: int, b: int = 0, c: int = 0) -> int:
+    return op | (c << 6) | (b << 15) | (a << 24)
+
+
+def _asbx(op: int, a: int, sbx: int) -> int:
+    return op | ((sbx + lup.MAXARG_SBX) << 6) | (a << 24)
 
 
 def _loadk(a: int, bx: int) -> int:
@@ -241,6 +252,197 @@ def test_call_sites_clears_tracking_on_intervening_write():
         constants=[("string", _str("Sleep")), ("number", (1.0, b"\0" * 8))],
         code=[_getglobal(0, 0), _loadk(0, 1), _call(0)],
         maxstack=1,
+    )
+    assert lup.call_sites(proto) == []
+
+
+def test_call_sites_gettable_constant_uses_lua50_rk_offset():
+    # Minimal fixture shaped like GalacticFreeStore's MoveUnit/On_Unit_Service:
+    #   R1 = Gbl["FreeStore"]; R1 = R1["Move_Object"]; CALL R1   (K9, K10)
+    #   R1 = Gbl["object_type"]; R1 = R1["Is_Hero"]; CALL R1     (K1, K3)
+    # Under the Lua 5.1 BITRK rule, C=260 (250+10) reads as K[4] and C=253
+    # (250+3) reads as register 253, so the first site came out as
+    # "FreeStore.Find_Custom_Target" and the second vanished.
+    names = ["dest_target", "object_type", "Get_Type", "Is_Hero", "Find_Custom_Target",
+             "TestValid", "Is_Transport", "Find_Ground_Unit_Target", "Find_Space_Unit_Target",
+             "FreeStore", "Move_Object"]
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str(n)) for n in names],
+        code=[_getglobal(1, 9), _gettable(1, 1, True, 10), _call(1),
+              _getglobal(1, 1), _gettable(1, 1, True, 3), _call(1)],
+        maxstack=2,
+    )
+    assert _gettable(1, 1, True, 10) >> 6 & 0x1FF == 260
+    assert [s["callee"] for s in lup.call_sites(proto)] == ["FreeStore.Move_Object", "object_type.Is_Hero"]
+    assert lup.instruction_invariant_violations(proto) == []
+
+
+def test_call_sites_gettable_register_key_is_not_a_field_name():
+    # R0 = Gbl["T"]; R1 = R0[R0]; CALL R1 -- a register key (C < MAXSTACK) is
+    # not a constant field name, so no call site is recorded.
+    proto = _leaf_proto("root", constants=[("string", _str("T"))],
+                         code=[_getglobal(0, 0), _gettable(1, 0, False, 0), _call(1)], maxstack=2)
+    assert lup.call_sites(proto) == []
+
+
+def test_instruction_invariant_violations_flags_rk_operand_in_gap_or_past_constants():
+    # maxstack=2, one constant: C=5 is neither a register (< 2) nor a
+    # constant (>= 250); C=251 is constant index 1, past the table.
+    proto = _leaf_proto("root", constants=[("string", _str("T"))],
+                         code=[_getglobal(0, 0), _gettable(1, 0, False, 5), _gettable(1, 0, True, 1)],
+                         maxstack=2)
+    violations = lup.instruction_invariant_violations(proto)
+    assert len(violations) == 2
+    assert "RK C=5" in violations[0] and "RK C=251" in violations[1]
+
+
+def test_call_sites_call_result_register_is_not_the_callee_name():
+    # Find_Hint(x).Get_Position():
+    #   R0 = Gbl["Find_Hint"]; R1 = K1; CALL R0 B=2 C=2 (R0 := result)
+    #   R0 = R0["Get_Position"]; CALL R0
+    # R0 holds Find_Hint's *result* after the first CALL, so the second call
+    # is not "Find_Hint.Get_Position".
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str("Find_Hint")), ("string", _str("x")), ("string", _str("Get_Position"))],
+        code=[_getglobal(0, 0), _loadk(1, 1), _abc(lup.OP_CALL, 0, 2, 2),
+              _gettable(0, 0, True, 2), _call(0)],
+        maxstack=2,
+    )
+    assert [s["callee"] for s in lup.call_sites(proto)] == ["Find_Hint"]
+
+
+def test_call_sites_call_clears_every_register_from_a_up():
+    # R3 = Gbl["player"]; R0 = Gbl["pairs"]; R1 = Gbl["t"]; CALL R0 B=2 C=5
+    # (R0..R3 := results); R4 = R3["Is_Category"]; CALL R4
+    # -- R3 is `pairs`' fourth result, not the stale global "player".
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str(n)) for n in ("player", "pairs", "t", "Is_Category")],
+        code=[_getglobal(3, 0), _getglobal(0, 1), _getglobal(1, 2), _abc(lup.OP_CALL, 0, 2, 5),
+              _gettable(4, 3, True, 3), _call(4)],
+        maxstack=5,
+    )
+    assert [s["callee"] for s in lup.call_sites(proto)] == ["pairs"]
+
+
+def test_call_sites_tforprep_clears_loop_variable_registers():
+    # `for k, v in t do v.Move_To() end` laid out as Lua 5.0's forbody emits it,
+    # with R3 left holding a stale global from earlier code:
+    #   0 GETGLOBAL R3 "player"   1 GETGLOBAL R0 "t"
+    #   2 TFORPREP  R0 -> 5       (jumps forward to TFORLOOP)
+    #   3 GETTABLE  R4 R3 "Move_To"   4 CALL R4      (loop body)
+    #   5 TFORLOOP  R0 C=1        (fills k, v = R2, R3; exits past the JMP)
+    #   6 JMP       -> 3          7 RETURN
+    # The body only ever runs after TFORLOOP has written R3, so R3 is `v`.
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str(n)) for n in ("player", "t", "Move_To")],
+        code=[_getglobal(3, 0), _getglobal(0, 1), _asbx(lup.OP_TFORPREP, 0, 2),
+              _gettable(4, 3, True, 2), _abc(lup.OP_CALL, 4, 1, 1),
+              _abc(lup.OP_TFORLOOP, 0, 0, 1), _asbx(lup.OP_JMP, 0, -4), _abc(lup.OP_RETURN, 0, 1)],
+        maxstack=5,
+    )
+    assert lup.call_sites(proto) == []
+    assert lup.instruction_invariant_violations(proto) == []
+
+
+def test_call_sites_test_fall_through_reads_the_target_register():
+    # `local f = FreeStore; local cond = Condition; f = cond and f.Move_Object()`
+    # as Lua 5.0 emits it (TEST's A is f's register, patched in by exp2reg):
+    #   0 GETGLOBAL R0 "FreeStore"   1 GETGLOBAL R1 "Condition"
+    #   2 TEST R0 R1 C=0   3 JMP -> 7   (cond false: R0 := cond, jump)
+    #   4 GETTABLE R2 R0 "Move_Object"   5 CALL R2   6 MOVE R0 R2   7 RETURN
+    # The fall-through path reads R0 (still FreeStore) before refilling it.
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str(n)) for n in ("FreeStore", "Condition", "Move_Object")],
+        code=[_getglobal(0, 0), _getglobal(1, 1), _abc(lup.OP_TEST, 0, 1, 0), _asbx(lup.OP_JMP, 0, 3),
+              _gettable(2, 0, True, 2), _abc(lup.OP_CALL, 2, 1, 2), _abc(lup.OP_MOVE, 0, 2),
+              _abc(lup.OP_RETURN, 0, 1)],
+        maxstack=3,
+    )
+    assert [s["callee"] for s in lup.call_sites(proto)] == ["FreeStore.Move_Object"]
+
+
+def test_call_sites_test_on_its_own_register_keeps_the_name():
+    # `local t = FreeStore; if t then t.Move_Object() end`, t in R0:
+    #   0 GETGLOBAL R0 "FreeStore"   1 TEST R0 R0 C=0   2 JMP -> 5
+    #   3 GETTABLE R1 R0 "Move_Object"   4 CALL R1   5 RETURN
+    # TEST R0 R0 leaves R0 unchanged on both paths, so R0 is still FreeStore.
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str("FreeStore")), ("string", _str("Move_Object"))],
+        code=[_getglobal(0, 0), _abc(lup.OP_TEST, 0, 0, 0), _asbx(lup.OP_JMP, 0, 2),
+              _gettable(1, 0, True, 1), _abc(lup.OP_CALL, 1, 1, 1), _abc(lup.OP_RETURN, 0, 1)],
+        maxstack=2,
+    )
+    assert [s["callee"] for s in lup.call_sites(proto)] == ["FreeStore.Move_Object"]
+
+
+def test_call_sites_forloop_clears_its_three_control_registers():
+    # 0 GETGLOBAL R2 "Sleep"   1 FORLOOP R0 -> 2 (sBx 0)   2 CALL R2   3 RETURN
+    # FORLOOP may coerce the step in R(A+2) = R2 in place, so R2 is no longer
+    # the global it was loaded with.
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str("Sleep"))],
+        code=[_getglobal(2, 0), _asbx(lup.OP_FORLOOP, 0, 0), _abc(lup.OP_CALL, 2, 1, 1),
+              _abc(lup.OP_RETURN, 0, 1)],
+        maxstack=3,
+    )
+    assert lup.call_sites(proto) == []
+
+
+def test_instruction_invariant_violations_flags_missing_or_bad_upvalue_descriptors():
+    # A child with 2 upvalues needs 2 MOVE/GETUPVAL descriptor words after
+    # its CLOSURE (ldebug.c checks the same): one short, one of the wrong kind.
+    child = _leaf_proto("child")
+    child.nups = 2
+    short = _leaf_proto("root", code=[_closure(0, 0), _abc(lup.OP_MOVE, 0, 0)], protos=[child], maxstack=1)
+    violations = lup.instruction_invariant_violations(short)
+    assert len(violations) == 1 and "upvalue descriptor" in violations[0]
+    wrong = _leaf_proto("root", code=[_closure(0, 0), _abc(lup.OP_MOVE, 0, 0), _loadk(0, 0)],
+                        constants=[("string", _str("k"))], protos=[child], maxstack=1)
+    violations = lup.instruction_invariant_violations(wrong)
+    assert len(violations) == 1 and "upvalue descriptor" in violations[0]
+    ok = _leaf_proto("root", code=[_closure(0, 0), _abc(lup.OP_MOVE, 0, 0), _abc(lup.OP_GETUPVAL, 0, 0)],
+                     protos=[child], maxstack=1)
+    assert lup.instruction_invariant_violations(ok) == []
+
+
+def test_call_sites_skips_closure_upvalue_descriptors():
+    # `Sleep(function() return up end)` where `up` is the caller's local R2:
+    #   0 GETGLOBAL R0 "Sleep"   1 CLOSURE R1 proto0 (1 upvalue)
+    #   2 MOVE 0 R2   (upvalue descriptor, not an instruction: A is always 0)
+    #   3 CALL R0 B=2 C=1
+    # The VM skips the descriptor, so R0 still holds Sleep.
+    child = _leaf_proto("child")
+    child.nups = 1
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str("Sleep"))],
+        code=[_getglobal(0, 0), _closure(1, 0), _abc(lup.OP_MOVE, 0, 2), _abc(lup.OP_CALL, 0, 2, 1)],
+        maxstack=3,
+        protos=[child],
+    )
+    assert [s["callee"] for s in lup.call_sites(proto)] == ["Sleep"]
+
+
+@pytest.mark.parametrize("op, a, b, clobbered", [
+    ("OP_SELF", 0, 5, 1),     # SELF writes R(A) and R(A+1)
+    ("OP_LOADNIL", 0, 2, 1),  # LOADNIL writes R(A)..R(B)
+    ("OP_CLOSURE", 1, 0, 1),  # CLOSURE writes R(A)
+])
+def test_call_sites_clears_every_register_an_instruction_writes(op, a, b, clobbered):
+    # R1 = Gbl["Sleep"]; <op writing R1>; CALL R1 -> no call site.
+    proto = _leaf_proto(
+        "root",
+        constants=[("string", _str("Sleep"))],
+        code=[_getglobal(clobbered, 0), _abc(getattr(lup, op), a, b), _call(clobbered)],
+        maxstack=6,
+        protos=[_leaf_proto("child")],
     )
     assert lup.call_sites(proto) == []
 

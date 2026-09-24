@@ -67,11 +67,18 @@ checks for.
                              needed by call_sites, provided as a module
                              constant for completeness)
 Field widths (8/9/9 for A/B/C) are unchanged from the 5.1 layout; only the
-bit positions differ. RK operands (used by GETTABLE/SETTABLE/ADD/etc.):
-the raw 9-bit C or B field `x`; `is_const = bool(x & 0x100)`,
-`const_index = x & 0xFF` (a bit test against 0x100, not a >=250 threshold as
-in later Lua versions) -- this rule only depends on the already-extracted
-9-bit field value, so it is unaffected by the 5.0-vs-5.1 position difference.
+bit positions differ. RK operands (GETTABLE C; SETTABLE B and C; SELF C;
+ADD/SUB/MUL/DIV/POW B and C; EQ/LT/LE B and C): the raw 9-bit field `x` names
+register `x` when `x < MAXSTACK` and constant `x - MAXSTACK` otherwise, with
+Lua 5.0's `MAXSTACK = 250` (llimits.h; lvm.c's `RKB`/`RKC`, lcode.c's
+`luaK_exp2RK`). This is *not* Lua 5.1's `BITRK` rule (`x & 0x100` marks a
+constant, index `x & 0xFF`): reading 5.0 operands with the 5.1 rule treats
+constants 0-5 (x = 250..255) as registers and shifts every other constant
+index down by 6, so a dotted callee gets the field name six constants too
+early. Measured over 454 distinct bytecode scripts (retail FoC, base EaW and a
+2018 FoC test build): under the 5.0 rule, all 20,718 RK operands are either a
+register below the proto's maxstack or a constant within its constant table;
+the 5.1 rule would put 3,638 of them in registers at or above maxstack.
 
 Opcode table (numeric values only; full semantics are not implemented beyond
 what `call_sites` needs):
@@ -98,6 +105,7 @@ analysis):
   - GETGLOBAL (op 5): `R(A) = Gbl[Kst(Bx)]` -- if the constant at Bx is a
     string, track `A -> that name`.
   - GETTABLE (op 6): `R(A) = R(B)[RK(C)]` -- if RK(C) is a constant string
+    (C >= RK_CONST_BASE, constant index C - RK_CONST_BASE; see above)
     and R(B) is currently tracked, track `A -> "<tracked>.<field>"`;
     otherwise A's tracking (if any) is cleared.
   - CALL (op 25): `R(A)(...)` -- if A is tracked at this point, record
@@ -106,15 +114,37 @@ analysis):
     `producing_op` is `"GETGLOBAL"` or `"GETTABLE"` (whichever instruction
     last set A's tracking) and `base_origin` is the op that produced the
     *base* register of a dotted (GETTABLE) callee (`None` for a plain
-    GETGLOBAL callee). CALL does not itself clear or set any register's
-    tracking (its result registers are left alone by this simplified model).
-  - Any other instruction whose opcode is in
-    {0,1,2,3,4,5,6,10,11,12,13,14,15,16,17,18,19} is treated as writing
-    register A, which clears any prior tracking for that register (this
-    over-approximates for opcodes like ADD/SUB/etc. that don't produce
-    global-ish values, but "clear the tracking" is the same conservative
-    action needed either way). SETGLOBAL/SETTABLE/SETUPVAL/CALL/
-    TAILCALL/RETURN do not clear any register's tracking under this model.
+    GETGLOBAL callee). After recording, CALL clears the tracking of every
+    register from A up: its results overwrite R(A).., and the argument slots
+    above them are dead temporaries. So in `Find_Hint(x).Get_Position()` the
+    second callee is untracked (it is a method looked up on a call result),
+    not "Find_Hint.Get_Position".
+  - Every other instruction clears the tracking of each register it writes
+    (Lua 5.0 lvm.c): R(A) for MOVE, LOADK, LOADBOOL, GETUPVAL, NEWTABLE,
+    ADD..CONCAT and CLOSURE; R(A)..R(B) for LOADNIL; R(A) and R(A+1) for SELF;
+    R(A)..R(A+2) for FORLOOP (it coerces the limit and step in place); R(A+2)
+    up for TFORLOOP; and R(A) up for TFORPREP. TFORPREP jumps forward to
+    TFORLOOP, which fills the generic-for loop variables before the body runs,
+    so the linear scan must clear them at TFORPREP, before it reaches the
+    body. TEST copies R(B) into R(A) on its jump path only, so it writes
+    nothing on the fall-through path the linear scan follows: with A == B (a
+    plain `if t then`) R(A) is unchanged on both paths, and with A != B (an
+    and/or value) the fall-through path may still read R(A) -- `f = cond and
+    f.Move_Object()` looks up f's register before filling it -- so the scan
+    keeps R(A)'s tracking at TEST. At TEST's jump target R(A) holds R(B)'s
+    value, which this linear model does not merge in (the no-control-flow
+    limitation above): after `f = cond or f`, whose fall-through path leaves
+    R(A) alone, the scan still names R(A) as f. Clearing is the conservative
+    action even where the written value is not global-ish (ADD etc.).
+    SETGLOBAL, SETTABLE, SETUPVAL, JMP, EQ, LT, LE, TEST, TAILCALL, RETURN,
+    SETLIST, SETLISTO and CLOSE write no register on the path this model
+    follows.
+  - CLOSURE is followed by one upvalue descriptor per upvalue of the new
+    function (a MOVE or GETUPVAL whose A is always 0, lparser.c pushclosure);
+    the VM skips them (lvm.c OP_CLOSURE), so call_sites skips them too rather
+    than reading them as writes to R0. instruction_invariant_violations checks
+    that the descriptors are present and are MOVE or GETUPVAL, as ldebug.c's
+    checker does.
   - Recurses into nested protos independently (each proto has its own
     register file in real Lua; this module never conflates a parent's
     tracked registers with a child's).
@@ -132,16 +162,26 @@ import struct
 from dataclasses import dataclass, field
 
 # --- opcode numbers actually referenced by this module -------------------
+OP_MOVE = 0
 OP_LOADK = 1
+OP_LOADNIL = 3
+OP_GETUPVAL = 4
 OP_GETGLOBAL = 5
 OP_GETTABLE = 6
 OP_SETGLOBAL = 7
+OP_SELF = 11
+OP_JMP = 20
+OP_TEST = 24
 OP_CALL = 25
+OP_RETURN = 27
+OP_FORLOOP = 28
+OP_TFORLOOP = 29
+OP_TFORPREP = 30
 OP_CLOSURE = 34
 
-# Opcodes whose instruction writes register A (used by call_sites' simple
+# Opcodes whose only register write is R(A) (used by call_sites' simple
 # per-register tracking model; see module docstring).
-_WRITES_A = frozenset({0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19})
+_WRITES_A = frozenset({0, 1, 2, 4, 10, 12, 13, 14, 15, 16, 17, 18, 19})
 
 TNIL = 0
 TBOOLEAN = 1
@@ -150,6 +190,12 @@ TSTRING = 4
 
 HEADER_SIZE = 22
 MAXARG_SBX = (2**18 - 1) >> 1  # 131071
+# Lua 5.0 MAXSTACK: an RK operand x >= this names constant x - RK_CONST_BASE,
+# otherwise register x (see the module docstring).
+RK_CONST_BASE = 250
+# Lua 5.0 opcodes with RK operands, and which of their B/C fields are RK.
+_RK_FIELDS = {6: "C", 9: "BC", 11: "C", 12: "BC", 13: "BC", 14: "BC", 15: "BC", 16: "BC",
+              21: "BC", 22: "BC", 23: "BC"}
 _U32_MASK = (1 << 32) - 1
 
 
@@ -599,6 +645,11 @@ def _instr_fields(i: int) -> tuple[int, int, int, int, int]:
     return op, a, b, c, bx
 
 
+def _clear_from(tracked: dict, first: int) -> None:
+    for r in [r for r in tracked if r >= first]:
+        del tracked[r]
+
+
 def call_sites(proto: Proto) -> list[dict]:
     """Decode GETGLOBAL/GETTABLE/CALL patterns into a linear, per-register
     tracked-name walk. See the module docstring for the exact rules and
@@ -627,7 +678,11 @@ def call_sites(proto: Proto) -> list[dict]:
         function_index = next_index[0]
         next_index[0] += 1
         tracked: dict[int, tuple[str, str, str | None]] = {}
+        skip = 0
         for pc, instr in enumerate(p.code):
+            if skip:
+                skip -= 1  # a CLOSURE's upvalue descriptor, not an instruction
+                continue
             op, a, b, c, bx = _instr_fields(instr)
             if op == OP_GETGLOBAL:
                 name = None
@@ -640,10 +695,9 @@ def call_sites(proto: Proto) -> list[dict]:
                 else:
                     tracked.pop(a, None)
             elif op == OP_GETTABLE:
-                is_const = bool(c & 0x100)
-                k_idx = c & 0xFF
+                k_idx = c - RK_CONST_BASE
                 field_name = None
-                if is_const and 0 <= k_idx < len(p.constants):
+                if 0 <= k_idx < len(p.constants):
                     t, v = p.constants[k_idx]
                     if t == "string":
                         field_name = v.text
@@ -657,10 +711,28 @@ def call_sites(proto: Proto) -> list[dict]:
                     name, op_name, base_origin = tracked[a]
                     out.append({"callee": name, "pc": pc, "function_index": function_index,
                                 "op": op_name, "base_origin": base_origin})
+                _clear_from(tracked, a)
+            elif op == OP_TFORPREP:
+                _clear_from(tracked, a)
+            elif op == OP_TFORLOOP:
+                _clear_from(tracked, a + 2)
+            elif op == OP_LOADNIL:
+                for r in range(a, b + 1):
+                    tracked.pop(r, None)
+            elif op == OP_SELF:
+                tracked.pop(a, None)
+                tracked.pop(a + 1, None)
+            elif op == OP_FORLOOP:
+                for r in range(a, a + 3):
+                    tracked.pop(r, None)
+            elif op == OP_CLOSURE:
+                tracked.pop(a, None)
+                if 0 <= bx < len(p.protos):
+                    skip = p.protos[bx].nups
             elif op in _WRITES_A:
                 tracked.pop(a, None)
-            # else: SETGLOBAL/SETTABLE/SETUPVAL/TAILCALL/RETURN etc. leave
-            # tracking untouched per the model above.
+            # else: SETGLOBAL/SETTABLE/SETUPVAL/TAILCALL/RETURN etc. write no
+            # tracked register per the model above.
         for child in p.protos:
             _walk(child)
 
@@ -671,11 +743,15 @@ def call_sites(proto: Proto) -> list[dict]:
 def instruction_invariant_violations(proto: Proto, _path: str = "") -> list[str]:
     """Sanity-check the decoded instruction stream against the proto's own
     tables, recursively: every LOADK/GETGLOBAL/SETGLOBAL `Bx` must index
-    `proto.constants`, every CLOSURE `Bx` must index `proto.protos`, and
-    every instruction's `A` must be `< proto.maxstack`. Returns a list of
-    human-readable violation descriptions (empty if none). This is the
-    single check that catches a Lua 5.1-vs-5.0 operand-position mixup (under
-    the wrong positions, most Bx/A values fall outside these bounds); call it
+    `proto.constants`, every CLOSURE `Bx` must index `proto.protos`, every
+    instruction's `A` must be `< proto.maxstack`, every RK operand must be
+    a register `< proto.maxstack` or a constant (`>= RK_CONST_BASE`) that
+    indexes `proto.constants`, and every CLOSURE must be followed by its
+    child's `nups` upvalue descriptors, each a MOVE or GETUPVAL. Returns a list of human-readable violation
+    descriptions (empty if none). This catches both Lua 5.1-vs-5.0 mixups:
+    under the 5.1 operand positions most Bx/A values fall outside these
+    bounds, and a 5.1-style RK decode shows up as an operand in the gap
+    between maxstack and RK_CONST_BASE; call it
     after parsing untrusted data so a decoder regression fails loudly instead
     of silently producing wrong call sites."""
     violations: list[str] = []
@@ -688,6 +764,22 @@ def instruction_invariant_violations(proto: Proto, _path: str = "") -> list[str]
             violations.append(f"{label} pc={pc}: op={op} Bx={bx} >= len(constants)={len(proto.constants)}")
         if op == OP_CLOSURE and bx >= len(proto.protos):
             violations.append(f"{label} pc={pc}: op=CLOSURE Bx={bx} >= len(protos)={len(proto.protos)}")
+        elif op == OP_CLOSURE:
+            nups = proto.protos[bx].nups
+            descriptors = proto.code[pc + 1:pc + 1 + nups]
+            if len(descriptors) < nups or any(d & 0x3F not in (OP_MOVE, OP_GETUPVAL) for d in descriptors):
+                violations.append(f"{label} pc={pc}: op=CLOSURE needs {nups} upvalue descriptor(s) "
+                                  f"(MOVE/GETUPVAL) after it")
+        for fld in _RK_FIELDS.get(op, ""):
+            x = b if fld == "B" else c
+            if x < proto.maxstack:
+                continue
+            if x < RK_CONST_BASE:
+                violations.append(f"{label} pc={pc}: op={op} RK {fld}={x} is neither a register "
+                                  f"(maxstack={proto.maxstack}) nor a constant (>= {RK_CONST_BASE})")
+            elif x - RK_CONST_BASE >= len(proto.constants):
+                violations.append(f"{label} pc={pc}: op={op} RK {fld}={x} -> constant "
+                                  f"{x - RK_CONST_BASE} >= len(constants)={len(proto.constants)}")
     for i, child in enumerate(proto.protos):
         violations.extend(instruction_invariant_violations(child, f"{label}/protos[{i}]"))
     return violations
