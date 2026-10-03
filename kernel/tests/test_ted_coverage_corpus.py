@@ -29,13 +29,15 @@ def _opaque(data_dir, extension=".TED"):
 
 
 def test_foc_corpus_units_are_decoded(foc_data):
-    _, left = _opaque(foc_data)
+    found, left = _opaque(foc_data)
+    assert found, "no .TED files found in the scanned map archives"
     print(f"FoC opaque units: {sum(left.values())} in {len(left)} kind(s): {left.most_common(15)}")
     assert not left
 
 
 def test_eaw_corpus_units_are_decoded(eaw_data):
-    _, left = _opaque(eaw_data)
+    found, left = _opaque(eaw_data)
+    assert found, "no .TED files found in the scanned map archives"
     print(f"EaW opaque units: {sum(left.values())} in {len(left)} kind(s): {left.most_common(15)}")
     assert not left
 

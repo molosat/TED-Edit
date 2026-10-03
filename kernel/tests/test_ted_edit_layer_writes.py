@@ -244,6 +244,17 @@ def test_layer_color_latin1_companion_refused_before_file_write(tmp_path):
     assert list(tmp_path.iterdir()) == [path]
 
 
+def test_layer_color_unset_is_refused_before_file_write(tmp_path):
+    before = _layer_map(_all_minis_layer())
+    path = tmp_path / "layer.ted"
+    path.write_bytes(before)
+    with pytest.raises(ConstraintViolation, match="unset value"):
+        apply_file(path, [SetField("terrain.layer_color", {"slot": 0}, None)],
+                   kind="land", backup=True)
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_shipped_latin1_color_decodes_and_reencodes_through_owning_row():
     payload = bytes.fromhex("f6 3f b1 3e d0 f3 ce bd 00")
     data = _layer_map(_layer(mini(12, payload) + mini(19, b"XN.TGA\x00")))

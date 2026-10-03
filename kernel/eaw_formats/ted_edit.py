@@ -417,6 +417,11 @@ def _apply_value_transform(spec, value):
     if spec is None:
         return value
     if isinstance(spec, (tuple, list)) and spec and spec[0] == "append_suffix":
+        # No evidence says what the companion holds when its primary is unset,
+        # so an unset primary is refused rather than deriving a name from None.
+        if value is None:
+            raise ConstraintViolation(
+                "cannot derive a suffixed companion from an unset value")
         return str(value) + spec[1]
     raise FieldReadOnly(f"unknown concomitant value_transform: {spec!r}")
 
