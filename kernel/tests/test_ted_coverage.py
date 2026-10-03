@@ -459,10 +459,79 @@ def test_legacy_view_and_bounds_cells_decode_typed_values(mid, codec_name, value
 
 
 @pytest.mark.parametrize("mid", [4, 6])
-def test_ledger_owned_bounds_reject_legacy_view_scalars_without_an_override(mid):
-    payload = ted_fields.CODECS["f32"].encode(35.0)
-    assert ted_coverage.opaque_units(_unit_file((1, 259), mid, payload)) == [f"mini-payload 1/259 mini {mid}"]
+@pytest.mark.parametrize("value", [
+    {"form": "scalar", "value": 35.0}, (-100.0, -200.0, -5000.0),
+])
+def test_ledger_owned_bounds_decode_shipped_forms_without_an_override(mid, value):
+    name = "map.space_outer_min" if mid == 4 else "map.playable_max"
+    spec = ted_fields.REGISTRY[name]
+    assert spec.codec_name == "vec3_or_scalar_f32"
+    payload = spec.codec.encode(value)
+    assert spec.codec.decode(payload) == value
+    assert spec.codec.encode(spec.codec.decode(payload)) == payload
+    assert ted_coverage.opaque_units(_unit_file((1, 259), mid, payload)) == []
     assert ((("c", 1), ("c", 259)), mid) not in ted_coverage.DECODERS
+
+
+@pytest.mark.parametrize("name,path,mid", [
+    ("terrain.layer_color", (1, 257, 2, 3), 12),
+    ("terrain.layer_normal", (1, 257, 2, 3), 19),
+    ("env.skydome_primary", (1, 256, 4, 6), 25),
+    ("terrain.water_bump_low", (1, 257, 0), 30),
+])
+@pytest.mark.parametrize("value", [None, "DAY_BLUE_SKY"])
+def test_ledger_owned_names_decode_set_and_unset_shipped_forms(name, path, mid, value):
+    spec = ted_fields.REGISTRY[name]
+    payload = spec.codec.encode(value)
+    if value is None:
+        assert payload == b"\x00"
+        assert spec.codec.is_unset(payload)
+        # The field read contract handles unset before decode().
+        with pytest.raises(ted_fields.CodecInvalid):
+            spec.codec.decode(payload)
+        decoded = None
+    else:
+        assert not spec.codec.is_unset(payload)
+        decoded = spec.codec.decode(payload)
+        assert decoded == value
+    assert spec.codec.encode(decoded) == payload
+    assert ted_coverage.opaque_units(_unit_file(path, mid, payload)) == []
+    assert (tuple(("c", cid) for cid in path), mid) not in ted_coverage.DECODERS
+
+
+def test_layer_color_decodes_aetenii_non_ascii_terminated_name():
+    codec = ted_fields.REGISTRY["terrain.layer_color"].codec
+    value = "\xf6?\xb1>\xd0\xf3\xce\xbd"
+    payload = codec.encode(value)
+    assert payload == bytes.fromhex("f6 3f b1 3e d0 f3 ce bd 00")
+    assert codec.decode(payload) == value
+    assert codec.encode(codec.decode(payload)) == payload
+    assert ted_coverage.opaque_units(_unit_file((1, 257, 2, 3), 12, payload)) == []
+
+
+@pytest.mark.parametrize("name,mid,constant", [
+    ("env.const_0x1b", 27, 1.0), ("env.const_0x1c", 28, 1.0),
+    ("env.unknown_0x21", 33, 0.0),
+])
+def test_environment_surveyed_scalars_decode_named_f32_fields(name, mid, constant):
+    path = (1, 256, 4, 6)
+    spec = ted_fields.REGISTRY[name]
+    codec = spec.codec
+    assert codec is ted_fields.f32
+    assert spec.access == "unexposed"
+    assert f"grammar:| {name} | 711 |" in spec.evidence
+    assert (tuple(("c", cid) for cid in path), mid) not in ted_coverage.DECODERS
+    payload = codec.encode(constant)
+    assert codec.decode(payload) == constant
+    assert codec.encode(codec.decode(payload)) == payload
+    assert ted_coverage.opaque_units(_unit_file(path, mid, payload)) == []
+
+
+@pytest.mark.parametrize("mid", [4, 6])
+def test_bounds_invalid_width_remains_opaque(mid):
+    payload = struct.pack("<2f", 35.0, 40.0)
+    assert ted_coverage.opaque_units(_unit_file((1, 259), mid, payload)) == [
+        f"mini-payload 1/259 mini {mid}"]
 
 
 def test_legacy_object_pointer_table_decodes_repeated_pointers():

@@ -104,6 +104,25 @@ class _Vec3Rgb255(_Vec3F32):
         return b"".join(_f32_to(v) for v in channels)
 
 
+class _Vec3OrScalarF32(_Vec3F32):
+    """Keep existing vec3 tuples; tag the shipped four-byte scalar variant.
+
+    The scalar's meaning is unverified; it is never expanded into a vector.
+    """
+
+    def decode(self, payload: bytes) -> tuple[float, float, float] | dict:
+        if len(payload) == 4:
+            return {"form": "scalar", "value": _f32_from(payload)}
+        return super().decode(payload)
+
+    def encode(self, value: object) -> bytes:
+        if isinstance(value, dict):
+            if set(value) != {"form", "value"} or value["form"] != "scalar":
+                raise CodecInvalid(f"invalid scalar form: {value!r}")
+            return _f32_to(value["value"])
+        return super().encode(value)
+
+
 class _U32Enum:
     def __init__(self, table: dict[int, str]) -> None:
         self.table = dict(table)
@@ -196,6 +215,29 @@ class _AsciizOrUnset(_Asciiz):
     unset_sentinel = b"\x00"
 
 
+class _AsciizLatin1OrUnset(_AsciizOrUnset):
+    """NUL-framed names, with lossless latin-1 text for non-ASCII bytes.
+
+    Only the layer-color row has shipped evidence for this broader text
+    domain. The single NUL remains unset through the two-phase contract.
+    """
+
+    def decode(self, payload: bytes) -> str:
+        if len(payload) < 2 or payload[-1] != 0 or b"\x00" in payload[:-1]:
+            raise CodecInvalid("asciiz framing violation", payload)
+        return payload[:-1].decode("latin-1")
+
+    def encode(self, value: object) -> bytes:
+        if value is None:
+            return self.unset_sentinel
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise CodecInvalid(f"name needs a non-empty NUL-free str: {value!r}")
+        try:
+            return value.encode("latin-1") + b"\x00"
+        except UnicodeEncodeError:
+            raise CodecInvalid(f"name needs latin-1 text: {value!r}") from None
+
+
 class _Utf16z:
     """Framing per the P3 survey (engine-notes 2026-08-26): UTF-16LE code
     units, single trailing 0x0000 terminator, no interior NULs."""
@@ -241,11 +283,13 @@ f32 = _F32()
 f32_degrees = _F32Degrees()
 f32_radians = _F32Radians()
 vec3_f32 = _Vec3F32()
+vec3_or_scalar_f32 = _Vec3OrScalarF32()
 vec3_rgb255 = _Vec3Rgb255()
 u8 = _U8()
 u32 = _U32()
 asciiz = _Asciiz()
 asciiz_or_unset = _AsciizOrUnset()
+asciiz_latin1_or_unset = _AsciizLatin1OrUnset()
 utf16z = _Utf16z()
 raw = _Raw()
 
@@ -309,7 +353,9 @@ def u32_enum(table: dict[int, str]) -> _U32Enum:
 CODECS = {
     "f32": f32, "f32_degrees": f32_degrees, "f32_radians": f32_radians,
     "vec3_f32": vec3_f32, "vec3_rgb255": vec3_rgb255, "u32_enum": u32_enum,
+    "vec3_or_scalar_f32": vec3_or_scalar_f32,
     "u8": u8, "u32": u32, "asciiz": asciiz, "asciiz_or_unset": asciiz_or_unset,
+    "asciiz_latin1_or_unset": asciiz_latin1_or_unset,
     "utf16z": utf16z, "raw": raw,
 }
 
@@ -734,12 +780,13 @@ REGISTRY["env.name"] = _field(
 _fixing = _fx("campaign-attempt", "E04-attempt-003")
 REGISTRY["env.skydome_primary"] = _field(
     "env.skydome_primary", (_env_placement(_fixing, True),), 0x19,
-    asciiz, "asciiz", _ASCII, (2, 255), (),
+    asciiz_or_unset, "asciiz_or_unset", _ASCII_OR_UNSET, (1, 255), (),
     "present in 229/229 records across 101 land maps + 179/179 space "
     "records; q1 space combo drive -> same single-site m:0x19 write",
     (_fixing, _fx("editor-control-cycle", "writemap-q1")),
     "both", "read-write", (), "cited",
-    (_ENV_STRINGS, "notes:E04-attempt-003"),
+    (_ENV_STRINGS, "notes:E04-attempt-003",
+     "grammar:| env.skydome_primary | 711 |"),
 )
 
 _fixing = _fx("editor-control-cycle", "PR#57-combo-1106")
@@ -921,8 +968,9 @@ REGISTRY["env.water_sky_color"] = _field(
 )
 
 
-# Unknown/constant env minis remain visible in the report without exposing a
-# typed read. Their placements are grammar-proven, but semantics are not.
+# Unknown/constant env minis remain unexposed by policy. Their placements
+# and f32 payloads are observed, but semantics are not. format research adds
+# structural decoding without granting editor-write authority.
 # (env.unknown_0x15 left this list 2026-08-31: o-series identified it as
 # env.water_sky_color, promoted above.)
 for _name, _mini, _distribution in (
@@ -936,9 +984,10 @@ for _name, _mini, _distribution in (
     _fixing = _fx("corpus-survey", "env-0x100-101map")
     REGISTRY[_name] = _field(
         _name, (_env_placement(_fixing, False),), _mini,
-        raw, "raw", _RAW, 4, (),
+        f32, "f32", _FINITE, 4, (),
         _distribution, (_fixing,), "both", "unexposed", (),
-        "working-theory", (_ENV_NUMERIC,),
+        "working-theory", (_ENV_NUMERIC,
+                           f"grammar:| {_name} | 711 |"),
     )
 
 
@@ -974,12 +1023,13 @@ REGISTRY["terrain.layer_normal"] = _field(
     "terrain.layer_normal",
     (PlacementSpec(_LAYER_WRAPPED, True, _WRAPPED_TERRAIN_GRAMMAR, "cited",
                    _LAYER_NORMAL_FX, _LAYER_SITE),),
-    19, asciiz, "asciiz", _ASCII, (2, 255), (),
+    19, asciiz_or_unset, "asciiz_or_unset", _ASCII_OR_UNSET, (1, 255), (),
     "land maps: median approximately 33 terrain textures per map; isolated "
     "e-series Bump Texture pick -> single site m:19:0 (writemap e3->e4); "
     "picker-stored names omit the .tga extension",
     (_LAYER_NORMAL_FX,), "land", "read-write", (), "cited",
-    ("chunks:| 19 | layer chunk (under layer-list `0x02`) | normal map texture |",),
+    ("chunks:| 19 | layer chunk (under layer-list `0x02`) | normal map texture |",
+     "grammar:| terrain.layer_normal | 14080 |"),
 )
 
 # layer_color is read-write since the 2026-08-31 coupled-write machinery: the
@@ -994,7 +1044,8 @@ REGISTRY["terrain.layer_color"] = _field(
     "terrain.layer_color",
     (PlacementSpec(_LAYER_WRAPPED, True, _WRAPPED_TERRAIN_GRAMMAR, "cited",
                    _LAYER_COLOR_FX, _LAYER_SITE),),
-    12, asciiz, "asciiz", _ASCII, (2, 255), (),
+    12, asciiz_latin1_or_unset, "asciiz_latin1_or_unset",
+    {**_ASCII_OR_UNSET, "encoding": "latin-1"}, (1, 255), (),
     "land maps: median approximately 33 terrain textures per map; Color "
     "Texture pick captured 0x0C=color AND 0x13=color+'_b' (writemap e2->e3); "
     "picker-stored names omit the .tga extension",
@@ -1004,7 +1055,8 @@ REGISTRY["terrain.layer_color"] = _field(
       "note": "Color Texture picker derives bump 0x13 = color + '_b' "
               "(e-series e3); a color write couples this bump in the same edit"},),
     "cited",
-    ("chunks:| 12 | layer chunk (under layer-list `0x02`) | color/diffuse terrain texture |",),
+    ("chunks:| 12 | layer chunk (under layer-list `0x02`) | color/diffuse terrain texture |",
+     "grammar:| terrain.layer_color | 14080 |"),
 )
 
 
@@ -1349,7 +1401,8 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
      "188/188 land maps, 11 distinct names (W_WaterBump00.tga 152); "
      "isolated o-series High-LOD picker cycle (button 1159) -> m:0x1D only; "
      "replaces the removed duplicate terrain.water_texture_0 row"),
-    ("terrain.water_bump_low", 0x1E, asciiz, "asciiz", _ASCII, (2, 255),
+    ("terrain.water_bump_low", 0x1E, asciiz_or_unset, "asciiz_or_unset",
+     _ASCII_OR_UNSET, (1, 255),
      "writemap-o7", True,
      "188/188 land maps, 12 distinct names (fallback textures dominate); "
      "isolated o-series Low-LOD picker cycle (button 1033) -> m:0x1E only; "
@@ -1376,7 +1429,9 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
         _distribution, (_fixing,), "land",
         "read-write" if _writable else "read-only", (),
         "cited" if _writable else "OBSERVED",
-        (_TAIL_CHUNKS, _TAIL_NOTES),
+        (_TAIL_CHUNKS, _TAIL_NOTES) + (
+            ("grammar:| terrain.water_bump_low | 220 |",)
+            if _name == "terrain.water_bump_low" else ()),
     )
 
 
@@ -1486,13 +1541,18 @@ for _name, _mini, _distribution in (
      "absent from space c:103 records"),
 ):
     _fixing = _fx("editor-control-cycle", "tail-drive-ta1")
+    _scalar_variant = _name == "map.playable_max"
     REGISTRY[_name] = _field(
         _name,
         (PlacementSpec(_BOUNDS_PATH, True, _G3_GRAMMAR, "OBSERVED",
                        _fixing, _G3_SITE),),
-        _mini, vec3_f32, "vec3_f32", {"components": 3, "finite": True},
-        12, (), _distribution, (_fixing,), "land", "read-write", (),
-        "cited", (_G3_GRAMMAR, _TAIL_CHUNKS, _TAIL_NOTES),
+        _mini, vec3_or_scalar_f32 if _scalar_variant else vec3_f32,
+        "vec3_or_scalar_f32" if _scalar_variant else "vec3_f32",
+        {"components": (1, 3) if _scalar_variant else 3, "finite": True},
+        (4, 12) if _scalar_variant else 12, (), _distribution,
+        (_fixing,), "land", "read-write", (),
+        "cited", (_G3_GRAMMAR, _TAIL_CHUNKS, _TAIL_NOTES) + (
+            ("grammar:| map.playable_max | 244 |",) if _scalar_variant else ()),
     )
 
 # --- s-series space bounds + world dims (2026-09-01) ----------------------
@@ -1525,16 +1585,20 @@ for _name, _mini, _writable, _distribution in (
      "isolated dialog drives (Right 410 -> x 3090, Top 390 -> y 3110) "
      "each a single m:0x08 site"),
 ):
+    _scalar_variant = _name == "map.space_outer_min"
     REGISTRY[_name] = _field(
         _name,
         (PlacementSpec(_BOUNDS_PATH, _writable, _G3_GRAMMAR, "OBSERVED",
                        _S1_FX if _writable else None,
                        _G3_SITE if _writable else None),),
-        _mini, vec3_f32, "vec3_f32", {"components": 3, "finite": True},
-        12, (), _distribution, (_S1_FX,), "space",
+        _mini, vec3_or_scalar_f32 if _scalar_variant else vec3_f32,
+        "vec3_or_scalar_f32" if _scalar_variant else "vec3_f32",
+        {"components": (1, 3) if _scalar_variant else 3, "finite": True},
+        (4, 12) if _scalar_variant else 12, (), _distribution, (_S1_FX,), "space",
         "read-write" if _writable else "read-only", (),
         "cited" if _writable else "OBSERVED",
-        (_S_BOUNDS_EVIDENCE, _G3_GRAMMAR),
+        (_S_BOUNDS_EVIDENCE, _G3_GRAMMAR) + (
+            ("grammar:| map.space_outer_min | 257 |",) if _scalar_variant else ()),
     )
 
 # c:0 header minis 0x10/0x11 decoded by the same s1 drives: the map's

@@ -196,7 +196,76 @@ def test_raw_passthrough_and_no_encode():
 def test_codecs_registry_closed_set():
     assert set(CODECS) == {"f32", "f32_degrees", "f32_radians", "vec3_f32",
                            "vec3_rgb255", "u32", "u32_enum", "u8", "asciiz",
-                           "asciiz_or_unset", "utf16z", "raw"}
+                           "asciiz_or_unset", "asciiz_latin1_or_unset",
+                           "vec3_or_scalar_f32", "utf16z", "raw"}
+
+
+@pytest.mark.parametrize("value,fmt", [
+    ((-100.0, -200.0, -5000.0), "<3f"),
+    ({"form": "scalar", "value": 35.0}, "<f"),
+    ({"form": "scalar", "value": -0.0}, "<f"),
+])
+def test_vec3_or_scalar_f32_shipped_forms_roundtrip(value, fmt):
+    codec = CODECS["vec3_or_scalar_f32"]
+    expected = struct.pack(fmt, value["value"]) if isinstance(value, dict) else struct.pack(fmt, *value)
+    payload = codec.encode(value)
+    assert payload == expected
+    assert codec.decode(payload) == value
+    assert codec.encode(codec.decode(payload)) == payload
+    assert not codec.is_unset(payload)
+
+
+@pytest.mark.parametrize("payload", [
+    b"", b"\x00" * 3, b"\x00" * 8, b"\x00" * 16,
+    struct.pack("<f", float("inf")), struct.pack("<3f", 0.0, float("nan"), 1.0),
+])
+def test_vec3_or_scalar_f32_rejects_bad_payloads(payload):
+    with pytest.raises(CodecInvalid) as error:
+        CODECS["vec3_or_scalar_f32"].decode(payload)
+    assert error.value.raw == payload
+
+
+@pytest.mark.parametrize("value", [
+    35.0, (1.0, 2.0), {"form": "vector", "value": 35.0},
+    {"value": 35.0}, {"form": "scalar", "value": 35.0, "extra": 1},
+    {"form": "scalar", "value": float("inf")},
+    {"form": "scalar", "value": 3.5e38}, (3.5e38, 0.0, 0.0),
+])
+def test_vec3_or_scalar_f32_rejects_invalid_values(value):
+    with pytest.raises(CodecInvalid):
+        CODECS["vec3_or_scalar_f32"].encode(value)
+
+
+@pytest.mark.parametrize("value", ["DAY_BLUE_SKY", "\xf6?\xb1>\xd0\xf3\xce\xbd", "\x01\xff"])
+def test_asciiz_latin1_or_unset_lossless_text(value):
+    codec = CODECS["asciiz_latin1_or_unset"]
+    payload = codec.encode(value)
+    assert payload == value.encode("latin-1") + b"\x00"
+    assert codec.decode(payload) == value
+    assert codec.encode(codec.decode(payload)) == payload
+    assert not codec.is_unset(payload)
+
+
+def test_asciiz_latin1_or_unset_two_phase_sentinel():
+    codec = CODECS["asciiz_latin1_or_unset"]
+    assert codec.encode(None) == b"\x00"
+    assert codec.is_unset(b"\x00")
+    with pytest.raises(CodecInvalid):
+        codec.decode(b"\x00")
+
+
+@pytest.mark.parametrize("payload", [b"", b"no terminator", b"in\x00terior\x00"])
+def test_asciiz_latin1_or_unset_rejects_bad_framing(payload):
+    with pytest.raises(CodecInvalid) as error:
+        CODECS["asciiz_latin1_or_unset"].decode(payload)
+    assert error.value.raw == payload
+
+
+@pytest.mark.parametrize("value", ["", "in\x00terior", "\u0100", 123, b"name"])
+def test_asciiz_latin1_or_unset_rejects_invalid_values(value):
+    with pytest.raises(CodecInvalid) as error:
+        CODECS["asciiz_latin1_or_unset"].encode(value)
+    assert error.value.raw is None
 
 
 def test_utf16z_measured_framing():
