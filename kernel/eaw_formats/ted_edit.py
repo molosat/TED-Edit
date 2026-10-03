@@ -643,16 +643,35 @@ def _concomitant_writes(view, row, op, primary):
                 f"cannot set {row.name!r}: concomitant mini {mini_id:#x} is duplicated")
         occurrence = occurrences[0]
         payload = occurrence["payload"]
+        # A registry-owned companion must obey its own codec and constraints.
+        # Unowned decoded mirrors retain the primary row's codec.
+        owners = [candidate for candidate in ted_fields.REGISTRY.values()
+                  if candidate.mini_id == mini_id
+                  and any(p.path == path and p.blob_window is None
+                          for p in candidate.paths)]
+        if len(owners) > 1:
+            raise FieldReadOnly(
+                f"cannot set {row.name!r}: concomitant mini {mini_id:#x} "
+                "has multiple registry owners")
+        companion_row = owners[0] if owners else row
         try:
-            if not row.codec.is_unset(payload):
-                row.codec.decode(payload)
+            if not companion_row.codec.is_unset(payload):
+                companion_row.codec.decode(payload)
         except ted_fields.CodecInvalid as exc:
             raise CodecMismatch(
                 f"cannot set {row.name!r}: concomitant payload fails "
-                f"codec {row.codec_name!r}: {exc}") from exc
+                f"codec {companion_row.codec_name!r} "
+                f"for {companion_row.name!r}: {exc}") from exc
+        try:
+            new_payload = _encoded_payload(companion_row, conc_value)
+        except ConstraintViolation as exc:
+            raise ConstraintViolation(
+                f"cannot set {row.name!r}: companion {companion_row.name!r} "
+                f"rejects derived value with codec "
+                f"{companion_row.codec_name!r}: {exc}") from exc
         writes.append(PlannedWrite(
             ResolvedWrite(placement, occurrence),
-            _encoded_payload(row, conc_value),
+            new_payload,
         ))
     return writes
 

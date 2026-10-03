@@ -535,7 +535,8 @@ for _mid, _name, _codec_name in (
     DECODERS[((("c", 1), ("c", 259)), _mid)] = (
         f"legacy_view.{_name}", CODECS[_codec_name],
         "OBSERVED snapshot: 60 legacy view records, minis 0/1/2/3 have 4/4/4/12 bytes; "
-        "camera-like values and semantic names THEORY; report-owned minis 4/6 remain opaque")
+        "camera-like values and semantic names THEORY; minis 4/6 are decoded by "
+        "the corrected registry rows map.space_outer_min/map.playable_max")
 DECODERS[((("c", 1), ("c", 258), ("c", 1), ("c", 1120)), None)] = (
     "legacy_object.pointer_table", _ChunkRecords({1131: ("pointer_table", _MiniRecord({
         10: ("pointer", pointer), 27: ("word_27", CODECS["u32"]),

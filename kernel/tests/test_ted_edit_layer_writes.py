@@ -10,8 +10,9 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
 from eaw_formats.ted_edit import (      # noqa: E402
-    ConstraintViolation, DuplicateTarget, FieldAbsent, FieldReadOnly,
-    SetField, apply_edits, resolve_write)
+    CodecMismatch, ConstraintViolation, DuplicateTarget, FieldAbsent, FieldReadOnly,
+    SetField, apply_edits, apply_file, resolve_write)
+from eaw_formats.ted_fields import REGISTRY  # noqa: E402
 from eaw_formats.ted_format import MiniBody, parse  # noqa: E402
 from eaw_formats.ted_views import MapView  # noqa: E402
 from ted_fixtures import (              # noqa: E402
@@ -227,6 +228,36 @@ def test_layer_color_bump_coupling_needs_the_bump_mini_present():
     with pytest.raises(FieldAbsent):
         apply_edits(_layer_map(color_only),
                     [SetField("terrain.layer_color", {"slot": 0}, "w_new")],
+                    kind="land")
+
+
+def test_layer_color_latin1_companion_refused_before_file_write(tmp_path):
+    before = _layer_map(_all_minis_layer())
+    path = tmp_path / "layer.ted"
+    path.write_bytes(before)
+    color = bytes.fromhex("f6 3f b1 3e d0 f3 ce bd").decode("latin-1")
+    with pytest.raises(ConstraintViolation, match=
+                       "companion 'terrain.layer_normal'.*asciiz_or_unset"):
+        apply_file(path, [SetField("terrain.layer_color", {"slot": 0}, color)],
+                   kind="land", backup=True)
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_shipped_latin1_color_decodes_and_reencodes_through_owning_row():
+    payload = bytes.fromhex("f6 3f b1 3e d0 f3 ce bd 00")
+    data = _layer_map(_layer(mini(12, payload) + mini(19, b"XN.TGA\x00")))
+    read = _view(data).get("terrain.layer_color", target={"slot": 0})
+    assert read.state == "value"
+    assert read.value == payload[:-1].decode("latin-1")
+    assert REGISTRY["terrain.layer_color"].codec.encode(read.value) == payload
+
+
+def test_layer_color_validates_existing_bump_with_owning_row_codec():
+    data = _layer_map(_layer(mini(12, b"X.TGA\x00")
+                            + mini(19, b"\xf6_b\x00")))
+    with pytest.raises(CodecMismatch, match="terrain.layer_normal"):
+        apply_edits(data, [SetField("terrain.layer_color", {"slot": 0}, "new")],
                     kind="land")
 
 
