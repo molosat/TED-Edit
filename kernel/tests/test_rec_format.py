@@ -257,3 +257,20 @@ def test_cinematic_events_match_editor_round_trip_bytes():
     assert [g.hex() for g in got] == EDITOR_ROUND_TRIP
     for raw in EDITOR_ROUND_TRIP:
         assert encode_event(decode_event(bytes.fromhex(raw))).hex() == raw
+
+
+# Pass 18 run 4: real objectids on a props-only map (Dianoga 28196 attacking 28195, player 3);
+# the editor re-saved these triples byte-identically.
+EDITOR_RUN4 = {
+    "attack": ["c58007008000891b0000", "c68007008011370000000000800000000000", "c58007000000"],
+    "animation": ["c5400b008000891b0000", "da400b0000", "c5400b000000"],
+}
+
+
+def test_cinematic_events_match_editor_run4_bytes():
+    attack = cinematic_event("attack", 3, 60, [28196], target=28195)
+    animation = cinematic_event("animation", 3, 90, [28196])
+    assert [b.hex() for b in attack] == EDITOR_RUN4["attack"]
+    assert [b.hex() for b in animation] == EDITOR_RUN4["animation"]
+    assert decode_event(attack[1]).target == 28195
+    assert decode_event(attack[0]).object_ids == [28196]
