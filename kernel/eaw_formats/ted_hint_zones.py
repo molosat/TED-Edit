@@ -1,0 +1,265 @@
+"""Lossless AI hint-zone payloads at TED c:1/c:0x10B.
+
+OBSERVED: TED-Edit audit passes 22 and step-3, 2026-10-09. Only
+known leaves are mini lists; other leaves remain opaque. Decoded fields are
+views of raw records, so untouched float bit patterns are never re-encoded.
+"""
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+
+_CHUNK = struct.Struct("<II")
+_CONTAINER = 0x80000000
+_SIZE_MASK = 0x7fffffff
+
+
+@dataclass
+class Mini:
+    mini_id: int
+    payload: bytes
+
+    def to_bytes(self) -> bytes:
+        if len(self.payload) > 255:
+            raise ValueError("mini payload exceeds 8-bit size")
+        return bytes((self.mini_id, len(self.payload))) + self.payload
+
+
+@dataclass
+class Chunk:
+    chunk_id: int
+    container_flag: bool = False
+    payload: bytes = b""
+    children: list[Chunk] = field(default_factory=list)
+    minis: list[Mini] | None = None
+
+    def to_bytes(self) -> bytes:
+        if self.container_flag:
+            body = b"".join(child.to_bytes() for child in self.children)
+        elif self.minis is not None:
+            body = b"".join(mini.to_bytes() for mini in self.minis)
+        else:
+            body = self.payload
+        if len(body) > _SIZE_MASK:
+            raise ValueError("chunk body exceeds 31-bit size")
+        return _CHUNK.pack(self.chunk_id, len(body) | (
+            _CONTAINER if self.container_flag else 0)) + body
+
+
+def _read_minis(body: bytes) -> list[Mini]:
+    minis = []
+    offset = 0
+    while offset < len(body):
+        if len(body) - offset < 2:
+            raise ValueError(f"truncated mini header at {offset}")
+        ident, size = body[offset:offset + 2]
+        end = offset + 2 + size
+        if end > len(body):
+            raise ValueError(f"mini payload overruns input at {offset}")
+        minis.append(Mini(ident, body[offset + 2:end]))
+        offset = end
+    return minis
+
+
+def _read_chunks(data: bytes, path: tuple[int, ...] = ()) -> list[Chunk]:
+    chunks = []
+    offset = 0
+    while offset < len(data):
+        if len(data) - offset < 8:
+            raise ValueError(f"truncated chunk header at {offset}")
+        ident, word = _CHUNK.unpack_from(data, offset)
+        end = offset + 8 + (word & _SIZE_MASK)
+        if end > len(data):
+            raise ValueError(f"chunk body overruns input at {offset}")
+        body = data[offset + 8:end]
+        node = Chunk(ident, bool(word & _CONTAINER), body)
+        route = path + (ident,)
+        if node.container_flag:
+            node.children = _read_chunks(body, route)
+        elif route in ((0, 0), (0, 15), (0, 14, 0), (0, 7, 0)):
+            node.minis = _read_minis(body)
+        chunks.append(node)
+        offset = end
+    return chunks
+
+
+def _find(minis: list[Mini], ident: int, size: int | None = None) -> Mini | None:
+    return next((m for m in minis if m.mini_id == ident
+                 and (size is None or len(m.payload) == size)), None)
+
+
+def _number(minis: list[Mini], ident: int, fmt: str):
+    mini = _find(minis, ident, struct.calcsize("<" + fmt))
+    if mini is None:
+        return None
+    values = struct.unpack("<" + fmt, mini.payload)
+    return values[0] if len(values) == 1 else values
+
+
+def _text(payload: bytes) -> str:
+    # surrogateescape exposes unfamiliar bytes without losing their identity.
+    return payload.split(b"\0", 1)[0].decode("ascii", errors="surrogateescape")
+
+
+def _encode_text(text: str) -> bytes:
+    if "\0" in text:
+        raise ValueError("text must not contain NUL")
+    raw = text.encode("ascii") + b"\0"
+    if len(raw) > 255:
+        raise ValueError("text exceeds mini payload size")
+    return raw
+
+
+@dataclass(frozen=True)
+class Hint:
+    token: str
+    value: float
+
+
+@dataclass(frozen=True)
+class Connection:
+    target_id: int
+    code: int
+
+
+@dataclass
+class Zone:
+    chunk: Chunk
+
+    @property
+    def children(self) -> list[Chunk]:
+        return self.chunk.children
+
+    @property
+    def minis(self) -> list[Mini]:
+        """Raw property minis, in wire order (also editable directly)."""
+        properties = next((c for c in self.children if c.chunk_id == 0
+                           and c.minis is not None), None)
+        if properties is None:
+            raise ValueError("zone has no properties leaf")
+        return properties.minis
+
+    @property
+    def zone_id(self) -> int | None:
+        return _number(self.minis, 0x02, "Q")
+
+    @property
+    def name(self) -> str | None:
+        mini = _find(self.minis, 0x01)
+        return _text(mini.payload) if mini is not None else None
+
+    @property
+    def centre(self) -> tuple[float, float, float] | None:
+        return _number(self.minis, 0x05, "3f")
+
+    @property
+    def hint_count(self) -> int | None:
+        return _number(self.minis, 0x04, "I")
+
+    def _hint_pairs(self) -> list[tuple[int, int]]:
+        pairs = []
+        pending = None
+        for index, mini in enumerate(self.minis):
+            if mini.mini_id == 0x08:
+                pending = index
+            elif mini.mini_id == 0x09 and len(mini.payload) == 4 and pending is not None:
+                pairs.append((pending, index))
+                pending = None
+        return pairs
+
+    @property
+    def hints(self) -> list[Hint]:
+        return [Hint(_text(self.minis[token].payload),
+                     struct.unpack("<f", self.minis[value].payload)[0])
+                for token, value in self._hint_pairs()]
+
+    def _records(self, ident: int):
+        for child in self.children:
+            if child.chunk_id == ident and child.container_flag:
+                for record in child.children:
+                    if record.chunk_id == 0 and record.minis is not None:
+                        yield record.minis
+
+    @property
+    def connections(self) -> list[Connection]:
+        result = []
+        for minis in self._records(14):
+            target, code = _number(minis, 1, "Q"), _number(minis, 2, "I")
+            if target is not None and code is not None:
+                result.append(Connection(target, code))
+        return result
+
+    @property
+    def cells(self) -> list[tuple[int, int, int]]:
+        result = []
+        for minis in self._records(7):
+            xy, flag = _number(minis, 1, "2H"), _number(minis, 2, "B")
+            if xy is not None and flag is not None:
+                result.append((*xy, flag))
+        return result
+
+    def set_name(self, name: str) -> None:
+        raw = _encode_text(name)
+        mini = _find(self.minis, 1)
+        if mini is None:
+            raise ValueError("zone has no name mini")
+        mini.payload = raw
+
+    def _count_update(self, delta: int) -> tuple[Mini, bytes]:
+        mini = _find(self.minis, 4, 4)
+        if mini is None:
+            raise ValueError("zone has no hint-count mini")
+        count = struct.unpack("<I", mini.payload)[0] + delta
+        if not 0 <= count <= 0xffffffff:
+            raise ValueError("hint count outside u32 range")
+        return mini, struct.pack("<I", count)
+
+    def add_hint(self, token: str, value: float = 0.0) -> None:
+        pair = [Mini(8, _encode_text(token)), Mini(9, struct.pack("<f", value))]
+        count, raw = self._count_update(1)
+        pairs = self._hint_pairs()
+        # The editor appends hint pairs at the end of the record, after mini 0x0D
+        # (TED-Edit pass 22 captures, replayed byte-identically).
+        insertion = pairs[-1][1] + 1 if pairs else len(self.minis)
+        self.minis[insertion:insertion] = pair
+        count.payload = raw
+
+    def set_hint_value(self, index: int, value: float) -> None:
+        _, position = self._hint_pairs()[index]
+        self.minis[position].payload = struct.pack("<f", value)
+
+    def set_hint_token(self, index: int, token: str) -> None:
+        position, _ = self._hint_pairs()[index]
+        self.minis[position].payload = _encode_text(token)
+
+    def remove_hint(self, index: int) -> None:
+        token, value = self._hint_pairs()[index]
+        count, raw = self._count_update(-1)
+        del self.minis[value]
+        del self.minis[token]
+        count.payload = raw
+
+    def to_bytes(self) -> bytes:
+        return self.chunk.to_bytes()
+
+
+@dataclass
+class HintZones:
+    chunks: list[Chunk] = field(default_factory=list)
+
+    @property
+    def zones(self) -> list[Zone]:
+        return [Zone(chunk) for chunk in self.chunks
+                if chunk.chunk_id == 0 and chunk.container_flag]
+
+    def zone_by_name(self, name: str) -> Zone | None:
+        """Return the first matching zone, or None."""
+        return next((zone for zone in self.zones if zone.name == name), None)
+
+    def to_bytes(self) -> bytes:
+        return b"".join(chunk.to_bytes() for chunk in self.chunks)
+
+
+def parse(payload: bytes) -> HintZones:
+    """Parse the RawBody payload, rejecting incomplete chunk/mini framing."""
+    return HintZones(_read_chunks(payload))
