@@ -272,8 +272,20 @@ def test_hint_behaviour_absent_and_shipped_shape():
     assert hints.hint_behaviour(ted, 1002).entries == decoded.entries * 2
 
 
+def test_hint_behaviour_reads_32_bit_fixup_pointer():
+    # 4,008 of 4,082 shipped entries carry a 4-byte mini 0x03 (32-bit-era saves).
+    ted = parse(_map(coupled=True))
+    node = ted.find_all(RECORD_PATH)[1].body.children[1].body.children[-1]
+    entry = BEHAVIOUR[8:-10] + fx.mini(3, struct.pack("<I", 0x0B06F6FC))
+    node.body.payload = fx.chunk(0x4B8, entry)
+    node.raw_size_word = 0x80000000 | len(node.body.payload)
+    assert hints.hint_behaviour(ted, 1002).entries == (
+        hints.BehaviourEntry(0x0253EEE7, 0, 0, 0x0B06F6FC),)
+
+
 @pytest.mark.parametrize("payload", [
     BEHAVIOUR[:-1], BEHAVIOUR[:7],
+    fx.chunk(0x4B8, BEHAVIOUR[8:-10] + fx.mini(3, b"abc")),
     fx.chunk(0x4B9, BEHAVIOUR[8:]),
     fx.chunk(0x4B8, BEHAVIOUR[8:], container_bit=True),
     fx.chunk(0x4B8, BEHAVIOUR[8:-10]),

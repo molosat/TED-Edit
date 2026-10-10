@@ -135,7 +135,7 @@ def hint_behaviour(ted, objectid) -> HintBehaviour | None:
             mini_id, length = payload[pos:pos + 2]
             pos += 2
             if (mini_id not in (0, 1, 2, 3) or mini_id in fields
-                    or length != (8 if mini_id == 3 else 4)
+                    or length not in ((4, 8) if mini_id == 3 else (4,))
                     or pos + length > end):
                 raise ValueError("0x4B8 has invalid behaviour minis")
             fields[mini_id] = int.from_bytes(payload[pos:pos + length], "little")
