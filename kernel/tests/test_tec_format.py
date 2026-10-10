@@ -48,12 +48,24 @@ def test_editor_defaults_and_record_sizes(key, ident, fields, size):
     assert decoded.to_bytes() == raw
 
 
+def test_observed_ease_out_and_shake_frequency_minis():
+    scalar = TecFile([Slot(2, True, [ScalarKey(0, 1, 42.0, ease_out=0.25)])]).to_bytes()
+    assert scalar == chunk(2, chunk(5, minis([
+        (0x00, "i", (0,)), (0x03, "i", (1,)), (0x09, "f", (42.0,)),
+        (0x0B, "f", (0.25,)), (0x0C, "f", (0.0,))])), True)
+    shake = TecFile([Slot(6, True, [ShakeKey(frequency=2.0)])]).to_bytes()
+    assert shake == chunk(6, chunk(7, minis([
+        (0x00, "i", (0,)), (0x0D, "i", (150,)), (0x0E, "f", (2.0,)),
+        (0x12, "f", (1.0,)), (0x13, "f", (1.0,)),
+        (0x0C, "f", (0.25,)), (0x0B, "f", (0.25,))])), True)
+
+
 def test_one_key_in_every_slot():
     original = new_tec(
         camera=[PositionKey(frame=149, position=(1.25, -2.5, 3.75), flag=255)],
         target=[PositionKey(frame=-1, vector2=(4, 5, 6), vector3=(7, 8, 9))],
         roll=[ScalarKey(value=-15)], fov=[ScalarKey(value=55)],
-        shake=[ShakeKey(duration=60, field_0e=100, ease_out=0.5)],
+        shake=[ShakeKey(duration=60, frequency=100, ease_in=0.5)],
         fog=[PositionKey(vector3=(1000, 2000, 0))])
     raw = original.to_bytes()
     decoded = parse(raw)
@@ -181,11 +193,11 @@ def _pass19_files():
     base = new_tec(
         camera=[P(0, (100.0, 200.0, 300.0), (1.0, 2.0, 3.0), (0.0, 0.0, 0.0), 0, -1, 0.0, 0.25, 0.0, 0.0, 0.1, 0.2, 300, 0),
                 P(150, (400.0, 500.0, 600.0), (4.0, 5.0, 6.0), (0.0, 0.0, 0.0), 1, -1, 0.0, 0.75, 0.0, 0.0, 0.3, 0.4, 300, 0),
-                P(300, (700.0, 800.0, 900.0), transition=2, tension=1.0, ease_in=0.5, ease_out=0.5)],
+                P(300, (700.0, 800.0, 900.0), transition=2, tension=1.0, ease_out=0.5, ease_in=0.5)],
         target=[P(0, (110.0, 210.0, 10.0)), P(300, (710.0, 810.0, 20.0), transition=0)],
-        roll=[S(0, value=-15.0), S(200, 2, 20.0, ease_in=0.25)],
-        fov=[S(0, value=42.0), S(100, 0, 55.0, ease_out=0.5)],
-        shake=[K(50, 60, 100.0, 2.0, 3.0, ease_in=0.1, ease_out=0.2)],
+        roll=[S(0, value=-15.0), S(200, 2, 20.0, ease_out=0.25)],
+        fov=[S(0, value=42.0), S(100, 0, 55.0, ease_in=0.5)],
+        shake=[K(50, 60, 100.0, 2.0, 3.0, ease_out=0.1, ease_in=0.2)],
         fog=[P(0, (1.0, 1.0, 1.0), vector3=(1234.0, 5678.0, 0.0), transition=2)]).to_bytes()
     odd = new_tec(
         camera=[P(10, (1.5, -2.5, 3.25), (7.0, 8.0, 9.0), (11.0, 12.0, 13.0), 2, 7, 1.5, 0.6, 2.5, 3.5, 0.05, 0.95, 123, 1),
@@ -193,7 +205,7 @@ def _pass19_files():
         target=[P(10, (5.0, 6.0, 7.0), index=3, field_05=9.0, duration=1, flag=2)],
         roll=[S(10, 5, -90.0, 0.9, 0.8)],
         fov=[S(10, -1, 10.0)],
-        shake=[K(10, 1, 0.001, -4.0, 1000.0, ease_in=1.0, ease_out=0.0)],
+        shake=[K(10, 1, 0.001, -4.0, 1000.0, ease_out=1.0, ease_in=0.0)],
         fog=[P(10, (0.25, 0.5, 0.75), (1.0, 0.0, 0.0), (1.0, 100000.0, 7.0), 1, 9, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 42, 3)]
     ).to_bytes()
     return hashlib.sha256(base).hexdigest(), len(base), hashlib.sha256(odd).hexdigest(), len(odd)

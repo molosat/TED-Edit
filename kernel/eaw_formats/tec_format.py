@@ -30,17 +30,17 @@ class _Key:
 @dataclass
 class PositionKey(_Key):
     frame: int = 0
-    position: Position = (0.0, 0.0, 0.0)
+    position: Position = (0.0, 0.0, 0.0)  # X/Y/Z when unlinked.
     vector2: Position = (0.0, 0.0, 0.0)
-    vector3: Position = (0.0, 0.0, 0.0)
-    transition: int = 1
-    index: int = -1
+    vector3: Position = (0.0, 0.0, 0.0)  # Linked X/Y/Z; fog near/far in x/y.
+    transition: int = 1  # 0..3 = Spline, Linear, Cut, Rotate.
+    index: int = -1  # Linked object; -1 = none.
     field_05: float = 0.0
     tension: float = 0.5
     field_07: float = 0.0
     field_08: float = 0.0
-    ease_in: float = 0.0
     ease_out: float = 0.0
+    ease_in: float = 0.0
     duration: int = 300
     flag: int = 0
 
@@ -50,19 +50,19 @@ class ScalarKey(_Key):
     frame: int = 0
     transition: int = 1
     value: float = 0.0
-    ease_in: float = 0.0
     ease_out: float = 0.0
+    ease_in: float = 0.0
 
 
 @dataclass
 class ShakeKey(_Key):
     frame: int = 0
     duration: int = 150
-    field_0e: float = 1.0
-    field_12: float = 1.0
-    field_13: float = 1.0
-    ease_in: float = 0.25
+    frequency: float = 1.0
+    up_down: float = 1.0
+    left_right: float = 1.0
     ease_out: float = 0.25
+    ease_in: float = 0.25
 
 
 @dataclass
@@ -82,17 +82,17 @@ _LAYOUTS = {
         (0x03, "transition", "i"), (0x04, "index", "i"),
         (0x05, "field_05", "f"), (0x06, "tension", "f"),
         (0x07, "field_07", "f"), (0x08, "field_08", "f"),
-        (0x0B, "ease_in", "f"), (0x0C, "ease_out", "f"),
+        (0x0B, "ease_out", "f"), (0x0C, "ease_in", "f"),
         (0x16, "duration", "i"), (0x17, "flag", "B"))),
     5: (ScalarKey, (
         (0x00, "frame", "i"), (0x03, "transition", "i"),
-        (0x09, "value", "f"), (0x0B, "ease_in", "f"),
-        (0x0C, "ease_out", "f"))),
+        (0x09, "value", "f"), (0x0B, "ease_out", "f"),
+        (0x0C, "ease_in", "f"))),
     7: (ShakeKey, (
         (0x00, "frame", "i"), (0x0D, "duration", "i"),
-        (0x0E, "field_0e", "f"), (0x12, "field_12", "f"),
-        (0x13, "field_13", "f"), (0x0C, "ease_out", "f"),
-        (0x0B, "ease_in", "f"))),
+        (0x0E, "frequency", "f"), (0x12, "up_down", "f"),
+        (0x13, "left_right", "f"), (0x0C, "ease_in", "f"),
+        (0x0B, "ease_out", "f"))),
 }
 
 
