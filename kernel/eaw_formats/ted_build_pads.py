@@ -93,3 +93,4 @@ def set_starting_object(ted, objectid, value):
     payload = node.body.payload
     node.body = RawBody(payload[:offset] + struct.pack("<I", crc)
                         + payload[offset + 4:])
+    ted._source = None
