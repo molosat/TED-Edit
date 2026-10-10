@@ -1,5 +1,5 @@
 """Layer write-promotion: concretized 0x03 placement,
-seven promoted rows, codec-aware constraint enforcement."""
+eight promoted rows, codec-aware constraint enforcement."""
 import os
 import struct
 import sys
@@ -10,8 +10,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
 from eaw_formats.ted_edit import (      # noqa: E402
-    CodecMismatch, ConstraintViolation, DuplicateTarget, FieldAbsent, FieldReadOnly,
-    SetField, apply_edits, apply_file, resolve_write)
+    CodecMismatch, ConstraintViolation, DuplicateTarget, FieldAbsent,
+    SetField, apply_edits, apply_file)
 from eaw_formats.ted_fields import REGISTRY  # noqa: E402
 from eaw_formats.ted_format import MiniBody, parse  # noqa: E402
 from eaw_formats.ted_views import MapView  # noqa: E402
@@ -155,26 +155,56 @@ def test_u8_flag_and_enum_write_round_trip():
     assert view.get("terrain.layer_surface_type", target={"slot": 0}).value == "Snow"
 
 
-# --- §4.6 the still-unpromoted rows refuse; the e-series rows write -------
+# --- §4.6 the pass24 shininess control cycle ------------------------------
 
-def _all_minis_layer() -> bytes:
+def _all_minis_layer(shininess=64.0) -> bytes:
     return _layer(_full_layer_minis()
-                  + mini(0x06, _f32(64.0))
+                  + mini(0x06, _f32(shininess))
                   + mini(0x0A, struct.pack('<3f', 1.0, 1.0, 1.0))
                   + mini(0x0B, struct.pack('<3f', 0.3, 0.3, 0.3))
                   + mini(0x0C, b'X.TGA\x00')
                   + mini(0x13, b'XN.TGA\x00'))
 
 
-@pytest.mark.parametrize("name,value", [
-    # shininess: the panel spinner is permanently disabled (e-series probe).
-    # (layer_color is now read-write via the coupled-bump machinery.)
-    ("terrain.layer_shininess", 64.0),
-])
-def test_unpromoted_layer_rows_refuse(name, value):
-    view = _view(_layer_map(_all_minis_layer(), _all_minis_layer()))
-    with pytest.raises(FieldReadOnly):
-        resolve_write(view, SetField(name, {"slot": 0}, value), "land")
+def test_shininess_write_changes_only_the_target_mini_payload():
+    before = _layer_map(_all_minis_layer(64.0), _all_minis_layer(80.0))
+    assert _view(before).get(
+        "terrain.layer_shininess", target={"slot": 0}).value == 64.0
+
+    target_mini = mini(0x06, _f32(64.0))
+    mini_start = before.index(target_mini)
+    payload_start = mini_start + len(target_mini) - 4
+    after, results = apply_edits(
+        before,
+        [SetField("terrain.layer_shininess", {"slot": 0}, 12.5)],
+        kind="land")
+
+    assert [r.status for r in results] == ["applied"]
+    assert after == (before[:payload_start] + _f32(12.5)
+                     + before[payload_start + 4:])
+    view = _view(after)
+    assert view.get("terrain.layer_shininess", target={"slot": 0}).value == 12.5
+    assert view.get("terrain.layer_shininess", target={"slot": 1}).value == 80.0
+
+
+@pytest.mark.parametrize("value", [0.5, 300.0, float("nan")])
+def test_shininess_write_refuses_values_outside_finite_editor_range(value):
+    with pytest.raises(ConstraintViolation):
+        apply_edits(
+            _layer_map(_all_minis_layer(), _all_minis_layer()),
+            [SetField("terrain.layer_shininess", {"slot": 0}, value)],
+            kind="land")
+
+
+@pytest.mark.parametrize("value", [1.0, 256.0])
+def test_shininess_write_accepts_inclusive_editor_range_bounds(value):
+    after, results = apply_edits(
+        _layer_map(_all_minis_layer(), _all_minis_layer()),
+        [SetField("terrain.layer_shininess", {"slot": 0}, value)],
+        kind="land")
+    assert [r.status for r in results] == ["applied"]
+    assert _view(after).get(
+        "terrain.layer_shininess", target={"slot": 0}).value == value
 
 
 def test_eseries_layer_rows_write_round_trip():
@@ -325,10 +355,15 @@ def test_write_touches_only_the_targeted_mini_payload():
 
 # --- §4.4 slot-less semantics: the three classes --------------------------
 
-def test_slotless_write_multi_slot_refuses_duplicate_target():
+@pytest.mark.parametrize(("name", "value"), [
+    ("terrain.layer_hole", 1),
+    ("terrain.layer_shininess", 12.5),
+])
+def test_slotless_write_multi_slot_refuses_duplicate_target(name, value):
     with pytest.raises(DuplicateTarget):
-        apply_edits(_two_slot_map(),
-                    [SetField("terrain.layer_hole", None, 1)], kind="land")
+        apply_edits(
+            _layer_map(_all_minis_layer(), _all_minis_layer()),
+            [SetField(name, None, value)], kind="land")
 
 
 def test_slotless_write_single_carrier_resolves():

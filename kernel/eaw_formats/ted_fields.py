@@ -1348,11 +1348,14 @@ _E05A_FX = _fx("campaign-attempt", "E05a-attempt-001")
 
 for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
         _writable, _distribution in (
-    ("terrain.layer_shininess", 0x06, f32, "f32", _FINITE, 4,
-     "tail-drive-panel", False,
-     "6,784 slots / 106 land maps; byte-exact 64.0 / 64.24 / 123.4; panel "
-     "label Material Shininess (spinner permanently DISABLED per the "
-     "2026-08-31 e-series probe: no editor write path exists)"),
+    ("terrain.layer_shininess", 0x06, _ScalarRange(f32, 1.0, 256.0), "f32",
+     {"finite": True, "range": (1.0, 256.0)}, 4,
+     "ted-edit-pass24", True,
+     "6,784 slots / 106 land maps; byte-exact 64.0 / 64.24 / 123.4; "
+     "Material Shininess (dialog 143/control 1063) is disabled by the pane "
+     "enable routine; pass24 force-enabled it externally and isolated "
+     "12.5 and 100.0 each changed only layer-0 m:0x06 f32; initializer "
+     "range 1.0..256.0, 2 decimals, step 0.01"),
     ("terrain.layer_texture_scale", 0x07, f32, "f32", _FINITE, 4,
      "tail-drive-tb1", True,
      "6,784 slots; modes 215.0 and 100.0; sentinel-identified within the "
@@ -1404,6 +1407,9 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
     else:
         _experiments = (_fixing,)
         _write_ref = _fixing
+    _evidence = (_TAIL_CHUNKS, _TAIL_NOTES)
+    if _name == "terrain.layer_shininess":
+        _evidence += ("chunks:TED-Edit pass24",)
     REGISTRY[_name] = _field(
         _name,
         (PlacementSpec(_LAYER_WRAPPED, _writable, _WRAPPED_TERRAIN_GRAMMAR,
@@ -1414,7 +1420,7 @@ for _name, _mini, _codec, _codec_name, _constraints, _lengths, _fx_id, \
         _distribution, _experiments, "land",
         "read-write" if _writable else "read-only", (),
         "cited" if _writable else "OBSERVED",
-        (_TAIL_CHUNKS, _TAIL_NOTES),
+        _evidence,
     )
 
 
