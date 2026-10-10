@@ -142,8 +142,7 @@ def test_extra_root(ident):
     assert_refusal(ted, "root chunks")
 
 
-@pytest.mark.parametrize("ids", [(1, 0x101, 6), (1, 0x101, 9),
-                                (1, 0x102, 0), (1, 0x102, 8)])
+@pytest.mark.parametrize("ids", [(1, 0x102, 0), (1, 0x102, 8)])
 def test_nonempty_unsupported_chunk(ids):
     ted = parse(map_bytes())
     node(ted, *ids).body = RawBody(b"unsupported")
@@ -446,3 +445,11 @@ def test_empty_noncontainer_cells_leaf_is_accepted():
     shift_map(ted, 1, 0)
     assert parse_zones(node(ted, 1, 0x10B).body.payload).zones[-1].cells == []
     assert len(node(ted, 1, 0x10B).body.payload) == len(before)
+
+
+@pytest.mark.parametrize("ident", [6, 9])
+def test_decals_and_tracks_are_left_untouched(ident):
+    ted = parse(map_bytes())
+    node(ted, 1, 0x101, ident).body = RawBody(b"opaque payload")
+    shift_map(ted, 1, -1)
+    assert node(ted, 1, 0x101, ident).body.payload == b"opaque payload"

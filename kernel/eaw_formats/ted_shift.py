@@ -188,8 +188,11 @@ def shift_map(ted: TedFile, dx: int, dy: int) -> None:
     scale = width / n
     if width != height or not math.isfinite(scale) or scale <= 0:
         raise ValueError("world_width must equal world_height; vertex scale must be finite and positive")
-    for path in (_path(1, 0x101, 6), _path(1, 0x101, 9),
-                 _path(1, 0x102, 0), _path(1, 0x102, 8)):
+    # Decals (c:0x101/c:6) and river/road tracks (c:0x101/c:9) are left alone: the
+    # retail editor's shift does not rewrite them (pass 23). A non-empty c:0x102/c:0
+    # appears only in 15 legacy demo maps the retail editor cannot open, so it stays
+    # refused, as does c:0x102/c:8 (never non-empty in shipped maps).
+    for path in (_path(1, 0x102, 0), _path(1, 0x102, 8)):
         for node in ted.find_all(path):
             if not isinstance(node.body, RawBody) or node.body.payload:
                 raise ValueError(f"non-empty unsupported chunk {path!r}")
