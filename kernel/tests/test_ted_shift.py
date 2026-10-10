@@ -8,6 +8,7 @@ from eaw_formats.ted_format import ChunkBody, RawBody, parse
 from eaw_formats.ted_hint_zones import parse as parse_zones
 from eaw_formats.ted_objects import _object_records, _transform_minis
 from eaw_formats.ted_shift import shift_map
+from eaw_formats import ted_decals, ted_tracks
 from ted_fixtures import chunk, mini, object_record
 
 
@@ -127,11 +128,11 @@ def test_missing_required_chunks(ids):
     assert_refusal(ted, "root chunks" if len(ids) == 1 else "missing")
 
 
-def assert_refusal(ted, reason, dx=1, dy=1):
+def assert_refusal(ted, reason, dx=1, dy=1, **kwargs):
     before = ted.to_bytes()
     cached = ted._source
     with pytest.raises(ValueError, match=reason):
-        shift_map(ted, dx, dy)
+        shift_map(ted, dx, dy, **kwargs)
     assert ted.to_bytes() == before
     assert ted._source is cached
 
@@ -453,3 +454,126 @@ def test_decals_and_tracks_are_left_untouched(ident):
     node(ted, 1, 0x101, ident).body = RawBody(b"opaque payload")
     shift_map(ted, 1, -1)
     assert node(ted, 1, 0x101, ident).body.payload == b"opaque payload"
+
+
+def overlay_map():
+    ted = parse(map_bytes())
+    tracks = b"".join(
+        chunk(0x100,
+              chunk(0x101, mini(6, struct.pack("<I", 2)) + mini(99, b"count"))
+              + chunk(0x102, mini(7, struct.pack("<3f", x, y, 3.75))
+                      + mini(99, b"point")
+                      + mini(7, struct.pack("<3f", -x, -y, -7)))
+              + chunk(0x103, b"river.tga\0tail")
+              + chunk(0x104, mini(8, struct.pack("<f", 2.5))
+                      + mini(8, struct.pack("<f", 4)))
+              + chunk(0x105, mini(99, b"properties")), container_bit=True)
+        for x, y in ((1.25, -2.5), (100, 200)))
+    decals = b"".join(
+        chunk(0x10, mini(99, b"unknown") + mini(3, struct.pack("<3f", x, y, z))
+              + mini(4, struct.pack("<f", 0.25)) + mini(5, struct.pack("<2f", 10, 20)))
+        for x, y, z in ((1.25, -2.5, 3.75), (100, 200, -7)))
+    # Include opaque records and writer-canonical outer flags for inverse tests.
+    tracks += chunk(0x777, b"opaque track")
+    decals += chunk(0x777, b"opaque decal", container_bit=True)
+    ted_tracks.write_tracks(ted, ted_tracks.parse_tracks(tracks))
+    ted_decals.write_decals(ted, ted_decals.parse_decals(decals))
+    return parse(ted.to_bytes())
+
+
+def test_default_preserves_nonempty_overlays_exactly():
+    ted = overlay_map()
+    before = [(node(ted, 1, 0x101, ident).body.payload,
+               node(ted, 1, 0x101, ident).raw_size_word) for ident in (9, 6)]
+    shift_map(ted, 2, -1)
+    assert [(node(ted, 1, 0x101, ident).body.payload,
+             node(ted, 1, 0x101, ident).raw_size_word) for ident in (9, 6)] == before
+
+
+@pytest.mark.parametrize("ident,flag", [(9, "with_tracks"), (6, "with_decals")])
+@pytest.mark.parametrize("dx,dy", [(2, -1), (2, 0), (0, -1)])
+def test_overlay_translation_preserves_every_other_byte(ident, flag, dx, dy):
+    ted = overlay_map()
+    target = node(ted, 1, 0x101, ident)
+    records = (ted_tracks.parse_tracks(target.body.payload) if ident == 9
+               else ted_decals.parse_decals(target.body.payload))
+    positions = ([m for track in records.tracks for leaf in track.chunks
+                  if leaf.chunk_id == 0x102 for m in leaf.minis if m.mini_id == 7]
+                 if ident == 9 else [m for decal in records.decals for m in decal.minis
+                                    if m.mini_id == 3])
+    # Noncanonical f32 bits must survive both z and an unshifted axis.
+    for position in positions:
+        position.payload = position.payload[:8] + struct.pack("<I", 0x7F800001)
+        if dx == 0:
+            position.payload = struct.pack("<I", 0x7F800001) + position.payload[4:]
+        if dy == 0:
+            position.payload = position.payload[:4] + struct.pack("<I", 0x80000000) + position.payload[8:]
+    target.body = RawBody(records.to_bytes())
+    other = node(ted, 1, 0x101, 6 if ident == 9 else 9).body.payload
+    for position in positions:
+        old = position.payload
+        position.payload = b"".join(
+            struct.pack("<f", struct.unpack("<f", old[axis * 4:axis * 4 + 4])[0] + delta * S)
+            if delta else old[axis * 4:axis * 4 + 4]
+            for axis, delta in enumerate((dx, dy))) + old[8:]
+    expected = records.to_bytes()
+    # Exercise the writer's flag convention even with a noncanonical input flag.
+    target.raw_size_word = len(target.body.payload)
+    shift_map(ted, dx, dy, **{flag: True})
+    assert target.body.payload == expected
+    assert target.raw_size_word == len(expected) | 0x80000000
+    assert node(ted, 1, 0x101, 6 if ident == 9 else 9).body.payload == other
+
+
+def test_both_overlays_shift_and_inverse_restore_bytes():
+    ted = overlay_map()
+    before = ted.to_bytes()
+    shift_map(ted, 2, -1, with_tracks=True, with_decals=True)
+    shift_map(ted, -2, 1, with_tracks=True, with_decals=True)
+    assert ted.to_bytes() == before
+
+
+@pytest.mark.parametrize("ident,flag,payload", [
+    (9, "with_tracks", b"x"),
+    (9, "with_tracks", chunk(0x100, chunk(0x102, mini(7, bytes(8))), container_bit=True)),
+    (9, "with_tracks", chunk(0x100, chunk(0x102, b"", container_bit=True), container_bit=True)),
+    (6, "with_decals", b"x"),
+    (6, "with_decals", chunk(0x10, mini(3, bytes(8)))),
+    (6, "with_decals", chunk(0x10, mini(99, b"missing"))),
+    (6, "with_decals", chunk(0x10, mini(3, bytes(12)) * 2)),
+])
+def test_malformed_overlay_is_opt_in_and_atomic(ident, flag, payload):
+    ted = overlay_map()
+    node(ted, 1, 0x101, ident).body = RawBody(payload)
+    ted = parse(ted.to_bytes())
+    assert_refusal(ted, f"c:1/c:0x101/c:{ident}", with_tracks=True, with_decals=True)
+    shift_map(ted, 1, -1, **{flag: False})
+    assert node(ted, 1, 0x101, ident).body.payload == payload
+
+
+@pytest.mark.parametrize("flag", ["with_tracks", "with_decals"])
+@pytest.mark.parametrize("value", [0, 1, None, "true", [], 1.0])
+@pytest.mark.parametrize("dx,dy", [(1, -1), (0, 0)])
+def test_overlay_flags_require_real_bools(flag, value, dx, dy):
+    assert_refusal(parse(map_bytes()), "must be bools", dx, dy, **{flag: value})
+
+
+def test_empty_overlays_are_noops():
+    ted = parse(map_bytes())
+    overlays = [node(ted, 1, 0x101, ident) for ident in (6, 9)]
+    for target in overlays:
+        target.raw_size_word = 0x80000000
+    before = [(target.body, target.raw_size_word) for target in overlays]
+    shift_map(ted, 1, -1, with_tracks=True, with_decals=True)
+    assert [(target.body, target.raw_size_word) for target in overlays] == before
+
+
+def test_unknown_only_decal_payload_keeps_writer_size_convention():
+    ted = parse(map_bytes())
+    target = node(ted, 1, 0x101, 6)
+    target.body = RawBody(chunk(0x777, b"unknown"))
+    target.raw_size_word = 0x80000000 | len(target.body.payload)
+    before = target.body.payload
+    shift_map(ted, 1, -1, with_decals=True)
+    assert target.body.payload == before
+    assert target.raw_size_word == len(before)

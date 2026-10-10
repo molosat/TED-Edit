@@ -10,7 +10,7 @@ import struct
 
 from .ted_format import ChunkBody, MiniBody, RawBody, TedFile
 from .ted_objects import ObjectListUnreadable, _object_records, _transform_minis, _u32
-from . import ted_hint_zones
+from . import ted_decals, ted_hint_zones, ted_tracks
 
 
 def _path(*ids):
@@ -149,14 +149,56 @@ def _shift_pairs(root, tx, ty):
                                   for offset in range(4, len(payload), 8))
 
 
-def shift_map(ted: TedFile, dx: int, dy: int) -> None:
+def _shift_overlay(ted, ident, tx, ty):
+    label = f"c:1/c:0x101/c:{ident}"
+    try:
+        node = _raw(ted, _path(1, 0x101, ident))
+        if not node.body.payload:
+            return None  # Empty overlays are a no-op, including their size word.
+        if ident == 9:
+            records = ted_tracks.parse_tracks(node.body.payload)
+            for track in records.tracks:
+                for leaf in track.chunks:
+                    if leaf.chunk_id != 0x102:
+                        continue
+                    if leaf.container_flag or leaf.minis is None:
+                        raise ValueError("track points must be a mini leaf")
+                    for point in leaf.minis:
+                        if point.mini_id == 7:
+                            if len(point.payload) != 12:
+                                raise ValueError("track point must be a 12-byte mini 0x07")
+                            point.payload = _translate(point.payload, tx, ty)
+            container = True
+        else:
+            records = ted_decals.parse_decals(node.body.payload)
+            for decal in records.decals:
+                position = _mini(decal.minis, 3, 12,
+                                 "decal position must be a 12-byte mini 0x03")
+                position.payload = _translate(position.payload, tx, ty)
+            container = bool(records.decals)
+        payload = records.to_bytes()
+        if len(payload) > 0x7fffffff:
+            raise ValueError("overlay body exceeds 31-bit size")
+        return node, payload, len(payload) | (0x80000000 if container else 0)
+    except (ValueError, struct.error) as exc:
+        raise ValueError(f"malformed {label} payload: {exc}") from exc
+
+
+def shift_map(ted: TedFile, dx: int, dy: int, *, with_tracks: bool = False,
+              with_decals: bool = False) -> None:
     """Mutate a measured-envelope map by integer vertices, with abs(delta) <= N.
 
     A zero shift is a no-op. Refusals leave the tree and source cache untouched.
     Heap-pointer minis, zone ids, connections and all record order are preserved.
+    Defaults match the editor, leaving tracks and decals at world coordinates.
+    with_tracks/with_decals explicitly deviate: translate their x/y by the same
+    world offset without wrapping, preserving z and every other overlay byte.
+    Both flags must be bools; enabled malformed overlays refuse before mutation.
     """
     if type(dx) is not int or type(dy) is not int:
         raise ValueError("dx and dy must be ints")
+    if type(with_tracks) is not bool or type(with_decals) is not bool:
+        raise ValueError("with_tracks and with_decals must be bools")
     if dx == dy == 0:
         return
     root_ids = [r.type_id for r in ted.roots]
@@ -188,8 +230,8 @@ def shift_map(ted: TedFile, dx: int, dy: int) -> None:
     scale = width / n
     if width != height or not math.isfinite(scale) or scale <= 0:
         raise ValueError("world_width must equal world_height; vertex scale must be finite and positive")
-    # Decals (c:0x101/c:6) and river/road tracks (c:0x101/c:9) are left alone: the
-    # retail editor's shift does not rewrite them (pass 23). A non-empty c:0x102/c:0
+    # By default decals and tracks are left alone, matching the retail editor
+    # (pass 23); the opt-in overlays are prepared below. A non-empty c:0x102/c:0
     # appears only in 15 legacy demo maps the retail editor cannot open, so it stays
     # refused, as does c:0x102/c:8 (never non-empty in shipped maps).
     for path in (_path(1, 0x102, 0), _path(1, 0x102, 8)):
@@ -223,9 +265,18 @@ def shift_map(ted: TedFile, dx: int, dy: int) -> None:
     if 3 in root_ids:
         pairs = _one(ted, _path(3))
         replacements.append((pairs, _shift_pairs(pairs, tx, ty)))
+    overlays = []
+    for ident, enabled in ((9, with_tracks), (6, with_decals)):
+        if enabled:
+            replacement = _shift_overlay(ted, ident, tx, ty)
+            if replacement is not None:
+                overlays.append(replacement)
     # Commit only after every validation and encoding has succeeded.
     for node, payload in replacements:
         node.body = RawBody(payload)
     for position, payload in positions + team_positions:
         position.payload = payload
+    for node, payload, size_word in overlays:
+        node.body = RawBody(payload)
+        node.raw_size_word = size_word
     ted._source = None
