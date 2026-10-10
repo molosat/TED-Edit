@@ -162,6 +162,39 @@ def test_get_position_by_objectid_target():
     assert r.value == (4.0, 5.0, 6.0)
 
 
+@pytest.mark.parametrize("name,value", [
+    ("owner", 0), ("health", 0.1), ("enable_level", 2),
+    ("ai_usable", 0), ("spawns_garrisons", 1), ("render_flags", 2),
+])
+def test_get_object_panel_field_by_objectid_target(name, value):
+    data = object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0),
+                      panel_fields={}),
+        object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 45.0),
+                      panel_fields={name: value}),
+    )
+    view = _view(data, kind="land")
+    result = view.get("object." + name, target={"objectid": 1002})
+
+    assert result.state == "value"
+    assert result.value == pytest.approx(value)
+    assert view.get("object." + name).state == "ambiguous"
+
+
+@pytest.mark.parametrize("name,value", [
+    ("owner", 12), ("health", 1.5), ("health", float("nan")),
+])
+def test_get_object_panel_range_violation_is_codec_invalid(name, value):
+    data = object_map(object_record(
+        1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0),
+        panel_fields={name: value}))
+    result = _view(data, kind="land").get(
+        "object." + name, target={"objectid": 1001})
+
+    assert result.state == "ambiguous"
+    assert result.ambiguous_kind == "codec-invalid"
+
+
 def test_map_name_reads_utf16():
     payload = "NAME".encode("utf-16-le") + b"\x00\x00"
     named = file(properties_chunk(mini(0x08, payload)))

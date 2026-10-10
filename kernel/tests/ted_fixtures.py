@@ -158,11 +158,13 @@ def team_entry(objectid, *, key=0, vec=(0.0, 0.0)):
     return chunk(0x0B, body)
 
 
-def object_record(objectid, type_crc, position, rotation, rot_mirror=True):
+def object_record(objectid, type_crc, position, rotation, rot_mirror=True,
+                  *, panel_fields=None):
     """A 0x44C object record. ``rot_mirror`` models the editor's 0x12
     rotation display mirror (byte-equal to 0x05 on every editor save):
     True mirrors ``rotation``, a tuple sets an explicit (stale) value, and
-    None omits the mini entirely."""
+    None omits the mini entirely. ``panel_fields`` optionally adds the
+    pass16 Object panel minis, with overrides of the synthetic defaults."""
     minis = (mini(0x00, struct.pack("<I", objectid))
              + mini(0x01, struct.pack("<I", type_crc))
              + mini(0x04, _f32x3(position))
@@ -171,6 +173,16 @@ def object_record(objectid, type_crc, position, rotation, rot_mirror=True):
         minis += mini(0x12, _f32x3(rotation))
     elif rot_mirror is not None:
         minis += mini(0x12, _f32x3(rot_mirror))
+    if panel_fields is not None:
+        values = dict(owner=3, health=1.0, enable_level=0, ai_usable=1,
+                      spawns_garrisons=0, render_flags=3)
+        values.update(panel_fields)
+        for name, mini_id, fmt in (
+            ("owner", 0x02, "<I"), ("health", 0x03, "<f"),
+            ("enable_level", 0x0B, "<B"), ("ai_usable", 0x28, "<B"),
+            ("spawns_garrisons", 0x29, "<B"), ("render_flags", 0x34, "<B"),
+        ):
+            minis += mini(mini_id, struct.pack(fmt, values[name]))
     inner = chunk(0x4B0, minis)                        # mini body
     c459 = chunk(0x459, inner, container_bit=True)     # container
     c454 = chunk(0x454, mini(0x00, b"\x00" * 8) + mini(0x01, b"\x00" * 8))

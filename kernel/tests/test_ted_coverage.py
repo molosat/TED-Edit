@@ -118,7 +118,7 @@ def test_object_pointer_rejects_other_widths():
 
 
 @pytest.mark.parametrize("mid,codec_name,value", [
-    (2, "u32", 3), (3, "f32", 1.25),
+    (2, "u32", 3), (3, "f32", 0.25),
     (18, "vec3_f32", (10.0, -20.0, 30.0)),
     (21, "vec3_f32", (40.0, 50.0, -60.0)),
     (11, "u8", 0), (12, "u32", 7), (15, "u32", 31), (20, "u8", 255),

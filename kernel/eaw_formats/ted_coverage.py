@@ -68,13 +68,15 @@ _SCALAR_EVIDENCE = (
     "the recorded test results: full-corpus object census (2026-08-29); snapshot mini-id/size "
     "distribution over 328582 objects; unknown slots retain structural names"
 )
+# Minis 2, 3, 11, 40, 41 and 52 are owned by the typed object.owner / health /
+# enable_level / ai_usable / spawns_garrisons / render_flags registry rows
+# (TED-Edit pass16, 2026-10-09), so they are no longer structural decoders.
 for _mid, _name, _codec_name in (
-    (2, "owner_slot", "u32"), (3, "scale_like", "f32"),
     (18, "rotation_display", "vec3_f32"), (21, "secondary_position", "vec3_f32"),
-    (11, "flag_11", "u8"), (12, "polymorphic_word", "u32"), (15, "mask_15", "u32"),
-    (20, "flag_20", "u8"), (40, "flag_40", "u8"), (41, "flag_41", "u8"),
+    (12, "polymorphic_word", "u32"), (15, "mask_15", "u32"),
+    (20, "flag_20", "u8"),
     (9, "word_9", "u32"), (42, "flag_42", "u8"), (43, "word_43", "u32"),
-    (50, "flag_50", "u8"), (51, "word_51", "u32"), (52, "flag_52", "u8"),
+    (50, "flag_50", "u8"), (51, "word_51", "u32"),
     (53, "flag_53", "u8"), (54, "word_54", "u32"), (55, "word_55", "u32"),
     (59, "word_59", "u32"),
 ):

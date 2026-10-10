@@ -149,6 +149,64 @@ def test_resolve_write_refuses_read_only_field_without_mutation():
     )
 
 
+def _object_panel_map():
+    return object_map(
+        object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0),
+                      panel_fields={}),
+        object_record(1002, 0xBB, (4.0, 5.0, 6.0), (0.0, 0.0, 45.0),
+                      panel_fields={}),
+    )
+
+
+@pytest.mark.parametrize("name,mini_id,fmt,value,invalid", [
+    ("owner", 0x02, "<I", 0, 12),
+    ("health", 0x03, "<f", 0.01, 1.5),
+    ("enable_level", 0x0B, "<B", 2, 256),
+    ("ai_usable", 0x28, "<B", 0, 2),
+    ("spawns_garrisons", 0x29, "<B", 1, 2),
+    ("render_flags", 0x34, "<B", 0, 4),
+])
+def test_object_panel_write_targets_only_its_mini_payload(
+        name, mini_id, fmt, value, invalid):
+    data = _object_panel_map()
+    target = {"objectid": 1002}
+    op = SetField("object." + name, target, value)
+    # Independently locate the target's payload in the original file.
+    record = ted_objects._object_records(parse(data))[1]
+    stored = next(m for m in ted_objects._transform_minis(record)
+                  if m.mini_id == mini_id)
+    start = stored.src_span.offset + 2
+    expected = bytearray(data)
+    expected[start:start + len(stored.payload)] = struct.pack(fmt, value)
+
+    after, results = apply_edits(data, [op], kind="land")
+
+    assert after != data
+    assert after == bytes(expected)  # all headers and other minis untouched
+    assert results[0].status == "applied"
+    assert _view(after, kind="land").get(op.field_name, target).value == (
+        pytest.approx(value))
+    with pytest.raises(ConstraintViolation):
+        apply_edits(data, [SetField(op.field_name, target, invalid)], kind="land")
+    _assert_refusal(data, SetField(op.field_name, None, value),
+                    "land", DuplicateTarget)
+
+
+@pytest.mark.parametrize("name,invalid", [
+    ("owner", -1), ("owner", True), ("owner", 1.5),
+    ("health", -0.01), ("health", 1.00000001),
+    ("health", float("inf")), ("health", float("nan")),
+    ("enable_level", -1), ("enable_level", True),
+    ("ai_usable", -1), ("spawns_garrisons", -1), ("render_flags", -1),
+])
+def test_object_panel_invalid_values_refuse_without_mutation(name, invalid):
+    with pytest.raises(ConstraintViolation):
+        apply_edits(
+            _object_panel_map(),
+            [SetField("object." + name, {"objectid": 1002}, invalid)],
+            kind="land")
+
+
 def test_resolve_write_refuses_untargeted_object_position_as_duplicate():
     data = object_map(
         object_record(1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0)),

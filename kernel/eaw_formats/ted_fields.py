@@ -178,6 +178,36 @@ class _U32:
     def is_unset(self, payload: bytes) -> bool: return False
 
 
+class _ScalarRange:
+    """Bound a scalar codec without changing its storage type or other rows."""
+
+    def __init__(self, codec, minimum, maximum) -> None:
+        self.codec = codec
+        self.minimum = minimum
+        self.maximum = maximum
+
+    def _check(self, value, raw=None) -> None:
+        if not self.minimum <= value <= self.maximum:
+            raise CodecInvalid(
+                f"value outside [{self.minimum}, {self.maximum}]: {value!r}",
+                raw)
+
+    def decode(self, payload: bytes):
+        value = self.codec.decode(payload)
+        self._check(value, payload)
+        return value
+
+    def encode(self, value: object) -> bytes:
+        payload = self.codec.encode(value)
+        # Check before f32 rounding can make an out-of-range input valid.
+        # The underlying codec validates the type first.
+        self._check(float(value) if isinstance(self.codec, _F32) else value)
+        return payload
+
+    def is_unset(self, payload: bytes) -> bool:
+        return self.codec.is_unset(payload)
+
+
 def _check_ascii(body: bytes, raw_payload: bytes | None = None) -> str:
     if not body or any(b < 0x20 or b > 0x7E for b in body):
         raise CodecInvalid("not printable ASCII (or empty)", raw_payload)
@@ -1185,6 +1215,48 @@ REGISTRY["object.rotation"] = _field(
     "OBSERVED",
     ("chunks:**Angle encoding: degrees, 1:1 — not radians.**", _OBJ_GRAMMAR),
 )
+
+
+# OBSERVED in the editor (2026-10-09): Object panel
+# dialog 139, per-control cycles. The editor's checkbox switch falls
+# through to later controls; typed writes intentionally have NO
+# concomitants and update only the requested mini.
+_OBJ_PANEL_EVIDENCE = "chunks:**Object panel fields (pass16, 2026-10-09).**"
+for _name, _mini, _codec, _codec_name, _constraints, _lengths, _note in (
+    ("object.owner", 0x02, _ScalarRange(u32, 0, 11), "u32",
+     {"range": (0, 11)}, 4,
+     "Player Owner combo 139/1084 has 12 entries (indices 0..11); "
+     "Neutral=3, Rebellion=0"),
+    ("object.health", 0x03, _ScalarRange(f32, 0.0, 1.0), "f32",
+     {"finite": True, "range": (0.0, 1.0)}, 4,
+     "Initial Health 139/1012 is a fraction of the type maximum, not "
+     "percent: typing 10 then 1 stored 0.1 then 0.01; corpus default 1.0"),
+    ("object.enable_level", 0x0B, u8, "u8", {"range": (0, 255)}, 1,
+     "Enable Level 139/1013: 1->2 observed; corpus default 0"),
+    ("object.ai_usable", 0x28, u8, "u8", {"values": (0, 1)}, 1,
+     "AI Usable 139/1254 boolean; corpus default 1; editor fall-through "
+     "also rewrites 0x29 and 0x34, but typed writes touch only 0x28 "
+     "(no concomitants)"),
+    ("object.spawns_garrisons", 0x29, u8, "u8", {"values": (0, 1)}, 1,
+     "Spawns Garrisons 139/1096 boolean; corpus default 0; editor "
+     "fall-through also rewrites 0x34, but typed writes touch only 0x29 "
+     "(no concomitants)"),
+    ("object.render_flags", 0x34, u8, "u8", {"values": (0, 1, 2, 3)}, 1,
+     "bit 0=Reflection (139/1258), bit 1=Refraction (139/1259); corpus "
+     "0 and 3, freshly placed objects 3; typed writes touch only 0x34 "
+     "(no concomitants)"),
+):
+    _fixing = _fx("editor-control-cycle", "ted-edit-pass16")
+    REGISTRY[_name] = _field(
+        _name,
+        (PlacementSpec(_OBJ_XFORM_PATH[0], True, _OBJ_GRAMMAR, "OBSERVED",
+                       _fixing, _OBJ_GRAMMAR),),
+        _mini, _codec, _codec_name, _constraints, _lengths, (),
+        "All 1,136 objects carry this mini at the stated size; " + _note
+        + "; typed writes update only this mini (no concomitants)",
+        (_fixing,), "land", "read-write", (), "cited",
+        (_OBJ_PANEL_EVIDENCE, _OBJ_GRAMMAR),
+    )
 
 
 # --- 2026-08-29 decode-tail promotion (engine-notes 2026-08-29 entries) ----

@@ -1516,9 +1516,9 @@ def _edit_target(edit: dict, index: int) -> dict | None:
         return None
     if not isinstance(target, dict) or not target:
         raise _invalid_edit(
-            index, "target must be null or a non-empty env/slot object")
-    if set(target) - {"env", "slot"}:
-        raise _invalid_edit(index, "target keys must be env and/or slot")
+            index, "target must be null or a non-empty env/slot/objectid object")
+    if set(target) - {"env", "slot", "objectid"}:
+        raise _invalid_edit(index, "target keys must be env, slot and/or objectid")
     if any(not isinstance(value, int) or isinstance(value, bool)
            for value in target.values()):
         raise _invalid_edit(index, "target values must be integers")
