@@ -31,18 +31,18 @@ class _Key:
 class PositionKey(_Key):
     frame: int = 0
     position: Position = (0.0, 0.0, 0.0)  # X/Y/Z when unlinked.
-    vector2: Position = (0.0, 0.0, 0.0)
+    vector2: Position = (0.0, 0.0, 0.0)  # Derived tangent; the evaluator overwrites it.
     vector3: Position = (0.0, 0.0, 0.0)  # Linked X/Y/Z; fog near/far in x/y.
     transition: int = 1  # 0..3 = Spline, Linear, Cut, Rotate.
     index: int = -1  # Linked object; -1 = none.
-    field_05: float = 0.0
+    field_05: float = 0.0  # Inert: stored, never read (editor or game).
     tension: float = 0.5
-    field_07: float = 0.0
-    field_08: float = 0.0
+    field_07: float = 0.0  # Inert.
+    field_08: float = 0.0  # Inert.
     ease_out: float = 0.0
     ease_in: float = 0.0
-    duration: int = 300
-    flag: int = 0
+    duration: int = 300  # Orbit period (frames) of a Rotate first/last key.
+    flag: int = 0  # Nonzero: reverse the orbit / take the long way.
 
 
 @dataclass
