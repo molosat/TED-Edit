@@ -1,11 +1,12 @@
 """Hand-built terrain tracks; no shipped maps or editor captures required."""
 import math
 import struct
+from dataclasses import FrozenInstanceError
 
 import pytest
 
 from eaw_formats.ted_format import RawBody, parse
-from eaw_formats.ted_tracks import parse_tracks, read_tracks, write_tracks
+from eaw_formats.ted_tracks import TrackProperties, parse_tracks, read_tracks, write_tracks
 from ted_fixtures import chunk, mini
 
 
@@ -253,3 +254,205 @@ def test_missing_or_duplicate_c9_refused(leaves):
 def test_malformed_chunk_or_mini_framing(raw):
     with pytest.raises(ValueError):
         parse_tracks(raw)
+
+
+# Independent wire locations/formats, also used for whole-track byte comparisons.
+PROPERTY_SLOTS = {
+    "segment_width": (0x101, 2, 0, "I"),
+    "u_scroll": (0x101, 3, 0, "f"), "v_scroll": (0x101, 4, 0, "f"),
+    "opacity": (0x101, 5, 0, "f"), "start_opacity": (0x101, 10, 0, "f"),
+    "end_opacity": (0x101, 11, 0, "f"), "z_adjust": (0x101, 12, 0, "f"),
+    "u_stretch": (0x101, 13, 0, "f"), "clamp_u": (0x101, 14, 0, "B"),
+    "clamp_v": (0x101, 15, 0, "B"), "track_type": (0x101, 16, 0, "I"),
+    "edge1_opacity": (0x105, 9, 0, "f"),
+    "edge2_opacity": (0x105, 9, 2, "f"),
+}
+
+
+def property_offset(raw, leaf_id, mini_id, occurrence):
+    pos = 8
+    while pos < len(raw):
+        ident, word = struct.unpack_from("<II", raw, pos)
+        end = pos + 8 + (word & 0x7fffffff)
+        if ident == leaf_id:
+            mpos = pos + 8
+            while mpos < end:
+                mid, size = raw[mpos:mpos + 2]
+                if mid == mini_id:
+                    if occurrence == 0:
+                        return mpos + 2
+                    occurrence -= 1
+                mpos += 2 + size
+        pos = end
+    raise AssertionError("missing synthetic property")
+
+
+def test_properties_decode_and_are_frozen():
+    raw = bytearray(track_bytes(extras=True))
+    # Distinct, exactly representable values exercise every float and bool field.
+    changes = [(0x101, 3, 0, -0.5), (0x101, 4, 0, 0.25),
+               (0x101, 5, 0, 0.75), (0x101, 10, 0, 0.125),
+               (0x101, 11, 0, 0.875), (0x101, 12, 0, 123.5),
+               (0x105, 9, 0, 0.25), (0x105, 9, 1, 0.5),
+               (0x105, 9, 2, 0.75)]
+    for leaf, ident, index, value in changes:
+        offset = property_offset(raw, leaf, ident, index)
+        raw[offset:offset + 4] = struct.pack("<f", value)
+    raw[property_offset(raw, 0x101, 14, 0)] = 1
+    tracks = parse_tracks(bytes(raw))
+    props = tracks.tracks[0].properties
+    assert props == TrackProperties(
+        spacing=10.0, display_flags=5, segment_width=50,
+        u_scroll=-0.5, v_scroll=0.25, opacity=0.75, point_count=3,
+        start_opacity=0.125, end_opacity=0.875, z_adjust=123.5,
+        u_stretch=84.0, clamp_u=True, clamp_v=False, track_type=2,
+        edge1_opacity=0.25, edge_middle=0.5, edge2_opacity=0.75)
+    assert props.clamp_u is True and props.clamp_v is False
+    with pytest.raises(FrozenInstanceError):
+        props.spacing = 20
+    assert tracks.to_bytes() == bytes(raw)
+
+
+VALID_PROPERTY_VALUES = [
+    ("segment_width", value, value) for value in (1, 37, 100)
+] + [
+    (name, value, value)
+    for name in ("u_scroll", "v_scroll") for value in (-1, 0.375, 1)
+] + [
+    (name, value, value)
+    for name in ("opacity", "start_opacity", "end_opacity",
+                 "edge1_opacity", "edge2_opacity") for value in (0, 0.375, 1)
+] + [
+    (name, value, value)
+    for name in ("z_adjust", "u_stretch") for value in (0, 12.5, 1000)
+] + [
+    (name, value, int(value))
+    for name in ("clamp_u", "clamp_v") for value in (False, True, 0, 1)
+] + [
+    ("track_type", value, expected)
+    for value, expected in ((0, 0), (1, 1), (2, 2), ("shoreline", 0),
+                            ("ROAD", 1), ("RiVeR", 2))
+] + [
+    # UI bounds apply after f32 rounding, so these round back onto a boundary.
+    ("u_scroll", -1 - 1e-8, -1), ("opacity", 1 + 1e-8, 1),
+    ("u_stretch", 1000 + 1e-6, 1000), ("v_scroll", 0.1, 0.1),
+]
+
+
+@pytest.mark.parametrize("name,value,expected_value", VALID_PROPERTY_VALUES)
+def test_property_edits_round_trip_and_only_patch_target(name, value, expected_value):
+    raw = track_bytes(extras=True)
+    ted = parse(map_bytes(raw))
+    tracks = read_tracks(ted)
+    tracks.tracks[0].set_property(name, value)
+    leaf, ident, occurrence, fmt = PROPERTY_SLOTS[name]
+    offset = property_offset(raw, leaf, ident, occurrence)
+    payload = struct.pack("<" + fmt, expected_value)
+    expected = bytearray(raw)
+    expected[offset:offset + len(payload)] = payload
+    assert tracks.to_bytes() == bytes(expected)
+    # Edits are local until the existing write helper commits them.
+    assert ted.to_bytes() == map_bytes(raw)
+    write_tracks(ted, tracks)
+    assert ted.to_bytes() == map_bytes(bytes(expected))
+    readback = read_tracks(parse(ted.to_bytes()))
+    assert readback.to_bytes() == bytes(expected)
+    actual = getattr(readback.tracks[0].properties, name)
+    assert actual == struct.unpack("<" + fmt, payload)[0]
+    if name in ("clamp_u", "clamp_v"):
+        assert isinstance(actual, bool)
+
+
+INVALID_PROPERTY_VALUES = [
+    (name, value)
+    for name in ("u_scroll", "v_scroll", "opacity", "start_opacity",
+                 "end_opacity", "edge1_opacity", "edge2_opacity", "z_adjust", "u_stretch")
+    for value in (math.nan, math.inf, -math.inf, True, False, "0.5", None,
+                  complex(0.5), -2, 1001, 10**400)
+] + [
+    (name, value)
+    for name in ("opacity", "start_opacity", "end_opacity", "edge1_opacity", "edge2_opacity")
+    for value in (-0.01, 1.01)
+] + [
+    (name, value)
+    for name in ("u_scroll", "v_scroll") for value in (-1.01, 1.01)
+] + [
+    (name, value) for name in ("z_adjust", "u_stretch") for value in (-0.01, 1000.01)
+] + [
+    ("segment_width", value) for value in (0, 101, True, False, 1.0, "1", None)
+] + [
+    ("track_type", value) for value in (-1, 3, True, False, 1.0, "1", "unknown", None)
+] + [
+    (name, value) for name in ("clamp_u", "clamp_v")
+    for value in (-1, 2, 0.0, 1.0, "true", None)
+] + [
+    (name, 1) for name in ("unknown", "spacing", "display_flags", "point_count", "edge_middle", None)
+]
+
+
+@pytest.mark.parametrize("name,value", INVALID_PROPERTY_VALUES)
+def test_invalid_property_edits_do_not_mutate(name, value):
+    raw = track_bytes(extras=True)
+    tracks = parse_tracks(raw)
+    with pytest.raises(ValueError):
+        tracks.tracks[0].set_property(name, value)
+    assert tracks.to_bytes() == raw
+
+
+@pytest.mark.parametrize("ident", [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16])
+@pytest.mark.parametrize("damage", ["missing", "duplicate", "size"])
+def test_invalid_required_property_minis_refused(ident, damage):
+    tracks = parse_tracks(track_bytes())
+    track = tracks.tracks[0]
+    minis = track.chunks[0].minis
+    target = next(m for m in minis if m.mini_id == ident)
+    if damage == "missing":
+        minis.remove(target)
+    elif damage == "duplicate":
+        minis.append(target)
+    else:
+        target.payload = b"\x00\x00"
+    _assert_property_shape_rejected(tracks)
+
+
+def _assert_property_shape_rejected(tracks):
+    # Reparse synthetic malformed shapes to ensure the wire representation is tested.
+    raw = tracks.to_bytes()
+    tracks = parse_tracks(raw)
+    track = tracks.tracks[0]
+    with pytest.raises(ValueError):
+        _ = track.properties
+    # Even an edit to the other leaf must validate the entire required shape.
+    for name in PROPERTY_SLOTS:
+        with pytest.raises(ValueError):
+            track.set_property(name, 1)
+        assert tracks.to_bytes() == raw
+
+
+@pytest.mark.parametrize("ident", [0x101, 0x105])
+@pytest.mark.parametrize("damage", ["missing", "duplicate", "container"])
+def test_invalid_property_leaves_refused(ident, damage):
+    tracks = parse_tracks(track_bytes())
+    children = tracks.tracks[0].chunks
+    target = next(c for c in children if c.chunk_id == ident)
+    if damage == "missing":
+        children.remove(target)
+    elif damage == "duplicate":
+        children.append(target)
+    else:
+        target.container_flag = True
+        target.children = []
+    _assert_property_shape_rejected(tracks)
+
+
+@pytest.mark.parametrize("damage", ["missing", "duplicate", "size"])
+def test_invalid_edge_minis_refused(damage):
+    tracks = parse_tracks(track_bytes())
+    minis = tracks.tracks[0].chunks[4].minis
+    if damage == "missing":
+        minis.pop()
+    elif damage == "duplicate":
+        minis.append(minis[0])
+    else:
+        minis[1].payload = b"\x00\x00"
+    _assert_property_shape_rejected(tracks)

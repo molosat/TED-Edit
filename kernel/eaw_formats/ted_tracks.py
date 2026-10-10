@@ -1,14 +1,17 @@
 """Lossless river/road terrain tracks at TED c:1/c:0x101/c:9.
 
-OBSERVED: _MP_LAND_NABOO and 29 other shipped land maps; DECOMPILED:
-retail editor serializer FUN_1400d6470, 2026-10-10. Decoded fields are
-views of raw bytes; only explicit width edits re-encode float payloads.
+OBSERVED: all 596 tracks in 439 shipped maps; DECOMPILED: retail editor
+serializer FUN_1400D6470 and Track page commands through FUN_140081900,
+2026-10-10. Property fields include segment width, scrolling, opacity,
+texture stretch/clamps and track type. Decoded fields are views of raw bytes;
+only explicit width or property edits re-encode their target payloads.
 """
 from __future__ import annotations
 
 import math
 import struct
 from dataclasses import dataclass, field
+from numbers import Real
 
 from .ted_format import ChunkNode, RawBody, TedFile
 
@@ -16,6 +19,44 @@ _CHUNK = struct.Struct("<II")
 _CONTAINER = 0x80000000
 _SIZE_MASK = 0x7fffffff
 _PATH = (("c", 1), ("c", 0x101), ("c", 9))
+
+# Property name, mini ID and little-endian scalar format in leaf 0x101.
+_PROPERTIES = (
+    ("spacing", 0x00, "f"), ("display_flags", 0x01, "I"),
+    ("segment_width", 0x02, "I"), ("u_scroll", 0x03, "f"),
+    ("v_scroll", 0x04, "f"), ("opacity", 0x05, "f"),
+    ("point_count", 0x06, "I"), ("start_opacity", 0x0A, "f"),
+    ("end_opacity", 0x0B, "f"), ("z_adjust", 0x0C, "f"),
+    ("u_stretch", 0x0D, "f"), ("clamp_u", 0x0E, "B"),
+    ("clamp_v", 0x0F, "B"), ("track_type", 0x10, "I"),
+)
+_FLOAT_RANGES = {
+    "u_scroll": (-1, 1), "v_scroll": (-1, 1), "opacity": (0, 1),
+    "start_opacity": (0, 1), "end_opacity": (0, 1),
+    "z_adjust": (0, 1000), "u_stretch": (0, 1000),
+    "edge1_opacity": (0, 1), "edge2_opacity": (0, 1),
+}
+
+
+@dataclass(frozen=True)
+class TrackProperties:
+    spacing: float
+    display_flags: int
+    segment_width: int
+    u_scroll: float
+    v_scroll: float
+    opacity: float
+    point_count: int
+    start_opacity: float
+    end_opacity: float
+    z_adjust: float
+    u_stretch: float
+    clamp_u: bool
+    clamp_v: bool
+    track_type: int
+    edge1_opacity: float
+    edge_middle: float
+    edge2_opacity: float
 
 
 @dataclass
@@ -109,6 +150,65 @@ class Track:
         return [m for c in self.chunks
                 if c.chunk_id == chunk_id and c.minis is not None
                 for m in c.minis if m.mini_id == mini_id]
+
+    def _property_minis(self) -> dict[str, tuple[Mini, str]]:
+        """Validate required leaves/scalars without normalizing unknown records."""
+        leaves = {}
+        for ident in (0x101, 0x105):
+            matches = [c for c in self.chunks if c.chunk_id == ident]
+            if (len(matches) != 1 or matches[0].container_flag
+                    or matches[0].minis is None):
+                raise ValueError(f"track requires exactly one 0x{ident:X} leaf")
+            leaves[ident] = matches[0].minis
+        result = {}
+        for name, ident, fmt in _PROPERTIES:
+            matches = [m for m in leaves[0x101] if m.mini_id == ident]
+            if len(matches) != 1 or len(matches[0].payload) != struct.calcsize(fmt):
+                raise ValueError(f"invalid track property mini 0x{ident:02X}")
+            result[name] = (matches[0], fmt)
+        edges = [m for m in leaves[0x105] if m.mini_id == 9]
+        if len(edges) != 3 or any(len(m.payload) != 4 for m in edges):
+            raise ValueError("track requires three f32 edge minis 09")
+        for name, mini in zip(("edge1_opacity", "edge_middle", "edge2_opacity"), edges):
+            result[name] = (mini, "f")
+        return result
+
+    @property
+    def properties(self) -> TrackProperties:
+        """Decode the validated property leaves; leave raw float bits untouched."""
+        values = {name: struct.unpack("<" + fmt, mini.payload)[0]
+                  for name, (mini, fmt) in self._property_minis().items()}
+        for name in ("clamp_u", "clamp_v"):
+            values[name] = bool(values[name])
+        return TrackProperties(**values)
+
+    def set_property(self, name: str, value: object) -> None:
+        """Replace one scalar payload after shape and editor-range validation."""
+        if not isinstance(name, str):
+            raise ValueError("unknown or read-only track property")
+        if name in ("segment_width", "track_type"):
+            if name == "track_type" and isinstance(value, str):
+                value = {"shoreline": 0, "road": 1, "river": 2}.get(value.lower())
+            low, high = (1, 100) if name == "segment_width" else (0, 2)
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ValueError(f"{name} must be an integer in {low}..{high}")
+        elif name in ("clamp_u", "clamp_v"):
+            if not isinstance(value, (bool, int)) or value not in (0, 1):
+                raise ValueError(f"{name} must be bool or integer 0/1")
+        elif name in _FLOAT_RANGES:
+            if isinstance(value, bool) or not isinstance(value, Real):
+                raise ValueError(f"{name} must be a finite real number")
+            try:
+                value = _f32(float(value))
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ValueError(f"{name} must be a finite f32") from exc
+            low, high = _FLOAT_RANGES[name]
+            if not math.isfinite(value) or not low <= value <= high:
+                raise ValueError(f"{name} must be a finite f32 in {low}..{high}")
+        else:
+            raise ValueError("unknown or read-only track property")
+        mini, fmt = self._property_minis()[name]
+        mini.payload = struct.pack("<" + fmt, value)
 
     @property
     def texture(self) -> str:
