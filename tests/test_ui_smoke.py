@@ -1,0 +1,169 @@
+import os
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+import numpy as np
+import pytest
+
+pytest.importorskip("PySide6", reason="PySide6 is unavailable; offscreen UI tests require Qt")
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QSettings, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent, QWheelEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from tededit.model import MapModel, ObjectInfo
+from tededit.ui import main_window
+from tededit.ui.main_window import MainWindow
+
+
+@pytest.fixture
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def synthetic_model():
+    shape = (12, 16)
+    return MapModel(
+        Path("synthetic.ted"), 16, 12,
+        np.arange(192, dtype=np.float32).reshape(shape),
+        np.ones(shape, dtype=np.uint8), np.full(shape, 128, dtype=np.uint8),
+        np.full(shape, 0x20, dtype=np.uint16), tuple(f"texture{i}" for i in range(16)),
+        (ObjectInfo(7, 0xABCD, (40, 60, 5), (0, 0, 90), True),
+         ObjectInfo(8, 0x1234, (80, 20, 0), (0, 0, 0), False)),
+    )
+
+
+def test_viewer_layers_readout_and_selection(app):
+    window = MainWindow()
+    window.show()
+    window.show_model(synthetic_model())
+    app.processEvents()
+    assert "synthetic.ted" in window.windowTitle()
+    assert len(window.view.markers) == 2
+    assert window.view._raster.pixmap().size().width() == 16
+    assert window.view._raster.pixmap().size().height() == 12
+    for key, check in window.layers_dock.checkboxes.items():
+        assert check.isEnabled()
+        check.setChecked(False)
+        assert not window.layers_dock.state(key)[0]
+        window.layers_dock.sliders[key].setValue(45)
+        check.setChecked(True)
+        assert window.layers_dock.state(key) == (True, 0.45)
+    window.layers_dock.elevation.setChecked(True)
+    position = window.view.mapFromScene(QPointF(2, 3))
+    event = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(position), QPointF(position),
+                        Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(window.view.viewport(), event)
+    readout = window.statusBar().currentMessage()
+    assert "grid 2 3" in readout
+    assert "height 50.000" in readout
+    assert "layer 1 texture1" in readout
+    assert "passability 0x20 Water" in readout
+    window.objects_dock.table.selectRow(0)
+    app.processEvents()
+    assert window.view.markers[0].isSelected()
+    assert window.objects_dock.table.item(0, 1).text() == "0x0000ABCD"
+    assert window.objects_dock.table.item(0, 5).text() == "Yes"
+    center = window.view.mapToScene(window.view.viewport().rect().center())
+    assert abs(center.x() - 2) < 0.2 and abs(center.y() - 3) < 0.2
+    window.view.markers[1].setSelected(True)
+    window.view.markers[0].setSelected(False)
+    assert window.objects_dock.table.currentRow() == 1
+    window.close()
+
+
+def test_space_canvas_and_failed_layers(app):
+    error = "structure-ambiguous: No heightfield"
+    model = MapModel(Path("space.ted"), 0, 0, None, None, None, None,
+                     objects=(ObjectInfo(3, 0x123, (-400, 800, 0), (0, 0, 0), False),),
+                     errors={key: error for key in ("height", "texture", "light", "passability")},
+                     kind="space-or-flat")
+    window = MainWindow()
+    window.show_model(model)
+    for key in model.errors:
+        assert not window.layers_dock.checkboxes[key].isEnabled()
+        assert error in window.layers_dock.checkboxes[key].toolTip()
+    assert window.layers_dock.checkboxes["objects"].isEnabled()
+    assert window.view.sceneRect().contains(window.view.markers[0].pos())
+    assert "neutral canvas" in window.layers_dock.notice.text()
+    window.update_readout(-20, 40)
+    assert "world -400.0 800.0" in window.statusBar().currentMessage()
+    window.close()
+
+
+def test_load_failure_dialog(app, monkeypatch, tmp_path):
+    messages = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: messages.append(args[2]))
+    monkeypatch.setenv("TEDEDIT_FORMAT_DIR", str(tmp_path))
+    window = MainWindow()
+    assert not window.open_map(tmp_path / "missing.ted")
+    assert "KernelNotFound" in messages[0]
+    assert window.model is None
+    window.close()
+
+
+def test_cursor_zoom_and_drag_pan(app):
+    window = MainWindow()
+    window.show()
+    window.show_model(synthetic_model())
+    app.processEvents()
+    view = window.view
+    point = view.viewport().rect().center() + QPoint(50, 30)
+    before = view.mapToScene(point)
+    scale = view.transform().m11()
+    wheel = QWheelEvent(QPointF(point), QPointF(point), QPoint(), QPoint(0, 120),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                        Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(view.viewport(), wheel)
+    assert view.transform().m11() > scale
+    after = view.mapToScene(point)
+    assert abs(after.x() - before.x()) < 0.1 and abs(after.y() - before.y()) < 0.1
+    for button in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+        old = view.mapToScene(point)
+        QTest.mousePress(view.viewport(), button, pos=point)
+        QTest.mouseMove(view.viewport(), point + QPoint(30, 20))
+        QTest.mouseRelease(view.viewport(), button, pos=point + QPoint(30, 20))
+        moved = view.mapToScene(point)
+        assert moved.x() < old.x() and moved.y() < old.y()
+    zoomed_scale = view.transform().m11()
+    QTest.keyClick(view, Qt.Key.Key_F)
+    assert view.transform().m11() < zoomed_scale
+    window.close()
+
+
+def test_open_recent_files_partial_errors_and_drop(app, monkeypatch, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(main_window, "QSettings", lambda *args: settings)
+    calls = []
+    model = synthetic_model()
+    model.errors["passability"] = "structure-ambiguous: synthetic failure"
+    monkeypatch.setattr(main_window, "load_map", lambda path: calls.append(Path(path)) or model)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: pytest.fail("partial load must not block"))
+    window = MainWindow()
+    path = tmp_path / "opened.ted"
+    assert window.open_map(path)
+    assert "structure-ambiguous" in window.statusBar().currentMessage()
+    assert not window.layers_dock.checkboxes["passability"].isEnabled()
+    assert window.layers_dock.checkboxes["height"].isEnabled()
+    assert window._recent_paths() == [str(path.resolve())]
+    window.recent_menu.actions()[0].trigger()
+    assert len(calls) == 2 and window._recent_paths() == [str(path.resolve())]
+    mime = QMimeData()
+    drop_path = tmp_path / "dropped.TED"
+    mime.setUrls([QUrl.fromLocalFile(str(drop_path))])
+    drag = QDragEnterEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime,
+                           Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    window.dragEnterEvent(drag)
+    assert drag.isAccepted()
+    drop = QDropEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime,
+                      Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    window.dropEvent(drop)
+    assert drop.isAccepted() and calls[-1] == drop_path
+    assert window._recent_paths()[0] == str(drop_path.resolve())
+    mime.setUrls([QUrl.fromLocalFile(str(tmp_path / "other.txt"))])
+    rejected = QDragEnterEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime,
+                               Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    window.dragEnterEvent(rejected)
+    assert not rejected.isAccepted()
+    window.close()

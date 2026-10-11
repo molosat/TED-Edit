@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tededit"
+version = "0.1.0"
+description = "Read-only EaW/FoC map viewer"
+requires-python = ">=3.11"
+dependencies = ["numpy", "PySide6"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.gui-scripts]
+tededit = "tededit.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["tededit*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

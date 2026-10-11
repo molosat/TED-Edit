@@ -1,0 +1,68 @@
+import numpy as np
+import pytest
+
+from tededit import raster
+
+
+def test_raster_shapes_and_dtypes():
+    heights = np.arange(12, dtype=np.float32).reshape(3, 4)
+    shade = raster.hillshade(heights)
+    assert shade.shape == (3, 4)
+    assert shade.dtype == np.float32
+    assert np.all((shade >= 0) & (shade <= 1))
+    for result in (raster.elevation_ramp(heights),
+                   raster.layer_rgba(np.zeros((3, 4), dtype=np.uint8)),
+                   raster.light_rgba(np.arange(12, dtype=np.uint8).reshape(3, 4)),
+                   raster.passability_rgba(np.ones((3, 4), dtype=np.uint16))):
+        assert result.shape == (3, 4, 4)
+        assert result.dtype == np.uint8
+        assert np.all(result[..., 3] == 255)
+
+
+@pytest.mark.parametrize("shape", [(3, 4), (1, 4), (4, 1), (1, 1)])
+def test_flat_hillshade_is_uniform(shape):
+    shade = raster.hillshade(np.full(shape, 42.0, dtype=np.float32))
+    np.testing.assert_allclose(shade, np.sin(np.radians(45)))
+
+
+def test_palette_has_sixteen_distinct_colours():
+    palette = raster.slot_palette()
+    assert palette.shape == (16, 4)
+    assert palette.dtype == np.uint8
+    assert len(np.unique(palette, axis=0)) == 16
+    np.testing.assert_array_equal(raster.layer_rgba(np.arange(16).reshape(4, 4)), palette.reshape(4, 4, 4))
+    np.testing.assert_array_equal(raster.layer_rgba([[64]])[0, 0], (255, 0, 255, 255))
+
+
+def test_passability_known_colours_and_unknown():
+    codes = np.array([[0x1, 0x2, 0x20, 0x80, 0x100, 0x4, 0x777]], dtype=np.uint16)
+    expected = np.array([[
+        (74, 174, 85, 255), (224, 164, 53, 255), (45, 125, 220, 255),
+        (66, 207, 207, 255), (215, 55, 55, 255), (115, 83, 53, 255),
+        (255, 0, 255, 255),
+    ]], dtype=np.uint8)
+    np.testing.assert_array_equal(raster.passability_rgba(codes), expected)
+
+
+def test_baked_light_channels():
+    np.testing.assert_array_equal(raster.light_rgba([[0, 127, 255]]),
+                                  [[[0, 0, 0, 255], [127, 127, 127, 255], [255, 255, 255, 255]]])
+
+
+def test_composite_opacity_and_alpha_math():
+    red = np.array([[[255, 0, 0, 255]]], dtype=np.uint8)
+    blue = np.array([[[0, 0, 255, 255]]], dtype=np.uint8)
+    result = raster.composite([(red, 1), (blue, 0.5)])
+    assert result.shape == (1, 1, 4) and result.dtype == np.uint8
+    np.testing.assert_array_equal(result, [[[128, 0, 128, 255]]])
+    np.testing.assert_array_equal(raster.composite([(red, 0.5), (blue, 0.5)]), [[[85, 0, 170, 191]]])
+    np.testing.assert_array_equal(raster.composite([(red, 0), (blue, 0)]), [[[0, 0, 0, 0]]])
+    half_blue = blue.copy()
+    half_blue[..., 3] = 128
+    np.testing.assert_array_equal(raster.composite([(red, 1), (half_blue, 0.5)]), [[[191, 0, 64, 255]]])
+
+
+def test_world_grid_round_trip():
+    for grid in ((0, 0), (3, 7), (-12.25, 56.5)):
+        assert raster.world_to_grid(*raster.grid_to_world(*grid)) == grid
+    assert raster.grid_to_world(3, 7) == (60, 140)
