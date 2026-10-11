@@ -96,6 +96,13 @@ def _number(minis: list[Mini], ident: int, fmt: str):
     return values[0] if len(values) == 1 else values
 
 
+def _unsigned_id(minis: list[Mini], ident: int) -> int | None:
+    mini = _find(minis, ident)
+    if mini is None or len(mini.payload) not in (4, 8):
+        return None
+    return int.from_bytes(mini.payload, "little", signed=False)
+
+
 def _text(payload: bytes) -> str:
     # surrogateescape exposes unfamiliar bytes without losing their identity.
     return payload.split(b"\0", 1)[0].decode("ascii", errors="surrogateescape")
@@ -177,7 +184,14 @@ class Zone:
 
     @property
     def zone_id(self) -> int | None:
-        return _number(self.minis, 0x02, "Q")
+        return _unsigned_id(self.minis, 0x02)
+
+    @property
+    def zone_id_width(self) -> int | None:
+        """Original id payload width; edits never re-encode this mini."""
+        mini = _find(self.minis, 0x02)
+        width = len(mini.payload) if mini is not None else None
+        return width if width in (4, 8) else None
 
     @property
     def name(self) -> str | None:
@@ -220,7 +234,7 @@ class Zone:
     def connections(self) -> list[Connection]:
         result = []
         for minis in self._records(14):
-            target, code = _number(minis, 1, "Q"), _number(minis, 2, "I")
+            target, code = _unsigned_id(minis, 1), _number(minis, 2, "I")
             if target is not None and code is not None:
                 result.append(Connection(target, code))
         return result

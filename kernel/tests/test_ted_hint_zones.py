@@ -16,8 +16,8 @@ def mini(ident, payload):
     return bytes((ident, len(payload))) + payload
 
 
-def properties(zone_id, name, hints=()):
-    return (mini(2, struct.pack("<Q", zone_id))
+def properties(zone_id, name, hints=(), *, id_width=8):
+    return (mini(2, zone_id.to_bytes(id_width, "little"))
             + mini(4, struct.pack("<I", len(hints)))
             + mini(3, struct.pack("<I", 725))
             + mini(1, name.encode("ascii") + b"\0")
@@ -28,9 +28,9 @@ def properties(zone_id, name, hints=()):
             + mini(13, struct.pack("<I", 0)))
 
 
-def zone(body, connections=(), cells=()):
+def zone(body, connections=(), cells=(), *, connection_width=8):
     return chunk(0, chunk(0, body)
-                 + chunk(14, b"".join(chunk(0, mini(1, struct.pack("<Q", target))
+                 + chunk(14, b"".join(chunk(0, mini(1, target.to_bytes(connection_width, "little"))
                                          + mini(2, struct.pack("<I", code)))
                                      for target, code in connections), True)
                  + chunk(15)
@@ -53,6 +53,7 @@ def test_round_trip_and_fields(two_zones):
     assert len(decoded.zones) == 2
     first, second = decoded.zones
     assert first.zone_id == 0x123456789abcdef0
+    assert first.zone_id_width == 8
     assert first.name == "Alpha"
     assert first.centre == (1.25, -2.5, 3.75)
     assert first.hint_count == 1
@@ -67,6 +68,40 @@ def test_round_trip_and_fields(two_zones):
     assert second.hints == []
     assert decoded.zone_by_name("Beta").chunk is second.chunk
     assert decoded.zone_by_name("missing") is None
+
+
+@pytest.mark.parametrize("width,ident", [(4, 0), (4, 0xffffffff),
+                                      (8, 0), (8, 0xffffffffffffffff)])
+@pytest.mark.parametrize("connection_width", [4, 8])
+def test_id_widths_and_connection_targets_are_lossless(width, ident, connection_width):
+    target = (1 << (connection_width * 8)) - 1
+    raw = zone(properties(ident, "Alpha", id_width=width),
+               [(target, 128), (0, 32)], connection_width=connection_width)
+    decoded = parse(raw)
+    record = decoded.zones[0]
+    assert record.zone_id == ident
+    assert record.zone_id_width == width
+    assert record.connections == [Connection(target, 128), Connection(0, 32)]
+    assert decoded.to_bytes() == raw
+
+
+@pytest.mark.parametrize("payload", [None, b"", b"\x01", b"\x01" * 3,
+                                     b"\x01" * 5, b"\x01" * 9])
+def test_missing_or_invalid_id_width_is_not_decoded(payload):
+    raw = zone(b"" if payload is None else mini(2, payload))
+    decoded = parse(raw)
+    assert decoded.zones[0].zone_id is None
+    assert decoded.zones[0].zone_id_width is None
+    assert decoded.to_bytes() == raw
+
+
+def test_invalid_connection_target_width_is_not_decoded():
+    raw = chunk(0, chunk(0, properties(7, "Alpha"))
+                + chunk(14, chunk(0, mini(1, b"\x01" * 5)
+                                  + mini(2, struct.pack("<I", 32))), True), True)
+    decoded = parse(raw)
+    assert decoded.zones[0].connections == []
+    assert decoded.to_bytes() == raw
 
 
 def test_add_append_remove_exact_bytes(two_zones):

@@ -74,6 +74,12 @@ HINT_ZONE_WRITES_VERIFIED = True
 HINT_ZONE_NAME_WRITES_VERIFIED = True
 HINT_ZONE_REMOVE_VERIFIED = True
 HINT_ZONE_TOKEN_WRITES_VERIFIED = True
+# evidence/legacy_zones/facts.json:
+# kernel-written hints and zone names on shipped _MP_LAND_NABOO survived a
+# Petroglyph editor round trip (ids converted to 8 bytes; every name, hint,
+# cell and the full connection graph preserved). The edited map listed and
+# played in game. This gate supplements each zone operation's own flag.
+HINT_ZONE_LEGACY_IDS_VERIFIED = True
 
 
 class TedEditError(Exception):
@@ -191,6 +197,10 @@ class HINT_ZONE_REMOVE_VERIFIEDBlocked(TedEditError):
 
 
 class HINT_ZONE_TOKEN_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked(TedEditError):
     pass
 
 

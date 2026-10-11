@@ -252,7 +252,8 @@ def _validate_zone(zone):
     props = [c for c in zone.children if c.chunk_id == 0]
     if len(props) != 1 or props[0].minis is None:
         raise _api().CodecMismatch("zone requires one properties leaf")
-    _unique_minis(zone.minis, 2, 8)
+    if len(_unique_minis(zone.minis, 2).payload) not in (4, 8):
+        raise _api().CodecMismatch("zone id mini 0x2 must be 4 or 8 bytes")
     _unique_minis(zone.minis, 1)
     _unique_minis(zone.minis, 4, 4)
     pairs = zone._hint_pairs()
@@ -584,6 +585,9 @@ def plan_families(ted, ops, kind):
                             raise error(f"zone id {op.zone_id!r} does not resolve uniquely")
                         target = candidates[0]
                         _validate_zone(target)
+                        if target.zone_id_width == 4 and not api.HINT_ZONE_LEGACY_IDS_VERIFIED:
+                            raise api.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked(
+                                f"{type(op).__name__} requires HINT_ZONE_LEGACY_IDS_VERIFIED=True")
                     else:
                         index = op.decal_index if name == "decals" else op.track_index
                         target = original_records[_index(index, len(original_records))]

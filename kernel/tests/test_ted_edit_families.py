@@ -528,11 +528,120 @@ def test_hint_planner_refuses_wrong_order_or_value_mapping(monkeypatch, fault):
         edit.apply_edits(before, [edit.AddHint(7, "Ambush", 7.25)], "land")
 
 
-def test_zone_edits_refuse_legacy_four_byte_ids():
-    body = properties(7, "Alpha", [("Base", 2), ("Retreat", 3)])
-    payload = zone(body.replace(mini(2, struct.pack("<Q", 7)), mini(2, struct.pack("<I", 7))))
-    for op in (edit.SetZoneName(7, "New"), edit.AddHint(7, "Ambush"),
-               edit.RemoveHint(7, "Base"), edit.SetHintValue(7, "Base", 5),
-               edit.SetHintToken(7, "Base", "Ambush")):
-        with pytest.raises(edit.FamilyResolutionError):
-            edit.apply_edits(image(z=payload), [op], "land")
+ZONE_CASES = [case for case in CASES if case[0] in
+              ("zone_name", "add_hint", "remove_hint", "hint_value", "hint_token")]
+
+
+def zone_width_image(width):
+    # Authored records only. Shipped property order has mini 13 before hints.
+    body = properties(7, "Alpha", [("Base", 2), ("Retreat", 3)], id_width=width)
+    tail = mini(13, struct.pack("<I", 0))
+    body = body[:-len(tail)].replace(mini(8, b"Base\0"), tail + mini(8, b"Base\0"))
+    body += mini(0xf1, b"keep\xff")
+    return image(z=zone(body, [(8, 32), (7, 128)], [(1, 2, 255)],
+                        connection_width=width)
+                 + chunk(0xabc, b"raw") + zone(properties(8, "Beta", id_width=width),
+                                  [(7, 32)], connection_width=width))
+
+
+@pytest.mark.parametrize("label,make", ZONE_CASES, ids=[c[0] for c in ZONE_CASES])
+@pytest.mark.parametrize("width", [4, 8])
+def test_zone_id_width_operations_identity_and_readback(label, make, width):
+    before = zone_width_image(width)
+    op = make(before)
+    plans, satisfied = edit.plan_ops(before, [op], "land")
+    assert not satisfied
+    script = edit.derive_script(before, plans)
+    after, results = edit.apply_edits(before, [op], "land")
+    edit.verify_identity(before, after, script)
+    edit.verify_readback(before, after, plans, script)
+    assert results[0].status == "applied"
+    original = read(before, "zones")
+    actual = read(after, "zones")
+    target = actual.zones[0]
+    assert target.zone_id == 7 and target.zone_id_width == width
+    assert next(m.payload for m in target.minis if m.mini_id == 2) == (7).to_bytes(width, "little")
+    assert target.connections == original.zones[0].connections
+    assert target.cells == original.zones[0].cells
+    mapping = {"Base": 2.0, "Retreat": 3.0}
+    if label == "zone_name":
+        assert target.name == op.name
+    elif label == "add_hint":
+        mapping[op.token] = op.value
+    elif label == "remove_hint":
+        del mapping[op.token]
+    elif label == "hint_value":
+        mapping[op.token] = op.value
+    else:
+        mapping[op.to] = mapping.pop(op.token)
+    assert {h.token: h.value for h in target.hints} == mapping
+    assert target.hint_count == len(mapping)
+    # Rebuild solely from the edited properties leaf and the BEFORE image's
+    # other bytes. Equality limits all changes to that leaf and derived sizes.
+    expected_zone = chunk(0, target.children[0].to_bytes()
+                          + b"".join(c.to_bytes() for c in original.zones[0].children[1:]),
+                          container_bit=True)
+    expected_family = expected_zone + b"".join(c.to_bytes() for c in original.chunks[1:])
+    assert after == image(z=expected_family)
+    owned = {"zone_name": {1}, "add_hint": {4, 8, 9}, "remove_hint": {4, 8, 9},
+             "hint_value": {9}, "hint_token": {8, 9}}[label]
+    assert [(m.mini_id, m.payload) for m in target.minis if m.mini_id not in owned] == [
+        (m.mini_id, m.payload) for m in original.zones[0].minis if m.mini_id not in owned]
+
+
+@pytest.mark.parametrize("label,make", ZONE_CASES, ids=[c[0] for c in ZONE_CASES])
+def test_legacy_zone_gate_refusal_is_atomic_and_modern_unaffected(label, make, monkeypatch, tmp_path):
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    before = zone_width_image(4)
+    target = tmp_path / "legacy.ted"
+    target.write_bytes(before)
+    op = make(before)
+    with pytest.raises(edit.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked) as error:
+        edit.apply_edits(before, [op], "land")
+    assert error.value.reason == "HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked"
+    assert "HINT_ZONE_LEGACY_IDS_VERIFIED=True" in error.value.message
+    with pytest.raises(edit.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked):
+        edit.apply_file(target, [op], kind="land", backup=True)
+    assert target.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [target]
+    # The gate follows the target, even when another zone is legacy.
+    modern = zone(properties(7, "Alpha", [("Base", 2), ("Retreat", 3)]))
+    mixed = image(z=modern + zone(properties(8, "Beta", id_width=4)))
+    _, results = edit.apply_edits(mixed, [make(mixed)], "land")
+    assert results[0].status == "applied"
+
+
+@pytest.mark.parametrize("label,make", ZONE_CASES, ids=[c[0] for c in ZONE_CASES])
+def test_legacy_zone_still_requires_operation_gate(label, make, monkeypatch):
+    before = zone_width_image(4)
+    op = make(before)
+    flag = families._flag(op)
+    monkeypatch.setattr(edit, flag, False)
+    with pytest.raises(getattr(edit, flag + "Blocked")):
+        edit.apply_edits(before, [op], "land")
+
+
+@pytest.mark.parametrize("widths", [(4, 4), (4, 8), (8, 4), (8, 8)])
+def test_zone_resolution_requires_unique_id_across_widths(widths):
+    before = image(z=b"".join(zone(properties(7, "Alpha", id_width=w)) for w in widths))
+    with pytest.raises(edit.DuplicateTarget):
+        edit.apply_edits(before, [edit.SetZoneName(7, "Changed")], "land")
+
+
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("extra", [b"", mini(2, struct.pack("<I", 7)),
+                                  mini(2, struct.pack("<Q", 7))])
+def test_zone_validation_rejects_invalid_width_or_duplicate_id_mini(width, extra):
+    body = properties(7, "Alpha", id_width=width)
+    if extra:
+        body += extra
+        error = edit.DuplicateTarget
+    else:
+        body = body.replace(mini(2, (7).to_bytes(width, "little")), mini(2, b"bad"))
+        error = edit.CodecMismatch
+    record = ted_hint_zones.parse(zone(body)).zones[0]
+    with pytest.raises(error):
+        families._validate_zone(record)
+    if extra:
+        with pytest.raises(error):
+            edit.apply_edits(image(z=zone(body)), [edit.SetZoneName(7, "Changed")], "land")
