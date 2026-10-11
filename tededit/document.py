@@ -318,6 +318,9 @@ class MapDocument:
     def reset_zone_connections(self):
         return self._apply_feature("zones", "reset_connections")
 
+    def auto_connect_zones(self):
+        return self._apply_feature("zones", "auto_connect")
+
     def set_zone_parameters(self, zone, **parameters):
         return self._apply_feature("zones", "set", zone, values=tuple(parameters.items()))
 

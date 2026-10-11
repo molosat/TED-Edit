@@ -652,6 +652,8 @@ class MainWindow(QMainWindow):
                 return doc.set_track_properties(index, **values)
             if command == "reset_connections":
                 return doc.reset_zone_connections()
+            if command == "auto_connect":
+                return doc.auto_connect_zones()
             hint = dock.hints.currentRow()
             if command == "set":
                 return doc.set_zone_parameters(index, name=c["name"].text())

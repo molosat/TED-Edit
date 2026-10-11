@@ -89,6 +89,40 @@ def feature_payloads(raw):
         (("c", 1), ("c", 0x101), ("c", 9)), (("c", 1), ("c", 0x10B))))
 
 
+def build_auto_connect_map(zone_geometry_map, *, zero_code=False, empty_window=False):
+    """Diagonal neighbours: OR Steep into Water and add an InfantryOnly backlink."""
+    doc, raw = zone_geometry_map
+    fmt = kernel.import_kernel_module("ted_format")
+    zones = helper("test_ted_hint_zones")
+    tree = fmt.parse(raw)
+    width = doc.zones[0].id_width
+    leaf = tree.find_all((("c", 1), ("c", 0x10B)))[0]
+    leaf.body.payload = b"".join(
+        zones.zone(zones.properties(ident, name, id_width=width).replace(
+            fx.mini(3, struct.pack("<I", 725)), fx.mini(3, struct.pack("<I", 1))).replace(
+            fx.mini(5, struct.pack("<3f", 1.25, -2.5, 3.75)),
+            fx.mini(5, struct.pack("<3f", *(10, 10, 0) if ident == 5678 else doc.zones[0].centre))),
+            connections=edges, cells=cells, connection_width=width)
+        for ident, name, edges, cells in (
+            (1234, "Alpha", [(5678, 32)], [(1, 1, 0)]),
+            (5678, "Beta", [], [(2, 2, 1)])))
+    codes = [1] * 16
+    codes[1 * 4 + 1] = 128
+    codes[2 * 4 + 2] = 0 if zero_code else 2
+    tree.find_all((("c", 1), ("c", 0x10A)))[0].body.payload = struct.pack("<16I", *codes)
+    bounds = tree.find_all((("c", 1), ("c", 0x103)))[0]
+    bounds.body = fmt.parse(fx.land_bounds(
+        (100, 100, 0) if empty_window else (0, 0, 0), (60, 60, 0))).roots[0].body
+    raw = tree.to_bytes(use_cache=False)
+    doc.path.write_bytes(raw)
+    return MapDocument(doc.path), raw
+
+
+@pytest.fixture
+def auto_connect_map(zone_geometry_map):
+    return build_auto_connect_map(zone_geometry_map)
+
+
 def test_read_all_features_and_preserve_unknowns(feature_map):
     doc, raw = feature_map
     assert not any(name in doc.errors for name in features.FAMILIES)
@@ -134,6 +168,7 @@ FLAGS = {
     "connect_zones": "ZONE_CONNECTION_WRITES_VERIFIED", "disconnect_zones": "ZONE_CONNECTION_WRITES_VERIFIED",
     "set_zone_centre": "ZONE_CENTRE_WRITES_VERIFIED",
     "reset_zone_connections": "ZONE_RESET_WRITES_VERIFIED",
+    "auto_connect_zones": "ZONE_AUTO_CONNECT_WRITES_VERIFIED",
 }
 
 
@@ -471,11 +506,14 @@ ZONE_GEOMETRY_CALLS = [
     ("disconnect_zones", (0, 1, "Water"), "ZONE_CONNECTION_WRITES_VERIFIED"),
     ("set_zone_centre", (0, (21, 22, 23)), "ZONE_CENTRE_WRITES_VERIFIED"),
     ("reset_zone_connections", (), "ZONE_RESET_WRITES_VERIFIED"),
+    ("auto_connect_zones", (), "ZONE_AUTO_CONNECT_WRITES_VERIFIED"),
 ]
 
 
 @pytest.mark.parametrize("name,args,flag", ZONE_GEOMETRY_CALLS)
 def test_zone_geometry_stage_replay_save_undo(zone_geometry_map, monkeypatch, name, args, flag):
+    if name == "auto_connect_zones":
+        zone_geometry_map = build_auto_connect_map(zone_geometry_map)
     doc, raw = zone_geometry_map
     edit = kernel.import_kernel_module("ted_edit")
     monkeypatch.setattr(edit, flag, True)
@@ -514,6 +552,10 @@ def test_zone_geometry_stage_replay_save_undo(zone_geometry_map, monkeypatch, na
     elif name == "reset_zone_connections":
         assert changed == tuple(replace(zone, connections=()) for zone in original)
         assert (doc.decals, doc.tracks) == other_features
+    elif name == "auto_connect_zones":
+        assert changed == (replace(original[0], connections=((5678, 34),)),
+                           replace(original[1], connections=((1234, 128),)))
+        assert (doc.decals, doc.tracks) == other_features
     else:
         assert changed[0].centre == (21, 22, 23)
         assert changed[0].cells == original[0].cells
@@ -521,6 +563,8 @@ def test_zone_geometry_stage_replay_save_undo(zone_geometry_map, monkeypatch, na
 
 @pytest.mark.parametrize("name,args,flag", ZONE_GEOMETRY_CALLS)
 def test_zone_geometry_closed_and_revoked_flags(zone_geometry_map, tmp_path, monkeypatch, name, args, flag):
+    if name == "auto_connect_zones":
+        zone_geometry_map = build_auto_connect_map(zone_geometry_map)
     doc, raw = zone_geometry_map
     edit = kernel.import_kernel_module("ted_edit")
     doc.set_zone_parameters(0, name="Renamed")
@@ -542,6 +586,8 @@ def test_zone_geometry_closed_and_revoked_flags(zone_geometry_map, tmp_path, mon
 
 @pytest.mark.parametrize("name,args,flag", ZONE_GEOMETRY_CALLS)
 def test_zone_geometry_legacy_preflight(zone_geometry_map, monkeypatch, name, args, flag):
+    if name == "auto_connect_zones":
+        zone_geometry_map = build_auto_connect_map(zone_geometry_map)
     doc, raw = zone_geometry_map
     if doc.zones[0].id_width != 4:
         return
@@ -553,22 +599,42 @@ def test_zone_geometry_legacy_preflight(zone_geometry_map, monkeypatch, name, ar
     assert doc.preview_bytes == raw and not doc.can_undo and not doc.dirty
 
 
-def test_reset_zone_connections_satisfied_noop(zone_geometry_map):
+@pytest.mark.parametrize("command,name", [
+    ("reset_connections", "reset_zone_connections"), ("auto_connect", "auto_connect_zones")])
+def test_whole_map_zone_command_satisfied_noop(zone_geometry_map, monkeypatch, command, name):
+    if name == "auto_connect_zones":
+        zone_geometry_map = build_auto_connect_map(zone_geometry_map)
     doc, _ = zone_geometry_map
-    assert doc.reset_zone_connections()
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), FLAGS[name], True)
+    assert getattr(doc, name)()
     assert doc.save().written
     empty = MapDocument(doc.path)
     raw = empty.preview_bytes
-    assert features.stage(raw, [features.FeatureOperation("zones", "reset_connections")]) == raw
-    assert empty.reset_zone_connections() is False
+    assert features.stage(raw, [features.FeatureOperation("zones", command)]) == raw
+    assert getattr(empty, name)() is False
     assert empty.preview_bytes == raw and not empty.dirty and not empty.can_undo
     assert not empty.pending_operations and not empty.history.labels
-    # A satisfied reset also preserves an existing redo branch.
+    # A satisfied whole-map command also preserves an existing redo branch.
     empty.set_zone_parameters(0, name="Renamed")
     assert empty.undo()
     before = empty._object_snapshot(), empty.history.labels, empty.can_redo
-    assert empty.reset_zone_connections() is False
+    assert getattr(empty, name)() is False
     assert (empty._object_snapshot(), empty.history.labels, empty.can_redo) == before
+
+
+@pytest.mark.parametrize("fault,reason", [("zero_code", "code 0"), ("empty_window", "window")])
+def test_auto_connect_kernel_refusal_preserves_preview_history_redo(zone_geometry_map, monkeypatch, fault, reason):
+    doc, raw = build_auto_connect_map(zone_geometry_map, **{fault: True})
+    edit = kernel.import_kernel_module("ted_edit")
+    monkeypatch.setattr(edit, "ZONE_AUTO_CONNECT_WRITES_VERIFIED", True)
+    doc.set_zone_parameters(0, name="Renamed")
+    assert doc.undo()
+    before = doc._object_snapshot(), doc.history.labels, doc.can_redo
+    with pytest.raises(edit.ConstraintViolation, match=reason):
+        doc.auto_connect_zones()
+    assert (doc._object_snapshot(), doc.history.labels, doc.can_redo) == before
+    assert doc.preview_bytes == raw and not doc.dirty and not doc.can_undo
+    assert not doc.pending_operations and doc.can_redo
 
 
 @pytest.mark.parametrize("shape,radius,count", [

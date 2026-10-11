@@ -15,7 +15,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 from tededit import features, kernel
 from tededit.raster import grid_to_world
 from tededit.document import MapDocument
-from test_features import feature_map, settings_map, zone_geometry_map, fx
+from test_features import feature_map, settings_map, zone_geometry_map, auto_connect_map, build_auto_connect_map, fx
 from test_ui_editor import app, window
 
 
@@ -168,7 +168,7 @@ def test_current_enabled_commands(window, feature_map):
         ("tracks", label) for label in ("Add track", "Delete track", "Add point", "Move point", "Delete point",
                                         "Apply properties", "Apply point width", "Apply track width")} | {
         ("zones", label) for label in ("Add zone", "Delete zone", "Add hint", "Apply hint value",
-                                       "Apply parameters", "Remove hint", "Replace token", "Reset connections")}
+                                       "Apply parameters", "Remove hint", "Replace token", "Reset connections", "Auto connect")}
 
 
 def test_decal_click_drag_delete_and_history(window, app, feature_map):
@@ -474,21 +474,24 @@ def test_zone_connections_draw_between_kernel_centres(window, zone_geometry_map)
     assert (last.x, last.y) == pytest.approx((.5, -.5))
 
 
-def test_reset_connections_button_gates(window, zone_geometry_map, monkeypatch):
+@pytest.mark.parametrize("label,command,flag", [
+    ("Reset connections", "reset_connections", "ZONE_RESET_WRITES_VERIFIED"),
+    ("Auto connect", "auto_connect", "ZONE_AUTO_CONNECT_WRITES_VERIFIED")])
+def test_whole_map_zone_button_gates(window, zone_geometry_map, monkeypatch, label, command, flag):
     doc, raw = zone_geometry_map
     window.show_document(doc)
     dock = window.features_dock
-    button = dock.commands["zones"]["Reset connections"]
-    assert button.isEnabled() and not button.isCheckable()
+    button = dock.commands["zones"][label]
+    assert button.isEnabled() and not button.isCheckable() and not button.toolTip()
     dock.selectors["zones"].setCurrentIndex(-1)
     assert button.isEnabled()  # Whole-map command needs no selected zone.
-    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "ZONE_RESET_WRITES_VERIFIED", False)
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), flag, False)
     dock.configure(doc.to_model())
-    assert not button.isEnabled() and "ZONE_RESET_WRITES_VERIFIED" in button.toolTip()
-    window._feature_command("zones", "reset_connections")
-    assert "ZONE_RESET_WRITES_VERIFIED" in window.statusBar().currentMessage()
+    assert not button.isEnabled() and features.capability("zones", doc.kind, command).reason == button.toolTip()
+    window._feature_command("zones", command)
+    assert flag in window.statusBar().currentMessage()
     assert doc.preview_bytes == raw and not doc.can_undo
-    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "ZONE_RESET_WRITES_VERIFIED", True)
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), flag, True)
     dock.configure(replace(doc.to_model(), zones=()))
     assert not button.isEnabled()
 
@@ -510,4 +513,38 @@ def test_reset_connections_clears_overlay_in_one_undo_step(window, zone_geometry
     assert doc.undo() and doc.zones == original and doc.preview_bytes == raw
     assert dock.selectors["zones"].currentIndex() == 1
     assert any(item.data(3) == "connections" for item in window.view.feature_items["zones"])
+    assert not doc.can_undo
+
+
+def test_auto_connect_button_updates_connections_in_one_undo_step(window, auto_connect_map):
+    doc, raw = auto_connect_map
+    window.show_document(doc)
+    window.tools_dock.set_tool("AI Zones")
+    dock = window.features_dock
+    dock.select("zones", 1)
+    original = doc.zones
+    dock.commands["zones"]["Auto connect"].click()
+    changed = (replace(original[0], connections=((5678, 34),)),
+               replace(original[1], connections=((1234, 128),)))
+    assert doc.zones == changed
+    assert len(doc.history.labels) == len(doc.pending_operations) == 1
+    assert dock.selectors["zones"].currentIndex() == window.view.zone_index == 1
+    assert any(item.data(3) == "connections" for item in window.view.feature_items["zones"])
+    dock.commands["zones"]["Auto connect"].click()
+    assert len(doc.history.labels) == 1
+    assert doc.undo() and doc.zones == original and doc.preview_bytes == raw
+    assert doc.redo() and doc.zones == changed
+
+
+@pytest.mark.parametrize("fault,reason", [("zero_code", "code 0"), ("empty_window", "window")])
+def test_auto_connect_kernel_refusal_shows_status(window, zone_geometry_map, fault, reason):
+    doc, raw = build_auto_connect_map(zone_geometry_map, **{fault: True})
+    window.show_document(doc)
+    doc.set_zone_parameters(0, name="Renamed")
+    assert doc.undo()
+    before = doc._object_snapshot(), doc.history.labels, doc.can_redo
+    window.features_dock.commands["zones"]["Auto connect"].click()
+    assert reason in window.statusBar().currentMessage()
+    assert (doc._object_snapshot(), doc.history.labels, doc.can_redo) == before
+    assert doc.preview_bytes == raw and not doc.dirty
     assert not doc.can_undo

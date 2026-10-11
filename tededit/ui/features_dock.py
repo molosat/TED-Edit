@@ -29,7 +29,7 @@ class FeaturesDock(QDockWidget):
                   "Remove hint": "remove_hint", "Replace token": "replace_hint", "Delete zone": "delete",
                   "Apply hint value": "set_hint_value", "Paint cells": "paint_cells",
                   "Erase cells": "erase_cells", "Connect": "connect", "Set centre": "set_centre",
-                  "Reset connections": "reset_connections"},
+                  "Reset connections": "reset_connections", "Auto connect": "auto_connect"},
     }
 
     def __init__(self, parent=None):
@@ -199,7 +199,7 @@ class FeaturesDock(QDockWidget):
             command = self.BUTTONS[family][label]
             gate = capability(family, kind, command)
             selected = index >= 0 or (family == "decals" and command == "add")
-            if family == "zones" and command == "reset_connections":
+            if family == "zones" and command in ("reset_connections", "auto_connect"):
                 selected = bool(records)
             if family == "tracks" and command in ("move_point", "delete_point", "set_point", "set_width"):
                 selected = selected and self.point_selector.currentIndex() >= 0

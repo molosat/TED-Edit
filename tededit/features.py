@@ -37,6 +37,7 @@ GATES = {
         "disconnect": ("DisconnectZones", "ZONE_CONNECTION_WRITES_VERIFIED"),
         "set_centre": ("SetZoneCentre", "ZONE_CENTRE_WRITES_VERIFIED"),
         "reset_connections": ("ResetZoneConnections", "ZONE_RESET_WRITES_VERIFIED"),
+        "auto_connect": ("AutoConnectZones", "ZONE_AUTO_CONNECT_WRITES_VERIFIED"),
         "set": ("SetZoneName", "HINT_ZONE_NAME_WRITES_VERIFIED"),
         "add_hint": ("AddHint", "HINT_ZONE_WRITES_VERIFIED"),
         "set_hint_value": ("SetHintValue", "HINT_ZONE_WRITES_VERIFIED"),
@@ -142,7 +143,7 @@ def stage(before, operations):
             if "zones" in errors:
                 raise kernel.WriteRefusal("zone-resolution", errors["zones"])
             legacy = not getattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
-            if op.command in ("add", "reset_connections"):
+            if op.command in ("add", "reset_connections", "auto_connect"):
                 # Whole-map commands resolve no individual zone record.
                 if legacy and any(z.id_width != 8 for z in decoded["zones"] or ()):
                     raise kernel.WriteRefusal("feature-write-unverified",
@@ -151,6 +152,8 @@ def stage(before, operations):
                     # Pass 29 defaults come from the count; centre is caller-supplied.
                     name, centre = op.values
                     planned = [edit.AddZone(tuple(centre), name=name or None)]
+                elif op.command == "auto_connect":
+                    planned = [edit.AutoConnectZones()]
                 else:
                     planned = [edit.ResetZoneConnections()]
             else:
@@ -158,7 +161,7 @@ def stage(before, operations):
                 if zone.id_width != 8 and legacy:
                     raise kernel.WriteRefusal("feature-write-unverified",
                         "HINT_ZONE_LEGACY_IDS_VERIFIED is False (or unavailable in the kernel): this zone has a legacy 4-byte id")
-            if op.command in ("add", "reset_connections"):
+            if op.command in ("add", "reset_connections", "auto_connect"):
                 pass
             elif op.command == "delete":
                 planned = [edit.DeleteZone(zone.zone_id)]
