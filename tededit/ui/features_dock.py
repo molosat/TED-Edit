@@ -13,11 +13,24 @@ from .settings_dock import FloatSpin
 
 class FeaturesDock(QDockWidget):
     selected = Signal(str, int, int)
+    requested = Signal(str, str)
+
+    BUTTONS = {
+        "decals": {"Place decal": "add", "Move": "move", "Rotate": "rotate", "Scale": "scale",
+                   "Apply fields": "set", "Delete decal": "delete"},
+        "tracks": {"Add track": "add", "Add point": "add_point", "Move point": "move_point",
+                   "Delete point": "delete_point", "Apply properties": "set", "Delete track": "delete",
+                   "Apply point width": "set_point", "Apply track width": "set_width"},
+        "zones": {"Add zone": "add", "Apply parameters": "set", "Add hint": "add_hint",
+                  "Remove hint": "remove_hint", "Replace token": "replace_hint", "Delete zone": "delete",
+                  "Apply hint value": "set_hint_value"},
+    }
 
     def __init__(self, parent=None):
         super().__init__("Decals, Tracks and AI Zones", parent)
         self.setObjectName("featuresDock")
         self.model = None
+        self._loading = False
         self.selectors, self.controls, self.commands, self.notices = {}, {}, {}, {}
         self.tabs = QTabWidget()
         self.setWidget(self.tabs)
@@ -71,7 +84,7 @@ class FeaturesDock(QDockWidget):
                 self._spin(point_form, family, "point_width", "Width", -2e40, 2e40)
                 self._spin(point_form, family, "track_width", "Track Width (delta to all points)", -2e40, 2e40)
                 layout.addWidget(group)
-                self._buttons(layout, family, ("Add track", "Add point", "Move point", "Delete point", "Apply properties", "Delete track"))
+                self._buttons(layout, family, tuple(self.BUTTONS[family]))
                 self.point_selector.currentIndexChanged.connect(self._point_changed)
                 self.point_selector.activated.connect(self._point_changed)
             else:
@@ -92,7 +105,7 @@ class FeaturesDock(QDockWidget):
                 self.hints.currentCellChanged.connect(self._hint_changed)
                 self.hints.cellClicked.connect(lambda *_: self.selected.emit(
                     "zones", self.selectors["zones"].currentIndex(), -1))
-                self._buttons(layout, family, ("Add zone", "Apply parameters", "Add hint", "Remove hint", "Replace token", "Delete zone"))
+                self._buttons(layout, family, tuple(self.BUTTONS[family]))
             notice = QLabel()
             notice.setWordWrap(True)
             self.notices[family] = notice
@@ -126,7 +139,70 @@ class FeaturesDock(QDockWidget):
         for label in labels:
             button = QPushButton(label)
             self.commands[family][label] = button
+            button.clicked.connect(lambda _checked=False, f=family, c=self.BUTTONS[family][label]: self._request(f, c))
             layout.addWidget(button)
+
+    def _request(self, family, command):
+        if not self._loading:
+            self.requested.emit(family, command)
+
+    def decal_settings(self):
+        c = self.controls["decals"]
+        return dict(render_mode=c["render_mode"].currentIndex(), angle=math.radians(c["angle"].value()),
+                    scale=(c["scale_x"].value(), c["scale_y"].value()), intensity=c["intensity"].value(),
+                    picker=(c["column"].value(), c["row"].value()))
+
+    def _gates(self, family):
+        kind = self.model.kind if self.model else "unknown"
+        index = self.selectors[family].currentIndex()
+        available = self.model is not None and family not in self.model.errors
+        records = getattr(self.model, family, None)
+        available = available and records is not None
+        for label, control in self.commands[family].items():
+            command = self.BUTTONS[family][label]
+            gate = capability(family, kind, command)
+            selected = index >= 0 or (family == "decals" and command == "add")
+            if family == "tracks" and command in ("move_point", "delete_point", "set_point", "set_width"):
+                selected = selected and self.point_selector.currentIndex() >= 0
+            if family == "zones" and command in ("remove_hint", "replace_hint", "set_hint_value"):
+                selected = selected and self.hints.currentRow() >= 0
+            control.setEnabled(available and selected and gate.enabled)
+            control.setToolTip(gate.reason or ("Select a record" if not selected else ""))
+        for key, control in self.controls[family].items():
+            command = "set"
+            if family == "decals":
+                command = "move" if key == "position" else "add"
+            elif family == "tracks":
+                command = {"point_position": "move_point", "point_width": "set_point", "track_width": "set_width"}.get(key, "set")
+            elif key == "token":
+                command = "add_hint"
+            elif key == "value":
+                command = "set_hint_value"
+            gate = capability(family, kind, command)
+            if family == "decals" and command == "add" and not gate.enabled:
+                # Existing property edits can outlive placement authorization.
+                gate = capability(family, kind, "set")
+                if index < 0:
+                    gate = capability(family, kind, "add")
+            readonly = ((family == "tracks" and key in ("texture", "counts")) or
+                        (family == "zones" and key in ("centre", "identity", "connections", "counts")))
+            enabled = available and gate.enabled and not readonly and (index >= 0 or family == "decals")
+            if family == "tracks" and key in ("point_position", "point_width"):
+                enabled = available and index >= 0 and capability(family, kind, "add_point").enabled
+            elif family == "tracks" and key == "track_width":
+                enabled = enabled and self.point_selector.currentIndex() >= 0
+            control.setEnabled(enabled)
+            control.setToolTip(f"Kernel lacks the operation for {key}" if readonly else gate.reason)
+            if isinstance(control, QLineEdit):
+                control.setReadOnly(not enabled)
+        if family == "tracks":
+            self.commands[family]["Add track"].setToolTip(
+                capability(family, kind, "add").reason or "Append a copy of the selected complete track record")
+        if family == "decals":
+            for key in ("render_mode", "angle", "scale_x", "scale_y", "intensity", "column", "row"):
+                gate = capability(family, kind, "set")
+                if self.controls[family][key].isEnabled():
+                    self.controls[family][key].setToolTip("Current placement settings. " + gate.reason)
 
     def configure(self, model):
         self.model = model
@@ -145,9 +221,6 @@ class FeaturesDock(QDockWidget):
             error = model.errors.get(family, "") if model else "Open a map"
             self.notices[family].setText((error + "\n" if error else "") + reason)
             selector.setToolTip(error)
-            for control in (*self.controls[family].values(), *self.commands[family].values()):
-                control.setEnabled(False)
-                control.setToolTip(reason)
             self._load(family)
 
     def _set(self, family, key, value):
@@ -160,6 +233,22 @@ class FeaturesDock(QDockWidget):
             control.setValue(value if value is not None and math.isfinite(value) else 0.)
 
     def _load(self, family):
+        self._loading = True
+        try:
+            self._load_values(family)
+        finally:
+            self._loading = False
+            self._gates(family)
+            if family == "decals":
+                records = getattr(self.model, family, None) or ()
+                index = self.selectors[family].currentIndex()
+                if 0 <= index < len(records) and records[index].picker is not None:
+                    for key in ("column", "row"):
+                        control = self.controls[family][key]
+                        control.setToolTip(control.toolTip() +
+                            f"\nStored cell: {records[index].picker}; authoring clamps to 0..3")
+
+    def _load_values(self, family):
         records = getattr(self.model, family, None) or ()
         index = self.selectors[family].currentIndex()
         record = records[index] if 0 <= index < len(records) else None
@@ -182,6 +271,11 @@ class FeaturesDock(QDockWidget):
         if family == "zones":
             self.hints.setRowCount(0)
         if record is None:
+            if family == "decals":
+                for key, value in (("render_mode", 0), ("scale_x", 10), ("scale_y", 10), ("intensity", 1)):
+                    self._set(family, key, value)
+            if family == "zones":
+                self.controls[family]["token"].setCurrentIndex(0)
             return
         if family == "decals":
             for key, value in (("position", record.position), ("render_mode", record.render_mode),
@@ -194,7 +288,6 @@ class FeaturesDock(QDockWidget):
             if record.picker:
                 for key, value in zip(("column", "row"), record.picker):
                     self._set(family, key, value)
-                self.controls[family]["row"].setToolTip(self.notices[family].text() + f"\nStored cell: {record.picker}; authoring clamps to 0..3")
         elif family == "tracks":
             props = dict(record.properties)
             self._set(family, "texture", record.texture)
@@ -233,6 +326,11 @@ class FeaturesDock(QDockWidget):
             self._set("tracks", "track_width", width)
             if emit:
                 self.selected.emit("tracks", index, point)
+        elif 0 <= index < len(tracks):
+            self._set("tracks", "point_position", (0., 0., 0.))
+            self._set("tracks", "point_width", 10.)
+        if not self._loading:
+            self._gates("tracks")
 
     def _hint_changed(self, row, *_):
         zones = getattr(self.model, "zones", None) or ()
@@ -242,6 +340,8 @@ class FeaturesDock(QDockWidget):
             combo = self.controls["zones"]["token"]
             combo.setCurrentIndex(combo.findText(token))
             self._set("zones", "value", value)
+        if not self._loading:
+            self._gates("zones")
 
     def select(self, family, index, point=-1):
         self.tabs.setCurrentIndex(tuple(self.selectors).index(family))

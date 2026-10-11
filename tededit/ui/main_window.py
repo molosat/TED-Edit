@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
-from PySide6.QtWidgets import QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
+from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
 from .. import brushes, kernel
 from ..document import MapDocument, SaveRefused
@@ -100,6 +100,9 @@ class MainWindow(QMainWindow):
         self.layers_dock.changed.connect(self.update_layers)
         self.features_dock.selected.connect(self._feature_dock_selected)
         self.view.feature_selected.connect(self.features_dock.select)
+        self.features_dock.requested.connect(self._feature_command)
+        self.view.decal_place_requested.connect(self._place_decal)
+        self.view.decal_move_requested.connect(self._move_decal)
         self.tools_dock.changed.connect(self._tool_changed)
         self.objects_dock.selection_changed.connect(self._dock_selection)
         self.view.selection_changed.connect(self._set_selection)
@@ -150,6 +153,8 @@ class MainWindow(QMainWindow):
         self.undo_action = self._action(edit_menu, "Undo", self.undo, "Ctrl+Z")
         self.redo_action = self._action(edit_menu, "Redo", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
         self.delete_action = self._action(edit_menu, "Delete objects", self.delete_selected, "Delete")
+        self.delete_decal_action = self._action(edit_menu, "Delete decal",
+            lambda: self._feature_command("decals", "delete"), "Delete")
         self.duplicate_action = self._action(edit_menu, "Duplicate objects", self.duplicate_selected, "Ctrl+D")
         self.rotate_action = self._action(edit_menu, "Rotate heading +15°", lambda: self.rotate_selected(15.), "R")
         view_menu = self.menuBar().addMenu("&View")
@@ -361,6 +366,7 @@ class MainWindow(QMainWindow):
         self.view.set_brush(self.tools_dock.brush() if self.document is not None
                             and self.document.editable and self.tools_dock.tool not in ("Select", "Place", *TOOLS) else None)
         self.view.object_tool = self.tools_dock.tool
+        self.view.decal_placement = False
         if self.tools_dock.tool in TOOLS:
             self.features_dock.tabs.setCurrentIndex(tuple(TOOLS).index(self.tools_dock.tool))
             self.features_dock.show()
@@ -477,12 +483,116 @@ class MainWindow(QMainWindow):
         if self.tools_dock.buttons[tool].isEnabled() and self.tools_dock.tool != tool:
             self.tools_dock.set_tool(tool)
         self.view.select_feature(family, index, point)
+        self.view.decal_placement = False
+
+    def _run_feature(self, command):
+        try:
+            return command()
+        except Exception as exc:
+            self.statusBar().showMessage(f"Feature edit refused: {error_message(exc)}")
+            return None
+
+    def _place_decal(self, gx, gy):
+        if self.document is None:
+            return
+        x, y = grid_to_world(gx, gy)
+        settings = self.features_dock.decal_settings()
+        if self._run_feature(lambda: self.document.add_decal(x, y, **settings)):
+            self.features_dock.select("decals", len(self.document.decals)-1)
+
+    def _move_decal(self, index, dx, dy):
+        if self.document is None or not 0 <= index < len(self.document.decals or ()):
+            return
+        x, y = self.document.decals[index].position[:2]
+        wx, wy = grid_to_world(dx, dy)
+        self._run_feature(lambda: self.document.move_decal(index, x+wx, y+wy))
+
+    def _feature_command(self, family, command):
+        doc, dock = self.document, self.features_dock
+        if doc is None:
+            return
+        index = dock.selectors[family].currentIndex()
+        point = dock.point_selector.currentIndex()
+        c = dock.controls[family]
+
+        def position(key):
+            return tuple(float(v.strip()) for v in c[key].text().strip("()[] ").split(","))
+
+        def execute():
+            gate = doc.feature_capability(family, command)
+            if not gate.enabled:
+                raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
+            if family == "decals":
+                if command == "add":
+                    self.tools_dock.set_tool("Decals")
+                    self.layers_dock.checkboxes[family].setChecked(True)
+                    self.view.decal_placement = True
+                    self.statusBar().showMessage("Click to place a decal with the current settings")
+                    return
+                settings = dock.decal_settings()
+                if command == "move":
+                    return doc.move_decal(index, *position("position")[:2])
+                if command == "rotate":
+                    return doc.rotate_decal(index, settings["angle"])
+                if command == "scale":
+                    return doc.scale_decal(index, *settings["scale"])
+                if command == "set":
+                    return doc.set_decal_fields(index, **settings)
+                return doc.delete_decal(index)
+            if family == "tracks":
+                if command == "add":
+                    tree = kernel.import_kernel_module("ted_format").parse(doc.preview_bytes)
+                    tracks = kernel.import_kernel_module("ted_tracks").read_tracks(tree).tracks
+                    return doc.add_track(record=tracks[index].to_bytes())
+                if command == "add_point":
+                    return doc.add_control_point(index, *position("point_position"), width=c["point_width"].value())
+                if command == "move_point":
+                    return doc.move_control_point(index, point, *position("point_position"))
+                if command == "delete_point":
+                    return doc.delete_control_point(index, point)
+                if command == "delete":
+                    return doc.delete_track(index)
+                if command == "set_point":
+                    return doc.set_control_point_properties(index, point, width=c["point_width"].value())
+                if command == "set_width":
+                    return doc.set_track_width(index, point, c["track_width"].value())
+                props = dict(doc.tracks[index].properties)
+                values = {key: control.currentIndex() if isinstance(control, QComboBox) else control.value()
+                          for key, control in c.items() if key in props and key not in ("texture", "counts")}
+                values["segment_width"] = int(values["segment_width"])
+                # Z Adjust has a river-only kernel constraint.
+                if values.get("track_type") != 2:
+                    values.pop("z_adjust", None)
+                return doc.set_track_properties(index, **values)
+            hint = dock.hints.currentRow()
+            if command == "set":
+                return doc.set_zone_parameters(index, name=c["name"].text())
+            if command == "add_hint":
+                return doc.add_hint(index, c["token"].currentText(), c["value"].value())
+            if command == "set_hint_value":
+                return doc.set_hint_value(index, hint, c["value"].value())
+            if command == "replace_hint":
+                return doc.replace_hint_token(index, hint, c["token"].currentText())
+            if command == "remove_hint":
+                return doc.remove_hint(index, hint)
+            # Unsupported zone membership never reaches a local writer.
+            if command == "delete":
+                return doc.delete_zone(index)
+            return doc.add_zone(c["name"].text(), position("centre"))
+
+        self._run_feature(execute)
 
     def _update_object_actions(self, *_):
         if not hasattr(self, "delete_action"):
             return
         from .. import templates
         doc = self.document
+        feature_capability = getattr(doc, "feature_capability", None)
+        decal_gate = feature_capability("decals", "delete") if callable(feature_capability) else None
+        self.delete_decal_action.setEnabled(bool(doc is not None and self.tools_dock.tool == "Decals"
+            and doc.history.stroke is None and self.features_dock.selectors["decals"].currentIndex() >= 0
+            and decal_gate is not None and decal_gate.enabled))
+        self.delete_decal_action.setToolTip(decal_gate.reason if decal_gate else "Open a map")
         self.cinematics_dock.set_map_document(doc)
         editable = doc is not None and getattr(doc, "objects_editable", False)
         writes = deletes = False
@@ -552,6 +662,9 @@ class MainWindow(QMainWindow):
         self._object_command(lambda: self.document.move_objects(positions, keep_z=keep_z))
 
     def delete_selected(self, *_):
+        if self.document is not None and self.tools_dock.tool == "Decals":
+            self._feature_command("decals", "delete")
+            return
         if self.document is not None and self.delete_action.isEnabled():
             self._object_command(lambda: self.document.delete_objects(sorted(self.document.selection)))
 

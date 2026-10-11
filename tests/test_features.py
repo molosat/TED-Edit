@@ -1,4 +1,4 @@
-"""M4b reads, preservation and atomic refusal of unverified write families."""
+"""M4b dynamic evidence gates, ordered replay and snapshot history."""
 
 import importlib.util
 import math
@@ -75,7 +75,7 @@ CALLS = [
     ("add_decal", (10, 20), {"picker": (1, 4)}),
     ("move_decal", (0, 30, 40), {}), ("rotate_decal", (0, .5), {}),
     ("scale_decal", (0, 20, 30), {}), ("set_decal_fields", (0,), {"intensity": .5}),
-    ("delete_decal", (0,), {}), ("add_track", (), {"track_type": "road"}),
+    ("delete_decal", (0,), {}), ("add_track", (), {"record": None}),
     ("add_control_point", (0, 20, 40), {}), ("move_control_point", (0, 0, 20, 30), {}),
     ("delete_control_point", (0, 0), {}), ("set_track_properties", (0,), {"opacity": .5}),
     ("set_control_point_properties", (0, 0), {"width": 50}), ("delete_track", (0,), {}),
@@ -84,16 +84,31 @@ CALLS = [
     ("add_hint", (0, "Chokepoint", 7.25), {}), ("remove_hint", (0, 0), {}),
     ("replace_hint_token", (0, 0, "High_Ground"), {}),
     ("set_hint_value", (0, 0, 7.25), {}), ("delete_zone", (0,), {}),
+    ("set_track_width", (0, 1, 55), {}),
 ]
+
+FLAGS = {
+    "add_decal": "DECAL_ADD_VERIFIED", "move_decal": "DECAL_POSITION_WRITES_VERIFIED",
+    "delete_decal": "DECAL_DELETE_VERIFIED",
+    **{name: "DECAL_WRITES_VERIFIED" for name in ("rotate_decal", "scale_decal", "set_decal_fields")},
+    **{name: "TRACK_WRITES_VERIFIED" for name in ("add_track", "add_control_point", "move_control_point",
+        "delete_control_point", "set_track_properties", "set_control_point_properties", "delete_track", "set_track_width")},
+    "set_zone_parameters": "HINT_ZONE_NAME_WRITES_VERIFIED",
+    "add_hint": "HINT_ZONE_WRITES_VERIFIED", "set_hint_value": "HINT_ZONE_WRITES_VERIFIED",
+    "remove_hint": "HINT_ZONE_REMOVE_VERIFIED", "replace_hint_token": "HINT_ZONE_TOKEN_WRITES_VERIFIED",
+}
 
 
 @pytest.mark.parametrize("name,args,kwargs", CALLS, ids=[row[0] for row in CALLS])
-def test_each_command_refuses_without_history_then_saves_unchanged(feature_map, tmp_path, name, args, kwargs):
+def test_each_command_refuses_without_history_then_saves_unchanged(feature_map, tmp_path, monkeypatch, name, args, kwargs):
     doc, raw = feature_map
+    edit = kernel.import_kernel_module("ted_edit")
+    if name in FLAGS:
+        monkeypatch.setattr(edit, FLAGS[name], False)
     doc.set_field("env.sun_z", {"env": 0}, 20.)
     doc.undo()
     before = doc._object_snapshot(), doc.history.labels, doc.can_redo, doc.to_model()
-    with pytest.raises(kernel.WriteRefusal, match="missing kernel verified") as exc:
+    with pytest.raises(kernel.WriteRefusal, match=FLAGS.get(name, "Kernel lacks the operation")) as exc:
         getattr(doc, name)(*args, **kwargs)
     assert exc.value.error_class == "feature-write-unverified"
     assert doc._object_snapshot() == before[0]
@@ -108,10 +123,76 @@ def test_each_command_refuses_without_history_then_saves_unchanged(feature_map, 
     assert doc.preview_bytes == raw
 
 
+@pytest.mark.parametrize("name,args,kwargs", [row for row in CALLS if row[0] in FLAGS],
+                         ids=[row[0] for row in CALLS if row[0] in FLAGS])
+def test_every_wired_command_stage_save_reparse_undo(feature_map, monkeypatch, name, args, kwargs):
+    doc, raw = feature_map
+    edit = kernel.import_kernel_module("ted_edit")
+    monkeypatch.setattr(edit, FLAGS[name], True)
+    kwargs = dict(kwargs)
+    if name == "add_track":
+        tree = kernel.import_kernel_module("ted_format").parse(raw)
+        kwargs["record"] = kernel.import_kernel_module("ted_tracks").read_tracks(tree).tracks[0].to_bytes()
+    original = (doc.decals, doc.tracks, doc.zones)
+    assert getattr(doc, name)(*args, **kwargs)
+    changed = (doc.decals, doc.tracks, doc.zones)
+    assert changed != original and doc.dirty and doc.can_undo
+    assert len(doc.pending_operations) == 1
+    staged = doc.preview_bytes
+    assert kernel.stage_operations(raw, doc.pending_operations) == staged
+    assert doc.save().written and doc.path.read_bytes() == staged and not doc.dirty
+    reopened = MapDocument(doc.path)
+    assert (reopened.decals, reopened.tracks, reopened.zones) == changed
+    assert doc.undo() and (doc.decals, doc.tracks, doc.zones) == original and doc.dirty
+    assert doc.preview_bytes == raw and not doc.pending_operations
+    assert doc.save().written and doc.path.read_bytes() == raw
+    assert doc.redo() and (doc.decals, doc.tracks, doc.zones) == changed
+    assert doc.save().written and doc.path.read_bytes() == staged
+    # Assert the meaning of the adapter, not just that some bytes changed.
+    if name == "add_decal":
+        assert changed[0][-1].picker == (1, 3)
+    elif name == "move_decal":
+        assert changed[0][0].position == (30, 40, 0)
+    elif name == "rotate_decal":
+        assert changed[0][0].angle == .5
+    elif name == "scale_decal":
+        assert changed[0][0].scale == (20, 30)
+    elif name == "set_decal_fields":
+        assert changed[0][0].intensity == .5
+    elif name == "delete_decal":
+        assert changed[0] == ()
+    elif name == "add_track":
+        assert changed[1] == original[1] * 2
+    elif name == "add_control_point":
+        assert changed[1][0].points[-1] == (20, 40, 0) and changed[1][0].widths[-1] == 10
+    elif name == "move_control_point":
+        assert changed[1][0].points[0] == (20, 30, 0)
+    elif name == "delete_control_point":
+        assert changed[1][0].points == original[1][0].points[1:]
+    elif name == "set_track_properties":
+        assert dict(changed[1][0].properties)["opacity"] == .5
+    elif name == "set_control_point_properties":
+        assert changed[1][0].widths == (50, 44, 78)
+    elif name == "set_track_width":
+        assert changed[1][0].widths == (77, 55, 89)
+    elif name == "delete_track":
+        assert changed[1] == ()
+    elif name == "set_zone_parameters":
+        assert changed[2][0].name == "Beta"
+    elif name == "add_hint":
+        assert changed[2][0].hints == original[2][0].hints + (("Chokepoint", 7.25),)
+    elif name == "remove_hint":
+        assert changed[2][0].hints == (("Retreat", 4.),)
+    elif name == "replace_hint_token":
+        assert changed[2][0].hints == (("High_Ground", 2.), ("Retreat", 4.))
+    elif name == "set_hint_value":
+        assert changed[2][0].hints == (("Base", 7.25), ("Retreat", 4.))
+
+
 def test_hint_replace_intent_and_duplicates_are_atomic(feature_map):
     doc, raw = feature_map
     hints = doc.zones[0].hints
-    assert features.hint_replacement(hints, 0, "High_Ground") == (("Retreat", 4.), ("High_Ground", 2.))
+    assert features.hint_replacement(hints, 0, "High_Ground") == (("High_Ground", 2.), ("Retreat", 4.))
     assert not doc.replace_hint_token(0, 0, "Base")
     for command in (lambda: doc.replace_hint_token(0, 0, "Retreat"), lambda: doc.add_hint(0, "Base", 1.)):
         with pytest.raises(kernel.WriteRefusal) as exc:
@@ -153,7 +234,7 @@ def test_mixed_objects_fields_planes_preserve_features_in_commit_order(feature_m
     doc.set_field("env.sun_z", {"env": 0}, 20.)
     brushes.raise_height(doc, Brush(radius=20, strength=1, falloff="constant"), (20, 20))
     with pytest.raises(kernel.WriteRefusal):
-        doc.delete_decal(0)
+        doc.rotate_decal(0, .5)
     doc.set_field("env.sun_z", {"env": 0}, 60.)
     doc.rotate_object(11, 45.)
     assert isinstance(doc.pending_operations[0], kernel.ObjectOperation)
@@ -174,6 +255,9 @@ def test_mixed_objects_fields_planes_preserve_features_in_commit_order(feature_m
 
 def test_generic_structural_gates_do_not_authorize_feature_writes(feature_map, monkeypatch):
     doc, raw = feature_map
+    edit = kernel.import_kernel_module("ted_edit")
+    for flag in set(FLAGS.values()):
+        monkeypatch.setattr(edit, flag, False)
     for family in features.FAMILIES:
         assert not features.capability(family).enabled
     def forbidden(*args, **kwargs):
@@ -195,6 +279,95 @@ def test_bad_feature_leaf_does_not_hide_other_layers(feature_map):
     opened = MapDocument.from_bytes(tree.to_bytes(), "malformed.ted")
     assert "decals" in opened.errors and opened.decals is None
     assert opened.tracks and opened.zones and opened.heights is not None
+
+
+@pytest.mark.parametrize("family,command", [(family, command) for family, commands in features.GATES.items()
+    for command, (_, flag) in commands.items() if flag is not None])
+def test_missing_operation_and_live_flag_gate(feature_map, monkeypatch, family, command):
+    doc, raw = feature_map
+    edit = kernel.import_kernel_module("ted_edit")
+    operation, flag = features.GATES[family][command]
+    monkeypatch.setattr(edit, flag, True)
+    assert doc.feature_capability(family, command).enabled
+    monkeypatch.delattr(edit, operation)
+    gate = doc.feature_capability(family, command)
+    assert not gate.enabled and gate.reason == f"Kernel lacks the operation {operation}"
+    with pytest.raises(kernel.WriteRefusal, match=operation):
+        kernel.stage_operations(raw, [features.FeatureOperation(family, command, 0)])
+    assert doc.preview_bytes == raw and not doc.can_undo
+
+
+def test_invalid_kernel_payload_preserves_history_redo_and_selection(feature_map):
+    doc, raw = feature_map
+    doc.add_decal(10, 20)
+    doc.undo()
+    doc.selection.add(11)
+    before = doc._object_snapshot(), doc.history.labels, doc.can_redo, set(doc.selection)
+    with pytest.raises(Exception, match="finite"):
+        doc.add_decal(float("nan"), 20)
+    assert (doc._object_snapshot(), doc.history.labels, doc.can_redo, set(doc.selection)) == before
+    assert doc.preview_bytes == raw and not doc.dirty
+
+
+def test_save_rechecks_revoked_feature_flag_before_install(feature_map, monkeypatch, tmp_path):
+    doc, raw = feature_map
+    doc.add_decal(10, 20)
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "DECAL_ADD_VERIFIED", False)
+    destination = tmp_path / "destination.ted"
+    destination.write_bytes(b"existing")
+    before = doc._object_snapshot()
+    with pytest.raises(SaveRefused, match="DECAL_ADD_VERIFIED"):
+        doc.save_copy(destination)
+    assert destination.read_bytes() == b"existing" and doc.path.read_bytes() == raw
+    assert doc._object_snapshot() == before and doc.can_undo and doc.dirty
+
+
+def test_feature_staging_uses_true_header_kind(feature_map, monkeypatch):
+    doc, raw = feature_map
+    edit = kernel.import_kernel_module("ted_edit")
+    apply = edit.apply_edits
+    kinds = []
+    def observed(before, operations, *, kind):
+        actual = kernel.document_kind(kernel.import_kernel_module("ted_format").parse(before))
+        assert kind == actual
+        kinds.append(kind)
+        return apply(before, operations, kind=kind)
+    monkeypatch.setattr(edit, "apply_edits", observed)
+    doc.add_decal(10, 20)
+    doc.move_decal(0, 30, 50)
+    doc.add_hint(0, "High_Ground", 3.5)
+    doc.save()
+    assert kinds and set(kinds) == {"land"}
+    space = MapDocument.from_bytes(fx.space_map(), "space.ted")
+    space.kind = "land"  # UI metadata cannot override the real header.
+    with pytest.raises(kernel.WriteRefusal, match="space-map kernel evidence"):
+        space.add_decal(1, 2)
+    assert not space.can_undo and not space.dirty
+
+
+def test_features_interleave_with_objects_fields_planes_and_save_history(feature_map):
+    doc, raw = feature_map
+    doc.move_object(11, 40, 40)
+    doc.add_decal(10, 20)
+    doc.set_field("env.sun_z", {"env": 0}, 20.)
+    brushes.raise_height(doc, Brush(radius=20, strength=1, falloff="constant"), (20, 20))
+    doc.move_decal(1, 70, 80)
+    doc.add_hint(0, "High_Ground", 3.5)
+    doc.delete_decal(0)
+    doc.set_hint_value(0, 2, 7.25)
+    assert [type(op) for op in doc.pending_operations] == [kernel.ObjectOperation,
+        features.FeatureOperation, kernel.import_kernel_module("ted_edit").SetField,
+        kernel.PlaneOperation, *([features.FeatureOperation] * 4)]
+    expected = kernel.stage_operations(raw, doc.pending_operations)
+    assert doc.save().written and doc.path.read_bytes() == expected
+    assert doc.decals[0].position == (70, 80, 0)
+    assert doc.zones[0].hints[-1] == ("High_Ground", 7.25)
+    while doc.can_undo:
+        doc.undo()
+    assert doc.preview_bytes == raw and doc.save().written and doc.path.read_bytes() == raw
+    while doc.can_redo:
+        doc.redo()
+    assert doc.save().written and doc.path.read_bytes() == expected
 
 
 @pytest.mark.parametrize("map_name,family", [

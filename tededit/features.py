@@ -1,8 +1,4 @@
-"""UI-free decal, track and AI-zone reads and evidence-gated intents.
-
-The current kernel has codecs but no verified command staging contract for
-these families. Do not turn structural round trips into write authorization.
-"""
+"""UI-free feature snapshots and adapters to gated kernel operations."""
 
 from dataclasses import dataclass, fields
 import math
@@ -21,17 +17,46 @@ class Capability:
     reason: str
 
 
+GATES = {
+    "decals": {"add": ("AddDecal", "DECAL_ADD_VERIFIED"),
+        "move": ("SetDecal", "DECAL_POSITION_WRITES_VERIFIED"),
+        "rotate": ("SetDecal", "DECAL_WRITES_VERIFIED"),
+        "scale": ("SetDecal", "DECAL_WRITES_VERIFIED"),
+        "set": ("SetDecal", "DECAL_WRITES_VERIFIED"),
+        "delete": ("DeleteDecal", "DECAL_DELETE_VERIFIED")},
+    "tracks": {command: (operation, "TRACK_WRITES_VERIFIED") for command, operation in (
+        ("add", "AddTrack"), ("add_point", "AddPoint"), ("move_point", "MovePoint"),
+        ("delete_point", "DeletePoint"), ("set", "SetTrackProperty"),
+        ("set_point", "SetPointWidth"), ("set_width", "SetTrackWidth"), ("delete", "DeleteTrack"))},
+    "zones": {"add": ("AddZone", None), "delete": ("DeleteZone", None),
+        "set": ("SetZoneName", "HINT_ZONE_NAME_WRITES_VERIFIED"),
+        "add_hint": ("AddHint", "HINT_ZONE_WRITES_VERIFIED"),
+        "set_hint_value": ("SetHintValue", "HINT_ZONE_WRITES_VERIFIED"),
+        "remove_hint": ("RemoveHint", "HINT_ZONE_REMOVE_VERIFIED"),
+        "replace_hint": ("SetHintToken", "HINT_ZONE_TOKEN_WRITES_VERIFIED")},
+}
+
+
 def capability(family, kind="land", command=None):
-    """Fail closed; future kernel evidence requires an explicit adapter update."""
-    missing = {
-        "decals": "ted_decals.write_decals/new_decal: missing kernel verified write flag and command identity/readback gate",
-        "tracks": "ted_tracks.write_tracks: missing kernel verified write flag and command identity/readback gate; no add/move/delete point or new-track writer",
-        "zones": "ted_hint_zones: missing kernel verified write flag, whole-map write function and command identity/readback gate; no new-zone writer",
-    }
-    reason = missing[family]
+    """Read operation availability and evidence flags on every query."""
+    if command is None:
+        gates = [capability(family, kind, name) for name in GATES[family]]
+        reason = "; ".join(dict.fromkeys(g.reason for g in gates if not g.enabled))
+        if kind != "land":
+            reason = "Land-only features; no space-map kernel evidence. " + reason
+        return Capability(any(g.enabled for g in gates), reason)
+    operation, flag = GATES[family].get(command, (command, None))
+    try:
+        edit = kernel.import_kernel_module("ted_edit")
+    except (kernel.KernelNotFound, ImportError):
+        return Capability(False, f"Kernel lacks the operation {operation} (kernel module unavailable)")
+    if not callable(getattr(edit, operation, None)) or flag is None:
+        return Capability(False, f"Kernel lacks the operation {operation}")
+    if getattr(edit, flag, None) is not True:
+        return Capability(False, f"{flag} is False (or unavailable in the kernel)")
     if kind != "land":
-        reason = "Land-only TED-Edit feature; no space-map kernel evidence. " + reason
-    return Capability(False, reason)
+        return Capability(False, "Land-only operation; no space-map kernel evidence")
+    return Capability(True, "")
 
 
 @dataclass(frozen=True)
@@ -43,23 +68,94 @@ class FeatureOperation:
     values: tuple = ()
 
 
-COMMANDS = {
-    "decals": {"add", "move", "rotate", "scale", "set", "delete"},
-    "tracks": {"add", "add_point", "move_point", "delete_point", "set", "set_point", "delete"},
-    "zones": {"add", "set", "add_hint", "remove_hint", "replace_hint", "set_hint_value", "delete"},
-}
+COMMANDS = {family: set(commands) for family, commands in GATES.items()}
 
 
 def stage(before, operations):
-    """Refuse before calling any low-level writer or changing caller state."""
-    tree = kernel.import_kernel_module("ted_format").parse(before)
-    kind = kernel.document_kind(tree)
+    """Resolve identities on each preview and use the kernel's full edit gates."""
+    edit = kernel.import_kernel_module("ted_edit")
     for op in operations:
+        tree = kernel.import_kernel_module("ted_format").parse(before)
+        kind = kernel.document_kind(tree)
         if op.family not in COMMANDS or op.command not in COMMANDS[op.family]:
             raise kernel.WriteRefusal("unsupported-operation", "Unknown feature operation")
-        gate = capability(op.family, kind, op.command)
-        raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
+        command = op.command
+        if op.family == "decals" and command == "set" and op.values and all(name == "position" for name, _ in op.values):
+            command = "move"
+        gate = capability(op.family, kind, command)
+        if not gate.enabled:
+            raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
+        planned = []
+        if op.family == "decals":
+            if op.command == "add":
+                planned = [edit.AddDecal(*op.values)]
+            else:
+                records = kernel.import_kernel_module("ted_decals").read_decals(tree).decals
+                record = _record(records, op.index, "decal")
+                expected = record.to_bytes()
+                if op.command == "delete":
+                    planned = [edit.DeleteDecal(op.index, expected)]
+                else:
+                    if op.command == "move":
+                        values = (("position", op.values),)
+                    elif op.command == "rotate":
+                        values = (("angle", op.values[0]),)
+                    elif op.command == "scale":
+                        values = (("scale", op.values),)
+                    else:
+                        values = op.values
+                    planned = [edit.SetDecal(op.index, expected, name, value) for name, value in values]
+        elif op.family == "tracks":
+            if op.command == "add":
+                values = dict(op.values)
+                if set(values) != {"record"}:
+                    raise kernel.WriteRefusal("track-template-required",
+                        "AddTrack requires one complete encoded record; kernel lacks track defaults")
+                planned = [edit.AddTrack(values["record"])]
+            elif op.command == "set":
+                planned = [edit.SetTrackProperty(op.index, name, value) for name, value in op.values]
+            elif op.command == "set_point":
+                if any(name != "width" for name, _ in op.values):
+                    raise kernel.WriteRefusal("unsupported-operation", "Kernel lacks the operation for this point property")
+                planned = [edit.SetPointWidth(op.index, op.point, value) for _, value in op.values]
+            elif op.command == "set_width":
+                planned = [edit.SetTrackWidth(op.index, op.point, op.values[0])]
+            elif op.command == "add_point":
+                tracks = kernel.import_kernel_module("ted_tracks").read_tracks(tree).tracks
+                track = _record(tracks, op.index, "track")
+                planned = [edit.AddPoint(op.index, len(track.points), op.values[:3], op.values[3])]
+            elif op.command == "move_point":
+                planned = [edit.MovePoint(op.index, op.point, op.values)]
+            else:
+                cls = edit.DeletePoint if op.command == "delete_point" else edit.DeleteTrack
+                planned = [cls(op.index, op.point)] if op.command == "delete_point" else [cls(op.index)]
+        else:
+            decoded, errors = read(tree)
+            if "zones" in errors:
+                raise kernel.WriteRefusal("zone-resolution", errors["zones"])
+            zone = _record(decoded["zones"] or (), op.index, "zone")
+            if op.command == "set":
+                if any(name != "name" for name, _ in op.values):
+                    raise kernel.WriteRefusal("unsupported-operation", "Kernel lacks the operation for this zone parameter")
+                planned = [edit.SetZoneName(zone.zone_id, value) for _, value in op.values]
+            elif op.command == "add_hint":
+                planned = [edit.AddHint(zone.zone_id, *op.values)]
+            else:
+                token = _record(zone.hints, op.point, "hint")[0]
+                if op.command == "remove_hint":
+                    planned = [edit.RemoveHint(zone.zone_id, token)]
+                elif op.command == "replace_hint":
+                    planned = [edit.SetHintToken(zone.zone_id, token, op.values[0])]
+                else:
+                    planned = [edit.SetHintValue(zone.zone_id, token, op.values[0])]
+        before, _ = edit.apply_edits(before, planned, kind=kind)
     return before
+
+
+def _record(records, index, family):
+    if type(index) is not int or not 0 <= index < len(records):
+        raise kernel.WriteRefusal(f"{family}-resolution", f"Select one existing {family}")
+    return records[index]
 
 
 def clamp_picker(picker, slot_count=16):
@@ -147,7 +243,7 @@ def read(tree):
 
 
 def hint_replacement(hints, index, token):
-    """Pass28 §3 intent: remove old, append new at the retained weight.
+    """SetHintToken intent: retain the hint's position and weight.
 
     This is an intent/value helper, not a binary writer. Duplicate tokens are
     refused, and an unchanged combo selection is a no-op.
@@ -161,4 +257,4 @@ def hint_replacement(hints, index, token):
         return tuple(hints)
     if any(t == token for t, _ in hints):
         raise kernel.WriteRefusal("duplicate-hint-token", "The zone already has this hint token")
-    return tuple(h for i, h in enumerate(hints) if i != index) + ((token, value),)
+    return tuple((token, value) if i == index else h for i, h in enumerate(hints))

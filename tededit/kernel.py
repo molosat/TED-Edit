@@ -486,7 +486,7 @@ class PlaneOperation:
 
 
 def stage_operations(before, operations):
-    """Replay field and object intents in commit order, with kernel readback.
+    """Replay field, object, feature and plane intents in commit order.
 
     Separate edits allow repeated fields and shared concomitants (e.g. wind)
     without making a single overlapping kernel plan.

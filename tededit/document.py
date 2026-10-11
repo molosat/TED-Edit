@@ -1,4 +1,4 @@
-"""UI-free terrain/object editing and the guarded save transaction."""
+"""UI-free terrain, object, field and feature edits with guarded save."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +65,7 @@ class MapDocument:
         self.pending_operations = []
         self._object_base_bytes = self._object_preview_bytes = self.original_bytes
         self._saved_objects = self.objects
+        self._saved_features = (self.decals, self.tracks, self.zones)
         self.selection = set()
         self._settings_signature = self._saved_settings_signature = None
         self._initial_settings_signature = None
@@ -95,12 +96,13 @@ class MapDocument:
     @property
     def dirty(self):
         return (bool(self._changes()) or self.objects != self._saved_objects
+                or (self.decals, self.tracks, self.zones) != self._saved_features
                 or (self._settings_signature or self._initial_settings_signature)
                 != (self._saved_settings_signature or self._initial_settings_signature))
 
     @property
     def preview_bytes(self):
-        """Current field/object preview; brush planes stage separately at save."""
+        """Current field/object/feature preview; brush planes stage at save."""
         return self._object_preview_bytes
 
     @property
@@ -114,11 +116,12 @@ class MapDocument:
 
     def _object_snapshot(self):
         return (tuple(self.pending_object_ops), self.objects, self._object_preview_bytes,
-                tuple(self.pending_field_ops), tuple(self.pending_operations), self._settings_signature)
+                tuple(self.pending_field_ops), tuple(self.pending_operations), self._settings_signature,
+                self.decals, self.tracks, self.zones)
 
     def _restore_objects(self, state):
         (operations, self.objects, self._object_preview_bytes,
-         fields, ordered, self._settings_signature) = state
+         fields, ordered, self._settings_signature, self.decals, self.tracks, self.zones) = state
         self.pending_object_ops = list(operations)
         self.pending_field_ops = list(fields)
         self.pending_operations = list(ordered)
@@ -239,11 +242,26 @@ class MapDocument:
 
     def _apply_feature(self, family, command, index=None, point=None, values=()):
         from .features import FeatureOperation
-        # Staging must succeed on preview bytes before history or intent lists
-        # can change. The current kernel refuses every feature write here.
+        # Complete staging and display reads before touching history or redo.
         operation = FeatureOperation(family, command, index, point, values)
-        kernel.stage_operations(self.preview_bytes, [operation])
-        raise kernel.WriteRefusal("feature-write-unverified", "No verified feature commit adapter")
+        staged = kernel.stage_operations(self.preview_bytes, [operation])
+        from .features import read
+        decoded, errors = read(kernel.import_kernel_module("ted_format").parse(staged))
+        if family in errors:
+            raise kernel.WriteRefusal("feature-readback", errors[family])
+        if staged == self.preview_bytes:
+            return False
+        automatic = self.history.stroke is None
+        if automatic:
+            self.begin_stroke(f"{command.replace('_', ' ').title()} {family}")
+        self.history.capture_objects()
+        self.pending_operations.append(operation)
+        self._object_preview_bytes = staged
+        self.decals, self.tracks, self.zones = (decoded[name] for name in ("decals", "tracks", "zones"))
+        if automatic:
+            self.end_stroke()
+        self._notify()
+        return True
 
     def add_decal(self, x, y, *, render_mode=0, angle=0., scale=(10., 10.), intensity=1., picker=(0, 0)):
         from .features import clamp_picker
@@ -270,6 +288,7 @@ class MapDocument:
         return self._apply_feature("decals", "delete", index)
 
     def add_track(self, **properties):
+        """Append an explicit kernel-encoded track supplied as record=bytes."""
         return self._apply_feature("tracks", "add", values=tuple(properties.items()))
 
     def add_control_point(self, track, x, y, z=0., *, width=10.):
@@ -286,6 +305,9 @@ class MapDocument:
 
     def set_control_point_properties(self, track, point, **properties):
         return self._apply_feature("tracks", "set_point", track, point, tuple(properties.items()))
+
+    def set_track_width(self, track, point, value):
+        return self._apply_feature("tracks", "set_width", track, point, (value,))
 
     def delete_track(self, track):
         return self._apply_feature("tracks", "delete", track)
@@ -313,7 +335,7 @@ class MapDocument:
         replacement = hint_replacement(hints, hint, token)
         if replacement == hints:
             return False
-        return self._apply_feature("zones", "replace_hint", zone, hint, (token, hints[hint][1]))
+        return self._apply_feature("zones", "replace_hint", zone, hint, (token,))
 
     def set_hint_value(self, zone, hint, value):
         return self._apply_feature("zones", "set_hint_value", zone, hint, (value,))
@@ -468,6 +490,8 @@ class MapDocument:
         self._object_preview_bytes = staged
         self.objects = opened.model.objects
         self._saved_objects = self.objects
+        self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
+        self._saved_features = (self.decals, self.tracks, self.zones)
         self._saved_settings_signature = self._settings_signature
         self.layer_names = opened.model.layer_names
         self._saved = self._snapshots()

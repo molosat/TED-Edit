@@ -54,6 +54,8 @@ class MapView(QGraphicsView):
     place_requested = Signal(float, float)
     rotation_requested = Signal(float)
     feature_selected = Signal(str, int, int)
+    decal_place_requested = Signal(float, float)
+    decal_move_requested = Signal(int, float, float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -73,6 +75,8 @@ class MapView(QGraphicsView):
         self._cursor_point = None
         self.object_tool = "Select"
         self.objects_editable = False
+        self.decal_placement = False
+        self._decal_drag = None
         self._object_drag = False
         self.markers: list[ObjectMarker] = []
         self.space_grid = None
@@ -83,6 +87,8 @@ class MapView(QGraphicsView):
         self.scene().selectionChanged.connect(self._selection_changed)
 
     def show_model(self, model: MapModel) -> None:
+        self._decal_drag = None
+        self.decal_placement = False
         self.markers = []
         self.cinematic_items = []
         self.cinematic_key_markers = []
@@ -211,7 +217,7 @@ class MapView(QGraphicsView):
             item.setVisible(visible)
             item.setOpacity(opacity)
 
-    def select_feature(self, family, index, control=-1):
+    def select_feature(self, family, index, control=-1, *, center=True):
         selected = None
         for name, items in self.feature_items.items():
             for item in items:
@@ -222,7 +228,7 @@ class MapView(QGraphicsView):
                 item.setPen(pen)
                 if active and (selected is None or point == control):
                     selected = item
-        if selected is not None:
+        if selected is not None and center:
             self.centerOn(selected.mapToScene(selected.boundingRect().center()))
 
     def _pick_feature(self, family, position):
@@ -443,9 +449,14 @@ class MapView(QGraphicsView):
             from ..features import TOOLS
             if self.object_tool in TOOLS:
                 selected = self._pick_feature(TOOLS[self.object_tool], event.position())
-                if selected is not None:
-                    self.select_feature(*selected)
+                if self.object_tool == "Decals" and (self.decal_placement or selected is None):
+                    self.decal_place_requested.emit(point.x(), point.y())
+                elif selected is not None:
+                    self.select_feature(*selected, center=False)
                     self.feature_selected.emit(*selected)
+                    if selected[0] == "decals":
+                        # Commit once at release; the kernel validates before history.
+                        self._decal_drag = (selected[1], point.x(), point.y())
             elif self.object_tool == "Place" and self.objects_editable:
                 self.place_requested.emit(point.x(), point.y())
             else:
@@ -490,7 +501,14 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._object_drag:
+        if event.button() == Qt.MouseButton.LeftButton and self._decal_drag is not None:
+            index, x, y = self._decal_drag
+            self._decal_drag = None
+            point = self._event_grid(event)
+            if point.x() != x or point.y() != y:
+                self.decal_move_requested.emit(index, point.x()-x, point.y()-y)
+            event.accept()
+        elif event.button() == Qt.MouseButton.LeftButton and self._object_drag:
             point = self._event_grid(event)
             self.object_drag_moved.emit(point.x(), point.y(), bool(event.modifiers() & Qt.KeyboardModifier.AltModifier))
             self._object_drag = False
