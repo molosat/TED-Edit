@@ -29,6 +29,16 @@ def helper(name):
 
 @pytest.fixture
 def feature_map(settings_map):
+    return build_feature_map(settings_map)
+
+
+@pytest.fixture
+def legacy_feature_map(settings_map):
+    """Shipped maps store zone ids and connection targets as 4 bytes."""
+    return build_feature_map(settings_map, id_width=4)
+
+
+def build_feature_map(settings_map, id_width=8):
     doc, raw = settings_map
     fmt = kernel.import_kernel_module("ted_format")
     decals = kernel.import_kernel_module("ted_decals")
@@ -39,8 +49,8 @@ def feature_map(settings_map):
     decal = decals.new_decal((20, 40, 0), angle=math.pi/4, scale=(30, 15), picker=(1, 2))
     dbytes = decal.to_bytes() + decals.RawChunk(0xabc, b"opaque-decal").to_bytes()
     tbytes = tracks.track_bytes(extras=True)
-    zbytes = zones.zone(zones.properties(1234, "Alpha", [("Base", 2.), ("Retreat", 4.)]),
-                        connections=[(5678, 32)], cells=[(1, 2, 0), (2, 2, 1)])
+    zbytes = zones.zone(zones.properties(1234, "Alpha", [("Base", 2.), ("Retreat", 4.)], id_width=id_width),
+                        connections=[(5678, 32)], cells=[(1, 2, 0), (2, 2, 1)], connection_width=id_width)
     for ident, payload in ((6, dbytes), (9, tbytes)):
         terrain.body.children.extend(fmt.parse(fx.chunk(ident, payload, container_bit=True)).roots)
     tree.find_all((("c", 1),))[0].body.children.extend(
@@ -393,3 +403,30 @@ def test_shipped_meg_map_reads_every_record_in_memory(map_name, family):
                         assert record is not None
                 return
     pytest.skip(f"Shipped {map_name} not found in install MEGs")
+
+
+def test_legacy_zone_ids_edit_through_the_same_commands(legacy_feature_map):
+    doc, raw = legacy_feature_map
+    assert doc.zones[0].zone_id == 1234
+    doc.set_zone_parameters(0, name="Beta")
+    doc.add_hint(0, "Chokepoint", 7.25)
+    doc.remove_hint(0, [h[0] for h in doc.zones[0].hints].index("Base"))
+    doc.replace_hint_token(0, [h[0] for h in doc.zones[0].hints].index("Retreat"), "High_Ground")
+    assert doc.save().written
+    zone = MapDocument(doc.path).zones[0]
+    assert zone.name == "Beta" and dict(zone.hints) == {"Chokepoint": 7.25, "High_Ground": 4.}
+    hz = kernel.import_kernel_module("ted_hint_zones")
+    tree = kernel.import_kernel_module("ted_format").parse(doc.path.read_bytes())
+    saved = hz.parse(tree.find_all((("c", 1), ("c", 0x10B)))[0].body.payload).zones[0]
+    assert saved.zone_id_width == 4 and saved.connections[0].target_id == 5678
+    while doc.undo():
+        pass
+    assert doc.preview_bytes == raw
+
+
+def test_legacy_zone_gate_refuses_without_history(legacy_feature_map, monkeypatch):
+    doc, raw = legacy_feature_map
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    with pytest.raises(kernel.WriteRefusal, match="HINT_ZONE_LEGACY_IDS_VERIFIED"):
+        doc.add_hint(0, "Chokepoint", 7.25)
+    assert doc.preview_bytes == raw and not doc.can_undo and not doc.dirty

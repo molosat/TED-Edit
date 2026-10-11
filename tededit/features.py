@@ -135,6 +135,9 @@ def stage(before, operations):
             if "zones" in errors:
                 raise kernel.WriteRefusal("zone-resolution", errors["zones"])
             zone = _record(decoded["zones"] or (), op.index, "zone")
+            if zone.id_width != 8 and not getattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False):
+                raise kernel.WriteRefusal("feature-write-unverified",
+                    "HINT_ZONE_LEGACY_IDS_VERIFIED is False (or unavailable in the kernel): this zone has a legacy 4-byte id")
             if op.command == "set":
                 if any(name != "name" for name, _ in op.values):
                     raise kernel.WriteRefusal("unsupported-operation", "Kernel lacks the operation for this zone parameter")
@@ -196,6 +199,7 @@ class ZoneInfo:
     connections: tuple
     cells: tuple
     hint_count: int | None
+    id_width: int | None = 8  # 4 on shipped (legacy) maps
 
 
 def read(tree):
@@ -236,7 +240,8 @@ def read(tree):
                 decoded = kernel.import_kernel_module("ted_hint_zones").parse(nodes[0].body.payload)
                 result[family] = tuple(ZoneInfo(z.zone_id, z.name, z.centre,
                     tuple((h.token, h.value) for h in z.hints),
-                    tuple((c.target_id, c.code) for c in z.connections), tuple(z.cells), z.hint_count)
+                    tuple((c.target_id, c.code) for c in z.connections), tuple(z.cells), z.hint_count,
+                    getattr(z, "zone_id_width", 8))
                     for z in decoded.zones)
         except Exception as exc:
             errors[family] = kernel.error_message(exc)
