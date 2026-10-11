@@ -1,4 +1,4 @@
-"""Window snapshots for drag-level undo, with no UI or format dependencies."""
+"""Terrain windows and field/object preview snapshots for commit-level undo."""
 
 from dataclasses import dataclass, field
 
@@ -103,6 +103,12 @@ class History:
         object_changed = False
         if entry.objects_before is not None:
             entry.objects_after = self.document._object_snapshot()
+            before, after = entry.objects_before, entry.objects_after
+            if not changes and before[:4] == after[:4] and before[5:] == after[5:]:
+                # A brush that cancels itself must also discard its replay
+                # windows; those are not an independent semantic edit.
+                self.document.pending_operations = list(before[4])
+                entry.objects_after = self.document._object_snapshot()
             object_changed = entry.objects_before != entry.objects_after
         if (changes or object_changed) and self.max_entries:
             self._undo.append(entry)

@@ -27,6 +27,7 @@ class SaveResult:
     lighting_stale: bool
     backup_path: Path | None = None
     object_operations: int = 0
+    field_operations: int = 0
 
 
 class MapDocument:
@@ -59,9 +60,13 @@ class MapDocument:
         self.callbacks = []
         self.history = History(self, max_entries)
         self.pending_object_ops = []
+        self.pending_field_ops = []
+        self.pending_operations = []
         self._object_base_bytes = self._object_preview_bytes = self.original_bytes
         self._saved_objects = self.objects
         self.selection = set()
+        self._settings_signature = self._saved_settings_signature = None
+        self._initial_settings_signature = None
 
     @classmethod
     def open(cls, path, data=None, **kwargs):
@@ -88,7 +93,14 @@ class MapDocument:
 
     @property
     def dirty(self):
-        return bool(self._changes()) or self.objects != self._saved_objects
+        return (bool(self._changes()) or self.objects != self._saved_objects
+                or (self._settings_signature or self._initial_settings_signature)
+                != (self._saved_settings_signature or self._initial_settings_signature))
+
+    @property
+    def preview_bytes(self):
+        """Current field/object preview; brush planes stage separately at save."""
+        return self._object_preview_bytes
 
     @property
     def objects_editable(self):
@@ -100,11 +112,16 @@ class MapDocument:
             return False
 
     def _object_snapshot(self):
-        return tuple(self.pending_object_ops), self.objects, self._object_preview_bytes
+        return (tuple(self.pending_object_ops), self.objects, self._object_preview_bytes,
+                tuple(self.pending_field_ops), tuple(self.pending_operations), self._settings_signature)
 
     def _restore_objects(self, state):
-        operations, self.objects, self._object_preview_bytes = state
+        (operations, self.objects, self._object_preview_bytes,
+         fields, ordered, self._settings_signature) = state
         self.pending_object_ops = list(operations)
+        self.pending_field_ops = list(fields)
+        self.pending_operations = list(ordered)
+        self._refresh_layer_names()
         self.selection.intersection_update(obj.objectid for obj in self.objects)
 
     def object(self, objectid):
@@ -126,8 +143,54 @@ class MapDocument:
             self.begin_stroke(label)
         self.history.capture_objects()
         self.pending_object_ops.extend(operations)
+        self.pending_operations.extend(operations)
         self._object_preview_bytes, self.objects = staged, objects
         self.selection.intersection_update(obj.objectid for obj in objects)
+        if automatic:
+            self.end_stroke()
+        self._notify()
+        return True
+
+    def _refresh_layer_names(self):
+        try:
+            table = kernel.import_kernel_module("ted_paint").read_layer_table
+            tree = kernel.import_kernel_module("ted_format").parse(self.preview_bytes)
+            names = list(self.layer_names)
+            for slot in table(tree).slots:
+                if 0 <= slot.index < len(names):
+                    names[slot.index] = slot.color_texture
+            self.layer_names = tuple(names)
+        except Exception:
+            # An unreadable layer table already has a viewer error; unrelated
+            # map settings must remain available on such a partial document.
+            pass
+
+    def set_field(self, name, target, value):
+        """Validate a SetField before touching history, pending ops or preview."""
+        if not self.editable:
+            raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
+        from . import fields
+        from copy import deepcopy
+        edit = kernel.import_kernel_module("ted_edit")
+        op = edit.SetField(name, None if target is None else dict(target), deepcopy(value))
+        staged = kernel.stage_operations(self.preview_bytes, [op])
+        if staged == self.preview_bytes:
+            return False
+        # Compute metadata on the staged image before any document mutation.
+        from types import SimpleNamespace
+        settings = fields.signature(SimpleNamespace(preview_bytes=staged))
+        initial = fields.signature(self) if self._initial_settings_signature is None else None
+        automatic = self.history.stroke is None
+        if automatic:
+            self.begin_stroke(f"Set {name}")
+        self.history.capture_objects()
+        if initial is not None:
+            self._initial_settings_signature = initial
+        self.pending_field_ops.append(op)
+        self.pending_operations.append(op)
+        self._object_preview_bytes = staged
+        self._settings_signature = settings
+        self._refresh_layer_names()
         if automatic:
             self.end_stroke()
         self._notify()
@@ -252,8 +315,12 @@ class MapDocument:
         automatic = self.history.stroke is None
         if automatic:
             self.begin_stroke(label)
+        self.history.capture_objects()
         self.history.capture(name, rows, columns)
         plane[rows, columns] = values
+        self.pending_operations.append(kernel.PlaneOperation(
+            name, (rows.start, rows.stop), (columns.start, columns.stop),
+            plane[rows, columns].tobytes()))
         if automatic:
             self.end_stroke()
         self._notify()
@@ -270,22 +337,26 @@ class MapDocument:
             if target.resolve() == self.path.resolve() and target.exists():
                 if target.read_bytes() != self.original_bytes:
                     raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
-            # Keep a terrain-only checkpoint so undo can restore deleted
-            # records even after save, by replaying kernel operations from
-            # their before-image. No record is reconstructed by TED-Edit.
-            source = self._object_base_bytes if self.pending_object_ops or self.objects != self._saved_objects else self.original_bytes
-            base = kernel.open_document(self.path, source)
+            # Keep the replay checkpoint for undo after save. Ordered brush
+            # windows allow settings (e.g. naming an empty layer slot) to
+            # precede dependent terrain edits. No field/record bytes are
+            # reconstructed by TED-Edit.
+            source = self._object_base_bytes
+            replayed = kernel.stage_operations(source, self.pending_operations)
+            base = kernel.open_document(self.path, replayed)
             baseline = {"heights": base.heights, "layers": base.model.layers,
                         "passability": base.model.passability}
             planes = {name: getattr(self, name) for name, values in baseline.items()
                       if values is not None and not np.array_equal(getattr(self, name), values)}
             terrain_stage = kernel.stage_document(
-                source, planes,
+                replayed, planes,
                 recompute_lighting=recompute_lighting,
             )
-            staged = kernel.stage_object_operations(terrain_stage, self.pending_object_ops)
+            staged = terrain_stage
             # All reads needed to adopt the saved state precede installation.
             opened = kernel.open_document(target, staged)
+            checkpoint = (kernel.retain_baked_lighting(source, staged)
+                          if recompute_lighting else source)
             backup_path = kernel.install_document(target, staged, backup=backup)
         except SaveRefused:
             raise
@@ -293,13 +364,15 @@ class MapDocument:
             raise SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc)) from exc
         result = SaveResult(target, True, tuple(counts), counts, self.clamps,
                             recompute_lighting, self.lighting_stale and not recompute_lighting,
-                            backup_path, len(self.pending_object_ops))
+                            backup_path, len(self.pending_object_ops), len(self.pending_field_ops))
         self.path, self.original_bytes, self.tree = target, staged, opened.tree
         self.light = self._readonly(opened.model.light)
-        self._object_base_bytes = terrain_stage
+        self._object_base_bytes = checkpoint
         self._object_preview_bytes = staged
         self.objects = opened.model.objects
         self._saved_objects = self.objects
+        self._saved_settings_signature = self._settings_signature
+        self.layer_names = opened.model.layer_names
         self._saved = self._snapshots()
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
@@ -321,6 +394,8 @@ class MapDocument:
         try:
             staged = kernel.stage_document(self.original_bytes, {}, recompute_lighting=recompute_lighting)
             opened = kernel.open_document(target, staged)
+            checkpoint = (kernel.retain_baked_lighting(self._object_base_bytes, staged)
+                          if recompute_lighting else self._object_base_bytes)
             backup_path = kernel.install_document(target, staged, backup=backup)
         except SaveRefused:
             raise
@@ -328,6 +403,8 @@ class MapDocument:
             raise SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc)) from exc
         self.path, self.original_bytes, self.tree = target, staged, opened.tree
         self.light = self._readonly(opened.model.light)
+        self._object_base_bytes = checkpoint
+        self._object_preview_bytes = staged
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
         result = SaveResult(target, True, (), {}, self.clamps, recompute_lighting,

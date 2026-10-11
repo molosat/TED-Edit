@@ -21,6 +21,7 @@ from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_worl
                       hillshade, layer_rgba, light_rgba, passability_rgba)
 from .background import Task, index_install, load_slot_images
 from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
+from .settings_dock import SettingsDock
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
 from .cinematics import CinematicsDock
@@ -84,12 +85,14 @@ class MainWindow(QMainWindow):
         self.cinematics_dock = CinematicsDock(self, self.settings)
         self.cinematics_dock.changed.connect(self._update_cinematic)
         self.cinematics_dock.frame_changed.connect(self._update_cinematic)
+        self.settings_dock = SettingsDock(self)
         for area, dock in ((Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock),
                            (Qt.DockWidgetArea.LeftDockWidgetArea, self.tools_dock),
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.objects_dock),
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.properties_dock),
                            (Qt.DockWidgetArea.LeftDockWidgetArea, self.placement_dock),
-                           (Qt.DockWidgetArea.BottomDockWidgetArea, self.cinematics_dock)):
+                           (Qt.DockWidgetArea.BottomDockWidgetArea, self.cinematics_dock),
+                           (Qt.DockWidgetArea.RightDockWidgetArea, self.settings_dock)):
             self.addDockWidget(area, dock)
         self.layers_dock.changed.connect(self.update_layers)
         self.tools_dock.changed.connect(self._tool_changed)
@@ -146,7 +149,8 @@ class MainWindow(QMainWindow):
         self.rotate_action = self._action(edit_menu, "Rotate heading +15°", lambda: self.rotate_selected(15.), "R")
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
-        for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock, self.cinematics_dock):
+        for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
+                     self.cinematics_dock, self.settings_dock):
             view_menu.addAction(dock.toggleViewAction())
         settings_menu = self.menuBar().addMenu("&Settings")
         self._action(settings_menu, "Game folder…", self.choose_game_folder)
@@ -203,6 +207,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _detach_document(self):
+        self.settings_dock.configure(None)
         if self.document is not None and self._document_changed in self.document.callbacks:
             self.document.callbacks.remove(self._document_changed)
         self.document = None
@@ -210,6 +215,7 @@ class MainWindow(QMainWindow):
     def show_document(self, document):
         self._detach_document()
         self.document = document
+        self.settings_dock.configure(document)
         document.callbacks.append(self._document_changed)
         self._show_snapshot(document.to_model())
         self._height_stale = document.lighting_stale

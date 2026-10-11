@@ -324,6 +324,41 @@ def _bake_lighting(m, before):
     return after
 
 
+def retain_baked_lighting(checkpoint, baked):
+    """Retain kernel-produced lighting in the replay baseline after save.
+
+    Copy the kernel's already-encoded grid body, then restore the baseline's
+    heights/layers through their masked kernel writers. No settings values
+    are encoded here. The bake-owned shadow flag is copied from that bake.
+    A final differential proof permits only lighting and its existing flag.
+    """
+    from copy import deepcopy
+    m = _modules()
+    tree, source = m.format.parse(checkpoint), m.format.parse(baked)
+    grid = m.terrain.read_height_grid(tree)
+    original_heights = np.asarray(grid.s16_values, dtype=np.int16).reshape(grid.height, grid.width)
+    original_layers = np.asarray(grid.layer_indices, dtype=np.uint8).reshape(grid.height, grid.width)
+    grid_path = (("c", 1), ("c", 0x101), ("c", 5))
+    tree.find_all(grid_path)[0].body = deepcopy(source.find_all(grid_path)[0].body)
+    props_path = (("c", 1), ("c", 0x101), ("c", 0))
+    props, saved_props = tree.find_all(props_path)[0], source.find_all(props_path)[0]
+    old_flags = [mini for mini in props.body.minis if mini.mini_id == 0x11]
+    saved_flags = [mini for mini in saved_props.body.minis if mini.mini_id == 0x11]
+    if old_flags and saved_flags:
+        old_flags[0].payload = saved_flags[0].payload
+    copied = tree.to_bytes(use_cache=False)
+    retained = stage_document(copied, {"heights": original_heights, "layers": original_layers})
+    gate_before = bytearray(checkpoint)
+    if old_flags:
+        gate_before[old_flags[0].src_span.offset + 2] = 1
+    final_grid = m.terrain.read_height_grid(m.format.parse(retained))
+    m.sculpt.differential_gate(bytes(gate_before), retained,
+                              frozenset(range(grid.width * grid.height)),
+                              final_grid.cells_u32, byte_mask=0xFF000000)
+    _round_trip(m, checkpoint, retained)
+    return retained
+
+
 def install_document(path: Path, staged: bytes, *, backup: bool) -> Path | None:
     """Reuse the kernel's fsynced same-directory replacement and backup."""
     edit = _modules().edit
@@ -434,4 +469,37 @@ def stage_object_operations(before, operations):
             before = staged.staged_bytes
         else:
             raise WriteRefusal("unsupported-operation", f"Unknown object operation {op.kind}")
+    return before
+
+
+@dataclass(frozen=True)
+class PlaneOperation:
+    """A brush's sample window, for replay in order with settings/objects."""
+    name: str
+    rows: tuple[int, int]
+    columns: tuple[int, int]
+    values: bytes
+
+
+def stage_operations(before, operations):
+    """Replay field and object intents in commit order, with kernel readback.
+
+    Separate edits allow repeated fields and shared concomitants (e.g. wind)
+    without making a single overlapping kernel plan.
+    """
+    edit = import_kernel_module("ted_edit")
+    for op in operations:
+        if isinstance(op, PlaneOperation):
+            opened = open_document("preview.ted", before)
+            plane = {"heights": opened.heights, "layers": opened.model.layers,
+                     "passability": opened.model.passability}[op.name].copy()
+            rows, columns = slice(*op.rows), slice(*op.columns)
+            shape = (op.rows[1] - op.rows[0], op.columns[1] - op.columns[0])
+            plane[rows, columns] = np.frombuffer(op.values, dtype=plane.dtype).reshape(shape)
+            before = stage_document(before, {op.name: plane})
+        elif isinstance(op, edit.SetField):
+            tree = import_kernel_module("ted_format").parse(before)
+            before, _ = edit.apply_edits(before, [op], kind=document_kind(tree))
+        else:
+            before = stage_object_operations(before, [op])
     return before
