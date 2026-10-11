@@ -107,6 +107,7 @@ FLAGS = {
     "set_zone_parameters": "HINT_ZONE_NAME_WRITES_VERIFIED",
     "add_hint": "HINT_ZONE_WRITES_VERIFIED", "set_hint_value": "HINT_ZONE_WRITES_VERIFIED",
     "remove_hint": "HINT_ZONE_REMOVE_VERIFIED", "replace_hint_token": "HINT_ZONE_TOKEN_WRITES_VERIFIED",
+    "add_zone": "ZONE_MEMBERSHIP_WRITES_VERIFIED", "delete_zone": "ZONE_MEMBERSHIP_WRITES_VERIFIED",
 }
 
 
@@ -200,6 +201,11 @@ def test_every_wired_command_stage_save_reparse_undo(feature_map, monkeypatch, n
         assert changed[2][0].hints == tuple((t, {"Retreat": 4., "High_Ground": 2.}[t]) for t in order)
     elif name == "set_hint_value":
         assert changed[2][0].hints == (("Base", 7.25), ("Retreat", 4.))
+    elif name == "add_zone":
+        assert changed[2][:-1] == original[2]
+        assert (changed[2][-1].name, changed[2][-1].centre, changed[2][-1].hints) == ("New zone", (10, 20, 0), ())
+    elif name == "delete_zone":
+        assert changed[2] == ()
 
 
 def test_hint_replace_intent_and_duplicates_are_atomic(feature_map):

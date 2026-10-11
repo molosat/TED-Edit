@@ -575,12 +575,16 @@ class MainWindow(QMainWindow):
                 return doc.replace_hint_token(index, hint, c["token"].currentText())
             if command == "remove_hint":
                 return doc.remove_hint(index, hint)
-            # Unsupported zone membership never reaches a local writer.
             if command == "delete":
                 return doc.delete_zone(index)
-            return doc.add_zone(c["name"].text(), position("centre"))
+            # Pass 29: the editor names a new zone New Zone N and centres it on the
+            # ground point under the viewport centre; rename it with Apply parameters.
+            view_centre = self.view.mapToScene(self.view.viewport().rect().center())
+            x, y = grid_to_world(view_centre.x(), -view_centre.y())
+            return doc.add_zone(None, kernel.object_position(doc.tree, doc.heights, x, y, 0.))
 
-        self._run_feature(execute)
+        if self._run_feature(execute) and family == "zones" and command == "add":
+            self.features_dock.select("zones", len(doc.zones) - 1)
 
     def _update_object_actions(self, *_):
         if not hasattr(self, "delete_action"):

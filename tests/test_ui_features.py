@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QSignalSpy, QTest
 
 from tededit import features, kernel
+from tededit.raster import grid_to_world
 from tededit.document import MapDocument
 from test_features import feature_map, settings_map, fx
 from test_ui_editor import app, window
@@ -163,10 +164,8 @@ def test_current_enabled_commands(window, feature_map):
                                                        "Apply fields")} | {
         ("tracks", label) for label in ("Add track", "Delete track", "Add point", "Move point", "Delete point",
                                         "Apply properties", "Apply point width", "Apply track width")} | {
-        ("zones", label) for label in ("Add hint", "Apply hint value", "Apply parameters", "Remove hint",
-                                       "Replace token")}
-    assert "AddZone" in window.features_dock.commands["zones"]["Add zone"].toolTip()
-    assert "DeleteZone" in window.features_dock.commands["zones"]["Delete zone"].toolTip()
+        ("zones", label) for label in ("Add zone", "Delete zone", "Add hint", "Apply hint value",
+                                       "Apply parameters", "Remove hint", "Replace token")}
 
 
 def test_decal_click_drag_delete_and_history(window, app, feature_map):
@@ -245,6 +244,8 @@ UI_FUTURE = [
     ("HINT_ZONE_NAME_WRITES_VERIFIED", "zones", "Apply parameters"),
     ("HINT_ZONE_REMOVE_VERIFIED", "zones", "Remove hint"),
     ("HINT_ZONE_TOKEN_WRITES_VERIFIED", "zones", "Replace token"),
+    ("ZONE_MEMBERSHIP_WRITES_VERIFIED", "zones", "Add zone"),
+    ("ZONE_MEMBERSHIP_WRITES_VERIFIED", "zones", "Delete zone"),
 ]
 
 
@@ -295,3 +296,18 @@ def test_kernel_picker_refusal_is_shown_in_status_bar(window, feature_map, monke
     assert "picker" in window.statusBar().currentMessage()
     assert "ConstraintViolation" in window.statusBar().currentMessage()
     assert doc.preview_bytes == raw and not doc.can_undo and not doc.dirty
+
+
+def test_add_zone_uses_viewport_centre_and_editor_default_name(window, feature_map):
+    doc, raw = feature_map
+    window.show_document(doc)
+    window.view.centerOn(window.view.grid_to_scene(20, 30))
+    point = window.view.mapToScene(window.view.viewport().rect().center())
+    x, y = grid_to_world(point.x(), -point.y())
+    window.features_dock.commands["zones"]["Add zone"].click()
+    zone = doc.zones[-1]
+    assert len(doc.zones) == 2 and zone.name == "New Zone 2" and zone.hints == ()
+    assert zone.centre == pytest.approx(kernel.object_position(doc.tree, doc.heights, x, y, 0.))
+    assert window.features_dock.selectors["zones"].currentIndex() == 1
+    assert doc.save().written and MapDocument(doc.path).zones == doc.zones
+    assert doc.undo() and doc.preview_bytes == raw
