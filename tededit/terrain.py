@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .model import MapModel
+from .kernel import layer_index_max
 from .raster import slot_palette
 
 CELL_SIZE = 20.0
@@ -14,13 +15,24 @@ TEXTURE_SIZE = 256
 
 @dataclass(frozen=True)
 class TerrainMesh:
-    # Interleaved position xyz, normal xyz, baked light, slot (all float32).
+    # Interleaved position xyz, normal xyz, baked light, compact array layer.
     vertices: np.ndarray
     indices: np.ndarray
     corners: np.ndarray
     bounds: np.ndarray  # [minimum xyz, maximum xyz]
     has_light: bool
     flat: bool
+    slot_remap: dict[int, int]  # TED slot -> compact texture-array layer
+
+
+def compact_slot_remap(layers: np.ndarray) -> dict[int, int]:
+    """Allocate array layers only for the sorted slots actually in the map."""
+    slots = np.asarray(layers)
+    maximum = layer_index_max()
+    if (not np.issubdtype(slots.dtype, np.integer) or not slots.size
+            or np.any((slots < 0) | (slots > maximum))):
+        raise ValueError(f"Expected integer slots 0..{maximum}")
+    return {int(slot): i for i, slot in enumerate(np.unique(slots))}
 
 
 def corner_slots(layers: np.ndarray) -> np.ndarray:
@@ -32,8 +44,10 @@ def corner_slots(layers: np.ndarray) -> np.ndarray:
     Singleton axes are repeated so shader lookups remain well-defined.
     """
     slots = np.asarray(layers)
-    if slots.ndim != 2 or 0 in slots.shape or np.any((slots < 0) | (slots > 15)):
-        raise ValueError("Expected a nonempty 2D array of slots 0..15")
+    maximum = layer_index_max()
+    if (slots.ndim != 2 or 0 in slots.shape or not np.issubdtype(slots.dtype, np.integer)
+            or np.any((slots < 0) | (slots > maximum))):
+        raise ValueError(f"Expected a nonempty 2D array of slots 0..{maximum}")
     if slots.shape[0] == 1:
         slots = np.repeat(slots, 2, axis=0)
     if slots.shape[1] == 1:
@@ -68,19 +82,24 @@ def build_mesh(model: MapModel) -> TerrainMesh:
                 raise ValueError("Baked light must match the heightfield shape")
             light = np.asarray(model.light, dtype=np.float32) / 255.0
     h, w = z.shape
+    remap = compact_slot_remap(slots)
+    lookup = np.zeros(layer_index_max() + 1, dtype=np.uint8)
+    for slot, array_layer in remap.items():
+        lookup[slot] = array_layer
+    compact_slots = lookup[slots]
     dx = np.gradient(z, CELL_SIZE, axis=1) if w > 1 else np.zeros_like(z)
     dy = np.gradient(z, CELL_SIZE, axis=0) if h > 1 else np.zeros_like(z)
     normals = np.stack((-dx, -dy, np.ones_like(z)), axis=-1)
     normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
     positions = np.stack((x, y, z), axis=-1).reshape(-1, 3)
     vertices = np.ascontiguousarray(np.column_stack((positions, normals.reshape(-1, 3),
-                                                     light.ravel(), slots.ravel())), dtype=np.float32)
+                                                     light.ravel(), compact_slots.ravel())), dtype=np.float32)
     base = (np.arange(h - 1)[:, None] * w + np.arange(w - 1)).ravel()
     indices = np.ascontiguousarray(np.stack((base, base + 1, base + w,
                                             base + 1, base + w + 1, base + w), axis=-1).ravel(), dtype=np.uint32)
-    return TerrainMesh(vertices, indices, corner_slots(slots),
+    return TerrainMesh(vertices, indices, corner_slots(compact_slots),
                        np.stack((positions.min(axis=0), positions.max(axis=0))),
-                       not flat and model.light is not None, flat)
+                       not flat and model.light is not None, flat, remap)
 
 
 def sample_height(heights: np.ndarray | None, x: float, y: float) -> float:
@@ -126,10 +145,20 @@ def resize_rgba(image: np.ndarray, size: int = TEXTURE_SIZE) -> np.ndarray:
     return np.ascontiguousarray(np.rint(top * (1 - ty) + bottom * ty), dtype=np.uint8)
 
 
-def texture_array(slot_images: dict[int, np.ndarray], size: int = TEXTURE_SIZE) -> np.ndarray:
-    """Resize sixteen textures; absent slots start as 1x1 palette colours."""
-    if any(slot not in range(16) for slot in slot_images):
-        raise ValueError("Texture slots must be in 0..15")
+def texture_array(slot_images: dict[int, np.ndarray], size: int = TEXTURE_SIZE,
+                  *, slots=None) -> np.ndarray:
+    """Resize only used slots in remap order; missing textures use their palette.
+
+    Without a map's slots, use the supplied keys (or slot zero for an empty canvas).
+    """
+    maximum = layer_index_max()
+    if any(isinstance(slot, bool) or not isinstance(slot, (int, np.integer))
+           or not 0 <= slot <= maximum for slot in slot_images):
+        raise ValueError(f"Texture slots must be in 0..{maximum}")
+    used = sorted(slot_images) if slots is None else list(slots)
+    if not used:
+        used = [0]
+    compact_slot_remap(np.asarray(used))
     palette = slot_palette()
     return np.stack([resize_rgba(slot_images.get(i, palette[i].reshape(1, 1, 4)), size)
-                     for i in range(16)])
+                     for i in used])

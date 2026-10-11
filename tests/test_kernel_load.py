@@ -16,7 +16,7 @@ import ted_fixtures as fx
 
 def test_load_terrain_planes_and_objects(tmp_path):
     samples = [0, 512, -512, 1024, 2048, -1024]
-    slots = [0, 1, 2, 3, 4, 15]
+    slots = [0, 15, 16, 40, 62, 63]
     lights = [0, 40, 80, 120, 160, 255]
     cells = [(s & 0xFFFF) | (slot << 16) | (light << 24)
              for s, slot, light in zip(samples, slots, lights)]
@@ -38,11 +38,11 @@ def test_load_terrain_planes_and_objects(tmp_path):
     assert model.layers.dtype == model.light.dtype == np.uint8
     assert model.passability.dtype == np.uint16
     np.testing.assert_array_equal(model.heights, [[0, 25, -25], [50, 100, -50]])
-    np.testing.assert_array_equal(model.layers, [[0, 1, 2], [3, 4, 15]])
+    np.testing.assert_array_equal(model.layers, [[0, 15, 16], [40, 62, 63]])
     np.testing.assert_array_equal(model.light, [[0, 40, 80], [120, 160, 255]])
     np.testing.assert_array_equal(model.passability, [[0x1, 0x20, 0x100], [0x2, 0x80, 0x4]])
     assert model.passability.flags.c_contiguous
-    assert model.layer_names == tuple(f"L{i:02d}" for i in range(16))
+    assert model.layer_names == tuple(f"L{i:02d}" for i in range(64))
     first, second = model.objects
     assert (first.objectid, first.type_crc, first.position, first.rotation, first.has_team_entry) == (
         1001, 0xAABBCCDD, (20, 40, 25), (0, 0, 90), True)

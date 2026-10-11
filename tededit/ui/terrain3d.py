@@ -1,4 +1,4 @@
-"""Standalone OpenGL 3.3 terrain widget; intentionally not wired into the UI.
+"""OpenGL 3.3 terrain widget with a recoverable initialization failure signal.
 
 All uploads happen with the widget context current. Setters retain CPU data and
 mark it dirty, allowing callers to set a model before Qt creates the context.
@@ -8,8 +8,9 @@ import ctypes
 import math
 
 import numpy as np
+import shiboken6
 from OpenGL import GL
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QOffscreenSurface, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -99,6 +100,8 @@ void main() { colour = vec4(marker_colour,1.0); }
 class Terrain3DView(QOpenGLWidget):
     """Orbit: left drag; pan: middle/shift-left; zoom: wheel; reset: R."""
 
+    failed = Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         fmt = QSurfaceFormat()
@@ -111,9 +114,11 @@ class Terrain3DView(QOpenGLWidget):
         self._mesh = None
         self._markers = np.empty((0, 6), dtype=np.float32)
         self._textures = None
+        self._slot_images = {}
         self._overlay = None
         self._overlay_opacity = 0.5
         self._show_objects = True
+        self._show_light = True
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
         self._program = self._marker_program = 0
         self._vao = self._vbo = self._ebo = 0
@@ -121,6 +126,7 @@ class Terrain3DView(QOpenGLWidget):
         self._terrain_tex = self._corners_tex = self._overlay_tex = 0
         self._gl_context = None
         self._cleanup_surface = None
+        self._context_destroyed_callback = None
         self._last_mouse = None
         self._target = np.zeros(3, dtype=np.float32)
         self._radius = 100.0
@@ -128,12 +134,15 @@ class Terrain3DView(QOpenGLWidget):
         self._yaw = -math.pi / 2
         self._elevation = math.radians(55)
         self._framed = True
+        self._failure = None
 
     def set_model(self, model: MapModel) -> None:
         mesh = build_mesh(model)
         markers = object_markers(model)
         self._model, self._mesh, self._markers = model, mesh, markers
         self._mesh_dirty = True
+        self._textures = texture_array(self._slot_images, slots=mesh.slot_remap)
+        self._textures_dirty = True
         # An overlay belongs to the previous model's grid.
         self._overlay = None
         self._overlay_dirty = True
@@ -141,7 +150,9 @@ class Terrain3DView(QOpenGLWidget):
         self.update()
 
     def set_textures(self, slot_images: dict[int, np.ndarray]) -> None:
-        self._textures = texture_array(slot_images)
+        slots = self._mesh.slot_remap if self._mesh is not None else None
+        self._textures = texture_array(slot_images, slots=slots)
+        self._slot_images = dict(slot_images)
         self._textures_dirty = True
         self.update()
 
@@ -163,6 +174,10 @@ class Terrain3DView(QOpenGLWidget):
         self._show_objects = bool(show)
         self.update()
 
+    def set_show_light(self, show: bool) -> None:
+        self._show_light = bool(show)
+        self.update()
+
     def reset_camera(self) -> None:
         if self._mesh is not None:
             bounds = self._mesh.bounds.copy()
@@ -179,10 +194,30 @@ class Terrain3DView(QOpenGLWidget):
         self.update()
 
     def initializeGL(self) -> None:
+        try:
+            self._initialize_gl()
+        except Exception as exc:
+            self._failure = str(exc)
+            self.failed.emit(self._failure)
+
+    def _initialize_gl(self) -> None:
         context = self.context()
+        if context is None or not context.isValid():
+            raise RuntimeError("A desktop OpenGL 3.3 context could not be created")
         fmt = context.format()
         if (fmt.majorVersion(), fmt.minorVersion()) < (3, 3) or context.isOpenGLES():
             raise RuntimeError("Terrain3DView requires desktop OpenGL 3.3 or newer")
+        self._connect_context_cleanup(context)
+        try:
+            self._program = self._compile(_VERTEX, _FRAGMENT)
+            self._marker_program = self._compile(_MARKER_VERTEX, _MARKER_FRAGMENT)
+        except Exception:
+            self.cleanup()
+            raise
+        self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
+
+    def _connect_context_cleanup(self, context) -> None:
+        self._disconnect_context_cleanup()
         self._gl_context = context
         # A plain Python callback survives QObject receiver disconnection during
         # widget destruction. Its surface allows cleanup even after Qt has
@@ -193,21 +228,42 @@ class Terrain3DView(QOpenGLWidget):
         self._cleanup_surface = surface
 
         def context_destroyed():
-            if context.isValid() and context.makeCurrent(surface):
+            self._cleanup_context(context, surface)
+
+        self._context_destroyed_callback = context_destroyed
+        context.aboutToBeDestroyed.connect(context_destroyed)
+
+    def _cleanup_context(self, context, surface) -> None:
+        """Qt can delete either wrapper before the Python shutdown callback runs."""
+        try:
+            if (context is not None and surface is not None
+                    and shiboken6.isValid(context) and shiboken6.isValid(surface)
+                    and context.isValid() and surface.isValid() and context.makeCurrent(surface)):
                 try:
                     self._release_resources()
                 finally:
-                    context.doneCurrent()
-            surface.destroy()
+                    if shiboken6.isValid(context):
+                        context.doneCurrent()
+        except RuntimeError:
+            # A wrapper may become invalid between validation and a Qt call.
+            pass
 
-        context.aboutToBeDestroyed.connect(context_destroyed)
+    def _disconnect_context_cleanup(self) -> None:
+        context = self._gl_context
+        callback = self._context_destroyed_callback
+        self._context_destroyed_callback = None
         try:
-            self._program = self._compile(_VERTEX, _FRAGMENT)
-            self._marker_program = self._compile(_MARKER_VERTEX, _MARKER_FRAGMENT)
-        except Exception:
-            self.cleanup()
-            raise
-        self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
+            if callback is not None and context is not None and shiboken6.isValid(context):
+                context.aboutToBeDestroyed.disconnect(callback)
+        except RuntimeError:
+            pass
+        surface = self._cleanup_surface
+        self._cleanup_surface = None
+        try:
+            if surface is not None and shiboken6.isValid(surface):
+                surface.destroy()
+        except RuntimeError:
+            pass
 
     @staticmethod
     def _compile(vertex: str, fragment: str) -> int:
@@ -263,22 +319,24 @@ class Terrain3DView(QOpenGLWidget):
 
     def cleanup(self) -> None:
         """Release resources while current; safe to call repeatedly."""
-        if not self._gl_context or not self._gl_context.isValid():
-            return
-        self.makeCurrent()
-        try:
-            self._release_resources()
-        finally:
-            self.doneCurrent()
+        self._cleanup_context(self._gl_context, self._cleanup_surface)
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.DeferredDelete:
             self.cleanup()
+            self._disconnect_context_cleanup()
         return super().event(event)
 
     def closeEvent(self, event) -> None:
         self.cleanup()
+        self._disconnect_context_cleanup()
         super().closeEvent(event)
+
+    def __del__(self):
+        try:
+            self._disconnect_context_cleanup()
+        except (AttributeError, RuntimeError):
+            pass
 
     @staticmethod
     def _attributes(sizes: tuple[int, ...]) -> None:
@@ -328,7 +386,7 @@ class Terrain3DView(QOpenGLWidget):
         GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY, self._terrain_tex)
         images = texture_array({}) if self._textures is None else self._textures
         GL.glTexImage3D(GL.GL_TEXTURE_2D_ARRAY, 0, GL.GL_RGBA8, TEXTURE_SIZE, TEXTURE_SIZE,
-                        16, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, images)
+                        len(images), 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, images)
         GL.glTexParameteri(GL.GL_TEXTURE_2D_ARRAY, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
         GL.glTexParameteri(GL.GL_TEXTURE_2D_ARRAY, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
         for direction in (GL.GL_TEXTURE_WRAP_S, GL.GL_TEXTURE_WRAP_T):
@@ -377,6 +435,15 @@ class Terrain3DView(QOpenGLWidget):
         return np.ascontiguousarray((projection @ view).T)
 
     def paintGL(self) -> None:
+        if self._failure is not None:
+            return
+        try:
+            self._paint_gl()
+        except Exception as exc:
+            self._failure = str(exc)
+            self.failed.emit(self._failure)
+
+    def _paint_gl(self) -> None:
         # Qt binds its framebuffer, including grabFramebuffer's target.
         ratio = self.devicePixelRatioF()
         GL.glViewport(0, 0, round(self.width() * ratio), round(self.height() * ratio))
@@ -384,6 +451,8 @@ class Terrain3DView(QOpenGLWidget):
         GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
         if not self._program:
             # A closed widget can be shown again with its existing Qt context.
+            if self._context_destroyed_callback is None:
+                self._connect_context_cleanup(self.context())
             self._program = self._compile(_VERTEX, _FRAGMENT)
             self._marker_program = self._compile(_MARKER_VERTEX, _MARKER_FRAGMENT)
         if self._mesh_dirty:
@@ -410,7 +479,7 @@ class Terrain3DView(QOpenGLWidget):
         GL.glUniform1f(uniform("repeat_cells"), TEXTURE_REPEAT_CELLS)
         GL.glUniform1f(uniform("overlay_opacity"), self._overlay_opacity)
         GL.glUniform1i(uniform("has_overlay"), self._overlay is not None)
-        GL.glUniform1i(uniform("has_light"), self._mesh.has_light)
+        GL.glUniform1i(uniform("has_light"), self._mesh.has_light and self._show_light)
         GL.glUniform1i(uniform("flat_plane"), self._mesh.flat)
         h, w = self._model.heights.shape if self._model.heights is not None else (2, 2)
         GL.glUniform2f(uniform("grid_extent"), w - 1, h - 1)

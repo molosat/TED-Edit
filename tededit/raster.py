@@ -1,7 +1,11 @@
 """Pure NumPy raster colours and compositing in the stored grid frame."""
 
+import colorsys
+
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+
+from .kernel import layer_index_max, layer_slot_count
 
 RGBA = NDArray[np.uint8]
 PASSABILITY_NAMES = {
@@ -30,10 +34,12 @@ def hillshade(heights: ArrayLike, cell: float = 20.0,
     return np.clip(shade, 0, 1).astype(np.float32)
 
 
-def elevation_ramp(heights: ArrayLike) -> RGBA:
+def elevation_ramp(heights: ArrayLike, *, limits: tuple[float, float] | None = None) -> RGBA:
+    """Colour a plane or a window using the full plane's elevation limits."""
     z = np.asarray(heights, dtype=np.float32)
-    span = float(np.ptp(z))
-    t = (z - z.min()) / span if span else np.zeros_like(z)
+    low, high = (float(z.min()), float(z.max())) if limits is None else limits
+    span = high - low
+    t = (z - low) / span if span else np.zeros_like(z)
     stops = np.array([[35, 85, 120], [77, 140, 76], [179, 154, 106], [245, 245, 235]])
     rgb = np.stack([np.interp(t, np.linspace(0, 1, 4), stops[:, i]) for i in range(3)], axis=-1)
     out = np.empty(z.shape + (4,), dtype=np.uint8)
@@ -43,19 +49,22 @@ def elevation_ramp(heights: ArrayLike) -> RGBA:
 
 
 def slot_palette() -> RGBA:
-    rgb = np.array([
-        (230, 25, 75), (60, 180, 75), (255, 225, 25), (0, 130, 200),
-        (245, 130, 48), (145, 30, 180), (70, 240, 240), (240, 50, 230),
-        (210, 245, 60), (250, 190, 212), (0, 128, 128), (220, 190, 255),
-        (170, 110, 40), (255, 250, 200), (128, 0, 0), (0, 0, 128),
-    ], dtype=np.uint8)
-    return np.column_stack((rgb, np.full(16, 255, dtype=np.uint8)))
+    """Deterministic golden-ratio hues, alternating lightness for neighbours.
+
+    Nonzero lightness and saturation below one reserve pure magenta for unknowns.
+    """
+    count = layer_slot_count()
+    rgb = np.rint(np.array([colorsys.hls_to_rgb((i * 0.618033988749895) % 1,
+                                               0.44 if i % 2 == 0 else 0.68, 0.72)
+                            for i in range(count)]) * 255).astype(np.uint8)
+    return np.column_stack((rgb, np.full(count, 255, dtype=np.uint8)))
 
 
 def layer_rgba(layers: ArrayLike) -> RGBA:
     slots = np.asarray(layers)
-    out = slot_palette()[np.clip(slots, 0, 15)]
-    out[(slots < 0) | (slots > 15)] = UNKNOWN_COLOUR
+    maximum = layer_index_max()
+    out = slot_palette()[np.clip(slots, 0, maximum)]
+    out[(slots < 0) | (slots > maximum)] = UNKNOWN_COLOUR
     return out
 
 

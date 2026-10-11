@@ -1,106 +1,245 @@
-"""Read-only map window, opening actions, and cursor readout."""
+﻿"""Document editor, asynchronous game data, and two terrain views."""
 
 import math
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
-from PySide6.QtWidgets import QFileDialog, QMainWindow, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
-from ..kernel import error_message, load_map
+from .. import brushes, kernel
+from ..document import MapDocument, SaveRefused
+from ..gamedata import find_game_roots
+from ..kernel import error_message
 from ..model import MapModel
-from ..raster import (PASSABILITY_NAMES, RGBA, composite, elevation_ramp, grid_to_world,
+from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
-from .docks import LayersDock, ObjectsDock
+from .background import Task, index_install, load_slot_images
+from .docks import LayersDock, ObjectsDock, ToolsDock
 from .map_view import MapView
 
 
+def create_terrain_view(parent):
+    """Probe before constructing a widget which needs desktop GL."""
+    from PySide6.QtGui import QGuiApplication, QOpenGLContext, QSurfaceFormat
+    if QGuiApplication.platformName() in ("offscreen", "minimal"):
+        raise RuntimeError("The current Qt platform cannot display an OpenGL widget")
+    fmt = QSurfaceFormat()
+    fmt.setVersion(3, 3)
+    fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+    probe = QOpenGLContext()
+    probe.setFormat(fmt)
+    if not probe.create() or probe.isOpenGLES():
+        raise RuntimeError("A desktop OpenGL 3.3 context could not be created")
+    actual = probe.format()
+    if (actual.majorVersion(), actual.minorVersion()) < (3, 3):
+        raise RuntimeError("OpenGL 3.3 or newer is required")
+    from .terrain3d import Terrain3DView
+    return Terrain3DView(parent)
+
+
 class MainWindow(QMainWindow):
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("TED-Edit")
         self.resize(1100, 750)
         self.setAcceptDrops(True)
         self.settings = QSettings("tededit", "tededit")
-        self.model: MapModel | None = None
-        self._rasters: dict[str, RGBA] = {}
+        self.document = self.model = None
+        self._rasters = {}
+        self._elevation_limits = self._pending_window = self._stroke_settings = None
+        self._stroke_position = None
+        self._stroke_distance = 0.0
+        self._height_stale = False
+        self.type_names = {}
+        self.game_data = self._game_root = None
+        self._game_generation = self._map_generation = 0
+        self._tasks = {}
+        self._textures_requested = None
+        self._terrain_dirty = True
+        self.terrain_view = None
+        self._terrain_failure_message = ""
+        self._terrain_failure_timer = QTimer(self)
+        self._terrain_failure_timer.setSingleShot(True)
+        self._terrain_failure_timer.timeout.connect(lambda: self._terrain_failed(self._terrain_failure_message))
+        self.tabs = QTabWidget(self)
         self.view = MapView(self)
-        self.setCentralWidget(self.view)
+        self.tabs.addTab(self.view, "2D Map")
+        self.tabs.addTab(QLabel("Select this tab to load the 3D terrain view."), "3D View")
+        self.setCentralWidget(self.tabs)
+        self.tabs.currentChanged.connect(self._tab_changed)
         self.layers_dock = LayersDock(self)
         self.objects_dock = ObjectsDock(self)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.objects_dock)
+        self.tools_dock = ToolsDock(self)
+        for area, dock in ((Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock),
+                           (Qt.DockWidgetArea.LeftDockWidgetArea, self.tools_dock),
+                           (Qt.DockWidgetArea.RightDockWidgetArea, self.objects_dock)):
+            self.addDockWidget(area, dock)
         self.layers_dock.changed.connect(self.update_layers)
+        self.tools_dock.changed.connect(self._tool_changed)
         self.objects_dock.selected.connect(self.view.select_object)
         self.view.object_selected.connect(self.objects_dock.select_row)
         self.view.cursor_moved.connect(self.update_readout)
+        self.view.stroke_started.connect(self._begin_stroke)
+        self.view.stroke_moved.connect(self._move_stroke)
+        self.view.stroke_finished.connect(self._end_stroke)
+        self.progress = QLabel()
+        self.statusBar().addPermanentWidget(self.progress)
+        self._make_menus()
+        self.statusBar().showMessage("Open a .ted map")
+        self._update_actions()
+        self._find_game()
+
+    def _action(self, menu, text, slot, shortcuts=None):
+        action = QAction(text, self)
+        if shortcuts:
+            action.setShortcuts(shortcuts if isinstance(shortcuts, list) else [shortcuts])
+        action.triggered.connect(slot)
+        menu.addAction(action)
+        return action
+
+    def _make_menus(self):
         file_menu = self.menuBar().addMenu("&File")
-        open_action = QAction("&Open…", self)
-        open_action.setShortcut(QKeySequence.StandardKey.Open)
-        open_action.triggered.connect(self.choose_map)
-        file_menu.addAction(open_action)
+        self._action(file_menu, "&Open…", self.choose_map, QKeySequence.StandardKey.Open)
         self.recent_menu = file_menu.addMenu("Recent files")
         self._refresh_recent()
+        self.save_action = self._action(file_menu, "&Save", self.save_map, "Ctrl+S")
+        self.save_as_action = self._action(file_menu, "Save &As…", self.save_as, "Ctrl+Shift+S")
+        self.lighting_action = QAction("Recompute lighting on save", self)
+        self.lighting_action.setCheckable(True)
+        file_menu.addAction(self.lighting_action)
+        self.lighting_action.toggled.connect(self.tools_dock.recompute_lighting.setChecked)
+        self.tools_dock.recompute_lighting.toggled.connect(self.lighting_action.setChecked)
         file_menu.addSeparator()
-        quit_action = QAction("&Quit", self)
-        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
-        quit_action.triggered.connect(self.close)
-        file_menu.addAction(quit_action)
+        self._action(file_menu, "&Quit", self.close, QKeySequence.StandardKey.Quit)
+        edit_menu = self.menuBar().addMenu("&Edit")
+        self.undo_action = self._action(edit_menu, "Undo", self.undo, "Ctrl+Z")
+        self.redo_action = self._action(edit_menu, "Redo", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
         view_menu = self.menuBar().addMenu("&View")
-        fit_action = QAction("&Fit", self)
-        fit_action.setShortcut("F")
-        fit_action.triggered.connect(self.view.fit)
-        view_menu.addAction(fit_action)
-        view_menu.addAction(self.layers_dock.toggleViewAction())
-        view_menu.addAction(self.objects_dock.toggleViewAction())
-        self.statusBar().showMessage("Open a .ted map")
+        self._action(view_menu, "&Fit", self.view.fit, "F")
+        for dock in (self.layers_dock, self.objects_dock, self.tools_dock):
+            view_menu.addAction(dock.toggleViewAction())
+        settings_menu = self.menuBar().addMenu("&Settings")
+        self._action(settings_menu, "Game folder…", self.choose_game_folder)
+        for text, key, factor in (("Smaller brush", "[", 1 / 1.25), ("Larger brush", "]", 1.25)):
+            action = QAction(text, self)
+            action.setShortcut(key)
+            action.triggered.connect(lambda _checked=False, f=factor:
+                                     self.tools_dock.radius.setValue(self.tools_dock.radius.value() * f))
+            self.addAction(action)
 
-    def choose_map(self) -> None:
+    def choose_map(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open map", "", "TED maps (*.ted *.TED)")
         if path:
             self.open_map(path)
 
-    def open_map(self, path: str | Path) -> bool:
+    def open_map(self, path):
+        self._end_stroke()
+        if not self._confirm_unsaved():
+            return False
         try:
-            model = load_map(path)
+            document = MapDocument.open(path)
         except Exception as exc:
             QMessageBox.critical(self, "Map load failed", error_message(exc))
             return False
-        self.show_model(model)
-        recent = self._recent_paths()
-        name = str(Path(path).resolve())
-        self.settings.setValue("recentFiles", [name] + [p for p in recent if p != name][:9])
-        self._refresh_recent()
-        if model.errors:
-            # Partial loads are normal (space maps have no heightfield): report without blocking.
-            details = "; ".join(f"{layer}: {message}" for layer, message in model.errors.items())
-            self.statusBar().showMessage(f"Some layers are unavailable. {details}")
+        self.show_document(document)
+        self._remember(path)
+        if self.model.errors:
+            details = "; ".join(f"{layer}: {message}" for layer, message in self.model.errors.items())
+            self.statusBar().showMessage(f"{self.layers_dock.notice.text()} Some layers are unavailable. {details}")
         return True
 
-    def show_model(self, model: MapModel) -> None:
+    def _detach_document(self):
+        if self.document is not None and self._document_changed in self.document.callbacks:
+            self.document.callbacks.remove(self._document_changed)
+        self.document = None
+
+    def show_document(self, document):
+        self._detach_document()
+        self.document = document
+        document.callbacks.append(self._document_changed)
+        self._show_snapshot(document.to_model())
+        self._height_stale = document.lighting_stale
+        self.tools_dock.recompute_lighting.setChecked(document.lighting_stale)
+        self.tools_dock.configure(document, kernel.known_passability_codes())
+        if not document.editable and document.heights is not None:
+            self.layers_dock.notice.setText("This is not a land map; editing is read-only.")
+        self._update_actions()
+
+    def show_model(self, model: MapModel):
+        """Keep the viewer snapshot entry point for read-only callers and tests."""
+        self._detach_document()
+        self._show_snapshot(model)
+        self.tools_dock.configure(None, {})
+        self._update_actions()
+
+    def _show_snapshot(self, model):
         self.model = model
+        self._map_generation += 1
+        self._textures_requested = None
         self._rasters = {}
-        if model.heights is not None:
-            shade = hillshade(model.heights)
-            self._rasters["height"] = light_rgba(np.rint(shade * 255).astype(np.uint8))
-            colour = elevation_ramp(model.heights)
-            colour[..., :3] = np.rint(colour[..., :3] * shade[..., None]).astype(np.uint8)
-            self._rasters["elevation"] = colour
-        for key, values, render in (("light", model.light, light_rgba),
-                                    ("texture", model.layers, layer_rgba),
-                                    ("passability", model.passability, passability_rgba)):
-            if values is not None:
-                self._rasters[key] = render(values)
+        self._render_rasters()
         self.view.show_model(model)
+        self.view.set_type_names(self.type_names)
         self.layers_dock.configure(model)
         self.objects_dock.configure(model)
-        self.setWindowTitle(f"{model.path.name} — TED-Edit")
+        self._terrain_dirty = True
+        if self.terrain_view is not None:
+            self.terrain_view.set_textures({})
         self.update_layers()
         self.view.fit()
+        self.setWindowTitle(f"{model.path.name} — TED-Edit")
         self.statusBar().showMessage(self.layers_dock.notice.text() or f"{model.width} × {model.height} vertices")
 
-    def update_layers(self) -> None:
+    @staticmethod
+    def _expand(window, halo, shape):
+        rows, columns = window
+        return (slice(max(0, rows.start - halo), min(shape[0], rows.stop + halo)),
+                slice(max(0, columns.start - halo), min(shape[1], columns.stop + halo)))
+
+    def _render_rasters(self, window=None, plane=None):
+        """Return the composite's affected window, or None for full refresh."""
+        model = self.model
+        affected = window
+        if model.heights is not None and plane in (None, "heights"):
+            limits = (float(model.heights.min()), float(model.heights.max()))
+            output = ((slice(0, model.height), slice(0, model.width)) if window is None
+                      else self._expand(window, 1, model.heights.shape))
+            source = self._expand(output, 1, model.heights.shape)
+            shade = hillshade(model.heights[source])
+            r, c = output
+            sr, sc = source
+            shade = shade[r.start-sr.start:r.stop-sr.start, c.start-sc.start:c.stop-sc.start]
+            if "height" not in self._rasters:
+                self._rasters["height"] = np.empty(model.heights.shape + (4,), np.uint8)
+            self._rasters["height"][output] = light_rgba(np.rint(shade * 255).astype(np.uint8))
+            # New extrema change normalization everywhere; other rasters keep
+            # their local window. Otherwise colour only the gradient halo.
+            if limits != self._elevation_limits or window is None:
+                colour = elevation_ramp(model.heights, limits=limits)
+                full_shade = hillshade(model.heights) if window is not None else shade
+                colour[..., :3] = np.rint(colour[..., :3] * full_shade[..., None]).astype(np.uint8)
+                self._rasters["elevation"] = colour
+                if self.layers_dock.elevation.isChecked():
+                    affected = None
+            else:
+                colour = elevation_ramp(model.heights[output], limits=limits)
+                colour[..., :3] = np.rint(colour[..., :3] * shade[..., None]).astype(np.uint8)
+                self._rasters["elevation"][output] = colour
+            self._elevation_limits = limits
+            if affected is not None:
+                affected = output
+        for key, name, values, render in (("light", "light", model.light, light_rgba),
+                                         ("texture", "layers", model.layers, layer_rgba),
+                                         ("passability", "passability", model.passability, passability_rgba)):
+            if values is not None and plane in (None, name):
+                if window is None or key not in self._rasters:
+                    self._rasters[key] = render(values)
+                else:
+                    self._rasters[key][window] = render(values[window])
+        return affected
+
+    def update_layers(self, window=None):
         if self.model is None:
             return
         planes = []
@@ -108,15 +247,312 @@ class MainWindow(QMainWindow):
             visible, opacity = self.layers_dock.state(key)
             raster_key = "elevation" if key == "height" and self.layers_dock.elevation.isChecked() else key
             if visible and raster_key in self._rasters:
-                planes.append((self._rasters[raster_key], opacity))
-        if planes:
-            rgba = composite(planes)
-        else:
-            rgba = np.zeros((self.model.height, self.model.width, 4), dtype=np.uint8)
-        self.view.set_raster(rgba)
+                raster = self._rasters[raster_key]
+                planes.append((raster if window is None else raster[window], opacity))
+        shape = (self.model.height, self.model.width)
+        if window is not None:
+            shape = (window[0].stop-window[0].start, window[1].stop-window[1].start)
+        rgba = composite(planes) if planes else np.zeros(shape + (4,), np.uint8)
+        self.view.set_raster(rgba, window)
         self.view.set_objects_visible(*self.layers_dock.state("objects"))
+        if self.tabs.currentIndex() == 1:
+            self._sync_terrain()
 
-    def update_readout(self, gx: float, gy: float) -> None:
+    def _document_changed(self, document):
+        if document is not self.document:
+            return
+        self.model = document.to_model()
+        window, plane = self._pending_window or (None, None)
+        if plane in (None, "layers"):
+            self.layers_dock.configure(self.model)
+        affected = self._render_rasters(window, plane)
+        self._terrain_dirty = True
+        self.update_layers(affected)
+        if document.lighting_stale and not self._height_stale:
+            self.tools_dock.recompute_lighting.setChecked(True)
+        self._height_stale = document.lighting_stale
+        self._update_actions()
+
+    def _tool_changed(self):
+        self.view.set_brush(self.tools_dock.brush() if self.document is not None
+                            and self.document.editable and self.tools_dock.tool != "Navigate" else None)
+
+    def _begin_stroke(self, gx, gy):
+        if self.document is None or not self.document.editable:
+            return
+        tool = self.tools_dock.tool
+        self._stroke_settings = (tool, self.tools_dock.brush(), self.tools_dock.target.value(),
+                                 self.tools_dock.seed.value(), self.tools_dock.texture.currentData(),
+                                 self.tools_dock.passability.currentData())
+        self.document.begin_stroke(tool)
+        self._stroke_position = np.array(grid_to_world(gx, gy), dtype=float)
+        self._stroke_distance = 0
+        self._stroke_step(self._stroke_position)
+        self._update_actions()
+
+    def _stroke_step(self, centre):
+        tool, brush, target, seed, slot, code = self._stroke_settings
+        plane = "layers" if tool == "Paint texture" else "passability" if tool == "Paint passability" else "heights"
+        rows, columns, _ = brushes.weights(brush, centre, self.document.width, self.document.height)
+        operations = {"Raise": brushes.raise_height, "Lower": brushes.lower_height,
+                      "Smooth": brushes.smooth, "Flatten": brushes.flatten,
+                      "Set height": brushes.set_height, "Noise": brushes.noise,
+                      "Paint texture": brushes.paint_texture_slot, "Paint passability": brushes.paint_passability}
+        kwargs = {"Set height": {"target": target}, "Noise": {"seed": seed},
+                  "Paint texture": {"slot": slot}, "Paint passability": {"code": code}}.get(tool, {})
+        self._pending_window = ((rows, columns), plane)
+        try:
+            operations[tool](self.document, brush, centre, **kwargs)
+        except Exception as exc:
+            self._end_stroke()
+            QMessageBox.critical(self, "Brush refused", error_message(exc))
+        finally:
+            self._pending_window = None
+
+    def _move_stroke(self, gx, gy):
+        if self._stroke_settings is None:
+            return
+        end = np.array(grid_to_world(gx, gy), dtype=float)
+        start = self._stroke_position.copy()
+        delta = end - start
+        length = float(np.linalg.norm(delta))
+        spacing = self._stroke_settings[1].radius / 4
+        travel = spacing - self._stroke_distance
+        while length > 0 and travel <= length:
+            self._stroke_step(start + delta * (travel / length))
+            if self._stroke_settings is None:
+                return
+            travel += spacing
+        self._stroke_distance = (self._stroke_distance + length) % spacing
+        self._stroke_position = end
+
+    def _end_stroke(self):
+        if self.document is not None and self.document.history.stroke is not None:
+            self.document.end_stroke()
+        self._stroke_settings = None
+        self.view._drawing = False
+        if hasattr(self, "undo_action"):
+            self._update_actions()
+
+    def undo(self):
+        self._end_stroke()
+        if self.document is not None:
+            self.document.undo()
+
+    def redo(self):
+        self._end_stroke()
+        if self.document is not None:
+            self.document.redo()
+
+    def _update_actions(self):
+        doc = self.document
+        dirty = doc is not None and doc.dirty
+        path = doc.path if doc is not None else self.model.path if self.model else None
+        self.setWindowTitle(f"{path.name}{' *' if dirty else ''} — TED-Edit" if path else "TED-Edit")
+        self.save_action.setEnabled(doc is not None and doc.editable)
+        self.save_as_action.setEnabled(doc is not None and doc.editable)
+        for action, available, label, verb in (
+                (self.undo_action, doc is not None and doc.can_undo, doc.history.undo_label if doc else None, "Undo"),
+                (self.redo_action, doc is not None and doc.can_redo, doc.history.redo_label if doc else None, "Redo")):
+            action.setEnabled(available)
+            action.setText(f"{verb} {label}" if label else verb)
+
+    def save_map(self, _checked=False, *, path=None):
+        self._end_stroke()
+        if self.document is None or not self.document.editable:
+            return False
+        try:
+            options = {"recompute_lighting": self.tools_dock.recompute_lighting.isChecked()}
+            result = self.document.save(**options) if path is None else self.document.save_copy(path, **options)
+        except SaveRefused as exc:
+            QMessageBox.critical(self, "Save refused", error_message(exc))
+            self._update_actions()
+            return False
+        cells = ", ".join(f"{plane}: {count}" for plane, count in result.cell_counts.items()) or "0"
+        lighting = "recomputed" if result.lighting_recomputed else "stale" if result.lighting_stale else "unchanged"
+        self.statusBar().showMessage(
+            f"{'Saved' if result.written else 'Unchanged'} {result.path.name} | "
+            f"planes: {', '.join(result.changed_planes) or 'none'} | cells: {cells} | "
+            f"clamps: {result.clamps} | lighting: {lighting} | backup: {result.backup_path or 'none'}")
+        self._remember(result.path)
+        self._update_actions()
+        return True
+
+    def save_as(self, _checked=False):
+        if self.document is None:
+            return False
+        path, _ = QFileDialog.getSaveFileName(self, "Save map as", str(self.document.path), "TED maps (*.ted)")
+        return self.save_map(path=path) if path else False
+
+    def _confirm_unsaved(self):
+        if self.document is None or not self.document.dirty:
+            return True
+        answer = QMessageBox.question(self, "Unsaved map changes", "Save changes before continuing?",
+                                      QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+                                      | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Save:
+            return self.save_map()
+        return answer == QMessageBox.StandardButton.Discard
+
+    def closeEvent(self, event):
+        self._end_stroke()
+        if self._confirm_unsaved():
+            self._detach_document()
+            event.accept()
+        else:
+            event.ignore()
+
+    def _find_game(self):
+        try:
+            roots = find_game_roots()
+            selected = self.settings.value("gameFolder", "")
+            root = Path(selected) if selected and Path(selected).is_dir() else next(iter(roots), None)
+            if root is not None:
+                self.set_game_folder(root)
+        except Exception as exc:
+            self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {exc}")
+
+    def choose_game_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "Choose game folder (contains Data)", str(self._game_root or ""))
+        if path:
+            self.set_game_folder(path)
+
+    def _start_task(self, key, operation):
+        task = Task(key, operation)
+        self._tasks[key] = task
+        task.signals.finished.connect(self._task_finished)
+        self._update_progress()
+        QThreadPool.globalInstance().start(task)
+
+    def _update_progress(self):
+        active = [key[0] for key in self._tasks if key[1] == self._game_generation
+                  and (key[0] == "names" or key[2] == self._map_generation)]
+        self.progress.setText("Indexing object names…" if "names" in active else
+                              "Loading terrain textures…" if "textures" in active else "")
+
+    def set_game_folder(self, root):
+        self._game_generation += 1
+        self._game_root = Path(root)
+        self.game_data = None
+        self.set_type_names({})
+        self._textures_requested = None
+        if self.terrain_view is not None:
+            self.terrain_view.set_textures({})
+        self.statusBar().showMessage("Indexing game object type names…")
+        selected = self._game_root
+        self._start_task(("names", self._game_generation), lambda: index_install(selected))
+
+    @Slot(object, object)
+    def _task_finished(self, key, result):
+        self._tasks.pop(key, None)
+        self._update_progress()
+        if key[1] != self._game_generation:
+            return
+        if key[0] == "names":
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
+                return
+            self.game_data, names = result
+            self.settings.setValue("gameFolder", str(self.game_data.root))
+            self.set_type_names(names)
+            self.statusBar().showMessage(f"Game data ready: {len(names)} object type names")
+            self._request_textures()
+        elif key == self._textures_requested and self.terrain_view is not None:
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Textures unavailable; using palette colours. {result}")
+                return
+            images, failures = result
+            self.terrain_view.set_textures(images)
+            self.statusBar().showMessage(f"Loaded {len(images)} terrain textures; {len(failures)} palette fallbacks")
+
+    def set_type_names(self, names):
+        self.type_names = dict(names)
+        self.objects_dock.set_type_names(names)
+        self.view.set_type_names(names)
+
+    def _tab_changed(self, index):
+        if index != 1:
+            return
+        self._end_stroke()
+        if self.terrain_view is None:
+            try:
+                view = create_terrain_view(self)
+                if hasattr(view, "failed"):
+                    view.failed.connect(self._defer_terrain_failure)
+                old = self.tabs.widget(1)
+                self.tabs.blockSignals(True)
+                self.tabs.removeTab(1)
+                self.terrain_view = view
+                self.tabs.addTab(view, "3D View")
+                self.tabs.setCurrentIndex(1)
+                self.tabs.blockSignals(False)
+                old.deleteLater()
+                self._terrain_dirty = True
+                QTimer.singleShot(100, self._check_terrain_context)
+            except Exception as exc:
+                self._terrain_failed(str(exc))
+                return
+        self._sync_terrain()
+
+    @Slot(str)
+    def _defer_terrain_failure(self, message):
+        if self.sender() is self.terrain_view:
+            self._terrain_failure_message = message
+            self._terrain_failure_timer.start(0)
+
+    def _terrain_failed(self, message):
+        self.terrain_view = None
+        self._textures_requested = None
+        self._terrain_dirty = True
+        old = self.tabs.widget(1)
+        label = QLabel(f"3D view unavailable.\n{message}\nThe 2D map remains available.")
+        label.setWordWrap(True)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tabs.blockSignals(True)
+        self.tabs.removeTab(1)
+        self.tabs.addTab(label, "3D View")
+        self.tabs.setCurrentIndex(1)
+        self.tabs.blockSignals(False)
+        old.deleteLater()
+
+    def _check_terrain_context(self):
+        view = self.terrain_view
+        if view is not None and hasattr(view, "context"):
+            context = view.context()
+            if context is None or not context.isValid():
+                self._terrain_failed("A desktop OpenGL 3.3 context could not be created")
+
+    def _sync_terrain(self):
+        if self.terrain_view is None or self.model is None:
+            return
+        try:
+            if self._terrain_dirty:
+                self.terrain_view.set_model(self.model)
+                self._terrain_dirty = False
+            visible, opacity = self.layers_dock.state("passability")
+            self.terrain_view.set_overlay(self._rasters.get("passability") if visible else None, opacity)
+            self.terrain_view.set_show_objects(self.layers_dock.state("objects")[0])
+            if hasattr(self.terrain_view, "set_show_light"):
+                self.terrain_view.set_show_light(self.layers_dock.state("light")[0])
+        except Exception as exc:
+            self._terrain_failed(str(exc))
+            return
+        self._request_textures()
+
+    def _request_textures(self):
+        if self.game_data is None or self.model is None or self.terrain_view is None or self.tabs.currentIndex() != 1:
+            return
+        used = tuple(sorted(map(int, np.unique(self.model.layers)))) if self.model.layers is not None else ()
+        key = ("textures", self._game_generation, self._map_generation, used)
+        if self._textures_requested == key:
+            return
+        self._textures_requested = key
+        root, names = self.game_data.root, self.model.layer_names
+        names = tuple(name if slot in used else "" for slot, name in enumerate(names))
+        self.statusBar().showMessage("Loading terrain slot textures…")
+        self._start_task(key, lambda: load_slot_images(root, names))
+
+    def update_readout(self, gx, gy):
         model = self.model
         if model is None:
             return
@@ -137,11 +573,17 @@ class MainWindow(QMainWindow):
             parts.append("No terrain sample")
         self.statusBar().showMessage(" | ".join(parts))
 
-    def _recent_paths(self) -> list[str]:
+    def _remember(self, path):
+        recent = self._recent_paths()
+        name = str(Path(path).resolve())
+        self.settings.setValue("recentFiles", [name] + [p for p in recent if p != name][:9])
+        self._refresh_recent()
+
+    def _recent_paths(self):
         value = self.settings.value("recentFiles", [])
         return [value] if isinstance(value, str) else list(value or [])
 
-    def _refresh_recent(self) -> None:
+    def _refresh_recent(self):
         self.recent_menu.clear()
         paths = self._recent_paths()
         self.recent_menu.setEnabled(bool(paths))
@@ -150,16 +592,15 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda _checked=False, p=path: self.open_map(p))
 
     @staticmethod
-    def _drop_paths(event: QDragEnterEvent | QDropEvent) -> list[Path]:
+    def _drop_paths(event: QDragEnterEvent | QDropEvent):
         return [Path(url.toLocalFile()) for url in event.mimeData().urls()
                 if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() == ".ted"]
 
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+    def dragEnterEvent(self, event):
         if self._drop_paths(event):
             event.acceptProposedAction()
 
-    def dropEvent(self, event: QDropEvent) -> None:
+    def dropEvent(self, event):
         paths = self._drop_paths(event)
-        if paths:
-            self.open_map(paths[0])
+        if paths and self.open_map(paths[0]):
             event.acceptProposedAction()

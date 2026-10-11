@@ -223,7 +223,7 @@ def test_save_as_new_file_and_clamp_accounting(make_map, tmp_path):
 
 
 @pytest.mark.parametrize("plane, value, error", [
-    ("layers", 16, "layer-slot-out-of-range"),
+    ("layers", 64, "layer-slot-out-of-range"),
     ("passability", 4, "invalid-passability-code"),
     ("passability", 3, "invalid-passability-code"),
 ])
@@ -247,6 +247,28 @@ def test_empty_slot_and_unverified_writer_refuse(make_map, monkeypatch):
     monkeypatch.setattr(kernel._modules().terrain, "TERRAIN_HEIGHT_WRITE_VERIFIED", False)
     with pytest.raises(SaveRefused, match="unverified|not verified"):
         doc.save()
+    assert doc.path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("slot", [16, 40, 63])
+def test_stage_high_named_slot_changes_only_layer_byte(make_map, slot):
+    doc, raw = make_map()
+    assert len(doc.layer_names) == 64 and doc.layer_names[slot]
+    plane = doc.layers.copy()
+    plane[0, 0] = slot
+    staged = kernel.stage_document(raw, {"layers": plane})
+    assert_only_offsets(raw, staged, [sample_offset(raw) + 2])
+    reread = MapDocument.from_bytes(staged, doc.path)
+    assert reread.layers[0, 0] == slot
+
+
+def test_stage_high_unnamed_slot_refuses(make_map):
+    doc, raw = make_map(names=fx.retail_like_names((40, "")))
+    plane = doc.layers.copy()
+    plane[0, 0] = 40
+    with pytest.raises(kernel._modules().paint.LayerRefusal) as caught:
+        kernel.stage_document(raw, {"layers": plane})
+    assert caught.value.error_class == "layer-slot-empty"
     assert doc.path.read_bytes() == raw
 
 
@@ -318,3 +340,41 @@ def test_height_edit_on_partial_map_and_active_stroke_refusal(tmp_path):
     assert path.read_bytes() == raw
     doc.end_stroke()
     assert doc.save().changed_planes == ("heights",)
+
+
+def test_editability_uses_header_and_known_code_names(make_map):
+    doc, raw = make_map()
+    assert doc.editable
+    assert kernel.known_passability_codes() == dict(kernel._modules().passability.KNOWN_CODES)
+    assert 4 not in kernel.known_passability_codes()
+    doc, raw = make_map(kind=2)
+    assert doc.heights is not None and not doc.editable
+
+
+def test_unchanged_save_copy_runs_gates_and_adopts_path(make_map, tmp_path, monkeypatch):
+    doc, raw = make_map()
+    target = tmp_path / "copy.ted"
+    calls = []
+    original = kernel.stage_document
+    def stage(source, planes, **kwargs):
+        calls.append((source, planes))
+        return original(source, planes, **kwargs)
+    monkeypatch.setattr(kernel, "stage_document", stage)
+    result = doc.save_copy(target)
+    assert calls == [(raw, {})]
+    assert result.written and result.changed_planes == () and result.backup_path is None
+    assert doc.path == target and target.read_bytes() == raw and not doc.dirty
+
+
+def test_unchanged_save_copy_refusal_leaves_target_and_source(make_map, tmp_path, monkeypatch):
+    doc, raw = make_map()
+    original_path = doc.path
+    target = tmp_path / "copy.ted"
+    target.write_bytes(b"existing target")
+    def refuse(*args, **kwargs):
+        raise kernel.WriteRefusal("synthetic-gate", "refused")
+    monkeypatch.setattr(kernel, "stage_document", refuse)
+    with pytest.raises(SaveRefused, match="synthetic-gate"):
+        doc.save_copy(target)
+    assert target.read_bytes() == b"existing target" and original_path.read_bytes() == raw
+    assert doc.path == original_path and not list(tmp_path.glob("*.bak"))

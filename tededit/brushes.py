@@ -11,6 +11,8 @@ import math
 
 import numpy as np
 
+from .kernel import layer_index_max
+
 CELL_WORLD_UNITS = 20.0
 
 
@@ -169,9 +171,10 @@ def noise(document, brush: Brush, centre_world, *, seed: int = 0):
 
 
 def paint_texture_slot(document, brush: Brush, centre_world, slot: int):
-    if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= 15:
-        raise BrushRefused("layer-slot-out-of-range", "texture slot must be an integer in [0, 15]")
-    if not document.layer_names[slot]:
+    maximum = layer_index_max()
+    if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= maximum:
+        raise BrushRefused("layer-slot-out-of-range", f"texture slot must be an integer in [0, {maximum}]")
+    if slot >= len(document.layer_names) or not document.layer_names[slot]:
         raise BrushRefused("layer-slot-empty", f"texture slot {slot} has no texture name")
     r, c, w = _window(document, brush, centre_world, "layers")
     new = np.where(w > 0.5, slot, document.layers[r, c]).astype(np.uint8)

@@ -41,6 +41,34 @@ def error_message(exc: Exception) -> str:
     return f"{category}: {exc}"
 
 
+def document_kind(tree) -> str:
+    """Use the header, rather than terrain presence, to decide editability."""
+    return import_kernel_module("ted_populate").header_kind(tree)
+
+
+def known_passability_codes() -> dict[int, str]:
+    """Authorable codes and names; excludes preservation-only legacy codes."""
+    return dict(import_kernel_module("ted_passability").KNOWN_CODES)
+
+
+def _layer_constant(module_name, name, fallback, module=None) -> int:
+    try:
+        source = module if module is not None else import_kernel_module(module_name)
+        return int(getattr(source, name, fallback))
+    except (KernelNotFound, ImportError):
+        return fallback
+
+
+def layer_slot_count(paint=None) -> int:
+    """Kernel layer-table capacity; the documented TED fallback is 64 slots."""
+    return _layer_constant("ted_paint", "LAYER_SLOT_COUNT", 64, paint)
+
+
+def layer_index_max(terrain=None) -> int:
+    """Largest safe heightfield layer byte: 63 (64+ crashes the game loader)."""
+    return _layer_constant("ted_terrain", "LAYER_INDEX_MAX", 63, terrain)
+
+
 def _modules(*, editing=True):
     tools = str(locate_kernel())
     if tools not in sys.path:
@@ -73,7 +101,7 @@ def _model_from_tree(path, ted, modules):
     width = height = 0
     heights = layers = light = passability = None
     grid = None
-    names = [""] * 16
+    names = [""] * layer_slot_count(ted_paint)
     objects: tuple[ObjectInfo, ...] = ()
     try:
         candidate = ted_terrain.read_height_grid(ted)
@@ -91,7 +119,7 @@ def _model_from_tree(path, ted, modules):
     try:
         table = ted_paint.read_layer_table(ted)
         for slot in table.slots:
-            if 0 <= slot.index < 16:
+            if 0 <= slot.index < len(names):
                 names[slot.index] = slot.color_texture
     except Exception as exc:
         errors["texture"] = error_message(exc)
@@ -207,10 +235,11 @@ def stage_document(original: bytes, planes: dict[str, np.ndarray],
             values = plane.ravel().tolist()
             previous = grid.layer_indices
             table = m.paint.read_layer_table(tree)
+            maximum = layer_index_max(m.terrain)
             for i, value in enumerate(values):
                 if value != previous[i]:
-                    if not 0 <= value <= 15:
-                        raise WriteRefusal("layer-slot-out-of-range", "authored slots must be in [0, 15]")
+                    if not 0 <= value <= maximum:
+                        raise WriteRefusal("layer-slot-out-of-range", f"authored slots must be in [0, {maximum}]")
                     m.paint.resolve_layer(table, value, "texture brush")
             mask, expected = 0x00FF0000, [v << 16 for v in values]
             staged_tree = m.terrain.write_layer_indices(tree, grid, values)

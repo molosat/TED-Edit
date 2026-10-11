@@ -1,0 +1,187 @@
+"""Exercise worker threads and lazy 3D textures without requiring OpenGL."""
+
+import os
+import struct
+from types import SimpleNamespace
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+import numpy as np
+import pytest
+
+pytest.importorskip("PySide6", reason="Offscreen UI tests require PySide6")
+from PySide6.QtCore import QElapsedTimer, QSettings, QThread
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
+
+from tededit.gamedata import type_crc
+from tededit.ui import background, main_window
+from tededit.ui.main_window import MainWindow
+from test_ui_smoke import synthetic_model
+from test_dds import colour_block, dds
+
+
+class FakeTerrain(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.models = []
+        self.images = {}
+        self.overlay = None
+        self.opacity = None
+        self.objects_visible = True
+        self.light_visible = True
+
+    def set_model(self, model):
+        self.models.append(model)
+
+    def set_textures(self, images):
+        self.images = images
+
+    def set_overlay(self, rgba, opacity):
+        self.overlay, self.opacity = rgba, opacity
+
+    def set_show_objects(self, value):
+        self.objects_visible = value
+
+    def set_show_light(self, value):
+        self.light_visible = value
+
+
+@pytest.fixture
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def settings(monkeypatch, tmp_path):
+    result = QSettings(str(tmp_path / "ui.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(main_window, "QSettings", lambda *args: result)
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user"))
+    return result
+
+
+def wait_until(predicate):
+    timer = QElapsedTimer()
+    timer.start()
+    while not predicate() and timer.elapsed() < 5000:
+        QTest.qWait(10)
+    assert predicate(), "Background task did not deliver its result"
+
+
+def test_startup_index_is_background_and_settings_folder_wins(app, settings, monkeypatch, tmp_path):
+    detected, selected = tmp_path / "detected", tmp_path / "selected"
+    detected.mkdir()
+    selected.mkdir()
+    settings.setValue("gameFolder", str(selected))
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [detected])
+    threads, roots = [], []
+    def index(root):
+        threads.append(QThread.currentThread())
+        roots.append(root)
+        return SimpleNamespace(root=root), {0xABCD: "Stormtrooper"}
+    monkeypatch.setattr(main_window, "index_install", index)
+    window = MainWindow()
+    window.show_model(synthetic_model())
+    assert "Indexing" in window.progress.text()
+    wait_until(lambda: window.objects_dock.table.item(0, 1).text() == "Stormtrooper")
+    assert roots == [selected] and threads[0] != app.thread()
+    assert window.view.markers[0].toolTip().endswith("Stormtrooper")
+    assert not window.progress.text()
+    another = tmp_path / "another"
+    another.mkdir()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(another))
+    window.choose_game_folder()
+    wait_until(lambda: window.game_data is not None)
+    assert settings.value("gameFolder") == str(another)
+    window.close()
+
+
+def test_lazy_texture_decode_and_passability_drape(app, settings, monkeypatch, tmp_path):
+    from dataclasses import replace
+    root = tmp_path / "game"
+    textures = root / "Data/Art/Textures"
+    textures.mkdir(parents=True)
+    xml = root / "Data/XML"
+    xml.mkdir()
+    (xml / "Objects.xml").write_text('<Objects><Unit Name="Synthetic_Type"/></Objects>')
+    (textures / "texture0.dds").write_bytes(dds(colour_block(values=(0,) * 16)))
+    (textures / "unused.dds").write_bytes(dds(colour_block(values=(0,) * 16)))
+    header = bytearray(18)
+    header[2] = 2
+    struct.pack_into("<HHBB", header, 12, 1, 1, 24, 0x20)
+    (textures / "texture1.tga").write_bytes(bytes(header) + bytes((30, 20, 10)))
+    decode_threads = []
+    for name in ("decode_dds", "decode_tga"):
+        decoder = getattr(background, name)
+        def record(raw, decoder=decoder):
+            decode_threads.append(QThread.currentThread())
+            return decoder(raw)
+        monkeypatch.setattr(background, name, record)
+    monkeypatch.setattr(main_window, "create_terrain_view", FakeTerrain)
+    window = MainWindow()
+    snapshot = synthetic_model()
+    snapshot.layers[0, 0] = 0  # Both named textures are actually used.
+    names = list(snapshot.layer_names) + [""] * (64 - len(snapshot.layer_names))
+    names[40] = "unused"
+    window.show_model(replace(snapshot, layer_names=tuple(names)))
+    window.set_game_folder(root)
+    wait_until(lambda: window.game_data is not None)
+    assert window.type_names[type_crc("Synthetic_Type")] == "Synthetic_Type"
+    assert decode_threads == [] and window.terrain_view is None
+    window.tabs.setCurrentIndex(1)
+    wait_until(lambda: set(window.terrain_view.images) == {0, 1})
+    view = window.terrain_view
+    assert len(decode_threads) == 2 and all(thread != app.thread() for thread in decode_threads)
+    np.testing.assert_array_equal(view.images[0][0, 0], (255, 0, 0, 255))
+    np.testing.assert_array_equal(view.images[1][0, 0], (10, 20, 30, 255))
+    assert view.overlay is None
+    assert not view.light_visible
+    window.layers_dock.checkboxes["light"].setChecked(True)
+    assert view.light_visible
+    window.layers_dock.checkboxes["passability"].setChecked(True)
+    np.testing.assert_array_equal(view.overlay, window._rasters["passability"])
+    window.layers_dock.sliders["passability"].setValue(70)
+    assert view.opacity == 0.7
+    window.layers_dock.checkboxes["passability"].setChecked(False)
+    assert view.overlay is None
+    window.layers_dock.checkboxes["objects"].setChecked(False)
+    assert not view.objects_visible
+    window.tabs.setCurrentIndex(0)
+    window.tabs.setCurrentIndex(1)
+    assert len(decode_threads) == 2
+    window.close()
+
+
+def test_old_install_and_map_results_are_ignored(app, settings, monkeypatch, tmp_path):
+    jobs = []
+    monkeypatch.setattr(MainWindow, "_start_task", lambda self, key, operation: jobs.append(key))
+    monkeypatch.setattr(main_window, "create_terrain_view", FakeTerrain)
+    window = MainWindow()
+    window.show_model(synthetic_model())
+    window.set_game_folder(tmp_path / "old")
+    old = jobs[-1]
+    window.set_game_folder(tmp_path / "new")
+    current = jobs[-1]
+    window._task_finished(old, (SimpleNamespace(root=tmp_path / "old"), {1: "old"}))
+    assert window.type_names == {} and window.game_data is None
+    window._task_finished(current, (SimpleNamespace(root=tmp_path / "new"), {1: "new"}))
+    assert window.type_names == {1: "new"}
+    window.tabs.setCurrentIndex(1)
+    old_texture = jobs[-1]
+    window.show_model(synthetic_model())
+    new_texture = jobs[-1]
+    assert old_texture != new_texture
+    window._task_finished(old_texture, ({3: np.zeros((1, 1, 4), np.uint8)}, []))
+    assert window.terrain_view.images == {}
+    window._task_finished(new_texture, ({4: np.zeros((1, 1, 4), np.uint8)}, []))
+    assert set(window.terrain_view.images) == {4}
+    # Painting a new slot changes the texture job even within the same map.
+    window.model.layers[0, 0] = 40
+    window._request_textures()
+    painted_texture = jobs[-1]
+    assert painted_texture != new_texture and 40 in painted_texture[3]
+    window._task_finished(painted_texture, ({40: np.zeros((1, 1, 4), np.uint8)}, []))
+    window._task_finished(new_texture, ({4: np.zeros((1, 1, 4), np.uint8)}, []))
+    assert set(window.terrain_view.images) == {40}
+    window.close()

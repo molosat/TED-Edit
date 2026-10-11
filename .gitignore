@@ -6,3 +6,6 @@ __pycache__/
 frames/
 *.log
 .pytest_cache/
+.test-tmp/
+.test-support/
+.test-temp*/

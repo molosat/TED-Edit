@@ -25,13 +25,21 @@ def test_flat_hillshade_is_uniform(shape):
     np.testing.assert_allclose(shade, np.sin(np.radians(45)))
 
 
-def test_palette_has_sixteen_distinct_colours():
+def test_palette_has_sixty_four_distinct_colours():
     palette = raster.slot_palette()
-    assert palette.shape == (16, 4)
+    assert palette.shape == (64, 4)
     assert palette.dtype == np.uint8
-    assert len(np.unique(palette, axis=0)) == 16
-    np.testing.assert_array_equal(raster.layer_rgba(np.arange(16).reshape(4, 4)), palette.reshape(4, 4, 4))
+    assert len(np.unique(palette, axis=0)) == 64
+    assert not np.any(np.all(palette == raster.UNKNOWN_COLOUR, axis=1))
+    np.testing.assert_array_equal(raster.slot_palette(), palette)
+    np.testing.assert_array_equal(raster.layer_rgba(np.arange(64).reshape(8, 8)), palette.reshape(8, 8, 4))
     np.testing.assert_array_equal(raster.layer_rgba([[64]])[0, 0], (255, 0, 255, 255))
+
+
+@pytest.mark.parametrize("slot", [0, 15, 16, 63, 64, 255, -1])
+def test_layer_rgba_boundaries(slot):
+    expected = raster.slot_palette()[slot] if 0 <= slot <= 63 else raster.UNKNOWN_COLOUR
+    np.testing.assert_array_equal(raster.layer_rgba([[slot]])[0, 0], expected)
 
 
 def test_passability_known_colours_and_unknown():
@@ -66,3 +74,11 @@ def test_world_grid_round_trip():
     for grid in ((0, 0), (3, 7), (-12.25, 56.5)):
         assert raster.world_to_grid(*raster.grid_to_world(*grid)) == grid
     assert raster.grid_to_world(3, 7) == (60, 140)
+
+
+def test_elevation_window_uses_full_map_limits():
+    heights = np.arange(35, dtype=np.float32).reshape(5, 7)
+    window = (slice(1, 4), slice(2, 5))
+    np.testing.assert_array_equal(
+        raster.elevation_ramp(heights[window], limits=(float(heights.min()), float(heights.max()))),
+        raster.elevation_ramp(heights)[window])

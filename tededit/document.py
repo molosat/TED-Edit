@@ -85,6 +85,17 @@ class MapDocument:
         return bool(self._changes())
 
     @property
+    def editable(self):
+        if self.heights is None:
+            return False
+        try:
+            return kernel.document_kind(self.tree) == "land"
+        except Exception:
+            # Partial reads remain viewable, but an ambiguous header cannot
+            # authorize writes. Save still independently runs the kernel gate.
+            return False
+
+    @property
     def lighting_stale(self):
         return self.heights is not None and not np.array_equal(self.heights, self._lit_heights)
 
@@ -168,6 +179,35 @@ class MapDocument:
         self._saved = self._snapshots()
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
+        self.clamps = 0
+        self._notify()
+        return result
+
+    def save_copy(self, path, *, backup=True, recompute_lighting=False) -> SaveResult:
+        """Save As from source bytes, including an unchanged document.
+
+        Dirty documents already stage their original bytes through save(). An
+        unchanged copy must also run the gates before installing any bytes.
+        """
+        if self.dirty or Path(path).resolve() == self.path.resolve():
+            return self.save(path, backup=backup, recompute_lighting=recompute_lighting)
+        if self.history.stroke is not None:
+            raise SaveRefused("active-stroke", "finish the stroke before saving")
+        target = Path(path)
+        try:
+            staged = kernel.stage_document(self.original_bytes, {}, recompute_lighting=recompute_lighting)
+            opened = kernel.open_document(target, staged)
+            backup_path = kernel.install_document(target, staged, backup=backup)
+        except SaveRefused:
+            raise
+        except Exception as exc:
+            raise SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc)) from exc
+        self.path, self.original_bytes, self.tree = target, staged, opened.tree
+        self.light = self._readonly(opened.model.light)
+        if recompute_lighting:
+            self._lit_heights = self.heights.copy()
+        result = SaveResult(target, True, (), {}, self.clamps, recompute_lighting,
+                            self.lighting_stale, backup_path)
         self.clamps = 0
         self._notify()
         return result

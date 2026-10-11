@@ -7,6 +7,12 @@ import numpy as np
 from numpy.typing import NDArray
 
 
+def _default_layer_names() -> tuple[str, ...]:
+    # Import lazily: kernel.py also imports this kernel-independent snapshot.
+    from .kernel import layer_slot_count
+    return ("",) * layer_slot_count()
+
+
 @dataclass(frozen=True)
 class ObjectInfo:
     objectid: int
@@ -25,7 +31,7 @@ class MapModel:
     layers: NDArray[np.uint8] | None
     light: NDArray[np.uint8] | None
     passability: NDArray[np.uint16] | None
-    layer_names: tuple[str, ...] = ("",) * 16
+    layer_names: tuple[str, ...] = field(default_factory=_default_layer_names)
     objects: tuple[ObjectInfo, ...] = ()
     errors: dict[str, str] = field(default_factory=dict)
     kind: str = "land"

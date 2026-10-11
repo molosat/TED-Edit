@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -20,6 +21,13 @@ from tededit.ui.main_window import MainWindow
 @pytest.fixture
 def app():
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings(monkeypatch, tmp_path):
+    settings = QSettings(str(tmp_path / "ui.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(main_window, "QSettings", lambda *args: settings)
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
 
 
 def synthetic_model():
@@ -138,7 +146,12 @@ def test_open_recent_files_partial_errors_and_drop(app, monkeypatch, tmp_path):
     calls = []
     model = synthetic_model()
     model.errors["passability"] = "structure-ambiguous: synthetic failure"
-    monkeypatch.setattr(main_window, "load_map", lambda path: calls.append(Path(path)) or model)
+    document = SimpleNamespace(to_model=lambda: model, callbacks=[], lighting_stale=False,
+                               editable=False, heights=model.heights, layer_names=model.layer_names,
+                               path=model.path, dirty=False, can_undo=False, can_redo=False,
+                               history=SimpleNamespace(stroke=None, undo_label=None, redo_label=None))
+    monkeypatch.setattr(main_window.MapDocument, "open", lambda path: calls.append(Path(path)) or document)
+    monkeypatch.setattr(main_window.kernel, "known_passability_codes", lambda: {})
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: pytest.fail("partial load must not block"))
     window = MainWindow()
     path = tmp_path / "opened.ted"
@@ -166,4 +179,35 @@ def test_open_recent_files_partial_errors_and_drop(app, monkeypatch, tmp_path):
                                Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
     window.dragEnterEvent(rejected)
     assert not rejected.isAccepted()
+    window.close()
+
+
+def test_default_visibility_and_type_name_filter(app):
+    window = MainWindow()
+    window.show_model(synthetic_model())
+    assert {key for key in window.layers_dock.checkboxes if window.layers_dock.state(key)[0]} == {
+        "height", "texture", "objects"}
+    window.set_type_names({0xABCD: "Stormtrooper"})
+    assert window.objects_dock.table.horizontalHeaderItem(1).text() == "Type"
+    assert window.objects_dock.table.item(0, 1).text() == "Stormtrooper"
+    assert window.objects_dock.table.item(0, 1).toolTip() == "0x0000ABCD"
+    assert window.objects_dock.table.item(1, 1).text() == "0x00001234"
+    assert "Stormtrooper" in window.view.markers[0].toolTip()
+    window.objects_dock.filter.setText("STORM")
+    assert not window.objects_dock.table.isRowHidden(0)
+    assert window.objects_dock.table.isRowHidden(1)
+    window.close()
+
+
+def test_3d_context_failure_is_a_message(app, monkeypatch):
+    def unavailable(parent):
+        raise RuntimeError("simulated OpenGL 3.3 failure")
+    monkeypatch.setattr(main_window, "create_terrain_view", unavailable)
+    window = MainWindow()
+    window.show_model(synthetic_model())
+    assert window.tabs.tabText(0) == "2D Map" and window.tabs.tabText(1) == "3D View"
+    window.tabs.setCurrentIndex(1)
+    assert window.terrain_view is None
+    assert "simulated OpenGL 3.3 failure" in window.tabs.widget(1).text()
+    assert window.view._raster.pixmap().width() == 16
     window.close()

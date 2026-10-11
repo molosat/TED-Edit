@@ -1,0 +1,296 @@
+"""Document-backed UI checks using the save suite's synthetic kernel maps."""
+
+import os
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+import numpy as np
+import pytest
+
+pytest.importorskip("PySide6", reason="Offscreen UI tests require PySide6")
+from PySide6.QtCore import QPointF, QSettings, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+from tededit import kernel
+from tededit.document import MapDocument, SaveRefused
+from tededit.ui import main_window
+from tededit.ui.main_window import MainWindow
+
+try:
+    kernel.locate_kernel()
+except kernel.KernelNotFound as exc:
+    pytest.skip(str(exc), allow_module_level=True)
+
+# Reuse the synthetic fixture, including its minimal lighting environment.
+from test_document_save import make_map
+
+
+@pytest.fixture
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(app, monkeypatch, tmp_path):
+    settings = QSettings(str(tmp_path / "ui.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(main_window, "QSettings", lambda *args: settings)
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(f"Unexpected dialog: {args[2]}"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Cancel)
+    result = MainWindow()
+    result.show()
+    app.processEvents()
+    yield result
+    result._detach_document()
+    result.close()
+    result.deleteLater()
+    app.processEvents()
+
+
+def drag(window, app, start=(5, 5), end=(12, 5)):
+    app.processEvents()
+    window.view.fit()
+    viewport = window.view.viewport()
+    first = window.view.mapFromScene(QPointF(*start))
+    last = window.view.mapFromScene(QPointF(*end))
+    QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=first)
+    # A sparse event stream must still leave a continuous quarter-radius path.
+    QTest.mouseMove(viewport, last)
+    QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=last)
+    app.processEvents()
+
+
+def open_land(window, make_map):
+    doc, raw = make_map(14, 14, lighting=True)
+    assert window.open_map(doc.path)
+    window.tools_dock.set_tool("Raise")
+    window.tools_dock.radius.setValue(45)
+    window.tools_dock.strength.setValue(25)
+    return window.document, raw
+
+
+def test_sparse_high_texture_slots_in_legend_and_picker(window, make_map):
+    names = [""] * 64
+    names[2], names[40], names[63] = "Low", "High", "Last"
+    doc, _ = make_map(names=names)
+    doc.layers[:] = 40
+    doc.layers[0, 0], doc.layers[0, 1] = 3, 63
+    window.show_model(doc.to_model())
+    window.tools_dock.configure(doc, kernel.known_passability_codes())
+    picker = window.tools_dock.texture
+    assert [picker.itemData(i) for i in range(picker.count())] == [2, 40, 63]
+    assert [picker.itemText(i) for i in range(picker.count())] == ["2: Low", "40: High", "63: Last"]
+    assert all(not picker.itemIcon(i).isNull() for i in range(picker.count()))
+    picker.setCurrentIndex(picker.findData(40))
+    assert picker.currentData() == 40
+    legend = window.layers_dock.legend
+    labels = [legend.itemAt(i).widget().text() for i in range(legend.count())]
+    assert "Texture slots (3 used)" in labels
+    assert [text for text in labels if text.split(":")[0].isdigit()] == [
+        "2: Low", "3: (unnamed)", "40: High", "63: Last"]
+
+
+def test_legend_used_count_updates_after_high_slot_paint(window, make_map):
+    from tededit import brushes
+    from tededit.brushes import Brush
+    doc, _ = make_map()
+    assert window.open_map(doc.path)
+    legend = window.layers_dock.legend
+    assert legend.itemAt(0).widget().text() == "Texture slots (16 used)"
+    brushes.paint_texture_slot(window.document, Brush(radius=10), (0, 0), 40)
+    assert legend.itemAt(0).widget().text() == "Texture slots (17 used)"
+    assert window.document.undo()
+    assert legend.itemAt(0).widget().text() == "Texture slots (16 used)"
+
+
+def test_raise_drag_undo_redo_and_save(window, app, make_map, monkeypatch):
+    doc, raw = open_land(window, make_map)
+    before = doc.heights.copy()
+    layers, codes = doc.layers.copy(), doc.passability.copy()
+    calls = []
+    begin, end = doc.begin_stroke, doc.end_stroke
+    def begin_spy(label):
+        calls.append(("begin", label))
+        return begin(label)
+    def end_spy():
+        calls.append(("end", None))
+        return end()
+    monkeypatch.setattr(doc, "begin_stroke", begin_spy)
+    monkeypatch.setattr(doc, "end_stroke", end_spy)
+    drag(window, app)
+    assert calls == [("begin", "Raise"), ("end", None)]
+    assert doc.history.labels == ("Raise",)
+    changed = doc.heights != before
+    assert changed.any()
+    allowed = np.zeros_like(changed)
+    allowed[3:8, 3:15] = True
+    assert not np.any(changed & ~allowed)
+    assert np.all(changed[5, 5:13])
+    np.testing.assert_array_equal(doc.layers, layers)
+    np.testing.assert_array_equal(doc.passability, codes)
+    assert "*" in window.windowTitle() and doc.dirty
+    assert window.undo_action.text() == "Undo Raise"
+    assert window.tools_dock.recompute_lighting.isChecked()
+    after = doc.heights.copy()
+    QTest.keyClick(window.view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    np.testing.assert_array_equal(doc.heights, before)
+    assert not doc.dirty and "*" not in window.windowTitle()
+    assert window.redo_action.text() == "Redo Raise"
+    QTest.keyClick(window.view, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+    np.testing.assert_array_equal(doc.heights, after)
+    QTest.keyClick(window.view, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+    assert doc.path.read_bytes() != raw
+    np.testing.assert_array_equal(MapDocument(doc.path).heights, after)
+    assert not doc.dirty and "*" not in window.windowTitle()
+    message = window.statusBar().currentMessage()
+    assert all(text in message for text in ("planes: heights", "cells:", "clamps: 0", "lighting: recomputed", "backup:"))
+    backups = list(doc.path.parent.glob("*.bak"))
+    assert len(backups) == 1 and backups[0].read_bytes() == raw
+
+
+def test_save_refusal_dialog_keeps_dirty(window, app, make_map, monkeypatch):
+    doc, raw = open_land(window, make_map)
+    drag(window, app)
+    messages = []
+    def refuse(**kwargs):
+        raise SaveRefused("synthetic-gate", "save was refused")
+    monkeypatch.setattr(doc, "save", refuse)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: messages.append(args[2]))
+    assert not window.save_map()
+    assert "synthetic-gate" in messages[0] and "save was refused" in messages[0]
+    assert doc.dirty and "*" in window.windowTitle()
+    assert doc.path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("answer", [QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Discard,
+                                    QMessageBox.StandardButton.Cancel])
+def test_unsaved_prompt_on_open(window, app, make_map, monkeypatch, tmp_path, answer):
+    doc, raw = open_land(window, make_map)
+    drag(window, app)
+    other = tmp_path / "another.ted"
+    other.write_bytes(raw)
+    questions = []
+    def question(*args):
+        questions.append(args)
+        return answer
+    monkeypatch.setattr(QMessageBox, "question", question)
+    opened = window.open_map(other)
+    assert len(questions) == 1
+    assert questions[0][3] == (QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+                               | QMessageBox.StandardButton.Cancel)
+    if answer == QMessageBox.StandardButton.Cancel:
+        assert not opened and window.document is doc and doc.dirty
+    else:
+        assert opened and window.document.path == other
+        assert (doc.path.read_bytes() != raw) == (answer == QMessageBox.StandardButton.Save)
+        assert not window.document.dirty
+
+
+def test_refused_save_aborts_open_and_close(window, app, make_map, monkeypatch, tmp_path):
+    doc, raw = open_land(window, make_map)
+    drag(window, app)
+    other = tmp_path / "another.ted"
+    other.write_bytes(raw)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Save)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: None)
+    def refuse(**kwargs):
+        raise SaveRefused("gate", "refused")
+    monkeypatch.setattr(doc, "save", refuse)
+    assert not window.open_map(other)
+    assert not window.close()
+    assert window.document is doc and doc.dirty
+
+
+def test_incremental_rasters_match_full_refresh(window, app, make_map):
+    doc, raw = open_land(window, make_map)
+    untouched = {key: value.copy() for key, value in window._rasters.items()}
+    drag(window, app)
+    np.testing.assert_array_equal(window._rasters["height"][:2], untouched["height"][:2])
+    for key in ("light", "texture", "passability"):
+        np.testing.assert_array_equal(window._rasters[key], untouched[key])
+    expected = MainWindow()
+    expected.show_model(doc.to_model())
+    for key in expected._rasters:
+        np.testing.assert_array_equal(window._rasters[key], expected._rasters[key])
+    assert window.view._raster.pixmap().toImage() == expected.view._raster.pixmap().toImage()
+    expected.close()
+
+
+@pytest.mark.parametrize("tool", ["Lower", "Smooth", "Flatten", "Set height", "Noise",
+                                 "Paint texture", "Paint passability"])
+def test_tool_options_and_one_drag_history(window, app, make_map, tool):
+    doc, raw = open_land(window, make_map)
+    window.tools_dock.set_tool(tool)
+    window.tools_dock.target.setValue(10)
+    window.tools_dock.seed.setValue(123)
+    window.tools_dock.texture.setCurrentIndex(3)
+    window.tools_dock.passability.setCurrentIndex(4)
+    codes = {window.tools_dock.passability.itemData(i) for i in range(window.tools_dock.passability.count())}
+    assert codes == doc.known_codes and 4 not in codes
+    before = {name: getattr(doc, name).copy() for name in ("heights", "layers", "passability")}
+    drag(window, app)
+    plane = "layers" if tool == "Paint texture" else "passability" if tool == "Paint passability" else "heights"
+    assert not np.array_equal(getattr(doc, plane), before[plane])
+    assert doc.history.labels == (tool,)
+    window.undo()
+    for name, values in before.items():
+        np.testing.assert_array_equal(getattr(doc, name), values)
+
+
+def test_save_as_uses_source_bytes_and_preserves_original(window, app, make_map, monkeypatch, tmp_path):
+    doc, raw = open_land(window, make_map)
+    drag(window, app)
+    target = tmp_path / "copy.ted"
+    target.write_bytes(b"previous target")
+    original = doc.path
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(target), ""))
+    assert window.save_as()
+    assert doc.path == target and not doc.dirty and "copy.ted" in window.windowTitle()
+    assert original.read_bytes() == raw
+    np.testing.assert_array_equal(MapDocument(target).heights, doc.heights)
+    backups = list(tmp_path.glob("copy.ted.*.bak"))
+    assert len(backups) == 1 and backups[0].read_bytes() == b"previous target"
+
+
+def test_read_only_space_and_no_heightfield(window, make_map, tmp_path):
+    doc, raw = make_map(kind=2)
+    assert window.open_map(doc.path)
+    assert not window.document.editable and not window.save_action.isEnabled()
+    assert not window.tools_dock.buttons["Raise"].isEnabled()
+    from test_document_save import fx
+    path = tmp_path / "space.ted"
+    path.write_bytes(fx.land_map(kind=2, grid=b""))
+    assert window.open_map(path)
+    assert window.document.heights is None
+    assert "neutral canvas" in window.layers_dock.notice.text()
+    assert window.view._brush is None
+
+
+def test_brush_outline_radius_shortcuts_and_pan(window, app, make_map):
+    doc, raw = open_land(window, make_map)
+    before = doc.heights.copy()
+    view = window.view
+    app.processEvents()
+    view.fit()
+    position = view.mapFromScene(QPointF(5, 5))
+    QTest.mouseMove(view.viewport(), position)
+    assert view._outline.isVisible()
+    assert abs(view._outline.path().boundingRect().width() - 4.5) < 0.001
+    window.tools_dock.shape.setCurrentText("square")
+    assert view._outline.path().elementCount() == 5
+    old_radius = window.tools_dock.radius.value()
+    QTest.keyClick(view, Qt.Key.Key_BracketRight)
+    assert window.tools_dock.radius.value() > old_radius
+    QTest.keyClick(view, Qt.Key.Key_BracketLeft)
+    assert abs(window.tools_dock.radius.value() - old_radius) < 0.01
+    from PySide6.QtCore import QPoint
+    for button in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+        old = view.mapToScene(position)
+        QTest.mousePress(view.viewport(), button, pos=position)
+        QTest.mouseMove(view.viewport(), position + QPoint(30, 20))
+        QTest.mouseRelease(view.viewport(), button, pos=position + QPoint(30, 20))
+        assert view.mapToScene(position).x() < old.x()
+    np.testing.assert_array_equal(doc.heights, before)
+    assert not doc.dirty

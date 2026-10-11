@@ -9,7 +9,7 @@ import pytest
 from tededit.model import MapModel, ObjectInfo
 from tededit.raster import slot_palette
 from tededit.terrain import (TEXTURE_REPEAT_CELLS, build_mesh, corner_slots,
-                             object_markers, resize_rgba, sample_height, texture_array)
+                             compact_slot_remap, object_markers, resize_rgba, sample_height, texture_array)
 
 
 def model(heights=None, layers=None, light=None, objects=()):
@@ -96,10 +96,11 @@ def test_bilinear_texture_resize_identity_and_centre():
 
 def test_texture_array_missing_palette_and_provided_slot():
     rgba = np.array([[[1, 2, 3, 4]]], np.uint8)
-    images = texture_array({7: rgba}, size=3)
-    assert images.shape == (16, 3, 3, 4) and images.dtype == np.uint8
-    for i in range(16):
-        np.testing.assert_array_equal(images[i], np.broadcast_to(rgba[0, 0] if i == 7 else slot_palette()[i], (3, 3, 4)))
+    used = [0, 7, 40, 63]
+    images = texture_array({7: rgba}, size=3, slots=used)
+    assert images.shape == (4, 3, 3, 4) and images.dtype == np.uint8
+    for layer, slot in enumerate(used):
+        np.testing.assert_array_equal(images[layer], np.broadcast_to(rgba[0, 0] if slot == 7 else slot_palette()[slot], (3, 3, 4)))
     assert TEXTURE_REPEAT_CELLS == 8
 
 
@@ -115,10 +116,89 @@ def test_mesh_validation():
         build_mesh(model(np.array([[np.nan]], np.float32)))
     with pytest.raises(ValueError, match="match"):
         build_mesh(model(np.zeros((2, 2), np.float32), np.zeros((3, 3), np.uint8)))
-    with pytest.raises(ValueError, match="0..15"):
-        corner_slots(np.array([[16]], np.uint8))
+    with pytest.raises(ValueError, match="0..63"):
+        corner_slots(np.array([[64]], np.uint8))
     with pytest.raises(ValueError, match="slots"):
-        texture_array({16: np.zeros((1, 1, 4), np.uint8)})
+        texture_array({64: np.zeros((1, 1, 4), np.uint8)})
+
+
+def test_sparse_high_slots_have_compact_vertices_corners_and_textures():
+    slots = np.array([[63, 17], [40, 63]], np.uint8)
+    remap = compact_slot_remap(slots)
+    assert remap == {17: 0, 40: 1, 63: 2}
+    np.testing.assert_array_equal(corner_slots(slots), [[[63, 17, 40, 63]]])
+    mesh = build_mesh(model(np.zeros((2, 2), np.float32), slots))
+    assert mesh.slot_remap == remap
+    np.testing.assert_array_equal(mesh.vertices[:, 7], [2, 0, 1, 2])
+    np.testing.assert_array_equal(mesh.corners, [[[2, 0, 1, 2]]])
+    unused_image = np.full((1, 1, 4), 255, np.uint8)
+    images = texture_array({0: unused_image}, size=2, slots=remap)
+    assert images.shape == (3, 2, 2, 4)
+    for slot, layer in remap.items():
+        np.testing.assert_array_equal(images[layer], np.broadcast_to(slot_palette()[slot], (2, 2, 4)))
+
+
+def test_texture_array_without_map_is_compact():
+    images = texture_array({63: np.zeros((1, 1, 4), np.uint8)}, size=2)
+    assert images.shape == (1, 2, 2, 4)
+    assert texture_array({}, size=2).shape == (1, 2, 2, 4)
+
+
+def test_cleanup_handler_with_deleted_wrappers(monkeypatch):
+    pytest.importorskip("PySide6")
+    pytest.importorskip("OpenGL")
+    from types import SimpleNamespace
+    from tededit.ui import terrain3d
+
+    class Deleted:
+        def isValid(self):
+            raise RuntimeError("Internal C++ object already deleted")
+
+        makeCurrent = doneCurrent = destroy = isValid
+
+    def unexpected_release():
+        pytest.fail("Deleted wrappers cannot be used for GL cleanup")
+
+    owner = SimpleNamespace(_release_resources=unexpected_release)
+    # Deleted wrappers must be rejected without accessing any Qt methods.
+    monkeypatch.setattr(terrain3d.shiboken6, "isValid", lambda obj: False)
+    terrain3d.Terrain3DView._cleanup_context(owner, Deleted(), Deleted())
+    # Simulate deletion between isValid and the method call.
+    monkeypatch.setattr(terrain3d.shiboken6, "isValid", lambda obj: True)
+    terrain3d.Terrain3DView._cleanup_context(owner, Deleted(), Deleted())
+    terrain3d.Terrain3DView._cleanup_context(owner, SimpleNamespace(isValid=lambda: True), Deleted())
+
+
+def test_widget_texture_array_rebuilds_for_high_slots(cpu_view):
+    view, _ = cpu_view
+    slots = np.array([[63, 40], [40, 63]], np.uint8)
+    view.set_model(model(np.zeros((2, 2), np.float32), slots))
+    assert view._mesh.slot_remap == {40: 0, 63: 1}
+    assert view._textures.shape == (2, 256, 256, 4)
+    rgba = np.array([[[1, 2, 3, 255]]], np.uint8)
+    view.set_textures({40: rgba, 7: rgba})
+    np.testing.assert_array_equal(view._textures[0, 0, 0], rgba[0, 0])
+    np.testing.assert_array_equal(view._textures[1, 0, 0], slot_palette()[63])
+    view.set_model(model(np.zeros((2, 2), np.float32), np.full((2, 2), 7, np.uint8)))
+    assert view._mesh.slot_remap == {7: 0} and len(view._textures) == 1
+    np.testing.assert_array_equal(view._textures[0, 0, 0], rgba[0, 0])
+
+
+def test_close_disconnects_cleanup_signal(cpu_view, monkeypatch):
+    from types import SimpleNamespace
+    from tededit.ui import terrain3d
+    view, _ = cpu_view
+    calls = []
+    callback = lambda: None
+    context = SimpleNamespace(aboutToBeDestroyed=SimpleNamespace(disconnect=lambda fn: calls.append(fn)))
+    surface = SimpleNamespace(destroy=lambda: calls.append("surface destroyed"))
+    view._gl_context, view._cleanup_surface = context, surface
+    view._context_destroyed_callback = callback
+    monkeypatch.setattr(terrain3d.shiboken6, "isValid", lambda obj: True)
+    monkeypatch.setattr(view, "cleanup", lambda: None)
+    view.close()
+    assert calls == [callback, "surface destroyed"]
+    assert view._context_destroyed_callback is None and view._cleanup_surface is None
 
 
 @pytest.fixture

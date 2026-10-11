@@ -20,7 +20,7 @@ def make_document(monkeypatch, tmp_path):
         h, w = heights.shape
         model = MapModel(tmp_path / "numpy.ted", w, h, heights.astype(np.float32)*25/512,
                          np.zeros((h, w), dtype=np.uint8), np.ones((h, w), dtype=np.uint8)*73,
-                         np.ones((h, w), dtype=np.uint16), tuple(f"L{i}" for i in range(16)))
+                         np.ones((h, w), dtype=np.uint16), tuple(f"L{i}" for i in range(64)))
         monkeypatch.setattr(kernel, "open_document", lambda *args: SimpleNamespace(
             original_bytes=b"synthetic", tree=None, model=model, heights=heights,
             height_scale=25/512, known_codes=frozenset((1, 2, 32, 128, 256)),
@@ -133,7 +133,7 @@ def test_clamping_and_no_overflow(make_document):
     assert doc.clamps == 3 and doc.heights[1, 0] == 32767
 
 
-@pytest.mark.parametrize("slot", [-1, 16, 64, True, 1.5])
+@pytest.mark.parametrize("slot", [-1, 64, True, 1.5])
 def test_texture_slot_refused(make_document, slot):
     doc = make_document()
     with pytest.raises(BrushRefused):
@@ -146,6 +146,16 @@ def test_empty_texture_refused(make_document):
     doc.layer_names = ("",) + doc.layer_names[1:]
     with pytest.raises(BrushRefused, match="no texture name"):
         brushes.paint_texture_slot(doc, Brush(), (80, 80), 0)
+
+
+@pytest.mark.parametrize("slot", [16, 40, 63])
+def test_high_texture_slot_paints_and_undoes(make_document, slot):
+    doc = make_document()
+    before = doc.layers.copy()
+    assert brushes.paint_texture_slot(doc, Brush(radius=10), (80, 80), slot) == 1
+    assert doc.layers[4, 4] == slot
+    assert doc.undo()
+    np.testing.assert_array_equal(doc.layers, before)
 
 
 @pytest.mark.parametrize("code", [4, 8, 0, 3, 65535, True, 2.0])
