@@ -1,0 +1,116 @@
+"""Window snapshots for drag-level undo, with no UI or format dependencies."""
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+
+@dataclass
+class PlaneChange:
+    rows: slice
+    columns: slice
+    before: np.ndarray
+    after: np.ndarray | None = None
+
+
+@dataclass
+class Stroke:
+    label: str
+    planes: dict[str, PlaneChange] = field(default_factory=dict)
+    flatten_height: float | None = None
+
+
+class History:
+    """The cap is an entry count, defaulting to 200 completed drags."""
+
+    def __init__(self, document, max_entries: int = 200):
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 0:
+            raise ValueError("max_entries must be a nonnegative integer")
+        self.document = document
+        self.max_entries = max_entries
+        self._undo: list[Stroke] = []
+        self._redo: list[Stroke] = []
+        self.stroke: Stroke | None = None
+
+    @property
+    def can_undo(self):
+        return bool(self._undo) and self.stroke is None
+
+    @property
+    def can_redo(self):
+        return bool(self._redo) and self.stroke is None
+
+    @property
+    def undo_label(self):
+        return self._undo[-1].label if self.can_undo else None
+
+    @property
+    def redo_label(self):
+        return self._redo[-1].label if self.can_redo else None
+
+    @property
+    def labels(self):
+        return tuple(entry.label for entry in self._undo)
+
+    def begin_stroke(self, label: str):
+        if self.stroke is not None:
+            raise RuntimeError("a stroke is already active")
+        self.stroke = Stroke(label)
+        self._redo.clear()
+        return self.stroke
+
+    def capture(self, name, rows, columns):
+        """Extend the before window, retaining pre-drag values in the overlap."""
+        if self.stroke is None:
+            raise RuntimeError("begin_stroke must precede changes")
+        plane = getattr(self.document, name)
+        old = self.stroke.planes.get(name)
+        if old is None:
+            self.stroke.planes[name] = PlaneChange(rows, columns, plane[rows, columns].copy())
+            return
+        r = slice(min(rows.start, old.rows.start), max(rows.stop, old.rows.stop))
+        c = slice(min(columns.start, old.columns.start), max(columns.stop, old.columns.stop))
+        before = plane[r, c].copy()
+        before[old.rows.start-r.start:old.rows.stop-r.start,
+               old.columns.start-c.start:old.columns.stop-c.start] = old.before
+        self.stroke.planes[name] = PlaneChange(r, c, before)
+
+    def end_stroke(self):
+        if self.stroke is None:
+            raise RuntimeError("no stroke is active")
+        entry, self.stroke = self.stroke, None
+        changes = {}
+        for name, change in entry.planes.items():
+            after = getattr(self.document, name)[change.rows, change.columns]
+            ys, xs = np.nonzero(change.before != after)
+            if not len(ys):
+                continue
+            r, c = slice(int(ys.min()), int(ys.max())+1), slice(int(xs.min()), int(xs.max())+1)
+            changes[name] = PlaneChange(
+                slice(change.rows.start+r.start, change.rows.start+r.stop),
+                slice(change.columns.start+c.start, change.columns.start+c.stop),
+                change.before[r, c].copy(), after[r, c].copy(),
+            )
+        entry.planes = changes
+        if changes and self.max_entries:
+            self._undo.append(entry)
+            del self._undo[:-self.max_entries]
+        return bool(changes)
+
+    def _restore(self, source, destination, which):
+        if self.stroke is not None:
+            raise RuntimeError("finish the stroke before undo/redo")
+        if not source:
+            return False
+        entry = source.pop()
+        for name, change in entry.planes.items():
+            getattr(self.document, name)[change.rows, change.columns] = getattr(change, which)
+        destination.append(entry)
+        self.document._notify()
+        return True
+
+    def undo(self):
+        return self._restore(self._undo, self._redo, "before")
+
+    def redo(self):
+        return self._restore(self._redo, self._undo, "after")

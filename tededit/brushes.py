@@ -1,0 +1,186 @@
+"""Pure NumPy brush steps in the stored grid frame (20 world units/sample).
+
+Weights are normalized geometry; strength is a world-height amount for
+raise/lower/noise and a [0, 1] blend (saturated at 1) for smooth/flatten/set.
+Paint uses geometric weight > 0.5. Brush boundaries have zero weight for
+every falloff, including constant, so adjacent windows do not double-paint.
+"""
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+CELL_WORLD_UNITS = 20.0
+
+
+class BrushRefused(ValueError):
+    def __init__(self, error_class, message):
+        super().__init__(message)
+        self.error_class = error_class
+
+
+@dataclass(frozen=True)
+class Brush:
+    shape: str = "circle"
+    radius: float = 100.0
+    strength: float = 1.0
+    falloff: str = "smooth"
+
+    def __post_init__(self):
+        if self.shape not in ("circle", "square"):
+            raise ValueError("shape must be circle or square")
+        if self.falloff not in ("constant", "linear", "smooth", "spherical"):
+            raise ValueError("unknown falloff")
+        if not math.isfinite(self.radius) or self.radius <= 0:
+            raise ValueError("radius must be positive and finite")
+        if not math.isfinite(self.strength) or self.strength < 0:
+            raise ValueError("strength must be nonnegative and finite")
+
+
+def weights(brush: Brush, centre_world, width: int, height: int):
+    """Return only the clipped brush bounding window, rows then columns."""
+    x, y = centre_world
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise ValueError("brush centre must be finite")
+    if width < 0 or height < 0:
+        raise ValueError("negative grid size")
+    radius = brush.radius
+    c0 = max(0, min(width, math.ceil((x-radius) / CELL_WORLD_UNITS)))
+    c1 = max(c0, min(width, math.floor((x+radius) / CELL_WORLD_UNITS)+1))
+    r0 = max(0, min(height, math.ceil((y-radius) / CELL_WORLD_UNITS)))
+    r1 = max(r0, min(height, math.floor((y+radius) / CELL_WORLD_UNITS)+1))
+    dx = np.abs(np.arange(c0, c1, dtype=np.float64)*CELL_WORLD_UNITS-x)[None, :]
+    dy = np.abs(np.arange(r0, r1, dtype=np.float64)*CELL_WORLD_UNITS-y)[:, None]
+    distance = np.hypot(dx, dy) if brush.shape == "circle" else np.maximum(dx, dy)
+    t = np.clip(1-distance/radius, 0, 1)
+    if brush.falloff == "constant":
+        w = (distance < radius).astype(np.float64)
+    elif brush.falloff == "linear":
+        w = t
+    elif brush.falloff == "smooth":
+        w = t*t*(3-2*t)
+    else:
+        w = np.sqrt(np.clip(1-(distance/radius)**2, 0, 1))
+    return slice(r0, r1), slice(c0, c1), w.astype(np.float32)
+
+
+def _window(document, brush, centre_world, plane="heights"):
+    if getattr(document, plane) is None:
+        raise BrushRefused("plane-unavailable", f"{plane} is not readable on this map")
+    return weights(brush, centre_world, document.width, document.height)
+
+
+def _height_step(document, brush, rows, columns, w, target, label):
+    old = document.heights[rows, columns]
+    rounded = np.rint(target)
+    selected = w > 0
+    clamps = int(np.count_nonzero(selected & ((rounded < -32768) | (rounded > 32767))))
+    new = np.where(selected, np.clip(rounded, -32768, 32767), old).astype(np.int16)
+    return document._apply_plane("heights", rows, columns, new, label=label, clamps=clamps)
+
+
+def raise_height(document, brush: Brush, centre_world):
+    r, c, w = _window(document, brush, centre_world)
+    target = document.heights[r, c].astype(np.float64) + w.astype(np.float64)*brush.strength/document.height_scale
+    return _height_step(document, brush, r, c, w, target, "Raise")
+
+
+def lower_height(document, brush: Brush, centre_world):
+    r, c, w = _window(document, brush, centre_world)
+    target = document.heights[r, c].astype(np.float64) - w.astype(np.float64)*brush.strength/document.height_scale
+    return _height_step(document, brush, r, c, w, target, "Lower")
+
+
+def smooth(document, brush: Brush, centre_world):
+    r, c, w = _window(document, brush, centre_world)
+    if not w.size:
+        return 0
+    # A one-sample halo supplies neighbours outside the brush, without writing
+    # them. Missing neighbours at the map border contribute neither sum nor count.
+    halo = document.heights[max(0, r.start-1):min(document.height, r.stop+1),
+                            max(0, c.start-1):min(document.width, c.stop+1)].astype(np.float64)
+    padded = np.pad(halo, 1)
+    valid = np.pad(np.ones_like(halo), 1)
+    total, count = np.zeros_like(halo), np.zeros_like(halo)
+    for dy in range(3):
+        for dx in range(3):
+            total += padded[dy:dy+halo.shape[0], dx:dx+halo.shape[1]]
+            count += valid[dy:dy+halo.shape[0], dx:dx+halo.shape[1]]
+    y0, x0 = int(r.start > 0), int(c.start > 0)
+    mean = (total/count)[y0:y0+w.shape[0], x0:x0+w.shape[1]]
+    old = document.heights[r, c].astype(np.float64)
+    target = old + (mean-old)*np.clip(w.astype(np.float64)*brush.strength, 0, 1)
+    return _height_step(document, brush, r, c, w, target, "Smooth")
+
+
+def set_height(document, brush: Brush, centre_world, target: float):
+    if not math.isfinite(target):
+        raise ValueError("target height must be finite")
+    r, c, w = _window(document, brush, centre_world)
+    old = document.heights[r, c].astype(np.float64)
+    target_plane = old + (target/document.height_scale-old)*np.clip(w.astype(np.float64)*brush.strength, 0, 1)
+    return _height_step(document, brush, r, c, w, target_plane, "Set height")
+
+
+def flatten(document, brush: Brush, centre_world):
+    _window(document, brush, centre_world)
+    x, y = centre_world
+    ix, iy = round(x/CELL_WORLD_UNITS), round(y/CELL_WORLD_UNITS)
+    stroke = document.history.stroke
+    if stroke is not None and stroke.flatten_height is not None:
+        target = stroke.flatten_height
+    else:
+        if not (0 <= ix < document.width and 0 <= iy < document.height):
+            raise BrushRefused("invalid-grid-index", "flatten start is outside the map")
+        target = float(document.heights[iy, ix])*document.height_scale
+        if stroke is not None:
+            stroke.flatten_height = target
+    return set_height(document, brush, centre_world, target)
+
+
+def _value_noise(rows, columns, seed):
+    """Smooth interpolated lattice values, independent of window or step order."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError("noise seed must be an integer")
+    x = np.arange(columns.start, columns.stop, dtype=np.float64)[None, :]/4
+    y = np.arange(rows.start, rows.stop, dtype=np.float64)[:, None]/4
+    ix, iy = np.floor(x).astype(np.uint64), np.floor(y).astype(np.uint64)
+    tx, ty = x-np.floor(x), y-np.floor(y)
+    tx, ty = tx*tx*(3-2*tx), ty*ty*(3-2*ty)
+
+    def lattice(dx, dy):
+        h = ((ix+dx)*np.uint64(0x1F123BB5)) ^ ((iy+dy)*np.uint64(0x5F356495)) ^ np.uint64(seed & 0xFFFFFFFF)
+        h = ((h ^ (h >> np.uint64(16)))*np.uint64(0x45D9F3B)) & np.uint64(0xFFFFFFFF)
+        h = ((h ^ (h >> np.uint64(16)))*np.uint64(0x45D9F3B)) & np.uint64(0xFFFFFFFF)
+        h ^= h >> np.uint64(16)
+        return h.astype(np.float64)/0xFFFFFFFF*2-1
+
+    a = lattice(0, 0)*(1-tx)+lattice(1, 0)*tx
+    b = lattice(0, 1)*(1-tx)+lattice(1, 1)*tx
+    return a*(1-ty)+b*ty
+
+
+def noise(document, brush: Brush, centre_world, *, seed: int = 0):
+    r, c, w = _window(document, brush, centre_world)
+    old = document.heights[r, c].astype(np.float64)
+    target = old + _value_noise(r, c, seed)*w*brush.strength/document.height_scale
+    return _height_step(document, brush, r, c, w, target, "Noise")
+
+
+def paint_texture_slot(document, brush: Brush, centre_world, slot: int):
+    if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= 15:
+        raise BrushRefused("layer-slot-out-of-range", "texture slot must be an integer in [0, 15]")
+    if not document.layer_names[slot]:
+        raise BrushRefused("layer-slot-empty", f"texture slot {slot} has no texture name")
+    r, c, w = _window(document, brush, centre_world, "layers")
+    new = np.where(w > 0.5, slot, document.layers[r, c]).astype(np.uint8)
+    return document._apply_plane("layers", r, c, new, label="Paint texture")
+
+
+def paint_passability(document, brush: Brush, centre_world, code: int):
+    if isinstance(code, bool) or not isinstance(code, int) or code not in document.known_codes:
+        raise BrushRefused("invalid-passability-code", "only kernel KNOWN_CODES are authorable")
+    r, c, w = _window(document, brush, centre_world, "passability")
+    new = np.where(w > 0.5, code, document.passability[r, c]).astype(np.uint16)
+    return document._apply_plane("passability", r, c, new, label="Paint passability")

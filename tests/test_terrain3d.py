@@ -1,0 +1,265 @@
+"""Pure terrain tests always run; only GL tests depend on Qt/OpenGL support."""
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tededit.model import MapModel, ObjectInfo
+from tededit.raster import slot_palette
+from tededit.terrain import (TEXTURE_REPEAT_CELLS, build_mesh, corner_slots,
+                             object_markers, resize_rgba, sample_height, texture_array)
+
+
+def model(heights=None, layers=None, light=None, objects=()):
+    h, w = heights.shape if heights is not None else (0, 0)
+    return MapModel(Path("synthetic.ted"), w, h, heights, layers, light, None, objects=objects)
+
+
+def test_indexed_mesh_positions_winding_and_light():
+    heights = np.array([[0, 20, 40], [40, 60, 80]], dtype=np.float32)
+    slots = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint8)
+    mesh = build_mesh(model(heights, slots, np.array([[0, 51, 102], [153, 204, 255]], np.uint8)))
+    assert mesh.vertices.shape == (6, 8)
+    assert mesh.vertices.dtype == np.float32 and mesh.vertices.flags.c_contiguous
+    assert mesh.indices.dtype == np.uint32
+    np.testing.assert_array_equal(mesh.vertices[:, :3],
+                                  [[0, 0, 0], [20, 0, 20], [40, 0, 40],
+                                   [0, 20, 40], [20, 20, 60], [40, 20, 80]])
+    np.testing.assert_array_equal(mesh.indices, [0, 1, 3, 1, 4, 3, 1, 2, 4, 2, 5, 4])
+    np.testing.assert_allclose(mesh.vertices[:, 6], np.linspace(0, 1, 6), atol=1e-7)
+    np.testing.assert_array_equal(mesh.vertices[:, 7], slots.ravel())
+    expected_normal = np.array([-1, -2, 1]) / np.sqrt(6)
+    np.testing.assert_allclose(mesh.vertices[:, 3:6], np.tile(expected_normal, (6, 1)), atol=1e-7)
+    triangles = mesh.vertices[mesh.indices.reshape(-1, 3), :3]
+    assert np.all(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])[:, 2] > 0)
+    assert mesh.has_light and not mesh.flat
+    np.testing.assert_array_equal(mesh.bounds, [[0, 0, 0], [40, 20, 80]])
+
+
+def test_corner_slot_order_and_shared_borders():
+    corners = corner_slots(np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8]], np.uint8))
+    np.testing.assert_array_equal(corners, [[[0, 1, 3, 4], [1, 2, 4, 5]],
+                                           [[3, 4, 6, 7], [4, 5, 7, 8]]])
+    np.testing.assert_array_equal(corners[:, 0, [1, 3]], corners[:, 1, [0, 2]])
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 3), (3, 1)])
+def test_singleton_height_axes(shape):
+    mesh = build_mesh(model(np.zeros(shape, np.float32)))
+    assert mesh.vertices.shape == (np.prod(shape), 8)
+    assert mesh.indices.size == 0
+    assert mesh.corners.shape == (max(shape[0] - 1, 1), max(shape[1] - 1, 1), 4)
+    np.testing.assert_array_equal(mesh.vertices[:, 3:6], np.tile([0, 0, 1], (np.prod(shape), 1)))
+    assert not mesh.has_light
+
+
+def test_flat_canvas_covers_negative_and_positive_object_bounds():
+    objects = (ObjectInfo(1, 1, (-400, 800, 999), (0, 0, 0), False),
+               ObjectInfo(2, 2, (200, -600, -999), (0, 0, 0), True))
+    snapshot = model(objects=objects)
+    mesh = build_mesh(snapshot)
+    assert mesh.flat and not mesh.has_light
+    np.testing.assert_array_equal(mesh.bounds, [[-420, -620, 0], [220, 820, 0]])
+    markers = object_markers(snapshot)
+    np.testing.assert_array_equal(markers[:, 2], [1, 21, 1, 21])
+    assert markers.shape == (4, 6)
+    assert np.any(markers[0, 3:] != markers[2, 3:])
+
+
+def test_empty_space_still_has_a_plane():
+    mesh = build_mesh(model())
+    assert mesh.vertices.shape == (4, 8) and mesh.indices.size == 6
+    assert np.all(mesh.bounds[1, :2] > mesh.bounds[0, :2])
+
+
+def test_bilinear_height_and_marker_base_ignore_object_z():
+    heights = np.array([[0, 20], [40, 100]], np.float32)
+    assert sample_height(heights, 10, 10) == 40
+    assert sample_height(heights, 5, 10) == 30
+    assert sample_height(heights, -100, 100) == 40
+    assert sample_height(heights, 20, 20) == 100
+    obj = ObjectInfo(1, 1, (10, 10, 1000), (0, 0, 0), False)
+    markers = object_markers(model(heights, objects=(obj,)))
+    np.testing.assert_array_equal(markers[:, :3], [[10, 10, 41], [10, 10, 61]])
+
+
+def test_bilinear_texture_resize_identity_and_centre():
+    rgba = np.array([[[0, 10, 20, 30], [100, 110, 120, 130]],
+                     [[200, 210, 220, 230], [100, 110, 120, 130]]], np.uint8)
+    np.testing.assert_array_equal(resize_rgba(rgba, 2), rgba)
+    np.testing.assert_array_equal(resize_rgba(rgba, 3)[1, 1], [100, 110, 120, 130])
+    np.testing.assert_array_equal(resize_rgba(rgba, 1)[0, 0], [100, 110, 120, 130])
+    assert resize_rgba(rgba[:, ::-1], 4).flags.c_contiguous
+
+
+def test_texture_array_missing_palette_and_provided_slot():
+    rgba = np.array([[[1, 2, 3, 4]]], np.uint8)
+    images = texture_array({7: rgba}, size=3)
+    assert images.shape == (16, 3, 3, 4) and images.dtype == np.uint8
+    for i in range(16):
+        np.testing.assert_array_equal(images[i], np.broadcast_to(rgba[0, 0] if i == 7 else slot_palette()[i], (3, 3, 4)))
+    assert TEXTURE_REPEAT_CELLS == 8
+
+
+@pytest.mark.parametrize("image", [np.zeros((2, 2, 3), np.uint8),
+                                   np.zeros((0, 2, 4), np.uint8), np.zeros((2, 2, 4), np.float32)])
+def test_texture_validation(image):
+    with pytest.raises(ValueError, match="RGBA"):
+        resize_rgba(image)
+
+
+def test_mesh_validation():
+    with pytest.raises(ValueError, match="heightfield"):
+        build_mesh(model(np.array([[np.nan]], np.float32)))
+    with pytest.raises(ValueError, match="match"):
+        build_mesh(model(np.zeros((2, 2), np.float32), np.zeros((3, 3), np.uint8)))
+    with pytest.raises(ValueError, match="0..15"):
+        corner_slots(np.array([[16]], np.uint8))
+    with pytest.raises(ValueError, match="slots"):
+        texture_array({16: np.zeros((1, 1, 4), np.uint8)})
+
+
+@pytest.fixture
+def cpu_view():
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    pytest.importorskip("PySide6", reason="PySide6 is unavailable")
+    pytest.importorskip("OpenGL", reason="PyOpenGL is unavailable")
+    from PySide6.QtWidgets import QApplication
+    from tededit.ui.terrain3d import Terrain3DView
+    app = QApplication.instance() or QApplication([])
+    view = Terrain3DView()
+    view.resize(320, 240)
+    view.set_model(model(np.array([[0, 0, 0], [0, 20, 0], [0, 0, 0]], np.float32),
+                         np.array([[0, 1, 2], [1, 2, 0], [2, 0, 1]], np.uint8)))
+    view.set_textures({0: np.array([[[255, 0, 0, 255]]], np.uint8),
+                       1: np.array([[[0, 255, 0, 255]]], np.uint8)})
+    try:
+        yield view, app
+    finally:
+        view.close()
+        view.deleteLater()
+        app.processEvents()
+
+
+@pytest.fixture
+def gl_view(cpu_view):
+    from PySide6.QtGui import QOpenGLContext
+    view, app = cpu_view
+    # Probe before invoking initializeGL so unsupported contexts skip cleanly.
+    probe = QOpenGLContext()
+    probe.setFormat(view.format())
+    if not probe.create():
+        pytest.skip("Qt offscreen platform cannot create an OpenGL context")
+    fmt = probe.format()
+    if probe.isOpenGLES() or (fmt.majorVersion(), fmt.minorVersion()) < (3, 3):
+        pytest.skip("Offscreen context does not support desktop OpenGL 3.3")
+    view.show()
+    app.processEvents()
+    if view.context() is None or not view.context().isValid():
+        pytest.skip("Qt offscreen platform cannot create a QOpenGLWidget context")
+    return view, app
+
+
+def framebuffer(view):
+    from PySide6.QtGui import QImage
+    image = view.grabFramebuffer().convertToFormat(QImage.Format.Format_RGBA8888)
+    assert not image.isNull(), "A valid GL context must produce a framebuffer"
+    data = np.frombuffer(image.constBits(), np.uint8, count=image.sizeInBytes())
+    return data.reshape(image.height(), image.bytesPerLine())[:, :image.width() * 4].reshape(image.height(), image.width(), 4).copy()
+
+
+def test_offscreen_render_overlay_model_change_and_cleanup(gl_view, monkeypatch):
+    from OpenGL import GL
+    view, app = gl_view
+    before = framebuffer(view)
+    # More than background/one flat colour: slot blending must produce variation.
+    assert len(np.unique(before[..., :3].reshape(-1, 3), axis=0)) > 10
+    old_vbo, old_ebo, old_corners = view._vbo, view._ebo, view._corners_tex
+    # A normal repaint must keep the uploaded geometry.
+    framebuffer(view)
+    assert (view._vbo, view._ebo, view._corners_tex) == (old_vbo, old_ebo, old_corners)
+    overlay = np.full((3, 3, 4), [255, 0, 255, 255], np.uint8)
+    view.set_overlay(overlay, opacity=1)
+    after = framebuffer(view)
+    assert np.any(before != after)
+    view.set_overlay(None)
+    view.set_show_objects(False)
+    deleted = []
+    original_delete = view._delete_mesh
+
+    def check_mesh_deletion():
+        original_delete()
+        # Check before the driver can reuse these names for the next mesh.
+        assert not GL.glIsBuffer(old_vbo) and not GL.glIsBuffer(old_ebo)
+        assert not GL.glIsTexture(old_corners)
+        deleted.append(True)
+
+    monkeypatch.setattr(view, "_delete_mesh", check_mesh_deletion)
+    view.set_model(model(objects=(ObjectInfo(1, 1, (-10, 20, 900), (0, 0, 0), False),)))
+    flat = framebuffer(view)
+    assert np.any(flat[..., :3] != flat[0, 0, :3])
+    assert deleted
+    monkeypatch.setattr(view, "_delete_mesh", original_delete)
+    view.makeCurrent()
+    try:
+        handles = (view._vbo, view._ebo, view._terrain_tex, view._program)
+    finally:
+        view.doneCurrent()
+    view.cleanup()
+    view.makeCurrent()
+    try:
+        assert not GL.glIsBuffer(handles[0]) and not GL.glIsBuffer(handles[1])
+        assert not GL.glIsTexture(handles[2]) and not GL.glIsProgram(handles[3])
+    finally:
+        view.doneCurrent()
+    app.processEvents()
+
+
+def test_camera_controls_and_overlay_validation(cpu_view):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent, QWheelEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    view, _ = cpu_view
+    with pytest.raises(ValueError, match="match"):
+        view.set_overlay(np.zeros((2, 2, 4), np.uint8))
+    with pytest.raises(ValueError, match="opacity"):
+        view.set_overlay(None, opacity=2)
+    initial_distance, initial_yaw = view._distance, view._yaw
+    point = QPoint(100, 100)
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=point)
+    event = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(120, 110), QPointF(120, 110),
+                        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(view, event)
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(120, 110))
+    assert view._yaw != initial_yaw
+    for button, modifiers in [(Qt.MouseButton.MiddleButton, Qt.KeyboardModifier.NoModifier),
+                               (Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier)]:
+        target = view._target.copy()
+        QTest.mousePress(view, button, modifiers, point)
+        move = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(130, 120), QPointF(130, 120),
+                           Qt.MouseButton.NoButton, button, modifiers)
+        QApplication.sendEvent(view, move)
+        QTest.mouseRelease(view, button, modifiers, QPoint(130, 120))
+        assert np.any(target != view._target)
+    wheel = QWheelEvent(QPointF(point), QPointF(point), QPoint(), QPoint(0, 120),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(view, wheel)
+    assert view._distance < initial_distance
+    QTest.keyClick(view, Qt.Key.Key_R)
+    assert view._yaw == initial_yaw and view._distance == initial_distance
+
+
+def test_camera_frames_whole_map_in_portrait_and_landscape(cpu_view):
+    view, _ = cpu_view
+    for width, height in ((600, 200), (200, 600)):
+        view.resize(width, height)
+        view.reset_camera()
+        lo, hi = view._mesh.bounds
+        corners = np.array([[x, y, z, 1] for x in (lo[0], hi[0])
+                            for y in (lo[1], hi[1]) for z in (lo[2], hi[2])], np.float32)
+        clip = (view._mvp().T @ corners.T).T
+        ndc = clip[:, :3] / clip[:, 3:4]
+        assert np.all(np.abs(ndc) < 1)

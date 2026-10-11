@@ -7,7 +7,7 @@ name = "tededit"
 version = "0.1.0"
 description = "Read-only EaW/FoC map viewer"
 requires-python = ">=3.11"
-dependencies = ["numpy", "PySide6"]
+dependencies = ["numpy", "PySide6", "PyOpenGL"]
 
 [project.optional-dependencies]
 test = ["pytest"]

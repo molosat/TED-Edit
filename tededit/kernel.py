@@ -1,7 +1,8 @@
-"""Lazy, read-only adapter to the the format kernel."""
+"""Lazy adapter to the the format kernel; the sole kernel import seam."""
 
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -25,19 +26,49 @@ def locate_kernel() -> Path:
     return tools.resolve()
 
 
+def import_kernel_module(name):
+    """Lazily import an eaw_formats module using the configured tools directory."""
+    from importlib import import_module
+
+    tools = str(locate_kernel())
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    return import_module(f"eaw_formats.{name}")
+
+
 def error_message(exc: Exception) -> str:
     category = getattr(exc, "error_class", type(exc).__name__)
     return f"{category}: {exc}"
 
 
-def load_map(path: str | Path) -> MapModel:
+def _modules(*, editing=True):
     tools = str(locate_kernel())
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from eaw_formats import ted_format, ted_objects, ted_paint, ted_passability, ted_terrain
+    from types import SimpleNamespace
+    modules = SimpleNamespace(
+        format=ted_format, objects=ted_objects, paint=ted_paint,
+        passability=ted_passability, terrain=ted_terrain,
+    )
+    if editing:
+        from eaw_formats import ted_edit, ted_populate, ted_rotate, ted_sculpt
+        modules.edit, modules.populate = ted_edit, ted_populate
+        modules.rotate, modules.sculpt = ted_rotate, ted_sculpt
+    return modules
+
+
+def load_map(path: str | Path) -> MapModel:
+    modules = _modules(editing=False)
+    path = Path(path)
+    return _model_from_tree(path, modules.format.parse(path.read_bytes()), modules)
+
+
+def _model_from_tree(path, ted, modules):
+    ted_objects, ted_paint = modules.objects, modules.paint
+    ted_passability, ted_terrain = modules.passability, modules.terrain
 
     path = Path(path)
-    ted = ted_format.parse(path.read_bytes())
     errors: dict[str, str] = {}
     width = height = 0
     heights = layers = light = passability = None
@@ -87,3 +118,165 @@ def load_map(path: str | Path) -> MapModel:
         path, width, height, heights, layers, light, passability,
         tuple(names), objects, errors, "land" if heights is not None else "space-or-flat",
     )
+
+
+@dataclass(frozen=True)
+class EditableMap:
+    original_bytes: bytes
+    tree: object
+    model: MapModel
+    heights: np.ndarray | None
+    height_scale: float
+    known_codes: frozenset[int]
+
+
+def open_document(path: str | Path, data: bytes | None = None) -> EditableMap:
+    """Read exact signed samples, without quantizing the viewer's float plane."""
+    modules = _modules(editing=False)
+    path = Path(path)
+    original = path.read_bytes() if data is None else bytes(data)
+    tree = modules.format.parse(original)
+    model = _model_from_tree(path, tree, modules)
+    heights = None
+    if model.heights is not None:
+        grid = modules.terrain.read_height_grid(tree)
+        heights = np.asarray(grid.s16_values, dtype=np.int16).reshape(model.height, model.width)
+        # A u32 source must never silently truncate to the editor's u16 plane.
+        if model.passability is not None:
+            plane = modules.passability.read_passability_grid(tree, grid)
+            if any(code > 0xFFFF for code in plane.codes):
+                model = MapModel(
+                    model.path, model.width, model.height, model.heights, model.layers,
+                    model.light, None, model.layer_names, model.objects,
+                    {**model.errors, "passability": "invalid-passability-code: source exceeds uint16"},
+                    model.kind,
+                )
+    return EditableMap(original, tree, model, heights, modules.terrain.HEIGHT_SCALE,
+                       frozenset(modules.passability.KNOWN_CODES))
+
+
+class WriteRefusal(RuntimeError):
+    def __init__(self, error_class: str, message: str):
+        super().__init__(message)
+        self.error_class = error_class
+
+
+def _round_trip(modules, before, after):
+    modules.sculpt.kernel_gate(before, after)
+    if modules.format.parse(after).to_bytes(use_cache=False) != after:
+        raise WriteRefusal("kernel-gate", "staged map does not re-encode identically")
+
+
+def stage_document(original: bytes, planes: dict[str, np.ndarray],
+                   *, recompute_lighting: bool = False) -> bytes:
+    """Stage from the saved source, using CLI writer/gate order for each surface.
+
+    Plane dictionaries contain only changed planes. Selected sets are exact
+    differences from the original, in each chunk's own storage order.
+    """
+    m = _modules()
+    tree = m.format.parse(original)
+    if m.populate.header_kind(tree) != "land":
+        raise WriteRefusal("not-a-land-terrain-map", "editing requires a land map")
+    before = original
+    patches = []
+    height_selected = set()
+    height_mask = 0
+    for name in ("heights", "layers", "passability"):
+        if name not in planes:
+            continue
+        flag = {"heights": "TERRAIN_HEIGHT_WRITE_VERIFIED",
+                "layers": "TERRAIN_LAYER_WRITE_VERIFIED",
+                "passability": "TERRAIN_PASSABILITY_WRITE_VERIFIED"}[name]
+        if not getattr(m.terrain, flag):
+            category = flag.removesuffix("_VERIFIED").lower().replace("_", "-") + "-unverified"
+            raise WriteRefusal(category, f"{name} writes are not verified")
+        grid = m.terrain.read_height_grid(tree)
+        plane = planes[name]
+        dtype = {"heights": np.int16, "layers": np.uint8, "passability": np.uint16}[name]
+        if plane.shape != (grid.height, grid.width) or plane.dtype != dtype:
+            raise WriteRefusal("invalid-plane", f"{name} has an invalid shape or dtype")
+        path = None
+        if name == "heights":
+            values = plane.ravel().tolist()
+            previous = grid.s16_values
+            mask, expected = 0xFFFF, values
+            staged_tree = m.terrain.write_height_grid(tree, grid, values)
+            registry = m.sculpt.registry_gate
+        elif name == "layers":
+            values = plane.ravel().tolist()
+            previous = grid.layer_indices
+            table = m.paint.read_layer_table(tree)
+            for i, value in enumerate(values):
+                if value != previous[i]:
+                    if not 0 <= value <= 15:
+                        raise WriteRefusal("layer-slot-out-of-range", "authored slots must be in [0, 15]")
+                    m.paint.resolve_layer(table, value, "texture brush")
+            mask, expected = 0x00FF0000, [v << 16 for v in values]
+            staged_tree = m.terrain.write_layer_indices(tree, grid, values)
+            registry = m.paint.registry_gate
+        else:
+            pgrid = m.passability.read_passability_grid(tree, grid)
+            values = plane.T.ravel().tolist()
+            previous = pgrid.codes
+            for i, value in enumerate(values):
+                if value != previous[i] and value not in m.passability.KNOWN_CODES:
+                    raise WriteRefusal("invalid-passability-code", "only KNOWN_CODES are authorable")
+            mask, expected = 0xFFFFFFFF, values
+            path = m.passability.PASSABILITY_PATH
+            staged_tree = m.passability.write_passability_grid(tree, pgrid, values)
+            registry = m.passability.registry_gate
+        selected = frozenset(i for i, (old, new) in enumerate(zip(previous, values)) if old != new)
+        staged = staged_tree.to_bytes(use_cache=False)
+        m.sculpt.differential_gate(before, staged, selected, expected,
+                                  byte_mask=mask, chunk_path=path)
+        _round_trip(m, before, staged)
+        registry(before, staged)
+        if path is None:
+            height_selected.update(selected)
+            height_mask |= mask
+        else:
+            patches.append(m.sculpt.Patch(selected, expected, mask, path))
+        before, tree = staged, m.format.parse(staged)
+    if height_selected:
+        final_grid = m.terrain.read_height_grid(tree)
+        patches.append(m.sculpt.Patch(frozenset(height_selected), final_grid.cells_u32, height_mask))
+    m.sculpt.differential_gate_multi(original, before, patches)
+    if recompute_lighting:
+        before = _bake_lighting(m, before)
+    return before
+
+
+def _bake_lighting(m, before):
+    tree = m.format.parse(before)
+    grid = m.terrain.read_height_grid(tree)
+    props_path = (("c", 1), ("c", 0x101), ("c", 0))
+    props = tree.find_all(props_path)
+    flags = [mini for mini in props[0].body.minis if mini.mini_id == 0x11]
+    if flags and (len(flags) != 1 or len(flags[0].payload) != 1):
+        raise WriteRefusal("lighting-gate", "shadow-valid flag is ambiguous")
+    m.rotate.compute_terrain_shadows(tree)
+    after = tree.to_bytes(use_cache=False)
+    # Byte 3 is allowed everywhere; the sole u8 shadow flag must become 1.
+    # Mask that declared flag in the gate input, then use the kernel's whole
+    # file differential proof for the baked sample surface.
+    gate_before = bytearray(before)
+    if flags:
+        gate_before[flags[0].src_span.offset + 2] = 1
+    baked_grid = m.terrain.read_height_grid(m.format.parse(after))
+    m.sculpt.differential_gate(bytes(gate_before), after,
+                              frozenset(range(grid.width * grid.height)),
+                              baked_grid.cells_u32, byte_mask=0xFF000000)
+    _round_trip(m, before, after)
+    m.sculpt.registry_gate(before, after)
+    return after
+
+
+def install_document(path: Path, staged: bytes, *, backup: bool) -> Path | None:
+    """Reuse the kernel's fsynced same-directory replacement and backup."""
+    edit = _modules().edit
+    timestamp = edit._utc_timestamp()
+    make_backup = backup and path.exists()
+    destination = edit._backup_destination(path, timestamp) if make_backup else None
+    edit.install(path, staged, backup=make_backup, _utcnow=lambda: timestamp)
+    return destination
