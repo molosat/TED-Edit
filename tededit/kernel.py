@@ -309,3 +309,91 @@ def install_document(path: Path, staged: bytes, *, backup: bool) -> Path | None:
     destination = edit._backup_destination(path, timestamp) if make_backup else None
     edit.install(path, staged, backup=make_backup, _utcnow=lambda: timestamp)
     return destination
+
+
+@dataclass(frozen=True)
+class ObjectOperation:
+    """UI intent; binary edits remain wholly owned by the format kernel."""
+    kind: str
+    objectid: int | None = None
+    value: tuple | None = None
+    index: object = None
+    template: object = None
+    in_map: bool = False
+
+
+def object_capabilities():
+    edit = _modules().edit
+    return bool(edit.OBJECT_WRITES_VERIFIED), bool(edit.OBJECT_DELETE_VERIFIED)
+
+
+def object_roster(data):
+    m = _modules(editing=False)
+    return tuple(ObjectInfo(obj.objectid, obj.type_crc, tuple(obj.position),
+                            tuple(obj.rotation), obj.has_team_entry)
+                 for obj in m.objects.objects_roster(m.format.parse(data)))
+
+
+def object_position(tree, heights, x, y, z, *, keep_z=False):
+    """Kernel coordinates and bilinear model over the current terrain plane."""
+    from dataclasses import replace
+    import math
+    m = _modules()
+    if not all(math.isfinite(float(v)) for v in (x, y, z)):
+        raise WriteRefusal("invalid-position", "Position must be finite")
+    kind = m.populate.header_kind(tree)
+    if kind == "land":
+        grid = m.terrain.read_height_grid(tree)
+        # Consult E1 even with Alt: an unverified frame cannot authorize a move.
+        m.terrain.world_to_grid(grid, x, y)
+        units = m.terrain.CELL_WORLD_UNITS
+        x, y = max(0., min(float(x), (grid.width-1)*units)), max(0., min(float(y), (grid.height-1)*units))
+        if not keep_z:
+            current = replace(grid, heights=tuple(float(v)*m.terrain.HEIGHT_SCALE for v in heights.ravel()))
+            gx, gy = m.terrain.world_to_grid(current, x, y)
+            z = m.terrain.sample_height(current, gx, gy)
+    elif kind == "space":
+        pre = m.populate.preflight(tree)
+        extent = m.populate.space_extent(tree, pre.list_root)
+        m.populate._check_space_bounds((x, y, z), extent)
+        if not keep_z:
+            raise WriteRefusal("terrain-unavailable", "Space moves require an explicit z")
+    else:
+        raise WriteRefusal("unsupported-kind", "Unknown map frame")
+    return float(x), float(y), float(z)
+
+
+def stage_object_operations(before, operations):
+    """Re-read each prior stage; never install until all operation gates pass."""
+    m = _modules()
+    for op in operations:
+        tree = m.format.parse(before)
+        kind = m.populate.header_kind(tree)
+        if op.kind in ("move", "rotate", "delete"):
+            m.objects.resolve_objectid(tree, op.objectid)
+            edit = {"move": m.edit.MoveObject, "rotate": m.edit.RotateObject,
+                    "delete": m.edit.DeleteObject}[op.kind]
+            args = {} if op.kind == "delete" else {"to": op.value}
+            before, _ = m.edit.apply_edits(before, [edit(op.objectid, **args)], kind=kind)
+        elif op.kind in ("duplicate", "place"):
+            if op.in_map:
+                from .templates import IN_MAP_DUPLICATE_VERIFIED, IN_MAP_NOTICE
+                if not IN_MAP_DUPLICATE_VERIFIED:
+                    raise WriteRefusal("in-map-duplicate-unverified", IN_MAP_NOTICE)
+            templates = import_kernel_module("ted_templates")
+            if op.index.editor_build != templates.E2_PROVEN_EDITOR_BUILD:
+                raise WriteRefusal("editor-build", "Template index differs from the E2-proven build")
+            parsed, record = templates.parse_record(op.template.record_bytes)
+            templates.validate_template(parsed, record, op.template.type_name, op.template.kind,
+                                        op.index.editor_build, templates.E2_PROVEN_EDITOR_BUILD)
+            plan = m.populate.validate_plan({"schema": m.populate.PLAN_SCHEMA_ID,
+                "placements": [{"type": op.template.type_name, "at": list(op.value[:2]),
+                                "z": op.value[2], "rotate": list(op.value[3:])}]})
+            jobs = m.populate.resolve_plan(plan)
+            staged = m.populate.synthesize(before, jobs, op.index, kind_assert=kind, dry_run=False)
+            if len(staged.placed) != 1 or staged.placed[0].objectid != op.objectid:
+                raise WriteRefusal("object-id-conflict", "Kernel allocation differs from the displayed id")
+            before = staged.staged_bytes
+        else:
+            raise WriteRefusal("unsupported-operation", f"Unknown object operation {op.kind}")
+    return before

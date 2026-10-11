@@ -46,6 +46,12 @@ class MapView(QGraphicsView):
     stroke_started = Signal(float, float)
     stroke_moved = Signal(float, float)
     stroke_finished = Signal()
+    selection_changed = Signal(object)
+    object_drag_started = Signal(float, float)
+    object_drag_moved = Signal(float, float, bool)
+    object_drag_finished = Signal()
+    place_requested = Signal(float, float)
+    rotation_requested = Signal(float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -63,6 +69,9 @@ class MapView(QGraphicsView):
         self._brush = None
         self._drawing = False
         self._cursor_point = None
+        self.object_tool = "Select"
+        self.objects_editable = False
+        self._object_drag = False
         self.markers: list[ObjectMarker] = []
         self.scene().selectionChanged.connect(self._selection_changed)
 
@@ -114,6 +123,38 @@ class MapView(QGraphicsView):
             obj = marker.data(1)
             marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
 
+    def sync_objects(self, model, selected=()):
+        self.scene().blockSignals(True)
+        try:
+            for marker in self.markers:
+                self.scene().removeItem(marker)
+            self.markers = []
+            for row, obj in enumerate(model.objects):
+                marker = ObjectMarker(row, model)
+                self.scene().addItem(marker)
+                marker.setSelected(obj.objectid in selected)
+                self.markers.append(marker)
+        finally:
+            self.scene().blockSignals(False)
+
+    def selected_ids(self):
+        return {marker.data(1).objectid for marker in self.markers if marker.isSelected()}
+
+    def select_objects(self, rows):
+        self.scene().blockSignals(True)
+        self.scene().clearSelection()
+        for row in rows:
+            if 0 <= row < len(self.markers):
+                self.markers[row].setSelected(True)
+        self.scene().blockSignals(False)
+
+    def _nearest_marker(self, position):
+        candidates = [(math.hypot((p := self.mapFromScene(marker.pos())).x()-position.x(),
+                                  p.y()-position.y()), marker)
+                      for marker in self.markers if marker.isVisible()]
+        distance, marker = min(candidates, default=(float("inf"), None), key=lambda pair: pair[0])
+        return marker if distance <= 9 else None
+
     def _set_navigation_bounds(self) -> None:
         # Leave room to centre edge objects and to pan beyond the map when fitted.
         scale = self.transform().m11()
@@ -156,6 +197,7 @@ class MapView(QGraphicsView):
             self.centerOn(marker.pos())
 
     def _selection_changed(self) -> None:
+        self.selection_changed.emit(self.selected_ids())
         for item in self.scene().selectedItems():
             if isinstance(item, ObjectMarker):
                 self.object_selected.emit(item.data(0))
@@ -166,6 +208,10 @@ class MapView(QGraphicsView):
         self._set_navigation_bounds()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
+        if self.objects_editable and self.selected_ids() and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.rotation_requested.emit(5. * event.angleDelta().y() / 120)
+            event.accept()
+            return
         before = self.mapToScene(event.position().toPoint())
         factor = 1.2 ** (event.angleDelta().y() / 120)
         scale = self.transform().m11()
@@ -182,6 +228,9 @@ class MapView(QGraphicsView):
             if self._drawing:
                 self._drawing = False
                 self.stroke_finished.emit()
+            if self._object_drag:
+                self._object_drag = False
+                self.object_drag_finished.emit()
             self._pan_position = event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
@@ -190,6 +239,25 @@ class MapView(QGraphicsView):
             self._drawing = True
             point = self.mapToScene(event.position().toPoint())
             self.stroke_started.emit(point.x(), point.y())
+            event.accept()
+        elif event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
+            point = self.mapToScene(event.position().toPoint())
+            if self.object_tool == "Place" and self.objects_editable:
+                self.place_requested.emit(point.x(), point.y())
+            else:
+                marker = self._nearest_marker(event.position())
+                additive = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                self.scene().blockSignals(True)
+                if not additive and (marker is None or not marker.isSelected()):
+                    self.scene().clearSelection()
+                if marker is not None:
+                    marker.setSelected(True)
+                self.scene().blockSignals(False)
+                self._selection_changed()
+                if marker is not None and self.objects_editable:
+                    self._object_drag = True
+                    self.object_drag_started.emit(point.x(), point.y())
             event.accept()
         else:
             super().mousePressEvent(event)
@@ -209,13 +277,22 @@ class MapView(QGraphicsView):
         if self._drawing and self._pan_position is None:
             self.stroke_moved.emit(point.x(), point.y())
             event.accept()
+        elif self._object_drag and self._pan_position is None:
+            self.object_drag_moved.emit(point.x(), point.y(), bool(event.modifiers() & Qt.KeyboardModifier.AltModifier))
+            event.accept()
         elif self._pan_position is not None:
             event.accept()
         else:
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._drawing:
+        if event.button() == Qt.MouseButton.LeftButton and self._object_drag:
+            point = self.mapToScene(event.position().toPoint())
+            self.object_drag_moved.emit(point.x(), point.y(), bool(event.modifiers() & Qt.KeyboardModifier.AltModifier))
+            self._object_drag = False
+            self.object_drag_finished.emit()
+            event.accept()
+        elif event.button() == Qt.MouseButton.LeftButton and self._drawing:
             point = self.mapToScene(event.position().toPoint())
             self.stroke_moved.emit(point.x(), point.y())
             self._drawing = False

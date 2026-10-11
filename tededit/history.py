@@ -18,6 +18,8 @@ class Stroke:
     label: str
     planes: dict[str, PlaneChange] = field(default_factory=dict)
     flatten_height: float | None = None
+    objects_before: object = None
+    objects_after: object = None
 
 
 class History:
@@ -75,6 +77,12 @@ class History:
                old.columns.start-c.start:old.columns.stop-c.start] = old.before
         self.stroke.planes[name] = PlaneChange(r, c, before)
 
+    def capture_objects(self):
+        if self.stroke is None:
+            raise RuntimeError("begin_stroke must precede changes")
+        if self.stroke.objects_before is None:
+            self.stroke.objects_before = self.document._object_snapshot()
+
     def end_stroke(self):
         if self.stroke is None:
             raise RuntimeError("no stroke is active")
@@ -92,10 +100,14 @@ class History:
                 change.before[r, c].copy(), after[r, c].copy(),
             )
         entry.planes = changes
-        if changes and self.max_entries:
+        object_changed = False
+        if entry.objects_before is not None:
+            entry.objects_after = self.document._object_snapshot()
+            object_changed = entry.objects_before != entry.objects_after
+        if (changes or object_changed) and self.max_entries:
             self._undo.append(entry)
             del self._undo[:-self.max_entries]
-        return bool(changes)
+        return bool(changes or object_changed)
 
     def _restore(self, source, destination, which):
         if self.stroke is not None:
@@ -105,6 +117,9 @@ class History:
         entry = source.pop()
         for name, change in entry.planes.items():
             getattr(self.document, name)[change.rows, change.columns] = getattr(change, which)
+        state = getattr(entry, f"objects_{which}")
+        if state is not None:
+            self.document._restore_objects(state)
         destination.append(entry)
         self.document._notify()
         return True

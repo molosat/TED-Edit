@@ -110,6 +110,7 @@ class LayersDock(QDockWidget):
 
 class ObjectsDock(QDockWidget):
     selected = Signal(int)
+    selection_changed = Signal(object)
 
     def __init__(self, parent=None) -> None:
         super().__init__("Objects", parent)
@@ -118,7 +119,7 @@ class ObjectsDock(QDockWidget):
         self.table.setHorizontalHeaderLabels(["objectid", "Type", "x", "y", "z", "team"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.names = {}
         self.model = None
@@ -163,6 +164,7 @@ class ObjectsDock(QDockWidget):
 
     def _selection_changed(self) -> None:
         rows = self.table.selectionModel().selectedRows()
+        self.selection_changed.emit([row.row() for row in rows])
         if rows:
             self.selected.emit(rows[0].row())
 
@@ -171,10 +173,21 @@ class ObjectsDock(QDockWidget):
         self.table.selectRow(row)
         self.table.blockSignals(False)
 
+    def select_rows(self, rows):
+        from PySide6.QtCore import QItemSelectionModel
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        for row in rows:
+            index = self.table.model().index(row, 0)
+            self.table.selectionModel().select(index, QItemSelectionModel.SelectionFlag.Select
+                                              | QItemSelectionModel.SelectionFlag.Rows)
+            self.table.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.table.blockSignals(False)
+
 
 class ToolsDock(QDockWidget):
     changed = Signal()
-    TOOLS = ("Navigate", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise",
+    TOOLS = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise",
              "Paint texture", "Paint passability")
 
     def __init__(self, parent=None):
@@ -191,7 +204,7 @@ class ToolsDock(QDockWidget):
             self.group.addButton(button)
             self.buttons[tool] = button
             layout.addWidget(button)
-        self.buttons["Navigate"].setChecked(True)
+        self.buttons["Select"].setChecked(True)
         self.group.buttonClicked.connect(self._changed)
         form = QFormLayout()
         self.shape = QComboBox()
@@ -238,6 +251,8 @@ class ToolsDock(QDockWidget):
         return self.group.checkedButton().text()
 
     def set_tool(self, tool):
+        if tool == "Navigate":  # older callers
+            tool = "Select"
         self.buttons[tool].setChecked(True)
         self._changed()
 
@@ -253,9 +268,9 @@ class ToolsDock(QDockWidget):
                 available = available and document.layers is not None and "texture" not in document.errors
             elif tool == "Paint passability":
                 available = available and document.passability is not None
-            button.setEnabled(tool == "Navigate" or available)
+            button.setEnabled(tool == "Select" or available)
         if not self.buttons[self.tool].isEnabled():
-            self.set_tool("Navigate")
+            self.set_tool("Select")
         self.texture.clear()
         if document is not None:
             maximum, palette = layer_index_max(), slot_palette()
@@ -278,3 +293,100 @@ class ToolsDock(QDockWidget):
         self.texture.setEnabled(self.tool == "Paint texture")
         self.passability.setEnabled(self.tool == "Paint passability")
         self.changed.emit()
+
+
+class PropertiesDock(QDockWidget):
+    move_requested = Signal(int, float, float)
+    heading_requested = Signal(int, float)
+
+    def __init__(self, parent=None):
+        super().__init__("Properties", parent)
+        self.setObjectName("propertiesDock")
+        self.objectid = None
+        body = QWidget()
+        form = QFormLayout(body)
+        self.identity, self.type_name, self.z, self.team = QLabel(), QLabel(), QLabel(), QLabel()
+        self.x, self.y, self.heading = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
+        for field in (self.x, self.y, self.heading):
+            field.setDecimals(4)
+            field.setRange(-1e12, 1e12)
+            field.setKeyboardTracking(False)
+        self.heading.setSuffix(" deg")
+        for label, field in (("objectid", self.identity), ("Type", self.type_name), ("x", self.x),
+                             ("y", self.y), ("z", self.z), ("Heading", self.heading), ("Team entry", self.team)):
+            form.addRow(label, field)
+        for field in (self.x, self.y):
+            field.editingFinished.connect(self._move)
+        self.heading.editingFinished.connect(self._rotate)
+        self.setWidget(body)
+        self.configure(None, {}, False)
+
+    def configure(self, obj, names, editable, *, move_enabled=True):
+        self.objectid = obj.objectid if obj else None
+        self.identity.setText(str(obj.objectid) if obj else "Select one object")
+        self.type_name.setText(names.get(obj.type_crc, f"0x{obj.type_crc:08X}") if obj else "")
+        self.z.setText(f"{obj.position[2]:.4f}" if obj else "")
+        self.team.setText(("Yes" if obj.has_team_entry else "No") if obj else "")
+        for field, value in ((self.x, obj.position[0] if obj else 0),
+                             (self.y, obj.position[1] if obj else 0),
+                             (self.heading, obj.rotation[2] if obj else 0)):
+            field.blockSignals(True)
+            field.setValue(value)
+            field.setEnabled(obj is not None and editable and move_enabled)
+            field.blockSignals(False)
+
+    def _move(self):
+        if self.objectid is not None and self.x.isEnabled():
+            self.move_requested.emit(self.objectid, self.x.value(), self.y.value())
+
+    def _rotate(self):
+        if self.objectid is not None and self.heading.isEnabled():
+            self.heading_requested.emit(self.objectid, self.heading.value())
+
+
+class PlacementDock(QDockWidget):
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__("Place type", parent)
+        self.setObjectName("placementDock")
+        self.provider = None
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search available type names…")
+        self.types = QComboBox()
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        for widget in (self.search, self.types, self.notice):
+            layout.addWidget(widget)
+        self.setWidget(body)
+        self.search.textChanged.connect(self.refresh)
+        self.types.currentIndexChanged.connect(lambda *_: self.changed.emit())
+
+    def refresh(self, *_):
+        from ..templates import IN_MAP_NOTICE
+        previous = self.types.currentData()
+        self.types.blockSignals(True)
+        self.types.clear()
+        query = self.search.text().strip().casefold()
+        if self.provider is not None:
+            for choice in self.provider.choices():
+                if query not in choice.name.casefold():
+                    continue
+                self.types.addItem(f"{choice.name} ({choice.source})", choice)
+                item = self.types.model().item(self.types.count()-1)
+                if not self.provider.enabled(choice):
+                    item.setEnabled(False)
+                    item.setToolTip(IN_MAP_NOTICE)
+            enabled = [i for i in range(self.types.count()) if self.types.model().item(i).isEnabled()]
+            selected = next((i for i in enabled if self.types.itemData(i) == previous), enabled[0] if enabled else -1)
+            self.types.setCurrentIndex(selected)
+        self.types.blockSignals(False)
+        self.notice.setText(IN_MAP_NOTICE if self.provider is not None
+                            and any(not self.provider.enabled(choice) for choice in self.provider.choices()) else "")
+        self.changed.emit()
+
+    @property
+    def choice(self):
+        return self.types.currentData()

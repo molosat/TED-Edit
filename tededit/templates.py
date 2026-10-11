@@ -1,0 +1,92 @@
+"""Template sources.
+
+In-map duplication was verified on 2026-10-11 (the design notes): an
+editor-saved Ryloth with a duplicated prop and a placed build pad survived the
+Petroglyph editor round trip and loaded and played in game. Shipped (legacy)
+records stay refused by the kernel template validator.
+"""
+
+from dataclasses import dataclass
+
+from . import kernel
+
+
+IN_MAP_DUPLICATE_VERIFIED = True
+IN_MAP_NOTICE = "In-map duplication is disabled."
+
+
+@dataclass(frozen=True)
+class TemplateChoice:
+    name: str
+    source: str
+    objectid: int | None = None
+
+
+class TemplateProvider:
+    def __init__(self, document, names=None, index=None):
+        self.document = document
+        self.names = dict(names or {})
+        self.index = index
+
+    def load_index(self, path):
+        module = kernel.import_kernel_module("ted_templates")
+        self.index = module.load_index(path, proven_build=module.E2_PROVEN_EDITOR_BUILD)
+        return self.index
+
+    def type_name(self, obj):
+        name = self.names.get(obj.type_crc)
+        if name:
+            return name.upper()
+        if self.index is not None:
+            crc = kernel.import_kernel_module("crc").eaw_crc32
+            for key in self.index.templates:
+                if crc(key) == obj.type_crc:
+                    return key
+        return f"0x{obj.type_crc:08X}"
+
+    def choices(self):
+        choices = []
+        seen = set()
+        if self.document is not None:
+            for obj in getattr(self.document, "objects", ()):
+                name = self.type_name(obj)
+                if name not in seen:
+                    choices.append(TemplateChoice(name, "map", obj.objectid))
+                    seen.add(name)
+        if self.index is not None:
+            choices.extend(TemplateChoice(name, "index") for name in self.index.templates)
+        return sorted(choices, key=lambda choice: (choice.name, choice.source))
+
+    def enabled(self, choice):
+        return choice.source == "index" or IN_MAP_DUPLICATE_VERIFIED
+
+    def from_map(self, objectid):
+        if not IN_MAP_DUPLICATE_VERIFIED:
+            raise kernel.WriteRefusal("in-map-duplicate-unverified", IN_MAP_NOTICE)
+        doc = self.document
+        m = kernel._modules()
+        templates = kernel.import_kernel_module("ted_templates")
+        tree = m.format.parse(doc._object_preview_bytes)
+        pre = m.populate.preflight(tree)
+        row = m.objects.resolve_objectid(tree, objectid)
+        obj = next(obj for obj in doc.objects if obj.objectid == objectid)
+        name = self.type_name(obj)
+        span = pre.object_list.body.children[row].src_span
+        normalized = templates.normalize_record(
+            doc._object_preview_bytes[span.offset:span.offset + span.length])
+        parsed, record = templates.parse_record(normalized)
+        # This is an in-map source, NOT a claim of editor-mint provenance.
+        # The separate TED-Edit flag above gates this adapter. Retain every
+        # kernel shape, CRC, normalization and synthesis check unchanged.
+        build = templates.E2_PROVEN_EDITOR_BUILD
+        templates.validate_template(parsed, record, name, pre.kind, build, build)
+        template = templates.Template(name, pre.kind, normalized, obj.has_team_entry)
+        return templates.TemplateIndex(build, {name: template}), template
+
+    def resolve(self, choice):
+        if choice.source == "map":
+            return self.from_map(choice.objectid)
+        if choice.source != "index" or self.index is None:
+            raise kernel.WriteRefusal("no-template", "Template source is unavailable")
+        module = kernel.import_kernel_module("ted_templates")
+        return self.index, module.get_template(self.index, choice.name)

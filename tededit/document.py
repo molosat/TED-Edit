@@ -26,6 +26,7 @@ class SaveResult:
     lighting_recomputed: bool
     lighting_stale: bool
     backup_path: Path | None = None
+    object_operations: int = 0
 
 
 class MapDocument:
@@ -56,6 +57,10 @@ class MapDocument:
         self.clamps = 0
         self.callbacks = []
         self.history = History(self, max_entries)
+        self.pending_object_ops = []
+        self._object_base_bytes = self._object_preview_bytes = self.original_bytes
+        self._saved_objects = self.objects
+        self.selection = set()
 
     @classmethod
     def open(cls, path, data=None, **kwargs):
@@ -82,7 +87,96 @@ class MapDocument:
 
     @property
     def dirty(self):
-        return bool(self._changes())
+        return bool(self._changes()) or self.objects != self._saved_objects
+
+    @property
+    def objects_editable(self):
+        return self.editable and "objects" not in self.errors
+
+    def _object_snapshot(self):
+        return tuple(self.pending_object_ops), self.objects, self._object_preview_bytes
+
+    def _restore_objects(self, state):
+        operations, self.objects, self._object_preview_bytes = state
+        self.pending_object_ops = list(operations)
+        self.selection.intersection_update(obj.objectid for obj in self.objects)
+
+    def object(self, objectid):
+        matches = [obj for obj in self.objects if obj.objectid == objectid]
+        if len(matches) != 1:
+            raise kernel.WriteRefusal("object-resolution", f"Expected one object with id {objectid}")
+        return matches[0]
+
+    def _apply_objects(self, operations, label):
+        if not self.objects_editable:
+            raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
+        # Validate every member before changing display, history or pending ops.
+        staged = kernel.stage_object_operations(self._object_preview_bytes, operations)
+        objects = kernel.object_roster(staged)
+        if objects == self.objects:
+            return False
+        automatic = self.history.stroke is None
+        if automatic:
+            self.begin_stroke(label)
+        self.history.capture_objects()
+        self.pending_object_ops.extend(operations)
+        self._object_preview_bytes, self.objects = staged, objects
+        self.selection.intersection_update(obj.objectid for obj in objects)
+        if automatic:
+            self.end_stroke()
+        self._notify()
+        return True
+
+    def move_objects(self, positions, *, keep_z=False):
+        operations = []
+        for objectid, (x, y) in positions.items():
+            obj = self.object(objectid)
+            position = kernel.object_position(self.tree, self.heights, x, y, obj.position[2], keep_z=keep_z)
+            operations.append(kernel.ObjectOperation("move", objectid, position))
+        return self._apply_objects(operations, "Move objects")
+
+    def move_object(self, objectid, x, y, *, keep_z=False):
+        return self.move_objects({objectid: (x, y)}, keep_z=keep_z)
+
+    def rotate_objects(self, headings):
+        operations = [kernel.ObjectOperation("rotate", oid, (*self.object(oid).rotation[:2], heading))
+                      for oid, heading in headings.items()]
+        return self._apply_objects(operations, "Rotate objects")
+
+    def rotate_object(self, objectid, heading):
+        return self.rotate_objects({objectid: heading})
+
+    def delete_objects(self, objectids):
+        return self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in dict.fromkeys(objectids)],
+                                   "Delete objects")
+
+    def delete_object(self, objectid):
+        return self.delete_objects([objectid])
+
+    def place_object(self, provider, choice, x, y, *, heading=0., label="Place object", z=None):
+        index, template = provider.resolve(choice)
+        position = kernel.object_position(self.tree, self.heights, x, y, 0. if z is None else z,
+                                          keep_z=z is not None)
+        populate = kernel.import_kernel_module("ted_populate")
+        oid = populate.allocate_ids([obj.objectid for obj in self.objects], 1)[0]
+        operation = kernel.ObjectOperation("duplicate" if label == "Duplicate objects" else "place",
+            oid, (*position, 0., 0., heading), index, template, choice.source == "map")
+        self._apply_objects([operation], label)
+        return oid
+
+    def duplicate_objects(self, provider, objectids):
+        from .templates import TemplateChoice
+        operations = []
+        populate = kernel.import_kernel_module("ted_populate")
+        ids = populate.allocate_ids([obj.objectid for obj in self.objects], len(objectids))
+        for oid, new_id in zip(objectids, ids):
+            obj = self.object(oid)
+            choice = TemplateChoice(provider.type_name(obj), "map", oid)
+            index, template = provider.resolve(choice)
+            operations.append(kernel.ObjectOperation("duplicate", new_id,
+                (*obj.position, *obj.rotation), index, template, True))
+        self._apply_objects(operations, "Duplicate objects")
+        return ids
 
     @property
     def editable(self):
@@ -152,7 +246,7 @@ class MapDocument:
     def save(self, path=None, *, backup=True, recompute_lighting=False) -> SaveResult:
         target = self.path if path is None else Path(path)
         counts = self._changes()
-        if not counts:
+        if not self.dirty:
             return SaveResult(target, False, (), {}, self.clamps, False, self.lighting_stale)
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before saving")
@@ -160,10 +254,20 @@ class MapDocument:
             if target.resolve() == self.path.resolve() and target.exists():
                 if target.read_bytes() != self.original_bytes:
                     raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
-            staged = kernel.stage_document(
-                self.original_bytes, {name: getattr(self, name) for name in counts},
+            # Keep a terrain-only checkpoint so undo can restore deleted
+            # records even after save, by replaying kernel operations from
+            # their before-image. No record is reconstructed by TED-Edit.
+            source = self._object_base_bytes if self.pending_object_ops or self.objects != self._saved_objects else self.original_bytes
+            base = kernel.open_document(self.path, source)
+            baseline = {"heights": base.heights, "layers": base.model.layers,
+                        "passability": base.model.passability}
+            planes = {name: getattr(self, name) for name, values in baseline.items()
+                      if values is not None and not np.array_equal(getattr(self, name), values)}
+            terrain_stage = kernel.stage_document(
+                source, planes,
                 recompute_lighting=recompute_lighting,
             )
+            staged = kernel.stage_object_operations(terrain_stage, self.pending_object_ops)
             # All reads needed to adopt the saved state precede installation.
             opened = kernel.open_document(target, staged)
             backup_path = kernel.install_document(target, staged, backup=backup)
@@ -173,9 +277,13 @@ class MapDocument:
             raise SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc)) from exc
         result = SaveResult(target, True, tuple(counts), counts, self.clamps,
                             recompute_lighting, self.lighting_stale and not recompute_lighting,
-                            backup_path)
+                            backup_path, len(self.pending_object_ops))
         self.path, self.original_bytes, self.tree = target, staged, opened.tree
         self.light = self._readonly(opened.model.light)
+        self._object_base_bytes = terrain_stage
+        self._object_preview_bytes = staged
+        self.objects = opened.model.objects
+        self._saved_objects = self.objects
         self._saved = self._snapshots()
         if recompute_lighting:
             self._lit_heights = self.heights.copy()

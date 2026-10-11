@@ -13,10 +13,11 @@ from ..document import MapDocument, SaveRefused
 from ..gamedata import find_game_roots
 from ..kernel import error_message
 from ..model import MapModel
+from ..templates import TemplateProvider, IN_MAP_NOTICE
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
 from .background import Task, index_install, load_slot_images
-from .docks import LayersDock, ObjectsDock, ToolsDock
+from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
 from .map_view import MapView
 
 
@@ -52,6 +53,8 @@ class MainWindow(QMainWindow):
         self._stroke_distance = 0.0
         self._height_stale = False
         self.type_names = {}
+        self.template_provider = TemplateProvider(None)
+        self._object_drag_origin = self._object_drag_positions = None
         self.game_data = self._game_root = None
         self._game_generation = self._map_generation = 0
         self._tasks = {}
@@ -71,21 +74,34 @@ class MainWindow(QMainWindow):
         self.layers_dock = LayersDock(self)
         self.objects_dock = ObjectsDock(self)
         self.tools_dock = ToolsDock(self)
+        self.properties_dock = PropertiesDock(self)
+        self.placement_dock = PlacementDock(self)
         for area, dock in ((Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock),
                            (Qt.DockWidgetArea.LeftDockWidgetArea, self.tools_dock),
-                           (Qt.DockWidgetArea.RightDockWidgetArea, self.objects_dock)):
+                           (Qt.DockWidgetArea.RightDockWidgetArea, self.objects_dock),
+                           (Qt.DockWidgetArea.RightDockWidgetArea, self.properties_dock),
+                           (Qt.DockWidgetArea.LeftDockWidgetArea, self.placement_dock)):
             self.addDockWidget(area, dock)
         self.layers_dock.changed.connect(self.update_layers)
         self.tools_dock.changed.connect(self._tool_changed)
-        self.objects_dock.selected.connect(self.view.select_object)
-        self.view.object_selected.connect(self.objects_dock.select_row)
+        self.objects_dock.selection_changed.connect(self._dock_selection)
+        self.view.selection_changed.connect(self._set_selection)
         self.view.cursor_moved.connect(self.update_readout)
         self.view.stroke_started.connect(self._begin_stroke)
         self.view.stroke_moved.connect(self._move_stroke)
         self.view.stroke_finished.connect(self._end_stroke)
+        self.view.object_drag_started.connect(self._begin_object_drag)
+        self.view.object_drag_moved.connect(self._move_object_drag)
+        self.view.object_drag_finished.connect(self._end_stroke)
+        self.view.place_requested.connect(self._place_object)
+        self.view.rotation_requested.connect(self.rotate_selected)
+        self.properties_dock.move_requested.connect(self._property_move)
+        self.properties_dock.heading_requested.connect(self._property_rotate)
+        self.placement_dock.changed.connect(self._update_object_actions)
         self.progress = QLabel()
         self.statusBar().addPermanentWidget(self.progress)
         self._make_menus()
+        self._load_template_setting()
         self.statusBar().showMessage("Open a .ted map")
         self._update_actions()
         self._find_game()
@@ -115,12 +131,16 @@ class MainWindow(QMainWindow):
         edit_menu = self.menuBar().addMenu("&Edit")
         self.undo_action = self._action(edit_menu, "Undo", self.undo, "Ctrl+Z")
         self.redo_action = self._action(edit_menu, "Redo", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
+        self.delete_action = self._action(edit_menu, "Delete objects", self.delete_selected, "Delete")
+        self.duplicate_action = self._action(edit_menu, "Duplicate objects", self.duplicate_selected, "Ctrl+D")
+        self.rotate_action = self._action(edit_menu, "Rotate heading +15°", lambda: self.rotate_selected(15.), "R")
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
-        for dock in (self.layers_dock, self.objects_dock, self.tools_dock):
+        for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock):
             view_menu.addAction(dock.toggleViewAction())
         settings_menu = self.menuBar().addMenu("&Settings")
         self._action(settings_menu, "Game folder…", self.choose_game_folder)
+        self._action(settings_menu, "Template index…", self.choose_template_index)
         for text, key, factor in (("Smaller brush", "[", 1 / 1.25), ("Larger brush", "]", 1.25)):
             action = QAction(text, self)
             action.setShortcut(key)
@@ -162,6 +182,8 @@ class MainWindow(QMainWindow):
         self._height_stale = document.lighting_stale
         self.tools_dock.recompute_lighting.setChecked(document.lighting_stale)
         self.tools_dock.configure(document, kernel.known_passability_codes())
+        self.template_provider.document = document
+        self._refresh_templates()
         if not document.editable and document.heights is not None:
             self.layers_dock.notice.setText("This is not a land map; editing is read-only.")
         self._update_actions()
@@ -171,6 +193,8 @@ class MainWindow(QMainWindow):
         self._detach_document()
         self._show_snapshot(model)
         self.tools_dock.configure(None, {})
+        self.template_provider.document = None
+        self._refresh_templates()
         self._update_actions()
 
     def _show_snapshot(self, model):
@@ -261,7 +285,14 @@ class MainWindow(QMainWindow):
     def _document_changed(self, document):
         if document is not self.document:
             return
+        previous_objects = self.model.objects
         self.model = document.to_model()
+        if previous_objects != self.model.objects:
+            self.view.sync_objects(self.model, document.selection)
+            self.view.set_type_names(self.type_names)
+            self.objects_dock.configure(self.model)
+            self._set_selection(document.selection)
+            self._refresh_templates()
         window, plane = self._pending_window or (None, None)
         if plane in (None, "layers"):
             self.layers_dock.configure(self.model)
@@ -275,7 +306,9 @@ class MainWindow(QMainWindow):
 
     def _tool_changed(self):
         self.view.set_brush(self.tools_dock.brush() if self.document is not None
-                            and self.document.editable and self.tools_dock.tool != "Navigate" else None)
+                            and self.document.editable and self.tools_dock.tool not in ("Select", "Place") else None)
+        self.view.object_tool = self.tools_dock.tool
+        self._update_object_actions()
 
     def _begin_stroke(self, gx, gy):
         if self.document is None or not self.document.editable:
@@ -331,6 +364,8 @@ class MainWindow(QMainWindow):
             self.document.end_stroke()
         self._stroke_settings = None
         self.view._drawing = False
+        self.view._object_drag = False
+        self._object_drag_origin = self._object_drag_positions = None
         if hasattr(self, "undo_action"):
             self._update_actions()
 
@@ -356,6 +391,136 @@ class MainWindow(QMainWindow):
                 (self.redo_action, doc is not None and doc.can_redo, doc.history.redo_label if doc else None, "Redo")):
             action.setEnabled(available)
             action.setText(f"{verb} {label}" if label else verb)
+        self._update_object_actions()
+
+    def _set_selection(self, ids):
+        if self.model is None:
+            return
+        ids = set(ids) & {obj.objectid for obj in self.model.objects}
+        if self.document is not None:
+            self.document.selection = ids
+        rows = [i for i, obj in enumerate(self.model.objects) if obj.objectid in ids]
+        self.view.select_objects(rows)
+        self.objects_dock.select_rows(rows)
+        self._update_object_actions()
+
+    def _dock_selection(self, rows):
+        if self.model is not None:
+            self._set_selection({self.model.objects[row].objectid for row in rows})
+            if len(rows) == 1:
+                self.view.centerOn(self.view.markers[rows[0]].pos())
+
+    def _update_object_actions(self, *_):
+        if not hasattr(self, "delete_action"):
+            return
+        from .. import templates
+        doc = self.document
+        editable = doc is not None and getattr(doc, "objects_editable", False)
+        writes = deletes = False
+        if editable:
+            try:
+                writes, deletes = kernel.object_capabilities()
+            except Exception:
+                editable = False
+        ids = self.view.selected_ids()
+        active = doc is not None and doc.history.stroke is not None
+        selected = editable and bool(ids) and not active
+        self.delete_action.setEnabled(selected and deletes)
+        self.rotate_action.setEnabled(selected and writes)
+        self.duplicate_action.setEnabled(selected and templates.IN_MAP_DUPLICATE_VERIFIED)
+        self.duplicate_action.setToolTip("Duplicate selected objects" if templates.IN_MAP_DUPLICATE_VERIFIED else IN_MAP_NOTICE)
+        choice = self.placement_dock.choice
+        can_place = editable and choice is not None and self.template_provider.enabled(choice) and not active
+        self.tools_dock.buttons["Place"].setEnabled(can_place)
+        self.tools_dock.buttons["Place"].setToolTip("Click to place the selected type" if can_place else IN_MAP_NOTICE)
+        self.view.objects_editable = bool(editable and writes)
+        if self.tools_dock.tool == "Place":
+            self.view.objects_editable = bool(can_place)
+        obj = next((obj for obj in self.model.objects if obj.objectid in ids), None) if self.model and len(ids) == 1 else None
+        self.properties_dock.configure(obj, self.type_names, bool(editable and not active), move_enabled=writes)
+        self.placement_dock.search.setEnabled(editable)
+        self.placement_dock.types.setEnabled(editable)
+
+    def _object_command(self, command):
+        try:
+            return command()
+        except Exception as exc:
+            self.statusBar().showMessage(f"Object edit refused: {error_message(exc)}")
+            self._update_object_actions()
+            return None
+
+    def _begin_object_drag(self, gx, gy):
+        if self.document is None or not self.document.objects_editable:
+            return
+        self._object_drag_origin = np.array(grid_to_world(gx, gy))
+        self._object_drag_positions = {oid: self.document.object(oid).position[:2]
+                                       for oid in self.document.selection}
+
+    def _move_object_drag(self, gx, gy, keep_z):
+        if self._object_drag_origin is None:
+            return
+        delta = np.array(grid_to_world(gx, gy)) - self._object_drag_origin
+        if not np.any(delta):
+            return
+        if self.document.history.stroke is None:
+            self.document.begin_stroke("Move objects")
+            self._update_actions()
+        positions = {oid: tuple(np.asarray(position)+delta) for oid, position in self._object_drag_positions.items()}
+        self._object_command(lambda: self.document.move_objects(positions, keep_z=keep_z))
+
+    def delete_selected(self, *_):
+        if self.document is not None and self.delete_action.isEnabled():
+            self._object_command(lambda: self.document.delete_objects(sorted(self.document.selection)))
+
+    def rotate_selected(self, delta=15.):
+        if self.document is not None and self.rotate_action.isEnabled():
+            headings = {oid: self.document.object(oid).rotation[2]+delta for oid in self.document.selection}
+            self._object_command(lambda: self.document.rotate_objects(headings))
+
+    def duplicate_selected(self, *_):
+        if self.document is not None and self.duplicate_action.isEnabled():
+            ids = self._object_command(lambda: self.document.duplicate_objects(self.template_provider,
+                                                                             sorted(self.document.selection)))
+            if ids:
+                self._set_selection(ids)
+
+    def _property_move(self, oid, x, y):
+        self._object_command(lambda: self.document.move_object(oid, x, y))
+
+    def _property_rotate(self, oid, heading):
+        self._object_command(lambda: self.document.rotate_object(oid, heading))
+
+    def _place_object(self, gx, gy):
+        choice = self.placement_dock.choice
+        if self.document is not None and choice is not None and self.tools_dock.buttons["Place"].isEnabled():
+            x, y = grid_to_world(gx, gy)
+            oid = self._object_command(lambda: self.document.place_object(self.template_provider, choice, x, y))
+            if oid is not None:
+                self._set_selection({oid})
+
+    def _refresh_templates(self):
+        self.placement_dock.provider = self.template_provider
+        self.placement_dock.refresh()
+
+    def choose_template_index(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Template index", "", "Template indexes (*.json)")
+        if path:
+            self.load_template_index(path)
+
+    def _load_template_setting(self):
+        path = self.settings.value("templateIndex", "")
+        if path:
+            self.load_template_index(path)
+
+    def load_template_index(self, path):
+        try:
+            self.template_provider.load_index(path)
+        except Exception as exc:
+            self.statusBar().showMessage(f"Template index refused: {error_message(exc)}")
+            return False
+        self.settings.setValue("templateIndex", str(path))
+        self.set_type_names(self.type_names)
+        return True
 
     def save_map(self, _checked=False, *, path=None):
         self._end_stroke()
@@ -373,7 +538,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"{'Saved' if result.written else 'Unchanged'} {result.path.name} | "
             f"planes: {', '.join(result.changed_planes) or 'none'} | cells: {cells} | "
-            f"clamps: {result.clamps} | lighting: {lighting} | backup: {result.backup_path or 'none'}")
+            f"clamps: {result.clamps} | objects: {result.object_operations} | lighting: {lighting} | backup: {result.backup_path or 'none'}")
         self._remember(result.path)
         self._update_actions()
         return True
@@ -466,9 +631,16 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Loaded {len(images)} terrain textures; {len(failures)} palette fallbacks")
 
     def set_type_names(self, names):
-        self.type_names = dict(names)
-        self.objects_dock.set_type_names(names)
-        self.view.set_type_names(names)
+        resolved = {}
+        if self.template_provider.index is not None:
+            crc = kernel.import_kernel_module("crc").eaw_crc32
+            resolved.update({crc(name): name for name in self.template_provider.index.templates})
+        resolved.update(names)
+        self.type_names = resolved
+        self.objects_dock.set_type_names(resolved)
+        self.view.set_type_names(resolved)
+        self.template_provider.names = dict(resolved)
+        self._refresh_templates()
 
     def _tab_changed(self, index):
         if index != 1:
