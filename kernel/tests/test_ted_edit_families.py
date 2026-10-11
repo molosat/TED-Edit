@@ -1174,10 +1174,10 @@ def test_pass30_semantic_readback_is_independent(op, key, enabled, monkeypatch):
         edit.verify_readback(before, after, plans, script)
 
 
-def test_pass30_new_gates_default_false():
-    assert edit.ZONE_CELL_WRITES_VERIFIED is False
-    assert edit.ZONE_CONNECTION_WRITES_VERIFIED is False
-    assert edit.ZONE_CENTRE_WRITES_VERIFIED is False
+def test_pass30_gates_open_after_zone_geometry_wave():
+    assert edit.ZONE_CELL_WRITES_VERIFIED is True
+    assert edit.ZONE_CONNECTION_WRITES_VERIFIED is True
+    assert edit.ZONE_CENTRE_WRITES_VERIFIED is True
 
 
 def test_pass30_shared_input_and_erase_absent_cells(enabled):

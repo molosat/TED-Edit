@@ -86,18 +86,24 @@ HINT_ZONE_LEGACY_IDS_VERIFIED = True
 # identical, no dangling connection), and shipped Naboo (4-byte ids) with the
 # same edits listed and played in game (TEDEDIT N ZONES).
 ZONE_MEMBERSHIP_WRITES_VERIFIED = True
-# TED-Edit pass30: paint/erase behaviour is decompiled; a hand-written probe
-# survived an editor round trip. Kernel-written changes still need an editor
-# round trip and an in-game load before enabling this gate.
-ZONE_CELL_WRITES_VERIFIED = False
-# TED-Edit pass30: connect/disconnect behaviour is decompiled; a hand-written
-# probe survived an editor round trip. Kernel-written changes still need an
-# editor round trip and an in-game load before enabling this gate.
-ZONE_CONNECTION_WRITES_VERIFIED = False
-# TED-Edit pass30: centre behaviour is decompiled; a hand-written probe survived
-# an editor round trip. Kernel-written changes still need an editor round trip
-# and an in-game load before enabling this gate.
-ZONE_CENTRE_WRITES_VERIFIED = False
+# Zone geometry wave 2026-10-11 (behaviour from TED-Edit pass 30): kernel-written
+# EraseZoneCells/PaintZoneCells (60 cells re-zoned), SetZoneCentre, Connect and
+# DisconnectZones survived a Petroglyph editor round trip with only baseline
+# noise (all zones semantically identical), and shipped Naboo with the same
+# edits listed and played in game (TEDEDIT O GEOMETRY).
+ZONE_CELL_WRITES_VERIFIED = True
+# Zone geometry wave 2026-10-11 (behaviour from TED-Edit pass 30): kernel-written
+# EraseZoneCells/PaintZoneCells (60 cells re-zoned), SetZoneCentre, Connect and
+# DisconnectZones survived a Petroglyph editor round trip with only baseline
+# noise (all zones semantically identical), and shipped Naboo with the same
+# edits listed and played in game (TEDEDIT O GEOMETRY).
+ZONE_CONNECTION_WRITES_VERIFIED = True
+# Zone geometry wave 2026-10-11 (behaviour from TED-Edit pass 30): kernel-written
+# EraseZoneCells/PaintZoneCells (60 cells re-zoned), SetZoneCentre, Connect and
+# DisconnectZones survived a Petroglyph editor round trip with only baseline
+# noise (all zones semantically identical), and shipped Naboo with the same
+# edits listed and played in game (TEDEDIT O GEOMETRY).
+ZONE_CENTRE_WRITES_VERIFIED = True
 
 
 class TedEditError(Exception):
