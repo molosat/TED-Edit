@@ -8,19 +8,21 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
-from PySide6.QtWidgets import QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
+from PySide6.QtWidgets import QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
 from .. import brushes, kernel
 from ..document import MapDocument, SaveRefused
 from ..gamedata import find_game_roots
 from ..kernel import error_message
 from ..model import MapModel
+from ..preview import export_preview, preview_path, render_preview
 from ..templates import TemplateProvider, IN_MAP_NOTICE
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
 from .background import Task, index_install, load_slot_images
 from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
 from .map_view import MapView
+from .preview_dialog import PreviewDialog
 
 
 def create_terrain_view(parent):
@@ -123,6 +125,7 @@ class MainWindow(QMainWindow):
         self._refresh_recent()
         self.save_action = self._action(file_menu, "&Save", self.save_map, "Ctrl+S")
         self.save_as_action = self._action(file_menu, "Save &As…", self.save_as, "Ctrl+Shift+S")
+        self.export_preview_action = self._action(file_menu, "Export lobby preview…", self.export_lobby_preview)
         self.lighting_action = QAction("Recompute lighting on save", self)
         self.lighting_action.setCheckable(True)
         file_menu.addAction(self.lighting_action)
@@ -142,6 +145,7 @@ class MainWindow(QMainWindow):
             view_menu.addAction(dock.toggleViewAction())
         settings_menu = self.menuBar().addMenu("&Settings")
         self._action(settings_menu, "Game folder…", self.choose_game_folder)
+        self.mod_folder_action = self._action(settings_menu, "Mod folder…", self.choose_mod_folder)
         self._action(settings_menu, "Template index…", self.choose_template_index)
         help_menu = self.menuBar().addMenu("&Help")
         self.about_action = self._action(help_menu, "&About", self.show_about)
@@ -410,6 +414,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{path.name}{' *' if dirty else ''} — TED-Edit" if path else "TED-Edit")
         self.save_action.setEnabled(doc is not None and doc.editable)
         self.save_as_action.setEnabled(doc is not None and doc.editable)
+        self.export_preview_action.setEnabled(self.model is not None and self.model.heights is not None)
         for action, available, label, verb in (
                 (self.undo_action, doc is not None and doc.can_undo, doc.history.undo_label if doc else None, "Undo"),
                 (self.redo_action, doc is not None and doc.can_redo, doc.history.redo_label if doc else None, "Redo")):
@@ -605,6 +610,34 @@ class MainWindow(QMainWindow):
         path = QFileDialog.getExistingDirectory(self, "Choose game folder (contains Data)", str(self._game_root or ""))
         if path:
             self.set_game_folder(path)
+
+    def choose_mod_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "Choose mod folder",
+                                                str(self.settings.value("modFolder", "")))
+        if path:
+            self.settings.setValue("modFolder", path)
+        return path
+
+    def export_lobby_preview(self):
+        self._end_stroke()
+        if self.model is None or self.model.heights is None:
+            return False
+        folder = self.choose_mod_folder()
+        if not folder:
+            return False
+        try:
+            source = self.document if self.document is not None else self.model
+            path = preview_path(source, folder)
+            image = render_preview(source, self.game_data)
+            dialog = PreviewDialog(image, path, self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            written = export_preview(source, path=path, rgba=image, overwrite=dialog.overwrite)
+        except Exception as exc:
+            QMessageBox.critical(self, "Lobby preview export failed", error_message(exc))
+            return False
+        self.statusBar().showMessage(f"Lobby preview written: {written}")
+        return True
 
     def _start_task(self, key, operation):
         task = Task(key, operation)

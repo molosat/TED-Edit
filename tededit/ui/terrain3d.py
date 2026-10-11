@@ -449,10 +449,13 @@ class Terrain3DView(QOpenGLWidget):
         GL.glViewport(0, 0, round(self.width() * ratio), round(self.height() * ratio))
         GL.glClearColor(0.09, 0.11, 0.14, 1.0)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+        if not self._program and self._context_destroyed_callback is None:
+            self._connect_context_cleanup(self.context())
+        self._draw_gl(self._mvp())
+
+    def _draw_gl(self, mvp, *, preview=False) -> None:
+        """Shared terrain draw for the widget and orthographic offscreen export."""
         if not self._program:
-            # A closed widget can be shown again with its existing Qt context.
-            if self._context_destroyed_callback is None:
-                self._connect_context_cleanup(self.context())
             self._program = self._compile(_VERTEX, _FRAGMENT)
             self._marker_program = self._compile(_MARKER_VERTEX, _MARKER_FRAGMENT)
         if self._mesh_dirty:
@@ -466,7 +469,6 @@ class Terrain3DView(QOpenGLWidget):
         GL.glEnable(GL.GL_DEPTH_TEST)
         GL.glDisable(GL.GL_CULL_FACE)
         GL.glDisable(GL.GL_BLEND)
-        mvp = self._mvp()
         GL.glUseProgram(self._program)
         uniform = lambda name: GL.glGetUniformLocation(self._program, name)
         GL.glUniformMatrix4fv(uniform("mvp"), 1, False, mvp)
@@ -478,14 +480,14 @@ class Terrain3DView(QOpenGLWidget):
             GL.glUniform1i(uniform(name), unit)
         GL.glUniform1f(uniform("repeat_cells"), TEXTURE_REPEAT_CELLS)
         GL.glUniform1f(uniform("overlay_opacity"), self._overlay_opacity)
-        GL.glUniform1i(uniform("has_overlay"), self._overlay is not None)
-        GL.glUniform1i(uniform("has_light"), self._mesh.has_light and self._show_light)
+        GL.glUniform1i(uniform("has_overlay"), not preview and self._overlay is not None)
+        GL.glUniform1i(uniform("has_light"), self._mesh.has_light and (preview or self._show_light))
         GL.glUniform1i(uniform("flat_plane"), self._mesh.flat)
         h, w = self._model.heights.shape if self._model.heights is not None else (2, 2)
         GL.glUniform2f(uniform("grid_extent"), w - 1, h - 1)
         GL.glBindVertexArray(self._vao)
         GL.glDrawElements(GL.GL_TRIANGLES, self._mesh.indices.size, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
-        if self._show_objects and len(self._markers):
+        if not preview and self._show_objects and len(self._markers):
             GL.glUseProgram(self._marker_program)
             GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, mvp)
             GL.glBindVertexArray(self._marker_vao)
@@ -543,3 +545,97 @@ class Terrain3DView(QOpenGLWidget):
             event.accept()
         else:
             super().keyPressEvent(event)
+
+
+class _OffscreenTerrain:
+    """Reuse the widget's GL resource/upload/draw routines without a QWidget."""
+
+    _compile = staticmethod(Terrain3DView._compile)
+    _attributes = staticmethod(Terrain3DView._attributes)
+    _delete_mesh = Terrain3DView._delete_mesh
+    _release_resources = Terrain3DView._release_resources
+    _upload_mesh = Terrain3DView._upload_mesh
+    _upload_textures = Terrain3DView._upload_textures
+    _upload_overlay = Terrain3DView._upload_overlay
+    _draw_gl = Terrain3DView._draw_gl
+
+    def __init__(self, model, images):
+        self._model = model
+        self._mesh = build_mesh(model)
+        self._textures = texture_array(images, slots=self._mesh.slot_remap)
+        self._markers = np.empty((0, 6), dtype=np.float32)
+        self._overlay = None
+        self._overlay_opacity = 0.0
+        self._show_objects = False
+        self._show_light = True
+        self._program = self._marker_program = 0
+        self._vao = self._vbo = self._ebo = 0
+        self._marker_vao = self._marker_vbo = 0
+        self._terrain_tex = self._corners_tex = self._overlay_tex = 0
+        self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
+
+
+def render_gl_preview(model, images, size=512):
+    """Return a +y-up terrain-only FBO image, or None without desktop GL 3.3.
+
+    Must run on the GUI thread if a Qt application exists. The temporary context
+    owns all resources; an existing widget context and its state are untouched.
+    """
+    from PySide6.QtGui import QGuiApplication, QOpenGLContext
+    from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
+
+    if QGuiApplication.instance() is None:
+        return None
+    fmt = QSurfaceFormat()
+    fmt.setVersion(3, 3)
+    fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+    fmt.setDepthBufferSize(24)
+    context = QOpenGLContext()
+    context.setFormat(fmt)
+    if not context.create() or context.isOpenGLES():
+        return None
+    actual = context.format()
+    if (actual.majorVersion(), actual.minorVersion()) < (3, 3):
+        return None
+    surface = QOffscreenSurface()
+    surface.setFormat(actual)
+    surface.create()
+    previous = QOpenGLContext.currentContext()
+    previous_surface = previous.surface() if previous is not None else None
+    if not surface.isValid() or not context.makeCurrent(surface):
+        surface.destroy()
+        return None
+    renderer = fbo = None
+    try:
+        renderer = _OffscreenTerrain(model, images)
+        fbo_format = QOpenGLFramebufferObjectFormat()
+        fbo_format.setAttachment(QOpenGLFramebufferObject.Attachment.CombinedDepthStencil)
+        fbo = QOpenGLFramebufferObject(size, size, fbo_format)
+        if not fbo.isValid() or not fbo.bind():
+            raise RuntimeError("Cannot create the lobby preview framebuffer")
+        lo, hi = renderer._mesh.bounds
+        span = np.maximum(hi - lo, 1.0)
+        # Direct orthographic projection: x right, y up, nearer high z wins.
+        matrix = np.eye(4, dtype=np.float32)
+        matrix[0, 0], matrix[1, 1] = 2 / span[0], 2 / span[1]
+        matrix[0, 3], matrix[1, 3] = -(hi[:2] + lo[:2]) / span[:2]
+        matrix[2, 2] = -2 / (span[2] + 2)
+        matrix[2, 3] = (hi[2] + lo[2]) / (span[2] + 2)
+        GL.glViewport(0, 0, size, size)
+        GL.glClearColor(0.09, 0.11, 0.14, 1.0)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+        renderer._draw_gl(np.ascontiguousarray(matrix.T), preview=True)
+        GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+        pixels = GL.glReadPixels(0, 0, size, size, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE)
+        return np.frombuffer(pixels, dtype=np.uint8).reshape(size, size, 4)[::-1].copy()
+    finally:
+        if renderer is not None:
+            renderer._release_resources()
+        if fbo is not None:
+            fbo.release()
+            # Delete the framebuffer while its owning context is still current.
+            del fbo
+        context.doneCurrent()
+        if previous is not None and previous_surface is not None:
+            previous.makeCurrent(previous_surface)
+        surface.destroy()

@@ -343,3 +343,23 @@ def test_camera_frames_whole_map_in_portrait_and_landscape(cpu_view):
         clip = (view._mvp().T @ corners.T).T
         ndc = clip[:, :3] / clip[:, 3:4]
         assert np.all(np.abs(ndc) < 1)
+
+
+def test_gl_lobby_preview_orientation_bounds_and_no_objects(cpu_view):
+    from dataclasses import replace
+    from tededit.ui.terrain3d import render_gl_preview
+    _, app = cpu_view
+    slots = np.zeros((8, 8), np.uint8)
+    slots[4:] = 40
+    snapshot = model(np.zeros((8, 8), np.float32), slots, np.full((8, 8), 255, np.uint8))
+    textures = {0: np.array([[[0, 0, 255, 255]]], np.uint8),
+                40: np.array([[[255, 0, 0, 255]]], np.uint8)}
+    before = render_gl_preview(snapshot, textures, 64)
+    if before is None:
+        pytest.skip("No desktop OpenGL 3.3 context for offscreen lobby preview")
+    assert before.shape == (64, 64, 4) and before.dtype == np.uint8
+    assert np.all(before[0, :, 0] > 250) and np.all(before[-1, :, 2] > 250)
+    with_object = replace(snapshot, objects=(ObjectInfo(1, 1, (100000, -100000, 0),
+                                                       (0, 0, 90), True),))
+    after = render_gl_preview(with_object, textures, 64)
+    np.testing.assert_array_equal(before, after)

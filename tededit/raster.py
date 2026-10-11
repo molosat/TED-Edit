@@ -28,8 +28,8 @@ def hillshade(heights: ArrayLike, cell: float = 20.0,
     dy = np.gradient(z, cell, axis=0) if z.shape[0] > 1 else np.zeros_like(z)
     dx = np.gradient(z, cell, axis=1) if z.shape[1] > 1 else np.zeros_like(z)
     az, alt = np.radians([azimuth, altitude])
-    # North is the top of the raster; increasing iy follows the stored rows.
-    shade = (-dx * np.sin(az) * np.cos(alt) + dy * np.cos(az) * np.cos(alt)
+    # Azimuth is clockwise from world +y; stored rows increase in world +y.
+    shade = (-dx * np.sin(az) * np.cos(alt) - dy * np.cos(az) * np.cos(alt)
              + np.sin(alt)) / np.sqrt(1 + dx * dx + dy * dy)
     return np.clip(shade, 0, 1).astype(np.float32)
 

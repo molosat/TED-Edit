@@ -95,7 +95,7 @@ def test_viewer_layers_readout_and_selection(app):
         check.setChecked(True)
         assert window.layers_dock.state(key) == (True, 0.45)
     window.layers_dock.elevation.setChecked(True)
-    position = window.view.mapFromScene(QPointF(2, 3))
+    position = window.view.mapFromScene(window.view.grid_to_scene(2, 3))
     event = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(position), QPointF(position),
                         Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
     QApplication.sendEvent(window.view.viewport(), event)
@@ -110,7 +110,7 @@ def test_viewer_layers_readout_and_selection(app):
     assert window.objects_dock.table.item(0, 1).text() == "0x0000ABCD"
     assert window.objects_dock.table.item(0, 5).text() == "Yes"
     center = window.view.mapToScene(window.view.viewport().rect().center())
-    assert abs(center.x() - 2) < 0.2 and abs(center.y() - 3) < 0.2
+    assert abs(center.x() - 2) < 0.2 and abs(center.y() + 3) < 0.2
     window.view.markers[1].setSelected(True)
     window.view.markers[0].setSelected(False)
     assert window.objects_dock.table.currentRow() == 1
@@ -247,3 +247,20 @@ def test_3d_context_failure_is_a_message(app, monkeypatch):
     assert "simulated OpenGL 3.3 failure" in window.tabs.widget(1).text()
     assert window.view._raster.pixmap().width() == 16
     window.close()
+
+
+def test_object_heading_ticks_follow_world_directions(app):
+    from dataclasses import replace
+    from tededit.ui.map_view import MapView
+    model = synthetic_model()
+    view = MapView()
+    for heading, expected in ((0, (11, 0)), (90, (0, -11)),
+                              (180, (-11, 0)), (270, (0, 11))):
+        obj = replace(model.objects[0], rotation=(0, 0, heading))
+        view.show_model(replace(model, objects=(obj,)))
+        marker = view.markers[0]
+        assert marker.pos() == QPointF(2, -3)
+        path = marker.path()
+        tip = path.elementAt(path.elementCount() - 1)
+        assert (tip.x, tip.y) == pytest.approx(expected)
+    view.close()

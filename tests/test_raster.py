@@ -25,6 +25,13 @@ def test_flat_hillshade_is_uniform(shape):
     np.testing.assert_allclose(shade, np.sin(np.radians(45)))
 
 
+def test_hillshade_azimuth_uses_world_positive_y():
+    north_rising = np.tile(np.arange(5, dtype=np.float32)[:, None] * 20, (1, 5))
+    # A north-facing light illuminates the south-rising face and darkens this face.
+    assert raster.hillshade(north_rising, azimuth=0).mean() < 0.01
+    assert raster.hillshade(north_rising, azimuth=180).mean() > 0.99
+
+
 def test_palette_has_sixty_four_distinct_colours():
     palette = raster.slot_palette()
     assert palette.shape == (64, 4)

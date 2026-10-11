@@ -34,7 +34,7 @@ def show_objects(window, app, object_map):
 
 
 def click(window, gx, gy, modifiers=Qt.KeyboardModifier.NoModifier):
-    point = window.view.mapFromScene(QPointF(gx, gy))
+    point = window.view.mapFromScene(window.view.grid_to_scene(gx, gy))
     QTest.mouseClick(window.view.viewport(), Qt.MouseButton.LeftButton, modifiers, point)
 
 
@@ -77,8 +77,8 @@ def test_nearest_marker_pixel_tolerance_and_hover(window, app, object_map):
 @pytest.mark.parametrize("keep_z", [False, True])
 def test_select_drag_moves_one_stroke_and_alt(window, app, object_map, keep_z):
     doc = show_objects(window, app, object_map)
-    first = window.view.mapFromScene(QPointF(1, 1))
-    end = window.view.mapFromScene(QPointF(2, 3))
+    first = window.view.mapFromScene(window.view.grid_to_scene(1, 1))
+    end = window.view.mapFromScene(window.view.grid_to_scene(2, 3))
     modifiers = Qt.KeyboardModifier.AltModifier if keep_z else Qt.KeyboardModifier.NoModifier
     initial = doc.objects
     QTest.mousePress(window.view.viewport(), Qt.MouseButton.LeftButton, modifiers, first)
@@ -202,8 +202,8 @@ def test_group_drag_moves_both_objects_and_syncs(window, app, object_map):
     click(window, 1, 1)
     click(window, 4, 4, Qt.KeyboardModifier.ShiftModifier)
     initial = doc.objects
-    first = window.view.mapFromScene(QPointF(1, 1))
-    end = window.view.mapFromScene(QPointF(2, 2))
+    first = window.view.mapFromScene(window.view.grid_to_scene(1, 1))
+    end = window.view.mapFromScene(window.view.grid_to_scene(2, 2))
     QTest.mousePress(window.view.viewport(), Qt.MouseButton.LeftButton, pos=first)
     QTest.mouseMove(window.view.viewport(), end)
     QTest.mouseRelease(window.view.viewport(), Qt.MouseButton.LeftButton, pos=end)

@@ -53,8 +53,8 @@ def drag(window, app, start=(5, 5), end=(12, 5)):
     app.processEvents()
     window.view.fit()
     viewport = window.view.viewport()
-    first = window.view.mapFromScene(QPointF(*start))
-    last = window.view.mapFromScene(QPointF(*end))
+    first = window.view.mapFromScene(window.view.grid_to_scene(*start))
+    last = window.view.mapFromScene(window.view.grid_to_scene(*end))
     QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=first)
     # A sparse event stream must still leave a continuous quarter-radius path.
     QTest.mouseMove(viewport, last)
@@ -274,7 +274,7 @@ def test_brush_outline_radius_shortcuts_and_pan(window, app, make_map):
     view = window.view
     app.processEvents()
     view.fit()
-    position = view.mapFromScene(QPointF(5, 5))
+    position = view.mapFromScene(view.grid_to_scene(5, 5))
     QTest.mouseMove(view.viewport(), position)
     assert view._outline.isVisible()
     assert abs(view._outline.path().boundingRect().width() - 4.5) < 0.001
@@ -294,3 +294,37 @@ def test_brush_outline_radius_shortcuts_and_pan(window, app, make_map):
         assert view.mapToScene(position).x() < old.x()
     np.testing.assert_array_equal(doc.heights, before)
     assert not doc.dirty
+
+
+def test_high_iy_is_drawn_above_and_brush_click_edits_that_cell(window, app, make_map):
+    from tededit.raster import layer_rgba
+    names = [""] * 64
+    names[0], names[40], names[63] = "Base", "Top", "Paint"
+    document, _ = make_map(14, 14, names=names)
+    document.layers[:] = 0
+    document.layers[10, 5] = 40
+    window.show_document(document)
+    window.tools_dock.set_tool("Paint texture")
+    window.tools_dock.radius.setValue(5)
+    picker = window.tools_dock.texture
+    picker.setCurrentIndex(picker.findData(63))
+    for key in ("height", "light", "passability", "objects"):
+        window.layers_dock.checkboxes[key].setChecked(False)
+    window.layers_dock.sliders["texture"].setValue(100)
+    app.processEvents()
+    view = window.view
+    view.fit()
+    high = view.mapFromScene(view.grid_to_scene(5, 10))
+    low = view.mapFromScene(view.grid_to_scene(5, 3))
+    assert high.y() < low.y()
+    image = view._raster.pixmap().toImage()
+    assert image.pixelColor(5, 3).getRgb() == tuple(map(int, layer_rgba([[40]])[0, 0]))
+    QTest.mouseMove(view.viewport(), high)
+    assert abs(view._outline.pos().y() + 10) < 0.1
+    assert "grid 5 10" in window.statusBar().currentMessage()
+    before = document.layers.copy()
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=high)
+    assert document.layers[10, 5] == 63
+    changed = np.argwhere(document.layers != before)
+    np.testing.assert_array_equal(changed, [[10, 5]])
+    assert view._raster.pixmap().toImage().pixelColor(5, 3).getRgb() == tuple(map(int, layer_rgba([[63]])[0, 0]))
