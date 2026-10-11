@@ -306,6 +306,11 @@ class Zone:
         self._set_records(node, records)
         _find(self.minis, 3, 4).payload = struct.pack("<I", len(self.cells))
 
+    def clear_connections(self) -> None:
+        """Reset a populated list to the editor's empty non-container form."""
+        if self.connections:
+            self._set_records(self._list_chunk(14), [])
+
     def set_connection_bit(self, target_id, code, id_width, *, clear=False) -> None:
         node = self._list_chunk(14)
         record = next((r for r in node.children if r.chunk_id == 0

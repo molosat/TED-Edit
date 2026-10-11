@@ -104,6 +104,12 @@ ZONE_CONNECTION_WRITES_VERIFIED = True
 # noise (all zones semantically identical), and shipped Naboo with the same
 # edits listed and played in game (TEDEDIT O GEOMETRY).
 ZONE_CENTRE_WRITES_VERIFIED = True
+# Zone regeneration wave 2026-10-11: the editor's Reset AI Hint Zones (dialog
+# 148, control 1116) on an editor-saved Naboo (156 zones, 846 connections)
+# empties every zone's connection list and changes nothing else; the kernel's
+# ResetZoneConnections on the same input is byte-identical to that save, and
+# shipped Naboo reset by the kernel listed and played in game (TEDEDIT P RESET).
+ZONE_RESET_WRITES_VERIFIED = True
 
 
 class TedEditError(Exception):
@@ -244,6 +250,10 @@ class ZONE_CENTRE_WRITES_VERIFIEDBlocked(TedEditError):
     pass
 
 
+class ZONE_RESET_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
 TeamTablePresent = ObjectCouplingUndecodable  # back-compat alias
 
 
@@ -306,6 +316,7 @@ from .ted_family_edit import (  # noqa: E402
     SetPointWidth, MovePoint, AddPoint, DeletePoint, AddTrack, DeleteTrack,
     AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken,
     PaintZoneCells, EraseZoneCells, ConnectZones, DisconnectZones, SetZoneCentre,
+    ResetZoneConnections,
     FAMILY_OPS, FamilyBatch, plan_families, verify_batch,
 )
 
@@ -1309,7 +1320,7 @@ def _op_result(op, status) -> OpResult:
         from .ted_family_edit import family
         target = (getattr(op, "decal_index", None) if family(op) == "decals"
                   else getattr(op, "track_index", None) if family(op) == "tracks"
-                  else op.zone_id)
+                  else getattr(op, "zone_id", None))
         return OpResult(type(op).__name__, status, target=target)
     if isinstance(op, SetField):
         return OpResult(

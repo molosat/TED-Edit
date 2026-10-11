@@ -974,6 +974,111 @@ def pass30_image(width=8, *, a_cells=((1, 2, 255),), b_cells=((2, 2, 0),),
 
 
 @pytest.mark.parametrize("width", [4, 8])
+def test_zone_reset_closed_gate_is_atomic(width, tmp_path, monkeypatch):
+    # Opened by the zone regeneration wave 2026-10-11; the closed gate stays atomic.
+    assert edit.ZONE_RESET_WRITES_VERIFIED is True
+    monkeypatch.setattr(edit, "ZONE_RESET_WRITES_VERIFIED", False)
+    op = edit.ResetZoneConnections()
+    assert isinstance(op, families.ZONE_OPS)
+    assert families.family(op) == "zones"
+    assert families._flag(op) == "ZONE_RESET_WRITES_VERIFIED"
+    with pytest.raises(FrozenInstanceError):
+        op.extra = 1
+    before = pass30_image(width)
+    path = tmp_path / "reset.ted"
+    path.write_bytes(before)
+    with pytest.raises(edit.ZONE_RESET_WRITES_VERIFIEDBlocked):
+        edit.apply_edits(before, [op], "land")
+    with pytest.raises(edit.ZONE_RESET_WRITES_VERIFIEDBlocked):
+        edit.apply_file(path, [op], kind="land", backup=True)
+    assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]
+
+
+def zone_without_connections(record):
+    return chunk(0, b"".join(c.to_bytes() for c in record.children if c.chunk_id != 14),
+                 container_bit=True)
+
+
+@pytest.mark.parametrize("width", [4, 8, "mixed"])
+def test_zone_reset_identity_and_semantic_readback(width, monkeypatch):
+    monkeypatch.setattr(edit, "ZONE_RESET_WRITES_VERIFIED", True)
+    # Reset writes no ids and needs neither a uniform width nor the legacy gate.
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    before = pass30_image(4 if width == "mixed" else width,
+                          a_edges=((8, 34), (9, 384)), b_edges=((9, 66),))
+    original = read(before, "zones")
+    original.zones[0].add_hint("Base", 2.0)
+    if width == "mixed":
+        original.zones[1].minis[0].payload = struct.pack("<Q", 8)
+    before = image(z=original.to_bytes())
+    old = read(before, "zones")
+    after = membership_apply(before, [edit.ResetZoneConnections()])
+    new = read(after, "zones")
+    fresh = ted_hint_zones.HintZones().append_zone(
+        (0, 0, 0), "Fresh", (1, 0, 0, 1), 99, 8)._list_chunk(14).to_bytes()
+    assert fresh == struct.pack("<II", 14, 0)
+    assert len(new.zones) == len(old.zones)
+    assert new.chunks[1].to_bytes() == old.chunks[1].to_bytes()
+    for prior, actual in zip(old.zones, new.zones):
+        assert actual.connections == []
+        assert actual._list_chunk(14).to_bytes() == fresh
+        assert not actual._list_chunk(14).container_flag
+        assert zone_without_connections(actual) == zone_without_connections(prior)
+        if not prior.connections:
+            assert actual.to_bytes() == prior.to_bytes()
+
+
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("empty_roster", [False, True])
+def test_zone_reset_satisfied_noop(width, empty_roster, monkeypatch):
+    monkeypatch.setattr(edit, "ZONE_RESET_WRITES_VERIFIED", True)
+    before = image(z=b"") if empty_roster else pass30_image(width, a_edges=(), b_edges=())
+    if not empty_roster:
+        collection = read(before, "zones")
+        # Empty lists are preserved even when their existing container flag is set.
+        collection.zones[0]._list_chunk(14).container_flag = True
+        before = image(z=collection.to_bytes())
+    op = edit.ResetZoneConnections()
+    plans, satisfied = edit.plan_ops(before, [op], "land")
+    assert not plans and satisfied == [op]
+    after, results = edit.apply_edits(before, [op], "land")
+    assert after == before and results[0].status == "applied(already-satisfied)"
+
+
+@pytest.mark.parametrize("other", [edit.ConnectZones(7, 8, 2), edit.AddZone((0, 0, 0)),
+                                  edit.SetZoneName(9, "Changed"), edit.ResetZoneConnections()])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_zone_reset_conflicts_with_zone_ops(other, reverse, enabled):
+    ops = [edit.ResetZoneConnections(), other]
+    if reverse:
+        ops.reverse()
+    with pytest.raises(edit.ConflictingOps):
+        edit.apply_edits(pass30_image(), ops, "land")
+
+
+def test_zone_reset_rejects_unowned_codec_mutation(monkeypatch):
+    monkeypatch.setattr(edit, "ZONE_RESET_WRITES_VERIFIED", True)
+    original = ted_hint_zones.Zone.clear_connections
+    def corrupt(self):
+        original(self)
+        self.minis.append(ted_hint_zones.Mini(0xf4, b"corrupt"))
+    monkeypatch.setattr(ted_hint_zones.Zone, "clear_connections", corrupt)
+    with pytest.raises(edit.UnexpectedBytes):
+        edit.apply_edits(pass30_image(), [edit.ResetZoneConnections()], "land")
+
+
+def test_zone_reset_semantic_readback_is_independent(monkeypatch):
+    monkeypatch.setattr(edit, "ZONE_RESET_WRITES_VERIFIED", True)
+    before = pass30_image()
+    plans, _ = edit.plan_ops(before, [edit.ResetZoneConnections()], "land")
+    script = edit.derive_script(before, plans)
+    after, _ = edit.apply_edits(before, [edit.ResetZoneConnections()], "land")
+    monkeypatch.setattr(ted_hint_zones.Zone, "connections", property(lambda self: None))
+    with pytest.raises(edit.PostconditionFailed):
+        edit.verify_readback(before, after, plans, script)
+
+
+@pytest.mark.parametrize("width", [4, 8])
 @pytest.mark.parametrize("op", PASS30_OPS, ids=lambda op: type(op).__name__)
 def test_pass30_success_identity_semantics_and_unknowns(width, op, enabled):
     before = pass30_image(width)

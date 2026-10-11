@@ -3,6 +3,11 @@
 Used by ted_edit's planner, script derivation and readback. Family codecs own
 serialization; this module owns identity, constraints, conflicts and evidence
 gates. No family chunk is synthesized when absent.
+
+ResetZoneConnections matches Reset AI Hint Zones (dialog 148, control 1116):
+clear every populated connections child to the new-zone empty leaf encoding,
+preserving all other zone bytes. It requires ZONE_RESET_WRITES_VERIFIED and
+cannot share a batch with another zone operation.
 """
 from __future__ import annotations
 
@@ -130,6 +135,11 @@ class DisconnectZones:
 
 
 @dataclass(frozen=True)
+class ResetZoneConnections:
+    pass
+
+
+@dataclass(frozen=True)
 class SetZoneCentre:
     zone_id: int
     centre: tuple[float, float, float]
@@ -175,7 +185,7 @@ ZONE_CELL_OPS = (PaintZoneCells, EraseZoneCells)
 ZONE_CONNECTION_OPS = (ConnectZones, DisconnectZones)
 ZONE_GEOMETRY_OPS = ZONE_CELL_OPS + ZONE_CONNECTION_OPS + (SetZoneCentre,)
 ZONE_OPS = (AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue,
-            SetHintToken) + ZONE_GEOMETRY_OPS
+            SetHintToken, ResetZoneConnections) + ZONE_GEOMETRY_OPS
 FAMILY_OPS = DECAL_OPS + TRACK_OPS + ZONE_OPS
 PATHS = {
     "decals": (("c", 1), ("c", 0x101), ("c", 6)),
@@ -203,6 +213,8 @@ def family(op):
 
 
 def _flag(op):
+    if isinstance(op, ResetZoneConnections):
+        return "ZONE_RESET_WRITES_VERIFIED"
     if isinstance(op, ZONE_CELL_OPS):
         return "ZONE_CELL_WRITES_VERIFIED"
     if isinstance(op, ZONE_CONNECTION_OPS):
@@ -346,7 +358,8 @@ def _preserved(record, op, *, after=False):
     writes omit only point/width or hint-pair records, checked separately by
     full semantic rosters. Unfamiliar minis/leaves always remain in the freeze.
     """
-    if isinstance(op, (AddDecal, DeleteDecal, AddTrack, DeleteTrack, AddZone, DeleteZone)
+    if isinstance(op, (AddDecal, DeleteDecal, AddTrack, DeleteTrack, AddZone, DeleteZone,
+                       ResetZoneConnections)
                   + ZONE_GEOMETRY_OPS):
         return None
     if isinstance(op, SetDecal):
@@ -677,6 +690,25 @@ def _zone_replacement_bytes(zone, *, child=None, child_raw=None, mini=None, mini
     return _wire_chunk(0, b"".join(children), True)
 
 
+def _mutate_zone_reset(collection):
+    """Prove each replacement independently; no zone ids are written."""
+    expected = {id(c): c.to_bytes() for c in collection.chunks}
+    goals, addresses = [], []
+    roster = collection.zones
+    for zone in roster:
+        _validate_zone(zone)
+        node = _zone_list(zone, 14)
+        if zone.connections:
+            expected[id(zone.chunk)] = _zone_replacement_bytes(
+                zone, child=node, child_raw=_wire_chunk(14, b"", False))
+            zone.clear_connections()
+            addresses.append((zone.chunk, ("connections",)))
+        goals.append((zone.chunk, "connections", []))
+    if any(c.to_bytes() != expected[id(c)] for c in collection.chunks):
+        raise _api().UnexpectedBytes("zone codec violated independent before-image byte goals")
+    return roster[0] if roster else None, ("connections",), goals, addresses
+
+
 def _mutate_zone_geometry(ted, collection, original_records, op, seen):
     """Independent before-image byte and semantic goals for pass30 gestures."""
     api = _api()
@@ -920,6 +952,9 @@ def plan_families(ted, ops, kind):
         requested = [op for op in ops if family(op) == name]
         if not requested:
             continue
+        if (name == "zones" and len(requested) > 1
+                and any(isinstance(op, ResetZoneConnections) for op in requested)):
+            raise api.ConflictingOps("ResetZoneConnections cannot share a batch with another zone op")
         if kind != "land":
             raise api.FieldInapplicable(f"{name} writes require kind='land'; got {kind!r}")
         node = _node(ted, name)
@@ -962,6 +997,11 @@ def plan_families(ted, ops, kind):
                                    if c.to_bytes() != membership_before.get(id(c)))
                     preserved = None
                     checks = []
+                elif isinstance(op, ResetZoneConnections):
+                    record, keys, membership_goals, addresses = _mutate_zone_reset(collection)
+                    touched.update(id(c) for c, _ in addresses)
+                    preserved = None
+                    checks = []
                 elif isinstance(op, ZONE_GEOMETRY_OPS):
                     record, keys, membership_goals, addresses = _mutate_zone_geometry(
                         ted, collection, original_records, op, seen)
@@ -999,7 +1039,7 @@ def plan_families(ted, ops, kind):
                     preserved = _preserved(target, op)
                 else:
                     preserved = None
-                if not isinstance(op, (AddZone, DeleteZone) + ZONE_GEOMETRY_OPS):
+                if not isinstance(op, (AddZone, DeleteZone, ResetZoneConnections) + ZONE_GEOMETRY_OPS):
                     record, keys, checks = _mutate(collection, original_records, op, name)
                 if preserved != _preserved(record, op, after=True):
                     raise api.UnexpectedBytes("codec changed unowned target-record content")
@@ -1010,12 +1050,13 @@ def plan_families(ted, ops, kind):
             flag = _flag(op)
             if not getattr(api, flag):
                 raise getattr(api, flag + "Blocked")(f"{type(op).__name__} requires {flag}=True")
-            identity = record if name == "decals" else record.chunk
+            identity = record if name == "decals" or record is None else record.chunk
             if addresses:
                 seen.extend(addresses)
-            elif keys != ("append",):
+            elif keys != ("append",) and identity is not None:
                 seen.append((identity, keys))
-            touched.add(id(identity))
+            if identity is not None:
+                touched.add(id(identity))
             for key, expected in checks:
                 _check(record, key, expected)
             # Later disjoint point/width ops supersede their full-roster goals.
