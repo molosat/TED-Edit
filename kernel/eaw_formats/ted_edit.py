@@ -80,9 +80,12 @@ HINT_ZONE_TOKEN_WRITES_VERIFIED = True
 # cell and the full connection graph preserved). The edited map listed and
 # played in game. This gate supplements each zone operation's own flag.
 HINT_ZONE_LEGACY_IDS_VERIFIED = True
-# Editor behaviour is decompiled and captured (pass 29), but a kernel-written
-# AddZone/DeleteZone has not yet had an editor round trip and an in-game load.
-ZONE_MEMBERSHIP_WRITES_VERIFIED = False
+# Zone membership wave 2026-10-11 (behaviour from TED-Edit pass 29): two kernel
+# AddZones, a hint on one and a DeleteZone of a 6-connection zone survived a
+# Petroglyph editor round trip with only baseline noise (zones semantically
+# identical, no dangling connection), and shipped Naboo (4-byte ids) with the
+# same edits listed and played in game (TEDEDIT N ZONES).
+ZONE_MEMBERSHIP_WRITES_VERIFIED = True
 
 
 class TedEditError(Exception):

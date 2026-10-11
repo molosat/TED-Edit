@@ -827,8 +827,9 @@ def test_delete_zone_unknown_or_invalid_id(ident, enabled):
 
 
 @pytest.mark.parametrize("op", MEMBERSHIP_OPS)
-def test_zone_membership_production_refusal_is_atomic(op, tmp_path):
-    assert edit.ZONE_MEMBERSHIP_WRITES_VERIFIED is False
+def test_zone_membership_refusal_is_atomic(op, tmp_path, monkeypatch):
+    assert edit.ZONE_MEMBERSHIP_WRITES_VERIFIED is True  # zone membership wave 2026-10-11
+    monkeypatch.setattr(edit, "ZONE_MEMBERSHIP_WRITES_VERIFIED", False)
     before = image()
     target = tmp_path / "membership.ted"
     target.write_bytes(before)
