@@ -4,6 +4,7 @@ import importlib.util
 import math
 import struct
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -132,6 +133,7 @@ FLAGS = {
     "paint_zone_cells": "ZONE_CELL_WRITES_VERIFIED", "erase_zone_cells": "ZONE_CELL_WRITES_VERIFIED",
     "connect_zones": "ZONE_CONNECTION_WRITES_VERIFIED", "disconnect_zones": "ZONE_CONNECTION_WRITES_VERIFIED",
     "set_zone_centre": "ZONE_CENTRE_WRITES_VERIFIED",
+    "reset_zone_connections": "ZONE_RESET_WRITES_VERIFIED",
 }
 
 
@@ -468,6 +470,7 @@ ZONE_GEOMETRY_CALLS = [
     ("connect_zones", (0, 1, "Shield"), "ZONE_CONNECTION_WRITES_VERIFIED"),
     ("disconnect_zones", (0, 1, "Water"), "ZONE_CONNECTION_WRITES_VERIFIED"),
     ("set_zone_centre", (0, (21, 22, 23)), "ZONE_CENTRE_WRITES_VERIFIED"),
+    ("reset_zone_connections", (), "ZONE_RESET_WRITES_VERIFIED"),
 ]
 
 
@@ -483,6 +486,7 @@ def test_zone_geometry_stage_replay_save_undo(zone_geometry_map, monkeypatch, na
         return apply(before, ops, **kwargs)
     monkeypatch.setattr(edit, "apply_edits", traced)
     original = doc.zones
+    other_features = doc.decals, doc.tracks
     assert getattr(doc, name)(*args)
     changed, staged = doc.zones, doc.preview_bytes
     assert len(doc.history.labels) == len(doc.pending_operations) == 1
@@ -507,6 +511,9 @@ def test_zone_geometry_stage_replay_save_undo(zone_geometry_map, monkeypatch, na
     elif name == "disconnect_zones":
         assert changed[0].connections == ()
         assert changed[1].connections == ((1234, 2),)
+    elif name == "reset_zone_connections":
+        assert changed == tuple(replace(zone, connections=()) for zone in original)
+        assert (doc.decals, doc.tracks) == other_features
     else:
         assert changed[0].centre == (21, 22, 23)
         assert changed[0].cells == original[0].cells
@@ -544,6 +551,24 @@ def test_zone_geometry_legacy_preflight(zone_geometry_map, monkeypatch, name, ar
     with pytest.raises(kernel.WriteRefusal, match="HINT_ZONE_LEGACY_IDS_VERIFIED"):
         getattr(doc, name)(*args)
     assert doc.preview_bytes == raw and not doc.can_undo and not doc.dirty
+
+
+def test_reset_zone_connections_satisfied_noop(zone_geometry_map):
+    doc, _ = zone_geometry_map
+    assert doc.reset_zone_connections()
+    assert doc.save().written
+    empty = MapDocument(doc.path)
+    raw = empty.preview_bytes
+    assert features.stage(raw, [features.FeatureOperation("zones", "reset_connections")]) == raw
+    assert empty.reset_zone_connections() is False
+    assert empty.preview_bytes == raw and not empty.dirty and not empty.can_undo
+    assert not empty.pending_operations and not empty.history.labels
+    # A satisfied reset also preserves an existing redo branch.
+    empty.set_zone_parameters(0, name="Renamed")
+    assert empty.undo()
+    before = empty._object_snapshot(), empty.history.labels, empty.can_redo
+    assert empty.reset_zone_connections() is False
+    assert (empty._object_snapshot(), empty.history.labels, empty.can_redo) == before
 
 
 @pytest.mark.parametrize("shape,radius,count", [

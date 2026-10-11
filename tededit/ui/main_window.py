@@ -650,6 +650,8 @@ class MainWindow(QMainWindow):
                 if values.get("track_type") != 2:
                     values.pop("z_adjust", None)
                 return doc.set_track_properties(index, **values)
+            if command == "reset_connections":
+                return doc.reset_zone_connections()
             hint = dock.hints.currentRow()
             if command == "set":
                 return doc.set_zone_parameters(index, name=c["name"].text())

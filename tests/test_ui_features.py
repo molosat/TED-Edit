@@ -168,7 +168,7 @@ def test_current_enabled_commands(window, feature_map):
         ("tracks", label) for label in ("Add track", "Delete track", "Add point", "Move point", "Delete point",
                                         "Apply properties", "Apply point width", "Apply track width")} | {
         ("zones", label) for label in ("Add zone", "Delete zone", "Add hint", "Apply hint value",
-                                       "Apply parameters", "Remove hint", "Replace token")}
+                                       "Apply parameters", "Remove hint", "Replace token", "Reset connections")}
 
 
 def test_decal_click_drag_delete_and_history(window, app, feature_map):
@@ -472,3 +472,42 @@ def test_zone_connections_draw_between_kernel_centres(window, zone_geometry_map)
     first, last = path.elementAt(0), path.elementAt(1)
     assert (first.x, first.y) == pytest.approx((.0625, .125))
     assert (last.x, last.y) == pytest.approx((.5, -.5))
+
+
+def test_reset_connections_button_gates(window, zone_geometry_map, monkeypatch):
+    doc, raw = zone_geometry_map
+    window.show_document(doc)
+    dock = window.features_dock
+    button = dock.commands["zones"]["Reset connections"]
+    assert button.isEnabled() and not button.isCheckable()
+    dock.selectors["zones"].setCurrentIndex(-1)
+    assert button.isEnabled()  # Whole-map command needs no selected zone.
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "ZONE_RESET_WRITES_VERIFIED", False)
+    dock.configure(doc.to_model())
+    assert not button.isEnabled() and "ZONE_RESET_WRITES_VERIFIED" in button.toolTip()
+    window._feature_command("zones", "reset_connections")
+    assert "ZONE_RESET_WRITES_VERIFIED" in window.statusBar().currentMessage()
+    assert doc.preview_bytes == raw and not doc.can_undo
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "ZONE_RESET_WRITES_VERIFIED", True)
+    dock.configure(replace(doc.to_model(), zones=()))
+    assert not button.isEnabled()
+
+
+def test_reset_connections_clears_overlay_in_one_undo_step(window, zone_geometry_map):
+    doc, raw = zone_geometry_map
+    window.show_document(doc)
+    window.tools_dock.set_tool("AI Zones")
+    dock = window.features_dock
+    dock.select("zones", 1)
+    original = doc.zones
+    assert any(item.data(3) == "connections" for item in window.view.feature_items["zones"])
+    dock.commands["zones"]["Reset connections"].click()
+    assert doc.zones == tuple(replace(zone, connections=()) for zone in original)
+    assert len(doc.history.labels) == len(doc.pending_operations) == 1
+    assert dock.selectors["zones"].currentIndex() == 1
+    assert window.view.zone_index == 1
+    assert not any(item.data(3) == "connections" for item in window.view.feature_items["zones"])
+    assert doc.undo() and doc.zones == original and doc.preview_bytes == raw
+    assert dock.selectors["zones"].currentIndex() == 1
+    assert any(item.data(3) == "connections" for item in window.view.feature_items["zones"])
+    assert not doc.can_undo

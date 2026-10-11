@@ -315,6 +315,9 @@ class MapDocument:
     def add_zone(self, name, centre):
         return self._apply_feature("zones", "add", values=(name, tuple(centre)))
 
+    def reset_zone_connections(self):
+        return self._apply_feature("zones", "reset_connections")
+
     def set_zone_parameters(self, zone, **parameters):
         return self._apply_feature("zones", "set", zone, values=tuple(parameters.items()))
 
