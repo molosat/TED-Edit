@@ -110,6 +110,42 @@ def _encode_text(text: str) -> bytes:
     return raw
 
 
+def editor_hint_order(tokens) -> list[str]:
+    """Return the editor's hint-map iteration order without changing the input.
+
+    Family wave 2026-10-11: zone+0xD0 is an MSVC unordered_map. Its
+    32-bit FNV-1a variant feeds a 31-bit Park-Miller state. Buckets retain
+    first-seen order, with byte-sorted tokens inside each bucket. Rehashing
+    regroups the current list, not the original insertion sequence.
+    """
+    def token_bytes(token):
+        # Parsed ASCIIZ tokens may expose unfamiliar bytes via surrogateescape.
+        return token.encode("ascii", errors="surrogateescape")
+
+    def token_hash(raw):
+        value = 0x84222325
+        for byte in raw:
+            value = ((value ^ byte) * 0x1B3) & 0xffffffff
+        # The nine editor vectors pin the 31-bit state entering Park-Miller.
+        value &= 0x7fffffff
+        value = (value % 127773) * 16807 - (value // 127773) * 2836
+        return value + 0x7fffffff if value < 0 else value
+
+    ordered = []
+    buckets = 8
+    for token in tokens:
+        raw = token_bytes(token)
+        ordered.append((token, raw, token_hash(raw)))
+        if len(ordered) > buckets:
+            buckets *= 8 if buckets < 512 else 2
+        groups = {}
+        for item in ordered:
+            groups.setdefault(item[2] & (buckets - 1), []).append(item)
+        ordered = [item for group in groups.values()
+                   for item in sorted(group, key=lambda item: item[1])]
+    return [token for token, _, _ in ordered]
+
+
 @dataclass(frozen=True)
 class Hint:
     token: str
@@ -218,19 +254,39 @@ class Zone:
         pair = [Mini(8, _encode_text(token)), Mini(9, struct.pack("<f", value))]
         count, raw = self._count_update(1)
         pairs = self._hint_pairs()
-        # The editor appends hint pairs at the end of the record, after mini 0x0D
-        # (TED-Edit pass 22 captures, replayed byte-identically).
+        # Empty-zone pairs start after mini 0x0D (pass22). Append logically,
+        # then serialize the editor's hint-map order (family wave 2026-10-11).
         insertion = pairs[-1][1] + 1 if pairs else len(self.minis)
         self.minis[insertion:insertion] = pair
         count.payload = raw
+        self._order_hints()
+
+    def _order_hints(self, pairs=None) -> None:
+        """Reorder only hint slots; unfamiliar minis and raw f32s survive."""
+        slots = self._hint_pairs()
+        if pairs is None:
+            pairs = [(self.minis[t], self.minis[v]) for t, v in slots]
+        by_token = {}
+        for pair in pairs:
+            by_token.setdefault(_text(pair[0].payload), []).append(pair)
+        queues = {token: iter(records) for token, records in by_token.items()}
+        tokens = editor_hint_order(_text(t.payload) for t, _ in pairs)
+        for (t, v), token in zip(slots, tokens):
+            self.minis[t], self.minis[v] = next(queues[token])
 
     def set_hint_value(self, index: int, value: float) -> None:
         _, position = self._hint_pairs()[index]
         self.minis[position].payload = struct.pack("<f", value)
 
     def set_hint_token(self, index: int, token: str) -> None:
-        position, _ = self._hint_pairs()[index]
-        self.minis[position].payload = _encode_text(token)
+        raw = _encode_text(token)
+        pairs = [(self.minis[t], self.minis[v]) for t, v in self._hint_pairs()]
+        old_token, value = pairs.pop(index)
+        if _text(old_token.payload) == token:
+            return  # pass28: an unchanged selection does nothing
+        # pass28 section 3: remove the old token and append its replacement.
+        pairs.append((Mini(8, raw), value))
+        self._order_hints(pairs)
 
     def remove_hint(self, index: int) -> None:
         token, value = self._hint_pairs()[index]
@@ -238,6 +294,7 @@ class Zone:
         del self.minis[value]
         del self.minis[token]
         count.payload = raw
+        self._order_hints()
 
     def to_bytes(self) -> bytes:
         return self.chunk.to_bytes()

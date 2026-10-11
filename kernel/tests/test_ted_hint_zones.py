@@ -1,9 +1,11 @@
 """Synthetic hint-zone framing, raw preservation, and exact edit bytes."""
 import struct
+import random
+from collections import Counter
 
 import pytest
 
-from eaw_formats.ted_hint_zones import Connection, Hint, parse
+from eaw_formats.ted_hint_zones import Connection, Hint, editor_hint_order, parse
 
 
 def chunk(ident, body=b"", container=False):
@@ -207,3 +209,69 @@ def test_failed_edits_do_not_mutate(two_zones, operation):
     with pytest.raises((ValueError, IndexError)):
         operation(decoded.zones[0])
     assert decoded.to_bytes() == two_zones
+
+
+# Family wave 2026-10-11 hint_order_vectors.json: tokens only, no map bytes.
+EDITOR_HINT_ORDER_VECTORS = [
+    (['Chokepoint', 'High_Ground', 'Base_Entry', 'Base_Perch_Point', 'Base', 'Retreat'],
+     ['Chokepoint', 'High_Ground', 'Base_Entry', 'Base', 'Base_Perch_Point', 'Retreat']),
+    (['Retreat', 'Base', 'Base_Perch_Point', 'Base_Entry', 'High_Ground', 'Chokepoint'],
+     ['Retreat', 'Base', 'Base_Perch_Point', 'Base_Entry', 'High_Ground', 'Chokepoint']),
+    (['Chokepoint', 'Ambush'],
+     ['Ambush', 'Chokepoint']),
+    (['Ambush', 'Chokepoint'],
+     ['Ambush', 'Chokepoint']),
+    (['Base', 'Chokepoint', 'Retreat', 'Base_Perch_Point', 'High_Ground', 'Base_Entry'],
+     ['Base', 'Base_Perch_Point', 'Chokepoint', 'Retreat', 'High_Ground', 'Base_Entry']),
+    (['Base_Entry', 'Base_Perch_Point', 'High_Ground', 'Retreat', 'Base', 'Chokepoint'],
+     ['Base_Entry', 'Base', 'Base_Perch_Point', 'High_Ground', 'Retreat', 'Chokepoint']),
+    (['Base_Entry', 'Retreat', 'Base_Perch_Point', 'Chokepoint', 'High_Ground', 'Base'],
+     ['Base_Entry', 'Retreat', 'Base', 'Base_Perch_Point', 'Chokepoint', 'High_Ground']),
+    (['Chokepoint', 'High_Ground', 'Base_Entry', 'Base_Perch_Point', 'Base', 'Retreat', 'Ambush', 'Overlook', 'Ford'],
+     ['Ambush', 'Chokepoint', 'High_Ground', 'Base_Entry', 'Overlook', 'Base', 'Base_Perch_Point', 'Retreat', 'Ford']),
+    (['Pass', 'Gate', 'Ridge', 'Ford', 'Overlook', 'Ambush', 'Retreat', 'Base', 'Base_Perch_Point', 'Base_Entry', 'High_Ground', 'Chokepoint'],
+     ['Pass', 'Retreat', 'Gate', 'Ridge', 'Ford', 'Overlook', 'Ambush', 'Base', 'Base_Perch_Point', 'Base_Entry', 'High_Ground', 'Chokepoint']),
+]
+
+
+@pytest.mark.parametrize("written,expected", EDITOR_HINT_ORDER_VECTORS)
+def test_editor_hint_order_vectors_and_idempotence(written, expected):
+    original = written.copy()
+    actual = editor_hint_order(written)
+    assert actual == expected
+    assert written == original
+    assert editor_hint_order(actual) == actual
+    assert editor_hint_order(iter(written)) == expected
+
+
+@pytest.mark.parametrize("count", [0, 1, 8, 9, 12, 64, 65, 512, 513, 1024, 1025])
+def test_editor_hint_order_permutation_property(count):
+    # Deterministic generated inputs cover duplicates, arbitrary raw token
+    # bytes and both growth factors without requiring a test dependency.
+    rng = random.Random(count)
+    for _ in range(3):
+        tokens = [bytes(rng.randrange(1, 256) for _ in range(rng.randrange(1, 24)))
+                  .decode("ascii", errors="surrogateescape") for _ in range(count)]
+        if count > 1:
+            tokens[-1] = tokens[0]
+        original = tokens.copy()
+        result = editor_hint_order(tokens)
+        assert Counter(result) == Counter(tokens)
+        assert tokens == original
+
+
+def test_reordering_preserves_raw_values_and_unknown_mini_slots():
+    target = parse(zone(properties(7, "Alpha", [("Chokepoint", 1.0)]))).zones[0]
+    pair = target._hint_pairs()[0]
+    value = struct.pack("<I", 0x7f800001)  # don't re-encode a signaling NaN
+    target.minis[pair[1]].payload = value
+    target.minis.insert(pair[1], type(target.minis[0])(0xf3, b"between"))
+    unknown_index = next(i for i, m in enumerate(target.minis) if m.mini_id == 0xf3)
+    target.add_hint("Ambush", -0.0)
+    assert [h.token for h in target.hints] == ["Ambush", "Chokepoint"]
+    assert [target.minis[v].payload for _, v in target._hint_pairs()] == [struct.pack("<f", -0.0), value]
+    assert target.minis[unknown_index].payload == b"between"
+    target.set_hint_token(1, "Base")
+    assert dict((target.minis[t].payload, target.minis[v].payload)
+                for t, v in target._hint_pairs()) == {b"Ambush\0": struct.pack("<f", -0.0), b"Base\0": value}
+    assert target.hint_count == 2

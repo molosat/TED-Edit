@@ -49,7 +49,7 @@ def decal_expected(raw):
 
 @pytest.fixture
 def enabled(monkeypatch):
-    # Evidence-only overrides exercise code paths while production stays gated.
+    # Evidence-only overrides also exercise the unverified membership paths.
     for flag in FLAGS:
         monkeypatch.setattr(edit, flag, True)
 
@@ -181,7 +181,7 @@ def test_hint_token_replace_preserves_weight_count_and_other_pair(enabled):
     before = image()
     after, _ = edit.apply_edits(before, [edit.SetHintToken(7, "Base", "Base_Entry")], "land")
     target = read(after, "zones").zones[0]
-    assert target.hints == [ted_hint_zones.Hint("Base_Entry", 2.0), ted_hint_zones.Hint("Retreat", 3.0)]
+    assert target.hints == [ted_hint_zones.Hint("Retreat", 3.0), ted_hint_zones.Hint("Base_Entry", 2.0)]
     assert target.hint_count == 2
     again, results = edit.apply_edits(after, [edit.SetHintToken(7, "Base_Entry", "Base_Entry")], "land")
     assert again == after and results[0].status == "applied(already-satisfied)"
@@ -320,6 +320,7 @@ def test_recorded_editor_decal_placement_replay_and_picker_bounds():
 
 
 def test_recorded_editor_hint_gesture_replay():
+    assert ted_hint_zones.editor_hint_order(["Chokepoint", "High_Ground"]) == ["Chokepoint", "High_Ground"]
     heads = {k: bytes.fromhex(v) for k, v in VECTORS["hints"].items()}
     before = image(z=zone(heads["warm1"]))
     zone_id = read(before, "zones").zones[0].zone_id
@@ -450,7 +451,84 @@ def test_family_apply_file_uses_atomic_install_and_preserves_backup(tmp_path):
     assert read(target.read_bytes(), "decals").decals[0].position == (1, 2, 0)
     # A gated family op cannot reach backup creation or replacement.
     installed = target.read_bytes()
-    with pytest.raises(edit.TRACK_WRITES_VERIFIEDBlocked):
-        edit.apply_file(target, [edit.SetTrackProperty(0, "opacity", 0.75)], kind="land", backup=True)
+    with pytest.raises(edit.TRACK_MEMBERSHIP_WRITES_VERIFIEDBlocked):
+        edit.apply_file(target, [edit.DeleteTrack(0)], kind="land", backup=True)
     assert target.read_bytes() == installed
     assert sorted(p.name for p in tmp_path.iterdir()) == ["family.ted", "family.ted.family-test.bak"]
+
+
+@pytest.mark.parametrize("label,make", CASES, ids=[c[0] for c in CASES])
+def test_family_wave_production_flags(label, make):
+    before = image()
+    op = make(before)
+    flag = families._flag(op)
+    if isinstance(op, (edit.AddTrack, edit.DeleteTrack)):
+        assert flag == "TRACK_MEMBERSHIP_WRITES_VERIFIED"
+        assert getattr(edit, flag) is False
+        with pytest.raises(edit.TRACK_MEMBERSHIP_WRITES_VERIFIEDBlocked) as error:
+            edit.apply_edits(before, [op], "land")
+        assert isinstance(error.value, edit.TRACK_WRITES_VERIFIEDBlocked)
+    else:
+        assert getattr(edit, flag) is True
+        if isinstance(op, families.TRACK_OPS):
+            assert flag == "TRACK_WRITES_VERIFIED"  # original import still works
+        _, results = edit.apply_edits(before, [op], "land")
+        assert results[0].status == "applied"
+
+
+@pytest.mark.parametrize("tokens,op,expected", [
+    (["Chokepoint"], edit.AddHint(7, "Ambush", 7.25), ["Ambush", "Chokepoint"]),
+    (["Chokepoint", "Ambush", "Base"], edit.RemoveHint(7, "Base"), ["Ambush", "Chokepoint"]),
+    (["Base", "Chokepoint", "Retreat"], edit.SetHintToken(7, "Base", "Ambush"),
+     ["Ambush", "Chokepoint", "Retreat"]),
+])
+def test_hint_reordering_mapping_count_and_differential(tokens, op, expected):
+    hints = [(token, float(i + 1)) for i, token in enumerate(tokens)]
+    body = properties(7, "Alpha", hints)
+    # Unknown content between token/value slots must survive canonicalization.
+    body = body.replace(mini(9, struct.pack("<f", 1)),
+                        mini(0xf3, b"between") + mini(9, struct.pack("<f", 1)))
+    before = image(z=zone(body))
+    plans, _ = edit.plan_ops(before, [op], "land")
+    after, _ = edit.apply_edits(before, [op], "land")
+    script = edit.derive_script(before, plans)
+    edit.verify_identity(before, after, script)
+    edit.verify_readback(before, after, plans, script)
+    target = read(after, "zones").zones[0]
+    mapping = dict(hints)
+    if isinstance(op, edit.AddHint):
+        mapping[op.token] = op.value
+    elif isinstance(op, edit.RemoveHint):
+        del mapping[op.token]
+    else:
+        mapping[op.to] = mapping.pop(op.token)
+    assert [h.token for h in target.hints] == expected
+    assert {h.token: h.value for h in target.hints} == mapping
+    assert target.hint_count == len(mapping)
+    assert mini(0xf3, b"between") in target.to_bytes()
+
+
+@pytest.mark.parametrize("fault", ["order", "values"])
+def test_hint_planner_refuses_wrong_order_or_value_mapping(monkeypatch, fault):
+    original = ted_hint_zones.Zone._order_hints
+    def corrupt(record, pairs=None):
+        if fault == "order":
+            return  # adding Ambush must reorder the Chokepoint bucket
+        original(record, pairs)
+        slots = record._hint_pairs()
+        a, b = (record.minis[v] for _, v in slots)
+        a.payload, b.payload = b.payload, a.payload
+    monkeypatch.setattr(ted_hint_zones.Zone, "_order_hints", corrupt)
+    before = image(z=zone(properties(7, "Alpha", [("Chokepoint", 2)])))
+    with pytest.raises(edit.PostconditionFailed):
+        edit.apply_edits(before, [edit.AddHint(7, "Ambush", 7.25)], "land")
+
+
+def test_zone_edits_refuse_legacy_four_byte_ids():
+    body = properties(7, "Alpha", [("Base", 2), ("Retreat", 3)])
+    payload = zone(body.replace(mini(2, struct.pack("<Q", 7)), mini(2, struct.pack("<I", 7))))
+    for op in (edit.SetZoneName(7, "New"), edit.AddHint(7, "Ambush"),
+               edit.RemoveHint(7, "Base"), edit.SetHintValue(7, "Base", 5),
+               edit.SetHintToken(7, "Base", "Ambush")):
+        with pytest.raises(edit.FamilyResolutionError):
+            edit.apply_edits(image(z=payload), [op], "land")

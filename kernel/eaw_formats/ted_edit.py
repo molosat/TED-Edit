@@ -49,27 +49,28 @@ DECAL_POSITION_WRITES_VERIFIED = True
 # TED-Edit pass13 section 2: deleting the fresh record restores the loaded
 # two-record chunk byte-identically; pass14 sections 3/4 corroborate removal.
 DECAL_DELETE_VERIFIED = True
-# Pane-field setters still need an editor round trip of a kernel-written
-# angle/scale/intensity/render-mode/picker change and an in-game load.
-DECAL_WRITES_VERIFIED = False
-# the recorded test results track grammar / pass24: decompiled setters, no editor replay.
-# pass23 game-loads widened/translated tracks but does not establish editor
-# round-trip survival. Need editor round trip of each kernel-written group
-# (properties, widths, point movement/topology, membership) and in-game load.
-TRACK_WRITES_VERIFIED = False
+# Family wave 2026-10-11 facts.json: kernel-written angle/scale/intensity/
+# render-mode/picker edits on editor-saved Naboo survived the editor save;
+# decal and track chunks were byte-identical. Shipped Naboo with those decal
+# edits and the six track ops listed and played in game (TEDEDIT J TRK DEC).
+DECAL_WRITES_VERIFIED = True
+# Same wave: SetTrackProperty, SetTrackWidth, SetPointWidth, MovePoint,
+# AddPoint and DeletePoint passed editor round trip and in-game load.
+# Keep the original import name, now scoped to these six operations.
+TRACK_WRITES_VERIFIED = True
+# AddTrack/DeleteTrack were not exercised in the family wave: missing
+# kernel-written membership editor round trip and in-game load evidence.
+TRACK_MEMBERSHIP_WRITES_VERIFIED = False
 # TED-Edit pass22 section 6b: two adds and two value writes replayed all
 # four editor saves byte-identically. Applies only to AddHint/SetHintValue.
 HINT_ZONE_WRITES_VERIFIED = True
-# band6-7 observes a name write, but not a kernel-written editor round trip.
-# Need that round trip and an in-game load of the renamed zone.
-HINT_ZONE_NAME_WRITES_VERIFIED = False
-# No recorded Delete Hint replay. Need an editor round trip of kernel-written
-# hint removal and an in-game load.
-HINT_ZONE_REMOVE_VERIFIED = False
-# pass28 section 3 is DECOMPILED; pass22 section 5 repeated existing tokens,
-# so it does not prove replacement. Need an editor round trip of a changed
-# kernel-written token (including order/weight) and an in-game load.
-HINT_ZONE_TOKEN_WRITES_VERIFIED = False
+# Family wave 2026-10-11 facts.json: editor-saved Naboo zone name, token
+# replacement/removal and every hint value survived the editor save modulo
+# hint order, now matched by editor_hint_order. Editor-saved Ryloth with zone
+# edits listed and played in game (TEDEDIT K ZONES), with AI running 60+ s.
+HINT_ZONE_NAME_WRITES_VERIFIED = True
+HINT_ZONE_REMOVE_VERIFIED = True
+HINT_ZONE_TOKEN_WRITES_VERIFIED = True
 
 
 class TedEditError(Exception):
@@ -167,6 +168,10 @@ class DECAL_WRITES_VERIFIEDBlocked(TedEditError):
 
 
 class TRACK_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class TRACK_MEMBERSHIP_WRITES_VERIFIEDBlocked(TRACK_WRITES_VERIFIEDBlocked):
     pass
 
 

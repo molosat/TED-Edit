@@ -161,6 +161,8 @@ def _flag(op):
     if isinstance(op, SetDecal):
         return ("DECAL_POSITION_WRITES_VERIFIED" if op.field_name == "position"
                 else "DECAL_WRITES_VERIFIED")
+    if isinstance(op, (AddTrack, DeleteTrack)):
+        return "TRACK_MEMBERSHIP_WRITES_VERIFIED"
     if isinstance(op, TRACK_OPS):
         return "TRACK_WRITES_VERIFIED"
     if isinstance(op, SetZoneName):
@@ -292,10 +294,9 @@ def _preserved(record, op, *, after=False):
         owned = {ident for ident, _ in DECAL_FIELDS.get(op.field_name, ())}
         return tuple((m.mini_id, len(m.payload), None if m.mini_id in owned else m.payload)
                      for m in record.minis)
-    hint_topology = isinstance(op, (AddHint, RemoveHint))
+    hint_topology = isinstance(op, (AddHint, RemoveHint, SetHintToken))
     point_topology = isinstance(op, (AddPoint, DeletePoint))
-    hint_index = (_hint_index(record, op.to if after and isinstance(op, SetHintToken) else op.token)
-                  if isinstance(op, (SetHintValue, SetHintToken)) else None)
+    hint_index = _hint_index(record, op.token) if isinstance(op, SetHintValue) else None
     hint_pair = record._hint_pairs()[hint_index] if hint_index is not None else None
     def walk(node, path):
         if node.container_flag:
@@ -326,10 +327,9 @@ def _preserved(record, op, *, after=False):
             elif path == (0, 0):
                 if hint_topology and m.mini_id in (8, 9):
                     continue
-                owned = ((hint_topology and m.mini_id == 4)
+                owned = ((isinstance(op, (AddHint, RemoveHint)) and m.mini_id == 4)
                          or (isinstance(op, SetZoneName) and m.mini_id == 1)
-                         or (isinstance(op, SetHintValue) and index == hint_pair[1])
-                         or (isinstance(op, SetHintToken) and index == hint_pair[0]))
+                         or (isinstance(op, SetHintValue) and index == hint_pair[1]))
             # Strings can grow; every other fixed-field shape is checked by codecs.
             cells.append((m.mini_id, None if owned else m.payload))
         return node.chunk_id, False, tuple(cells)
@@ -338,6 +338,13 @@ def _preserved(record, op, *, after=False):
 
 def _hint_records(zone):
     return tuple((zone.minis[t].payload, zone.minis[v].payload) for t, v in zone._hint_pairs())
+
+
+def _hint_goals(tokens, records):
+    # Independently derive order and the complete token -> raw-value mapping
+    # from the before image with the edit applied, not the codec's output.
+    return [("tokens", tuple(zones.editor_hint_order(tokens))),
+            ("hint_records", tuple(sorted(records)))]
 
 
 @dataclass(frozen=True)
@@ -354,7 +361,7 @@ def _semantic(record, key):
         return (tuple(m.payload for m in record._minis(0x102, 7)),
                 tuple(m.payload for m in record._minis(0x104, 8)))
     if key == "hint_records":
-        return _hint_records(record)
+        return tuple(sorted(_hint_records(record)))
     if key.startswith("property."):
         return getattr(record.properties, key.split(".", 1)[1])
     if key.startswith("hint."):
@@ -478,13 +485,14 @@ def _mutate(collection, original_records, op, name):
             raise api.DuplicateTarget(f"hint token {op.token!r} already present")
         value = _float(op.value)
         record.add_hint(op.token, value)
-        return record, ("hints",), [("tokens", tokens + (op.token,)), ("hint." + op.token, value),
-                                   ("hint_records", hint_records + ((zones._encode_text(op.token), struct.pack("<f", value)),))]
+        return record, ("hints",), _hint_goals(
+            tokens + (op.token,),
+            hint_records + ((zones._encode_text(op.token), struct.pack("<f", value)),))
     index = _hint_index(record, op.token)
     if isinstance(op, RemoveHint):
         record.remove_hint(index)
-        return record, ("hints",), [("tokens", tokens[:index] + tokens[index + 1:]),
-                                   ("hint_records", hint_records[:index] + hint_records[index + 1:])]
+        return record, ("hints",), _hint_goals(
+            tokens[:index] + tokens[index + 1:], hint_records[:index] + hint_records[index + 1:])
     if isinstance(op, SetHintValue):
         value = _float(op.value)
         record.set_hint_value(index, value)
@@ -492,8 +500,12 @@ def _mutate(collection, original_records, op, name):
     if op.to != op.token and op.to in tokens:
         raise api.DuplicateTarget(f"replacement hint token {op.to!r} already present")
     record.set_hint_token(index, op.to)
-    return record, ("hints",), [("tokens", tokens[:index] + (op.to,) + tokens[index + 1:]),
-                               ("hint_records", hint_records[:index] + ((zones._encode_text(op.to), hint_records[index][1]),) + hint_records[index + 1:])]
+    if op.to == op.token:
+        return record, ("hints",), [("tokens", tokens), ("hint_records", tuple(sorted(hint_records)))]
+    return record, ("hints",), _hint_goals(
+        tokens[:index] + tokens[index + 1:] + (op.to,),
+        hint_records[:index] + hint_records[index + 1:]
+        + ((zones._encode_text(op.to), hint_records[index][1]),))
 
 
 def _conflict(keys, previous):
