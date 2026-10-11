@@ -57,12 +57,12 @@ class ScalarKey(_Key):
 @dataclass
 class ShakeKey(_Key):
     frame: int = 0
-    duration: int = 150
-    frequency: float = 1.0
-    up_down: float = 1.0
-    left_right: float = 1.0
-    ease_out: float = 0.25
-    ease_in: float = 0.25
+    duration: int = 150  # Effect length in frames.
+    frequency: float = 1.0  # Noise rate per 1000 frames.
+    up_down: float = 1.0  # Noise amplitude on the camera's up axis.
+    left_right: float = 1.0  # Noise amplitude on the camera's right axis.
+    ease_out: float = 0.25  # Fraction of the shake spent fading out.
+    ease_in: float = 0.25  # Fraction of the shake spent fading in.
 
 
 @dataclass
