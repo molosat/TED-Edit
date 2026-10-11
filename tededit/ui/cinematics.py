@@ -1,0 +1,358 @@
+"""Cinematic track editor; table columns expose every typed wire field."""
+
+from dataclasses import fields
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWidget,
+    QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+    QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from ..cinematic import CinematicDocument, TRACK_NAMES, codec
+from ..cinematic_eval import evaluate
+
+
+class CinematicsDock(QDockWidget):
+    changed = Signal()
+    frame_changed = Signal(int)
+
+    def __init__(self, parent=None, settings=None):
+        super().__init__("Cinematics", parent)
+        self.setObjectName("cinematicsDock")
+        self.settings = settings
+        self.document = self.map_document = None
+        self._folder = None
+        self._refreshing = self._editing_field = False
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        file_row = QHBoxLayout()
+        for label, method in (("New", self.new_cinematic), ("Open", self.choose_open),
+                              ("Save", self.save), ("Save As", self.save_as)):
+            button = QPushButton(label)
+            button.clicked.connect(method)
+            file_row.addWidget(button)
+        layout.addLayout(file_row)
+        self.filename = QLabel("No cinematic open")
+        layout.addWidget(self.filename)
+        self.tracks = QComboBox()
+        for slot, name in TRACK_NAMES.items():
+            self.tracks.addItem(name, slot)
+        self.tracks.currentIndexChanged.connect(self.refresh)
+        layout.addWidget(self.tracks)
+        self.table = QTableWidget()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.itemSelectionChanged.connect(self.update_buttons)
+        layout.addWidget(self.table)
+        self.timeline = QSlider(Qt.Orientation.Horizontal)
+        self.timeline.setRange(0, 600)
+        self.current_frame = QSpinBox()
+        self.current_frame.setRange(-2147483648, 2147483647)
+        self.timeline.valueChanged.connect(self.current_frame.setValue)
+        self.current_frame.valueChanged.connect(self._seek)
+        frame_row = QHBoxLayout()
+        frame_row.addWidget(QLabel("Frame"))
+        frame_row.addWidget(self.current_frame)
+        frame_row.addWidget(self.timeline)
+        layout.addLayout(frame_row)
+        key_row = QHBoxLayout()
+        self.add_button, self.delete_button = QPushButton("Add Key"), QPushButton("Delete Key")
+        self.undo_button, self.redo_button = QPushButton("Undo"), QPushButton("Redo")
+        for button, operation in ((self.add_button, self.add_key), (self.delete_button, self.delete_key),
+                                  (self.undo_button, self.undo), (self.redo_button, self.redo)):
+            button.clicked.connect(operation)
+            key_row.addWidget(button)
+        layout.addLayout(key_row)
+        link_row = QHBoxLayout()
+        self.link_button, self.unlink_button = QPushButton("Link To Selected Object"), QPushButton("Unlink")
+        self.link_button.clicked.connect(self.link_key)
+        self.unlink_button.clicked.connect(self.unlink_key)
+        link_row.addWidget(self.link_button)
+        link_row.addWidget(self.unlink_button)
+        layout.addLayout(link_row)
+        self.look_through = QCheckBox("Look Through Camera (3D)")
+        self.look_through.toggled.connect(lambda *_: self.changed.emit())
+        layout.addWidget(self.look_through)
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+        self.setWidget(body)
+        self.refresh()
+
+    @property
+    def slot_id(self):
+        return self.tracks.currentData()
+
+    @property
+    def frame(self):
+        return self.current_frame.value()
+
+    def set_map_document(self, document):
+        self.map_document = document
+        self.update_buttons()
+
+    def resolver(self, objectid):
+        if self.map_document is None:
+            return None
+        try:
+            obj = self.map_document.object(objectid)
+        except (KeyError, ValueError):
+            return None
+        return obj.position, obj.rotation[2]
+
+    def sample(self):
+        return evaluate(self.document, self.frame, self.resolver) if self.document else None
+
+    def folder(self):
+        if self.settings is not None and (last := self.settings.value("cinematicFolder")):
+            return str(last)
+        if self._folder:
+            return str(self._folder)
+        if self.map_document is not None:
+            return str(self.map_document.path.parent)
+        return ""
+
+    def _remember(self, path):
+        self._folder = Path(path).parent
+        if self.settings is not None:
+            self.settings.setValue("cinematicFolder", str(self._folder))
+
+    def confirm_unsaved(self):
+        if self.document is None or not self.document.dirty:
+            return True
+        answer = QMessageBox.question(self, "Unsaved cinematic", "Save cinematic changes?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
+        return self.save() if answer == QMessageBox.StandardButton.Save else answer == QMessageBox.StandardButton.Discard
+
+    def set_document(self, document):
+        if self.document is not None:
+            self.document.callbacks.remove(self._document_changed)
+        self.document = document
+        self.tracks.blockSignals(True)
+        self.tracks.clear()
+        slots = [track.slot_id for track in document.tec.slots] if document else list(TRACK_NAMES)
+        for slot in slots:
+            self.tracks.addItem(TRACK_NAMES.get(slot, f"Unknown slot {slot} (preserved)"), slot)
+        self.tracks.blockSignals(False)
+        if document is not None:
+            document.callbacks.append(self._document_changed)
+        self.current_frame.setValue(0)
+        self._document_changed(document)
+
+    def new_cinematic(self, *_):
+        if self.confirm_unsaved():
+            self.set_document(CinematicDocument.new())
+
+    def open_cinematic(self, path):
+        if not self.confirm_unsaved():
+            return False
+        try:
+            document = CinematicDocument.open(path)
+        except Exception as exc:
+            self.notice.setText(str(exc))
+            return False
+        self._remember(path)
+        self.set_document(document)
+        return True
+
+    def choose_open(self, *_):
+        path, _ = QFileDialog.getOpenFileName(self, "Open cinematic", self.folder(), "Cinematic cameras (*.tec *.TEC)")
+        if path:
+            self.open_cinematic(path)
+
+    def save(self, *_):
+        if self.document is None:
+            return False
+        if self.document.path is None:
+            return self.save_as()
+        return self.save_path(self.document.path)
+
+    def save_path(self, path):
+        try:
+            self.document.save(path)
+            self._remember(path)
+            return True
+        except Exception as exc:
+            self.notice.setText(str(exc))
+            return False
+
+    def save_as(self, *_):
+        if self.document is None:
+            return False
+        path, _ = QFileDialog.getSaveFileName(self, "Save cinematic", self.folder(), "Cinematic cameras (*.tec)")
+        if not path:
+            return False
+        if not Path(path).suffix:
+            path += ".tec"
+        return self.save_path(path)
+
+    def _document_changed(self, *_):
+        self.refresh()
+        self.changed.emit()
+
+    def _seek(self, frame):
+        self.timeline.blockSignals(True)
+        self.timeline.setRange(min(self.timeline.minimum(), frame), max(self.timeline.maximum(), frame))
+        self.timeline.setValue(frame)
+        self.timeline.blockSignals(False)
+        self.frame_changed.emit(frame)
+
+    def refresh(self, *_):
+        if self._refreshing:
+            return
+        self._refreshing = True
+        try:
+            self._refresh_table()
+        finally:
+            self._refreshing = False
+
+    def _refresh_table(self):
+        selected = self.table.currentRow()
+        self.table.blockSignals(True)
+        self.table.clear()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
+        if self.document is not None:
+            path = self.document.path
+            self.filename.setText(f"{path.name if path else 'Untitled.tec'}{' *' if self.document.dirty else ''}")
+            records = self.document.slot(self.slot_id).records
+            expected = ({0: codec().PositionKey, 1: codec().PositionKey, 8: codec().PositionKey,
+                         2: codec().ScalarKey, 3: codec().ScalarKey, 6: codec().ShakeKey}.get(self.slot_id))
+            typed = next((key for key in records if expected and isinstance(key, expected)), None)
+            if typed is None and self.slot_id in TRACK_NAMES:
+                typed = (codec().ScalarKey() if self.slot_id in (2, 3) else codec().ShakeKey()
+                         if self.slot_id == 6 else codec().PositionKey())
+            self.columns = [(field.name, axis) for field in fields(typed) if not field.name.startswith("_")
+                            for axis in (range(3) if isinstance(getattr(typed, field.name), tuple) else (None,))] if typed else []
+            self.table.setColumnCount(max(1, len(self.columns)))
+            self.table.setHorizontalHeaderLabels([name + ("." + "xyz"[axis] if axis is not None else "")
+                                                  for name, axis in self.columns] or ["Preserved record"])
+            self.table.setRowCount(len(records))
+            for row, key in enumerate(records):
+                try:
+                    self.document.key(self.slot_id, row)
+                except ValueError:
+                    self.table.setItem(row, 0, QTableWidgetItem("Opaque record (preserved)"))
+                    self.table.item(row, 0).setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    continue
+                for column, (name, axis) in enumerate(self.columns):
+                    value = getattr(key, name)
+                    if axis is not None:
+                        value = value[axis]
+                    widget = self._field_widget(row, name, axis, value)
+                    self.table.setCellWidget(row, column, widget)
+            keys = [key for slot in self.document.tec.slots for key in slot.records if hasattr(key, "frame")]
+            self.timeline.setRange(min([0, self.frame] + [key.frame for key in keys]),
+                min(2147483647, max([600, self.frame] + [key.frame+max(0, getattr(key, "duration", 0)) for key in keys])))
+            self.table.resizeColumnsToContents()
+            if records:
+                self.table.selectRow(min(max(selected, 0), len(records)-1))
+        else:
+            self.filename.setText("No cinematic open")
+            self.look_through.setChecked(False)
+        self.table.blockSignals(False)
+        self.update_buttons()
+
+    def _field_widget(self, row, name, axis, value):
+        if name == "transition":
+            widget = QComboBox()
+            widget.addItems(["Spline", "Linear", "Cut", "Rotate"])
+            if value not in range(4):
+                widget.addItem(f"Unknown ({value})")
+                widget.setCurrentIndex(4)
+            else:
+                widget.setCurrentIndex(value)
+            widget.currentIndexChanged.connect(lambda v, r=row, n=name: self.edit_field(r, n, v))
+        else:
+            widget = QSpinBox() if isinstance(value, int) else QDoubleSpinBox()
+            if isinstance(widget, QDoubleSpinBox):
+                widget.setDecimals(6)
+                widget.setRange(-3.4028234e38, 3.4028234e38)
+            else:
+                widget.setRange(0, 255) if name == "flag" else widget.setRange(-2147483648, 2147483647)
+            widget.setKeyboardTracking(False)
+            widget.setValue(value)
+            widget.editingFinished.connect(lambda w=widget, r=row, n=name, a=axis: self.edit_field(r, n, w.value(), a))
+        widget.setAccessibleName(name + (f".{axis}" if axis is not None else ""))
+        if name == "vector2":
+            widget.setToolTip("Stored tangent; preview derives tangents from tension")
+        if name in ("field_05", "field_07", "field_08"):
+            widget.setToolTip("Stored but inert in the engine")
+        return widget
+
+    def _operate(self, operation):
+        try:
+            result = operation()
+            self.notice.clear()
+            return result
+        except Exception as exc:
+            self.notice.setText(str(exc))
+            self.refresh()
+            return None
+
+    def edit_field(self, row, field, value, axis=None):
+        if self._refreshing or self._editing_field:
+            return
+        self._editing_field = True
+        try:
+            self._edit_field(row, field, value, axis)
+        finally:
+            self._editing_field = False
+
+    def _edit_field(self, row, field, value, axis=None):
+        def operation():
+            if axis is not None:
+                vector = list(getattr(self.document.key(self.slot_id, row), field))
+                vector[axis] = value
+                field_value = tuple(vector)
+            else:
+                field_value = value
+            return self.document.set_key_field(self.slot_id, row, field, field_value)
+        index = self._operate(operation)
+        if field == "frame" and index is not None:
+            self.table.selectRow(index)
+
+    def add_key(self, *_):
+        index = self._operate(lambda: self.document.add_key(self.slot_id, self.frame))
+        if index is not None:
+            self.table.selectRow(index)
+
+    def delete_key(self, *_):
+        self._operate(lambda: self.document.delete_key(self.slot_id, self.table.currentRow()))
+
+    def undo(self, *_):
+        if self.document:
+            self.document.undo()
+
+    def redo(self, *_):
+        if self.document:
+            self.document.redo()
+
+    def link_key(self, *_):
+        if not self.link_button.isEnabled():
+            return
+        obj = self.map_document.object(next(iter(self.map_document.selection)))
+        self._operate(lambda: self.document.link_key(self.slot_id, self.table.currentRow(),
+                                                    obj.objectid, obj.position, obj.rotation[2]))
+
+    def unlink_key(self, *_):
+        if self.unlink_button.isEnabled():
+            self._operate(lambda: self.document.unlink_key(self.slot_id, self.table.currentRow()))
+
+    def update_buttons(self):
+        editable = self.document is not None and self.slot_id in TRACK_NAMES
+        key = None
+        if editable and self.table.currentRow() >= 0:
+            try:
+                key = self.document.key(self.slot_id, self.table.currentRow())
+            except (IndexError, ValueError):
+                pass
+        self.add_button.setEnabled(editable)
+        self.delete_button.setEnabled(key is not None)
+        self.undo_button.setEnabled(self.document is not None and self.document.can_undo)
+        self.redo_button.setEnabled(self.document is not None and self.document.can_redo)
+        position_key = key is not None and self.slot_id in (0, 1)
+        one_object = self.map_document is not None and len(getattr(self.map_document, "selection", ())) == 1
+        self.link_button.setEnabled(position_key and one_object)
+        self.unlink_button.setEnabled(position_key and key.index != -1)
+        self.look_through.setEnabled(self.document is not None)

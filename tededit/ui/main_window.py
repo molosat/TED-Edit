@@ -23,6 +23,7 @@ from .background import Task, index_install, load_slot_images
 from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
+from .cinematics import CinematicsDock
 
 
 def create_terrain_view(parent):
@@ -80,11 +81,15 @@ class MainWindow(QMainWindow):
         self.tools_dock = ToolsDock(self)
         self.properties_dock = PropertiesDock(self)
         self.placement_dock = PlacementDock(self)
+        self.cinematics_dock = CinematicsDock(self, self.settings)
+        self.cinematics_dock.changed.connect(self._update_cinematic)
+        self.cinematics_dock.frame_changed.connect(self._update_cinematic)
         for area, dock in ((Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock),
                            (Qt.DockWidgetArea.LeftDockWidgetArea, self.tools_dock),
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.objects_dock),
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.properties_dock),
-                           (Qt.DockWidgetArea.LeftDockWidgetArea, self.placement_dock)):
+                           (Qt.DockWidgetArea.LeftDockWidgetArea, self.placement_dock),
+                           (Qt.DockWidgetArea.BottomDockWidgetArea, self.cinematics_dock)):
             self.addDockWidget(area, dock)
         self.layers_dock.changed.connect(self.update_layers)
         self.tools_dock.changed.connect(self._tool_changed)
@@ -141,7 +146,7 @@ class MainWindow(QMainWindow):
         self.rotate_action = self._action(edit_menu, "Rotate heading +15°", lambda: self.rotate_selected(15.), "R")
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
-        for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock):
+        for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock, self.cinematics_dock):
             view_menu.addAction(dock.toggleViewAction())
         settings_menu = self.menuBar().addMenu("&Settings")
         self._action(settings_menu, "Game folder…", self.choose_game_folder)
@@ -446,6 +451,7 @@ class MainWindow(QMainWindow):
             return
         from .. import templates
         doc = self.document
+        self.cinematics_dock.set_map_document(doc)
         editable = doc is not None and getattr(doc, "objects_editable", False)
         writes = deletes = False
         if editable:
@@ -472,6 +478,19 @@ class MainWindow(QMainWindow):
                                        move_enabled=writes, space=doc is not None and getattr(doc, "kind", None) == "space")
         self.placement_dock.search.setEnabled(editable)
         self.placement_dock.types.setEnabled(editable)
+        self._update_cinematic()
+
+    def _update_cinematic(self, *_):
+        dock = self.cinematics_dock
+        try:
+            self.view.set_cinematic(dock.document, dock.frame, dock.resolver)
+            if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
+                self.terrain_view.set_cinematic_camera(dock.sample() if dock.look_through.isChecked() else None)
+        except Exception as exc:
+            self.view.set_cinematic(None)
+            if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
+                self.terrain_view.set_cinematic_camera(None)
+            dock.notice.setText(f"Camera preview unavailable: {exc}")
 
     def _object_command(self, command):
         try:
@@ -592,6 +611,9 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Discard
 
     def closeEvent(self, event):
+        if not self.cinematics_dock.confirm_unsaved():
+            event.ignore()
+            return
         self._end_stroke()
         if self._confirm_unsaved():
             self._detach_document()
@@ -770,6 +792,8 @@ class MainWindow(QMainWindow):
             self._terrain_failed(str(exc))
             return
         self._request_textures()
+
+        self._update_cinematic()
 
     def _request_textures(self):
         if self.game_data is None or self.model is None or self.terrain_view is None or self.tabs.currentIndex() != 1:

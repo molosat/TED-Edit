@@ -135,6 +135,14 @@ class Terrain3DView(QOpenGLWidget):
         self._elevation = math.radians(55)
         self._framed = True
         self._failure = None
+        self._cinematic_camera = None
+
+    def set_cinematic_camera(self, sample=None):
+        """A temporary camera override; disabling restores the orbit view."""
+        if sample is not None and (sample.camera is None or sample.target is None):
+            sample = None
+        self._cinematic_camera = sample
+        self.update()
 
     def set_model(self, model: MapModel) -> None:
         mesh = build_mesh(model)
@@ -421,12 +429,23 @@ class Terrain3DView(QOpenGLWidget):
     def _mvp(self) -> np.ndarray:
         direction, right, up = self._camera_basis()
         eye = self._target + self._distance * direction
+        sample = self._cinematic_camera
+        if sample is not None:
+            from ..cinematic_eval import camera_basis
+            forward, right, up = camera_basis(sample.camera, sample.target, sample.roll)
+            direction = -np.asarray(forward, dtype=np.float32)
+            eye = np.asarray(sample.camera, dtype=np.float32)
         view = np.eye(4, dtype=np.float32)
         view[:3, :3] = np.stack((right, up, direction))
         view[:3, 3] = -view[:3, :3] @ eye
         near = max(0.1, self._distance - self._radius * 1.5)
         far = max(near + 1, self._distance + self._radius * 3)
         f = 1 / math.tan(math.pi / 8)
+        if sample is not None:
+            near = .1
+            far = max(10000., self._distance + self._radius * 3,
+                      float(np.linalg.norm(eye-self._target)) + self._radius * 3)
+            f = 1 / math.tan(math.radians(float(np.clip(sample.fov, .01, 179.))) / 2)
         aspect = max(self.width(), 1) / max(self.height(), 1)
         projection = np.zeros((4, 4), dtype=np.float32)
         projection[0, 0], projection[1, 1] = f / aspect, f

@@ -76,10 +76,14 @@ class MapView(QGraphicsView):
         self.markers: list[ObjectMarker] = []
         self.space_grid = None
         self.space_boundary = None
+        self.cinematic_items = []
+        self.cinematic_key_markers = []
         self.scene().selectionChanged.connect(self._selection_changed)
 
     def show_model(self, model: MapModel) -> None:
         self.markers = []
+        self.cinematic_items = []
+        self.cinematic_key_markers = []
         self.scene().clear()
         self.space_grid = self.space_boundary = None
         self.setBackgroundBrush(QColor("#151b26" if model.kind == "space" else "#30353d"))
@@ -145,6 +149,69 @@ class MapView(QGraphicsView):
             else:
                 path.addRect(-radius, -radius, radius * 2, radius * 2)
             self._outline.setPath(path)
+
+    def set_cinematic(self, document, frame=0, resolver=None):
+        from ..cinematic_eval import evaluate, evaluate_position, resolve_position, track_keys
+        for item in self.cinematic_items:
+            self.scene().removeItem(item)
+        self.cinematic_items = []
+        self.cinematic_key_markers = []
+        if document is None:
+            return
+
+        def point(position):
+            return self.grid_to_scene(*world_to_grid(*position[:2]))
+
+        def add_path(path, colour):
+            pen = QPen(QColor(colour), 2)
+            pen.setCosmetic(True)
+            item = self.scene().addPath(path, pen)
+            item.setZValue(15)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.cinematic_items.append(item)
+            return item
+
+        for slot, colour in ((0, "#43c6ff"), (1, "#ff71bb")):
+            keys = track_keys(document, slot)
+            if not keys:
+                continue
+            end = max(keys[-1].frame, frame)
+            if keys[-1].transition == 3:
+                end = max(end, keys[-1].frame + max(0, keys[-1].duration))
+            samples = sorted(set([key.frame for key in keys] +
+                [keys[0].frame+(end-keys[0].frame)*i/160 for i in range(161)]))
+            path = QPainterPath()
+            previous = None
+            for f in samples:
+                position = evaluate_position(document, slot, f, resolver)
+                # Cuts are discontinuities; don't draw a fictitious flight across them.
+                cut = previous is not None and any(k.transition == 2 and previous < n.frame <= f
+                                                   for k, n in zip(keys, keys[1:]))
+                if previous is None or cut:
+                    path.moveTo(point(position))
+                else:
+                    path.lineTo(point(position))
+                previous = f
+            add_path(path, colour)
+            for key in keys:
+                marker = QPainterPath()
+                marker.addEllipse(-4, -4, 8, 8)
+                item = add_path(marker, colour)
+                item.setPos(point(resolve_position(key, resolver)))
+                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+                item.setToolTip(f"{'Camera' if slot == 0 else 'Target'} key at frame {key.frame}")
+                self.cinematic_key_markers.append(item)
+        sample = evaluate(document, frame, resolver)
+        if sample.camera is not None:
+            marker = QPainterPath()
+            marker.addEllipse(-6, -6, 12, 12)
+            item = add_path(marker, "#ffe55c")
+            item.setPos(point(sample.camera))
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            if sample.target is not None:
+                sight = QPainterPath(point(sample.camera))
+                sight.lineTo(point(sample.target))
+                add_path(sight, "#ffe55c")
 
     def set_type_names(self, names) -> None:
         for marker in self.markers:
