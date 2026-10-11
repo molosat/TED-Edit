@@ -161,12 +161,10 @@ def test_current_enabled_commands(window, feature_map):
                for label, button in commands.items() if button.isEnabled()}
     assert enabled == {("decals", label) for label in ("Place decal", "Move", "Delete decal", "Rotate", "Scale",
                                                        "Apply fields")} | {
-        ("tracks", label) for label in ("Add point", "Move point", "Delete point", "Apply properties",
-                                        "Apply point width", "Apply track width")} | {
+        ("tracks", label) for label in ("Add track", "Delete track", "Add point", "Move point", "Delete point",
+                                        "Apply properties", "Apply point width", "Apply track width")} | {
         ("zones", label) for label in ("Add hint", "Apply hint value", "Apply parameters", "Remove hint",
                                        "Replace token")}
-    for label in ("Add track", "Delete track"):
-        assert "TRACK_MEMBERSHIP_WRITES_VERIFIED" in window.features_dock.commands["tracks"][label].toolTip()
     assert "AddZone" in window.features_dock.commands["zones"]["Add zone"].toolTip()
     assert "DeleteZone" in window.features_dock.commands["zones"]["Delete zone"].toolTip()
 
