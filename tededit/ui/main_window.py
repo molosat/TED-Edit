@@ -1,6 +1,8 @@
 ﻿"""Document editor, asynchronous game data, and two terrain views."""
 
 import math
+import sys
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
@@ -141,12 +143,34 @@ class MainWindow(QMainWindow):
         settings_menu = self.menuBar().addMenu("&Settings")
         self._action(settings_menu, "Game folder…", self.choose_game_folder)
         self._action(settings_menu, "Template index…", self.choose_template_index)
+        help_menu = self.menuBar().addMenu("&Help")
+        self.about_action = self._action(help_menu, "&About", self.show_about)
         for text, key, factor in (("Smaller brush", "[", 1 / 1.25), ("Larger brush", "]", 1.25)):
             action = QAction(text, self)
             action.setShortcut(key)
             action.triggered.connect(lambda _checked=False, f=factor:
                                      self.tools_dock.radius.setValue(self.tools_dock.radius.value() * f))
             self.addAction(action)
+
+    def show_about(self):
+        try:
+            app_version = version("tededit")
+        except PackageNotFoundError:
+            from .. import __version__
+            app_version = __version__
+        if getattr(sys, "frozen", False):
+            try:
+                kernel_version = (Path(sys._MEIPASS) / "kernel" / "KERNEL_VERSION").read_text(
+                    encoding="utf-8").strip() or "unknown"
+            except (OSError, AttributeError):
+                kernel_version = "unknown"
+            detail = f"Bundled kernel version: {kernel_version}"
+        else:
+            try:
+                detail = f"Kernel path: {kernel.locate_kernel()}"
+            except kernel.KernelNotFound as exc:
+                detail = str(exc)
+        QMessageBox.about(self, "About TED-Edit", f"TED-Edit {app_version}\n\n{detail}")
 
     def choose_map(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open map", "", "TED maps (*.ted *.TED)")

@@ -23,6 +23,42 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.mark.parametrize("frozen", [False, True])
+def test_help_about_action(app, monkeypatch, tmp_path, frozen):
+    import sys
+    from PySide6.QtCore import QTimer
+
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(main_window, "version", lambda name: "0.1.0")
+    monkeypatch.setattr(main_window.kernel, "locate_kernel", lambda: tmp_path)
+    (tmp_path / "kernel").mkdir()
+    (tmp_path / "kernel" / "KERNEL_VERSION").write_text("test-commit\n", encoding="utf-8")
+    window = MainWindow()
+    messages = []
+
+    def dismiss():
+        dialog = QApplication.activeModalWidget()
+        if isinstance(dialog, QMessageBox):
+            messages.append(dialog.text())
+            dialog.accept()
+
+    timer = QTimer()
+    timer.timeout.connect(dismiss)
+    timer.start(10)
+    try:
+        help_menu = next(action.menu() for action in window.menuBar().actions()
+                         if action.text() == "&Help")
+        assert window.about_action in help_menu.actions()
+        window.about_action.trigger()
+        assert "TED-Edit 0.1.0" in messages[0]
+        assert ("Bundled kernel version: test-commit" if frozen else
+                f"Kernel path: {tmp_path}") in messages[0]
+    finally:
+        timer.stop()
+        window.close()
+
+
 @pytest.fixture(autouse=True)
 def isolated_settings(monkeypatch, tmp_path):
     settings = QSettings(str(tmp_path / "ui.ini"), QSettings.Format.IniFormat)

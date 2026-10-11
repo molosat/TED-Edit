@@ -9,3 +9,8 @@ frames/
 .test-tmp/
 .test-support/
 .test-temp*/
+build/
+dist/
+packaging/staging/
+.build-tools/
+.build-temp/

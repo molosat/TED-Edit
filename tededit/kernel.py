@@ -15,6 +15,10 @@ class KernelNotFound(RuntimeError):
 
 
 def locate_kernel() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(sys._MEIPASS) / "kernel"
+        if (bundled / "eaw_formats" / "ted_format.py").is_file():
+            return bundled.resolve()
     configured = os.environ.get("TEDEDIT_FORMAT_DIR")
     root = Path(__file__).resolve().parents[1]
     tools = Path(configured).expanduser() if configured else root / "kernel"
