@@ -26,6 +26,7 @@ from .features_dock import FeaturesDock
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
 from .cinematics import CinematicsDock
+from .events_dock import EventsDock
 
 
 def create_terrain_view(parent):
@@ -86,6 +87,9 @@ class MainWindow(QMainWindow):
         self.cinematics_dock = CinematicsDock(self, self.settings)
         self.cinematics_dock.changed.connect(self._update_cinematic)
         self.cinematics_dock.frame_changed.connect(self._update_cinematic)
+        self.events_dock = EventsDock(self, self.settings)
+        self.events_dock.changed.connect(self._update_replay)
+        self.events_dock.frame_changed.connect(self._update_replay)
         self.settings_dock = SettingsDock(self)
         self.features_dock = FeaturesDock(self)
         for area, dock in ((Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock),
@@ -94,9 +98,11 @@ class MainWindow(QMainWindow):
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.properties_dock),
                            (Qt.DockWidgetArea.LeftDockWidgetArea, self.placement_dock),
                            (Qt.DockWidgetArea.BottomDockWidgetArea, self.cinematics_dock),
+                           (Qt.DockWidgetArea.BottomDockWidgetArea, self.events_dock),
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.settings_dock),
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.features_dock)):
             self.addDockWidget(area, dock)
+        self.tabifyDockWidget(self.cinematics_dock, self.events_dock)
         self.layers_dock.changed.connect(self.update_layers)
         self.features_dock.selected.connect(self._feature_dock_selected)
         self.view.feature_selected.connect(self.features_dock.select)
@@ -166,7 +172,7 @@ class MainWindow(QMainWindow):
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
         for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
-                     self.cinematics_dock, self.settings_dock, self.features_dock):
+                     self.cinematics_dock, self.events_dock, self.settings_dock, self.features_dock):
             view_menu.addAction(dock.toggleViewAction())
         settings_menu = self.menuBar().addMenu("&Settings")
         self._action(settings_menu, "Game folder…", self.choose_game_folder)
@@ -679,6 +685,7 @@ class MainWindow(QMainWindow):
             and decal_gate is not None and decal_gate.enabled))
         self.delete_decal_action.setToolTip(decal_gate.reason if decal_gate else "Open a map")
         self.cinematics_dock.set_map_document(doc)
+        self.events_dock.set_map_document(doc)
         editable = doc is not None and getattr(doc, "objects_editable", False)
         writes = deletes = False
         if editable:
@@ -706,6 +713,10 @@ class MainWindow(QMainWindow):
         self.placement_dock.search.setEnabled(editable)
         self.placement_dock.types.setEnabled(editable)
         self._update_cinematic()
+        self._update_replay()
+
+    def _update_replay(self, *_):
+        self.view.set_replay(self.events_dock.document, self.events_dock.frame)
 
     def _update_cinematic(self, *_):
         dock = self.cinematics_dock
@@ -841,6 +852,9 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Discard
 
     def closeEvent(self, event):
+        if not self.events_dock.confirm_unsaved():
+            event.ignore()
+            return
         if not self.cinematics_dock.confirm_unsaved():
             event.ignore()
             return

@@ -93,6 +93,8 @@ class MapView(QGraphicsView):
         self.space_boundary = None
         self.cinematic_items = []
         self.cinematic_key_markers = []
+        self.replay_items = []
+        self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self.scene().selectionChanged.connect(self._selection_changed)
 
@@ -105,6 +107,8 @@ class MapView(QGraphicsView):
         self.markers = []
         self.cinematic_items = []
         self.cinematic_key_markers = []
+        self.replay_items = []
+        self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self.scene().clear()
         self.space_grid = self.space_boundary = None
@@ -389,6 +393,50 @@ class MapView(QGraphicsView):
                 sight = QPainterPath(point(sample.camera))
                 sight.lineTo(point(sample.target))
                 add_path(sight, "#ffe55c")
+
+    def set_replay(self, document, frame=0):
+        """Show all authored Move destinations and the current object-to-point lines."""
+        from ..replay import ReplayEntry
+        for item in self.replay_items:
+            self.scene().removeItem(item)
+        self.replay_items = []
+        self.replay_markers = []
+        if document is None:
+            return
+        objects = {marker.data(1).objectid: marker.data(1) for marker in self.markers}
+        colour = QColor("#ff963c")
+
+        def point(position):
+            return self.grid_to_scene(*world_to_grid(*position[:2]))
+
+        def remember(item):
+            item.setZValue(16)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.replay_items.append(item)
+            return item
+
+        for entry in document.entries:
+            if not isinstance(entry, ReplayEntry) or entry.type != "Move":
+                continue
+            destination = point(entry.position)
+            pen = QPen(colour, 2 if entry.frame == frame else 1)
+            pen.setCosmetic(True)
+            for objectid in entry.object_ids:
+                if objectid in objects:
+                    path = QPainterPath(point(objects[objectid].position))
+                    path.lineTo(destination)
+                    remember(self.scene().addPath(path, pen))
+            marker = QPainterPath()
+            marker.addEllipse(-4, -4, 8, 8)
+            item = remember(self.scene().addPath(marker, pen, colour))
+            item.setPos(destination)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            item.setToolTip(f"Move at frame {entry.frame}")
+            self.replay_markers.append(item)
+            label = remember(self.scene().addSimpleText(str(entry.frame)))
+            label.setBrush(colour)
+            label.setPos(destination)
+            label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
 
     def set_type_names(self, names) -> None:
         for marker in self.markers:
