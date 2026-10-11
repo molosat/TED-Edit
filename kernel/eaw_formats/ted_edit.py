@@ -80,6 +80,9 @@ HINT_ZONE_TOKEN_WRITES_VERIFIED = True
 # cell and the full connection graph preserved). The edited map listed and
 # played in game. This gate supplements each zone operation's own flag.
 HINT_ZONE_LEGACY_IDS_VERIFIED = True
+# Editor behaviour is decompiled and captured (pass 29), but a kernel-written
+# AddZone/DeleteZone has not yet had an editor round trip and an in-game load.
+ZONE_MEMBERSHIP_WRITES_VERIFIED = False
 
 
 class TedEditError(Exception):
@@ -204,6 +207,10 @@ class HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked(TedEditError):
     pass
 
 
+class ZONE_MEMBERSHIP_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
 TeamTablePresent = ObjectCouplingUndecodable  # back-compat alias
 
 
@@ -264,7 +271,7 @@ class RotateObject:
 from .ted_family_edit import (  # noqa: E402
     AddDecal, SetDecal, DeleteDecal, SetTrackProperty, SetTrackWidth,
     SetPointWidth, MovePoint, AddPoint, DeletePoint, AddTrack, DeleteTrack,
-    SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken,
+    AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken,
     FAMILY_OPS, FamilyBatch, plan_families, verify_batch,
 )
 

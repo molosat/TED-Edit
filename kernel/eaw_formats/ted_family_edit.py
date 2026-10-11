@@ -91,6 +91,19 @@ class DeleteTrack:
 
 
 @dataclass(frozen=True)
+class AddZone:
+    centre: tuple
+    name: str | None = None
+    colour: tuple | None = None
+    zone_id: int | None = None
+
+
+@dataclass(frozen=True)
+class DeleteZone:
+    zone_id: int
+
+
+@dataclass(frozen=True)
 class SetZoneName:
     zone_id: int
     name: str
@@ -126,7 +139,7 @@ class SetHintToken:
 DECAL_OPS = (AddDecal, SetDecal, DeleteDecal)
 TRACK_OPS = (SetTrackProperty, SetTrackWidth, SetPointWidth, MovePoint,
              AddPoint, DeletePoint, AddTrack, DeleteTrack)
-ZONE_OPS = (SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken)
+ZONE_OPS = (AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken)
 FAMILY_OPS = DECAL_OPS + TRACK_OPS + ZONE_OPS
 PATHS = {
     "decals": (("c", 1), ("c", 0x101), ("c", 6)),
@@ -154,6 +167,8 @@ def family(op):
 
 
 def _flag(op):
+    if isinstance(op, (AddZone, DeleteZone)):
+        return "ZONE_MEMBERSHIP_WRITES_VERIFIED"
     if isinstance(op, AddDecal):
         return "DECAL_ADD_VERIFIED"
     if isinstance(op, DeleteDecal):
@@ -289,7 +304,7 @@ def _preserved(record, op, *, after=False):
     writes omit only point/width or hint-pair records, checked separately by
     full semantic rosters. Unfamiliar minis/leaves always remain in the freeze.
     """
-    if isinstance(op, (AddDecal, DeleteDecal, AddTrack, DeleteTrack)):
+    if isinstance(op, (AddDecal, DeleteDecal, AddTrack, DeleteTrack, AddZone, DeleteZone)):
         return None
     if isinstance(op, SetDecal):
         owned = {ident for ident, _ in DECAL_FIELDS.get(op.field_name, ())}
@@ -355,6 +370,8 @@ class FamilyBatch:
     expected_records: tuple[bytes, ...]
     # Semantic checks address final known-record indices, after membership edits.
     checks: tuple
+    # Independently derived semantic roster for zone membership operations.
+    zone_ids: tuple[int, ...] | None = None
 
 
 def _semantic(record, key):
@@ -523,9 +540,9 @@ def _conflict(keys, previous):
 
 
 def _keys(op):
-    if isinstance(op, (AddDecal, AddTrack)):
+    if isinstance(op, (AddDecal, AddTrack, AddZone)):
         return ("append",)
-    if isinstance(op, (DeleteDecal, DeleteTrack)):
+    if isinstance(op, (DeleteDecal, DeleteTrack, DeleteZone)):
         return ("delete",)
     if isinstance(op, SetDecal):
         return (op.field_name,)
@@ -544,6 +561,128 @@ def _keys(op):
     if isinstance(op, SetHintValue):
         return ("hint." + op.token,)
     return ("hints",)
+
+
+def _wire_chunk(ident, body, container):
+    return struct.pack("<II", ident, len(body) | (0x80000000 if container else 0)) + body
+
+
+def _deleted_zone_bytes(zone, deleted_id, index):
+    """Independent before-image byte goal: only index and incoming edges owned."""
+    children = []
+    for child in zone.children:
+        if child.chunk_id == 0:
+            body = b"".join(struct.pack("<BBI", 13, 4, index) if m.mini_id == 13
+                            else m.to_bytes() for m in child.minis)
+            children.append(_wire_chunk(0, body, False))
+        elif child.chunk_id == 14 and child.container_flag:
+            retained = [r for r in child.children
+                        if not (r.chunk_id == 0 and r.minis is not None
+                                and zones._unsigned_id(r.minis, 1) == deleted_id)]
+            if len(retained) == len(child.children):
+                children.append(child.to_bytes())
+            else:
+                # THEORY: an emptied list uses the new-zone leaf encoding.
+                children.append(_wire_chunk(14, b"".join(r.to_bytes() for r in retained),
+                                            bool(retained)))
+        else:
+            children.append(child.to_bytes())
+    return _wire_chunk(0, b"".join(children), True)
+
+
+def _mutate_zone_membership(collection, original_records, op):
+    api = _api()
+    roster = collection.zones
+    for zone in roster:
+        _validate_zone(zone)
+    ids = [z.zone_id for z in roster]
+    id_set = set(ids)
+    if len(id_set) != len(ids):
+        raise api.DuplicateTarget("zone ids must be unique in the map")
+    if any(z.zone_id_width == 4 for z in roster) and not api.HINT_ZONE_LEGACY_IDS_VERIFIED:
+        raise api.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked(
+            f"{type(op).__name__} requires HINT_ZONE_LEGACY_IDS_VERIFIED=True")
+    goals = []
+    if isinstance(op, AddZone):
+        widths = {z.zone_id_width for z in roster}
+        if len(widths) > 1:
+            raise api.CodecMismatch("AddZone requires a uniform existing zone id width")
+        width = next(iter(widths), 8)
+        ident = op.zone_id
+        if ident is None:
+            # Never 0 (a plausible null); next after the largest id, else the
+            # lowest unused positive id that fits the width.
+            ident = max(id_set, default=0) + 1
+            if ident >= 1 << (8 * width):
+                ident = 1
+                while ident in id_set:
+                    ident += 1
+        if type(ident) is not int or not 0 <= ident < 1 << (8 * width):
+            raise ValueError(f"zone id must fit {width} bytes")
+        if ident in id_set:
+            raise api.DuplicateTarget(f"zone id {ident} already present")
+        if len(op.centre) != 3:
+            raise ValueError("centre requires 3 components")
+        centre = tuple(_float(v) for v in op.centre)
+        count = len(roster)
+        name = f"New Zone {count + 1}" if op.name is None else op.name
+        colour = (tuple(v / 255 for v in zones.ZONE_PALETTE[count % 6])
+                  if op.colour is None else op.colour)
+        if len(colour) != 4:
+            raise ValueError("colour requires 4 RGBA components")
+        colour = tuple(_float(v) for v in colour)
+        # Derive the exact layout from the request, independently of append_zone.
+        props = (bytes((2, width)) + ident.to_bytes(width, "little")
+                 + struct.pack("<BBIBBI", 4, 4, 0, 3, 4, 0)
+                 + zones.Mini(1, zones._encode_text(name)).to_bytes()
+                 + bytes((5, 12)) + struct.pack("<3f", *centre)
+                 + bytes((6, 16)) + struct.pack("<4f", *colour)
+                 + struct.pack("<BBI", 13, 4, count))
+        expected = collection.to_bytes() + _wire_chunk(
+            0, _wire_chunk(0, props, False) + b"".join(
+                _wire_chunk(i, b"", False) for i in (14, 7, 15)), True)
+        record = collection.append_zone(centre, name, colour, ident, width)
+        goals = [(record.chunk, k, v) for k, v in (
+            ("zone_id", ident), ("zone_id_width", width), ("name", name),
+            ("centre", centre), ("colour", colour), ("hint_count", 0),
+            ("cell_count", 0), ("list_index", count), ("hints", []),
+            ("cells", []), ("connections", []))]
+        keys = ("append",)
+        expected_ids = tuple(ids) + (ident,)
+    else:
+        if type(op.zone_id) is not int or not 0 <= op.zone_id <= 0xffffffffffffffff:
+            raise api.FamilyResolutionError("zone id must be a u64 integer")
+        matches = [z for z in original_records if z.zone_id == op.zone_id]
+        if len(matches) != 1:
+            raise api.FamilyResolutionError(f"zone id {op.zone_id} absent")
+        record = matches[0]
+        if not any(z.chunk is record.chunk for z in roster):
+            raise api.ConflictingOps("zone already deleted in this transaction")
+        survivors = [z for z in roster if z.chunk is not record.chunk]
+        for zone in survivors:
+            _unique_minis(zone.minis, 13, 4)
+            for child in zone.children:
+                if child.chunk_id == 14 and child.container_flag:
+                    for connection in child.children:
+                        if connection.chunk_id == 0 and connection.minis is not None:
+                            if len(_unique_minis(connection.minis, 1).payload) not in (4, 8):
+                                raise api.CodecMismatch("invalid connection target width")
+                            _unique_minis(connection.minis, 2, 4)
+        indices = {id(z.chunk): i for i, z in enumerate(survivors)}
+        expected = b"".join(
+            _deleted_zone_bytes(zones.Zone(c), op.zone_id, indices[id(c)])
+            if id(c) in indices else c.to_bytes()
+            for c in collection.chunks if c is not record.chunk)
+        for index, zone in enumerate(survivors):
+            goals.extend((zone.chunk, k, v) for k, v in (
+                ("zone_id", zone.zone_id), ("list_index", index),
+                ("connections", [c for c in zone.connections if c.target_id != op.zone_id])))
+        collection.delete_zone(record)
+        keys = ("delete",)
+        expected_ids = tuple(z.zone_id for z in survivors)
+    if collection.to_bytes() != expected:
+        raise api.UnexpectedBytes("zone membership codec violated before-image byte goals")
+    return record, keys, goals, expected_ids
 
 
 def plan_families(ted, ops, kind):
@@ -566,10 +705,12 @@ def plan_families(ted, ops, kind):
         original_chunks = [(c, c.to_bytes()) for c in collection.chunks]
         original_flag = node.raw_size_word & 0x80000000
         touched, goals, seen = set(), [], []
+        zone_ids = None
         for op in requested:
             # Resolve/validate on local codec objects, then check the flag; no
             # mutation ever escapes a refused plan.
             prior = collection.to_bytes()
+            membership_goals = []
             try:
                 if isinstance(op, (SetDecal, DeleteDecal)):
                     record = original_records[_index(op.decal_index, len(original_records))]
@@ -577,7 +718,22 @@ def plan_families(ted, ops, kind):
                     if not isinstance(op.expected, bytes) or original_raw != op.expected:
                         raise api.FamilyResolutionError("decal before-image content check failed")
                 # Freeze before mutation, including unknown content in the target.
-                if not isinstance(op, (AddDecal, AddTrack)):
+                if isinstance(op, (AddZone, DeleteZone)):
+                    if isinstance(op, DeleteZone):
+                        candidates = [r for r in original_records if r.zone_id == op.zone_id]
+                        if len(candidates) == 1 and any(
+                                candidates[0].chunk is previous for previous, _ in seen):
+                            raise api.ConflictingOps("zone deletion overlaps a prior zone edit")
+                    membership_before = {id(c): c.to_bytes() for c in collection.chunks}
+                    record, keys, membership_goals, zone_ids = _mutate_zone_membership(
+                        collection, original_records, op)
+                    # Each survivor was proved against independent before-image
+                    # byte goals, including all unknown chunks and minis.
+                    touched.update(id(c) for c in collection.chunks
+                                   if c.to_bytes() != membership_before.get(id(c)))
+                    preserved = None
+                    checks = []
+                elif not isinstance(op, (AddDecal, AddTrack)):
                     if name == "zones":
                         candidates = [r for r in original_records if r.zone_id == op.zone_id]
                         if len(candidates) != 1:
@@ -599,6 +755,8 @@ def plan_families(ted, ops, kind):
                             except ValueError as exc:
                                 raise api.CodecMismatch(f"invalid stored track shape: {exc}") from exc
                     identity = target if name == "decals" else target.chunk
+                    if name == "zones" and not any(c is identity for c in collection.chunks):
+                        raise api.ConflictingOps("family target was deleted in this transaction")
                     keys = _keys(op)
                     if any(identity is previous and _conflict(keys, previous_keys)
                            for previous, previous_keys in seen):
@@ -606,7 +764,8 @@ def plan_families(ted, ops, kind):
                     preserved = _preserved(target, op)
                 else:
                     preserved = None
-                record, keys, checks = _mutate(collection, original_records, op, name)
+                if not isinstance(op, (AddZone, DeleteZone)):
+                    record, keys, checks = _mutate(collection, original_records, op, name)
                 if preserved != _preserved(record, op, after=True):
                     raise api.UnexpectedBytes("codec changed unowned target-record content")
             except api.TedEditError:
@@ -626,6 +785,11 @@ def plan_families(ted, ops, kind):
             goals = [(r, k, v) for r, k, v in goals
                      if r is not identity or k not in {k for k, _ in checks}]
             goals.extend((identity, k, v) for k, v in checks)
+            for goal_record, key, expected in membership_goals:
+                _check(zones.Zone(goal_record), key, expected)
+                goals = [(r, k, v) for r, k, v in goals
+                         if r is not goal_record or k != key]
+                goals.append((goal_record, key, expected))
             if prior == collection.to_bytes():
                 satisfied.append(op)
         for c, raw in original_chunks:
@@ -654,7 +818,7 @@ def plan_families(ted, ops, kind):
             "size_flag": node.raw_size_word & 0x80000000,
         }
         resolved = api.ResolvedWrite(None, occurrence)
-        batch = FamilyBatch(name, tuple(requested), expected_records, final_checks)
+        batch = FamilyBatch(name, tuple(requested), expected_records, final_checks, zone_ids)
         if payload != occurrence["payload"] or original_flag != occurrence["size_flag"]:
             planned.append(api.PlannedOp(batch, resolved, (api.PlannedWrite(resolved, payload),)))
             if original_flag != occurrence["size_flag"]:
@@ -670,6 +834,8 @@ def verify_batch(after_ted, planned):
         if tuple(c.to_bytes() for c in collection.chunks) != batch.expected_records:
             raise _api().PostconditionFailed("family roster/record bytes differ from plan")
         records = _records(collection, batch.field_name)
+        if batch.zone_ids is not None and tuple(z.zone_id for z in records) != batch.zone_ids:
+            raise _api().PostconditionFailed("zone membership semantic roster differs from plan")
         for index, key, expected in batch.checks:
             _check(records[index], key, expected)
         if batch.field_name == "zones":

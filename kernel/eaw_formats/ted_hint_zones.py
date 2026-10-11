@@ -12,6 +12,9 @@ from dataclasses import dataclass, field
 _CHUNK = struct.Struct("<II")
 _CONTAINER = 0x80000000
 _SIZE_MASK = 0x7fffffff
+# OBSERVED: TED-Edit pass29, DAT_140f08820 (0xAARRGGBB).
+ZONE_PALETTE = ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255),
+                (255, 255, 0, 255), (255, 0, 255, 255), (0, 255, 255, 255))
 
 
 @dataclass
@@ -206,6 +209,18 @@ class Zone:
     def hint_count(self) -> int | None:
         return _number(self.minis, 0x04, "I")
 
+    @property
+    def cell_count(self) -> int | None:
+        return _number(self.minis, 0x03, "I")
+
+    @property
+    def colour(self) -> tuple[float, float, float, float] | None:
+        return _number(self.minis, 0x06, "4f")
+
+    @property
+    def list_index(self) -> int | None:
+        return _number(self.minis, 0x0D, "I")
+
     def _hint_pairs(self) -> list[tuple[int, int]]:
         pairs = []
         pending = None
@@ -326,6 +341,42 @@ class HintZones:
     def zone_by_name(self, name: str) -> Zone | None:
         """Return the first matching zone, or None."""
         return next((zone for zone in self.zones if zone.name == name), None)
+
+    def append_zone(self, centre, name, colour, zone_id, id_width) -> Zone:
+        """Append pass29's exact new-zone layout; caller validates identity."""
+        props = Chunk(0, minis=[
+            Mini(2, zone_id.to_bytes(id_width, "little")),
+            Mini(4, struct.pack("<I", 0)), Mini(3, struct.pack("<I", 0)),
+            Mini(1, _encode_text(name)), Mini(5, struct.pack("<3f", *centre)),
+            Mini(6, struct.pack("<4f", *colour)),
+            Mini(13, struct.pack("<I", len(self.zones))),
+        ])
+        record = Chunk(0, True, children=[props, Chunk(14), Chunk(7), Chunk(15)])
+        self.chunks.append(record)
+        return Zone(record)
+
+    def delete_zone(self, zone: Zone) -> None:
+        """Unlink incoming connections and rewrite surviving list indices."""
+        self.chunks.remove(zone.chunk)
+        for index, other in enumerate(self.zones):
+            for mini in other.minis:
+                if mini.mini_id == 13:
+                    mini.payload = struct.pack("<I", index)
+            for child in other.children:
+                if child.chunk_id != 14 or not child.container_flag:
+                    continue
+                retained = [record for record in child.children
+                            if not (record.chunk_id == 0 and record.minis is not None
+                                    and _unsigned_id(record.minis, 1) == zone.zone_id)]
+                if len(retained) == len(child.children):
+                    continue
+                child.children = retained
+                if not retained:
+                    # THEORY: inferred from pass29 new-zone records; no capture
+                    # shows a connection list losing its last record.
+                    child.container_flag = False
+                    child.payload = b""
+                    child.minis = None
 
     def to_bytes(self) -> bytes:
         return b"".join(chunk.to_bytes() for chunk in self.chunks)

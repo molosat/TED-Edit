@@ -8,6 +8,13 @@ import pytest
 from eaw_formats.ted_hint_zones import Connection, Hint, editor_hint_order, parse
 
 
+# The only capture bytes embedded here: pass29's two 115-byte new-zone records.
+EDITOR_ZONES_PASS29 = tuple(bytes.fromhex(raw) for raw in (
+    "000000006b000080000000004b0000000208d0f21639c8010000040400000000030400000000010d4e6577205a6f6e652031353700050c73781945e9d7454580ee014306100000803f00000000000000000000803f0d049c0000000e0000000000000007000000000000000f00000000000000",
+    "000000006b000080000000004b000000020830f41639c8010000040400000000030400000000010d4e6577205a6f6e652031353800050c73781945e9d7454580ee01430610000000000000803f000000000000803f0d049d0000000e0000000000000007000000000000000f00000000000000",
+))
+
+
 def chunk(ident, body=b"", container=False):
     return struct.pack("<II", ident, len(body) | (0x80000000 if container else 0)) + body
 
@@ -68,6 +75,22 @@ def test_round_trip_and_fields(two_zones):
     assert second.hints == []
     assert decoded.zone_by_name("Beta").chunk is second.chunk
     assert decoded.zone_by_name("missing") is None
+
+
+@pytest.mark.parametrize("raw", EDITOR_ZONES_PASS29)
+def test_pass29_new_zone_record_layout_and_round_trip(raw):
+    assert len(raw) == 115
+    decoded = parse(raw)
+    assert decoded.to_bytes() == raw
+    record = decoded.zones[0]
+    assert [m.mini_id for m in record.minis] == [2, 4, 3, 1, 5, 6, 13]
+    assert [c.chunk_id for c in record.children] == [0, 14, 7, 15]
+    assert all(not c.container_flag and c.to_bytes() == chunk(c.chunk_id)
+               for c in record.children[1:])
+    assert record.hint_count == record.cell_count == 0
+    assert record.hints == record.cells == record.connections == []
+    assert record.colour in [(1, 0, 0, 1), (0, 1, 0, 1)]
+    assert record.name == f"New Zone {record.list_index + 1}"
 
 
 @pytest.mark.parametrize("width,ident", [(4, 0), (4, 0xffffffff),

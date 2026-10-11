@@ -13,13 +13,13 @@ from eaw_formats.ted_format import parse
 from ted_fixtures import chunk, mini
 from test_ted_decals import EDITOR_PAIR
 from test_ted_tracks import track_bytes, PROPERTY_SLOTS, property_offset
-from test_ted_hint_zones import properties, zone
+from test_ted_hint_zones import properties, zone, EDITOR_ZONES_PASS29
 
 
 DECAL = EDITOR_PAIR[:83]
 UNKNOWN = chunk(0xfeed, b"opaque\xff", container_bit=True)
 ZONE = zone(properties(7, "Alpha", [("Base", 2.0), ("Retreat", 3.0)]))
-FLAGS = [name for name in vars(edit) if name.startswith(("DECAL_", "TRACK_", "HINT_ZONE_"))
+FLAGS = [name for name in vars(edit) if name.startswith(("DECAL_", "TRACK_", "HINT_ZONE_", "ZONE_"))
          and name.endswith("VERIFIED")]
 
 
@@ -645,3 +645,300 @@ def test_zone_validation_rejects_invalid_width_or_duplicate_id_mini(width, extra
     if extra:
         with pytest.raises(error):
             edit.apply_edits(image(z=zone(body)), [edit.SetZoneName(7, "Changed")], "land")
+
+
+MEMBERSHIP_OPS = [edit.AddZone((1.25, -2.5, 3.75)), edit.DeleteZone(7)]
+
+
+def membership_apply(before, ops):
+    plans, satisfied = edit.plan_ops(before, ops, "land")
+    assert len(plans) == 1 and not satisfied
+    script = edit.derive_script(before, plans)
+    after, results = edit.apply_edits(before, ops, "land")
+    edit.verify_identity(before, after, script)
+    edit.verify_readback(before, after, plans, script)
+    assert all(r.status == "applied" for r in results)
+    node, ancestors, _ = edit._locate_occurrence(parse(before), plans[0].resolved.occurrence["path"])
+    allowed = {(node.src_span.offset + 4, node.src_span.offset + node.src_span.length)}
+    allowed.update((a.src_span.offset + 4, a.src_span.offset + 8) for a in ancestors)
+    assert {(s.start, s.end) for s in script} <= allowed
+    return after
+
+
+@pytest.mark.parametrize("raw", EDITOR_ZONES_PASS29)
+def test_add_zone_editor_pass29_replay(raw, enabled):
+    editor = ted_hint_zones.parse(raw).zones[0]
+    synthetic = b"".join(zone(properties(i, "Existing")) for i in range(editor.list_index))
+    before = image(z=synthetic)
+    after = membership_apply(before, [edit.AddZone(editor.centre, zone_id=editor.zone_id)])
+    assert after == image(z=synthetic + raw)
+
+
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("initial_count", [0, 2])
+def test_add_zone_defaults_palette_cycle_and_fresh_ids(width, initial_count, enabled):
+    prior = b"".join(zone(properties(i, "New Zone 3", id_width=width))
+                     for i in range(initial_count)) + chunk(0xabc, b"keep opaque")
+    before = image(z=prior)
+    after = membership_apply(before, [edit.AddZone((i + .1, 2, 3)) for i in range(7)])
+    records = read(after, "zones").zones
+    assert len({r.zone_id for r in records}) == initial_count + 7
+    expected_width = width if initial_count else 8
+    assert all(r.zone_id_width == expected_width for r in records[initial_count:])
+    assert read(after, "zones").to_bytes().startswith(prior)
+    palette = [(1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1),
+               (1, 1, 0, 1), (1, 0, 1, 1), (0, 1, 1, 1)]
+    for index, record in enumerate(records[initial_count:], initial_count):
+        assert record.name == f"New Zone {index + 1}"
+        assert record.colour == palette[index % 6]
+        assert record.list_index == index
+        assert record.hint_count == record.cell_count == 0
+        assert record.hints == record.cells == record.connections == []
+
+
+@pytest.mark.parametrize("width,existing,expected", [
+    (8, [], 1), (8, [0, 7, 3], 8), (4, [0xffffffff], 1), (4, [0xffffffff, 1, 2], 3)])
+def test_add_zone_default_id_is_never_zero(width, existing, expected, enabled):
+    before = image(z=b"".join(zone(properties(i, "Z", id_width=width)) for i in existing))
+    after = membership_apply(before, [edit.AddZone((1, 2, 3))])
+    assert read(after, "zones").zones[-1].zone_id == expected
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_add_zone_explicit_fields_and_duplicate_names(width, enabled):
+    before = image(z=zone(properties(7, "Alpha", id_width=width)))
+    op = edit.AddZone((.1, -2, 3), name="Alpha", colour=(.2, .3, .4, .5),
+                      zone_id=(1 << (8 * width)) - 1)
+    with pytest.raises(FrozenInstanceError):
+        op.name = "Other"
+    after = membership_apply(before, [op])
+    added = read(after, "zones").zones[-1]
+    assert added.name == "Alpha" and added.zone_id == op.zone_id
+    assert added.centre == struct.unpack("<3f", struct.pack("<3f", *op.centre))
+    assert added.colour == struct.unpack("<4f", struct.pack("<4f", *op.colour))
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_add_zone_explicit_id_collision(width, enabled):
+    before = image(z=zone(properties(7, "Alpha", id_width=width)))
+    with pytest.raises(edit.DuplicateTarget):
+        edit.apply_edits(before, [edit.AddZone((0, 0, 0), zone_id=7)], "land")
+
+
+@pytest.mark.parametrize("centre", [(math.nan, 0, 0), (0, math.inf, 0),
+                                    (0, 0, -math.inf), (0, 0, 1e100), (1, 2),
+                                    (True, 0, 0), None])
+def test_add_zone_invalid_centre(centre, enabled):
+    with pytest.raises(edit.ConstraintViolation):
+        edit.apply_edits(image(), [edit.AddZone(centre)], "land")
+
+
+@pytest.mark.parametrize("width,ident", [(4, 1 << 32), (8, 1 << 64), (4, -1),
+                                        (8, True), (8, 1.5)])
+def test_add_zone_id_must_fit_width(width, ident, enabled):
+    with pytest.raises(edit.ConstraintViolation):
+        edit.apply_edits(image(z=zone(properties(7, "A", id_width=width))),
+                         [edit.AddZone((0, 0, 0), zone_id=ident)], "land")
+
+
+def test_add_zone_mixed_width_refuses_ambiguous_new_id_width(enabled):
+    before = image(z=zone(properties(7, "A", id_width=4))
+                   + zone(properties(8, "B", id_width=8)))
+    with pytest.raises(edit.CodecMismatch, match="uniform"):
+        edit.apply_edits(before, [edit.AddZone((0, 0, 0))], "land")
+
+
+def connected_zones(width):
+    # Zone 7 receives two edges from 8 and one from 9; 9 loses its last edge.
+    # Noncanonical indices ensure DeleteZone rewrites even earlier survivors.
+    graph = [[(8, 32), (9, 128)], [(7, 32), (9, 128), (7, 128)], [(7, 128)], []]
+    records = []
+    for i, edges in enumerate(graph):
+        props = properties(7 + i, "Same name", [("Base", 2.0), ("Retreat", 3.0)], id_width=width)
+        props = props.replace(mini(13, struct.pack("<I", 0)), mini(13, struct.pack("<I", 10 + i)))
+        props += mini(0xf1, b"keep\xff") + mini(0xf1, b"other")
+        raw = zone(props, edges, [(1, 2, 255), (5, 6, 0)], connection_width=width)
+        decoded = ted_hint_zones.parse(raw)
+        # Unknown connection minis must stay attached to surviving records.
+        for connection in decoded.zones[0].children[1].children:
+            connection.minis.append(ted_hint_zones.Mini(0xf2, b"edge\xff"))
+        records.append(decoded.to_bytes())
+    return records[0] + chunk(0xabc, b"opaque\xff") + b"".join(records[1:])
+
+
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("deleted_id", [7, 8, 9, 10])
+def test_delete_zone_connections_indices_and_byte_preservation(width, deleted_id, enabled):
+    before = image(z=connected_zones(width))
+    original = read(before, "zones")
+    op = edit.DeleteZone(deleted_id)
+    with pytest.raises(FrozenInstanceError):
+        op.zone_id = 99
+    after = membership_apply(before, [op])
+    actual = read(after, "zones")
+    survivors = [r for r in original.zones if r.zone_id != deleted_id]
+    assert [z.zone_id for z in actual.zones] == [z.zone_id for z in survivors]
+    expected_chunks = []
+    index = 0
+    for c in original.chunks:
+        if c.chunk_id != 0 or not c.container_flag:
+            expected_chunks.append(c.to_bytes())
+            continue
+        z = ted_hint_zones.Zone(c)
+        if z.zone_id == deleted_id:
+            continue
+        target = actual.zones[index]
+        assert target.list_index == index and target.zone_id_width == width
+        assert target.connections == [v for v in z.connections if v.target_id != deleted_id]
+        assert target.cells == z.cells and target.hints == z.hints
+        children = []
+        for child in z.children:
+            if child.chunk_id == 0:
+                props = child.to_bytes()[8:].replace(
+                    mini(13, struct.pack("<I", z.list_index)), mini(13, struct.pack("<I", index)))
+                children.append(chunk(0, props))
+            elif child.chunk_id == 14:
+                retained = [r for r in child.children
+                            if int.from_bytes(r.minis[0].payload, "little") != deleted_id]
+                removed = len(retained) < len(child.children)
+                children.append(chunk(14, b"".join(r.to_bytes() for r in retained),
+                                      container_bit=bool(retained) if removed else child.container_flag))
+            else:
+                children.append(child.to_bytes())
+        expected_chunks.append(chunk(0, b"".join(children), container_bit=True))
+        index += 1
+    assert after == image(z=b"".join(expected_chunks))
+    if deleted_id == 7:
+        empty = actual.zones[1].children[1]
+        assert empty.to_bytes() == chunk(14, b"") and not empty.container_flag
+
+
+def test_delete_only_zone_preserves_opaque_records(enabled):
+    before = image(z=chunk(0xabc, b"opaque") + ZONE + chunk(0xdef, b"tail"))
+    after = membership_apply(before, [edit.DeleteZone(7)])
+    assert after == image(z=chunk(0xabc, b"opaque") + chunk(0xdef, b"tail"))
+    assert read(after, "zones").zones == []
+
+
+@pytest.mark.parametrize("ident", [99, -1, True, 1 << 64])
+def test_delete_zone_unknown_or_invalid_id(ident, enabled):
+    with pytest.raises(edit.FamilyResolutionError):
+        edit.apply_edits(image(), [edit.DeleteZone(ident)], "land")
+
+
+@pytest.mark.parametrize("op", MEMBERSHIP_OPS)
+def test_zone_membership_production_refusal_is_atomic(op, tmp_path):
+    assert edit.ZONE_MEMBERSHIP_WRITES_VERIFIED is False
+    before = image()
+    target = tmp_path / "membership.ted"
+    target.write_bytes(before)
+    original_payload = read(before, "zones").to_bytes()
+    for action in (lambda: edit.apply_edits(before, [op], "land"),
+                   lambda: edit.apply_file(target, [op], kind="land", backup=True)):
+        with pytest.raises(edit.ZONE_MEMBERSHIP_WRITES_VERIFIEDBlocked) as error:
+            action()
+        assert error.value.reason == "ZONE_MEMBERSHIP_WRITES_VERIFIEDBlocked"
+    assert target.read_bytes() == before
+    assert read(target.read_bytes(), "zones").to_bytes() == original_payload
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("op", MEMBERSHIP_OPS)
+def test_zone_membership_legacy_gate(op, enabled, monkeypatch):
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    with pytest.raises(edit.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked):
+        edit.apply_edits(zone_width_image(4), [op], "land")
+    membership_apply(zone_width_image(8), [op])
+
+
+@pytest.mark.parametrize("op", MEMBERSHIP_OPS)
+def test_legacy_zone_membership_still_requires_own_gate(op, enabled, monkeypatch):
+    monkeypatch.setattr(edit, "ZONE_MEMBERSHIP_WRITES_VERIFIED", False)
+    with pytest.raises(edit.ZONE_MEMBERSHIP_WRITES_VERIFIEDBlocked):
+        edit.apply_edits(zone_width_image(4), [op], "land")
+
+
+@pytest.mark.parametrize("op", MEMBERSHIP_OPS)
+def test_zone_membership_gate_covers_legacy_neighbours(op, enabled, monkeypatch):
+    before = image(z=zone(properties(7, "Modern"))
+                   + zone(properties(8, "Legacy", id_width=4), [(7, 32)], connection_width=4))
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    with pytest.raises(edit.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked):
+        edit.apply_edits(before, [op], "land")
+
+
+@pytest.mark.parametrize("op", MEMBERSHIP_OPS)
+@pytest.mark.parametrize("kind", ["space", "Unknown"])
+def test_zone_membership_land_only(op, kind, enabled):
+    with pytest.raises(edit.FieldInapplicable):
+        edit.apply_edits(image(), [op], kind)
+
+
+@pytest.mark.parametrize("ops", [[edit.DeleteZone(7), edit.DeleteZone(7)],
+                                [edit.SetZoneName(7, "Changed"), edit.DeleteZone(7)],
+                                [edit.DeleteZone(7), edit.SetZoneName(7, "Changed")]])
+def test_zone_membership_conflicts(ops, enabled):
+    with pytest.raises(edit.ConflictingOps):
+        edit.apply_edits(image(), ops, "land")
+
+
+def test_multiple_zone_deletes_update_final_roster_readback(enabled):
+    after = membership_apply(image(z=connected_zones(8)), [edit.DeleteZone(7), edit.DeleteZone(8)])
+    assert [(r.zone_id, r.list_index, r.connections) for r in read(after, "zones").zones] == [
+        (9, 0, []), (10, 1, [])]
+
+
+@pytest.mark.parametrize("ops", [[edit.DeleteZone(7), edit.AddZone((0, 0, 0))],
+                                [edit.AddZone((0, 0, 0)), edit.DeleteZone(7)]])
+def test_zone_add_delete_batch_readback_and_default_numbering(ops, enabled):
+    after = membership_apply(image(z=connected_zones(8)), ops)
+    records = read(after, "zones").zones
+    assert [r.zone_id for r in records[:3]] == [8, 9, 10]
+    assert records[-1].name == ("New Zone 4" if isinstance(ops[0], edit.DeleteZone) else "New Zone 5")
+    assert records[-1].list_index == 3
+
+
+def test_delete_zone_retains_unfamiliar_connection_children(enabled):
+    decoded = read(image(z=connected_zones(8)), "zones")
+    neighbour = decoded.zones[2]
+    neighbour.children[1].children.append(ted_hint_zones.Chunk(0xabc, payload=b"edge opaque"))
+    before = image(z=decoded.to_bytes())
+    after = membership_apply(before, [edit.DeleteZone(7)])
+    child = read(after, "zones").zones[1].children[1]
+    assert child.container_flag
+    assert child.to_bytes() == chunk(14, chunk(0xabc, b"edge opaque"), container_bit=True)
+
+
+@pytest.mark.parametrize("method,op", [("append_zone", MEMBERSHIP_OPS[0]),
+                                     ("delete_zone", MEMBERSHIP_OPS[1])])
+def test_zone_membership_rejects_unowned_codec_mutation(method, op, enabled, monkeypatch):
+    original = getattr(ted_hint_zones.HintZones, method)
+    def corrupt(self, *args):
+        result = original(self, *args)
+        self.zones[0].minis.append(ted_hint_zones.Mini(0xf3, b"corrupt"))
+        return result
+    monkeypatch.setattr(ted_hint_zones.HintZones, method, corrupt)
+    with pytest.raises(edit.UnexpectedBytes, match="before-image byte goals"):
+        edit.apply_edits(image(), [op], "land")
+
+
+def test_delete_zone_rejects_missing_connection_cleanup(enabled, monkeypatch):
+    def incomplete(self, target):
+        self.chunks.remove(target.chunk)
+        for index, other in enumerate(self.zones):
+            next(m for m in other.minis if m.mini_id == 13).payload = struct.pack("<I", index)
+    monkeypatch.setattr(ted_hint_zones.HintZones, "delete_zone", incomplete)
+    with pytest.raises(edit.UnexpectedBytes, match="before-image byte goals"):
+        edit.apply_edits(image(z=connected_zones(8)), [edit.DeleteZone(7)], "land")
+
+
+@pytest.mark.parametrize("op", MEMBERSHIP_OPS)
+def test_zone_membership_semantic_readback_is_independent(op, enabled, monkeypatch):
+    before = image()
+    plans, _ = edit.plan_ops(before, [op], "land")
+    script = edit.derive_script(before, plans)
+    after, _ = edit.apply_edits(before, [op], "land")
+    # Exact record bytes still match; a faulty decoder must fail semantic readback.
+    monkeypatch.setattr(ted_hint_zones.Zone, "list_index", property(lambda self: 999))
+    with pytest.raises(edit.PostconditionFailed, match="list_index"):
+        edit.verify_readback(before, after, plans, script)
