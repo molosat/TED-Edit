@@ -154,9 +154,13 @@ def _model_from_tree(path, ted, modules):
             extent = space_extent(ted)
     except Exception as exc:
         errors["frame"] = error_message(exc)
+    from .features import read
+    features, feature_errors = read(ted)
+    errors.update(feature_errors)
     return MapModel(
         path, width, height, heights, layers, light, passability,
         tuple(names), objects, errors, kind, extent,
+        features["decals"], features["tracks"], features["zones"],
     )
 
 
@@ -189,7 +193,7 @@ def open_document(path: str | Path, data: bytes | None = None) -> EditableMap:
                     model.path, model.width, model.height, model.heights, model.layers,
                     model.light, None, model.layer_names, model.objects,
                     {**model.errors, "passability": "invalid-passability-code: source exceeds uint16"},
-                    model.kind, model.space_extent,
+                    model.kind, model.space_extent, model.decals, model.tracks, model.zones,
                 )
     return EditableMap(original, tree, model, heights, modules.terrain.HEIGHT_SCALE,
                        frozenset(modules.passability.KNOWN_CODES))
@@ -488,8 +492,11 @@ def stage_operations(before, operations):
     without making a single overlapping kernel plan.
     """
     edit = import_kernel_module("ted_edit")
+    from .features import FeatureOperation, stage
     for op in operations:
-        if isinstance(op, PlaneOperation):
+        if isinstance(op, FeatureOperation):
+            before = stage(before, [op])
+        elif isinstance(op, PlaneOperation):
             opened = open_document("preview.ted", before)
             plane = {"heights": opened.heights, "layers": opened.model.layers,
                      "passability": opened.model.passability}[op.name].copy()

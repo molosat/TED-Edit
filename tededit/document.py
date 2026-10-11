@@ -50,6 +50,7 @@ class MapDocument:
         self.layer_names = opened.model.layer_names
         self.objects, self.errors, self.kind = opened.model.objects, dict(opened.model.errors), opened.model.kind
         self.space_extent = opened.model.space_extent
+        self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
         self.heights = None if opened.heights is None else opened.heights.copy()
         self.layers = None if opened.model.layers is None else opened.model.layers.copy()
         self.passability = None if opened.model.passability is None else opened.model.passability.copy()
@@ -232,6 +233,101 @@ class MapDocument:
     def delete_object(self, objectid):
         return self.delete_objects([objectid])
 
+    def feature_capability(self, family, command=None):
+        from .features import capability
+        return capability(family, self.kind, command)
+
+    def _apply_feature(self, family, command, index=None, point=None, values=()):
+        from .features import FeatureOperation
+        # Staging must succeed on preview bytes before history or intent lists
+        # can change. The current kernel refuses every feature write here.
+        operation = FeatureOperation(family, command, index, point, values)
+        kernel.stage_operations(self.preview_bytes, [operation])
+        raise kernel.WriteRefusal("feature-write-unverified", "No verified feature commit adapter")
+
+    def add_decal(self, x, y, *, render_mode=0, angle=0., scale=(10., 10.), intensity=1., picker=(0, 0)):
+        from .features import clamp_picker
+        return self._apply_feature("decals", "add", values=((x, y, 0.), render_mode, angle,
+            tuple(scale), intensity, clamp_picker(picker)))
+
+    def move_decal(self, index, x, y):
+        return self._apply_feature("decals", "move", index, values=(x, y, 0.))
+
+    def rotate_decal(self, index, angle):
+        """Angle is radians, matching ted_decals.new_decal."""
+        return self._apply_feature("decals", "rotate", index, values=(angle,))
+
+    def scale_decal(self, index, x, y):
+        return self._apply_feature("decals", "scale", index, values=(x, y))
+
+    def set_decal_fields(self, index, **values):
+        from .features import clamp_picker
+        if "picker" in values:
+            values["picker"] = clamp_picker(values["picker"])
+        return self._apply_feature("decals", "set", index, values=tuple(values.items()))
+
+    def delete_decal(self, index):
+        return self._apply_feature("decals", "delete", index)
+
+    def add_track(self, **properties):
+        return self._apply_feature("tracks", "add", values=tuple(properties.items()))
+
+    def add_control_point(self, track, x, y, z=0., *, width=10.):
+        return self._apply_feature("tracks", "add_point", track, values=(x, y, z, width))
+
+    def move_control_point(self, track, point, x, y, z=0.):
+        return self._apply_feature("tracks", "move_point", track, point, (x, y, z))
+
+    def delete_control_point(self, track, point):
+        return self._apply_feature("tracks", "delete_point", track, point)
+
+    def set_track_properties(self, track, **properties):
+        return self._apply_feature("tracks", "set", track, values=tuple(properties.items()))
+
+    def set_control_point_properties(self, track, point, **properties):
+        return self._apply_feature("tracks", "set_point", track, point, tuple(properties.items()))
+
+    def delete_track(self, track):
+        return self._apply_feature("tracks", "delete", track)
+
+    def add_zone(self, name, centre):
+        return self._apply_feature("zones", "add", values=(name, tuple(centre)))
+
+    def set_zone_parameters(self, zone, **parameters):
+        return self._apply_feature("zones", "set", zone, values=tuple(parameters.items()))
+
+    def add_hint(self, zone, token, value=0.):
+        from .features import HINT_TOKENS
+        if token not in HINT_TOKENS:
+            raise kernel.WriteRefusal("unknown-hint-token", "Choose an audited hint token")
+        if any(t == token for t, _ in self._zone(zone).hints):
+            raise kernel.WriteRefusal("duplicate-hint-token", "The zone already has this hint token")
+        return self._apply_feature("zones", "add_hint", zone, values=(token, value))
+
+    def remove_hint(self, zone, hint):
+        return self._apply_feature("zones", "remove_hint", zone, hint)
+
+    def replace_hint_token(self, zone, hint, token):
+        from .features import hint_replacement
+        hints = self._zone(zone).hints
+        replacement = hint_replacement(hints, hint, token)
+        if replacement == hints:
+            return False
+        return self._apply_feature("zones", "replace_hint", zone, hint, (token, hints[hint][1]))
+
+    def set_hint_value(self, zone, hint, value):
+        return self._apply_feature("zones", "set_hint_value", zone, hint, (value,))
+
+    def delete_zone(self, zone):
+        return self._apply_feature("zones", "delete", zone)
+
+    def _zone(self, index):
+        if self.kind != "land":
+            raise kernel.WriteRefusal("feature-write-unverified", self.feature_capability("zones").reason)
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(self.zones or ()):
+            raise kernel.WriteRefusal("zone-resolution", "Select one existing zone")
+        return self.zones[index]
+
     def place_object(self, provider, choice, x, y, *, heading=0., label="Place object", z=None):
         index, template = provider.resolve(choice)
         position = kernel.object_position(self.tree, self.heights, x, y, 0. if z is None else z,
@@ -283,6 +379,7 @@ class MapDocument:
             None if self.layers is None else self.layers.copy(), self.light,
             None if self.passability is None else self.passability.copy(),
             self.layer_names, self.objects, dict(self.errors), self.kind, self.space_extent,
+            self.decals, self.tracks, self.zones,
         )
 
     def begin_stroke(self, label):

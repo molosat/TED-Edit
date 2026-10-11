@@ -1,0 +1,254 @@
+"""Decal Properties, Track/Current Control Point and AI Zone Parameters."""
+
+import math
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget, QFormLayout,
+    QGroupBox, QLabel, QLineEdit, QPushButton, QScrollArea, QSpinBox, QTabWidget,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from ..features import HINT_TOKENS, TOOLS, capability
+from .settings_dock import FloatSpin
+
+
+class FeaturesDock(QDockWidget):
+    selected = Signal(str, int, int)
+
+    def __init__(self, parent=None):
+        super().__init__("Decals, Tracks and AI Zones", parent)
+        self.setObjectName("featuresDock")
+        self.model = None
+        self.selectors, self.controls, self.commands, self.notices = {}, {}, {}, {}
+        self.tabs = QTabWidget()
+        self.setWidget(self.tabs)
+        for title, family in TOOLS.items():
+            page = QWidget()
+            layout = QVBoxLayout(page)
+            selector = QComboBox()
+            selector.setAccessibleName(title + " list")
+            self.selectors[family] = selector
+            layout.addWidget(selector)
+            form = QFormLayout()
+            layout.addLayout(form)
+            self.controls[family] = {}
+            self.commands[family] = {}
+            if family == "decals":
+                self._line(form, family, "position", "Position x, y, z")
+                mode = QComboBox()
+                mode.addItems([str(i) for i in range(14)])
+                self._control(form, family, "render_mode", "Render Mode", mode)
+                for key, label, low, high in (("scale_x", "Scale X", 1, 100),
+                        ("scale_y", "Scale Y", 1, 100), ("angle", "Angle (degrees)", -1e12, 1e12),
+                        ("intensity", "Intensity", .1, 1)):
+                    self._spin(form, family, key, label, low, high)
+                for key, label in (("column", "Picker column"), ("row", "Picker row")):
+                    spin = QSpinBox()
+                    spin.setRange(0, 3)  # pass14 §1, audited 16-slot atlas
+                    self._control(form, family, key, label, spin)
+                self._buttons(layout, family, ("Place decal", "Move", "Rotate", "Scale", "Apply fields", "Delete decal"))
+            elif family == "tracks":
+                self._line(form, family, "texture", "Texture")
+                typ = QComboBox()
+                typ.addItems(["Shoreline", "Road", "River"])
+                self._control(form, family, "track_type", "Type", typ)
+                self._spin(form, family, "segment_width", "Segment Width", 1, 100)
+                ranges = {"u_scroll": (-1, 1), "v_scroll": (-1, 1), "opacity": (0, 1),
+                    "start_opacity": (0, 1), "end_opacity": (0, 1), "edge1_opacity": (0, 1),
+                    "edge2_opacity": (0, 1), "u_stretch": (0, 1000), "z_adjust": (0, 1000)}
+                for key, bounds in ranges.items():
+                    self._spin(form, family, key, key.replace("_", " ").title(), *bounds)
+                for key in ("clamp_u", "clamp_v"):
+                    combo = QComboBox()
+                    combo.addItems(["Off", "On"])
+                    self._control(form, family, key, key.replace("_", " ").title(), combo)
+                self._line(form, family, "counts", "Points / Display flags / Spacing")
+                group = QGroupBox("Current Control Point")
+                point_form = QFormLayout(group)
+                self.point_selector = QComboBox()
+                self.point_selector.setAccessibleName("Current control point")
+                point_form.addRow("Point", self.point_selector)
+                self._line(point_form, family, "point_position", "Position x, y, z")
+                self._spin(point_form, family, "point_width", "Width", -2e40, 2e40)
+                self._spin(point_form, family, "track_width", "Track Width (delta to all points)", -2e40, 2e40)
+                layout.addWidget(group)
+                self._buttons(layout, family, ("Add track", "Add point", "Move point", "Delete point", "Apply properties", "Delete track"))
+                self.point_selector.currentIndexChanged.connect(self._point_changed)
+                self.point_selector.activated.connect(self._point_changed)
+            else:
+                self._line(form, family, "name", "Current Zone Name")
+                self._line(form, family, "centre", "Current Zone Center Point")
+                self._line(form, family, "identity", "Zone ID")
+                self._line(form, family, "connections", "Current Zone Connections")
+                self._line(form, family, "counts", "Cells / Hint count")
+                self.hints = QTableWidget(0, 2)
+                self.hints.setHorizontalHeaderLabels(["Hint Token", "Hint Value"])
+                self.hints.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+                self.hints.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+                layout.addWidget(self.hints)
+                token = QComboBox()
+                token.addItems(HINT_TOKENS)
+                self._control(form, family, "token", "Hint Token", token)
+                self._spin(form, family, "value", "Hint Value", -2e40, 2e40)
+                self.hints.currentCellChanged.connect(self._hint_changed)
+                self.hints.cellClicked.connect(lambda *_: self.selected.emit(
+                    "zones", self.selectors["zones"].currentIndex(), -1))
+                self._buttons(layout, family, ("Add zone", "Apply parameters", "Add hint", "Remove hint", "Replace token", "Delete zone"))
+            notice = QLabel()
+            notice.setWordWrap(True)
+            self.notices[family] = notice
+            layout.addWidget(notice)
+            layout.addStretch()
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(page)
+            self.tabs.addTab(scroll, {"decals": "Decal Properties", "tracks": "Track", "zones": "AI Zone Parameters"}[family])
+            selector.currentIndexChanged.connect(lambda _index, f=family: self._changed(f))
+            selector.activated.connect(lambda _index, f=family: self._changed(f))
+        self.configure(None)
+
+    def _control(self, form, family, key, label, control):
+        control.setObjectName(f"{family}.{key}")
+        self.controls[family][key] = control
+        form.addRow(label, control)
+        return control
+
+    def _line(self, form, family, key, label):
+        line = QLineEdit()
+        line.setReadOnly(True)
+        return self._control(form, family, key, label, line)
+
+    def _spin(self, form, family, key, label, low, high):
+        spin = FloatSpin()
+        spin.setRange(low, high)
+        return self._control(form, family, key, label, spin)
+
+    def _buttons(self, layout, family, labels):
+        for label in labels:
+            button = QPushButton(label)
+            self.commands[family][label] = button
+            layout.addWidget(button)
+
+    def configure(self, model):
+        self.model = model
+        for family, selector in self.selectors.items():
+            selected = selector.currentIndex()
+            selector.blockSignals(True)
+            selector.clear()
+            records = getattr(model, family, None) or ()
+            for i, record in enumerate(records):
+                label = record.name if family == "zones" else record.texture if family == "tracks" else "Decal"
+                selector.addItem(f"{i}: {label or '(unnamed)'}")
+            selector.setCurrentIndex(min(max(0, selected), len(records)-1))
+            selector.setEnabled(bool(records))
+            selector.blockSignals(False)
+            reason = capability(family, model.kind if model else "unknown").reason
+            error = model.errors.get(family, "") if model else "Open a map"
+            self.notices[family].setText((error + "\n" if error else "") + reason)
+            selector.setToolTip(error)
+            for control in (*self.controls[family].values(), *self.commands[family].values()):
+                control.setEnabled(False)
+                control.setToolTip(reason)
+            self._load(family)
+
+    def _set(self, family, key, value):
+        control = self.controls[family][key]
+        if isinstance(control, QLineEdit):
+            control.setText("" if value is None else str(value))
+        elif isinstance(control, QComboBox):
+            control.setCurrentIndex(-1 if value is None else int(value))
+        else:
+            control.setValue(value if value is not None and math.isfinite(value) else 0.)
+
+    def _load(self, family):
+        records = getattr(self.model, family, None) or ()
+        index = self.selectors[family].currentIndex()
+        record = records[index] if 0 <= index < len(records) else None
+        for control in self.controls[family].values():
+            if isinstance(control, QLineEdit):
+                control.clear()
+            elif isinstance(control, QComboBox):
+                control.setCurrentIndex(-1)
+            else:
+                control.setValue(0)
+        if family == "tracks":
+            self.point_selector.blockSignals(True)
+            old = self.point_selector.currentIndex()
+            self.point_selector.clear()
+            if record:
+                self.point_selector.addItems([str(i) for i in range(len(record.points))])
+            self.point_selector.setCurrentIndex(min(max(0, old), self.point_selector.count()-1))
+            self.point_selector.setEnabled(bool(record and record.points))
+            self.point_selector.blockSignals(False)
+        if family == "zones":
+            self.hints.setRowCount(0)
+        if record is None:
+            return
+        if family == "decals":
+            for key, value in (("position", record.position), ("render_mode", record.render_mode),
+                    ("angle", None if record.angle is None else math.degrees(record.angle)),
+                    ("intensity", record.intensity)):
+                self._set(family, key, value)
+            if record.scale:
+                for key, value in zip(("scale_x", "scale_y"), record.scale):
+                    self._set(family, key, value)
+            if record.picker:
+                for key, value in zip(("column", "row"), record.picker):
+                    self._set(family, key, value)
+                self.controls[family]["row"].setToolTip(self.notices[family].text() + f"\nStored cell: {record.picker}; authoring clamps to 0..3")
+        elif family == "tracks":
+            props = dict(record.properties)
+            self._set(family, "texture", record.texture)
+            self._set(family, "counts", f"{len(record.points)} / {props['display_flags']} / {props['spacing']}")
+            for key in self.controls[family]:
+                if key in props:
+                    self._set(family, key, props[key])
+            self._point_changed(emit=False)
+        else:
+            for key, value in (("name", record.name), ("centre", record.centre),
+                    ("identity", record.zone_id), ("connections", record.connections),
+                    ("counts", f"{len(record.cells)} / {record.hint_count}")):
+                self._set(family, key, value)
+            self.hints.setRowCount(len(record.hints))
+            for row, hint in enumerate(record.hints):
+                for column, value in enumerate(hint):
+                    self.hints.setItem(row, column, QTableWidgetItem(str(value)))
+            if record.hints:
+                self.hints.setCurrentCell(0, 0)
+                self._hint_changed(0)
+
+    def _changed(self, family):
+        self._load(family)
+        index = self.selectors[family].currentIndex()
+        if index >= 0:
+            self.selected.emit(family, index, self.point_selector.currentIndex() if family == "tracks" else -1)
+
+    def _point_changed(self, *_, emit=True):
+        tracks = getattr(self.model, "tracks", None) or ()
+        index, point = self.selectors["tracks"].currentIndex(), self.point_selector.currentIndex()
+        if 0 <= index < len(tracks) and 0 <= point < len(tracks[index].points):
+            track = tracks[index]
+            self._set("tracks", "point_position", track.points[point])
+            width = track.widths[point] if point < len(track.widths) else None
+            self._set("tracks", "point_width", width)
+            self._set("tracks", "track_width", width)
+            if emit:
+                self.selected.emit("tracks", index, point)
+
+    def _hint_changed(self, row, *_):
+        zones = getattr(self.model, "zones", None) or ()
+        index = self.selectors["zones"].currentIndex()
+        if 0 <= index < len(zones) and 0 <= row < len(zones[index].hints):
+            token, value = zones[index].hints[row]
+            combo = self.controls["zones"]["token"]
+            combo.setCurrentIndex(combo.findText(token))
+            self._set("zones", "value", value)
+
+    def select(self, family, index, point=-1):
+        self.tabs.setCurrentIndex(tuple(self.selectors).index(family))
+        selector = self.selectors[family]
+        selector.blockSignals(True)
+        selector.setCurrentIndex(index)
+        selector.blockSignals(False)
+        self._load(family)
+        if family == "tracks" and point >= 0:
+            self.point_selector.setCurrentIndex(point)

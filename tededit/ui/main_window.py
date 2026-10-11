@@ -22,6 +22,7 @@ from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_worl
 from .background import Task, index_install, load_slot_images
 from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
 from .settings_dock import SettingsDock
+from .features_dock import FeaturesDock
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
 from .cinematics import CinematicsDock
@@ -86,15 +87,19 @@ class MainWindow(QMainWindow):
         self.cinematics_dock.changed.connect(self._update_cinematic)
         self.cinematics_dock.frame_changed.connect(self._update_cinematic)
         self.settings_dock = SettingsDock(self)
+        self.features_dock = FeaturesDock(self)
         for area, dock in ((Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock),
                            (Qt.DockWidgetArea.LeftDockWidgetArea, self.tools_dock),
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.objects_dock),
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.properties_dock),
                            (Qt.DockWidgetArea.LeftDockWidgetArea, self.placement_dock),
                            (Qt.DockWidgetArea.BottomDockWidgetArea, self.cinematics_dock),
-                           (Qt.DockWidgetArea.RightDockWidgetArea, self.settings_dock)):
+                           (Qt.DockWidgetArea.RightDockWidgetArea, self.settings_dock),
+                           (Qt.DockWidgetArea.RightDockWidgetArea, self.features_dock)):
             self.addDockWidget(area, dock)
         self.layers_dock.changed.connect(self.update_layers)
+        self.features_dock.selected.connect(self._feature_dock_selected)
+        self.view.feature_selected.connect(self.features_dock.select)
         self.tools_dock.changed.connect(self._tool_changed)
         self.objects_dock.selection_changed.connect(self._dock_selection)
         self.view.selection_changed.connect(self._set_selection)
@@ -150,7 +155,7 @@ class MainWindow(QMainWindow):
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
         for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
-                     self.cinematics_dock, self.settings_dock):
+                     self.cinematics_dock, self.settings_dock, self.features_dock):
             view_menu.addAction(dock.toggleViewAction())
         settings_menu = self.menuBar().addMenu("&Settings")
         self._action(settings_menu, "Game folder…", self.choose_game_folder)
@@ -208,6 +213,7 @@ class MainWindow(QMainWindow):
 
     def _detach_document(self):
         self.settings_dock.configure(None)
+        self.features_dock.configure(None)
         if self.document is not None and self._document_changed in self.document.callbacks:
             self.document.callbacks.remove(self._document_changed)
         self.document = None
@@ -243,6 +249,7 @@ class MainWindow(QMainWindow):
         self._rasters = {}
         self._render_rasters()
         self.view.show_model(model)
+        self.features_dock.configure(model)
         self.view.set_type_names(self.type_names)
         self.layers_dock.configure(model)
         self.objects_dock.configure(model)
@@ -318,6 +325,8 @@ class MainWindow(QMainWindow):
         rgba = composite(planes) if planes else np.zeros(shape + (4,), np.uint8)
         self.view.set_raster(rgba, window)
         self.view.set_objects_visible(*self.layers_dock.state("objects"))
+        for family in self.view.feature_items:
+            self.view.set_features_visible(family, *self.layers_dock.state(family))
         if self.tabs.currentIndex() == 1:
             self._sync_terrain()
 
@@ -325,7 +334,11 @@ class MainWindow(QMainWindow):
         if document is not self.document:
             return
         previous_objects = self.model.objects
+        previous_features = (self.model.decals, self.model.tracks, self.model.zones)
         self.model = document.to_model()
+        if previous_features != (self.model.decals, self.model.tracks, self.model.zones):
+            self.view.sync_features(self.model)
+            self.features_dock.configure(self.model)
         if previous_objects != self.model.objects:
             self.view.sync_objects(self.model, document.selection)
             self.view.set_type_names(self.type_names)
@@ -344,9 +357,14 @@ class MainWindow(QMainWindow):
         self._update_actions()
 
     def _tool_changed(self):
+        from ..features import TOOLS
         self.view.set_brush(self.tools_dock.brush() if self.document is not None
-                            and self.document.editable and self.tools_dock.tool not in ("Select", "Place") else None)
+                            and self.document.editable and self.tools_dock.tool not in ("Select", "Place", *TOOLS) else None)
         self.view.object_tool = self.tools_dock.tool
+        if self.tools_dock.tool in TOOLS:
+            self.features_dock.tabs.setCurrentIndex(tuple(TOOLS).index(self.tools_dock.tool))
+            self.features_dock.show()
+            self.features_dock.raise_()
         self._update_object_actions()
 
     def _begin_stroke(self, gx, gy):
@@ -452,6 +470,14 @@ class MainWindow(QMainWindow):
             if len(rows) == 1:
                 self.view.centerOn(self.view.markers[rows[0]].pos())
 
+    def _feature_dock_selected(self, family, index, point=-1):
+        from ..features import TOOLS
+        self._set_selection(())
+        tool = next(name for name, value in TOOLS.items() if value == family)
+        if self.tools_dock.buttons[tool].isEnabled() and self.tools_dock.tool != tool:
+            self.tools_dock.set_tool(tool)
+        self.view.select_feature(family, index, point)
+
     def _update_object_actions(self, *_):
         if not hasattr(self, "delete_action"):
             return
@@ -467,7 +493,7 @@ class MainWindow(QMainWindow):
                 editable = False
         ids = self.view.selected_ids()
         active = doc is not None and doc.history.stroke is not None
-        selected = editable and bool(ids) and not active
+        selected = editable and bool(ids) and not active and self.tools_dock.tool == "Select"
         self.delete_action.setEnabled(selected and deletes)
         self.rotate_action.setEnabled(selected and writes)
         self.duplicate_action.setEnabled(selected and templates.IN_MAP_DUPLICATE_VERIFIED)

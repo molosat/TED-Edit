@@ -88,6 +88,9 @@ def test_viewer_layers_readout_and_selection(app):
     assert window.view._raster.pixmap().size().width() == 16
     assert window.view._raster.pixmap().size().height() == 12
     for key, check in window.layers_dock.checkboxes.items():
+        if key in ("decals", "tracks", "zones"):
+            assert not check.isEnabled()  # absent in this viewer-only fixture
+            continue
         assert check.isEnabled()
         check.setChecked(False)
         assert not window.layers_dock.state(key)[0]

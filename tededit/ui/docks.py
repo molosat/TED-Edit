@@ -16,6 +16,7 @@ from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slo
 LAYER_LABELS = {
     "height": "Height", "light": "Baked light", "texture": "Texture layer",
     "passability": "Passability", "objects": "Objects",
+    "decals": "Decals", "tracks": "Tracks", "zones": "AI Zones",
 }
 
 
@@ -36,10 +37,10 @@ class LayersDock(QDockWidget):
             check.setChecked(key in ("height", "texture", "objects"))
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(0, 100)
-            slider.setValue(defaults[key])
+            slider.setValue(defaults.get(key, 100))
             slider.setAccessibleName(f"{label} opacity")
             slider.valueChanged.connect(lambda value, s=slider: s.setToolTip(f"Opacity: {value}%"))
-            slider.setToolTip(f"Opacity: {defaults[key]}%")
+            slider.setToolTip(f"Opacity: {defaults.get(key, 100)}%")
             check.toggled.connect(lambda _value: self.changed.emit())
             slider.valueChanged.connect(lambda _value: self.changed.emit())
             self.checkboxes[key], self.sliders[key] = check, slider
@@ -66,7 +67,8 @@ class LayersDock(QDockWidget):
 
     def configure(self, model: MapModel) -> None:
         values = {"height": model.heights, "light": model.light, "texture": model.layers,
-                  "passability": model.passability, "objects": model.objects}
+                  "passability": model.passability, "objects": model.objects,
+                  "decals": model.decals, "tracks": model.tracks, "zones": model.zones}
         for key in LAYER_LABELS:
             error = model.errors.get(key, "")
             enabled = values[key] is not None and not error
@@ -190,7 +192,7 @@ class ObjectsDock(QDockWidget):
 class ToolsDock(QDockWidget):
     changed = Signal()
     TOOLS = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise",
-             "Paint texture", "Paint passability")
+             "Paint texture", "Paint passability", "Decals", "Tracks", "AI Zones")
 
     def __init__(self, parent=None):
         super().__init__("Tools", parent)
@@ -269,8 +271,16 @@ class ToolsDock(QDockWidget):
         if not editable:
             self.recompute_lighting.setChecked(False)
         for tool, button in self.buttons.items():
+            from ..features import TOOLS, capability
             available = editable
-            if tool == "Paint texture":
+            if tool in TOOLS:
+                # Tool selection is read-only browsing; every authoring command
+                # lives in FeaturesDock and remains evidence-gated.
+                kind = getattr(document, "kind", "unknown")
+                available = document is not None and kind == "land"
+                button.setToolTip("Select to inspect. " + capability(TOOLS[tool],
+                    kind).reason)
+            elif tool == "Paint texture":
                 available = available and document.layers is not None and "texture" not in document.errors
             elif tool == "Paint passability":
                 available = available and document.passability is not None
@@ -294,7 +304,8 @@ class ToolsDock(QDockWidget):
         self._changed()
 
     def _changed(self, *_):
-        terrain = self._terrain_editable
+        from ..features import TOOLS
+        terrain = self._terrain_editable and self.tool not in TOOLS
         for control in (self.shape, self.radius, self.strength, self.falloff):
             control.setEnabled(terrain)
         self.target.setEnabled(terrain and self.tool == "Set height")

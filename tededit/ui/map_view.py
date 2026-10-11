@@ -53,6 +53,7 @@ class MapView(QGraphicsView):
     object_drag_finished = Signal()
     place_requested = Signal(float, float)
     rotation_requested = Signal(float)
+    feature_selected = Signal(str, int, int)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -78,12 +79,14 @@ class MapView(QGraphicsView):
         self.space_boundary = None
         self.cinematic_items = []
         self.cinematic_key_markers = []
+        self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self.scene().selectionChanged.connect(self._selection_changed)
 
     def show_model(self, model: MapModel) -> None:
         self.markers = []
         self.cinematic_items = []
         self.cinematic_key_markers = []
+        self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self.scene().clear()
         self.space_grid = self.space_boundary = None
         self.setBackgroundBrush(QColor("#151b26" if model.kind == "space" else "#30353d"))
@@ -135,6 +138,97 @@ class MapView(QGraphicsView):
         self.scene().setSceneRect(bounds)
         self._content_rect = bounds
         self._set_navigation_bounds()
+        self.sync_features(model)
+
+    def sync_features(self, model):
+        """Display kernel coordinates using the existing world/20, -y frame."""
+        for items in self.feature_items.values():
+            for item in items:
+                self.scene().removeItem(item)
+        self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
+
+        def point(position):
+            return self.grid_to_scene(*world_to_grid(*position[:2]))
+
+        def finite(values):
+            return values is not None and all(math.isfinite(v) for v in values)
+
+        def add(family, index, path, colour, position=None, control=-1):
+            pen = QPen(QColor(colour), 1.5)
+            pen.setCosmetic(True)
+            item = self.scene().addPath(path, pen)
+            item.setZValue(5)
+            item.setData(2, (family, index, control))
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setToolTip(f"{family.title()} {index}" + (f", point {control}" if control >= 0 else ""))
+            if position is not None:
+                item.setPos(point(position))
+            self.feature_items[family].append(item)
+            return item
+
+        for index, decal in enumerate(model.decals or ()):
+            if not (finite(decal.position) and finite(decal.scale) and decal.angle is not None
+                    and math.isfinite(decal.angle)):
+                continue
+            # Schematic footprint in world units; no atlas/game texture bytes.
+            sx, sy = (abs(v) / 40 for v in decal.scale)
+            path = QPainterPath()
+            path.addRect(-sx, -sy, 2*sx, 2*sy)
+            item = add("decals", index, path, "#f8a866", decal.position)
+            item.setRotation(-math.degrees(decal.angle))
+        for index, track in enumerate(model.tracks or ()):
+            path = QPainterPath()
+            previous = False
+            for control, position in enumerate(track.points):
+                if not finite(position):
+                    previous = False
+                    continue
+                if previous:
+                    path.lineTo(point(position))
+                else:
+                    path.moveTo(point(position))
+                previous = True
+                marker = QPainterPath()
+                marker.addEllipse(-3, -3, 6, 6)
+                item = add("tracks", index, marker, "#5bddf6", position, control)
+                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+                item.setZValue(6)
+            add("tracks", index, path, "#5bddf6")
+        for index, zone in enumerate(model.zones or ()):
+            if finite(zone.centre):
+                path = QPainterPath()
+                path.addEllipse(-5, -5, 10, 10)
+                path.moveTo(-7, 0)
+                path.lineTo(7, 0)
+                path.moveTo(0, -7)
+                path.lineTo(0, 7)
+                item = add("zones", index, path, "#b595ff", zone.centre)
+                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+                item.setToolTip(f"AI zone {zone.name} | {zone.zone_id} | {len(zone.cells)} cells")
+
+    def set_features_visible(self, family, visible, opacity):
+        for item in self.feature_items[family]:
+            item.setVisible(visible)
+            item.setOpacity(opacity)
+
+    def select_feature(self, family, index, control=-1):
+        selected = None
+        for name, items in self.feature_items.items():
+            for item in items:
+                _, row, point = item.data(2)
+                active = name == family and row == index and (control < 0 or point in (-1, control))
+                pen = item.pen()
+                pen.setWidthF(3 if active else 1.5)
+                item.setPen(pen)
+                if active and (selected is None or point == control):
+                    selected = item
+        if selected is not None:
+            self.centerOn(selected.mapToScene(selected.boundingRect().center()))
+
+    def _pick_feature(self, family, position):
+        candidates = self.items(position.toPoint())
+        return next((item.data(2) for item in candidates
+                     if item in self.feature_items[family] and item.isVisible()), None)
 
     def set_brush(self, brush) -> None:
         self._brush = brush
@@ -311,7 +405,7 @@ class MapView(QGraphicsView):
         self._set_navigation_bounds()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        if self.objects_editable and self.selected_ids() and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+        if self.object_tool == "Select" and self.objects_editable and self.selected_ids() and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             self.rotation_requested.emit(5. * event.angleDelta().y() / 120)
             event.accept()
             return
@@ -346,7 +440,13 @@ class MapView(QGraphicsView):
         elif event.button() == Qt.MouseButton.LeftButton:
             self.setFocus()
             point = self._event_grid(event)
-            if self.object_tool == "Place" and self.objects_editable:
+            from ..features import TOOLS
+            if self.object_tool in TOOLS:
+                selected = self._pick_feature(TOOLS[self.object_tool], event.position())
+                if selected is not None:
+                    self.select_feature(*selected)
+                    self.feature_selected.emit(*selected)
+            elif self.object_tool == "Place" and self.objects_editable:
                 self.place_requested.emit(point.x(), point.y())
             else:
                 marker = self._nearest_marker(event.position())

@@ -36,3 +36,6 @@ class MapModel:
     errors: dict[str, str] = field(default_factory=dict)
     kind: str = "land"
     space_extent: tuple[float, float] | None = None
+    decals: tuple | None = None
+    tracks: tuple | None = None
+    zones: tuple | None = None
