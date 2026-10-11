@@ -708,6 +708,74 @@ def _record_mini_vec3(data, objectid, mini_id):
     return None
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_s_move_space_transforms_identity_readback_and_reapply(relative):
+    before = ted_fixtures.space_map(
+        object_record(67669, 0xAA, (-271.0, -259.0, 0.0), (0.0, 0.0, 0.0)),
+        object_record(40328, 0xBB, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        object_record(2763, 0xCC, (100.0, 200.0, -141.0), (0.0, 0.0, 0.0)),
+        dims=(13000.0, 13000.0), root_c3=ted_fixtures.raw_root_c3())
+    snapshot = bytes(before)
+    if relative:
+        ops = [MoveObject(67669, by=(-1229.0, -2241.0, 0.0)),
+               RotateObject(40328, by=(0.0, 0.0, 90.0)),
+               MoveObject(2763, by=(0.0, 0.0, -259.0))]
+    else:
+        ops = [MoveObject(67669, to=(-1500.0, -2500.0, 0.0)),
+               RotateObject(40328, to=(0.0, 0.0, 90.0)),
+               MoveObject(2763, to=(100.0, 200.0, -400.0))]
+
+    remaining, satisfied = plan_ops(before, ops, "space")
+    assert satisfied == []
+    assert [len(item.writes) for item in remaining] == [1, 2, 1]
+    script = derive_script(before, remaining)
+    after, results = apply_edits(before, ops, kind="space")
+    verify_identity(before, after, script)
+    verify_readback(before, after, remaining, script)
+    assert before == snapshot
+    assert len(after) == len(before)
+    assert all(result.status == "applied" for result in results)
+    roster = {obj.objectid: obj for obj in ted_objects.objects_roster(parse(after))}
+    assert roster[67669].position == (-1500.0, -2500.0, 0.0)
+    assert roster[2763].position == (100.0, 200.0, -400.0)
+    assert roster[40328].rotation == (0.0, 0.0, 90.0)
+    assert _record_mini_vec3(after, 40328, 0x12) == \
+        _record_mini_vec3(after, 40328, 0x05) == (0.0, 0.0, 90.0)
+    view = MapView(parse(after), kind="space")
+    assert view.get("object.position", target={"objectid": 2763}).value == \
+        (100.0, 200.0, -400.0)
+    assert view.get("object.rotation", target={"objectid": 40328}).value == \
+        (0.0, 0.0, 90.0)
+    # Re-assert absolute targets, including after relative operations.
+    again, results = apply_edits(after, [item.op for item in remaining], kind="space")
+    assert again == after
+    assert all(result.status == "applied(already-satisfied)" for result in results)
+
+
+def test_s_move_space_rotation_repairs_stale_mirror_and_requires_it():
+    record = object_record(40328, 0xBB, (0.0, 0.0, 0.0), (0.0, 0.0, 90.0),
+                           rot_mirror=(0.0, 0.0, 30.0))
+    before = ted_fixtures.space_map(record)
+    op = RotateObject(40328, to=(0.0, 0.0, 90.0))
+    after, results = apply_edits(before, [op], kind="space")
+    assert results[0].status == "applied"
+    assert _record_mini_vec3(after, 40328, 0x12) == (0.0, 0.0, 90.0)
+    missing = ted_fixtures.space_map(object_record(
+        40328, 0xBB, (0.0, 0.0, 0.0), (0.0, 0.0, 90.0), rot_mirror=None))
+    with pytest.raises(FieldAbsent):
+        apply_edits(missing, [op], kind="space")
+
+
+@pytest.mark.parametrize("op", [MoveObject(1001, to=(7.0, 8.0, 9.0)),
+                               RotateObject(1001, to=(0.0, 0.0, 90.0))])
+def test_s_move_space_keeps_object_write_gate(monkeypatch, op):
+    monkeypatch.setattr(ted_edit, "OBJECT_WRITES_VERIFIED", False)
+    before = ted_fixtures.space_map(object_record(
+        1001, 0xAA, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0)))
+    with pytest.raises(ObjectWriteBlocked):
+        apply_edits(before, [op], kind="space")
+
+
 def test_rotate_object_absolute_sets_rotation_and_display_mirror(monkeypatch):
     # The editor renders rotation from the 0x12 mirror, not 0x05 (render A/B
     # 2026-09-01), so a rotate write must update both minis together.

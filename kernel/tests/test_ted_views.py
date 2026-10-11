@@ -15,6 +15,7 @@ from ted_fixtures import (
     object_map,
     object_record,
     properties_chunk,
+    space_map,
     wrapped_env_map,
     wrapped_map,
 )
@@ -280,6 +281,17 @@ def test_show_space_tags_land_field_without_suppressing_read():
     assert shown["kind"] == "space"
     assert wind["grade_limited"] is True
     assert wind["read"]["state"] == "value"
+
+
+def test_s_move_space_object_transforms_are_not_grade_limited():
+    data = space_map(object_record(
+        40328, 0xBB, (100.0, 200.0, -400.0), (0.0, 0.0, 90.0)))
+    view = _view(data, kind="space")
+    fields = {field["name"]: field for field in view.show()["fields"]}
+    for name, value in (("object.position", (100.0, 200.0, -400.0)),
+                        ("object.rotation", (0.0, 0.0, 90.0))):
+        assert fields[name]["grade_limited"] is False
+        assert view.get(name, target={"objectid": 40328}).value == value
 
 
 def test_show_unknown_tags_non_both_but_not_map_name():

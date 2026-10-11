@@ -1173,6 +1173,8 @@ for _name, _placement, _anchor_depth, _rel, _codec, _codec_name, \
 # NOT a byte-mirror in evolved maps — baseline records hold m:0x15 != m:0x04
 # (e.g. obj 1508 delta (-135.8, +3.5, +21.4)); equality holds only at placement
 # time (g-series). Semantics of 0x15 unknown; a position write leaves it alone.
+# Applicability "both": s-move wave (2026-10-11), shipped space Ryloth
+# moves survived editor warm saves; FoC rendered the moved Hutt asteroid base.
 REGISTRY["object.position"] = _field(
     "object.position", (
         PlacementSpec(
@@ -1185,7 +1187,7 @@ REGISTRY["object.position"] = _field(
     "one E08c editor-save treatment; vanilla object framing inconclusive; "
     "editor renders position from m:0x04 (render A/B 2026-09-01); m:0x15 is "
     "NOT a mirror in evolved maps (baseline holds 0x15 != 0x04)",
-    (_fx("editor-oracle", "P2"),), "land", "read-write-oracle", (), "OBSERVED",
+    (_fx("editor-oracle", "P2"),), "both", "read-write-oracle", (), "OBSERVED",
     ("chunks:exactly one pair, positionally:", _OBJ_GRAMMAR),
 )
 
@@ -1195,6 +1197,8 @@ REGISTRY["object.position"] = _field(
 # 0x12 == 0x05 byte-equal). A rotation write must therefore dual-write the
 # mirror, or the editor displays the stale value while the roster reads the
 # new one (mixed state). Same-value concomitant, the camera.distance pattern.
+# Applicability "both": s-move wave (2026-10-11), space station heading
+# 0 -> 90 with m:0x12 coupled to m:0x05 survived editor warm saves.
 REGISTRY["object.rotation"] = _field(
     "object.rotation", (
         PlacementSpec(
@@ -1207,7 +1211,7 @@ REGISTRY["object.rotation"] = _field(
     "one E08c editor-save treatment; vanilla object framing inconclusive; "
     "editor renders rotation from the m:0x12 mirror (render A/B 2026-09-01: "
     "m:0x05-only write visually inert; corpus 0x12 == 0x05 byte-equal)",
-    (_fx("editor-oracle", "P2"),), "land", "read-write-oracle",
+    (_fx("editor-oracle", "P2"),), "both", "read-write-oracle",
     ({"path": _OBJ_XFORM_PATH[0], "mini_id": 0x12, "encoding": "decoded",
       "note": "rotation display mirror; the editor renders from 0x12 and "
               "keeps 0x12 == 0x05 on every save, so a write must update both "

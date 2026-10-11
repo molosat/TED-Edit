@@ -707,6 +707,10 @@ def _delete_span(ted, planned):
 
 
 def _normalize_object_op(before, op, kind):
+    # Spatial bounds are a caller responsibility, including on space maps
+    # (s-move wave, 2026-10-11). This payload editor has no map-wide
+    # preflight; callers with a validated space header/list root can use
+    # ted_populate.space_extent and ted_populate._check_space_bounds.
     if not isinstance(op, (MoveObject, RotateObject)):
         return op
     if (op.to is None) == (op.by is None):
