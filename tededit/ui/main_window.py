@@ -103,6 +103,12 @@ class MainWindow(QMainWindow):
         self.features_dock.requested.connect(self._feature_command)
         self.view.decal_place_requested.connect(self._place_decal)
         self.view.decal_move_requested.connect(self._move_decal)
+        self.features_dock.zone_mode_changed.connect(self._zone_mode_changed)
+        self.view.zone_cells_requested.connect(self._zone_cells)
+        self.view.zone_connect_requested.connect(self._zone_connect)
+        self.view.zone_centre_requested.connect(self._zone_centre)
+        self.features_dock.controls["zones"]["brush"].currentTextChanged.connect(self._zone_brush_changed)
+        self.features_dock.controls["zones"]["cell_radius"].valueChanged.connect(self._zone_brush_changed)
         self.tools_dock.changed.connect(self._tool_changed)
         self.objects_dock.selection_changed.connect(self._dock_selection)
         self.view.selection_changed.connect(self._set_selection)
@@ -219,6 +225,7 @@ class MainWindow(QMainWindow):
     def _detach_document(self):
         self.settings_dock.configure(None)
         self.features_dock.configure(None)
+        self.features_dock.clear_zone_mode()
         if self.document is not None and self._document_changed in self.document.callbacks:
             self.document.callbacks.remove(self._document_changed)
         self.document = None
@@ -255,6 +262,7 @@ class MainWindow(QMainWindow):
         self._render_rasters()
         self.view.show_model(model)
         self.features_dock.configure(model)
+        self.features_dock.clear_zone_mode()
         self.view.set_type_names(self.type_names)
         self.layers_dock.configure(model)
         self.objects_dock.configure(model)
@@ -344,6 +352,8 @@ class MainWindow(QMainWindow):
         if previous_features != (self.model.decals, self.model.tracks, self.model.zones):
             self.view.sync_features(self.model)
             self.features_dock.configure(self.model)
+            if self.tools_dock.tool == "AI Zones":
+                self.view.select_feature("zones", self.features_dock.selectors["zones"].currentIndex(), center=False)
         if previous_objects != self.model.objects:
             self.view.sync_objects(self.model, document.selection)
             self.view.set_type_names(self.type_names)
@@ -367,10 +377,15 @@ class MainWindow(QMainWindow):
                             and self.document.editable and self.tools_dock.tool not in ("Select", "Place", *TOOLS) else None)
         self.view.object_tool = self.tools_dock.tool
         self.view.decal_placement = False
+        if self.tools_dock.tool != "AI Zones":
+            self.features_dock.clear_zone_mode()
+            self.view._zone_drag = None
         if self.tools_dock.tool in TOOLS:
             self.features_dock.tabs.setCurrentIndex(tuple(TOOLS).index(self.tools_dock.tool))
             self.features_dock.show()
             self.features_dock.raise_()
+            if self.tools_dock.tool == "AI Zones":
+                self.view.select_feature("zones", self.features_dock.selectors["zones"].currentIndex(), center=False)
         self._update_object_actions()
 
     def _begin_stroke(self, gx, gy):
@@ -427,6 +442,7 @@ class MainWindow(QMainWindow):
             self.document.end_stroke()
         self._stroke_settings = None
         self.view._drawing = False
+        self.view._zone_drag = None
         self.view._object_drag = False
         self._object_drag_origin = self._object_drag_positions = None
         if hasattr(self, "undo_action"):
@@ -507,6 +523,62 @@ class MainWindow(QMainWindow):
         wx, wy = grid_to_world(dx, dy)
         self._run_feature(lambda: self.document.move_decal(index, x+wx, y+wy))
 
+    def _zone_brush_changed(self, *_):
+        controls = self.features_dock.controls["zones"]
+        self.view.zone_brush = controls["brush"].currentText()
+        self.view.zone_radius = controls["cell_radius"].value()
+
+    def _zone_mode_changed(self, mode):
+        self.view.set_zone_mode("")
+        if not mode or self.document is None:
+            return
+
+        def activate():
+            gate = self.document.feature_capability("zones", mode)
+            if not gate.enabled:
+                self.features_dock.clear_zone_mode()
+                raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
+            index = self.features_dock.selectors["zones"].currentIndex()
+            if index < 0:
+                return
+            self._set_selection(())
+            self.tools_dock.set_tool("AI Zones")
+            self.layers_dock.checkboxes["zones"].setChecked(True)
+            self.view.select_feature("zones", index, center=False)
+            self._zone_brush_changed()
+            self.view.set_zone_mode(mode)
+            self.statusBar().showMessage({"paint_cells": "Drag to paint unowned cells into the selected zone",
+                "erase_cells": "Drag to erase cells from the selected zone", "connect": "Click another zone to toggle the selected connection type",
+                "set_centre": "Click to set the selected zone centre"}[mode])
+        self._run_feature(activate)
+
+    def _zone_cells(self, index, mode, cells):
+        if self.document is not None:
+            command = self.document.paint_zone_cells if mode == "paint_cells" else self.document.erase_zone_cells
+            self._run_feature(lambda: command(index, cells))
+
+    def _zone_connect(self, index, other):
+        if self.document is None:
+            return
+
+        def execute():
+            from ..features import connection_code
+            type_name = self.features_dock.controls["zones"]["connection_type"].currentText()
+            code = connection_code(type_name)
+            zone, target = self.document.zones[index], self.document.zones[other]
+            connected = dict(zone.connections).get(target.zone_id, 0) & code
+            command = self.document.disconnect_zones if connected else self.document.connect_zones
+            return command(index, other, type_name)
+        self._run_feature(execute)
+
+    def _zone_centre(self, index, gx, gy):
+        if self.document is not None:
+            def execute():
+                x, y = grid_to_world(gx, gy)
+                centre = kernel.object_position(self.document.tree, self.document.heights, x, y, 0.)
+                return self.document.set_zone_centre(index, centre)
+            self._run_feature(execute)
+
     def _feature_command(self, family, command):
         doc, dock = self.document, self.features_dock
         if doc is None:
@@ -522,6 +594,14 @@ class MainWindow(QMainWindow):
             gate = doc.feature_capability(family, command)
             if not gate.enabled:
                 raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
+            if family == "zones" and command in dock.ZONE_MODES:
+                label = next(label for label, value in dock.BUTTONS["zones"].items() if value == command)
+                button = dock.commands["zones"][label]
+                if button.isChecked():
+                    self._zone_mode_changed(command)
+                else:
+                    button.setChecked(True)
+                return
             if family == "decals":
                 if command == "add":
                     self.tools_dock.set_tool("Decals")
@@ -585,6 +665,7 @@ class MainWindow(QMainWindow):
 
         if self._run_feature(execute) and family == "zones" and command == "add":
             self.features_dock.select("zones", len(doc.zones) - 1)
+            self.view.select_feature("zones", len(doc.zones) - 1, center=False)
 
     def _update_object_actions(self, *_):
         if not hasattr(self, "delete_action"):

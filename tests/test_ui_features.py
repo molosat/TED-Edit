@@ -2,6 +2,7 @@
 
 import os
 import math
+from dataclasses import replace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -14,7 +15,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 from tededit import features, kernel
 from tededit.raster import grid_to_world
 from tededit.document import MapDocument
-from test_features import feature_map, settings_map, fx
+from test_features import feature_map, settings_map, zone_geometry_map, fx
 from test_ui_editor import app, window
 
 
@@ -160,7 +161,9 @@ def test_current_enabled_commands(window, feature_map):
     window.show_document(doc)
     enabled = {(family, label) for family, commands in window.features_dock.commands.items()
                for label, button in commands.items() if button.isEnabled()}
-    assert enabled == {("decals", label) for label in ("Place decal", "Move", "Delete decal", "Rotate", "Scale",
+    # Pass 30 tools follow the zone geometry wave (an earlier kernel change).
+    geometry = {("zones", label) for label in ("Paint cells", "Erase cells", "Connect", "Set centre")}
+    assert enabled == geometry | {("decals", label) for label in ("Place decal", "Move", "Delete decal", "Rotate", "Scale",
                                                        "Apply fields")} | {
         ("tracks", label) for label in ("Add track", "Delete track", "Add point", "Move point", "Delete point",
                                         "Apply properties", "Apply point width", "Apply track width")} | {
@@ -311,3 +314,161 @@ def test_add_zone_uses_viewport_centre_and_editor_default_name(window, feature_m
     assert window.features_dock.selectors["zones"].currentIndex() == 1
     assert doc.save().written and MapDocument(doc.path).zones == doc.zones
     assert doc.undo() and doc.preview_bytes == raw
+
+
+def prepare_zone_tool(window, app, doc, monkeypatch, flag, label):
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), flag, True)
+    window.show_document(doc)
+    window.features_dock.commands["zones"][label].click()
+    app.processEvents()
+    window.view.centerOn(window.view.grid_to_scene(1.5, 1.5))
+    window.view.scale(4, 4)
+    app.processEvents()
+
+
+def zone_click(window, app, gx, gy):
+    click = window.view.mapFromScene(window.view.grid_to_scene(gx, gy))
+    QTest.mouseClick(window.view.viewport(), Qt.MouseButton.LeftButton, pos=click)
+    app.processEvents()
+    return window.view.mapToScene(click)
+
+
+@pytest.mark.parametrize("label,mode", [("Paint cells", "paint_cells"), ("Erase cells", "erase_cells")])
+def test_zone_drag_commits_one_command_on_release(window, app, zone_geometry_map, monkeypatch, label, mode):
+    doc, raw = zone_geometry_map
+    prepare_zone_tool(window, app, doc, monkeypatch, "ZONE_CELL_WRITES_VERIFIED", label)
+    view, dock = window.view, window.features_dock
+    dock.controls["zones"]["brush"].setCurrentText("Square")
+    dock.controls["zones"]["cell_radius"].setValue(1)
+    first = view.mapFromScene(view.grid_to_scene(.5, .5))
+    last = view.mapFromScene(view.grid_to_scene(2.5, 2.5))
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=first)
+    QTest.mouseMove(view.viewport(), last)
+    assert doc.preview_bytes == raw and not doc.can_undo
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=last)
+    assert len(doc.history.labels) == len(doc.pending_operations) == 1
+    assert doc.pending_operations[0].command == mode
+    assert view.zone_index == dock.selectors["zones"].currentIndex() == 0
+    assert doc.zones[1].cells == ((0, 0, 1),)
+    if mode == "paint_cells":
+        assert (3, 3, 1) in doc.zones[0].cells
+        assert all(cell[:2] != (0, 0) for cell in doc.zones[0].cells)
+    else:
+        assert doc.zones[0].cells == ()
+    staged = doc.preview_bytes
+    assert doc.save().written and MapDocument(doc.path).zones == doc.zones
+    window.undo()
+    assert doc.preview_bytes == raw and not doc.can_undo
+    window.redo()
+    assert doc.preview_bytes == staged
+
+
+def test_zone_connect_click_toggles_only_selected_bit(window, app, zone_geometry_map, monkeypatch):
+    doc, raw = zone_geometry_map
+    prepare_zone_tool(window, app, doc, monkeypatch, "ZONE_CONNECTION_WRITES_VERIFIED", "Connect")
+    combo = window.features_dock.controls["zones"]["connection_type"]
+    assert [combo.itemText(i) for i in range(combo.count())] == list(features.connection_types().values())
+    combo.setCurrentText("Shield")
+    zone_click(window, app, .5, .5)  # Beta owns cell (0, 0).
+    assert dict(doc.zones[0].connections)[5678] == 96
+    assert dict(doc.zones[1].connections)[1234] == 98
+    assert window.features_dock.selectors["zones"].currentIndex() == window.view.zone_index == 0
+    assert combo.currentText() == "Shield"  # Refresh retains authoring settings.
+    assert doc.save().written and MapDocument(doc.path).zones == doc.zones
+    zone_click(window, app, .5, .5)
+    assert dict(doc.zones[0].connections)[5678] == 32
+    assert dict(doc.zones[1].connections)[1234] == 34
+    assert len(doc.history.labels) == 2
+    assert doc.save().written and MapDocument(doc.path).zones == doc.zones
+    assert doc.undo() and dict(doc.zones[0].connections)[5678] == 96
+    assert doc.undo() and doc.preview_bytes == raw
+
+
+def test_zone_set_centre_uses_ground_height(window, app, zone_geometry_map, monkeypatch):
+    doc, raw = zone_geometry_map
+    doc.heights[:] = 256  # Stored height units: 256 * 25/512 = 12.5 world units.
+    prepare_zone_tool(window, app, doc, monkeypatch, "ZONE_CENTRE_WRITES_VERIFIED", "Set centre")
+    original_cells = doc.zones[0].cells
+    clicked = zone_click(window, app, 2.25, 1.25)
+    x, y = grid_to_world(clicked.x(), -clicked.y())
+    assert doc.zones[0].centre == pytest.approx(kernel.object_position(doc.tree, doc.heights, x, y, 0.))
+    assert doc.zones[0].centre[2] == 12.5 and doc.zones[0].cells == original_cells
+    assert len(doc.history.labels) == 1
+    # The height setup is deliberately outside history; check the centre command's bytes.
+    assert doc.undo() and doc.preview_bytes == raw
+
+
+def test_zone_modes_mutually_exclusive_and_runtime_disabled_tooltips(window, zone_geometry_map, monkeypatch):
+    doc, raw = zone_geometry_map
+    edit = kernel.import_kernel_module("ted_edit")
+    rows = [("Paint cells", "ZONE_CELL_WRITES_VERIFIED"), ("Erase cells", "ZONE_CELL_WRITES_VERIFIED"),
+            ("Connect", "ZONE_CONNECTION_WRITES_VERIFIED"), ("Set centre", "ZONE_CENTRE_WRITES_VERIFIED")]
+    for _, flag in rows:
+        monkeypatch.setattr(edit, flag, False)
+    window.show_document(doc)
+    dock = window.features_dock
+    for label, flag in rows:
+        button = dock.commands["zones"][label]
+        assert not button.isEnabled() and f"{flag} is False" in button.toolTip()
+    for _, flag in rows:
+        monkeypatch.setattr(edit, flag, True)
+    dock.configure(doc.to_model())
+    for label, _ in rows:
+        dock.commands["zones"][label].click()
+        assert [name for name, _ in rows if dock.commands["zones"][name].isChecked()] == [label]
+        assert window.view.zone_mode == dock.BUTTONS["zones"][label]
+    radius = dock.controls["zones"]["cell_radius"]
+    assert (radius.minimum(), radius.maximum()) == (0, 10)
+    window.tools_dock.set_tool("Select")
+    assert not window.view.zone_mode and not any(dock.commands["zones"][name].isChecked() for name, _ in rows)
+    window._feature_command("zones", "paint_cells")
+    assert window.view.zone_mode == "paint_cells"
+    assert doc.preview_bytes == raw and not doc.can_undo
+
+
+@pytest.mark.parametrize("label,flag", [("Paint cells", "ZONE_CELL_WRITES_VERIFIED"),
+    ("Erase cells", "ZONE_CELL_WRITES_VERIFIED"), ("Connect", "ZONE_CONNECTION_WRITES_VERIFIED"),
+    ("Set centre", "ZONE_CENTRE_WRITES_VERIFIED")])
+def test_zone_gesture_refusal_preserves_history_and_reports_status(window, app, zone_geometry_map, monkeypatch, label, flag):
+    doc, raw = zone_geometry_map
+    prepare_zone_tool(window, app, doc, monkeypatch, flag, label)
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), flag, False)
+    zone_click(window, app, .5, .5)
+    assert flag in window.statusBar().currentMessage()
+    assert doc.preview_bytes == raw and not doc.can_undo and not doc.dirty
+
+
+def test_zone_cells_select_colour_highlight_and_bounded_overlay_items(window, app, feature_map):
+    doc, _ = feature_map
+    model = doc.to_model()
+    zone = replace(doc.zones[0], cells=((1, 2, 1),), colour=(.2, .4, .6, 1.))
+    model = replace(model, zones=(zone,))
+    window.show_model(model)
+    view = window.view
+    small_count = len(view.feature_items["zones"])
+    cell_item = next(item for item in view.feature_items["zones"] if item.data(3) == "cells")
+    rect = cell_item.path().boundingRect()
+    assert (rect.x(), rect.y(), rect.width(), rect.height()) == (1, -3, 1, 1)
+    assert cell_item.brush().color().redF() == pytest.approx(.2, abs=.001)
+    before = cell_item.brush().color()
+    view.select_feature("zones", 0, center=False)
+    assert cell_item.brush().color() != before
+    model = replace(model, zones=(replace(zone, cells=tuple((x, y, 1) for y in range(200) for x in range(250))),))
+    view.sync_features(model)
+    assert len(view.feature_items["zones"]) == small_count <= 3
+    view.set_features_visible("zones", True, 1.)
+    view.object_tool = "AI Zones"
+    view.centerOn(view.grid_to_scene(1.5, 2.5))
+    spy = QSignalSpy(view.feature_selected)
+    zone_click(window, app, 1.5, 2.5)
+    assert spy.count() == 1 and spy.at(0) == ["zones", 0, -1]
+
+
+def test_zone_connections_draw_between_kernel_centres(window, zone_geometry_map):
+    doc, _ = zone_geometry_map
+    window.show_document(doc)
+    item = next(item for item in window.view.feature_items["zones"] if item.data(3) == "connections")
+    path = item.path()
+    first, last = path.elementAt(0), path.elementAt(1)
+    assert (first.x, first.y) == pytest.approx((.0625, .125))
+    assert (last.x, last.y) == pytest.approx((.5, -.5))

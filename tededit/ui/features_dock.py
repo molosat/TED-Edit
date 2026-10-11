@@ -7,13 +7,17 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget, QFormL
     QGroupBox, QLabel, QLineEdit, QPushButton, QScrollArea, QSpinBox, QTabWidget,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from ..features import HINT_TOKENS, TOOLS, capability
+from ..features import HINT_TOKENS, TOOLS, capability, connection_types
 from .settings_dock import FloatSpin
 
 
 class FeaturesDock(QDockWidget):
     selected = Signal(str, int, int)
     requested = Signal(str, str)
+    zone_mode_changed = Signal(str)
+
+    ZONE_MODES = ("paint_cells", "erase_cells", "connect", "set_centre")
+    ZONE_SETTINGS = ("brush", "cell_radius", "connection_type")
 
     BUTTONS = {
         "decals": {"Place decal": "add", "Move": "move", "Rotate": "rotate", "Scale": "scale",
@@ -23,7 +27,8 @@ class FeaturesDock(QDockWidget):
                    "Apply point width": "set_point", "Apply track width": "set_width"},
         "zones": {"Add zone": "add", "Apply parameters": "set", "Add hint": "add_hint",
                   "Remove hint": "remove_hint", "Replace token": "replace_hint", "Delete zone": "delete",
-                  "Apply hint value": "set_hint_value"},
+                  "Apply hint value": "set_hint_value", "Paint cells": "paint_cells",
+                  "Erase cells": "erase_cells", "Connect": "connect", "Set centre": "set_centre"},
     }
 
     def __init__(self, parent=None):
@@ -88,6 +93,18 @@ class FeaturesDock(QDockWidget):
                 self.point_selector.currentIndexChanged.connect(self._point_changed)
                 self.point_selector.activated.connect(self._point_changed)
             else:
+                brush = QComboBox()
+                brush.addItems(["Circle", "Square"])
+                self._control(form, family, "brush", "Brush", brush)
+                radius = QSpinBox()
+                radius.setRange(0, 10)
+                self._control(form, family, "cell_radius", "Cell radius", radius)
+                connection = QComboBox()
+                try:
+                    connection.addItems(list(connection_types().values()))
+                except (ImportError, RuntimeError):
+                    pass  # A missing kernel still permits opening the editor.
+                self._control(form, family, "connection_type", "Connection type", connection)
                 self._line(form, family, "name", "Current Zone Name")
                 self._line(form, family, "centre", "Current Zone Center Point")
                 self._line(form, family, "identity", "Zone ID")
@@ -139,8 +156,27 @@ class FeaturesDock(QDockWidget):
         for label in labels:
             button = QPushButton(label)
             self.commands[family][label] = button
-            button.clicked.connect(lambda _checked=False, f=family, c=self.BUTTONS[family][label]: self._request(f, c))
+            command = self.BUTTONS[family][label]
+            if family == "zones" and command in self.ZONE_MODES:
+                button.setCheckable(True)
+                button.toggled.connect(lambda checked, c=command: self._zone_mode_toggled(c, checked))
+            else:
+                button.clicked.connect(lambda _checked=False, f=family, c=command: self._request(f, c))
             layout.addWidget(button)
+
+    def _zone_mode_toggled(self, command, checked):
+        if checked:
+            for label, button in self.commands["zones"].items():
+                if self.BUTTONS["zones"][label] in self.ZONE_MODES and self.BUTTONS["zones"][label] != command:
+                    button.blockSignals(True)
+                    button.setChecked(False)
+                    button.blockSignals(False)
+        self.zone_mode_changed.emit(command if checked else "")
+
+    def clear_zone_mode(self):
+        for label, button in self.commands["zones"].items():
+            if self.BUTTONS["zones"][label] in self.ZONE_MODES:
+                button.setChecked(False)
 
     def _request(self, family, command):
         if not self._loading:
@@ -168,6 +204,8 @@ class FeaturesDock(QDockWidget):
                 selected = selected and self.hints.currentRow() >= 0
             control.setEnabled(available and selected and gate.enabled)
             control.setToolTip(gate.reason or ("Select a record" if not selected else ""))
+            if control.isCheckable() and not control.isEnabled():
+                control.setChecked(False)
         for key, control in self.controls[family].items():
             command = "set"
             if family == "decals":
@@ -178,6 +216,10 @@ class FeaturesDock(QDockWidget):
                 command = "add_hint"
             elif key == "value":
                 command = "set_hint_value"
+            elif key in ("brush", "cell_radius"):
+                command = "paint_cells"
+            elif key == "connection_type":
+                command = "connect"
             gate = capability(family, kind, command)
             if family == "decals" and command == "add" and not gate.enabled:
                 # Existing property edits can outlive placement authorization.
@@ -252,7 +294,9 @@ class FeaturesDock(QDockWidget):
         records = getattr(self.model, family, None) or ()
         index = self.selectors[family].currentIndex()
         record = records[index] if 0 <= index < len(records) else None
-        for control in self.controls[family].values():
+        for key, control in self.controls[family].items():
+            if family == "zones" and key in self.ZONE_SETTINGS:
+                continue
             if isinstance(control, QLineEdit):
                 control.clear()
             elif isinstance(control, QComboBox):

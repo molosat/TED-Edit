@@ -2,6 +2,7 @@
 
 import importlib.util
 import math
+import struct
 import sys
 
 import pytest
@@ -60,6 +61,26 @@ def build_feature_map(settings_map, id_width=8):
     return MapDocument(doc.path), raw
 
 
+@pytest.fixture(params=[8, 4], ids=["editor-ids", "legacy-ids"])
+def zone_geometry_map(settings_map, request):
+    doc, raw = build_feature_map(settings_map, id_width=request.param)
+    fmt = kernel.import_kernel_module("ted_format")
+    zones = helper("test_ted_hint_zones")
+    tree = fmt.parse(raw)
+    leaf = tree.find_all((("c", 1), ("c", 0x10B)))[0]
+    leaf.body.payload = leaf.body.payload.replace(fx.mini(3, struct.pack("<I", 725)),
+                                                fx.mini(3, struct.pack("<I", 2)))
+    properties = zones.properties(5678, "Beta", id_width=request.param)
+    properties = properties.replace(fx.mini(3, struct.pack("<I", 725)), fx.mini(3, struct.pack("<I", 1)))
+    properties = properties.replace(fx.mini(5, struct.pack("<3f", 1.25, -2.5, 3.75)),
+                                    fx.mini(5, struct.pack("<3f", 10, 10, 0)))
+    leaf.body.payload += zones.zone(properties, connections=[(1234, 34)],
+                                   cells=[(0, 0, 1)], connection_width=request.param)
+    raw = tree.to_bytes(use_cache=False)
+    doc.path.write_bytes(raw)
+    return MapDocument(doc.path), raw
+
+
 def feature_payloads(raw):
     tree = kernel.import_kernel_module("ted_format").parse(raw)
     return tuple(tree.find_all(path)[0].body.payload for path in (
@@ -108,6 +129,9 @@ FLAGS = {
     "add_hint": "HINT_ZONE_WRITES_VERIFIED", "set_hint_value": "HINT_ZONE_WRITES_VERIFIED",
     "remove_hint": "HINT_ZONE_REMOVE_VERIFIED", "replace_hint_token": "HINT_ZONE_TOKEN_WRITES_VERIFIED",
     "add_zone": "ZONE_MEMBERSHIP_WRITES_VERIFIED", "delete_zone": "ZONE_MEMBERSHIP_WRITES_VERIFIED",
+    "paint_zone_cells": "ZONE_CELL_WRITES_VERIFIED", "erase_zone_cells": "ZONE_CELL_WRITES_VERIFIED",
+    "connect_zones": "ZONE_CONNECTION_WRITES_VERIFIED", "disconnect_zones": "ZONE_CONNECTION_WRITES_VERIFIED",
+    "set_zone_centre": "ZONE_CENTRE_WRITES_VERIFIED",
 }
 
 
@@ -436,3 +460,120 @@ def test_legacy_zone_gate_refuses_without_history(legacy_feature_map, monkeypatc
     with pytest.raises(kernel.WriteRefusal, match="HINT_ZONE_LEGACY_IDS_VERIFIED"):
         doc.add_hint(0, "Chokepoint", 7.25)
     assert doc.preview_bytes == raw and not doc.can_undo and not doc.dirty
+
+
+ZONE_GEOMETRY_CALLS = [
+    ("paint_zone_cells", (0, [(0, 0), (1, 2), (3, 3)]), "ZONE_CELL_WRITES_VERIFIED"),
+    ("erase_zone_cells", (0, [(0, 0), (1, 2)]), "ZONE_CELL_WRITES_VERIFIED"),
+    ("connect_zones", (0, 1, "Shield"), "ZONE_CONNECTION_WRITES_VERIFIED"),
+    ("disconnect_zones", (0, 1, "Water"), "ZONE_CONNECTION_WRITES_VERIFIED"),
+    ("set_zone_centre", (0, (21, 22, 23)), "ZONE_CENTRE_WRITES_VERIFIED"),
+]
+
+
+@pytest.mark.parametrize("name,args,flag", ZONE_GEOMETRY_CALLS)
+def test_zone_geometry_stage_replay_save_undo(zone_geometry_map, monkeypatch, name, args, flag):
+    doc, raw = zone_geometry_map
+    edit = kernel.import_kernel_module("ted_edit")
+    monkeypatch.setattr(edit, flag, True)
+    calls = []
+    apply = edit.apply_edits
+    def traced(before, ops, **kwargs):
+        calls.append(kwargs["kind"])
+        return apply(before, ops, **kwargs)
+    monkeypatch.setattr(edit, "apply_edits", traced)
+    original = doc.zones
+    assert getattr(doc, name)(*args)
+    changed, staged = doc.zones, doc.preview_bytes
+    assert len(doc.history.labels) == len(doc.pending_operations) == 1
+    assert kernel.stage_operations(raw, doc.pending_operations) == staged
+    assert doc.save().written and MapDocument(doc.path).zones == changed
+    assert calls and set(calls) == {"land"}
+    assert doc.undo() and doc.zones == original and doc.preview_bytes == raw
+    assert doc.save().written and doc.path.read_bytes() == raw
+    assert doc.redo() and doc.preview_bytes == staged
+    assert doc.save().written and MapDocument(doc.path).zones == changed
+    assert all(z.id_width == original[0].id_width for z in changed)
+    if name == "paint_zone_cells":
+        assert changed[0].cells == original[0].cells + ((3, 3, 1),)
+        assert changed[1].cells == original[1].cells
+        assert changed[0].centre == original[0].centre
+    elif name == "erase_zone_cells":
+        assert changed[0].cells == ((2, 2, 1),) and changed[1] == original[1]
+        assert changed[0].centre == original[0].centre
+    elif name == "connect_zones":
+        assert dict(changed[0].connections)[5678] == 96
+        assert dict(changed[1].connections)[1234] == 98
+    elif name == "disconnect_zones":
+        assert changed[0].connections == ()
+        assert changed[1].connections == ((1234, 2),)
+    else:
+        assert changed[0].centre == (21, 22, 23)
+        assert changed[0].cells == original[0].cells
+
+
+@pytest.mark.parametrize("name,args,flag", ZONE_GEOMETRY_CALLS)
+def test_zone_geometry_closed_and_revoked_flags(zone_geometry_map, tmp_path, monkeypatch, name, args, flag):
+    doc, raw = zone_geometry_map
+    edit = kernel.import_kernel_module("ted_edit")
+    doc.set_zone_parameters(0, name="Renamed")
+    assert doc.undo()
+    before = doc._object_snapshot(), doc.history.labels, doc.can_redo
+    monkeypatch.setattr(edit, flag, False)
+    with pytest.raises(kernel.WriteRefusal, match=flag):
+        getattr(doc, name)(*args)
+    assert (doc._object_snapshot(), doc.history.labels, doc.can_redo) == before
+    assert doc.preview_bytes == raw and not doc.can_undo and not doc.dirty
+    monkeypatch.setattr(edit, flag, True)
+    assert getattr(doc, name)(*args)
+    monkeypatch.setattr(edit, flag, False)
+    target = tmp_path / "refused.ted"
+    with pytest.raises(SaveRefused, match=flag):
+        doc.save_copy(target)
+    assert not target.exists() and doc.path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("name,args,flag", ZONE_GEOMETRY_CALLS)
+def test_zone_geometry_legacy_preflight(zone_geometry_map, monkeypatch, name, args, flag):
+    doc, raw = zone_geometry_map
+    if doc.zones[0].id_width != 4:
+        return
+    edit = kernel.import_kernel_module("ted_edit")
+    monkeypatch.setattr(edit, flag, True)
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    with pytest.raises(kernel.WriteRefusal, match="HINT_ZONE_LEGACY_IDS_VERIFIED"):
+        getattr(doc, name)(*args)
+    assert doc.preview_bytes == raw and not doc.can_undo and not doc.dirty
+
+
+@pytest.mark.parametrize("shape,radius,count", [
+    ("Circle", 0, 1), ("Circle", 1, 5), ("Circle", 3, 29),
+    ("Square", 0, 1), ("Square", 1, 9), ("Square", 3, 49)])
+def test_zone_brush_shape(shape, radius, count):
+    cells = features.zone_brush_cells(10.25, 10.25, shape, radius, 30, 30)
+    expected = {(10+dx, 10+dy) for dx in range(-radius, radius+1)
+                for dy in range(-radius, radius+1)
+                if shape == "Square" or dx*dx + dy*dy <= radius*radius}
+    assert cells == expected and len(cells) == count
+    clipped = features.zone_brush_cells(.25, .25, shape, radius, 4, 4)
+    assert clipped == {(x-10, y-10) for x, y in expected if 10 <= x < 14 and 10 <= y < 14}
+
+
+def test_zone_connection_names_and_refusal(zone_geometry_map, monkeypatch):
+    doc, raw = zone_geometry_map
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "ZONE_CONNECTION_WRITES_VERIFIED", True)
+    assert tuple(features.connection_types().values()) == (
+        "Clear", "Steep", "Obstacle", "RebelWall", "EmpireWall", "Water", "Shield", "InfantryOnly", "Impassable")
+    with pytest.raises(kernel.WriteRefusal, match="Choose a kernel connection type"):
+        doc.connect_zones(0, 1, "Unknown")
+    assert doc.preview_bytes == raw and not doc.can_undo
+
+
+@pytest.mark.parametrize("name,args,flag", ZONE_GEOMETRY_CALLS)
+def test_zone_geometry_actual_header_kind(monkeypatch, name, args, flag):
+    doc = MapDocument.from_bytes(fx.space_map(), "space.ted")
+    doc.kind = "land"
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), flag, True)
+    with pytest.raises(kernel.WriteRefusal, match="space-map kernel evidence"):
+        getattr(doc, name)(*args)
+    assert not doc.can_undo and not doc.dirty

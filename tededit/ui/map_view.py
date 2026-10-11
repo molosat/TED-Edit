@@ -56,6 +56,9 @@ class MapView(QGraphicsView):
     feature_selected = Signal(str, int, int)
     decal_place_requested = Signal(float, float)
     decal_move_requested = Signal(int, float, float)
+    zone_cells_requested = Signal(int, str, object)
+    zone_connect_requested = Signal(int, int)
+    zone_centre_requested = Signal(int, float, float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -77,6 +80,13 @@ class MapView(QGraphicsView):
         self.objects_editable = False
         self.decal_placement = False
         self._decal_drag = None
+        self.zone_mode = ""
+        self.zone_index = -1
+        self.zone_brush = "Circle"
+        self.zone_radius = 0
+        self._zone_drag = None
+        self._zone_owners = {}
+        self._zone_grid = (0, 0)
         self._object_drag = False
         self.markers: list[ObjectMarker] = []
         self.space_grid = None
@@ -88,6 +98,9 @@ class MapView(QGraphicsView):
 
     def show_model(self, model: MapModel) -> None:
         self._decal_drag = None
+        self._zone_drag = None
+        self.zone_mode = ""
+        self.zone_index = -1
         self.decal_placement = False
         self.markers = []
         self.cinematic_items = []
@@ -200,7 +213,14 @@ class MapView(QGraphicsView):
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 item.setZValue(6)
             add("tracks", index, path, "#5bddf6")
-        for index, zone in enumerate(model.zones or ()):
+        zones = model.zones or ()
+        self._zone_grid = (model.width, model.height)
+        self._zone_owners = {}
+        centres = {zone.zone_id: zone.centre for zone in zones}
+        for index, zone in enumerate(zones):
+            colour = QColor("#b595ff")
+            if finite(zone.colour) and len(zone.colour) == 4:
+                colour = QColor.fromRgbF(*(max(0., min(1., v)) for v in zone.colour))
             if finite(zone.centre):
                 path = QPainterPath()
                 path.addEllipse(-5, -5, 10, 10)
@@ -208,9 +228,32 @@ class MapView(QGraphicsView):
                 path.lineTo(7, 0)
                 path.moveTo(0, -7)
                 path.lineTo(0, 7)
-                item = add("zones", index, path, "#b595ff", zone.centre)
+                item = add("zones", index, path, colour, zone.centre)
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 item.setToolTip(f"AI zone {zone.name} | {zone.zone_id} | {len(zone.cells)} cells")
+            # One path per zone, independent of cell count. Avoid per-cell Qt items
+            # and Qt's expensive path hit testing by using the ownership lookup.
+            if zone.cells:
+                path = QPainterPath()
+                for x, y, _ in zone.cells:
+                    path.addRect(x, -y-1, 1, 1)
+                    self._zone_owners.setdefault((x, y), index)
+                item = add("zones", index, path, colour)
+                item.setData(3, "cells")
+                item.setData(4, colour)
+                item.setBrush(colour)
+                item.setPen(QPen(Qt.PenStyle.NoPen))
+                item.setZValue(4)
+            if finite(zone.centre):
+                path = QPainterPath()
+                for target, code in zone.connections:
+                    centre = centres.get(target)
+                    if code and finite(centre):
+                        path.moveTo(point(zone.centre))
+                        path.lineTo(point(centre))
+                if not path.isEmpty():
+                    item = add("zones", index, path, colour)
+                    item.setData(3, "connections")
 
     def set_features_visible(self, family, visible, opacity):
         for item in self.feature_items[family]:
@@ -218,23 +261,57 @@ class MapView(QGraphicsView):
             item.setOpacity(opacity)
 
     def select_feature(self, family, index, control=-1, *, center=True):
+        if family == "zones":
+            self.zone_index = index
         selected = None
         for name, items in self.feature_items.items():
             for item in items:
                 _, row, point = item.data(2)
                 active = name == family and row == index and (control < 0 or point in (-1, control))
-                pen = item.pen()
-                pen.setWidthF(3 if active else 1.5)
-                item.setPen(pen)
-                if active and (selected is None or point == control):
+                if item.data(3) == "cells":
+                    colour = item.data(4)
+                    item.setBrush(colour.lighter(160) if active else colour)
+                    item.setZValue(4.5 if active else 4)
+                else:
+                    pen = item.pen()
+                    pen.setWidthF(3 if active else 1.5)
+                    item.setPen(pen)
+                if active and item.data(3) is None and (selected is None or point == control):
                     selected = item
         if selected is not None and center:
             self.centerOn(selected.mapToScene(selected.boundingRect().center()))
 
     def _pick_feature(self, family, position):
+        if family == "zones":
+            point = self.mapToScene(position.toPoint())
+            row = self._zone_owners.get((math.floor(point.x()), math.floor(-point.y())))
+            if row is not None and any(item.isVisible() for item in self.feature_items[family]):
+                return family, row, -1
+            # Centre markers also let authors select new zones with no cells.
+            for item in self.feature_items[family]:
+                if item.data(3) is None and item.isVisible():
+                    centre = self.mapFromScene(item.pos())
+                    if math.hypot(centre.x()-position.x(), centre.y()-position.y()) <= 9:
+                        return item.data(2)
+            return None
         candidates = self.items(position.toPoint())
         return next((item.data(2) for item in candidates
                      if item in self.feature_items[family] and item.isVisible()), None)
+
+    def set_zone_mode(self, mode):
+        self.zone_mode = mode
+        self._zone_drag = None
+
+    def _accumulate_zone_cells(self, point):
+        from ..features import zone_brush_cells
+        drag = self._zone_drag
+        start = drag["last"]
+        steps = max(1, math.ceil(max(abs(point.x()-start.x()), abs(point.y()-start.y())) * 2))
+        for step in range(steps+1):
+            gx = start.x() + (point.x()-start.x()) * step/steps
+            gy = start.y() + (point.y()-start.y()) * step/steps
+            drag["cells"].update(zone_brush_cells(gx, gy, drag["shape"], drag["radius"], *self._zone_grid))
+        drag["last"] = point
 
     def set_brush(self, brush) -> None:
         self._brush = brush
@@ -428,6 +505,7 @@ class MapView(QGraphicsView):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+            self._zone_drag = None
             if self._drawing:
                 self._drawing = False
                 self.stroke_finished.emit()
@@ -448,6 +526,19 @@ class MapView(QGraphicsView):
             point = self._event_grid(event)
             from ..features import TOOLS
             if self.object_tool in TOOLS:
+                if self.object_tool == "AI Zones" and self.zone_mode and self.zone_index >= 0:
+                    if self.zone_mode in ("paint_cells", "erase_cells"):
+                        self._zone_drag = dict(index=self.zone_index, mode=self.zone_mode,
+                            shape=self.zone_brush, radius=self.zone_radius, cells=set(), last=point)
+                        self._accumulate_zone_cells(point)
+                    elif self.zone_mode == "connect":
+                        target = self._pick_feature("zones", event.position())
+                        if target is not None and target[1] != self.zone_index:
+                            self.zone_connect_requested.emit(self.zone_index, target[1])
+                    elif self.zone_mode == "set_centre":
+                        self.zone_centre_requested.emit(self.zone_index, point.x(), point.y())
+                    event.accept()
+                    return
                 selected = self._pick_feature(TOOLS[self.object_tool], event.position())
                 if self.object_tool == "Decals" and (self.decal_placement or selected is None):
                     self.decal_place_requested.emit(point.x(), point.y())
@@ -489,7 +580,10 @@ class MapView(QGraphicsView):
             self._outline.setVisible(self._brush is not None)
         gy = -point.y()
         self.cursor_moved.emit(point.x(), gy)
-        if self._drawing and self._pan_position is None:
+        if self._zone_drag is not None and self._pan_position is None:
+            self._accumulate_zone_cells(QPointF(point.x(), gy))
+            event.accept()
+        elif self._drawing and self._pan_position is None:
             self.stroke_moved.emit(point.x(), gy)
             event.accept()
         elif self._object_drag and self._pan_position is None:
@@ -501,7 +595,13 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._decal_drag is not None:
+        if event.button() == Qt.MouseButton.LeftButton and self._zone_drag is not None:
+            self._accumulate_zone_cells(self._event_grid(event))
+            drag = self._zone_drag
+            self._zone_drag = None
+            self.zone_cells_requested.emit(drag["index"], drag["mode"], tuple(sorted(drag["cells"])))
+            event.accept()
+        elif event.button() == Qt.MouseButton.LeftButton and self._decal_drag is not None:
             index, x, y = self._decal_drag
             self._decal_drag = None
             point = self._event_grid(event)

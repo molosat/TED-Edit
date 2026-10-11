@@ -31,6 +31,11 @@ GATES = {
         "delete": ("DeleteTrack", "TRACK_MEMBERSHIP_WRITES_VERIFIED")},
     "zones": {"add": ("AddZone", "ZONE_MEMBERSHIP_WRITES_VERIFIED"),
         "delete": ("DeleteZone", "ZONE_MEMBERSHIP_WRITES_VERIFIED"),
+        "paint_cells": ("PaintZoneCells", "ZONE_CELL_WRITES_VERIFIED"),
+        "erase_cells": ("EraseZoneCells", "ZONE_CELL_WRITES_VERIFIED"),
+        "connect": ("ConnectZones", "ZONE_CONNECTION_WRITES_VERIFIED"),
+        "disconnect": ("DisconnectZones", "ZONE_CONNECTION_WRITES_VERIFIED"),
+        "set_centre": ("SetZoneCentre", "ZONE_CENTRE_WRITES_VERIFIED"),
         "set": ("SetZoneName", "HINT_ZONE_NAME_WRITES_VERIFIED"),
         "add_hint": ("AddHint", "HINT_ZONE_WRITES_VERIFIED"),
         "set_hint_value": ("SetHintValue", "HINT_ZONE_WRITES_VERIFIED"),
@@ -153,6 +158,18 @@ def stage(before, operations):
                 pass
             elif op.command == "delete":
                 planned = [edit.DeleteZone(zone.zone_id)]
+            elif op.command in ("paint_cells", "erase_cells"):
+                cls = edit.PaintZoneCells if op.command == "paint_cells" else edit.EraseZoneCells
+                planned = [cls(zone.zone_id, op.values)]
+            elif op.command in ("connect", "disconnect"):
+                other = _record(decoded["zones"] or (), op.point, "zone")
+                if other.id_width != 8 and legacy:
+                    raise kernel.WriteRefusal("feature-write-unverified",
+                        "HINT_ZONE_LEGACY_IDS_VERIFIED is False (or unavailable in the kernel): this zone has a legacy 4-byte id")
+                cls = edit.ConnectZones if op.command == "connect" else edit.DisconnectZones
+                planned = [cls(zone.zone_id, other.zone_id, connection_code(op.values[0]))]
+            elif op.command == "set_centre":
+                planned = [edit.SetZoneCentre(zone.zone_id, op.values)]
             elif op.command == "set":
                 if any(name != "name" for name, _ in op.values):
                     raise kernel.WriteRefusal("unsupported-operation", "Kernel lacks the operation for this zone parameter")
@@ -175,6 +192,27 @@ def _record(records, index, family):
     if type(index) is not int or not 0 <= index < len(records):
         raise kernel.WriteRefusal(f"{family}-resolution", f"Select one existing {family}")
     return records[index]
+
+
+def connection_types():
+    return dict(kernel.import_kernel_module("ted_hint_zones").CONNECTION_BITS)
+
+
+def connection_code(type_name):
+    for code, name in connection_types().items():
+        if name == type_name:
+            return code
+    raise kernel.WriteRefusal("unknown-connection-type", "Choose a kernel connection type")
+
+
+def zone_brush_cells(gx, gy, shape, radius, width, height):
+    """Pass30 cell brush, in world/20 coordinates with the origin at a cell corner."""
+    if shape not in ("Circle", "Square") or type(radius) is not int or not 0 <= radius <= 10:
+        raise ValueError("Choose Circle or Square and a cell radius from 0 to 10")
+    cx, cy = math.floor(gx), math.floor(gy)
+    return {(x, y) for y in range(max(0, cy-radius), min(height, cy+radius+1))
+            for x in range(max(0, cx-radius), min(width, cx+radius+1))
+            if shape == "Square" or (x-cx)**2 + (y-cy)**2 <= radius**2}
 
 
 def clamp_picker(picker, slot_count=16):
@@ -215,6 +253,7 @@ class ZoneInfo:
     cells: tuple
     hint_count: int | None
     id_width: int | None = 8  # 4 on shipped (legacy) maps
+    colour: tuple | None = None
 
 
 def read(tree):
@@ -256,7 +295,7 @@ def read(tree):
                 result[family] = tuple(ZoneInfo(z.zone_id, z.name, z.centre,
                     tuple((h.token, h.value) for h in z.hints),
                     tuple((c.target_id, c.code) for c in z.connections), tuple(z.cells), z.hint_count,
-                    getattr(z, "zone_id_width", 8))
+                    getattr(z, "zone_id_width", 8), z.colour)
                     for z in decoded.zones)
         except Exception as exc:
             errors[family] = kernel.error_message(exc)

@@ -343,6 +343,23 @@ class MapDocument:
     def delete_zone(self, zone):
         return self._apply_feature("zones", "delete", zone)
 
+    def paint_zone_cells(self, zone, cells):
+        return self._apply_feature("zones", "paint_cells", zone,
+                                   values=tuple(tuple(cell) for cell in cells))
+
+    def erase_zone_cells(self, zone, cells):
+        return self._apply_feature("zones", "erase_cells", zone,
+                                   values=tuple(tuple(cell) for cell in cells))
+
+    def connect_zones(self, zone, other, type_name):
+        return self._apply_feature("zones", "connect", zone, other, (type_name,))
+
+    def disconnect_zones(self, zone, other, type_name):
+        return self._apply_feature("zones", "disconnect", zone, other, (type_name,))
+
+    def set_zone_centre(self, zone, centre):
+        return self._apply_feature("zones", "set_centre", zone, values=tuple(centre))
+
     def _zone(self, index):
         if self.kind != "land":
             raise kernel.WriteRefusal("feature-write-unverified", self.feature_capability("zones").reason)
