@@ -15,6 +15,11 @@ _SIZE_MASK = 0x7fffffff
 # OBSERVED: TED-Edit pass29, DAT_140f08820 (0xAARRGGBB).
 ZONE_PALETTE = ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255),
                 (255, 255, 0, 255), (255, 0, 255, 255), (0, 255, 255, 255))
+# OBSERVED: TED-Edit pass30 CellPassabilityType registry. Connection codes
+# are bitmasks, unlike the single-slot terrain passability paint codes.
+CONNECTION_BITS = {1: "Clear", 2: "Steep", 4: "Obstacle", 8: "RebelWall",
+                   16: "EmpireWall", 32: "Water", 64: "Shield",
+                   128: "InfantryOnly", 256: "Impassable"}
 
 
 @dataclass
@@ -269,6 +274,61 @@ class Zone:
         if mini is None:
             raise ValueError("zone has no name mini")
         mini.payload = raw
+
+    def _list_chunk(self, ident: int) -> Chunk:
+        return next(c for c in self.children if c.chunk_id == ident)
+
+    @staticmethod
+    def _set_records(node: Chunk, records: list[Chunk]) -> None:
+        node.children = records
+        node.container_flag = bool(records)
+        node.payload = b""
+        node.minis = None
+
+    def paint_cells(self, cells) -> None:
+        """Append validated, unowned cells in request order (pass30)."""
+        if not cells:
+            return
+        node = self._list_chunk(7)
+        records = node.children + [Chunk(0, minis=[
+            Mini(1, struct.pack("<2H", x, y)), Mini(2, b"\x01")]) for x, y in cells]
+        self._set_records(node, records)
+        _find(self.minis, 3, 4).payload = struct.pack("<I", len(self.cells))
+
+    def erase_cells(self, cells) -> None:
+        node = self._list_chunk(7)
+        cells = set(cells)
+        records = [r for r in node.children if not (
+            r.chunk_id == 0 and r.minis is not None
+            and _number(r.minis, 1, "2H") in cells)]
+        if len(records) == len(node.children):
+            return
+        self._set_records(node, records)
+        _find(self.minis, 3, 4).payload = struct.pack("<I", len(self.cells))
+
+    def set_connection_bit(self, target_id, code, id_width, *, clear=False) -> None:
+        node = self._list_chunk(14)
+        record = next((r for r in node.children if r.chunk_id == 0
+                       and r.minis is not None
+                       and _unsigned_id(r.minis, 1) == target_id), None)
+        if record is None:
+            if not clear:
+                self._set_records(node, node.children + [Chunk(0, minis=[
+                    Mini(1, target_id.to_bytes(id_width, "little")),
+                    Mini(2, struct.pack("<I", code))])])
+            return
+        mini = _find(record.minis, 2, 4)
+        old = struct.unpack("<I", mini.payload)[0]
+        value = old & ~code if clear else old | code
+        if value == old:
+            return
+        if value:
+            mini.payload = struct.pack("<I", value)
+        else:
+            self._set_records(node, [r for r in node.children if r is not record])
+
+    def set_centre(self, centre) -> None:
+        _find(self.minis, 5, 12).payload = struct.pack("<3f", *centre)
 
     def _count_update(self, delta: int) -> tuple[Mini, bytes]:
         mini = _find(self.minis, 4, 4)

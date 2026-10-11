@@ -86,6 +86,18 @@ HINT_ZONE_LEGACY_IDS_VERIFIED = True
 # identical, no dangling connection), and shipped Naboo (4-byte ids) with the
 # same edits listed and played in game (TEDEDIT N ZONES).
 ZONE_MEMBERSHIP_WRITES_VERIFIED = True
+# TED-Edit pass30: paint/erase behaviour is decompiled; a hand-written probe
+# survived an editor round trip. Kernel-written changes still need an editor
+# round trip and an in-game load before enabling this gate.
+ZONE_CELL_WRITES_VERIFIED = False
+# TED-Edit pass30: connect/disconnect behaviour is decompiled; a hand-written
+# probe survived an editor round trip. Kernel-written changes still need an
+# editor round trip and an in-game load before enabling this gate.
+ZONE_CONNECTION_WRITES_VERIFIED = False
+# TED-Edit pass30: centre behaviour is decompiled; a hand-written probe survived
+# an editor round trip. Kernel-written changes still need an editor round trip
+# and an in-game load before enabling this gate.
+ZONE_CENTRE_WRITES_VERIFIED = False
 
 
 class TedEditError(Exception):
@@ -214,6 +226,18 @@ class ZONE_MEMBERSHIP_WRITES_VERIFIEDBlocked(TedEditError):
     pass
 
 
+class ZONE_CELL_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class ZONE_CONNECTION_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class ZONE_CENTRE_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
 TeamTablePresent = ObjectCouplingUndecodable  # back-compat alias
 
 
@@ -275,6 +299,7 @@ from .ted_family_edit import (  # noqa: E402
     AddDecal, SetDecal, DeleteDecal, SetTrackProperty, SetTrackWidth,
     SetPointWidth, MovePoint, AddPoint, DeletePoint, AddTrack, DeleteTrack,
     AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken,
+    PaintZoneCells, EraseZoneCells, ConnectZones, DisconnectZones, SetZoneCentre,
     FAMILY_OPS, FamilyBatch, plan_families, verify_batch,
 )
 

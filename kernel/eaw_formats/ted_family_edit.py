@@ -104,6 +104,38 @@ class DeleteZone:
 
 
 @dataclass(frozen=True)
+class PaintZoneCells:
+    zone_id: int
+    cells: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class EraseZoneCells:
+    zone_id: int
+    cells: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class ConnectZones:
+    zone_id: int
+    other_id: int
+    code: int
+
+
+@dataclass(frozen=True)
+class DisconnectZones:
+    zone_id: int
+    other_id: int
+    code: int
+
+
+@dataclass(frozen=True)
+class SetZoneCentre:
+    zone_id: int
+    centre: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
 class SetZoneName:
     zone_id: int
     name: str
@@ -139,7 +171,11 @@ class SetHintToken:
 DECAL_OPS = (AddDecal, SetDecal, DeleteDecal)
 TRACK_OPS = (SetTrackProperty, SetTrackWidth, SetPointWidth, MovePoint,
              AddPoint, DeletePoint, AddTrack, DeleteTrack)
-ZONE_OPS = (AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken)
+ZONE_CELL_OPS = (PaintZoneCells, EraseZoneCells)
+ZONE_CONNECTION_OPS = (ConnectZones, DisconnectZones)
+ZONE_GEOMETRY_OPS = ZONE_CELL_OPS + ZONE_CONNECTION_OPS + (SetZoneCentre,)
+ZONE_OPS = (AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue,
+            SetHintToken) + ZONE_GEOMETRY_OPS
 FAMILY_OPS = DECAL_OPS + TRACK_OPS + ZONE_OPS
 PATHS = {
     "decals": (("c", 1), ("c", 0x101), ("c", 6)),
@@ -167,6 +203,12 @@ def family(op):
 
 
 def _flag(op):
+    if isinstance(op, ZONE_CELL_OPS):
+        return "ZONE_CELL_WRITES_VERIFIED"
+    if isinstance(op, ZONE_CONNECTION_OPS):
+        return "ZONE_CONNECTION_WRITES_VERIFIED"
+    if isinstance(op, SetZoneCentre):
+        return "ZONE_CENTRE_WRITES_VERIFIED"
     if isinstance(op, (AddZone, DeleteZone)):
         return "ZONE_MEMBERSHIP_WRITES_VERIFIED"
     if isinstance(op, AddDecal):
@@ -304,7 +346,8 @@ def _preserved(record, op, *, after=False):
     writes omit only point/width or hint-pair records, checked separately by
     full semantic rosters. Unfamiliar minis/leaves always remain in the freeze.
     """
-    if isinstance(op, (AddDecal, DeleteDecal, AddTrack, DeleteTrack, AddZone, DeleteZone)):
+    if isinstance(op, (AddDecal, DeleteDecal, AddTrack, DeleteTrack, AddZone, DeleteZone)
+                  + ZONE_GEOMETRY_OPS):
         return None
     if isinstance(op, SetDecal):
         owned = {ident for ident, _ in DECAL_FIELDS.get(op.field_name, ())}
@@ -540,6 +583,12 @@ def _conflict(keys, previous):
 
 
 def _keys(op):
+    if isinstance(op, ZONE_CELL_OPS):
+        return ("cells",)
+    if isinstance(op, ZONE_CONNECTION_OPS):
+        return (f"connection.{op.other_id}",)
+    if isinstance(op, SetZoneCentre):
+        return ("centre",)
     if isinstance(op, (AddDecal, AddTrack, AddZone)):
         return ("append",)
     if isinstance(op, (DeleteDecal, DeleteTrack, DeleteZone)):
@@ -565,6 +614,185 @@ def _keys(op):
 
 def _wire_chunk(ident, body, container):
     return struct.pack("<II", ident, len(body) | (0x80000000 if container else 0)) + body
+
+
+def _zone_target(collection, original_records, ident):
+    api = _api()
+    if type(ident) is not int or not 0 <= ident <= 0xffffffffffffffff:
+        raise api.FamilyResolutionError("zone id must be a u64 integer")
+    found = [z for z in original_records if z.zone_id == ident]
+    if len(found) != 1:
+        error = api.DuplicateTarget if found else api.FamilyResolutionError
+        raise error(f"zone id {ident!r} does not resolve uniquely")
+    target = found[0]
+    if not any(c is target.chunk for c in collection.chunks):
+        raise api.ConflictingOps("zone target was deleted in this transaction")
+    _validate_zone(target)
+    if target.zone_id_width == 4 and not api.HINT_ZONE_LEGACY_IDS_VERIFIED:
+        raise api.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked(
+            "zone operation requires HINT_ZONE_LEGACY_IDS_VERIFIED=True")
+    return target
+
+
+def _zone_list(zone, ident):
+    """Validate decoded records without discarding unfamiliar chunks/minis."""
+    api = _api()
+    found = [c for c in zone.children if c.chunk_id == ident]
+    if len(found) != 1:
+        raise api.CodecMismatch(f"zone requires one chunk {ident} list")
+    node = found[0]
+    if not node.container_flag and (node.payload or node.minis):
+        raise api.CodecMismatch(f"zone chunk {ident} has an opaque nonempty list")
+    identities = []
+    for record in node.children:
+        if record.chunk_id != 0:
+            continue
+        if record.container_flag or record.minis is None:
+            raise api.CodecMismatch(f"invalid zone chunk {ident} record")
+        target = _unique_minis(record.minis, 1, 4 if ident == 7 else None)
+        _unique_minis(record.minis, 2, 1 if ident == 7 else 4)
+        if ident == 14 and len(target.payload) not in (4, 8):
+            raise api.CodecMismatch("connection id must be 4 or 8 bytes")
+        identities.append(struct.unpack("<2H", target.payload) if ident == 7
+                          else int.from_bytes(target.payload, "little"))
+    if len(set(identities)) != len(identities):
+        raise api.DuplicateTarget(f"duplicate zone chunk {ident} record identity")
+    if ident == 7:
+        _unique_minis(zone.minis, 3, 4)
+        if zone.cell_count != len(identities):
+            raise api.CodecMismatch("zone cell count does not match cell records")
+    return node
+
+
+def _zone_replacement_bytes(zone, *, child=None, child_raw=None, mini=None, mini_raw=None):
+    children = []
+    for node in zone.children:
+        if node is child:
+            children.append(child_raw)
+        elif node.chunk_id == 0 and mini is not None:
+            body = b"".join(mini_raw if m is mini else m.to_bytes() for m in node.minis)
+            children.append(_wire_chunk(0, body, False))
+        else:
+            children.append(node.to_bytes())
+    return _wire_chunk(0, b"".join(children), True)
+
+
+def _mutate_zone_geometry(ted, collection, original_records, op, seen):
+    """Independent before-image byte and semantic goals for pass30 gestures."""
+    api = _api()
+    target = _zone_target(collection, original_records, op.zone_id)
+    targets = [target]
+    if isinstance(op, ZONE_CONNECTION_OPS):
+        if op.zone_id == op.other_id:
+            raise ValueError("a zone cannot connect to itself")
+        if type(op.code) is not int or op.code not in zones.CONNECTION_BITS:
+            raise ValueError("connection code must be exactly one editor registry bit")
+        targets.append(_zone_target(collection, original_records, op.other_id))
+    addresses = [(z.chunk, (f"connection.{targets[1 - i].zone_id}",)
+                  if isinstance(op, ZONE_CONNECTION_OPS) else _keys(op))
+                 for i, z in enumerate(targets)]
+    if any(c is old and _conflict(keys, old_keys)
+           for c, keys in addresses for old, old_keys in seen):
+        raise api.ConflictingOps("zone operations address overlapping record fields")
+    expected = {id(c): c.to_bytes() for c in collection.chunks}
+    goals = []
+    if isinstance(op, ZONE_CELL_OPS):
+        if not isinstance(op.cells, tuple) or any(
+                not isinstance(cell, tuple) or len(cell) != 2
+                or any(type(v) is not int or not 0 <= v <= 65535 for v in cell)
+                for cell in op.cells):
+            raise ValueError("cells require a tuple of integer (x, y) u16 pairs")
+        if len(set(op.cells)) != len(op.cells):
+            raise ValueError("duplicate cells in request")
+        node = _zone_list(target, 7)
+        before_cells = target.cells
+        if isinstance(op, PaintZoneCells):
+            from .ted_terrain import read_height_grid, TerrainRefusal
+            try:
+                grid = read_height_grid(ted)
+            except TerrainRefusal as exc:
+                raise api.CodecMismatch(f"cannot read zone cell grid: {exc}") from exc
+            if any(x >= grid.width or y >= grid.height for x, y in op.cells):
+                raise ValueError("zone cell is outside the map height grid")
+            occupied = set()
+            for zone in collection.zones:
+                _zone_list(zone, 7)
+                occupied.update((x, y) for x, y, _ in zone.cells)
+            added = tuple(cell for cell in op.cells if cell not in occupied)
+            cells = before_cells + [(x, y, 1) for x, y in added]
+            records = [r.to_bytes() for r in node.children] + [
+                _wire_chunk(0, struct.pack("<BBHHBBB", 1, 4, x, y, 2, 1, 1), False)
+                for x, y in added]
+            changed = bool(added)
+        else:
+            removed = set(op.cells)
+            cells = [c for c in before_cells if c[:2] not in removed]
+            records = [r.to_bytes() for r in node.children if not (
+                r.chunk_id == 0 and zones._number(r.minis, 1, "2H") in removed)]
+            changed = len(cells) != len(before_cells)
+        if changed:
+            expected[id(target.chunk)] = _zone_replacement_bytes(
+                target, child=node, child_raw=_wire_chunk(7, b"".join(records), bool(records)),
+                mini=_unique_minis(target.minis, 3, 4),
+                mini_raw=struct.pack("<BBI", 3, 4, len(cells)))
+        goals.extend((target.chunk, k, v) for k, v in (("cells", cells), ("cell_count", len(cells))))
+        if isinstance(op, PaintZoneCells):
+            target.paint_cells(added)
+        else:
+            target.erase_cells(op.cells)
+    elif isinstance(op, ZONE_CONNECTION_OPS):
+        widths = {z.zone_id_width for z in collection.zones}
+        if len(widths) != 1 or next(iter(widths)) not in (4, 8):
+            raise api.CodecMismatch("connection writes require a uniform map zone id width")
+        width = next(iter(widths))
+        clear = isinstance(op, DisconnectZones)
+        for zone, other in ((targets[0], targets[1]), (targets[1], targets[0])):
+            node = _zone_list(zone, 14)
+            connections = []
+            records = []
+            found = False
+            changed = False
+            for record in node.children:
+                if record.chunk_id != 0 or zones._unsigned_id(record.minis, 1) != other.zone_id:
+                    records.append(record.to_bytes())
+                    continue
+                found = True
+                old = zones._number(record.minis, 2, "I")
+                value = old & ~op.code if clear else old | op.code
+                changed = value != old
+                if value == old:
+                    records.append(record.to_bytes())
+                elif value:
+                    records.append(_wire_chunk(0, b"".join(
+                        struct.pack("<BBI", 2, 4, value) if m.mini_id == 2 else m.to_bytes()
+                        for m in record.minis), False))
+            for connection in zone.connections:
+                value = ((connection.code & ~op.code if clear else connection.code | op.code)
+                         if connection.target_id == other.zone_id else connection.code)
+                if connection.target_id != other.zone_id or value or value == connection.code:
+                    connections.append(zones.Connection(connection.target_id, value))
+            if not found and not clear:
+                changed = True
+                records.append(_wire_chunk(0, bytes((1, width))
+                    + other.zone_id.to_bytes(width, "little") + struct.pack("<BBI", 2, 4, op.code), False))
+                connections.append(zones.Connection(other.zone_id, op.code))
+            if changed:
+                expected[id(zone.chunk)] = _zone_replacement_bytes(
+                    zone, child=node, child_raw=_wire_chunk(14, b"".join(records), bool(records)))
+            goals.append((zone.chunk, "connections", connections))
+            zone.set_connection_bit(other.zone_id, op.code, width, clear=clear)
+    else:
+        if len(op.centre) != 3:
+            raise ValueError("centre requires 3 components")
+        centre = tuple(_float(v) for v in op.centre)
+        mini = _unique_minis(target.minis, 5, 12)
+        expected[id(target.chunk)] = _zone_replacement_bytes(
+            target, mini=mini, mini_raw=bytes((5, 12)) + struct.pack("<3f", *centre))
+        goals.append((target.chunk, "centre", centre))
+        target.set_centre(centre)
+    if any(c.to_bytes() != expected[id(c)] for c in collection.chunks):
+        raise api.UnexpectedBytes("zone codec violated independent before-image byte goals")
+    return target, _keys(op), goals, addresses
 
 
 def _deleted_zone_bytes(zone, deleted_id, index):
@@ -711,6 +939,7 @@ def plan_families(ted, ops, kind):
             # mutation ever escapes a refused plan.
             prior = collection.to_bytes()
             membership_goals = []
+            addresses = []
             try:
                 if isinstance(op, (SetDecal, DeleteDecal)):
                     record = original_records[_index(op.decal_index, len(original_records))]
@@ -731,6 +960,12 @@ def plan_families(ted, ops, kind):
                     # byte goals, including all unknown chunks and minis.
                     touched.update(id(c) for c in collection.chunks
                                    if c.to_bytes() != membership_before.get(id(c)))
+                    preserved = None
+                    checks = []
+                elif isinstance(op, ZONE_GEOMETRY_OPS):
+                    record, keys, membership_goals, addresses = _mutate_zone_geometry(
+                        ted, collection, original_records, op, seen)
+                    touched.update(id(c) for c, _ in addresses)
                     preserved = None
                     checks = []
                 elif not isinstance(op, (AddDecal, AddTrack)):
@@ -764,7 +999,7 @@ def plan_families(ted, ops, kind):
                     preserved = _preserved(target, op)
                 else:
                     preserved = None
-                if not isinstance(op, (AddZone, DeleteZone)):
+                if not isinstance(op, (AddZone, DeleteZone) + ZONE_GEOMETRY_OPS):
                     record, keys, checks = _mutate(collection, original_records, op, name)
                 if preserved != _preserved(record, op, after=True):
                     raise api.UnexpectedBytes("codec changed unowned target-record content")
@@ -776,7 +1011,9 @@ def plan_families(ted, ops, kind):
             if not getattr(api, flag):
                 raise getattr(api, flag + "Blocked")(f"{type(op).__name__} requires {flag}=True")
             identity = record if name == "decals" else record.chunk
-            if keys != ("append",):
+            if addresses:
+                seen.extend(addresses)
+            elif keys != ("append",):
                 seen.append((identity, keys))
             touched.add(id(identity))
             for key, expected in checks:

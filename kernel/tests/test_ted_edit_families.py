@@ -943,3 +943,269 @@ def test_zone_membership_semantic_readback_is_independent(op, enabled, monkeypat
     monkeypatch.setattr(ted_hint_zones.Zone, "list_index", property(lambda self: 999))
     with pytest.raises(edit.PostconditionFailed, match="list_index"):
         edit.verify_readback(before, after, plans, script)
+
+
+PASS30_OPS = [edit.PaintZoneCells(7, ((3, 2), (4, 1))),
+              edit.EraseZoneCells(7, ((1, 2),)),
+              edit.ConnectZones(7, 8, 2), edit.DisconnectZones(7, 8, 32),
+              edit.SetZoneCentre(7, (.1, -20, 9))]
+
+
+def pass30_image(width=8, *, a_cells=((1, 2, 255),), b_cells=((2, 2, 0),),
+                 a_edges=((8, 32), (9, 128)), b_edges=((9, 64),)):
+    collection = ted_hint_zones.HintZones()
+    for ident, cells, edges in ((7, a_cells, a_edges), (8, b_cells, b_edges), (9, (), ())):
+        z = collection.append_zone((1, 2, 3), f"Zone {ident}", (1, 0, 0, 1), ident, width)
+        z.minis.append(ted_hint_zones.Mini(0xf1, b"keep\xff"))
+        z.paint_cells(tuple((x, y) for x, y, _ in cells))
+        for record, (_, _, flag) in zip(z._list_chunk(7).children, cells):
+            record.minis[1].payload = bytes((flag,))
+            record.minis.append(ted_hint_zones.Mini(0xf2, b"cell opaque"))
+        for other, code in edges:
+            z.set_connection_bit(other, code, width)
+        for record in z._list_chunk(14).children:
+            record.minis.append(ted_hint_zones.Mini(0xf3, b"edge opaque"))
+        z.children.insert(2, ted_hint_zones.Chunk(0xabc, payload=b"zone opaque"))
+    collection.chunks.insert(1, ted_hint_zones.Chunk(0xdef, payload=b"family opaque"))
+    terrain = chunk(0, mini(0, struct.pack("<I", 6)) + mini(1, struct.pack("<I", 4)))
+    terrain += chunk(5, b"\0" * (6 * 4 * 4))
+    return (chunk(1, chunk(0x101, terrain) + chunk(0x10B, collection.to_bytes(), container_bit=True),
+                  container_bit=True) + chunk(0x13, b"preview\xff", container_bit=True) + b"tail")
+
+
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("op", PASS30_OPS, ids=lambda op: type(op).__name__)
+def test_pass30_success_identity_semantics_and_unknowns(width, op, enabled):
+    before = pass30_image(width)
+    with pytest.raises(FrozenInstanceError):
+        op.zone_id = 9
+    after = membership_apply(before, [op])
+    old = read(before, "zones")
+    new = read(after, "zones")
+    a, b, c = new.zones
+    assert a.zone_id_width == b.zone_id_width == width
+    assert c.to_bytes() == old.zones[2].to_bytes()
+    assert new.chunks[1].to_bytes() == old.chunks[1].to_bytes()
+    for prior, actual in zip(old.zones, new.zones):
+        owned = {3} if isinstance(op, families.ZONE_CELL_OPS) and actual.zone_id == 7 else (
+            {5} if isinstance(op, edit.SetZoneCentre) and actual.zone_id == 7 else set())
+        assert [(m.mini_id, m.payload) for m in actual.minis if m.mini_id not in owned] == [
+            (m.mini_id, m.payload) for m in prior.minis if m.mini_id not in owned]
+        assert [ch.to_bytes() for ch in actual.children if ch.chunk_id not in (0, 7, 14)] == [
+            ch.to_bytes() for ch in prior.children if ch.chunk_id not in (0, 7, 14)]
+        if not isinstance(op, families.ZONE_CELL_OPS):
+            assert actual._list_chunk(7).to_bytes() == prior._list_chunk(7).to_bytes()
+        if not isinstance(op, families.ZONE_CONNECTION_OPS):
+            assert actual._list_chunk(14).to_bytes() == prior._list_chunk(14).to_bytes()
+    if isinstance(op, edit.PaintZoneCells):
+        assert a.cells == [(1, 2, 255), (3, 2, 1), (4, 1, 1)] and a.cell_count == 3
+    elif isinstance(op, edit.EraseZoneCells):
+        assert a.cells == [] and a.cell_count == 0
+        assert a._list_chunk(7).to_bytes() == chunk(7, b"")
+    elif isinstance(op, edit.ConnectZones):
+        assert a.connections == [ted_hint_zones.Connection(8, 34), ted_hint_zones.Connection(9, 128)]
+        assert b.connections == [ted_hint_zones.Connection(9, 64), ted_hint_zones.Connection(7, 2)]
+        assert len(b._list_chunk(14).children[-1].minis[0].payload) == width
+    elif isinstance(op, edit.DisconnectZones):
+        assert a.connections == [ted_hint_zones.Connection(9, 128)]
+        assert b.to_bytes() == old.zones[1].to_bytes()
+    else:
+        assert a.centre == (families._float(.1), -20, 9)
+
+
+def test_pass30_paint_skips_all_owners_in_request_order(enabled):
+    before = pass30_image()
+    after = membership_apply(before, [edit.PaintZoneCells(7, ((2, 2), (5, 3), (1, 2), (0, 0)))])
+    actual = read(after, "zones")
+    assert actual.zones[0].cells == [(1, 2, 255), (5, 3, 1), (0, 0, 1)]
+    assert actual.zones[1].to_bytes() == read(before, "zones").zones[1].to_bytes()
+    assert actual.zones[0].centre == (1, 2, 3)
+
+
+@pytest.mark.parametrize("op", [edit.PaintZoneCells(7, ((1, 2), (2, 2))),
+                               edit.PaintZoneCells(7, ()), edit.EraseZoneCells(7, ((5, 3),)),
+                               edit.EraseZoneCells(7, ()), edit.ConnectZones(7, 8, 32),
+                               edit.DisconnectZones(7, 8, 2), edit.SetZoneCentre(7, (1, 2, 3))])
+def test_pass30_satisfied_noops_are_byte_exact(op, enabled):
+    before = pass30_image(b_edges=((7, 32), (9, 64)))
+    plans, satisfied = edit.plan_ops(before, [op], "land")
+    assert not plans and satisfied == [op]
+    after, results = edit.apply_edits(before, [op], "land")
+    assert after == before and results[0].status == "applied(already-satisfied)"
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_pass30_empty_lists_both_directions(width, enabled):
+    before = pass30_image(width, a_cells=(), a_edges=(), b_edges=())
+    painted = membership_apply(before, [edit.PaintZoneCells(7, ((5, 3),))])
+    z = read(painted, "zones").zones[0]
+    assert z._list_chunk(7).container_flag
+    assert z._list_chunk(7).children[0].to_bytes() == chunk(
+        0, mini(1, struct.pack("<2H", 5, 3)) + mini(2, b"\x01"))
+    assert membership_apply(painted, [edit.EraseZoneCells(7, ((5, 3),))]) == before
+    connected = membership_apply(before, [edit.ConnectZones(7, 8, 256)])
+    assert all(z._list_chunk(14).container_flag for z in read(connected, "zones").zones[:2])
+    assert membership_apply(connected, [edit.DisconnectZones(7, 8, 256)]) == before
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_pass30_one_sided_other_bits_preserved(clear, enabled):
+    before = pass30_image(a_edges=((8, 34),), b_edges=((7, 64),))
+    op = edit.DisconnectZones(7, 8, 2) if clear else edit.ConnectZones(7, 8, 2)
+    after = membership_apply(before, [op])
+    a, b = read(after, "zones").zones[:2]
+    assert a.connections == [ted_hint_zones.Connection(8, 32 if clear else 34)]
+    assert b.connections == [ted_hint_zones.Connection(7, 64 if clear else 66)]
+    assert b._list_chunk(14).children[0].minis[-1].payload == b"edge opaque"
+
+
+@pytest.mark.parametrize("code", [1, 2, 4, 8, 16, 32, 64, 128, 256])
+def test_pass30_all_registry_bits(code, enabled):
+    before = pass30_image(a_edges=(), b_edges=())
+    connected = membership_apply(before, [edit.ConnectZones(7, 8, code)])
+    assert membership_apply(connected, [edit.DisconnectZones(7, 8, code)]) == before
+
+
+@pytest.mark.parametrize("op", [
+    edit.PaintZoneCells(7, ((6, 0),)), edit.PaintZoneCells(7, ((0, 4),)),
+    edit.PaintZoneCells(7, ((-1, 0),)), edit.PaintZoneCells(7, ((1, 2), (1, 2))),
+    edit.PaintZoneCells(7, ((True, 0),)), edit.PaintZoneCells(7, ((1.0, 0),)),
+    edit.EraseZoneCells(7, ((1, 2), (1, 2))),
+    edit.ConnectZones(7, 7, 1), edit.DisconnectZones(7, 7, 1),
+    *[cls(7, 8, code) for cls in (edit.ConnectZones, edit.DisconnectZones)
+      for code in (0, 3, 512, -1, True, 2.0)],
+    *[edit.SetZoneCentre(7, centre) for centre in ((1, 2), (1, 2, math.nan),
+                                                (1, math.inf, 3), (-math.inf, 2, 3))],
+])
+def test_pass30_constraints(op, enabled):
+    with pytest.raises(edit.ConstraintViolation):
+        edit.apply_edits(pass30_image(), [op], "land")
+
+
+@pytest.mark.parametrize("op", PASS30_OPS)
+@pytest.mark.parametrize("width", [4, 8])
+def test_pass30_flag_false_atomic(op, width, enabled, monkeypatch, tmp_path):
+    before = pass30_image(width)
+    flag = families._flag(op)
+    monkeypatch.setattr(edit, flag, False)
+    path = tmp_path / "probe.ted"
+    path.write_bytes(before)
+    ops = [edit.SetZoneName(7, "Earlier"), op]
+    with pytest.raises(getattr(edit, flag + "Blocked")):
+        edit.apply_edits(before, ops, "land")
+    with pytest.raises(getattr(edit, flag + "Blocked")):
+        edit.apply_file(path, ops, kind="land", backup=True)
+    assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("op", PASS30_OPS)
+def test_pass30_legacy_gate(op, enabled, monkeypatch):
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    with pytest.raises(edit.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked):
+        edit.apply_edits(pass30_image(4), [op], "land")
+    edit.apply_edits(pass30_image(8), [op], "land")
+
+
+@pytest.mark.parametrize("op", [edit.ConnectZones(7, 8, 2), edit.DisconnectZones(7, 8, 32)])
+def test_pass30_secondary_legacy_gate(op, enabled, monkeypatch):
+    before = pass30_image()
+    collection = read(before, "zones")
+    collection.zones[1].minis[0].payload = struct.pack("<I", 8)
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    with pytest.raises(edit.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked):
+        edit.apply_edits(image(z=collection.to_bytes()), [op], "land")
+
+
+@pytest.mark.parametrize("op", PASS30_OPS)
+def test_pass30_resolution_and_land_only(op, enabled):
+    for kind in ("space", "Unknown"):
+        with pytest.raises(edit.FieldInapplicable):
+            edit.apply_edits(pass30_image(), [op], kind)
+    with pytest.raises(edit.FamilyResolutionError):
+        edit.apply_edits(pass30_image(), [replace(op, zone_id=99)], "land")
+    if isinstance(op, families.ZONE_CONNECTION_OPS):
+        with pytest.raises(edit.FamilyResolutionError):
+            edit.apply_edits(pass30_image(), [replace(op, other_id=99)], "land")
+
+
+@pytest.mark.parametrize("ops", [
+    [PASS30_OPS[0], PASS30_OPS[1]], [PASS30_OPS[2], PASS30_OPS[3]],
+    [PASS30_OPS[2], edit.ConnectZones(8, 7, 64)],
+    [PASS30_OPS[2], edit.DeleteZone(8)], [edit.DeleteZone(8), PASS30_OPS[2]],
+    [PASS30_OPS[4], PASS30_OPS[4]],
+])
+def test_pass30_conflicts(ops, enabled):
+    with pytest.raises(edit.ConflictingOps):
+        edit.apply_edits(pass30_image(), ops, "land")
+
+
+def test_pass30_disjoint_batch(enabled):
+    after = membership_apply(pass30_image(), [edit.SetZoneName(7, "Changed"),
+        PASS30_OPS[0], PASS30_OPS[2], PASS30_OPS[4], edit.ConnectZones(8, 9, 128)])
+    a, b, c = read(after, "zones").zones
+    assert a.name == "Changed" and a.cell_count == 3
+    assert b.connections == [ted_hint_zones.Connection(9, 192), ted_hint_zones.Connection(7, 2)]
+    assert c.connections == [ted_hint_zones.Connection(8, 128)]
+
+
+@pytest.mark.parametrize("method,op", list(zip(
+    ("paint_cells", "erase_cells", "set_connection_bit", "set_connection_bit", "set_centre"), PASS30_OPS)))
+def test_pass30_independent_byte_goals_reject_codec_faults(method, op, enabled, monkeypatch):
+    before = pass30_image()
+    original = getattr(ted_hint_zones.Zone, method)
+    def corrupt(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.minis[-1].payload = b"corrupt"
+    monkeypatch.setattr(ted_hint_zones.Zone, method, corrupt)
+    with pytest.raises(edit.UnexpectedBytes):
+        edit.apply_edits(before, [op], "land")
+
+
+@pytest.mark.parametrize("op,key", [(PASS30_OPS[0], "cells"), (PASS30_OPS[1], "cell_count"),
+                                    (PASS30_OPS[2], "connections"), (PASS30_OPS[3], "connections"),
+                                    (PASS30_OPS[4], "centre")])
+def test_pass30_semantic_readback_is_independent(op, key, enabled, monkeypatch):
+    before = pass30_image()
+    plans, _ = edit.plan_ops(before, [op], "land")
+    script = edit.derive_script(before, plans)
+    after, _ = edit.apply_edits(before, [op], "land")
+    monkeypatch.setattr(ted_hint_zones.Zone, key, property(lambda self: None))
+    with pytest.raises(edit.PostconditionFailed):
+        edit.verify_readback(before, after, plans, script)
+
+
+def test_pass30_new_gates_default_false():
+    assert edit.ZONE_CELL_WRITES_VERIFIED is False
+    assert edit.ZONE_CONNECTION_WRITES_VERIFIED is False
+    assert edit.ZONE_CENTRE_WRITES_VERIFIED is False
+
+
+def test_pass30_shared_input_and_erase_absent_cells(enabled):
+    before = pass30_image(b_cells=((1, 2, 1), (2, 2, 0)))
+    after = membership_apply(before, [edit.EraseZoneCells(7, ((1, 2), (2, 2), (5, 3)))])
+    old, new = read(before, "zones"), read(after, "zones")
+    assert new.zones[0].cells == []
+    assert new.zones[0].centre == old.zones[0].centre
+    assert new.zones[1].to_bytes() == old.zones[1].to_bytes()
+
+
+@pytest.mark.parametrize("op,ident", [(PASS30_OPS[0], 7), (PASS30_OPS[1], 7),
+                                     (PASS30_OPS[2], 14), (PASS30_OPS[3], 14)])
+@pytest.mark.parametrize("fault", ["duplicate_list", "duplicate_record", "invalid_mini"])
+def test_pass30_list_shape_refusals(op, ident, fault, enabled):
+    collection = read(pass30_image(), "zones")
+    z = collection.zones[0]
+    node = z._list_chunk(ident)
+    if fault == "duplicate_list":
+        z.children.append(ted_hint_zones.Chunk(ident))
+    elif fault == "duplicate_record":
+        node.children.append(node.children[0])
+    else:
+        node.children[0].minis[0].payload = b"invalid width"
+    with pytest.raises((edit.CodecMismatch, edit.DuplicateTarget)):
+        edit.apply_edits(image(z=collection.to_bytes()), [op], "land")
+
+
+def test_pass30_paint_requires_readable_height_grid(enabled):
+    with pytest.raises(edit.CodecMismatch, match="zone cell grid"):
+        edit.apply_edits(image(z=read(pass30_image(), "zones").to_bytes()), [PASS30_OPS[0]], "land")

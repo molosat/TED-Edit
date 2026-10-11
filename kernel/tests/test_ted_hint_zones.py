@@ -333,3 +333,38 @@ def test_reordering_preserves_raw_values_and_unknown_mini_slots():
     assert dict((target.minis[t].payload, target.minis[v].payload)
                 for t, v in target._hint_pairs()) == {b"Ambush\0": struct.pack("<f", -0.0), b"Base\0": value}
     assert target.hint_count == 2
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_pass30_codec_cells_connections_centre_exact_bytes(width):
+    from eaw_formats.ted_hint_zones import HintZones, Mini
+    collection = HintZones()
+    z = collection.append_zone((1, 2, 3), "A", (1, 0, 0, 1), 7, width)
+    z.minis.append(Mini(0xf0, b"raw"))
+    before = collection.to_bytes()
+    z.paint_cells(((5, 3), (1, 2)))
+    expected = chunk(7, chunk(0, mini(1, struct.pack("<2H", 5, 3)) + mini(2, b"\x01"))
+                     + chunk(0, mini(1, struct.pack("<2H", 1, 2)) + mini(2, b"\x01")), True)
+    assert z._list_chunk(7).to_bytes() == expected
+    assert z.cell_count == 2 and z.centre == (1, 2, 3)
+    populated = collection.to_bytes()
+    z.erase_cells(((0, 0),))
+    assert collection.to_bytes() == populated
+    z.erase_cells(((5, 3), (1, 2)))
+    assert collection.to_bytes() == before
+    z.set_connection_bit(8, 2, width)
+    z.set_connection_bit(8, 64, width)
+    assert z._list_chunk(14).to_bytes() == chunk(14, chunk(
+        0, mini(1, (8).to_bytes(width, "little")) + mini(2, struct.pack("<I", 66))), True)
+    connected = collection.to_bytes()
+    z.set_connection_bit(8, 2, width)
+    z.set_connection_bit(8, 32, width, clear=True)
+    assert collection.to_bytes() == connected
+    z.set_connection_bit(8, 2, width, clear=True)
+    assert z.connections == [Connection(8, 64)]
+    z.set_connection_bit(8, 64, width, clear=True)
+    assert collection.to_bytes() == before
+    z.set_centre((10, -20, 30))
+    assert collection.to_bytes() == before.replace(
+        mini(5, struct.pack("<3f", 1, 2, 3)), mini(5, struct.pack("<3f", 10, -20, 30)))
+    assert parse(collection.to_bytes()).to_bytes() == collection.to_bytes()
