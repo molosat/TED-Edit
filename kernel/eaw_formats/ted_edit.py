@@ -40,6 +40,37 @@ from .ted_views import MapView, _resolve_single
 OBJECT_WRITES_VERIFIED = True
 OBJECT_DELETE_VERIFIED = True
 
+# TED-Edit pass12 section 2 + the recorded test results "Terrain decal codec":
+# new_decal/write_decals reproduced both placements, whole-file byte-identical.
+DECAL_ADD_VERIFIED = True
+# TED-Edit pass14 section 5: drag changes only mini 03; authored before/after
+# vectors replay through SetDecal in test_ted_edit_families.py.
+DECAL_POSITION_WRITES_VERIFIED = True
+# TED-Edit pass13 section 2: deleting the fresh record restores the loaded
+# two-record chunk byte-identically; pass14 sections 3/4 corroborate removal.
+DECAL_DELETE_VERIFIED = True
+# Pane-field setters still need an editor round trip of a kernel-written
+# angle/scale/intensity/render-mode/picker change and an in-game load.
+DECAL_WRITES_VERIFIED = False
+# the recorded test results track grammar / pass24: decompiled setters, no editor replay.
+# pass23 game-loads widened/translated tracks but does not establish editor
+# round-trip survival. Need editor round trip of each kernel-written group
+# (properties, widths, point movement/topology, membership) and in-game load.
+TRACK_WRITES_VERIFIED = False
+# TED-Edit pass22 section 6b: two adds and two value writes replayed all
+# four editor saves byte-identically. Applies only to AddHint/SetHintValue.
+HINT_ZONE_WRITES_VERIFIED = True
+# band6-7 observes a name write, but not a kernel-written editor round trip.
+# Need that round trip and an in-game load of the renamed zone.
+HINT_ZONE_NAME_WRITES_VERIFIED = False
+# No recorded Delete Hint replay. Need an editor round trip of kernel-written
+# hint removal and an in-game load.
+HINT_ZONE_REMOVE_VERIFIED = False
+# pass28 section 3 is DECOMPILED; pass22 section 5 repeated existing tokens,
+# so it does not prove replacement. Need an editor round trip of a changed
+# kernel-written token (including order/weight) and an in-game load.
+HINT_ZONE_TOKEN_WRITES_VERIFIED = False
+
 
 class TedEditError(Exception):
     """Base class for stable, machine-readable EDIT refusals."""
@@ -114,6 +145,47 @@ class ObjectResolutionError(TedEditError):
     pass
 
 
+class FamilyResolutionError(TedEditError):
+    pass
+
+
+# Like ObjectWriteBlocked, but reason names the exact evidence flag.
+class DECAL_ADD_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class DECAL_POSITION_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class DECAL_DELETE_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class DECAL_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class TRACK_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class HINT_ZONE_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class HINT_ZONE_NAME_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class HINT_ZONE_REMOVE_VERIFIEDBlocked(TedEditError):
+    pass
+
+
+class HINT_ZONE_TOKEN_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
 TeamTablePresent = ObjectCouplingUndecodable  # back-compat alias
 
 
@@ -170,6 +242,15 @@ class RotateObject:
     by: tuple | None = None
 
 
+# Public operation types are available from the same module as object edits.
+from .ted_family_edit import (  # noqa: E402
+    AddDecal, SetDecal, DeleteDecal, SetTrackProperty, SetTrackWidth,
+    SetPointWidth, MovePoint, AddPoint, DeletePoint, AddTrack, DeleteTrack,
+    SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken,
+    FAMILY_OPS, FamilyBatch, plan_families, verify_batch,
+)
+
+
 _OBJECT_XFORM = {
     "MoveObject": ("object.position", 0x04),
     "RotateObject": ("object.rotation", 0x05),
@@ -221,7 +302,7 @@ class PlannedWrite:
 class PlannedOp:
     """A validated op plus its primary resolution and all payload writes."""
 
-    op: SetField | DeleteObject
+    op: SetField | DeleteObject | FamilyBatch
     resolved: ResolvedWrite
     writes: tuple[PlannedWrite, ...]
 
@@ -683,6 +764,9 @@ def _concomitant_writes(view, row, op, primary):
 
 def _owned_span(ted, planned_write):
     occurrence = planned_write.resolved.occurrence
+    if "raw_leaf" in occurrence:
+        node, _, _ = _locate_occurrence(ted, occurrence["path"])
+        return node.src_span.offset + 4, node.src_span.offset + node.src_span.length
     if "raw_offset" in occurrence:
         node, _, _ = _locate_occurrence(ted, occurrence["path"])
         if not isinstance(node, ChunkNode) or not isinstance(node.body, RawBody):
@@ -729,7 +813,7 @@ def _normalize_object_op(before, op, kind):
     return SetField(field_name, target, final)
 
 
-def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[SetField]]:
+def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[object]]:
     """Validate operations, reject conflicts, and split remaining/satisfied.
 
     Satisfaction is deliberately byte-based: every payload owned by a
@@ -739,8 +823,15 @@ def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[SetFi
     ted = parse(before)
     view = MapView(ted, kind=kind)
     planned = []
+    family_ops = [op for op in ops if isinstance(op, FAMILY_OPS)]
+    family_plans, family_satisfied = plan_families(parse(before), family_ops, kind)
+    planned.extend(family_plans)
 
     for op in ops:
+        if isinstance(op, FAMILY_OPS):
+            continue
+        if not isinstance(op, (SetField, DeleteObject)):
+            raise ConstraintViolation(f"unsupported edit operation: {op!r}")
         if isinstance(op, DeleteObject):
             from . import ted_objects
             _resolve_object_edit(ted_objects.resolve_objectid, ted, op.objectid)
@@ -847,7 +938,7 @@ def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[SetFi
                 f"byte spans; apply them in separate edits")
 
     remaining = []
-    satisfied = []
+    satisfied = list(family_satisfied)
     for item in planned:
         if (isinstance(item.op, SetField)
                 and all(write.resolved.occurrence["payload"] == write.new_payload
@@ -900,6 +991,11 @@ def _derive_script_and_after(
         for write in planned.writes:
             node, ancestors, _ = _locate_occurrence(
                 ted, write.resolved.occurrence["path"])
+            if "raw_leaf" in write.resolved.occurrence:
+                if not isinstance(node, ChunkNode) or not isinstance(node.body, RawBody):
+                    raise ScriptConflict("family payload does not resolve to a raw chunk")
+                payload_targets.append((write, node, ancestors))
+                continue
             if "raw_offset" in write.resolved.occurrence:
                 if (not isinstance(node, ChunkNode)
                         or not isinstance(node.body, RawBody)):
@@ -937,6 +1033,15 @@ def _derive_script_and_after(
 
         for write, node, ancestors in item[1]:
             occurrence = write.resolved.occurrence
+            if "raw_leaf" in occurrence:
+                node.body = RawBody(write.new_payload)
+                node.raw_size_word = occurrence["size_flag"] | len(write.new_payload)
+                script.append(Replace(node.src_span.offset + 4,
+                                      node.src_span.offset + node.src_span.length,
+                                      struct.pack("<I", node.raw_size_word) + write.new_payload))
+                for ancestor in ancestors:
+                    affected_ancestors[id(ancestor)] = ancestor
+                continue
             if "raw_offset" in occurrence:
                 off = occurrence["raw_offset"]
                 ln = occurrence["raw_length"]
@@ -1060,9 +1165,17 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
         for planned in remaining_ops:
             if isinstance(planned.op, DeleteObject):
                 continue
+            if isinstance(planned.op, FamilyBatch):
+                verify_batch(after_ted, planned)
             for write in planned.writes:
                 occurrence = write.resolved.occurrence
                 node, _, _ = _locate_occurrence(after_ted, occurrence["path"])
+                if "raw_leaf" in occurrence:
+                    if (not isinstance(node.body, RawBody)
+                            or node.body.payload != write.new_payload
+                            or node.raw_size_word != (len(write.new_payload) | occurrence["size_flag"])):
+                        raise PostconditionFailed("family payload/size readback differs")
+                    continue
                 if "raw_offset" in occurrence:
                     if (not isinstance(node, ChunkNode)
                             or not isinstance(node.body, RawBody)):
@@ -1133,6 +1246,12 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
 
 
 def _op_result(op, status) -> OpResult:
+    if isinstance(op, FAMILY_OPS):
+        from .ted_family_edit import family
+        target = (getattr(op, "decal_index", None) if family(op) == "decals"
+                  else getattr(op, "track_index", None) if family(op) == "tracks"
+                  else op.zone_id)
+        return OpResult(type(op).__name__, status, target=target)
     if isinstance(op, SetField):
         return OpResult(
             field_name=op.field_name,
@@ -1157,6 +1276,12 @@ def apply_edits(
     script, after = _derive_script_and_after(before, remaining)
     verify_identity(before, after, script)
     verify_readback(before, after, remaining, script)
+    if any(isinstance(op, FAMILY_OPS) for op in requested_ops):
+        from .ted_populate import kernel_gate, PopulateRefusal
+        try:
+            kernel_gate(before, after)
+        except PopulateRefusal as exc:
+            raise PostconditionFailed(f"family structural kernel gate: {exc}") from exc
 
     satisfied_ids = {id(op) for op in satisfied}
     results = [

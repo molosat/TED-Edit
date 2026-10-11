@@ -267,6 +267,67 @@ class Track:
     def to_bytes(self) -> bytes:
         return self.chunk.to_bytes()
 
+    def _point_records(self):
+        """Validate the coupled point/width/count shape before topology edits."""
+        leaves = {}
+        for ident, mid, size in ((0x102, 7, 12), (0x104, 8, 4)):
+            matches = [c for c in self.chunks if c.chunk_id == ident]
+            if len(matches) != 1 or matches[0].minis is None:
+                raise ValueError("track requires unique point and width leaves")
+            records = [m for m in matches[0].minis if m.mini_id == mid]
+            if any(len(m.payload) != size for m in records):
+                raise ValueError("invalid point or width mini size")
+            leaves[ident] = (matches[0].minis, records)
+        counts = self._minis(0x101, 6)
+        if (len(counts) != 1 or len(counts[0].payload) != 4
+                or self.point_count != len(leaves[0x102][1])
+                or self.point_count != len(leaves[0x104][1])):
+            raise ValueError("track point, width and declared counts must match")
+        return leaves[0x102], leaves[0x104], counts[0]
+
+    def move_point(self, index: int, position) -> None:
+        (unused, points), _, _ = self._point_records()
+        if type(index) is not int or not 0 <= index < len(points):
+            raise IndexError("control point index out of range")
+        points[index].payload = _position_payload(position)
+
+    def add_point(self, index: int, position, width: float) -> None:
+        """Insert explicit point/width minis and increment the existing count."""
+        (point_list, points), (width_list, widths), count = self._point_records()
+        if type(index) is not int or not 0 <= index <= len(points):
+            raise IndexError("control point insertion index out of range")
+        point_raw = _position_payload(position)
+        value = _f32(float(width))
+        if not math.isfinite(value):
+            raise ValueError("width must be finite f32")
+        count_raw = struct.pack("<I", len(points) + 1)
+        for minis, records, mid, raw in (
+                (point_list, points, 7, point_raw),
+                (width_list, widths, 8, struct.pack("<f", value))):
+            at = (next(i for i, m in enumerate(minis) if m is records[index])
+                  if index < len(records) else len(minis))
+            minis.insert(at, Mini(mid, raw))
+        count.payload = count_raw
+
+    def delete_point(self, index: int) -> None:
+        (point_list, points), (width_list, widths), count = self._point_records()
+        if type(index) is not int or not 0 <= index < len(points):
+            raise IndexError("control point index out of range")
+        # Remove by identity, never dataclass equality (coincident points exist).
+        for minis, record in ((point_list, points[index]), (width_list, widths[index])):
+            at = next(i for i, m in enumerate(minis) if m is record)
+            del minis[at]
+        count.payload = struct.pack("<I", len(points) - 1)
+
+
+def _position_payload(position) -> bytes:
+    if len(position) != 3:
+        raise ValueError("position requires three finite f32 components")
+    raw = struct.pack("<3f", *position)
+    if not all(math.isfinite(v) for v in struct.unpack("<3f", raw)):
+        raise ValueError("position requires three finite f32 components")
+    return raw
+
 
 @dataclass
 class Tracks:

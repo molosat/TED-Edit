@@ -1,0 +1,665 @@
+"""Typed, before-image-addressed edits of opaque TED record families.
+
+Used by ted_edit's planner, script derivation and readback. Family codecs own
+serialization; this module owns identity, constraints, conflicts and evidence
+gates. No family chunk is synthesized when absent.
+"""
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass
+
+from . import ted_decals as decals, ted_hint_zones as zones, ted_tracks as tracks
+from .ted_format import ChunkNode, RawBody
+
+
+@dataclass(frozen=True)
+class AddDecal:
+    position: tuple
+    render_mode: int = 0
+    angle: float = 0.0
+    scale: tuple = (10.0, 10.0)
+    intensity: float = 1.0
+    picker: tuple = (0, 0)
+
+
+@dataclass(frozen=True)
+class SetDecal:
+    decal_index: int
+    expected: bytes  # complete Decal.to_bytes() from the before image
+    field_name: str
+    value: object
+
+
+@dataclass(frozen=True)
+class DeleteDecal:
+    decal_index: int
+    expected: bytes
+
+
+@dataclass(frozen=True)
+class SetTrackProperty:
+    track_index: int
+    property_name: str
+    value: object
+
+
+@dataclass(frozen=True)
+class SetTrackWidth:
+    track_index: int
+    point_index: int
+    value: float
+
+
+@dataclass(frozen=True)
+class SetPointWidth:
+    track_index: int
+    point_index: int
+    value: float
+
+
+@dataclass(frozen=True)
+class MovePoint:
+    track_index: int
+    point_index: int
+    to: tuple
+
+
+@dataclass(frozen=True)
+class AddPoint:
+    track_index: int
+    point_index: int  # insertion index in the before-image point roster
+    position: tuple
+    width: float
+
+
+@dataclass(frozen=True)
+class DeletePoint:
+    track_index: int
+    point_index: int
+
+
+@dataclass(frozen=True)
+class AddTrack:
+    record: bytes  # one complete, caller-supplied track; no invented defaults
+
+
+@dataclass(frozen=True)
+class DeleteTrack:
+    track_index: int
+
+
+@dataclass(frozen=True)
+class SetZoneName:
+    zone_id: int
+    name: str
+
+
+@dataclass(frozen=True)
+class AddHint:
+    zone_id: int
+    token: str
+    value: float = 0.0
+
+
+@dataclass(frozen=True)
+class RemoveHint:
+    zone_id: int
+    token: str
+
+
+@dataclass(frozen=True)
+class SetHintValue:
+    zone_id: int
+    token: str
+    value: float
+
+
+@dataclass(frozen=True)
+class SetHintToken:
+    zone_id: int
+    token: str  # before-image token identity
+    to: str
+
+
+DECAL_OPS = (AddDecal, SetDecal, DeleteDecal)
+TRACK_OPS = (SetTrackProperty, SetTrackWidth, SetPointWidth, MovePoint,
+             AddPoint, DeletePoint, AddTrack, DeleteTrack)
+ZONE_OPS = (SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken)
+FAMILY_OPS = DECAL_OPS + TRACK_OPS + ZONE_OPS
+PATHS = {
+    "decals": (("c", 1), ("c", 0x101), ("c", 6)),
+    "tracks": (("c", 1), ("c", 0x101), ("c", 9)),
+    "zones": (("c", 1), ("c", 0x10B)),
+}
+DECAL_FIELDS = {
+    "render_mode": ((2, "I"),), "position": ((3, "3f"),),
+    "angle": ((4, "f"),), "scale": ((5, "2f"),),
+    "intensity": ((6, "f"),), "picker": ((7, "I"), (8, "I")),
+}
+
+
+def _api():
+    from . import ted_edit
+    return ted_edit
+
+
+def family(op):
+    if isinstance(op, DECAL_OPS):
+        return "decals"
+    if isinstance(op, TRACK_OPS):
+        return "tracks"
+    return "zones"
+
+
+def _flag(op):
+    if isinstance(op, AddDecal):
+        return "DECAL_ADD_VERIFIED"
+    if isinstance(op, DeleteDecal):
+        return "DECAL_DELETE_VERIFIED"
+    if isinstance(op, SetDecal):
+        return ("DECAL_POSITION_WRITES_VERIFIED" if op.field_name == "position"
+                else "DECAL_WRITES_VERIFIED")
+    if isinstance(op, TRACK_OPS):
+        return "TRACK_WRITES_VERIFIED"
+    if isinstance(op, SetZoneName):
+        return "HINT_ZONE_NAME_WRITES_VERIFIED"
+    if isinstance(op, RemoveHint):
+        return "HINT_ZONE_REMOVE_VERIFIED"
+    if isinstance(op, SetHintToken):
+        return "HINT_ZONE_TOKEN_WRITES_VERIFIED"
+    return "HINT_ZONE_WRITES_VERIFIED"
+
+
+def _node(ted, name):
+    api = _api()
+    path = PATHS[name]
+    if any(path[:len(d.path)] == d.path for d in ted.degradations):
+        raise api.DegradedRegion(f"{name} family is in a degraded region")
+    nodes = ted.find_all(path)
+    if not nodes:
+        raise api.FieldAbsent(f"{name} family chunk is absent")
+    if len(nodes) != 1:
+        raise api.DuplicateTarget(f"{name} family chunk is duplicated")
+    for depth in range(1, len(path)):
+        if len(ted.find_all(path[:depth])) != 1:
+            raise api.DuplicateTarget(f"{name} family ancestor path is ambiguous")
+    if not isinstance(nodes[0], ChunkNode) or not isinstance(nodes[0].body, RawBody):
+        raise api.CodecMismatch(f"{name} family must have a raw payload")
+    return nodes[0]
+
+
+def _read(payload, name):
+    return {"decals": decals.parse_decals, "tracks": tracks.parse_tracks,
+            "zones": zones.parse}[name](payload)
+
+
+def _records(collection, name):
+    return getattr(collection, name)
+
+
+def _index(index, size):
+    if type(index) is not int or not 0 <= index < size:
+        raise _api().FamilyResolutionError(f"record index {index!r} out of range")
+    return index
+
+
+def _unique_minis(minis, ident, size=None):
+    found = [m for m in minis if m.mini_id == ident]
+    if len(found) > 1:
+        raise _api().DuplicateTarget(f"duplicate mini 0x{ident:X}")
+    if not found or (size is not None and len(found[0].payload) != size):
+        raise _api().CodecMismatch(f"missing or invalid mini 0x{ident:X}")
+    return found[0]
+
+
+def _float(value):
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError("expected finite f32")
+    raw = struct.pack("<f", value)
+    result = struct.unpack("<f", raw)[0]
+    if not math.isfinite(result):
+        raise ValueError("expected finite f32")
+    return result
+
+
+def _decal_values(name, value):
+    if name not in DECAL_FIELDS:
+        raise _api().FieldReadOnly(f"unknown/read-only decal field {name!r}")
+    if name == "render_mode":
+        if type(value) is not int or not 0 <= value <= 13:
+            raise ValueError("render_mode must be an integer in 0..13")
+        return value
+    if name == "picker":
+        if len(value) != 2 or any(type(v) is not int or not 0 <= v <= 3 for v in value):
+            raise ValueError("picker must be a cell in the evidenced 4x4 atlas (0..3)")
+        return tuple(value)
+    if name in ("position", "scale"):
+        size = 3 if name == "position" else 2
+        if len(value) != size:
+            raise ValueError(f"{name} requires {size} components")
+        value = tuple(_float(v) for v in value)
+        if name == "position" and value[2] != 0:
+            raise ValueError("decal position z must be zero")
+        return value
+    return _float(value)
+
+
+def _validate_zone(zone):
+    props = [c for c in zone.children if c.chunk_id == 0]
+    if len(props) != 1 or props[0].minis is None:
+        raise _api().CodecMismatch("zone requires one properties leaf")
+    _unique_minis(zone.minis, 2, 8)
+    _unique_minis(zone.minis, 1)
+    _unique_minis(zone.minis, 4, 4)
+    pairs = zone._hint_pairs()
+    if (len(pairs) != zone.hint_count
+            or len([m for m in zone.minis if m.mini_id == 8]) != len(pairs)
+            or len([m for m in zone.minis if m.mini_id == 9]) != len(pairs)):
+        raise _api().CodecMismatch("hint pairs and declared count must match")
+    for mini in [m for m in zone.minis if m.mini_id in (1, 8)]:
+        if not mini.payload.endswith(b"\0") or b"\0" in mini.payload[:-1]:
+            raise _api().CodecMismatch("zone names/tokens must have one terminal NUL")
+    tokens = [h.token for h in zone.hints]
+    if len(set(tokens)) != len(tokens):
+        raise _api().DuplicateTarget("zone has duplicate hint tokens")
+
+
+def _hint_index(zone, token):
+    matches = [i for i, hint in enumerate(zone.hints) if hint.token == token]
+    if not matches:
+        raise _api().FamilyResolutionError(f"hint token {token!r} absent")
+    if len(matches) != 1:
+        raise _api().DuplicateTarget(f"hint token {token!r} duplicated")
+    return matches[0]
+
+
+def _remove_identity(items, target):
+    del items[next(i for i, item in enumerate(items) if item is target)]
+
+
+def _preserved(record, op, *, after=False):
+    """Freeze all target-record content outside the operation's decoded cells.
+
+    Payload placeholders retain mini order/shape for scalar writes. Topology
+    writes omit only point/width or hint-pair records, checked separately by
+    full semantic rosters. Unfamiliar minis/leaves always remain in the freeze.
+    """
+    if isinstance(op, (AddDecal, DeleteDecal, AddTrack, DeleteTrack)):
+        return None
+    if isinstance(op, SetDecal):
+        owned = {ident for ident, _ in DECAL_FIELDS.get(op.field_name, ())}
+        return tuple((m.mini_id, len(m.payload), None if m.mini_id in owned else m.payload)
+                     for m in record.minis)
+    hint_topology = isinstance(op, (AddHint, RemoveHint))
+    point_topology = isinstance(op, (AddPoint, DeletePoint))
+    hint_index = (_hint_index(record, op.to if after and isinstance(op, SetHintToken) else op.token)
+                  if isinstance(op, (SetHintValue, SetHintToken)) else None)
+    hint_pair = record._hint_pairs()[hint_index] if hint_index is not None else None
+    def walk(node, path):
+        if node.container_flag:
+            return (node.chunk_id, True, tuple(walk(c, path + (c.chunk_id,)) for c in node.children))
+        if node.minis is None:
+            return node.chunk_id, False, node.payload
+        cells = []
+        occurrence = {}
+        for index, m in enumerate(node.minis):
+            nth = occurrence.get(m.mini_id, 0)
+            occurrence[m.mini_id] = nth + 1
+            owned = False
+            if isinstance(op, TRACK_OPS):
+                if point_topology and ((path[-1], m.mini_id) in ((0x102, 7), (0x104, 8))):
+                    continue
+                if point_topology and (path[-1], m.mini_id) == (0x101, 6):
+                    owned = True
+                elif isinstance(op, MovePoint) and (path[-1], m.mini_id, nth) == (0x102, 7, op.point_index):
+                    owned = True
+                elif isinstance(op, SetPointWidth) and (path[-1], m.mini_id, nth) == (0x104, 8, op.point_index):
+                    owned = True
+                elif isinstance(op, SetTrackWidth) and (path[-1], m.mini_id) == (0x104, 8):
+                    owned = True
+                elif isinstance(op, SetTrackProperty):
+                    slots = {n: (0x101, ident, 0) for n, ident, _ in tracks._PROPERTIES}
+                    slots.update(edge1_opacity=(0x105, 9, 0), edge2_opacity=(0x105, 9, 2))
+                    owned = (path[-1], m.mini_id, nth) == slots.get(op.property_name)
+            elif path == (0, 0):
+                if hint_topology and m.mini_id in (8, 9):
+                    continue
+                owned = ((hint_topology and m.mini_id == 4)
+                         or (isinstance(op, SetZoneName) and m.mini_id == 1)
+                         or (isinstance(op, SetHintValue) and index == hint_pair[1])
+                         or (isinstance(op, SetHintToken) and index == hint_pair[0]))
+            # Strings can grow; every other fixed-field shape is checked by codecs.
+            cells.append((m.mini_id, None if owned else m.payload))
+        return node.chunk_id, False, tuple(cells)
+    return walk(record.chunk, (record.chunk.chunk_id,))
+
+
+def _hint_records(zone):
+    return tuple((zone.minis[t].payload, zone.minis[v].payload) for t, v in zone._hint_pairs())
+
+
+@dataclass(frozen=True)
+class FamilyBatch:
+    field_name: str
+    ops: tuple
+    expected_records: tuple[bytes, ...]
+    # Semantic checks address final known-record indices, after membership edits.
+    checks: tuple
+
+
+def _semantic(record, key):
+    if key == "point_records":
+        return (tuple(m.payload for m in record._minis(0x102, 7)),
+                tuple(m.payload for m in record._minis(0x104, 8)))
+    if key == "hint_records":
+        return _hint_records(record)
+    if key.startswith("property."):
+        return getattr(record.properties, key.split(".", 1)[1])
+    if key.startswith("hint."):
+        token = key.split(".", 1)[1]
+        return record.hints[_hint_index(record, token)].value
+    if key == "tokens":
+        return tuple(h.token for h in record.hints)
+    return getattr(record, key)
+
+
+def _check(record, key, expected):
+    if _semantic(record, key) != expected:
+        raise _api().PostconditionFailed(f"family semantic readback failed: {key}")
+
+
+def _mutate(collection, original_records, op, name):
+    """Return target identity, conflict keys, and independently derived goals."""
+    api = _api()
+    goals = []
+    if isinstance(op, AddDecal):
+        values = {key: _decal_values(key, (op.position[0], op.position[1], 0.0)
+                                    if key == "position" and len(op.position) == 3
+                                    else getattr(op, key)) for key in DECAL_FIELDS}
+        record = decals.new_decal(**values)
+        collection.chunks.append(record)
+        return record, ("append",), list(values.items())
+    if isinstance(op, AddTrack):
+        added = tracks.parse_tracks(op.record)
+        if len(added.chunks) != 1 or len(added.tracks) != 1:
+            raise ValueError("AddTrack requires exactly one complete track record")
+        record = added.tracks[0]
+        record._point_records()
+        _ = record.properties
+        collection.chunks.append(record.chunk)
+        return record, ("append",), [("point_records", _semantic(record, "point_records")),
+                                     ("point_count", record.point_count)]
+    if name == "zones":
+        if type(op.zone_id) is not int or not 0 <= op.zone_id <= 0xffffffffffffffff:
+            raise api.FamilyResolutionError("zone id must be a u64 integer")
+        matches = [r for r in original_records if r.zone_id == op.zone_id]
+        if not matches:
+            raise api.FamilyResolutionError(f"zone id {op.zone_id} absent")
+        if len(matches) != 1:
+            raise api.DuplicateTarget(f"zone id {op.zone_id} duplicated")
+        record = matches[0]
+        _validate_zone(record)
+    else:
+        index = op.decal_index if name == "decals" else op.track_index
+        record = original_records[_index(index, len(original_records))]
+    if isinstance(op, (DeleteDecal, DeleteTrack)):
+        _remove_identity(collection.chunks, record if name == "decals" else record.chunk)
+        return record, ("delete",), goals
+    if isinstance(op, SetDecal):
+        value = _decal_values(op.field_name, op.value)
+        values = value if op.field_name == "picker" else (value,)
+        for (ident, fmt), val in zip(DECAL_FIELDS[op.field_name], values):
+            mini = _unique_minis(record.minis, ident, struct.calcsize("<" + fmt))
+            mini.payload = struct.pack("<" + fmt, *(val if fmt in ("3f", "2f") else (val,)))
+        return record, (op.field_name,), [(op.field_name, value)]
+    if name == "tracks":
+        record._point_records()
+        if isinstance(op, SetTrackProperty):
+            if op.property_name == "z_adjust" and record.properties.track_type != 2:
+                raise api.FieldInapplicable("z_adjust is a river-only track property")
+            # Use the codec's constraints/rounding, then derive a semantic value
+            # independently of the mutated payload.
+            expected = op.value
+            if op.property_name == "track_type" and isinstance(expected, str):
+                expected = {"shoreline": 0, "road": 1, "river": 2}.get(expected.lower())
+            elif op.property_name in tracks._FLOAT_RANGES:
+                expected = _float(expected)
+            record.set_property(op.property_name, op.value)
+            return record, ("property." + op.property_name,), [("property." + op.property_name, expected)]
+        points, widths = record.points, record.widths
+        point_raw = [m.payload for m in record._minis(0x102, 7)]
+        width_raw = [m.payload for m in record._minis(0x104, 8)]
+        if isinstance(op, AddPoint):
+            expected_point = tuple(_float(v) for v in op.position)
+            expected_width = _float(op.width)
+            record.add_point(op.point_index, op.position, op.width)
+            points.insert(op.point_index, expected_point)
+            widths.insert(op.point_index, expected_width)
+            point_raw.insert(op.point_index, struct.pack("<3f", *expected_point))
+            width_raw.insert(op.point_index, struct.pack("<f", expected_width))
+            keys = ("topology",)
+        else:
+            index = _index(op.point_index, len(points))
+            if isinstance(op, DeletePoint):
+                record.delete_point(index)
+                del points[index], widths[index]
+                del point_raw[index], width_raw[index]
+                keys = ("topology",)
+            elif isinstance(op, MovePoint):
+                points[index] = tuple(_float(v) for v in op.to)
+                record.move_point(index, op.to)
+                point_raw[index] = struct.pack("<3f", *points[index])
+                keys = (f"point.{index}",)
+            elif isinstance(op, SetPointWidth):
+                widths[index] = _float(op.value)
+                record.set_point_width(index, op.value)
+                width_raw[index] = struct.pack("<f", widths[index])
+                keys = (f"width.{index}",)
+            else:
+                value = _float(op.value)
+                delta = tracks._f32(value - widths[index])
+                widths = [tracks._f32(w + delta) for w in widths]
+                if not all(math.isfinite(w) for w in widths):
+                    raise ValueError("track width arithmetic produced a nonfinite width")
+                record.set_track_width(index, value)
+                width_raw = [struct.pack("<f", w) for w in widths]
+                keys = ("all_widths",)
+        return record, keys, [("point_records", (tuple(point_raw), tuple(width_raw))),
+                             ("point_count", len(points))]
+    if isinstance(op, SetZoneName):
+        record.set_name(op.name)
+        return record, ("name",), [("name", op.name)]
+    tokens = tuple(h.token for h in record.hints)
+    hint_records = _hint_records(record)
+    if isinstance(op, AddHint):
+        if op.token in tokens:
+            raise api.DuplicateTarget(f"hint token {op.token!r} already present")
+        value = _float(op.value)
+        record.add_hint(op.token, value)
+        return record, ("hints",), [("tokens", tokens + (op.token,)), ("hint." + op.token, value),
+                                   ("hint_records", hint_records + ((zones._encode_text(op.token), struct.pack("<f", value)),))]
+    index = _hint_index(record, op.token)
+    if isinstance(op, RemoveHint):
+        record.remove_hint(index)
+        return record, ("hints",), [("tokens", tokens[:index] + tokens[index + 1:]),
+                                   ("hint_records", hint_records[:index] + hint_records[index + 1:])]
+    if isinstance(op, SetHintValue):
+        value = _float(op.value)
+        record.set_hint_value(index, value)
+        return record, ("hint." + op.token,), [("hint." + op.token, value)]
+    if op.to != op.token and op.to in tokens:
+        raise api.DuplicateTarget(f"replacement hint token {op.to!r} already present")
+    record.set_hint_token(index, op.to)
+    return record, ("hints",), [("tokens", tokens[:index] + (op.to,) + tokens[index + 1:]),
+                               ("hint_records", hint_records[:index] + ((zones._encode_text(op.to), hint_records[index][1]),) + hint_records[index + 1:])]
+
+
+def _conflict(keys, previous):
+    if "delete" in keys or "delete" in previous:
+        return True
+    if "topology" in keys or "topology" in previous:
+        return True  # keep point identities pinned to the before-image roster
+    if "hints" in keys or "hints" in previous:
+        return True  # token membership/replacement is a separate transaction
+    if ("all_widths" in keys and any(k.startswith("width.") for k in previous)
+            or "all_widths" in previous and any(k.startswith("width.") for k in keys)):
+        return True
+    return bool(set(keys) & set(previous))
+
+
+def _keys(op):
+    if isinstance(op, (AddDecal, AddTrack)):
+        return ("append",)
+    if isinstance(op, (DeleteDecal, DeleteTrack)):
+        return ("delete",)
+    if isinstance(op, SetDecal):
+        return (op.field_name,)
+    if isinstance(op, SetTrackProperty):
+        return ("property." + op.property_name,)
+    if isinstance(op, (AddPoint, DeletePoint)):
+        return ("topology",)
+    if isinstance(op, MovePoint):
+        return (f"point.{op.point_index}",)
+    if isinstance(op, SetPointWidth):
+        return (f"width.{op.point_index}",)
+    if isinstance(op, SetTrackWidth):
+        return ("all_widths",)
+    if isinstance(op, SetZoneName):
+        return ("name",)
+    if isinstance(op, SetHintValue):
+        return ("hint." + op.token,)
+    return ("hints",)
+
+
+def plan_families(ted, ops, kind):
+    api = _api()
+    planned, satisfied = [], []
+    for name in PATHS:
+        requested = [op for op in ops if family(op) == name]
+        if not requested:
+            continue
+        if kind != "land":
+            raise api.FieldInapplicable(f"{name} writes require kind='land'; got {kind!r}")
+        node = _node(ted, name)
+        try:
+            collection = _read(node.body.payload, name)
+        except (ValueError, TypeError, struct.error) as exc:
+            raise api.CodecMismatch(f"cannot decode {name}: {exc}") from exc
+        if collection.to_bytes() != node.body.payload:
+            raise api.CodecMismatch(f"{name} codec does not reproduce original payload")
+        original_records = _records(collection, name)
+        original_chunks = [(c, c.to_bytes()) for c in collection.chunks]
+        original_flag = node.raw_size_word & 0x80000000
+        touched, goals, seen = set(), [], []
+        for op in requested:
+            # Resolve/validate on local codec objects, then check the flag; no
+            # mutation ever escapes a refused plan.
+            prior = collection.to_bytes()
+            try:
+                if isinstance(op, (SetDecal, DeleteDecal)):
+                    record = original_records[_index(op.decal_index, len(original_records))]
+                    original_raw = next(raw for c, raw in original_chunks if c is record)
+                    if not isinstance(op.expected, bytes) or original_raw != op.expected:
+                        raise api.FamilyResolutionError("decal before-image content check failed")
+                # Freeze before mutation, including unknown content in the target.
+                if not isinstance(op, (AddDecal, AddTrack)):
+                    if name == "zones":
+                        candidates = [r for r in original_records if r.zone_id == op.zone_id]
+                        if len(candidates) != 1:
+                            error = api.DuplicateTarget if candidates else api.FamilyResolutionError
+                            raise error(f"zone id {op.zone_id!r} does not resolve uniquely")
+                        target = candidates[0]
+                        _validate_zone(target)
+                    else:
+                        index = op.decal_index if name == "decals" else op.track_index
+                        target = original_records[_index(index, len(original_records))]
+                        if name == "tracks":
+                            try:
+                                target._point_records()
+                                if isinstance(op, SetTrackProperty):
+                                    _ = target.properties
+                            except ValueError as exc:
+                                raise api.CodecMismatch(f"invalid stored track shape: {exc}") from exc
+                    identity = target if name == "decals" else target.chunk
+                    keys = _keys(op)
+                    if any(identity is previous and _conflict(keys, previous_keys)
+                           for previous, previous_keys in seen):
+                        raise api.ConflictingOps("family operations address overlapping record fields")
+                    preserved = _preserved(target, op)
+                else:
+                    preserved = None
+                record, keys, checks = _mutate(collection, original_records, op, name)
+                if preserved != _preserved(record, op, after=True):
+                    raise api.UnexpectedBytes("codec changed unowned target-record content")
+            except api.TedEditError:
+                raise
+            except (ValueError, TypeError, IndexError, OverflowError, struct.error) as exc:
+                raise api.ConstraintViolation(f"cannot apply {type(op).__name__}: {exc}") from exc
+            flag = _flag(op)
+            if not getattr(api, flag):
+                raise getattr(api, flag + "Blocked")(f"{type(op).__name__} requires {flag}=True")
+            identity = record if name == "decals" else record.chunk
+            if keys != ("append",):
+                seen.append((identity, keys))
+            touched.add(id(identity))
+            for key, expected in checks:
+                _check(record, key, expected)
+            # Later disjoint point/width ops supersede their full-roster goals.
+            goals = [(r, k, v) for r, k, v in goals
+                     if r is not identity or k not in {k for k, _ in checks}]
+            goals.extend((identity, k, v) for k, v in checks)
+            if prior == collection.to_bytes():
+                satisfied.append(op)
+        for c, raw in original_chunks:
+            if id(c) not in touched and c.to_bytes() != raw:
+                raise api.UnexpectedBytes("codec changed an untargeted family record")
+        expected_records = tuple(c.to_bytes() for c in collection.chunks)
+        final_records = _records(collection, name)
+        final_ids = [id(r if name == "decals" else r.chunk) for r in final_records]
+        final_checks = tuple((final_ids.index(id(r)), k, v) for r, k, v in goals
+                             if id(r) in final_ids)
+        payload = collection.to_bytes()
+        # Call the established writer to plan the family size/flag convention.
+        if name == "decals":
+            decals.write_decals(ted, collection)
+        elif name == "tracks":
+            tracks.write_tracks(ted, collection)
+        else:
+            node.body = RawBody(payload)
+            node.raw_size_word = (node.raw_size_word & 0x80000000) | len(payload)
+        if node.body.payload != payload:
+            raise api.UnexpectedBytes("family writer changed bytes outside its planned record payloads")
+        occurrence = {
+            "path": tuple((element, 0) for element in PATHS[name]),
+            "payload": b"".join(raw for _, raw in original_chunks),
+            "family": name, "raw_leaf": True,
+            "size_flag": node.raw_size_word & 0x80000000,
+        }
+        resolved = api.ResolvedWrite(None, occurrence)
+        batch = FamilyBatch(name, tuple(requested), expected_records, final_checks)
+        if payload != occurrence["payload"] or original_flag != occurrence["size_flag"]:
+            planned.append(api.PlannedOp(batch, resolved, (api.PlannedWrite(resolved, payload),)))
+            if original_flag != occurrence["size_flag"]:
+                satisfied = [op for op in satisfied if not any(op is r for r in requested)]
+    return planned, satisfied
+
+
+def verify_batch(after_ted, planned):
+    batch = planned.op
+    node = _node(after_ted, batch.field_name)
+    try:
+        collection = _read(node.body.payload, batch.field_name)
+        if tuple(c.to_bytes() for c in collection.chunks) != batch.expected_records:
+            raise _api().PostconditionFailed("family roster/record bytes differ from plan")
+        records = _records(collection, batch.field_name)
+        for index, key, expected in batch.checks:
+            _check(records[index], key, expected)
+        if batch.field_name == "zones":
+            for index in {i for i, _, _ in batch.checks}:
+                _validate_zone(records[index])
+    except _api().TedEditError:
+        raise
+    except (ValueError, TypeError, IndexError, struct.error) as exc:
+        raise _api().PostconditionFailed(f"cannot reparse family postconditions: {exc}") from exc
