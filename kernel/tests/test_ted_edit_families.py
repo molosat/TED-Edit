@@ -440,7 +440,7 @@ def test_unknown_only_decal_chunk_retains_unknown_record_and_empty_flag(enabled)
     assert parse(after).find_all(families.PATHS["decals"])[0].raw_size_word == len(UNKNOWN)
 
 
-def test_family_apply_file_uses_atomic_install_and_preserves_backup(tmp_path):
+def test_family_apply_file_uses_atomic_install_and_preserves_backup(tmp_path, monkeypatch):
     target = tmp_path / "family.ted"
     before = image(d=b"")
     target.write_bytes(before)
@@ -450,6 +450,7 @@ def test_family_apply_file_uses_atomic_install_and_preserves_backup(tmp_path):
     assert target.with_name("family.ted.family-test.bak").read_bytes() == before
     assert read(target.read_bytes(), "decals").decals[0].position == (1, 2, 0)
     # A gated family op cannot reach backup creation or replacement.
+    monkeypatch.setattr(edit, "TRACK_MEMBERSHIP_WRITES_VERIFIED", False)
     installed = target.read_bytes()
     with pytest.raises(edit.TRACK_MEMBERSHIP_WRITES_VERIFIEDBlocked):
         edit.apply_file(target, [edit.DeleteTrack(0)], kind="land", backup=True)
@@ -464,16 +465,19 @@ def test_family_wave_production_flags(label, make):
     flag = families._flag(op)
     if isinstance(op, (edit.AddTrack, edit.DeleteTrack)):
         assert flag == "TRACK_MEMBERSHIP_WRITES_VERIFIED"
-        assert getattr(edit, flag) is False
-        with pytest.raises(edit.TRACK_MEMBERSHIP_WRITES_VERIFIEDBlocked) as error:
-            edit.apply_edits(before, [op], "land")
-        assert isinstance(error.value, edit.TRACK_WRITES_VERIFIEDBlocked)
-    else:
-        assert getattr(edit, flag) is True
-        if isinstance(op, families.TRACK_OPS):
-            assert flag == "TRACK_WRITES_VERIFIED"  # original import still works
-        _, results = edit.apply_edits(before, [op], "land")
-        assert results[0].status == "applied"
+    elif isinstance(op, families.TRACK_OPS):
+        assert flag == "TRACK_WRITES_VERIFIED"  # original import still works
+    assert getattr(edit, flag) is True
+    _, results = edit.apply_edits(before, [op], "land")
+    assert results[0].status == "applied"
+
+
+def test_track_membership_refusal_keeps_original_track_class(monkeypatch):
+    before = image()
+    monkeypatch.setattr(edit, "TRACK_MEMBERSHIP_WRITES_VERIFIED", False)
+    with pytest.raises(edit.TRACK_MEMBERSHIP_WRITES_VERIFIEDBlocked) as error:
+        edit.apply_edits(before, [edit.DeleteTrack(0)], "land")
+    assert isinstance(error.value, edit.TRACK_WRITES_VERIFIEDBlocked)
 
 
 @pytest.mark.parametrize("tokens,op,expected", [

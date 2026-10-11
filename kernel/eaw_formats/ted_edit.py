@@ -58,9 +58,12 @@ DECAL_WRITES_VERIFIED = True
 # AddPoint and DeletePoint passed editor round trip and in-game load.
 # Keep the original import name, now scoped to these six operations.
 TRACK_WRITES_VERIFIED = True
-# AddTrack/DeleteTrack were not exercised in the family wave: missing
-# kernel-written membership editor round trip and in-game load evidence.
-TRACK_MEMBERSHIP_WRITES_VERIFIED = False
+# Track membership wave 2026-10-11: a kernel AddTrack (cloned record, points
+# shifted) plus DeleteTrack survived a Petroglyph editor load+save with only the
+# baseline noise sites changed (the editor reverses track order on every load;
+# records stay byte-identical), and shipped Naboo with the same edits listed
+# and played in game (TEDEDIT L TRACKS).
+TRACK_MEMBERSHIP_WRITES_VERIFIED = True
 # TED-Edit pass22 section 6b: two adds and two value writes replayed all
 # four editor saves byte-identically. Applies only to AddHint/SetHintValue.
 HINT_ZONE_WRITES_VERIFIED = True
