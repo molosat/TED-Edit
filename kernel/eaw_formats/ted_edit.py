@@ -110,6 +110,12 @@ ZONE_CENTRE_WRITES_VERIFIED = True
 # ResetZoneConnections on the same input is byte-identical to that save, and
 # shipped Naboo reset by the kernel listed and played in game (TEDEDIT P RESET).
 ZONE_RESET_WRITES_VERIFIED = True
+# Auto Connect wave 2026-10-11: AutoConnectZones is byte-identical to the
+# editor's Auto Connect (dialog 148, control 1015) saves of editor-saved Naboo,
+# Endor and Mandalore; shipped Naboo reset then auto-connected by the kernel
+# regenerates all 496 shipped connections and played in game
+# (TEDEDIT R AUTOCONNECT). Empty windows and code-0 cells stay refused.
+ZONE_AUTO_CONNECT_WRITES_VERIFIED = True
 
 
 class TedEditError(Exception):
@@ -254,6 +260,10 @@ class ZONE_RESET_WRITES_VERIFIEDBlocked(TedEditError):
     pass
 
 
+class ZONE_AUTO_CONNECT_WRITES_VERIFIEDBlocked(TedEditError):
+    pass
+
+
 TeamTablePresent = ObjectCouplingUndecodable  # back-compat alias
 
 
@@ -316,7 +326,7 @@ from .ted_family_edit import (  # noqa: E402
     SetPointWidth, MovePoint, AddPoint, DeletePoint, AddTrack, DeleteTrack,
     AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken,
     PaintZoneCells, EraseZoneCells, ConnectZones, DisconnectZones, SetZoneCentre,
-    ResetZoneConnections,
+    ResetZoneConnections, AutoConnectZones,
     FAMILY_OPS, FamilyBatch, plan_families, verify_batch,
 )
 

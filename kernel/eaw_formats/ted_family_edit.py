@@ -140,6 +140,11 @@ class ResetZoneConnections:
 
 
 @dataclass(frozen=True)
+class AutoConnectZones:
+    pass
+
+
+@dataclass(frozen=True)
 class SetZoneCentre:
     zone_id: int
     centre: tuple[float, float, float]
@@ -185,7 +190,7 @@ ZONE_CELL_OPS = (PaintZoneCells, EraseZoneCells)
 ZONE_CONNECTION_OPS = (ConnectZones, DisconnectZones)
 ZONE_GEOMETRY_OPS = ZONE_CELL_OPS + ZONE_CONNECTION_OPS + (SetZoneCentre,)
 ZONE_OPS = (AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue,
-            SetHintToken, ResetZoneConnections) + ZONE_GEOMETRY_OPS
+            SetHintToken, ResetZoneConnections, AutoConnectZones) + ZONE_GEOMETRY_OPS
 FAMILY_OPS = DECAL_OPS + TRACK_OPS + ZONE_OPS
 PATHS = {
     "decals": (("c", 1), ("c", 0x101), ("c", 6)),
@@ -213,6 +218,8 @@ def family(op):
 
 
 def _flag(op):
+    if isinstance(op, AutoConnectZones):
+        return "ZONE_AUTO_CONNECT_WRITES_VERIFIED"
     if isinstance(op, ResetZoneConnections):
         return "ZONE_RESET_WRITES_VERIFIED"
     if isinstance(op, ZONE_CELL_OPS):
@@ -359,7 +366,7 @@ def _preserved(record, op, *, after=False):
     full semantic rosters. Unfamiliar minis/leaves always remain in the freeze.
     """
     if isinstance(op, (AddDecal, DeleteDecal, AddTrack, DeleteTrack, AddZone, DeleteZone,
-                       ResetZoneConnections)
+                       ResetZoneConnections, AutoConnectZones)
                   + ZONE_GEOMETRY_OPS):
         return None
     if isinstance(op, SetDecal):
@@ -709,6 +716,75 @@ def _mutate_zone_reset(collection):
     return roster[0] if roster else None, ("connections",), goals, addresses
 
 
+def _mutate_zone_autoconnect(ted, collection):
+    """Compute map-wide edges, proving wire replacements before codec writes."""
+    from .ted_zone_autoconnect import predict
+    api = _api()
+    roster = collection.zones
+    nodes = []
+    for zone in roster:
+        _validate_zone(zone)
+        _zone_list(zone, 7)
+        nodes.append(_zone_list(zone, 14))
+    ids = [z.zone_id for z in roster]
+    if len(set(ids)) != len(ids):
+        raise api.DuplicateTarget("zone ids must be unique in the map")
+    widths = {z.zone_id_width for z in roster}
+    widths.update(len(_unique_minis(r.minis, 1).payload)
+                  for node in nodes for r in node.children if r.chunk_id == 0)
+    if len(widths) > 1:
+        raise api.CodecMismatch("AutoConnectZones requires a uniform map zone id width")
+    width = next(iter(widths), 8)
+    if width == 4 and not api.HINT_ZONE_LEGACY_IDS_VERIFIED:
+        raise api.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked(
+            "AutoConnectZones requires HINT_ZONE_LEGACY_IDS_VERIFIED=True")
+    predicted, _ = predict(ted, roster)
+    expected = {id(c): c.to_bytes() for c in collection.chunks}
+    goals, addresses = [], []
+    for zone, node, connections in zip(roster, nodes, predicted):
+        goals.append((zone.chunk, "connections", [zones.Connection(t, c) for t, c in connections]))
+        if connections == [(c.target_id, c.code) for c in zone.connections]:
+            continue
+        old = {zones._unsigned_id(r.minis, 1): r for r in node.children if r.chunk_id == 0}
+        records, raw_records = [], []
+        for target, code in connections:
+            record = old.get(target)
+            if record is None:
+                raw_records.append(_wire_chunk(0, bytes((1, width))
+                    + target.to_bytes(width, "little") + struct.pack("<BBI", 2, 4, code), False))
+                record = zones.Chunk(0, minis=[zones.Mini(1, target.to_bytes(width, "little")),
+                                             zones.Mini(2, struct.pack("<I", code))])
+            else:
+                code_mini = _unique_minis(record.minis, 2, 4)
+                raw_records.append(_wire_chunk(0, b"".join(
+                    struct.pack("<BBI", 2, 4, code) if m is code_mini else m.to_bytes()
+                    for m in record.minis), False))
+                if code_mini.payload != struct.pack("<I", code):
+                    code_mini.payload = struct.pack("<I", code)
+            records.append(record)
+        # Preserve unfamiliar list children in their original slots, while
+        # emitting decoded connections in the computed order and appending new ones.
+        ordered, raw_ordered = [], []
+        index = 0
+        for prior in node.children:
+            if prior.chunk_id == 0:
+                ordered.append(records[index])
+                raw_ordered.append(raw_records[index])
+                index += 1
+            else:
+                ordered.append(prior)
+                raw_ordered.append(prior.to_bytes())
+        ordered.extend(records[index:])
+        raw_ordered.extend(raw_records[index:])
+        expected[id(zone.chunk)] = _zone_replacement_bytes(
+            zone, child=node, child_raw=_wire_chunk(14, b"".join(raw_ordered), bool(ordered)))
+        zone._set_records(node, ordered)
+        addresses.append((zone.chunk, ("connections",)))
+    if any(c.to_bytes() != expected[id(c)] for c in collection.chunks):
+        raise api.UnexpectedBytes("zone codec violated independent before-image byte goals")
+    return roster[0] if roster else None, ("connections",), goals, addresses
+
+
 def _mutate_zone_geometry(ted, collection, original_records, op, seen):
     """Independent before-image byte and semantic goals for pass30 gestures."""
     api = _api()
@@ -953,8 +1029,8 @@ def plan_families(ted, ops, kind):
         if not requested:
             continue
         if (name == "zones" and len(requested) > 1
-                and any(isinstance(op, ResetZoneConnections) for op in requested)):
-            raise api.ConflictingOps("ResetZoneConnections cannot share a batch with another zone op")
+                and any(isinstance(op, (ResetZoneConnections, AutoConnectZones)) for op in requested)):
+            raise api.ConflictingOps("map-wide zone operations cannot share a batch with another zone op")
         if kind != "land":
             raise api.FieldInapplicable(f"{name} writes require kind='land'; got {kind!r}")
         node = _node(ted, name)
@@ -1002,6 +1078,11 @@ def plan_families(ted, ops, kind):
                     touched.update(id(c) for c, _ in addresses)
                     preserved = None
                     checks = []
+                elif isinstance(op, AutoConnectZones):
+                    record, keys, membership_goals, addresses = _mutate_zone_autoconnect(ted, collection)
+                    touched.update(id(c) for c, _ in addresses)
+                    preserved = None
+                    checks = []
                 elif isinstance(op, ZONE_GEOMETRY_OPS):
                     record, keys, membership_goals, addresses = _mutate_zone_geometry(
                         ted, collection, original_records, op, seen)
@@ -1039,7 +1120,8 @@ def plan_families(ted, ops, kind):
                     preserved = _preserved(target, op)
                 else:
                     preserved = None
-                if not isinstance(op, (AddZone, DeleteZone, ResetZoneConnections) + ZONE_GEOMETRY_OPS):
+                if not isinstance(op, (AddZone, DeleteZone, ResetZoneConnections, AutoConnectZones)
+                                  + ZONE_GEOMETRY_OPS):
                     record, keys, checks = _mutate(collection, original_records, op, name)
                 if preserved != _preserved(record, op, after=True):
                     raise api.UnexpectedBytes("codec changed unowned target-record content")

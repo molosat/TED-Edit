@@ -1,6 +1,7 @@
 """Family transactions: differential proof, readback, refusals and editor replay."""
 import json
 import math
+import os
 import struct
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
@@ -14,6 +15,7 @@ from ted_fixtures import chunk, mini
 from test_ted_decals import EDITOR_PAIR
 from test_ted_tracks import track_bytes, PROPERTY_SLOTS, property_offset
 from test_ted_hint_zones import properties, zone, EDITOR_ZONES_PASS29
+from test_ted_zone_autoconnect import autoconnect_image
 
 
 DECAL = EDITOR_PAIR[:83]
@@ -1314,3 +1316,151 @@ def test_pass30_list_shape_refusals(op, ident, fault, enabled):
 def test_pass30_paint_requires_readable_height_grid(enabled):
     with pytest.raises(edit.CodecMismatch, match="zone cell grid"):
         edit.apply_edits(image(z=read(pass30_image(), "zones").to_bytes()), [PASS30_OPS[0]], "land")
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_autoconnect_closed_gate_is_atomic(width, tmp_path, monkeypatch):
+    assert edit.ZONE_AUTO_CONNECT_WRITES_VERIFIED is True
+    monkeypatch.setattr(edit, "ZONE_AUTO_CONNECT_WRITES_VERIFIED", False)
+    op = edit.AutoConnectZones()
+    assert isinstance(op, families.ZONE_OPS)
+    assert families.family(op) == "zones"
+    assert families._flag(op) == "ZONE_AUTO_CONNECT_WRITES_VERIFIED"
+    with pytest.raises(FrozenInstanceError):
+        op.extra = 1
+    before = autoconnect_image(width)
+    path = tmp_path / "auto.ted"
+    path.write_bytes(before)
+    with pytest.raises(edit.ZONE_AUTO_CONNECT_WRITES_VERIFIEDBlocked):
+        edit.apply_edits(before, [op], "land")
+    with pytest.raises(edit.ZONE_AUTO_CONNECT_WRITES_VERIFIEDBlocked):
+        edit.apply_file(path, [op], kind="land", backup=True)
+    assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_autoconnect_identity_semantics_and_record_preservation(width, enabled):
+    before = autoconnect_image(width)
+    old = read(before, "zones")
+    # Opaque list children must also survive when connections are reordered.
+    old.zones[0]._list_chunk(14).children.insert(1, ted_hint_zones.Chunk(0xabc, payload=b"list opaque"))
+    ted = parse(before)
+    ted.find_all(families.PATHS["zones"])[0].body.payload = old.to_bytes()
+    before = ted.to_bytes()
+    after = membership_apply(before, [edit.AutoConnectZones()])
+    new = read(after, "zones")
+    expected = [[(8, 6), (10, 256), (9, 32)], [(7, 128)], [(7, 128)], []]
+    assert [[(c.target_id, c.code) for c in z.connections] for z in new.zones] == expected
+    assert new.chunks[1].to_bytes() == old.chunks[1].to_bytes()
+    for prior, actual in zip(old.zones, new.zones):
+        assert zone_without_connections(actual) == zone_without_connections(prior)
+    assert new.zones[3].to_bytes() == old.zones[3].to_bytes()
+    prior, actual = old.zones[0]._list_chunk(14), new.zones[0]._list_chunk(14)
+    assert actual.children[1].to_bytes() == prior.children[1].to_bytes()
+    assert actual.children[2].to_bytes() == prior.children[2].to_bytes()
+    # An existing leaf retains mini order and opaque bytes; only code changes.
+    assert actual.children[0].to_bytes() == chunk(0, b"".join(
+        struct.pack("<BBI", 2, 4, 6) if m.mini_id == 2 else m.to_bytes()
+        for m in prior.children[0].minis))
+    assert actual.children[3].to_bytes() == chunk(
+        0, mini(1, (9).to_bytes(width, "little")) + mini(2, struct.pack("<I", 32)))
+    assert edit.apply_edits(after, [edit.AutoConnectZones()], "land")[0] == after
+
+
+@pytest.mark.parametrize("roster", [[], [(7, ((2, 2),), ())],
+                                    [(7, ((2, 2),), ((8, 3),)), (8, ((3, 2),), ((7, 3),))]])
+def test_autoconnect_satisfied_noop(roster, enabled):
+    before = autoconnect_image(roster=roster, codes={})
+    op = edit.AutoConnectZones()
+    plans, satisfied = edit.plan_ops(before, [op], "land")
+    assert plans == [] and satisfied == [op]
+    after, results = edit.apply_edits(before, [op], "land")
+    assert after == before and results[0].status == "applied(already-satisfied)"
+
+
+@pytest.mark.parametrize("other", [edit.ConnectZones(7, 8, 2), edit.AddZone((0, 0, 0)),
+                                  edit.SetZoneName(9, "Changed"), edit.ResetZoneConnections(),
+                                  edit.AutoConnectZones(), edit.PaintZoneCells(7, ((1, 2),))])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_autoconnect_conflicts_with_other_zone_op(other, reverse, enabled):
+    ops = [edit.AutoConnectZones(), other]
+    if reverse:
+        ops.reverse()
+    with pytest.raises(edit.ConflictingOps):
+        edit.apply_edits(autoconnect_image(), ops, "land")
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_autoconnect_legacy_gate(width, enabled, monkeypatch):
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    before = autoconnect_image(width)
+    if width == 4:
+        with pytest.raises(edit.HINT_ZONE_LEGACY_IDS_VERIFIEDBlocked):
+            edit.apply_edits(before, [edit.AutoConnectZones()], "land")
+    else:
+        edit.apply_edits(before, [edit.AutoConnectZones()], "land")
+
+
+@pytest.mark.parametrize("fault", ["mixed_zones", "mixed_connections", "duplicate_id",
+                                   "duplicate_list", "duplicate_edge", "invalid_cell"])
+def test_autoconnect_invalid_roster_refusals(fault, enabled):
+    ted = parse(autoconnect_image())
+    node = ted.find_all(families.PATHS["zones"])[0]
+    collection = ted_hint_zones.parse(node.body.payload)
+    a, b = collection.zones[:2]
+    if fault == "mixed_zones":
+        families._unique_minis(b.minis, 2).payload = struct.pack("<I", 8)
+    elif fault == "mixed_connections":
+        a._list_chunk(14).children[0].minis[0].payload = struct.pack("<I", 8)
+    elif fault == "duplicate_id":
+        families._unique_minis(b.minis, 2).payload = struct.pack("<Q", 7)
+    elif fault == "duplicate_list":
+        a.children.append(ted_hint_zones.Chunk(14))
+    elif fault == "duplicate_edge":
+        a._list_chunk(14).children.append(a._list_chunk(14).children[0])
+    else:
+        a._list_chunk(7).children[0].minis[0].payload = b"bad"
+    node.body.payload = collection.to_bytes()
+    with pytest.raises((edit.CodecMismatch, edit.DuplicateTarget)):
+        edit.apply_edits(ted.to_bytes(), [edit.AutoConnectZones()], "land")
+
+
+@pytest.mark.parametrize("kind", ["space", "Unknown"])
+def test_autoconnect_land_only(kind, enabled):
+    with pytest.raises(edit.FieldInapplicable):
+        edit.apply_edits(autoconnect_image(), [edit.AutoConnectZones()], kind)
+
+
+def test_autoconnect_rejects_unowned_codec_mutation(enabled, monkeypatch):
+    original = ted_hint_zones.Zone._set_records
+    def corrupt(node, records):
+        original(node, records)
+        records[0].minis.append(ted_hint_zones.Mini(0xf4, b"corrupt"))
+    monkeypatch.setattr(ted_hint_zones.Zone, "_set_records", staticmethod(corrupt))
+    with pytest.raises(edit.UnexpectedBytes):
+        edit.apply_edits(autoconnect_image(), [edit.AutoConnectZones()], "land")
+
+
+def test_autoconnect_semantic_readback_is_independent(enabled, monkeypatch):
+    before = autoconnect_image()
+    plans, _ = edit.plan_ops(before, [edit.AutoConnectZones()], "land")
+    script = edit.derive_script(before, plans)
+    after, _ = edit.apply_edits(before, [edit.AutoConnectZones()], "land")
+    monkeypatch.setattr(ted_hint_zones.Zone, "connections", property(lambda self: None))
+    with pytest.raises(edit.PostconditionFailed):
+        edit.verify_readback(before, after, plans, script)
+
+
+def test_autoconnect_editor_capture_replay(monkeypatch):
+    folder = os.environ.get("TED_AUTOCONNECT_CAPTURES")
+    if not folder:
+        pytest.skip("set TED_AUTOCONNECT_CAPTURES to editor before/after capture pairs")
+    captures = sorted(Path(folder).glob("*_before.ted"))
+    assert captures, "TED_AUTOCONNECT_CAPTURES contains no NAME_before.ted captures"
+    monkeypatch.setattr(edit, "ZONE_AUTO_CONNECT_WRITES_VERIFIED", True)
+    monkeypatch.setattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", True)
+    for before_path in captures:
+        after_path = before_path.with_name(before_path.name[:-len("_before.ted")] + "_after.ted")
+        assert after_path.is_file(), f"missing paired capture: {after_path.name}"
+        actual, _ = edit.apply_edits(before_path.read_bytes(), [edit.AutoConnectZones()], "land")
+        assert actual == after_path.read_bytes(), before_path.name
