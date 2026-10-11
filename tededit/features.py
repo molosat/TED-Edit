@@ -24,10 +24,11 @@ GATES = {
         "scale": ("SetDecal", "DECAL_WRITES_VERIFIED"),
         "set": ("SetDecal", "DECAL_WRITES_VERIFIED"),
         "delete": ("DeleteDecal", "DECAL_DELETE_VERIFIED")},
-    "tracks": {command: (operation, "TRACK_WRITES_VERIFIED") for command, operation in (
-        ("add", "AddTrack"), ("add_point", "AddPoint"), ("move_point", "MovePoint"),
-        ("delete_point", "DeletePoint"), ("set", "SetTrackProperty"),
-        ("set_point", "SetPointWidth"), ("set_width", "SetTrackWidth"), ("delete", "DeleteTrack"))},
+    "tracks": {"add": ("AddTrack", "TRACK_MEMBERSHIP_WRITES_VERIFIED"),
+        **{command: (operation, "TRACK_WRITES_VERIFIED") for command, operation in (
+            ("add_point", "AddPoint"), ("move_point", "MovePoint"), ("delete_point", "DeletePoint"),
+            ("set", "SetTrackProperty"), ("set_point", "SetPointWidth"), ("set_width", "SetTrackWidth"))},
+        "delete": ("DeleteTrack", "TRACK_MEMBERSHIP_WRITES_VERIFIED")},
     "zones": {"add": ("AddZone", None), "delete": ("DeleteZone", None),
         "set": ("SetZoneName", "HINT_ZONE_NAME_WRITES_VERIFIED"),
         "add_hint": ("AddHint", "HINT_ZONE_WRITES_VERIFIED"),

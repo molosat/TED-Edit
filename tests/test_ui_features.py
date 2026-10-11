@@ -159,8 +159,14 @@ def test_current_enabled_commands(window, feature_map):
     window.show_document(doc)
     enabled = {(family, label) for family, commands in window.features_dock.commands.items()
                for label, button in commands.items() if button.isEnabled()}
-    assert enabled == {("decals", "Place decal"), ("decals", "Move"), ("decals", "Delete decal"),
-                       ("zones", "Add hint"), ("zones", "Apply hint value")}
+    assert enabled == {("decals", label) for label in ("Place decal", "Move", "Delete decal", "Rotate", "Scale",
+                                                       "Apply fields")} | {
+        ("tracks", label) for label in ("Add point", "Move point", "Delete point", "Apply properties",
+                                        "Apply point width", "Apply track width")} | {
+        ("zones", label) for label in ("Add hint", "Apply hint value", "Apply parameters", "Remove hint",
+                                       "Replace token")}
+    for label in ("Add track", "Delete track"):
+        assert "TRACK_MEMBERSHIP_WRITES_VERIFIED" in window.features_dock.commands["tracks"][label].toolTip()
     assert "AddZone" in window.features_dock.commands["zones"]["Add zone"].toolTip()
     assert "DeleteZone" in window.features_dock.commands["zones"]["Delete zone"].toolTip()
 
@@ -234,9 +240,10 @@ UI_FUTURE = [
     ("DECAL_WRITES_VERIFIED", "decals", "Rotate"),
     ("DECAL_WRITES_VERIFIED", "decals", "Scale"),
     ("DECAL_WRITES_VERIFIED", "decals", "Apply fields"),
+    *[("TRACK_MEMBERSHIP_WRITES_VERIFIED", "tracks", label) for label in ("Add track", "Delete track")],
     *[("TRACK_WRITES_VERIFIED", "tracks", label) for label in (
-        "Add track", "Add point", "Move point", "Delete point", "Apply properties",
-        "Delete track", "Apply point width", "Apply track width")],
+        "Add point", "Move point", "Delete point", "Apply properties",
+        "Apply point width", "Apply track width")],
     ("HINT_ZONE_NAME_WRITES_VERIFIED", "zones", "Apply parameters"),
     ("HINT_ZONE_REMOVE_VERIFIED", "zones", "Remove hint"),
     ("HINT_ZONE_TOKEN_WRITES_VERIFIED", "zones", "Replace token"),
@@ -246,6 +253,8 @@ UI_FUTURE = [
 @pytest.mark.parametrize("flag,family,label", UI_FUTURE)
 def test_future_flag_enables_ui_command_end_to_end(window, feature_map, monkeypatch, flag, family, label):
     doc, raw = feature_map
+    # Flags flip True as evidence lands; start from False so the test proves the enable path either way.
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), flag, False)
     window.show_document(doc)
     dock = window.features_dock
     button = dock.commands[family][label]

@@ -91,8 +91,9 @@ FLAGS = {
     "add_decal": "DECAL_ADD_VERIFIED", "move_decal": "DECAL_POSITION_WRITES_VERIFIED",
     "delete_decal": "DECAL_DELETE_VERIFIED",
     **{name: "DECAL_WRITES_VERIFIED" for name in ("rotate_decal", "scale_decal", "set_decal_fields")},
-    **{name: "TRACK_WRITES_VERIFIED" for name in ("add_track", "add_control_point", "move_control_point",
-        "delete_control_point", "set_track_properties", "set_control_point_properties", "delete_track", "set_track_width")},
+    **{name: "TRACK_WRITES_VERIFIED" for name in ("add_control_point", "move_control_point",
+        "delete_control_point", "set_track_properties", "set_control_point_properties", "set_track_width")},
+    **{name: "TRACK_MEMBERSHIP_WRITES_VERIFIED" for name in ("add_track", "delete_track")},
     "set_zone_parameters": "HINT_ZONE_NAME_WRITES_VERIFIED",
     "add_hint": "HINT_ZONE_WRITES_VERIFIED", "set_hint_value": "HINT_ZONE_WRITES_VERIFIED",
     "remove_hint": "HINT_ZONE_REMOVE_VERIFIED", "replace_hint_token": "HINT_ZONE_TOKEN_WRITES_VERIFIED",
@@ -184,7 +185,9 @@ def test_every_wired_command_stage_save_reparse_undo(feature_map, monkeypatch, n
     elif name == "remove_hint":
         assert changed[2][0].hints == (("Retreat", 4.),)
     elif name == "replace_hint_token":
-        assert changed[2][0].hints == (("High_Ground", 2.), ("Retreat", 4.))
+        # The kernel writes hints in the editor's save order (hash buckets), not append order.
+        order = kernel.import_kernel_module("ted_hint_zones").editor_hint_order(["Retreat", "High_Ground"])
+        assert changed[2][0].hints == tuple((t, {"Retreat": 4., "High_Ground": 2.}[t]) for t in order)
     elif name == "set_hint_value":
         assert changed[2][0].hints == (("Base", 7.25), ("Retreat", 4.))
 
@@ -212,6 +215,7 @@ def test_picker_clamp_uses_slot_count_and_does_not_modify_loaded_cell():
 
 def test_refusal_mid_replay_keeps_source_and_destination(feature_map, tmp_path, monkeypatch):
     doc, raw = feature_map
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "TRACK_WRITES_VERIFIED", False)
     doc.move_object(11, 40, 40)
     doc.set_field("env.sun_z", {"env": 0}, 30.)
     doc.pending_operations.append(features.FeatureOperation("tracks", "set", 0, values=(("opacity", .5),)))
@@ -227,8 +231,9 @@ def test_refusal_mid_replay_keeps_source_and_destination(feature_map, tmp_path, 
     assert doc._object_snapshot() == before
 
 
-def test_mixed_objects_fields_planes_preserve_features_in_commit_order(feature_map):
+def test_mixed_objects_fields_planes_preserve_features_in_commit_order(feature_map, monkeypatch):
     doc, raw = feature_map
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "DECAL_WRITES_VERIFIED", False)
     payloads = feature_payloads(raw)
     doc.move_object(11, 40, 40)
     doc.set_field("env.sun_z", {"env": 0}, 20.)
