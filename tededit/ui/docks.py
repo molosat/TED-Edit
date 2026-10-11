@@ -77,7 +77,9 @@ class LayersDock(QDockWidget):
             slider.setToolTip(error or f"Opacity: {slider.value()}%")
         self.elevation.setEnabled(self.checkboxes["height"].isEnabled())
         self.elevation.setToolTip(model.errors.get("height", ""))
-        self.notice.setText("No readable heightfield; showing objects on a neutral canvas."
+        self.notice.setText("Space map; object editing available, terrain tools unavailable."
+                            if model.kind == "space" else
+                            "No readable heightfield; showing objects on a neutral canvas."
                             if model.heights is None else "")
         while self.legend.count():
             item = self.legend.takeAt(0)
@@ -262,6 +264,10 @@ class ToolsDock(QDockWidget):
 
     def configure(self, document, codes):
         editable = document is not None and document.editable
+        self._terrain_editable = editable
+        self.recompute_lighting.setEnabled(editable)
+        if not editable:
+            self.recompute_lighting.setChecked(False)
         for tool, button in self.buttons.items():
             available = editable
             if tool == "Paint texture":
@@ -288,15 +294,18 @@ class ToolsDock(QDockWidget):
         self._changed()
 
     def _changed(self, *_):
-        self.target.setEnabled(self.tool == "Set height")
-        self.seed.setEnabled(self.tool == "Noise")
-        self.texture.setEnabled(self.tool == "Paint texture")
-        self.passability.setEnabled(self.tool == "Paint passability")
+        terrain = self._terrain_editable
+        for control in (self.shape, self.radius, self.strength, self.falloff):
+            control.setEnabled(terrain)
+        self.target.setEnabled(terrain and self.tool == "Set height")
+        self.seed.setEnabled(terrain and self.tool == "Noise")
+        self.texture.setEnabled(terrain and self.tool == "Paint texture")
+        self.passability.setEnabled(terrain and self.tool == "Paint passability")
         self.changed.emit()
 
 
 class PropertiesDock(QDockWidget):
-    move_requested = Signal(int, float, float)
+    move_requested = Signal(int, float, float, object)
     heading_requested = Signal(int, float)
 
     def __init__(self, parent=None):
@@ -305,9 +314,10 @@ class PropertiesDock(QDockWidget):
         self.objectid = None
         body = QWidget()
         form = QFormLayout(body)
-        self.identity, self.type_name, self.z, self.team = QLabel(), QLabel(), QLabel(), QLabel()
+        self.identity, self.type_name, self.team = QLabel(), QLabel(), QLabel()
+        self.z = QDoubleSpinBox()
         self.x, self.y, self.heading = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
-        for field in (self.x, self.y, self.heading):
+        for field in (self.x, self.y, self.z, self.heading):
             field.setDecimals(4)
             field.setRange(-1e12, 1e12)
             field.setKeyboardTracking(False)
@@ -315,29 +325,33 @@ class PropertiesDock(QDockWidget):
         for label, field in (("objectid", self.identity), ("Type", self.type_name), ("x", self.x),
                              ("y", self.y), ("z", self.z), ("Heading", self.heading), ("Team entry", self.team)):
             form.addRow(label, field)
-        for field in (self.x, self.y):
+        for field in (self.x, self.y, self.z):
             field.editingFinished.connect(self._move)
         self.heading.editingFinished.connect(self._rotate)
         self.setWidget(body)
         self.configure(None, {}, False)
 
-    def configure(self, obj, names, editable, *, move_enabled=True):
+    def configure(self, obj, names, editable, *, move_enabled=True, space=False):
         self.objectid = obj.objectid if obj else None
         self.identity.setText(str(obj.objectid) if obj else "Select one object")
         self.type_name.setText(names.get(obj.type_crc, f"0x{obj.type_crc:08X}") if obj else "")
-        self.z.setText(f"{obj.position[2]:.4f}" if obj else "")
+        self.z.setReadOnly(not space)
+        self.z.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.UpDownArrows if space
+                                else QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.team.setText(("Yes" if obj.has_team_entry else "No") if obj else "")
         for field, value in ((self.x, obj.position[0] if obj else 0),
                              (self.y, obj.position[1] if obj else 0),
+                             (self.z, obj.position[2] if obj else 0),
                              (self.heading, obj.rotation[2] if obj else 0)):
             field.blockSignals(True)
             field.setValue(value)
-            field.setEnabled(obj is not None and editable and move_enabled)
+            field.setEnabled(obj is not None and editable and move_enabled and (field is not self.z or space))
             field.blockSignals(False)
 
     def _move(self):
         if self.objectid is not None and self.x.isEnabled():
-            self.move_requested.emit(self.objectid, self.x.value(), self.y.value())
+            self.move_requested.emit(self.objectid, self.x.value(), self.y.value(),
+                                     self.z.value() if not self.z.isReadOnly() else None)
 
     def _rotate(self):
         if self.objectid is not None and self.heading.isEnabled():

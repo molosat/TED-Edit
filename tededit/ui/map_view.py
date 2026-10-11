@@ -74,11 +74,15 @@ class MapView(QGraphicsView):
         self.objects_editable = False
         self._object_drag = False
         self.markers: list[ObjectMarker] = []
+        self.space_grid = None
+        self.space_boundary = None
         self.scene().selectionChanged.connect(self._selection_changed)
 
     def show_model(self, model: MapModel) -> None:
         self.markers = []
         self.scene().clear()
+        self.space_grid = self.space_boundary = None
+        self.setBackgroundBrush(QColor("#151b26" if model.kind == "space" else "#30353d"))
         self._raster = self.scene().addPixmap(QPixmap())
         # Put pixel centres on integer grid samples, including row zero at y=0.
         self._raster.setPos(-0.5, -model.height + 0.5)
@@ -94,7 +98,28 @@ class MapView(QGraphicsView):
             marker = ObjectMarker(row, model)
             self.scene().addItem(marker)
             self.markers.append(marker)
-        if model.heights is not None:
+        if model.kind == "space" and model.space_extent is not None:
+            width, height = (value / 20 for value in model.space_extent)
+            bounds = QRectF(-width / 2, -height / 2, width, height)
+            # The scene uses the same world/20, -y transform as land markers.
+            path = QPainterPath()
+            step = 1000 / 20
+            for x in range(math.ceil(bounds.left() / step), math.floor(bounds.right() / step) + 1):
+                path.moveTo(x * step, bounds.top())
+                path.lineTo(x * step, bounds.bottom())
+            for y in range(math.ceil(bounds.top() / step), math.floor(bounds.bottom() / step) + 1):
+                path.moveTo(bounds.left(), y * step)
+                path.lineTo(bounds.right(), y * step)
+            pen = QPen(QColor("#2b374a"), 1)
+            pen.setCosmetic(True)
+            self.space_grid = self.scene().addPath(path, pen)
+            pen = QPen(QColor("#71819b"), 1)
+            pen.setCosmetic(True)
+            self.space_boundary = self.scene().addRect(bounds, pen)
+            for item in (self.space_grid, self.space_boundary):
+                item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                item.setZValue(-1)
+        elif model.heights is not None:
             bounds = QRectF(-0.5, -model.height + 0.5, model.width, model.height)
         elif self.markers:
             positions = [marker.pos() for marker in self.markers]

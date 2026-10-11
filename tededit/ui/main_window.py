@@ -412,8 +412,10 @@ class MainWindow(QMainWindow):
         dirty = doc is not None and doc.dirty
         path = doc.path if doc is not None else self.model.path if self.model else None
         self.setWindowTitle(f"{path.name}{' *' if dirty else ''} — TED-Edit" if path else "TED-Edit")
-        self.save_action.setEnabled(doc is not None and doc.editable)
-        self.save_as_action.setEnabled(doc is not None and doc.editable)
+        can_save = doc is not None and (doc.editable or getattr(doc, "objects_editable", False))
+        self.save_action.setEnabled(can_save)
+        self.save_as_action.setEnabled(can_save)
+        self.lighting_action.setEnabled(doc is not None and doc.editable)
         self.export_preview_action.setEnabled(self.model is not None and self.model.heights is not None)
         for action, available, label, verb in (
                 (self.undo_action, doc is not None and doc.can_undo, doc.history.undo_label if doc else None, "Undo"),
@@ -448,7 +450,7 @@ class MainWindow(QMainWindow):
         writes = deletes = False
         if editable:
             try:
-                writes, deletes = kernel.object_capabilities()
+                writes, deletes = kernel.object_capabilities(getattr(doc, "kind", "land"))
             except Exception:
                 editable = False
         ids = self.view.selected_ids()
@@ -466,7 +468,8 @@ class MainWindow(QMainWindow):
         if self.tools_dock.tool == "Place":
             self.view.objects_editable = bool(can_place)
         obj = next((obj for obj in self.model.objects if obj.objectid in ids), None) if self.model and len(ids) == 1 else None
-        self.properties_dock.configure(obj, self.type_names, bool(editable and not active), move_enabled=writes)
+        self.properties_dock.configure(obj, self.type_names, bool(editable and not active),
+                                       move_enabled=writes, space=doc is not None and getattr(doc, "kind", None) == "space")
         self.placement_dock.search.setEnabled(editable)
         self.placement_dock.types.setEnabled(editable)
 
@@ -513,8 +516,8 @@ class MainWindow(QMainWindow):
             if ids:
                 self._set_selection(ids)
 
-    def _property_move(self, oid, x, y):
-        self._object_command(lambda: self.document.move_object(oid, x, y))
+    def _property_move(self, oid, x, y, z=None):
+        self._object_command(lambda: self.document.move_object(oid, x, y, z=z))
 
     def _property_rotate(self, oid, heading):
         self._object_command(lambda: self.document.rotate_object(oid, heading))
@@ -553,7 +556,7 @@ class MainWindow(QMainWindow):
 
     def save_map(self, _checked=False, *, path=None):
         self._end_stroke()
-        if self.document is None or not self.document.editable:
+        if self.document is None or not (self.document.editable or self.document.objects_editable):
             return False
         try:
             options = {"recompute_lighting": self.tools_dock.recompute_lighting.isChecked()}

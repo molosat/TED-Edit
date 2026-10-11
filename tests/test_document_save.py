@@ -275,7 +275,7 @@ def test_stage_high_unnamed_slot_refuses(make_map):
 def test_space_with_readable_terrain_still_refuses_edit_save(make_map):
     doc, raw = make_map(kind=2)
     brushes.raise_height(doc, Brush(), (60, 40))
-    with pytest.raises(SaveRefused, match="not-a-land-terrain-map"):
+    with pytest.raises(SaveRefused, match="terrain-unavailable"):
         doc.save()
     assert doc.path.read_bytes() == raw
 

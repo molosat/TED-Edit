@@ -35,3 +35,4 @@ class MapModel:
     objects: tuple[ObjectInfo, ...] = ()
     errors: dict[str, str] = field(default_factory=dict)
     kind: str = "land"
+    space_extent: tuple[float, float] | None = None

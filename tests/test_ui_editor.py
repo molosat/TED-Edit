@@ -254,17 +254,17 @@ def test_save_as_uses_source_bytes_and_preserves_original(window, app, make_map,
     assert len(backups) == 1 and backups[0].read_bytes() == b"previous target"
 
 
-def test_read_only_space_and_no_heightfield(window, make_map, tmp_path):
+def test_space_terrain_disabled_with_and_without_heightfield(window, make_map, tmp_path):
     doc, raw = make_map(kind=2)
     assert window.open_map(doc.path)
-    assert not window.document.editable and not window.save_action.isEnabled()
+    assert not window.document.editable and window.save_action.isEnabled()
     assert not window.tools_dock.buttons["Raise"].isEnabled()
     from test_document_save import fx
     path = tmp_path / "space.ted"
     path.write_bytes(fx.land_map(kind=2, grid=b""))
     assert window.open_map(path)
     assert window.document.heights is None
-    assert "neutral canvas" in window.layers_dock.notice.text()
+    assert "Space map" in window.layers_dock.notice.text()
     assert window.view._brush is None
 
 

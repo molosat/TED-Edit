@@ -19,7 +19,7 @@ try:
 except kernel.KernelNotFound as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
-from test_objects import NAMES, object_map, template_index_path
+from test_objects import NAMES, object_map, space_map, template_index_path
 from test_ui_editor import app, window
 
 
@@ -49,6 +49,7 @@ def test_selection_sync_shift_add_and_clear(window, app, object_map):
     assert window.properties_dock.objectid == 11
     assert window.properties_dock.type_name.text() == "PROP_A"
     assert window.properties_dock.x.isEnabled()
+    assert window.properties_dock.z.isReadOnly() and not window.properties_dock.z.isEnabled()
     click(window, 4, 4, Qt.KeyboardModifier.ShiftModifier)
     assert doc.selection == {11, 12} and selected_rows(window) == {0, 1}
     assert window.view.selected_ids() == {11, 12}
@@ -228,16 +229,111 @@ def test_refusal_is_visible_and_does_not_mutate(window, app, object_map, monkeyp
     assert not doc.dirty and len(doc.objects) == 2
 
 
-def test_space_object_ui_disabled(window, app, tmp_path, monkeypatch):
-    from test_objects import fx, crc
-    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", True)
-    path = tmp_path / "space.ted"
-    path.write_bytes(fx.space_map(fx.modern_object_record(11, crc("PROP_A"), (0, 0, 0), (0, 0, 0))))
-    assert window.open_map(path)
-    window.set_type_names(NAMES)
-    window.objects_dock.table.selectRow(0)
-    assert not any(action.isEnabled() for action in (window.delete_action, window.rotate_action,
-               window.duplicate_action, window.save_action))
-    assert not window.tools_dock.buttons["Place"].isEnabled()
-    assert not window.properties_dock.x.isEnabled() and not window.properties_dock.heading.isEnabled()
-    assert not window.placement_dock.types.isEnabled()
+def test_space_tools_properties_extent_and_grid(space_object_fields, window, app, space_map):
+    doc = show_objects(window, app, space_map)
+    click(window, -50, 50)
+    assert doc.selection == {11}
+    assert all(action.isEnabled() for action in (window.delete_action, window.rotate_action,
+               window.duplicate_action, window.save_action, window.save_as_action))
+    assert window.tools_dock.buttons["Place"].isEnabled()
+    assert window.tools_dock.buttons["Select"].isEnabled()
+    assert all(not button.isEnabled() for name, button in window.tools_dock.buttons.items()
+               if name not in ("Select", "Place"))
+    assert all(not control.isEnabled() for control in (window.tools_dock.shape,
+               window.tools_dock.radius, window.tools_dock.strength, window.tools_dock.falloff,
+               window.tools_dock.recompute_lighting, window.lighting_action))
+    assert window.view._brush is None
+    assert window.placement_dock.types.isEnabled()
+    properties = window.properties_dock
+    assert all(field.isEnabled() for field in (properties.x, properties.y, properties.z, properties.heading))
+    assert not properties.z.isReadOnly()
+    assert properties.z.value() == 75
+    view = window.view
+    assert view.backgroundBrush().color().name() == "#151b26"
+    assert view._content_rect == view.space_boundary.rect()
+    assert (view._content_rect.x(), view._content_rect.y(), view._content_rect.width(),
+            view._content_rect.height()) == (-200, -150, 400, 300)
+    path = view.space_grid.path()
+    assert path.elementCount() == (9 + 7) * 2
+    assert path.elementAt(2).x - path.elementAt(0).x == 50  # 1000 world units
+    # +y is above the origin; fit includes both corners of the full extent.
+    assert view.markers[0].pos() == QPointF(-50, -50)
+    view.fit()
+    assert view.viewport().rect().contains(view.mapFromScene(view._content_rect.topLeft()))
+    assert view.viewport().rect().contains(view.mapFromScene(view._content_rect.bottomRight()))
+    properties.x.setValue(-500)
+    properties.y.setValue(2000)
+    properties.z.setValue(-42)
+    properties.z.editingFinished.emit()
+    assert doc.object(11).position == (-500, 2000, -42)
+    properties.x.setValue(4001)
+    properties.x.editingFinished.emit()
+    assert "position-outside-bounds" in window.statusBar().currentMessage()
+    assert "outside the space extent" in window.statusBar().currentMessage()
+    assert doc.object(11).position == (-500, 2000, -42)
+    assert properties.x.value() == -500  # Refused properties reflect the actual object.
+
+
+def test_space_drag_move_rotation_delete_undo_redo(space_object_fields, window, app, space_map):
+    doc = show_objects(window, app, space_map)
+    initial = doc.objects
+    view = window.view
+    first = view.mapFromScene(view.grid_to_scene(-50, 50))
+    end = view.mapFromScene(view.grid_to_scene(-25, 100))
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=first)
+    QTest.mouseMove(view.viewport(), end)
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
+    assert doc.object(11).position[:2] == pytest.approx((-500, 2000), abs=60)
+    assert doc.object(11).position[2] == 75 and doc.history.labels == ("Move objects",)
+    QTest.keyClick(view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert doc.objects == initial
+    QTest.keyClick(view, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+    assert doc.object(11).position[2] == 75
+    properties = window.properties_dock
+    properties.heading.setValue(80)
+    properties.heading.editingFinished.emit()
+    QTest.keyClick(view, Qt.Key.Key_R)
+    event = QWheelEvent(QPointF(50, 50), QPointF(50, 50), QPoint(), QPoint(0, 120),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
+                        Qt.ScrollPhase.NoScrollPhase, False)
+    app.sendEvent(view.viewport(), event)
+    assert doc.object(11).rotation == (3, 4, 100)
+    QTest.keyClick(view, Qt.Key.Key_Delete)
+    assert [obj.objectid for obj in doc.objects] == [12]
+    window.undo()
+    assert len(doc.objects) == len(view.markers) == window.objects_dock.table.rowCount() == 2
+    assert window.save_map()
+    assert kernel.object_roster(doc.path.read_bytes()) == doc.objects
+
+
+def test_space_drag_bounds_refusal_preserves_history(window, app, space_map):
+    doc = show_objects(window, app, space_map)
+    window._set_selection({11, 12})
+    initial = doc._object_snapshot()
+    window._begin_object_drag(-50, 50)
+    window._move_object_drag(300, 50, False)
+    assert "outside the space extent" in window.statusBar().currentMessage()
+    window._end_stroke()
+    assert doc._object_snapshot() == initial and not doc.dirty and not doc.history.labels
+    assert doc.selection == {11, 12}
+
+
+def test_space_ctrl_d_place_and_save_as(window, app, space_map, tmp_path):
+    doc = show_objects(window, app, space_map)
+    click(window, -50, 50)
+    QTest.keyClick(window.view, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+    assert doc.selection == {13} and doc.object(13).position == doc.object(11).position
+    window.placement_dock.search.setText("PROP_A")
+    window.tools_dock.set_tool("Place")
+    click(window, -25, 100)
+    assert doc.selection == {14} and doc.object(14).position[2] == 0
+    assert doc.history.labels == ("Duplicate objects", "Place object")
+    assert doc.object(14).position[:2] == pytest.approx((-500, 2000), abs=60)
+    window.undo()
+    assert len(doc.objects) == 3
+    window.redo()
+    assert len(doc.objects) == 4
+    source = doc.path
+    assert window.save_map(path=tmp_path / "space-copy.ted")
+    assert source.read_bytes() == space_map[1]
+    assert kernel.object_roster(doc.path.read_bytes()) == doc.objects

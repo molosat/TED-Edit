@@ -277,15 +277,239 @@ def test_duplicate_team_class_uses_kernel_regeneration(object_map, monkeypatch):
     assert kernel._modules().objects.team_entry_indices(doc.tree, oid)
 
 
-def test_space_bounds_helper_and_read_only(tmp_path):
-    raw = fx.space_map(fx.modern_object_record(11, crc("PROP_A"), (0, 0, 0), (0, 0, 0)))
+@pytest.fixture
+def space_map(tmp_path):
+    raw = fx.space_map(
+        fx.modern_object_record(11, crc("PROP_A"), (-1000, 1000, 75), (3, 4, 15)),
+        fx.modern_object_record(12, crc("DEFENDING FORCES POSITION"), (1000, -1000, 300), (0, 0, 30)),
+        dims=(8000., 6000.),
+        team_entries=(fx.team_entry(12, key=crc("DEFENDING FORCES POSITION")),))
     path = tmp_path / "space.ted"
     path.write_bytes(raw)
-    doc = MapDocument(path)
-    assert not doc.objects_editable
-    assert kernel.object_position(doc.tree, None, 100, 100, 20, keep_z=True) == (100, 100, 20)
-    with pytest.raises(Exception, match="outside the space extent"):
-        kernel.object_position(doc.tree, None, 999999, 100, 20, keep_z=True)
+    return MapDocument(path), raw
+
+
+@pytest.mark.parametrize("operation", ["move", "rotate", "delete", "duplicate", "place"])
+def test_space_commands_undo_redo_save_readback(space_object_fields, space_map, operation):
+    doc, raw = space_map
+    assert doc.kind == "space" and doc.objects_editable and not doc.editable
+    assert doc.heights is doc.layers is doc.passability is None
+    assert doc.space_extent == doc.to_model().space_extent == (8000, 6000)
+    initial = doc.objects
+    provider = TemplateProvider(doc, NAMES)
+    if operation == "move":
+        doc.move_object(11, -500, 2000)
+        assert doc.object(11).position == (-500, 2000, 75)
+    elif operation == "rotate":
+        doc.rotate_object(11, 90)
+        assert doc.object(11).rotation == (3, 4, 90)
+    elif operation == "delete":
+        doc.delete_object(12)
+        assert [obj.objectid for obj in doc.objects] == [11]
+    elif operation == "duplicate":
+        oid, = doc.duplicate_objects(provider, [12])
+        assert oid == 13 and doc.object(oid).has_team_entry
+        assert doc.object(oid).position == doc.object(12).position
+        assert doc.object(oid).rotation == doc.object(12).rotation
+    else:
+        oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", 11), -500, 2000, heading=70)
+        assert oid == 13 and doc.object(oid).position == (-500, 2000, 0)
+        assert doc.object(oid).rotation == (0, 0, 70)
+    expected = doc.objects
+    assert doc.dirty and doc.path.read_bytes() == raw and len(doc.history.labels) == 1
+    assert doc.undo() and doc.objects == initial and not doc.dirty and not doc.pending_object_ops
+    assert doc.redo() and doc.objects == expected
+    result = doc.save()
+    assert result.written and result.object_operations == 1 and result.changed_planes == ()
+    assert result.backup_path.read_bytes() == raw
+    reopened = MapDocument(doc.path)
+    assert reopened.objects == expected and reopened.objects_editable and not doc.dirty
+    assert not result.lighting_recomputed and not result.lighting_stale
+    assert doc.undo() and doc.objects == initial and doc.dirty
+    assert doc.redo() and not doc.dirty
+    doc.undo()
+    doc.save()
+    assert kernel.object_roster(doc.path.read_bytes()) == initial
+
+
+def test_space_position_preserves_z_and_accepts_numeric_z(space_object_fields, space_map):
+    doc, _ = space_map
+    assert kernel.object_position(doc.tree, None, 100, 100, 20) == (100, 100, 20)
+    doc.move_object(11, 4000, -3000, z=-42)
+    assert doc.object(11).position == (4000, -3000, -42)
+    doc.move_object(11, 100, 200)
+    assert doc.object(11).position == (100, 200, -42)
+    provider = TemplateProvider(doc, NAMES)
+    oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", 11), 0, 0, z=123)
+    assert doc.object(oid).position == (0, 0, 123)
+
+
+@pytest.mark.parametrize("command", [
+    lambda doc, provider: doc.move_object(11, 4001, 0),
+    lambda doc, provider: doc.move_objects({11: (0, 0), 12: (0, -3001)}),
+    lambda doc, provider: doc.place_object(provider, TemplateChoice("PROP_A", "map", 11), 0, 3001),
+])
+def test_space_bounds_refusal_has_no_state_change(space_map, command):
+    doc, raw = space_map
+    before = doc._object_snapshot()
+    with pytest.raises(Exception, match="outside the space extent") as caught:
+        command(doc, TemplateProvider(doc, NAMES))
+    assert caught.value.error_class == "position-outside-bounds"
+    assert doc._object_snapshot() == before and not doc.dirty
+    assert not doc.history.labels and doc.history.stroke is None and doc.path.read_bytes() == raw
+
+
+def test_space_index_place_and_dirty_save_as(space_map, tmp_path, monkeypatch):
+    doc, raw = space_map
+    module = kernel.import_kernel_module("ted_templates")
+    record = module.normalize_record(fx.modern_object_record(1, crc("PROP_A"), (0, 0, 0), (0, 0, 0)))
+    index = tmp_path / "space-index.json"
+    module.write_index(index, editor_build=module.E2_PROVEN_EDITOR_BUILD,
+                       session_id="synthetic", kind="space", records={"PROP_A": record},
+                       team_entries={"PROP_A": False})
+    provider = TemplateProvider(doc)
+    provider.load_index(index)
+    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", False)
+    oid = doc.place_object(provider, TemplateChoice("PROP_A", "index"), -100, 200, z=30)
+    assert doc.object(oid).position == (-100, 200, 30)
+    source = doc.path
+    target = tmp_path / "copy.ted"
+    target.write_bytes(b"previous destination")
+    result = doc.save_copy(target)
+    assert source.read_bytes() == raw and doc.path == target
+    assert result.backup_path.read_bytes() == b"previous destination"
+    assert MapDocument(target).objects == doc.objects and not doc.dirty
+
+
+def test_space_unchanged_save_copy_runs_object_gates(space_map, tmp_path, monkeypatch):
+    doc, raw = space_map
+    calls = []
+    for module, name in ((kernel._modules().edit, "verify_identity"),
+                         (kernel._modules().edit, "verify_readback"),
+                         (kernel._modules().populate, "kernel_gate")):
+        original = getattr(module, name)
+        def gate(*args, _name=name, _original=original, **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(module, name, gate)
+    source = doc.path
+    target = tmp_path / "unchanged.ted"
+    result = doc.save_copy(target)
+    assert calls == ["verify_identity", "verify_readback", "kernel_gate"]
+    assert result.written and doc.path == target and not doc.dirty
+    assert source.read_bytes() == target.read_bytes() == raw
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+@pytest.mark.parametrize("gate", ["verify_identity", "verify_readback", "kernel_gate"])
+def test_space_save_gate_refusal_preserves_source_target_and_state(space_object_fields, space_map, tmp_path, monkeypatch, dirty, gate):
+    doc, raw = space_map
+    if dirty:
+        doc.move_object(11, 0, 0)
+    before = doc._object_snapshot()
+    source = doc.path
+    target = tmp_path / "refused.ted"
+    target.write_bytes(b"existing")
+    def refuse(*args, **kwargs):
+        raise kernel.WriteRefusal("synthetic-space-gate", "refused")
+    module = kernel._modules().populate if gate == "kernel_gate" else kernel._modules().edit
+    monkeypatch.setattr(module, gate, refuse)
+    with pytest.raises(SaveRefused, match="synthetic-space-gate"):
+        doc.save_copy(target)
+    assert doc.path == source and source.read_bytes() == raw and target.read_bytes() == b"existing"
+    assert doc._object_snapshot() == before and doc.dirty == dirty
+    assert not list(tmp_path.glob("*.bak"))
+
+
+def test_space_object_parse_error_disables_edits(tmp_path):
+    path = tmp_path / "broken.ted"
+    doc = MapDocument.from_bytes(fx.space_map(fx.chunk(0x44C, b"bad")), path)
+    assert "objects" in doc.errors and not doc.objects_editable
     with pytest.raises(kernel.WriteRefusal, match="unavailable"):
-        doc.move_object(11, 40, 40, keep_z=True)
-    assert path.read_bytes() == raw
+        doc.delete_object(11)
+
+
+@pytest.mark.parametrize("flag, command", [
+    ("OBJECT_WRITES_VERIFIED", lambda doc: doc.move_object(11, 0, 0)),
+    ("OBJECT_WRITES_VERIFIED", lambda doc: doc.rotate_object(11, 90)),
+    ("OBJECT_DELETE_VERIFIED", lambda doc: doc.delete_object(12)),
+])
+def test_space_compatibility_keeps_kernel_flags_and_registry(space_map, monkeypatch, flag, command):
+    doc, _ = space_map
+    fields = kernel.import_kernel_module("ted_fields")
+    original_rows = {name: fields.REGISTRY[name] for name in ("object.position", "object.rotation")}
+    before = doc._object_snapshot()
+    monkeypatch.setattr(kernel._modules().edit, flag, False)
+    with pytest.raises(Exception, match="blocked"):
+        command(doc)
+    assert doc._object_snapshot() == before and not doc.dirty and not doc.history.labels
+    assert all(fields.REGISTRY[name] is row for name, row in original_rows.items())
+
+
+def test_space_save_never_calls_terrain_writers(space_object_fields, space_map, monkeypatch):
+    doc, _ = space_map
+    doc.move_object(11, 0, 0)
+    def terrain_write(*args, **kwargs):
+        pytest.fail("Space object save called a terrain writer")
+    m = kernel._modules()
+    for module, name in ((m.terrain, "write_height_grid"), (m.terrain, "write_layer_indices"),
+                         (m.passability, "write_passability_grid"), (m.rotate, "compute_terrain_shadows")):
+        monkeypatch.setattr(module, name, terrain_write)
+    assert doc.save().written
+    assert MapDocument(doc.path).objects == doc.objects
+
+
+def test_space_save_rechecks_bounds_before_install(space_object_fields, space_map, monkeypatch):
+    doc, raw = space_map
+    doc.move_object(11, 0, 0)
+    def refuse(*args, **kwargs):
+        raise kernel.WriteRefusal("position-outside-bounds", "changed extent")
+    monkeypatch.setattr(kernel._modules().populate, "_check_space_bounds", refuse)
+    with pytest.raises(SaveRefused, match="position-outside-bounds"):
+        doc.save()
+    assert doc.path.read_bytes() == raw and doc.dirty and not list(doc.path.parent.glob("*.bak"))
+
+
+def test_shipped_space_map_move_undo_in_memory(space_object_fields, tmp_path):
+    from tededit.gamedata import GameData, find_game_roots
+    roots = find_game_roots()
+    if not roots:
+        pytest.skip("No game install found")
+    for root in roots:
+        game = GameData(root)
+        names = [name for name in game.list("DATA/ART/MAPS/*SPACE*.TED")
+                 if "_SPACE_PLANET_" in name or "_MP_SPACE_" in name]
+        if not names:
+            continue
+        raw = game.read(names[0])
+        doc = MapDocument.from_bytes(raw, tmp_path / "shipped-space.ted")
+        assert doc.kind == "space" and doc.objects_editable and not doc.editable
+        initial = doc.objects
+        width, height = doc.space_extent
+        obj = next(obj for obj in doc.objects if abs(obj.position[0]) <= width / 2
+                   and abs(obj.position[1]) <= height / 2)
+        x, y, z = obj.position
+        doc.move_object(obj.objectid, x + (1 if x < width / 2 - 1 else -1), y)
+        assert doc.dirty and doc.object(obj.objectid).position[2] == z
+        assert doc.undo() and doc.objects == initial and not doc.dirty
+        assert game.read(names[0]) == raw and not doc.path.exists()
+        return
+    pytest.skip("No shipped space map found in the game installs")
+
+
+def test_space_move_rotate_follow_kernel_applicability(space_map):
+    """Until the kernel widens object.position/rotation, space moves refuse untouched."""
+    doc, raw = space_map
+    fields = kernel.import_kernel_module("ted_fields").REGISTRY
+    if fields["object.position"].applicability == "both":
+        pytest.skip("kernel already applies object fields to space maps")
+    assert kernel.object_capabilities("space")[0] is False
+    before = (doc.objects, list(doc.pending_object_ops), doc.can_undo)
+    with pytest.raises(Exception):
+        doc.move_object(11, 0.0, 0.0)
+        doc.save()
+    doc2 = MapDocument.from_bytes(raw, doc.path)
+    with pytest.raises(Exception):
+        doc2.rotate_object(11, 45.0)
+    assert (doc2.objects, doc2.pending_object_ops) == (MapDocument.from_bytes(raw, doc.path).objects, [])
+    assert doc.path.read_bytes() == raw

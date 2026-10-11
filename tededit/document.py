@@ -1,4 +1,4 @@
-"""UI-free editable terrain and its guarded save transaction."""
+"""UI-free terrain/object editing and the guarded save transaction."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +48,7 @@ class MapDocument:
         self.known_codes = opened.known_codes
         self.layer_names = opened.model.layer_names
         self.objects, self.errors, self.kind = opened.model.objects, dict(opened.model.errors), opened.model.kind
+        self.space_extent = opened.model.space_extent
         self.heights = None if opened.heights is None else opened.heights.copy()
         self.layers = None if opened.model.layers is None else opened.model.layers.copy()
         self.passability = None if opened.model.passability is None else opened.model.passability.copy()
@@ -91,7 +92,12 @@ class MapDocument:
 
     @property
     def objects_editable(self):
-        return self.editable and "objects" not in self.errors
+        if "objects" in self.errors:
+            return False
+        try:
+            return self.editable or kernel.document_kind(self.tree) == "space"
+        except Exception:
+            return False
 
     def _object_snapshot(self):
         return tuple(self.pending_object_ops), self.objects, self._object_preview_bytes
@@ -128,15 +134,25 @@ class MapDocument:
         return True
 
     def move_objects(self, positions, *, keep_z=False):
+        """Move x/y pairs; space maps also accept explicit x/y/z triples."""
         operations = []
-        for objectid, (x, y) in positions.items():
+        for objectid, coordinates in positions.items():
+            if len(coordinates) not in (2, 3):
+                raise kernel.WriteRefusal("invalid-position", "Position requires x/y or space x/y/z")
             obj = self.object(objectid)
-            position = kernel.object_position(self.tree, self.heights, x, y, obj.position[2], keep_z=keep_z)
+            x, y = coordinates[:2]
+            z = obj.position[2]
+            if len(coordinates) == 3:
+                if kernel.document_kind(self.tree) != "space":
+                    raise kernel.WriteRefusal("terrain-z", "Land object z follows terrain")
+                z = coordinates[2]
+            position = kernel.object_position(self.tree, self.heights, x, y, z, keep_z=keep_z)
             operations.append(kernel.ObjectOperation("move", objectid, position))
         return self._apply_objects(operations, "Move objects")
 
-    def move_object(self, objectid, x, y, *, keep_z=False):
-        return self.move_objects({objectid: (x, y)}, keep_z=keep_z)
+    def move_object(self, objectid, x, y, *, keep_z=False, z=None):
+        coordinates = (x, y) if z is None else (x, y, z)
+        return self.move_objects({objectid: coordinates}, keep_z=keep_z)
 
     def rotate_objects(self, headings):
         operations = [kernel.ObjectOperation("rotate", oid, (*self.object(oid).rotation[:2], heading))
@@ -203,7 +219,7 @@ class MapDocument:
             None if self.heights is None else self.heights.astype(np.float32) * self.height_scale,
             None if self.layers is None else self.layers.copy(), self.light,
             None if self.passability is None else self.passability.copy(),
-            self.layer_names, self.objects, dict(self.errors), self.kind,
+            self.layer_names, self.objects, dict(self.errors), self.kind, self.space_extent,
         )
 
     def begin_stroke(self, label):

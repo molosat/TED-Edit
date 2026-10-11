@@ -146,9 +146,17 @@ def _model_from_tree(path, ted, modules):
         objects = tuple(converted)
     except Exception as exc:
         errors["objects"] = error_message(exc)
+    kind = "land" if heights is not None else "space-or-flat"
+    extent = None
+    try:
+        kind = document_kind(ted) or "unknown"
+        if kind == "space":
+            extent = space_extent(ted)
+    except Exception as exc:
+        errors["frame"] = error_message(exc)
     return MapModel(
         path, width, height, heights, layers, light, passability,
-        tuple(names), objects, errors, "land" if heights is not None else "space-or-flat",
+        tuple(names), objects, errors, kind, extent,
     )
 
 
@@ -181,7 +189,7 @@ def open_document(path: str | Path, data: bytes | None = None) -> EditableMap:
                     model.path, model.width, model.height, model.heights, model.layers,
                     model.light, None, model.layer_names, model.objects,
                     {**model.errors, "passability": "invalid-passability-code: source exceeds uint16"},
-                    model.kind,
+                    model.kind, model.space_extent,
                 )
     return EditableMap(original, tree, model, heights, modules.terrain.HEIGHT_SCALE,
                        frozenset(modules.passability.KNOWN_CODES))
@@ -208,7 +216,18 @@ def stage_document(original: bytes, planes: dict[str, np.ndarray],
     """
     m = _modules()
     tree = m.format.parse(original)
-    if m.populate.header_kind(tree) != "land":
+    kind = m.populate.header_kind(tree)
+    if kind == "space":
+        if planes or recompute_lighting:
+            raise WriteRefusal("terrain-unavailable", "Space maps have no editable terrain or lighting")
+        # Object-only checkpoint / unchanged Save As: the object writer's
+        # empty-script identity and semantic readback gates permit no changes.
+        staged = tree.to_bytes(use_cache=False)
+        m.edit.verify_identity(original, staged, ())
+        m.edit.verify_readback(original, staged, (), ())
+        m.populate.kernel_gate(original, staged)
+        return staged
+    if kind != "land":
         raise WriteRefusal("not-a-land-terrain-map", "editing requires a land map")
     before = original
     patches = []
@@ -326,9 +345,17 @@ class ObjectOperation:
     in_map: bool = False
 
 
-def object_capabilities():
+def object_capabilities(kind="land"):
+    """(move/rotate, delete) as the kernel allows them for this map kind.
+
+    The kernel registry's applicability is authoritative: a field still
+    labelled land-only is refused on space maps until its verification round.
+    """
     edit = _modules().edit
-    return bool(edit.OBJECT_WRITES_VERIFIED), bool(edit.OBJECT_DELETE_VERIFIED)
+    fields = import_kernel_module("ted_fields").REGISTRY
+    writes = bool(edit.OBJECT_WRITES_VERIFIED) and all(
+        fields[name].applicability in ("both", kind) for name in ("object.position", "object.rotation"))
+    return writes, bool(edit.OBJECT_DELETE_VERIFIED)
 
 
 def object_roster(data):
@@ -336,6 +363,13 @@ def object_roster(data):
     return tuple(ObjectInfo(obj.objectid, obj.type_crc, tuple(obj.position),
                             tuple(obj.rotation), obj.has_team_entry)
                  for obj in m.objects.objects_roster(m.format.parse(data)))
+
+
+def space_extent(tree):
+    """Kernel-validated world width/height, centred about (0, 0)."""
+    populate = import_kernel_module("ted_populate")
+    pre = populate.preflight(tree, kind_assert="space")
+    return populate.space_extent(tree, pre.list_root)
 
 
 def object_position(tree, heights, x, y, z, *, keep_z=False):
@@ -357,11 +391,8 @@ def object_position(tree, heights, x, y, z, *, keep_z=False):
             gx, gy = m.terrain.world_to_grid(current, x, y)
             z = m.terrain.sample_height(current, gx, gy)
     elif kind == "space":
-        pre = m.populate.preflight(tree)
-        extent = m.populate.space_extent(tree, pre.list_root)
+        extent = space_extent(tree)
         m.populate._check_space_bounds((x, y, z), extent)
-        if not keep_z:
-            raise WriteRefusal("terrain-unavailable", "Space moves require an explicit z")
     else:
         raise WriteRefusal("unsupported-kind", "Unknown map frame")
     return float(x), float(y), float(z)
@@ -375,6 +406,9 @@ def stage_object_operations(before, operations):
         kind = m.populate.header_kind(tree)
         if op.kind in ("move", "rotate", "delete"):
             m.objects.resolve_objectid(tree, op.objectid)
+            if kind == "space" and op.kind == "move":
+                # Recheck the true frame at save/replay, as well as preview.
+                object_position(tree, None, *op.value)
             edit = {"move": m.edit.MoveObject, "rotate": m.edit.RotateObject,
                     "delete": m.edit.DeleteObject}[op.kind]
             args = {} if op.kind == "delete" else {"to": op.value}
