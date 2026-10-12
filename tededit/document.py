@@ -198,13 +198,7 @@ class MapDocument:
 
     def _refresh_layer_names(self):
         try:
-            table = kernel.import_kernel_module("ted_paint").read_layer_table
-            tree = kernel.import_kernel_module("ted_format").parse(self.preview_bytes)
-            names = list(self.layer_names)
-            for slot in table(tree).slots:
-                if 0 <= slot.index < len(names):
-                    names[slot.index] = slot.color_texture
-            self.layer_names = tuple(names)
+            self.layer_names = self._layer_names_for(self.preview_bytes)
         except Exception:
             # An unreadable layer table already has a viewer error; unrelated
             # map settings must remain available on such a partial document.
@@ -213,6 +207,26 @@ class MapDocument:
     @property
     def settings_editable(self):
         return self.editable or (self.kind == "space" and self.objects_editable)
+
+    def _layer_names_for(self, raw):
+        """Layer slot names of raw from the layer table alone (cheap per edit)."""
+        table = kernel.import_kernel_module("ted_paint").read_layer_table
+        tree = kernel.import_kernel_module("ted_format").parse(raw)
+        names = list(self.layer_names)
+        for slot in table(tree).slots:
+            if 0 <= slot.index < len(names):
+                names[slot.index] = slot.color_texture
+        return tuple(names)
+
+    def _settings_snapshot(self, raw):
+        """Include the complete material list, including unregistered bytes."""
+        from types import SimpleNamespace
+        from . import fields
+        tree = kernel.import_kernel_module("ted_format").parse(raw)
+        path = (("c", 1), ("c", 0x101), ("c", 2))
+        materials = tuple(raw[node.src_span.offset:node.src_span.offset + node.src_span.length]
+                          for node in tree.find_all(path))
+        return fields.signature(SimpleNamespace(preview_bytes=raw)), materials
 
     def set_field(self, name, target, value):
         """Validate a SetField before touching history, pending ops or preview."""
@@ -231,13 +245,16 @@ class MapDocument:
 
     def _commit_settings(self, staged, op, label):
         """Adopt a validated settings preview with the shared undo snapshot."""
-        from . import fields
         if staged == self.preview_bytes:
             return False
         # Compute metadata on the staged image before any document mutation.
-        from types import SimpleNamespace
-        settings = fields.signature(SimpleNamespace(preview_bytes=staged))
-        initial = fields.signature(self) if self._initial_settings_signature is None else None
+        settings = self._settings_snapshot(staged)
+        initial = self._settings_snapshot(self.preview_bytes) if self._initial_settings_signature is None else None
+        try:
+            layer_names = self._layer_names_for(staged)
+        except Exception:
+            # Unreadable layer tables keep their viewer error; settings stay usable.
+            layer_names = self.layer_names
         automatic = self.history.stroke is None
         if automatic:
             self.begin_stroke(label)
@@ -248,7 +265,7 @@ class MapDocument:
         self.pending_operations.append(op)
         self._object_preview_bytes = staged
         self._settings_signature = settings
-        self._refresh_layer_names()
+        self.layer_names = layer_names
         if automatic:
             self.end_stroke()
         self._notify()
@@ -281,6 +298,18 @@ class MapDocument:
 
     def export_environment_set(self) -> bytes:
         return kernel.export_tee(self.preview_bytes)
+
+    def load_material_set(self, tem_bytes):
+        if not self.editable or self.kind != "land":
+            raise kernel.WriteRefusal("read-only-map", "Material sets require editable land")
+        op = kernel.MaterialSetOperation(tem_bytes)
+        staged = kernel.stage_operations(self.preview_bytes, [op])
+        return self._commit_settings(staged, op, "Load material set")
+
+    def export_material_set(self) -> bytes:
+        if not self.editable or self.kind != "land":
+            raise kernel.WriteRefusal("read-only-map", "Material sets require editable land")
+        return kernel.export_tem(self.preview_bytes)
 
     def environment_count(self):
         return kernel.env_count(self.preview_bytes)
@@ -348,10 +377,8 @@ class MapDocument:
         if staged == current:
             return False, deleted
         opened = kernel.open_document(self.path, staged)
-        from . import fields
-        from types import SimpleNamespace
-        settings = fields.signature(SimpleNamespace(preview_bytes=staged))
-        initial = fields.signature(self) if self._initial_settings_signature is None else None
+        settings = self._settings_snapshot(staged)
+        initial = self._settings_snapshot(self.preview_bytes) if self._initial_settings_signature is None else None
         # All staging/readback must succeed before clearing redo or mutating state.
         # A prior save may have baked lighting since the last transform.
         self._transform_state = (self._transform_state[0], *self._transform_snapshot()[1:])

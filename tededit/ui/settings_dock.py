@@ -3,7 +3,7 @@
 import math
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QValidator
+from PySide6.QtGui import QColor, QIcon, QPixmap, QValidator
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, QFileDialog,
                               QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
                               QLineEdit, QPushButton, QScrollArea, QSpinBox,
@@ -173,6 +173,7 @@ class SettingsDock(QDockWidget):
         self.document = None
         self.editors, self.selectors = {}, {}
         self.environment_buttons = {}
+        self.material_set_buttons = {}
         self.environment_current = self.environment_available = None
         self._loading = False
         self.configure(None)
@@ -194,6 +195,7 @@ class SettingsDock(QDockWidget):
             old.deleteLater()
         self.editors, self.selectors = {}, {}
         self.environment_buttons = {}
+        self.material_set_buttons = {}
         self.environment_current = self.environment_available = None
         if document is None:
             body.setEnabled(False)
@@ -218,6 +220,13 @@ class SettingsDock(QDockWidget):
                 self.selectors[group] = selector
                 form.addRow("Layer slot" if group == "Layer materials" else "Environment index", selector)
                 selector.currentIndexChanged.connect(lambda *_: self.refresh())
+            if group == "Layer materials":
+                for action in ("save", "load"):
+                    button = QPushButton(f"Material Set {action.capitalize()}...")
+                    button.setObjectName(f"material_set_{action}")
+                    self.material_set_buttons[action] = button
+                    form.addRow(button)
+                    button.clicked.connect(lambda checked=False, action=action: self._material_set_action(action))
             for spec in specs:
                 target = spec.targets[0] if spec.targets else None
                 editor = FieldEditor(self, spec, fields.read_field(document, spec.name, target))
@@ -253,6 +262,52 @@ class SettingsDock(QDockWidget):
     def _select_environment(self, index):
         if not self._loading and index >= 0:
             self._environment_action("select", self.environment_current.itemData(index))
+
+    def _material_set_action(self, action):
+        if (self._loading or self.document is None or not self.document.editable
+                or self.document.kind != "land"):
+            return
+        try:
+            dialog = QFileDialog.getSaveFileName if action == "save" else QFileDialog.getOpenFileName
+            filename, _ = dialog(self, f"{action.capitalize()} Material Set", "", "Material Files (*.tem)")
+            if not filename:
+                return
+            path = Path(filename)
+            if action == "save":
+                if path.suffix.lower() != ".tem":
+                    path = path.with_suffix(".tem")
+                path.write_bytes(self.document.export_material_set())
+            else:
+                self.document.load_material_set(path.read_bytes())
+            self.notice.clear()
+        except Exception as exc:
+            self.notice.setText(kernel.error_message(exc))
+        self.refresh()
+
+    def _refresh_texture_selector(self):
+        # The main window's brush picker also needs the reopened layer names.
+        tools = getattr(self.parent(), "tools_dock", None)
+        if tools is None:
+            return
+        selector = tools.texture
+        items = [(slot, f"{slot}: {name}") for slot, name in enumerate(self.document.layer_names)
+                 if name and slot <= kernel.layer_index_max()]
+        if items == [(selector.itemData(i), selector.itemText(i)) for i in range(selector.count())]:
+            return
+        from ..raster import slot_palette
+        palette = slot_palette()
+        selected = selector.currentData()
+        selector.blockSignals(True)
+        try:
+            selector.clear()
+            for slot, label in items:
+                swatch = QPixmap(14, 14)
+                swatch.fill(QColor(*map(int, palette[slot])))
+                selector.addItem(QIcon(swatch), label, slot)
+            index = selector.findData(selected)
+            selector.setCurrentIndex(index if index >= 0 else (0 if items else -1))
+        finally:
+            selector.blockSignals(False)
 
     def _environment_action(self, action, index=None):
         if self._loading or self.document is None or not self.document.settings_editable:
@@ -324,6 +379,9 @@ class SettingsDock(QDockWidget):
             for editor in self.editors.values():
                 editor.spec = specs_by_name[editor.spec.name]
             self._refresh_environments(current)
+            for button in self.material_set_buttons.values():
+                button.setEnabled(self.document.editable and self.document.kind == "land")
+            self._refresh_texture_selector()
             for group, selector in self.selectors.items():
                 selected = selector.currentData()
                 specs = [editor.spec for editor in self.editors.values() if editor.spec.group == group]

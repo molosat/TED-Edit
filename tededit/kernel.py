@@ -604,6 +604,28 @@ def stage_map_transform(before, operation):
 
 
 @dataclass(frozen=True)
+class MaterialSetOperation:
+    """Whole layer-list replacement, owning the imported material bytes."""
+    tem: bytes
+
+    def __post_init__(self):
+        object.__setattr__(self, "tem", bytes(self.tem))
+
+
+def _material_set_call(name, raw, *args):
+    module = import_kernel_module("ted_materialsets")
+    try:
+        return getattr(module, name)(raw, *args)
+    except module.MaterialSetRefusal as exc:
+        raise WriteRefusal("material-set-refused", error_message(exc)) from exc
+
+
+def export_tem(raw) -> bytes:
+    """Export the current whole material list through the kernel."""
+    return _material_set_call("export_tem", raw)
+
+
+@dataclass(frozen=True)
 class EnvironmentOperation:
     """Environment record intent, owning any imported set bytes."""
     kind: str
@@ -667,7 +689,9 @@ def stage_operations(before, operations):
     edit = import_kernel_module("ted_edit")
     from .features import FeatureOperation, stage
     for op in operations:
-        if isinstance(op, EnvironmentOperation):
+        if isinstance(op, MaterialSetOperation):
+            before = _material_set_call("load_tem", before, op.tem)
+        elif isinstance(op, EnvironmentOperation):
             before = stage_environment_operation(before, op)
         elif isinstance(op, MapTransformOperation):
             before, _ = stage_map_transform(before, op)

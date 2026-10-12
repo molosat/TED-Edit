@@ -273,6 +273,22 @@ To assign a texture to an empty slot, use the settings dock's
 The 2D texture layer uses slot colours. Inspect the actual game textures
 in the 3D view.
 
+### Material sets (.tem)
+
+On editable land maps, open **Settings > Layer materials** and choose
+**Material Set Save...** or **Material Set Load...**. The file dialogs use
+**Material Files (*.tem)**. Save exports the current preview, including
+unsaved material edits.
+
+A `.tem` contains the map's whole 64-slot layer material list. Load replaces
+every slot without remapping painted cells. Existing painted cells keep their
+slot numbers and display the imported materials at those slots. Layer names
+and the texture selector refresh after Load, Undo and Redo.
+
+Load adds one undo entry and marks changed materials dirty. Save the map to
+persist the replacement. Invalid material sets leave the preview and undo/redo
+history untouched. These commands are disabled on space and read-only maps.
+
 ### Passability painting
 
 Choose **Paint passability**, select a **Passability code**, then paint.
