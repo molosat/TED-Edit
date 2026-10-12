@@ -39,7 +39,7 @@ __all__ = [
     "PlaneFacts", "Site", "MintResult", "CAMERA_STREAM", "CAMERA_STREAM_IDS", "CAMERA_STREAM_BYTES", "VIEW_STATE_MINI",
     "PATCH_VERTICES", "PATCH_CAP",
     "parse_pair", "validate_template", "plan_land_dims", "plan_space_extent",
-    "transform_planes", "bake_sites", "mint_canvas",
+    "transform_planes", "bake_sites", "mint_canvas", "resize_land",
     "oracle_identity_gate", "canvas_differential_gate", "readback_gate",
     "template_invariants_gate", "canvas_survival_check", "pack_team_table",
 ]
@@ -311,6 +311,12 @@ def validate_template(ted: TedFile, kind: str, mode: str,
     """Design section 3.1: every fact recorded, ``template-invalid`` on a
     template that is not the editor's product shape, ``kind-mismatch``
     when ``--kind`` disagrees with the header."""
+    return _validate_template(ted, kind, mode, raw=raw)
+
+
+def _validate_template(ted: TedFile, kind: str, mode: str,
+                       *, raw: bytes | None = None,
+                       allow_ai_zones: bool = False) -> TemplateFacts:
     if kind not in ("land", "space"):
         raise CanvasRefusal("invalid-arguments", "--kind must be land or space")
     if mode not in ("new", "grow"):
@@ -428,11 +434,11 @@ def validate_template(ted: TedFile, kind: str, mode: str,
             raise CanvasRefusal(
                 "template-invalid", "a File > New template's height plane is flat")
     else:
-        if zone_bytes:
+        if zone_bytes and not allow_ai_zones:
             raise CanvasRefusal(
                 "zone-list-present",
-                "the AI zone list (c:1/c:10B) is not empty and its coordinate "
-                "frame is undecoded; grow refuses")
+                "the AI zone list (c:1/c:10B) is not empty; grow refuses; "
+                "use resize_land for the editor's resize with preserved AI zones")
         if len(team_roots) > 1:
             raise CanvasRefusal(
                 "template-invalid", f"{len(team_roots)} root c:2 chunks, expected at most one")
@@ -761,6 +767,61 @@ def _apply_sites(ted: TedFile, sites) -> None:
 
 
 # --- the mint (design section 3) --------------------------------------------
+
+def resize_land(raw: bytes, patches: tuple[int, int]) -> bytes:
+    """Replay Map Context Information resize at (width, height) patches.
+
+    Each axis is 31*p+1 vertices, with 1 <= p <= PATCH_CAP. Both growth
+    and shrink keep the overlap anchored at (0, 0), including lighting
+    and passability rims. AI zones, objects (even outside the new bounds),
+    camera and unrelated metadata stay byte-identical; the team table is
+    rebuilt for the new width and header minis are not materialized
+    (OBSERVED 2026-10-12, three editor captures).
+    """
+    if (not isinstance(patches, tuple) or len(patches) != 2
+            or any(type(p) is not int for p in patches)):
+        raise CanvasRefusal(
+            "invalid-arguments", "patches must be (width_patches, height_patches) integers")
+    ted = oracle_identity_gate(raw)
+    facts = _validate_template(ted, "land", "grow", raw=raw, allow_ai_zones=True)
+    # Validate the input law too; a resize cannot legitimize a non-editor
+    # grid. The cap constrains the requested output, not the source map.
+    m0, m1 = facts.dims
+    plan_land_dims(None, f"{m0}x{m1}", "new", facts, allow_large=True)
+    dims, _ = plan_land_dims(f"{patches[0]}x{patches[1]}", None, "new", facts)
+    if dims == facts.dims:
+        return raw
+    planes = transform_planes(ted, facts, dims, "grow", "replay", rim="keep")
+    sites, _ = bake_sites(ted, facts, dims=dims, planes=planes)
+    # The observed resize changes only the grid, its dimensions and m:6
+    # bounds; generic canvas bakes also normalize the camera and header.
+    sites = [site for site in sites if
+             site.path in (TERRAIN_DIMS_PATH, CELLS_PATH, PASSABILITY_PATH)
+             or (site.path == HEADER_PATH and site.mini_id in (0x10, 0x11))
+             or (site.path == BOUNDS_PATH and site.mini_id == 0x06)]
+    _apply_sites(ted, sites)
+    if facts.has_team_table:
+        # The editor recomputes team entries' position fractions for the new
+        # width (OBSERVED 2026-10-12); rebuild them exactly as mint_canvas does.
+        table = [r for r in ted.roots if r.type_id == TEAM_ROOT][0]
+        before_len = table.src_span.length - 8
+        try:
+            owner_crcs = (ted_populate.TEAM_ASSIGNABLE_CRCS
+                          | ted_populate._table_crcs(ted_populate._team_table_shape(ted)))
+            rebuilt = ted_populate.rebuild_team_table(
+                ted, ted_populate.frame_for_kind("land", ted), owner_crcs)
+        except ted_populate.PopulateRefusal as exc:
+            raise CanvasRefusal(exc.error_class, str(exc)) from exc
+        entries = []
+        for entry in rebuilt.entries:
+            payloads = {m.mini_id: m.payload for m in entry.body.minis}
+            entries.append((payloads[0x0C], payloads[0x0D], payloads[0x0E], payloads[0x0F]))
+        sites.append(Site("team_table", (("c", TEAM_ROOT),), None,
+                          pack_team_table(entries), before_len, tuple(entries)))
+    staged = ted.to_bytes(use_cache=False)
+    canvas_differential_gate(raw, staged, sites)
+    return staged
+
 
 @dataclass
 class MintResult:
