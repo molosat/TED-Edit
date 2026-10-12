@@ -169,15 +169,24 @@ class MapDocument:
             # map settings must remain available on such a partial document.
             pass
 
+    @property
+    def settings_editable(self):
+        return self.editable or (self.kind == "space" and self.objects_editable)
+
     def set_field(self, name, target, value):
         """Validate a SetField before touching history, pending ops or preview."""
-        if not self.editable:
+        if not self.settings_editable:
             raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
         from . import fields
         from copy import deepcopy
         edit = kernel.import_kernel_module("ted_edit")
         op = edit.SetField(name, None if target is None else dict(target), deepcopy(value))
-        staged = kernel.stage_operations(self.preview_bytes, [op])
+        try:
+            staged = kernel.stage_operations(self.preview_bytes, [op])
+        except edit.TedEditError as exc:
+            if self.kind != "space":
+                raise
+            raise kernel.WriteRefusal(type(exc).__name__, str(exc)) from exc
         if staged == self.preview_bytes:
             return False
         # Compute metadata on the staged image before any document mutation.

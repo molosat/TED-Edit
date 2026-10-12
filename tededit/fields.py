@@ -19,6 +19,7 @@ class Field:
     constraints: dict
     targets: tuple
     grade: str
+    applicability: str = "both"
 
 
 def _group(name):
@@ -83,7 +84,8 @@ def list_fields(document):
             targets = tuple({selector: index} for index in range(count))
         result.append(Field(spec.name, _group(spec.name),
                             spec.name.split(".", 1)[1].replace("_", " ").capitalize(),
-                            spec.codec_name, spec.access, dict(spec.constraints), targets, spec.grade))
+                            spec.codec_name, spec.access, dict(spec.constraints), targets, spec.grade,
+                            spec.applicability))
     return tuple(result)
 
 

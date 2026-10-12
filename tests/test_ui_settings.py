@@ -14,8 +14,8 @@ from PySide6.QtWidgets import QApplication, QColorDialog, QAbstractSpinBox, QLin
 from tededit import fields, kernel
 from tededit.document import MapDocument
 from tededit.gamedata import GameData, find_game_roots
-from tededit.ui.settings_dock import SettingsDock
-from test_settings import settings_map, fx
+from tededit.ui.settings_dock import FieldEditor, SettingsDock
+from test_settings import settings_map, space_settings_map, fx
 
 
 @pytest.fixture
@@ -149,6 +149,29 @@ def test_callbacks_detach_when_switching_documents(dock, settings_map):
     dock.configure(MapDocument.from_bytes(fx.space_map(), "space.ted"))
     assert dock.refresh not in doc.callbacks
     assert not dock.editors["camera.pitch"].isEnabled()
+
+
+def test_space_settings_controls_and_environment_selector(dock, settings_map, space_settings_map):
+    land, _ = settings_map
+    land_only = next(spec for spec in fields.list_fields(land) if spec.name == "env.weather")
+    land_read = fields.read_field(land, land_only.name, {"env": 0})
+    space, _ = space_settings_map
+    dock.configure(space)
+    assert dock.editors["env.sun_diffuse"].isEnabled()
+    assert dock.editors["map.name"].isEnabled()
+    assert not dock.editors["env.name"].isEnabled()
+    assert "env.weather" not in dock.editors
+    editor = FieldEditor(dock, land_only, land_read)
+    editor.load(land_read)
+    assert not editor.isEnabled()
+    selector = dock.selectors["Environment/Lighting"]
+    assert selector.isEnabled() and selector.count() == 2
+    selector.setCurrentIndex(1)
+    colour = dock.editors["env.sun_diffuse"]
+    colour.spins[0].setValue(25)
+    colour.spins[0].editingFinished.emit()
+    assert fields.read_value(space, "env.sun_diffuse", {"env": 1})[0] == pytest.approx(25/255)
+    assert fields.read_value(space, "env.sun_diffuse", {"env": 0})[0] == .25
 
 
 def test_shipped_ryloth_from_meg_in_memory_builds_and_reads_all(app):

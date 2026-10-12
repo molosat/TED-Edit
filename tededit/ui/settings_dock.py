@@ -111,7 +111,8 @@ class FieldEditor(QWidget):
         self.original = read.value
         available = read.state in ("value", "unset")
         writable = (available and self.spec.access == "read-write"
-                    and self.dock.document.editable)
+                    and self.dock.document.settings_editable
+                    and self.spec.applicability in ("both", self.dock.document.kind))
         self.setEnabled(writable)
         self.state.setText("" if available else read.state + (
             f" ({read.ambiguous_kind})" if read.ambiguous_kind else ""))
@@ -248,7 +249,7 @@ class SettingsDock(QDockWidget):
                     selector.addItem(label, target)
                 index = selector.findData(selected)
                 selector.setCurrentIndex(index if index >= 0 else 0)
-                selector.setEnabled(self.document.editable and bool(targets))
+                selector.setEnabled(self.document.settings_editable and bool(targets))
                 selector.blockSignals(False)
             for editor in self.editors.values():
                 read = current.get(editor.spec.name, self.target(editor.spec))

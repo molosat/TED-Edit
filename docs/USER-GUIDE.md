@@ -332,7 +332,8 @@ toggling Unset or accepting a colour also commits the change.
 There is no separate apply button for these panels.
 Settings edits use the map's undo/redo and Save controls.
 
-Space settings can be inspected, but their editing controls are disabled.
+Space maps with a readable object roster allow settings edits wherever the
+kernel registry marks a field writable and applicable to space.
 
 ## Cinematics and Events
 
@@ -421,7 +422,7 @@ The exporter refuses the game's own Data folder.
 ## Known limitations
 
 - Space maps have no land terrain tools, lighting bake or feature authoring.
-  Their settings panels are read-only.
+  Their settings panels allow only writable fields applicable to space.
 - Shipped maps that haven't been re-saved in Petroglyph's editor can refuse
   duplication and placement from their existing objects.
 - Add track copies an existing track; there is no blank-track creation.

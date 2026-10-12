@@ -98,6 +98,107 @@ def test_adapter_kind_exclusions_targets_and_known_read(settings_map):
     assert not any(name.startswith("terrain.") for name in names)
 
 
+@pytest.fixture
+def space_settings_map(tmp_path):
+    registry = kernel.import_kernel_module("ted_fields").REGISTRY
+    env = b"".join(fx.mini(spec.mini_id, initial_payload(spec))
+                   for spec in registry.values()
+                   if spec.name.startswith("env.")
+                   and spec.mini_id is not None)
+    raw = fx.space_map(extra_c1=fx.chunk(0x100, fx.env_body(env, env, global_37=fx.fog_blob())))
+    name = registry["map.name"]
+    # Add a present map-name mini using the kernel's fixture grammar.
+    replacement = fx.properties_chunk(
+        fx.mini(1, struct.pack("<I", 2)),
+        fx.mini(0x10, struct.pack("<f", 10000.)),
+        fx.mini(0x11, struct.pack("<f", 10000.)),
+        fx.mini(name.mini_id, initial_payload(name)))
+    raw = replacement + raw[len(fx.space_header()):]
+    path = tmp_path / "space-settings.ted"
+    path.write_bytes(raw)
+    return MapDocument(path), raw
+
+
+def test_space_settings_undo_redo_save_readback(space_settings_map, monkeypatch):
+    doc, raw = space_settings_map
+    assert doc.settings_editable and doc.objects_editable and not doc.editable
+    calls = []
+    edit = kernel.import_kernel_module("ted_edit")
+    apply = edit.apply_edits
+    def record(before, ops, kind):
+        calls.append((tuple(op.field_name for op in ops), kind))
+        return apply(before, ops, kind=kind)
+    monkeypatch.setattr(edit, "apply_edits", record)
+    m = kernel._modules()
+    def terrain_write(*args, **kwargs):
+        pytest.fail("Space settings save called a terrain writer")
+    for module, name in ((m.terrain, "write_height_grid"), (m.terrain, "write_layer_indices"),
+                         (m.passability, "write_passability_grid"), (m.rotate, "compute_terrain_shadows")):
+        monkeypatch.setattr(module, name, terrain_write)
+    initial = fields.read_value(doc, "env.sun_diffuse", {"env": 1})
+    assert doc.set_field("env.sun_diffuse", {"env": 1}, (.1, .2, .3))
+    assert doc.set_field("map.name", None, "Space settings")
+    expected = fields.read_value(doc, "env.sun_diffuse", {"env": 1})
+    assert doc.undo() and fields.read_value(doc, "map.name") == "Fixture"
+    assert doc.undo() and doc.preview_bytes == raw and not doc.dirty
+    assert doc.redo() and doc.redo()
+    calls.clear()
+    result = doc.save()
+    assert calls == [(("env.sun_diffuse",), "space"), (("map.name",), "space")]
+    assert result.written and result.field_operations == 2 and result.changed_planes == ()
+    assert result.backup_path.read_bytes() == raw and not doc.dirty
+    reopened = MapDocument(doc.path)
+    assert fields.read_value(reopened, "env.sun_diffuse", {"env": 1}) == expected
+    assert fields.read_value(reopened, "env.sun_diffuse", {"env": 0}) == initial
+    assert fields.read_value(reopened, "map.name") == "Space settings"
+    assert doc.undo() and doc.dirty and doc.redo() and not doc.dirty
+    assert doc.undo() and doc.undo()
+    assert doc.save().written
+    assert fields.read_value(MapDocument(doc.path), "map.name") == "Fixture"
+    assert fields.read_value(MapDocument(doc.path), "env.sun_diffuse", {"env": 1}) == initial
+
+
+@pytest.mark.parametrize("name,target,value,category", [
+    ("env.weather", {"env": 0}, 0, "FieldInapplicable"),
+    ("env.name", {"env": 0}, "Changed", "FieldReadOnly"),
+])
+def test_space_settings_refusal_preserves_redo(space_settings_map, name, target, value, category):
+    doc, raw = space_settings_map
+    doc.set_field("map.name", None, "Changed")
+    doc.undo()
+    before = doc._object_snapshot()
+    with pytest.raises(kernel.WriteRefusal) as refused:
+        doc.set_field(name, target, value)
+    assert refused.value.error_class == category
+    assert doc._object_snapshot() == before and doc.preview_bytes == raw
+    assert not doc.history.labels and doc.history.can_redo and doc.history.stroke is None
+    assert not doc.dirty and doc.path.read_bytes() == raw
+
+
+def test_space_settings_require_readable_objects(tmp_path):
+    doc = MapDocument.from_bytes(fx.space_map(fx.chunk(0x44C, b"bad")), tmp_path / "broken.ted")
+    before = doc._object_snapshot()
+    assert not doc.settings_editable
+    with pytest.raises(kernel.WriteRefusal, match="unavailable"):
+        doc.set_field("map.name", None, "Changed")
+    assert doc._object_snapshot() == before and not doc.history.labels
+
+
+def test_space_settings_save_rechecks_registry_before_install(space_settings_map, monkeypatch):
+    from dataclasses import replace
+    doc, raw = space_settings_map
+    doc.set_field("env.sun_diffuse", {"env": 0}, (.1, .2, .3))
+    before = doc._object_snapshot()
+    labels = doc.history.labels
+    registry = kernel.import_kernel_module("ted_fields").REGISTRY
+    monkeypatch.setitem(registry, "env.sun_diffuse",
+                        replace(registry["env.sun_diffuse"], applicability="land"))
+    with pytest.raises(SaveRefused, match="FieldInapplicable"):
+        doc.save()
+    assert doc.path.read_bytes() == raw and doc.original_bytes == raw
+    assert doc._object_snapshot() == before and doc.history.labels == labels and doc.dirty
+
+
 CASES = [
     ("camera.pitch", None, 73.125),
     ("env.dome1_tilt", {"env": 1}, -37.25),
