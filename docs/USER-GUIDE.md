@@ -39,6 +39,34 @@ installations. If it hasn't found the right folder, choose
 Game data supplies terrain textures and object type names. If textures
 can't be loaded, the 3D terrain uses palette colours as a fallback.
 
+## New maps
+
+Choose **File > New Land...** (`Ctrl+L`) or **File > New Space...** (`Ctrl+P`)
+to create a map. TED-Edit generates Petroglyph's File New templates in code;
+you do not need a blank map saved from the editor.
+
+For land, set **Width (patches)** and **Height (patches)** from 1 to 12.
+The default is 5 × 5 patches, or 156 × 156 vertices. Each axis has
+`31 × patches + 1` vertices, with 20 world units per vertex. The dialog
+shows the resulting vertex and world dimensions as you change the size.
+
+For space, enter width and height in world units. Both default to 10000.
+The dialog validates the extent with the kernel and shows any refusal.
+Both axes must be finite, positive and exactly representable in the map's
+number format, including their half extents. Correct a refused size to continue.
+
+The map opens as **Untitled** and starts clean until you edit it.
+**Save** asks for a path on the first save, even if you have made no edits.
+Creating another map, opening a map or closing after edits offers
+**Save**, **Discard** and **Cancel**. Cancelling or a refused size keeps
+the current map.
+
+New maps retain the editor's unlit template lighting. For land, enable
+**Recompute lighting on save** to compute terrain shadows; the status bar
+reminds you after creation. Leave it unchecked for rectangular land maps,
+because the lighting baker requires a square grid. Save the map before
+using it with Cinematics, Events or exporting a lobby preview.
+
 ## Opening and saving maps
 
 Choose **File > Open…** to open a `.ted` file. You can also drop a map onto

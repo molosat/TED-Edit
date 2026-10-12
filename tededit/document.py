@@ -39,9 +39,9 @@ class MapDocument:
     the last successful save, including attempts later undone.
     """
 
-    def __init__(self, path: str | Path, data: bytes | None = None, *, max_entries: int = 200):
+    def __init__(self, path: str | Path | None, data: bytes | None = None, *, max_entries: int = 200):
         opened = kernel.open_document(path, data)
-        self.path = Path(path)
+        self.path = Path(path) if path is not None else None
         self.original_bytes = opened.original_bytes
         self.tree = opened.tree
         self.width, self.height = opened.model.width, opened.model.height
@@ -84,8 +84,12 @@ class MapDocument:
         return cls(path, data, **kwargs)
 
     @classmethod
-    def from_bytes(cls, data: bytes, path: str | Path, **kwargs):
+    def from_bytes(cls, data: bytes, path: str | Path | None = None, **kwargs):
         return cls(path, data, **kwargs)
+
+    @classmethod
+    def new(cls, kind, patches=None, extent=None, **kwargs):
+        return cls.from_bytes(kernel.new_map_bytes(kind, patches=patches, extent=extent), **kwargs)
 
     @staticmethod
     def _readonly(plane):
@@ -596,7 +600,7 @@ class MapDocument:
 
     def to_model(self) -> MapModel:
         return MapModel(
-            self.path, self.width, self.height,
+            self.path if self.path is not None else Path("Untitled.ted"), self.width, self.height,
             None if self.heights is None else self.heights.astype(np.float32) * self.height_scale,
             None if self.layers is None else self.layers.copy(), self.light,
             None if self.passability is None else self.passability.copy(),
@@ -647,13 +651,17 @@ class MapDocument:
 
     def save(self, path=None, *, backup=True, recompute_lighting=False) -> SaveResult:
         target = self.path if path is None else Path(path)
+        if target is None:
+            raise SaveRefused("path-required", "choose a path for the untitled map")
+        if self.path is None and not self.dirty:
+            return self.save_copy(target, backup=backup, recompute_lighting=recompute_lighting)
         counts = self._changes()
         if not self.dirty:
             return SaveResult(target, False, (), {}, self.clamps, False, self.lighting_stale)
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before saving")
         try:
-            if target.resolve() == self.path.resolve() and target.exists():
+            if self.path is not None and target.resolve() == self.path.resolve() and target.exists():
                 if target.read_bytes() != self.original_bytes:
                     raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
             # Keep the replay checkpoint for undo after save. Ordered brush
@@ -707,7 +715,7 @@ class MapDocument:
         Dirty documents already stage their original bytes through save(). An
         unchanged copy must also run the gates before installing any bytes.
         """
-        if self.dirty or Path(path).resolve() == self.path.resolve():
+        if self.dirty or (self.path is not None and Path(path).resolve() == self.path.resolve()):
             return self.save(path, backup=backup, recompute_lighting=recompute_lighting)
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before saving")

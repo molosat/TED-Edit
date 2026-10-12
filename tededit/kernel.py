@@ -174,10 +174,12 @@ class EditableMap:
     known_codes: frozenset[int]
 
 
-def open_document(path: str | Path, data: bytes | None = None) -> EditableMap:
+def open_document(path: str | Path | None, data: bytes | None = None) -> EditableMap:
     """Read exact signed samples, without quantizing the viewer's float plane."""
     modules = _modules(editing=False)
-    path = Path(path)
+    if path is None and data is None:
+        raise ValueError("An untitled document requires map bytes")
+    path = Path(path) if path is not None else Path("Untitled.ted")
     original = path.read_bytes() if data is None else bytes(data)
     tree = modules.format.parse(original)
     model = _model_from_tree(path, tree, modules)
@@ -203,6 +205,41 @@ class WriteRefusal(RuntimeError):
     def __init__(self, error_class: str, message: str):
         super().__init__(message)
         self.error_class = error_class
+
+
+def plan_space_extent(text):
+    """Validate New Space input through the kernel's extent rules."""
+    canvas = import_kernel_module("ted_canvas")
+    try:
+        return canvas.plan_space_extent(text)
+    except canvas.CanvasRefusal as exc:
+        raise WriteRefusal("new-map-refused", error_message(exc)) from exc
+
+
+def new_map_bytes(kind, patches=None, extent=None) -> bytes:
+    """Generate and mint an editor-faithful File New map without a disk template.
+
+    Patches and extent are WxH strings. Omitted sizes use the editor defaults.
+    """
+    if kind not in ("land", "space"):
+        raise WriteRefusal("new-map-refused", "invalid-arguments: kind must be land or space")
+    blank = import_kernel_module("ted_blank")
+    canvas = import_kernel_module("ted_canvas")
+    parse = import_kernel_module("ted_format").parse
+    try:
+        if (kind == "land" and extent is not None) or (kind == "space" and patches is not None):
+            raise canvas.CanvasRefusal("invalid-arguments", "size does not apply to this map kind")
+        raw = blank.build_new_land() if kind == "land" else blank.build_new_space()
+        facts = canvas.validate_template(parse(raw), kind, "new", raw=raw)
+        if kind == "land":
+            dims, _ = canvas.plan_land_dims("5x5" if patches is None else patches, None, "new", facts)
+            size = {"dims": dims}
+        else:
+            size = {"extent": canvas.plan_space_extent("10000x10000" if extent is None else extent)}
+        return canvas.mint_canvas(raw, mode="new", kind=kind, facts=facts,
+                                  light="replay", **size).staged_bytes
+    except canvas.CanvasRefusal as exc:
+        raise WriteRefusal("new-map-refused", error_message(exc)) from exc
 
 
 def _round_trip(modules, before, after):

@@ -28,6 +28,7 @@ from .preview_dialog import PreviewDialog
 from .cinematics import CinematicsDock
 from .events_dock import EventsDock
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
+from .new_map_dialog import NewMapDialog
 
 
 def create_terrain_view(parent):
@@ -153,6 +154,8 @@ class MainWindow(QMainWindow):
 
     def _make_menus(self):
         file_menu = self.menuBar().addMenu("&File")
+        self.new_land_action = self._action(file_menu, "New &Land...", self.new_land, "Ctrl+L")
+        self.new_space_action = self._action(file_menu, "New &Space...", self.new_space, "Ctrl+P")
         self._action(file_menu, "&Open…", self.choose_map, QKeySequence.StandardKey.Open)
         self.recent_menu = file_menu.addMenu("Recent files")
         self._refresh_recent()
@@ -215,6 +218,31 @@ class MainWindow(QMainWindow):
             except kernel.KernelNotFound as exc:
                 detail = str(exc)
         QMessageBox.about(self, "About TED-Edit", f"TED-Edit {app_version}\n\n{detail}")
+
+    def new_land(self, _checked=False):
+        return self.new_map("land")
+
+    def new_space(self, _checked=False):
+        return self.new_map("space")
+
+    def new_map(self, kind):
+        dialog = NewMapDialog(kind, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        try:
+            document = MapDocument.new(kind, **dialog.options())
+        except Exception as exc:
+            self.statusBar().showMessage(error_message(exc))
+            return False
+        self._end_stroke()
+        if not self._confirm_unsaved():
+            return False
+        self.show_document(document)
+        message = "New map is unlit."
+        if kind == "land":
+            message += " Enable Recompute lighting on save to compute terrain shadows."
+        self.statusBar().showMessage(message)
+        return True
 
     def choose_map(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open map", "", "TED maps (*.ted *.TED)")
@@ -490,14 +518,16 @@ class MainWindow(QMainWindow):
         doc = self.document
         dirty = doc is not None and doc.dirty
         path = doc.path if doc is not None else self.model.path if self.model else None
-        self.setWindowTitle(f"{path.name}{' *' if dirty else ''} — TED-Edit" if path else "TED-Edit")
+        name = path.name if path else "Untitled" if doc is not None else None
+        self.setWindowTitle(f"{name}{' *' if dirty else ''} — TED-Edit" if name else "TED-Edit")
         can_save = doc is not None and (doc.editable or getattr(doc, "objects_editable", False))
         self.save_action.setEnabled(can_save)
         self.save_as_action.setEnabled(can_save)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
         for action in (self.shift_map_action, self.rotate_map_action, self.resize_map_action):
             action.setEnabled(doc is not None and doc.editable and doc.kind == "land")
-        self.export_preview_action.setEnabled(self.model is not None and self.model.heights is not None)
+        self.export_preview_action.setEnabled(self.model is not None and self.model.heights is not None
+                                             and (doc is None or doc.path is not None))
         for action, available, label, verb in (
                 (self.undo_action, doc is not None and doc.can_undo, doc.history.undo_label if doc else None, "Undo"),
                 (self.redo_action, doc is not None and doc.can_redo, doc.history.redo_label if doc else None, "Redo")):
@@ -798,8 +828,11 @@ class MainWindow(QMainWindow):
             and doc.history.stroke is None and self.features_dock.selectors["decals"].currentIndex() >= 0
             and decal_gate is not None and decal_gate.enabled))
         self.delete_decal_action.setToolTip(decal_gate.reason if decal_gate else "Open a map")
-        self.cinematics_dock.set_map_document(doc)
-        self.events_dock.set_map_document(doc)
+        # Sidecar docks use the map's on-disk path for folders and recordings.
+        # Attach after the first save rather than inventing an on-disk source.
+        saved_doc = doc if doc is not None and doc.path is not None else None
+        self.cinematics_dock.set_map_document(saved_doc)
+        self.events_dock.set_map_document(saved_doc)
         editable = doc is not None and getattr(doc, "objects_editable", False)
         writes = deletes = False
         if editable:
@@ -932,6 +965,8 @@ class MainWindow(QMainWindow):
         self._end_stroke()
         if self.document is None or not (self.document.editable or self.document.objects_editable):
             return False
+        if path is None and self.document.path is None:
+            return self.save_as()
         try:
             options = {"recompute_lighting": self.tools_dock.recompute_lighting.isChecked()}
             result = self.document.save(**options) if path is None else self.document.save_copy(path, **options)
@@ -952,7 +987,7 @@ class MainWindow(QMainWindow):
     def save_as(self, _checked=False):
         if self.document is None:
             return False
-        path, _ = QFileDialog.getSaveFileName(self, "Save map as", str(self.document.path), "TED maps (*.ted)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save map as", str(self.document.path or ""), "TED maps (*.ted)")
         return self.save_map(path=path) if path else False
 
     def _confirm_unsaved(self):
