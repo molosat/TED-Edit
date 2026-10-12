@@ -328,3 +328,27 @@ def test_high_iy_is_drawn_above_and_brush_click_edits_that_cell(window, app, mak
     changed = np.argwhere(document.layers != before)
     np.testing.assert_array_equal(changed, [[10, 5]])
     assert view._raster.pixmap().toImage().pixelColor(5, 3).getRgb() == tuple(map(int, layer_rgba([[63]])[0, 0]))
+
+
+@pytest.mark.parametrize("answer", [QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel])
+def test_revert_reloads_saved_bytes(window, app, make_map, monkeypatch, answer):
+    assert not window.revert_action.isEnabled()
+    doc, raw = open_land(window, make_map)
+    assert window.revert_action.isEnabled()
+    assert window.revert_action.shortcut().toString() == "Ctrl+R"
+    tool = window.tools_dock.tool
+    drag(window, app)
+    assert doc.dirty
+    questions = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: questions.append(args) or answer)
+    reverted = window.revert_map()
+    assert len(questions) == 1 and doc.path.read_bytes() == raw
+    if answer == QMessageBox.StandardButton.Cancel:
+        assert not reverted and window.document is doc and doc.dirty
+        return
+    assert reverted and window.document is not doc and not window.document.dirty
+    assert window.document.path == doc.path and not window.document.history.can_undo
+    assert np.array_equal(window.document.heights, MapDocument.open(doc.path).heights)
+    assert window.tools_dock.tool == tool
+    questions.clear()
+    assert window.revert_map() and not questions

@@ -71,3 +71,21 @@ def test_paste_view_center_and_clipboard_survives_delete(window, app, object_map
     pasted = doc.object(next(iter(doc.selection)))
     assert pasted.position[:2] == pytest.approx((centre.x() * 20, -centre.y() * 20))
     assert pasted.rotation == (3, 4, 15)
+
+
+def test_cut_copies_then_deletes_in_one_undo_step(window, app, object_map, monkeypatch):
+    doc = show_objects(window, app, object_map)
+    assert window.cut_action.shortcut().toString() == "Ctrl+X"
+    assert not window.cut_action.isEnabled()
+    click(window, 4, 4)
+    click(window, 1, 1, Qt.KeyboardModifier.ShiftModifier)
+    assert window.cut_action.isEnabled()
+    QTest.keyClick(window.view, Qt.Key.Key_X, Qt.KeyboardModifier.ControlModifier)
+    assert [entry.source.objectid for entry in window.object_clipboard] == [12, 11]
+    assert len(doc.objects) == 0 and not doc.selection and doc.dirty
+    assert not window.cut_action.isEnabled() and window.paste_action.isEnabled()
+    window.undo()
+    assert sorted(obj.objectid for obj in doc.objects) == [11, 12]
+    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", False)
+    window._set_selection([11])
+    assert not window.cut_action.isEnabled()

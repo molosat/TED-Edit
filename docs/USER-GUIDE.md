@@ -76,6 +76,11 @@ Use **File > Save** (`Ctrl+S`) to save the current map.
 Use **File > Save As…** (`Ctrl+Shift+S`) to choose another destination.
 Save As is useful when starting from a copy of a shipped map.
 
+**File > Revert** (`Ctrl+R`) reloads the map from its file on disk, discarding
+unsaved edits and the Undo history. When the map has unsaved edits, TED-Edit
+asks first; **Cancel** keeps the session unchanged. The active tool stays
+selected. Petroglyph's editor reloads without asking.
+
 Saving creates an automatic `.bak` backup when replacing an existing file.
 The status bar reports the saved filename, lighting result and backup path.
 It also reports when the map is unchanged.
@@ -99,7 +104,7 @@ Settings errors appear in the settings dock.
 When opening another map or closing with unsaved changes, the application
 offers **Save**, **Discard** and **Cancel**.
 
-## Copy and Paste objects
+## Cut, Copy and Paste objects
 
 With **Select** active, select objects and choose **Edit > Copy objects**
 (`Ctrl+C`). Copy keeps their arrangement relative to the selection's centroid
@@ -112,6 +117,11 @@ view centre. Objects on or outside any terrain edge are skipped. Land objects
 sit at the current terrain height; space objects keep their relative height.
 The status bar reports pasted and skipped counts. The pasted objects become
 the selection, and the whole paste is one Undo step.
+
+**Edit > Cut objects** (`Ctrl+X`) copies the selection exactly like Copy, then
+deletes it as one Undo step, as Petroglyph's editor does. Undo restores the
+objects; the clipboard keeps the cut objects. Cut is available only when
+the selection can be both copied and deleted.
 
 TED-Edit deliberately clones each source record, keeping its owner and
 properties. Petroglyph's editor instead creates a fresh object from its type

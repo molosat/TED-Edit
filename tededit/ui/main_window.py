@@ -164,6 +164,7 @@ class MainWindow(QMainWindow):
         self._refresh_recent()
         self.save_action = self._action(file_menu, "&Save", self.save_map, "Ctrl+S")
         self.save_as_action = self._action(file_menu, "Save &As…", self.save_as, "Ctrl+Shift+S")
+        self.revert_action = self._action(file_menu, "&Revert", self.revert_map, "Ctrl+R")
         self.export_preview_action = self._action(file_menu, "Export lobby preview…", self.export_lobby_preview)
         self.lighting_action = QAction("Recompute lighting on save", self)
         self.lighting_action.setCheckable(True)
@@ -178,6 +179,7 @@ class MainWindow(QMainWindow):
         self.delete_action = self._action(edit_menu, "Delete objects", self.delete_selected, "Delete")
         self.delete_decal_action = self._action(edit_menu, "Delete decal",
             lambda: self._feature_command("decals", "delete"), "Delete")
+        self.cut_action = self._action(edit_menu, "Cut objects", self.cut_selected, "Ctrl+X")
         self.copy_action = self._action(edit_menu, "Copy objects", self.copy_selected, "Ctrl+C")
         self.paste_action = self._action(edit_menu, "Paste objects", self.paste_selected, "Ctrl+V")
         self.duplicate_action = self._action(edit_menu, "Duplicate objects", self.duplicate_selected, "Ctrl+D")
@@ -270,6 +272,26 @@ class MainWindow(QMainWindow):
         if self.model.errors:
             details = "; ".join(f"{layer}: {message}" for layer, message in self.model.errors.items())
             self.statusBar().showMessage(f"{self.layers_dock.notice.text()} Some layers are unavailable. {details}")
+        return True
+
+    def revert_map(self, *_):
+        """Reload the current map from disk, discarding edits and Undo history."""
+        doc = self.document
+        if doc is None or doc.path is None:
+            return False
+        self._end_stroke()
+        if doc.dirty and QMessageBox.question(
+                self, "Revert map", "Discard all unsaved changes and reload the map from disk?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+            return False
+        try:
+            document = MapDocument.open(doc.path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Map load failed", error_message(exc))
+            return False
+        self.show_document(document)
+        self.statusBar().showMessage("Reverted to the saved map")
         return True
 
     def _detach_document(self):
@@ -534,6 +556,7 @@ class MainWindow(QMainWindow):
         can_save = doc is not None and (doc.editable or getattr(doc, "objects_editable", False))
         self.save_action.setEnabled(can_save)
         self.save_as_action.setEnabled(can_save)
+        self.revert_action.setEnabled(doc is not None and doc.path is not None)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
         for action in (self.shift_map_action, self.rotate_map_action, self.resize_map_action):
             action.setEnabled(doc is not None and doc.editable and doc.kind == "land")
@@ -892,6 +915,7 @@ class MainWindow(QMainWindow):
         self.rotate_action.setEnabled(selected and writes)
         self.duplicate_action.setEnabled(selected and templates.IN_MAP_DUPLICATE_VERIFIED)
         self.copy_action.setEnabled(selected and templates.IN_MAP_DUPLICATE_VERIFIED)
+        self.cut_action.setEnabled(selected and deletes and templates.IN_MAP_DUPLICATE_VERIFIED)
         self.paste_action.setEnabled(bool(editable and not active and self.tools_dock.tool == "Select"
                                          and self.object_clipboard and templates.IN_MAP_DUPLICATE_VERIFIED))
         self.duplicate_action.setToolTip("Duplicate selected objects" if templates.IN_MAP_DUPLICATE_VERIFIED else IN_MAP_NOTICE)
@@ -972,6 +996,18 @@ class MainWindow(QMainWindow):
             if clipboard is not None:
                 self.object_clipboard = clipboard
                 self._update_object_actions()
+
+    def cut_selected(self, *_):
+        # Petroglyph's Cut runs its Copy snapshot, then its Delete; same here.
+        if self.document is not None and self.cut_action.isEnabled():
+            ids = [oid for oid in self._selection_order if oid in self.document.selection]
+            clipboard = self._object_command(lambda: self.document.copy_objects(
+                ids, provider=self.template_provider))
+            if clipboard is None:
+                return
+            self.object_clipboard = clipboard
+            self._object_command(lambda: self.document.delete_objects(sorted(self.document.selection)))
+            self._update_object_actions()
 
     def paste_selected(self, *_):
         if self.document is not None and self.paste_action.isEnabled():
