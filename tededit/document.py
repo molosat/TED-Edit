@@ -69,6 +69,14 @@ class MapDocument:
         self.selection = set()
         self._settings_signature = self._saved_settings_signature = None
         self._initial_settings_signature = None
+        self._transform_state = self._saved_transform_state = self._transform_snapshot()
+
+    def _transform_snapshot(self):
+        # Bytes keep History's snapshot comparisons scalar, even for planes.
+        return (self.preview_bytes,
+                None if self.light is None else self.light.tobytes(),
+                None if self._lit_heights is None else self._lit_heights.tobytes(),
+                tuple(self.errors.items()))
 
     @classmethod
     def open(cls, path, data=None, **kwargs):
@@ -95,7 +103,8 @@ class MapDocument:
 
     @property
     def dirty(self):
-        return (bool(self._changes()) or self.objects != self._saved_objects
+        return (self._transform_state[0] != self._saved_transform_state[0]
+                or bool(self._changes()) or self.objects != self._saved_objects
                 or (self.decals, self.tracks, self.zones) != self._saved_features
                 or (self._settings_signature or self._initial_settings_signature)
                 != (self._saved_settings_signature or self._initial_settings_signature))
@@ -117,14 +126,24 @@ class MapDocument:
     def _object_snapshot(self):
         return (tuple(self.pending_object_ops), self.objects, self._object_preview_bytes,
                 tuple(self.pending_field_ops), tuple(self.pending_operations), self._settings_signature,
-                self.decals, self.tracks, self.zones)
+                self.decals, self.tracks, self.zones, self._transform_state)
 
     def _restore_objects(self, state):
         (operations, self.objects, self._object_preview_bytes,
-         fields, ordered, self._settings_signature, self.decals, self.tracks, self.zones) = state
+         fields, ordered, self._settings_signature, self.decals, self.tracks, self.zones,
+         transform_state) = state
         self.pending_object_ops = list(operations)
         self.pending_field_ops = list(fields)
         self.pending_operations = list(ordered)
+        if transform_state[0] != self._transform_state[0]:
+            self.tree = kernel.import_kernel_module("ted_format").parse(self.preview_bytes)
+            _, light, lit_heights, errors = transform_state
+            shape = (self.height, self.width)
+            self.light = None if light is None else np.frombuffer(light, dtype=np.uint8).reshape(shape)
+            self._lit_heights = (None if lit_heights is None else
+                                np.frombuffer(lit_heights, dtype=np.int16).reshape(shape).copy())
+            self.errors = dict(errors)
+            self._transform_state = transform_state
         self._refresh_layer_names()
         self.selection.intersection_update(obj.objectid for obj in self.objects)
 
@@ -237,6 +256,70 @@ class MapDocument:
 
     def rotate_object(self, objectid, heading):
         return self.rotate_objects({objectid: heading})
+
+    def _apply_map_transform(self, operation, label):
+        if self.kind != "land" or not self.editable:
+            raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke before transforming the map")
+        # Brushes are deferred in preview_bytes. Replay them before transforming,
+        # and retain any direct plane changes as ordered intents as well.
+        current = kernel.stage_operations(self._object_base_bytes, self.pending_operations)
+        opened = kernel.open_document(self.path, current)
+        extra = []
+        for name, baseline in (("heights", opened.heights), ("layers", opened.model.layers),
+                               ("passability", opened.model.passability)):
+            plane = getattr(self, name)
+            if baseline is not None and not np.array_equal(plane, baseline):
+                extra.append(kernel.PlaneOperation(name, (0, self.height), (0, self.width), plane.tobytes()))
+        current = kernel.stage_operations(current, extra)
+        staged, deleted = kernel.stage_map_transform(current, operation)
+        if staged == current:
+            return False, deleted
+        opened = kernel.open_document(self.path, staged)
+        from . import fields
+        from types import SimpleNamespace
+        settings = fields.signature(SimpleNamespace(preview_bytes=staged))
+        initial = fields.signature(self) if self._initial_settings_signature is None else None
+        # All staging/readback must succeed before clearing redo or mutating state.
+        # A prior save may have baked lighting since the last transform.
+        self._transform_state = (self._transform_state[0], *self._transform_snapshot()[1:])
+        self.begin_stroke(label)
+        self.history.capture_objects()
+        for name in ("heights", "layers", "passability"):
+            if getattr(self, name) is not None:
+                self.history.capture(name, slice(0, self.height), slice(0, self.width))
+        self.pending_operations.extend([*extra, operation])
+        self._object_preview_bytes, self.tree = staged, opened.tree
+        self.heights = opened.heights.copy()
+        self.layers = None if opened.model.layers is None else opened.model.layers.copy()
+        self.passability = None if opened.model.passability is None else opened.model.passability.copy()
+        self.light = self._readonly(opened.model.light)
+        self.objects = opened.model.objects
+        self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
+        self.layer_names, self.errors = opened.model.layer_names, dict(opened.model.errors)
+        if initial is not None:
+            self._initial_settings_signature = initial
+        self._settings_signature = settings
+        if operation.kind == "rotate":
+            self._lit_heights = self.heights.copy()
+        else:
+            # The shift wraps the baked light plane with the heightfield.
+            self._lit_heights = np.roll(self._lit_heights, (operation.dy, operation.dx), axis=(0, 1))
+        self._transform_state = self._transform_snapshot()
+        self.selection.intersection_update(obj.objectid for obj in self.objects)
+        self.end_stroke()
+        self._notify()
+        return True, deleted
+
+    def shift_map(self, dx, dy, *, move_tracks=False, move_decals=False):
+        changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
+            "shift", dx=dx, dy=dy, move_tracks=move_tracks, move_decals=move_decals), "Shift map")
+        return changed
+
+    def rotate_map(self, angle):
+        _, deleted = self._apply_map_transform(kernel.MapTransformOperation("rotate", angle=angle), "Rotate map")
+        return deleted
 
     def delete_objects(self, objectids):
         return self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in dict.fromkeys(objectids)],
@@ -572,6 +655,7 @@ class MapDocument:
         self._saved_settings_signature = self._settings_signature
         self.layer_names = opened.model.layer_names
         self._saved = self._snapshots()
+        self._saved_transform_state = self._transform_state
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
         self.clamps = 0

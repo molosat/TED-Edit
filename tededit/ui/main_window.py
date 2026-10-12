@@ -27,6 +27,7 @@ from .map_view import MapView
 from .preview_dialog import PreviewDialog
 from .cinematics import CinematicsDock
 from .events_dock import EventsDock
+from .transform_dialogs import ShiftMapDialog, RotateMapDialog
 
 
 def create_terrain_view(parent):
@@ -173,6 +174,9 @@ class MainWindow(QMainWindow):
             lambda: self._feature_command("decals", "delete"), "Delete")
         self.duplicate_action = self._action(edit_menu, "Duplicate objects", self.duplicate_selected, "Ctrl+D")
         self.rotate_action = self._action(edit_menu, "Rotate heading +15°", lambda: self.rotate_selected(15.), "R")
+        tools_menu = self.menuBar().addMenu("&Tools")
+        self.shift_map_action = self._action(tools_menu, "Shift Map...", self.shift_map)
+        self.rotate_map_action = self._action(tools_menu, "Rotate Map...", self.rotate_map)
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
         for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
@@ -480,6 +484,8 @@ class MainWindow(QMainWindow):
         self.save_action.setEnabled(can_save)
         self.save_as_action.setEnabled(can_save)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
+        for action in (self.shift_map_action, self.rotate_map_action):
+            action.setEnabled(doc is not None and doc.editable and doc.kind == "land")
         self.export_preview_action.setEnabled(self.model is not None and self.model.heights is not None)
         for action, available, label, verb in (
                 (self.undo_action, doc is not None and doc.can_undo, doc.history.undo_label if doc else None, "Undo"),
@@ -487,6 +493,35 @@ class MainWindow(QMainWindow):
             action.setEnabled(available)
             action.setText(f"{verb} {label}" if label else verb)
         self._update_object_actions()
+
+    def shift_map(self, _checked=False):
+        doc = self.document
+        if doc is None or not self.shift_map_action.isEnabled():
+            return
+        dialog = ShiftMapDialog(doc.width, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            changed = doc.shift_map(dialog.dx.value(), dialog.dy.value(),
+                                   move_tracks=dialog.move_tracks.isChecked(),
+                                   move_decals=dialog.move_decals.isChecked())
+            self.statusBar().showMessage("Map shifted" if changed else "Map unchanged")
+        except Exception as exc:
+            self.statusBar().showMessage(error_message(exc))
+
+    def rotate_map(self, _checked=False):
+        doc = self.document
+        if doc is None or not self.rotate_map_action.isEnabled():
+            return
+        dialog = RotateMapDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            deleted = doc.rotate_map(dialog.angle.value())
+            noun = "object" if len(deleted) == 1 else "objects"
+            self.statusBar().showMessage(f"Map rotated; {len(deleted)} {noun} deleted")
+        except Exception as exc:
+            self.statusBar().showMessage(error_message(exc))
 
     def _set_selection(self, ids):
         if self.model is None:

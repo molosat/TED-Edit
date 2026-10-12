@@ -477,6 +477,35 @@ def stage_object_operations(before, operations):
 
 
 @dataclass(frozen=True)
+class MapTransformOperation:
+    """Whole-map intent replayed against the current staged terrain."""
+    kind: str
+    dx: int = 0
+    dy: int = 0
+    angle: float = 0.
+    move_tracks: bool = False
+    move_decals: bool = False
+
+
+def stage_map_transform(before, operation):
+    tree = import_kernel_module("ted_format").parse(before)
+    deleted = []
+    try:
+        if operation.kind == "shift":
+            import_kernel_module("ted_shift").shift_map(
+                tree, operation.dx, operation.dy,
+                with_tracks=operation.move_tracks, with_decals=operation.move_decals)
+        elif operation.kind == "rotate":
+            report = import_kernel_module("ted_rotate").rotate_map(tree, operation.angle, light="bake")
+            deleted = list(report.deleted_object_ids)
+        else:
+            raise WriteRefusal("unsupported-operation", f"Unknown map transform {operation.kind}")
+    except ValueError as exc:
+        raise WriteRefusal(f"{operation.kind}-refused", str(exc)) from exc
+    return tree.to_bytes(use_cache=False), deleted
+
+
+@dataclass(frozen=True)
 class PlaneOperation:
     """A brush's sample window, for replay in order with settings/objects."""
     name: str
@@ -486,7 +515,7 @@ class PlaneOperation:
 
 
 def stage_operations(before, operations):
-    """Replay field, object, feature and plane intents in commit order.
+    """Replay field, object, feature, plane and map intents in commit order.
 
     Separate edits allow repeated fields and shared concomitants (e.g. wind)
     without making a single overlapping kernel plan.
@@ -494,7 +523,9 @@ def stage_operations(before, operations):
     edit = import_kernel_module("ted_edit")
     from .features import FeatureOperation, stage
     for op in operations:
-        if isinstance(op, FeatureOperation):
+        if isinstance(op, MapTransformOperation):
+            before, _ = stage_map_transform(before, op)
+        elif isinstance(op, FeatureOperation):
             before = stage(before, [op])
         elif isinstance(op, PlaneOperation):
             opened = open_document("preview.ted", before)

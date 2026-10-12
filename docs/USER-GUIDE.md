@@ -71,6 +71,43 @@ Settings errors appear in the settings dock.
 When opening another map or closing with unsaved changes, the application
 offers **Save**, **Discard** and **Cancel**.
 
+## Shift Map and Rotate Map
+
+These commands are available in the **Tools** menu for editable land maps.
+Finish any active brush or object drag before using them. Both commands work
+with unsaved edits, and each adds one step to **Edit > Undo**. Undo restores
+the previous terrain, objects, features, lighting and settings; Redo reapplies
+the transform. A refused transform appears in the status bar and changes nothing.
+
+### Shift Map
+
+Choose **Tools > Shift Map...** and enter integer x and y offsets in vertices.
+One vertex is 20 world units. Each offset can be at most the map's grid size
+in either direction. A zero shift leaves the map unchanged.
+
+Terrain, texture layers, baked light, passability and AI hint cells wrap around
+the grid. Objects, AI zone centres and team positions translate with the map.
+Their world positions do not wrap.
+
+**Move tracks** and **Move decals** start unchecked. Petroglyph's editor leaves
+tracks and decals at their original world positions. Check either option to
+translate those features too; this is a TED-Edit extra.
+
+### Rotate Map
+
+Choose **Tools > Rotate Map...** and enter an angle greater than 0 and less
+than 360 degrees. The angle control steps by 0.5 degrees. Rotation uses the
+map centre and is lossy: terrain is resampled, passability is regenerated from
+slope, and terrain lighting is re-baked.
+
+Objects outside the inset area from 100 to grid size × 20 − 100 world units
+on either axis are deleted, along with their team entries. The status bar
+reports the number of deleted objects. AI hints, tracks and decals stay in
+place. Use **Edit > Undo** to revert the rotation, including deleted objects.
+
+Map resize remains unavailable here. The kernel still refuses resize for maps
+with AI zones.
+
 ## The map views and layers
 
 ### 2D Map
