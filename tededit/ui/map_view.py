@@ -8,7 +8,7 @@ from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPainterPath, Q
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsScene, QGraphicsView
 
 from ..model import MapModel
-from ..raster import RGBA, world_to_grid
+from ..raster import RGBA, grid_to_world, world_to_grid
 
 
 class ObjectMarker(QGraphicsPathItem):
@@ -56,6 +56,7 @@ class MapView(QGraphicsView):
     feature_selected = Signal(str, int, int)
     decal_place_requested = Signal(float, float)
     decal_move_requested = Signal(int, float, float)
+    track_placement_changed = Signal(bool, int)
     zone_cells_requested = Signal(int, str, object)
     zone_connect_requested = Signal(int, int)
     zone_centre_requested = Signal(int, float, float)
@@ -79,6 +80,9 @@ class MapView(QGraphicsView):
         self.object_tool = "Select"
         self.objects_editable = False
         self.decal_placement = False
+        self.track_placement = False
+        self.pending_track_points = []
+        self._pending_track_item = None
         self._decal_drag = None
         self.zone_mode = ""
         self.zone_index = -1
@@ -98,7 +102,51 @@ class MapView(QGraphicsView):
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self.scene().selectionChanged.connect(self._selection_changed)
 
+    def clear_track_placement(self):
+        self.track_placement = False
+        self.pending_track_points.clear()
+        if self._pending_track_item is not None:
+            self.scene().removeItem(self._pending_track_item)
+            self._pending_track_item = None
+        self.track_placement_changed.emit(False, 0)
+
+    def start_track_placement(self):
+        self.clear_track_placement()
+        self.track_placement = True
+        self.track_placement_changed.emit(True, 0)
+
+    def _add_track_point(self, point):
+        self.pending_track_points.append(grid_to_world(point.x(), point.y()))
+        path = QPainterPath()
+        for i, (x, y) in enumerate(self.pending_track_points):
+            gx, gy = world_to_grid(x, y)
+            scene = QPointF(gx, -gy)
+            if i == 0:
+                path.moveTo(scene)
+            else:
+                path.lineTo(scene)
+        for x, y in self.pending_track_points:
+            gx, gy = world_to_grid(x, y)
+            path.addEllipse(QPointF(gx, -gy), .12, .12)
+        if self._pending_track_item is None:
+            pen = QPen(QColor("#ffff00"), 2)
+            pen.setCosmetic(True)
+            self._pending_track_item = self.scene().addPath(path, pen)
+            self._pending_track_item.setZValue(25)
+            self._pending_track_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        else:
+            self._pending_track_item.setPath(path)
+        self.track_placement_changed.emit(True, len(self.pending_track_points))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.track_placement:
+            self.clear_track_placement()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def show_model(self, model: MapModel) -> None:
+        self.clear_track_placement()
         self._decal_drag = None
         self._zone_drag = None
         self.zone_mode = ""
@@ -574,6 +622,10 @@ class MapView(QGraphicsView):
             point = self._event_grid(event)
             from ..features import TOOLS
             if self.object_tool in TOOLS:
+                if self.object_tool == "Tracks" and self.track_placement:
+                    self._add_track_point(point)
+                    event.accept()
+                    return
                 if self.object_tool == "AI Zones" and self.zone_mode and self.zone_index >= 0:
                     if self.zone_mode in ("paint_cells", "erase_cells"):
                         self._zone_drag = dict(index=self.zone_index, mode=self.zone_mode,

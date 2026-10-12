@@ -248,9 +248,19 @@ The overlay shows oriented rectangles, rather than rendered decal textures.
 
 ### Tracks
 
-Select an existing track in the Track tab.
+Click **New track**, then click the map to place at least three points.
+The pending points appear as a line. Click **Finish track** to create and select
+the track. New points follow the terrain height and start with width 20;
+the default texture is `W_Generic_White.tga`.
+**Cancel track** or Escape clears the pending points. Switching tools or opening
+another map also cancels placement.
+
+Select an existing track in the Track tab to edit it.
 **Add track** makes a copy of that complete track; **Delete track** removes it.
-New tracks are created by copying, so an existing track must be selected.
+Choose or type a texture in **Texture**, then click **Set texture** to apply it.
+The list includes the map's textures and W_ textures from your loaded game data.
+Use a .tga or .dds basename without a folder path. A refused texture appears
+in the status bar and leaves the track unchanged.
 
 Use **Current Control Point** to choose a point and edit its position or width:
 
@@ -261,7 +271,7 @@ Use **Current Control Point** to choose a point and edit its position or width:
 - **Apply track width** applies a width change across all points.
 
 **Apply properties** applies the track property inputs.
-**Z Adjust** applies only to rivers. **Texture** is read-only.
+**Z Adjust** applies only to rivers.
 
 Tracks are drawn as lines through their control points, rather than the
 game's curved track mesh. Petroglyph's editor reverses the track list when
@@ -425,8 +435,7 @@ The exporter refuses the game's own Data folder.
   Their settings panels allow only writable fields applicable to space.
 - Shipped maps that haven't been re-saved in Petroglyph's editor can refuse
   duplication and placement from their existing objects.
-- Add track copies an existing track; there is no blank-track creation.
-  Track textures and some inspection-only properties can't be edited.
+- Some inspection-only track properties can't be edited.
 - Automatically Generate AI Hint Zones is unavailable because Petroglyph's
   own editor crashed on every map tried with that command.
 - Decals and tracks use schematic overlays rather than their game appearance.

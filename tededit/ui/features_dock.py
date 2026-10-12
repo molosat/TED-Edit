@@ -22,7 +22,8 @@ class FeaturesDock(QDockWidget):
     BUTTONS = {
         "decals": {"Place decal": "add", "Move": "move", "Rotate": "rotate", "Scale": "scale",
                    "Apply fields": "set", "Delete decal": "delete"},
-        "tracks": {"Add track": "add", "Add point": "add_point", "Move point": "move_point",
+        "tracks": {"New track": "new_track", "Finish track": "finish_track",
+                   "Cancel track": "cancel_track", "Set texture": "set_texture", "Add track": "add", "Add point": "add_point", "Move point": "move_point",
                    "Delete point": "delete_point", "Apply properties": "set", "Delete track": "delete",
                    "Apply point width": "set_point", "Apply track width": "set_width"},
         "zones": {"Add zone": "add", "Apply parameters": "set", "Add hint": "add_hint",
@@ -37,6 +38,9 @@ class FeaturesDock(QDockWidget):
         self.setObjectName("featuresDock")
         self.model = None
         self._loading = False
+        self.track_placement = False
+        self.track_point_count = 0
+        self.track_textures = ()
         self.selectors, self.controls, self.commands, self.notices = {}, {}, {}, {}
         self.tabs = QTabWidget()
         self.setWidget(self.tabs)
@@ -66,7 +70,9 @@ class FeaturesDock(QDockWidget):
                     self._control(form, family, key, label, spin)
                 self._buttons(layout, family, ("Place decal", "Move", "Rotate", "Scale", "Apply fields", "Delete decal"))
             elif family == "tracks":
-                self._line(form, family, "texture", "Texture")
+                texture = QComboBox()
+                texture.setEditable(True)
+                self._control(form, family, "texture", "Texture", texture)
                 typ = QComboBox()
                 typ.addItems(["Shoreline", "Road", "River"])
                 self._control(form, family, "track_type", "Type", typ)
@@ -197,16 +203,23 @@ class FeaturesDock(QDockWidget):
         available = available and records is not None
         for label, control in self.commands[family].items():
             command = self.BUTTONS[family][label]
-            gate = capability(family, kind, command)
+            gate = capability(family, kind, "new_track" if command in ("finish_track", "cancel_track") else command)
             selected = index >= 0 or (family == "decals" and command == "add")
+            if family == "tracks" and command in ("new_track", "finish_track", "cancel_track"):
+                selected = command == "new_track" or self.track_placement
+                if command == "finish_track":
+                    selected = selected and self.track_point_count >= 3
             if family == "zones" and command in ("reset_connections", "auto_connect"):
                 selected = bool(records)
             if family == "tracks" and command in ("move_point", "delete_point", "set_point", "set_width"):
                 selected = selected and self.point_selector.currentIndex() >= 0
             if family == "zones" and command in ("remove_hint", "replace_hint", "set_hint_value"):
                 selected = selected and self.hints.currentRow() >= 0
-            control.setEnabled(available and selected and gate.enabled)
-            control.setToolTip(gate.reason or ("Select a record" if not selected else ""))
+            control.setEnabled(available and selected and (gate.enabled or command == "cancel_track"))
+            reason = "" if command == "cancel_track" else gate.reason
+            if not reason and not selected:
+                reason = "Place at least three points" if command == "finish_track" else "Select a record"
+            control.setToolTip(reason)
             if control.isCheckable() and not control.isEnabled():
                 control.setChecked(False)
         for key, control in self.controls[family].items():
@@ -214,7 +227,7 @@ class FeaturesDock(QDockWidget):
             if family == "decals":
                 command = "move" if key == "position" else "add"
             elif family == "tracks":
-                command = {"point_position": "move_point", "point_width": "set_point", "track_width": "set_width"}.get(key, "set")
+                command = {"texture": "set_texture", "point_position": "move_point", "point_width": "set_point", "track_width": "set_width"}.get(key, "set")
             elif key == "token":
                 command = "add_hint"
             elif key == "value":
@@ -229,7 +242,7 @@ class FeaturesDock(QDockWidget):
                 gate = capability(family, kind, "set")
                 if index < 0:
                     gate = capability(family, kind, "add")
-            readonly = ((family == "tracks" and key in ("texture", "counts")) or
+            readonly = ((family == "tracks" and key in ("counts",)) or
                         (family == "zones" and key in ("centre", "identity", "connections", "counts")))
             enabled = available and gate.enabled and not readonly and (index >= 0 or family == "decals")
             if family == "tracks" and key in ("point_position", "point_width"):
@@ -249,8 +262,28 @@ class FeaturesDock(QDockWidget):
                 if self.controls[family][key].isEnabled():
                     self.controls[family][key].setToolTip("Current placement settings. " + gate.reason)
 
+    def set_track_placement(self, active, count):
+        self.track_placement, self.track_point_count = active, count
+        self._gates("tracks")
+
+    def set_track_textures(self, names):
+        self.track_textures = tuple(names)
+        self._refresh_track_textures()
+
+    def _refresh_track_textures(self):
+        combo = self.controls["tracks"]["texture"]
+        current = combo.currentText()
+        names = list(self.track_textures) + [t.texture for t in getattr(self.model, "tracks", None) or ()]
+        unique = {}
+        for name in names:
+            unique.setdefault(name.casefold(), name)
+        combo.clear()
+        combo.addItems(sorted(unique.values(), key=str.casefold))
+        combo.setEditText(current)
+
     def configure(self, model):
         self.model = model
+        self._refresh_track_textures()
         for family, selector in self.selectors.items():
             selected = selector.currentIndex()
             selector.blockSignals(True)
@@ -272,6 +305,8 @@ class FeaturesDock(QDockWidget):
         control = self.controls[family][key]
         if isinstance(control, QLineEdit):
             control.setText("" if value is None else str(value))
+        elif isinstance(control, QComboBox) and control.isEditable():
+            control.setEditText("" if value is None else str(value))
         elif isinstance(control, QComboBox):
             control.setCurrentIndex(-1 if value is None else int(value))
         else:

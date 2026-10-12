@@ -34,6 +34,9 @@ def test_each_tool_selects_overlay_and_gates_authoring(window, app, feature_map,
     dock = window.features_dock
     for label, button in dock.commands[family].items():
         command = dock.BUTTONS[family][label]
+        if command in ("finish_track", "cancel_track"):
+            assert not button.isEnabled()
+            continue
         gate = features.capability(family, doc.kind, command)
         assert button.isEnabled() == gate.enabled
         if not gate.enabled:
@@ -165,7 +168,7 @@ def test_current_enabled_commands(window, feature_map):
     geometry = {("zones", label) for label in ("Paint cells", "Erase cells", "Connect", "Set centre")}
     assert enabled == geometry | {("decals", label) for label in ("Place decal", "Move", "Delete decal", "Rotate", "Scale",
                                                        "Apply fields")} | {
-        ("tracks", label) for label in ("Add track", "Delete track", "Add point", "Move point", "Delete point",
+        ("tracks", label) for label in ("New track", "Set texture", "Add track", "Delete track", "Add point", "Move point", "Delete point",
                                         "Apply properties", "Apply point width", "Apply track width")} | {
         ("zones", label) for label in ("Add zone", "Delete zone", "Add hint", "Apply hint value",
                                        "Apply parameters", "Remove hint", "Replace token", "Reset connections", "Auto connect")}

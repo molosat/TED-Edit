@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QSettings, QThreadPool, QTimer, Qt, Slot
-from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
+from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
 from .. import brushes, kernel
@@ -109,6 +109,10 @@ class MainWindow(QMainWindow):
         self.features_dock.requested.connect(self._feature_command)
         self.view.decal_place_requested.connect(self._place_decal)
         self.view.decal_move_requested.connect(self._move_decal)
+        self.cancel_track_shortcut = QShortcut(QKeySequence("Escape"), self)
+        self.cancel_track_shortcut.setEnabled(False)
+        self.cancel_track_shortcut.activated.connect(self.view.clear_track_placement)
+        self.view.track_placement_changed.connect(self._track_placement_changed)
         self.features_dock.zone_mode_changed.connect(self._zone_mode_changed)
         self.view.zone_cells_requested.connect(self._zone_cells)
         self.view.zone_connect_requested.connect(self._zone_connect)
@@ -229,6 +233,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _detach_document(self):
+        self.view.clear_track_placement()
         self.settings_dock.configure(None)
         self.features_dock.configure(None)
         self.features_dock.clear_zone_mode()
@@ -268,6 +273,7 @@ class MainWindow(QMainWindow):
         self._render_rasters()
         self.view.show_model(model)
         self.features_dock.configure(model)
+        self._refresh_track_textures()
         self.features_dock.clear_zone_mode()
         self.view.set_type_names(self.type_names)
         self.layers_dock.configure(model)
@@ -381,6 +387,7 @@ class MainWindow(QMainWindow):
         from ..features import TOOLS
         self.view.set_brush(self.tools_dock.brush() if self.document is not None
                             and self.document.editable and self.tools_dock.tool not in ("Select", "Place", *TOOLS) else None)
+        self.view.clear_track_placement()
         self.view.object_tool = self.tools_dock.tool
         self.view.decal_placement = False
         if self.tools_dock.tool != "AI Zones":
@@ -585,9 +592,28 @@ class MainWindow(QMainWindow):
                 return self.document.set_zone_centre(index, centre)
             self._run_feature(execute)
 
+    def _track_placement_changed(self, active, count):
+        self.cancel_track_shortcut.setEnabled(active)
+        self.features_dock.set_track_placement(active, count)
+        self.statusBar().showMessage(
+            f"New track: {count} points placed; at least three needed. Click to add, Finish track to create, Escape to cancel."
+            if active else "Track placement cleared")
+
+    def _refresh_track_textures(self):
+        names = []
+        if self.game_data is not None:
+            for path in self.game_data.list("DATA/ART/TEXTURES/*"):
+                name = Path(path).name
+                if name.casefold().startswith("w_"):
+                    names.append(Path(name).stem + ".tga")
+        self.features_dock.set_track_textures(names)
+
     def _feature_command(self, family, command):
         doc, dock = self.document, self.features_dock
         if doc is None:
+            return
+        if family == "tracks" and command == "cancel_track":
+            self.view.clear_track_placement()
             return
         index = dock.selectors[family].currentIndex()
         point = dock.point_selector.currentIndex()
@@ -597,7 +623,7 @@ class MainWindow(QMainWindow):
             return tuple(float(v.strip()) for v in c[key].text().strip("()[] ").split(","))
 
         def execute():
-            gate = doc.feature_capability(family, command)
+            gate = doc.feature_capability(family, "new_track" if command == "finish_track" else command)
             if not gate.enabled:
                 raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
             if family == "zones" and command in dock.ZONE_MODES:
@@ -626,6 +652,23 @@ class MainWindow(QMainWindow):
                     return doc.set_decal_fields(index, **settings)
                 return doc.delete_decal(index)
             if family == "tracks":
+                if command == "new_track":
+                    self.tools_dock.set_tool("Tracks")
+                    self.layers_dock.checkboxes[family].setChecked(True)
+                    self.view.start_track_placement()
+                    return
+                if command == "finish_track":
+                    if not self.view.track_placement:
+                        return
+                    result = doc.new_track(tuple(self.view.pending_track_points))
+                    if result:
+                        self.view.clear_track_placement()
+                        new_index = len(doc.tracks) - 1
+                        dock.select("tracks", new_index)
+                        self.view.select_feature("tracks", new_index, center=False)
+                    return result
+                if command == "set_texture":
+                    return doc.set_track_texture(index, c["texture"].currentText())
                 if command == "add":
                     tree = kernel.import_kernel_module("ted_format").parse(doc.preview_bytes)
                     tracks = kernel.import_kernel_module("ted_tracks").read_tracks(tree).tracks
@@ -929,6 +972,7 @@ class MainWindow(QMainWindow):
         self._game_generation += 1
         self._game_root = Path(root)
         self.game_data = None
+        self._refresh_track_textures()
         self.set_type_names({})
         self._textures_requested = None
         if self.terrain_view is not None:
@@ -948,6 +992,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
                 return
             self.game_data, names = result
+            self._refresh_track_textures()
             self.settings.setValue("gameFolder", str(self.game_data.root))
             self.set_type_names(names)
             self.statusBar().showMessage(f"Game data ready: {len(names)} object type names")
@@ -1075,7 +1120,10 @@ class MainWindow(QMainWindow):
                 parts.append(f"passability 0x{code:X} {PASSABILITY_NAMES.get(code, 'Unknown')}")
         else:
             parts.append("No terrain sample")
-        self.statusBar().showMessage(" | ".join(parts))
+        if self.view.track_placement:
+            self._track_placement_changed(True, len(self.view.pending_track_points))
+        else:
+            self.statusBar().showMessage(" | ".join(parts))
 
     def _remember(self, path):
         recent = self._recent_paths()

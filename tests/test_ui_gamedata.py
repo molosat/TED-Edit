@@ -79,7 +79,7 @@ def test_startup_index_is_background_and_settings_folder_wins(app, settings, mon
     def index(root):
         threads.append(QThread.currentThread())
         roots.append(root)
-        return SimpleNamespace(root=root), {0xABCD: "Stormtrooper"}
+        return SimpleNamespace(root=root, list=lambda pattern: []), {0xABCD: "Stormtrooper"}
     monkeypatch.setattr(main_window, "index_install", index)
     window = MainWindow()
     window.show_model(synthetic_model())
@@ -163,9 +163,9 @@ def test_old_install_and_map_results_are_ignored(app, settings, monkeypatch, tmp
     old = jobs[-1]
     window.set_game_folder(tmp_path / "new")
     current = jobs[-1]
-    window._task_finished(old, (SimpleNamespace(root=tmp_path / "old"), {1: "old"}))
+    window._task_finished(old, (SimpleNamespace(root=tmp_path / "old", list=lambda pattern: []), {1: "old"}))
     assert window.type_names == {} and window.game_data is None
-    window._task_finished(current, (SimpleNamespace(root=tmp_path / "new"), {1: "new"}))
+    window._task_finished(current, (SimpleNamespace(root=tmp_path / "new", list=lambda pattern: []), {1: "new"}))
     assert window.type_names == {1: "new"}
     window.tabs.setCurrentIndex(1)
     old_texture = jobs[-1]

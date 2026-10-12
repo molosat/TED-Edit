@@ -300,6 +300,27 @@ class MapDocument:
         """Append an explicit kernel-encoded track supplied as record=bytes."""
         return self._apply_feature("tracks", "add", values=tuple(properties.items()))
 
+    def new_track(self, points):
+        """Create an editor-default track, sampling terrain for omitted z."""
+        from .terrain import sample_height
+        gate = self.feature_capability("tracks", "new_track")
+        if not gate.enabled:
+            raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
+        try:
+            positions = []
+            for point in points:
+                if len(point) == 2:
+                    x, y = point
+                    point = (x, y, sample_height(self.heights, x, y) * self.height_scale)
+                positions.append(tuple(point))
+            record = kernel.import_kernel_module("ted_tracks").new_track_record(positions)
+        except ValueError as exc:
+            raise kernel.WriteRefusal("invalid-new-track", str(exc)) from exc
+        return self.add_track(record=record)
+
+    def set_track_texture(self, track, texture):
+        return self._apply_feature("tracks", "set_texture", track, values=(texture,))
+
     def add_control_point(self, track, x, y, z=0., *, width=10.):
         return self._apply_feature("tracks", "add_point", track, values=(x, y, z, width))
 

@@ -25,6 +25,8 @@ GATES = {
         "set": ("SetDecal", "DECAL_WRITES_VERIFIED"),
         "delete": ("DeleteDecal", "DECAL_DELETE_VERIFIED")},
     "tracks": {"add": ("AddTrack", "TRACK_MEMBERSHIP_WRITES_VERIFIED"),
+        "new_track": ("AddTrack", "TRACK_MEMBERSHIP_WRITES_VERIFIED"),
+        "set_texture": ("SetTrackTexture", "TRACK_TEXTURE_WRITES_VERIFIED"),
         **{command: (operation, "TRACK_WRITES_VERIFIED") for command, operation in (
             ("add_point", "AddPoint"), ("move_point", "MovePoint"), ("delete_point", "DeletePoint"),
             ("set", "SetTrackProperty"), ("set_point", "SetPointWidth"), ("set_width", "SetTrackWidth"))},
@@ -115,12 +117,14 @@ def stage(before, operations):
                         values = op.values
                     planned = [edit.SetDecal(op.index, expected, name, value) for name, value in values]
         elif op.family == "tracks":
-            if op.command == "add":
+            if op.command in ("add", "new_track"):
                 values = dict(op.values)
                 if set(values) != {"record"}:
                     raise kernel.WriteRefusal("track-template-required",
                         "AddTrack requires one complete encoded record; kernel lacks track defaults")
                 planned = [edit.AddTrack(values["record"])]
+            elif op.command == "set_texture":
+                planned = [edit.SetTrackTexture(op.index, op.values[0])]
             elif op.command == "set":
                 planned = [edit.SetTrackProperty(op.index, name, value) for name, value in op.values]
             elif op.command == "set_point":
