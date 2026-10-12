@@ -274,8 +274,14 @@ class EventsDock(QDockWidget):
             if entries:
                 self.table.selectRow(min(max(0, selected), len(entries) - 1))
             self.table.resizeColumnsToContents()
-            self.compatibility_note.setText("Petroglyph drops Deploy and UnDeploy when loading a replay."
-                if any(e.type in ("Deploy", "UnDeploy") for e in entries) else "")
+            notes = []
+            if any(e.type in ("Deploy", "UnDeploy") for e in entries):
+                notes.append("Petroglyph drops Deploy and UnDeploy when loading a replay.")
+            if any(e.type == "Kill" for e in entries):
+                notes.append("The game has no Kill event: Kill plays only in Petroglyph's editor and game replays skip it.")
+            if doc and doc.is_game_recording:
+                notes.append("Game recording: object IDs are the game's runtime IDs, not map objectids.")
+            self.compatibility_note.setText("\n".join(notes))
         finally:
             self._refreshing = False
         self._selection_changed()

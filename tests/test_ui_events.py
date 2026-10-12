@@ -17,6 +17,11 @@ from test_ui_editor import app, window
 from test_objects import object_map
 
 
+DEPLOY_NOTE = "Petroglyph drops Deploy and UnDeploy when loading a replay."
+KILL_NOTE = "The game has no Kill event: Kill plays only in Petroglyph's editor and game replays skip it."
+GAME_NOTE = "Game recording: object IDs are the game's runtime IDs, not map objectids."
+
+
 def load(window, object_map):
     doc, _ = object_map
     window.show_document(doc)
@@ -139,6 +144,61 @@ def test_opaque_row_and_compatibility_note(window, object_map):
     assert not dock.type_combo.isEnabled() and not dock.objects_button.isEnabled()
     assert dock.add_button.isEnabled()
     assert "drops Deploy and UnDeploy" in dock.compatibility_note.text()
+    dock.set_document(None)
+
+
+def test_kill_compatibility_note_updates_with_edits_and_history(window, object_map):
+    dock, _ = load(window, object_map)
+    assert dock.compatibility_note.text() == ""
+    dock.document.add_entry("Kill", 1, 0, [])
+    assert dock.compatibility_note.text() == KILL_NOTE
+    dock.type_combo.setCurrentText("Move")
+    assert dock.compatibility_note.text() == ""
+    dock.undo()
+    assert dock.compatibility_note.text() == KILL_NOTE
+    dock.redo()
+    assert dock.compatibility_note.text() == ""
+    dock.type_combo.setCurrentText("Kill")
+    assert dock.compatibility_note.text() == KILL_NOTE
+    dock.delete_event()
+    assert dock.compatibility_note.text() == ""
+    dock.undo()
+    assert dock.compatibility_note.text() == KILL_NOTE
+    dock.redo()
+    assert dock.compatibility_note.text() == ""
+    dock.set_document(None)
+    assert dock.compatibility_note.text() == ""
+
+
+@pytest.mark.parametrize("kind", ["Deploy", "UnDeploy"])
+def test_deploy_and_kill_compatibility_notes_are_independent(window, object_map, kind):
+    dock, _ = load(window, object_map)
+    dock.document.add_entry("Kill", 1, 0, [])
+    dock.document.add_entry(kind, 2, 0, [])
+    assert dock.compatibility_note.text() == "\n".join([DEPLOY_NOTE, KILL_NOTE])
+    dock.document.delete_entry(0)
+    assert dock.compatibility_note.text() == DEPLOY_NOTE
+    dock.document.delete_entry(0)
+    assert dock.compatibility_note.text() == ""
+    dock.set_document(None)
+
+
+def test_game_recording_compatibility_note_on_open_and_new(window, object_map, tmp_path):
+    dock, _ = load(window, object_map)
+    rec = codec().parse(ReplayDocument.new("map.ted").to_bytes())
+    rec.header_minis.append((0x66, b"\0"))
+    path = tmp_path / "game.rec"
+    path.write_bytes(rec.to_bytes())
+    assert dock.open_replay(path)
+    assert dock.compatibility_note.text() == GAME_NOTE
+    dock.document.add_entry("Kill", 1, 0, [])
+    dock.document.add_entry("Deploy", 2, 0, [])
+    assert dock.compatibility_note.text() == "\n".join([DEPLOY_NOTE, KILL_NOTE, GAME_NOTE])
+    dock.undo()
+    dock.undo()
+    assert dock.compatibility_note.text() == GAME_NOTE
+    dock.new_replay()
+    assert dock.compatibility_note.text() == ""
     dock.set_document(None)
 
 

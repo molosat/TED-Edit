@@ -31,6 +31,25 @@ def group(event, ids=(11, 12)):
              k.SelectEvent(event.player, event.frame))]
 
 
+@pytest.mark.parametrize("mini", [*range(0x66, 0x74), 0x77])
+def test_game_recording_header_detection_is_lossless(tmp_path, mini):
+    rec = k.parse(ReplayDocument.new("map.ted").to_bytes())
+    rec.header_minis.append((mini, b"\0"))
+    raw = rec.to_bytes()
+    doc = ReplayDocument.from_bytes(raw)
+    assert doc.is_game_recording
+    assert doc.to_bytes() == raw
+    assert not doc.dirty and not doc.can_undo and not doc.can_redo
+    with pytest.raises(AttributeError):
+        doc.is_game_recording = False
+    path = tmp_path / "game.rec"
+    doc.save(path)
+    reopened = ReplayDocument.open(path)
+    assert reopened.is_game_recording
+    assert path.read_bytes() == reopened.to_bytes() == raw
+    assert not reopened.dirty and not reopened.can_undo and not reopened.can_redo
+
+
 @pytest.mark.parametrize("kind", EVENT_TYPES)
 def test_all_editor_entry_encodings(tmp_path, kind):
     doc = ReplayDocument.new("map.ted")

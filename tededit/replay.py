@@ -185,6 +185,12 @@ class ReplayDocument:
         return self.rec.frame_count
 
     @property
+    def is_game_recording(self):
+        """Game recordings carry per-player minis absent from editor replays."""
+        return any(0x66 <= ident <= 0x73 or ident == 0x77
+                   for ident, _ in self.rec.header_minis)
+
+    @property
     def dirty(self):
         return self.to_bytes() != self._saved
 
