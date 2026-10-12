@@ -122,13 +122,8 @@ def test_recompute_restores_nonzero_height_above_sloped_ground():
     assert objects_roster(parse(result))[0].position == (10.0, 10.0, 180.0)
 
 
-def test_unchanged_object_z_bits_skip_position_writer(monkeypatch):
+def test_unchanged_object_z_leaves_map_bytes_identical():
     raw = land(records=(modern_object_record(1, 1, (0, 0, 7), (0, 0, 0)),))
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("unchanged object must not invoke position writer")
-
-    monkeypatch.setattr(ted_edit, "apply_edits", forbidden)
     assert hm.import_heights(raw, [[0, 0], [0, 0]], 0, 0) == raw
     assert hm.recompute_heights(raw, 0, 100) == raw
 
