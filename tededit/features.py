@@ -50,6 +50,15 @@ GATES = {
 
 def capability(family, kind="land", command=None):
     """Read operation availability and evidence flags on every query."""
+    if family == "tracks" and command == "apply_river_passability":
+        if kind != "land":
+            return Capability(False, "River passability requires editable land")
+        try:
+            river = kernel.import_kernel_module("ted_river_passability")
+        except (kernel.KernelNotFound, ImportError):
+            return Capability(False, "Kernel lacks ted_river_passability")
+        return Capability(callable(getattr(river, "river_cells_for_track", None)),
+                          "River tracks only; marks cells under the river as Water")
     if command is None:
         gates = [capability(family, kind, name) for name in GATES[family]]
         reason = "; ".join(dict.fromkeys(g.reason for g in gates if not g.enabled))

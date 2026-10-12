@@ -272,7 +272,7 @@ class MainWindow(QMainWindow):
         self._rasters = {}
         self._render_rasters()
         self.view.show_model(model)
-        self.features_dock.configure(model)
+        self.features_dock.configure(model, editable_land=self.document is not None and self.document.editable)
         self._refresh_track_textures()
         self.features_dock.clear_zone_mode()
         self.view.set_type_names(self.type_names)
@@ -363,7 +363,7 @@ class MainWindow(QMainWindow):
         self.model = document.to_model()
         if previous_features != (self.model.decals, self.model.tracks, self.model.zones):
             self.view.sync_features(self.model)
-            self.features_dock.configure(self.model)
+            self.features_dock.configure(self.model, editable_land=document.editable)
             if self.tools_dock.tool == "AI Zones":
                 self.view.select_feature("zones", self.features_dock.selectors["zones"].currentIndex(), center=False)
         if previous_objects != self.model.objects:
@@ -652,6 +652,14 @@ class MainWindow(QMainWindow):
                     return doc.set_decal_fields(index, **settings)
                 return doc.delete_decal(index)
             if family == "tracks":
+                if command == "apply_river_passability":
+                    self._pending_window = (None, "passability")
+                    try:
+                        count = doc.apply_river_passability(index)
+                    finally:
+                        self._pending_window = None
+                    self.statusBar().showMessage(f"Apply river passability: {int(count)} cells became Water")
+                    return count
                 if command == "new_track":
                     self.tools_dock.set_tool("Tracks")
                     self.layers_dock.checkboxes[family].setChecked(True)

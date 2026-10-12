@@ -321,6 +321,30 @@ class MapDocument:
     def set_track_texture(self, track, texture):
         return self._apply_feature("tracks", "set_texture", track, values=(texture,))
 
+    def apply_river_passability(self, track_index):
+        """Replace cells under the current preview's River track with Water."""
+        if not self.editable or self.kind != "land":
+            raise kernel.WriteRefusal("read-only-map", "River passability requires editable land")
+        if self.passability is None:
+            raise kernel.WriteRefusal("plane-unavailable", "passability is not readable on this map")
+        tree = kernel.import_kernel_module("ted_format").parse(self.preview_bytes)
+        tracks = kernel.import_kernel_module("ted_tracks").read_tracks(tree).tracks
+        if not 0 <= track_index < len(tracks):
+            raise kernel.WriteRefusal("track-resolution", "Select an existing track")
+        track = tracks[track_index]
+        if track.properties.track_type != 2:
+            raise kernel.WriteRefusal("not-river-track", "Apply river passability requires a River track")
+        height, width = self.passability.shape
+        cells = kernel.import_kernel_module("ted_river_passability").river_cells_for_track(track, width, height)
+        if not cells:
+            return False
+        rows, columns = np.asarray(cells, dtype=np.intp).T
+        r = slice(int(rows.min()), int(rows.max()) + 1)
+        c = slice(int(columns.min()), int(columns.max()) + 1)
+        values = self.passability[r, c].copy()
+        values[rows - r.start, columns - c.start] = 0x20
+        return self._apply_plane("passability", r, c, values, label="Apply river passability") or False
+
     def add_control_point(self, track, x, y, z=0., *, width=10.):
         return self._apply_feature("tracks", "add_point", track, values=(x, y, z, width))
 

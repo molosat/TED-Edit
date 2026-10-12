@@ -273,6 +273,12 @@ Use **Current Control Point** to choose a point and edit its position or width:
 **Apply properties** applies the track property inputs.
 **Z Adjust** applies only to rivers.
 
+For a track with **Type** set to **River** and at least three points, click
+**Apply river passability** to mark cells under the selected river as **Water**
+(0x20), replacing their previous passability codes. This is one undoable edit;
+the status bar reports how many cells changed. Petroglyph's editor applies this
+only with the passability overlay on. TED-Edit always applies it when pressed.
+
 Tracks are drawn as lines through their control points, rather than the
 game's curved track mesh. Petroglyph's editor reverses the track list when
 loading and saving, so its track numbers can run in the opposite order.

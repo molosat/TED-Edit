@@ -25,7 +25,8 @@ class FeaturesDock(QDockWidget):
         "tracks": {"New track": "new_track", "Finish track": "finish_track",
                    "Cancel track": "cancel_track", "Set texture": "set_texture", "Add track": "add", "Add point": "add_point", "Move point": "move_point",
                    "Delete point": "delete_point", "Apply properties": "set", "Delete track": "delete",
-                   "Apply point width": "set_point", "Apply track width": "set_width"},
+                   "Apply point width": "set_point", "Apply track width": "set_width",
+                   "Apply river passability": "apply_river_passability"},
         "zones": {"Add zone": "add", "Apply parameters": "set", "Add hint": "add_hint",
                   "Remove hint": "remove_hint", "Replace token": "replace_hint", "Delete zone": "delete",
                   "Apply hint value": "set_hint_value", "Paint cells": "paint_cells",
@@ -37,6 +38,7 @@ class FeaturesDock(QDockWidget):
         super().__init__("Decals, Tracks and AI Zones", parent)
         self.setObjectName("featuresDock")
         self.model = None
+        self.editable_land = False
         self._loading = False
         self.track_placement = False
         self.track_point_count = 0
@@ -205,6 +207,14 @@ class FeaturesDock(QDockWidget):
             command = self.BUTTONS[family][label]
             gate = capability(family, kind, "new_track" if command in ("finish_track", "cancel_track") else command)
             selected = index >= 0 or (family == "decals" and command == "add")
+            if family == "tracks" and command == "apply_river_passability":
+                selected = (selected and index < len(records or ())
+                            and dict(records[index].properties).get("track_type") == 2)
+                available_land = (self.editable_land and kind == "land" and self.model.heights is not None
+                                  and self.model.passability is not None)
+                control.setEnabled(available and selected and available_land and gate.enabled)
+                control.setToolTip(gate.reason or "River tracks only; marks cells under the river as Water")
+                continue
             if family == "tracks" and command in ("new_track", "finish_track", "cancel_track"):
                 selected = command == "new_track" or self.track_placement
                 if command == "finish_track":
@@ -281,8 +291,9 @@ class FeaturesDock(QDockWidget):
         combo.addItems(sorted(unique.values(), key=str.casefold))
         combo.setEditText(current)
 
-    def configure(self, model):
+    def configure(self, model, *, editable_land=False):
         self.model = model
+        self.editable_land = editable_land
         self._refresh_track_textures()
         for family, selector in self.selectors.items():
             selected = selector.currentIndex()

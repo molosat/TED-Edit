@@ -169,7 +169,8 @@ def test_current_enabled_commands(window, feature_map):
     assert enabled == geometry | {("decals", label) for label in ("Place decal", "Move", "Delete decal", "Rotate", "Scale",
                                                        "Apply fields")} | {
         ("tracks", label) for label in ("New track", "Set texture", "Add track", "Delete track", "Add point", "Move point", "Delete point",
-                                        "Apply properties", "Apply point width", "Apply track width")} | {
+                                        "Apply properties", "Apply point width", "Apply track width",
+                                        "Apply river passability")} | {
         ("zones", label) for label in ("Add zone", "Delete zone", "Add hint", "Apply hint value",
                                        "Apply parameters", "Remove hint", "Replace token", "Reset connections", "Auto connect")}
 

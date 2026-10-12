@@ -114,3 +114,65 @@ def test_track_button_gate_tooltip(window, feature_map, monkeypatch, flag, label
     window.show_document(doc)
     button = window.features_dock.commands["tracks"][label]
     assert not button.isEnabled() and flag in button.toolTip()
+
+
+def test_river_passability_button_type_and_raster(window, feature_map):
+    import numpy as np
+    from tededit.raster import passability_rgba
+    from test_river_passability import river_track, kernel_cells
+    doc, _ = feature_map
+    index = river_track(doc)
+    doc.set_track_properties(index, track_type=1)
+    window.show_document(doc)
+    dock = window.features_dock
+    dock.select("tracks", index)
+    button = dock.commands["tracks"]["Apply river passability"]
+    assert not button.isEnabled() and "River tracks only" in button.toolTip()
+    # Changing the unapplied input does not change the selected track's type.
+    dock.controls["tracks"]["track_type"].setCurrentIndex(2)
+    assert not button.isEnabled()
+    doc.set_track_properties(index, track_type=2)
+    assert button.isEnabled()
+    assert not window.layers_dock.checkboxes["passability"].isChecked()
+    cells = kernel_cells(doc, index)
+    button.click()
+    assert window.statusBar().currentMessage() == f"Apply river passability: {len(cells)} cells became Water"
+    np.testing.assert_array_equal(window._rasters["passability"], passability_rgba(doc.passability))
+    assert all(doc.passability[row, column] == 0x20 for row, column in cells)
+    button.click()
+    assert "0 cells became Water" in window.statusBar().currentMessage()
+    assert doc.undo()
+    np.testing.assert_array_equal(window._rasters["passability"], passability_rgba(doc.passability))
+    doc.set_track_properties(index, track_type=1)
+    assert not button.isEnabled()
+    dock.selectors["tracks"].setCurrentIndex(-1)
+    assert not button.isEnabled()
+
+
+def test_river_passability_requires_editable_document(window, feature_map):
+    from test_river_passability import river_track
+    doc, _ = feature_map
+    index = river_track(doc)
+    window.show_model(doc.to_model())
+    window.features_dock.select("tracks", index)
+    assert not window.features_dock.commands["tracks"]["Apply river passability"].isEnabled()
+    doc.heights = None
+    window.show_document(doc)
+    window.features_dock.select("tracks", index)
+    assert not window.features_dock.commands["tracks"]["Apply river passability"].isEnabled()
+
+
+def test_river_passability_refusal_uses_status_bar(window, feature_map, monkeypatch):
+    from tededit import kernel
+    from test_river_passability import river_track
+    doc, _ = feature_map
+    index = river_track(doc)
+    window.show_document(doc)
+    window.features_dock.select("tracks", index)
+    def refuse(_):
+        raise kernel.WriteRefusal("not-river-track", "River tracks only")
+    monkeypatch.setattr(doc, "apply_river_passability", refuse)
+    window.features_dock.commands["tracks"]["Apply river passability"].click()
+    assert "Feature edit refused" in window.statusBar().currentMessage()
+    assert "not-river-track" in window.statusBar().currentMessage()
+    assert window._pending_window is None
