@@ -223,7 +223,7 @@ class MapDocument:
     def _layer_names_for(self, raw):
         """Layer slot names of raw from the layer table alone (cheap per edit)."""
         table = kernel.import_kernel_module("ted_paint").read_layer_table
-        tree = kernel.import_kernel_module("ted_format").parse(raw)
+        tree = kernel.parse_readonly(raw)
         names = list(self.layer_names)
         for slot in table(tree).slots:
             if 0 <= slot.index < len(names):
@@ -234,11 +234,12 @@ class MapDocument:
         """Include the complete material list, including unregistered bytes."""
         from types import SimpleNamespace
         from . import fields
-        tree = kernel.import_kernel_module("ted_format").parse(raw)
+        source = SimpleNamespace(preview_bytes=raw)
+        current = fields.view(source)
         path = (("c", 1), ("c", 0x101), ("c", 2))
         materials = tuple(raw[node.src_span.offset:node.src_span.offset + node.src_span.length]
-                          for node in tree.find_all(path))
-        return fields.signature(SimpleNamespace(preview_bytes=raw)), materials
+                          for node in current.ted.find_all(path))
+        return fields.signature(source), materials
 
     def set_field(self, name, target, value):
         """Validate a SetField before touching history, pending ops or preview."""

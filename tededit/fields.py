@@ -54,7 +54,7 @@ def view(document):
     cached = getattr(document, "_field_view_cache", None)
     if cached is not None and cached[0] is data:
         return cached[1]
-    tree = kernel.import_kernel_module("ted_format").parse(data)
+    tree = kernel.parse_readonly(data)
     current = kernel.import_kernel_module("ted_views").MapView(tree, kernel.document_kind(tree))
     document._field_view_cache = (data, current)
     return current

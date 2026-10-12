@@ -2,6 +2,7 @@
 
 import os
 import sys
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +49,38 @@ def error_message(exc: Exception) -> str:
 def document_kind(tree) -> str:
     """Use the header, rather than terrain presence, to decide editability."""
     return import_kernel_module("ted_populate").header_kind(tree)
+
+
+_readonly_parse_cache = OrderedDict()
+_READONLY_PARSE_CACHE_SIZE = 4
+
+
+def parse_readonly(raw: bytes):
+    """Parse immutable bytes, retaining the four most recently used identities.
+
+    Callers must NEVER mutate the returned tree (including its nodes/bodies).
+    Writers and deliberate fresh-parse validation gates must use parse instead.
+    Each entry owns a strong reference to raw, preventing reuse of its id while
+    cached. Equal bytes with distinct identities intentionally parse separately.
+    """
+    if type(raw) is not bytes:
+        return import_kernel_module("ted_format").parse(raw)
+    key = id(raw)
+    cached = _readonly_parse_cache.get(key)
+    if cached is not None and cached[0] is raw:
+        _readonly_parse_cache.move_to_end(key)
+        return cached[1]
+    tree = import_kernel_module("ted_format").parse(raw)
+    _readonly_parse_cache[key] = (raw, tree)
+    _readonly_parse_cache.move_to_end(key)
+    while len(_readonly_parse_cache) > _READONLY_PARSE_CACHE_SIZE:
+        _readonly_parse_cache.popitem(last=False)
+    return tree
+
+
+def document_kind_of(raw: bytes) -> str:
+    """Read the header kind using the shared read-only parse."""
+    return document_kind(parse_readonly(raw))
 
 
 def known_passability_codes() -> dict[int, str]:
@@ -706,8 +739,7 @@ def stage_operations(before, operations):
             plane[rows, columns] = np.frombuffer(op.values, dtype=plane.dtype).reshape(shape)
             before = stage_document(before, {op.name: plane})
         elif isinstance(op, edit.SetField):
-            tree = import_kernel_module("ted_format").parse(before)
-            before, _ = edit.apply_edits(before, [op], kind=document_kind(tree))
+            before, _ = edit.apply_edits(before, [op], kind=document_kind_of(before))
         else:
             before = stage_object_operations(before, [op])
     return before
