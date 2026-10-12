@@ -102,6 +102,13 @@ class MapView(QGraphicsView):
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
         self.scene().selectionChanged.connect(self._selection_changed)
 
+    @property
+    def cursor_world_position(self):
+        """Last mouse world point while over the map; None after leaving."""
+        if self._cursor_point is None:
+            return None
+        return (*grid_to_world(self._cursor_point.x(), -self._cursor_point.y()), 0.)
+
     def clear_track_placement(self):
         self.track_placement = False
         self.pending_track_points.clear()
@@ -600,6 +607,7 @@ class MapView(QGraphicsView):
         event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._cursor_point = self.mapToScene(event.position().toPoint())
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self._zone_drag = None
             if self._drawing:

@@ -99,6 +99,28 @@ Settings errors appear in the settings dock.
 When opening another map or closing with unsaved changes, the application
 offers **Save**, **Discard** and **Cancel**.
 
+## Copy and Paste objects
+
+With **Select** active, select objects and choose **Edit > Copy objects**
+(`Ctrl+C`). Copy keeps their arrangement relative to the selection's centroid
+and preserves all three rotation values. The clipboard stays in this running
+application, even if you edit or delete the original objects or open another map.
+
+Choose **Edit > Paste objects** (`Ctrl+V`) to place the group at the last mouse
+world position over the 2D map. If the cursor has left the map, Paste uses the
+view centre. Objects on or outside any terrain edge are skipped. Land objects
+sit at the current terrain height; space objects keep their relative height.
+The status bar reports pasted and skipped counts. The pasted objects become
+the selection, and the whole paste is one Undo step.
+
+TED-Edit deliberately clones each source record, keeping its owner and
+properties. Petroglyph's editor instead creates a fresh object from its type
+with the current placement player. Copy and Paste use the same template
+validation as Duplicate, so object type names must be available from game
+data or a template index. The existing kernel also refuses insertion into
+a completely empty land object list; keep an existing object on that map
+when using Paste.
+
 ## Map transforms
 
 These commands are available in the **Tools** menu for editable land maps.

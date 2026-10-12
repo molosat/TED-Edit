@@ -64,6 +64,8 @@ class MainWindow(QMainWindow):
         self._height_stale = False
         self.type_names = {}
         self.template_provider = TemplateProvider(None)
+        self.object_clipboard = []
+        self._selection_order = []
         self._object_drag_origin = self._object_drag_positions = None
         self.game_data = self._game_root = None
         self._game_generation = self._map_generation = 0
@@ -176,6 +178,8 @@ class MainWindow(QMainWindow):
         self.delete_action = self._action(edit_menu, "Delete objects", self.delete_selected, "Delete")
         self.delete_decal_action = self._action(edit_menu, "Delete decal",
             lambda: self._feature_command("decals", "delete"), "Delete")
+        self.copy_action = self._action(edit_menu, "Copy objects", self.copy_selected, "Ctrl+C")
+        self.paste_action = self._action(edit_menu, "Paste objects", self.paste_selected, "Ctrl+V")
         self.duplicate_action = self._action(edit_menu, "Duplicate objects", self.duplicate_selected, "Ctrl+D")
         self.rotate_action = self._action(edit_menu, "Rotate heading +15°", lambda: self.rotate_selected(15.), "R")
         tools_menu = self.menuBar().addMenu("&Tools")
@@ -269,6 +273,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _detach_document(self):
+        self._selection_order = []
         self.view.clear_track_placement()
         self.settings_dock.configure(None)
         self.features_dock.configure(None)
@@ -616,7 +621,11 @@ class MainWindow(QMainWindow):
     def _set_selection(self, ids):
         if self.model is None:
             return
-        ids = set(ids) & {obj.objectid for obj in self.model.objects}
+        incoming = list(ids)
+        ids = set(incoming) & {obj.objectid for obj in self.model.objects}
+        self._selection_order = [oid for oid in self._selection_order if oid in ids]
+        self._selection_order.extend(oid for oid in incoming
+                                     if oid in ids and oid not in self._selection_order)
         if self.document is not None:
             self.document.selection = ids
         rows = [i for i, obj in enumerate(self.model.objects) if obj.objectid in ids]
@@ -626,7 +635,7 @@ class MainWindow(QMainWindow):
 
     def _dock_selection(self, rows):
         if self.model is not None:
-            self._set_selection({self.model.objects[row].objectid for row in rows})
+            self._set_selection([self.model.objects[row].objectid for row in rows])
             if len(rows) == 1:
                 self.view.centerOn(self.view.markers[rows[0]].pos())
 
@@ -882,6 +891,9 @@ class MainWindow(QMainWindow):
         self.delete_action.setEnabled(selected and deletes)
         self.rotate_action.setEnabled(selected and writes)
         self.duplicate_action.setEnabled(selected and templates.IN_MAP_DUPLICATE_VERIFIED)
+        self.copy_action.setEnabled(selected and templates.IN_MAP_DUPLICATE_VERIFIED)
+        self.paste_action.setEnabled(bool(editable and not active and self.tools_dock.tool == "Select"
+                                         and self.object_clipboard and templates.IN_MAP_DUPLICATE_VERIFIED))
         self.duplicate_action.setToolTip("Duplicate selected objects" if templates.IN_MAP_DUPLICATE_VERIFIED else IN_MAP_NOTICE)
         choice = self.placement_dock.choice
         can_place = editable and choice is not None and self.template_provider.enabled(choice) and not active
@@ -951,6 +963,31 @@ class MainWindow(QMainWindow):
         if self.document is not None and self.rotate_action.isEnabled():
             headings = {oid: self.document.object(oid).rotation[2]+delta for oid in self.document.selection}
             self._object_command(lambda: self.document.rotate_objects(headings))
+
+    def copy_selected(self, *_):
+        if self.document is not None and self.copy_action.isEnabled():
+            ids = [oid for oid in self._selection_order if oid in self.document.selection]
+            clipboard = self._object_command(lambda: self.document.copy_objects(
+                ids, provider=self.template_provider))
+            if clipboard is not None:
+                self.object_clipboard = clipboard
+                self._update_object_actions()
+
+    def paste_selected(self, *_):
+        if self.document is not None and self.paste_action.isEnabled():
+            point = self.view.cursor_world_position
+            if point is None:
+                centre = self.view.mapToScene(self.view.viewport().rect().center())
+                point = (*grid_to_world(centre.x(), -centre.y()), 0.)
+            ids = self._object_command(lambda: self.document.paste_objects(
+                self.template_provider, self.object_clipboard, *point))
+            if ids is not None:
+                # The document callback receives a set; restore clipboard order
+                # before selecting so a subsequent Copy keeps paste order.
+                self._selection_order = list(ids)
+                self._set_selection(ids)
+                self.statusBar().showMessage(
+                    f"Pasted {len(ids)} objects; skipped {len(self.object_clipboard) - len(ids)}")
 
     def duplicate_selected(self, *_):
         if self.document is not None and self.duplicate_action.isEnabled():

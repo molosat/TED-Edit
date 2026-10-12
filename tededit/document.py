@@ -30,6 +30,18 @@ class SaveResult:
     field_operations: int = 0
 
 
+@dataclass(frozen=True)
+class ObjectClipboardEntry:
+    """Captured record clone, binary32 relative position and copied rotation."""
+    source: object
+    position: tuple
+    rotation: tuple
+    index: object = None
+    template: object = None
+    record_bytes: bytes = b""
+    kind: str = "land"
+
+
 class MapDocument:
     """Heights are exact s16 samples; brush amounts and model heights are world units.
 
@@ -679,6 +691,92 @@ class MapDocument:
             operations.append(kernel.ObjectOperation("duplicate", new_id,
                 (*obj.position, *obj.rotation), index, template, True))
         self._apply_objects(operations, "Duplicate objects")
+        return ids
+
+    def copy_objects(self, objectids, *, provider=None):
+        """Copy in caller selection order without changing history.
+
+        A provider resolves templates immediately, as Duplicate does. Without
+        one, capture the same normalized record bytes and resolve the name at
+        paste time. Neither path needs a live source object after this call.
+        Clones retain owner and properties, unlike Petroglyph's fresh objects.
+        """
+        from .templates import TemplateChoice
+        objects = [self.object(oid) for oid in objectids]
+        if not objects:
+            return []
+        f = np.float32
+        sums = [f(0), f(0), f(0)]
+        for obj in objects:
+            sums = [f(total + f(value)) for total, value in zip(sums, obj.position)]
+        reciprocal = f(f(1) / f(len(objects)))
+        centre = [f(total * reciprocal) for total in sums]
+        entries = []
+        if provider is None:
+            m = kernel._modules()
+            templates = kernel.import_kernel_module("ted_templates")
+            tree = m.format.parse(self.preview_bytes)
+            pre = m.populate.preflight(tree)
+        for obj in objects:
+            index = template = None
+            record_bytes = b""
+            if provider is not None:
+                choice = TemplateChoice(provider.type_name(obj), "map", obj.objectid)
+                index, template = provider.resolve(choice)
+                # Own the index mapping as well as the immutable record bytes.
+                index = type(index)(index.editor_build, {template.type_name: template})
+            else:
+                row = m.objects.resolve_objectid(tree, obj.objectid)
+                span = pre.object_list.body.children[row].src_span
+                record_bytes = templates.normalize_record(
+                    self.preview_bytes[span.offset:span.offset + span.length])
+            relative = tuple(float(f(f(value) - c)) for value, c in zip(obj.position, centre))
+            entries.append(ObjectClipboardEntry(obj, relative, tuple(obj.rotation),
+                                                index, template, record_bytes, self.kind))
+        return entries
+
+    def paste_objects(self, provider, clipboard, px, py, pz=0.):
+        """Paste captured clones with strict bounds and one object transaction."""
+        if not clipboard:
+            return []
+        from dataclasses import replace
+        f = np.float32
+        m = kernel._modules()
+        kind = kernel.document_kind(self.tree)
+        if kind == "land":
+            grid = m.terrain.read_height_grid(self.tree)
+            grid = replace(grid, s16_values=tuple(int(v) for v in self.heights.ravel()))
+            bounds = (0., (grid.width - 1) * m.terrain.CELL_WORLD_UNITS,
+                      0., (grid.height - 1) * m.terrain.CELL_WORLD_UNITS)
+            sampler = kernel.import_kernel_module("ted_heightmap")._terrain_height
+        else:
+            width, height = kernel.space_extent(self.tree)
+            bounds = (-width / 2, width / 2, -height / 2, height / 2)
+        surviving = []
+        point = tuple(f(value) for value in (px, py, pz))
+        for entry in clipboard:
+            x, y, z = (float(f(f(rel) + value)) for rel, value in zip(entry.position, point))
+            if not (bounds[0] < x < bounds[1] and bounds[2] < y < bounds[3]):
+                continue
+            if kind == "land":
+                z = float(sampler(grid, x, y))
+            # Keep the explicitly computed z; never invoke the movement sampler.
+            position = kernel.object_position(self.tree, self.heights, x, y, z, keep_z=True)
+            index, template = entry.index, entry.template
+            if template is None:
+                templates = kernel.import_kernel_module("ted_templates")
+                name = provider.type_name(entry.source)
+                template = templates.Template(name, entry.kind, entry.record_bytes, entry.source.has_team_entry)
+                index = templates.TemplateIndex(templates.E2_PROVEN_EDITOR_BUILD, {name: template})
+            surviving.append((entry, position, index, template))
+        ids = m.populate.allocate_ids([obj.objectid for obj in self.objects], len(surviving))
+        operations = [kernel.ObjectOperation("duplicate", oid, (*position, *entry.rotation),
+                                             index, template, True)
+                      for oid, (entry, position, index, template) in zip(ids, surviving)]
+        if operations:
+            self._apply_objects(operations, "Paste objects")
+        self.selection = set(ids)
+        self._notify()
         return ids
 
     @property
