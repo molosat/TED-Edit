@@ -1,0 +1,441 @@
+# TED-Edit user guide
+
+## What TED-Edit edits
+
+TED-Edit opens and edits Empire at War and Forces of Corruption map files.
+Use it to work on land terrain, map objects, decals, tracks and AI zones.
+Space maps support object editing without land terrain tools.
+
+The application works with three file types:
+
+- `.ted`: land and space maps.
+- `.tec`: cinematic camera files.
+- `.rec`: game recordings and cinematic events.
+
+Cinematic cameras and recordings stay in separate files alongside your map.
+Saving a map does not save either of those files.
+
+Textures come from your own game installation. The packaged application
+doesn't include game textures or shipped maps.
+
+## Installing and running
+
+Keep the whole `dist\TED-Edit` folder together, including its supporting
+files and `_internal` folder. Copying just `TED-Edit.exe` isn't enough.
+
+Launch `TED-Edit.exe` from that folder. You can also give it a map path:
+
+```powershell
+.\TED-Edit.exe "C:\MyMod\Data\Art\Maps\_MP_LAND_UTAPAU.TED"
+```
+
+The package includes Python and the libraries the application needs.
+You don't need a separate Python installation to run it.
+
+TED-Edit looks for your game installation automatically, including Steam
+installations. If it hasn't found the right folder, choose
+**Settings > Game folder…** and select the game folder containing `Data`.
+
+Game data supplies terrain textures and object type names. If textures
+can't be loaded, the 3D terrain uses palette colours as a fallback.
+
+## Opening and saving maps
+
+Choose **File > Open…** to open a `.ted` file. You can also drop a map onto
+the application or choose it from **File > Recent files**.
+
+Use **File > Save** (`Ctrl+S`) to save the current map.
+Use **File > Save As…** (`Ctrl+Shift+S`) to choose another destination.
+Save As is useful when starting from a copy of a shipped map.
+
+Saving creates an automatic `.bak` backup when replacing an existing file.
+The status bar reports the saved filename, lighting result and backup path.
+It also reports when the map is unchanged.
+
+If saving is refused, TED-Edit shows a **Save refused** message.
+The source map and any Save As destination remain untouched.
+
+Use the map's history controls to reverse edits:
+
+- **Edit > Undo**: `Ctrl+Z`.
+- **Edit > Redo**: `Ctrl+Y` or `Ctrl+Shift+Z`.
+
+A terrain drag is one undo step. Object drags and AI zone cell drags are
+also grouped, so you can undo a whole gesture.
+Object, settings and feature history remains usable after saving.
+
+A refused object or feature edit appears in the status bar and changes
+nothing. This is where the application's kernel checks affect editing.
+Settings errors appear in the settings dock.
+
+When opening another map or closing with unsaved changes, the application
+offers **Save**, **Discard** and **Cancel**.
+
+## The map views and layers
+
+### 2D Map
+
+The **2D Map** tab is the editing view. It shows terrain information and
+object markers from above, with positive world y pointing upwards.
+
+- Drag with the middle or right mouse button to pan.
+- Use the mouse wheel to zoom at the cursor.
+- Choose **View > Fit**, or press `F`, to fit the map in the window.
+
+The status bar shows the position under the cursor, terrain height,
+texture slot and texture name, and passability information.
+
+Space maps show a dark canvas with the map extent, a world grid and
+object markers. Fit uses the whole extent even when objects occupy only
+a small part of the map.
+
+### 3D View
+
+Select **3D View** to inspect textured terrain, baked lighting and object
+markers. The passability overlay can also be shown there.
+
+- Left-drag to orbit.
+- Middle-drag or `Shift`+left-drag to pan.
+- Use the wheel to zoom.
+- Press `R` while the 3D view has focus to reset its navigation camera.
+
+Use the 2D view for terrain and object editing gestures.
+The 3D view requires desktop OpenGL 3.3. If it can't start, the tab reports
+the problem and the 2D map remains available.
+
+### Layers
+
+The **Layers** dock has visibility checkboxes and opacity sliders for:
+
+- **Height**.
+- **Baked light**.
+- **Texture layer**.
+- **Passability**.
+- **Objects**.
+- **Decals**.
+- **Tracks**.
+- **AI Zones**.
+
+**Elevation colours** adds a height colour ramp to the 2D terrain.
+The texture legend associates slot colours with texture names.
+The passability legend explains its colours; unknown values appear magenta.
+
+Decal, track and zone overlays start hidden. Unreadable layers are disabled;
+their tooltips explain why, while other readable parts of the map still show.
+
+Use **View** to show or hide the application's docks.
+
+## Terrain tools
+
+Choose a brush in the **Tools** dock, then left-drag across **2D Map**.
+Terrain brushes are available on land maps with readable terrain.
+
+The height brushes are:
+
+- **Raise**: raise terrain under the brush.
+- **Lower**: lower terrain under the brush.
+- **Smooth**: smooth terrain heights.
+- **Flatten**: flatten terrain under the brush.
+- **Set height**: use the **Target height** value.
+- **Noise**: add height noise using **Noise seed**.
+
+Set **Shape** to `circle` or `square` and adjust **Radius** in world units.
+The `[` and `]` keys make the brush smaller and larger.
+
+**Strength** controls the brush amount. **Falloff** offers `smooth`,
+`linear`, `constant` and `spherical` profiles for the brush influence.
+**Target height** is enabled for Set height; **Noise seed** is enabled for Noise.
+
+### Texture painting
+
+Choose **Paint texture**, select a **Texture slot**, then paint the map.
+The selector shows named slots and their texture names.
+Maps can use texture slots from 0 to 63.
+
+To assign a texture to an empty slot, use the settings dock's
+**Layer materials** panel first. You can then paint with that slot.
+
+The 2D texture layer uses slot colours. Inspect the actual game textures
+in the 3D view.
+
+### Passability painting
+
+Choose **Paint passability**, select a **Passability code**, then paint.
+Turn on the Passability layer to inspect your changes.
+
+### Baked lighting
+
+Height edits make the map's existing baked lighting stale.
+**Recompute lighting on save** is available in both the File menu and
+the Tools dock. Enable it to bake lighting when saving the map.
+
+The option is automatically checked when lighting first becomes stale.
+The save result in the status bar tells you whether lighting was recomputed,
+left stale or unchanged.
+
+## Objects
+
+Choose **Select** in Tools and click a nearby object marker.
+Hold `Shift` to add objects to the selection.
+Hover over a marker to see its resolved type name.
+
+The **Objects** dock lists the map objects. Its filter searches object
+names, and selecting rows updates the selection in the map view.
+Selecting an object in the dock centres the view on it.
+
+### Moving and rotating
+
+Drag the selection in 2D to move it. On land, positions stay within the
+terrain bounds and objects take their height from the current terrain.
+Hold `Alt` during the drag to retain their existing z positions.
+
+Use **Edit > Rotate heading +15°**, or press `R`, to rotate the selection.
+`Shift`+wheel rotates selected objects by 5 degrees per wheel step.
+
+The **Properties** dock edits one selected object's **x**, **y** and
+**Heading**. Its identity, type and team-entry information are read-only.
+Land **z** is read-only.
+
+Space objects also allow editing z. Moving them retains their current z
+unless you explicitly change it. Out-of-bounds space moves are refused.
+
+### Placing, duplicating and deleting
+
+Search for a type in the **Place type** dock, choose it, then choose
+**Place** in Tools. Each map click places one object.
+Space placement defaults to z = 0.
+
+Available placement types come from the current map and, optionally,
+an external index chosen through **Settings > Template index…**.
+
+- **Edit > Duplicate objects** (`Ctrl+D`) duplicates the selection.
+- **Edit > Delete objects** (`Delete`) removes the selection.
+
+These commands are undoable. When using a shipped map that hasn't been
+re-saved by Petroglyph's editor, duplication and placement from that map
+can be refused. Re-save it once in Petroglyph's editor, or use an index
+built from editor-saved maps.
+
+Space maps support selection, movement, heading rotation, Properties,
+placement, duplication and deletion. Their terrain brushes and lighting
+recomputation are unavailable.
+
+## Decals, tracks and AI zones
+
+Choose **Decals**, **Tracks** or **AI Zones** in Tools, and use the
+**Decals, Tracks and AI Zones** dock. Its tabs are **Decal Properties**,
+**Track** and **AI Zone Parameters**.
+
+These tools are for land maps. While a feature tool is active, object
+editing shortcuts and terrain brushes are disabled.
+Disabled commands have tooltips explaining their availability.
+
+### Decals
+
+Set **Render Mode**, **Scale X**, **Scale Y**, **Angle (degrees)**,
+**Intensity**, **Picker column** and **Picker row** for placement.
+The picker coordinates run from 0 to 3.
+
+Click **Place decal**, then click the map to place with those settings.
+This explicit placement mode also works over an occupied area.
+Clicking an existing decal selects it and ends explicit placement.
+
+Drag a selected decal to move it. The dock also has **Move**, **Rotate**,
+**Scale** and **Apply fields** controls for applying the corresponding inputs.
+Use **Delete decal** or the Delete key while the Decals tool is active.
+
+The overlay shows oriented rectangles, rather than rendered decal textures.
+
+### Tracks
+
+Select an existing track in the Track tab.
+**Add track** makes a copy of that complete track; **Delete track** removes it.
+New tracks are created by copying, so an existing track must be selected.
+
+Use **Current Control Point** to choose a point and edit its position or width:
+
+- **Add point** appends a point using the entered position and width.
+- **Move point** applies the entered position to the selected point.
+- **Delete point** removes the selected point.
+- **Apply point width** applies the selected point's width.
+- **Apply track width** applies a width change across all points.
+
+**Apply properties** applies the track property inputs.
+**Z Adjust** applies only to rivers. **Texture** is read-only.
+
+Tracks are drawn as lines through their control points, rather than the
+game's curved track mesh. Petroglyph's editor reverses the track list when
+loading and saving, so its track numbers can run in the opposite order.
+
+### AI zones
+
+Select a zone from the list, by clicking one of its cells, or by clicking
+its centre marker. Centre markers also let you select empty zones.
+
+**Add zone** creates an empty zone at the ground point under the centre
+of the 2D view. It is selected and named `New Zone N`.
+Change **Current Zone Name**, then use **Apply parameters** to rename it.
+
+**Delete zone** removes the selected zone and other zones' connections to it.
+The overlay shows filled cells, centre markers and connection lines.
+
+The four geometry modes are mutually exclusive. Use them when their
+buttons are enabled; switching to another tool ends the active mode.
+
+- **Paint cells**: drag to add unowned cells to the selected zone.
+- **Erase cells**: drag to remove cells belonging to the selected zone.
+- **Connect**: click another zone's cell to toggle the chosen connection type.
+- **Set centre**: click the map to set the selected zone's ground-level centre.
+
+For cell painting, **Brush** offers **Circle** and **Square**.
+**Cell radius** runs from 0 to 10; zero affects one cell.
+Cells are 20 world units across. One drag creates one undo step.
+Painting never takes cells from another zone, and erasing affects only
+the selected zone. Neither action automatically moves the zone centre.
+
+For Connect, choose a **Connection type** first.
+Clicking adds that type in both directions; clicking again removes that
+type in both directions while retaining other connection types.
+
+**Reset connections** clears connections for every zone, keeping cells,
+centres, names and hints. **Auto connect** adds connections based on
+neighbouring zone cells and map passability; it doesn't remove existing links.
+Both act on the whole map without requiring a selected zone, and are undoable.
+
+To edit hints, select a **Hint Token** and enter a **Hint Value**.
+Use **Add hint** to add one. For an existing selected hint, use
+**Apply hint value**, **Replace token** or **Remove hint**.
+Changing the input alone doesn't change an existing hint.
+Duplicate tokens are refused, and the displayed hint order can change after edits.
+
+## Map settings panels
+
+Open the **Settings** dock through View. The panels show fields applicable
+to the current map. Disabled fields remain visible for inspection.
+
+- **Map**: map settings, including the stored name and read-only dimensions.
+- **Camera**: map camera settings.
+- **Environment · Lighting**, **Environment · Fill Light**, **Environment · Sky Dome**,
+  **Environment · Weather** and **Environment · Bloom**: environment settings.
+- **Water**: water settings, including bump scrolling.
+- **Layer materials**: settings for individual texture slots.
+- **Clouds**: the read-only terrain cloud texture.
+
+Use **Environment index** to choose which environment record to edit.
+Use **Layer slot** to choose a material slot, including empty slots.
+
+Angles display in degrees. Colour fields offer **Colour…** and channel
+inputs from 0 to 255. **Unset** appears only on fields that support it.
+
+Text and number edits commit when you finish editing; selecting an enum,
+toggling Unset or accepting a colour also commits the change.
+There is no separate apply button for these panels.
+Settings edits use the map's undo/redo and Save controls.
+
+Space settings can be inspected, but their editing controls are disabled.
+
+## Cinematics and Events
+
+### Cinematics: .tec camera files
+
+Open the **Cinematics** dock through View.
+Its **New**, **Open**, **Save** and **Save As** buttons manage `.tec` files.
+Its **Undo** and **Redo** buttons affect the cinematic's own history.
+Replacing an existing file creates a `.tec.bak` backup.
+
+Choose a camera track and edit its key table. The camera data covers
+camera position, target, field of view, roll, shake and fog.
+Use **Frame** or the timeline slider to scrub the preview.
+
+**Add Key** adds at the current frame; **Delete Key** removes the selected key.
+Duplicate key frames are refused. Transition choices include **Spline**,
+**Linear**, **Cut** and **Rotate**.
+
+To link a Camera or Target key, select the key and exactly one map object,
+then use **Link To Selected Object**. **Unlink** removes the link.
+Map object movement, rotation and deletion update the linked preview.
+
+The 2D view draws the camera and target paths and current sight line.
+Enable **Look Through Camera (3D)** to preview through the cinematic camera.
+Disabling it restores the navigation camera.
+
+Glory cinematics are loaded from a mod's `Data\Art\Cinematics` folder.
+They play in the game's Cinematic View, reached with the clapper button
+or its hotkey. They don't play in the normal tactical camera.
+Saving a `.tec` beside a map doesn't itself make the game trigger it.
+
+### Events: .rec recordings
+
+Open the **Events** dock through View.
+Its **New**, **Open**, **Save** and **Save As** buttons manage `.rec` files.
+Its **Undo** and **Redo** buttons affect the recording's own history.
+Replacing an existing file creates a `.rec.bak` backup.
+
+**Total Frames** sets the recording length, from 100 to 3600 frames.
+The table and selected-entry controls edit the event frame, player and type.
+Move events enable destination coordinates; Attack events enable target
+and hard point inputs.
+
+Use **Add Event** to create a Move with the current frame, player and map
+selection. Use **Delete Event** to remove the selected entry.
+
+- **Objects From Selection** replaces the entry's object IDs.
+- **Target From Selection** uses one selected object as an Attack target.
+- **Position From Selection** uses one selected object's position for a Move.
+
+The orange 2D markers show Move destinations, with lines from available
+map objects. This is a destination preview, not a replay simulation.
+Saving writes the currently open map's absolute path into the recording.
+
+Kill entries play only in Petroglyph's editor; the game skips them.
+Game recordings use the game's runtime object IDs, not the map's object IDs.
+For entries to act in a game replay, use IDs from a game recording.
+A Move authored with those IDs has been tested in game; Attack, Animation
+and Deploy have not been verified there.
+
+Deploy and UnDeploy can be authored, but Petroglyph's editor drops them on load.
+
+## Testing a map in game
+
+Put the saved `.ted` in your mod's `Data\Art\Maps` folder.
+For a skirmish test, use an existing MP slot filename. The documented land
+tests used `_MP_LAND_UTAPAU.TED` in a probe mod.
+
+The stored map name is what the skirmish list shows, with a player-count
+prefix. For example, the edited Ryloth map appeared as
+`(3) TEDEDIT M2 PLATEAU` while occupying the Utapau slot.
+Launch the game with that mod and select the map in skirmish setup.
+
+The lobby picture is a separate DDS texture named for the map filename,
+not an image stored inside the `.ted`.
+Using the Utapau slot without replacing its preview shows Utapau's picture
+with the edited map's start markers.
+
+Use **Settings > Mod folder…** to choose a mod folder.
+**File > Export lobby preview…** asks for the destination mod folder and
+renders a top-down preview to `Data\Art\Textures\<map filename stem>.DDS`.
+Use **Export** in the preview dialog. If replacing a preview, enable
+**Replace the existing lobby preview** first.
+The exporter refuses the game's own Data folder.
+
+## Known limitations
+
+- Space maps have no land terrain tools, lighting bake or feature authoring.
+  Their settings panels are read-only.
+- Shipped maps that haven't been re-saved in Petroglyph's editor can refuse
+  duplication and placement from their existing objects.
+- Add track copies an existing track; there is no blank-track creation.
+  Track textures and some inspection-only properties can't be edited.
+- Automatically Generate AI Hint Zones is unavailable because Petroglyph's
+  own editor crashed on every map tried with that command.
+- Decals and tracks use schematic overlays rather than their game appearance.
+- Cinematic fog values are retained but aren't rendered in the terrain preview.
+  Bone attachment isn't modeled. A missing linked object uses the stored
+  camera-key position for preview without erasing the link.
+- Camera positions without a target can be shown in 2D but can't override
+  the 3D view. Scalar cinematic previews beyond Linear and Cut are editor
+  preview conventions, not a guarantee of matching game playback.
+- Unrecognized cinematic tracks and recording entries are preserved for
+  saving, but aren't editable.
+- Events preview destinations only. Kill doesn't play in game, game replay
+  IDs differ from map IDs, and Petroglyph's editor drops Deploy and UnDeploy.
