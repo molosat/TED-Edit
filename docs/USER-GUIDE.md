@@ -466,6 +466,43 @@ Settings edits use the map's undo/redo and Save controls.
 Space maps with a readable object roster allow settings edits wherever the
 kernel registry marks a field writable and applicable to space.
 
+### Environments and environment sets
+
+The **Environment** tab shows the **Available** record count and the map's
+**Current environment** by name. Changing the current environment updates the
+map's fog and cloud mirrors. The **Environment index** selectors in the other
+environment panels choose which record their field editors edit; they do not
+change the map's current environment.
+
+**Add** appends the editor's default record, names it **Environment N** (N is
+the new record count), and makes it current. **Remove** deletes the current
+record and picks the previous record, or index 0 when removing the first.
+Remove is disabled when only one record remains.
+
+**Mirror Sun** sets the current record's Fill Light 1 Z angle to Sun Z + 180
+degrees, subtracting 360 once when the result reaches 360, and sets its tilt
+to the negative Sun tilt. Fill Light 2 stays unchanged. The kernel matches
+the editor's binary32 arithmetic, including its 57.295776 conversion constant.
+**Force Fill Light Alignment** is editor UI state and is not stored in the map.
+
+Under **Environment Set**, **Save...** exports the current preview's record
+list to a `.tee` file. This file is the raw environment record list, including
+its optional end marker; it contains no map header or current-environment index.
+**Load...** replaces the records from a `.tee`, retaining the current index
+when valid. The kernel clamps an out-of-range index to the last imported
+record; that clamp has not been confirmed by an editor capture.
+**Merge...** appends the imported records and keeps the current index. Merge
+resets each imported record's cloud texture to `W_Clouds00`, wind heading to 0,
+wind speed to 2, and cloud size to 500. Other imported fields remain unchanged.
+Load and Merge refresh the current fog/cloud mirrors and rebuild the header's
+supported-weather mask from all records. Add, Remove and current selection
+preserve that mask.
+
+Record operations use the map's Undo, Redo and Save controls, including undo
+after saving. Refusals appear in the settings dock and leave the document and
+history unchanged. Controls are disabled under the read-only policy, and the
+kernel must accept the map's environment layout for these operations.
+
 ## Cinematics and Events
 
 ### Cinematics: .tec camera files

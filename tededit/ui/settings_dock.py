@@ -1,9 +1,10 @@
 """Registry-generated settings widgets. All writes go through MapDocument."""
 
 import math
+from pathlib import Path
 
 from PySide6.QtGui import QColor, QValidator
-from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget,
+from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, QFileDialog,
                               QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
                               QLineEdit, QPushButton, QScrollArea, QSpinBox,
                               QTabWidget, QVBoxLayout, QWidget)
@@ -171,6 +172,8 @@ class SettingsDock(QDockWidget):
         self.setObjectName("settingsDock")
         self.document = None
         self.editors, self.selectors = {}, {}
+        self.environment_buttons = {}
+        self.environment_current = self.environment_available = None
         self._loading = False
         self.configure(None)
 
@@ -190,6 +193,8 @@ class SettingsDock(QDockWidget):
         if old is not None:
             old.deleteLater()
         self.editors, self.selectors = {}, {}
+        self.environment_buttons = {}
+        self.environment_current = self.environment_available = None
         if document is None:
             body.setEnabled(False)
             return
@@ -204,6 +209,7 @@ class SettingsDock(QDockWidget):
             return
         for spec in specs:
             groups.setdefault(spec.group, []).append(spec)
+        self._build_environments()
         for group, specs in groups.items():
             page = QWidget()
             form = QFormLayout(page)
@@ -224,6 +230,85 @@ class SettingsDock(QDockWidget):
         document.callbacks.append(self.refresh)
         self.refresh()
 
+    def _build_environments(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.environment_available = QLabel()
+        self.environment_available.setObjectName("environmentAvailable")
+        form.addRow("Available", self.environment_available)
+        self.environment_current = QComboBox()
+        self.environment_current.setObjectName("currentEnvironment")
+        self.environment_current.setToolTip("Map current environment; updates fog and cloud mirrors")
+        form.addRow("Current environment", self.environment_current)
+        self.environment_current.currentIndexChanged.connect(self._select_environment)
+        for key, caption in (("add", "Add"), ("remove", "Remove"), ("mirror_sun", "Mirror Sun"),
+                             ("save", "Save..."), ("load", "Load..."), ("merge", "Merge...")):
+            button = QPushButton(caption)
+            button.setObjectName(f"environment_{key}")
+            self.environment_buttons[key] = button
+            form.addRow("Environment Set" if key == "save" else "", button)
+            button.clicked.connect(lambda checked=False, action=key: self._environment_action(action))
+        self.tabs.addTab(page, "Environment")
+
+    def _select_environment(self, index):
+        if not self._loading and index >= 0:
+            self._environment_action("select", self.environment_current.itemData(index))
+
+    def _environment_action(self, action, index=None):
+        if self._loading or self.document is None or not self.document.settings_editable:
+            return
+        try:
+            if action == "select":
+                self.document.select_environment(index)
+            elif action in ("save", "load", "merge"):
+                dialog = QFileDialog.getSaveFileName if action == "save" else QFileDialog.getOpenFileName
+                filename, _ = dialog(self, f"{action.capitalize()} Environment Set", "", "Environment Sets (*.tee)")
+                if not filename:
+                    return
+                path = Path(filename)
+                if action == "save":
+                    if path.suffix.lower() != ".tee":
+                        path = path.with_suffix(".tee")
+                    path.write_bytes(self.document.export_environment_set())
+                else:
+                    method = self.document.load_environment_set if action == "load" else self.document.merge_environment_set
+                    method(path.read_bytes())
+            else:
+                method = {"add": self.document.add_environment, "remove": self.document.remove_environment,
+                          "mirror_sun": self.document.mirror_sun}[action]
+                method()
+            self.notice.clear()
+        except Exception as exc:
+            self.notice.setText(kernel.error_message(exc))
+        self.refresh()
+
+    def _refresh_environments(self, current):
+        combo = self.environment_current
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            try:
+                count = self.document.environment_count()
+                index = self.document.current_environment()
+            except Exception as exc:
+                self.environment_available.setText("Unavailable")
+                combo.setToolTip(kernel.error_message(exc))
+                count, index = 0, -1
+            else:
+                self.environment_available.setText(str(count))
+                for target in range(count):
+                    name = current.get("env.name", {"env": target}).value
+                    combo.addItem(name or f"Environment {target + 1}", target)
+                combo.setCurrentIndex(index)
+            enabled = self.document.settings_editable and count > 0
+            combo.setEnabled(enabled)
+            for key, button in self.environment_buttons.items():
+                button.setEnabled(enabled and (key != "remove" or count > 1))
+        finally:
+            combo.blockSignals(False)
+
     def target(self, spec):
         selector = self.selectors.get(spec.group)
         return selector.currentData() if selector is not None else None
@@ -234,6 +319,11 @@ class SettingsDock(QDockWidget):
         self._loading = True
         try:
             current = fields.view(self.document)
+            # Record edits change targets after the editors were constructed.
+            specs_by_name = {spec.name: spec for spec in fields.list_fields(self.document)}
+            for editor in self.editors.values():
+                editor.spec = specs_by_name[editor.spec.name]
+            self._refresh_environments(current)
             for group, selector in self.selectors.items():
                 selected = selector.currentData()
                 specs = [editor.spec for editor in self.editors.values() if editor.spec.group == group]

@@ -218,7 +218,6 @@ class MapDocument:
         """Validate a SetField before touching history, pending ops or preview."""
         if not self.settings_editable:
             raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
-        from . import fields
         from copy import deepcopy
         edit = kernel.import_kernel_module("ted_edit")
         op = edit.SetField(name, None if target is None else dict(target), deepcopy(value))
@@ -228,6 +227,11 @@ class MapDocument:
             if self.kind != "space":
                 raise
             raise kernel.WriteRefusal(type(exc).__name__, str(exc)) from exc
+        return self._commit_settings(staged, op, f"Set {name}")
+
+    def _commit_settings(self, staged, op, label):
+        """Adopt a validated settings preview with the shared undo snapshot."""
+        from . import fields
         if staged == self.preview_bytes:
             return False
         # Compute metadata on the staged image before any document mutation.
@@ -236,7 +240,7 @@ class MapDocument:
         initial = fields.signature(self) if self._initial_settings_signature is None else None
         automatic = self.history.stroke is None
         if automatic:
-            self.begin_stroke(f"Set {name}")
+            self.begin_stroke(label)
         self.history.capture_objects()
         if initial is not None:
             self._initial_settings_signature = initial
@@ -249,6 +253,40 @@ class MapDocument:
             self.end_stroke()
         self._notify()
         return True
+
+    def _apply_environment(self, op, label):
+        if not self.settings_editable:
+            raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
+        # Kernel refusal and metadata readback precede any history mutation.
+        staged = kernel.stage_environment_operation(self.preview_bytes, op)
+        return self._commit_settings(staged, op, label)
+
+    def add_environment(self):
+        return self._apply_environment(kernel.EnvironmentOperation("add"), "Add environment")
+
+    def remove_environment(self):
+        return self._apply_environment(kernel.EnvironmentOperation("remove"), "Remove environment")
+
+    def select_environment(self, index):
+        return self._apply_environment(kernel.EnvironmentOperation("select", index=index), "Select environment")
+
+    def mirror_sun(self):
+        return self._apply_environment(kernel.EnvironmentOperation("mirror_sun"), "Mirror Sun")
+
+    def load_environment_set(self, tee_bytes):
+        return self._apply_environment(kernel.EnvironmentOperation("load_tee", tee=tee_bytes), "Load environment set")
+
+    def merge_environment_set(self, tee_bytes):
+        return self._apply_environment(kernel.EnvironmentOperation("merge_tee", tee=tee_bytes), "Merge environment set")
+
+    def export_environment_set(self) -> bytes:
+        return kernel.export_tee(self.preview_bytes)
+
+    def environment_count(self):
+        return kernel.env_count(self.preview_bytes)
+
+    def current_environment(self):
+        return kernel.current_env(self.preview_bytes)
 
     def move_objects(self, positions, *, keep_z=False):
         """Move x/y pairs; space maps also accept explicit x/y/z triples."""

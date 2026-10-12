@@ -598,6 +598,52 @@ def stage_map_transform(before, operation):
 
 
 @dataclass(frozen=True)
+class EnvironmentOperation:
+    """Environment record intent, owning any imported set bytes."""
+    kind: str
+    index: int | None = None
+    tee: bytes = b""
+
+    def __post_init__(self):
+        object.__setattr__(self, "tee", bytes(self.tee))
+
+
+def _environment_call(name, raw, *args):
+    module = import_kernel_module("ted_envsets")
+    try:
+        return getattr(module, name)(raw, *args)
+    except module.EnvSetRefusal as exc:
+        raise WriteRefusal("environment-refused", error_message(exc)) from exc
+
+
+def stage_environment_operation(before, op):
+    """Dry-apply a record operation through the kernel's writer and gates."""
+    if op.kind == "select":
+        return _environment_call("select_env", before, op.index)
+    if op.kind in ("load_tee", "merge_tee"):
+        return _environment_call(op.kind, before, op.tee)
+    name = {"add": "add_env", "remove": "remove_env", "mirror_sun": "mirror_sun"}.get(op.kind)
+    if name is None:
+        raise WriteRefusal("environment-refused", f"Unknown environment operation {op.kind}")
+    return _environment_call(name, before)
+
+
+def env_count(raw):
+    """Read the available environment record count through the kernel."""
+    return _environment_call("env_count", raw)
+
+
+def current_env(raw):
+    """Read the map's current environment index through the kernel."""
+    return _environment_call("current_env", raw)
+
+
+def export_tee(raw):
+    """Export the exact environment record list through the kernel."""
+    return _environment_call("export_tee", raw)
+
+
+@dataclass(frozen=True)
 class PlaneOperation:
     """A brush's sample window, for replay in order with settings/objects."""
     name: str
@@ -607,7 +653,7 @@ class PlaneOperation:
 
 
 def stage_operations(before, operations):
-    """Replay field, object, feature, plane and map intents in commit order.
+    """Replay field, environment, object, feature, plane and map intents in commit order.
 
     Separate edits allow repeated fields and shared concomitants (e.g. wind)
     without making a single overlapping kernel plan.
@@ -615,7 +661,9 @@ def stage_operations(before, operations):
     edit = import_kernel_module("ted_edit")
     from .features import FeatureOperation, stage
     for op in operations:
-        if isinstance(op, MapTransformOperation):
+        if isinstance(op, EnvironmentOperation):
+            before = stage_environment_operation(before, op)
+        elif isinstance(op, MapTransformOperation):
             before, _ = stage_map_transform(before, op)
         elif isinstance(op, FeatureOperation):
             before = stage(before, [op])

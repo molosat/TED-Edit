@@ -112,7 +112,10 @@ def signature(document):
     current = view(document)
     registry = kernel.import_kernel_module("ted_fields").REGISTRY
     specs = list_fields(document)
-    paths = set()
+    # Retain the complete list (count, records and optional end marker), the
+    # current combo marker, and the header's supported-weather mask.
+    env_list = (("c", 1), ("c", 0x100), ("c", 4))
+    paths = {(("c", 0),), env_list, (("c", 1), ("c", 0x100), ("c", 8))}
     for field in specs:
         row = registry[field.name]
         paths.update(p.path for p in row.paths)
@@ -121,7 +124,10 @@ def signature(document):
     terrain_props = (("c", 1), ("c", 0x101), ("c", 0))
     for path in sorted(paths):
         for node in current.ted.find_all(path):
-            if hasattr(node.body, "minis"):
+            if path == env_list:
+                span = node.src_span
+                payload = document.preview_bytes[span.offset:span.offset + span.length]
+            elif hasattr(node.body, "minis"):
                 payload = tuple((mini.mini_id, mini.payload) for mini in node.body.minis
                                 if path != terrain_props or mini.mini_id != 0x11)
             elif hasattr(node.body, "payload"):
