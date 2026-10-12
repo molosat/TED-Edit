@@ -278,6 +278,25 @@ in the 3D view.
 Choose **Paint passability**, select a **Passability code**, then paint.
 Turn on the Passability layer to inspect your changes.
 
+### Reset Passability and Convert Water
+
+For editable land maps, **Tools > Reset Passability** replaces every passability
+code, including painted codes. It asks for confirmation before applying the
+reset. The slope rule computes terrain normals, encodes them with the editor's
+normal table, then marks cells impassable (0x02) when the decoded normal's Z
+component is below 0.96. Other cells become Clear (0x01). A two-cell border
+around the map is always impassable.
+
+**Tools > Convert Water** changes interior impassable cells (exactly 0x02)
+inside the playable bounds to Water (0x20) when all four corner height samples
+are at or below the water table. Cells with other codes stay unchanged. The
+map must have readable water-table and playable-bounds settings.
+
+Both commands are disabled during a brush stroke. Each changed result adds
+one Undo entry and refreshes the passability preview. Heights, baked lighting
+and objects stay unchanged. The status bar reports the number of changed
+cells, or the reason a command was refused.
+
 ### Baked lighting
 
 Height edits make the map's existing baked lighting stale.

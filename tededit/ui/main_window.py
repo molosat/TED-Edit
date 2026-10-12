@@ -182,6 +182,8 @@ class MainWindow(QMainWindow):
         self.shift_map_action = self._action(tools_menu, "Shift Map...", self.shift_map)
         self.rotate_map_action = self._action(tools_menu, "Rotate Map...", self.rotate_map)
         self.resize_map_action = self._action(tools_menu, "Resize Map...", self.resize_map)
+        self.reset_passability_action = self._action(tools_menu, "Reset Passability", self.reset_passability)
+        self.convert_water_action = self._action(tools_menu, "Convert Water", self.convert_water)
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
         for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
@@ -454,6 +456,7 @@ class MainWindow(QMainWindow):
                                  self.tools_dock.seed.value(), self.tools_dock.texture.currentData(),
                                  self.tools_dock.passability.currentData())
         self.document.begin_stroke(tool)
+        self._update_actions()
         self._stroke_position = np.array(grid_to_world(gx, gy), dtype=float)
         self._stroke_distance = 0
         self._stroke_step(self._stroke_position)
@@ -529,6 +532,9 @@ class MainWindow(QMainWindow):
         self.lighting_action.setEnabled(doc is not None and doc.editable)
         for action in (self.shift_map_action, self.rotate_map_action, self.resize_map_action):
             action.setEnabled(doc is not None and doc.editable and doc.kind == "land")
+        for action in (self.reset_passability_action, self.convert_water_action):
+            action.setEnabled(doc is not None and doc.editable and doc.kind == "land"
+                              and doc.history.stroke is None)
         self.export_preview_action.setEnabled(self.model is not None and self.model.heights is not None
                                              and (doc is None or doc.path is not None))
         for action, available, label, verb in (
@@ -537,6 +543,33 @@ class MainWindow(QMainWindow):
             action.setEnabled(available)
             action.setText(f"{verb} {label}" if label else verb)
         self._update_object_actions()
+
+    def reset_passability(self, _checked=False):
+        self._passability_command("reset_passability", "Reset Passability", confirm=True)
+
+    def convert_water(self, _checked=False):
+        self._passability_command("convert_water", "Convert Water")
+
+    def _passability_command(self, kind, label, *, confirm=False):
+        doc = self.document
+        if (doc is None or not doc.editable or doc.kind != "land"
+                or doc.history.stroke is not None):
+            return
+        if confirm and QMessageBox.question(
+                self, label, "Replace every passability code, including painted codes? This can be undone.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        before = doc.passability.copy()
+        try:
+            self._pending_window = (None, "passability")
+            getattr(doc, kind)()
+            count = int(np.count_nonzero(before != doc.passability))
+            self.statusBar().showMessage(f"{label}: {count} cells changed")
+        except Exception as exc:
+            self.statusBar().showMessage(error_message(exc))
+        finally:
+            self._pending_window = None
 
     def shift_map(self, _checked=False):
         doc = self.document

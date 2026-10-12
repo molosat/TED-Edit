@@ -558,6 +558,12 @@ def export_heights(raw):
 
 
 def stage_map_transform(before, operation):
+    if operation.kind in ("reset_passability", "convert_water"):
+        module = import_kernel_module("ted_passreset")
+        try:
+            return getattr(module, operation.kind)(before), []
+        except module.PassResetRefusal as exc:
+            raise WriteRefusal("passability-refused", error_message(exc)) from exc
     if operation.kind in ("heightmap_load", "heightmap_recompute"):
         module = import_kernel_module("ted_heightmap")
         try:

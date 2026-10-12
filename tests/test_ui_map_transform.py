@@ -17,7 +17,7 @@ def test_menu_enabled_only_on_editable_land(window, transform_map):
     actions = (window.shift_map_action, window.rotate_map_action, window.resize_map_action)
     assert all(not action.isEnabled() for action in actions)
     tools = next(action.menu() for action in window.menuBar().actions() if action.text() == "&Tools")
-    assert [action.text() for action in tools.actions()] == ["Shift Map...", "Rotate Map...", "Resize Map..."]
+    assert [action.text() for action in tools.actions()][:3] == ["Shift Map...", "Rotate Map...", "Resize Map..."]
     doc, _ = transform_map
     window.show_document(doc)
     assert all(action.isEnabled() for action in actions)

@@ -394,6 +394,16 @@ class MapDocument:
             "shift", dx=dx, dy=dy, move_tracks=move_tracks, move_decals=move_decals), "Shift map")
         return changed
 
+    def reset_passability(self):
+        changed, _ = self._apply_map_transform(
+            kernel.MapTransformOperation("reset_passability"), "Reset Passability")
+        return changed
+
+    def convert_water(self):
+        changed, _ = self._apply_map_transform(
+            kernel.MapTransformOperation("convert_water"), "Convert Water")
+        return changed
+
     def rotate_map(self, angle):
         _, deleted = self._apply_map_transform(kernel.MapTransformOperation("rotate", angle=angle), "Rotate map")
         return deleted
