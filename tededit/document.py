@@ -76,7 +76,8 @@ class MapDocument:
         return (self.preview_bytes,
                 None if self.light is None else self.light.tobytes(),
                 None if self._lit_heights is None else self._lit_heights.tobytes(),
-                tuple(self.errors.items()))
+                tuple(self.errors.items()), (self.height, self.width),
+                tuple((name, plane.tobytes()) for name, plane in self._snapshots().items()))
 
     @classmethod
     def open(cls, path, data=None, **kwargs):
@@ -97,9 +98,18 @@ class MapDocument:
                 if (plane := getattr(self, name)) is not None}
 
     def _changes(self):
-        return {name: int(np.count_nonzero(getattr(self, name) != saved))
-                for name, saved in self._saved.items()
-                if not np.array_equal(getattr(self, name), saved)}
+        changes = {}
+        for name, saved in self._saved.items():
+            plane = getattr(self, name)
+            if np.array_equal(plane, saved):
+                continue
+            if plane is None:
+                changes[name] = saved.size
+            elif plane.shape != saved.shape:
+                changes[name] = max(plane.size, saved.size)
+            else:
+                changes[name] = int(np.count_nonzero(plane != saved))
+        return changes
 
     @property
     def dirty(self):
@@ -137,8 +147,16 @@ class MapDocument:
         self.pending_operations = list(ordered)
         if transform_state[0] != self._transform_state[0]:
             self.tree = kernel.import_kernel_module("ted_format").parse(self.preview_bytes)
-            _, light, lit_heights, errors = transform_state
-            shape = (self.height, self.width)
+            _, light, lit_heights, errors, shape, planes = transform_state
+            self.height, self.width = shape
+            # Whole planes belong to the transform snapshot: History's brush
+            # windows cannot assign an array whose dimensions have changed.
+            values = dict(planes)
+            for name, dtype in (("heights", np.int16), ("layers", np.uint8),
+                                ("passability", np.uint16)):
+                data = values.get(name)
+                setattr(self, name, None if data is None else
+                        np.frombuffer(data, dtype=dtype).reshape(shape).copy())
             self.light = None if light is None else np.frombuffer(light, dtype=np.uint8).reshape(shape)
             self._lit_heights = (None if lit_heights is None else
                                 np.frombuffer(lit_heights, dtype=np.int16).reshape(shape).copy())
@@ -257,6 +275,18 @@ class MapDocument:
     def rotate_object(self, objectid, heading):
         return self.rotate_objects({objectid: heading})
 
+    def _replay_operations(self):
+        current = kernel.stage_operations(self._object_base_bytes, self.pending_operations)
+        opened = kernel.open_document(self.path, current)
+        # A resized bake cannot be copied into the differently sized original
+        # checkpoint. Restore its read-only light on the current replay grid.
+        if (self.light is not None and opened.model.light is not None
+                and self.light.shape == opened.model.light.shape
+                and not np.array_equal(self.light, opened.model.light)):
+            current = kernel.retain_baked_lighting(current, self.preview_bytes)
+            opened = kernel.open_document(self.path, current)
+        return current, opened
+
     def _apply_map_transform(self, operation, label):
         if self.kind != "land" or not self.editable:
             raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
@@ -264,8 +294,7 @@ class MapDocument:
             raise kernel.WriteRefusal("active-stroke", "Finish the stroke before transforming the map")
         # Brushes are deferred in preview_bytes. Replay them before transforming,
         # and retain any direct plane changes as ordered intents as well.
-        current = kernel.stage_operations(self._object_base_bytes, self.pending_operations)
-        opened = kernel.open_document(self.path, current)
+        current, opened = self._replay_operations()
         extra = []
         for name, baseline in (("heights", opened.heights), ("layers", opened.model.layers),
                                ("passability", opened.model.passability)):
@@ -286,11 +315,9 @@ class MapDocument:
         self._transform_state = (self._transform_state[0], *self._transform_snapshot()[1:])
         self.begin_stroke(label)
         self.history.capture_objects()
-        for name in ("heights", "layers", "passability"):
-            if getattr(self, name) is not None:
-                self.history.capture(name, slice(0, self.height), slice(0, self.width))
         self.pending_operations.extend([*extra, operation])
         self._object_preview_bytes, self.tree = staged, opened.tree
+        self.width, self.height = opened.model.width, opened.model.height
         self.heights = opened.heights.copy()
         self.layers = None if opened.model.layers is None else opened.model.layers.copy()
         self.passability = None if opened.model.passability is None else opened.model.passability.copy()
@@ -303,9 +330,17 @@ class MapDocument:
         self._settings_signature = settings
         if operation.kind == "rotate":
             self._lit_heights = self.heights.copy()
-        else:
+        elif operation.kind == "shift":
             # The shift wraps the baked light plane with the heightfield.
             self._lit_heights = np.roll(self._lit_heights, (operation.dy, operation.dx), axis=(0, 1))
+        else:
+            # Preserve stale lighting in the overlap; the kernel's new fill
+            # has matching heights/light and needs no additional bake.
+            lit = self.heights.copy()
+            rows = min(lit.shape[0], self._lit_heights.shape[0])
+            columns = min(lit.shape[1], self._lit_heights.shape[1])
+            lit[:rows, :columns] = self._lit_heights[:rows, :columns]
+            self._lit_heights = lit
         self._transform_state = self._transform_snapshot()
         self.selection.intersection_update(obj.objectid for obj in self.objects)
         self.end_stroke()
@@ -320,6 +355,11 @@ class MapDocument:
     def rotate_map(self, angle):
         _, deleted = self._apply_map_transform(kernel.MapTransformOperation("rotate", angle=angle), "Rotate map")
         return deleted
+
+    def resize_map(self, width_patches, height_patches):
+        changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
+            "resize", width_patches=width_patches, height_patches=height_patches), "Resize map")
+        return changed
 
     def delete_objects(self, objectids):
         return self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in dict.fromkeys(objectids)],
@@ -621,8 +661,7 @@ class MapDocument:
             # precede dependent terrain edits. No field/record bytes are
             # reconstructed by TED-Edit.
             source = self._object_base_bytes
-            replayed = kernel.stage_operations(source, self.pending_operations)
-            base = kernel.open_document(self.path, replayed)
+            replayed, base = self._replay_operations()
             baseline = {"heights": base.heights, "layers": base.model.layers,
                         "passability": base.model.passability}
             planes = {name: getattr(self, name) for name, values in baseline.items()

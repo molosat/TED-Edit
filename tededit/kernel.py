@@ -340,6 +340,12 @@ def retain_baked_lighting(checkpoint, baked):
     m = _modules()
     tree, source = m.format.parse(checkpoint), m.format.parse(baked)
     grid = m.terrain.read_height_grid(tree)
+    saved_grid = m.terrain.read_height_grid(source)
+    if (grid.width, grid.height) != (saved_grid.width, saved_grid.height):
+        # A bake after resize cannot fit the original replay checkpoint.
+        # The document retains that light in its preview and copies it onto
+        # the matching grid after replay, before staging the next edit/save.
+        return checkpoint
     original_heights = np.asarray(grid.s16_values, dtype=np.int16).reshape(grid.height, grid.width)
     original_layers = np.asarray(grid.layer_indices, dtype=np.uint8).reshape(grid.height, grid.width)
     grid_path = (("c", 1), ("c", 0x101), ("c", 5))
@@ -354,7 +360,7 @@ def retain_baked_lighting(checkpoint, baked):
     retained = stage_document(copied, {"heights": original_heights, "layers": original_layers})
     gate_before = bytearray(checkpoint)
     if old_flags:
-        gate_before[old_flags[0].src_span.offset + 2] = 1
+        gate_before[old_flags[0].src_span.offset + 2] = old_flags[0].payload[0]
     final_grid = m.terrain.read_height_grid(m.format.parse(retained))
     m.sculpt.differential_gate(bytes(gate_before), retained,
                               frozenset(range(grid.width * grid.height)),
@@ -485,9 +491,17 @@ class MapTransformOperation:
     angle: float = 0.
     move_tracks: bool = False
     move_decals: bool = False
+    width_patches: int = 1
+    height_patches: int = 1
 
 
 def stage_map_transform(before, operation):
+    if operation.kind == "resize":
+        canvas = import_kernel_module("ted_canvas")
+        try:
+            return canvas.resize_land(before, (operation.width_patches, operation.height_patches)), []
+        except canvas.CanvasRefusal as exc:
+            raise WriteRefusal("resize-refused", error_message(exc)) from exc
     tree = import_kernel_module("ted_format").parse(before)
     deleted = []
     try:

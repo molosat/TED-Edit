@@ -43,8 +43,9 @@ def direct(raw, kind, *args, **kwargs):
 
 
 def snapshot(doc):
-    return (doc.preview_bytes, tuple((name, plane.tobytes()) for name, plane in doc._snapshots().items()),
-            doc.light.tobytes(), doc.objects, doc.decals, doc.tracks, doc.zones,
+    return (doc.preview_bytes, tuple((name, plane.shape, plane.tobytes()) for name, plane in doc._snapshots().items()),
+            (doc.light.shape, doc.light.tobytes(), doc._lit_heights.shape, doc._lit_heights.tobytes(),
+             doc.width, doc.height), doc.objects, doc.decals, doc.tracks, doc.zones,
             fields.signature(doc), tuple(doc.pending_operations), doc.history.labels, doc.can_redo,
             doc.lighting_stale, doc.dirty)
 
@@ -146,10 +147,11 @@ def test_settings_and_height_edits_survive_transform_history(transform_map):
     assert doc.path.read_bytes() == kernel.stage_operations(raw, doc.pending_operations)
 
 
-@pytest.mark.parametrize("kind", ["shift", "rotate"])
+@pytest.mark.parametrize("kind", ["shift", "rotate", "resize"])
 def test_active_stroke_and_read_only_refused(transform_map, kind):
     doc, _ = transform_map
-    command = (lambda: doc.shift_map(1, 0)) if kind == "shift" else (lambda: doc.rotate_map(90))
+    command = {"shift": lambda: doc.shift_map(1, 0), "rotate": lambda: doc.rotate_map(90),
+               "resize": lambda: doc.resize_map(2, 1)}[kind]
     doc.begin_stroke("Active")
     before = snapshot(doc)
     with pytest.raises(kernel.WriteRefusal, match="Finish the stroke") as caught:
@@ -227,3 +229,167 @@ def test_multiple_transforms_keep_one_entry_each(transform_map):
     assert doc.redo() and doc.redo() and snapshot(doc) == rotated
     assert doc.save().written
     assert doc.path.read_bytes() == kernel.stage_operations(raw, doc.pending_operations)
+
+
+@pytest.fixture
+def canvas_map(tmp_path):
+    """Editor-law terrain with nonuniform planes, zones and a team object."""
+    def make(width=63, height=63):
+        count = width * height
+        cells = [((i * 17 % 16000 - 8000) & 0xFFFF) | ((i % 16) << 16)
+                 | (((40 + i) % 256) << 24) for i in range(count)]
+        raw = fx.canvas_land_template(width, height, bounds=(40.,) * 4,
+            cells=cells, codes=([1, 2, 32, 128, 256, 4] * count)[:count],
+            records=(fx.modern_object_record(11, 1234, (160., 160., 5.), (0., 0., 30.)),
+                     fx.modern_object_record(12, 1234, (900., 1100., 5.), (0., 0., 30.))),
+            team_entries=(fx.team_entry(11, key=1234), fx.team_entry(12, key=1234)))
+        fmt = kernel.import_kernel_module("ted_format")
+        tree = fmt.parse(raw)
+        layer = tree.find_all((("c", 1), ("c", 0x101), ("c", 2)))[0]
+        layer.body = fmt.parse(fx.layer_list(fx.retail_like_names())).roots[0].body
+        zones = helper("test_ted_hint_zones")
+        hints = zones.zone(zones.properties(1234, "Alpha", [("Base", 2.)]), cells=[(50, 50, 1)])
+        zone = tree.find_all((("c", 1), ("c", 0x10B)))[0]
+        zone.body = fmt.parse(fx.chunk(0x10B, hints)).roots[0].body
+        # Supply the lighting inputs used by the existing transform fixtures.
+        props = tree.find_all((("c", 1), ("c", 0x101), ("c", 0)))[0]
+        props.body.minis.extend(fmt.parse(fx.chunk(0, fx.mini(0x16, struct.pack("<I", 0))
+            + fx.mini(0x15, struct.pack("<f", 0)) + fx.mini(0x11, b"\x00"))).roots[0].body.minis)
+        env = fx.chunk(0x100, fx.chunk(4, fx.chunk(6,
+            fx.mini(0x0B, struct.pack("<f", np.pi/2)) + fx.mini(0x08, struct.pack("<f", 0))))
+            + fx.chunk(8, fx.mini(0x25, struct.pack("<I", 0))))
+        tree.find_all((("c", 1), ("c", 0x100)))[0].body = fmt.parse(env).roots[0].body
+        raw = tree.to_bytes(use_cache=False)
+        path = tmp_path / "canvas.ted"
+        path.write_bytes(raw)
+        return MapDocument(path), raw
+    return make
+
+
+@pytest.mark.parametrize("patches", [(3, 2), (1, 1), (1, 3), (12, 1)])
+def test_resize_direct_parity_shapes_history_and_save(canvas_map, patches):
+    doc, raw = canvas_map()
+    before = snapshot(doc)
+    expected = kernel.import_kernel_module("ted_canvas").resize_land(raw, patches)
+    assert doc.resize_map(*patches)
+    assert doc.preview_bytes == expected and doc.dirty
+    shape = (31 * patches[1] + 1, 31 * patches[0] + 1)
+    opened = kernel.open_document(doc.path, expected)
+    for name, plane in (("heights", opened.heights), ("layers", opened.model.layers),
+                        ("passability", opened.model.passability), ("light", opened.model.light)):
+        assert getattr(doc, name).shape == shape
+        np.testing.assert_array_equal(getattr(doc, name), plane)
+    assert doc._lit_heights.shape == shape and not doc.lighting_stale
+    assert (doc.objects, doc.zones) == (before[3], before[6])
+    assert doc.history.labels == ("Resize map",)
+    after = snapshot(doc)
+    assert doc.undo() and snapshot(doc)[:10] == before[:10] and not doc.dirty
+    assert doc.redo() and snapshot(doc) == after
+    assert doc.save().written and doc.path.read_bytes() == expected and not doc.dirty
+    assert doc.undo() and doc.preview_bytes == raw and doc.heights.shape == (63, 63) and doc.dirty
+    assert doc.redo() and doc.preview_bytes == expected and not doc.dirty
+    assert doc.undo() and doc.save().written and doc.path.read_bytes() == raw
+
+
+def test_same_size_resize_preserves_redo_and_unstaged_paint(canvas_map):
+    doc, _ = canvas_map()
+    doc.resize_map(3, 2)
+    doc.undo()
+    before = snapshot(doc)
+    assert not doc.resize_map(2, 2) and snapshot(doc) == before
+    brushes.paint_texture_slot(doc, Brush(radius=25), (80, 80), 7)
+    before = snapshot(doc)
+    assert not doc.resize_map(2, 2) and snapshot(doc) == before
+
+
+def test_brush_resize_brush_replay_and_history(canvas_map):
+    doc, raw = canvas_map()
+    brushes.raise_height(doc, Brush(radius=25, strength=10), (80, 80))
+    raised = snapshot(doc)
+    brushes.paint_texture_slot(doc, Brush(radius=25), (120, 80), 7)
+    painted = snapshot(doc)
+    expected = kernel.stage_operations(raw, doc.pending_operations)
+    expected = kernel.import_kernel_module("ted_canvas").resize_land(expected, (3, 1))
+    assert doc.resize_map(3, 1) and doc.preview_bytes == expected and doc.lighting_stale
+    resized = snapshot(doc)
+    assert doc.undo() and snapshot(doc)[:10] == painted[:10]
+    assert doc.undo() and snapshot(doc)[:10] == raised[:10]
+    assert doc.redo() and doc.redo() and snapshot(doc) == resized
+    brushes.paint_texture_slot(doc, Brush(radius=25), (1400, 80), 7)
+    expected = kernel.stage_operations(expected, [doc.pending_operations[-1]])
+    assert doc.save().written and doc.path.read_bytes() == expected
+    assert doc.undo() and doc.undo() and doc.undo() and doc.undo()
+    assert doc.preview_bytes == raw and not doc.lighting_stale
+    np.testing.assert_array_equal(doc.heights, kernel.open_document(doc.path, raw).heights)
+
+
+@pytest.mark.parametrize("kind", ["shift", "rotate"])
+def test_resize_non_square_transform_refuses_atomically(canvas_map, kind):
+    doc, _ = canvas_map()
+    doc.resize_map(3, 1)
+    before = snapshot(doc)
+    args = (1, 0) if kind == "shift" else (90.,)
+    with pytest.raises(ValueError) as direct_error:
+        direct(doc.preview_bytes, kind, *args)
+    with pytest.raises(kernel.WriteRefusal) as caught:
+        getattr(doc, kind + "_map")(*args)
+    assert caught.value.error_class == kind + "-refused"
+    assert str(caught.value) == str(direct_error.value)
+    assert snapshot(doc) == before
+
+
+@pytest.mark.parametrize("patches", [(0, 1), (13, 1), (1, 0), (1, 13), (1.5, 1)])
+def test_resize_kernel_refusal_message_and_atomicity(canvas_map, patches):
+    doc, _ = canvas_map()
+    doc.resize_map(3, 2)
+    doc.undo()
+    before = snapshot(doc)
+    canvas = kernel.import_kernel_module("ted_canvas")
+    with pytest.raises(canvas.CanvasRefusal) as direct_error:
+        canvas.resize_land(doc.preview_bytes, patches)
+    with pytest.raises(kernel.WriteRefusal) as caught:
+        doc.resize_map(*patches)
+    assert caught.value.error_class == "resize-refused"
+    assert direct_error.value.error_class in str(caught.value)
+    assert snapshot(doc) == before
+
+
+def test_resize_refuses_non_editor_grid_and_space(transform_map):
+    doc, raw = transform_map
+    before = snapshot(doc)
+    with pytest.raises(kernel.WriteRefusal) as caught:
+        doc.resize_map(2, 1)
+    assert caught.value.error_class == "resize-refused" and snapshot(doc) == before
+    with pytest.raises(kernel.WriteRefusal) as caught:
+        kernel.stage_map_transform(fx.canvas_space_template(), kernel.MapTransformOperation("resize"))
+    assert caught.value.error_class == "resize-refused"
+
+
+def test_resize_after_bake_restores_lighting_snapshot(canvas_map):
+    doc, _ = canvas_map()
+    brushes.raise_height(doc, Brush(radius=25, strength=10), (80, 80))
+    doc.save(recompute_lighting=True)
+    before = snapshot(doc)
+    doc.resize_map(3, 1)
+    after = snapshot(doc)
+    assert doc.undo() and snapshot(doc)[:10] == before[:10] and not doc.dirty
+    assert doc.redo() and snapshot(doc) == after
+
+
+@pytest.mark.parametrize("patches", [(1, 1), (3, 3)])
+def test_resize_save_with_bake_and_subsequent_edits(canvas_map, patches):
+    doc, raw = canvas_map()
+    brushes.raise_height(doc, Brush(radius=25, strength=10), (80, 80))
+    expected = kernel.stage_operations(raw, doc.pending_operations)
+    expected = kernel.import_kernel_module("ted_canvas").resize_land(expected, patches)
+    doc.resize_map(*patches)
+    expected = kernel.stage_document(expected, {}, recompute_lighting=True)
+    assert doc.save(recompute_lighting=True).written
+    assert doc.path.read_bytes() == expected and not doc.lighting_stale
+    before = doc.heights.copy()
+    brushes.paint_texture_slot(doc, Brush(radius=25), (120, 80), 7)
+    expected = kernel.stage_operations(expected, [doc.pending_operations[-1]])
+    assert doc.save().written and doc.path.read_bytes() == expected
+    np.testing.assert_array_equal(doc.heights, before)
+    assert doc.undo() and doc.undo() and doc.heights.shape == (63, 63)
+    assert doc.redo() and doc.redo() and doc.heights.shape == (31 * patches[1] + 1, 31 * patches[0] + 1)

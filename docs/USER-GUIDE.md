@@ -71,10 +71,10 @@ Settings errors appear in the settings dock.
 When opening another map or closing with unsaved changes, the application
 offers **Save**, **Discard** and **Cancel**.
 
-## Shift Map and Rotate Map
+## Map transforms
 
 These commands are available in the **Tools** menu for editable land maps.
-Finish any active brush or object drag before using them. Both commands work
+Finish any active brush or object drag before using them. All three commands work
 with unsaved edits, and each adds one step to **Edit > Undo**. Undo restores
 the previous terrain, objects, features, lighting and settings; Redo reapplies
 the transform. A refused transform appears in the status bar and changes nothing.
@@ -105,8 +105,27 @@ on either axis are deleted, along with their team entries. The status bar
 reports the number of deleted objects. AI hints, tracks and decals stay in
 place. Use **Edit > Undo** to revert the rotation, including deleted objects.
 
-Map resize remains unavailable here. The kernel still refuses resize for maps
-with AI zones.
+### Resize Map
+
+Choose **Tools > Resize Map...** to grow or shrink a land map. The dialog shows
+the current size in patches and vertices. Set **Width (patches)** and
+**Height (patches)** independently from 1 to 12. Each axis has `31 × patches + 1`
+vertices; each vertex is 20 world units. The resulting dimensions and world
+size update as you change the controls. Choosing the current size changes nothing.
+
+Resize keeps the overlapping terrain anchored at the bottom-left corner,
+like Petroglyph's editor. New area uses the editor's fill. Terrain heights,
+texture layers, baked lighting and passability grow or shrink together.
+Objects and AI zones keep their positions, even outside a smaller map.
+
+**Edit > Undo** restores the previous dimensions and contents in one step;
+**Redo** reapplies the resize. The views rebuild for the new dimensions.
+Resize works with unsaved brush edits, and Save replays edits in their original
+order. Source maps whose dimensions do not follow the patch rule are refused.
+Shift Map and Rotate Map require a square grid; after a rectangular resize,
+they report a refusal and leave the map unchanged.
+For rectangular maps, uncheck **Recompute lighting on save**; the lighting
+baker also requires a square grid.
 
 ## The map views and layers
 

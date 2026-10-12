@@ -57,3 +57,37 @@ class RotateMapDialog(QDialog):
         warning.setWordWrap(True)
         layout.addWidget(warning)
         _buttons(self, layout)
+
+
+class ResizeMapDialog(QDialog):
+    def __init__(self, width, height, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Resize Map")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            f"Current size: {(width - 1) / 31:g} × {(height - 1) / 31:g} patches "
+            f"({width} × {height} vertices)"))
+        form = QFormLayout()
+        self.width_patches, self.height_patches = QSpinBox(), QSpinBox()
+        for spin, vertices in ((self.width_patches, width), (self.height_patches, height)):
+            spin.setRange(1, 12)
+            spin.setValue(round((vertices - 1) / 31))
+        form.addRow("Width (patches)", self.width_patches)
+        form.addRow("Height (patches)", self.height_patches)
+        layout.addLayout(form)
+        self.result_size = QLabel()
+        layout.addWidget(self.result_size)
+        self.width_patches.valueChanged.connect(self._update_size)
+        self.height_patches.valueChanged.connect(self._update_size)
+        self._update_size()
+        note = QLabel("Grows or shrinks from the bottom-left corner like Petroglyph's editor. "
+                      "Objects and AI zones keep their positions even outside a smaller map. Undo reverts it.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        _buttons(self, layout)
+
+    def _update_size(self):
+        width = 31 * self.width_patches.value() + 1
+        height = 31 * self.height_patches.value() + 1
+        self.result_size.setText(f"Result: {width} × {height} vertices; "
+                                 f"{width * 20} × {height * 20} world units")

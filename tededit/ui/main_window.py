@@ -27,7 +27,7 @@ from .map_view import MapView
 from .preview_dialog import PreviewDialog
 from .cinematics import CinematicsDock
 from .events_dock import EventsDock
-from .transform_dialogs import ShiftMapDialog, RotateMapDialog
+from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
 
 
 def create_terrain_view(parent):
@@ -177,6 +177,7 @@ class MainWindow(QMainWindow):
         tools_menu = self.menuBar().addMenu("&Tools")
         self.shift_map_action = self._action(tools_menu, "Shift Map...", self.shift_map)
         self.rotate_map_action = self._action(tools_menu, "Rotate Map...", self.rotate_map)
+        self.resize_map_action = self._action(tools_menu, "Resize Map...", self.resize_map)
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
         for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
@@ -362,6 +363,16 @@ class MainWindow(QMainWindow):
     def _document_changed(self, document):
         if document is not self.document:
             return
+        if (self.model.width, self.model.height) != (document.width, document.height):
+            # Recreate dimension-dependent rasters, scene bounds, feature grids
+            # and the 3D mesh rather than updating the old sample windows.
+            self._show_snapshot(document.to_model())
+            self._set_selection(document.selection)
+            if document.lighting_stale and not self._height_stale:
+                self.tools_dock.recompute_lighting.setChecked(True)
+            self._height_stale = document.lighting_stale
+            self._update_actions()
+            return
         previous_objects = self.model.objects
         previous_features = (self.model.decals, self.model.tracks, self.model.zones)
         self.model = document.to_model()
@@ -484,7 +495,7 @@ class MainWindow(QMainWindow):
         self.save_action.setEnabled(can_save)
         self.save_as_action.setEnabled(can_save)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
-        for action in (self.shift_map_action, self.rotate_map_action):
+        for action in (self.shift_map_action, self.rotate_map_action, self.resize_map_action):
             action.setEnabled(doc is not None and doc.editable and doc.kind == "land")
         self.export_preview_action.setEnabled(self.model is not None and self.model.heights is not None)
         for action, available, label, verb in (
@@ -506,6 +517,19 @@ class MainWindow(QMainWindow):
                                    move_tracks=dialog.move_tracks.isChecked(),
                                    move_decals=dialog.move_decals.isChecked())
             self.statusBar().showMessage("Map shifted" if changed else "Map unchanged")
+        except Exception as exc:
+            self.statusBar().showMessage(error_message(exc))
+
+    def resize_map(self, _checked=False):
+        doc = self.document
+        if doc is None or not self.resize_map_action.isEnabled():
+            return
+        dialog = ResizeMapDialog(doc.width, doc.height, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            changed = doc.resize_map(dialog.width_patches.value(), dialog.height_patches.value())
+            self.statusBar().showMessage("Map resized" if changed else "Map unchanged")
         except Exception as exc:
             self.statusBar().showMessage(error_message(exc))
 
