@@ -283,6 +283,12 @@ as zero. Export is lossy because the signed 16-bit terrain samples are reduced
 to 8-bit pixels. The PNG does not store Min/Max, so keep those world-height
 values if you intend to import it later.
 
+In-game check (observed 2026-10-12, unattended scripted run): a copy of shipped
+`_MP_LAND_RYLOTH` with a concentric-ridge PNG loaded at Min 0 and Max 300, with
+lighting recomputed on save, listed in FoC's land skirmish list, loaded and
+played. The tactical minimap showed the imported ridge bands, and units and
+props stood on the new ground.
+
 ### Texture painting
 
 Choose **Paint texture**, select a **Texture slot**, then paint the map.
@@ -559,6 +565,12 @@ Record operations use the map's Undo, Redo and Save controls, including undo
 after saving. Refusals appear in the settings dock and leave the document and
 history unchanged. Controls are disabled under the read-only policy, and the
 kernel must accept the map's environment layout for these operations.
+
+In-game check (observed 2026-10-12, unattended scripted run): **Add** on a copy
+of shipped `_MP_LAND_RYLOTH`, followed by a red sun, red ambient light and dense
+red fog on the new current record (index 1), produced a map that loaded and
+played in FoC. The battlefield rendered under the red lighting and fog, so the
+game uses the map's current environment, not record 0.
 
 ## Cinematics and Events
 
