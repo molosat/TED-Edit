@@ -230,6 +230,37 @@ The `[` and `]` keys make the brush smaller and larger.
 `linear`, `constant` and `spherical` profiles for the brush influence.
 **Target height** is enabled for Set height; **Noise seed** is enabled for Noise.
 
+### Height map import and export
+
+The **Height Map** section in the **Tools** dock is available for editable land
+maps when no brush stroke is active. **Min** and **Max** show the current terrain
+range in world units, including unsaved brush edits. Set them before importing
+or recomputing heights.
+
+**Load...** reads a PNG's red channel: 0 maps to Min and 255 maps to Max, with
+intermediate values scaled linearly. Use 8-bit channels and fully opaque pixels;
+16-bit-per-channel images and any non-opaque alpha pixel are refused. Green and
+blue do not affect imported heights. The image's top row maps to the highest Y
+vertex row; its bottom row maps to Y = 0.
+
+The image size must match the map's vertex grid, not its patch count or cell
+count. Each axis has `31 × patches + 1` vertices. TED-Edit refuses a size mismatch;
+use **Tools > Resize Map...** first if you need a different grid. Petroglyph's
+editor resizes on import instead, a deliberate difference in TED-Edit.
+
+**Recompute** rescales the existing terrain relief to the entered Min/Max range.
+A flat source stays flat at Min; a Max below Min also collapses it to Min.
+Load and Recompute each add one Undo entry. Objects follow the ground, retaining
+their height above it. Existing baked lighting becomes stale; use
+**Recompute lighting on save** to update it.
+
+**Export PNG...** writes the current heights as an opaque, 8-bit grayscale RGB
+PNG, with all three channels equal and the same top-to-bottom orientation as
+import. It normalizes the current terrain range to 0–255; flat terrain exports
+as zero. Export is lossy because the signed 16-bit terrain samples are reduced
+to 8-bit pixels. The PNG does not store Min/Max, so keep those world-height
+values if you intend to import it later.
+
 ### Texture painting
 
 Choose **Paint texture**, select a **Texture slot**, then paint the map.

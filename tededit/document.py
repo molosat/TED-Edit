@@ -365,6 +365,33 @@ class MapDocument:
             "resize", width_patches=width_patches, height_patches=height_patches), "Resize map")
         return changed
 
+    def height_range(self):
+        """Min/Max spins: binary32 sample extremes times the height scale.
+
+        Same values as the kernel's height_range on the staged map, read from
+        the live sample plane so per-edit refreshes stay cheap.
+        """
+        scale = np.float32(self.height_scale)
+        return (np.float32(np.float32(self.heights.min()) * scale),
+                np.float32(np.float32(self.heights.max()) * scale))
+
+    def load_height_map(self, red, hmin, hmax):
+        red = np.asarray(red)
+        if red.shape != (self.height, self.width):
+            raise kernel.WriteRefusal("image-size-mismatch",
+                f"Height map must match the {self.width}x{self.height} vertex grid. "
+                "Use Map > Resize Map first.")
+        if red.dtype.kind not in "ui" or np.any(red < 0) or np.any(red > 255):
+            raise kernel.WriteRefusal("heightmap-refused", "Red-channel values must be integers 0..255")
+        changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
+            "heightmap_load", hmin=hmin, hmax=hmax, red=red.astype(np.uint8).tobytes()), "Load height map")
+        return changed
+
+    def recompute_height_map(self, hmin, hmax):
+        changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
+            "heightmap_recompute", hmin=hmin, hmax=hmax), "Recompute height map")
+        return changed
+
     def delete_objects(self, objectids):
         return self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in dict.fromkeys(objectids)],
                                    "Delete objects")

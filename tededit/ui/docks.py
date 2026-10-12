@@ -12,6 +12,7 @@ from ..model import MapModel
 from ..kernel import layer_index_max
 from ..brushes import Brush
 from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slot_palette
+from .height_map import HeightMapPanel
 
 LAYER_LABELS = {
     "height": "Height", "light": "Baked light", "texture": "Texture layer",
@@ -240,6 +241,8 @@ class ToolsDock(QDockWidget):
             else:
                 control.valueChanged.connect(self._changed)
         layout.addLayout(form)
+        self.height_map = HeightMapPanel(self)
+        layout.addWidget(self.height_map)
         self.recompute_lighting = QCheckBox("Recompute lighting on save")
         self.recompute_lighting.setToolTip("Height edits make baked lighting stale.")
         layout.addWidget(self.recompute_lighting)
@@ -265,6 +268,7 @@ class ToolsDock(QDockWidget):
                      self.falloff.currentText())
 
     def configure(self, document, codes):
+        self.height_map.configure(document)
         editable = document is not None and document.editable
         self._terrain_editable = editable
         self.recompute_lighting.setEnabled(editable)

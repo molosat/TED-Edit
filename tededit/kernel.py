@@ -530,9 +530,50 @@ class MapTransformOperation:
     move_decals: bool = False
     width_patches: int = 1
     height_patches: int = 1
+    hmin: float = 0.
+    hmax: float = 0.
+    red: bytes = b""
+
+    def __post_init__(self):
+        # Intent must own its pixels even if a caller supplies a mutable buffer.
+        object.__setattr__(self, "red", bytes(self.red))
+
+
+def height_range(raw):
+    """Height Map Min/Max in world units, through the format kernel."""
+    module = import_kernel_module("ted_heightmap")
+    try:
+        return module.height_range(raw)
+    except module.HeightmapRefusal as exc:
+        raise WriteRefusal("heightmap-refused", error_message(exc)) from exc
+
+
+def export_heights(raw):
+    """Normalized uint8 red rows, with the highest terrain Y row first."""
+    module = import_kernel_module("ted_heightmap")
+    try:
+        return module.export_heights(raw)
+    except module.HeightmapRefusal as exc:
+        raise WriteRefusal("heightmap-refused", error_message(exc)) from exc
 
 
 def stage_map_transform(before, operation):
+    if operation.kind in ("heightmap_load", "heightmap_recompute"):
+        module = import_kernel_module("ted_heightmap")
+        try:
+            if operation.kind == "heightmap_load":
+                terrain = import_kernel_module("ted_terrain")
+                tree = import_kernel_module("ted_format").parse(before)
+                grid = terrain.read_height_grid(tree)
+                if len(operation.red) != grid.height * grid.width:
+                    raise module.HeightmapRefusal("image-size-mismatch", "red channel must match the vertex grid")
+                rows = np.frombuffer(operation.red, dtype=np.uint8).reshape(grid.height, grid.width)
+                staged = module.import_heights(before, rows, operation.hmin, operation.hmax)
+            else:
+                staged = module.recompute_heights(before, operation.hmin, operation.hmax)
+            return staged, []
+        except module.HeightmapRefusal as exc:
+            raise WriteRefusal("heightmap-refused", error_message(exc)) from exc
     if operation.kind == "resize":
         canvas = import_kernel_module("ted_canvas")
         try:

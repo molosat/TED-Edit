@@ -84,6 +84,7 @@ class MainWindow(QMainWindow):
         self.layers_dock = LayersDock(self)
         self.objects_dock = ObjectsDock(self)
         self.tools_dock = ToolsDock(self)
+        self.tools_dock.height_map.message.connect(self.statusBar().showMessage)
         self.properties_dock = PropertiesDock(self)
         self.placement_dock = PlacementDock(self)
         self.cinematics_dock = CinematicsDock(self, self.settings)
@@ -391,6 +392,7 @@ class MainWindow(QMainWindow):
     def _document_changed(self, document):
         if document is not self.document:
             return
+        self.tools_dock.height_map.refresh()
         if (self.model.width, self.model.height) != (document.width, document.height):
             # Recreate dimension-dependent rasters, scene bounds, feature grids
             # and the 3D mesh rather than updating the old sample windows.
@@ -516,6 +518,7 @@ class MainWindow(QMainWindow):
 
     def _update_actions(self):
         doc = self.document
+        self.tools_dock.height_map.set_available()
         dirty = doc is not None and doc.dirty
         path = doc.path if doc is not None else self.model.path if self.model else None
         name = path.name if path else "Untitled" if doc is not None else None
