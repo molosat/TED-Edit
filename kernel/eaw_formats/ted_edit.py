@@ -64,6 +64,9 @@ TRACK_WRITES_VERIFIED = True
 # records stay byte-identical), and shipped Naboo with the same edits listed
 # and played in game (TEDEDIT L TRACKS).
 TRACK_MEMBERSHIP_WRITES_VERIFIED = True
+# Track texture wave 2026-10-11: SetTrackTexture equals the editor's own texture
+# change byte for byte, and a textured new track rendered in game (TEDEDIT NEW TRACK).
+TRACK_TEXTURE_WRITES_VERIFIED = True
 # TED-Edit pass22 section 6b: two adds and two value writes replayed all
 # four editor saves byte-identically. Applies only to AddHint/SetHintValue.
 HINT_ZONE_WRITES_VERIFIED = True
@@ -220,6 +223,10 @@ class TRACK_MEMBERSHIP_WRITES_VERIFIEDBlocked(TRACK_WRITES_VERIFIEDBlocked):
     pass
 
 
+class TRACK_TEXTURE_WRITES_VERIFIEDBlocked(TRACK_WRITES_VERIFIEDBlocked):
+    pass
+
+
 class HINT_ZONE_WRITES_VERIFIEDBlocked(TedEditError):
     pass
 
@@ -322,7 +329,7 @@ class RotateObject:
 
 # Public operation types are available from the same module as object edits.
 from .ted_family_edit import (  # noqa: E402
-    AddDecal, SetDecal, DeleteDecal, SetTrackProperty, SetTrackWidth,
+    AddDecal, SetDecal, DeleteDecal, SetTrackProperty, SetTrackTexture, SetTrackWidth,
     SetPointWidth, MovePoint, AddPoint, DeletePoint, AddTrack, DeleteTrack,
     AddZone, DeleteZone, SetZoneName, AddHint, RemoveHint, SetHintValue, SetHintToken,
     PaintZoneCells, EraseZoneCells, ConnectZones, DisconnectZones, SetZoneCentre,

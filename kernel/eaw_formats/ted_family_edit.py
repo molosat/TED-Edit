@@ -51,6 +51,12 @@ class SetTrackProperty:
 
 
 @dataclass(frozen=True)
+class SetTrackTexture:
+    track_index: int
+    texture: str
+
+
+@dataclass(frozen=True)
 class SetTrackWidth:
     track_index: int
     point_index: int
@@ -184,7 +190,7 @@ class SetHintToken:
 
 
 DECAL_OPS = (AddDecal, SetDecal, DeleteDecal)
-TRACK_OPS = (SetTrackProperty, SetTrackWidth, SetPointWidth, MovePoint,
+TRACK_OPS = (SetTrackProperty, SetTrackTexture, SetTrackWidth, SetPointWidth, MovePoint,
              AddPoint, DeletePoint, AddTrack, DeleteTrack)
 ZONE_CELL_OPS = (PaintZoneCells, EraseZoneCells)
 ZONE_CONNECTION_OPS = (ConnectZones, DisconnectZones)
@@ -239,6 +245,8 @@ def _flag(op):
                 else "DECAL_WRITES_VERIFIED")
     if isinstance(op, (AddTrack, DeleteTrack)):
         return "TRACK_MEMBERSHIP_WRITES_VERIFIED"
+    if isinstance(op, SetTrackTexture):
+        return "TRACK_TEXTURE_WRITES_VERIFIED"
     if isinstance(op, TRACK_OPS):
         return "TRACK_WRITES_VERIFIED"
     if isinstance(op, SetZoneName):
@@ -381,6 +389,8 @@ def _preserved(record, op, *, after=False):
         if node.container_flag:
             return (node.chunk_id, True, tuple(walk(c, path + (c.chunk_id,)) for c in node.children))
         if node.minis is None:
+            if isinstance(op, SetTrackTexture) and path == (0x100, 0x103):
+                return node.chunk_id, False, None
             return node.chunk_id, False, node.payload
         cells = []
         occurrence = {}
@@ -504,6 +514,9 @@ def _mutate(collection, original_records, op, name):
         return record, (op.field_name,), [(op.field_name, value)]
     if name == "tracks":
         record._point_records()
+        if isinstance(op, SetTrackTexture):
+            record.set_texture(op.texture)
+            return record, ("texture",), [("texture", op.texture)]
         if isinstance(op, SetTrackProperty):
             if op.property_name == "z_adjust" and record.properties.track_type != 2:
                 raise api.FieldInapplicable("z_adjust is a river-only track property")
@@ -617,6 +630,8 @@ def _keys(op):
         return (op.field_name,)
     if isinstance(op, SetTrackProperty):
         return ("property." + op.property_name,)
+    if isinstance(op, SetTrackTexture):
+        return ("texture",)
     if isinstance(op, (AddPoint, DeletePoint)):
         return ("topology",)
     if isinstance(op, MovePoint):

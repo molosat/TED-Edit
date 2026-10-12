@@ -19,6 +19,7 @@ _CHUNK = struct.Struct("<II")
 _CONTAINER = 0x80000000
 _SIZE_MASK = 0x7fffffff
 _PATH = (("c", 1), ("c", 0x101), ("c", 9))
+DEFAULT_TRACK_TEXTURE = "W_Generic_White.tga"
 
 # Property name, mini ID and little-endian scalar format in leaf 0x101.
 _PROPERTIES = (
@@ -137,6 +138,35 @@ def _f32(value: float) -> float:
         return math.copysign(math.inf, value)
 
 
+def _texture_payload(name: str) -> bytes:
+    if (not isinstance(name, str) or not name or len(name) > 255
+            or any(not 32 <= ord(c) <= 126 or c in "/\\:" for c in name)
+            or not name.lower().endswith((".tga", ".dds"))):
+        raise ValueError("texture must be a printable ASCII .tga/.dds basename of at most 255 bytes")
+    return name.encode("ascii") + b"\0"
+
+
+def new_track_record(points, *, texture=DEFAULT_TRACK_TEXTURE) -> bytes:
+    """Build the new-track encoding OBSERVED in editor saves on 2026-10-11."""
+    try:
+        positions = [_position_payload(p) for p in points]
+    except (TypeError, ValueError, OverflowError, struct.error) as exc:
+        raise ValueError("points require three finite f32 components each") from exc
+    if len(positions) < 3:
+        raise ValueError("a new track requires at least three points")
+    texture_raw = _texture_payload(texture)
+    defaults = (10.0, 7, 50, 0.0, 0.0, 1.0, len(positions),
+                0.0, 0.0, 0.0, 0.0, 0, 0, 1)
+    return Chunk(0x100, container_flag=True, children=[
+        Chunk(0x101, minis=[Mini(ident, struct.pack("<" + fmt, value))
+                           for (_, ident, fmt), value in zip(_PROPERTIES, defaults)]),
+        Chunk(0x103, payload=texture_raw),
+        Chunk(0x102, minis=[Mini(7, raw) for raw in positions]),
+        Chunk(0x104, minis=[Mini(8, struct.pack("<f", 20.0)) for _ in positions]),
+        Chunk(0x105, minis=[Mini(9, struct.pack("<f", 1.0)) for _ in range(3)]),
+    ]).to_bytes()
+
+
 @dataclass
 class Track:
     chunk: Chunk
@@ -216,6 +246,15 @@ class Track:
                      and not c.container_flag), None)
         return (leaf.payload.split(b"\0", 1)[0].decode(
             "ascii", errors="surrogateescape") if leaf is not None else "")
+
+    def set_texture(self, name: str) -> None:
+        """Replace only the unique texture leaf's ASCIIZ payload."""
+        payload = _texture_payload(name)
+        leaves = [c for c in self.chunks if c.chunk_id == 0x103]
+        if (len(leaves) != 1 or leaves[0].container_flag
+                or leaves[0].minis is not None):
+            raise ValueError("track requires exactly one 0x103 texture leaf")
+        leaves[0].payload = payload
 
     @property
     def points(self) -> list[tuple[float, float, float]]:
