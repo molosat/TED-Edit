@@ -24,12 +24,20 @@ class TemplateChoice:
     objectid: int | None = None
 
 
+@dataclass(frozen=True)
+class XmlCatalogue:
+    definitions: dict
+    factions: list[str]
+    names: tuple[str, ...]
+
+
 class TemplateProvider:
     def __init__(self, document, names=None, index=None):
         self.document = document
         self.names = dict(names or {})
         self.index = index
         self.game = {}
+        self.xml = None
 
     def load_index(self, path):
         module = kernel.import_kernel_module("ted_templates")
@@ -45,6 +53,11 @@ class TemplateProvider:
             for key in index.templates:
                 if crc(key) == obj.type_crc:
                     return key
+        if self.xml is not None:
+            crc = kernel.import_kernel_module("crc").eaw_crc32
+            for name in self.xml.names:
+                if crc(name) == obj.type_crc:
+                    return name
         return f"0x{obj.type_crc:08X}"
 
     def choices(self):
@@ -65,10 +78,14 @@ class TemplateProvider:
         if self.document is not None and kind in self.game:
             choices.extend(TemplateChoice(name, "game") for name in self.game[kind].templates
                            if name not in seen)
+            seen.update(self.game[kind].templates)
+        if self.xml is not None and kind in ("land", "space"):
+            choices.extend(TemplateChoice(name, "xml") for name in self.xml.names
+                           if name not in seen)
         return sorted(choices, key=lambda choice: (choice.name, choice.source))
 
     def enabled(self, choice):
-        return choice.source in ("index", "game") or IN_MAP_DUPLICATE_VERIFIED
+        return choice.source in ("index", "game", "xml") or IN_MAP_DUPLICATE_VERIFIED
 
     def from_map(self, objectid):
         if not IN_MAP_DUPLICATE_VERIFIED:
@@ -97,6 +114,25 @@ class TemplateProvider:
     def resolve(self, choice):
         if choice.source == "map":
             return self.from_map(choice.objectid)
+        if choice.source == "xml":
+            if self.xml is None or self.document is None:
+                raise kernel.WriteRefusal("no-template", "XML catalogue is unavailable")
+            kind = getattr(self.document, "kind", None)
+            if kind is None and getattr(self.document, "tree", None) is not None:
+                kind = kernel.document_kind(self.document.tree)
+            synth = kernel.import_kernel_module("ted_object_synth")
+            templates = kernel.import_kernel_module("ted_templates")
+            try:
+                template = synth.fresh_template(
+                    self.xml.definitions, self.xml.factions, choice.name, kind)
+                parsed, record = templates.parse_record(template.record_bytes)
+                build = templates.E2_PROVEN_EDITOR_BUILD
+                templates.validate_template(parsed, record, template.type_name, kind, build, build)
+            except KeyError as exc:
+                raise kernel.WriteRefusal("no-template", f"Missing XML type: {exc.args[0]}") from exc
+            except ValueError as exc:
+                raise kernel.WriteRefusal("no-template", str(exc)) from exc
+            return templates.TemplateIndex(build, {template.type_name: template}), template
         if choice.source == "game" and self.document is not None:
             kind = getattr(self.document, "kind", None)
             if kind is None and getattr(self.document, "tree", None) is not None:

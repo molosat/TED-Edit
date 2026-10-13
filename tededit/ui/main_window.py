@@ -21,7 +21,8 @@ from ..preview import export_preview, preview_path, render_preview
 from ..templates import TemplateProvider, IN_MAP_NOTICE
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
-from .background import Task, index_install, load_slot_images, load_feature_textures, build_object_templates
+from .background import (Task, index_install, load_slot_images, load_feature_textures,
+                         build_object_templates, build_xml_catalogue)
 from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
 from .settings_dock import SettingsDock
 from .features_dock import FeaturesDock
@@ -1228,17 +1229,19 @@ class MainWindow(QMainWindow):
 
     def _update_progress(self):
         active = [key[0] for key in self._tasks if key[1] == self._game_generation
-                  and (key[0] in ("names", "templates") or key[2] == self._map_generation)]
+                  and (key[0] in ("names", "templates", "xml") or key[2] == self._map_generation)]
         self.progress.setText("Indexing object names…" if "names" in active else
                               "Loading terrain textures…" if "textures" in active else
                               "Loading feature textures…" if "feature_textures" in active else
-                              "Building object templates…" if "templates" in active else "")
+                              "Building object templates…" if "templates" in active else
+                              "Loading XML object catalogue…" if "xml" in active else "")
 
     def set_game_folder(self, root):
         self._game_generation += 1
         self._game_root = Path(root) if root else None
         self.game_data = None
         self.template_provider.game = {}
+        self.template_provider.xml = None
         self._set_texture_catalog(None)
         self._refresh_track_textures()
         self.set_type_names({})
@@ -1278,6 +1281,8 @@ class MainWindow(QMainWindow):
             self._request_textures()
             self._request_feature_textures()
         elif key[0] == "templates":
+            root = self._game_root
+            self._start_task(("xml", self._game_generation), lambda: build_xml_catalogue(root))
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Object templates unavailable. {result}")
                 return
@@ -1286,6 +1291,13 @@ class MainWindow(QMainWindow):
             land = len(result["land"].templates) if "land" in result else 0
             space = len(result["space"].templates) if "space" in result else 0
             self.statusBar().showMessage(f"Object templates ready: {land} land, {space} space")
+        elif key[0] == "xml":
+            self.template_provider.xml = None if isinstance(result, Exception) else result
+            self._refresh_templates()
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
+            else:
+                self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types")
         elif key[0] == "feature_composite":
             if key[2] != self._map_generation or key[3] != self._feature_composite_serial:
                 return

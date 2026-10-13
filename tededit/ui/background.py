@@ -36,6 +36,30 @@ def build_object_templates(root, names):
     return load_or_build(GameData(root), names)
 
 
+def build_xml_catalogue(root):
+    """Read the editor's Add Object list without constructing any templates."""
+    from .. import kernel
+    from ..templates import XmlCatalogue
+
+    game = GameData(root)
+    synth = kernel.import_kernel_module("ted_object_synth")
+    parser = kernel.import_kernel_module("xml_tolerant")
+    definitions = synth.load_definitions(game.read, lambda: game.list("DATA/XML/*.XML"))
+    factions = synth.load_factions(game.read)
+    root_node, _warnings = parser.parse_bytes(game.read("DATA/XML/GAMEOBJECTFILES.XML"))
+    names = {}
+    for entry in root_node.children:
+        if entry.tag.upper() != "FILE":
+            continue
+        path = "DATA/XML/" + entry.text.strip().replace("\\", "/")
+        file_root, _warnings = parser.parse_bytes(game.read(path))
+        for child in file_root.children:
+            name = next((value for key, value in child.attrib.items() if key.upper() == "NAME"), None)
+            if name:
+                names.setdefault(name.upper(), None)
+    return XmlCatalogue(definitions, factions, tuple(names))
+
+
 def load_slot_images(root, names):
     # Each job owns its archive cache; switching installs or indexing names can
     # never mutate the same GameData concurrently.
