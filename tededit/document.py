@@ -479,16 +479,20 @@ class MapDocument:
                 np.float32(np.float32(self.heights.max()) * scale))
 
     def load_height_map(self, red, hmin, hmax):
-        red = np.asarray(red)
-        if red.shape != (self.height, self.width):
-            raise kernel.WriteRefusal("image-size-mismatch",
-                f"Height map must match the {self.width}x{self.height} vertex grid. "
-                "Use Map > Resize Map first.")
+        """Load top-first pixels and return (changed, grid_resized)."""
+        try:
+            red = np.asarray(red)
+        except (TypeError, ValueError) as exc:
+            raise kernel.WriteRefusal("invalid-image", "Height map must be a rectangular integer array") from exc
+        if red.ndim != 2 or min(red.shape) < 2:
+            raise kernel.WriteRefusal("invalid-image", "Height map requires at least 2 rows and columns")
         if red.dtype.kind not in "ui" or np.any(red < 0) or np.any(red > 255):
-            raise kernel.WriteRefusal("heightmap-refused", "Red-channel values must be integers 0..255")
+            raise kernel.WriteRefusal("invalid-image", "Red-channel values must be integers 0..255")
+        old_size = self.width, self.height
         changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
-            "heightmap_load", hmin=hmin, hmax=hmax, red=red.astype(np.uint8).tobytes()), "Load height map")
-        return changed
+            "heightmap_load", hmin=hmin, hmax=hmax, red=red.astype(np.uint8).tobytes(),
+            red_width=red.shape[1], red_height=red.shape[0]), "Load height map")
+        return changed, old_size != (self.width, self.height)
 
     def recompute_height_map(self, hmin, hmax):
         changed, _ = self._apply_map_transform(kernel.MapTransformOperation(

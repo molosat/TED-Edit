@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QFileDialog
 
 from tededit import brushes, kernel
 from tededit.brushes import Brush
-from test_height_map import height_map, make_map, state
+from test_height_map import canvas_map, height_map, make_map, state
 from test_ui_editor import app, window
 
 
@@ -85,6 +85,26 @@ def test_load_red_channel_and_history(window, height_map, monkeypatch, tmp_path)
     assert (panel.minimum.value(), panel.maximum.value()) == (-25, 100)
 
 
+def test_load_resized_grid_status_and_undo(window, canvas_map, monkeypatch, tmp_path):
+    doc, raw = canvas_map()
+    window.show_document(doc)
+    rows = [[0, 255], [255, 0]]
+    path = png(tmp_path, rows)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
+    window.tools_dock.height_map.load_button.click()
+    assert (doc.width, doc.height) == (32, 32)
+    assert (window.model.width, window.model.height) == (32, 32)
+    assert window.model.objects == doc.objects and np.all(doc.passability == 2)
+    assert window.statusBar().currentMessage() == (
+        "Height map loaded; map resized to 32 x 32 vertices to fit the image; "
+        "passability reset to Steep")
+    window.undo_action.trigger()
+    assert doc.preview_bytes == raw and (doc.width, doc.height) == (63, 63)
+    assert (window.model.width, window.model.height) == (63, 63)
+    window.redo_action.trigger()
+    assert (window.model.width, window.model.height) == (32, 32)
+
+
 @pytest.mark.parametrize("refusal", ["alpha", "16-bit", "size", "decode"])
 def test_load_refusal_has_status_and_preserves_redo(window, height_map, monkeypatch, tmp_path, refusal):
     doc, _ = height_map
@@ -100,8 +120,8 @@ def test_load_refusal_has_status_and_preserves_redo(window, height_map, monkeypa
         assert path.read_bytes()[24] == 16
         message = "16-bit images are unsupported"
     elif refusal == "size":
-        path = png(tmp_path, [[0, 255], [255, 0]])
-        message = "Map > Resize Map first"
+        path = png(tmp_path, [[0, 255]])
+        message = "at least 2 rows and columns"
     else:
         path = tmp_path / "invalid.png"
         path.write_bytes(b"invalid PNG")

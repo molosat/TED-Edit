@@ -87,8 +87,13 @@ class HeightMapPanel(QGroupBox):
                     if qAlpha(pixel) != 255:
                         raise kernel.WriteRefusal("invalid-image", "Height maps must be opaque; the PNG contains non-opaque alpha")
                     red[y, x] = qRed(pixel)
-            changed = self.document.load_height_map(red, self.minimum.value(), self.maximum.value())
-            self.message.emit("Height map loaded" if changed else "Height map unchanged")
+            changed, resized = self.document.load_height_map(red, self.minimum.value(), self.maximum.value())
+            if resized:
+                self.message.emit(f"Height map loaded; map resized to {self.document.width} x "
+                                  f"{self.document.height} vertices to fit the image; "
+                                  "passability reset to Steep")
+            else:
+                self.message.emit("Height map loaded" if changed else "Height map unchanged")
             return changed
         except Exception as exc:
             self.message.emit(kernel.error_message(exc))

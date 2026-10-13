@@ -566,6 +566,8 @@ class MapTransformOperation:
     hmin: float = 0.
     hmax: float = 0.
     red: bytes = b""
+    red_width: int = 0
+    red_height: int = 0
 
     def __post_init__(self):
         # Intent must own its pixels even if a caller supplies a mutable buffer.
@@ -601,12 +603,12 @@ def stage_map_transform(before, operation):
         module = import_kernel_module("ted_heightmap")
         try:
             if operation.kind == "heightmap_load":
-                terrain = import_kernel_module("ted_terrain")
-                tree = import_kernel_module("ted_format").parse(before)
-                grid = terrain.read_height_grid(tree)
-                if len(operation.red) != grid.height * grid.width:
-                    raise module.HeightmapRefusal("image-size-mismatch", "red channel must match the vertex grid")
-                rows = np.frombuffer(operation.red, dtype=np.uint8).reshape(grid.height, grid.width)
+                width, height = operation.red_width, operation.red_height
+                if (not isinstance(width, int) or not isinstance(height, int)
+                        or width < 2 or height < 2 or len(operation.red) != width * height):
+                    raise module.HeightmapRefusal("invalid-image",
+                        "Red channel must match its image dimensions, with at least 2 rows and columns")
+                rows = np.frombuffer(operation.red, dtype=np.uint8).reshape(height, width)
                 staged = module.import_heights(before, rows, operation.hmin, operation.hmax)
             else:
                 staged = module.recompute_heights(before, operation.hmin, operation.hmax)

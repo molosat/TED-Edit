@@ -275,13 +275,16 @@ or recomputing heights.
 **Load...** reads a PNG's red channel: 0 maps to Min and 255 maps to Max, with
 intermediate values scaled linearly. Use 8-bit channels and fully opaque pixels;
 16-bit-per-channel images and any non-opaque alpha pixel are refused. Green and
-blue do not affect imported heights. The image's top row maps to the highest Y
-vertex row; its bottom row maps to Y = 0.
+blue do not affect imported heights. The image's bottom row maps to Y = 0.
+Its top row maps to the highest Y row covered by the image.
 
-The image size must match the map's vertex grid, not its patch count or cell
-count. Each axis has `31 × patches + 1` vertices. TED-Edit refuses a size mismatch;
-use **Tools > Resize Map...** first if you need a different grid. Petroglyph's
-editor resizes on import instead, a deliberate difference in TED-Edit.
+Images need at least 2 rows and 2 columns. A different image size resizes the
+map to the next `31 × patches + 1` vertex count on each axis, as in Petroglyph's
+editor. The grid stays anchored at the origin. Uncovered vertices keep their
+old height or the resize fill. Playable bounds stay unchanged. All passability
+becomes Steep. Objects keep their height above the old ground. Undo restores
+everything, including the old grid size. Images too large for the resize cap
+are refused. An image that matches the grid keeps the existing passability.
 
 **Recompute** rescales the existing terrain relief to the entered Min/Max range.
 A flat source stays flat at Min; a Max below Min also collapses it to Min.
