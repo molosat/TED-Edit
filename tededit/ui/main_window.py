@@ -19,7 +19,7 @@ from ..preview import export_preview, preview_path, render_preview
 from ..templates import TemplateProvider, IN_MAP_NOTICE
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
-from .background import Task, index_install, load_slot_images
+from .background import Task, index_install, load_slot_images, build_object_templates
 from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
 from .settings_dock import SettingsDock
 from .features_dock import FeaturesDock
@@ -1202,14 +1202,16 @@ class MainWindow(QMainWindow):
 
     def _update_progress(self):
         active = [key[0] for key in self._tasks if key[1] == self._game_generation
-                  and (key[0] == "names" or key[2] == self._map_generation)]
+                  and (key[0] in ("names", "templates") or key[2] == self._map_generation)]
         self.progress.setText("Indexing object names…" if "names" in active else
-                              "Loading terrain textures…" if "textures" in active else "")
+                              "Loading terrain textures…" if "textures" in active else
+                              "Building object templates…" if "templates" in active else "")
 
     def set_game_folder(self, root):
         self._game_generation += 1
         self._game_root = Path(root)
         self.game_data = None
+        self.template_provider.game = {}
         self._set_texture_catalog(None)
         self._refresh_track_textures()
         self.set_type_names({})
@@ -1231,12 +1233,24 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
                 return
             self.game_data, names = result
+            root = self.game_data.root
+            self._start_task(("templates", self._game_generation),
+                             lambda: build_object_templates(root, names))
             self._set_texture_catalog(texture_stems(self.game_data))
             self._refresh_track_textures()
             self.settings.setValue("gameFolder", str(self.game_data.root))
             self.set_type_names(names)
             self.statusBar().showMessage(f"Game data ready: {len(names)} object type names")
             self._request_textures()
+        elif key[0] == "templates":
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Object templates unavailable. {result}")
+                return
+            self.template_provider.game = result
+            self._refresh_templates()
+            land = len(result["land"].templates) if "land" in result else 0
+            space = len(result["space"].templates) if "space" in result else 0
+            self.statusBar().showMessage(f"Object templates ready: {land} land, {space} space")
         elif key == self._textures_requested and self.terrain_view is not None:
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Textures unavailable; using palette colours. {result}")

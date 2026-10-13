@@ -736,7 +736,8 @@ class MapDocument:
                 row = m.objects.resolve_objectid(tree, obj.objectid)
                 span = pre.object_list.body.children[row].src_span
                 record_bytes = templates.normalize_record(
-                    self.preview_bytes[span.offset:span.offset + span.length])
+                    templates.upgrade_legacy_record(
+                        self.preview_bytes[span.offset:span.offset + span.length]))
             relative = tuple(float(f(f(value) - c)) for value, c in zip(obj.position, centre))
             entries.append(ObjectClipboardEntry(obj, relative, tuple(obj.rotation),
                                                 index, template, record_bytes, self.kind))

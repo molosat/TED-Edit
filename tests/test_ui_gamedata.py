@@ -81,13 +81,14 @@ def test_startup_index_is_background_and_settings_folder_wins(app, settings, mon
         roots.append(root)
         return SimpleNamespace(root=root, list=lambda pattern: []), {0xABCD: "Stormtrooper"}
     monkeypatch.setattr(main_window, "index_install", index)
+    monkeypatch.setattr(main_window, "build_object_templates", lambda root, names: {})
     window = MainWindow()
     window.show_model(synthetic_model())
     assert "Indexing" in window.progress.text()
     wait_until(lambda: window.objects_dock.table.item(0, 1).text() == "Stormtrooper")
     assert roots == [selected] and threads[0] != app.thread()
     assert window.view.markers[0].toolTip().endswith("Stormtrooper")
-    assert not window.progress.text()
+    wait_until(lambda: not window.progress.text())
     another = tmp_path / "another"
     another.mkdir()
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(another))

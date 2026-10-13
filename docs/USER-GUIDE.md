@@ -406,10 +406,11 @@ an external index chosen through **Settings > Template index…**.
 - **Edit > Duplicate objects** (`Ctrl+D`) duplicates the selection.
 - **Edit > Delete objects** (`Delete`) removes the selection.
 
-These commands are undoable. When using a shipped map that hasn't been
-re-saved by Petroglyph's editor, duplication and placement from that map
-can be refused. Re-save it once in Petroglyph's editor, or use an index
-built from editor-saved maps.
+These commands are undoable. Legacy object records from shipped maps are
+upgraded automatically for duplication, copying and placement. Once game data
+is indexed, the placement list also offers every object type used in any
+shipped map of the same kind, marked **(game)**. The first background build
+takes about half a minute; later sessions reuse a validated cache.
 
 Space maps support selection, movement, heading rotation, Properties,
 placement, duplication and deletion. Their terrain brushes and lighting
@@ -689,8 +690,6 @@ The exporter refuses the game's own Data folder.
 
 - Space maps have no land terrain tools, lighting bake or feature authoring.
   Their settings panels allow only writable fields applicable to space.
-- Shipped maps that haven't been re-saved in Petroglyph's editor can refuse
-  duplication and placement from their existing objects.
 - Some inspection-only track properties can't be edited.
 - Automatically Generate AI Hint Zones is unavailable because Petroglyph's
   own editor crashed on every map tried with that command.

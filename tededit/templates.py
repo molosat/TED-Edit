@@ -2,8 +2,10 @@
 
 In-map duplication was verified on 2026-10-11 (the design notes): an
 editor-saved Ryloth with a duplicated prop and a placed build pad survived the
-Petroglyph editor round trip and loaded and played in game. Shipped (legacy)
-records stay refused by the kernel template validator.
+Petroglyph editor round trip and loaded and played in game. Legacy records are
+upgraded before normalization. Evidence on 2026-10-12: 7,122 records across eight
+editor pairs matched (documented exclusions); all 240,488 known shipped records
+validated, and mixed legacy/upgraded maps survived editor and game checks.
 """
 
 from dataclasses import dataclass
@@ -27,6 +29,7 @@ class TemplateProvider:
         self.document = document
         self.names = dict(names or {})
         self.index = index
+        self.game = {}
 
     def load_index(self, path):
         module = kernel.import_kernel_module("ted_templates")
@@ -37,9 +40,9 @@ class TemplateProvider:
         name = self.names.get(obj.type_crc)
         if name:
             return name.upper()
-        if self.index is not None:
+        for index in ([self.index] if self.index is not None else []) + list(self.game.values()):
             crc = kernel.import_kernel_module("crc").eaw_crc32
-            for key in self.index.templates:
+            for key in index.templates:
                 if crc(key) == obj.type_crc:
                     return key
         return f"0x{obj.type_crc:08X}"
@@ -55,10 +58,17 @@ class TemplateProvider:
                     seen.add(name)
         if self.index is not None:
             choices.extend(TemplateChoice(name, "index") for name in self.index.templates)
+            seen.update(self.index.templates)
+        kind = getattr(self.document, "kind", None)
+        if self.document is not None and kind is None and getattr(self.document, "tree", None) is not None:
+            kind = kernel.document_kind(self.document.tree)
+        if self.document is not None and kind in self.game:
+            choices.extend(TemplateChoice(name, "game") for name in self.game[kind].templates
+                           if name not in seen)
         return sorted(choices, key=lambda choice: (choice.name, choice.source))
 
     def enabled(self, choice):
-        return choice.source == "index" or IN_MAP_DUPLICATE_VERIFIED
+        return choice.source in ("index", "game") or IN_MAP_DUPLICATE_VERIFIED
 
     def from_map(self, objectid):
         if not IN_MAP_DUPLICATE_VERIFIED:
@@ -73,7 +83,8 @@ class TemplateProvider:
         name = self.type_name(obj)
         span = pre.object_list.body.children[row].src_span
         normalized = templates.normalize_record(
-            doc._object_preview_bytes[span.offset:span.offset + span.length])
+            templates.upgrade_legacy_record(
+                doc._object_preview_bytes[span.offset:span.offset + span.length]))
         parsed, record = templates.parse_record(normalized)
         # This is an in-map source, NOT a claim of editor-mint provenance.
         # The separate TED-Edit flag above gates this adapter. Retain every
@@ -86,6 +97,14 @@ class TemplateProvider:
     def resolve(self, choice):
         if choice.source == "map":
             return self.from_map(choice.objectid)
+        if choice.source == "game" and self.document is not None:
+            kind = getattr(self.document, "kind", None)
+            if kind is None and getattr(self.document, "tree", None) is not None:
+                kind = kernel.document_kind(self.document.tree)
+            index = self.game.get(kind)
+            if index is not None:
+                module = kernel.import_kernel_module("ted_templates")
+                return index, module.get_template(index, choice.name)
         if choice.source != "index" or self.index is None:
             raise kernel.WriteRefusal("no-template", "Template source is unavailable")
         module = kernel.import_kernel_module("ted_templates")

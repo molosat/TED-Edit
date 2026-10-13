@@ -30,6 +30,12 @@ def index_install(root):
     return data, type_names(data)
 
 
+def build_object_templates(root, names):
+    # Each job owns its GameData and archive cache.
+    from ..game_templates import load_or_build
+    return load_or_build(GameData(root), names)
+
+
 def load_slot_images(root, names):
     # Each job owns its archive cache; switching installs or indexing names can
     # never mutate the same GameData concurrently.
