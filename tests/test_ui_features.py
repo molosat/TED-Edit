@@ -172,7 +172,7 @@ def test_current_enabled_commands(window, feature_map):
                                         "Apply properties", "Apply point width", "Apply track width",
                                         "Apply river passability")} | {
         ("zones", label) for label in ("Add zone", "Delete zone", "Add hint", "Apply hint value",
-                                       "Apply parameters", "Remove hint", "Replace token", "Reset connections", "Auto connect")}
+                                       "Apply parameters", "Remove hint", "Replace token", "Reset connections", "Auto connect", "Generate zones")}
 
 
 def test_decal_click_drag_delete_and_history(window, app, feature_map):
@@ -552,3 +552,60 @@ def test_auto_connect_kernel_refusal_shows_status(window, zone_geometry_map, fau
     assert (doc._object_snapshot(), doc.history.labels, doc.can_redo) == before
     assert doc.preview_bytes == raw and not doc.dirty
     assert not doc.can_undo
+
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_generate_button_zero_zones_and_warning(window, feature_map, monkeypatch, preserve):
+    from PySide6.QtWidgets import QMessageBox
+    doc, raw = feature_map
+    window.show_document(doc)
+    dock = window.features_dock
+    checkbox = dock.controls["zones"]["preserve"]
+    assert checkbox.isChecked()
+    dock.configure(replace(doc.to_model(), zones=()), editable_land=True)
+    button = dock.commands["zones"]["Generate zones"]
+    assert button.isEnabled() and checkbox.isEnabled() and not button.isCheckable()
+    checkbox.setChecked(preserve)
+    calls, warnings = [], []
+    edit = kernel.import_kernel_module("ted_edit")
+    def apply(before, ops, kind):
+        calls.append(ops)
+        return before, [edit.OpResult("GenerateZones", "applied", guards=("divide-by-zero", "invalid-neighbour"))]
+    monkeypatch.setattr(edit, "apply_edits", apply)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    button.click()
+    assert calls == [[edit.GenerateZones(preserve=preserve, strict=False)]]
+    assert f"{len(doc.zones)} zones" in window.statusBar().currentMessage()
+    assert len(warnings) == 1
+    assert all(text in warnings[0] for text in ("Petroglyph", "would crash", "divide-by-zero", "invalid-neighbour", "safe fallbacks"))
+    assert doc.preview_bytes == raw and not doc.can_undo
+    monkeypatch.setattr(edit, "ZONE_GENERATE_WRITES_VERIFIED", False)
+    dock.configure(doc.to_model(), editable_land=True)
+    assert not button.isEnabled() and not checkbox.isEnabled()
+    assert "ZONE_GENERATE_WRITES_VERIFIED" in button.toolTip()
+    monkeypatch.setattr(edit, "ZONE_GENERATE_WRITES_VERIFIED", True)
+    dock.configure(replace(doc.to_model(), kind="space"), editable_land=True)
+    assert not button.isEnabled()
+    dock.editable_land = False
+    dock._gates("zones")
+    assert not button.isEnabled()
+
+
+@pytest.mark.parametrize("refusal", ["generate", "write"])
+def test_generate_refusal_shows_status(window, feature_map, monkeypatch, refusal):
+    doc, raw = feature_map
+    window.show_document(doc)
+    doc.set_zone_parameters(0, name="Renamed")
+    assert doc.undo()
+    snapshot = doc._object_snapshot(), doc.history.labels, doc.can_redo
+    def apply(*args, **kwargs):
+        if refusal == "generate":
+            cls = kernel.import_kernel_module("ted_zone_generate").ZoneGenerateRefusal
+            raise cls("invalid-neighbour", "invalid neighbour fixture")
+        raise kernel.WriteRefusal("generate-refused", "write fixture refused")
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "apply_edits", apply)
+    window.features_dock.commands["zones"]["Generate zones"].click()
+    assert "Feature edit refused" in window.statusBar().currentMessage()
+    assert ("invalid neighbour fixture" if refusal == "generate" else "write fixture refused") in window.statusBar().currentMessage()
+    assert (doc._object_snapshot(), doc.history.labels, doc.can_redo) == snapshot
+    assert doc.preview_bytes == raw and not doc.dirty

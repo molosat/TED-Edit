@@ -170,6 +170,7 @@ FLAGS = {
     "set_zone_centre": "ZONE_CENTRE_WRITES_VERIFIED",
     "reset_zone_connections": "ZONE_RESET_WRITES_VERIFIED",
     "auto_connect_zones": "ZONE_AUTO_CONNECT_WRITES_VERIFIED",
+    "generate_zones": "ZONE_GENERATE_WRITES_VERIFIED",
 }
 
 
@@ -669,3 +670,56 @@ def test_zone_geometry_actual_header_kind(monkeypatch, name, args, flag):
     with pytest.raises(kernel.WriteRefusal, match="space-map kernel evidence"):
         getattr(doc, name)(*args)
     assert not doc.can_undo and not doc.dirty
+
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_generate_planning(feature_map, monkeypatch, preserve):
+    doc, raw = feature_map
+    edit = kernel.import_kernel_module("ted_edit")
+    calls = []
+    def apply(before, ops, kind):
+        calls.append((ops, kind))
+        return before, [edit.OpResult("GenerateZones", "applied", guards=("divide-by-zero",))]
+    monkeypatch.setattr(edit, "apply_edits", apply)
+    results = []
+    assert features.stage(raw, [features.FeatureOperation("zones", "generate", values=(preserve,))], results=results) == raw
+    assert calls == [([edit.GenerateZones(preserve=preserve, strict=False)], "land")]
+    assert results[0].guards == ("divide-by-zero",)
+    assert doc.generate_zones(preserve)[0].guards == ("divide-by-zero",)
+    assert not doc.dirty and not doc.can_undo
+
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_generate_roundtrip(auto_connect_map, preserve):
+    doc, raw = auto_connect_map
+    original = doc.zones
+    results = doc.generate_zones(preserve)
+    assert results[0].field_name == "GenerateZones"
+    changed = doc.zones
+    assert changed and doc.dirty and doc.can_undo
+    if preserve:
+        assert {z.zone_id for z in original} <= {z.zone_id for z in changed}
+    else:
+        assert not {z.zone_id for z in original} & {z.zone_id for z in changed}
+    assert doc.save().written and MapDocument(doc.path).zones == changed
+    assert doc.undo() and doc.zones == original and doc.preview_bytes == raw
+    assert doc.redo() and doc.zones == changed
+
+
+@pytest.mark.parametrize("missing", ["GenerateZones", "ZONE_GENERATE_WRITES_VERIFIED"])
+def test_generate_missing_capability(feature_map, monkeypatch, missing):
+    doc, raw = feature_map
+    monkeypatch.delattr(kernel.import_kernel_module("ted_edit"), missing)
+    gate = features.capability("zones", "land", "generate")
+    assert not gate.enabled and missing in gate.reason
+    with pytest.raises(kernel.WriteRefusal, match=missing):
+        doc.generate_zones()
+    assert doc.preview_bytes == raw and not doc.can_undo
+
+
+def test_generate_legacy_preflight(legacy_feature_map, monkeypatch):
+    doc, raw = legacy_feature_map
+    monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
+    with pytest.raises(kernel.WriteRefusal, match="HINT_ZONE_LEGACY_IDS_VERIFIED"):
+        doc.generate_zones(False)
+    assert doc.preview_bytes == raw and not doc.dirty

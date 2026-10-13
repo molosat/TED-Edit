@@ -884,6 +884,17 @@ class MainWindow(QMainWindow):
                 return doc.reset_zone_connections()
             if command == "auto_connect":
                 return doc.auto_connect_zones()
+            if command == "generate":
+                if not doc.editable or doc.kind != "land":
+                    raise kernel.WriteRefusal("read-only-map", "Zone generation requires editable land")
+                results = doc.generate_zones(preserve=c["preserve"].isChecked())
+                self.statusBar().showMessage(f"Generate zones: {len(doc.zones or ())} zones")
+                guards = tuple(dict.fromkeys(guard for result in results for guard in result.guards))
+                if guards:
+                    QMessageBox.warning(self, "AI zone generation safe fallbacks",
+                        "Petroglyph's editor would crash on this map. "
+                        f"Crash guards: {', '.join(guards)}. TED-Edit applied safe fallbacks.")
+                return results
             hint = dock.hints.currentRow()
             if command == "set":
                 return doc.set_zone_parameters(index, name=c["name"].text())

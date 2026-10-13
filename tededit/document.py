@@ -497,11 +497,11 @@ class MapDocument:
         from .features import capability
         return capability(family, self.kind, command)
 
-    def _apply_feature(self, family, command, index=None, point=None, values=()):
+    def _apply_feature(self, family, command, index=None, point=None, values=(), *, results=None):
         from .features import FeatureOperation
         # Complete staging and display reads before touching history or redo.
         operation = FeatureOperation(family, command, index, point, values)
-        staged = kernel.stage_operations(self.preview_bytes, [operation])
+        staged = kernel.stage_operations(self.preview_bytes, [operation], feature_results=results)
         from .features import read
         decoded, errors = read(kernel.import_kernel_module("ted_format").parse(staged))
         if family in errors:
@@ -619,6 +619,14 @@ class MapDocument:
 
     def reset_zone_connections(self):
         return self._apply_feature("zones", "reset_connections")
+
+    def generate_zones(self, preserve=True):
+        """Generate whole-map zones and return kernel results, including crash guards."""
+        if not self.editable or self.kind != "land":
+            raise kernel.WriteRefusal("read-only-map", "Zone generation requires editable land")
+        results = []
+        self._apply_feature("zones", "generate", values=(preserve,), results=results)
+        return tuple(results)
 
     def auto_connect_zones(self):
         return self._apply_feature("zones", "auto_connect")

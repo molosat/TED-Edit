@@ -692,8 +692,15 @@ The exporter refuses the game's own Data folder.
   Their settings panels allow only writable fields applicable to space.
 - Track display flags and spacing are shown read-only; Petroglyph's editor
   has no control for them either.
-- Automatically Generate AI Hint Zones is unavailable because Petroglyph's
-  own editor crashed on every map tried with that command.
+- **Generate zones** runs Automatically Generate AI Hint Zones on the whole land map,
+  including maps with no zones. **Preserve existing zones** is checked by default: it
+  keeps loaded zones and generates zones only for uncovered playable cells. Uncheck
+  it to replace every zone. Connections are rebuilt either way. The status bar shows
+  the resulting zone count; a warning names any crash guards and explains that
+  Petroglyph's editor would crash and TED-Edit applied safe fallbacks. With Preserve on,
+  output matches Petroglyph's editor byte for byte on Polus, Shola and Hoth. With it
+  off, Polus matches in every field except zone IDs (the editor uses memory addresses;
+  TED-Edit numbers them) and the connection order those IDs determine.
 - The 2D view previews decals with their atlas slot and tracks with their
   texture on the editor's ribbon mesh, using the editor's texture stretch and
   opacity rules. Texture scrolling isn't animated, blending against terrain

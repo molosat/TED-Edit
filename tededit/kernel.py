@@ -713,7 +713,7 @@ class PlaneOperation:
     values: bytes
 
 
-def stage_operations(before, operations):
+def stage_operations(before, operations, *, feature_results=None):
     """Replay field, environment, object, feature, plane and map intents in commit order.
 
     Separate edits allow repeated fields and shared concomitants (e.g. wind)
@@ -729,7 +729,7 @@ def stage_operations(before, operations):
         elif isinstance(op, MapTransformOperation):
             before, _ = stage_map_transform(before, op)
         elif isinstance(op, FeatureOperation):
-            before = stage(before, [op])
+            before = stage(before, [op], results=feature_results)
         elif isinstance(op, PlaneOperation):
             opened = open_document("preview.ted", before)
             plane = {"heights": opened.heights, "layers": opened.model.layers,

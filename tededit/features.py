@@ -40,6 +40,7 @@ GATES = {
         "set_centre": ("SetZoneCentre", "ZONE_CENTRE_WRITES_VERIFIED"),
         "reset_connections": ("ResetZoneConnections", "ZONE_RESET_WRITES_VERIFIED"),
         "auto_connect": ("AutoConnectZones", "ZONE_AUTO_CONNECT_WRITES_VERIFIED"),
+        "generate": ("GenerateZones", "ZONE_GENERATE_WRITES_VERIFIED"),
         "set": ("SetZoneName", "HINT_ZONE_NAME_WRITES_VERIFIED"),
         "add_hint": ("AddHint", "HINT_ZONE_WRITES_VERIFIED"),
         "set_hint_value": ("SetHintValue", "HINT_ZONE_WRITES_VERIFIED"),
@@ -91,7 +92,7 @@ class FeatureOperation:
 COMMANDS = {family: set(commands) for family, commands in GATES.items()}
 
 
-def stage(before, operations):
+def stage(before, operations, *, results=None):
     """Resolve identities on each preview and use the kernel's full edit gates."""
     edit = kernel.import_kernel_module("ted_edit")
     for op in operations:
@@ -156,7 +157,7 @@ def stage(before, operations):
             if "zones" in errors:
                 raise kernel.WriteRefusal("zone-resolution", errors["zones"])
             legacy = not getattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
-            if op.command in ("add", "reset_connections", "auto_connect"):
+            if op.command in ("add", "reset_connections", "auto_connect", "generate"):
                 # Whole-map commands resolve no individual zone record.
                 if legacy and any(z.id_width != 8 for z in decoded["zones"] or ()):
                     raise kernel.WriteRefusal("feature-write-unverified",
@@ -165,6 +166,8 @@ def stage(before, operations):
                     # Pass 29 defaults come from the count; centre is caller-supplied.
                     name, centre = op.values
                     planned = [edit.AddZone(tuple(centre), name=name or None)]
+                elif op.command == "generate":
+                    planned = [edit.GenerateZones(preserve=bool(op.values[0]), strict=False)]
                 elif op.command == "auto_connect":
                     planned = [edit.AutoConnectZones()]
                 else:
@@ -174,7 +177,7 @@ def stage(before, operations):
                 if zone.id_width != 8 and legacy:
                     raise kernel.WriteRefusal("feature-write-unverified",
                         "HINT_ZONE_LEGACY_IDS_VERIFIED is False (or unavailable in the kernel): this zone has a legacy 4-byte id")
-            if op.command in ("add", "reset_connections", "auto_connect"):
+            if op.command in ("add", "reset_connections", "auto_connect", "generate"):
                 pass
             elif op.command == "delete":
                 planned = [edit.DeleteZone(zone.zone_id)]
@@ -204,7 +207,9 @@ def stage(before, operations):
                     planned = [edit.SetHintToken(zone.zone_id, token, op.values[0])]
                 else:
                     planned = [edit.SetHintValue(zone.zone_id, token, op.values[0])]
-        before, _ = edit.apply_edits(before, planned, kind=kind)
+        before, op_results = edit.apply_edits(before, planned, kind=kind)
+        if results is not None:
+            results.extend(op_results)
     return before
 
 

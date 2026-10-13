@@ -3,7 +3,7 @@
 import math
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget, QFormLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWidget, QFormLayout,
     QGroupBox, QLabel, QLineEdit, QPushButton, QScrollArea, QSpinBox, QTabWidget,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -17,7 +17,7 @@ class FeaturesDock(QDockWidget):
     zone_mode_changed = Signal(str)
 
     ZONE_MODES = ("paint_cells", "erase_cells", "connect", "set_centre")
-    ZONE_SETTINGS = ("brush", "cell_radius", "connection_type")
+    ZONE_SETTINGS = ("brush", "cell_radius", "connection_type", "preserve")
 
     BUTTONS = {
         "decals": {"Place decal": "add", "Move": "move", "Rotate": "rotate", "Scale": "scale",
@@ -31,7 +31,7 @@ class FeaturesDock(QDockWidget):
                   "Remove hint": "remove_hint", "Replace token": "replace_hint", "Delete zone": "delete",
                   "Apply hint value": "set_hint_value", "Paint cells": "paint_cells",
                   "Erase cells": "erase_cells", "Connect": "connect", "Set centre": "set_centre",
-                  "Reset connections": "reset_connections", "Auto connect": "auto_connect"},
+                  "Reset connections": "reset_connections", "Auto connect": "auto_connect", "Generate zones": "generate"},
     }
 
     def __init__(self, parent=None):
@@ -102,6 +102,9 @@ class FeaturesDock(QDockWidget):
                 self.point_selector.currentIndexChanged.connect(self._point_changed)
                 self.point_selector.activated.connect(self._point_changed)
             else:
+                preserve = QCheckBox("Preserve existing zones")
+                preserve.setChecked(True)
+                self._control(form, family, "preserve", "", preserve)
                 brush = QComboBox()
                 brush.addItems(["Circle", "Square"])
                 self._control(form, family, "brush", "Brush", brush)
@@ -219,6 +222,8 @@ class FeaturesDock(QDockWidget):
                 selected = command == "new_track" or self.track_placement
                 if command == "finish_track":
                     selected = selected and self.track_point_count >= 3
+            if family == "zones" and command == "generate":
+                selected = self.editable_land and kind == "land"
             if family == "zones" and command in ("reset_connections", "auto_connect"):
                 selected = bool(records)
             if family == "tracks" and command in ("move_point", "delete_point", "set_point", "set_width"):
@@ -238,6 +243,8 @@ class FeaturesDock(QDockWidget):
                 command = "move" if key == "position" else "add"
             elif family == "tracks":
                 command = {"texture": "set_texture", "point_position": "move_point", "point_width": "set_point", "track_width": "set_width"}.get(key, "set")
+            elif family == "zones" and key == "preserve":
+                command = "generate"
             elif key == "token":
                 command = "add_hint"
             elif key == "value":
@@ -255,7 +262,9 @@ class FeaturesDock(QDockWidget):
             readonly = ((family == "tracks" and key in ("counts",)) or
                         (family == "zones" and key in ("centre", "identity", "connections", "counts")))
             enabled = available and gate.enabled and not readonly and (index >= 0 or family == "decals")
-            if family == "tracks" and key in ("point_position", "point_width"):
+            if family == "zones" and key == "preserve":
+                enabled = available and self.editable_land and kind == "land" and gate.enabled
+            elif family == "tracks" and key in ("point_position", "point_width"):
                 enabled = available and index >= 0 and capability(family, kind, "add_point").enabled
             elif family == "tracks" and key == "track_width":
                 enabled = enabled and self.point_selector.currentIndex() >= 0
