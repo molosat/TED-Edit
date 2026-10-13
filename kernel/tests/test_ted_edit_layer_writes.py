@@ -230,11 +230,8 @@ def test_eseries_layer_rows_write_round_trip():
 
 
 def test_layer_color_write_couples_derived_bump():
-    # Promoting layer_color replicates the editor's Color Texture picker: the
-    # picker is the ONLY way to change a layer's color, and it always derives
-    # the bump = color + "_b" into mini 0x13 (e-series e3: color
-    # w_512temperategrnd00 -> bump w_512temperategrnd00_b). So a faithful,
-    # editor-valid write couples the bump via a value-transforming concomitant.
+    # No catalog retains the pre-catalog +_b approximation from the e-series
+    # pick. The 2026-10-12 decompile limits actual editor bump writes to matches.
     before = _layer_map(_all_minis_layer(), _all_minis_layer())
     after, results = apply_edits(
         before,

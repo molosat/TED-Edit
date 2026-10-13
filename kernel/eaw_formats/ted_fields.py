@@ -1062,13 +1062,11 @@ REGISTRY["terrain.layer_normal"] = _field(
      "grammar:| terrain.layer_normal | 14080 |"),
 )
 
-# layer_color is read-write since the 2026-08-31 coupled-write machinery: the
-# Color Texture picker is the ONLY editor path that changes a layer's color,
-# and it ALWAYS derives the bump = "<color>_b" into mini 0x13 (e-series e3:
-# color w_512temperategrnd00 -> bump ...00_b). A CLI write must replicate that
-# to stay editor-valid, so 0x0C carries a value-transforming concomitant that
-# writes 0x13 = color + "_b" in the same edit (the design notes
-# §4/§6; the append-suffix transform lives in ted_edit._apply_value_transform).
+# 2026-10-12 editor analysis, EAW Terrain Editor.exe: FUN_140054ae0
+# selects the first bump candidate in alphabetical listing order;
+# FUN_1400aad40 writes property 11 only on a match (property 10 is color).
+# The 269-map census confirms _b (181), _bc (22), _bump (8), with _b
+# winning when both _b and _bc exist. No match preserves mini 0x13.
 _LAYER_COLOR_FX = _fx("editor-control-cycle", "writemap-e3")
 REGISTRY["terrain.layer_color"] = _field(
     "terrain.layer_color",
@@ -1077,13 +1075,17 @@ REGISTRY["terrain.layer_color"] = _field(
     12, asciiz_latin1_or_unset, "asciiz_latin1_or_unset",
     {**_ASCII_OR_UNSET, "encoding": "latin-1"}, (1, 255), (),
     "land maps: median approximately 33 terrain textures per map; Color "
-    "Texture pick captured 0x0C=color AND 0x13=color+'_b' (writemap e2->e3); "
-    "picker-stored names omit the .tga extension",
+    "Texture picker lowercases extensionless stems; catalog selects _b, _bc, "
+    "then _bump, otherwise preserves bump (2026-10-12 editor analysis, "
+    "FUN_140054ae0/FUN_1400aad40; 269-map census: 181/22/8). "
+    "Without catalog, color plus _b is the pre-catalog approximation",
     (_LAYER_COLOR_FX,), "land", "read-write",
     ({"path": _LAYER_WRAPPED, "mini_id": 19, "encoding": "decoded",
-      "value_transform": ("append_suffix", "_b"),
-      "note": "Color Texture picker derives bump 0x13 = color + '_b' "
-              "(e-series e3); a color write couples this bump in the same edit"},),
+      "value_transform": ("bump_companion", ("_b", "_bc", "_bump")),
+      "note": "Catalog: first lowercase stem companion in _b/_bc/_bump order; "
+              "no match or unset color preserves 0x13. No catalog: legacy +_b. "
+              "2026-10-12 editor analysis FUN_140054ae0/FUN_1400aad40; "
+              "269-map census: _b 181, _bc 22, _bump 8; _b wins ties"},),
     "cited",
     ("chunks:| 12 | layer chunk (under layer-list `0x02`) | color/diffuse terrain texture |",
      "grammar:| terrain.layer_color | 14080 |"),

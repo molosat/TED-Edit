@@ -13,7 +13,7 @@ import math
 import os
 import struct
 import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -306,6 +306,7 @@ class SetField:
     field_name: str
     target: object
     value: object
+    texture_catalog: frozenset[str] | None = field(default=None, kw_only=True, repr=False)
 
 
 @dataclass(frozen=True)
@@ -574,23 +575,34 @@ def _encoded_payload(row, value) -> bytes:
     return payload
 
 
-def _apply_value_transform(spec, value):
-    """Map a primary op value to its concomitant value.
+# Distinct from None, which is a valid unset companion value.
+_SKIP_COMPANION = object()
 
-    ``spec`` is a small serializable declaration; ``None`` means the
-    concomitant mirrors the same value (the camera.distance byte-duplicate
-    case). Supported: ``("append_suffix", "<suffix>")`` — the editor's Color
-    Texture picker derives the bump texture as ``<color>_b``.
+
+def _apply_value_transform(spec, value, texture_catalog=None):
+    """Transform a companion value, or return _SKIP_COMPANION to preserve it.
+
+    Without a catalog, bump_companion uses the pre-catalog approximation:
+    append _b and refuse an unset primary. With a catalog, choose the first
+    declared suffix present for the lowercase stem; no match preserves the bump.
+    None as a declaration mirrors the primary value.
     """
     if spec is None:
         return value
-    if isinstance(spec, (tuple, list)) and spec and spec[0] == "append_suffix":
-        # No evidence says what the companion holds when its primary is unset,
-        # so an unset primary is refused rather than deriving a name from None.
-        if value is None:
-            raise ConstraintViolation(
-                "cannot derive a suffixed companion from an unset value")
-        return str(value) + spec[1]
+    if isinstance(spec, (tuple, list)) and spec:
+        if spec[0] == "bump_companion":
+            if texture_catalog is not None:
+                if value is None:
+                    return _SKIP_COMPANION
+                stem = str(value).lower()
+                return next((stem + suffix for suffix in spec[1]
+                             if stem + suffix in texture_catalog), _SKIP_COMPANION)
+            spec = ("append_suffix", spec[1][0])
+        if spec[0] == "append_suffix":
+            if value is None:
+                raise ConstraintViolation(
+                    "cannot derive a suffixed companion from an unset value")
+            return str(value) + spec[1]
     raise FieldReadOnly(f"unknown concomitant value_transform: {spec!r}")
 
 
@@ -796,7 +808,9 @@ def _concomitant_writes(view, row, op, primary):
             raise FieldReadOnly(
                 f"cannot set {row.name!r}: malformed concomitant declaration") from exc
         conc_value = _apply_value_transform(
-            declaration.get("value_transform"), op.value)
+            declaration.get("value_transform"), op.value, op.texture_catalog)
+        if conc_value is _SKIP_COMPANION:
+            continue
 
         placement = replace(primary.placement, path=path)
         if view._placement_is_degraded(placement):
@@ -1283,6 +1297,31 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
                     raise PostconditionFailed(
                         f"read-back payload differs for "
                         f"{write.resolved.occurrence['path']!r}")
+
+        owned_paths = {write.resolved.occurrence["path"]
+                       for planned in remaining_ops for write in planned.writes}
+        before_view = MapView(before_ted, kind="land")
+        for planned in remaining_ops:
+            op = planned.op
+            if not isinstance(op, SetField):
+                continue
+            for declaration in ted_fields.REGISTRY[op.field_name].concomitants:
+                transform = declaration.get("value_transform")
+                if (not transform or transform[0] != "bump_companion"
+                        or _apply_value_transform(transform, op.value,
+                                                  op.texture_catalog)
+                        is not _SKIP_COMPANION):
+                    continue
+                placement = replace(planned.resolved.placement,
+                                    path=tuple(declaration["path"]))
+                for occurrence in before_view._placement_occurrences(
+                        placement, declaration["mini_id"], op.target):
+                    # A separate explicit bump write owns its own postcondition.
+                    if occurrence["path"] in owned_paths:
+                        continue
+                    node, _, _ = _locate_occurrence(after_ted, occurrence["path"])
+                    if not isinstance(node, MiniNode) or node.payload != occurrence["payload"]:
+                        raise PostconditionFailed("skipped bump companion changed")
 
         delete_groups = {}
         for planned in remaining_ops:
