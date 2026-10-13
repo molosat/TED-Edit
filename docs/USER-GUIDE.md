@@ -705,19 +705,25 @@ The exporter refuses the game's own Data folder.
   texture on the editor's ribbon mesh, using the editor's texture stretch and
   opacity rules. Texture scrolling isn't animated, blending against terrain
   uses plain alpha, and the 3D view also drapes decals and tracks on the terrain.
-- Cinematic fog keys are previewed as linear distance fog when looking through
-  the cinematic camera. Fog colour comes from mini `0x01` (inferred, not decompiled).
+- Cinematic fog uses clip-space distance when looking through the cinematic
+  camera. Colour comes from mini `0x01` (decompiled). Spline and Linear keys
+  use eased lerps; Cut and Rotate hold. A single fog key activates at its frame.
+  Before several fog keys, TED-Edit clamps to the first values; the engine can
+  extrapolate or divide by zero.
   With game data configured, **Preview actor animations** (on by default) attaches
   linked keys to `MuzzleA_00` or `MuzzleA_01` during the latest applicable Events
   dock Animation clip, then adds the key offset without rotating it. The dock
   shows the bone and file or a missing-data note. Missing bones use the object
   position with the unrotated offset; unavailable assets use ordinary heading
-  resolution. The preview stops attachment at clip end, ignores blending and
+  resolution. Attachment holds at `max(0, frame_count - 2)` after the clip finishes.
+  Preview starts with no previous animation, so no crossfade applies. It
   uses uniform model scale.
   A missing linked object uses the stored camera-key position without erasing the link.
-- Camera positions without a target can be shown in 2D but can't override
-  the 3D view. Scalar cinematic previews beyond Linear and Cut are editor
-  preview conventions, not a guarantee of matching game playback.
+- Empty Camera or Target tracks use the world origin. A camera-only cinematic
+  can override the 3D view. FOV defaults to 55 degrees and roll to 0 before the
+  first key. All scalar transitions except Cut use eased linear interpolation.
+  Roll Cut preserves an engine quirk: the held degrees equal the stored value
+  times `180 / pi`.
 - Unrecognized cinematic tracks and recording entries are preserved for
   saving, but aren't editable.
 - Events preview destinations only. Kill doesn't play in game, game replay

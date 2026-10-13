@@ -6,7 +6,6 @@ Missing links retain the stored world position for a usable editor preview.
 """
 
 from dataclasses import dataclass
-from copy import deepcopy
 import math
 
 from .cinematic import codec, rotate_z
@@ -124,28 +123,60 @@ def evaluate_position(source, slot, frame, resolver=None, *, orbit_center=None):
     return _mix(values[i], values[i+1], t)
 
 
-def evaluate_scalar(source, slot, frame, default=0.):
-    """Pass25 does not specify scalar handlers: share ease/linear/cut/Hermite.
+def evaluate_scalar(source, slot, frame, default=None):
+    """FUN_14034df90/FUN_14034ef80: eased linear scalars, or Cut holds.
 
-    Rotate has no scalar geometry and is treated as linear. Native scalar pages
-    offer Linear and Cut only (pass20 §7).
+    FOV defaults to 55 degrees and roll to zero before activation. Spline and
+    Rotate also lerp. Engine quirk: roll Cut skips degree-to-radian conversion,
+    so the held value in degrees is degrees(a.value), not a.value.
     """
+    if default is None:
+        default = 55. if slot == 2 else 0.
     keys = track_keys(source, slot, codec().ScalarKey)
-    if not keys:
+    if not keys or frame < keys[0].frame:
         return default
-    if frame <= keys[0].frame:
-        return keys[0].value
     if frame >= keys[-1].frame:
         return keys[-1].value
     i = next(i for i in range(len(keys)-1) if keys[i].frame <= frame < keys[i+1].frame)
     a, b = keys[i:i+2]
-    t = ease((frame-a.frame)/(b.frame-a.frame), a.ease_out, b.ease_in)
     if a.transition == 2:
-        return a.value
-    if a.transition == 0:
-        values = [(key.value,) for key in keys]
-        return _hermite(values[i], values[i+1], _tangent(values, keys, i), _tangent(values, keys, i+1), t)[0]
+        return math.degrees(a.value) if slot == 3 else a.value
+    t = ease((frame-a.frame)/(b.frame-a.frame), a.ease_out, b.ease_in)
     return a.value+(b.value-a.value)*t
+
+
+@dataclass(frozen=True)
+class FogSample:
+    near: float
+    far: float
+    colour: tuple
+
+
+def evaluate_fog(source, frame):
+    """FUN_14034f830: eased fog lerps; Cut and Rotate hold the outgoing key.
+
+    Colour is position (mini 0x01). A single key activates at its frame.
+    Before several keys, TED-Edit clamps to the first values; the engine
+    extrapolates unclamped there and can divide by zero.
+    """
+    keys = track_keys(source, 8)
+    if not keys or (len(keys) == 1 and frame < keys[0].frame):
+        return None
+
+    def sample(key):
+        return FogSample(key.vector3[0], key.vector3[1], tuple(key.position))
+
+    if frame < keys[0].frame:
+        return sample(keys[0])
+    if frame >= keys[-1].frame:
+        return sample(keys[-1])
+    i = next(i for i in range(len(keys)-1) if keys[i].frame <= frame < keys[i+1].frame)
+    a, b = keys[i:i+2]
+    if a.transition in (2, 3):
+        return sample(a)
+    t = ease((frame-a.frame)/(b.frame-a.frame), a.ease_out, b.ease_in)
+    near, far = _mix(a.vector3[:2], b.vector3[:2], t)
+    return FogSample(near, far, _mix(a.position, b.position, t))
 
 
 def camera_basis(camera, target, roll=0.):
@@ -167,15 +198,15 @@ class CinematicSample:
     target: tuple | None
     fov: float
     roll: float
-    fog: object = None
+    fog: FogSample | None = None
 
 
 def evaluate(source, frame, resolver=None, *, shake=True):
-    camera = evaluate_position(source, 0, frame, resolver)
-    target = evaluate_position(source, 1, frame, resolver)
+    """Sample tracks; empty camera/target positions use the world origin."""
+    camera = evaluate_position(source, 0, frame, resolver) or (0., 0., 0.)
+    target = evaluate_position(source, 1, frame, resolver) or (0., 0., 0.)
     fov, roll = evaluate_scalar(source, 2, frame, 55.), evaluate_scalar(source, 3, frame)
-    fog_keys = track_keys(source, 8)
-    fog = next((key for key in reversed(fog_keys) if key.frame <= frame), fog_keys[0] if fog_keys else None)
+    fog = evaluate_fog(source, frame)
     if camera is not None and target is not None and shake:
         offset = import_kernel_module("tec_shake").shake_offset(track_keys(source, 6), frame)
         forward, right, up = camera_basis(camera, target, roll)
@@ -184,4 +215,4 @@ def evaluate(source, frame, resolver=None, *, shake=True):
         if any(delta):
             target = tuple(c+1000*f+d for c, f, d in zip(camera, forward, delta))
             camera = tuple(c+.1*d for c, d in zip(camera, delta))
-    return CinematicSample(camera, target, fov, roll, deepcopy(fog))
+    return CinematicSample(camera, target, fov, roll, fog)

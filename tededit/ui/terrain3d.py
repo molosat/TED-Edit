@@ -19,15 +19,15 @@ from ..terrain import (CELL_SIZE, TEXTURE_REPEAT_CELLS, TEXTURE_SIZE,
                        build_mesh, object_markers, texture_array)
 
 def fog_parameters(sample):
-    """Validated world-distance fog, or None without a cinematic eye/target.
+    """Validated clip-space distance fog, or None without a cinematic eye/target.
 
-    Mini 0x0A is vector3 (observed near/far); mini 0x01 is position
-    (inferred colour, not decompiled).
+    FUN_14034f830: near/far come from vector3; colour from position
+    (mini 0x01, DECOMPILED). The shader uses clip x/y and w for D3D depth.
     """
     if sample is None or sample.fog is None or sample.camera is None or sample.target is None:
         return None
     try:
-        near, far = map(float, sample.fog.vector3[:2])
+        near, far = float(sample.fog.near), float(sample.fog.far)
         eye = np.asarray(sample.camera, dtype=float)
         if not math.isfinite(near) or not math.isfinite(far) or near >= far:
             return None
@@ -37,12 +37,12 @@ def fog_parameters(sample):
         return None
     colour = np.ones(3)
     try:
-        candidate = np.asarray(sample.fog.position, dtype=float)
+        candidate = np.asarray(sample.fog.colour, dtype=float)
         if candidate.shape == (3,) and np.isfinite(candidate).all():
             colour = np.clip(candidate, 0, 1)
     except (AttributeError, TypeError, ValueError, OverflowError):
         pass
-    return near, far, tuple(colour), tuple(eye)
+    return near, far, tuple(colour)
 
 
 _VERTEX = """#version 330 core
@@ -52,14 +52,14 @@ layout(location=2) in float baked_light;
 layout(location=3) in float slot;
 uniform mat4 mvp;
 out vec2 grid;
-out vec3 world_position;
+out vec3 fog_position;
 out vec3 surface_normal;
 out float light_byte;
 out float vertex_slot;
 void main() {
     gl_Position = mvp * vec4(position, 1.0);
     grid = position.xy / 20.0;
-    world_position = position;
+    fog_position = vec3(gl_Position.x, gl_Position.y, gl_Position.w);
     surface_normal = normal;
     light_byte = baked_light;
     vertex_slot = slot;
@@ -68,7 +68,7 @@ void main() {
 
 _FRAGMENT = """#version 330 core
 in vec2 grid;
-in vec3 world_position;
+in vec3 fog_position;
 in vec3 surface_normal;
 in float light_byte;
 in float vertex_slot;
@@ -83,7 +83,6 @@ uniform bool has_fog;
 uniform float fog_near;
 uniform float fog_far;
 uniform vec3 fog_colour;
-uniform vec3 eye_position;
 uniform vec2 grid_extent;
 uniform float repeat_cells;
 uniform float overlay_opacity;
@@ -127,7 +126,7 @@ void main() {
         base.rgb = mix(base.rgb, drape.rgb, drape.a * overlay_opacity);
     }
     if (has_fog) {
-        float factor = clamp((distance(world_position, eye_position) - fog_near) /
+        float factor = clamp((length(fog_position) - fog_near) /
                              (fog_far - fog_near), 0.0, 1.0);
         base.rgb = mix(base.rgb, fog_colour, factor);
     }
@@ -606,11 +605,10 @@ class Terrain3DView(QOpenGLWidget):
         fog = fog_parameters(self._cinematic_camera) if not preview else None
         GL.glUniform1i(uniform("has_fog"), fog is not None)
         if fog is not None:
-            near, far, colour, eye = fog
+            near, far, colour = fog
             GL.glUniform1f(uniform("fog_near"), near)
             GL.glUniform1f(uniform("fog_far"), far)
             GL.glUniform3f(uniform("fog_colour"), *colour)
-            GL.glUniform3f(uniform("eye_position"), *eye)
         GL.glUniform1f(uniform("repeat_cells"), TEXTURE_REPEAT_CELLS)
         GL.glUniform1f(uniform("overlay_opacity"), self._overlay_opacity)
         GL.glUniform1i(uniform("has_overlay"), not preview and self._overlay is not None)

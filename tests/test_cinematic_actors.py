@@ -121,11 +121,27 @@ def test_cinematic_speed_and_fps_conversion(speed, fps, elapsed, expected):
     assert actors.attachment_position("ACTOR", False, elapsed, (0., 0., 0.), 0.) == (expected, 0., 0.)
 
 
-def test_animation_end_is_exclusive_and_clears_diagnostics():
+@pytest.mark.parametrize("frame", [2., 2.01, 3.99, 4., 100.])
+def test_animation_end_holds_frame_count_minus_two_and_attachment(frame):
     actors = CinematicActors(actor_data())
-    assert actors.attachment_position("ACTOR", False, 3.99, (0., 0., 0.), 0.) == (9., 0., 0.)
-    assert actors.attachment_position("ACTOR", False, 4, (0., 0., 0.), 0.) is None
-    assert actors.bone == actors.reason == ""
+    assert actors.attachment_position("ACTOR", False, frame, (0., 0., 0.), 0.) == (7., 0., 0.)
+    assert actors.bone_position("ACTOR", False, frame, (0., 0., 0.), 0.) == (7., 0., 0.)
+    assert actors.bone == "MuzzleA_00" and actors.reason == ""
+
+
+@pytest.mark.parametrize("frame_count", [0, 1, 2])
+def test_short_animation_holds_frame_zero(frame_count, monkeypatch):
+    from types import SimpleNamespace
+    actors = CinematicActors(actor_data())
+    animation = SimpleNamespace(frame_count=frame_count)
+    seen = []
+    parser = kernel.import_kernel_module("alamo_anim")
+    def matrix(skeleton, animation, frame, bone, **kwargs):
+        seen.append(frame)
+        return (1., 0., 0., 3., 0., 1., 0., 0., 0., 0., 1., 0.)
+    monkeypatch.setattr(parser, "bone_world_matrix", matrix)
+    assert actors._position("DATA/ART/MODELS/LAND.ALO", animation, 100., 1., (0., 0., 0.), 0.) == (3., 0., 0.)
+    assert seen == [0.]
 
 
 def test_variant_inherits_missing_tags_and_overrides_speed_and_index():

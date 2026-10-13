@@ -12,7 +12,10 @@ class CinematicActors:
 
     ``bone_position`` takes an ALA frame. ``attachment_position`` takes elapsed
     cinematic frames and applies the type speed and ALA fps. None means ordinary
-    heading resolution (including the THEORY choice to leave state at clip end).
+    heading resolution when assets are unavailable. The clip plays once and
+    holds max(0, frame_count - 2); the object stays CINEMATIC and attached.
+    Cinematic_Anim_Blend_Seconds crossfades only from a previous animation.
+    Preview starts from the cinematic clip, so no blend is applied.
     A valid clip without either muzzle bone returns the object's own position.
     ``reason``, ``bone`` and ``file`` describe the most recent request for the UI.
     """
@@ -107,8 +110,7 @@ class CinematicActors:
     def _position(self, model_file, animation, frame, scale, position, heading):
         if not math.isfinite(frame):
             raise ValueError("Non-finite animation frame")
-        if frame >= animation.frame_count:
-            return None
+        frame = min(frame, max(0., animation.frame_count - 2.))
         skeleton = self._load("skeleton", model_file)
         c, s = math.cos(math.radians(heading))*scale, math.sin(math.radians(heading))*scale
         x, y, z = position

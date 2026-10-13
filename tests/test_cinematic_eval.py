@@ -6,7 +6,7 @@ import pytest
 
 from tededit import kernel
 from tededit.cinematic import codec
-from tededit.cinematic_eval import (camera_basis, ease, evaluate, evaluate_position,
+from tededit.cinematic_eval import (FogSample, camera_basis, ease, evaluate, evaluate_position,
                                     evaluate_scalar, resolve_position)
 
 try:
@@ -112,7 +112,7 @@ def test_new_tec_hits_every_camera_and_target_key_frame_exactly():
             assert evaluate_position(tec, slot.slot_id, key.frame) == key.position
 
 
-@pytest.mark.parametrize("transition,expected", [(0, 2.03125), (1, 2.5), (2, 0.), (3, 2.5)])
+@pytest.mark.parametrize("transition,expected", [(0, 2.5), (1, 2.5), (2, 0.), (3, 2.5)])
 def test_scalar_transition_policy(transition, expected):
     tec = k.new_tec(fov=[k.ScalarKey(transition=transition), k.ScalarKey(frame=100, value=10.)])
     assert evaluate_scalar(tec, 2, 25) == pytest.approx(expected)
@@ -135,13 +135,85 @@ def test_shake_uses_camera_local_axes_and_engine_eye_lookat_scales():
     assert evaluate(tec, 151).camera == (0., -10., 0.)
 
 
-def test_fog_holds_key_values_and_empty_tracks():
-    tec = k.new_tec(fog=[k.PositionKey(position=(1., .5, .25), vector3=(100., 1000., 0.)),
-                       k.PositionKey(frame=100, vector3=(200., 2000., 0.))])
+@pytest.mark.parametrize("slot,name,default", [(2, "fov", 55.), (3, "roll", 0.)])
+def test_scalar_defaults_and_single_key_activation(slot, name, default):
+    assert evaluate_scalar(k.new_tec(), slot, 50) == default
+    tec = k.new_tec(**{name: [k.ScalarKey(frame=10, value=12.)]})
+    assert evaluate_scalar(tec, slot, 9) == default
+    assert evaluate_scalar(tec, slot, 10) == 12.
+    assert evaluate_scalar(tec, slot, 100) == 12.
+
+
+@pytest.mark.parametrize("slot,name,default", [(2, "fov", 55.), (3, "roll", 0.)])
+@pytest.mark.parametrize("transition", [0, 1, 3])
+def test_scalar_before_first_after_last_and_eased_linear(slot, name, default, transition):
+    tec = k.new_tec(**{name: [
+        k.ScalarKey(frame=10, value=20., transition=transition, ease_out=.5, ease_in=.1),
+        k.ScalarKey(frame=110, value=40., ease_in=.25, ease_out=.1)]})
+    assert evaluate_scalar(tec, slot, 9) == default
+    assert evaluate_scalar(tec, slot, 10) == 20.
+    assert evaluate_scalar(tec, slot, 35) == pytest.approx(22.)
+    assert evaluate_scalar(tec, slot, 97.5) == pytest.approx(39.)
+    assert evaluate_scalar(tec, slot, 110) == 40.
+    assert evaluate_scalar(tec, slot, 150) == 40.
+
+
+@pytest.mark.parametrize("slot,name,held", [(2, "fov", 2.), (3, "roll", math.degrees(2.))])
+def test_scalar_cut_and_roll_raw_radian_quirk(slot, name, held):
+    tec = k.new_tec(**{name: [k.ScalarKey(frame=10, value=2., transition=2),
+                            k.ScalarKey(frame=100, value=10.)]})
+    assert evaluate_scalar(tec, slot, 10) == pytest.approx(held)
+    assert evaluate_scalar(tec, slot, 99) == pytest.approx(held)
+    assert evaluate_scalar(tec, slot, 100) == 10.
+    assert getattr(evaluate(tec, 50, shake=False), name) == pytest.approx(held)
+
+
+def test_fog_defaults_single_key_activation_and_frozen_sample():
+    from dataclasses import FrozenInstanceError
+    tec = k.new_tec()
+    sample = evaluate(tec, 50, shake=False)
+    assert sample.fog is None and sample.fov == 55. and sample.roll == 0.
+    assert sample.camera == sample.target == (0., 0., 0.)
+    tec = k.new_tec(fog=[k.PositionKey(frame=10, position=(1., .5, .25),
+                                     vector3=(100., 1000., 0.))])
+    assert evaluate(tec, 9, shake=False).fog is None
+    expected = FogSample(100., 1000., (1., .5, .25))
+    assert evaluate(tec, 10, shake=False).fog == expected
+    assert evaluate(tec, 100, shake=False).fog == expected
+    with pytest.raises(FrozenInstanceError):
+        expected.near = 12.
+
+
+@pytest.mark.parametrize("transition", [0, 1, 2, 3])
+def test_fog_eased_lerp_hold_and_endpoints(transition):
+    tec = k.new_tec(fog=[
+        k.PositionKey(frame=10, transition=transition, ease_out=.5, ease_in=.1,
+                      position=(1., .5, .25), vector3=(100., 1000., 0.)),
+        k.PositionKey(frame=110, ease_in=.25, ease_out=.1,
+                      position=(0., .25, .75), vector3=(200., 2000., 0.))])
+    raw = tec.to_bytes()
+    first = FogSample(100., 1000., (1., .5, .25))
+    last = FogSample(200., 2000., (0., .25, .75))
+    assert evaluate(tec, -100, shake=False).fog == first  # safe clamp, no extrapolation
+    assert evaluate(tec, 10, shake=False).fog == first
+    for frame, t in ((35, .1), (97.5, .95)):
+        fog = evaluate(tec, frame, shake=False).fog
+        if transition in (2, 3):
+            assert fog == first
+        else:
+            assert fog.near == pytest.approx(100.+100.*t)
+            assert fog.far == pytest.approx(1000.+1000.*t)
+            assert fog.colour == pytest.approx((1.-t, .5-.25*t, .25+.5*t))
+    assert evaluate(tec, 110, shake=False).fog == last
+    assert evaluate(tec, 200, shake=False).fog == last
+    assert tec.to_bytes() == raw
+
+
+def test_camera_only_tec_looks_at_world_origin():
+    tec = k.new_tec(camera=[k.PositionKey(position=(10., 20., 30.))])
     sample = evaluate(tec, 50)
-    assert sample.fog.position == (1., .5, .25) and sample.fog.vector3 == (100., 1000., 0.)
-    assert sample.camera is None and sample.target is None and sample.fov == 55.
-    assert evaluate(tec, 100).fog.vector3 == (200., 2000., 0.)
+    assert sample.camera == (10., 20., 30.)
+    assert sample.target == (0., 0., 0.)
 
 
 def test_roll_rotates_right_up_and_vertical_camera_is_finite():

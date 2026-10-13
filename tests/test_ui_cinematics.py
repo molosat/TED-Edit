@@ -62,8 +62,8 @@ def test_actor_replay_state_offset_latest_start_end_and_checkbox(app, bone):
     dock.current_frame.setValue(14)
     assert dock.sample().camera == pytest.approx((14., 25., 36.) if bone == "OtherBone" else (14., 32., 36.))
     dock.current_frame.setValue(16)
-    assert dock.sample().camera == pytest.approx((5., 24., 36.))
-    assert dock.actor_note.text() == ""
+    assert dock.sample().camera == pytest.approx((14., 25., 36.) if bone == "OtherBone" else (14., 32., 36.))
+    assert dock.actor_note.text()
     dock.set_document(None)
     dock.close()
 
@@ -218,6 +218,25 @@ def test_timeline_updates_3d_camera_fov_roll_and_restores_orbit(window, app, obj
     assert samples[-1].fov == 60. and samples[-1].roll == 45.
     dock.look_through.setChecked(False)
     assert samples[-1] is None
+    window.terrain_view = None
+    dock.set_document(None)
+
+
+@pytest.mark.parametrize("camera", [(0., -10., 10.), (0., 0., 0.)])
+def test_camera_only_look_through_reaches_terrain_view(window, app, object_map, camera):
+    from tededit.ui.terrain3d import Terrain3DView
+    dock, _ = load(window, object_map)
+    dock.set_document(CinematicDocument(codec().new_tec(
+        camera=[codec().PositionKey(position=camera)])))
+    view = SimpleNamespace(_cinematic_camera=None, update=lambda: None)
+    view.set_cinematic_camera = lambda sample: Terrain3DView.set_cinematic_camera(view, sample)
+    window.terrain_view = view
+    assert dock.look_through.isEnabled()
+    dock.look_through.setChecked(True)
+    assert view._cinematic_camera.camera == camera
+    assert view._cinematic_camera.target == (0., 0., 0.)
+    dock.look_through.setChecked(False)
+    assert view._cinematic_camera is None
     window.terrain_view = None
     dock.set_document(None)
 

@@ -390,35 +390,29 @@ def test_feature_validation_rect_copy_and_clear(cpu_view):
 
 
 def test_fog_parameters_without_gl():
-    from types import SimpleNamespace
+    from dataclasses import replace
     pytest.importorskip("PySide6")
     pytest.importorskip("OpenGL")
-    from tededit.cinematic_eval import CinematicSample
+    from tededit.cinematic_eval import CinematicSample, FogSample
     from tededit.ui.terrain3d import fog_parameters
-    fog = SimpleNamespace(vector3=(1234., 5678., 0.), position=(-.1, .25, 2.))
+    fog = FogSample(1234., 5678., (-.1, .25, 2.))
     sample = CinematicSample((20., 40., 60.), (0., 0., 0.), 55., 0., fog)
-    assert fog_parameters(sample) == (1234., 5678., (0., .25, 1.), (20., 40., 60.))
-    assert fog.position == (-.1, .25, 2.)
+    assert fog_parameters(sample) == (1234., 5678., (0., .25, 1.))
+    assert fog.colour == (-.1, .25, 2.)
     assert fog_parameters(None) is None
-    assert fog_parameters(CinematicSample(None, sample.target, 55, 0, fog)) is None
-    assert fog_parameters(CinematicSample(sample.camera, None, 55, 0, fog)) is None
-    assert fog_parameters(CinematicSample(sample.camera, sample.target, 55, 0, None)) is None
-    for planes in ((2, 1, 0), (1, 1, 0), (np.nan, 2, 0), (1, np.inf, 0), (), None):
-        fog.vector3 = planes
-        assert fog_parameters(sample) is None
-    fog.vector3 = (1., 100., 0.)
+    assert fog_parameters(replace(sample, camera=None)) is None
+    assert fog_parameters(replace(sample, target=None)) is None
+    assert fog_parameters(replace(sample, fog=None)) is None
+    for near, far in ((2, 1), (1, 1), (np.nan, 2), (1, np.inf), (None, 2)):
+        assert fog_parameters(replace(sample, fog=FogSample(near, far, fog.colour))) is None
     for colour in (None, (1, 2), (0, np.nan, 0), "bad"):
-        fog.position = colour
-        assert fog_parameters(sample)[2] == (1., 1., 1.)
-    del fog.position
-    assert fog_parameters(sample)[2] == (1., 1., 1.)
-    assert fog_parameters(CinematicSample((np.inf, 0, 0), sample.target, 55, 0, fog)) is None
+        assert fog_parameters(replace(sample, fog=FogSample(1., 100., colour)))[2] == (1., 1., 1.)
+    assert fog_parameters(replace(sample, camera=(np.inf, 0, 0))) is None
 
 
 def test_features_and_cinematic_fog_render_and_cleanup(gl_view):
-    from types import SimpleNamespace
     from OpenGL import GL
-    from tededit.cinematic_eval import CinematicSample
+    from tededit.cinematic_eval import CinematicSample, FogSample
     view, _ = gl_view
     before = framebuffer(view)
     view.set_features(np.full((20, 20, 4), [255, 0, 255, 255], np.uint8), (0., 0.), 2.)
@@ -429,7 +423,7 @@ def test_features_and_cinematic_fog_render_and_cleanup(gl_view):
     # Keep the orbit projection identical, so the only changed pixels are fog.
     direction, _, _ = view._camera_basis()
     eye = tuple(view._target + view._distance * direction)
-    fog = SimpleNamespace(vector3=(0., 1., 0.), position=(1., 1., 1.))
+    fog = FogSample(0., 1., (1., 1., 1.))
     view.set_cinematic_camera(CinematicSample(eye, tuple(view._target), 45., 0., fog))
     fogged = framebuffer(view)
     assert np.any(fogged != before)
