@@ -10,6 +10,7 @@ from tededit import kernel
 from tededit.document import MapDocument
 from tededit.templates import TemplateProvider
 from test_objects import NAMES, crc, fx, object_map, space_map
+from test_xml_templates import catalogue
 
 
 def test_centroid_binary32_selection_order():
@@ -117,7 +118,9 @@ def test_empty_clipboard_is_noop(object_map):
     assert doc.selection == {11} and not doc.history.labels
 
 
-def test_source_owner_and_properties_are_cloned(tmp_path):
+@pytest.mark.parametrize("xml_state", ["unavailable", "fresh", "missing", "keyerror"])
+@pytest.mark.parametrize("resolve_on_copy", [False, True])
+def test_source_owner_and_properties(tmp_path, catalogue, monkeypatch, xml_state, resolve_on_copy):
     templates = kernel.import_kernel_module("ted_templates")
     fmt = kernel.import_kernel_module("ted_format")
     tree, record = templates.parse_record(fx.modern_object_record(
@@ -132,15 +135,64 @@ def test_source_owner_and_properties_are_cloned(tmp_path):
     doc = MapDocument.from_bytes(fx.land_map(record_bytes, fx.modern_object_record(
         12, crc("PROP_A"), (40, 40, 0), (0, 0, 0))), tmp_path / "properties.ted")
     provider = TemplateProvider(doc, NAMES)
-    clipboard = doc.copy_objects([11], provider=provider)
+    if xml_state != "unavailable":
+        provider.xml = catalogue
+    clipboard = doc.copy_objects([11], **({"provider": provider} if resolve_on_copy else {}))
+    if xml_state == "missing":
+        provider.xml = replace(catalogue, definitions={
+            name: definition for name, definition in catalogue.definitions.items() if name != "PROP_A"})
+    elif xml_state == "keyerror":
+        resolve = provider.resolve
+        def missing(choice):
+            if choice.source == "xml":
+                raise KeyError(choice.name)
+            return resolve(choice)
+        monkeypatch.setattr(provider, "resolve", missing)
     doc.delete_object(11)
+    before = doc.objects
     oid, = doc.paste_objects(provider, clipboard, 30, 30)
+    operation = doc.pending_object_ops[-1]
     index, pasted = provider.from_map(oid)
-    assert pasted.record_bytes == clipboard[0].template.record_bytes
+    if xml_state == "fresh":
+        synth = kernel.import_kernel_module("ted_object_synth")
+        fresh = synth.fresh_template(catalogue.definitions, catalogue.factions, "PROP_A", "land")
+        assert operation.template.record_bytes == fresh.record_bytes
+        assert index.templates["PROP_A"].record_bytes == templates.normalize_record(fresh.record_bytes)
+        assert not operation.in_map and doc.paste_clone_count == 0
+    else:
+        captured = (clipboard[0].template.record_bytes if resolve_on_copy else clipboard[0].record_bytes)
+        assert pasted.record_bytes == captured
+        assert operation.in_map and doc.paste_clone_count == 1
     _, clone = templates.parse_record(pasted.record_bytes)
     values = {m.mini_id: m.payload for m in templates.record_minis(clone)}
-    assert struct.unpack("<I", values[0x02]) == (3,)
-    assert struct.unpack("<f", values[0x03]) == (.625,)
+    if xml_state != "fresh":
+        assert struct.unpack("<I", values[0x02]) == (3,)
+        assert struct.unpack("<f", values[0x03]) == (.625,)
+    assert doc.object(oid).rotation == (3, 4, 15)
+    after = doc.objects
+    assert doc.history.labels == ("Delete objects", "Paste objects")
+    assert doc.undo() and doc.objects == before
+    assert doc.redo() and doc.objects == after
     doc.save()
     reopened = MapDocument(doc.path)
     assert TemplateProvider(reopened, NAMES).from_map(oid)[1].record_bytes == pasted.record_bytes
+
+
+def test_land_clipboard_uses_target_space_kind(catalogue):
+    source = MapDocument.from_bytes(fx.land_map(fx.modern_object_record(
+        11, crc("XML_ONLY"), (20, 20, 0), (3, 4, 15))))
+    provider = TemplateProvider(source)
+    provider.xml = catalogue
+    clipboard = source.copy_objects([11], provider=provider)
+    assert clipboard[0].template.type_name == "XML_ONLY"
+    target = MapDocument.from_bytes(fx.space_map())
+    # Even a source-bound provider must synthesize for the target document.
+    oid, = target.paste_objects(provider, clipboard, 0, 0, 123)
+    op = target.pending_object_ops[-1]
+    synth = kernel.import_kernel_module("ted_object_synth")
+    assert op.template.record_bytes == synth.fresh_template(
+        catalogue.definitions, catalogue.factions, "XML_ONLY", "space").record_bytes
+    assert op.template.kind == "space" and not op.in_map
+    assert target.object(oid).position == (0, 0, 123)
+    assert target.object(oid).rotation == (3, 4, 15)
+    assert provider.document is source

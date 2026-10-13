@@ -126,11 +126,14 @@ deletes it as one Undo step, as Petroglyph's editor does. Undo restores the
 objects; the clipboard keeps the cut objects. Cut is available only when
 the selection can be both copied and deleted.
 
-TED-Edit deliberately clones each source record, keeping its owner and
-properties. Petroglyph's editor instead creates a fresh object from its type
-with the current placement player. Copy and Paste use the same template
-validation as Duplicate, so object type names must be available from game
-data or a template index. The existing kernel also refuses insertion into
+Paste creates fresh objects of the copied types, as Petroglyph's editor does,
+with the owner and properties a newly placed object gets. Only arrangement
+and rotation are copied. Without game XML, or when a type cannot be
+synthesized, Paste falls back to cloning and says so in the status bar.
+**Edit > Duplicate objects** (`Ctrl+D`) is a TED-Edit command with no editor
+equivalent. It still clones the source owner and properties. Object type names
+must be available from game data or a template index. The existing kernel
+also refuses insertion into
 a completely empty land object list; keep an existing object on that map
 when using Paste.
 

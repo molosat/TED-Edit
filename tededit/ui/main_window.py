@@ -1059,8 +1059,11 @@ class MainWindow(QMainWindow):
                 # before selecting so a subsequent Copy keeps paste order.
                 self._selection_order = list(ids)
                 self._set_selection(ids)
-                self.statusBar().showMessage(
-                    f"Pasted {len(ids)} objects; skipped {len(self.object_clipboard) - len(ids)}")
+                message = f"Pasted {len(ids)} objects; skipped {len(self.object_clipboard) - len(ids)}"
+                if self.document.paste_clone_count:
+                    message += (f"; cloned {self.document.paste_clone_count} objects"
+                                " because game XML was unavailable for their types")
+                self.statusBar().showMessage(message)
 
     def duplicate_selected(self, *_):
         if self.document is not None and self.duplicate_action.isEnabled():

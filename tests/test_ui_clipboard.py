@@ -1,6 +1,7 @@
 """Offscreen clipboard action and cursor placement checks."""
 
 import os
+from dataclasses import replace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -14,6 +15,7 @@ from tededit import templates
 from test_objects import object_map
 from test_ui_editor import app, window
 from test_ui_objects import click, show_objects
+from test_xml_templates import catalogue
 
 
 def test_enablement_and_shortcuts(window, app, object_map, monkeypatch):
@@ -34,7 +36,9 @@ def test_enablement_and_shortcuts(window, app, object_map, monkeypatch):
     QTest.keyClick(window.view, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
     assert len(doc.objects) == 3 and len(doc.selection) == 1
     assert doc.object(next(iter(doc.selection))).position[:2] == pytest.approx(target[:2])
-    assert window.statusBar().currentMessage() == "Pasted 1 objects; skipped 0"
+    assert window.statusBar().currentMessage() == (
+        "Pasted 1 objects; skipped 0; cloned 1 objects"
+        " because game XML was unavailable for their types")
     doc.begin_stroke("Busy")
     window._update_object_actions()
     assert not window.copy_action.isEnabled() and not window.paste_action.isEnabled()
@@ -56,7 +60,36 @@ def test_selection_order_and_skipped_count(window, app, object_map):
     window.view._cursor_point = QPointF(5.5, -5.5)
     window.paste_selected()
     assert len(doc.objects) == 3 and len(doc.selection) == 1
-    assert window.statusBar().currentMessage() == "Pasted 1 objects; skipped 1"
+    assert window.statusBar().currentMessage() == (
+        "Pasted 1 objects; skipped 1; cloned 1 objects"
+        " because game XML was unavailable for their types")
+
+
+def test_fresh_paste_has_no_clone_notice(window, app, object_map, catalogue):
+    doc = show_objects(window, app, object_map)
+    window.template_provider.xml = catalogue
+    window._set_selection([11])
+    window.copy_selected()
+    window.view._cursor_point = QPointF(3, -3)
+    window.paste_selected()
+    assert len(doc.objects) == 3
+    assert not doc.pending_object_ops[-1].in_map
+    assert window.statusBar().currentMessage() == "Pasted 1 objects; skipped 0"
+
+
+def test_mixed_paste_reports_only_missing_type_as_clone(window, app, object_map, catalogue):
+    doc = show_objects(window, app, object_map)
+    window.template_provider.xml = replace(catalogue, definitions={
+        name: definition for name, definition in catalogue.definitions.items() if name != "PROP_A"})
+    window._set_selection([11, 12])
+    window.copy_selected()
+    window.view._cursor_point = QPointF(3.5, -3.5)
+    window.paste_selected()
+    assert len(doc.objects) == 4 and len(doc.selection) == 2
+    assert [op.in_map for op in doc.pending_object_ops] == [True, False]
+    assert window.statusBar().currentMessage() == (
+        "Pasted 2 objects; skipped 0; cloned 1 objects"
+        " because game XML was unavailable for their types")
 
 
 def test_paste_view_center_and_clipboard_survives_delete(window, app, object_map):

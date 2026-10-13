@@ -714,7 +714,8 @@ class MapDocument:
         A provider resolves templates immediately, as Duplicate does. Without
         one, capture the same normalized record bytes and resolve the name at
         paste time. Neither path needs a live source object after this call.
-        Clones retain owner and properties, unlike Petroglyph's fresh objects.
+        Keep the type name and record for Paste's clone fallback. With game
+        XML, Paste creates fresh objects and copies only arrangement and rotation.
         """
         from .templates import TemplateChoice
         objects = [self.object(oid) for oid in objectids]
@@ -752,10 +753,16 @@ class MapDocument:
         return entries
 
     def paste_objects(self, provider, clipboard, px, py, pz=0.):
-        """Paste captured clones with strict bounds and one object transaction."""
+        """Paste fresh types, or captured clones, in one object transaction."""
+        self.paste_clone_count = 0
         if not clipboard:
             return []
         from dataclasses import replace
+        from .templates import TemplateChoice
+        if provider.document is not self:
+            from copy import copy
+            provider = copy(provider)
+            provider.document = self
         f = np.float32
         m = kernel._modules()
         kind = kernel.document_kind(self.tree)
@@ -779,18 +786,26 @@ class MapDocument:
             # Keep the explicitly computed z; never invoke the movement sampler.
             position = kernel.object_position(self.tree, self.heights, x, y, z, keep_z=True)
             index, template = entry.index, entry.template
+            name = template.type_name if template is not None else provider.type_name(entry.source)
+            in_map = True
+            if provider.xml is not None:
+                try:
+                    index, template = provider.resolve(TemplateChoice(name, "xml"))
+                    in_map = False
+                except (kernel.WriteRefusal, KeyError):
+                    pass
             if template is None:
                 templates = kernel.import_kernel_module("ted_templates")
-                name = provider.type_name(entry.source)
                 template = templates.Template(name, entry.kind, entry.record_bytes, entry.source.has_team_entry)
                 index = templates.TemplateIndex(templates.E2_PROVEN_EDITOR_BUILD, {name: template})
-            surviving.append((entry, position, index, template))
+            surviving.append((entry, position, index, template, in_map))
         ids = m.populate.allocate_ids([obj.objectid for obj in self.objects], len(surviving))
         operations = [kernel.ObjectOperation("duplicate", oid, (*position, *entry.rotation),
-                                             index, template, True)
-                      for oid, (entry, position, index, template) in zip(ids, surviving)]
+                                               index, template, in_map)
+                      for oid, (entry, position, index, template, in_map) in zip(ids, surviving)]
         if operations:
             self._apply_objects(operations, "Paste objects")
+        self.paste_clone_count = sum(in_map for _, _, _, _, in_map in surviving)
         self.selection = set(ids)
         self._notify()
         return ids
