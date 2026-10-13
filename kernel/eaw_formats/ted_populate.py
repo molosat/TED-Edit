@@ -15,7 +15,7 @@ import struct
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from . import ted_objects, ted_templates, ted_terrain
+from . import ted_base_positions, ted_objects, ted_templates, ted_terrain
 from .crc import eaw_crc32
 from .ted_format import (
     ChunkBody, ChunkNode, MiniBody, MiniNode, SrcSpan, TedFile, TedParseError, parse)
@@ -70,6 +70,8 @@ assert not TEAM_TABLE_REGENERATION_VERIFIED or S2_TABLE_CREATION_VERIFIED, (
 # gate P3-0a (offline replay) + P3-1 (editor survival) + P3-2 (attended FoC
 # load), see docs/the recorded test results. While False a real run refuses
 # first-record-unverified; a --dry-run is exempt (design 5.3).
+# OBSERVED 2026-10-13: first LAND record replay also matches, modulo
+# objectid and runtime pointer minis (FUN_140071a40 save).
 # Resets with the other editor-build flags on a new editor binary.
 FIRST_RECORD_VERIFIED = True
 
@@ -691,8 +693,8 @@ def space_extent(ted, list_root):
 
 def preflight(ted, kind_assert=None) -> Preflight:
     """The design notes structural preflight, kind-generalized. Order: header structure -> --kind assertion -> unknown kind
-    -> S1 gate for space -> object-list count (absent/empty ->
-    generation-unobservable FIRST) -> child validity -> generation gate.
+    -> S1 gate for space -> object-list count (absent, or empty with E2
+    off -> generation-unobservable FIRST) -> child validity -> generation gate.
     Returns Preflight(object_list, kind, list_root)."""
     kind = header_kind(ted)
     if kind_assert is not None and kind_assert != kind:
@@ -722,14 +724,11 @@ def preflight(ted, kind_assert=None) -> Preflight:
             "structure-ambiguous",
             "object list body did not decode as chunks")
     if not obj_list.body.children:
-        # Phase 3 slice C, design section 5.1: a PRESENT but EMPTY list on a
-        # SPACE map is the editor's own first-record case (F1). There is
-        # nothing to observe, but there is also nothing legacy to migrate,
-        # and E2 proved the transplant, so preflight proceeds; the
-        # FIRST_RECORD_VERIFIED gate in `synthesize` is what still guards the
-        # real write. An ABSENT list, a LAND map (no land oracle exists) and
-        # E2 False all keep refusing.
-        if kind != "space" or not E2_TRANSPLANT_VERIFIED:
+        # OBSERVED 2026-10-13: first LAND records match the editor save
+        # (STORMTROOPER and REINFORCEMENT_POINT), as on SPACE. E2 still
+        # gates the empty-list transplant; FIRST_RECORD_VERIFIED still
+        # gates the real write in synthesize. An absent list refuses.
+        if not E2_TRANSPLANT_VERIFIED:
             raise PopulateRefusal(
                 "generation-unobservable",
                 "cannot observe record generation: the object list is empty")
@@ -1034,7 +1033,8 @@ class Frame:
         SPACE f32(f32(f32(x) + w/2) / w) with the half computed in float64
         from the binary32 extent -- exact for every normal binary32 w; a
         subnormal half refuses structure-ambiguous. Both results are
-        binary32-representable, so packing with <f is exact."""
+        clamped to [0, 1] after binary32 rounding (FUN_140078cc0).
+        In-range bits, including -0.0, survive; packing with <f is exact."""
         wx, wy = self.extent
         xs, ys = _f32(x), _f32(y)
         if self.kind == "space":
@@ -1044,9 +1044,11 @@ class Frame:
                     "structure-ambiguous",
                     f"space extent half ({half_x}, {half_y}) is subnormal "
                     "in binary32; the editor arithmetic is undefined there")
-            return (_f32(_f32(xs + half_x) / wx),
-                    _f32(_f32(ys + half_y) / wy))
-        return _f32(xs / wx), _f32(ys / wy)
+            fractions = (_f32(_f32(xs + half_x) / wx),
+                         _f32(_f32(ys + half_y) / wy))
+        else:
+            fractions = (_f32(xs / wx), _f32(ys / wy))
+        return tuple(0.0 if v < 0 else 1.0 if v > 1 else v for v in fractions)
 
 
 def frame_for_kind(kind, ted, extent=None) -> Frame:
@@ -1122,8 +1124,7 @@ def rebuild_team_table(ted, frame, owner_crcs) -> RebuiltTable:
     -> (None, False, ()); no root and entries -> a new container root
     inserted immediately before the object-list root; the sole proven root
     -> its children replaced (bit 31 carried verbatim); an existing root
-    whose rebuild would be EMPTY refuses (the editor's handling of a table
-    that becomes empty is unmeasured, T2 (c)). ``frame`` may be None only
+    whose rebuild would be EMPTY is removed. ``frame`` may be None only
     when no record is team-assignable (the caller's trigger); an owner
     record without a frame is a programming error."""
     table = _team_table_shape(ted)
@@ -1146,11 +1147,9 @@ def rebuild_team_table(ted, frame, owner_crcs) -> RebuiltTable:
     entries = tuple(entries)
     if not entries:
         if table is not None:
-            raise PopulateRefusal(
-                "placement-bookkeeping-unverified",
-                "the team table cannot be rebuilt: the existing root c:2 "
-                "would become empty and the editor's handling of an empty "
-                "table is unmeasured")
+            # DECOMPILED 2026-10-13: FUN_140078cc0 emits c:2 only
+            # when at least one entry exists.
+            ted.roots.remove(table)
         return RebuiltTable(None, False, ())
     if table is None:
         list_root = _locate_list_root(ted, lists[0])
@@ -1246,8 +1245,8 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
     if prior_count == 0 and resolved and not dry_run \
             and not FIRST_RECORD_VERIFIED:
         # Design section 5.1: the first record on an empty list is the one
-        # case that writes bit 31 on the list's size word, and no editor or
-        # in-game load has confirmed it yet.
+        # case that writes bit 31 on the list's size word. A reset flag
+        # requires the first-record evidence gate again.
         raise PopulateRefusal(
             "first-record-unverified",
             "placing the FIRST record on an empty object list is unverified "
@@ -1369,6 +1368,7 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
         team_entries = len(rebuilt.entries)
         expected = expected_team_table(rebuilt)
 
+    ted_base_positions.apply(ted)
     staged = ted.to_bytes(use_cache=False)
     try:
         kernel_gate(map_bytes, staged)

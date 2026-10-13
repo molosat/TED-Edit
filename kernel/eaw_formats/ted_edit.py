@@ -1235,6 +1235,50 @@ def _derive_script_and_after(
             struct.pack("<I", word),
         ))
 
+    if any(isinstance(p.op, DeleteObject) or
+           (isinstance(p.op, SetField) and p.op.field_name in
+            ("object.position", "object.rotation")) for p in remaining_ops):
+        from . import ted_base_positions, ted_objects
+        from .ted_format import TedFile
+        original = parse(before)
+        # OBSERVED 2026-10-13: FUN_140071a40 clears the empty list's bit 31.
+        for node in ted.find_all(ted_objects.OBJECT_LIST_PATH):
+            if isinstance(node.body, ChunkBody) and not node.body.children:
+                node.raw_size_word = 0
+                start = node.src_span.offset + 4
+                script[:] = [entry for entry in script if entry.start != start]
+                script.append(Replace(start, start + 4, b"\x00" * 4))
+        # DECOMPILED 2026-10-13: FUN_140078cc0 omits an empty team table.
+        ted.roots[:] = [root for root in ted.roots
+                        if not (root.type_id == 2 and isinstance(root.body, ChunkBody)
+                                and not root.body.children)]
+        ted_base_positions.apply(ted)
+        # Bookkeeping roots own their complete spans, including any team
+        # entry deletions already planned inside the now-removed root.
+        for root in original.roots:
+            if root.type_id not in (0, 2, 3):
+                continue
+            start, end = root.src_span.offset, root.src_span.offset + root.src_span.length
+            current = next((r for r in ted.roots if r.src_span == root.src_span), None)
+            if root.type_id == 2 and current is not None:
+                continue
+            encoded = (TedFile([current], b"", []).to_bytes() if current else b"")
+            if encoded == before[start:end]:
+                continue
+            script[:] = [entry for entry in script
+                         if not (start <= entry.start and entry.end <= end)]
+            script.append(Replace(start, end, encoded) if current else Delete(start, end))
+        for root in ted.roots:
+            if root.type_id == 3 and root.src_span.length == 0:
+                header = next(r for r in original.roots if r.type_id == 0)
+                start = header.src_span.offset
+                end = start + header.src_span.length
+                current_header = next(r for r in ted.roots if r.type_id == 0)
+                script[:] = [entry for entry in script
+                             if not (start <= entry.start and entry.end <= end)]
+                script.append(Replace(start, end,
+                    TedFile([current_header, root], b"", []).to_bytes()))
+
     script.sort(key=lambda entry: entry.start)
     for left, right in zip(script, script[1:]):
         if left.end > right.start:
@@ -1464,6 +1508,7 @@ def apply_edits(
         before: bytes, ops, kind: str = "Unknown",
 ) -> tuple[bytes, list[OpResult]]:
     """Plan, derive, encode, and verify edits without touching the filesystem."""
+    ops = list(ops)
     requested_ops = [_normalize_object_op(before, op, kind) for op in ops]
     remaining, satisfied = plan_ops(before, requested_ops, kind)
     script, after = _derive_script_and_after(before, remaining)

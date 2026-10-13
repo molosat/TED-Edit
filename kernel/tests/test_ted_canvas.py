@@ -428,13 +428,14 @@ def test_grow_without_a_root_table_never_creates_one():
     assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x01]
 
 
-def test_grow_with_a_table_that_would_empty_refuses():
+def test_grow_with_a_table_that_would_empty_drops_it():
+    # DECOMPILED 2026-10-13: FUN_140078cc0 writes root c:2 only when it has
+    # entries, so a rebuild with no team-assignable record removes the root.
     prop = fx.modern_object_record(8, eaw_crc32("PROP_TREE"), (10.0, 10.0, 0.0),
                                    (0.0, 0.0, 0.0))
     raw = _template(records=(prop,), team_entries=(fx.team_entry(8),))
-    with pytest.raises(tc.CanvasRefusal) as info:
-        _mint(raw, dims=(63, 32))
-    assert info.value.error_class == "placement-bookkeeping-unverified"
+    result = _mint(raw, dims=(63, 32))
+    assert not [r for r in parse(result.staged_bytes).roots if r.type_id == 2]
 
 
 def test_pack_team_table_law():

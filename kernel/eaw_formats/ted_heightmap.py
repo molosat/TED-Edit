@@ -12,6 +12,10 @@ order. Height writes truncate toward zero, preserving layer/light bytes;
 objects retain their binary32 height above the clamped terrain sampler.
 Image rows run top to bottom, opposite the terrain's row-major Y axis.
 Export returns red-channel rows only; PNG encoding belongs to the caller.
+Different image sizes resize to ceil((size-1)/31) patches per axis, keeping
+playable bounds unchanged, then set the whole passability grid to Steep.
+Only image-covered vertices receive heights; object offsets use the original
+pre-resize grid (DECOMPILED and OBSERVED 2026-10-13).
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ from numbers import Integral
 
 import numpy as np
 
-from . import ted_objects, ted_populate, ted_terrain
+from . import ted_canvas, ted_objects, ted_passability, ted_populate, ted_terrain
 from .ted_format import TedParseError, parse
 
 __all__ = ["HeightmapRefusal", "height_range", "import_heights",
@@ -110,7 +114,9 @@ def _terrain_height(grid, x, y):
     return _F(_F(_F(right - left) * tx) + left)
 
 
-def _write(raw, ted, before, samples):
+def _write(raw, ted, before, samples, *, original_grid=None):
+    if original_grid is None:
+        original_grid = before
     try:
         staged = ted_terrain.write_height_grid(ted, before, samples).to_bytes(use_cache=False)
         # Prove preservation independently of the serializer: only low s16
@@ -141,7 +147,7 @@ def _write(raw, ted, before, samples):
             if not all(math.isfinite(v) for v in (x, y, z0)):
                 raise HeightmapRefusal("object-unreadable", "object position is not finite")
             z1 = _F(_terrain_height(after, x, y)
-                    + _F(_F(z0) - _terrain_height(before, x, y)))
+                    + _F(_F(z0) - _terrain_height(original_grid, x, y)))
             if not np.isfinite(z1):
                 raise HeightmapRefusal("object-height-out-of-range", "object height is not finite")
             struct.pack_into("<f", patched, pos[0].src_span.offset + 2 + 8, z1)
@@ -169,25 +175,54 @@ def _write(raw, ted, before, samples):
 
 
 def import_heights(raw: bytes, red_rows, hmin, hmax) -> bytes:
-    """Load red-channel rows of exactly W by H vertices; refuse resizing."""
+    """Load top-first red rows; a different size resizes like the editor.
+
+    Round each axis up to 31*p+1 vertices, preserve playable bounds and
+    uncovered cells, and reset all passability to Steep on any mismatch.
+    Object height offsets are measured on the original pre-resize grid.
+    """
     ted, grid = _land(raw)
     try:
         rows = [list(row) for row in red_rows]
     except TypeError as exc:
         raise HeightmapRefusal("invalid-image", "red_rows must contain integer rows") from exc
-    if len(rows) != grid.height or any(len(row) != grid.width for row in rows):
+    if len(rows) < 2 or len(rows[0]) < 2 or any(len(row) != len(rows[0]) for row in rows):
         raise HeightmapRefusal(
-            "image-size-mismatch", f"expected image size {grid.width}x{grid.height} vertices")
+            "invalid-image", "image must be rectangular with at least 2 rows and columns")
     if any(isinstance(v, bool) or not isinstance(v, Integral) or not 0 <= v <= 255
            for row in rows for v in row):
         raise HeightmapRefusal("invalid-image", "red-channel values must be integers 0..255")
     hmin, hmax = _finite(hmin, "hmin"), _finite(hmax, "hmax")
+    width, height = len(rows[0]), len(rows)
+    patches = ((width - 2) // 31 + 1, (height - 2) // 31 + 1)
+    if any(p > ted_canvas.PATCH_CAP for p in patches):
+        raise HeightmapRefusal("image-too-large", "image exceeds the canvas patch cap")
+    original_grid = grid
+    if (width, height) != (grid.width, grid.height):
+        try:
+            dims = tuple(31 * p + 1 for p in patches)
+            if dims != (grid.width, grid.height):
+                raw = ted_canvas.resize_land(raw, patches, update_bounds=False)
+                ted, grid = _land(raw)
+            # Same-patch mismatches still reset EVERY passability cell.
+            ted_passability.read_passability_grid(ted, grid)
+            node = ted.find_all(ted_passability.PASSABILITY_PATH)[0]
+            patched = bytearray(raw)
+            start = node.src_span.offset + 8
+            patched[start:start + len(node.body.payload)] = struct.pack("<I", 2) * (grid.width * grid.height)
+            raw = bytes(patched)
+            ted, grid = _land(raw)
+        except (ted_canvas.CanvasRefusal, ted_terrain.TerrainRefusal) as exc:
+            raise HeightmapRefusal(exc.error_class, str(exc)) from exc
     with np.errstate(over="ignore", invalid="ignore"):
         rng = _F(hmax - hmin)
         k = _F(0.003921568859368563)
-        samples = [_sample_to_s16(_F(_F(_F(_F(int(red)) * k) * rng) + hmin))
-                   for row in reversed(rows) for red in row]
-    return _write(raw, ted, grid, samples)
+        samples = list(grid.s16_values)
+        for iy, row in enumerate(reversed(rows)):
+            for x, red in enumerate(row):
+                samples[iy * grid.width + x] = _sample_to_s16(
+                    _F(_F(_F(_F(int(red)) * k) * rng) + hmin))
+    return _write(raw, ted, grid, samples, original_grid=original_grid)
 
 
 def recompute_heights(raw: bytes, new_min, new_max) -> bytes:

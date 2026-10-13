@@ -768,7 +768,7 @@ def _apply_sites(ted: TedFile, sites) -> None:
 
 # --- the mint (design section 3) --------------------------------------------
 
-def resize_land(raw: bytes, patches: tuple[int, int]) -> bytes:
+def resize_land(raw: bytes, patches: tuple[int, int], *, update_bounds: bool = True) -> bytes:
     """Replay Map Context Information resize at (width, height) patches.
 
     Each axis is 31*p+1 vertices, with 1 <= p <= PATCH_CAP. Both growth
@@ -777,6 +777,8 @@ def resize_land(raw: bytes, patches: tuple[int, int]) -> bytes:
     camera and unrelated metadata stay byte-identical; the team table is
     rebuilt for the new width and header minis are not materialized
     (OBSERVED 2026-10-12, three editor captures).
+    With update_bounds=False, preserve playable-bounds mini m:6 as Height
+    Map Load does; the differential gate excludes that site from the write.
     """
     if (not isinstance(patches, tuple) or len(patches) != 2
             or any(type(p) is not int for p in patches)):
@@ -798,7 +800,7 @@ def resize_land(raw: bytes, patches: tuple[int, int]) -> bytes:
     sites = [site for site in sites if
              site.path in (TERRAIN_DIMS_PATH, CELLS_PATH, PASSABILITY_PATH)
              or (site.path == HEADER_PATH and site.mini_id in (0x10, 0x11))
-             or (site.path == BOUNDS_PATH and site.mini_id == 0x06)]
+             or (update_bounds and site.path == BOUNDS_PATH and site.mini_id == 0x06)]
     _apply_sites(ted, sites)
     if facts.has_team_table:
         # The editor recomputes team entries' position fractions for the new

@@ -714,7 +714,7 @@ def test_s_move_space_transforms_identity_readback_and_reapply(relative):
         object_record(67669, 0xAA, (-271.0, -259.0, 0.0), (0.0, 0.0, 0.0)),
         object_record(40328, 0xBB, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
         object_record(2763, 0xCC, (100.0, 200.0, -141.0), (0.0, 0.0, 0.0)),
-        dims=(13000.0, 13000.0), root_c3=ted_fixtures.raw_root_c3())
+        dims=(13000.0, 13000.0))
     snapshot = bytes(before)
     if relative:
         ops = [MoveObject(67669, by=(-1229.0, -2241.0, 0.0)),

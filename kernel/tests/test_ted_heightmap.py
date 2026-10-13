@@ -9,10 +9,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from eaw_formats import ted_heightmap as hm, ted_objects, ted_terrain
+from eaw_formats import ted_canvas as tc, ted_heightmap as hm, ted_objects, ted_populate, ted_terrain
+from eaw_formats.ted_passability import read_passability_grid
 from eaw_formats.ted_format import parse
 from eaw_formats.ted_objects import objects_roster, OBJECT_LIST_PATH, TRANSFORM_PATH_TAIL
-from ted_fixtures import chunk, height_grid, land_map, modern_object_record, space_map, team_entry
+from ted_fixtures import canvas_land_template, chunk, height_grid, land_map, modern_object_record, space_map, team_entry
 
 F = np.float32
 SCALE = F(ted_terrain.HEIGHT_SCALE)
@@ -46,10 +47,85 @@ def test_import_uses_truncation_toward_zero_not_floor_or_round():
 
 
 @pytest.mark.parametrize("rows", [[], [[0, 1]], [[0], [1]], [[0, 1], [0, 1, 2]]])
-def test_image_size_mismatch_has_expected_size(rows):
-    with pytest.raises(hm.HeightmapRefusal, match="2x2") as err:
+def test_invalid_image_shape(rows):
+    with pytest.raises(hm.HeightmapRefusal) as err:
         hm.import_heights(land(), rows, 0, 1)
-    assert err.value.error_class == "image-size-mismatch"
+    assert err.value.error_class == "invalid-image"
+
+
+def bounds6(raw):
+    return next(m.payload for m in parse(raw).find_all(tc.BOUNDS_PATH)[0].body.minis
+                if m.mini_id == 6)
+
+
+@pytest.mark.parametrize("old_dims,image_dims", [
+    ((32, 32), (40, 70)),  # growth with both overlap and untouched fill
+    ((94, 94), (40, 55)),  # shrink with untouched overlap
+    ((218, 218), (210, 218)),  # equal-patch mismatch
+])
+def test_mismatch_resizes_partial_coverage_preserves_bounds_and_resets_passability(old_dims, image_dims):
+    ow, oh = old_dims
+    w, h = image_dims
+    cells = [0xAB030000 | ((x + 2 * y) % 1000) for y in range(oh) for x in range(ow)]
+    raw = canvas_land_template(ow, oh, cells=cells, rim=(2, 0x100),
+                               bounds=(40, 60, 80, 100))
+    rows = [[0 if j % 2 else 255] * w for j in range(h)]
+    result = hm.import_heights(raw, rows, 0, 50)
+    after = parse(result)
+    grid = ted_terrain.read_height_grid(after)
+    nw, nh = (31 * ((n - 2) // 31 + 1) + 1 for n in image_dims)
+    assert (grid.width, grid.height) == (nw, nh)
+    for y in range(nh):
+        for x in range(nw):
+            expected = cells[y * ow + x] if x < ow and y < oh else tc.RESIZE_FILL_HEIGHT
+            if x < w and y < h:
+                sample = 1024 if (h - 1 - y) % 2 == 0 else 0
+                expected = (expected & 0xFFFF0000) | sample
+            assert grid.cells_u32[y * nw + x] == expected
+    assert read_passability_grid(after, grid).codes == (2,) * (nw * nh)
+    assert bounds6(result) == bounds6(raw)
+    resized = tc.resize_land(raw, ((nw - 1) // 31, (nh - 1) // 31))
+    if old_dims != (nw, nh):
+        assert bounds6(resized) != bounds6(raw)
+        preserved = tc.resize_land(raw, ((nw - 1) // 31, (nh - 1) // 31), update_bounds=False)
+        # Prove the flag changes only the original bounds payload.
+        expected = bytearray(resized)
+        mini = next(m for m in parse(resized).find_all(tc.BOUNDS_PATH)[0].body.minis if m.mini_id == 6)
+        expected[mini.src_span.offset + 2:mini.src_span.offset + 2 + len(mini.payload)] = bounds6(raw)
+        assert preserved == bytes(expected)
+
+
+def test_shrink_object_offset_uses_original_grid_and_team_fractions_clamp():
+    crc = sorted(ted_populate.TEAM_ASSIGNABLE_CRCS)[0]
+    # x=1000,y=900 are beyond the new grid but inside the original grid.
+    cells = [0xAB030000 | (x + 2 * y) for y in range(63) for x in range(63)]
+    raw = canvas_land_template(63, 63, cells=cells, bounds=(40, 40, 40, 40),
+        records=(modern_object_record(1, crc, (1000, 900, 20), (0.1, 0.2, 0.3)),),
+        team_entries=(team_entry(1, key=crc, vec=(0.5, 0.5)),))
+    result = hm.import_heights(raw, [[255] * 32 for _ in range(32)], 0, 50)
+    obj = objects_roster(parse(result))[0]
+    # Original ground = (50 + 2*45)*SCALE, new edge ground = 50.
+    assert bits(obj.position[2]) == bits(F(F(50) + F(F(20) - F(F(140) * SCALE))))
+    assert obj.position[:2] == (1000, 900)
+    before = parse(raw).find_all(OBJECT_LIST_PATH)[0]
+    after = parse(result).find_all(OBJECT_LIST_PATH)[0]
+    original = raw[before.src_span.offset:before.src_span.offset + before.src_span.length]
+    expected = bytearray(original)
+    pos = next(m for m in ted_objects._transform_minis(ted_objects._object_records(parse(raw))[0]) if m.mini_id == 4)
+    offset = pos.src_span.offset - before.src_span.offset + 2 + 8
+    expected[offset:offset + 4] = bits(obj.position[2])
+    assert result[after.src_span.offset:after.src_span.offset + after.src_span.length] == bytes(expected)
+    for staged in (result, tc.resize_land(raw, (1, 1))):
+        entry = parse(staged).find_all((("c", 2), ("c", 0x0B)))[0]
+        assert [m.payload for m in entry.body.minis if m.mini_id in (0x0E, 0x0F)] == [bits(1), bits(1)]
+
+
+@pytest.mark.parametrize("dims", [(374, 2), (2, 374)])
+def test_image_above_patch_cap_refused(dims):
+    w, h = dims
+    with pytest.raises(hm.HeightmapRefusal) as err:
+        hm.import_heights(land(), [[0] * w for _ in range(h)], 0, 1)
+    assert err.value.error_class == "image-too-large"
 
 
 @pytest.mark.parametrize("red", [-1, 256, 0.5, True, "0"])

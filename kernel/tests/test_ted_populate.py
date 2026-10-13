@@ -423,8 +423,8 @@ def test_preflight_object_list_refusals():
     no_102 = kind_header() + chunk(
         0x01, height_grid(4, 4), container_bit=True)
     _refuses(no_102, "generation-unobservable")
-    # Present but EMPTY object list -> generation-unobservable.
-    _refuses(land_map(), "generation-unobservable")
+    # OBSERVED 2026-10-13: an empty LAND list admits the first record.
+    assert ted_populate.preflight(parse(land_map())).kind == "land"
     # A foreign non-c:44C child -> structure-ambiguous.
     foreign_child = chunk(0x123, b"")
     obj_list = chunk(0x01, BASE_RECORD + foreign_child, container_bit=True)
@@ -1781,7 +1781,7 @@ def test_cli_populate_space_happy_path(space_cli_env, tmp_path):
     assert receipt["gates"] == {"kernel": "pass", "registry": "pass",
                                 "editor": "skipped"}
     staged = parse(map_path.read_bytes())
-    assert [r.type_id for r in staged.roots] == [0x00, 0x03, 0x01]
+    assert [r.type_id for r in staged.roots] == [0x00, 0x01]
     assert len(objects_roster(staged)) == 6
 
 
@@ -1881,7 +1881,7 @@ def test_cli_table_created_matrix(space_cli_env, tmp_path, monkeypatch):
     assert rc == 0
     assert _receipt(report)["table_created"] is True
     assert _receipt(report)["placements"][0]["team_entry"] is True
-    assert [r.type_id for r in parse(map_path.read_bytes()).roots] == [0x00, 0x03, 0x02, 0x01]
+    assert [r.type_id for r in parse(map_path.read_bytes()).roots] == [0x00, 0x02, 0x01]
     map_path.write_bytes(before)
     # job 1 creates, job 2 refuses before serialization -> false, map untouched
     outside = {"type": "ASTEROID_A", "at": [9000, 0, 0]}
@@ -1994,18 +1994,21 @@ def test_cli_top_level_help_no_longer_says_land_map(capsys):
 
 
 def test_synthesize_space_prop_places_and_preserves_raw_leaves(s1_on):
-    original = space_map(SPACE_RECORD, root_c3=raw_root_c3(b"\x22" * 28))
+    marker = modern_object_record(3, eaw_crc32("TEAM_00_BASE_POSITION_MARKER"),
+                                  (12.0, 34.0, 0.0), (0.0, 0.0, 0.0))
+    payload = struct.pack("<I2f", 1, 12.0, 34.0)
+    original = space_map(SPACE_RECORD, marker, root_c3=raw_root_c3(payload))
     result = ted_populate.synthesize(
         original, [job("ASTEROID_A", x=100.0, y=-200.0, z=-100.0)],
         SPACE_INDEX, evidence=EVIDENCE)
     staged = parse(result.staged_bytes)
     assert [r.type_id for r in staged.roots] == [0x00, 0x03, 0x01]
-    assert staged.roots[1].body.payload == b"\x22" * 28
+    assert staged.roots[1].body.payload == payload
     camera = staged.find_all((("c", 0x01), ("c", 0x105)))[0].body.payload
     assert camera == parse(original).find_all((("c", 0x01), ("c", 0x105)))[0].body.payload
     roster = objects_roster(staged)
-    assert [o.objectid for o in roster] == [1, 2]
-    assert roster[1].position == (100.0, -200.0, -100.0)
+    assert [o.objectid for o in roster] == [1, 3, 4]
+    assert roster[2].position == (100.0, -200.0, -100.0)
     assert result.table_created is False
     assert result.placed[0].team_entry is False
 
@@ -2174,7 +2177,7 @@ def test_synthesize_creation_refuses_while_s2_is_off(s1_on, tt_off, monkeypatch)
 
 @pytest.mark.parametrize("root_c3,expected_roots", [
     (None, [0x00, 0x02, 0x01]),
-    (raw_root_c3(b"\x00" * 20), [0x00, 0x03, 0x02, 0x01]),
+    (raw_root_c3(b"\x00" * 20), [0x00, 0x02, 0x01]),
 ])
 def test_synthesize_creates_root_c2_before_the_list_root(
         s1_on, s2_on, tt_off, root_c3, expected_roots):
@@ -2351,18 +2354,29 @@ def test_frame_normalize_editor_reproduces_the_t0_vectors(kind, extent, x, y, wa
 
 def test_frame_normalize_editor_rounds_the_input_first_and_normalize_does_not():
     frame = ted_populate.Frame("land", (80.0, 80.0))
-    x = 5000.0002  # not binary32-representable: f32(x) == 5000.0
+    x = 40.000002  # in range, but the binary32 input is rounded first
     assert frame.normalize(x, 0.0)[0] == x / 80        # unchanged phase-1 rule
     assert frame.normalize_editor(x, 0.0)[0] == \
         ted_populate._f32(ted_populate._f32(x) / 80)
-    assert struct.pack("<f", frame.normalize(x, 0.0)[0]).hex() == "01007a42"
-    assert struct.pack("<f", frame.normalize_editor(x, 0.0)[0]).hex() == "00007a42"
+    assert frame.normalize(x, 0.0)[0] != frame.normalize_editor(x, 0.0)[0]
     # The returned floats are binary32-representable (packing is exact).
     for value in frame.normalize_editor(x, 20.0002):
         assert ted_populate._f32(value) == value
     space = ted_populate.Frame("space", (10000.0, 10000.0))
     for value in space.normalize_editor(2500.0002, -5000.0002):
         assert ted_populate._f32(value) == value
+
+
+@pytest.mark.parametrize("kind,low,high", [("land", -1, 81), ("space", -41, 41)])
+def test_frame_normalize_editor_clamps_both_axes_after_rounding(kind, low, high):
+    frame = ted_populate.Frame(kind, (80.0, 80.0))
+    assert _hex_pair(*frame.normalize_editor(low, high)) == _hex_pair(0.0, 1.0)
+    assert _hex_pair(*frame.normalize_editor(high, low)) == _hex_pair(1.0, 0.0)
+
+
+def test_frame_normalize_editor_preserves_negative_zero():
+    assert _hex_pair(*ted_populate.Frame("land", (80.0, 80.0)).normalize_editor(-0.0, 0.0)) == (
+        "00000080", "00000000")
 
 
 def test_frame_normalize_editor_refuses_a_subnormal_space_half():
@@ -2482,7 +2496,7 @@ def test_rebuilt_entry_payloads_use_the_editor_rule():
     assert list(payloads) == [0x0C, 0x0D, 0x0E, 0x0F]
     assert payloads[0x0C] == struct.pack("<I", 9)
     assert payloads[0x0D] == struct.pack("<I", PAD)
-    assert payloads[0x0E].hex() == "00007a42"           # round-first
+    assert payloads[0x0E].hex() == "0000803f"           # round-first, then clamp to 1
     assert payloads[0x0F] == struct.pack("<f", 0.25)
 
 
@@ -2544,19 +2558,14 @@ def test_rebuild_returns_nothing_for_a_map_without_owners_or_root():
         assert [r.type_id for r in ted.roots] == [0x00, 0x01]
 
 
-def test_rebuild_refuses_an_existing_root_whose_rebuild_is_empty():
-    # A dangling entry (objectid 99) on a map whose only record is not an
-    # owner; and an already-empty root. Both with frame=None (trigger false).
+def test_rebuild_removes_an_existing_root_whose_rebuild_is_empty():
     dangling = land_map(BASE_RECORD, team_entries=(team_entry(99, key=PAD),))
-    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
-        _rebuild(dangling, frame=None)
-    assert excinfo.value.error_class == PBU
-    assert "empty" in str(excinfo.value)
     empty_root = _splice_roots(land_map(BASE_RECORD), kind_header(),
                                chunk(0x02, b"", container_bit=True))
-    with pytest.raises(ted_populate.PopulateRefusal) as excinfo:
-        _rebuild(empty_root, frame=None)
-    assert excinfo.value.error_class == PBU
+    for data in (dangling, empty_root):
+        ted, rebuilt = _rebuild(data, frame=None)
+        assert rebuilt == (None, False, ())
+        assert [r.type_id for r in ted.roots] == [0, 1]
 
 
 def test_rebuild_drops_dangling_and_duplicate_entries():
@@ -2771,8 +2780,8 @@ def test_land_byte_compatibility_baseline_flag_on_differs_only_in_the_marker_pay
     assert len(on_entries) == len(off_entries) == 2
     got = {m.mini_id: m.payload for m in on_entries[1].body.minis}
     want = {m.mini_id: m.payload for m in off_entries[1].body.minis}
-    assert got[0x0E].hex() == "00007a42" and want[0x0E].hex() == "01007a42"
-    assert got[0x0F].hex() == "0200fa41" and want[0x0F].hex() == "0100fa41"
+    assert got[0x0E].hex() == "0000803f" and want[0x0E].hex() == "01007a42"
+    assert got[0x0F].hex() == "0000803f" and want[0x0F].hex() == "0100fa41"
     # Restoring the two payloads makes the flag-on bytes identical to the
     # flag-off bytes: nothing else differs.
     for m in on_entries[1].body.minis:
@@ -2799,8 +2808,8 @@ def test_synthesize_flag_on_rewrites_an_existing_table_and_keeps_raw_roots(tt_on
         TEAM_INDEX, evidence=EVIDENCE)
     assert result.table_created is False and result.team_entries == 2
     assert [p.team_entry for p in result.placed] == [True, False]
-    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x13, 0x03, 0x02, 0x01]
-    assert _raw_root_bytes(result.staged_bytes) == _raw_root_bytes(UTAPAU_LAND)
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x13, 0x02, 0x01]
+    assert _raw_root_bytes(result.staged_bytes) == [(k, v) for k, v in _raw_root_bytes(UTAPAU_LAND) if k != 3]
     assert _team_entries(result.staged_bytes) == [
         (1, PAD, 0.5, 0.25), (2, eaw_crc32("MARKER_M"), 1.0, 1.0)]
 
@@ -2811,7 +2820,7 @@ def test_synthesize_flag_on_space_marker_and_prop(tt_on, s1_on):
                      job("ASTEROID_A", x=1000.0, y=1000.0, z=-100.0)],
         SPACE_INDEX, evidence=EVIDENCE)
     assert result.table_created is True and result.team_entries == 4
-    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x03, 0x02, 0x01]
+    assert [r.type_id for r in parse(result.staged_bytes).roots] == [0x00, 0x02, 0x01]
     assert _team_entries(result.staged_bytes)[3] == (4, eaw_crc32("MARKER_S"), 0.75, 0.0)
 
 
@@ -2924,9 +2933,9 @@ def test_synthesize_flag_on_rebuild_refusals_at_step_6(tt_on):
     exc = _synth_refuses(nan_record, [job("PROP_X", z=0.0)], TEAM_INDEX, PBU)
     assert "cannot rebuild the team table from record 0" in str(exc)
     dangling = land_map(BASE_RECORD, team_entries=(team_entry(99, key=PAD),))
-    exc = _synth_refuses(dangling, [job("PROP_X", z=0.0)], TEAM_INDEX, PBU)
-    assert "empty" in str(exc)
-    assert not hasattr(exc, "placed")
+    result = ted_populate.synthesize(dangling, [job("PROP_X", z=0.0)], TEAM_INDEX)
+    assert result.expected_table == {}
+    assert not [r for r in parse(result.staged_bytes).roots if r.type_id == 2]
 
 
 def test_synthesize_flag_on_gate_refusals_carry_team_entries(tt_on, monkeypatch):
@@ -3100,7 +3109,7 @@ def test_cli_team_entries_receipt_matrix(kuat_cli_env, tmp_path, monkeypatch, tt
     assert rc == 0
     assert receipt["table_created"] is True and receipt["team_entries"] == 3
     assert receipt["placements"][0]["team_entry"] is False
-    assert [r.type_id for r in parse(map_path.read_bytes()).roots] == [0x00, 0x03, 0x02, 0x01]
+    assert [r.type_id for r in parse(map_path.read_bytes()).roots] == [0x00, 0x02, 0x01]
     assert _team_entries(map_path.read_bytes()) == [
         (i, eaw_crc32("MARKER_S"), 0.5, 0.5) for i in (1, 2, 3)]
     assert set(receipt) == {"operation", "map", "placements", "gates", "error_class",
@@ -3184,21 +3193,13 @@ def test_cli_team_entries_on_editor_gate_outcomes(kuat_cli_env, tmp_path, monkey
                    expected_table=staged.expected_table)
 
 
-def test_cli_step6_rebuild_refusal_receipt_row(kuat_cli_env, tmp_path, tt_on):
-    # An existing table whose rebuild would be EMPTY (a dangling entry for
-    # objectid 99 of the DEFENDING FORCES class; the sole record is class
-    # 111, nobody's owner): the prop job places, the step-6 rebuild refuses,
-    # and the receipt takes the "refusal before serialization" row.
+def test_cli_step6_empty_rebuild_removes_table(kuat_cli_env, tmp_path, tt_on):
     index_path, map_path = kuat_cli_env
-    map_path.write_bytes(space_map(SPACE_RECORD, team_entries=(team_entry(99, key=DFP),),
-                                   root_c3=raw_root_c3()))
-    before = map_path.read_bytes()
+    map_path.write_bytes(space_map(SPACE_RECORD, team_entries=(team_entry(99, key=DFP),)))
     rc, receipt = _run(tmp_path, map_path, index_path, PROP_ONLY)
-    assert rc == 1 and receipt["error_class"] == PBU
-    assert receipt["table_created"] is False and receipt["team_entries"] is None
-    assert receipt["placements"] == [] and receipt["promoted"] is False
-    assert receipt["gates"] == {"kernel": "not-run", "registry": "not-run", "editor": "skipped"}
-    assert map_path.read_bytes() == before
+    assert rc == 0
+    assert receipt["table_created"] is False and receipt["team_entries"] == 0
+    assert not [r for r in parse(map_path.read_bytes()).roots if r.type_id == 2]
 
 
 def test_cli_object_create_shares_the_team_entries_receipt(kuat_cli_env, tmp_path, tt_on):
@@ -3231,8 +3232,8 @@ def test_cli_utapau_style_land_run_rewrites_the_table_and_keeps_raw_roots(cli_en
     receipt = _receipt(report)
     assert receipt["team_entries"] == 1 and receipt["table_created"] is False
     after = map_path.read_bytes()
-    assert [r.type_id for r in parse(after).roots] == [0x00, 0x13, 0x03, 0x02, 0x01]
-    assert _raw_root_bytes(after) == _raw_root_bytes(UTAPAU_LAND)
+    assert [r.type_id for r in parse(after).roots] == [0x00, 0x13, 0x02, 0x01]
+    assert _raw_root_bytes(after) == [(k, v) for k, v in _raw_root_bytes(UTAPAU_LAND) if k != 3]
     assert _team_entries(after) == [(1, PAD, 0.5, 0.25)]    # renormalized from (0.1, 0.2)
 
 

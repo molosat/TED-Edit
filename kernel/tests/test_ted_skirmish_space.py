@@ -208,13 +208,8 @@ def test_a_list_that_already_had_children_is_not_asserted_to_carry_bit_31(
     assert [row[0] for row in roster(result.staged_bytes)] == [7, 8]
 
 
-def test_an_empty_land_list_and_an_absent_list_still_refuse(tmp_path, gates):
-    """Section 5.1: only SPACE is admitted -- there is no land oracle -- and
-    an ABSENT list has nothing to place into either way."""
-    land = fx.land_map()
-    with pytest.raises(ted_populate.PopulateRefusal) as land_exc:
-        ted_populate.preflight(parse(land))
-    assert land_exc.value.error_class == "generation-unobservable"
+def test_an_empty_land_list_is_admitted_and_an_absent_list_refuses(tmp_path, gates):
+    assert ted_populate.preflight(parse(fx.land_map())).kind == "land"
 
     # A space map with no c:102 object chunk at all.
     body = (space_bounds(outer=(DIMS[0] / 2.0, DIMS[1] / 2.0))
@@ -343,7 +338,7 @@ def test_stage_space_writes_records_flag_start_positions_and_header(
     assert starts.body.payload == (
         struct.pack("<I", 2) + struct.pack("<ff", -4200.0, -2600.0)
         + struct.pack("<ff", 4200.0, 2600.0))
-    assert result.start_positions == {"count": 2, "action": "inserted"}
+    assert result.start_positions == {"count": 2, "action": "replaced"}
 
     # The receipt-side accounting.
     assert [t.team for t in result.teams] == ["Team_00", "Team_01"]
@@ -644,7 +639,7 @@ def test_the_space_cli_dry_run_stages_gates_and_installs_nothing(
     assert receipt["error_class"] is None
     assert len(receipt["teams"]) == 2
     assert receipt["sha256_after"] != receipt["sha256_before"]
-    assert receipt["start_positions"] == {"count": 2, "action": "inserted"}
+    assert receipt["start_positions"] == {"count": 2, "action": "replaced"}
 
 
 def test_the_space_cli_promotes_once_both_flags_are_on(tmp_path, gates,
