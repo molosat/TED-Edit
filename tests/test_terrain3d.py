@@ -363,3 +363,85 @@ def test_gl_lobby_preview_orientation_bounds_and_no_objects(cpu_view):
                                                        (0, 0, 90), True),))
     after = render_gl_preview(with_object, textures, 64)
     np.testing.assert_array_equal(before, after)
+
+
+def test_feature_validation_rect_copy_and_clear(cpu_view):
+    view, _ = cpu_view
+    rgba = np.full((3, 5, 4), 255, np.uint8)
+    view.set_features(rgba, (40., -20.), 2., opacity=.4)
+    assert view._features_rect == (2., -1., .5, .3)
+    assert view._features_opacity == .4 and view._features_dirty
+    rgba[:] = 0
+    assert np.all(view._features == 255)
+    for bad in (np.zeros((0, 1, 4), np.uint8), np.zeros((2, 2, 3), np.uint8), np.zeros((2, 2, 4))):
+        with pytest.raises(ValueError, match="raster"):
+            view.set_features(bad, (0, 0), 2)
+    for origin, step in (((0,), 1), ((np.nan, 0), 1), ((0, 0), 0), ((0, 0), np.inf), ((0, 0), None)):
+        with pytest.raises(ValueError, match="origin"):
+            view.set_features(rgba, origin, step)
+    for opacity in (-1, 2, np.nan):
+        with pytest.raises(ValueError, match="opacity"):
+            view.set_features(None, opacity=opacity)
+    view.set_features(None)
+    assert view._features is None and view._features_dirty
+    view.set_features(rgba, (0, 0), 2)
+    view.set_model(view._model)
+    assert view._features is None
+
+
+def test_fog_parameters_without_gl():
+    from types import SimpleNamespace
+    pytest.importorskip("PySide6")
+    pytest.importorskip("OpenGL")
+    from tededit.cinematic_eval import CinematicSample
+    from tededit.ui.terrain3d import fog_parameters
+    fog = SimpleNamespace(vector3=(1234., 5678., 0.), position=(-.1, .25, 2.))
+    sample = CinematicSample((20., 40., 60.), (0., 0., 0.), 55., 0., fog)
+    assert fog_parameters(sample) == (1234., 5678., (0., .25, 1.), (20., 40., 60.))
+    assert fog.position == (-.1, .25, 2.)
+    assert fog_parameters(None) is None
+    assert fog_parameters(CinematicSample(None, sample.target, 55, 0, fog)) is None
+    assert fog_parameters(CinematicSample(sample.camera, None, 55, 0, fog)) is None
+    assert fog_parameters(CinematicSample(sample.camera, sample.target, 55, 0, None)) is None
+    for planes in ((2, 1, 0), (1, 1, 0), (np.nan, 2, 0), (1, np.inf, 0), (), None):
+        fog.vector3 = planes
+        assert fog_parameters(sample) is None
+    fog.vector3 = (1., 100., 0.)
+    for colour in (None, (1, 2), (0, np.nan, 0), "bad"):
+        fog.position = colour
+        assert fog_parameters(sample)[2] == (1., 1., 1.)
+    del fog.position
+    assert fog_parameters(sample)[2] == (1., 1., 1.)
+    assert fog_parameters(CinematicSample((np.inf, 0, 0), sample.target, 55, 0, fog)) is None
+
+
+def test_features_and_cinematic_fog_render_and_cleanup(gl_view):
+    from types import SimpleNamespace
+    from OpenGL import GL
+    from tededit.cinematic_eval import CinematicSample
+    view, _ = gl_view
+    before = framebuffer(view)
+    view.set_features(np.full((20, 20, 4), [255, 0, 255, 255], np.uint8), (0., 0.), 2.)
+    draped = framebuffer(view)
+    assert np.any(before != draped)
+    view.set_features(None)
+    np.testing.assert_array_equal(framebuffer(view), before)
+    # Keep the orbit projection identical, so the only changed pixels are fog.
+    direction, _, _ = view._camera_basis()
+    eye = tuple(view._target + view._distance * direction)
+    fog = SimpleNamespace(vector3=(0., 1., 0.), position=(1., 1., 1.))
+    view.set_cinematic_camera(CinematicSample(eye, tuple(view._target), 45., 0., fog))
+    fogged = framebuffer(view)
+    assert np.any(fogged != before)
+    assert np.any(np.all(fogged[..., :3] == 255, axis=-1))
+    view.set_cinematic_camera(None)
+    np.testing.assert_array_equal(framebuffer(view), before)
+    view.set_features(np.full((2, 2, 4), 255, np.uint8), (0., 0.), 20.)
+    framebuffer(view)
+    handle = view._features_tex
+    view.cleanup()
+    view.makeCurrent()
+    try:
+        assert not GL.glIsTexture(handle)
+    finally:
+        view.doneCurrent()

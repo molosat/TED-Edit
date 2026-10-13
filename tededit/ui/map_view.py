@@ -225,6 +225,10 @@ class MapView(QGraphicsView):
         self._set_navigation_bounds()
         self.sync_features(model)
 
+    def feature_preview_data(self):
+        """Textures and reusable CPU previews; workers should copy the cache."""
+        return self._feature_atlas, self._track_textures, self._preview_cache
+
     def _cached_preview(self, key, render):
         # Feature snapshots are frozen and hashable; edits re-render only what changed.
         try:

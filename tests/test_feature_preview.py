@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from tededit import kernel
-from tededit.feature_preview import decal_image, track_image
+from tededit.feature_preview import composite_features, decal_image, track_image
 from tededit.features import DecalInfo, TrackInfo
 from tededit.model import MapModel
 
@@ -280,3 +280,128 @@ def test_feature_tasks_ignore_stale_maps_games_and_clear_folder(qt_app, monkeypa
     assert window.view._feature_atlas is None
     window.close()
     qt_app.processEvents()
+
+
+def test_composite_offsets_clipping_and_source_over_order():
+    a, b, t = decal(), decal(position=(0., 0., 0.)), track()
+    snapshot = replace(model(), heights=np.zeros((3, 4), np.float32), decals=(a, b), tracks=(t,))
+    # Preview origins deliberately include fractional offsets, negative edges,
+    # and an image extending past both positive terrain boundaries.
+    cache = {
+        ("decals", a): (np.full((2, 2, 4), [255, 0, 0, 128], np.uint8), (4.5, 8.5), 2.),
+        ("decals", b): (np.full((30, 40, 4), [0, 255, 0, 128], np.uint8), (-2., -2.), 2.),
+        ("tracks", t): (np.full((2, 2, 4), [0, 0, 255, 128], np.uint8), (4.5, 8.5), 2.),
+    }
+    result = composite_features(snapshot, None, {}, cache=cache)
+    assert result[1:] == ((0., 0.), 2.)
+    assert result[0].shape == (20, 30, 4)
+    np.testing.assert_array_equal(result[0][0, 0], [0, 255, 0, 128])
+    np.testing.assert_array_equal(result[0][-1, -1], [0, 255, 0, 128])
+    # Green covers red, then blue covers both: straight-alpha source-over.
+    np.testing.assert_allclose(result[0][4, 2], [36, 73, 146, 224], atol=1)
+    np.testing.assert_array_equal(result[0][3, 2], [0, 255, 0, 128])
+    np.testing.assert_array_equal(result[0][4, 4], [0, 255, 0, 128])
+
+
+def test_composite_resamples_pixel_centres_and_reuses_mapview_cache(qt_app, monkeypatch):
+    from tededit import feature_preview
+    from tededit.ui.map_view import MapView
+    snapshot = replace(model(), heights=np.zeros((10, 10), np.float32))
+    view = MapView()
+    view.show_model(snapshot)
+    view.set_feature_textures(atlas(), {"river.tga": texture()})
+    image, textures, cache = view.feature_preview_data()
+    monkeypatch.setattr(feature_preview, "decal_image", lambda *a: pytest.fail("Cached decal was rendered again"))
+    monkeypatch.setattr(feature_preview, "track_image", lambda *a: pytest.fail("Cached track was rendered again"))
+    result = composite_features(snapshot, image, textures, cache=cache)
+    assert result is not None
+    # Rows increase toward +world y. Cached tracks at step 2 are not shifted.
+    np.testing.assert_array_equal(result[0][2, 0], pixel(cache[("tracks", track())], 1, 5))
+    view.close()
+
+
+def test_composite_cap_empty_invalid_and_visibility_is_callers_choice():
+    a = decal()
+    snapshot = replace(model(), heights=np.zeros((2, 1001), np.float32), decals=(a,), tracks=())
+    cache = {("decals", a): (np.full((10, 10, 4), 255, np.uint8), (0., 0.), 2.)}
+    rgba, origin, step = composite_features(snapshot, None, {}, cache=cache)
+    assert max(rgba.shape[:2]) == 4096 and step == 20000/4096
+    assert origin == (0., 0.)
+    assert composite_features(replace(snapshot, decals=()), None, {}, cache=cache) is None
+    assert composite_features(replace(snapshot, heights=None), atlas(), {}) is None
+    for step in (0, -1, np.nan, np.inf):
+        with pytest.raises(ValueError):
+            composite_features(snapshot, None, {}, step)
+    # Hidden families are omitted by the caller, never guessed by the compositor.
+    hidden = replace(snapshot, decals=())
+    assert composite_features(hidden, None, {}, cache=cache) is None
+    outside = {("decals", a): (np.full((2, 2, 4), 255, np.uint8), (-20., -20.), 2.)}
+    assert composite_features(snapshot, None, {}, cache=outside) is None
+
+
+def test_composite_populates_cache_once(monkeypatch):
+    from tededit import feature_preview
+    calls = []
+    snapshot = replace(model(), heights=np.zeros((4, 4), np.float32), tracks=())
+    original = feature_preview.decal_image
+    monkeypatch.setattr(feature_preview, "decal_image", lambda *args: (calls.append(args), original(*args))[1])
+    cache = {}
+    first = composite_features(snapshot, atlas(), {}, cache=cache)
+    second = composite_features(snapshot, atlas(), {}, cache=cache)
+    assert len(calls) == 1
+    np.testing.assert_array_equal(first[0], second[0])
+
+
+def test_terrain_composite_family_visibility_opacity_and_stale_results(qt_app, monkeypatch):
+    from tededit.ui import main_window
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, remove=lambda *a: None))
+    window = main_window.MainWindow()
+    jobs, received = [], []
+    monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
+    window.show_model(replace(model(), heights=np.zeros((10, 10), np.float32)))
+    window.terrain_view = SimpleNamespace(set_features=lambda *args: received.append(args),
+                                          set_textures=lambda *args: None)
+    window.view.set_feature_textures(atlas(), {"river.tga": texture()})
+    window.layers_dock.checkboxes["decals"].setChecked(True)
+    # Control state directly to exercise opacity without widget ranges.
+    original = window.layers_dock.state
+    monkeypatch.setattr(window.layers_dock, "state", lambda family:
+                        (True, .25) if family == "decals" else (False, .9) if family == "tracks" else original(family))
+    window._rebuild_terrain_features()
+    key, build = jobs[-1]
+    result = build()
+    expected_cache = dict(window.view.feature_preview_data()[2])
+    rgba, origin, step = expected_cache[("decals", decal())]
+    scaled = rgba.copy(); scaled[..., 3] = np.rint(scaled[..., 3]*.25).astype(np.uint8)
+    expected_cache[("decals", decal())] = scaled, origin, step
+    expected = composite_features(replace(window.model, tracks=()), atlas(), {}, cache=expected_cache)
+    np.testing.assert_array_equal(result[0], expected[0])
+    window._task_finished(key, result)
+    np.testing.assert_array_equal(received[-1][0], expected[0])
+    # Family opacity never changes the shared 2D raster.
+    np.testing.assert_array_equal(window.view.feature_preview_data()[2][("decals", decal())][0], rgba)
+    window.set_game_folder(None)
+    assert received[-1] == (None,)
+    window._task_finished(key, result)
+    assert received[-1] == (None,)
+    window.terrain_view = None
+    window.close()
+
+
+def test_terrain_composite_rebuilds_when_textures_arrive_later(qt_app, monkeypatch):
+    from tededit.ui import main_window
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, remove=lambda *a: None))
+    window = main_window.MainWindow()
+    jobs = []
+    monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
+    window.show_model(replace(model(), heights=np.zeros((10, 10), np.float32)))
+    window.layers_dock.checkboxes["decals"].setChecked(True)
+    window._rebuild_terrain_features()
+    assert not jobs
+    # The same map and layer state with newly loaded textures must still build.
+    window.view.set_feature_textures(atlas(), {"river.tga": texture()})
+    window._rebuild_terrain_features()
+    assert jobs and jobs[-1][0][0] == "feature_composite"
+    window.close()

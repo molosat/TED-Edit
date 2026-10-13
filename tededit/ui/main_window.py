@@ -1,6 +1,7 @@
 ﻿"""Document editor, asynchronous game data, and two terrain views."""
 
 import math
+from dataclasses import replace
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -14,6 +15,7 @@ from .. import brushes, kernel
 from ..document import MapDocument, SaveRefused
 from ..gamedata import find_game_roots, texture_stems
 from ..kernel import error_message
+from ..feature_preview import composite_features, decal_image, track_image
 from ..model import MapModel
 from ..preview import export_preview, preview_path, render_preview
 from ..templates import TemplateProvider, IN_MAP_NOTICE
@@ -74,6 +76,9 @@ class MainWindow(QMainWindow):
         self._tasks = {}
         self._textures_requested = None
         self._feature_textures_requested = None
+        self._feature_composite_serial = 0
+        self._feature_composite_signature = None
+        self._feature_composite = None
         self._terrain_dirty = True
         self.terrain_view = None
         self._terrain_failure_message = ""
@@ -340,6 +345,8 @@ class MainWindow(QMainWindow):
         self._feature_textures_requested = None
         self._rasters = {}
         self._render_rasters()
+        self._clear_terrain_features()
+        self.view.set_feature_textures(None, {})
         self.view.show_model(model)
         self.features_dock.configure(model, editable_land=self.document is not None and self.document.editable)
         self._refresh_track_textures()
@@ -422,6 +429,7 @@ class MainWindow(QMainWindow):
         self.view.set_objects_visible(*self.layers_dock.state("objects"))
         for family in self.view.feature_items:
             self.view.set_features_visible(family, *self.layers_dock.state(family))
+        self._rebuild_terrain_features()
         if self.tabs.currentIndex() == 1:
             self._sync_terrain()
 
@@ -1223,6 +1231,7 @@ class MainWindow(QMainWindow):
         self._textures_requested = None
         self._feature_textures_requested = None
         self.view.set_feature_textures(None, {})
+        self._clear_terrain_features()
         if self.terrain_view is not None:
             self.terrain_view.set_textures({})
         if self._game_root is None:
@@ -1263,6 +1272,14 @@ class MainWindow(QMainWindow):
             land = len(result["land"].templates) if "land" in result else 0
             space = len(result["space"].templates) if "space" in result else 0
             self.statusBar().showMessage(f"Object templates ready: {land} land, {space} space")
+        elif key[0] == "feature_composite":
+            if key[2] != self._map_generation or key[3] != self._feature_composite_serial:
+                return
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"3D feature preview unavailable. {result}")
+                return
+            self._feature_composite = result
+            self._apply_terrain_features()
         elif key == self._feature_textures_requested:
             if key[2] != self._map_generation:
                 return
@@ -1271,6 +1288,7 @@ class MainWindow(QMainWindow):
                 return
             atlas, images, failures = result
             self.view.set_feature_textures(atlas, images)
+            self._rebuild_terrain_features()
             if failures:
                 self.statusBar().showMessage("Feature texture fallbacks: " + "; ".join(failures))
         elif key == self._textures_requested and self.terrain_view is not None:
@@ -1352,6 +1370,7 @@ class MainWindow(QMainWindow):
             if self._terrain_dirty:
                 self.terrain_view.set_model(self.model)
                 self._terrain_dirty = False
+                self._apply_terrain_features()
             visible, opacity = self.layers_dock.state("passability")
             self.terrain_view.set_overlay(self._rasters.get("passability") if visible else None, opacity)
             self.terrain_view.set_show_objects(self.layers_dock.state("objects")[0])
@@ -1360,9 +1379,70 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._terrain_failed(str(exc))
             return
+        self._rebuild_terrain_features()
         self._request_textures()
 
         self._update_cinematic()
+
+    def _clear_terrain_features(self):
+        self._feature_composite_serial += 1
+        self._feature_composite_signature = None
+        self._feature_composite = None
+        self._apply_terrain_features()
+
+    def _apply_terrain_features(self):
+        view = self.terrain_view
+        if view is not None and hasattr(view, "set_features"):
+            if self._feature_composite is None:
+                view.set_features(None)
+            else:
+                view.set_features(*self._feature_composite)
+
+    def _rebuild_terrain_features(self):
+        model = self.model
+        if model is None:
+            return
+        atlas, textures, shared_cache = self.view.feature_preview_data()
+        states = tuple(self.layers_dock.state(family) for family in ("decals", "tracks"))
+        shape = model.heights.shape if model.heights is not None else None
+        signature = (self._game_generation, self._map_generation, shape,
+                     model.decals, model.tracks, states, id(shared_cache),
+                     id(atlas), tuple(sorted(textures)))
+        if signature == self._feature_composite_signature:
+            return
+        self._feature_composite_signature = signature
+        self._feature_composite_serial += 1
+        self._feature_composite = None
+        self._apply_terrain_features()
+        families = (model.decals if states[0][0] and states[0][1] > 0 else (),
+                    model.tracks if states[1][0] and states[1][1] > 0 else ())
+        if shape is None or not any(families) or (atlas is None and not textures):
+            return
+        snapshot = replace(model, decals=families[0], tracks=families[1])
+        # The GUI owns its cache. A worker receives a shallow snapshot; only
+        # opacity-adjusted arrays are copied, never altered in the shared cache.
+        cache, textures = dict(shared_cache), dict(textures)
+
+        def build():
+            for family, items, (_, opacity) in zip(("decals", "tracks"), families, states):
+                for feature in items or ():
+                    key = (family, feature)
+                    if key not in cache:
+                        cache[key] = (decal_image(atlas, feature) if family == "decals" else
+                                      track_image(textures.get(feature.texture.lower()), feature))
+                    result = cache[key]
+                    if result is not None and opacity != 1:
+                        rgba, origin, step = result
+                        rgba = rgba.copy()
+                        rgba[..., 3] = np.rint(rgba[..., 3]*opacity).astype(np.uint8)
+                        cache[key] = rgba, origin, step
+            return composite_features(snapshot, atlas, textures, cache=cache)
+
+        # Myrkr's cold ribbon previews alone take hundreds of milliseconds;
+        # compositing also scales with map/feature area. Keep rebuilds off Qt.
+        key = ("feature_composite", self._game_generation, self._map_generation,
+               self._feature_composite_serial)
+        self._start_task(key, build)
 
     def _request_feature_textures(self):
         if self.game_data is None or self.model is None:

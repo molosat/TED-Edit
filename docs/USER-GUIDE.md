@@ -697,8 +697,9 @@ The exporter refuses the game's own Data folder.
 - The 2D view previews decals with their atlas slot and tracks with their
   texture on the editor's ribbon mesh, using the editor's texture stretch and
   opacity rules. Texture scrolling isn't animated, blending against terrain
-  uses plain alpha, and the 3D view doesn't show decals or tracks.
-- Cinematic fog values are retained but aren't rendered in the terrain preview.
+  uses plain alpha, and the 3D view also drapes decals and tracks on the terrain.
+- Cinematic fog keys are previewed as linear distance fog when looking through
+  the cinematic camera. Fog colour comes from mini `0x01` (inferred, not decompiled).
   Bone attachment isn't modeled. A missing linked object uses the stored
   camera-key position for preview without erasing the link.
 - Camera positions without a target can be shown in 2D but can't override

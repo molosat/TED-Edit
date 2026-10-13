@@ -241,3 +241,68 @@ def track_image(texture_rgba, track, world_per_pixel=2.):
         return np.rint(np.clip(canvas*255, 0, 255)).astype(np.uint8), tuple(origin), world_per_pixel
     except (TypeError, ValueError, OverflowError, ZeroDivisionError):
         return None
+
+
+def composite_features(model, atlas, track_textures, world_per_pixel=2.0, cache=None):
+    """Source-over decals then tracks across the terrain's world extent.
+
+    Visibility and family opacity belong to the caller. Cache keys and preview
+    resolutions match MapView, so its immutable feature snapshots can be reused.
+    """
+    if not np.isfinite(world_per_pixel) or world_per_pixel <= 0:
+        raise ValueError("world_per_pixel must be finite and positive")
+    if model.heights is None or min(model.heights.shape) < 2:
+        return None
+    h, w = model.heights.shape
+    extent = np.array((w-1, h-1), dtype=float)*20
+    step = max(float(world_per_pixel), float(extent.max()/4096))
+    width, height = np.minimum(4096, np.ceil(extent/step).astype(int))
+    canvas = np.zeros((height, width, 4), dtype=np.uint8)
+    drawn = False
+    for family, items in (("decals", model.decals), ("tracks", model.tracks)):
+        for feature in items or ():
+            key = (family, feature)
+            try:
+                cached = cache is not None and key in cache
+            except TypeError:
+                cached = False
+            if cached:
+                result = cache[key]
+            else:
+                result = (decal_image(atlas, feature) if family == "decals" else
+                          track_image(track_textures.get(feature.texture.lower()), feature))
+                if cache is not None:
+                    try:
+                        cache[key] = result
+                    except TypeError:
+                        pass
+            if result is None:
+                continue
+            image, origin, source_step = result
+            origin = np.asarray(origin, dtype=float)
+            size = np.array(image.shape[1::-1])*source_step
+            # Destination pixel centres, clipped to both world footprints.
+            lo = np.maximum(0, np.ceil(origin/step-.5).astype(int))
+            hi = np.minimum((width, height), np.ceil(np.minimum(origin+size, extent)/step-.5).astype(int))
+            if np.any(hi <= lo):
+                continue
+            premult = image.astype(np.float32)/255
+            premult[..., :3] *= premult[..., 3, None]
+            # Work in strips to bound temporary memory for large decals.
+            for y0 in range(lo[1], hi[1], 128):
+                y1 = min(y0+128, hi[1])
+                x, y = np.meshgrid((np.arange(lo[0], hi[0])+.5)*step,
+                                   (np.arange(y0, y1)+.5)*step)
+                u = ((x-origin[0])/source_step-.5)/max(image.shape[1]-1, 1)
+                v = ((y-origin[1])/source_step-.5)/max(image.shape[0]-1, 1)
+                source = _sample(premult, u, v)
+                region = canvas[y0:y1, lo[0]:hi[0]]
+                dest = region.astype(np.float32)/255
+                sa = source[..., 3, None]
+                alpha = sa + dest[..., 3, None]*(1-sa)
+                rgb = source[..., :3] + dest[..., :3]*dest[..., 3, None]*(1-sa)
+                np.divide(rgb, alpha, out=rgb, where=alpha > 0)
+                region[..., :3] = np.rint(np.clip(rgb*255, 0, 255)).astype(np.uint8)
+                region[..., 3] = np.rint(alpha[..., 0]*255).astype(np.uint8)
+            drawn = True
+    return (canvas, (0., 0.), step) if drawn else None

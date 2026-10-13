@@ -18,6 +18,33 @@ from ..model import MapModel
 from ..terrain import (CELL_SIZE, TEXTURE_REPEAT_CELLS, TEXTURE_SIZE,
                        build_mesh, object_markers, texture_array)
 
+def fog_parameters(sample):
+    """Validated world-distance fog, or None without a cinematic eye/target.
+
+    Mini 0x0A is vector3 (observed near/far); mini 0x01 is position
+    (inferred colour, not decompiled).
+    """
+    if sample is None or sample.fog is None or sample.camera is None or sample.target is None:
+        return None
+    try:
+        near, far = map(float, sample.fog.vector3[:2])
+        eye = np.asarray(sample.camera, dtype=float)
+        if not math.isfinite(near) or not math.isfinite(far) or near >= far:
+            return None
+        if eye.shape != (3,) or not np.isfinite(eye).all():
+            return None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    colour = np.ones(3)
+    try:
+        candidate = np.asarray(sample.fog.position, dtype=float)
+        if candidate.shape == (3,) and np.isfinite(candidate).all():
+            colour = np.clip(candidate, 0, 1)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        pass
+    return near, far, tuple(colour), tuple(eye)
+
+
 _VERTEX = """#version 330 core
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
@@ -25,12 +52,14 @@ layout(location=2) in float baked_light;
 layout(location=3) in float slot;
 uniform mat4 mvp;
 out vec2 grid;
+out vec3 world_position;
 out vec3 surface_normal;
 out float light_byte;
 out float vertex_slot;
 void main() {
     gl_Position = mvp * vec4(position, 1.0);
     grid = position.xy / 20.0;
+    world_position = position;
     surface_normal = normal;
     light_byte = baked_light;
     vertex_slot = slot;
@@ -39,12 +68,22 @@ void main() {
 
 _FRAGMENT = """#version 330 core
 in vec2 grid;
+in vec3 world_position;
 in vec3 surface_normal;
 in float light_byte;
 in float vertex_slot;
 uniform sampler2DArray terrain;
 uniform usampler2D corners;
 uniform sampler2D overlay;
+uniform sampler2D features;
+uniform vec4 features_rect;
+uniform float features_opacity;
+uniform bool has_features;
+uniform bool has_fog;
+uniform float fog_near;
+uniform float fog_far;
+uniform vec3 fog_colour;
+uniform vec3 eye_position;
 uniform vec2 grid_extent;
 uniform float repeat_cells;
 uniform float overlay_opacity;
@@ -70,6 +109,14 @@ void main() {
                        texture(terrain, vec3(uv, float(s.a))), t.x);
         base = mix(bottom, top, t.y);
     }
+    if (has_features && !flat_plane) {
+        vec2 feature_uv = (grid - features_rect.xy) / features_rect.zw;
+        if (all(greaterThanEqual(feature_uv, vec2(0.0))) &&
+            all(lessThanEqual(feature_uv, vec2(1.0)))) {
+            vec4 drape = texture(features, feature_uv);
+            base.rgb = mix(base.rgb, drape.rgb, drape.a * features_opacity);
+        }
+    }
     float lambert = max(dot(normalize(surface_normal), normalize(vec3(-0.4,-0.6,1.0))), 0.0);
     float illumination = flat_plane ? 1.0 : (has_light ? light_byte : lambert);
     base.rgb *= illumination;
@@ -78,6 +125,11 @@ void main() {
         vec2 overlay_uv = (grid + vec2(0.5)) / (grid_extent + vec2(1.0));
         vec4 drape = texture(overlay, overlay_uv);
         base.rgb = mix(base.rgb, drape.rgb, drape.a * overlay_opacity);
+    }
+    if (has_fog) {
+        float factor = clamp((distance(world_position, eye_position) - fog_near) /
+                             (fog_far - fog_near), 0.0, 1.0);
+        base.rgb = mix(base.rgb, fog_colour, factor);
     }
     colour = vec4(base.rgb, 1.0);
 }
@@ -116,6 +168,10 @@ class Terrain3DView(QOpenGLWidget):
         self._textures = None
         self._slot_images = {}
         self._overlay = None
+        self._features = None
+        self._features_rect = (0., 0., 1., 1.)
+        self._features_opacity = 1.0
+        self._features_dirty = True
         self._overlay_opacity = 0.5
         self._show_objects = True
         self._show_light = True
@@ -123,7 +179,7 @@ class Terrain3DView(QOpenGLWidget):
         self._program = self._marker_program = 0
         self._vao = self._vbo = self._ebo = 0
         self._marker_vao = self._marker_vbo = 0
-        self._terrain_tex = self._corners_tex = self._overlay_tex = 0
+        self._terrain_tex = self._corners_tex = self._overlay_tex = self._features_tex = 0
         self._gl_context = None
         self._cleanup_surface = None
         self._context_destroyed_callback = None
@@ -153,6 +209,10 @@ class Terrain3DView(QOpenGLWidget):
         self._textures_dirty = True
         # An overlay belongs to the previous model's grid.
         self._overlay = None
+        self._features = None
+        self._features_rect = (0., 0., 1., 1.)
+        self._features_opacity = 1.0
+        self._features_dirty = True
         self._overlay_dirty = True
         self.reset_camera()
         self.update()
@@ -162,6 +222,30 @@ class Terrain3DView(QOpenGLWidget):
         self._textures = texture_array(slot_images, slots=slots)
         self._slot_images = dict(slot_images)
         self._textures_dirty = True
+        self.update()
+
+    def set_features(self, rgba, origin_world_xy=None, world_per_pixel=None, opacity=1.0):
+        if not math.isfinite(opacity) or not 0 <= opacity <= 1:
+            raise ValueError("Features opacity must be in 0..1")
+        rect = (0., 0., 1., 1.)
+        if rgba is not None:
+            rgba = np.asarray(rgba)
+            if rgba.ndim != 3 or rgba.shape[2] != 4 or 0 in rgba.shape or rgba.dtype != np.uint8:
+                raise ValueError("Features must be a nonempty uint8 (h, w, 4) raster")
+            try:
+                origin = np.asarray(origin_world_xy, dtype=float)
+                step = float(world_per_pixel)
+                if origin.shape != (2,) or not np.isfinite(origin).all() or not math.isfinite(step) or step <= 0:
+                    raise ValueError()
+                rect = (*tuple(origin / CELL_SIZE), rgba.shape[1]*step/CELL_SIZE,
+                        rgba.shape[0]*step/CELL_SIZE)
+                if not np.isfinite(rect).all():
+                    raise ValueError()
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("Features origin and pixel size must be finite; pixel size must be positive") from None
+            rgba = np.ascontiguousarray(rgba).copy()
+        self._features, self._features_rect, self._features_opacity = rgba, rect, opacity
+        self._features_dirty = True
         self.update()
 
     def set_overlay(self, rgba: np.ndarray | None, opacity: float = 0.5) -> None:
@@ -316,13 +400,14 @@ class Terrain3DView(QOpenGLWidget):
     def _release_resources(self) -> None:
         """GL-only cleanup; also callable after the C++ widget is destroyed."""
         self._delete_mesh()
-        textures = [n for n in (self._terrain_tex, self._overlay_tex) if n]
+        textures = [n for n in (self._terrain_tex, self._overlay_tex, self._features_tex) if n]
         if textures:
             GL.glDeleteTextures(textures)
         for program in (self._program, self._marker_program):
             if program:
                 GL.glDeleteProgram(program)
-        self._terrain_tex = self._overlay_tex = self._program = self._marker_program = 0
+        self._terrain_tex = self._overlay_tex = self._features_tex = self._program = self._marker_program = 0
+        self._features_dirty = True
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
 
     def cleanup(self) -> None:
@@ -417,6 +502,21 @@ class Terrain3DView(QOpenGLWidget):
             GL.glTexParameteri(GL.GL_TEXTURE_2D, direction, GL.GL_CLAMP_TO_EDGE)
         self._overlay_dirty = False
 
+    def _upload_features(self) -> None:
+        if self._features_tex:
+            GL.glDeleteTextures([self._features_tex])
+        self._features_tex = int(GL.glGenTextures(1))
+        GL.glActiveTexture(GL.GL_TEXTURE3)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._features_tex)
+        rgba = np.zeros((1, 1, 4), dtype=np.uint8) if self._features is None else self._features
+        h, w = rgba.shape[:2]
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, rgba)
+        for parameter in (GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER):
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, parameter, GL.GL_LINEAR)
+        for direction in (GL.GL_TEXTURE_WRAP_S, GL.GL_TEXTURE_WRAP_T):
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, direction, GL.GL_CLAMP_TO_EDGE)
+        self._features_dirty = False
+
     def _camera_basis(self):
         direction = np.array([math.cos(self._elevation) * math.cos(self._yaw),
                               math.cos(self._elevation) * math.sin(self._yaw),
@@ -483,6 +583,8 @@ class Terrain3DView(QOpenGLWidget):
             self._upload_textures()
         if self._overlay_dirty:
             self._upload_overlay()
+        if self._features_dirty:
+            self._upload_features()
         if self._mesh is None:
             return
         GL.glEnable(GL.GL_DEPTH_TEST)
@@ -493,10 +595,22 @@ class Terrain3DView(QOpenGLWidget):
         GL.glUniformMatrix4fv(uniform("mvp"), 1, False, mvp)
         for unit, target, texture, name in ((0, GL.GL_TEXTURE_2D_ARRAY, self._terrain_tex, "terrain"),
                                           (1, GL.GL_TEXTURE_2D, self._corners_tex, "corners"),
-                                          (2, GL.GL_TEXTURE_2D, self._overlay_tex, "overlay")):
+                                          (2, GL.GL_TEXTURE_2D, self._overlay_tex, "overlay"),
+                                          (3, GL.GL_TEXTURE_2D, self._features_tex, "features")):
             GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
             GL.glBindTexture(target, texture)
             GL.glUniform1i(uniform(name), unit)
+        GL.glUniform1i(uniform("has_features"), not preview and self._features is not None)
+        GL.glUniform4f(uniform("features_rect"), *self._features_rect)
+        GL.glUniform1f(uniform("features_opacity"), self._features_opacity)
+        fog = fog_parameters(self._cinematic_camera) if not preview else None
+        GL.glUniform1i(uniform("has_fog"), fog is not None)
+        if fog is not None:
+            near, far, colour, eye = fog
+            GL.glUniform1f(uniform("fog_near"), near)
+            GL.glUniform1f(uniform("fog_far"), far)
+            GL.glUniform3f(uniform("fog_colour"), *colour)
+            GL.glUniform3f(uniform("eye_position"), *eye)
         GL.glUniform1f(uniform("repeat_cells"), TEXTURE_REPEAT_CELLS)
         GL.glUniform1f(uniform("overlay_opacity"), self._overlay_opacity)
         GL.glUniform1i(uniform("has_overlay"), not preview and self._overlay is not None)
@@ -576,6 +690,7 @@ class _OffscreenTerrain:
     _upload_mesh = Terrain3DView._upload_mesh
     _upload_textures = Terrain3DView._upload_textures
     _upload_overlay = Terrain3DView._upload_overlay
+    _upload_features = Terrain3DView._upload_features
     _draw_gl = Terrain3DView._draw_gl
 
     def __init__(self, model, images):
@@ -584,13 +699,17 @@ class _OffscreenTerrain:
         self._textures = texture_array(images, slots=self._mesh.slot_remap)
         self._markers = np.empty((0, 6), dtype=np.float32)
         self._overlay = None
+        self._features = None
+        self._features_rect = (0., 0., 1., 1.)
+        self._features_opacity = 1.0
+        self._features_dirty = True
         self._overlay_opacity = 0.0
         self._show_objects = False
         self._show_light = True
         self._program = self._marker_program = 0
         self._vao = self._vbo = self._ebo = 0
         self._marker_vao = self._marker_vbo = 0
-        self._terrain_tex = self._corners_tex = self._overlay_tex = 0
+        self._terrain_tex = self._corners_tex = self._overlay_tex = self._features_tex = 0
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
 
 
