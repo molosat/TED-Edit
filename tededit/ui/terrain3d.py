@@ -76,6 +76,8 @@ uniform sampler2DArray terrain;
 uniform usampler2D corners;
 uniform sampler2D overlay;
 uniform sampler2D features;
+uniform sampler2D features_multiply;
+uniform sampler2D features_additive;
 uniform vec4 features_rect;
 uniform float features_opacity;
 uniform bool has_features;
@@ -113,6 +115,8 @@ void main() {
         if (all(greaterThanEqual(feature_uv, vec2(0.0))) &&
             all(lessThanEqual(feature_uv, vec2(1.0)))) {
             vec4 drape = texture(features, feature_uv);
+            base.rgb *= mix(vec3(1.0), texture(features_multiply, feature_uv).rgb, features_opacity);
+            base.rgb += texture(features_additive, feature_uv).rgb * features_opacity;
             base.rgb = mix(base.rgb, drape.rgb, drape.a * features_opacity);
         }
     }
@@ -168,6 +172,7 @@ class Terrain3DView(QOpenGLWidget):
         self._slot_images = {}
         self._overlay = None
         self._features = None
+        self._features_multiply = self._features_additive = None
         self._features_rect = (0., 0., 1., 1.)
         self._features_opacity = 1.0
         self._features_dirty = True
@@ -179,6 +184,7 @@ class Terrain3DView(QOpenGLWidget):
         self._vao = self._vbo = self._ebo = 0
         self._marker_vao = self._marker_vbo = 0
         self._terrain_tex = self._corners_tex = self._overlay_tex = self._features_tex = 0
+        self._features_multiply_tex = self._features_additive_tex = 0
         self._gl_context = None
         self._cleanup_surface = None
         self._context_destroyed_callback = None
@@ -209,6 +215,7 @@ class Terrain3DView(QOpenGLWidget):
         # An overlay belongs to the previous model's grid.
         self._overlay = None
         self._features = None
+        self._features_multiply = self._features_additive = None
         self._features_rect = (0., 0., 1., 1.)
         self._features_opacity = 1.0
         self._features_dirty = True
@@ -223,7 +230,8 @@ class Terrain3DView(QOpenGLWidget):
         self._textures_dirty = True
         self.update()
 
-    def set_features(self, rgba, origin_world_xy=None, world_per_pixel=None, opacity=1.0):
+    def set_features(self, rgba, origin_world_xy=None, world_per_pixel=None, opacity=1.0,
+                     *, multiply=None, additive=None):
         if not math.isfinite(opacity) or not 0 <= opacity <= 1:
             raise ValueError("Features opacity must be in 0..1")
         rect = (0., 0., 1., 1.)
@@ -243,6 +251,18 @@ class Terrain3DView(QOpenGLWidget):
             except (TypeError, ValueError, OverflowError):
                 raise ValueError("Features origin and pixel size must be finite; pixel size must be positive") from None
             rgba = np.ascontiguousarray(rgba).copy()
+        layers = []
+        for layer, default in ((multiply, 255), (additive, 0)):
+            if rgba is None:
+                layers.append(None)
+                continue
+            if layer is None:
+                layer = np.full(rgba.shape[:2] + (3,), default, np.uint8)
+            layer = np.asarray(layer)
+            if layer.shape != rgba.shape[:2] + (3,) or layer.dtype != np.uint8:
+                raise ValueError("Feature blend layers must be uint8 (h, w, 3) rasters matching features")
+            layers.append(np.ascontiguousarray(layer).copy())
+        self._features_multiply, self._features_additive = layers
         self._features, self._features_rect, self._features_opacity = rgba, rect, opacity
         self._features_dirty = True
         self.update()
@@ -399,13 +419,15 @@ class Terrain3DView(QOpenGLWidget):
     def _release_resources(self) -> None:
         """GL-only cleanup; also callable after the C++ widget is destroyed."""
         self._delete_mesh()
-        textures = [n for n in (self._terrain_tex, self._overlay_tex, self._features_tex) if n]
+        textures = [n for n in (self._terrain_tex, self._overlay_tex, self._features_tex,
+                               self._features_multiply_tex, self._features_additive_tex) if n]
         if textures:
             GL.glDeleteTextures(textures)
         for program in (self._program, self._marker_program):
             if program:
                 GL.glDeleteProgram(program)
         self._terrain_tex = self._overlay_tex = self._features_tex = self._program = self._marker_program = 0
+        self._features_multiply_tex = self._features_additive_tex = 0
         self._features_dirty = True
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
 
@@ -502,18 +524,29 @@ class Terrain3DView(QOpenGLWidget):
         self._overlay_dirty = False
 
     def _upload_features(self) -> None:
-        if self._features_tex:
-            GL.glDeleteTextures([self._features_tex])
-        self._features_tex = int(GL.glGenTextures(1))
-        GL.glActiveTexture(GL.GL_TEXTURE3)
-        GL.glBindTexture(GL.GL_TEXTURE_2D, self._features_tex)
-        rgba = np.zeros((1, 1, 4), dtype=np.uint8) if self._features is None else self._features
-        h, w = rgba.shape[:2]
-        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, rgba)
-        for parameter in (GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER):
-            GL.glTexParameteri(GL.GL_TEXTURE_2D, parameter, GL.GL_LINEAR)
-        for direction in (GL.GL_TEXTURE_WRAP_S, GL.GL_TEXTURE_WRAP_T):
-            GL.glTexParameteri(GL.GL_TEXTURE_2D, direction, GL.GL_CLAMP_TO_EDGE)
+        for unit, attr, raster, channels, default in (
+                (3, "_features_tex", self._features, 4, 0),
+                (4, "_features_multiply_tex", self._features_multiply, 3, 255),
+                (5, "_features_additive_tex", self._features_additive, 3, 0)):
+            handle = getattr(self, attr)
+            if handle:
+                GL.glDeleteTextures([handle])
+            handle = int(GL.glGenTextures(1))
+            setattr(self, attr, handle)
+            GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, handle)
+            image = np.full((1, 1, channels), default, np.uint8) if raster is None else raster
+            h, w = image.shape[:2]
+            internal, format_ = (GL.GL_RGBA8, GL.GL_RGBA) if channels == 4 else (GL.GL_RGB8, GL.GL_RGB)
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+            try:
+                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, internal, w, h, 0, format_, GL.GL_UNSIGNED_BYTE, image)
+            finally:
+                GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+            for parameter in (GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER):
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, parameter, GL.GL_LINEAR)
+            for direction in (GL.GL_TEXTURE_WRAP_S, GL.GL_TEXTURE_WRAP_T):
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, direction, GL.GL_CLAMP_TO_EDGE)
         self._features_dirty = False
 
     def _camera_basis(self):
@@ -595,7 +628,9 @@ class Terrain3DView(QOpenGLWidget):
         for unit, target, texture, name in ((0, GL.GL_TEXTURE_2D_ARRAY, self._terrain_tex, "terrain"),
                                           (1, GL.GL_TEXTURE_2D, self._corners_tex, "corners"),
                                           (2, GL.GL_TEXTURE_2D, self._overlay_tex, "overlay"),
-                                          (3, GL.GL_TEXTURE_2D, self._features_tex, "features")):
+                                          (3, GL.GL_TEXTURE_2D, self._features_tex, "features"),
+                                          (4, GL.GL_TEXTURE_2D, self._features_multiply_tex, "features_multiply"),
+                                          (5, GL.GL_TEXTURE_2D, self._features_additive_tex, "features_additive")):
             GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
             GL.glBindTexture(target, texture)
             GL.glUniform1i(uniform(name), unit)
@@ -698,6 +733,7 @@ class _OffscreenTerrain:
         self._markers = np.empty((0, 6), dtype=np.float32)
         self._overlay = None
         self._features = None
+        self._features_multiply = self._features_additive = None
         self._features_rect = (0., 0., 1., 1.)
         self._features_opacity = 1.0
         self._features_dirty = True
@@ -708,6 +744,7 @@ class _OffscreenTerrain:
         self._vao = self._vbo = self._ebo = 0
         self._marker_vao = self._marker_vbo = 0
         self._terrain_tex = self._corners_tex = self._overlay_tex = self._features_tex = 0
+        self._features_multiply_tex = self._features_additive_tex = 0
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
 
 

@@ -440,7 +440,8 @@ Drag a selected decal to move it. The dock also has **Move**, **Rotate**,
 **Scale** and **Apply fields** controls for applying the corresponding inputs.
 Use **Delete decal** or the Delete key while the Decals tool is active.
 
-The overlay shows oriented rectangles, rather than rendered decal textures.
+The overlay shows decal atlas textures when game data is available, with
+oriented rectangles for selection.
 
 ### Tracks
 
@@ -703,8 +704,11 @@ The exporter refuses the game's own Data folder.
   TED-Edit numbers them) and the connection order those IDs determine.
 - The 2D view previews decals with their atlas slot and tracks with their
   texture on the editor's ribbon mesh, using the editor's texture stretch and
-  opacity rules. Texture scrolling isn't animated, blending against terrain
-  uses plain alpha, and the 3D view also drapes decals and tracks on the terrain.
+  opacity rules. Both views honour decal render modes: modes 3, 6, 8 and 9
+  multiply, modes 1 and 4 add, mode 0 is opaque, and Heat (10) is skipped.
+  Other modes use alpha-over. Depth, stencil, bump lighting and distortion
+  effects are approximated. Tracks show unlit texels at time zero, with no
+  texture scrolling. The 3D view also drapes decals and tracks on the terrain.
 - Cinematic fog uses clip-space distance when looking through the cinematic
   camera. Colour comes from mini `0x01` (decompiled). Spline and Linear keys
   use eased lerps; Cut and Rotate hold. A single fog key activates at its frame.

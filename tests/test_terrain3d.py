@@ -389,6 +389,57 @@ def test_feature_validation_rect_copy_and_clear(cpu_view):
     assert view._features is None
 
 
+def test_feature_blend_texture_upload_and_cleanup(cpu_view, monkeypatch):
+    from tededit.ui import terrain3d
+    view, _ = cpu_view
+    over = np.zeros((2, 5, 4), np.uint8)
+    multiply = np.full((2, 5, 3), 128, np.uint8)
+    additive = np.full((2, 5, 3), 32, np.uint8)
+    view.set_features(over, (0, 0), 2, multiply=multiply, additive=additive)
+    multiply[:] = 0
+    additive[:] = 0
+    assert np.all(view._features_multiply == 128)
+    assert np.all(view._features_additive == 32)
+    for bad in (np.zeros((2, 4, 3), np.uint8), np.zeros((2, 5, 4), np.uint8),
+                np.zeros((2, 5, 3), np.float32)):
+        with pytest.raises(ValueError, match="blend layers"):
+            view.set_features(over, (0, 0), 2, multiply=bad)
+        with pytest.raises(ValueError, match="blend layers"):
+            view.set_features(over, (0, 0), 2, additive=bad)
+    gl = terrain3d.GL
+    uploads, deleted, units, alignment = [], [], [], []
+    handles = iter(range(101, 107))
+    monkeypatch.setattr(gl, "glGenTextures", lambda n: next(handles))
+    monkeypatch.setattr(gl, "glActiveTexture", units.append)
+    monkeypatch.setattr(gl, "glBindTexture", lambda *args: None)
+    monkeypatch.setattr(gl, "glTexParameteri", lambda *args: None)
+    monkeypatch.setattr(gl, "glPixelStorei", lambda param, value: alignment.append(value))
+    monkeypatch.setattr(gl, "glTexImage2D", lambda *args: uploads.append(args))
+    monkeypatch.setattr(gl, "glDeleteTextures", lambda names: deleted.extend(names))
+    view._upload_features()
+    assert units == [gl.GL_TEXTURE3, gl.GL_TEXTURE4, gl.GL_TEXTURE5]
+    assert alignment == [1, 4, 1, 4, 1, 4]
+    assert [args[2] for args in uploads] == [gl.GL_RGBA8, gl.GL_RGB8, gl.GL_RGB8]
+    np.testing.assert_array_equal(uploads[1][-1], np.full((2, 5, 3), 128, np.uint8))
+    np.testing.assert_array_equal(uploads[2][-1], np.full((2, 5, 3), 32, np.uint8))
+    view.set_features(None)
+    view._upload_features()
+    assert deleted == [101, 102, 103]
+    assert np.all(uploads[-2][-1] == 255) and not uploads[-1][-1].any()
+    view._release_resources()
+    assert deleted == [101, 102, 103, 104, 105, 106]
+    assert view._features_multiply_tex == view._features_additive_tex == 0
+
+
+def test_feature_shader_blend_order_and_gating():
+    from tededit.ui.terrain3d import _FRAGMENT
+    assert "if (has_features && !flat_plane)" in _FRAGMENT
+    multiply = _FRAGMENT.index("base.rgb *= mix(vec3(1.0), texture(features_multiply")
+    additive = _FRAGMENT.index("base.rgb += texture(features_additive")
+    over = _FRAGMENT.index("base.rgb = mix(base.rgb, drape.rgb, drape.a * features_opacity)")
+    assert multiply < additive < over
+
+
 def test_fog_parameters_without_gl():
     from dataclasses import replace
     pytest.importorskip("PySide6")
@@ -432,10 +483,10 @@ def test_features_and_cinematic_fog_render_and_cleanup(gl_view):
     np.testing.assert_array_equal(framebuffer(view), before)
     view.set_features(np.full((2, 2, 4), 255, np.uint8), (0., 0.), 20.)
     framebuffer(view)
-    handle = view._features_tex
+    handles = (view._features_tex, view._features_multiply_tex, view._features_additive_tex)
     view.cleanup()
     view.makeCurrent()
     try:
-        assert not GL.glIsTexture(handle)
+        assert all(not GL.glIsTexture(handle) for handle in handles)
     finally:
         view.doneCurrent()

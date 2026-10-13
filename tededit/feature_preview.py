@@ -4,7 +4,19 @@ Origins are the lower-left pixel boundary, not the first pixel centre.
 These previews approximate texture placement; they are not the game renderer.
 """
 
+from typing import NamedTuple
+
 import numpy as np
+
+
+class FeatureComposite(NamedTuple):
+    """Three blend layers sharing a world origin and pixel size."""
+
+    over: np.ndarray
+    origin: tuple[float, float]
+    step: float
+    multiply: np.ndarray
+    additive: np.ndarray
 
 
 def _texture(image):
@@ -139,7 +151,11 @@ def decal_image(atlas_rgba, decal, cells=4, world_per_pixel=.5):
         local_x, local_y = c*dx + s*dy, -s*dx + c*dy
         inside = (np.abs(local_x) <= scale[0]/2) & (np.abs(local_y) <= scale[1]/2)
         rgba = _sample(slot, local_x/scale[0]+.5, .5-local_y/scale[1])
-        rgba[..., 3] *= np.clip(intensity, 0, 1)
+        # Opaque draws, and modulate blending (ZERO, SRCCOLOR) ignores texel alpha.
+        if decal.render_mode in (0, 3, 6, 8, 9):
+            rgba[..., 3] = 255
+        else:
+            rgba[..., 3] *= np.clip(intensity, 0, 1)
         rgba[~inside] = 0
         return np.rint(np.clip(rgba, 0, 255)).astype(np.uint8), tuple(origin), world_per_pixel
     except (TypeError, ValueError, OverflowError):
@@ -244,7 +260,7 @@ def track_image(texture_rgba, track, world_per_pixel=2.):
 
 
 def composite_features(model, atlas, track_textures, world_per_pixel=2.0, cache=None):
-    """Source-over decals then tracks across the terrain's world extent.
+    """Multiply, additive and source-over layers across the terrain extent.
 
     Visibility and family opacity belong to the caller. Cache keys and preview
     resolutions match MapView, so its immutable feature snapshots can be reused.
@@ -258,9 +274,14 @@ def composite_features(model, atlas, track_textures, world_per_pixel=2.0, cache=
     step = max(float(world_per_pixel), float(extent.max()/4096))
     width, height = np.minimum(4096, np.ceil(extent/step).astype(int))
     canvas = np.zeros((height, width, 4), dtype=np.uint8)
+    multiply = np.full((height, width, 3), 255, dtype=np.uint8)
+    additive = np.zeros((height, width, 3), dtype=np.uint8)
     drawn = False
     for family, items in (("decals", model.decals), ("tracks", model.tracks)):
         for feature in items or ():
+            mode = feature.render_mode if family == "decals" else None
+            if mode == 10:
+                continue
             key = (family, feature)
             try:
                 cached = cache is not None and key in cache
@@ -296,6 +317,15 @@ def composite_features(model, atlas, track_textures, world_per_pixel=2.0, cache=
                 u = ((x-origin[0])/source_step-.5)/max(image.shape[1]-1, 1)
                 v = ((y-origin[1])/source_step-.5)/max(image.shape[0]-1, 1)
                 source = _sample(premult, u, v)
+                if mode in (3, 6, 8, 9):
+                    region = multiply[y0:y1, lo[0]:hi[0]]
+                    factor = 1 - source[..., 3, None] + source[..., :3]
+                    region[:] = np.rint(np.clip(region * factor, 0, 255)).astype(np.uint8)
+                    continue
+                if mode in (1, 4):
+                    region = additive[y0:y1, lo[0]:hi[0]]
+                    region[:] = np.rint(np.clip(region + source[..., :3]*255, 0, 255)).astype(np.uint8)
+                    continue
                 region = canvas[y0:y1, lo[0]:hi[0]]
                 dest = region.astype(np.float32)/255
                 sa = source[..., 3, None]
@@ -305,4 +335,4 @@ def composite_features(model, atlas, track_textures, world_per_pixel=2.0, cache=
                 region[..., :3] = np.rint(np.clip(rgb*255, 0, 255)).astype(np.uint8)
                 region[..., 3] = np.rint(alpha[..., 0]*255).astype(np.uint8)
             drawn = True
-    return (canvas, (0., 0.), step) if drawn else None
+    return FeatureComposite(canvas, (0., 0.), step, multiply, additive) if drawn else None

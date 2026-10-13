@@ -26,7 +26,7 @@ def atlas():
 
 
 def decal(**changes):
-    return replace(DecalInfo((10., 20., 0.), 0., (8., 4.), 0, 1., (0, 1)), **changes)
+    return replace(DecalInfo((10., 20., 0.), 0., (8., 4.), 2, 1., (0, 1)), **changes)
 
 
 def texture():
@@ -293,7 +293,7 @@ def test_composite_offsets_clipping_and_source_over_order():
         ("tracks", t): (np.full((2, 2, 4), [0, 0, 255, 128], np.uint8), (4.5, 8.5), 2.),
     }
     result = composite_features(snapshot, None, {}, cache=cache)
-    assert result[1:] == ((0., 0.), 2.)
+    assert (result.origin, result.step) == ((0., 0.), 2.)
     assert result[0].shape == (20, 30, 4)
     np.testing.assert_array_equal(result[0][0, 0], [0, 255, 0, 128])
     np.testing.assert_array_equal(result[0][-1, -1], [0, 255, 0, 128])
@@ -324,7 +324,7 @@ def test_composite_cap_empty_invalid_and_visibility_is_callers_choice():
     a = decal()
     snapshot = replace(model(), heights=np.zeros((2, 1001), np.float32), decals=(a,), tracks=())
     cache = {("decals", a): (np.full((10, 10, 4), 255, np.uint8), (0., 0.), 2.)}
-    rgba, origin, step = composite_features(snapshot, None, {}, cache=cache)
+    rgba, origin, step, _, _ = composite_features(snapshot, None, {}, cache=cache)
     assert max(rgba.shape[:2]) == 4096 and step == 20000/4096
     assert origin == (0., 0.)
     assert composite_features(replace(snapshot, decals=()), None, {}, cache=cache) is None
@@ -352,6 +352,91 @@ def test_composite_populates_cache_once(monkeypatch):
     np.testing.assert_array_equal(first[0], second[0])
 
 
+@pytest.mark.parametrize("mode", [3, 6, 8, 9])
+def test_composite_modulate_darkens_and_outside_is_white(mode):
+    feature = decal(render_mode=mode, position=(10, 10, 0), scale=(8, 8), angle=np.pi/4)
+    snapshot = replace(model(), heights=np.zeros((3, 3), np.float32), decals=(feature,), tracks=())
+    image = np.full((16, 16, 4), [64, 128, 192, 128], np.uint8)
+    result = composite_features(snapshot, image, {}, world_per_pixel=.5)
+    # Modulate ignores texel alpha: the factor is the raw texel colour.
+    expected = [64, 128, 192]
+    np.testing.assert_array_equal(result.multiply[20, 20], expected)
+    np.testing.assert_array_equal(result.multiply[0, 0], [255, 255, 255])
+    # A rotated decal's bounding-box corner is outside its actual footprint.
+    np.testing.assert_array_equal(result.multiply[8, 8], [255, 255, 255])
+    assert np.all(result.multiply[20, 20]/255 * 200 < 200)
+    assert not result.over.any() and not result.additive.any()
+
+
+@pytest.mark.parametrize("mode", [1, 4])
+def test_composite_additive_texel_times_alpha(mode):
+    feature = decal(render_mode=mode, position=(10, 10, 0), scale=(8, 8))
+    snapshot = replace(model(), heights=np.zeros((3, 3), np.float32), decals=(feature,), tracks=())
+    image = np.full((16, 16, 4), [64, 128, 192, 128], np.uint8)
+    result = composite_features(snapshot, image, {})
+    np.testing.assert_array_equal(result.additive[5, 5], [32, 64, 96])
+    assert not result.additive[0, 0].any() and not result.over.any()
+    assert np.all(result.multiply == 255)
+
+
+def test_composite_heat_produces_nothing():
+    feature = decal(render_mode=10)
+    snapshot = replace(model(), heights=np.zeros((3, 3), np.float32), decals=(feature,), tracks=())
+    assert composite_features(snapshot, atlas(), {}) is None
+    mixed = composite_features(replace(snapshot, decals=(feature, decal(render_mode=2))), atlas(), {})
+    alpha_only = composite_features(replace(snapshot, decals=(decal(render_mode=2),)), atlas(), {})
+    for actual, expected in zip((mixed.over, mixed.multiply, mixed.additive),
+                                (alpha_only.over, alpha_only.multiply, alpha_only.additive)):
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("mode", [None, 2, 5, 7, 11, 12, 13])
+def test_composite_other_modes_stay_alpha_over(mode):
+    feature = decal(render_mode=mode, position=(10, 10, 0), scale=(8, 8))
+    snapshot = replace(model(), heights=np.zeros((3, 3), np.float32), decals=(feature,), tracks=())
+    image = np.full((16, 16, 4), [64, 128, 192, 128], np.uint8)
+    result = composite_features(snapshot, image, {})
+    np.testing.assert_array_equal(result.over[5, 5], [64, 128, 192, 128])
+    assert np.all(result.multiply == 255) and not result.additive.any()
+
+
+def test_opaque_decal_ignores_texel_alpha_inside_footprint():
+    image = np.full((16, 16, 4), [64, 128, 192, 0], np.uint8)
+    feature = decal(render_mode=0, angle=np.pi/4)
+    rgba, _, _ = decal_image(image, feature)
+    assert set(np.unique(rgba[..., 3])) == {0, 255}
+    assert np.all(rgba[rgba[..., 3] == 255, :3] == [64, 128, 192])
+
+
+@pytest.mark.parametrize("mode,expected", [
+    (3, [39, 78, 118]), (6, [39, 78, 118]), (8, [39, 78, 118]),
+    (9, [39, 78, 118]), (1, [225, 250, 255]), (4, [225, 250, 255]),
+    (0, [50, 100, 150]), (2, [125, 150, 175]), (10, [200, 200, 200]),
+])
+def test_mapview_decal_composition_paints_terrain(qt_app, mode, expected):
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from PySide6.QtWidgets import QStyleOptionGraphicsItem
+    from tededit.ui.map_view import MapView
+    view = MapView()
+    view.show_model(replace(model(), decals=(decal(render_mode=mode),), tracks=()))
+    view.set_feature_textures(np.full((16, 16, 4), [50, 100, 150, 128], np.uint8), {})
+    previews = [item for item in view.feature_items["decals"] if item.data(3) == "preview"]
+    target = QImage(16, 8, QImage.Format.Format_ARGB32_Premultiplied)
+    target.fill(QColor(200, 200, 200))
+    if previews:
+        painter = QPainter(target)
+        option = QStyleOptionGraphicsItem()
+        option.exposedRect = QRectF(0, 0, 16, 8)
+        previews[0].paint(painter, option)
+        assert painter.compositionMode() == QPainter.CompositionMode.CompositionMode_SourceOver
+        painter.end()
+    assert len(previews) == (0 if mode == 10 else 1)
+    colour = target.pixelColor(8, 4)
+    np.testing.assert_allclose([colour.red(), colour.green(), colour.blue()], expected, atol=1)
+    view.close()
+
+
 def test_terrain_composite_family_visibility_opacity_and_stale_results(qt_app, monkeypatch):
     from tededit.ui import main_window
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
@@ -360,7 +445,7 @@ def test_terrain_composite_family_visibility_opacity_and_stale_results(qt_app, m
     jobs, received = [], []
     monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
     window.show_model(replace(model(), heights=np.zeros((10, 10), np.float32)))
-    window.terrain_view = SimpleNamespace(set_features=lambda *args: received.append(args),
+    window.terrain_view = SimpleNamespace(set_features=lambda *args, **kwargs: received.append(args),
                                           set_textures=lambda *args: None)
     window.view.set_feature_textures(atlas(), {"river.tga": texture()})
     window.layers_dock.checkboxes["decals"].setChecked(True)
@@ -389,14 +474,16 @@ def test_terrain_composite_family_visibility_opacity_and_stale_results(qt_app, m
     window.close()
 
 
-def test_terrain_composite_rebuilds_when_textures_arrive_later(qt_app, monkeypatch):
+@pytest.mark.parametrize("mode", [2, 3, 1])
+def test_terrain_composite_rebuilds_when_textures_arrive_later(qt_app, monkeypatch, mode):
     from tededit.ui import main_window
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
     monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, remove=lambda *a: None))
     window = main_window.MainWindow()
     jobs = []
     monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
-    window.show_model(replace(model(), heights=np.zeros((10, 10), np.float32)))
+    window.show_model(replace(model(), heights=np.zeros((10, 10), np.float32),
+                              decals=(decal(render_mode=mode),)))
     window.layers_dock.checkboxes["decals"].setChecked(True)
     window._rebuild_terrain_features()
     assert not jobs
@@ -404,4 +491,20 @@ def test_terrain_composite_rebuilds_when_textures_arrive_later(qt_app, monkeypat
     window.view.set_feature_textures(atlas(), {"river.tga": texture()})
     window._rebuild_terrain_features()
     assert jobs and jobs[-1][0][0] == "feature_composite"
+    result = jobs[-1][1]()
+    assert result.over.shape == (90, 90, 4)
+    assert result.multiply.shape == result.additive.shape == (90, 90, 3)
+    if mode == 2:
+        assert np.any(result.over[..., 3])
+    elif mode == 3:
+        assert np.any(result.multiply < 255) and not result.over.any()
+    else:
+        assert np.any(result.additive) and not result.over.any()
+    received = []
+    window.terrain_view = SimpleNamespace(set_features=lambda *args, **kw: received.append((args, kw)))
+    window._task_finished(jobs[-1][0], result)
+    args, layers = received[-1]
+    assert args[0] is result.over and args[1:] == (result.origin, result.step)
+    assert layers["multiply"] is result.multiply and layers["additive"] is result.additive
+    window.terrain_view = None
     window.close()

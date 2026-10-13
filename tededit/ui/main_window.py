@@ -1411,7 +1411,9 @@ class MainWindow(QMainWindow):
             if self._feature_composite is None:
                 view.set_features(None)
             else:
-                view.set_features(*self._feature_composite)
+                layers = self._feature_composite
+                view.set_features(layers.over, layers.origin, layers.step,
+                                  multiply=layers.multiply, additive=layers.additive)
 
     def _rebuild_terrain_features(self):
         model = self.model

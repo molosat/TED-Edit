@@ -5,11 +5,25 @@ import math
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QTransform, QWheelEvent
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsScene, QGraphicsView
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
 
 from ..model import MapModel
 from ..feature_preview import decal_image, track_image
 from ..raster import RGBA, grid_to_world, world_to_grid
+
+
+class FeaturePixmapItem(QGraphicsPixmapItem):
+    """Blend the preview with the map already painted beneath it."""
+
+    def __init__(self, pixmap, composition):
+        super().__init__(pixmap)
+        self.composition = composition
+
+    def paint(self, painter, option, widget=None):
+        painter.save()
+        painter.setCompositionMode(self.composition)
+        super().paint(painter, option, widget)
+        painter.restore()
 
 
 class ObjectMarker(QGraphicsPathItem):
@@ -276,14 +290,24 @@ class MapView(QGraphicsView):
             self.feature_items[family].append(item)
             return item
 
-        def preview(family, index, result):
-            if result is None:
+        def preview(family, index, result, mode=None):
+            if result is None or mode == 10:
                 return
             rgba, origin, step = result
+            composition = QPainter.CompositionMode.CompositionMode_SourceOver
+            if mode in (3, 6, 8, 9):
+                rgba = rgba.copy()
+                alpha = rgba[..., 3, None].astype(float)/255
+                rgba[..., :3] = np.rint(255*(1-alpha) + rgba[..., :3]*alpha).astype(np.uint8)
+                rgba[..., 3] = 255
+                composition = QPainter.CompositionMode.CompositionMode_Multiply
+            elif mode in (1, 4):
+                composition = QPainter.CompositionMode.CompositionMode_Plus
             rgba = np.ascontiguousarray(rgba)
             height, width = rgba.shape[:2]
             image = QImage(rgba.data, width, height, rgba.strides[0], QImage.Format.Format_RGBA8888)
-            item = self.scene().addPixmap(QPixmap.fromImage(image))
+            item = FeaturePixmapItem(QPixmap.fromImage(image), composition)
+            self.scene().addItem(item)
             item._preview_rgba = rgba
             item._preview_image = image
             item.setPos(point(origin))
@@ -305,7 +329,7 @@ class MapView(QGraphicsView):
             item = add("decals", index, path, "#f8a866", decal.position)
             item.setRotation(-math.degrees(decal.angle))
             preview("decals", index, self._cached_preview(
-                ("decals", decal), lambda: decal_image(self._feature_atlas, decal)))
+                ("decals", decal), lambda: decal_image(self._feature_atlas, decal)), decal.render_mode)
         for index, track in enumerate(model.tracks or ()):
             path = QPainterPath()
             previous = False
