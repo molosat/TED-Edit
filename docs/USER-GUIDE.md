@@ -700,8 +700,14 @@ The exporter refuses the game's own Data folder.
   uses plain alpha, and the 3D view also drapes decals and tracks on the terrain.
 - Cinematic fog keys are previewed as linear distance fog when looking through
   the cinematic camera. Fog colour comes from mini `0x01` (inferred, not decompiled).
-  Bone attachment isn't modeled. A missing linked object uses the stored
-  camera-key position for preview without erasing the link.
+  With game data configured, **Preview actor animations** (on by default) attaches
+  linked keys to `MuzzleA_00` or `MuzzleA_01` during the latest applicable Events
+  dock Animation clip, then adds the key offset without rotating it. The dock
+  shows the bone and file or a missing-data note. Missing bones use the object
+  position with the unrotated offset; unavailable assets use ordinary heading
+  resolution. The preview stops attachment at clip end, ignores blending and
+  uses uniform model scale.
+  A missing linked object uses the stored camera-key position without erasing the link.
 - Camera positions without a target can be shown in 2D but can't override
   the 3D view. Scalar cinematic previews beyond Linear and Cut are editor
   preview conventions, not a guarantee of matching game playback.

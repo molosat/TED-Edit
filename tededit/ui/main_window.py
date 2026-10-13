@@ -958,9 +958,12 @@ class MainWindow(QMainWindow):
 
     def _update_replay(self, *_):
         self.view.set_replay(self.events_dock.document, self.events_dock.frame)
+        self._update_cinematic()
 
     def _update_cinematic(self, *_):
         dock = self.cinematics_dock
+        dock.set_actor_context(self.game_data, self.events_dock.document,
+                               self.template_provider.type_name, self.type_names)
         try:
             self.view.set_cinematic(dock.document, dock.frame, dock.resolver)
             if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
@@ -1310,6 +1313,7 @@ class MainWindow(QMainWindow):
         self.view.set_type_names(resolved)
         self.template_provider.names = dict(resolved)
         self._refresh_templates()
+        self._update_cinematic()
 
     def _tab_changed(self, index):
         if index != 1:

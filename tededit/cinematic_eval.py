@@ -1,7 +1,7 @@
 """Cinematic sampling from pass25 §§1–2 and pass26 §2, without Qt.
 
 No sampler mutates the keys (including the derived tangent vector2).
-Resolvers accept a TED object ID and return (world position, heading degrees).
+Resolvers return (world position, heading degrees[, absolute attachment point]).
 Missing links retain the stored world position for a usable editor preview.
 """
 
@@ -50,7 +50,9 @@ def resolve_position(key, resolver=None):
         result = None
     if result is None:
         return key.position
-    position, heading = result
+    position, heading = result[:2]
+    if len(result) >= 3 and result[2] is not None:
+        return tuple(a+b for a, b in zip(result[2], key.vector3))
     return tuple(a+b for a, b in zip(position, rotate_z(key.vector3, heading)))
 
 

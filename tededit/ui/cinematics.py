@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
 
 from ..cinematic import CinematicDocument, TRACK_NAMES, codec
 from ..cinematic_eval import evaluate
+from ..cinematic_actors import CinematicActors
+from ..replay import ReplayEntry
 
 
 class CinematicsDock(QDockWidget):
@@ -21,6 +23,11 @@ class CinematicsDock(QDockWidget):
         self.setObjectName("cinematicsDock")
         self.settings = settings
         self.document = self.map_document = None
+        self.actor_provider = self.replay_document = self._actor_game_data = None
+        self._actor_type_name = None
+        self._actor_names = {}
+        self._actor_results = {}
+        self._actor_notes = []
         self._folder = None
         self._refreshing = self._editing_field = False
         body = QWidget()
@@ -73,6 +80,12 @@ class CinematicsDock(QDockWidget):
         self.look_through = QCheckBox("Look Through Camera (3D)")
         self.look_through.toggled.connect(lambda *_: self.changed.emit())
         layout.addWidget(self.look_through)
+        self.preview_actor_animations = QCheckBox("Preview actor animations")
+        self.preview_actor_animations.setChecked(True)
+        self.preview_actor_animations.toggled.connect(self._actor_preview_changed)
+        layout.addWidget(self.preview_actor_animations)
+        self.actor_note = QLabel()
+        layout.addWidget(self.actor_note)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
@@ -89,7 +102,34 @@ class CinematicsDock(QDockWidget):
 
     def set_map_document(self, document):
         self.map_document = document
+        self.begin_actor_preview()
         self.update_buttons()
+
+    def set_actor_context(self, game_data=None, replay_document=None, type_name=None,
+                          names=None, actor_provider=None):
+        if game_data is not self._actor_game_data or actor_provider is not None:
+            self._actor_game_data = game_data
+            self.actor_provider = actor_provider or (CinematicActors(game_data) if game_data is not None else None)
+        self.replay_document = replay_document
+        self._actor_type_name = type_name
+        self._actor_names = names or {}
+        self.begin_actor_preview()
+
+    def begin_actor_preview(self):
+        self._actor_results.clear()
+        self._actor_notes.clear()
+        self.actor_note.clear()
+        self.actor_note.setToolTip("")
+
+    def _actor_preview_changed(self, *_):
+        self.begin_actor_preview()
+        self.changed.emit()
+
+    def _actor_note(self, text):
+        if text and text not in self._actor_notes:
+            self._actor_notes.append(text)
+        self.actor_note.setText("; ".join(self._actor_notes[:2]))
+        self.actor_note.setToolTip("; ".join(self._actor_notes))
 
     def resolver(self, objectid):
         if self.map_document is None:
@@ -98,9 +138,36 @@ class CinematicsDock(QDockWidget):
             obj = self.map_document.object(objectid)
         except (KeyError, ValueError):
             return None
-        return obj.position, obj.rotation[2]
+        ordinary = obj.position, obj.rotation[2]
+        if not self.preview_actor_animations.isChecked() or self.replay_document is None:
+            return ordinary
+        if objectid in self._actor_results:
+            return self._actor_results[objectid]
+        start = max((entry.frame for entry in self.replay_document.entries
+                     if isinstance(entry, ReplayEntry) and entry.type == "Animation"
+                     and objectid in entry.object_ids and entry.frame <= self.frame), default=None)
+        if start is None:
+            return ordinary
+        provider = self.actor_provider
+        if provider is None:
+            self._actor_note("Actor attachment unavailable: no game data")
+            return ordinary
+        name = self._actor_type_name(obj) if self._actor_type_name else self._actor_names.get(obj.type_crc)
+        if not name:
+            self._actor_note(f"Actor attachment unavailable: type name for object {objectid} is missing")
+            return ordinary
+        attachment = provider.attachment_position(name, getattr(self.map_document, "kind", "land") == "space",
+            self.frame-start, obj.position, obj.rotation[2])
+        if provider.bone:
+            self._actor_note(f"{provider.bone}: {provider.file}")
+        elif provider.reason:
+            self._actor_note(provider.reason)
+        result = (*ordinary, attachment) if attachment is not None else ordinary
+        self._actor_results[objectid] = result
+        return result
 
     def sample(self):
+        self.begin_actor_preview()
         return evaluate(self.document, self.frame, self.resolver) if self.document else None
 
     def folder(self):
@@ -187,10 +254,12 @@ class CinematicsDock(QDockWidget):
         return self.save_path(path)
 
     def _document_changed(self, *_):
+        self.begin_actor_preview()
         self.refresh()
         self.changed.emit()
 
     def _seek(self, frame):
+        self.begin_actor_preview()
         self.timeline.blockSignals(True)
         self.timeline.setRange(min(self.timeline.minimum(), frame), max(self.timeline.maximum(), frame))
         self.timeline.setValue(frame)

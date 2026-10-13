@@ -17,6 +17,13 @@ except kernel.KernelNotFound as exc:
 k = codec()
 
 
+def test_absolute_attachment_uses_unrotated_offset_and_optional_third_element():
+    key = k.PositionKey(index=11, vector3=(2., 3., 4.))
+    assert resolve_position(key, lambda _: ((10., 20., 30.), 90., (100., 200., 300.))) == (102., 203., 304.)
+    assert resolve_position(key, lambda _: ((10., 20., 30.), 90., None)) == pytest.approx((7., 22., 34.))
+    assert resolve_position(key, lambda _: ((10., 20., 30.), 90.)) == pytest.approx((7., 22., 34.))
+
+
 @pytest.mark.parametrize("transition,expected", [(1, (2.5, 5., 7.5)), (2, (0., 0., 0.)),
                                                    (0, (2.03125, 4.0625, 6.09375))])
 def test_linear_cut_and_endpoint_hermite(transition, expected):

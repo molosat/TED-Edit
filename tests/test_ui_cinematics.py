@@ -17,6 +17,10 @@ from tededit.cinematic_eval import evaluate
 from tededit.ui.cinematics import CinematicsDock
 from test_ui_editor import app, window
 from test_objects import object_map
+from test_cinematic_actors import actor_data
+from tededit.cinematic_eval import resolve_position
+from tededit.cinematic_actors import CinematicActors
+from tededit.replay import ReplayDocument
 
 
 def load(window, object_map):
@@ -25,6 +29,84 @@ def load(window, object_map):
     dock = window.cinematics_dock
     dock.new_cinematic()
     return dock, doc
+
+
+@pytest.mark.parametrize("bone", ["MuzzleA_00", "MuzzleA_01", "OtherBone"])
+def test_actor_replay_state_offset_latest_start_end_and_checkbox(app, bone):
+    dock = CinematicsDock()
+    obj = SimpleNamespace(position=(10., 20., 30.), rotation=(0., 0., 90.), type_crc=123)
+    dock.set_map_document(SimpleNamespace(object=lambda oid: obj, kind="land", selection=set()))
+    replay = ReplayDocument.new("synthetic.ted")
+    provider = CinematicActors(actor_data(bone))
+    dock.set_actor_context(replay_document=replay, actor_provider=provider, names={123: "ACTOR"})
+    key = codec().PositionKey(index=11, frame=200, vector3=(4., 5., 6.))
+    dock.set_document(CinematicDocument(codec().new_tec(camera=[key])))
+    dock.current_frame.setValue(11)
+    assert dock.sample().camera == pytest.approx((5., 24., 36.))  # no Animation
+    replay.add_entry("Animation", 5, 0, [99])  # another object does not start this actor
+    replay.add_entry("Animation", 12, 0, [11])  # future entry is ignored
+    assert dock.sample().camera == pytest.approx((5., 24., 36.))
+    replay.add_entry("Animation", 10, 0, [11])
+    expected = (14., 25., 36.) if bone == "OtherBone" else (14., 30., 36.)
+    assert dock.sample().camera == pytest.approx(expected)
+    # Even a key stored at frame 200 resolves against the current frame 11.
+    assert resolve_position(key, dock.resolver) == pytest.approx(expected)
+    assert (bone in dock.actor_note.text() and "LAND_CINEMATIC_00.ALA" in dock.actor_note.text()
+            if bone != "OtherBone" else "using object position" in dock.actor_note.text())
+    assert dock.preview_actor_animations.isChecked()
+    dock.preview_actor_animations.setChecked(False)
+    assert dock.sample().camera == pytest.approx((5., 24., 36.))
+    assert dock.actor_note.text() == ""
+    dock.preview_actor_animations.setChecked(True)
+    # The entry at 12 supersedes the earlier clip, even though that clip has ended.
+    dock.current_frame.setValue(14)
+    assert dock.sample().camera == pytest.approx((14., 25., 36.) if bone == "OtherBone" else (14., 32., 36.))
+    dock.current_frame.setValue(16)
+    assert dock.sample().camera == pytest.approx((5., 24., 36.))
+    assert dock.actor_note.text() == ""
+    dock.set_document(None)
+    dock.close()
+
+
+def test_main_window_actor_context_replay_changes_frame_and_missing_data(window, app, object_map, monkeypatch):
+    dock, doc = load(window, object_map)
+    window.game_data = actor_data()
+    window.set_type_names({doc.object(11).type_crc: "ACTOR"})
+    dock.set_document(CinematicDocument(codec().new_tec(camera=[codec().PositionKey(index=11, vector3=(4., 5., 6.))])))
+    window.events_dock.new_replay()
+    replay = window.events_dock.document
+    assert dock.actor_provider is not None and dock.replay_document is replay
+    dock.current_frame.setValue(11)
+    before = dock.sample().camera
+    replay.add_entry("Animation", 10, 0, [11])
+    assert dock.sample().camera != before
+    assert "MuzzleA_00" in dock.actor_note.text()
+    marker = window.view.cinematic_key_markers[0].pos()
+    from tededit.raster import world_to_grid
+    assert marker == window.view.grid_to_scene(*world_to_grid(*dock.sample().camera[:2]))
+    calls = []
+    original = window._update_cinematic
+    def refresh(*args):
+        calls.append(True)
+        original(*args)
+    monkeypatch.setattr(window, "_update_cinematic", refresh)
+    window.events_dock.current_frame.setValue(22)
+    assert calls  # replay-frame changes also refresh the cinematic view
+    replay.set_entry_field(0, "frame", 20)
+    assert dock.sample().camera == pytest.approx(before)
+    replay.set_entry_field(0, "frame", 10)
+    del window.game_data.files["DATA/ART/MODELS/LAND.ALO"]
+    # A new data object invalidates the parsed asset cache.
+    from test_cinematic_actors import FakeGameData
+    window.game_data = FakeGameData(window.game_data.files)
+    window._update_cinematic()
+    assert "LAND.ALO" in dock.actor_note.text() and "Cannot load" in dock.actor_note.text()
+    assert dock.sample().camera == pytest.approx(before)
+    window.set_game_folder(None)
+    assert dock.actor_provider is None
+    assert "no game data" in dock.actor_note.text()
+    dock.set_document(None)
+    window.events_dock.set_document(None)
 
 
 def test_dock_builds_add_edit_undo_redo_and_overlay(window, app, object_map):
