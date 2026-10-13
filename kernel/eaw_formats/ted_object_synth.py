@@ -114,6 +114,50 @@ def _tokens(text: str) -> frozenset[str]:
     return frozenset(re.split(r"[,\s]+", text.strip().upper())) - {""}
 
 
+def _type_chain(definitions: Mapping[str, Node], type_name: str) -> list[Node]:
+    chain = []
+    seen = set()
+    current = type_name.upper()
+    while current:
+        if current in seen:
+            raise ValueError(f"Variant_Of_Existing_Type cycle at {current}")
+        seen.add(current)
+        element = definitions[current]
+        chain.append(element)
+        base = _tag(element, "VARIANT_OF_EXISTING_TYPE")
+        current = base.text.strip().upper() if base is not None else ""
+    return chain
+
+
+def _nearest(chain: list[Node], tag: str) -> Node | None:
+    return next((value for element in chain
+                 if (value := _tag(element, tag)) is not None), None)
+
+
+def editor_offers(definitions: Mapping[str, Node], type_name: str, kind: str) -> bool:
+    """Return whether the editor offers this type in its Add Object tree.
+
+    Missing types/bases raise KeyError; cycles and invalid kinds raise ValueError.
+    """
+    if kind not in ("land", "space"):
+        raise ValueError("kind must be land or space")
+    chain = _type_chain(definitions, type_name)
+    category = definitions[type_name.upper()].tag.upper()
+    # DECOMPILED FUN_1400a7c70; OBSERVED exact 2,219 land / 905 space,
+    # 2026-10-13. Editor flag +0x12; category belongs to the type, not its base.
+    placed = _nearest(chain, "IS_EDITOR_PLACED")
+    if placed is not None and placed.text.strip().upper() in ("NO", "FALSE", "0"):
+        return False
+    if category in ("LANDPRIMARYSKYDOME", "LANDSECONDARYSKYDOME",
+                    "SPACEPRIMARYSKYDOME", "SPACESECONDARYSKYDOME"):
+        return False
+    # DECOMPILED model/count: land +0x1f0/+0x960, space +0x210/+0x980.
+    tags = (("LAND_MODEL_NAME", "COMPANY_UNITS") if kind == "land"
+            else ("SPACE_MODEL_NAME", "SQUADRON_UNITS"))
+    return any(value is not None and bool(value.text.strip())
+               for value in (_nearest(chain, tag) for tag in tags))
+
+
 def type_facts(definitions: Mapping[str, Node], factions: list[str],
                type_name: str, kind: str) -> TypeFacts:
     """Resolve tags independently along the full variant chain.
@@ -125,21 +169,10 @@ def type_facts(definitions: Mapping[str, Node], factions: list[str],
     if kind not in ("land", "space"):
         raise ValueError("kind must be land or space")
     name = type_name.upper()
-    chain = []
-    seen = set()
-    current = name
-    while current:
-        if current in seen:
-            raise ValueError(f"Variant_Of_Existing_Type cycle at {current}")
-        seen.add(current)
-        element = definitions[current]
-        chain.append(element)
-        base = _tag(element, "VARIANT_OF_EXISTING_TYPE")
-        current = base.text.strip().upper() if base is not None else ""
+    chain = _type_chain(definitions, name)
 
     def nearest(tag):
-        return next((value for element in chain
-                     if (value := _tag(element, tag)) is not None), None)
+        return _nearest(chain, tag)
 
     ability_data = nearest("UNIT_ABILITIES_DATA")
     names = set()

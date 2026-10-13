@@ -201,3 +201,74 @@ def test_invalid_facts_fail_explicitly():
     defs = definitions('<Prop Name="A"><Variant_Of_Existing_Type>MISSING</Variant_Of_Existing_Type></Prop>')
     with pytest.raises(KeyError):
         S.type_facts(defs, ["Neutral"], "A", "land")
+
+
+@pytest.mark.parametrize("category,tag,kind", [
+    ("Prop", "Land_Model_Name", "land"),
+    ("Squadron", "Squadron_Units", "space"),
+    ("Company", "Company_Units", "land"),
+    ("Unit", "Space_Model_Name", "space"),
+])
+def test_editor_offers_model_or_units_for_map_kind(category, tag, kind):
+    defs = definitions(f'<{category} Name="A"><{tag}> asset </{tag}></{category}>')
+    assert S.editor_offers(defs, "a", kind)
+    assert not S.editor_offers(defs, "A", "space" if kind == "land" else "land")
+
+
+@pytest.mark.parametrize("false", ["NO", " false ", "0"])
+def test_editor_placed_false_and_child_override(false):
+    defs = definitions(f'''<Prop Name="BASE"><Land_Model_Name>model</Land_Model_Name>
+        <Is_Editor_Placed>{false}</Is_Editor_Placed></Prop>
+      <Prop Name="CHILD"><Variant_Of_Existing_Type>base</Variant_Of_Existing_Type></Prop>
+      <Prop Name="YES"><Variant_Of_Existing_Type>child</Variant_Of_Existing_Type>
+        <Is_Editor_Placed>yes</Is_Editor_Placed></Prop>''')
+    assert not S.editor_offers(defs, "BASE", "land")
+    assert not S.editor_offers(defs, "CHILD", "land")
+    assert S.editor_offers(defs, "YES", "land")
+
+
+@pytest.mark.parametrize("value", ["", "yes", "1", "other"])
+def test_editor_placed_other_values_are_true(value):
+    defs = definitions(f'''<Prop Name="A"><Land_Model_Name>model</Land_Model_Name>
+        <Is_Editor_Placed>{value}</Is_Editor_Placed></Prop>''')
+    assert S.editor_offers(defs, "A", "land")
+
+
+@pytest.mark.parametrize("category", ["LandPrimarySkydome", "LandSecondarySkydome",
+                                      "SpacePrimarySkydome", "SpaceSecondarySkydome"])
+def test_editor_hides_skydomes_using_own_category(category):
+    defs = definitions(f'''<{category} Name="BASE"><Land_Model_Name>model</Land_Model_Name>
+        <Space_Model_Name>model</Space_Model_Name></{category}>
+      <Prop Name="CHILD"><Variant_Of_Existing_Type>base</Variant_Of_Existing_Type></Prop>''')
+    for kind in ("land", "space"):
+        assert not S.editor_offers(defs, "BASE", kind)
+        assert S.editor_offers(defs, "CHILD", kind)
+
+
+def test_editor_empty_child_and_repeated_tags_override():
+    defs = definitions('''<Prop Name="BASE"><Land_Model_Name>model</Land_Model_Name></Prop>
+      <Prop Name="EMPTY"><Variant_Of_Existing_Type>base</Variant_Of_Existing_Type>
+        <Land_Model_Name> </Land_Model_Name></Prop>
+      <Prop Name="REPEATED"><Variant_Of_Existing_Type>base</Variant_Of_Existing_Type>
+        <Is_Editor_Placed>NO</Is_Editor_Placed><Is_Editor_Placed>YES</Is_Editor_Placed>
+        <Land_Model_Name/><Land_Model_Name>model</Land_Model_Name></Prop>
+      <Prop Name="LAST_EMPTY"><Variant_Of_Existing_Type>base</Variant_Of_Existing_Type>
+        <Land_Model_Name>model</Land_Model_Name><Land_Model_Name/></Prop>''')
+    assert not S.editor_offers(defs, "EMPTY", "land")
+    assert S.editor_offers(defs, "REPEATED", "land")
+    assert not S.editor_offers(defs, "LAST_EMPTY", "land")
+
+
+def test_editor_invalid_inputs_and_full_chain_errors():
+    defs = definitions('''<Prop Name="A"/>
+      <Prop Name="MISSING_BASE"><Variant_Of_Existing_Type>missing</Variant_Of_Existing_Type>
+        <Is_Editor_Placed>NO</Is_Editor_Placed></Prop>
+      <Prop Name="CYCLE"><Variant_Of_Existing_Type>cycle</Variant_Of_Existing_Type>
+        <Land_Model_Name>model</Land_Model_Name></Prop>''')
+    with pytest.raises(ValueError, match="kind"):
+        S.editor_offers(defs, "A", "orbit")
+    for name in ("MISSING", "MISSING_BASE"):
+        with pytest.raises(KeyError):
+            S.editor_offers(defs, name, "land")
+    with pytest.raises(ValueError, match="cycle"):
+        S.editor_offers(defs, "CYCLE", "land")
