@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .crc import eaw_crc32
-from .ted_format import ChunkBody, MiniBody, TedParseError, parse
+from .ted_format import (ChunkBody, MiniBody, MiniNode, RawBody, SrcSpan,
+                         TedParseError, parse)
 
 SCHEMA_ID = "ted-template-index/1"
 
@@ -168,6 +169,104 @@ def _pointer_454_minis(record):
         if child.type_id == 0x454 and isinstance(child.body, MiniBody):
             return child.body.minis
     return None
+
+
+# OBSERVED 2026-10-12: 8 shipped/editor-resaved pairs (7,122 records),
+# plus unchanged editor round trips and in-game loading/play of upgraded
+# records inserted through TED-Edit. The result still has to pass
+# normalize_record and validate_template; this does not bypass any gate.
+def upgrade_legacy_record(record_bytes: bytes) -> bytes:
+    """Upgrade legacy fields in one framed c:44C record, preserving slots."""
+    def fail(message):
+        raise TemplateIndexError("legacy-upgrade", message)
+
+    def tlvs(payload):
+        minis = []
+        offset = 0
+        while offset < len(payload):
+            if len(payload) - offset < 2:
+                fail("truncated mini header")
+            mini_id, size = payload[offset:offset + 2]
+            end = offset + 2 + size
+            if end > len(payload):
+                fail("mini sizes do not tile payload")
+            minis.append((mini_id, payload[offset + 2:end]))
+            offset = end
+        return minis
+
+    def encode_minis(minis):
+        return b"".join(bytes((mid, len(value))) + value
+                        for mid, value in minis)
+
+    def widen(value):
+        if len(value) not in (4, 8):
+            fail("pointer mini must contain 4 or 8 bytes")
+        return value + b"\x00" * 4 if len(value) == 4 else value
+
+    def raw_widen(payload, ids):
+        if len(payload) < _CHUNK.size:
+            fail("missing inner chunk header")
+        type_id, size = _CHUNK.unpack_from(payload)
+        if size != len(payload) - _CHUNK.size:
+            fail("payload is not exactly one inner chunk")
+        body = encode_minis([(mid, widen(value) if mid in ids else value)
+                             for mid, value in tlvs(payload[8:])])
+        return _CHUNK.pack(type_id, len(body)) + body
+
+    def abilities(payload):
+        entries = []
+        offset = 0
+        while offset < len(payload):
+            if len(payload) - offset < _CHUNK.size:
+                fail("truncated ability entry header")
+            type_id, size = _CHUNK.unpack_from(payload, offset)
+            end = offset + _CHUNK.size + size
+            if type_id != 0 or end > len(payload):
+                fail("ability entry type or size is invalid")
+            minis = tlvs(payload[offset + 8:end])
+            if not any(mid == 2 for mid, _ in minis):
+                minis.append((2, b"\x00"))
+            body = encode_minis(minis)
+            entries.append(_CHUNK.pack(0, len(body)) + body)
+            if len(entries) > 77:
+                fail("ability sheet has more than 77 entries")
+            offset = end
+        padding = encode_minis([(1, b"NONE\x00"), (0, b"\x00"), (2, b"\x00")])
+        entries.extend([_CHUNK.pack(0, len(padding)) + padding]
+                       * (77 - len(entries)))
+        return b"".join(entries)
+
+    def visit(node):
+        if isinstance(node.body, ChunkBody):
+            for child in node.body.children:
+                visit(child)
+        elif isinstance(node.body, MiniBody):
+            ids = ({0, 1} if node.type_id == 0x454 else
+                   {6} if node.type_id == 0x4B0 else set())
+            for mini in node.body.minis:
+                if mini.mini_id in ids:
+                    mini.payload = widen(mini.payload)
+            if node.type_id == 0x4B0:
+                defaults = ((0x33, b"\xff" * 4), (0x34, b"\x03"),
+                            (0x35, b"\x00"), (0x36, b"\x00" * 4),
+                            (0x37, b"\x00" * 4), (0x3B, b"\x00" * 4))
+                have = {mini.mini_id for mini in node.body.minis}
+                for mid, value in defaults:
+                    if mid not in have:
+                        node.body.minis.append(MiniNode(mid, value, SrcSpan(0, 0)))
+        elif isinstance(node.body, RawBody):
+            if node.type_id in (0x476, 0x4B7):
+                node.body.payload = raw_widen(
+                    node.body.payload, {0, 1} if node.type_id == 0x476 else {3})
+            elif node.type_id == 0x4BA:
+                node.body.payload = abilities(node.body.payload)
+
+    try:
+        ted, record = parse_record(record_bytes)
+    except TemplateIndexError as exc:
+        raise TemplateIndexError("legacy-upgrade", str(exc)) from exc
+    visit(record)
+    return ted.to_bytes(use_cache=False)[_WRAPPER_HEADER_BYTES:]
 
 
 def normalize_record(record_bytes: bytes) -> bytes:
