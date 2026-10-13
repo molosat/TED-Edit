@@ -49,7 +49,10 @@ def catalogue(monkeypatch):
     pytest.importorskip("PySide6")
     from tededit.ui import background
     game = FakeGameData()
-    monkeypatch.setattr(background, "GameData", lambda root: game)
+    def editor_data(root, *, patches):
+        assert patches is False
+        return game
+    monkeypatch.setattr(background, "GameData", editor_data)
     return background.build_xml_catalogue("fake")
 
 
@@ -81,7 +84,10 @@ def filtered_catalogue(monkeypatch):
         <SpacePrimarySkydome Name="SPACE_PRIMARY"><Land_Model_Name>sky.alo</Land_Model_Name><Space_Model_Name>sky.alo</Space_Model_Name></SpacePrimarySkydome>
         <SpaceSecondarySkydome Name="SPACE_SECONDARY"><Land_Model_Name>sky.alo</Land_Model_Name><Space_Model_Name>sky.alo</Space_Model_Name></SpaceSecondarySkydome>
         </Root>'''
-    monkeypatch.setattr(background, "GameData", lambda root: game)
+    def editor_data(root, *, patches):
+        assert patches is False
+        return game
+    monkeypatch.setattr(background, "GameData", editor_data)
     return background.build_xml_catalogue("fake")
 
 
@@ -236,7 +242,10 @@ def test_background_failure_disables_xml_without_disturbing_harvested(monkeypatc
         del game.files["DATA/XML/SUB/A.XML"]
     else:
         game.files["DATA/XML/B.XML"] = b"no XML here"
-    monkeypatch.setattr(background, "GameData", lambda root: game)
+    def editor_data(root, *, patches):
+        assert patches is False
+        return game
+    monkeypatch.setattr(background, "GameData", editor_data)
     window = main_window.MainWindow()
     window.show_document(MapDocument.from_bytes(fx.land_map()))
     window.set_game_folder(tmp_path)

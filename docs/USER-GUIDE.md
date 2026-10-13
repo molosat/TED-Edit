@@ -36,8 +36,11 @@ TED-Edit looks for your game installation automatically, including Steam
 installations. If it hasn't found the right folder, choose
 **Settings > Game folder…** and select the game folder containing `Data`.
 
-Game data supplies terrain textures and object type names. If textures
-can't be loaded, the 3D terrain uses palette colours as a fallback.
+TED-Edit reads the game's data the way the game does, including the retail
+patch archives. Textures, maps and type names match what the game shows.
+The Add Object list of XML types follows Petroglyph's editor, which does not
+read the patch archives. If textures can't be loaded, the 3D terrain uses
+palette colours as a fallback.
 
 ## New maps
 

@@ -41,7 +41,8 @@ def build_xml_catalogue(root):
     from .. import kernel
     from ..templates import XmlCatalogue
 
-    game = GameData(root)
+    # Petroglyph's Add Object tree ignores patches: pass38, section 7.
+    game = GameData(root, patches=False)
     synth = kernel.import_kernel_module("ted_object_synth")
     parser = kernel.import_kernel_module("xml_tolerant")
     definitions = synth.load_definitions(game.read, lambda: game.list("DATA/XML/*.XML"))

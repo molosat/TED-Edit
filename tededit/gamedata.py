@@ -23,6 +23,7 @@ from .kernel import KernelNotFound, import_kernel_module
 DEFAULT_STEAM_ROOT = Path("C:/Program Files (x86)/Steam")
 _GAME_FOLDER = Path("steamapps/common/Star Wars Empire at War")
 _LOG = logging.getLogger(__name__)
+_PATCH_MEGS = ("patch.meg", "patch2.meg", "64patch.meg")
 
 
 def _child(folder: Path, name: str) -> Path | None:
@@ -73,11 +74,13 @@ class GameData:
 
     Missing reads raise FileNotFoundError. MEG parsing is deferred until a lookup
     needs it; the kernel's bytes-only API requires caching each parsed archive.
+    Retail patches mount by default; ``patches=False`` gives the editor's view.
     ``collisions`` records (CRC, first name, other name) from type-name indexing.
     """
 
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, patches: bool = True):
         self.root = Path(root).expanduser().resolve()
+        self._patches = patches
         data = _child(self.root, "Data")
         if data is None or not data.is_dir():
             raise FileNotFoundError(f"No Data directory in {self.root}")
@@ -103,13 +106,25 @@ class GameData:
                     name = (element.text or "").strip()
                     if name.lower().endswith(".meg"):
                         meg = loose.get(_path(name))
-                        if meg is not None:
+                        if meg is not None and meg.name.casefold() not in _PATCH_MEGS:
                             megs.append(meg)
             else:
                 megs = sorted((p for p in loose.values()
-                               if p.parent == data and p.suffix.lower() == ".meg"),
+                               if p.parent == data and p.suffix.lower() == ".meg"
+                               and p.name.casefold() not in _PATCH_MEGS),
                               key=lambda p: (p.name.casefold(), p.name))
+            # Retail patches mount after every manifest MEG, in this fixed order.
+            if self.patches:
+                for name in _PATCH_MEGS:
+                    meg = loose.get(_path(name))
+                    if meg is not None:
+                        megs.append(meg)
             self._layers.append((loose, megs))
+
+    @property
+    def patches(self) -> bool:
+        """Whether retail patch archives are mounted (False for the editor view)."""
+        return self._patches
 
     def _archive_index(self, path: Path):
         if path not in self._archives:
@@ -160,7 +175,7 @@ class GameData:
             paths.update(megs)
             sources.append([(str(p), p.stat().st_size, p.stat().st_mtime_ns)
                             for p in sorted(paths)])
-        identity = [1, str(self.root), sources]
+        identity = [1, str(self.root), self.patches, sources]
         return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
 
 
