@@ -645,7 +645,19 @@ Deploy and UnDeploy can be authored, but Petroglyph's editor drops them on load.
 
 ## Testing a map in game
 
-Put the saved `.ted` in your mod's `Data\Art\Maps` folder.
+Use **File > Test in game…** (**Ctrl+G**). Save when prompted, then choose
+the game folder, mod folder, and a land or space multiplayer slot. The dialog
+remembers the last slot and windowed setting. Testing replaces that slot's
+`.TED` file in the mod and launches FoC with `MODPATH`. Pick the map from the
+skirmish list after the game opens; the list shows the map's stored name.
+
+Petroglyph's editor used a `QUICKLOAD` launch that the retail game does not
+support, so TED-Edit installs into a mod skirmish slot instead.
+Observed 2026-10-12: a map installed into the Hoth slot of a probe mod this way
+launched FoC windowed on that mod and appeared in the land skirmish list under
+its stored name.
+
+As a manual fallback, put the saved `.ted` in your mod's `Data\Art\Maps` folder.
 For a skirmish test, use an existing MP slot filename. The documented land
 tests used `_MP_LAND_UTAPAU.TED` in a probe mod.
 

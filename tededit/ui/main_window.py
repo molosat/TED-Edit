@@ -25,6 +25,7 @@ from .settings_dock import SettingsDock
 from .features_dock import FeaturesDock
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
+from .test_game import TestGameDialog
 from .cinematics import CinematicsDock
 from .events_dock import EventsDock
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
@@ -166,6 +167,7 @@ class MainWindow(QMainWindow):
         self.save_as_action = self._action(file_menu, "Save &As…", self.save_as, "Ctrl+Shift+S")
         self.revert_action = self._action(file_menu, "&Revert", self.revert_map, "Ctrl+R")
         self.export_preview_action = self._action(file_menu, "Export lobby preview…", self.export_lobby_preview)
+        self.test_game_action = self._action(file_menu, "Test in game…", self.test_in_game, "Ctrl+G")
         self.lighting_action = QAction("Recompute lighting on save", self)
         self.lighting_action.setCheckable(True)
         file_menu.addAction(self.lighting_action)
@@ -556,6 +558,7 @@ class MainWindow(QMainWindow):
         can_save = doc is not None and (doc.editable or getattr(doc, "objects_editable", False))
         self.save_action.setEnabled(can_save)
         self.save_as_action.setEnabled(can_save)
+        self.test_game_action.setEnabled(can_save or (doc is not None and not doc.dirty and doc.path is not None))
         self.revert_action.setEnabled(doc is not None and doc.path is not None)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
         for action in (self.shift_map_action, self.rotate_map_action, self.resize_map_action):
@@ -1144,6 +1147,23 @@ class MainWindow(QMainWindow):
         if path:
             self.settings.setValue("modFolder", path)
         return path
+
+    def test_in_game(self, _checked=False):
+        self._end_stroke()
+        doc = self.document
+        if doc is None:
+            return False
+        if doc.dirty or doc.path is None:
+            answer = QMessageBox.question(self, "Map Has Been Modified",
+                "You must save before testing in game. Save?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Save or not self.save_map():
+                return False
+        dialog = TestGameDialog(doc, self.settings, self.game_data, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        self.statusBar().showMessage(f"Installed {dialog.installed_path}; launched {dialog.executable.name}")
+        return True
 
     def export_lobby_preview(self):
         self._end_stroke()
