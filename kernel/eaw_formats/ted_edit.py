@@ -119,6 +119,24 @@ ZONE_RESET_WRITES_VERIFIED = True
 # regenerates all 496 shipped connections and played in game
 # (TEDEDIT R AUTOCONNECT). Empty windows and code-0 cells stay refused.
 ZONE_AUTO_CONNECT_WRITES_VERIFIED = True
+# 2026-10-13: POLUS/SHOLA/HOTH complete 0x10B payloads match the captured
+# editor default (Preserve checked) byte for byte. Fresh regeneration
+# (Preserve unchecked) matches POLUS in every field once the editor's
+# heap-pointer zone IDs are mapped to list indices; only IDs and the
+# connection order they hash into differ.
+# Corrected virtual-call evidence and crash fixture limits are documented in
+# the design notes; the API retains preserve=False as requested.
+ZONE_GENERATE_WRITES_VERIFIED = True
+
+# Whole-family operations have no scalar field codec. Keep their capability
+# declaration beside the public operation and its independently tested gate.
+OPERATION_CAPABILITIES = {
+    "GenerateZones": {
+        "family": "zones", "path": (("c", 1), ("c", 0x10B)),
+        "verification_flag": "ZONE_GENERATE_WRITES_VERIFIED",
+        "map_kinds": ("land",), "preserve": False, "strict": False,
+    },
+}
 
 
 class TedEditError(Exception):
@@ -131,6 +149,10 @@ class TedEditError(Exception):
 
 
 class FieldAbsent(TedEditError):
+    pass
+
+
+class ZONE_GENERATE_WRITES_VERIFIEDBlocked(TedEditError):
     pass
 
 
@@ -339,6 +361,17 @@ from .ted_family_edit import (  # noqa: E402
 )
 
 
+@dataclass(frozen=True)
+class GenerateZones:
+    """Rebuild AI zones using editor control 1115; report crash guards."""
+
+    preserve: bool = False
+    strict: bool = False
+
+
+OPERATION_REGISTRY = {"GenerateZones": GenerateZones}
+
+
 _OBJECT_XFORM = {
     "MoveObject": ("object.position", 0x04),
     "RotateObject": ("object.rotation", 0x05),
@@ -353,6 +386,7 @@ class OpResult:
     status: Literal["applied", "applied(already-satisfied)"]
     target: object | None = None
     objectid: int | None = None
+    guards: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -393,6 +427,31 @@ class PlannedOp:
     op: SetField | DeleteObject | FamilyBatch
     resolved: ResolvedWrite
     writes: tuple[PlannedWrite, ...]
+    guards: tuple[str, ...] = ()
+
+
+def _plan_generate_zones(ted, op: GenerateZones, kind: str):
+    from .ted_family_edit import _node, PATHS
+    from .ted_zone_generate import generate_zones
+    if type(op.preserve) is not bool or type(op.strict) is not bool:
+        raise ConstraintViolation("GenerateZones preserve and strict must be bool")
+    if kind.casefold() != "land":
+        raise FieldInapplicable("GenerateZones requires a land map")
+    if not ZONE_GENERATE_WRITES_VERIFIED:
+        raise ZONE_GENERATE_WRITES_VERIFIEDBlocked(
+            "GenerateZones requires ZONE_GENERATE_WRITES_VERIFIED=True")
+    node = _node(ted, "zones")
+    generated, guards = generate_zones(ted, preserve=op.preserve, strict=op.strict)
+    payload = generated.to_bytes()
+    occurrence = {
+        "path": tuple((element, 0) for element in PATHS["zones"]),
+        "payload": node.body.payload, "family": "zones", "raw_leaf": True,
+        "size_flag": node.raw_size_word & 0x80000000,
+    }
+    resolved = ResolvedWrite(None, occurrence)
+    batch = FamilyBatch("zones", (op,), tuple(c.to_bytes() for c in generated.chunks),
+                        (), tuple(z.zone_id for z in generated.zones))
+    return PlannedOp(batch, resolved, (PlannedWrite(resolved, payload),), tuple(guards))
 
 
 def resolve_write(
@@ -924,12 +983,18 @@ def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[objec
     ted = parse(before)
     view = MapView(ted, kind=kind)
     planned = []
+    generators = [op for op in ops if isinstance(op, GenerateZones)]
+    if generators:
+        from .ted_family_edit import ZONE_OPS
+        if len(generators) != 1 or any(isinstance(op, ZONE_OPS) for op in ops):
+            raise ConflictingOps("GenerateZones cannot share a batch with another zone operation")
+        planned.append(_plan_generate_zones(ted, generators[0], kind))
     family_ops = [op for op in ops if isinstance(op, FAMILY_OPS)]
     family_plans, family_satisfied = plan_families(parse(before), family_ops, kind)
     planned.extend(family_plans)
 
     for op in ops:
-        if isinstance(op, FAMILY_OPS):
+        if isinstance(op, FAMILY_OPS + (GenerateZones,)):
             continue
         if not isinstance(op, (SetField, DeleteObject)):
             raise ConstraintViolation(f"unsupported edit operation: {op!r}")
@@ -1372,6 +1437,8 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
 
 
 def _op_result(op, status) -> OpResult:
+    if isinstance(op, GenerateZones):
+        return OpResult("GenerateZones", status)
     if isinstance(op, FAMILY_OPS):
         from .ted_family_edit import family
         target = (getattr(op, "decal_index", None) if family(op) == "decals"
@@ -1402,7 +1469,7 @@ def apply_edits(
     script, after = _derive_script_and_after(before, remaining)
     verify_identity(before, after, script)
     verify_readback(before, after, remaining, script)
-    if any(isinstance(op, FAMILY_OPS) for op in requested_ops):
+    if any(isinstance(op, FAMILY_OPS + (GenerateZones,)) for op in requested_ops):
         from .ted_populate import kernel_gate, PopulateRefusal
         try:
             kernel_gate(before, after)
@@ -1418,6 +1485,10 @@ def apply_edits(
         )
         for op in requested_ops
     ]
+    guard_by_id = {id(op): planned.guards for planned in remaining
+                   if isinstance(planned.op, FamilyBatch) for op in planned.op.ops}
+    results = [replace(result, guards=guard_by_id.get(id(op), ()))
+               for op, result in zip(requested_ops, results)]
     return after, results
 
 
