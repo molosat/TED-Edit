@@ -308,6 +308,13 @@ Maps can use texture slots from 0 to 63.
 To assign a texture to an empty slot, use the settings dock's
 **Layer materials** panel first. You can then paint with that slot.
 
+Changing a slot's colour texture also sets its bump texture, as Petroglyph's
+texture picker does. Once game data has loaded, TED-Edit looks for a texture
+named after the colour texture plus `_b`, `_bc` or `_bump`, in that order,
+and uses the first one that exists. If none exists, the slot keeps its
+current bump texture. Before game data loads, TED-Edit uses the colour name
+plus `_b`.
+
 The 2D texture layer uses slot colours. Inspect the actual game textures
 in the 3D view.
 

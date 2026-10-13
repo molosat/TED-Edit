@@ -269,3 +269,13 @@ def test_cache_directory_without_localappdata(monkeypatch, tmp_path):
     monkeypatch.delenv("LOCALAPPDATA")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert gd._cache_dir() == tmp_path / ".cache/tededit"
+
+
+def test_texture_stems_are_lowercase_extensionless_textures():
+    class Listing:
+        def list(self, pattern):
+            assert pattern == "DATA/ART/TEXTURES/*"
+            return ["DATA/ART/TEXTURES/W_Grass.DDS", r"DATA\ART\TEXTURES\w_grass_B.tga",
+                    "DATA/ART/TEXTURES/readme.txt"]
+    assert gd.texture_stems(Listing()) == frozenset({"w_grass", "w_grass_b"})
+    assert gd.texture_stems(None) is None

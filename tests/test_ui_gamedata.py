@@ -185,3 +185,20 @@ def test_old_install_and_map_results_are_ignored(app, settings, monkeypatch, tmp
     window._task_finished(new_texture, ({4: np.zeros((1, 1, 4), np.uint8)}, []))
     assert set(window.terrain_view.images) == {40}
     window.close()
+
+
+def test_texture_catalog_reaches_open_document(app, settings, monkeypatch, tmp_path):
+    jobs = []
+    monkeypatch.setattr(MainWindow, "_start_task", lambda self, key, operation: jobs.append(key))
+    monkeypatch.setattr(main_window, "create_terrain_view", FakeTerrain)
+    window = MainWindow()
+    window.document = SimpleNamespace(texture_catalog=None)
+    window.set_game_folder(tmp_path / "game")
+    listing = SimpleNamespace(root=tmp_path / "game", list=lambda pattern: ["DATA/ART/TEXTURES/W_A_B.DDS"])
+    window._task_finished(jobs[-1], (listing, {}))
+    assert window.texture_catalog == frozenset({"w_a_b"})
+    assert window.document.texture_catalog == window.texture_catalog
+    window.set_game_folder(tmp_path / "other")
+    assert window.texture_catalog is None and window.document.texture_catalog is None
+    window.document = None
+    window.close()

@@ -60,6 +60,8 @@ class MapDocument:
         self.height_scale = opened.height_scale
         self.known_codes = opened.known_codes
         self.layer_names = opened.model.layer_names
+        # Lowercase texture stems from game data; the window fills it in.
+        self.texture_catalog = None
         self.objects, self.errors, self.kind = opened.model.objects, dict(opened.model.errors), opened.model.kind
         self.space_extent = opened.model.space_extent
         self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
@@ -247,7 +249,11 @@ class MapDocument:
             raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
         from copy import deepcopy
         edit = kernel.import_kernel_module("ted_edit")
-        op = edit.SetField(name, None if target is None else dict(target), deepcopy(value))
+        options = {}
+        if name == "terrain.layer_color" and self.texture_catalog is not None:
+            # The editor's picker derives the bump from the texture catalog.
+            options["texture_catalog"] = self.texture_catalog
+        op = edit.SetField(name, None if target is None else dict(target), deepcopy(value), **options)
         try:
             staged = kernel.stage_operations(self.preview_bytes, [op])
         except edit.TedEditError as exc:

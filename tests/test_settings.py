@@ -389,3 +389,31 @@ def test_lighting_retained_on_subsequent_settings_save_and_undo(make_map):
     doc.undo()
     doc.save()
     np.testing.assert_array_equal(MapDocument(doc.path).light, expected)
+
+
+@pytest.mark.parametrize("catalog,expected", [
+    (None, "new_b"),
+    (frozenset({"new_b", "new_bc"}), "new_b"),
+    (frozenset({"new_bc", "new_bump"}), "new_bc"),
+    (frozenset({"new_bump"}), "new_bump"),
+])
+def test_layer_color_bump_follows_texture_catalog(settings_map, catalog, expected):
+    doc, _ = settings_map
+    doc.texture_catalog = catalog
+    doc.set_field("terrain.layer_color", {"slot": 1}, "new")
+    assert fields.read_value(doc, "terrain.layer_normal", {"slot": 1}) == expected
+    doc.save()
+    reopened = MapDocument(doc.path)
+    assert fields.read_value(reopened, "terrain.layer_color", {"slot": 1}) == "new"
+    assert fields.read_value(reopened, "terrain.layer_normal", {"slot": 1}) == expected
+
+
+def test_layer_color_without_companion_keeps_bump(settings_map):
+    doc, _ = settings_map
+    before = fields.read_value(doc, "terrain.layer_normal", {"slot": 1})
+    doc.texture_catalog = frozenset({"other_b"})
+    doc.set_field("terrain.layer_color", {"slot": 1}, "LoneTexture")
+    assert fields.read_value(doc, "terrain.layer_color", {"slot": 1}) == "LoneTexture"
+    assert fields.read_value(doc, "terrain.layer_normal", {"slot": 1}) == before
+    doc.save()
+    assert fields.read_value(MapDocument(doc.path), "terrain.layer_normal", {"slot": 1}) == before

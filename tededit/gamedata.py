@@ -257,3 +257,15 @@ def texture_path(gamedata: GameData, name: str) -> str | None:
         if gamedata.exists(candidate):
             return _path(candidate)
     return None
+
+
+def texture_stems(gamedata: GameData | None) -> frozenset[str] | None:
+    """Lowercase extensionless texture names, as the editor's texture picker lists them."""
+    if gamedata is None:
+        return None
+    stems = set()
+    for path in gamedata.list("DATA/ART/TEXTURES/*"):
+        name = Path(path.replace("\\", "/")).name
+        if Path(name).suffix.casefold() in (".dds", ".tga"):
+            stems.add(Path(name).stem.casefold())
+    return frozenset(stems)

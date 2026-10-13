@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWind
 
 from .. import brushes, kernel
 from ..document import MapDocument, SaveRefused
-from ..gamedata import find_game_roots
+from ..gamedata import find_game_roots, texture_stems
 from ..kernel import error_message
 from ..model import MapModel
 from ..preview import export_preview, preview_path, render_preview
@@ -69,6 +69,7 @@ class MainWindow(QMainWindow):
         self._selection_order = []
         self._object_drag_origin = self._object_drag_positions = None
         self.game_data = self._game_root = None
+        self.texture_catalog = None
         self._game_generation = self._map_generation = 0
         self._tasks = {}
         self._textures_requested = None
@@ -316,6 +317,7 @@ class MainWindow(QMainWindow):
         self.tools_dock.recompute_lighting.setChecked(document.lighting_stale)
         self.tools_dock.configure(document, kernel.known_passability_codes())
         self.template_provider.document = document
+        document.texture_catalog = self.texture_catalog
         self._refresh_templates()
         if not document.editable and document.heights is not None:
             self.layers_dock.notice.setText("This is not a land map; editing is read-only.")
@@ -758,6 +760,11 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"New track: {count} points placed; at least three needed. Click to add, Finish track to create, Escape to cancel."
             if active else "Track placement cleared")
+
+    def _set_texture_catalog(self, catalog):
+        self.texture_catalog = catalog
+        if self.document is not None:
+            self.document.texture_catalog = catalog
 
     def _refresh_track_textures(self):
         names = []
@@ -1203,6 +1210,7 @@ class MainWindow(QMainWindow):
         self._game_generation += 1
         self._game_root = Path(root)
         self.game_data = None
+        self._set_texture_catalog(None)
         self._refresh_track_textures()
         self.set_type_names({})
         self._textures_requested = None
@@ -1223,6 +1231,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
                 return
             self.game_data, names = result
+            self._set_texture_catalog(texture_stems(self.game_data))
             self._refresh_track_textures()
             self.settings.setValue("gameFolder", str(self.game_data.root))
             self.set_type_names(names)
