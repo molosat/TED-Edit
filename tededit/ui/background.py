@@ -57,7 +57,18 @@ def build_xml_catalogue(root):
             name = next((value for key, value in child.attrib.items() if key.upper() == "NAME"), None)
             if name:
                 names.setdefault(name.upper(), None)
-    return XmlCatalogue(definitions, factions, tuple(names))
+    offered = {}
+    for kind in ("land", "space"):
+        kind_names = []
+        for name in names:
+            try:
+                if synth.editor_offers(definitions, name, kind):
+                    kind_names.append(name)
+            except (KeyError, ValueError):
+                # A broken definition chain only excludes this type.
+                continue
+        offered[kind] = tuple(kind_names)
+    return XmlCatalogue(definitions, factions, tuple(names), offered)
 
 
 def load_slot_images(root, names):

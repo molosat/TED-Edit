@@ -22,13 +22,13 @@ class FakeGameData:
             "DATA/XML/FACTIONFILES.XML": b"<Root><File>FACTIONS.XML</File></Root>",
             "DATA/XML/FACTIONS.XML": b'<Root><Faction Name="Rebel"/><Faction Name="Empire"/><Faction Name="Neutral"/></Root>',
             "DATA/XML/B.XML": b'''<Root>
-                <Type Name="XML_ONLY"><Affiliation>Empire, Rebel</Affiliation><SpaceBehavior>MARKER</SpaceBehavior></Type>
-                <Type Name="prop_a"/><Type Name="DEFENDING FORCES POSITION"/>
-                <Type Name="TEAM_MEMBER"><LandBehavior>MARKER</LandBehavior></Type>
-                <Type Name="INDEX_ONLY"/>
+                <Type Name="XML_ONLY"><Affiliation>Empire, Rebel</Affiliation><SpaceBehavior>MARKER</SpaceBehavior><Land_Model_Name>prop.alo</Land_Model_Name><Space_Model_Name>prop.alo</Space_Model_Name></Type>
+                <Type Name="prop_a"><Land_Model_Name>prop.alo</Land_Model_Name></Type><Type Name="DEFENDING FORCES POSITION"/>
+                <Type Name="TEAM_MEMBER"><LandBehavior>MARKER</LandBehavior><Land_Model_Name>prop.alo</Land_Model_Name></Type>
+                <Type Name="INDEX_ONLY"><Land_Model_Name>prop.alo</Land_Model_Name></Type>
                 <Type Name="VARIANT"><Variant_Of_Existing_Type>XML_ONLY</Variant_Of_Existing_Type></Type>
                 </Root>''',
-            "DATA/XML/SUB/A.XML": b'<Root><Type Name="xml_only"/><Type name="LAST"/><Type><Child Name="NESTED"/></Type></Root>',
+            "DATA/XML/SUB/A.XML": b'<Root><Type Name="xml_only"/><Type name="LAST"><Land_Model_Name>prop.alo</Land_Model_Name></Type><Type><Child Name="NESTED"/></Type></Root>',
             "DATA/XML/OTHER.XML": b'<Root><Type Name="NOT_PLACEABLE"/></Root>',
         }
 
@@ -59,6 +59,64 @@ def test_background_catalogue_order_and_direct_children(catalogue):
     assert catalogue.factions == ["Rebel", "Empire", "Neutral"]
     assert "NOT_PLACEABLE" in catalogue.definitions
     assert "NESTED" not in catalogue.definitions
+    assert catalogue.offered == {
+        "land": ("XML_ONLY", "PROP_A", "TEAM_MEMBER", "INDEX_ONLY", "VARIANT", "LAST"),
+        "space": ("XML_ONLY", "VARIANT"),
+    }
+
+
+@pytest.fixture
+def filtered_catalogue(monkeypatch):
+    pytest.importorskip("PySide6")
+    from tededit.ui import background
+    game = FakeGameData()
+    game.files["DATA/XML/B.XML"] = b'''<Root>
+        <Type Name="LAND_ONLY"><Land_Model_Name>prop.alo</Land_Model_Name></Type>
+        <Type Name="BROKEN"><Variant_Of_Existing_Type>MISSING</Variant_Of_Existing_Type></Type>
+        <Type Name="SQUADRON"><Squadron_Units>FIGHTER</Squadron_Units></Type>
+        <Type Name="CYCLE"><Variant_Of_Existing_Type>CYCLE</Variant_Of_Existing_Type></Type>
+        <Type Name="HIDDEN"><Is_Editor_Placed>false</Is_Editor_Placed><Land_Model_Name>prop.alo</Land_Model_Name><Space_Model_Name>prop.alo</Space_Model_Name></Type>
+        <LandPrimarySkydome Name="LAND_PRIMARY"><Land_Model_Name>sky.alo</Land_Model_Name><Space_Model_Name>sky.alo</Space_Model_Name></LandPrimarySkydome>
+        <LandSecondarySkydome Name="LAND_SECONDARY"><Land_Model_Name>sky.alo</Land_Model_Name><Space_Model_Name>sky.alo</Space_Model_Name></LandSecondarySkydome>
+        <SpacePrimarySkydome Name="SPACE_PRIMARY"><Land_Model_Name>sky.alo</Land_Model_Name><Space_Model_Name>sky.alo</Space_Model_Name></SpacePrimarySkydome>
+        <SpaceSecondarySkydome Name="SPACE_SECONDARY"><Land_Model_Name>sky.alo</Land_Model_Name><Space_Model_Name>sky.alo</Space_Model_Name></SpaceSecondarySkydome>
+        </Root>'''
+    monkeypatch.setattr(background, "GameData", lambda root: game)
+    return background.build_xml_catalogue("fake")
+
+
+@pytest.mark.parametrize("name,kinds", [
+    ("LAND_ONLY", {"land"}), ("SQUADRON", {"space"}), ("HIDDEN", set()),
+    ("LAND_PRIMARY", set()), ("LAND_SECONDARY", set()),
+    ("SPACE_PRIMARY", set()), ("SPACE_SECONDARY", set()),
+    ("BROKEN", set()), ("CYCLE", set()),
+])
+def test_xml_offers_follow_current_map_kind(filtered_catalogue, name, kinds):
+    provider = TemplateProvider(MapDocument.from_bytes(fx.land_map()))
+    provider.xml = filtered_catalogue
+    assert name in filtered_catalogue.names
+    assert name in filtered_catalogue.definitions
+    assert provider.type_name(SimpleNamespace(type_crc=crc(name))) == name
+    for kind, map_bytes in (("land", fx.land_map()), ("space", fx.space_map())):
+        provider.document = MapDocument.from_bytes(map_bytes)
+        assert (name in filtered_catalogue.offered[kind]) == (kind in kinds)
+        assert (TemplateChoice(name, "xml") in provider.choices()) == (kind in kinds)
+
+
+def test_broken_chains_leave_rest_of_catalogue_available(filtered_catalogue):
+    assert filtered_catalogue.offered == {
+        "land": ("LAND_ONLY", "LAST"), "space": ("SQUADRON",),
+    }
+
+
+def test_hidden_xml_type_still_resolves(filtered_catalogue):
+    provider = TemplateProvider(MapDocument.from_bytes(fx.land_map()))
+    provider.xml = filtered_catalogue
+    choice = TemplateChoice("HIDDEN", "xml")
+    assert choice not in provider.choices()
+    _, template = provider.resolve(choice)
+    assert template.record_bytes == synth.fresh_template(
+        filtered_catalogue.definitions, filtered_catalogue.factions, "HIDDEN", "land").record_bytes
 
 
 def test_choices_keep_existing_sources_and_do_not_synthesize(catalogue, object_map, monkeypatch):
@@ -152,7 +210,8 @@ def test_xml_refusal_preserves_other_sources(catalogue, object_map, failure):
         definitions["LAST"] = node.children[0]
     elif failure == "neutral":
         factions = ["Rebel", "Empire"]
-    provider.xml = None if failure == "unavailable" else XmlCatalogue(definitions, factions, catalogue.names)
+    provider.xml = None if failure == "unavailable" else XmlCatalogue(
+        definitions, factions, catalogue.names, catalogue.offered)
     with pytest.raises(kernel.WriteRefusal) as refusal:
         provider.resolve(TemplateChoice(name, "xml"))
     assert refusal.value.error_class == "no-template"

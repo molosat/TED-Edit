@@ -29,6 +29,7 @@ class XmlCatalogue:
     definitions: dict
     factions: list[str]
     names: tuple[str, ...]
+    offered: dict[str, tuple[str, ...]]
 
 
 class TemplateProvider:
@@ -80,7 +81,7 @@ class TemplateProvider:
                            if name not in seen)
             seen.update(self.game[kind].templates)
         if self.xml is not None and kind in ("land", "space"):
-            choices.extend(TemplateChoice(name, "xml") for name in self.xml.names
+            choices.extend(TemplateChoice(name, "xml") for name in self.xml.offered[kind]
                            if name not in seen)
         return sorted(choices, key=lambda choice: (choice.name, choice.source))
 

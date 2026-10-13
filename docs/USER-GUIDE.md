@@ -412,8 +412,10 @@ is indexed, the placement list also offers every object type used in any
 shipped map of the same kind, marked **(game)**. The first background build
 takes about half a minute; later sessions reuse a validated cache.
 
-With game data configured, the list also offers every object type defined in
-the game XML, marked **(xml)**. This includes a mod's own types when the
+With game data configured, the **(xml)** list matches the types Petroglyph's
+editor offers in its Add Object tree for that map kind. It hides types with
+`Is_Editor_Placed` false, skydomes, and types without a model or units for that
+kind. The list includes a mod's own types when the
 configured game data includes the mod. These objects are built exactly as
 Petroglyph's editor builds a newly placed object. The owner defaults to the
 first affiliated faction in faction load order, or Neutral if none matches.
