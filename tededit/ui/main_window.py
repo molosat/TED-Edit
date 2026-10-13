@@ -144,6 +144,8 @@ class MainWindow(QMainWindow):
         self.view.object_drag_moved.connect(self._move_object_drag)
         self.view.object_drag_finished.connect(self._end_stroke)
         self.view.place_requested.connect(self._place_object)
+        self.view.placement_preview_requested.connect(self._preview_placement)
+        self.view.placement_gesture_requested.connect(self._place_gesture)
         self.view.rotation_requested.connect(self.rotate_selected)
         self.properties_dock.move_requested.connect(self._property_move)
         self.properties_dock.heading_requested.connect(self._property_rotate)
@@ -475,6 +477,8 @@ class MainWindow(QMainWindow):
         self._update_actions()
 
     def _tool_changed(self):
+        self.view._placement_drag = None
+        self.view.clear_placement_preview()
         from ..features import TOOLS
         self.view.set_brush(self.tools_dock.brush() if self.document is not None
                             and self.document.editable and self.tools_dock.tool not in ("Select", "Place", *TOOLS) else None)
@@ -1011,7 +1015,8 @@ class MainWindow(QMainWindow):
             self.document.begin_stroke("Move objects")
             self._update_actions()
         positions = {oid: tuple(np.asarray(position)+delta) for oid, position in self._object_drag_positions.items()}
-        self._object_command(lambda: self.document.move_objects(positions, keep_z=keep_z))
+        self._object_command(lambda: self.document.move_objects(positions, keep_z=keep_z,
+            cell_snap=self.placement_dock.cell_snap.isChecked()))
 
     def delete_selected(self, *_):
         if self.document is not None and self.tools_dock.tool == "Decals":
@@ -1078,13 +1083,69 @@ class MainWindow(QMainWindow):
     def _property_rotate(self, oid, heading):
         self._object_command(lambda: self.document.rotate_object(oid, heading))
 
-    def _place_object(self, gx, gy):
+    def _placement_geometry(self, gx, gy, endx, endy, line):
+        from ..placement_tools import facing_angle, line_positions, alo_x_extent
+        press, cursor = grid_to_world(gx, gy), grid_to_world(endx, endy)
+        heading = facing_angle(press, cursor)
+        fallback = False
+        if line:
+            choice = self.placement_dock.choice
+            key = (id(self.game_data), id(self.template_provider.xml), choice.name, self.document.kind)
+            cache = getattr(self, "_placement_extents", {})
+            if key not in cache:
+                extent = None
+                if self.game_data is not None and self.template_provider.xml is not None:
+                    try:
+                        synth = kernel.import_kernel_module("ted_object_synth")
+                        chain = synth._type_chain(self.template_provider.xml.definitions, choice.name)
+                        tag = "LAND_MODEL_NAME" if self.document.kind == "land" else "SPACE_MODEL_NAME"
+                        node = synth._nearest(chain, tag)
+                        name = node.text.strip() if node is not None else ""
+                        if name:
+                            if not name.lower().endswith(".alo"):
+                                name += ".alo"
+                            extent = alo_x_extent(self.game_data.read("DATA/ART/MODELS/" + name))
+                    except (OSError, ValueError, KeyError):
+                        pass
+                cache[key] = extent
+                self._placement_extents = cache
+            extent = cache[key]
+            fallback = extent is None or extent + self.placement_dock.spacing.value() <= 0
+            step = self.placement_dock.spacing.value() + (20. if fallback else extent)
+            points = line_positions(press, cursor, step)
+        else:
+            points = [press]
+        return points, heading, fallback
+
+    def _preview_placement(self, gx, gy, endx, endy, line):
+        if self.document is None or self.placement_dock.choice is None:
+            return
+        points, heading, fallback = self._placement_geometry(gx, gy, endx, endy, line)
+        positions = self.document.placement_positions(points, cell_snap=self.placement_dock.cell_snap.isChecked())
+        self.view.preview_placement(positions, heading)
+        message = f"Placement preview: {len(points)} objects"
+        if fallback:
+            message += "; model bounds unavailable, using Spacing + 20 world units"
+        self.statusBar().showMessage(message)
+
+    def _place_gesture(self, gx, gy, endx, endy, line):
         choice = self.placement_dock.choice
-        if self.document is not None and choice is not None and self.tools_dock.buttons["Place"].isEnabled():
-            x, y = grid_to_world(gx, gy)
-            oid = self._object_command(lambda: self.document.place_object(self.template_provider, choice, x, y))
-            if oid is not None:
-                self._set_selection({oid})
+        if self.document is None or choice is None or not self.tools_dock.buttons["Place"].isEnabled():
+            return
+        points, heading, fallback = self._placement_geometry(gx, gy, endx, endy, line)
+        ids = self._object_command(lambda: self.document.place_objects(
+            self.template_provider, choice, points, heading=heading,
+            label="Place line" if line else "Place object",
+            cell_snap=self.placement_dock.cell_snap.isChecked()))
+        if ids:
+            self._set_selection(ids)
+            message = f"Placed {len(ids)} objects"
+            if fallback:
+                message += "; model bounds unavailable, using Spacing + 20 world units"
+            self.statusBar().showMessage(message)
+
+    def _place_object(self, gx, gy):
+        self._place_gesture(gx, gy, gx, gy, False)
 
     def _refresh_templates(self):
         self.placement_dock.provider = self.template_provider

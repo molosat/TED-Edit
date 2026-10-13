@@ -132,10 +132,7 @@ and rotation are copied. Without game XML, or when a type cannot be
 synthesized, Paste falls back to cloning and says so in the status bar.
 **Edit > Duplicate objects** (`Ctrl+D`) is a TED-Edit command with no editor
 equivalent. It still clones the source owner and properties. Object type names
-must be available from game data or a template index. The existing kernel
-also refuses insertion into
-a completely empty land object list; keep an existing object on that map
-when using Paste.
+must be available from game data or a template index.
 
 ## Map transforms
 
@@ -403,8 +400,31 @@ unless you explicitly change it. Out-of-bounds space moves are refused.
 ### Placing, duplicating and deleting
 
 Search for a type in the **Place type** dock, choose it, then choose
-**Place** in Tools. Each map click places one object.
+**Place** in Tools. Each map click places one object. Drag to place at the
+press point and rotate toward the cursor. Hold `Ctrl` and drag to preview a
+line of that type. Release to place the line in one Undo step. Press `Escape`
+to cancel an unfinished placement without changing the map. The status bar
+shows the count placed. TED-Edit's Place tool needs no `Shift` modifier.
 Space placement defaults to z = 0.
+
+**Spacing** adds a gap from 0.00 to 100.00 world units. The line step is this
+gap plus the model's X extent across all mesh bounds, without Scale_Factor.
+Land lines use Land_Model_Name and space lines use Space_Model_Name, including
+inherited model names. When model bounds are unavailable, the step is Spacing
+plus 20 world units. The status bar reports this fallback.
+
+**Cell Snap** snaps land placements and dragged moves of objects without a
+team entry to free 20 by 20 world cells. It applies to each object in a line.
+Clear or zero-passability cells are free unless occupied. TED-Edit approximates
+occupied cells using each object's position; Petroglyph's runtime grid also
+marks object footprints. Snap searches nearby cells in the editor's ring order
+and keeps the unsnapped position if it finds no free cell. Snapped objects take
+their height from terrain. Cell Snap does not affect space maps or team-object
+moves.
+
+Scatter Radius, Scatter Intensity, Current/List and Random Angle do nothing in
+Petroglyph's proven editor build and are therefore not offered. They feed only
+the scatter routine in object sub-mode 3, which the build never enters.
 
 Available placement types come from the current map and, optionally,
 an external index chosen through **Settings > Template index…**.

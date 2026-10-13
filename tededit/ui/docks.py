@@ -383,11 +383,17 @@ class PlacementDock(QDockWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search available type names…")
         self.types = QComboBox()
+        self.cell_snap = QCheckBox("Cell Snap")
+        self.spacing = QDoubleSpinBox()
+        self.spacing.setRange(0., 100.)
+        self.spacing.setDecimals(2)
+        self.spacing.setSingleStep(.01)
+        self.spacing.setPrefix("Spacing: ")
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         body = QWidget()
         layout = QVBoxLayout(body)
-        for widget in (self.search, self.types, self.notice):
+        for widget in (self.search, self.types, self.cell_snap, self.spacing, self.notice):
             layout.addWidget(widget)
         self.setWidget(body)
         self.search.textChanged.connect(self.refresh)

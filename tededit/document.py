@@ -336,20 +336,29 @@ class MapDocument:
     def current_environment(self):
         return kernel.current_env(self.preview_bytes)
 
-    def move_objects(self, positions, *, keep_z=False):
+    def move_objects(self, positions, *, keep_z=False, cell_snap=False):
         """Move x/y pairs; space maps also accept explicit x/y/z triples."""
         operations = []
+        occupied = [obj.position for obj in self.objects if obj.objectid not in positions]
         for objectid, coordinates in positions.items():
             if len(coordinates) not in (2, 3):
                 raise kernel.WriteRefusal("invalid-position", "Position requires x/y or space x/y/z")
             obj = self.object(objectid)
             x, y = coordinates[:2]
+            if cell_snap and self.kind == "land" and not obj.has_team_entry:
+                from .placement_tools import snap_position
+                x, y = snap_position(x, y, self.passability, occupied)
+                occupied.append((x, y))
+                object_keep_z = False
+            else:
+                occupied.append((x, y))
+                object_keep_z = keep_z
             z = obj.position[2]
             if len(coordinates) == 3:
                 if kernel.document_kind(self.tree) != "space":
                     raise kernel.WriteRefusal("terrain-z", "Land object z follows terrain")
                 z = coordinates[2]
-            position = kernel.object_position(self.tree, self.heights, x, y, z, keep_z=keep_z)
+            position = kernel.object_position(self.tree, self.heights, x, y, z, keep_z=object_keep_z)
             operations.append(kernel.ObjectOperation("move", objectid, position))
         return self._apply_objects(operations, "Move objects")
 
@@ -683,16 +692,38 @@ class MapDocument:
             raise kernel.WriteRefusal("zone-resolution", "Select one existing zone")
         return self.zones[index]
 
-    def place_object(self, provider, choice, x, y, *, heading=0., label="Place object", z=None):
+    def placement_positions(self, positions, *, cell_snap=False):
+        from .placement_tools import snap_position
+        occupied = [obj.position for obj in self.objects]
+        result = []
+        for x, y in positions:
+            if cell_snap and self.kind == "land":
+                x, y = snap_position(x, y, self.passability, occupied)
+            position = kernel.object_position(self.tree, self.heights, x, y, 0.)
+            result.append(position)
+            occupied.append(position)
+        return result
+
+    def place_object(self, provider, choice, x, y, *, heading=0., label="Place object", z=None,
+                     cell_snap=False):
+        return self.place_objects(provider, choice, [(x, y)], heading=heading, label=label,
+                                  z=z, cell_snap=cell_snap)[0]
+
+    def place_objects(self, provider, choice, positions, *, heading=0., label="Place objects",
+                      z=None, cell_snap=False):
         index, template = provider.resolve(choice)
-        position = kernel.object_position(self.tree, self.heights, x, y, 0. if z is None else z,
-                                          keep_z=z is not None)
+        points = self.placement_positions(positions, cell_snap=cell_snap)
+        if z is not None and not (cell_snap and self.kind == "land"):
+            points = [kernel.object_position(self.tree, self.heights, x, y, z, keep_z=True)
+                      for x, y, _ in points]
         populate = kernel.import_kernel_module("ted_populate")
-        oid = populate.allocate_ids([obj.objectid for obj in self.objects], 1)[0]
-        operation = kernel.ObjectOperation("duplicate" if label == "Duplicate objects" else "place",
+        ids = populate.allocate_ids([obj.objectid for obj in self.objects], len(points))
+        operations = [kernel.ObjectOperation("duplicate" if label == "Duplicate objects" else "place",
             oid, (*position, 0., 0., heading), index, template, choice.source == "map")
-        self._apply_objects([operation], label)
-        return oid
+            for oid, position in zip(ids, points)]
+        if operations:
+            self._apply_objects(operations, label)
+        return ids
 
     def duplicate_objects(self, provider, objectids):
         from .templates import TemplateChoice

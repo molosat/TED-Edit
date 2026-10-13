@@ -67,6 +67,8 @@ class MapView(QGraphicsView):
     object_drag_moved = Signal(float, float, bool)
     object_drag_finished = Signal()
     place_requested = Signal(float, float)
+    placement_preview_requested = Signal(float, float, float, float, bool)
+    placement_gesture_requested = Signal(float, float, float, float, bool)
     rotation_requested = Signal(float)
     feature_selected = Signal(str, int, int)
     decal_place_requested = Signal(float, float)
@@ -107,6 +109,8 @@ class MapView(QGraphicsView):
         self._zone_owners = {}
         self._zone_grid = (0, 0)
         self._object_drag = False
+        self._placement_drag = None
+        self._placement_preview = None
         self.markers: list[ObjectMarker] = []
         self.space_grid = None
         self.space_boundary = None
@@ -166,7 +170,33 @@ class MapView(QGraphicsView):
             self._pending_track_item.setPath(path)
         self.track_placement_changed.emit(True, len(self.pending_track_points))
 
+    def clear_placement_preview(self):
+        if self._placement_preview is not None:
+            self.scene().removeItem(self._placement_preview)
+            self._placement_preview = None
+
+    def preview_placement(self, positions, heading):
+        self.clear_placement_preview()
+        path = QPainterPath()
+        angle = math.radians(heading)
+        for x, y, *_ in positions:
+            gx, gy = world_to_grid(x, y)
+            point = QPointF(gx, -gy)
+            path.addEllipse(point, .3, .3)
+            path.moveTo(point)
+            path.lineTo(point + QPointF(.7 * math.cos(angle), -.7 * math.sin(angle)))
+        pen = QPen(QColor("#ffff00"), 2)
+        pen.setCosmetic(True)
+        self._placement_preview = self.scene().addPath(path, pen)
+        self._placement_preview.setZValue(30)
+        self._placement_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self._placement_drag is not None:
+            self._placement_drag = None
+            self.clear_placement_preview()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Escape and self.track_placement:
             self.clear_track_placement()
             event.accept()
@@ -175,6 +205,8 @@ class MapView(QGraphicsView):
 
     def show_model(self, model: MapModel) -> None:
         self.clear_track_placement()
+        self._placement_drag = None
+        self.clear_placement_preview()
         self._decal_drag = None
         self._zone_drag = None
         self.zone_mode = ""
@@ -697,6 +729,8 @@ class MapView(QGraphicsView):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self._cursor_point = self.mapToScene(event.position().toPoint())
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+            self._placement_drag = None
+            self.clear_placement_preview()
             self._zone_drag = None
             if self._drawing:
                 self._drawing = False
@@ -745,7 +779,9 @@ class MapView(QGraphicsView):
                         # Commit once at release; the kernel validates before history.
                         self._decal_drag = (selected[1], point.x(), point.y())
             elif self.object_tool == "Place" and self.objects_editable:
-                self.place_requested.emit(point.x(), point.y())
+                line = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                self._placement_drag = (point.x(), point.y(), line)
+                self.placement_preview_requested.emit(point.x(), point.y(), point.x(), point.y(), line)
             else:
                 marker = self._nearest_marker(event.position())
                 additive = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
@@ -776,7 +812,11 @@ class MapView(QGraphicsView):
             self._outline.setVisible(self._brush is not None)
         gy = -point.y()
         self.cursor_moved.emit(point.x(), gy)
-        if self._zone_drag is not None and self._pan_position is None:
+        if self._placement_drag is not None and self._pan_position is None:
+            x, y, line = self._placement_drag
+            self.placement_preview_requested.emit(x, y, point.x(), gy, line)
+            event.accept()
+        elif self._zone_drag is not None and self._pan_position is None:
             self._accumulate_zone_cells(QPointF(point.x(), gy))
             event.accept()
         elif self._drawing and self._pan_position is None:
@@ -791,7 +831,14 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._zone_drag is not None:
+        if event.button() == Qt.MouseButton.LeftButton and self._placement_drag is not None:
+            x, y, line = self._placement_drag
+            point = self._event_grid(event)
+            self._placement_drag = None
+            self.clear_placement_preview()
+            self.placement_gesture_requested.emit(x, y, point.x(), point.y(), line)
+            event.accept()
+        elif event.button() == Qt.MouseButton.LeftButton and self._zone_drag is not None:
             self._accumulate_zone_cells(self._event_grid(event))
             drag = self._zone_drag
             self._zone_drag = None
