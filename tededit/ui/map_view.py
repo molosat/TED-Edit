@@ -4,10 +4,11 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QTransform, QWheelEvent
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsScene, QGraphicsView
 
 from ..model import MapModel
+from ..feature_preview import decal_image, track_image
 from ..raster import RGBA, grid_to_world, world_to_grid
 
 
@@ -100,6 +101,12 @@ class MapView(QGraphicsView):
         self.replay_items = []
         self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
+        self._feature_model = None
+        self._feature_atlas = None
+        self._track_textures = {}
+        self._preview_cache = {}
+        self._feature_states = {}
+        self._feature_selection = None
         self.scene().selectionChanged.connect(self._selection_changed)
 
     @property
@@ -218,8 +225,29 @@ class MapView(QGraphicsView):
         self._set_navigation_bounds()
         self.sync_features(model)
 
+    def _cached_preview(self, key, render):
+        # Feature snapshots are frozen and hashable; edits re-render only what changed.
+        try:
+            if key in self._preview_cache:
+                return self._preview_cache[key]
+        except TypeError:
+            return render()
+        result = render()
+        if len(self._preview_cache) > 512:
+            self._preview_cache.clear()
+        self._preview_cache[key] = result
+        return result
+
+    def set_feature_textures(self, atlas, track_textures):
+        self._feature_atlas = atlas
+        self._track_textures = dict(track_textures)
+        self._preview_cache = {}
+        if self._feature_model is not None:
+            self.sync_features(self._feature_model)
+
     def sync_features(self, model):
         """Display kernel coordinates using the existing world/20, -y frame."""
+        self._feature_model = model
         for items in self.feature_items.values():
             for item in items:
                 self.scene().removeItem(item)
@@ -244,16 +272,36 @@ class MapView(QGraphicsView):
             self.feature_items[family].append(item)
             return item
 
+        def preview(family, index, result):
+            if result is None:
+                return
+            rgba, origin, step = result
+            rgba = np.ascontiguousarray(rgba)
+            height, width = rgba.shape[:2]
+            image = QImage(rgba.data, width, height, rgba.strides[0], QImage.Format.Format_RGBA8888)
+            item = self.scene().addPixmap(QPixmap.fromImage(image))
+            item._preview_rgba = rgba
+            item._preview_image = image
+            item.setPos(point(origin))
+            item.setTransform(QTransform.fromScale(step/20, -step/20))
+            item.setZValue(4.9)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setData(2, (family, index, -1))
+            item.setData(3, "preview")
+            self.feature_items[family].append(item)
+
         for index, decal in enumerate(model.decals or ()):
             if not (finite(decal.position) and finite(decal.scale) and decal.angle is not None
                     and math.isfinite(decal.angle)):
                 continue
-            # Schematic footprint in world units; no atlas/game texture bytes.
+            # The outline remains the selectable footprint above the texture.
             sx, sy = (abs(v) / 40 for v in decal.scale)
             path = QPainterPath()
             path.addRect(-sx, -sy, 2*sx, 2*sy)
             item = add("decals", index, path, "#f8a866", decal.position)
             item.setRotation(-math.degrees(decal.angle))
+            preview("decals", index, self._cached_preview(
+                ("decals", decal), lambda: decal_image(self._feature_atlas, decal)))
         for index, track in enumerate(model.tracks or ()):
             path = QPainterPath()
             previous = False
@@ -272,6 +320,8 @@ class MapView(QGraphicsView):
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
                 item.setZValue(6)
             add("tracks", index, path, "#5bddf6")
+            preview("tracks", index, self._cached_preview(
+                ("tracks", track), lambda: track_image(self._track_textures.get(track.texture.lower()), track)))
         zones = model.zones or ()
         self._zone_grid = (model.width, model.height)
         self._zone_owners = {}
@@ -314,17 +364,26 @@ class MapView(QGraphicsView):
                     item = add("zones", index, path, colour)
                     item.setData(3, "connections")
 
+        for family, (visible, opacity) in self._feature_states.items():
+            self.set_features_visible(family, visible, opacity)
+        if self._feature_selection is not None:
+            self.select_feature(*self._feature_selection, center=False)
+
     def set_features_visible(self, family, visible, opacity):
+        self._feature_states[family] = (visible, opacity)
         for item in self.feature_items[family]:
             item.setVisible(visible)
             item.setOpacity(opacity)
 
     def select_feature(self, family, index, control=-1, *, center=True):
+        self._feature_selection = (family, index, control)
         if family == "zones":
             self.zone_index = index
         selected = None
         for name, items in self.feature_items.items():
             for item in items:
+                if item.data(3) == "preview":
+                    continue
                 _, row, point = item.data(2)
                 active = name == family and row == index and (control < 0 or point in (-1, control))
                 if item.data(3) == "cells":
@@ -355,7 +414,8 @@ class MapView(QGraphicsView):
             return None
         candidates = self.items(position.toPoint())
         return next((item.data(2) for item in candidates
-                     if item in self.feature_items[family] and item.isVisible()), None)
+                     if item in self.feature_items[family] and item.isVisible()
+                     and item.data(3) != "preview"), None)
 
     def set_zone_mode(self, mode):
         self.zone_mode = mode

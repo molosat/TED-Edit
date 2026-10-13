@@ -56,3 +56,25 @@ def load_slot_images(root, names):
         except Exception as exc:
             failures.append(f"{slot}: {exc}")
     return images, failures
+
+
+def load_feature_textures(root, names):
+    """Load the decal atlas and requested tracks with a job-owned archive cache."""
+    data = GameData(root)
+    images, failures = {}, []
+    atlas_name = "d_master_decal.dds"
+    for name in dict.fromkeys((atlas_name, *(name.lower() for name in names if name))):
+        try:
+            path = texture_path(data, name)
+            if path is None:
+                raise FileNotFoundError(name)
+            extension = path.rsplit(".", 1)[-1].lower()
+            decoder = {"dds": decode_dds, "tga": decode_tga}.get(extension)
+            if decoder is None:
+                raise ValueError(f"Unsupported feature texture extension: {extension}")
+            images[name] = decoder(data.read(path))
+        except Exception as exc:
+            failures.append(f"{name}: {exc}")
+    atlas = images.get(atlas_name)
+    return atlas, {name.lower(): images[name.lower()] for name in names
+                   if name and name.lower() in images}, failures

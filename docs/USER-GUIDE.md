@@ -690,10 +690,14 @@ The exporter refuses the game's own Data folder.
 
 - Space maps have no land terrain tools, lighting bake or feature authoring.
   Their settings panels allow only writable fields applicable to space.
-- Some inspection-only track properties can't be edited.
+- Track display flags and spacing are shown read-only; Petroglyph's editor
+  has no control for them either.
 - Automatically Generate AI Hint Zones is unavailable because Petroglyph's
   own editor crashed on every map tried with that command.
-- Decals and tracks use schematic overlays rather than their game appearance.
+- The 2D view previews decals with their atlas slot and tracks with their
+  texture on the editor's ribbon mesh, using the editor's texture stretch and
+  opacity rules. Texture scrolling isn't animated, blending against terrain
+  uses plain alpha, and the 3D view doesn't show decals or tracks.
 - Cinematic fog values are retained but aren't rendered in the terrain preview.
   Bone attachment isn't modeled. A missing linked object uses the stored
   camera-key position for preview without erasing the link.

@@ -19,7 +19,7 @@ from ..preview import export_preview, preview_path, render_preview
 from ..templates import TemplateProvider, IN_MAP_NOTICE
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
-from .background import Task, index_install, load_slot_images, build_object_templates
+from .background import Task, index_install, load_slot_images, load_feature_textures, build_object_templates
 from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
 from .settings_dock import SettingsDock
 from .features_dock import FeaturesDock
@@ -73,6 +73,7 @@ class MainWindow(QMainWindow):
         self._game_generation = self._map_generation = 0
         self._tasks = {}
         self._textures_requested = None
+        self._feature_textures_requested = None
         self._terrain_dirty = True
         self.terrain_view = None
         self._terrain_failure_message = ""
@@ -336,6 +337,7 @@ class MainWindow(QMainWindow):
         self.model = model
         self._map_generation += 1
         self._textures_requested = None
+        self._feature_textures_requested = None
         self._rasters = {}
         self._render_rasters()
         self.view.show_model(model)
@@ -352,6 +354,7 @@ class MainWindow(QMainWindow):
         self.view.fit()
         self.setWindowTitle(f"{model.path.name} — TED-Edit")
         self.statusBar().showMessage(self.layers_dock.notice.text() or f"{model.width} × {model.height} vertices")
+        self._request_feature_textures()
 
     @staticmethod
     def _expand(window, halo, shape):
@@ -441,6 +444,7 @@ class MainWindow(QMainWindow):
         self.model = document.to_model()
         if previous_features != (self.model.decals, self.model.tracks, self.model.zones):
             self.view.sync_features(self.model)
+            self._request_feature_textures()
             self.features_dock.configure(self.model, editable_land=document.editable)
             if self.tools_dock.tool == "AI Zones":
                 self.view.select_feature("zones", self.features_dock.selectors["zones"].currentIndex(), center=False)
@@ -1205,19 +1209,26 @@ class MainWindow(QMainWindow):
                   and (key[0] in ("names", "templates") or key[2] == self._map_generation)]
         self.progress.setText("Indexing object names…" if "names" in active else
                               "Loading terrain textures…" if "textures" in active else
+                              "Loading feature textures…" if "feature_textures" in active else
                               "Building object templates…" if "templates" in active else "")
 
     def set_game_folder(self, root):
         self._game_generation += 1
-        self._game_root = Path(root)
+        self._game_root = Path(root) if root else None
         self.game_data = None
         self.template_provider.game = {}
         self._set_texture_catalog(None)
         self._refresh_track_textures()
         self.set_type_names({})
         self._textures_requested = None
+        self._feature_textures_requested = None
+        self.view.set_feature_textures(None, {})
         if self.terrain_view is not None:
             self.terrain_view.set_textures({})
+        if self._game_root is None:
+            self.settings.remove("gameFolder")
+            self.statusBar().showMessage("Game folder cleared")
+            return
         self.statusBar().showMessage("Indexing game object type names…")
         selected = self._game_root
         self._start_task(("names", self._game_generation), lambda: index_install(selected))
@@ -1242,6 +1253,7 @@ class MainWindow(QMainWindow):
             self.set_type_names(names)
             self.statusBar().showMessage(f"Game data ready: {len(names)} object type names")
             self._request_textures()
+            self._request_feature_textures()
         elif key[0] == "templates":
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Object templates unavailable. {result}")
@@ -1251,6 +1263,16 @@ class MainWindow(QMainWindow):
             land = len(result["land"].templates) if "land" in result else 0
             space = len(result["space"].templates) if "space" in result else 0
             self.statusBar().showMessage(f"Object templates ready: {land} land, {space} space")
+        elif key == self._feature_textures_requested:
+            if key[2] != self._map_generation:
+                return
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Feature textures unavailable. {result}")
+                return
+            atlas, images, failures = result
+            self.view.set_feature_textures(atlas, images)
+            if failures:
+                self.statusBar().showMessage("Feature texture fallbacks: " + "; ".join(failures))
         elif key == self._textures_requested and self.terrain_view is not None:
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Textures unavailable; using palette colours. {result}")
@@ -1341,6 +1363,22 @@ class MainWindow(QMainWindow):
         self._request_textures()
 
         self._update_cinematic()
+
+    def _request_feature_textures(self):
+        if self.game_data is None or self.model is None:
+            return
+        root = getattr(self.game_data, "root", None)
+        if root is None:
+            return
+        if not (self.model.decals or self.model.tracks):
+            self._feature_textures_requested = None
+            return
+        names = tuple(sorted({track.texture.lower() for track in self.model.tracks or () if track.texture}))
+        key = ("feature_textures", self._game_generation, self._map_generation, names)
+        if self._feature_textures_requested == key:
+            return
+        self._feature_textures_requested = key
+        self._start_task(key, lambda: load_feature_textures(root, names))
 
     def _request_textures(self):
         if self.game_data is None or self.model is None or self.terrain_view is None or self.tabs.currentIndex() != 1:
