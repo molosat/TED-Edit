@@ -16,6 +16,14 @@ _UINT = ct.POINTER(ct.c_uint32)
 _INT = ct.POINTER(ct.c_int)
 
 
+class Draw(ct.Structure):
+    _fields_ = [(name, ct.c_int32) for name in
+                ("effect", "mesh", "start_index", "primitive_count", "block", "preset")]
+
+
+_DRAW = ct.POINTER(Draw)
+
+
 class RendererError(RuntimeError):
     def __init__(self, message, status=-1):
         super().__init__(message)
@@ -61,7 +69,9 @@ def load_dll():
         # A spike-era DLL can load successfully but cannot support the scene's
         # capture and replacement lifecycle. Fall back before creating a HWND.
         for export in ("tr_create", "tr_capture", "tr_release_effect",
-                       "tr_release_mesh", "tr_release_texture"):
+                       "tr_release_mesh", "tr_release_texture", "tr_create_alpha_texture",
+                       "tr_begin_param_block", "tr_end_param_block", "tr_delete_param_block",
+                       "tr_set_render_state_preset", "tr_set_technique"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -99,14 +109,19 @@ class Renderer:
             "tr_load_effect": [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int],
             "tr_effect_technique": [ct.c_int, ct.c_void_p, ct.c_int],
             "tr_load_texture": [ct.c_void_p, ct.c_int],
+            "tr_create_alpha_texture": [ct.c_int, ct.c_int, ct.POINTER(ct.c_ubyte)],
+            "tr_begin_param_block": [ct.c_int], "tr_end_param_block": [ct.c_int],
+            "tr_delete_param_block": [ct.c_int],
+            "tr_set_render_state_preset": [ct.c_int, _UINT, ct.c_int],
+            "tr_set_technique": [ct.c_int, ct.c_char_p],
             "tr_set_mesh": [_FLOAT, _FLOAT, _UINT, ct.c_int, _UINT, ct.c_int],
             "tr_set_matrix": [ct.c_int, ct.c_char_p, _FLOAT],
             "tr_set_matrix_array": [ct.c_int, ct.c_char_p, _FLOAT, ct.c_int],
             "tr_set_vector": [ct.c_int, ct.c_char_p, _FLOAT],
             "tr_set_float_array": [ct.c_int, ct.c_char_p, _FLOAT, ct.c_int],
             "tr_set_texture": [ct.c_int, ct.c_char_p, ct.c_int],
-            "tr_render": [ct.c_float, ct.c_float, ct.c_float, _INT, ct.c_int],
-            "tr_capture": [ct.c_int, ct.c_int, _INT, ct.c_int,
+            "tr_render": [ct.c_float, ct.c_float, ct.c_float, _DRAW, ct.c_int],
+            "tr_capture": [ct.c_int, ct.c_int, _DRAW, ct.c_int,
                            ct.c_float, ct.c_float, ct.c_float, ct.POINTER(ct.c_ubyte)],
             "tr_release_effect": [ct.c_int], "tr_release_mesh": [ct.c_int],
             "tr_release_texture": [ct.c_int],
@@ -207,6 +222,39 @@ class Renderer:
             normals.ctypes.data_as(_FLOAT), colors.ctypes.data_as(_UINT), len(positions),
             indices.ctypes.data_as(_UINT), indices.size))
 
+    def create_alpha_texture(self, alpha):
+        self._guard()
+        array = np.asarray(alpha)
+        if array.ndim != 2 or not array.size or array.dtype != np.uint8:
+            raise ValueError("Alpha must be a nonempty uint8 (h, w) array")
+        array = np.ascontiguousarray(array)
+        h, w = array.shape
+        return self._check(self._dll.tr_create_alpha_texture(self._dimension(w), self._dimension(h),
+            array.ctypes.data_as(ct.POINTER(ct.c_ubyte))))
+
+    def begin_param_block(self, effect):
+        self._guard()
+        self._check(self._dll.tr_begin_param_block(effect))
+
+    def end_param_block(self, effect):
+        self._guard()
+        return self._check(self._dll.tr_end_param_block(effect))
+
+    def delete_param_block(self, block):
+        self._guard()
+        self._check(self._dll.tr_delete_param_block(block))
+
+    def set_technique(self, effect, name):
+        self._guard()
+        self._check(self._dll.tr_set_technique(effect, self._key(name)))
+
+    def set_render_state_preset(self, preset, pairs):
+        self._guard()
+        pairs = _uints(pairs)
+        if pairs.ndim != 2 or pairs.shape[1] != 2 or not 0 <= preset <= _INT_MAX:
+            raise ValueError("Expected preset id and (state, value) pairs")
+        self._check(self._dll.tr_set_render_state_preset(preset, pairs.ctypes.data_as(_UINT), len(pairs)))
+
     def _set_array(self, function, effect, key, array, count=None):
         self._guard()
         args = [effect, self._key(key), array.ctypes.data_as(_FLOAT)]
@@ -252,18 +300,22 @@ class Renderer:
     def _draws(draw_list):
         draws = np.asarray(draw_list)
         if draws.size == 0:
-            draws = np.empty((0, 2), dtype=np.int32)
-        if (draws.ndim != 2 or draws.shape[1] != 2
+            draws = np.empty((0, 6), dtype=np.int32)
+        if (draws.ndim != 2 or draws.shape[1] not in (2, 6)
                 or not np.issubdtype(draws.dtype, np.integer)
-                or np.any(draws < 0) or np.any(draws > _INT_MAX) or draws.size > _INT_MAX):
-            raise ValueError("Draw list must contain (effect, mesh) integer pairs")
-        return np.ascontiguousarray(draws, dtype=np.int32)
+                or np.any(draws > _INT_MAX) or draws.size > _INT_MAX):
+            raise ValueError("Expected (effect, mesh) or six-field draw records")
+        if draws.shape[1] == 2:
+            draws = np.column_stack((draws, np.tile((0, -1, -1, -1), (len(draws), 1))))
+        if np.any(draws[:, :3] < 0) or np.any(draws[:, 3:] < -1):
+            raise ValueError("Invalid negative draw field")
+        return (Draw * len(draws))(*(Draw(*map(int, row)) for row in draws))
 
     def render(self, r, g, b, draw_list):
         self._guard()
         colour = _floats((r, g, b), (3,))
         draws = self._draws(draw_list)
-        status = self._dll.tr_render(*map(float, colour), draws.ctypes.data_as(_INT), len(draws))
+        status = self._dll.tr_render(*map(float, colour), draws, len(draws))
         return self._check(status) == 0
 
     def capture(self, width, height, draw_list, clear=(0.12, 0.16, 0.20)):
@@ -273,7 +325,7 @@ class Renderer:
         colour = _floats(clear, (3,))
         draws = self._draws(draw_list)
         rgba = np.empty((height, width, 4), dtype=np.uint8)
-        status = self._dll.tr_capture(width, height, draws.ctypes.data_as(_INT), len(draws),
+        status = self._dll.tr_capture(width, height, draws, len(draws),
             *map(float, colour), rgba.ctypes.data_as(ct.POINTER(ct.c_ubyte)))
         self._check(status)
         if status != 0:

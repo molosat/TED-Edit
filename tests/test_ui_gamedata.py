@@ -255,3 +255,32 @@ def test_raw_texture_hook_resolves_mod_layer_zero_without_decoding(app, settings
     assert window.terrain_view.images == {0: b"mod DDS"}
     assert window.terrain_view.data is window.game_data
     window.close()
+
+
+def test_raw_hook_loads_all_used_colour_normal_and_cloud_bytes(app, settings, monkeypatch, tmp_path):
+    root, mod = tmp_path / "game", tmp_path / "mod"
+    for folder, prefix in ((root, b"base"), (mod, b"mod")):
+        for name in ("texture1", "normal1", "texture7", "normal7", "cloud"):
+            texture = folder / f"Data/Art/Textures/{name}.dds"
+            texture.parent.mkdir(parents=True, exist_ok=True)
+            texture.write_bytes(prefix + name.encode())
+    names = {1: "texture1", (1, "normal"): "normal1", 7: "texture7", (7, "normal"): "normal7", "cloud": "cloud"}
+    class RawTerrain(FakeTerrain):
+        raw_texture_slots = (1, 7)
+        def raw_texture_names(self, model, document):
+            return names
+        def set_game_data(self, data):
+            self.data = data
+        def set_texture_bytes(self, images):
+            self.images = images
+    monkeypatch.setattr(main_window, "create_terrain_view", RawTerrain)
+    monkeypatch.setattr(background, "decode_dds", lambda raw: pytest.fail("D3D receives original bytes"))
+    settings.setValue("modFolder", str(mod))
+    window = MainWindow()
+    window.show_model(synthetic_model())
+    window.set_game_folder(root)
+    wait_until(lambda: window.game_data is not None)
+    window.tabs.setCurrentIndex(1)
+    wait_until(lambda: len(window.terrain_view.images) == 5)
+    assert window.terrain_view.images == {key: b"mod"+name.encode() for key, name in names.items()}
+    window.close()

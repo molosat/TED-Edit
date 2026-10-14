@@ -1,18 +1,39 @@
-"""Phase 0 terrain setup shared by the native viewport and offscreen capture."""
+"""Phase 1 land terrain shared by the native viewport and offscreen capture."""
+
+import struct
 
 import numpy as np
 
 from ..gamedata import texture_path
-from ..terrain import build_mesh
 from .renderer import UnknownParameterError
+from .terrain_lighting import terrain_lighting
+from .terrain_passes import chunk_geometry, editor_normals, terrain_passes
 
-TERRAIN_EFFECT = "TerrainRenderBaked.fx"
+TERRAIN_EFFECT = "TerrainRenderBump.fx"
+TERRAIN_PRESET = 0
+
+
+def terrain_texture_names(model, document=None):
+    slots = np.unique(model.layers) if model.layers is not None else (0,)
+    lighting = terrain_lighting(document, slots, model.layer_names)
+    names = {}
+    for slot, layer in lighting.layers.items():
+        if not layer.hidden:
+            names[slot] = layer.colour
+            names[slot, "normal"] = layer.normal
+    names["cloud"] = lighting.cloud_texture
+    return names
 
 
 def load_texture_bytes(gamedata, names):
-    """Resolve original DDS/TGA bytes; D3DX, rather than Python, decodes them."""
+    """Resolve original DDS/TGA bytes; D3DX, rather than Python, decodes them.
+
+    An iterable retains the old colour-slot API. A mapping also resolves
+    (slot, "normal") and "cloud", with the same mount precedence.
+    """
     textures, failures = {}, []
-    for slot, name in enumerate(names):
+    entries = names.items() if isinstance(names, dict) else enumerate(names)
+    for slot, name in entries:
         if not name:
             continue
         try:
@@ -25,30 +46,50 @@ def load_texture_bytes(gamedata, names):
     return textures, failures
 
 
+def solid_texture(r, g, b, a=255):
+    """One-pixel uncompressed top-origin BGRA TGA, decoded by D3DX."""
+    return struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, 1, 1, 32, 0x28) + bytes((b, g, r, a))
+
+
 class TerrainScene:
     def __init__(self, renderer, effects):
         self.renderer, self.effects = renderer, effects
-        self.mesh = self.texture = self.effect = None
-        self._geometry = self._texture_bytes = None
-        self._mesh_dirty = self._texture_dirty = False
+        self.effect = None
+        self._model = self._document = None
+        self._texture_bytes = {}
+        self._dirty = True
         self._camera_args = None
         self._missing = set()
+        self._meshes, self._textures, self._blocks, self._draws = [], [], [], []
+        self._pass_inputs = []
+        self.lighting = terrain_lighting(None)
+        self.failures = []
 
     @property
     def draws(self):
-        if any(resource is None for resource in (self.mesh, self.texture, self.effect)):
-            return []
-        return [(self.effect, self.mesh)]
+        return list(self._draws)
+
+    @property
+    def mesh(self):
+        return next(iter(self._meshes), None)
+
+    @property
+    def texture(self):
+        return next(iter(self._textures), None)
 
     def set_model(self, model):
-        self._geometry = build_mesh(model) if model.heights is not None else None
-        self._mesh_dirty = True
+        self._model = model
+        self._dirty = True
+
+    def set_document(self, document):
+        self._document = document
+        self._dirty = True
 
     def set_texture_bytes(self, textures):
-        data = textures.get(0)
-        if data != self._texture_bytes:
-            self._texture_bytes = data
-            self._texture_dirty = True
+        textures = dict(textures)
+        if textures != self._texture_bytes:
+            self._texture_bytes = textures
+            self._dirty = True
 
     def _bind(self, effect, method, key, value):
         if (effect, key) in self._missing:
@@ -59,64 +100,152 @@ class TerrainScene:
             # A mod may intentionally omit a parameter the retail effect uses.
             self._missing.add((effect, key))
 
-    def _bind_effect(self, effect):
-        if self.texture is not None:
-            self._bind(effect, "set_texture", "diffuseTexture", self.texture)
-        self._bind(effect, "set_vector", "diffuseTexU", (0.01, 0, 0, 0))
-        self._bind(effect, "set_vector", "diffuseTexV", (0, 0.01, 0, 0))
-        self._bind(effect, "set_float_array", "FOG_VALS", (0, 0))
-        if self._camera_args is not None:
-            self._bind_camera(effect, *self._camera_args)
-
     def _bind_camera(self, effect, camera, width, height):
         world, view, projection = camera.matrices(width, height)
         for key, value in (("WORLD", world), ("VIEW", view), ("PROJECTION", projection),
                            ("WORLDVIEW", world @ view), ("VIEWPROJECTION", view @ projection),
                            ("WORLDVIEWPROJECTION", world @ view @ projection)):
             self._bind(effect, "set_matrix", key, value)
-        self._bind(effect, "set_vector", "EYE_POSITION", (*camera.eye, 1))
+        for key in ("EYE_POSITION", "EYE_OBJ_POSITION"):
+            self._bind(effect, "set_vector", key, (*camera.eye, 1))
+
+    def _bind_globals(self, effect):
+        for key, value in self.lighting.constants.items():
+            method = ("set_matrix_array" if value.ndim == 3 else
+                      "set_float_array" if len(value) == 2 else "set_vector")
+            self._bind(effect, method, key, value)
+        if self._camera_args is not None:
+            self._bind_camera(effect, *self._camera_args)
+
+    def _make_blocks(self, effect, inputs):
+        blocks, draws = [], []
+        try:
+            for mesh, start, terrain_pass, layer, colour, normal, blend, cloud in inputs:
+                self.renderer.begin_param_block(effect)
+                try:
+                    for key, value in (("diffuseTexU", layer.diffuseTexU), ("diffuseTexV", layer.diffuseTexV),
+                                       ("materialDiffuse", layer.materialDiffuse), ("materialSpecular", layer.materialSpecular)):
+                        self._bind(effect, "set_vector", key, value)
+                    for key, value in (("blendTexScale", terrain_pass.blendTexScale),
+                                       ("blendTexOffset", terrain_pass.blendTexOffset)):
+                        self._bind(effect, "set_float_array", key, value[:2])
+                    for key, value in (("diffuseTexture", colour), ("normalTexture", normal),
+                                       ("blendTexture", blend), ("m_cloudTexture", cloud)):
+                        self._bind(effect, "set_texture", key, value)
+                except Exception:
+                    # End even failed recordings so a later reload can start again.
+                    block = self.renderer.end_param_block(effect)
+                    self.renderer.delete_param_block(block)
+                    raise
+                block = self.renderer.end_param_block(effect)
+                blocks.append(block)
+                draws.append((effect, mesh, start, terrain_pass.primitive_count, block, TERRAIN_PRESET))
+        except Exception:
+            for block in blocks:
+                self.renderer.delete_param_block(block)
+            raise
+        return blocks, draws
 
     def reload_effect(self, name=TERRAIN_EFFECT):
-        """Commit a replacement only after loading and rebinding succeed."""
+        """Load and rebuild every pass block before committing a replacement."""
         candidate = None
+        blocks = []
         try:
             candidate = self.renderer.load_effect(self.effects.resolve(name).data)
             self._missing = {entry for entry in self._missing if entry[0] != candidate}
-            self._bind_effect(candidate)
+            self.renderer.set_technique(candidate, "bump")
+            self._bind_globals(candidate)
+            blocks, draws = self._make_blocks(candidate, self._pass_inputs)
         except Exception:
+            for block in blocks:
+                self.renderer.delete_param_block(block)
             if candidate is not None:
                 self.renderer.release_effect(candidate)
-            # Shared effect parameters may have changed; restore the old values.
             if self.effect is not None:
-                self._bind_effect(self.effect)
+                self._bind_globals(self.effect)
             raise
-        old, self.effect = self.effect, candidate
+        old = self.effect
+        for block in self._blocks:
+            self.renderer.delete_param_block(block)
+        self.effect, self._blocks, self._draws = candidate, blocks, draws
         if old is not None:
             self.renderer.release_effect(old)
             self._missing = {entry for entry in self._missing if entry[0] != old}
 
+    def _release_resources(self, blocks, meshes, textures):
+        for block in blocks:
+            self.renderer.delete_param_block(block)
+        for mesh in meshes:
+            self.renderer.release_mesh(mesh)
+        for texture in textures:
+            self.renderer.release_texture(texture)
+
+    def _rebuild(self):
+        meshes, textures, blocks, inputs, failures = [], [], [], [], []
+        model = self._model
+        slots = (np.zeros_like(model.heights, dtype=np.uint8) if model.layers is None else model.layers)
+        lighting = terrain_lighting(self._document, np.unique(slots), model.layer_names)
+        normals = editor_normals(model.heights)
+        passes = list(terrain_passes(slots, (s for s, l in lighting.layers.items() if l.hidden),
+                                     (s for s, l in lighting.layers.items() if l.hard)))
+        try:
+            def texture(key, fallback):
+                data = self._texture_bytes.get(key)
+                if data is None and isinstance(key, int):
+                    failures.append(f"Missing colour texture for slot {key}: {lighting.layers[key].colour}; using grey")
+                resource = self.renderer.load_texture(data if data is not None else fallback)
+                textures.append(resource)
+                return resource
+            cloud = texture("cloud", solid_texture(255, 255, 255))
+            per_slot = {}
+            for slot in sorted({p.slot for p in passes}):
+                per_slot[slot] = (texture(slot, solid_texture(128, 128, 128)),
+                                  texture((slot, "normal"), solid_texture(128, 128, 255)))
+            chunks = {}
+            for p in passes:
+                chunks.setdefault((p.cx, p.cy), []).append(p)
+            for (cx, cy), chunk_passes in chunks.items():
+                positions, n = chunk_geometry(model.heights, normals, cx, cy)
+                indices = np.concatenate([p.indices for p in chunk_passes])
+                mesh = self.renderer.set_mesh(positions, n, np.full(1024, 0xFFFFFFFF, dtype=np.uint32), indices)
+                meshes.append(mesh)
+                start = 0
+                for p in chunk_passes:
+                    blend = self.renderer.create_alpha_texture(p.alpha)
+                    textures.append(blend)
+                    colour, normal = per_slot[p.slot]
+                    inputs.append((mesh, start, p, lighting.layers[p.slot], colour, normal, blend, cloud))
+                    start += p.indices.size
+            if self.effect is not None:
+                blocks, draws = self._make_blocks(self.effect, inputs)
+            else:
+                draws = []
+        except Exception:
+            self._release_resources(blocks, meshes, textures)
+            raise
+        self._release_resources(self._blocks, self._meshes, self._textures)
+        self._meshes, self._textures, self._blocks = meshes, textures, blocks
+        self._pass_inputs, self._draws, self.lighting, self.failures = inputs, draws, lighting, failures
+        self._dirty = False
+
     def sync(self, camera, width, height):
         self._camera_args = camera, width, height
-        if self._mesh_dirty:
-            candidate = None
-            if self._geometry is not None and self._geometry.indices.size:
-                geometry = self._geometry
-                candidate = self.renderer.set_mesh(geometry.vertices[:, :3], geometry.vertices[:, 3:6],
-                    np.full(len(geometry.vertices), 0xFFFFFFFF, dtype=np.uint32), geometry.indices)
-            if self.mesh is not None:
-                self.renderer.release_mesh(self.mesh)
-            self.mesh, self._mesh_dirty = candidate, False
-        if self._texture_dirty:
-            candidate = (self.renderer.load_texture(self._texture_bytes)
-                         if self._texture_bytes is not None else None)
-            old, self.texture = self.texture, candidate
-            if self.effect is not None and candidate is not None:
-                self._bind(self.effect, "set_texture", "diffuseTexture", candidate)
-            if old is not None:
-                self.renderer.release_texture(old)
-            self._texture_dirty = False
-        if self.mesh is None or self.texture is None:
+        if self._model is None or self._model.heights is None or min(self._model.heights.shape) < 2:
+            if self._dirty:
+                self._release_resources(self._blocks, self._meshes, self._textures)
+                self._blocks, self._meshes, self._textures, self._pass_inputs, self._draws = [], [], [], [], []
+                self._dirty = False
+            return
+        if self._dirty:
+            self._rebuild()
+        if not self._pass_inputs:
             return
         if self.effect is None:
             self.reload_effect()
-        self._bind_camera(self.effect, camera, width, height)
+        self._bind_globals(self.effect)
+        r, g, b = (int(np.clip(c, 0, 1)*255) for c in self.lighting.fog_colour)
+        fog_colour = 0xFF000000 | (r << 16) | (g << 8) | b
+        # D3DRS_*: alpha blend SRCALPHA/INVSRCALPHA, CW, env fog, RGB only.
+        self.renderer.set_render_state_preset(TERRAIN_PRESET,
+            ((27, 1), (19, 5), (20, 6), (22, 2), (28, int(self.lighting.fog_enabled)),
+             (34, fog_colour), (168, 7)))

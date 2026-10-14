@@ -1,4 +1,4 @@
-"""Capture Phase 0 game-shader terrain on a hidden native Windows widget."""
+"""Capture game-shader land terrain on a hidden native Windows widget."""
 
 import argparse
 from dataclasses import replace
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 from ..d3d.camera import EditorCamera, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.renderer import DLL_PATH, Renderer
-from ..d3d.scene import TerrainScene, load_texture_bytes
+from ..d3d.scene import TerrainScene, load_texture_bytes, terrain_texture_names
 from ..document import MapDocument
 from ..gamedata import GameData, find_game_roots
 
@@ -68,9 +68,9 @@ def main(argv=None):
         if camera is None:
             raise ValueError("The map has no usable saved camera; pass --camera pitch,yaw,tx,ty,tz,distance")
         camera = replace(camera, fov_deg=args.fov, editor_aspect=args.editor_stretch)
-        textures, failures = load_texture_bytes(data, model.layer_names[:1])
-        if 0 not in textures:
-            raise FileNotFoundError("Cannot load terrain layer 0 colour texture: " + "; ".join(failures))
+        textures, failures = load_texture_bytes(data, terrain_texture_names(model, document))
+        for failure in failures:
+            print(f"Texture lookup: {failure}", file=sys.stderr)
         effects = EffectLibrary(data)
         widget = QWidget()
         widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
@@ -79,8 +79,11 @@ def main(argv=None):
         with Renderer(int(widget.winId()), args.width, args.height) as renderer:
             scene = TerrainScene(renderer, effects)
             scene.set_model(model)
+            scene.set_document(document)
             scene.set_texture_bytes(textures)
             scene.sync(camera, args.width, args.height)
+            for failure in scene.failures:
+                print(f"Terrain: {failure}", file=sys.stderr)
             rgba = renderer.capture(args.width, args.height, scene.draws)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):

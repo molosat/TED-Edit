@@ -166,6 +166,40 @@ def test_capture_wrapper_without_dll():
         renderer.capture(8, 6, [(0, -1)])
 
 
+def test_draw_abi_ranges_blocks_and_legacy_pairs():
+    import ctypes
+    assert ctypes.sizeof(module.Draw) == 24
+    assert [getattr(module.Draw, name).offset for name, _ in module.Draw._fields_] == list(range(0, 24, 4))
+    legacy = module.Renderer._draws([(0, 4)])[0]
+    assert (legacy.effect, legacy.mesh, legacy.start_index, legacy.primitive_count,
+            legacy.block, legacy.preset) == (0, 4, 0, -1, -1, -1)
+    draws = module.Renderer._draws([(2, 3, 90, 20, 7, 0)])
+    assert (draws[0].start_index, draws[0].primitive_count, draws[0].block) == (90, 20, 7)
+    assert len(module.Renderer._draws([])) == 0
+    for invalid in ([(0, 1, -1, 1, -1, -1)], [(0, 1, 0, 1, -2, 0)], [(0, 1, 0)], [(0., 1.)]):
+        with pytest.raises(ValueError):
+            module.Renderer._draws(invalid)
+
+
+def test_alpha_texture_wrapper_passes_contiguous_bytes():
+    import threading
+    from types import SimpleNamespace
+    calls = []
+    def create(w, h, alpha):
+        calls.append((w, h, np.ctypeslib.as_array(alpha, shape=(w*h,)).copy()))
+        return 5
+    renderer = module.Renderer.__new__(module.Renderer)
+    renderer._closed = False
+    renderer._thread = threading.get_ident()
+    renderer._dll = SimpleNamespace(tr_create_alpha_texture=create)
+    alpha = np.array(((0, 255, 0), (255, 0, 255)), dtype=np.uint8)[:, ::-1]
+    assert renderer.create_alpha_texture(alpha) == 5
+    assert calls[0][:2] == (3, 2)
+    np.testing.assert_array_equal(calls[0][2], alpha.ravel())
+    with pytest.raises(ValueError):
+        renderer.create_alpha_texture(alpha.astype(np.float32))
+
+
 def test_capture_command_missing_dll_is_clear(monkeypatch, capsys, tmp_path):
     from tededit.tools import render_capture
     monkeypatch.setattr(render_capture, "DLL_PATH", tmp_path / "missing-tedrender.dll")

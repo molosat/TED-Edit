@@ -1720,7 +1720,10 @@ class MainWindow(QMainWindow):
         used = (tuple(raw_slots) if raw_slots is not None else
                 tuple(sorted(map(int, np.unique(self.model.layers)))) if self.model.layers is not None else ())
         names = tuple(name if slot in used else "" for slot, name in enumerate(self.model.layer_names))
-        key = ("textures", self._game_generation, self._map_generation, used, raw_slots is not None, names)
+        if raw_slots is not None and hasattr(self.terrain_view, "raw_texture_names"):
+            names = self.terrain_view.raw_texture_names(self.model, self.document)
+        name_key = tuple(names.items()) if isinstance(names, dict) else names
+        key = ("textures", self._game_generation, self._map_generation, used, raw_slots is not None, name_key)
         if self._textures_requested == key:
             return
         self._textures_requested = key

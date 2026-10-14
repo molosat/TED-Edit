@@ -1,8 +1,9 @@
 # Native D3D9 terrain renderer
 
 TED-Edit can load the game's compiled D3D9 effects into a native child HWND in
-its 3D tab. Phase 0 draws the terrain heightfield with `TerrainRenderBaked`
-and layer 0's original DDS/TGA colour texture. OpenGL remains the default.
+its 3D tab. Phase 1 draws land terrain with `TerrainRenderBump`, technique
+`bump`, using the editor recipe in the design notes.
+OpenGL remains the default and provides an approximate fallback.
 Choose **Settings > 3D renderer > Direct3D 9 (game shaders, experimental)**
 to use it. If the DLL or its runtime cannot load, or Qt is not using the
 Windows platform, the application reports the reason and tries OpenGL.
@@ -33,7 +34,8 @@ py -3.12 -m tededit.tools.d3d_spike C:\maps\MAP.ted
 
 `TEDEDIT_GAME` is optional when `find_game_roots()` finds the installation.
 The map loader also needs TED-Edit's usual kernel setup. Use a land map with
-at least two height samples on each axis and a named layer 0 colour texture.
+at least two height samples on each axis. Missing colour textures use grey
+and produce a diagnostic; missing normal maps use a flat normal texture.
 Unset `QT_QPA_PLATFORM` if it selects offscreen or minimal.
 
 The script calls `vcvars64.bat`, compiles with `/LD /O2 /EHsc /W4 /std:c++17 /MD`,
@@ -53,7 +55,7 @@ mounts each mod above the selected install and its base-game fallback; the last
 mod wins. Each layer's loose files override its own manifest-ordered MEGs.
 Background name, template, feature and terrain texture loading use these mounts.
 
-`EffectLibrary.resolve("TerrainRenderBaked.fx")` searches the compiled name in
+`EffectLibrary.resolve("TerrainRenderBump.fx")` searches the compiled name in
 `DATA/ART/SHADERS/`, then `DATA/ART/SHADERS/TERRAIN/`, then
 `DATA/ART/SHADERS/ENGINE/`. GameData selects the highest layer for each candidate.
 The resolver returns `(data, path, loose)`. Winning loose files are watched for
@@ -76,45 +78,33 @@ device HWND, shares `TerrainScene` with the 3D tab, and writes PNG through QImag
 It never shows the window or presents a frame. Missing DLLs and invalid scene
 inputs produce a clear stderr diagnostic and a nonzero exit code.
 
-## What to inspect
+## Terrain inputs and verification
 
-Left drag orbits; the wheel zooms. The camera uses a right-handed Z-up world,
-a 55-degree vertical FOV, and near/far planes of 1/10000. Matrices are contiguous
-float32 D3DX row-vector matrices: `point @ world @ view @ projection`.
-Terrain positions, normals and indices come directly from `terrain.build_mesh`;
-vertex colours are white D3DCOLOR values.
+`TerrainScene` is shared by the view and capture tool. It builds one mesh per
+31 x 31 cell chunk, with 1024 vertices and one uint32 index buffer containing
+all of that chunk's layer passes. Chunks are row-major, passes ascend by slot,
+and cells use the editor's diagonal and triangle order. Each pass binds its own
+32 x 32 binary blend map, textures, texgen and materials through an effect
+parameter block. Vertex colours are white; the retail terrain shader ignores
+baked light bytes. No water, sky, decals, objects or shadows are drawn.
 
-Middle drag or shift-left drag pans; R resets the terrain home view.
-**View > Map camera** restores the saved `camera.pitch`, `camera.yaw`,
-`camera.target` and `camera.distance` fields, read through the kernel field API.
-The D3D tab starts at that pose when it is available.
+Lighting uses the current environment marker through the kernel, including
+sun diffuse/specular, fill SH matrices, fog and cloud planes. Original colour,
+normal and cloud DDS/TGA bytes resolve through the active game/mod mounts and
+are decoded by D3DX. Effect reload rebuilds all pass parameter blocks before
+replacing the old effect. Failed reloads retain the existing scene.
 
-THEORY: handedness, vertical rather than horizontal FOV, and the saved
-angle-to-eye convention still need capture calibration. Pitch is assumed to be
-elevation above horizontal and yaw rotation about +Z, so
-`eye = target + distance * (cos(p)*cos(y), cos(p)*sin(y), sin(p))`.
-`editor_camera_eye` isolates this assumption for later correction.
+THEORY: layer `hole` corresponds to the exclusion byte +0x82, and `hard_edge`
+to +0x81; partial final chunks clamp repeated vertices; cloud planes use inverse
+wind_size with zero heading/scroll; an unreadable current marker falls back to
+environment 0. These are isolated and commented in the Python modules.
 
-The panel shows the first valid effect technique, every attempted parameter's
-binding result, and successful presentations per second. An unknown parameter
-is reported individually, allowing a developer to inspect the effect's actual
-interface. The spike sets WORLD, VIEW, PROJECTION, WORLDVIEW,
-WORLDVIEWPROJECTION, VIEWPROJECTION, EYE_POSITION, FOG_VALS, diffuseTexU,
-diffuseTexV and diffuseTexture. FOG_VALS is `(0, 0)`, intended to disable the
-distance-fog scale/bias term; confirm the retail effect's output visually.
-Layer blending, engine light/cloud/FOW bindings, and other map content are
-outside Phase 0. The shipped terrain shaders do not read vertex colour; white
-vertex colours do not supply terrain lighting. P1 will bind environment SH,
-lighting and layer materials. P2 adds decals/tracks, P5a adds objects, and P8
-adds editor overlays and cinematic look-through. Their viewport setters accept
-the application's calls but currently leave the terrain-only scene unchanged.
-
-The yellow QLabel has its own native child HWND. The panel checks Qt visibility,
-HWND identities and the Win32 parent relationship. These checks cannot establish
-that its pixels appear above D3D; inspect the label while drawing and resizing.
-Try minimizing/restoring, moving between monitors, and resizing the splitter.
-Presentation skips are transient. A fatal native error prints to stderr and
-exits nonzero, including a missing DLL or runtime dependency.
+Left drag orbits, middle drag or shift-left drag pans, the wheel zooms, and R
+resets the terrain home view. View > Map camera restores the saved pose. The
+camera is RH, Z up, with horizontal FOV 55 degrees and near/far 1/60000.
+The viewport follows its pane's aspect; `render_capture --editor-stretch`
+reproduces the editor's fixed 4:3 frame for comparisons. Matrices are float32
+D3DX row-vector matrices: `point @ world @ view @ projection`.
 
 ## C ABI and ownership
 
@@ -128,16 +118,29 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | --- | --- |
 | `tr_create(HWND, width, height)`, `tr_resize(width, height)`, `tr_destroy()` | Windowed D3D9Ex device, D24S8 automatic depth/stencil, ResetEx on resize |
 | `tr_load_effect(bytes, size, err, errlen)` | D3DXCreateEffect with a shared effect pool; returns effect ID |
-| `tr_effect_technique(effect, name, len)` | Copies the first technique accepted by FindNextValidTechnique |
+| `tr_effect_technique(effect, name, len)` | Copies the selected technique name |
+| `tr_set_technique(effect, name)` | Validate and select a named technique; terrain requires `bump` |
+| `tr_create_alpha_texture(w, h, alpha)` | Copy uint8 alpha to white A4R4G4B4, falling back to A8R8G8B8; returns texture ID |
+| `tr_begin_param_block(effect)`, `tr_end_param_block(effect)`, `tr_delete_param_block(id)` | Record setters; end returns an owned block ID; delete before releasing its textures |
+| `tr_set_render_state_preset(id, pairs, count)` | Copy count uint32 D3DRS/value pairs |
 | `tr_load_texture(bytes, size)` | D3DX DDS/TGA decoder; returns texture ID |
 | `tr_set_mesh(positions, normals, colors, vertex_count, indices, index_count)` | Copies xyz/xyz/D3DCOLOR arrays and uint32 triangle indices; returns mesh ID |
 | `tr_set_matrix(effect, key, m16)`, `tr_set_matrix_array(effect, key, matrices, count)` | Row-vector float32 matrices; count is matrices, not floats |
 | `tr_set_vector(effect, key, v4)`, `tr_set_float_array(effect, key, floats, count)` | Four-component vector or count scalar floats |
 | `tr_set_texture(effect, key, texture_id)` | Binds an owned texture |
-| `tr_render(r, g, b, draw_list, draw_count)` | draw_count pairs, flattened as effect/mesh/effect/mesh; clears colour/depth/stencil and runs every technique pass |
-| `tr_capture(width, height, draws, draw_count, r, g, b, out_rgba)` | Same draw pairs; writes width*height*4 top-down RGBA bytes to the caller buffer; no Present |
+| `tr_render(r, g, b, draw_list, draw_count)` | draw_count records of six int32 fields (below); clears colour/depth/stencil and runs every technique pass |
+| `tr_capture(width, height, draws, draw_count, r, g, b, out_rgba)` | Same draw records; writes width*height*4 top-down RGBA bytes to the caller buffer; no Present |
 | `tr_release_effect(id)`, `tr_release_mesh(id)`, `tr_release_texture(id)` | Release replaced resources; IDs are reusable and must be removed from draw lists before release |
 | `tr_last_error(buf, len)` | Copies the last diagnostic into a NUL-terminated caller buffer |
+
+Draw records have the C layout `struct Draw { int32_t effect, mesh, start_index,
+primitive_count, block, preset; };` (24 bytes, no pointers). Start index counts
+indices, primitive count counts triangles; -1 means the whole mesh (start 0).
+Block/preset -1 omit that feature. Python still accepts `(effect, mesh)` pairs
+for the standalone spike and expands them to full records. Presets apply before
+BeginPass, so effect states take precedence. Device state is restored between
+draws and after the frame, including failure paths. Rebuild the DLL with the
+wrapper: the Phase 0 draw ABI is incompatible and rejected by the export probe.
 
 Status functions return 0 for success, 1 for a transient skipped frame/reset,
 -1 for native failure, -2 for an unknown parameter key, -3 for invalid arguments,
@@ -155,9 +158,12 @@ before device reset. Python `Renderer.capture(width, height, draw_list, clear)`
 returns a contiguous `(height, width, 4)` uint8 array and raises on skipped or
 failed captures. All resource and capture calls use the creating GUI thread.
 
-Meshes and textures use the default pool with retained CPU data for rebuilding
-after ResetEx. Effect lost/reset callbacks bracket the rebuild; texture parameters
-are rebound afterward. D3DXCreateTextureFromFileInMemory automatically uses the
+Meshes and decoded textures use the default pool with retained CPU data for
+rebuilding after ResetEx. Alpha textures first try MANAGED, then DEFAULT on
+9Ex, with SYSTEMMEM staging for upload. Managed textures survive reset. Effect
+lost/reset callbacks bracket the rebuild; block texture references are cleared
+before reset and blocks are recreated against the new textures afterward.
+D3DXCreateTextureFromFileInMemory automatically uses the
 default pool on a 9Ex device, as specified in [Microsoft's loader documentation](https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxcreatetexturefromfileinmemory).
 The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dpool).
 
@@ -165,7 +171,7 @@ The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us
 
 ```bat
 set QT_QPA_PLATFORM=offscreen
-py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_ui_d3d.py tests/test_gamedata.py tests/test_ui_gamedata.py
+py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py
 ```
 
 The camera and missing-DLL checks work headlessly. The native smoke test skips

@@ -17,6 +17,10 @@ class FakeRenderer:
         self.values = {}
         self.released = []
         self.reject_bind = False
+        self.mesh_data = {}
+        self.texture_data = {}
+        self.alpha_data = {}
+        self.block_values = {}
 
     def _id(self):
         self.next_id += 1
@@ -28,12 +32,46 @@ class FakeRenderer:
         return self._id()
 
     def load_texture(self, data):
-        assert data == b"raw texture"
-        return self._id()
+        assert data == b"raw texture" or (len(data) == 22 and data[2] == 2)
+        resource = self._id()
+        self.texture_data[resource] = data
+        return resource
+
+    def create_alpha_texture(self, alpha):
+        assert alpha.shape == (32, 32) and alpha.dtype == np.uint8
+        resource = self._id()
+        self.alpha_data[resource] = alpha.copy()
+        return resource
+
+    def set_technique(self, effect, name):
+        assert name == "bump"
+
+    def begin_param_block(self, effect):
+        assert getattr(self, "recording", None) is None
+        self.recording = effect
+        self.recorded = {}
+
+    def end_param_block(self, effect):
+        assert self.recording == effect
+        self.recording = None
+        resource = self._id()
+        self.block_values[resource] = self.recorded.copy()
+        return resource
+
+    def delete_param_block(self, block):
+        self.released.append(("block", block))
+
+    def set_render_state_preset(self, preset, pairs):
+        self.preset = dict(pairs)
+
+    def set_matrix_array(self, effect, key, value):
+        self.set_vector(effect, key, value)
 
     def set_mesh(self, positions, normals, colors, indices):
         assert positions.shape == normals.shape and len(colors) == len(positions)
-        return self._id()
+        resource = self._id()
+        self.mesh_data[resource] = tuple(a.copy() for a in (positions, normals, colors, indices))
+        return resource
 
     def set_matrix(self, effect, key, value):
         if self.reject_bind and key == "VIEW":
@@ -43,6 +81,8 @@ class FakeRenderer:
 
     def set_vector(self, effect, key, value):
         self.values[effect, key] = np.array(value)
+        if getattr(self, "recording", None) == effect:
+            self.recorded[key] = np.array(value)
 
     set_float_array = set_vector
     set_texture = set_vector
@@ -64,7 +104,7 @@ def prepared_scene():
     scene = TerrainScene(renderer, library)
     camera = EditorCamera((50, 60, 7), 34, 70, 460)
     scene.set_model(synthetic_model())
-    scene.set_texture_bytes({0: b"raw texture"})
+    scene.set_texture_bytes({1: b"raw texture"})
     scene.sync(camera, 640, 480)
     return scene, camera
 
@@ -72,7 +112,8 @@ def prepared_scene():
 def test_scene_binds_camera_and_replaces_resources():
     scene, camera = prepared_scene()
     renderer = scene.renderer
-    assert scene.draws == [(scene.effect, scene.mesh)]
+    assert scene.draws[0][:2] == (scene.effect, scene.mesh)
+    assert scene.draws[0][2:4] == (0, 31*31*2)
     world, view, projection = camera.matrices(640, 480)
     np.testing.assert_allclose(renderer.values[scene.effect, "WORLDVIEWPROJECTION"], world @ view @ projection)
     np.testing.assert_allclose(renderer.values[scene.effect, "EYE_POSITION"], (*camera.eye, 1))
@@ -84,7 +125,7 @@ def test_scene_binds_camera_and_replaces_resources():
     old_texture = scene.texture
     scene.set_texture_bytes({})
     scene.sync(camera, 640, 480)
-    assert scene.draws == []
+    assert scene.draws and "using grey" in scene.failures[0]
     assert ("texture", old_texture) in renderer.released
 
 
@@ -115,3 +156,46 @@ def test_unknown_optional_parameter_does_not_prevent_rendering():
     scene.reload_effect()
     assert scene.draws
     assert (scene.effect, "EYE_POSITION") in scene._missing
+
+
+def test_scene_chunk_pass_order_and_distinct_blocks():
+    from dataclasses import replace
+    from tededit.d3d.terrain_passes import terrain_passes
+    scene, camera = prepared_scene()
+    model = synthetic_model()
+    slots = np.zeros((63, 63), dtype=np.uint8)
+    slots[2:5, 2:5] = 1
+    model = replace(model, heights=np.zeros((63, 63), dtype=np.float32), layers=slots)
+    scene.set_model(model)
+    scene.set_texture_bytes({0: b"raw texture", 1: b"raw texture"})
+    scene.sync(camera, 640, 480)
+    expected = list(terrain_passes(slots))
+    assert len(scene.draws) == len(expected) == 5
+    assert len({draw[1] for draw in scene.draws}) == 4
+    renderer = scene.renderer
+    for draw, p in zip(scene.draws, expected):
+        effect, mesh, start, count, block, preset = draw
+        values = renderer.block_values[block]
+        np.testing.assert_array_equal(renderer.alpha_data[int(values["blendTexture"])], p.alpha)
+        np.testing.assert_array_equal(renderer.mesh_data[mesh][-1][start:start+count*3], p.indices)
+        np.testing.assert_array_equal(values["blendTexOffset"], p.blendTexOffset[:2])
+        assert np.all(renderer.mesh_data[mesh][2] == 0xFFFFFFFF)
+        assert renderer.mesh_data[mesh][0].shape == (1024, 3)
+    assert scene.draws[1][2] == expected[0].indices.size
+    assert renderer.preset[27] == 1 and renderer.preset[168] == 7 and renderer.preset[22] == 2
+    old_blocks = [d[4] for d in scene.draws]
+    scene.reload_effect()
+    assert all(("block", b) in renderer.released for b in old_blocks)
+    assert len(scene.draws) == 5 and not set(old_blocks) & {d[4] for d in scene.draws}
+
+
+def test_generated_flat_normal_grey_and_cloud_fallbacks():
+    from tededit.dds import decode_tga
+    scene, _ = prepared_scene()
+    pixels = [tuple(decode_tga(data)[0, 0]) for data in scene.renderer.texture_data.values() if data != b"raw texture"]
+    assert (128, 128, 255, 255) in pixels and (255, 255, 255, 255) in pixels
+    scene.set_texture_bytes({})
+    scene.sync(EditorCamera((50, 60, 7), 34, 70, 460), 640, 480)
+    assert any(tuple(decode_tga(data)[0, 0]) == (128, 128, 128, 255)
+               for data in scene.renderer.texture_data.values() if data != b"raw texture")
+    assert scene.failures and scene.draws

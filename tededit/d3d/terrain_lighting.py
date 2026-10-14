@@ -1,0 +1,124 @@
+"""Pure terrain constants from kernel field values, following pass40 section 3."""
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from .. import fields, kernel
+
+
+def light_direction(z, tilt):
+    z, t = math.radians(z), math.radians(tilt)
+    return np.array((math.cos(t)*math.sin(z), -math.cos(t)*math.cos(z), math.sin(t)), dtype=np.float32)
+
+
+def texgen(scale=100., z=0., tilt=0.):
+    if not math.isfinite(scale) or scale <= 0:
+        scale = 100.
+    z, t = math.radians(z), math.radians(tilt)
+    return (np.array((math.cos(z), -math.sin(z), 0, 0), dtype=np.float32)/scale,
+            np.array((math.sin(z)*math.cos(t), math.cos(z)*math.cos(t), -math.sin(t), 0), dtype=np.float32)/scale)
+
+
+def fog_values(start, end):
+    return np.array((1/(start-end), -end/(start-end)) if start != end else (0, 1), dtype=np.float32)
+
+
+def sph_matrices(lights, ambient=(0, 0, 0)):
+    """Project directional RGB lights onto the nine real SH basis functions."""
+    sh = np.zeros((9, 3), dtype=np.float64)
+    for colour, direction in lights:
+        x, y, z = direction
+        basis = np.array((.282095, .488603*y, .488603*z, .488603*x,
+                          1.092548*x*y, 1.092548*y*z, .315392*(3*z*z-1),
+                          1.092548*x*z, .546274*(x*x-y*y)))
+        sh += basis[:, None] * np.asarray(colour)
+    c1, c2, c3, c4, c5 = .429043, .511664, .743125, .886227, .247708
+    l0, ly, lz, lx, lxy, lyz, lzz, lxz, lxx = sh
+    m = np.array(((c1*lxx, c1*lxy, c1*lxz, c2*lx),
+                  (c1*lxy, -c1*lxx, c1*lyz, c2*ly),
+                  (c1*lxz, c1*lyz, c3*lzz, c2*lz),
+                  (c2*lx, c2*ly, c2*lz, c4*l0-c5*lzz+ambient)))
+    return np.ascontiguousarray(m.transpose(2, 0, 1), dtype=np.float32)
+
+
+def current_environment(document):
+    if document is not None and hasattr(document, "preview_bytes"):
+        try:
+            # Kernel exposes the observed c:1/c:100/c:8 mini 0x25 marker
+            # through ted_envsets, although it is not a registry field.
+            return kernel.current_env(document.preview_bytes)
+        except (kernel.KernelNotFound, kernel.WriteRefusal, ImportError, ValueError):
+            pass
+    # THEORY: env 0 when the kernel cannot expose a usable current marker.
+    return 0
+
+
+def _read(document, name, target, default):
+    if document is None or not hasattr(document, "preview_bytes"):
+        return default
+    value = fields.read_value(document, name, target)
+    return default if value is None else value
+
+
+@dataclass(frozen=True)
+class LayerLighting:
+    diffuseTexU: np.ndarray
+    diffuseTexV: np.ndarray
+    materialDiffuse: np.ndarray
+    materialSpecular: np.ndarray
+    colour: str
+    normal: str
+    hidden: bool
+    hard: bool
+
+
+@dataclass(frozen=True)
+class TerrainLighting:
+    env: int
+    constants: dict
+    fog_colour: tuple
+    fog_enabled: bool
+    cloud_texture: str
+    layers: dict
+
+
+def terrain_lighting(document, slots=(), layer_names=()):
+    env = current_environment(document)
+    def e(name, default):
+        return _read(document, "env."+name, {"env": env}, default)
+    sun = np.asarray(e("sun_diffuse", (1, 1, 1)), dtype=np.float32) * e("sun_intensity", .75)
+    spec = np.asarray(e("sun_specular", (1, 1, 1)), dtype=np.float32) * (2*e("sun_intensity", .75))
+    direction = light_direction(e("sun_z", 0), e("sun_tilt", 45))
+    fills = []
+    for i, angle in ((1, 120), (2, 210)):
+        colour = np.asarray(e(f"fill{i}_diffuse", (.75, .75, .75))) * e(f"fill{i}_intensity", .5)
+        fills.append((colour, light_direction(e(f"fill{i}_z", angle), e(f"fill{i}_tilt", -10))))
+    ambient = np.asarray(e("sun_ambient", (0, 0, 0)))
+    size = e("wind_size", 500)
+    if size <= 0:
+        size = 500
+    constants = {"m_light0ObjVector": np.array((*direction, 0), dtype=np.float32),
+                 "m_light0Vector": np.array((*direction, 0), dtype=np.float32),
+                 "m_light0Diffuse": np.array((*sun, 1), dtype=np.float32),
+                 "m_light0Specular": np.array((*spec, 0), dtype=np.float32),
+                 "m_sphFill": sph_matrices(fills, ambient),
+                 "m_sphAll": sph_matrices(fills + [(sun, direction)], ambient),
+                 "m_fogVals": fog_values(e("fog_start", 1000), e("fog_end", 10000)),
+                 # THEORY: inverse wind_size; no heading or animated scroll.
+                 "m_cloudTexU": np.array((1/size, 0, 0, 0), dtype=np.float32),
+                 "m_cloudTexV": np.array((0, 1/size, 0, 0), dtype=np.float32)}
+    layers = {}
+    for slot in slots:
+        def l(name, default):
+            return _read(document, "terrain.layer_"+name, {"slot": int(slot)}, default)
+        u, v = texgen(l("texture_scale", 100), l("z_angle", 0), l("tilt_angle", 0))
+        colour = layer_names[slot] if slot < len(layer_names) else ""
+        layers[int(slot)] = LayerLighting(u, v, np.array((*l("diffuse", (1, 1, 1)), 1), dtype=np.float32),
+            np.array((*l("specular", (.7, .7, .7)), 1), dtype=np.float32), l("color", colour), l("normal", ""),
+            # THEORY: serialized hole/hard_edge correspond to +0x82/+0x81.
+            bool(l("hole", False)), bool(l("hard_edge", False)))
+    cloud = _read(document, "terrain.cloud_texture", None, e("cloud_texture", "W_Clouds00"))
+    return TerrainLighting(env, constants, tuple(e("fog_color", (.5, .5, .5))),
+                           bool(e("fog_enabled", False)), cloud, layers)

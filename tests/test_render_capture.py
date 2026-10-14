@@ -14,10 +14,10 @@ from test_ui_smoke import app
 def test_capture_uses_shared_scene_on_hidden_widget(app, monkeypatch, tmp_path):
     from test_ui_smoke import synthetic_model
     root = tmp_path / "game"
-    shader = root / "Data/Art/Shaders/Terrain/TerrainRenderBaked.fxo"
+    shader = root / "Data/Art/Shaders/Terrain/TerrainRenderBump.fxo"
     shader.parent.mkdir(parents=True)
     shader.write_bytes(b"effect")
-    texture = root / "Data/Art/Textures/texture0.dds"
+    texture = root / "Data/Art/Textures/texture1.dds"
     texture.parent.mkdir(parents=True)
     texture.write_bytes(b"raw texture")
     source = tmp_path / "map.ted"

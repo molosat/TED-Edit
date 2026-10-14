@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from ..d3d.camera import EditorCamera, map_camera
 from ..d3d.effects import EffectLibrary
-from ..d3d.scene import TERRAIN_EFFECT, TerrainScene
+from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
 from ..d3d.renderer import Renderer, RendererError
 from ..terrain import build_mesh
 
@@ -199,10 +199,17 @@ class D3DView(QWidget):
 
 
 class D3DTerrainView(D3DView):
-    """Phase 0 heightfield using layer 0 and the game's TerrainRenderBaked FXO."""
+    """Land terrain using the game's TerrainRenderBump FXO and editor passes."""
 
     message = Signal(str)
-    raw_texture_slots = (0,)
+    @property
+    def raw_texture_slots(self):
+        if self._model is None or self._model.layers is None:
+            return (0,)
+        return tuple(map(int, np.unique(self._model.layers)))
+
+    def raw_texture_names(self, model, document):
+        return terrain_texture_names(model, document)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -230,6 +237,8 @@ class D3DTerrainView(D3DView):
             self._start_renderer()
 
     def set_document(self, document):
+        if self._scene is not None:
+            self._scene.set_document(document)
         if document is self._document:
             return
         self._document = document
@@ -264,11 +273,14 @@ class D3DTerrainView(D3DView):
 
     def set_texture_bytes(self, textures):
         self._raw_textures = dict(textures)
+        # Placeholders are drawn while textures load; report fallbacks only for
+        # a delivered set, not for the empty set before the background load ends.
+        self._textures_delivered = bool(textures)
         if self._scene is not None:
             self._scene.set_texture_bytes(textures)
 
     def set_textures(self, slot_images):
-        # P1 will add decoded texture/material inputs; P0 consumes raw DDS/TGA.
+        # The native path consumes original DDS/TGA bytes.
         if not slot_images:
             self.set_texture_bytes({})
 
@@ -290,7 +302,7 @@ class D3DTerrainView(D3DView):
         pass
 
     def set_show_light(self, show):
-        # P1 will apply and toggle terrain lighting and baked shadows.
+        # Baked bytes are ignored by the game's terrain vertex shader (pass40).
         pass
 
     def set_cinematic_camera(self, sample=None):
@@ -301,6 +313,7 @@ class D3DTerrainView(D3DView):
         if self._effects is None:
             return
         self._scene = TerrainScene(renderer, self._effects)
+        self._scene.set_document(self._document)
         if self._model is not None:
             self._scene.set_model(self._model)
         self._scene.set_texture_bytes(self._raw_textures)
@@ -309,6 +322,11 @@ class D3DTerrainView(D3DView):
         if self._scene is not None:
             self._scene.sync(self.camera, *self._pixel_size())
             self.draw_list = self._scene.draws
+            failures = tuple(self._scene.failures) if getattr(self, "_textures_delivered", False) else ()
+            if failures != getattr(self, "_reported_failures", ()):
+                self._reported_failures = failures
+                if failures:
+                    self.message.emit("; ".join(failures))
 
     def _reload_effect(self, name):
         if name != TERRAIN_EFFECT or self._scene is None:

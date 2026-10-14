@@ -63,7 +63,36 @@ struct Mesh {
     Com<IDirect3DVertexBuffer9> vb;
     Com<IDirect3DIndexBuffer9> ib;
 };
-struct Texture { std::vector<char> bytes; Com<IDirect3DTexture9> texture; };
+struct Texture {
+    std::vector<char> bytes;
+    std::vector<unsigned char> alpha;
+    int width = 0, height = 0;
+    bool managed = false;
+    Com<IDirect3DTexture9> texture;
+};
+// Six int32 fields, exactly matching Python Draw (24 bytes).
+struct Draw { int effect, mesh, start_index, primitive_count, block, preset; };
+static_assert(sizeof(Draw) == 24, "Draw ABI stride");
+struct BlockValue { D3DXHANDLE parameter; std::vector<unsigned char> data; int texture = -1; };
+struct ParamBlock { int effect = -1; D3DXHANDLE handle = nullptr; std::vector<BlockValue> values; };
+std::vector<ParamBlock> param_blocks;
+std::vector<std::vector<std::pair<D3DRENDERSTATETYPE, DWORD>>> presets;
+int recording_effect = -1;
+std::vector<BlockValue> recording_values;
+void record_value(int id, ID3DXEffect* effect, D3DXHANDLE parameter, const void* data, size_t size, int texture = -1) {
+    if (recording_effect != id) return;
+    BlockValue value; value.parameter = parameter; value.texture = texture;
+    if (data) {
+        // SetVector accepts float2/float3 too; SetValue requires the actual
+        // parameter byte count when rebuilding a block after reset.
+        D3DXPARAMETER_DESC desc = {};
+        if (SUCCEEDED(effect->GetParameterDesc(parameter, &desc)))
+            size = std::min(size, static_cast<size_t>(desc.Bytes));
+        const auto* first = static_cast<const unsigned char*>(data);
+        value.data.assign(first, first + size);
+    }
+    recording_values.push_back(std::move(value));
+}
 struct Effect {
     Com<ID3DXEffect> effect;
     D3DXHANDLE technique = nullptr;
@@ -85,7 +114,7 @@ bool reset_pending = false, effects_lost = false;
 
 bool occupied(const Effect& e) { return e.effect.p != nullptr; }
 bool occupied(const Mesh& m) { return !m.vertices.empty(); }
-bool occupied(const Texture& t) { return !t.bytes.empty(); }
+bool occupied(const Texture& t) { return !t.bytes.empty() || !t.alpha.empty(); }
 template<class T> bool valid_id(int id, const std::vector<T>& values) {
     return id >= 0 && static_cast<size_t>(id) < values.size() && occupied(values[id]);
 }
@@ -151,6 +180,47 @@ HRESULT upload(Mesh& mesh) {
 }
 HRESULT upload(Texture& texture) {
     texture.texture.reset();
+    if (!texture.alpha.empty()) {
+        HRESULT hr = E_FAIL;
+        D3DFORMAT format = D3DFMT_A4R4G4B4;
+        // MANAGED is unavailable on 9Ex. Retain CPU bytes for DEFAULT reset.
+        for (D3DFORMAT candidate : {D3DFMT_A4R4G4B4, D3DFMT_A8R8G8B8}) {
+            format = candidate;
+            texture.managed = true;
+            hr = device->CreateTexture(static_cast<UINT>(texture.width), static_cast<UINT>(texture.height),
+                1, 0, format, D3DPOOL_MANAGED, &texture.texture.p, nullptr);
+            if (FAILED(hr)) {
+                texture.managed = false;
+                hr = device->CreateTexture(static_cast<UINT>(texture.width), static_cast<UINT>(texture.height),
+                    1, 0, format, D3DPOOL_DEFAULT, &texture.texture.p, nullptr);
+            }
+            if (SUCCEEDED(hr)) break;
+        }
+        if (FAILED(hr)) return hr;
+        Com<IDirect3DTexture9> staging;
+        IDirect3DTexture9* destination = texture.texture.p;
+        if (!texture.managed) {
+            hr = device->CreateTexture(static_cast<UINT>(texture.width), static_cast<UINT>(texture.height),
+                1, 0, format, D3DPOOL_SYSTEMMEM, &staging.p, nullptr);
+            if (FAILED(hr)) return hr;
+            destination = staging.p;
+        }
+        D3DLOCKED_RECT lock = {};
+        hr = destination->LockRect(0, &lock, nullptr, 0);
+        if (FAILED(hr)) return hr;
+        for (int y = 0; y < texture.height; ++y) {
+            auto* row = static_cast<unsigned char*>(lock.pBits) + static_cast<size_t>(y) * lock.Pitch;
+            for (int x = 0; x < texture.width; ++x) {
+                const unsigned char alpha = texture.alpha[static_cast<size_t>(y) * texture.width + x];
+                if (format == D3DFMT_A4R4G4B4)
+                    reinterpret_cast<unsigned short*>(row)[x] = static_cast<unsigned short>((alpha >> 4) << 12 | 0x0FFF);
+                else reinterpret_cast<DWORD*>(row)[x] = (static_cast<DWORD>(alpha) << 24) | 0x00FFFFFF;
+            }
+        }
+        hr = destination->UnlockRect(0);
+        if (SUCCEEDED(hr) && staging.p) hr = device->UpdateTexture(staging.p, texture.texture.p);
+        return hr;
+    }
     // June 2010 D3DX uses DEFAULT (rather than MANAGED) on a 9Ex device.
     return D3DXCreateTextureFromFileInMemory(device.p, texture.bytes.data(),
         static_cast<UINT>(texture.bytes.size()), &texture.texture.p);
@@ -166,42 +236,74 @@ int rebind_textures() {
 void destroy() {
     release_capture();
     texture_bindings.clear();
+    for (auto& b : param_blocks)
+        if (b.handle) effects[b.effect].effect->DeleteParameterBlock(b.handle);
+    param_blocks.clear(); presets.clear(); recording_values.clear(); recording_effect = -1;
     effects.clear(); meshes.clear(); textures.clear(); declaration.reset();
     pool.reset(); device.reset(); d3d.reset(); window = nullptr;
     reset_pending = effects_lost = false;
 }
 int reset_device() {
+    if (recording_effect >= 0) return fail("End parameter recording before reset", INVALID_ARGUMENT);
     reset_pending = true;
+    // Repeat this cleanup on retries too: a failed reconstruction may have
+    // created some new blocks/textures after the previous successful ResetEx.
+    for (auto& b : param_blocks) {
+        if (b.effect < 0) continue;
+        for (const auto& value : b.values)
+            if (value.texture >= 0) effects[b.effect].effect->SetTexture(value.parameter, nullptr);
+        if (b.handle) effects[b.effect].effect->DeleteParameterBlock(b.handle);
+        b.handle = nullptr;
+    }
+    for (const auto& binding : texture_bindings)
+        effects[binding.effect].effect->SetTexture(binding.parameter, nullptr);
     if (!effects_lost) {
-        // Drop state blocks and effect/pool references to default-pool textures.
-        for (const auto& binding : texture_bindings)
-            effects[binding.effect].effect->SetTexture(binding.parameter, nullptr);
         for (auto& e : effects) {
             if (occupied(e)) e.effect->OnLostDevice();
         }
         effects_lost = true;
-        device->SetStreamSource(0, nullptr, 0, 0);
-        device->SetIndices(nullptr);
-        device->SetVertexDeclaration(nullptr);
-        for (DWORD i = 0; i < 16; ++i) device->SetTexture(i, nullptr);
-        for (DWORD i = 0; i < 4; ++i) device->SetTexture(D3DVERTEXTEXTURESAMPLER0 + i, nullptr);
     }
+    device->SetStreamSource(0, nullptr, 0, 0);
+    device->SetIndices(nullptr);
+    device->SetVertexDeclaration(nullptr);
+    for (DWORD i = 0; i < 16; ++i) device->SetTexture(i, nullptr);
+    for (DWORD i = 0; i < 4; ++i) device->SetTexture(D3DVERTEXTEXTURESAMPLER0 + i, nullptr);
     declaration.reset();
     // Cached render targets/depth are DEFAULT pool and cannot survive ResetEx.
     release_capture();
     for (auto& m : meshes) { m.vb.reset(); m.ib.reset(); }
-    for (auto& t : textures) t.texture.reset();
+    for (auto& t : textures) if (!t.managed) t.texture.reset();
     auto pp = presentation();
     HRESULT hr = device->ResetEx(&pp, nullptr);
     if (hr == D3DERR_DEVICELOST || hr == S_PRESENT_OCCLUDED) return FRAME_SKIPPED;
     if (result(hr, "ResetEx")) return ERROR_NATIVE;
     if (result(make_declaration(), "CreateVertexDeclaration")) return ERROR_NATIVE;
     for (auto& m : meshes) if (occupied(m) && result(upload(m), "Recreate mesh")) return ERROR_NATIVE;
-    for (auto& t : textures) if (occupied(t) && result(upload(t), "Recreate texture")) return ERROR_NATIVE;
+    for (auto& t : textures) if (occupied(t) && !t.texture.p && result(upload(t), "Recreate texture")) return ERROR_NATIVE;
     for (auto& e : effects) {
-        if (occupied(e) && result(e.effect->OnResetDevice(), "Effect OnResetDevice")) return ERROR_NATIVE;
+        if (occupied(e) && result(e.effect->OnResetDevice(), "Effect OnResetDevice")) {
+            // A preceding effect may already have recreated state blocks.
+            for (auto& lost : effects) if (occupied(lost)) lost.effect->OnLostDevice();
+            return ERROR_NATIVE;
+        }
     }
+    effects_lost = false;
     if (rebind_textures()) return ERROR_NATIVE;
+    // Parameter blocks retain texture pointers: recreate with the new DEFAULT resources.
+    for (auto& b : param_blocks) {
+        if (b.effect < 0) continue;
+        auto* e = effects[b.effect].effect.p;
+        if (result(e->BeginParameterBlock(), "Rebuild BeginParameterBlock")) return ERROR_NATIVE;
+        HRESULT block_hr = S_OK;
+        for (const auto& value : b.values) {
+            if (FAILED(block_hr)) break;
+            block_hr = value.texture >= 0 ? e->SetTexture(value.parameter, textures[value.texture].texture.p)
+                : e->SetValue(value.parameter, value.data.data(), static_cast<UINT>(value.data.size()));
+        }
+        b.handle = e->EndParameterBlock();
+        if (result(block_hr, "Rebuild parameter value")) return ERROR_NATIVE;
+        if (!b.handle) return fail("Rebuild EndParameterBlock failed");
+    }
     effects_lost = reset_pending = false;
     return 0;
 }
@@ -312,6 +414,72 @@ TR_API tr_load_texture(const void* bytes, int size) try {
     return store_resource(std::move(t), textures);
 } TR_CATCH
 
+TR_API tr_create_alpha_texture(int w, int h, const unsigned char* alpha) try {
+    if (ready()) return NOT_READY;
+    if (w <= 0 || h <= 0 || !alpha || static_cast<size_t>(w) > UINT_MAX / 4 / static_cast<size_t>(h))
+        return fail("Invalid alpha texture", INVALID_ARGUMENT);
+    Texture t; t.width = w; t.height = h;
+    t.alpha.assign(alpha, alpha + static_cast<size_t>(w) * h);
+    if (result(upload(t), "Create alpha texture")) return ERROR_NATIVE;
+    return store_resource(std::move(t), textures);
+} TR_CATCH
+
+TR_API tr_set_technique(int id, const char* name) try {
+    if (ready()) return NOT_READY;
+    if (!valid_id(id, effects) || !name) return fail("Invalid technique", INVALID_ARGUMENT);
+    auto& e = effects[id];
+    D3DXHANDLE h = e.effect->GetTechniqueByName(name);
+    if (!h) return fail("Unknown effect technique", UNKNOWN_KEY);
+    if (result(e.effect->ValidateTechnique(h), "ValidateTechnique")) return ERROR_NATIVE;
+    if (result(e.effect->SetTechnique(h), "SetTechnique")) return ERROR_NATIVE;
+    e.technique = h; return 0;
+} TR_CATCH
+
+TR_API tr_begin_param_block(int id) try {
+    if (ready()) return NOT_READY;
+    if (!valid_id(id, effects) || recording_effect >= 0)
+        return fail("Invalid/nested parameter block", INVALID_ARGUMENT);
+    if (result(effects[id].effect->BeginParameterBlock(), "BeginParameterBlock")) return ERROR_NATIVE;
+    recording_effect = id; recording_values.clear(); return 0;
+} TR_CATCH
+
+TR_API tr_end_param_block(int id) try {
+    if (id != recording_effect || id < 0) return fail("No matching parameter block", INVALID_ARGUMENT);
+    ParamBlock b; b.effect = id; b.handle = effects[id].effect->EndParameterBlock();
+    b.values = std::move(recording_values); recording_effect = -1;
+    if (!b.handle) return fail("EndParameterBlock failed");
+    for (size_t i = 0; i < param_blocks.size(); ++i) {
+        if (param_blocks[i].effect < 0) { param_blocks[i] = std::move(b); return static_cast<int>(i); }
+    }
+    if (param_blocks.size() >= INT_MAX) {
+        effects[id].effect->DeleteParameterBlock(b.handle);
+        return fail("Parameter block ID limit reached");
+    }
+    const int block_id = static_cast<int>(param_blocks.size());
+    param_blocks.push_back(std::move(b)); return block_id;
+} TR_CATCH
+
+TR_API tr_delete_param_block(int id) try {
+    if (id < 0 || static_cast<size_t>(id) >= param_blocks.size() || param_blocks[id].effect < 0)
+        return fail("Invalid parameter block", INVALID_ARGUMENT);
+    auto& b = param_blocks[id];
+    if (b.handle && result(effects[b.effect].effect->DeleteParameterBlock(b.handle), "DeleteParameterBlock"))
+        return ERROR_NATIVE;
+    for (const auto& value : b.values)
+        if (value.texture >= 0) effects[b.effect].effect->SetTexture(value.parameter, nullptr);
+    b = ParamBlock{}; return 0;
+} TR_CATCH
+
+TR_API tr_set_render_state_preset(int id, const unsigned int* pairs, int count) try {
+    if (id < 0 || count < 0 || count > INT_MAX / 2 || (count && !pairs))
+        return fail("Invalid render state preset", INVALID_ARGUMENT);
+    std::vector<std::pair<D3DRENDERSTATETYPE, DWORD>> states;
+    for (int i = 0; i < count; ++i)
+        states.emplace_back(static_cast<D3DRENDERSTATETYPE>(pairs[2*i]), pairs[2*i+1]);
+    if (static_cast<size_t>(id) >= presets.size()) presets.resize(static_cast<size_t>(id) + 1);
+    presets[id] = std::move(states); return 0;
+} TR_CATCH
+
 TR_API tr_set_mesh(const float* positions, const float* normals, const unsigned int* colours,
                    int vertex_count, const unsigned int* indices, int index_count) try {
     if (ready()) return NOT_READY;
@@ -338,6 +506,7 @@ TR_API tr_set_matrix(int id, const char* key, const float* values) try {
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!values) return fail("Null matrix", INVALID_ARGUMENT);
     D3DXMATRIX matrix; std::memcpy(&matrix, values, sizeof(matrix));
+    record_value(id, e, h, &matrix, sizeof(matrix));
     return result(e->SetMatrix(h, &matrix), "SetMatrix");
 } TR_CATCH
 
@@ -347,6 +516,7 @@ TR_API tr_set_matrix_array(int id, const char* key, const float* values, int cou
     if (!values || count <= 0) return fail("Invalid matrix array", INVALID_ARGUMENT);
     std::vector<D3DXMATRIX> matrices(count);
     std::memcpy(matrices.data(), values, static_cast<size_t>(count) * sizeof(D3DXMATRIX));
+    record_value(id, e, h, matrices.data(), static_cast<size_t>(count) * sizeof(D3DXMATRIX));
     return result(e->SetMatrixArray(h, matrices.data(), static_cast<UINT>(count)), "SetMatrixArray");
 } TR_CATCH
 
@@ -355,6 +525,7 @@ TR_API tr_set_vector(int id, const char* key, const float* values) try {
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!values) return fail("Null vector", INVALID_ARGUMENT);
     D3DXVECTOR4 vector(values[0], values[1], values[2], values[3]);
+    record_value(id, e, h, &vector, sizeof(vector));
     return result(e->SetVector(h, &vector), "SetVector");
 } TR_CATCH
 
@@ -362,6 +533,7 @@ TR_API tr_set_float_array(int id, const char* key, const float* values, int coun
     ID3DXEffect* e = nullptr; D3DXHANDLE h = nullptr;
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!values || count <= 0) return fail("Invalid float array", INVALID_ARGUMENT);
+    record_value(id, e, h, values, static_cast<size_t>(count) * sizeof(float));
     return result(e->SetFloatArray(h, values, static_cast<UINT>(count)), "SetFloatArray");
 } TR_CATCH
 
@@ -370,6 +542,8 @@ TR_API tr_set_texture(int id, const char* key, int texture_id) try {
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!valid_id(texture_id, textures)) return fail("Invalid texture id", INVALID_ARGUMENT);
     if (result(e->SetTexture(h, textures[texture_id].texture.p), "SetTexture")) return ERROR_NATIVE;
+    record_value(id, e, h, nullptr, 0, texture_id);
+    if (recording_effect == id) return 0;
     texture_bindings.erase(std::remove_if(texture_bindings.begin(), texture_bindings.end(),
         [id, h](const TextureBinding& binding) { return binding.effect == id && binding.parameter == h; }),
         texture_bindings.end());
@@ -379,6 +553,14 @@ TR_API tr_set_texture(int id, const char* key, int texture_id) try {
 
 TR_API tr_release_effect(int id) try {
     if (!valid_id(id, effects)) return fail("Invalid effect id", INVALID_ARGUMENT);
+    if (recording_effect == id) return fail("End parameter recording before releasing effect", INVALID_ARGUMENT);
+    for (auto& b : param_blocks) {
+        if (b.effect != id) continue;
+        if (b.handle) effects[id].effect->DeleteParameterBlock(b.handle);
+        for (const auto& value : b.values)
+            if (value.texture >= 0) effects[id].effect->SetTexture(value.parameter, nullptr);
+        b = ParamBlock{};
+    }
     // Clear pool references even when the replacement omits this parameter.
     // Rebind surviving effects afterward because the parameter may be shared.
     for (const auto& binding : texture_bindings)
@@ -401,6 +583,11 @@ TR_API tr_release_mesh(int id) try {
 
 TR_API tr_release_texture(int id) try {
     if (!valid_id(id, textures)) return fail("Invalid texture id", INVALID_ARGUMENT);
+    for (const auto& b : param_blocks) {
+        if (b.effect < 0) continue;
+        for (const auto& value : b.values)
+            if (value.texture == id) return fail("Delete parameter blocks before their textures", INVALID_ARGUMENT);
+    }
     for (const auto& binding : texture_bindings) {
         if (binding.texture == id) {
             if (result(effects[binding.effect].effect->SetTexture(binding.parameter, nullptr),
@@ -416,47 +603,76 @@ TR_API tr_release_texture(int id) try {
 } TR_CATCH
 
 namespace {
-int validate_draws(const int* draws, int draw_count) {
-    if (draw_count < 0 || (!draws && draw_count) || draw_count > INT_MAX / 2)
+int validate_draws(const Draw* draws, int draw_count) {
+    if (draw_count < 0 || (!draws && draw_count) || draw_count > INT_MAX / 6)
         return fail("Invalid draw list", INVALID_ARGUMENT);
-    for (int i = 0; i < draw_count; ++i)
-        if (!valid_id(draws[2*i], effects) || !valid_id(draws[2*i+1], meshes))
+    for (int i = 0; i < draw_count; ++i) {
+        const auto& d = draws[i];
+        if (!valid_id(d.effect, effects) || !valid_id(d.mesh, meshes))
             return fail("Invalid effect/mesh in draw list", INVALID_ARGUMENT);
+        const size_t count = meshes[d.mesh].indices.size();
+        if (d.start_index < 0 || d.primitive_count < -1 || d.block < -1 || d.preset < -1
+            || static_cast<size_t>(d.start_index) > count
+            || (d.primitive_count >= 0 && static_cast<size_t>(d.primitive_count) > (count - d.start_index) / 3)
+            || (d.primitive_count == -1 && d.start_index != 0))
+            return fail("Invalid draw index range", INVALID_ARGUMENT);
+        if (d.block >= 0 && (static_cast<size_t>(d.block) >= param_blocks.size()
+            || param_blocks[d.block].effect != d.effect))
+            return fail("Invalid parameter block", INVALID_ARGUMENT);
+        if (d.preset >= 0 && static_cast<size_t>(d.preset) >= presets.size())
+            return fail("Invalid render state preset", INVALID_ARGUMENT);
+    }
     return 0;
 }
 
-int draw_frame(float r, float g, float b, const int* draws, int draw_count) {
+int draw_frame(float r, float g, float b, const Draw* draws, int draw_count) {
     const auto byte = [](float value) { return static_cast<DWORD>(std::clamp(value, 0.0f, 1.0f) * 255.0f); };
     int status = frame_result(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
                            D3DCOLOR_XRGB(byte(r), byte(g), byte(b)), 1.0f, 0), "Clear");
     if (status) return status;
     status = frame_result(device->BeginScene(), "BeginScene");
     if (status) return status;
-    HRESULT hr = S_OK;
+    Com<IDirect3DStateBlock9> previous;
+    HRESULT hr = device->CreateStateBlock(D3DSBT_ALL, &previous.p);
     for (int i = 0; i < draw_count && SUCCEEDED(hr); ++i) {
-        auto& e = effects[draws[2*i]];
-        auto& m = meshes[draws[2*i+1]];
+        const auto& d = draws[i];
+        auto& e = effects[d.effect];
+        auto& m = meshes[d.mesh];
+        // External presets are not necessarily states saved by ID3DXEffect.
+        // Restore the baseline between draws as well as after the frame.
+        hr = previous->Apply();
+        if (FAILED(hr)) break;
+        if (d.block >= 0) hr = e.effect->ApplyParameterBlock(param_blocks[d.block].handle);
+        if (FAILED(hr)) break;
         hr = device->SetVertexDeclaration(declaration.p);
         if (SUCCEEDED(hr)) hr = device->SetStreamSource(0, m.vb.p, 0, sizeof(Vertex));
         if (SUCCEEDED(hr)) hr = device->SetIndices(m.ib.p);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
         if (SUCCEEDED(hr)) hr = e.effect->SetTechnique(e.technique);
         UINT passes = 0;
         if (SUCCEEDED(hr)) hr = e.effect->Begin(&passes, 0);
         if (FAILED(hr)) break;
         for (UINT pass = 0; pass < passes && SUCCEEDED(hr); ++pass) {
-            hr = e.effect->BeginPass(pass);
+            if (d.preset >= 0) for (const auto& state : presets[d.preset]) {
+                hr = device->SetRenderState(state.first, state.second);
+                if (FAILED(hr)) break;
+            }
+            if (SUCCEEDED(hr)) hr = e.effect->BeginPass(pass);
             if (FAILED(hr)) break;
             hr = device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0,
-                    static_cast<UINT>(m.vertices.size()), 0, static_cast<UINT>(m.indices.size() / 3));
+                    static_cast<UINT>(m.vertices.size()), static_cast<UINT>(d.start_index),
+                    d.primitive_count < 0 ? static_cast<UINT>(m.indices.size() / 3) : static_cast<UINT>(d.primitive_count));
             const HRESULT end = e.effect->EndPass();
             if (SUCCEEDED(hr)) hr = end;
         }
         const HRESULT end = e.effect->End();
         if (SUCCEEDED(hr)) hr = end;
     }
+    const HRESULT restored = previous.p ? previous->Apply() : S_OK;
+    if (SUCCEEDED(hr)) hr = restored;
     const HRESULT end = device->EndScene();
     if (SUCCEEDED(hr)) hr = end;
     return frame_result(hr, "Effect pass / DrawIndexedPrimitive / EndScene");
@@ -508,7 +724,7 @@ struct CaptureState {
 };
 } // namespace
 
-TR_API tr_render(float r, float g, float b, const int* draws, int draw_count) try {
+TR_API tr_render(float r, float g, float b, const Draw* draws, int draw_count) try {
     if (!device.p) return fail("No renderer", NOT_READY);
     int status = validate_draws(draws, draw_count);
     if (status) return status;
@@ -520,7 +736,7 @@ TR_API tr_render(float r, float g, float b, const int* draws, int draw_count) tr
     return frame_result(device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0), "PresentEx");
 } TR_CATCH
 
-TR_API tr_capture(int w, int h, const int* draws, int draw_count,
+TR_API tr_capture(int w, int h, const Draw* draws, int draw_count,
                   float r, float g, float b, unsigned char* out_rgba) try {
     if (!device.p) return fail("No renderer", NOT_READY);
     if (w <= 0 || h <= 0 || w > INT_MAX / 4 || !out_rgba)
