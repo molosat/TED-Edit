@@ -41,8 +41,11 @@ DECAL_ATLAS = "D_MASTER_DECAL"
 # tests the stencil before any shadow volume has written it, so it leaves no
 # pixels; a mode 9 decal multiplies the frame by its vertex colour lifted
 # towards white by the atlas alpha, and clears the frame alpha.
-SKIPPED_MODES = {10: "heat needs the heat phase (render parity section 9)",
-                 13: "mode 13 has no effect"}
+# Mode 10 (PrimHeat) draws in the prim batch like the others (OBSERVED
+# object_render_trace, pass47 section 6); TED-Edit binds a copy of the frame so far
+# to its SceneTexture, which the engine never binds (deviation D3, pass47).
+HEAT_MODE = 10
+SKIPPED_MODES = {13: "mode 13 has no effect"}
 DRAWN_MODES = tuple(m for m in range(14) if m not in SKIPPED_MODES)
 
 # D3DRENDERSTATETYPE, D3DTEXTURESTAGESTATETYPE and D3DSAMPLERSTATETYPE values.

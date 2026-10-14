@@ -105,6 +105,12 @@ class FakeRenderer:
         self.texture_transforms = getattr(self, "texture_transforms", {})
         self.texture_transforms[transform] = np.array(matrix)
 
+    def create_target(self, width, height, cube=False):
+        resource = self._id()
+        self.targets = getattr(self, "targets", {})
+        self.targets[resource] = (width, height)
+        return resource
+
     def release_effect(self, resource):
         self.released.append(("effect", resource))
 

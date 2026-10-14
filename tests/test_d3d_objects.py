@@ -501,6 +501,9 @@ class ObjectRenderer:
     def set_render_state_preset(self, preset, pairs):
         self.presets[preset] = dict(pairs)
 
+    def set_state_preset(self, preset, quads):
+        self.presets[preset] = list(quads)
+
     def release_effect(self, effect):
         self.released.append(("effect", effect))
 
@@ -899,3 +902,24 @@ def test_a_new_sun_replaces_only_objects_with_sun_cards(monkeypatch):
     scene.set_lighting(replace(sun))                     # same sun: nothing re-placed
     scene.sync(camera(), 640, 480, budget=None)
     assert calls == []
+
+
+def test_heat_phase_objects_are_their_own_farthest_first_group(monkeypatch):
+    # MeshHeat's phase is "Heat" (pass47): those draws leave the scene phases
+    # for the post scene, with the transparent states plus LINEAR sampling.
+    monkeypatch.setitem(ObjectRenderer.STRINGS, b"MeshAdditive.fx",
+                        {"_ALAMO_RENDER_PHASE": "Heat", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2"})
+    scene, renderer = make_scene()
+    scene.sync(camera(), 640, 480, 2., budget=None)
+    heat = scene.heat_draws
+    assert len(heat) == 2 and all(renderer.effects[d[0]] == b"MeshAdditive.fx" for d in heat)
+    assert not any(renderer.effects[d[0]] == b"MeshAdditive.fx" for d in scene.transparent_draws + scene.opaque_draws)
+    assert heat[0] not in scene.draws
+    assert all(d[5] == scene_module.OBJECT_HEAT_PRESET for d in heat)
+    preset = renderer.presets[scene_module.OBJECT_HEAT_PRESET]
+    assert (0, 0, 168, 15) in preset and (2, 0, 5, 2) in preset and (2, 0, 6, 2) in preset
+    # Farthest first, as Transparent (DECOMPILED FUN_1400edd90).
+    eye = camera().eye
+    blocks = [d[4] for d in heat]
+    world = [renderer.blocks[b][1]["WORLD"].reshape(4, 4)[3, :3] for b in blocks]
+    assert np.linalg.norm(world[0] - eye) >= np.linalg.norm(world[1] - eye) - 1e-3

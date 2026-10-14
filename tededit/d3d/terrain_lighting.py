@@ -96,6 +96,10 @@ class TerrainLighting:
     # The shadow darken colour, env field 0x17 (pass46): the darken quads'
     # diffuse is trunc(c * 255) per channel with alpha 0.
     shadow_colour: tuple = (.5, .5, .5)
+    # SceneBloom's BloomCutoff, BloomStrength and BloomSize (pass47): env
+    # fields 0x24 weather_cutoff, 0x23 bloom_strength and 0x28 bloom_size.
+    # The defaults are SceneBloom.fx's own.
+    bloom: tuple = (1., .1, .25)
 
 
 def terrain_lighting(document, slots=(), layer_names=()):
@@ -145,4 +149,6 @@ def terrain_lighting(document, slots=(), layer_names=()):
                            (sun_colour, intensity, tuple(map(float, direction))),
                            tuple((tuple(map(float, c)), tuple(map(float, d))) for c, d in fills),
                            tuple(map(float, ambient)),
-                           tuple(map(float, e("shadow_color", (.5, .5, .5)))))
+                           tuple(map(float, e("shadow_color", (.5, .5, .5)))),
+                           (float(e("weather_cutoff", 1.)), float(e("bloom_strength", .1)),
+                            float(e("bloom_size", .25))))

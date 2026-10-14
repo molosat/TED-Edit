@@ -226,8 +226,9 @@ def test_default_visibility_and_type_name_filter(app):
     window.show_model(synthetic_model())
     # Water and Shadows follow the editor's View Water and View Shadows, on in
     # every traced frame (pass42, pass46); Soft Shadows is off (pass46).
+    # Heat is on and Bloom off, the editor's View defaults (pass47).
     assert {key for key in window.layers_dock.checkboxes if window.layers_dock.state(key)[0]} == {
-        "height", "texture", "objects", "water", "shadows"}
+        "height", "texture", "objects", "water", "shadows", "heat"}
     window.set_type_names({0xABCD: "Stormtrooper"})
     assert window.objects_dock.table.horizontalHeaderItem(1).text() == "Type"
     assert window.objects_dock.table.item(0, 1).text() == "Stormtrooper"

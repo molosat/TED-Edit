@@ -8,11 +8,12 @@ engine's fixed-function inputs and render states from prims.py.
 
 import numpy as np
 
-from .prims import (DECAL_ATLAS, DRAWN_MODES, FVF_LINE, FVF_PRIM, MARKER_MODE, UNLIT_DECAL_MODES,
+from .prims import (DECAL_ATLAS, DRAWN_MODES, FVF_LINE, FVF_PRIM, HEAT_MODE, MARKER_MODE, UNLIT_DECAL_MODES,
                     MODE_EFFECTS, SKIPPED_MODES, STATE_SAMPLER, TRACK_MODE, TerrainSampler, d3d_material,
                     decal_batches, prim_lights, prim_render_states, sampler_states,
                     track_address_modes, track_prims, track_stage_states, track_texture_transform)
-from .renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
+from .renderer import (TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError,
+                       copy_target_draw)
 from .scene import solid_texture
 from .terrain_lighting import _read, terrain_lighting
 from .water import MODE_NONE, water_mode
@@ -28,6 +29,8 @@ PRESET_FIRST_TRACK = 32
 DISTANCE_FADE_VALS = (-0.001, 11.)
 _SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER, _LINEAR = 5, 6, 7, 2
 ATLAS_KEY = "decal_atlas"
+# A spec standing for the copy of the frame that mode 10 (PrimHeat) samples.
+HEAT_COPY = "<heat copy>"
 _EXTERNAL = object()
 _NOT_READY = -4  # renderer status: a device reset is pending; the view retries
 
@@ -102,6 +105,8 @@ class PrimScene:
         self._meshes, self._textures = [], []
         self._specs = []          # draws with the effect by name
         self._tracks_built = []
+        # Mode 10's frame copy: a full-size target and the effect it is bound to.
+        self._heat_target = self._heat_size = self._heat_bound = self._heat_failure = None
         self.lighting = terrain_lighting(None)
         # The document whose lighting is current, or _EXTERNAL when the owner
         # supplies TerrainScene's (reading the environment costs ~1 s on Naboo).
@@ -169,6 +174,10 @@ class PrimScene:
     def draws(self):
         out = []
         for name, *fields in self._specs:
+            if name == HEAT_COPY:
+                if self._heat_bound is not None:
+                    out.append(copy_target_draw(self._heat_target))
+                continue
             effect = self._effects.get(name)
             if effect is not None:
                 out.append((effect, *fields))
@@ -358,6 +367,8 @@ class PrimScene:
                     failures.append(f"Decal mode {batch.mode} batch skipped ({len(batch.sources)} decals): {exc}")
                     continue
                 meshes.append(mesh)
+                if batch.mode == HEAT_MODE:
+                    specs.append((HEAT_COPY,))
                 after_preset = PRESET_UNLIT_AFTER if batch.mode in UNLIT_DECAL_MODES else PRESET_TRIANGLES_AFTER
                 specs.append((MODE_EFFECTS[batch.mode], mesh, 0, batch.primitive_count, -1,
                               PRESET_TRIANGLES, after_preset, atlas, TOPOLOGY_TRIANGLES, -1))
@@ -367,7 +378,7 @@ class PrimScene:
         self._release(self._meshes, self._textures)
         self._meshes, self._textures, self._specs = meshes, textures, specs
         self._tracks_built, self.skipped = tracks_built, skipped
-        self._ensure_effects(sorted({spec[0] for spec in specs}))
+        self._ensure_effects(sorted({spec[0] for spec in specs} - {HEAT_COPY}))
         for name, error in sorted(self._failed_effects.items()):
             if any(spec[0] == name for spec in specs):
                 failures.append(f"Prim effect {name} unavailable: {error}")
@@ -376,9 +387,45 @@ class PrimScene:
         self.failures = failures
         self._dirty = False
 
+    def _drop_heat_target(self):
+        if self._heat_target is not None:
+            self.renderer.release_texture(self._heat_target)
+        self._heat_target = self._heat_size = self._heat_bound = self._heat_failure = None
+
+    def _sync_heat_target(self, width, height):
+        """Mode 10 (PrimHeat) samples SceneTexture : HEAT_TEXTURE at the
+        screen position plus a distortion from the atlas. The engine never
+        binds it (no HEAT_TEXTURE string in the editor or the game, pass47
+        section 6: THEORY, its decals sample nothing and draw black).
+        Deliberate deviation D3: bind a copy of the frame as it stands before
+        the mode 10 batch, the shader's intent."""
+        effect = self._effects.get(MODE_EFFECTS[HEAT_MODE])
+        if effect is None or not any(spec[0] == HEAT_COPY for spec in self._specs):
+            if self._heat_target is not None:
+                self._drop_heat_target()
+            return
+        if self._heat_bound != effect:
+            self._heat_failure = None
+        if self._heat_size != (width, height):
+            target = self.renderer.create_target(width, height)
+            old = self._heat_target
+            self._heat_target, self._heat_size, self._heat_bound = target, (width, height), None
+            if old is not None:
+                self.renderer.release_texture(old)
+        if self._heat_bound != effect:
+            try:
+                self.renderer.set_texture(effect, "SceneTexture", self._heat_target)
+            except UnknownParameterError as exc:
+                # Its decals then sample nothing; reported on every sync below.
+                self._heat_failure = f"Prim effect PrimHeat has no SceneTexture: {exc}"
+            self._heat_bound = effect
+        if self._heat_failure and self._heat_failure not in self.failures:
+            self.failures = list(self.failures) + [self._heat_failure]
+
     def clear(self):
         self._release(self._meshes, self._textures)
         self._meshes, self._textures, self._specs, self._tracks_built = [], [], [], []
+        self._drop_heat_target()
         for effect in self._effects.values():
             self.renderer.release_effect(effect)
         self._effects, self._failed_effects, self._missing = {}, {}, set()
@@ -393,6 +440,7 @@ class PrimScene:
             return
         if self._dirty:
             self._rebuild()
+        self._sync_heat_target(width, height)
         if not self._specs:
             return
         world, view, projection = camera.matrices(width, height)

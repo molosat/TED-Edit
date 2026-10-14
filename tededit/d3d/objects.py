@@ -51,10 +51,11 @@ DAMAGE_TAGS = {"land": ("LAND_DAMAGE_THRESHOLDS", "LAND_DAMAGE_ALTERNATES"),
 # Behaviours whose objects take the owner's faction Color (DECOMPILED FUN_1404a0300
 # reads the capture-point and build-pad components).
 TEAM_COLOUR_BEHAVIOURS = frozenset(("CAPTURE_POINT", "TACTICAL_BUILD_OBJECTS"))
-# Shader stems the objects scene leaves out: shadow volumes (Phase 6) and
-# the heat, occluded-unit and collision passes the editor does not draw.
+# Shader stems the objects scene leaves out: shadow volumes (Phase 6, drawn
+# only as shadow parts) and the occluded-unit and collision passes the editor
+# does not draw. MeshHeat/RSkinHeat draw in the heat phase (Phase 7, pass47).
 SHADOW_STEMS = ("MESHSHADOWVOLUME", "RSKINSHADOWVOLUME")
-NOT_DRAWN = SHADOW_STEMS + ("MESHHEAT", "RSKINHEAT", "MESHOCCLUDEDUNIT", "RSKINOCCLUDEDUNIT", "MESHCOLLISION")
+NOT_DRAWN = SHADOW_STEMS + ("MESHOCCLUDEDUNIT", "RSKINOCCLUDEDUNIT", "MESHCOLLISION")
 # Draw kinds (pass45): rigid meshes, Tree.fx (per-frame wind bend), Grass.fx
 # (scene wind) and skinned meshes (a bone palette).
 RIGID, TREE, GRASS, SKIN = "rigid", "tree", "grass", "skin"
@@ -65,7 +66,13 @@ MAX_BONES = 24
 # names (SemiOpaque) fall back to Opaque.
 OPAQUE_PHASES = ("OPAQUE", "TERRAINMESH")
 TRANSPARENT_PHASE = "TRANSPARENT"
-SKIPPED_PHASES = ("SHADOW", "HEAT", "OCCLUDED", "FISSURE", "WATER")
+# DECOMPILED FUN_1400ed350 (pass47): phase 11, after Transparent, draws into
+# the cleared distortion frame, sorted farthest first like Transparent.
+HEAT_PHASE = "HEAT"
+SKIPPED_PHASES = ("SHADOW", "OCCLUDED", "FISSURE", "WATER")
+# The rigid and skinned effects whose _ALAMO_RENDER_PHASE is "Heat" (as
+# TRANSPARENT_STEMS, for device-free tools).
+HEAT_STEMS = frozenset(("MESHHEAT", "RSKINHEAT"))
 # The rigid-mesh effects whose _ALAMO_RENDER_PHASE is "Transparent" (derived
 # from the effects; the scene reads the phase from each loaded effect, and
 # this table serves device-free tools such as the trace verifier).

@@ -278,6 +278,37 @@ Phase 6 draws shadows:
   hard ones. Captures and targets are always A8R8G8B8.
 - **Decal modes 8 and 9** now draw through their effects.
 
+## Heat and bloom (Phase 7)
+
+Phase 7 draws the editor's post passes. `PostScene`
+(`tededit/d3d/post.py`) appends them after the transparent list:
+
+- **Scene copy:** with Heat or Bloom on, topology 5 copies the frame (point
+  StretchRect) into a full-size A8R8G8B8 target.
+- **Heat** (on by default): topology 6 clears the colour only to 0x008080FF.
+  The heat phase's objects (`MeshHeat`/`RSkinHeat`, farthest first) then
+  draw, the frame is copied into the distortion target, and `SceneHeat.fx`
+  draws a clip-space quad that samples the scene copy offset by the
+  distortion (`DistortionAmount`, the effect's 0.25).
+- **Bloom** (off by default): topology 7 switches the render target to a
+  quarter-size target (truncated; no depth surface, its viewport). Three
+  `SceneBloom.fx` instances, each restricted to one pass by
+  `tr_set_effect_pass`, run the bright pass, four blur passes ping-ponging
+  between two such targets (`BloomIteration` 0..3), and, after topology 7
+  with -1 restores the frame and topology 2 clears depth, the ONE/INVSRCCOLOR
+  combine. The editor sets the back buffer back between bloom passes; TED-Edit
+  restores it once, with the same pixels (pass47 D5). `BloomCutoff`, `BloomStrength` and `BloomSize` are env 0x24, 0x23
+  and 0x28.
+- Each quad's `m_resolutionConstants` is (w, h, 0.5/w, 0.5/h) of its target.
+- **Technique rules** (`FUN_140127800`): `tr_select_engine_technique` skips a
+  technique whose `VENDOR_FILTER_0..9` annotation equals the adapter's vendor
+  id (`tr_adapter_vendor`; on AMD, `SceneHeat` runs `t1_ati`). Every draw
+  leaves out a technique's trailing pass annotated `AlamoCleanup`. Before
+  Phase 7 such passes (Tree, Grass, terrain, water, sky) drew the geometry a
+  second time.
+- **Decal mode 10** (`PrimHeat`) draws with a copy of the frame before its
+  batch bound to `SceneTexture`, which the engine leaves unbound (pass47 D3).
+
 ## C ABI and ownership
 
 Every export is `extern "C" __declspec(dllexport) int __cdecl`. There is one
@@ -293,7 +324,9 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_load_effect(bytes, size, err, errlen)` | D3DXCreateEffect with a shared effect pool; returns effect ID |
 | `tr_effect_technique(effect, name, len)` | Copies the selected technique name |
 | `tr_effect_string(effect, key, out, len)` | Copies a string parameter such as `_ALAMO_RENDER_PHASE`; -2 when the effect lacks it |
-| `tr_select_engine_technique(effect, max_lod)` | The engine's choice: skips `max_viewport` techniques and LOD annotations above max_lod (FIXEDFUNCTION 0, DX8 1, DX8ATI 2, other 3) and selects the first that validates |
+| `tr_select_engine_technique(effect, max_lod)` | The engine's choice: skips `max_viewport` techniques, LOD annotations above max_lod (FIXEDFUNCTION 0, DX8 1, DX8ATI 2, other 3) and techniques whose `VENDOR_FILTER_0..9` equals the adapter's vendor id, and selects the first that validates |
+| `tr_adapter_vendor()` | The device adapter's PCI vendor id (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel) |
+| `tr_set_effect_pass(effect, pass)` | Restricts the effect's draws to one pass of its technique; -1 restores every pass but a trailing `AlamoCleanup` pass. Selecting a technique clears the restriction |
 | `tr_set_technique(effect, name)` | Validate and select a named technique; terrain requires `bump` |
 | `tr_create_alpha_texture(w, h, alpha)` | Copy uint8 alpha to white A4R4G4B4, falling back to A8R8G8B8; returns texture ID |
 | `tr_begin_param_block(effect)`, `tr_end_param_block(effect)`, `tr_delete_param_block(id)` | Record setters; end returns an owned block ID; delete before releasing its textures |
@@ -312,10 +345,10 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_record_blocks(rows, effects, count, keys, sizes, values, ids, done)` | Records rows direct blocks with one layout (as `tr_record_block`): row i for effects[i] from values + i × (sum of sizes); ids[i] -1 for a new block or a block of that effect to replace in place; writes the IDs and the rows recorded to *done, and on a failure stops at row *done with its old block intact. Keys are looked up once per run of one effect, whose first row is also set on the effect so bad values fail here |
 | `tr_set_values(effect, count, keys, sizes, values)` | Sets values laid out as `tr_record_block`'s on the effect itself, without a block |
 | `tr_reset_generation()` | The number of successful device resets so far (each empties render targets) |
-| `tr_render(r, g, b, draw_list, draw_count)` | draw_count records of ten int32 fields (below); clears colour/depth/stencil and runs every technique pass |
+| `tr_render(r, g, b, draw_list, draw_count)` | draw_count records of ten int32 fields (below); clears colour/depth/stencil and runs every technique pass but a trailing `AlamoCleanup` pass (or the pass `tr_set_effect_pass` chose) |
 | `tr_capture(width, height, draws, draw_count, r, g, b, out_rgba)` | Same draw records; writes width*height*4 top-down RGBA bytes to the caller buffer; no Present |
 | `tr_create_target(w, h, cube)` | A8R8G8B8 render target (cube: w x w, six faces) with its own D24S8 depth; usable as a texture ID; recreated empty after reset |
-| `tr_render_target(target, face, argb, draws, count)` | Clears the target or cube face to argb, depth 1, stencil 0 and draws the records into it; restores the back buffer, depth and viewport; rejects a draw that samples its own target |
+| `tr_render_target(target, face, argb, draws, count)` | Clears the target or cube face to argb, depth 1, stencil 0 and draws the records into it; restores the back buffer, depth and viewport; rejects a draw that samples its own target (stage texture, block value or effect binding) |
 | `tr_bake_texture(target)` | Copies a 2D target into a new texture with a full mip chain from `D3DXFilterTexture(D3DX_DEFAULT)`; the SYSTEMMEM copy rebuilds it after reset |
 | `tr_read_texture(id, face, level, w, h, out_rgba)` | Reads a target face or a baked level as top-down RGBA; w and h must equal the level's size |
 | `tr_release_effect(id)`, `tr_release_mesh(id)`, `tr_release_texture(id)` | Release replaced resources; IDs are reusable and must be removed from draw lists before release |
@@ -334,7 +367,14 @@ Topology 4 draws nothing: it ends the scene, copies the bound render target
 into the frame copy (an A8R8G8B8 DEFAULT-pool texture sized to the target,
 point filter) and begins the scene again. A later draw whose texture is -2
 (`FRAME_TEXTURE`) binds the copy to stages 0–3; a list using -2 before any
-copy is rejected. A
+copy is rejected. Topologies 5–7 also draw nothing (Phase 7): 5 copies the
+bound render target into the 2D target `texture` (point StretchRect, stretched
+to its size); 6 clears the colour only to the D3DCOLOR in `start_index`
+(passed as int32); 7 makes the 2D target `texture` the render target with no
+depth surface and a viewport of its size, and with texture -1 restores the
+frame's target, depth surface and viewport (also restored at the frame's
+end). While a target is bound, a draw that samples it, a copy into it and a
+depth clear are rejected. A
 primitive count of -1 means the whole mesh (start 0). Block, presets, texture and
 texture transform -1 omit that feature. Presets apply before BeginPass, so effect
 states take precedence; post presets apply after BeginPass, as the engine's prim
@@ -381,7 +421,7 @@ The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us
 
 ```bat
 set QT_QPA_PLATFORM=offscreen
-py -3.12 -m pytest tests/test_d3d_shadows.py tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py tests/test_alo.py tests/test_d3d_sky.py tests/test_d3d_sky_scene.py tests/test_d3d_objects.py
+py -3.12 -m pytest tests/test_d3d_post.py tests/test_d3d_shadows.py tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py tests/test_alo.py tests/test_d3d_sky.py tests/test_d3d_sky_scene.py tests/test_d3d_objects.py
 ```
 
 The camera and missing-DLL checks work headlessly. The native smoke test skips
@@ -392,8 +432,11 @@ through a fixed-function effect, records batched blocks with a float4x3
 palette (in place, a failing row, and again after a reset), renders into a 2D
 and a cube target, bakes and reads back a mip level, counts a z-fail stencil
 volume under an occluder and darkens it through a screen quad, writes stencil
-alpha, copies the frame and samples the copy (also after a reset), and
-destroys the device.
+alpha, copies the frame and samples the copy (also after a reset), leaves out
+an `AlamoCleanup` pass, draws one chosen pass, skips a vendor-filtered
+technique, runs a target copy, colour clear and target switch chain read back
+before and after a reset, rejects sampling a bound target, and destroys the
+device.
 It does not verify the retail effect's pixels.
 
 MSVC compilation, SDK header compatibility, hardware presentation, retail FXO

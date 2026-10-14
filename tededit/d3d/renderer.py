@@ -20,7 +20,11 @@ DRAW_FIELDS = ("effect", "mesh", "start_index", "primitive_count", "block", "pre
                "post_preset", "texture", "topology", "texture_transform")
 TOPOLOGY_TRIANGLES, TOPOLOGY_LINES, TOPOLOGY_CLEAR_DEPTH = 0, 1, 2
 TOPOLOGY_SCREEN, TOPOLOGY_COPY_FRAME = 3, 4
-_TOPOLOGIES = (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES, TOPOLOGY_CLEAR_DEPTH, TOPOLOGY_SCREEN, TOPOLOGY_COPY_FRAME)
+# Phase 7 (post-processing): copy the render target into a 2D target, clear
+# the colour only, and switch the render target to a 2D target (or back).
+TOPOLOGY_COPY_TARGET, TOPOLOGY_CLEAR_COLOUR, TOPOLOGY_SET_TARGET = 5, 6, 7
+_TOPOLOGIES = (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES, TOPOLOGY_CLEAR_DEPTH, TOPOLOGY_SCREEN, TOPOLOGY_COPY_FRAME,
+               TOPOLOGY_COPY_TARGET, TOPOLOGY_CLEAR_COLOUR, TOPOLOGY_SET_TARGET)
 # A draw texture that binds the last frame copy to stages 0..3.
 FRAME_TEXTURE = -2
 # Engine shader LOD (FUN_1400be490): FIXEDFUNCTION 0, DX8 1, DX8ATI 2, DX9 3.
@@ -36,8 +40,13 @@ class Draw(ct.Structure):
     triangle list with identity transforms (clip-space screen quads);
     topology 4 draws nothing and copies the render target into the frame
     copy (see COPY_FRAME_DRAW), which a later draw binds to stages 0..3 with
-    texture FRAME_TEXTURE; post_preset applies after BeginPass; texture binds
-    device stage 0; texture_transform sets D3DTS_TEXTURE0."""
+    texture FRAME_TEXTURE; topology 5 copies the render target into the 2D
+    target ``texture``, 6 clears the colour only to the D3DCOLOR in
+    start_index, and 7 draws later records into the 2D target ``texture``
+    (no depth, its own viewport) or, with texture -1, back into the frame
+    (see copy_target_draw, clear_colour_draw, set_target_draw);
+    post_preset applies after BeginPass; texture binds device stage 0;
+    texture_transform sets D3DTS_TEXTURE0."""
     _fields_ = [(name, ct.c_int32) for name in DRAW_FIELDS]
 
 
@@ -46,6 +55,26 @@ _DRAW = ct.POINTER(Draw)
 CLEAR_DEPTH_DRAW = (0, 0, 0, -1, -1, -1, -1, -1, TOPOLOGY_CLEAR_DEPTH, -1)
 # A draw record that copies the render target into the frame copy mid-frame.
 COPY_FRAME_DRAW = (0, 0, 0, -1, -1, -1, -1, -1, TOPOLOGY_COPY_FRAME, -1)
+
+
+def copy_target_draw(target):
+    """A record that copies the render target into the 2D target ``target``."""
+    return (0, 0, 0, -1, -1, -1, -1, int(target), TOPOLOGY_COPY_TARGET, -1)
+
+
+def clear_colour_draw(argb):
+    """A record that clears the render target's colour (not depth) to ``argb``."""
+    argb = int(argb)
+    if not 0 <= argb <= 0xFFFFFFFF:
+        raise ValueError("argb must be a 32-bit D3DCOLOR")
+    return (0, 0, argb, -1, -1, -1, -1, -1, TOPOLOGY_CLEAR_COLOUR, -1)
+
+
+def set_target_draw(target=-1):
+    """A record that draws the following records into the 2D target
+    ``target`` (no depth surface, its own viewport), or back into the frame
+    with -1."""
+    return (0, 0, 0, -1, -1, -1, -1, int(target), TOPOLOGY_SET_TARGET, -1)
 
 
 # Bytes per D3DDECLTYPE, FLOAT1 (0) .. FLOAT16_4 (16).
@@ -112,7 +141,7 @@ def load_dll():
                        "tr_bake_texture", "tr_read_texture", "tr_set_decl_mesh",
                        "tr_effect_string", "tr_select_engine_technique", "tr_record_block",
                        "tr_record_blocks", "tr_reset_generation", "tr_set_values",
-                       "tr_back_buffer_alpha"):
+                       "tr_back_buffer_alpha", "tr_set_effect_pass", "tr_adapter_vendor"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -160,6 +189,7 @@ class Renderer:
             "tr_record_block": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
             "tr_record_blocks": [ct.c_int, _INT, ct.c_int, ct.c_char_p, _INT, _FLOAT, _INT, _INT],
             "tr_reset_generation": [], "tr_back_buffer_alpha": [],
+            "tr_set_effect_pass": [ct.c_int, ct.c_int], "tr_adapter_vendor": [],
             "tr_set_values": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
             "tr_set_render_state_preset": [ct.c_int, _UINT, ct.c_int],
             "tr_set_technique": [ct.c_int, ct.c_char_p],
@@ -397,6 +427,18 @@ class Renderer:
         self._guard()
         return self._check(self._dll.tr_back_buffer_alpha()) == 1
 
+    @property
+    def adapter_vendor(self):
+        """The device adapter's PCI vendor id (VENDOR_FILTER_n compares it)."""
+        self._guard()
+        return self._check(self._dll.tr_adapter_vendor())
+
+    def set_effect_pass(self, effect, pass_index=-1):
+        """Draw only pass ``pass_index`` of the effect's technique (-1: every
+        pass but a trailing AlamoCleanup pass)."""
+        self._guard()
+        self._check(self._dll.tr_set_effect_pass(int(effect), int(pass_index)))
+
     def delete_param_block(self, block):
         self._guard()
         self._check(self._dll.tr_delete_param_block(block))
@@ -565,13 +607,20 @@ class Renderer:
 
     @staticmethod
     def _draw_array(draws):
-        draws = np.asarray(draws, dtype=np.int64)
+        draws = np.array(draws, dtype=np.int64).reshape(-1, 10)
+        # A colour clear's start_index is a D3DCOLOR (uint32), passed as int32.
+        clears = draws[:, 8] == TOPOLOGY_CLEAR_COLOUR
+        colours = draws[clears, 2].copy()
+        if np.any((colours < 0) | (colours > 0xFFFFFFFF)):
+            raise ValueError("A colour clear needs a 32-bit D3DCOLOR")
+        draws[clears, 2] = 0
         if np.any(draws > _INT_MAX) or draws.size > _INT_MAX:
             raise ValueError("Draw field exceeds the C ABI")
         fields = np.delete(draws[:, 3:], 7 - 3, axis=1)
         if (np.any(draws[:, :3] < 0) or np.any(fields < -1) or np.any(draws[:, 7] < FRAME_TEXTURE)
                 or np.any(~np.isin(draws[:, 8], _TOPOLOGIES))):
             raise ValueError("Invalid negative draw field or topology")
+        draws[clears, 2] = np.where(colours > _INT_MAX, colours - 2**32, colours)
         packed = np.ascontiguousarray(draws, dtype=np.int32)
         return (Draw * len(packed)).from_buffer_copy(packed.tobytes())
 

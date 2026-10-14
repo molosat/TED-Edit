@@ -96,8 +96,9 @@ def test_batches_group_by_mode_ascending_in_map_order_and_cull_under_water():
 
 
 def test_skipped_modes_are_reported_not_drawn():
-    assert set(prims.SKIPPED_MODES) == {10, 13}
-    assert prims.DRAWN_MODES == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12)
+    assert set(prims.SKIPPED_MODES) == {13}
+    assert prims.DRAWN_MODES == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) and prims.HEAT_MODE == 10
+    assert prims.MODE_EFFECTS[10] == "PrimHeat"
     assert prims.MODE_EFFECTS[8] == "StencilDarken" and prims.MODE_EFFECTS[9] == "StencilDarkenFinalBlur"
     assert prims.MODE_EFFECTS[7] == "PrimDiffuseAlpha" and prims.MODE_EFFECTS[13] is None
 

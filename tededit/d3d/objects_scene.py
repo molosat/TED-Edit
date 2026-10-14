@@ -36,11 +36,11 @@ import time
 import numpy as np
 
 from ..alo import AloError, declaration_vertices
-from .objects import (DRAW_KEYS, OPAQUE_PHASES, SHADOW_STEMS, SKIPPED_PHASES, TRANSPARENT_PHASE, TREE,
+from .objects import (DRAW_KEYS, HEAT_PHASE, OPAQUE_PHASES, SHADOW_STEMS, SKIPPED_PHASES, TRANSPARENT_PHASE, TREE,
                       chosen_lods, draw_constant_rows, frame_constants, lod_factors, object_draws, scene_time,
                       shadow_bounds, shadow_extrusions, shadow_projection, skipped_summary, visible, wind_bend,
                       wind_vector)
-from .renderer import TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
+from .renderer import STATE_RENDER, STATE_SAMPLER, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
 from .scene import solid_texture
 from .terrain_lighting import _read, terrain_lighting
 from .water import CUBE_SIZE, d3dcolor, fow_texgen
@@ -49,6 +49,11 @@ from .water import CUBE_SIZE, d3dcolor, fow_texgen
 # every object draw: CULL CW, the environment's fog, colour writes RGB for
 # opaque and RGBA for transparent effects; the effects set Z and blending.
 OBJECT_PRESET, OBJECT_TRANSPARENT_PRESET = 7, 14
+# Heat-phase objects (pass47): the transparent preset's states plus LINEAR
+# filters on sampler 0. OBSERVED (trace_p_bacta): MeshHeat's distortion
+# sampler filters LINEAR as earlier draws left it; the effect sets none.
+OBJECT_HEAT_PRESET = 18
+_HEAT_SAMPLERS = tuple((STATE_SAMPLER, 0, state, 2) for state in (5, 6, 7))
 _NOT_READY = -4
 # Effect-loading budget per frame (seconds).
 BUDGET = 0.025
@@ -60,7 +65,7 @@ SEMI_OPAQUE_PHASE = "SEMIOPAQUE"
 BEND_KEY = ("WIND_BEND_VECTOR", 4)
 SHADOW_PHASE = "SHADOW"
 # Draw groups.
-_BACKGROUND, _OPAQUE, _TRANSPARENT, _SHADOW = 0, 1, 2, 3
+_BACKGROUND, _OPAQUE, _TRANSPARENT, _SHADOW, _HEAT = 0, 1, 2, 3, 4
 
 
 def _recoverable(exc):
@@ -95,8 +100,9 @@ class _Flat:
         self.transparent = transparent
         self.terrain_mesh = np.array([m.phase == "TERRAINMESH" for _, _, m in entries], dtype=bool)
         self.shadow = np.array([d.shadow for d in draws], dtype=bool)
-        self.group = np.where(self.shadow, _SHADOW, np.where(
-            self.background, _BACKGROUND, np.where(transparent, _TRANSPARENT, _OPAQUE)))
+        heat = np.array([m.phase == HEAT_PHASE for _, _, m in entries], dtype=bool)
+        self.group = np.where(self.shadow, _SHADOW, np.where(heat, _HEAT, np.where(
+            self.background, _BACKGROUND, np.where(transparent, _TRANSPARENT, _OPAQUE))))
         # World extrusion length per shadow volume (0 elsewhere), for its cull.
         self.extrusions = np.zeros(n)
         if self.shadow.any():
@@ -128,7 +134,8 @@ class _Flat:
         self.layouts = list(layout_ids)
         self.layout_rows = np.array(rows, dtype=np.int64)
         # Shadow volumes take no preset: their effect sets every state they use.
-        presets = np.where(self.shadow, -1, np.where(transparent, OBJECT_TRANSPARENT_PRESET, OBJECT_PRESET))
+        presets = np.where(self.shadow, -1, np.where(heat, OBJECT_HEAT_PRESET, np.where(
+            transparent, OBJECT_TRANSPARENT_PRESET, OBJECT_PRESET)))
         self.rows = np.array([(m.effect, m.mesh, 0, m.primitives, -1, 0, -1, -1, TOPOLOGY_TRIANGLES, -1)
                               for _, _, m in entries], dtype=np.int64).reshape(n, 10)
         self.rows[:, 5] = presets
@@ -184,7 +191,7 @@ class ObjectScene:
         self._serial = 0
         self._flat = None
         self.failures = []
-        self._lists = ([], [], [], [])
+        self._lists = ([], [], [], [], [])
 
     # --- inputs -----------------------------------------------------------
 
@@ -392,7 +399,7 @@ class ObjectScene:
         self._effect_frames = {}
         self._frame_key = None
         self._flat = None
-        self._lists = ([], [], [], [])
+        self._lists = ([], [], [], [], [])
 
     # --- building ---------------------------------------------------------
 
@@ -417,6 +424,8 @@ class ObjectScene:
         self._place(force=True)
         self.renderer.set_render_state_preset(OBJECT_PRESET, self._preset_states(7))
         self.renderer.set_render_state_preset(OBJECT_TRANSPARENT_PRESET, self._preset_states(15))
+        self.renderer.set_state_preset(OBJECT_HEAT_PRESET, tuple(
+            (STATE_RENDER, 0, state, value) for state, value in self._preset_states(15)) + _HEAT_SAMPLERS)
         # Cleared only after a complete rebuild, so a pending reset (-4) retries it.
         self._dirty = False
 
@@ -464,7 +473,7 @@ class ObjectScene:
                 return None
             if phase == SEMI_OPAQUE_PHASE:
                 phase = TRANSPARENT_PHASE
-            elif phase not in OPAQUE_PHASES + (TRANSPARENT_PHASE,):
+            elif phase not in OPAQUE_PHASES + (TRANSPARENT_PHASE, HEAT_PHASE):
                 phase = "OPAQUE"  # DECOMPILED FUN_1401293c0: unknown names are Opaque
             vertex_type = self._string(effect, "_ALAMO_VERTEX_TYPE", sub.vertex_format)
             vertices, elements = declaration_vertices(sub, vertex_type)
@@ -540,7 +549,7 @@ class ObjectScene:
         if self._dirty:
             self._rebuild()
         self._upload(float("inf") if budget is None else budget)
-        self._lists = ([], [], [], [])
+        self._lists = ([], [], [], [], [])
         if not self._visible or not self._draws:
             return
         _, view, projection = camera.matrices(width, height)
@@ -553,6 +562,8 @@ class ObjectScene:
             self._serial += 1
             self.renderer.set_render_state_preset(OBJECT_PRESET, self._preset_states(7))
             self.renderer.set_render_state_preset(OBJECT_TRANSPARENT_PRESET, self._preset_states(15))
+            self.renderer.set_state_preset(OBJECT_HEAT_PRESET, tuple(
+                (STATE_RENDER, 0, state, value) for state, value in self._preset_states(15)) + _HEAT_SAMPLERS)
         # A failed block drops its material, which invalidates the flat arrays;
         # each pass drops at least one material, so this ends.
         for _ in range(len(self._materials) + 2):
@@ -582,11 +593,14 @@ class ObjectScene:
         opaque_order = np.argsort(~flat.terrain_mesh[opaque], kind="stable")
         transparent = shown[group == _TRANSPARENT]
         transparent_order = np.argsort(-flat.distance[transparent], kind="stable")
+        # The heat phase sorts as Transparent does (DECOMPILED FUN_1400edd90).
+        heat = shown[group == _HEAT]
+        heat_order = np.argsort(-flat.distance[heat], kind="stable")
         lists = []
         shadow = group == _SHADOW
         for chosen, order in ((group == _BACKGROUND, background_order), (group == _OPAQUE, opaque_order),
                               (group == _TRANSPARENT, transparent_order),
-                              (shadow, np.arange(int(shadow.sum())))):
+                              (shadow, np.arange(int(shadow.sum()))), (group == _HEAT, heat_order)):
             lists.append([tuple(row) for row in rows[chosen][order].tolist()])
         self._set_time(clock, np.unique(rows[:, 0]))
         self._lists = tuple(lists)
@@ -768,7 +782,14 @@ class ObjectScene:
         return list(self._lists[3])
 
     @property
+    def heat_draws(self):
+        """Heat-phase objects (MeshHeat, RSkinHeat), farthest first: drawn into
+        the cleared distortion frame by the post scene (pass47)."""
+        return list(self._lists[4])
+
+    @property
     def draws(self):
+        """The scene-phase draws; heat_draws belong to the post scene."""
         return self.background_draws + self.opaque_draws + self.shadow_draws + self.transparent_draws
 
     @property

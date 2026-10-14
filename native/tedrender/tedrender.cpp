@@ -102,13 +102,23 @@ IDirect3DBaseTexture9* base(const Texture& t) {
 // and copies the current render target into the frame-copy texture (the
 // engine's StretchRect before StencilDarkenFinalBlur); a later draw's texture
 // FRAME_TEXTURE (-2) binds that copy to stages 0..3.
+// Phase 7 (post-processing) adds three more records that draw nothing, with
+// every field other than those named -1 or 0:
+// topology 5 copies the current render target into the 2D render target
+// `texture` (StretchRect, point filter: the engine's scene and distortion
+// copies); topology 6 clears the current render target's colour only to the
+// D3DCOLOR in start_index (the heat phase's Clear(TARGET, 0x008080FF));
+// topology 7 makes the 2D render target `texture` the render target with no
+// depth surface and a viewport of its size (the bloom chain), or with texture
+// -1 restores the frame's own target, depth surface and viewport.
 struct Draw {
     int effect, mesh, start_index, primitive_count, block, preset;
     int post_preset, texture, topology, texture_transform;
 };
 static_assert(sizeof(Draw) == 40, "Draw ABI stride");
 enum { TOPOLOGY_TRIANGLES = 0, TOPOLOGY_LINES = 1, TOPOLOGY_CLEAR_DEPTH = 2,
-       TOPOLOGY_SCREEN = 3, TOPOLOGY_COPY_FRAME = 4 };
+       TOPOLOGY_SCREEN = 3, TOPOLOGY_COPY_FRAME = 4, TOPOLOGY_COPY_TARGET = 5,
+       TOPOLOGY_CLEAR_COLOUR = 6, TOPOLOGY_SET_TARGET = 7 };
 constexpr int FRAME_TEXTURE = -2;
 // STATE_MATERIAL selects one of the fixed-function materials by index.
 enum { STATE_RENDER = 0, STATE_STAGE = 1, STATE_SAMPLER = 2, STATE_MATERIAL = 3 };
@@ -146,9 +156,16 @@ void record_value(int id, D3DXHANDLE parameter, ValueKind kind, const float* dat
     if (data) value.data.assign(data, data + count);
     recording_values.push_back(std::move(value));
 }
+// passes: the technique's passes a draw runs. The engine (FUN_140127800)
+// leaves out a last pass annotated AlamoCleanup, which only resets states the
+// frame's state block restores anyway; drawing it would draw the geometry
+// again with the previous pass's shaders. only_pass (tr_set_effect_pass)
+// restricts draws to one pass, as the engine's post passes do.
 struct Effect {
     Com<ID3DXEffect> effect;
     D3DXHANDLE technique = nullptr;
+    UINT passes = 0;
+    int only_pass = -1;
 };
 struct TextureBinding { int effect; D3DXHANDLE parameter; int texture; };
 Com<IDirect3D9Ex> d3d;
@@ -163,6 +180,9 @@ UINT frame_copy_width = 0, frame_copy_height = 0;
 // A8R8G8B8 keeps destination alpha for soft shadows (StencilDarkenToAlpha);
 // D3DFMT_UNKNOWN (the desktop format) is the fallback.
 D3DFORMAT back_buffer_format = D3DFMT_A8R8G8B8;
+// The device adapter's PCI vendor id (D3DADAPTER_IDENTIFIER9 VendorId), which
+// the engine compares with techniques' VENDOR_FILTER_n annotations.
+DWORD adapter_vendor = 0;
 std::vector<Mesh> meshes;
 std::vector<Texture> textures;
 std::vector<Effect> effects;
@@ -462,6 +482,26 @@ int frame_result(HRESULT hr, const char* operation) {
     }
     return result(hr, operation);
 }
+// Select a technique and count the passes a draw runs: all of them but a
+// last pass annotated AlamoCleanup (DECOMPILED FUN_140127800: +0x9c holds
+// the pass count less the cleanup pass, +0xa0 the cleanup pass index).
+HRESULT use_technique(Effect& e, D3DXHANDLE technique) {
+    D3DXTECHNIQUE_DESC desc = {};
+    HRESULT hr = e.effect->GetTechniqueDesc(technique, &desc);
+    if (SUCCEEDED(hr)) hr = e.effect->SetTechnique(technique);
+    if (FAILED(hr)) return hr;
+    UINT passes = desc.Passes;
+    if (passes > 1) {
+        D3DXHANDLE last = e.effect->GetPass(technique, passes - 1);
+        D3DXHANDLE cleanup = last ? e.effect->GetAnnotationByName(last, "AlamoCleanup") : nullptr;
+        BOOL value = FALSE;
+        if (cleanup && SUCCEEDED(e.effect->GetBool(cleanup, &value)) && value) --passes;
+    }
+    e.technique = technique;
+    e.passes = passes;
+    e.only_pass = -1;  // a pass chosen for the previous technique may not exist
+    return S_OK;
+}
 } // namespace
 
 TR_API tr_create(HWND hwnd, int w, int h) try {
@@ -485,6 +525,11 @@ TR_API tr_create(HWND hwnd, int w, int h) try {
     }
     if (SUCCEEDED(hr)) hr = D3DXCreateEffectPool(&pool.p);
     if (SUCCEEDED(hr)) hr = make_declaration();
+    if (SUCCEEDED(hr)) {
+        D3DADAPTER_IDENTIFIER9 identifier = {};
+        hr = d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &identifier);
+        adapter_vendor = SUCCEEDED(hr) ? identifier.VendorId : 0;
+    }
     if (FAILED(hr)) { result(hr, "Create D3D9Ex renderer (D24S8)"); destroy(); return ERROR_NATIVE; }
     last_error[0] = '\0';
     return 0;
@@ -530,8 +575,9 @@ TR_API tr_load_effect(const void* bytes, int size, char* err, int errlen) try {
             last_error[offset + 1 + n] = '\0';
         }
     } else {
-        hr = e.effect->FindNextValidTechnique(nullptr, &e.technique);
-        if (SUCCEEDED(hr) && e.technique) hr = e.effect->SetTechnique(e.technique);
+        D3DXHANDLE first = nullptr;
+        hr = e.effect->FindNextValidTechnique(nullptr, &first);
+        if (SUCCEEDED(hr) && first) hr = use_technique(e, first);
         else hr = D3DERR_NOTAVAILABLE;
         result(hr, "Find/set first valid technique");
     }
@@ -581,10 +627,24 @@ int technique_lod(ID3DXEffect* e, D3DXHANDLE technique) {
     if (!_stricmp(value, "DX8ATI")) return 2;
     return 3;
 }
+// FUN_140127800: a technique annotated VENDOR_FILTER_n (n = 0..9) with the
+// adapter's VendorId is skipped (SceneHeat's t0 is filtered on AMD, 0x1002,
+// whose t1_ati keeps a quarter-pixel y offset; PrimDepthSprite* on NVIDIA).
+bool vendor_filtered(ID3DXEffect* e, D3DXHANDLE technique) {
+    for (int n = 0; n < 10; ++n) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "VENDOR_FILTER_%d", n);
+        D3DXHANDLE a = e->GetAnnotationByName(technique, name);
+        INT value = 0;
+        if (a && SUCCEEDED(e->GetInt(a, &value)) && static_cast<DWORD>(value) == adapter_vendor) return true;
+    }
+    return false;
+}
 } // namespace
 
 // The engine's choice (FUN_140127800): techniques in order, skipping
-// "max_viewport" and any whose LOD exceeds max_lod, first that validates.
+// "max_viewport", any whose LOD exceeds max_lod and any whose VENDOR_FILTER_n
+// names the adapter's vendor; the first that validates wins.
 TR_API tr_select_engine_technique(int id, int max_lod) try {
     if (ready()) return NOT_READY;
     if (!valid_id(id, effects)) return fail("Invalid effect id", INVALID_ARGUMENT);
@@ -597,10 +657,9 @@ TR_API tr_select_engine_technique(int id, int max_lod) try {
         if (!t || FAILED(e.effect->GetTechniqueDesc(t, &td))) continue;
         if (td.Name && !_stricmp(td.Name, "max_viewport")) continue;
         if (technique_lod(e.effect.p, t) > max_lod) continue;
+        if (vendor_filtered(e.effect.p, t)) continue;
         if (FAILED(e.effect->ValidateTechnique(t))) continue;
-        if (result(e.effect->SetTechnique(t), "SetTechnique")) return ERROR_NATIVE;
-        e.technique = t;
-        return 0;
+        return result(use_technique(e, t), "SetTechnique");
     }
     return fail("No technique passes the engine selection", UNKNOWN_KEY);
 } TR_CATCH
@@ -632,8 +691,28 @@ TR_API tr_set_technique(int id, const char* name) try {
     D3DXHANDLE h = e.effect->GetTechniqueByName(name);
     if (!h) return fail("Unknown effect technique", UNKNOWN_KEY);
     if (result(e.effect->ValidateTechnique(h), "ValidateTechnique")) return ERROR_NATIVE;
-    if (result(e.effect->SetTechnique(h), "SetTechnique")) return ERROR_NATIVE;
-    e.technique = h; return 0;
+    return result(use_technique(e, h), "SetTechnique");
+} TR_CATCH
+
+// Restrict the effect's draws to one pass of its technique (-1: every pass
+// but a trailing AlamoCleanup pass). The engine runs SceneBloom's bright,
+// blur and combine passes one at a time (DECOMPILED FUN_1400effc0).
+TR_API tr_set_effect_pass(int id, int pass) try {
+    if (ready()) return NOT_READY;
+    if (!valid_id(id, effects)) return fail("Invalid effect id", INVALID_ARGUMENT);
+    D3DXTECHNIQUE_DESC desc = {};
+    auto& e = effects[id];
+    if (result(e.effect->GetTechniqueDesc(e.technique, &desc), "GetTechniqueDesc")) return ERROR_NATIVE;
+    if (pass < -1 || (pass >= 0 && static_cast<UINT>(pass) >= desc.Passes))
+        return fail("Invalid effect pass", INVALID_ARGUMENT);
+    e.only_pass = pass;
+    return 0;
+} TR_CATCH
+
+// The device adapter's PCI vendor id (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel).
+TR_API tr_adapter_vendor() try {
+    if (!device.p) return fail("No renderer", NOT_READY);
+    return static_cast<int>(adapter_vendor & 0xFFFF);
 } TR_CATCH
 
 TR_API tr_begin_param_block(int id) try {
@@ -1119,14 +1198,51 @@ TR_API tr_release_texture(int id) try {
 } TR_CATCH
 
 namespace {
+bool is_2d_target(int id) {
+    return valid_id(id, textures) && textures[id].kind == TEXTURE_TARGET;
+}
+// Whether a draw reads texture id `texture`: as its stage 0 texture, a value
+// of its parameter block or a binding (tr_set_texture) on its effect.
+// Target copies and switches use only their texture field. Call after the
+// record's block id is validated.
+bool samples(const Draw& d, int texture) {
+    if (d.topology == TOPOLOGY_COPY_TARGET || d.topology == TOPOLOGY_SET_TARGET) return d.texture == texture;
+    if (d.topology == TOPOLOGY_CLEAR_DEPTH || d.topology == TOPOLOGY_CLEAR_COLOUR
+        || d.topology == TOPOLOGY_COPY_FRAME) return false;
+    if (d.texture == texture) return true;
+    if (d.block >= 0)
+        for (const auto& value : param_blocks[d.block].values)
+            if (value.kind == VALUE_TEXTURE && value.texture == texture) return true;
+    for (const auto& binding : texture_bindings)
+        if (binding.effect == d.effect && binding.texture == texture) return true;
+    return false;
+}
 int validate_draws(const Draw* draws, int draw_count) {
     if (draw_count < 0 || (!draws && draw_count) || draw_count > INT_MAX / 10)
         return fail("Invalid draw list", INVALID_ARGUMENT);
     bool copied = false;
+    int bound = -1;  // the 2D target a topology 7 record made the render target
     for (int i = 0; i < draw_count; ++i) {
         const auto& d = draws[i];
-        if (d.topology == TOPOLOGY_CLEAR_DEPTH) continue;
-        if (d.topology == TOPOLOGY_COPY_FRAME) { copied = true; continue; }
+        if (d.topology == TOPOLOGY_CLEAR_COLOUR) continue;
+        if (d.topology == TOPOLOGY_CLEAR_DEPTH) {
+            if (bound >= 0) return fail("A depth clear while a 2D target has no depth surface", INVALID_ARGUMENT);
+            continue;
+        }
+        if (d.topology == TOPOLOGY_COPY_FRAME) {
+            if (bound >= 0) return fail("A frame copy while a 2D target is the render target", INVALID_ARGUMENT);
+            copied = true;
+            continue;
+        }
+        if (d.topology == TOPOLOGY_COPY_TARGET || d.topology == TOPOLOGY_SET_TARGET) {
+            const bool restore = d.topology == TOPOLOGY_SET_TARGET && d.texture == -1;
+            if (!restore && !is_2d_target(d.texture))
+                return fail("A target copy or switch needs a 2D render target id", INVALID_ARGUMENT);
+            if (d.texture == bound && !restore)
+                return fail("A target is copied into or bound while it is the render target", INVALID_ARGUMENT);
+            if (d.topology == TOPOLOGY_SET_TARGET) bound = d.texture;
+            continue;
+        }
         if (!valid_id(d.effect, effects) || !valid_id(d.mesh, meshes))
             return fail("Invalid effect/mesh in draw list", INVALID_ARGUMENT);
         const auto& m = meshes[d.mesh];
@@ -1156,6 +1272,8 @@ int validate_draws(const Draw* draws, int draw_count) {
             return fail("Invalid draw texture", INVALID_ARGUMENT);
         if (d.texture_transform >= 0 && static_cast<size_t>(d.texture_transform) >= texture_transforms.size())
             return fail("Invalid texture transform", INVALID_ARGUMENT);
+        if (bound >= 0 && samples(d, bound))
+            return fail("A draw samples the render target it draws into", INVALID_ARGUMENT);
     }
     return 0;
 }
@@ -1177,6 +1295,16 @@ HRESULT apply_block(ID3DXEffect* e, const ParamBlock& b) {
 // Copy the bound render target into frame_copy (A8R8G8B8, DEFAULT pool,
 // recreated when the target size changes) outside the scene, as the engine's
 // FUN_140106eb0 does (point filter).
+HRESULT stretch_into(IDirect3DSurface9* source, IDirect3DSurface9* destination) {
+    HRESULT hr = device->EndScene();
+    if (SUCCEEDED(hr)) {
+        hr = device->StretchRect(source, nullptr, destination, nullptr, D3DTEXF_POINT);
+        const HRESULT begin = device->BeginScene();
+        if (SUCCEEDED(hr)) hr = begin;
+    }
+    return hr;
+}
+
 HRESULT copy_frame() {
     Com<IDirect3DSurface9> source, destination;
     D3DSURFACE_DESC desc = {};
@@ -1189,14 +1317,62 @@ HRESULT copy_frame() {
         if (SUCCEEDED(hr)) { frame_copy_width = desc.Width; frame_copy_height = desc.Height; }
     }
     if (SUCCEEDED(hr)) hr = frame_copy->GetSurfaceLevel(0, &destination.p);
-    if (SUCCEEDED(hr)) hr = device->EndScene();
-    if (SUCCEEDED(hr)) {
-        hr = device->StretchRect(source.p, nullptr, destination.p, nullptr, D3DTEXF_POINT);
-        const HRESULT begin = device->BeginScene();
-        if (SUCCEEDED(hr)) hr = begin;
-    }
+    if (SUCCEEDED(hr)) hr = stretch_into(source.p, destination.p);
     return hr;
 }
+
+// Copy the bound render target into a 2D target (topology 5), stretched to
+// the target's size: the engine's scene and distortion copies (FUN_140106eb0,
+// point filter) into its full-size A8R8G8B8 textures (FUN_1400ea210).
+HRESULT copy_to_target(int target) {
+    Com<IDirect3DSurface9> source, destination;
+    HRESULT hr = device->GetRenderTarget(0, &source.p);
+    if (SUCCEEDED(hr)) hr = textures[target].texture->GetSurfaceLevel(0, &destination.p);
+    if (SUCCEEDED(hr)) hr = stretch_into(source.p, destination.p);
+    return hr;
+}
+
+// The frame's own render target, depth surface and viewport while topology 7
+// records draw into 2D targets (the engine's bloom chain, FUN_1400effc0).
+struct FrameTarget {
+    Com<IDirect3DSurface9> target, depth;
+    D3DVIEWPORT9 viewport = {};
+    int bound = -1;
+    D3DVIEWPORT9 bound_viewport = {};
+    HRESULT save() {
+        HRESULT hr = device->GetRenderTarget(0, &target.p);
+        if (SUCCEEDED(hr)) {
+            hr = device->GetDepthStencilSurface(&depth.p);
+            if (hr == D3DERR_NOTFOUND) hr = S_OK;
+        }
+        if (SUCCEEDED(hr)) hr = device->GetViewport(&viewport);
+        return hr;
+    }
+    HRESULT bind(int id) {
+        if (id < 0) return restore();
+        Com<IDirect3DSurface9> surface;
+        const Texture& t = textures[id];
+        HRESULT hr = t.texture->GetSurfaceLevel(0, &surface.p);
+        if (SUCCEEDED(hr)) hr = device->SetRenderTarget(0, surface.p);
+        if (FAILED(hr)) return hr;
+        bound = id;  // the frame target is no longer bound: restore() must run
+        hr = device->SetDepthStencilSurface(nullptr);
+        bound_viewport = {0, 0, static_cast<DWORD>(t.width), static_cast<DWORD>(t.height), 0.0f, 1.0f};
+        if (SUCCEEDED(hr)) hr = device->SetViewport(&bound_viewport);
+        return hr;
+    }
+    HRESULT restore() {
+        if (bound < 0) return S_OK;
+        HRESULT hr = device->SetRenderTarget(0, target.p);
+        const HRESULT ds = device->SetDepthStencilSurface(depth.p);
+        const HRESULT vp = device->SetViewport(&viewport);
+        bound = -1;
+        if (FAILED(hr)) return hr;
+        return FAILED(ds) ? ds : vp;
+    }
+    // The frame's state block restores the frame viewport before each draw.
+    HRESULT reapply_viewport() { return bound >= 0 ? device->SetViewport(&bound_viewport) : S_OK; }
+};
 
 int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
     int status = frame_result(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
@@ -1205,17 +1381,29 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
     status = frame_result(device->BeginScene(), "BeginScene");
     if (status) return status;
     Com<IDirect3DStateBlock9> previous;
+    FrameTarget frame;
     HRESULT hr = device->CreateStateBlock(D3DSBT_ALL, &previous.p);
+    if (SUCCEEDED(hr)) hr = frame.save();
     for (int i = 0; i < draw_count && SUCCEEDED(hr); ++i) {
         const auto& d = draws[i];
         if (d.topology == TOPOLOGY_CLEAR_DEPTH) {
             hr = device->Clear(0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0);
             continue;
         }
-        if (d.topology == TOPOLOGY_COPY_FRAME) {
-            // Unbind the previous draw's textures first: the copy may be one.
+        if (d.topology == TOPOLOGY_CLEAR_COLOUR) {
+            hr = device->Clear(0, nullptr, D3DCLEAR_TARGET, static_cast<D3DCOLOR>(static_cast<unsigned>(d.start_index)),
+                               1.0f, 0);
+            continue;
+        }
+        if (d.topology == TOPOLOGY_COPY_FRAME || d.topology == TOPOLOGY_COPY_TARGET
+            || d.topology == TOPOLOGY_SET_TARGET) {
+            // Unbind the previous draw's textures first: the copy or the new
+            // render target may be one of them.
             hr = previous->Apply();
-            if (SUCCEEDED(hr)) hr = copy_frame();
+            if (SUCCEEDED(hr)) hr = frame.reapply_viewport();
+            if (SUCCEEDED(hr)) hr = d.topology == TOPOLOGY_COPY_FRAME ? copy_frame()
+                                  : d.topology == TOPOLOGY_COPY_TARGET ? copy_to_target(d.texture)
+                                  : frame.bind(d.texture);
             continue;
         }
         auto& e = effects[d.effect];
@@ -1223,6 +1411,7 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
         // External presets are not necessarily states saved by ID3DXEffect.
         // Restore the baseline between draws as well as after the frame.
         hr = previous->Apply();
+        if (SUCCEEDED(hr)) hr = frame.reapply_viewport();
         if (SUCCEEDED(hr)) hr = apply_fixed_function();
         if (FAILED(hr)) break;
         if (d.topology == TOPOLOGY_SCREEN) {
@@ -1251,7 +1440,13 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
         UINT passes = 0;
         if (SUCCEEDED(hr)) hr = e.effect->Begin(&passes, 0);
         if (FAILED(hr)) break;
-        for (UINT pass = 0; pass < passes && SUCCEEDED(hr); ++pass) {
+        // Every pass but a trailing AlamoCleanup pass, or the one pass chosen.
+        UINT first = 0, last = std::min(passes, e.passes);
+        if (e.only_pass >= 0) {
+            first = static_cast<UINT>(e.only_pass);
+            last = first < passes ? first + 1 : first;
+        }
+        for (UINT pass = first; pass < last && SUCCEEDED(hr); ++pass) {
             // Presets apply before BeginPass, so the effect's states win;
             // post presets follow BeginPass, as the engine's prim overrides do.
             if (d.preset >= 0) hr = apply_states(presets[d.preset]);
@@ -1274,6 +1469,8 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
         const HRESULT end = e.effect->End();
         if (SUCCEEDED(hr)) hr = end;
     }
+    const HRESULT target = frame.restore();
+    if (SUCCEEDED(hr)) hr = target;
     const HRESULT restored = previous.p ? previous->Apply() : S_OK;
     if (SUCCEEDED(hr)) hr = restored;
     const HRESULT end = device->EndScene();
@@ -1417,7 +1614,7 @@ TR_API tr_render_target(int target, int face, unsigned int argb, const Draw* dra
     if (!status) status = validate_draws(draws, draw_count);
     if (status) return status;
     for (int i = 0; i < draw_count; ++i)
-        if (draws[i].texture == target) return fail("A draw samples its own render target", INVALID_ARGUMENT);
+        if (samples(draws[i], target)) return fail("A draw samples its own render target", INVALID_ARGUMENT);
     if (reset_pending) { status = reset_device(); if (status) return status; }
     const Texture& t = textures[target];
     Com<IDirect3DSurface9> surface;

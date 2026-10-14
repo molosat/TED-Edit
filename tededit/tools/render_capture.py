@@ -1,4 +1,5 @@
-"""Capture game-shader terrain, decals, tracks, water, sky domes and map objects on a hidden native Windows widget."""
+"""Capture game-shader terrain, decals, tracks, water, sky domes, map objects, heat and bloom on a hidden native
+Windows widget."""
 
 import argparse
 from dataclasses import replace
@@ -13,6 +14,7 @@ from ..d3d.camera import EditorCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.objects import load_object_assets, object_request
 from ..d3d.objects_scene import ObjectScene
+from ..d3d.post import PostScene
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, DLL_PATH, Renderer
 from ..d3d.shadows import ShadowScene
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
@@ -46,7 +48,8 @@ def _has_terrain(model):
 
 
 def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True,
-                  water=True, seconds=0., sky=True, objects=None, shadows=True, soft_shadows=False):
+                  water=True, seconds=0., sky=True, objects=None, shadows=True, soft_shadows=False,
+                  heat=True, bloom=False):
     """Sky background, background objects and a depth-only clear (pass44),
     terrain, prims (pass41 order), opaque objects (pass44), opaque sky,
     shadow volumes and the darken pass (pass46), water, lava or ice (pass42),
@@ -54,7 +57,9 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     RGBA with alpha 255, as the window presents it. ``objects`` is an
     ObjectAssets set, or None to leave the objects (and shadows) out;
     ``shadows`` draws the objects' shadows on land maps (the editor's View
-    Shadows), ``soft_shadows`` blurs them (View Soft Shadows)."""
+    Shadows), ``soft_shadows`` blurs them (View Soft Shadows). ``heat`` and
+    ``bloom`` add the passes after the transparent phase (pass47; the
+    editor's View Heat, on, and Bloom, off)."""
     scene = TerrainScene(renderer, effects)
     scene.set_model(model)
     scene.set_document(document)
@@ -137,6 +142,15 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         clear = sky_scene.clear_colour or clear
     if object_scene is not None:
         draws = draws + object_scene.transparent_draws
+    if heat or bloom:
+        post = PostScene(renderer, effects)
+        post.set_heat(heat)
+        post.set_bloom(bloom)
+        post.set_lighting(scene.lighting if _has_terrain(model) else getattr(sky_scene, "lighting", None))
+        post.sync(width, height)
+        for failure in post.failures:
+            print(f"Post: {failure}", file=sys.stderr)
+        draws = draws + post.draws(object_scene.heat_draws if object_scene is not None else ())
     rgba = renderer.capture(width, height, draws, clear=clear)
     # The frame's alpha is a by-product (the darken pass clears it); the
     # window presents opaque pixels.
@@ -163,6 +177,9 @@ def main(argv=None):
     parser.add_argument("--no-shadows", action="store_true", help="Leave out the objects' shadows")
     parser.add_argument("--soft-shadows", action="store_true",
                         help="Blur the shadows (the editor's View Soft Shadows, off by default)")
+    parser.add_argument("--no-heat", action="store_true",
+                        help="Leave out the heat distortion (the editor's View Heat, on by default)")
+    parser.add_argument("--bloom", action="store_true", help="Add bloom (the editor's View Bloom, off by default)")
     parser.add_argument("--time", type=float, default=0.,
                         help="Scene clock in seconds (a trace's m_time) for wind, water and animated effects")
     args = parser.parse_args(argv)
@@ -212,7 +229,8 @@ def main(argv=None):
             rgba = capture_scene(renderer, effects, model, document, textures, camera,
                                  args.width, args.height, prims=not args.no_prims, water=not args.no_water,
                                  seconds=args.time, sky=not args.no_sky, objects=objects,
-                                 shadows=not args.no_shadows, soft_shadows=args.soft_shadows)
+                                 shadows=not args.no_shadows, soft_shadows=args.soft_shadows,
+                                 heat=not args.no_heat, bloom=args.bloom)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")

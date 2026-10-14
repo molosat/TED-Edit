@@ -10,7 +10,7 @@ import pytest
 from tededit.d3d import prim_scene as module
 from tededit.d3d import prims
 from tededit.d3d.camera import EditorCamera
-from tededit.d3d.renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES
+from tededit.d3d.renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, copy_target_draw
 from tededit.features import DecalInfo, TrackInfo
 from test_d3d_scene import FakeRenderer
 from test_ui_smoke import synthetic_model
@@ -75,6 +75,28 @@ def test_decals_draw_one_batch_per_drawn_mode_and_report_skipped_modes():
     assert unlit[prims.RS["LIGHTING"]] == 0 and lit[prims.RS["LIGHTING"]] == 1
     key = next(iter(scene._effects.values()))
     assert (key, "DISTANCE_FADE_VALS") in renderer.values and (key, "VIEWINVERSE") in renderer.values
+
+
+def test_heat_decals_sample_a_copy_of_the_frame_before_their_batch():
+    # Mode 10 (PrimHeat) draws in mode order after a copy of the frame so far,
+    # bound to its SceneTexture (deviation D3, pass47).
+    scene, renderer, loaded, _ = scene_with([decal(60, 60, 2), decal(120, 60, 10), decal(180, 60, 11)])
+    effects = {v: k for k, v in scene._effects.items()}
+    draws = scene.draws
+    target = scene._heat_target
+    assert renderer.targets[target] == (640, 480)
+    assert [effects.get(d[0], d) for d in draws] == ["PrimAlpha", copy_target_draw(target), "PrimHeat",
+                                                     "PrimParticleBumpAlpha"]
+    np.testing.assert_array_equal(renderer.values[scene._effects["PrimHeat"], "SceneTexture"], target)
+    assert not any("mode 10" in f for f in scene.failures)
+    # A new frame size replaces the copy; no heat decal releases it.
+    scene.sync(EditorCamera((100, 100, 0), 34, 70, 460), 320, 240)
+    assert renderer.targets[scene._heat_target] == (320, 240) and ("texture", target) in renderer.released
+    second = scene._heat_target
+    scene.set_decals((decal(60, 60, 2),))
+    scene.sync(EditorCamera((100, 100, 0), 34, 70, 460), 320, 240)
+    assert scene._heat_target is None and ("texture", second) in renderer.released
+    assert all(d[8] != 5 for d in scene.draws)
 
 
 def test_tracks_draw_reversed_before_decals_and_set_the_lit_material():

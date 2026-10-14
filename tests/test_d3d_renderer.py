@@ -217,6 +217,83 @@ def _native_shadows(renderer):
         renderer.release_effect(effect)
 
 
+# Phase 7 stand-ins: an additive fixed-function fill whose second pass is an
+# AlamoCleanup pass, a two-pass additive effect (red, then green) for the
+# pass restriction, and a pass that shows a bound texture.
+_CLEANUP_EFFECT = b"""technique t0 {
+    pass p0 { Lighting = FALSE; ZEnable = FALSE; AlphaBlendEnable = TRUE; SrcBlend = ONE; DestBlend = ONE;
+              ColorOp[0] = SELECTARG1; ColorArg1[0] = DIFFUSE; AlphaOp[0] = SELECTARG1; AlphaArg1[0] = DIFFUSE;
+              ColorOp[1] = DISABLE; VertexShader = NULL; PixelShader = NULL; }
+    pass p1 < bool AlamoCleanup = true; > { AlphaBlendEnable = TRUE; } }"""
+_PASSES_EFFECT = b"""technique t0 {
+    pass p0 { Lighting = FALSE; ZEnable = FALSE; AlphaBlendEnable = TRUE; SrcBlend = ONE; DestBlend = ONE;
+              TextureFactor = 0xFFFF0000; ColorOp[0] = SELECTARG1; ColorArg1[0] = TFACTOR; ColorOp[1] = DISABLE;
+              VertexShader = NULL; PixelShader = NULL; }
+    pass p1 { Lighting = FALSE; ZEnable = FALSE; AlphaBlendEnable = TRUE; SrcBlend = ONE; DestBlend = ONE;
+              TextureFactor = 0xFF00FF00; ColorOp[0] = SELECTARG1; ColorArg1[0] = TFACTOR; ColorOp[1] = DISABLE;
+              VertexShader = NULL; PixelShader = NULL; } }"""
+_SHOW_EFFECT = b"""texture tex; sampler s0 : register(s0) = sampler_state { Texture = (tex); };
+float4 ps(float2 uv : TEXCOORD0) : COLOR { return tex2D(s0, uv); }
+technique t0 { pass p0 { Lighting = FALSE; ZEnable = FALSE; AlphaBlendEnable = FALSE;
+    VertexShader = NULL; PixelShader = compile ps_2_0 ps(); } }"""
+
+
+def _native_post(renderer):
+    """Phase 7: AlamoCleanup passes are not drawn, a draw runs one chosen
+    pass, VENDOR_FILTER_n skips the adapter's techniques, and the target
+    copy, colour clear and target switch records draw a copy into a smaller
+    target and back; misuse is rejected and the chain survives a reset."""
+    from tededit.d3d import prims, shadows
+    vendor = renderer.adapter_vendor
+    assert 0 <= vendor <= 0xFFFF
+    filtered = renderer.load_effect(b"technique t0 < int VENDOR_FILTER_0 = %d; > { pass p0 { } } "
+                                    b"technique t1 { pass p0 { } }" % vendor)
+    renderer.select_engine_technique(filtered)
+    assert renderer.effect_technique(filtered) == "t1"
+    cleanup, passes = renderer.load_effect(_CLEANUP_EFFECT), renderer.load_effect(_PASSES_EFFECT)
+    show = renderer.load_effect(_SHOW_EFFECT)
+    renderer.set_fixed_function(np.eye(4), np.eye(4), np.eye(4), [], [prims.FRAME_MATERIAL])
+    grey = renderer.set_prim_mesh(shadows.darken_vertices(0xFF404040), prims.FVF_LINE)
+
+    def quad(effect, start=0, texture=-1):
+        return (effect, grey, start, 2, -1, -1, -1, texture, module.TOPOLOGY_SCREEN, -1)
+    # The cleanup pass is left out: one additive 0x40, not two.
+    np.testing.assert_allclose(renderer.capture(16, 16, [quad(cleanup)], (0, 0, 0))[8, 8, :3], (64, 64, 64), atol=1)
+    np.testing.assert_array_equal(renderer.capture(16, 16, [quad(passes)], (0, 0, 0))[8, 8, :3], (255, 255, 0))
+    renderer.set_effect_pass(passes, 1)
+    np.testing.assert_array_equal(renderer.capture(16, 16, [quad(passes)], (0, 0, 0))[8, 8, :3], (0, 255, 0))
+    renderer.select_engine_technique(passes)      # a new technique clears the chosen pass
+    np.testing.assert_array_equal(renderer.capture(16, 16, [quad(passes)], (0, 0, 0))[8, 8, :3], (255, 255, 0))
+    renderer.set_effect_pass(passes, 1)
+    renderer.set_effect_pass(passes, -1)
+    np.testing.assert_array_equal(renderer.capture(16, 16, [quad(passes)], (0, 0, 0))[8, 8, :3], (255, 255, 0))
+    with pytest.raises(module.RendererError):
+        renderer.set_effect_pass(passes, 2)
+    big, small = renderer.create_target(16, 16), renderer.create_target(4, 4)
+    renderer.set_texture(show, "tex", big)
+    chain = [quad(passes), module.copy_target_draw(big), module.clear_colour_draw(0x00000080),
+             module.set_target_draw(small), quad(show, 6), module.set_target_draw(-1), quad(cleanup)]
+    for _ in range(2):
+        rgba = renderer.capture(16, 16, chain, (0, 0, 0))
+        # The frame: cleared to blue, then the grey fill added.
+        np.testing.assert_allclose(rgba[8, 8, :3], (64, 64, 192), atol=1)
+        np.testing.assert_array_equal(renderer.read_texture(small, 4, 4)[2, 2, :3], (255, 255, 0))
+        np.testing.assert_array_equal(renderer.read_texture(big, 16, 16)[8, 8, :3], (255, 255, 0))
+        assert isinstance(renderer.resize(260, 180), bool)   # targets and bindings survive a reset
+    for bad in ([module.set_target_draw(big), quad(show, 6)],               # samples the bound target
+                [module.set_target_draw(small), module.copy_target_draw(small)],
+                [module.set_target_draw(small), module.CLEAR_DEPTH_DRAW],     # no depth surface there
+                [module.set_target_draw(small), module.COPY_FRAME_DRAW],      # the frame copy is full size
+                [module.set_target_draw(grey + 1000)]):
+        with pytest.raises(module.RendererError):
+            renderer.capture(16, 16, bad, (0, 0, 0))
+    for texture in (big, small):
+        renderer.release_texture(texture)
+    renderer.release_mesh(grey)
+    for effect in (filtered, cleanup, passes, show):
+        renderer.release_effect(effect)
+
+
 def test_native_renderer_on_hidden_child_hwnd():
     if not module.DLL_PATH.is_file():
         pytest.skip("Build native/tedrender/build.cmd to enable the native smoke test")
@@ -250,6 +327,7 @@ def test_native_renderer_on_hidden_child_hwnd():
             _native_block_rows(renderer)
             _native_targets(renderer)
             _native_shadows(renderer)
+            _native_post(renderer)
     finally:
         widget.close()
         parent.close()
@@ -368,7 +446,7 @@ def test_draw_abi_ranges_blocks_and_legacy_pairs():
     screen = module.Renderer._draws([(0, 1, 6, 2, -1, 15, -1, module.FRAME_TEXTURE, module.TOPOLOGY_SCREEN, -1)])[0]
     assert (screen.texture, screen.topology) == (-2, 3)
     for invalid in ([(0, 1, -1, 1, -1, -1)], [(0, 1, 0, 1, -2, 0)], [(0, 1, 0)], [(0., 1.)],
-                    [(0, 1, 0, 1, -1, -1, -1, -1, 5, -1)], [(0, 1, 0, 1, -1, -1, -2, -1, 0, -1)],
+                    [(0, 1, 0, 1, -1, -1, -1, -1, 8, -1)], [(0, 1, 0, 1, -1, -1, -2, -1, 0, -1)],
                     [(0, 1, 0, 1, -1, -1, -1, -3, 0, -1)], [(0, 1, 0, 1, -1, -1, -1, -1, 0, -2)]):
         with pytest.raises(ValueError):
             module.Renderer._draws(invalid)

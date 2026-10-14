@@ -334,3 +334,40 @@ def test_native_view_puts_shadows_after_the_opaque_sky_and_before_water(app):
     assert not view._shadows_drawn()
     view._scene = view._sky = view._water = view._objects = view._shadows = None
     view.close()
+
+
+def test_native_view_ends_with_heat_and_bloom_and_follows_the_layers(app):
+    from test_d3d_scene import prepared_scene
+    scene, _ = prepared_scene()
+    view = D3DTerrainView()
+    calls = []
+    class Objects:
+        effect_names = ()
+        status = []
+        background_draws, opaque_draws, transparent_draws, shadow_draws = [], [("house",)], [("tree",)], []
+        heat_draws = [("bacta",)]
+        def __getattr__(self, name):
+            return lambda *args: None
+    class Post:
+        effect_names = ("SceneHeat",)
+        failures = ["Bloom unavailable (SceneBloom: no ps_1_3)"]
+        def draws(self, heat_draws=()):
+            return [("post", tuple(heat_draws))]
+        def sync(self, width, height):
+            calls.append(("sync", width, height))
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, args))
+    view._scene, view._objects, view._post = scene, Objects(), Post()
+    view._model = synthetic_model()
+    view._textures_delivered = True
+    messages = []
+    view.message.connect(messages.append)
+    view._sync_scene(None)
+    assert view.draw_list[-3:] == [("house",), ("tree",), ("post", (("bacta",),))]
+    assert any(c[0] == "sync" for c in calls) and "Bloom unavailable" in messages[-1]
+    # The Layers dock's Heat and Bloom (the editor's View defaults: on, off).
+    assert (view._heat, view._bloom) == (True, False)
+    view.set_post(False, True)
+    assert calls[-2:] == [("set_heat", (False,)), ("set_bloom", (True,))]
+    view._scene = view._objects = view._post = None
+    view.close()
