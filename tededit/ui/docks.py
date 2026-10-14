@@ -18,7 +18,11 @@ LAYER_LABELS = {
     "height": "Height", "light": "Baked light", "texture": "Texture layer",
     "passability": "Passability", "objects": "Objects",
     "decals": "Decals", "tracks": "Tracks", "zones": "AI Zones",
+    # The editor's View Water: the D3D view's water, lava or ice (pass42).
+    "water": "Water",
 }
+# Layers drawn all-or-nothing, without an opacity slider.
+TOGGLE_ONLY_LAYERS = ("water",)
 
 
 class LayersDock(QDockWidget):
@@ -35,7 +39,7 @@ class LayersDock(QDockWidget):
         for key, label in LAYER_LABELS.items():
             row = QHBoxLayout()
             check = QCheckBox(label)
-            check.setChecked(key in ("height", "texture", "objects"))
+            check.setChecked(key in ("height", "texture", "objects", "water"))
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(0, 100)
             slider.setValue(defaults.get(key, 100))
@@ -47,6 +51,7 @@ class LayersDock(QDockWidget):
             self.checkboxes[key], self.sliders[key] = check, slider
             row.addWidget(check)
             row.addWidget(slider)
+            slider.setVisible(key not in TOGGLE_ONLY_LAYERS)
             layout.addLayout(row)
         self.elevation = QCheckBox("Elevation colours")
         self.elevation.toggled.connect(lambda _value: self.changed.emit())
@@ -69,14 +74,16 @@ class LayersDock(QDockWidget):
     def configure(self, model: MapModel) -> None:
         values = {"height": model.heights, "light": model.light, "texture": model.layers,
                   "passability": model.passability, "objects": model.objects,
-                  "decals": model.decals, "tracks": model.tracks, "zones": model.zones}
+                  "decals": model.decals, "tracks": model.tracks, "zones": model.zones,
+                  "water": model.heights if model.kind != "space" else None}
         for key in LAYER_LABELS:
             error = model.errors.get(key, "")
             enabled = values[key] is not None and not error
             check, slider = self.checkboxes[key], self.sliders[key]
             check.setEnabled(enabled)
             slider.setEnabled(enabled)
-            check.setToolTip(error or ("Unavailable" if not enabled else ""))
+            note = "Water, lava and ice in the Direct3D 9 view" if key == "water" else ""
+            check.setToolTip(error or ("Unavailable" if not enabled else note))
             slider.setToolTip(error or f"Opacity: {slider.value()}%")
         self.elevation.setEnabled(self.checkboxes["height"].isEnabled())
         self.elevation.setToolTip(model.errors.get("height", ""))

@@ -224,8 +224,9 @@ def test_open_recent_files_partial_errors_and_drop(app, monkeypatch, tmp_path):
 def test_default_visibility_and_type_name_filter(app):
     window = MainWindow()
     window.show_model(synthetic_model())
+    # Water follows the editor's View Water, on in every traced frame (pass42).
     assert {key for key in window.layers_dock.checkboxes if window.layers_dock.state(key)[0]} == {
-        "height", "texture", "objects"}
+        "height", "texture", "objects", "water"}
     window.set_type_names({0xABCD: "Stormtrooper"})
     assert window.objects_dock.table.horizontalHeaderItem(1).text() == "Type"
     assert window.objects_dock.table.item(0, 1).text() == "Stormtrooper"

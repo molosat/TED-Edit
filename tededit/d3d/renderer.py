@@ -82,7 +82,8 @@ def load_dll():
                        "tr_begin_param_block", "tr_end_param_block", "tr_delete_param_block",
                        "tr_set_render_state_preset", "tr_set_technique",
                        "tr_set_state_preset", "tr_set_prim_mesh", "tr_set_fixed_function",
-                       "tr_set_texture_transform"):
+                       "tr_set_texture_transform", "tr_create_target", "tr_render_target",
+                       "tr_bake_texture", "tr_read_texture"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -141,6 +142,10 @@ class Renderer:
                            ct.c_float, ct.c_float, ct.c_float, ct.POINTER(ct.c_ubyte)],
             "tr_release_effect": [ct.c_int], "tr_release_mesh": [ct.c_int],
             "tr_release_texture": [ct.c_int],
+            "tr_create_target": [ct.c_int, ct.c_int, ct.c_int],
+            "tr_render_target": [ct.c_int, ct.c_int, ct.c_uint32, _DRAW, ct.c_int],
+            "tr_bake_texture": [ct.c_int],
+            "tr_read_texture": [ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_ubyte)],
             "tr_last_error": [ct.c_void_p, ct.c_int],
         }
         for name, args in signatures.items():
@@ -410,4 +415,38 @@ class Renderer:
         self._check(status)
         if status != 0:
             raise RendererError(self.last_error() or "Capture skipped: device is not ready", status)
+        return rgba
+
+    # --- render targets (Phase 3) -------------------------------------------
+
+    def create_target(self, width, height, cube=False):
+        """A8R8G8B8 render target (cube: six width x width faces) with its own
+        D24S8 depth; its id binds like any texture id. Contents are lost on a
+        device reset, so callers re-render targets every frame."""
+        self._guard()
+        width, height = self._dimension(width), self._dimension(height)
+        return self._check(self._dll.tr_create_target(width, height, int(bool(cube))))
+
+    def render_target(self, target, draw_list, argb=0xFF000000, face=0):
+        """Clear a target (or cube face 0..5) to the D3DCOLOR argb, depth 1,
+        then draw into it; returns False for a skipped (lost/occluded) frame."""
+        self._guard()
+        argb = int(argb)
+        if not 0 <= argb <= 0xFFFFFFFF:
+            raise ValueError("argb must be a 32-bit D3DCOLOR")
+        draws = self._draws(draw_list)
+        return self._check(self._dll.tr_render_target(int(target), int(face), argb, draws, len(draws))) == 0
+
+    def bake_texture(self, target):
+        """Copy a 2D target into a new mipmapped texture filtered by D3DX."""
+        self._guard()
+        return self._check(self._dll.tr_bake_texture(int(target)))
+
+    def read_texture(self, texture, width, height, face=0, level=0):
+        """Read a target face or a baked mip level (its size given) as RGBA."""
+        self._guard()
+        width, height = self._dimension(width), self._dimension(height)
+        rgba = np.empty((height, width, 4), dtype=np.uint8)
+        self._check(self._dll.tr_read_texture(int(texture), int(face), int(level), width, height,
+                                              rgba.ctypes.data_as(ct.POINTER(ct.c_ubyte))))
         return rgba

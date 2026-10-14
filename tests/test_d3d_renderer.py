@@ -75,6 +75,46 @@ def _native_prim_draws(renderer):
     renderer.release_effect(effect)
 
 
+def _native_targets(renderer):
+    """Phase 3 render targets: clear, draw, read back, bake mips, cube faces, reset."""
+    from tededit.d3d import prims
+    effect = renderer.load_effect(_FF_EFFECT)
+    tri = np.zeros(3, dtype=prims.PRIM_VERTEX)
+    tri["position"] = ((-1, -1, .5), (-1, 3, .5), (3, -1, .5))
+    tri["colour"] = 0xFF0000FF
+    mesh = renderer.set_prim_mesh(tri, prims.FVF_PRIM, np.array((0, 1, 2), np.uint16))
+    target = renderer.create_target(16, 8)
+    assert renderer.render_target(target, [], 0xFF102030)
+    rgba = renderer.read_texture(target, 16, 8)
+    assert rgba.shape == (8, 16, 4) and tuple(rgba[3, 5]) == (0x10, 0x20, 0x30, 0xFF)
+    assert renderer.render_target(target, [(effect, mesh, 0, 1, -1, -1, -1, -1, 0, -1)], 0xFF000000)
+    np.testing.assert_array_equal(renderer.read_texture(target, 16, 8)[4, 8], (0, 0, 255, 255))
+    baked = renderer.bake_texture(target)
+    np.testing.assert_array_equal(renderer.read_texture(baked, 16, 8), renderer.read_texture(target, 16, 8))
+    np.testing.assert_array_equal(renderer.read_texture(baked, 1, 1, level=4)[0, 0], (0, 0, 255, 255))
+    with pytest.raises(module.RendererError):
+        renderer.read_texture(baked, 16, 8, level=1)  # level 1 is 8x4
+    cube = renderer.create_target(4, 4, cube=True)
+    for face in range(6):
+        assert renderer.render_target(cube, [], 0xFF000000 | face, face)
+    assert tuple(renderer.read_texture(cube, 4, 4, face=5)[0, 0]) == (0, 0, 5, 255)
+    with pytest.raises(module.RendererError):
+        renderer.render_target(cube, [], 0, 6)
+    with pytest.raises(module.RendererError):
+        renderer.create_target(4, 8, cube=True)
+    with pytest.raises(module.RendererError):
+        renderer.render_target(target, [(effect, mesh, 0, 1, -1, -1, -1, target, 0, -1)])
+    # Targets bind like textures and survive a reset (contents are re-rendered).
+    assert isinstance(renderer.resize(200, 150), bool)
+    assert renderer.render_target(target, [], 0xFF405060)
+    assert tuple(renderer.read_texture(target, 16, 8)[0, 0]) == (0x40, 0x50, 0x60, 0xFF)
+    np.testing.assert_array_equal(renderer.read_texture(baked, 1, 1, level=4)[0, 0], (0, 0, 255, 255))
+    for resource in (target, baked, cube):
+        renderer.release_texture(resource)
+    renderer.release_mesh(mesh)
+    renderer.release_effect(effect)
+
+
 def test_native_renderer_on_hidden_child_hwnd():
     if not module.DLL_PATH.is_file():
         pytest.skip("Build native/tedrender/build.cmd to enable the native smoke test")
@@ -105,6 +145,7 @@ def test_native_renderer_on_hidden_child_hwnd():
             assert renderer.capture(96, 72, [], (0.3, 0.2, 0.1)).shape == (72, 96, 4)
             assert isinstance(renderer.render(0.1, 0.2, 0.3, []), bool)
             _native_prim_draws(renderer)
+            _native_targets(renderer)
     finally:
         widget.close()
         parent.close()

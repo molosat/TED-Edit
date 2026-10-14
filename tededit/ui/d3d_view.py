@@ -13,6 +13,7 @@ from ..d3d.effects import EffectLibrary
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
 from ..d3d.renderer import Renderer, RendererError
+from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..terrain import build_mesh
 
 
@@ -210,12 +211,14 @@ class D3DTerrainView(D3DView):
         return tuple(map(int, np.unique(self._model.layers)))
 
     def raw_texture_names(self, model, document):
-        return {**terrain_texture_names(model, document), **prim_texture_names(model)}
+        return {**terrain_texture_names(model, document), **prim_texture_names(model),
+                **water_texture_names(document)}
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._model = self._document = self._map_camera = None
-        self._effects = self._scene = self._prims = None
+        self._effects = self._scene = self._prims = self._water = None
+        self._show_water = True
         self._raw_textures = {}
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
         self._clock = monotonic()
@@ -244,6 +247,8 @@ class D3DTerrainView(D3DView):
             self._scene.set_document(document)
         if self._prims is not None:
             self._prims.set_document(document)
+        if self._water is not None:
+            self._water.set_document(document)
         if document is self._document:
             return
         self._document = document
@@ -270,6 +275,8 @@ class D3DTerrainView(D3DView):
             self._scene.set_model(model)
         if self._prims is not None:
             self._prims.set_model(model)
+        if self._water is not None:
+            self._water.set_model(model)
         if first and self._map_camera is None:
             self.reset_camera()
 
@@ -287,10 +294,13 @@ class D3DTerrainView(D3DView):
             self._set_scene_textures()
 
     def _set_scene_textures(self):
-        terrain = {k: v for k, v in self._raw_textures.items() if not is_prim_texture_key(k)}
+        terrain = {k: v for k, v in self._raw_textures.items()
+                   if not is_prim_texture_key(k) and not is_water_texture_key(k)}
         self._scene.set_texture_bytes(terrain)
         if self._prims is not None:
             self._prims.set_texture_bytes(self._raw_textures)
+        if self._water is not None:
+            self._water.set_texture_bytes(self._raw_textures)
 
     def set_textures(self, slot_images):
         # The native path consumes original DDS/TGA bytes.
@@ -313,6 +323,12 @@ class D3DTerrainView(D3DView):
         if self._prims is not None:
             self._prims.set_tracks(*self._tracks)
 
+    def set_show_water(self, show):
+        """The Layers dock's Water toggle (the editor's View Water)."""
+        self._show_water = bool(show)
+        if self._water is not None:
+            self._water.set_visible(self._show_water)
+
     def set_overlay(self, rgba, opacity=0.5):
         # P8 will render editor passability and brush overlays.
         pass
@@ -334,7 +350,10 @@ class D3DTerrainView(D3DView):
             return
         self._scene = TerrainScene(renderer, self._effects)
         self._prims = PrimScene(renderer, self._effects)
-        for scene in (self._scene, self._prims):
+        self._water = WaterScene(renderer, self._effects)
+        self._water.set_terrain(self._scene)
+        self._water.set_visible(self._show_water)
+        for scene in (self._scene, self._prims, self._water):
             scene.set_document(self._document)
             if self._model is not None:
                 scene.set_model(self._model)
@@ -358,25 +377,50 @@ class D3DTerrainView(D3DView):
                 except Exception as exc:
                     # Terrain keeps rendering; the prims keep their last good draws.
                     prim_failures = [f"Decals and tracks not drawn: {exc}"]
+            water_failures = self._sync_water()
             self.draw_list = self._scene_draws()
             delivered = getattr(self, "_textures_delivered", False)
-            failures = tuple(self._scene.failures + prim_failures) if delivered else ()
+            failures = tuple(self._scene.failures + prim_failures + water_failures) if delivered else ()
             if failures != getattr(self, "_reported_failures", ()):
                 self._reported_failures = failures
                 if failures:
                     self.message.emit("; ".join(failures))
 
+    def _sync_water(self):
+        """Render the water's targets and bind its constants; failures never stop the terrain."""
+        if self._water is None:
+            return []
+        try:
+            self._water.set_lighting(self._scene.lighting)
+            self._water.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
+            if self._water.suspended and self._water_error is not None:
+                return [f"Water not drawn: {self._water_error}"]
+            self._water_error = None
+            return list(self._water.failures)
+        except RendererError as exc:
+            if exc.status == -4:
+                raise  # a pending reset: render() resets and retries
+            self._water_error = exc
+        except Exception as exc:
+            self._water_error = exc
+        self._water.suspend()
+        return [f"Water not drawn: {self._water_error}"]
+
     def _scene_draws(self):
-        # Terrain first, then the prims in the editor's order (pass41).
-        return self._scene.draws + (self._prims.draws if self._prims is not None else [])
+        # Terrain, the prims in the editor's order (pass41), then water (pass42).
+        return (self._scene.draws + (self._prims.draws if self._prims is not None else [])
+                + (self._water.draws if self._water is not None else []))
 
     def _reload_effect(self, name):
         prim_names = self._prims.effect_names if self._prims is not None else ()
-        if self._scene is None or (name != TERRAIN_EFFECT and name not in prim_names):
+        water_names = self._water.effect_names if self._water is not None else ()
+        if self._scene is None or (name != TERRAIN_EFFECT and name not in prim_names + water_names):
             return
         try:
             if name == TERRAIN_EFFECT:
                 self._scene.reload_effect(name)
+            elif name in water_names:
+                self._water.reload_effect(name)
             else:
                 self._prims.reload_effect(name)
             self.draw_list = self._scene_draws()
@@ -387,5 +431,5 @@ class D3DTerrainView(D3DView):
 
     def cleanup(self):
         super().cleanup()
-        self._scene = self._prims = None
+        self._scene = self._prims = self._water = None
         self.draw_list = []

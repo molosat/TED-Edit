@@ -11,6 +11,12 @@ from .terrain_passes import chunk_geometry, editor_normals, terrain_passes
 
 TERRAIN_EFFECT = "TerrainRenderBump.fx"
 TERRAIN_PRESET = 0
+# Every cell of a 32x32 chunk, row-major, (a, a+1, b+1), (a, b+1, b): the
+# 1922-triangle list of the editor's TerrainRenderBaked draws (pass42).
+_r, _c = np.divmod(np.arange(31 * 31), 31)
+_a = _r * 32 + _c
+WHOLE_CHUNK = np.stack((_a, _a + 1, _a + 33, _a, _a + 33, _a + 32), axis=-1).ravel().astype(np.uint32)
+del _r, _c, _a
 
 
 def terrain_texture_names(model, document=None):
@@ -62,6 +68,11 @@ class TerrainScene:
         self._missing = set()
         self._meshes, self._textures, self._blocks, self._draws = [], [], [], []
         self._pass_inputs = []
+        # (cx, cy) -> (mesh, first index of the whole-chunk triangle list),
+        # which the water bake and reflections draw (pass42 section 6).
+        self.chunk_meshes = {}
+        # Bumped whenever meshes, textures, blocks or the effect change.
+        self.generation = 0
         self.lighting = terrain_lighting(None)
         self.failures = []
 
@@ -117,6 +128,10 @@ class TerrainScene:
         if self._camera_args is not None:
             self._bind_camera(effect, *self._camera_args)
 
+    @property
+    def pass_inputs(self):
+        return list(self._pass_inputs)
+
     def _make_blocks(self, effect, inputs):
         blocks, draws = [], []
         try:
@@ -168,6 +183,7 @@ class TerrainScene:
         for block in self._blocks:
             self.renderer.delete_param_block(block)
         self.effect, self._blocks, self._draws = candidate, blocks, draws
+        self.generation += 1
         if old is not None:
             self.renderer.release_effect(old)
             self._missing = {entry for entry in self._missing if entry[0] != old}
@@ -204,11 +220,13 @@ class TerrainScene:
             chunks = {}
             for p in passes:
                 chunks.setdefault((p.cx, p.cy), []).append(p)
+            chunk_meshes = {}
             for (cx, cy), chunk_passes in chunks.items():
                 positions, n = chunk_geometry(model.heights, normals, cx, cy)
-                indices = np.concatenate([p.indices for p in chunk_passes])
+                indices = np.concatenate([p.indices for p in chunk_passes] + [WHOLE_CHUNK])
                 mesh = self.renderer.set_mesh(positions, n, np.full(1024, 0xFFFFFFFF, dtype=np.uint32), indices)
                 meshes.append(mesh)
+                chunk_meshes[cx, cy] = (mesh, indices.size - WHOLE_CHUNK.size)
                 start = 0
                 for p in chunk_passes:
                     blend = self.renderer.create_alpha_texture(p.alpha)
@@ -226,6 +244,8 @@ class TerrainScene:
         self._release_resources(self._blocks, self._meshes, self._textures)
         self._meshes, self._textures, self._blocks = meshes, textures, blocks
         self._pass_inputs, self._draws, self.lighting, self.failures = inputs, draws, lighting, failures
+        self.chunk_meshes = chunk_meshes
+        self.generation += 1
         self._dirty = False
 
     def sync(self, camera, width, height):
@@ -234,6 +254,8 @@ class TerrainScene:
             if self._dirty:
                 self._release_resources(self._blocks, self._meshes, self._textures)
                 self._blocks, self._meshes, self._textures, self._pass_inputs, self._draws = [], [], [], [], []
+                self.chunk_meshes = {}
+                self.generation += 1
                 self._dirty = False
             return
         if self._dirty:

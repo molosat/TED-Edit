@@ -15,12 +15,14 @@ from .prims import (DECAL_ATLAS, DRAWN_MODES, FVF_LINE, FVF_PRIM, MARKER_MODE, U
 from .renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
 from .scene import solid_texture
 from .terrain_lighting import _read, terrain_lighting
+from .water import MODE_NONE, water_mode
 
 # Preset ids after the terrain's preset 0. PRESET_UNLIT_AFTER keeps the
 # technique's Lighting = false for UNLIT_DECAL_MODES (pass41 D5).
 PRESET_TRIANGLES, PRESET_TRIANGLES_AFTER, PRESET_LINES, PRESET_LINES_AFTER = 1, 2, 3, 4
 PRESET_UNLIT_AFTER = 5
-PRESET_FIRST_TRACK = 7
+# Water uses 6, 8 and 9 (water_scene); tracks follow from 16.
+PRESET_FIRST_TRACK = 16
 # OBSERVED on every prim draw of object_render_trace (pass41 section 4).
 DISTANCE_FADE_VALS = (-0.001, 11.)
 _SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER, _LINEAR = 5, 6, 7, 2
@@ -56,12 +58,12 @@ def is_prim_texture_key(key):
 def water_level(document):
     """Water plane height, or None when the map has no water.
 
-    THEORY (pass41): the culling test reads terrain +0x200 (level) and +0x204
-    (water on); they are taken to be water_table_height and a nonzero
-    water_render_mode.
+    DECOMPILED (pass42 section 1, answering Q13's water half): the culling
+    test reads terrain +0x200 and +0x204, which the loader fills from minis
+    0x15 water_table_height and 0x16 water_render_mode; mode None (0) is no
+    water. The kernel surfaces the mode by name, so "None" must not count.
     """
-    mode = _read(document, "terrain.water_render_mode", None, 0)
-    if not mode:
+    if water_mode(document) == MODE_NONE:
         return None
     return float(_read(document, "terrain.water_table_height", None, 0.))
 

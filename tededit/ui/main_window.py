@@ -1624,6 +1624,8 @@ class MainWindow(QMainWindow):
             self.terrain_view.set_show_objects(self.layers_dock.state("objects")[0])
             if hasattr(self.terrain_view, "set_show_light"):
                 self.terrain_view.set_show_light(self.layers_dock.state("light")[0])
+            if hasattr(self.terrain_view, "set_show_water"):
+                self.terrain_view.set_show_water(self.layers_dock.state("water")[0])
         except Exception as exc:
             self._terrain_failed(str(exc))
             return

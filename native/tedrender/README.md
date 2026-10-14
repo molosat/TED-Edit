@@ -5,6 +5,9 @@ its 3D tab. Phase 1 draws land terrain with `TerrainRenderBump`, technique
 `bump`, using the editor recipe in the design notes.
 Phase 2 draws decals and tracks after it through the game's Prim effects,
 using the design notes.
+Phase 3 draws water, lava and ice through `TerrainWater/Lava/Ice`, with
+reflection, refraction and sky-cube render targets, using
+the design notes.
 OpenGL remains the default and provides an approximate fallback.
 Choose **Settings > 3D renderer > Direct3D 9 (game shaders, experimental)**
 to use it. If the DLL or its runtime cannot load, or Qt is not using the
@@ -77,7 +80,8 @@ optional. The default camera is the saved map camera. An explicit pose has
 pitch/yaw in degrees, then target x/y/z and distance in world units. Width and
 height default to 1280 and 720. The tool creates a hidden native QWidget for the
 device HWND, shares `TerrainScene` and `PrimScene` with the 3D tab, and writes PNG
-through QImage. `--no-prims` leaves out decals and tracks.
+through QImage. `--no-prims` leaves out decals and tracks; `--no-water`
+leaves out water, lava and ice (drawn with the scroll clock at 0).
 It never shows the window or presents a frame. Missing DLLs and invalid scene
 inputs produce a clear stderr diagnostic and a nonzero exit code.
 
@@ -89,7 +93,7 @@ all of that chunk's layer passes. Chunks are row-major, passes ascend by slot,
 and cells use the editor's diagonal and triangle order. Each pass binds its own
 32 x 32 binary blend map, textures, texgen and materials through an effect
 parameter block. Vertex colours are white; the retail terrain shader ignores
-baked light bytes. No water, sky, objects or shadows are drawn.
+baked light bytes. Sky, objects and shadows are not drawn yet.
 
 Lighting uses the current environment marker through the kernel, including
 sun diffuse/specular, fill SH matrices, fog and cloud planes. Original colour,
@@ -126,6 +130,24 @@ D3DTS_TEXTURE0 scroll. Modes 8, 9, 10 and 13 are skipped and reported. Effect
 hot reload covers the Prim effects. Map decals are drawn although the editor
 draws only decals placed in its session (pass41 D1, a flaw not copied).
 
+## Water, lava and ice (Phase 3)
+
+`WaterScene` (`tededit/d3d/water_scene.py`) follows the prims. Its inputs come
+from `tededit/d3d/water.py`, a float32 port with no Qt or DLL: the terrain
+fields and scroll banks, the per-mode constants and texture roles, the chunk
+meshes (FVF 0xD2, cells with a corner below the level, the editor's
+shore-fade vertex alpha) and the mirrored and oblique-clipped pass cameras.
+Each frame, for the modes that need them, it clears the 128² sky cube's six
+faces to `water_sky_color`, then renders the 512² reflection (Water, Ice) and
+refraction (Water) targets from the terrain chunks' baked textures through
+`TerrainRenderBaked` t0, then draws the wet chunks through the mode's effect,
+technique t0. The 256² baked chunk textures are rendered once per terrain
+rebuild with the editor's top-down orthographic camera, ambient 0.5 and a
+white cloud texture. Missing water textures use white and are reported;
+other failures suspend the water and report "Water not drawn" while the
+terrain keeps drawing. The Layers dock Water toggle is the editor's View
+Water. Sky domes (P4) and objects (P5) are not in the cube or the passes yet.
+
 ## C ABI and ownership
 
 Every export is `extern "C" __declspec(dllexport) int __cdecl`. There is one
@@ -154,6 +176,10 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_set_texture(effect, key, texture_id)` | Binds an owned texture |
 | `tr_render(r, g, b, draw_list, draw_count)` | draw_count records of ten int32 fields (below); clears colour/depth/stencil and runs every technique pass |
 | `tr_capture(width, height, draws, draw_count, r, g, b, out_rgba)` | Same draw records; writes width*height*4 top-down RGBA bytes to the caller buffer; no Present |
+| `tr_create_target(w, h, cube)` | A8R8G8B8 render target (cube: w x w, six faces) with its own D24S8 depth; usable as a texture ID; recreated empty after reset |
+| `tr_render_target(target, face, argb, draws, count)` | Clears the target or cube face to argb, depth 1, stencil 0 and draws the records into it; restores the back buffer, depth and viewport; rejects a draw that samples its own target |
+| `tr_bake_texture(target)` | Copies a 2D target into a new texture with a full mip chain from `D3DXFilterTexture(D3DX_DEFAULT)`; the SYSTEMMEM copy rebuilds it after reset |
+| `tr_read_texture(id, face, level, w, h, out_rgba)` | Reads a target face or a baked level as top-down RGBA; w and h must equal the level's size |
 | `tr_release_effect(id)`, `tr_release_mesh(id)`, `tr_release_texture(id)` | Release replaced resources; IDs are reusable and must be removed from draw lists before release |
 | `tr_last_error(buf, len)` | Copies the last diagnostic into a NUL-terminated caller buffer |
 
@@ -204,14 +230,15 @@ The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us
 
 ```bat
 set QT_QPA_PLATFORM=offscreen
-py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py
+py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py
 ```
 
 The camera and missing-DLL checks work headlessly. The native smoke test skips
 without the DLL or under offscreen/minimal Qt platforms; with the DLL, it creates
 a hidden native child widget, captures at independent sizes, clears/presents,
 resizes, captures again after reset, draws an FVF triangle and a line list
-through a fixed-function effect, and destroys the device.
+through a fixed-function effect, renders into a 2D and a cube target, bakes
+and reads back a mip level, and destroys the device.
 It does not verify the retail effect's pixels.
 
 MSVC compilation, SDK header compatibility, hardware presentation, retail FXO

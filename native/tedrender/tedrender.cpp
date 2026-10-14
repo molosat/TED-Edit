@@ -67,13 +67,25 @@ struct Mesh {
     Com<IDirect3DVertexBuffer9> vb;
     Com<IDirect3DIndexBuffer9> ib;
 };
+// FILE textures hold original DDS/TGA bytes and ALPHA ones a coverage raster.
+// TARGET and CUBE are A8R8G8B8 render targets with their own D24S8 depth;
+// their contents are lost on reset and are re-rendered by the caller. BAKED
+// keeps a SYSTEMMEM mip chain (a 9Ex stand-in for MANAGED) and re-uploads it.
+enum { TEXTURE_FILE = 0, TEXTURE_ALPHA = 1, TEXTURE_TARGET = 2, TEXTURE_CUBE = 3, TEXTURE_BAKED = 4 };
 struct Texture {
     std::vector<char> bytes;
     std::vector<unsigned char> alpha;
-    int width = 0, height = 0;
+    int width = 0, height = 0, kind = TEXTURE_FILE;
     bool managed = false;
     Com<IDirect3DTexture9> texture;
+    Com<IDirect3DCubeTexture9> cube;
+    Com<IDirect3DSurface9> depth;
+    Com<IDirect3DTexture9> system;
 };
+IDirect3DBaseTexture9* base(const Texture& t) {
+    if (t.cube.p) return t.cube.p;
+    return t.texture.p;
+}
 // Ten int32 fields, exactly matching Python Draw (40 bytes).
 // topology 0 draws indexed triangles; 1 draws a non-indexed line list, where
 // start_index is the first vertex and primitive_count counts lines.
@@ -138,7 +150,7 @@ bool reset_pending = false, effects_lost = false;
 
 bool occupied(const Effect& e) { return e.effect.p != nullptr; }
 bool occupied(const Mesh& m) { return m.vertex_count > 0; }
-bool occupied(const Texture& t) { return !t.bytes.empty() || !t.alpha.empty(); }
+bool occupied(const Texture& t) { return !t.bytes.empty() || !t.alpha.empty() || t.kind >= TEXTURE_TARGET; }
 template<class T> bool valid_id(int id, const std::vector<T>& values) {
     return id >= 0 && static_cast<size_t>(id) < values.size() && occupied(values[id]);
 }
@@ -229,7 +241,22 @@ HRESULT apply_fixed_function() {
     return hr;
 }
 HRESULT upload(Texture& texture) {
-    texture.texture.reset();
+    texture.texture.reset(); texture.cube.reset(); texture.depth.reset();
+    const UINT w = static_cast<UINT>(texture.width), h = static_cast<UINT>(texture.height);
+    if (texture.kind == TEXTURE_TARGET || texture.kind == TEXTURE_CUBE) {
+        HRESULT hr = texture.kind == TEXTURE_CUBE
+            ? device->CreateCubeTexture(w, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture.cube.p, nullptr)
+            : device->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture.texture.p, nullptr);
+        if (SUCCEEDED(hr)) hr = device->CreateDepthStencilSurface(w, h, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE,
+                                                                 &texture.depth.p, nullptr);
+        return hr;
+    }
+    if (texture.kind == TEXTURE_BAKED) {
+        HRESULT hr = device->CreateTexture(w, h, texture.system->GetLevelCount(), 0, D3DFMT_A8R8G8B8,
+                                           D3DPOOL_DEFAULT, &texture.texture.p, nullptr);
+        if (SUCCEEDED(hr)) hr = device->UpdateTexture(texture.system.p, texture.texture.p);
+        return hr;
+    }
     if (!texture.alpha.empty()) {
         HRESULT hr = E_FAIL;
         D3DFORMAT format = D3DFMT_A4R4G4B4;
@@ -280,7 +307,7 @@ int rebind_textures() {
     // effect/texture is unbound during replacement.
     for (const auto& binding : texture_bindings)
         if (result(effects[binding.effect].effect->SetTexture(binding.parameter,
-                   textures[binding.texture].texture.p), "Rebind texture")) return ERROR_NATIVE;
+                   base(textures[binding.texture])), "Rebind texture")) return ERROR_NATIVE;
     return 0;
 }
 void destroy() {
@@ -323,14 +350,14 @@ int reset_device() {
     // Cached render targets/depth are DEFAULT pool and cannot survive ResetEx.
     release_capture();
     for (auto& m : meshes) { m.vb.reset(); m.ib.reset(); }
-    for (auto& t : textures) if (!t.managed) t.texture.reset();
+    for (auto& t : textures) if (!t.managed) { t.texture.reset(); t.cube.reset(); t.depth.reset(); }
     auto pp = presentation();
     HRESULT hr = device->ResetEx(&pp, nullptr);
     if (hr == D3DERR_DEVICELOST || hr == S_PRESENT_OCCLUDED) return FRAME_SKIPPED;
     if (result(hr, "ResetEx")) return ERROR_NATIVE;
     if (result(make_declaration(), "CreateVertexDeclaration")) return ERROR_NATIVE;
     for (auto& m : meshes) if (occupied(m) && result(upload(m), "Recreate mesh")) return ERROR_NATIVE;
-    for (auto& t : textures) if (occupied(t) && !t.texture.p && result(upload(t), "Recreate texture")) return ERROR_NATIVE;
+    for (auto& t : textures) if (occupied(t) && !base(t) && result(upload(t), "Recreate texture")) return ERROR_NATIVE;
     for (auto& e : effects) {
         if (occupied(e) && result(e.effect->OnResetDevice(), "Effect OnResetDevice")) {
             // A preceding effect may already have recreated state blocks.
@@ -348,7 +375,7 @@ int reset_device() {
         HRESULT block_hr = S_OK;
         for (const auto& value : b.values) {
             if (FAILED(block_hr)) break;
-            block_hr = value.texture >= 0 ? e->SetTexture(value.parameter, textures[value.texture].texture.p)
+            block_hr = value.texture >= 0 ? e->SetTexture(value.parameter, base(textures[value.texture]))
                 : e->SetValue(value.parameter, value.data.data(), static_cast<UINT>(value.data.size()));
         }
         b.handle = e->EndParameterBlock();
@@ -671,7 +698,7 @@ TR_API tr_set_texture(int id, const char* key, int texture_id) try {
     ID3DXEffect* e = nullptr; D3DXHANDLE h = nullptr;
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!valid_id(texture_id, textures)) return fail("Invalid texture id", INVALID_ARGUMENT);
-    if (result(e->SetTexture(h, textures[texture_id].texture.p), "SetTexture")) return ERROR_NATIVE;
+    if (result(e->SetTexture(h, base(textures[texture_id])), "SetTexture")) return ERROR_NATIVE;
     record_value(id, e, h, nullptr, 0, texture_id);
     if (recording_effect == id) return 0;
     texture_bindings.erase(std::remove_if(texture_bindings.begin(), texture_bindings.end(),
@@ -767,10 +794,14 @@ int validate_draws(const Draw* draws, int draw_count) {
     return 0;
 }
 
-int draw_frame(float r, float g, float b, const Draw* draws, int draw_count) {
+DWORD clear_colour(float r, float g, float b) {
     const auto byte = [](float value) { return static_cast<DWORD>(std::clamp(value, 0.0f, 1.0f) * 255.0f); };
+    return D3DCOLOR_XRGB(byte(r), byte(g), byte(b));
+}
+
+int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
     int status = frame_result(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
-                           D3DCOLOR_XRGB(byte(r), byte(g), byte(b)), 1.0f, 0), "Clear");
+                           colour, 1.0f, 0), "Clear");
     if (status) return status;
     status = frame_result(device->BeginScene(), "BeginScene");
     if (status) return status;
@@ -786,7 +817,7 @@ int draw_frame(float r, float g, float b, const Draw* draws, int draw_count) {
         if (SUCCEEDED(hr)) hr = apply_fixed_function();
         if (FAILED(hr)) break;
         if (d.block >= 0) hr = e.effect->ApplyParameterBlock(param_blocks[d.block].handle);
-        if (SUCCEEDED(hr) && d.texture >= 0) hr = device->SetTexture(0, textures[d.texture].texture.p);
+        if (SUCCEEDED(hr) && d.texture >= 0) hr = device->SetTexture(0, base(textures[d.texture]));
         if (SUCCEEDED(hr) && d.texture_transform >= 0)
             hr = device->SetTransform(D3DTS_TEXTURE0, &texture_transforms[d.texture_transform]);
         if (FAILED(hr)) break;
@@ -881,7 +912,7 @@ TR_API tr_render(float r, float g, float b, const Draw* draws, int draw_count) t
     if (reset_pending) { status = reset_device(); if (status) return status; }
     status = frame_result(device->CheckDeviceState(window), "CheckDeviceState");
     if (status) return status;
-    status = draw_frame(r, g, b, draws, draw_count);
+    status = draw_frame(clear_colour(r, g, b), draws, draw_count);
     if (status) return status;
     return frame_result(device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0), "PresentEx");
 } TR_CATCH
@@ -904,7 +935,7 @@ TR_API tr_capture(int w, int h, const Draw* draws, int draw_count,
     D3DVIEWPORT9 viewport = {0, 0, static_cast<DWORD>(w), static_cast<DWORD>(h), 0.0f, 1.0f};
     if (SUCCEEDED(hr)) hr = device->SetViewport(&viewport);
     status = frame_result(hr, "Set capture render target/depth/viewport");
-    if (!status) status = draw_frame(r, g, b, draws, draw_count);
+    if (!status) status = draw_frame(clear_colour(r, g, b), draws, draw_count);
     if (!status) status = frame_result(device->GetRenderTargetData(capture_target.p, capture_readback.p),
                                      "GetRenderTargetData");
     if (!status) {
@@ -927,6 +958,121 @@ TR_API tr_capture(int w, int h, const Draw* draws, int draw_count,
     hr = previous.restore();
     if (!status) status = frame_result(hr, "Restore render target/depth/viewport");
     return status;  // No CheckDeviceState/Present: hidden device windows can capture.
+} TR_CATCH
+
+namespace {
+bool is_target(int id) {
+    return valid_id(id, textures) && (textures[id].kind == TEXTURE_TARGET || textures[id].kind == TEXTURE_CUBE);
+}
+HRESULT target_surface(const Texture& t, int face, IDirect3DSurface9** surface) {
+    return t.kind == TEXTURE_CUBE ? t.cube->GetCubeMapSurface(static_cast<D3DCUBEMAP_FACES>(face), 0, surface)
+                                  : t.texture->GetSurfaceLevel(0, surface);
+}
+int check_face(int id, int face) {
+    const int faces = textures[id].kind == TEXTURE_CUBE ? 6 : 1;
+    return face >= 0 && face < faces ? 0 : fail("Invalid render target face", INVALID_ARGUMENT);
+}
+} // namespace
+
+// A width x height (cube: width x width, six faces) A8R8G8B8 render target
+// with its own D24S8 depth buffer, usable wherever a texture id is.
+TR_API tr_create_target(int w, int h, int cube) try {
+    if (ready()) return NOT_READY;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || (cube && w != h))
+        return fail("Invalid render target size", INVALID_ARGUMENT);
+    Texture t; t.width = w; t.height = h; t.kind = cube ? TEXTURE_CUBE : TEXTURE_TARGET;
+    if (result(upload(t), "Create render target (A8R8G8B8/D24S8)")) return ERROR_NATIVE;
+    return store_resource(std::move(t), textures);
+} TR_CATCH
+
+// Clear one target (or cube face) to argb, depth 1 and stencil 0, then draw
+// the list into it with the same per-draw rules as tr_render. The back buffer,
+// depth surface and viewport are restored afterwards; nothing is presented.
+TR_API tr_render_target(int target, int face, unsigned int argb, const Draw* draws, int draw_count) try {
+    if (!device.p) return fail("No renderer", NOT_READY);
+    if (!is_target(target)) return fail("Invalid render target id", INVALID_ARGUMENT);
+    int status = check_face(target, face);
+    if (!status) status = validate_draws(draws, draw_count);
+    if (status) return status;
+    for (int i = 0; i < draw_count; ++i)
+        if (draws[i].texture == target) return fail("A draw samples its own render target", INVALID_ARGUMENT);
+    if (reset_pending) { status = reset_device(); if (status) return status; }
+    const Texture& t = textures[target];
+    Com<IDirect3DSurface9> surface;
+    if (result(target_surface(t, face, &surface.p), "Get render target surface")) return ERROR_NATIVE;
+    CaptureState previous;
+    if (result(previous.save(), "Save render target/depth/viewport")) return ERROR_NATIVE;
+    HRESULT hr = device->SetDepthStencilSurface(nullptr);
+    if (SUCCEEDED(hr)) hr = device->SetRenderTarget(0, surface.p);
+    if (SUCCEEDED(hr)) hr = device->SetDepthStencilSurface(t.depth.p);
+    D3DVIEWPORT9 viewport = {0, 0, static_cast<DWORD>(t.width), static_cast<DWORD>(t.height), 0.0f, 1.0f};
+    if (SUCCEEDED(hr)) hr = device->SetViewport(&viewport);
+    status = frame_result(hr, "Set target render target/depth/viewport");
+    if (!status) status = draw_frame(static_cast<DWORD>(argb), draws, draw_count);
+    hr = previous.restore();
+    if (!status) status = frame_result(hr, "Restore render target/depth/viewport");
+    return status;
+} TR_CATCH
+
+// Copy a 2D target into a new texture with a full mip chain built by
+// D3DXFilterTexture(D3DX_DEFAULT) from level 0, as the editor bakes chunks.
+TR_API tr_bake_texture(int target) try {
+    if (ready()) return NOT_READY;
+    if (!is_target(target) || textures[target].kind != TEXTURE_TARGET)
+        return fail("Bake needs a 2D render target id", INVALID_ARGUMENT);
+    const Texture& source = textures[target];
+    Texture t; t.width = source.width; t.height = source.height; t.kind = TEXTURE_BAKED;
+    Com<IDirect3DSurface9> from, to;
+    HRESULT hr = device->CreateTexture(static_cast<UINT>(t.width), static_cast<UINT>(t.height), 0, 0,
+                                       D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &t.system.p, nullptr);
+    if (SUCCEEDED(hr)) hr = source.texture->GetSurfaceLevel(0, &from.p);
+    if (SUCCEEDED(hr)) hr = t.system->GetSurfaceLevel(0, &to.p);
+    if (SUCCEEDED(hr)) hr = device->GetRenderTargetData(from.p, to.p);
+    if (result(hr, "Read back bake target")) return ERROR_NATIVE;
+    if (result(D3DXFilterTexture(t.system.p, nullptr, 0, D3DX_DEFAULT), "D3DXFilterTexture")) return ERROR_NATIVE;
+    if (result(upload(t), "Upload baked texture")) return ERROR_NATIVE;
+    return store_resource(std::move(t), textures);
+} TR_CATCH
+
+// Read a target face (level 0) or a baked texture level as top-down RGBA.
+TR_API tr_read_texture(int id, int face, int level, int w, int h, unsigned char* out_rgba) try {
+    if (ready()) return NOT_READY;
+    if (!valid_id(id, textures) || !out_rgba) return fail("Invalid texture id or buffer", INVALID_ARGUMENT);
+    const Texture& t = textures[id];
+    Com<IDirect3DSurface9> readback, source;
+    int status = 0;
+    if (t.kind == TEXTURE_BAKED) {
+        if (level < 0 || static_cast<DWORD>(level) >= t.system->GetLevelCount() || face)
+            return fail("Invalid baked texture level", INVALID_ARGUMENT);
+        if (result(t.system->GetSurfaceLevel(static_cast<UINT>(level), &readback.p), "Get baked level"))
+            return ERROR_NATIVE;
+    } else if (is_target(id)) {
+        status = check_face(id, face);
+        if (status) return status;
+        if (level) return fail("Targets have one level", INVALID_ARGUMENT);
+        HRESULT hr = target_surface(t, face, &source.p);
+        if (SUCCEEDED(hr)) hr = device->CreateOffscreenPlainSurface(static_cast<UINT>(t.width),
+            static_cast<UINT>(t.height), D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &readback.p, nullptr);
+        if (SUCCEEDED(hr)) hr = device->GetRenderTargetData(source.p, readback.p);
+        if (result(hr, "Read back render target")) return ERROR_NATIVE;
+    } else {
+        return fail("Only targets and baked textures can be read", INVALID_ARGUMENT);
+    }
+    D3DSURFACE_DESC desc = {};
+    if (result(readback->GetDesc(&desc), "Get readback size")) return ERROR_NATIVE;
+    if (desc.Width != static_cast<UINT>(w) || desc.Height != static_cast<UINT>(h))
+        return fail("Readback buffer size does not match the texture level", INVALID_ARGUMENT);
+    D3DLOCKED_RECT locked = {};
+    if (result(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY), "Lock readback")) return ERROR_NATIVE;
+    for (UINT y = 0; y < desc.Height; ++y) {
+        const auto* src = static_cast<const unsigned char*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
+        auto* dst = out_rgba + static_cast<size_t>(y) * desc.Width * 4;
+        for (UINT x = 0; x < desc.Width; ++x) {
+            dst[4*x] = src[4*x+2]; dst[4*x+1] = src[4*x+1];
+            dst[4*x+2] = src[4*x]; dst[4*x+3] = src[4*x+3];
+        }
+    }
+    return result(readback->UnlockRect(), "Unlock readback");
 } TR_CATCH
 
 TR_API tr_last_error(char* buf, int len) try {

@@ -187,3 +187,40 @@ def test_prim_failure_keeps_terrain_drawing(app):
     assert "Decals and tracks not drawn" in messages[-1]
     view._scene = view._prims = None
     view.close()
+
+
+def test_native_view_routes_water_textures_toggle_and_failures(app, monkeypatch):
+    from tededit.ui import d3d_view
+    from test_d3d_scene import prepared_scene
+    scene, camera = prepared_scene()
+    view = D3DTerrainView()
+    monkeypatch.setattr(d3d_view, "water_texture_names", lambda document: {("water", "bump_high"): "W_Bump.tga"})
+    assert view.raw_texture_names(synthetic_model(), object())[("water", "bump_high")] == "W_Bump.tga"
+    calls = []
+    class Water:
+        effect_names = ("TerrainWater.fx",)
+        failures = []
+        draws = [("water",)]
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, args))
+    view._scene, view._water = scene, Water()
+    view.set_texture_bytes({1: b"raw texture", ("water", "bump_high"): b"bump"})
+    assert scene._texture_bytes == {1: b"raw texture"}
+    assert ("set_texture_bytes", ({1: b"raw texture", ("water", "bump_high"): b"bump"},)) in calls
+    view.set_show_water(False)
+    assert ("set_visible", (False,)) in calls and view._show_water is False
+    assert view._scene_draws()[-1] == ("water",)
+    # A failing water sync keeps the terrain drawing and reports once.
+    class Broken(Water):
+        def sync(self, *args):
+            raise ValueError("TerrainWater.fx missing")
+    view._water = Broken()
+    view._textures_delivered = True
+    messages = []
+    view.message.connect(messages.append)
+    view._sync_scene(None)
+    assert ("suspend", ()) in calls
+    assert "Water not drawn: TerrainWater.fx missing" in messages[-1]
+    assert view.draw_list[:len(scene.draws)] == scene.draws
+    view._scene = view._water = None
+    view.close()
