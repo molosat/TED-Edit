@@ -64,13 +64,15 @@ EDITOR_DISTANCE_RANGE = (0., 60000.)
 # OBSERVED (live projection matrix, 2026-10-13): x scale cot(27.5 deg), y scale
 # x * 4/3, near 1, far 60000, whatever the pane's shape. The 4:3 image is
 # stretched to the pane, so FOV is horizontal and the aspect is fixed.
+# TED-Edit keeps the horizontal FOV but uses the pane's aspect, so nothing is
+# distorted; pass aspect=EDITOR_ASPECT only to reproduce editor captures.
 EDITOR_ASPECT = 4 / 3
 
 
-def editor_projection(fov_deg=55., near=1., far=60000.) -> np.ndarray:
-    """The editor's fixed-aspect projection: horizontal FOV, 4:3, D3D depth 0..1."""
-    vertical = 2 * math.atan(math.tan(math.radians(fov_deg) / 2) / EDITOR_ASPECT)
-    return perspective_fov_rh(vertical, EDITOR_ASPECT, near, far)
+def editor_projection(fov_deg=55., near=1., far=60000., aspect=EDITOR_ASPECT) -> np.ndarray:
+    """Horizontal-FOV projection at the given aspect, D3D depth 0..1."""
+    vertical = 2 * math.atan(math.tan(math.radians(fov_deg) / 2) / aspect)
+    return perspective_fov_rh(vertical, aspect, near, far)
 
 
 def editor_camera_eye(target, pitch_deg, yaw_deg, distance) -> np.ndarray:
@@ -89,9 +91,12 @@ def editor_camera_eye(target, pitch_deg, yaw_deg, distance) -> np.ndarray:
 
 @dataclass
 class EditorCamera:
-    """RH, Z-up, horizontal 55-degree FOV at a fixed 4:3 aspect; D3DX row-vector matrices.
+    """RH, Z-up, horizontal 55-degree FOV; D3DX row-vector matrices.
 
-    OBSERVED: projected map objects land on the editor's capture of the same pose.
+    The aspect follows the pane unless editor_aspect is set, which reproduces
+    Petroglyph's fixed 4:3 frame stretched to the pane (for capture diffs).
+    OBSERVED: with editor_aspect, projected map objects land on the editor's
+    capture of the same pose.
 
     Saved pitch/yaw are decoded through fields.read_field, in degrees.
     Point transforms are [x,y,z,1] @ world @ view @ projection; depth is 0..1.
@@ -104,6 +109,7 @@ class EditorCamera:
     fov_deg: float = 55.0
     near: float = 1.0
     far: float = 60000.0
+    editor_aspect: bool = False
 
     def __post_init__(self):
         self.target = _xyz(self.target, "target").copy()
@@ -118,9 +124,9 @@ class EditorCamera:
             raise ValueError("Camera dimensions must be finite and positive")
         # At a pole +Z is parallel to the sight line; use a stable alternate up.
         up = (0, 1, 0) if abs(math.cos(math.radians(self.pitch_deg))) < 1e-6 else (0, 0, 1)
-        # The pane size is validated only: the editor stretches a 4:3 frame to fit.
+        aspect = EDITOR_ASPECT if self.editor_aspect else width / height
         return (np.eye(4, dtype=np.float32), look_at_rh(self.eye, self.target, up),
-                editor_projection(self.fov_deg, self.near, self.far))
+                editor_projection(self.fov_deg, self.near, self.far, aspect))
 
 
 def map_camera(document) -> EditorCamera | None:

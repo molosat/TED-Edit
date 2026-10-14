@@ -24,8 +24,16 @@ def test_editor_camera_pose_and_clip_centre():
     assert editor_camera_eye((0, 0, 0), 90, 0, 1e6)[2] <= 60000
 
 
-def test_editor_camera_fixed_four_by_three_projection_and_clip_depth():
-    camera = EditorCamera((0, 0, 0), 30, 20, 460, fov_deg=55)
+def test_editor_camera_keeps_horizontal_fov_at_the_pane_aspect():
+    camera = EditorCamera((0, 0, 0), 30, 20, 460)
+    for width, height in ((1200, 600), (600, 900)):
+        projection = camera.matrices(width, height)[2]
+        assert projection[0, 0] == pytest.approx(1 / math.tan(math.radians(27.5)), abs=1e-6)
+        assert projection[1, 1] / projection[0, 0] == pytest.approx(width / height, rel=1e-6)
+
+
+def test_editor_camera_editor_aspect_reproduces_the_stretched_frame():
+    camera = EditorCamera((0, 0, 0), 30, 20, 460, fov_deg=55, editor_aspect=True)
     world, view, projection = camera.matrices(1200, 600)
     inverse_view = np.linalg.inv(view.astype(float))
     for distance, expected in ((camera.near, 0), (camera.far, 1)):

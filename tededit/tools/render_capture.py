@@ -44,6 +44,8 @@ def main(argv=None):
     parser.add_argument("--mod", type=Path)
     parser.add_argument("--camera", type=camera_argument, default="map")
     parser.add_argument("--fov", type=float, default=55.0)
+    parser.add_argument("--editor-stretch", action="store_true",
+                        help="Reproduce the editor's 4:3 frame stretched to the image, for diffs against its captures")
     args = parser.parse_args(argv)
     if not DLL_PATH.is_file():
         print(f"Render capture: missing {DLL_PATH}. Build native\\tedrender\\build.cmd "
@@ -65,7 +67,7 @@ def main(argv=None):
         camera = map_camera(document) if args.camera == "map" else args.camera
         if camera is None:
             raise ValueError("The map has no usable saved camera; pass --camera pitch,yaw,tx,ty,tz,distance")
-        camera = replace(camera, fov_deg=args.fov)
+        camera = replace(camera, fov_deg=args.fov, editor_aspect=args.editor_stretch)
         textures, failures = load_texture_bytes(data, model.layer_names[:1])
         if 0 not in textures:
             raise FileNotFoundError("Cannot load terrain layer 0 colour texture: " + "; ".join(failures))
