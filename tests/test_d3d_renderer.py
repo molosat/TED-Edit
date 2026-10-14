@@ -256,8 +256,10 @@ def test_draw_abi_ranges_blocks_and_legacy_pairs():
     assert (draws[0].post_preset, draws[0].texture, draws[0].topology) == (-1, -1, 0)
     assert (draws[1].post_preset, draws[1].texture, draws[1].topology, draws[1].texture_transform) == (2, 3, 1, 0)
     assert len(module.Renderer._draws([])) == 0
+    clear = module.Renderer._draws([module.CLEAR_DEPTH_DRAW])[0]
+    assert clear.topology == module.TOPOLOGY_CLEAR_DEPTH == 2
     for invalid in ([(0, 1, -1, 1, -1, -1)], [(0, 1, 0, 1, -2, 0)], [(0, 1, 0)], [(0., 1.)],
-                    [(0, 1, 0, 1, -1, -1, -1, -1, 2, -1)], [(0, 1, 0, 1, -1, -1, -2, -1, 0, -1)]):
+                    [(0, 1, 0, 1, -1, -1, -1, -1, 3, -1)], [(0, 1, 0, 1, -1, -1, -2, -1, 0, -1)]):
         with pytest.raises(ValueError):
             module.Renderer._draws(invalid)
 
@@ -331,3 +333,52 @@ def test_capture_command_missing_dll_is_clear(monkeypatch, capsys, tmp_path):
     error = capsys.readouterr().err
     assert "missing" in error and "build.cmd" in error and "June 2010" in error
     assert not (tmp_path / "out.png").exists()
+
+
+def test_object_wrappers_pass_declarations_and_block_rows():
+    import ctypes as ct
+    import threading
+    from types import SimpleNamespace
+    calls = {}
+    def record(name, result=0):
+        def call(*args):
+            calls[name] = args
+            return result
+        return call
+    def effect_string(effect, key, out, length):
+        calls["string"] = (effect, key, length)
+        ct.memmove(out, b"Opaque\0", 7)
+        return 0
+    def record_block(effect, count, keys, sizes, values):
+        calls["block"] = (effect, count, ct.string_at(keys, 12),
+                          np.ctypeslib.as_array(sizes, shape=(count,)).tolist(),
+                          np.ctypeslib.as_array(values, shape=(20,)).copy())
+        return 11
+    renderer = module.Renderer.__new__(module.Renderer)
+    renderer._closed = False
+    renderer._thread = threading.get_ident()
+    renderer._dll = SimpleNamespace(tr_set_decl_mesh=record("decl", 4), tr_effect_string=effect_string,
+                                    tr_select_engine_technique=record("tech"), tr_record_block=record_block)
+    assert renderer.effect_string(3, "_ALAMO_RENDER_PHASE") == "Opaque"
+    renderer.select_engine_technique(3)
+    assert calls["tech"] == (3, module.SHADER_LOD_DX9)
+    vertices = np.zeros(3, dtype=[("position", "<f4", 3), ("uv", "<f4", 2)])
+    elements = [(0, 2, 0, 0), (12, 1, 5, 0)]
+    assert renderer.set_decl_mesh(vertices, elements, np.array((0, 1, 2), np.uint16)) == 4
+    assert calls["decl"][1:3] == (3, 20) and calls["decl"][4] == 2 and calls["decl"][6:] == (3, 2)
+    with pytest.raises(ValueError):
+        renderer.set_decl_mesh(vertices, elements, np.array((0, 1, 3), np.uint16))
+    with pytest.raises(ValueError):
+        renderer.set_decl_mesh(np.zeros((3, 5), np.float32), elements, np.array((0, 1, 2), np.uint16))
+    with pytest.raises(ValueError):
+        renderer.set_decl_mesh(vertices, [(0, 2, 0, 0), (16, 1, 5, 0)], np.array((0, 1, 2), np.uint16))
+    layout = renderer.block_layout([("WORLD", 16), ("Color", 4)])
+    row = np.arange(20, dtype=np.float32)
+    assert renderer.record_block_row(3, layout, row) == 11
+    assert calls["block"][1:4] == (2, b"WORLD\0Color\0", [16, 4])
+    np.testing.assert_array_equal(calls["block"][4], row)
+    with pytest.raises(ValueError):
+        renderer.record_block_row(3, layout, row[:19])
+    with pytest.raises(ValueError):
+        renderer.block_layout([("WORLD", 0)])
+    assert renderer.record_block(3, [("WORLD", np.eye(4)), ("Color", (1, 2, 3, 4))]) == 11

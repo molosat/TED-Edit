@@ -102,6 +102,8 @@ class MainWindow(QMainWindow):
         self._game_generation = self._map_generation = 0
         self._tasks = {}
         self._textures_requested = None
+        self._object_assets_requested = None
+        self._object_asset_cache = None
         self._feature_textures_requested = None
         self._feature_composite_serial = 0
         self._feature_composite_signature = None
@@ -387,6 +389,7 @@ class MainWindow(QMainWindow):
         self.model = model
         self._map_generation += 1
         self._textures_requested = None
+        self._object_assets_requested = None
         self._feature_textures_requested = None
         self._rasters = {}
         self._render_rasters()
@@ -1360,6 +1363,7 @@ class MainWindow(QMainWindow):
             old.cleanup()
         self.terrain_view = None
         self._textures_requested = None
+        self._object_assets_requested = None
         self._terrain_dirty = True
         self._tab_changed(1)
         self.tabs.setCurrentIndex(selected)
@@ -1425,6 +1429,7 @@ class MainWindow(QMainWindow):
                   and (key[0] in ("names", "templates", "xml") or key[2] == self._map_generation)]
         self.progress.setText("Indexing object names…" if "names" in active else
                               "Loading terrain textures…" if "textures" in active else
+                              "Loading map objects…" if "object_assets" in active else
                               "Loading feature textures…" if "feature_textures" in active else
                               "Building object templates…" if "templates" in active else
                               "Loading XML object catalogue…" if "xml" in active else "")
@@ -1433,6 +1438,8 @@ class MainWindow(QMainWindow):
         self._game_generation += 1
         self._game_root = Path(root) if root else None
         self.game_data = None
+        # Parsed object types, ALOs and textures are shared by one installation's loads.
+        self._object_asset_cache = None
         mod = self.settings.value("modFolder", "")
         self._mods = (Path(mod),) if mod else ()
         self.template_provider.game = {}
@@ -1441,6 +1448,7 @@ class MainWindow(QMainWindow):
         self._refresh_track_textures()
         self.set_type_names({})
         self._textures_requested = None
+        self._object_assets_requested = None
         self._feature_textures_requested = None
         self.view.set_feature_textures(None, {})
         self._clear_terrain_features()
@@ -1480,6 +1488,7 @@ class MainWindow(QMainWindow):
                 self.terrain_view.set_game_data(self.game_data)
             self.statusBar().showMessage(f"Game data ready: {len(names)} object type names{self._mod_status()}")
             self._request_textures()
+            self._request_object_assets()
             self._request_feature_textures()
         elif key[0] == "templates":
             root = self._game_root
@@ -1495,6 +1504,17 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Object templates ready: {land} land, {space} space{self._mod_status()}")
         elif key[0] == "xml":
             self.template_provider.xml = None if isinstance(result, Exception) else result
+            cache = getattr(self, "_object_asset_cache", None)
+            if cache is not None and not isinstance(result, Exception):
+                # The Add Object catalogue reads the same unpatched XML (pass38 section 7).
+                # Never wait on a running object load (it holds the lock for
+                # seconds); that load reads the definitions itself.
+                if cache._lock.acquire(blocking=False):
+                    try:
+                        if cache.definitions is None:
+                            cache.definitions = result.definitions
+                    finally:
+                        cache._lock.release()
             self._refresh_templates()
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
@@ -1519,6 +1539,14 @@ class MainWindow(QMainWindow):
             self._rebuild_terrain_features()
             if failures:
                 self.statusBar().showMessage("Feature texture fallbacks: " + "; ".join(failures))
+        elif key[0] == "object_assets":
+            if key != self._object_assets_requested or self.terrain_view is None:
+                return
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Map objects unavailable in the 3D view. {result}")
+                return
+            if hasattr(self.terrain_view, "set_object_assets"):
+                self.terrain_view.set_object_assets(result)
         elif key == self._textures_requested and self.terrain_view is not None:
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Textures unavailable; using palette colours. {result}")
@@ -1589,6 +1617,7 @@ class MainWindow(QMainWindow):
             self.terrain_view.cleanup()
         self.terrain_view = None
         self._textures_requested = None
+        self._object_assets_requested = None
         self._terrain_dirty = True
         old = self.tabs.widget(1)
         label = QLabel(f"3D view unavailable.\n{message}\nThe 2D map remains available.")
@@ -1631,6 +1660,7 @@ class MainWindow(QMainWindow):
             return
         self._rebuild_terrain_features()
         self._request_textures()
+        self._request_object_assets()
 
         self._update_cinematic()
 
@@ -1757,6 +1787,33 @@ class MainWindow(QMainWindow):
             self._start_task(key, load)
         else:
             self._start_task(key, lambda: load_slot_images(root, names, **options))
+
+    def _request_object_assets(self):
+        """Resolve the map's object types, ALOs and textures off the GUI thread
+        (pass44); only a new set of types starts a load, and the shared cache
+        parses each model and texture once per installation."""
+        view = self.terrain_view
+        if (self.game_data is None or self.model is None or view is None or self.tabs.currentIndex() != 1
+                or not hasattr(view, "object_request")):
+            return
+        request = view.object_request(self.model, self.document)
+        key = ("object_assets", self._game_generation, self._map_generation, request)
+        if self._object_assets_requested == key:
+            return
+        self._object_assets_requested = key
+        from ..d3d.objects import ObjectAssetCache, load_object_assets
+        from ..gamedata import GameData
+        if getattr(self, "_object_asset_cache", None) is None:
+            catalogue = self.template_provider.xml
+            self._object_asset_cache = ObjectAssetCache(catalogue.definitions if catalogue is not None else None)
+        cache, root = self._object_asset_cache, self.game_data.root
+        options = {"mods": self._mods} if self._mods else {}
+
+        def load():
+            # Types come from the unpatched XML, as the Add Object list (pass38 section 7).
+            return load_object_assets(GameData(root, **options), request, cache,
+                                      xml_gamedata=GameData(root, patches=False, **options))
+        self._start_task(key, load)
 
     def update_readout(self, gx, gy):
         model = self.model

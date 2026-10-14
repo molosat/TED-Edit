@@ -20,6 +20,11 @@ class ObjectInfo:
     position: tuple[float, float, float]
     rotation: tuple[float, float, float]
     has_team_entry: bool
+    # Transform minis 0x02 (owner player index) and 0x03 (health, 0..1);
+    # None when a record lacks them. Read for the 3D view's team colour and
+    # damage alternates (pass44).
+    owner: int | None = None
+    health: float | None = None
 
 
 @dataclass(frozen=True)

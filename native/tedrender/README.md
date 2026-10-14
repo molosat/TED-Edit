@@ -11,6 +11,9 @@ the design notes.
 Phase 4 draws the sky domes from the game's ALO models and clears to the map's
 colour, using the design notes; space maps open with their
 star sphere and nebula.
+Phase 5a draws the map's objects as static ALO meshes through the game's mesh
+effects (planets and asteroids included), using
+the design notes.
 OpenGL remains the default and provides an approximate fallback.
 Choose **Settings > 3D renderer > Direct3D 9 (game shaders, experimental)**
 to use it. If the DLL or its runtime cannot load, or Qt is not using the
@@ -83,9 +86,10 @@ optional. The default camera is the saved map camera. An explicit pose has
 pitch/yaw in degrees, then target x/y/z and distance in world units. Width and
 height default to 1280 and 720. The tool creates a hidden native QWidget for the
 device HWND, shares `TerrainScene`, `PrimScene`, `WaterScene` and `SkyScene`
-with the 3D tab, and writes PNG through QImage. `--no-prims` leaves out decals and tracks; `--no-water`
+with the 3D tab (and `ObjectScene`), and writes PNG through QImage. `--no-prims` leaves out decals and tracks; `--no-water`
 leaves out water, lava and ice (drawn with the scroll clock at 0); `--no-sky`
-leaves out the sky domes and the map's clear colour (the pre-Phase 4 frame). Space
+leaves out the sky domes and the map's clear colour (the pre-Phase 4 frame);
+`--no-objects` leaves out the map objects (the pre-Phase 5 frame). Space
 maps are accepted and use the space camera planes (near 10, far 100000).
 It never shows the window or presents a frame. Missing DLLs and invalid scene
 inputs produce a clear stderr diagnostic and a nonzero exit code.
@@ -171,7 +175,42 @@ clear to `water_sky_color`; space frames clear to black (the editor keeps the
 previous map's colour). A missing texture uses white; a missing effect or
 mesh drops that item; each is reported as "Sky not drawn: ..." while the rest
 of the view keeps drawing. Planets, asteroids and the domes' particle proxies
-are Phase 5. The native DLL is unchanged.
+are Phase 5 (planets and asteroids are drawn by Phase 5a as map objects).
+
+## Map objects (Phase 5a)
+
+`ObjectScene` (`tededit/d3d/objects_scene.py`) draws the map's objects. Its
+inputs come from `tededit/d3d/objects.py` (no Qt or DLL): the object request
+(the map's type CRCs), the type resolution (`Land_Model_Name` or
+`Space_Model_Name`, `Scale_Factor`, `In_Background`, damage thresholds and
+alternates, `No_Colorization_Color`, capture-point and build-pad behaviours),
+the factions' colours, each object's world (position, z rotation + 90°,
+`Scale_Factor`, the mesh's bone; billboard mode 5 bones turn with the wind
+heading), the drawn sub-meshes (the damage alternate for the object's
+health, hidden meshes and meshes on invisible bones left out; collision
+meshes drawn), team colour and the per-frame and per-draw constants. The
+ALOs and textures load in their own background task (`load_object_assets`,
+"Loading map objects…"), cached by name in an `ObjectAssetCache` that lives until the game or mod
+folder changes; each failure is reported per item and the rest still draw.
+
+Each (model, mesh, sub-mesh, background) gets one effect instance and its
+engine technique (`tr_select_engine_technique`: the first technique that
+validates with a LOD annotation up to DX9), its phase and vertex type from the
+effect's `_ALAMO_RENDER_PHASE` and `_ALAMO_VERTEX_TYPE` strings, a declaration
+mesh (`tr_set_decl_mesh`) in the ALO format's layout, and its material values
+and textures set directly on that effect. Each visible draw records one block of
+frame and per-object constants (`tr_record_block`); blocks are re-recorded
+only when the camera, lighting or that object change. Object edits re-place
+only the changed objects; materials survive a rebuild when their model and
+textures are unchanged. Effects load within a 25 ms budget per frame so the
+GUI stays responsive. Order: `In_Background` objects (space planets) with the
+background sky, then a depth-only clear (topology 2), terrain, prims, the
+opaque objects (TerrainMesh first), the opaque sky, water, the transparent sky
+and the transparent objects sorted back to front. Objects outside the view
+frustum are culled. Tree, grass and skinned (RSkin) sub-meshes are counted and
+reported as "Objects not drawn until Phase 5b"; shadow, heat, occluded and
+collision effects are never drawn. The Layers dock Objects toggle is the
+editor's Hide Objects.
 
 ## C ABI and ownership
 
@@ -186,6 +225,8 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_create(HWND, width, height)`, `tr_resize(width, height)`, `tr_destroy()` | Windowed D3D9Ex device, D24S8 automatic depth/stencil, ResetEx on resize |
 | `tr_load_effect(bytes, size, err, errlen)` | D3DXCreateEffect with a shared effect pool; returns effect ID |
 | `tr_effect_technique(effect, name, len)` | Copies the selected technique name |
+| `tr_effect_string(effect, key, out, len)` | Copies a string parameter such as `_ALAMO_RENDER_PHASE`; -2 when the effect lacks it |
+| `tr_select_engine_technique(effect, max_lod)` | The engine's choice: skips `max_viewport` techniques and LOD annotations above max_lod (FIXEDFUNCTION 0, DX8 1, DX8ATI 2, other 3) and selects the first that validates |
 | `tr_set_technique(effect, name)` | Validate and select a named technique; terrain requires `bump` |
 | `tr_create_alpha_texture(w, h, alpha)` | Copy uint8 alpha to white A4R4G4B4, falling back to A8R8G8B8; returns texture ID |
 | `tr_begin_param_block(effect)`, `tr_end_param_block(effect)`, `tr_delete_param_block(id)` | Record setters; end returns an owned block ID; delete before releasing its textures |
@@ -194,11 +235,13 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_set_prim_mesh(vertices, vertex_count, stride, fvf, indices, index_count, index_size)` | Copies raw FVF vertices and 16- or 32-bit triangle indices, or no indices (index_count 0) for line lists; returns mesh ID |
 | `tr_set_fixed_function(world, view, projection, lights, light_count, materials, material_count)` | Per-frame row-vector matrices, up to 8 raw D3DLIGHT9 (104 bytes, enabled as lights 0..n-1) and 1–16 raw D3DMATERIAL9 (68 bytes); applied before every draw with material 0 |
 | `tr_set_texture_transform(id, m16)` | Stores a D3DTS_TEXTURE0 matrix for draws to select |
-| `tr_load_texture(bytes, size)` | D3DX DDS/TGA decoder; returns texture ID |
+| `tr_load_texture(bytes, size)` | D3DX DDS/TGA decoder (cube DDS files, `DDSCAPS2_CUBEMAP`, become cube textures); returns texture ID |
 | `tr_set_mesh(positions, normals, colors, vertex_count, indices, index_count)` | Copies xyz/xyz/D3DCOLOR arrays and uint32 triangle indices; returns mesh ID |
+| `tr_set_decl_mesh(vertices, vertex_count, stride, elements, element_count, indices, index_count, index_size)` | Copies raw vertices with 1–16 stream-0 elements given as int32 (offset, D3DDECLTYPE, D3DDECLUSAGE, usage index) quads, and 16- or 32-bit triangle indices; the mesh owns its vertex declaration; returns mesh ID |
 | `tr_set_matrix(effect, key, m16)`, `tr_set_matrix_array(effect, key, matrices, count)` | Row-vector float32 matrices; count is matrices, not floats |
 | `tr_set_vector(effect, key, v4)`, `tr_set_float_array(effect, key, floats, count)` | Four-component vector or count scalar floats |
 | `tr_set_texture(effect, key, texture_id)` | Binds an owned texture |
+| `tr_record_block(effect, count, keys, sizes, values)` | Records a parameter block in one call: count NUL-separated keys, their float counts and the concatenated floats; 16 floats set a matrix, a multiple of 16 on a matrix-class parameter a matrix array, 4 a vector, any other count a float array; keys the effect lacks are skipped; returns the block ID |
 | `tr_render(r, g, b, draw_list, draw_count)` | draw_count records of ten int32 fields (below); clears colour/depth/stencil and runs every technique pass |
 | `tr_capture(width, height, draws, draw_count, r, g, b, out_rgba)` | Same draw records; writes width*height*4 top-down RGBA bytes to the caller buffer; no Present |
 | `tr_create_target(w, h, cube)` | A8R8G8B8 render target (cube: w x w, six faces) with its own D24S8 depth; usable as a texture ID; recreated empty after reset |
@@ -212,7 +255,9 @@ Draw records have the C layout `struct Draw { int32_t effect, mesh, start_index,
 primitive_count, block, preset, post_preset, texture, topology, texture_transform; };`
 (40 bytes, no pointers). Topology 0 draws indexed triangles: start index counts
 indices and primitive count counts triangles. Topology 1 draws a non-indexed line
-list: start index is the first vertex and primitive count counts lines. A
+list: start index is the first vertex and primitive count counts lines. Topology 2
+clears depth and stencil only (every other field ignored); it separates the
+background objects from the scene. A
 primitive count of -1 means the whole mesh (start 0). Block, presets, texture and
 texture transform -1 omit that feature. Presets apply before BeginPass, so effect
 states take precedence; post presets apply after BeginPass, as the engine's prim
@@ -255,7 +300,7 @@ The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us
 
 ```bat
 set QT_QPA_PLATFORM=offscreen
-py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py tests/test_alo.py tests/test_d3d_sky.py tests/test_d3d_sky_scene.py
+py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py tests/test_alo.py tests/test_d3d_sky.py tests/test_d3d_sky_scene.py tests/test_d3d_objects.py
 ```
 
 The camera and missing-DLL checks work headlessly. The native smoke test skips

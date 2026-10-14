@@ -12,7 +12,9 @@ from ..d3d.camera import EditorCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
-from ..d3d.renderer import Renderer, RendererError
+from ..d3d.objects import object_request
+from ..d3d.objects_scene import ObjectScene
+from ..d3d.renderer import CLEAR_DEPTH_DRAW, Renderer, RendererError
 from ..d3d.sky import sky_settings
 from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
@@ -226,12 +228,18 @@ class D3DTerrainView(D3DView):
         settings = sky_settings(document)
         return None if settings is None else settings.request
 
+    def object_request(self, model, document):
+        """The object types the background asset task resolves (pass44)."""
+        return object_request(model, document)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._model = self._document = self._map_camera = None
-        self._effects = self._scene = self._prims = self._water = self._sky = None
+        self._effects = self._scene = self._prims = self._water = self._sky = self._objects = None
         self._water_error = None
         self._show_water = True
+        self._show_objects = True
+        self._object_assets = None
         self._raw_textures = {}
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
         self._clock = monotonic()
@@ -264,6 +272,8 @@ class D3DTerrainView(D3DView):
             self._water.set_document(document)
         if self._sky is not None:
             self._sky.set_document(document)
+        if self._objects is not None:
+            self._objects.set_document(document)
         if document is self._document:
             return
         self._document = document
@@ -294,6 +304,8 @@ class D3DTerrainView(D3DView):
             self._water.set_model(model)
         if self._sky is not None:
             self._sky.set_model(model)
+        if self._objects is not None:
+            self._objects.set_model(model)
         if first and self._map_camera is None:
             self.reset_camera()
 
@@ -353,8 +365,17 @@ class D3DTerrainView(D3DView):
         pass
 
     def set_show_objects(self, show):
-        # P5a will load ALO objects and honour their visibility.
-        pass
+        """The Layers dock's Objects toggle (the editor's Hide Objects, which
+        hides every object draw, markers included: pass44)."""
+        self._show_objects = bool(show)
+        if self._objects is not None:
+            self._objects.set_visible(self._show_objects)
+
+    def set_object_assets(self, assets):
+        """Object types, ALOs and texture bytes from the background loader."""
+        self._object_assets = assets
+        if self._objects is not None:
+            self._objects.set_assets(assets)
 
     def set_show_light(self, show):
         # Baked bytes are ignored by the game's terrain vertex shader (pass40).
@@ -371,10 +392,14 @@ class D3DTerrainView(D3DView):
         self._prims = PrimScene(renderer, self._effects)
         self._water = WaterScene(renderer, self._effects)
         self._sky = SkyScene(renderer, self._effects)
+        self._objects = ObjectScene(renderer, self._effects)
         self._water.set_terrain(self._scene)
         self._water.set_sky(self._sky)
         self._water.set_visible(self._show_water)
-        for scene in (self._scene, self._prims, self._water, self._sky):
+        self._objects.set_sky(self._sky)
+        self._objects.set_visible(self._show_objects)
+        self._objects.set_assets(self._object_assets)
+        for scene in (self._scene, self._prims, self._water, self._sky, self._objects):
             scene.set_document(self._document)
             if self._model is not None:
                 scene.set_model(self._model)
@@ -399,11 +424,14 @@ class D3DTerrainView(D3DView):
                     # Terrain keeps rendering; the prims keep their last good draws.
                     prim_failures = [f"Decals and tracks not drawn: {exc}"]
             sky_failures = self._sync_sky()
+            object_failures = self._sync_objects()
             water_failures = self._sync_water()
             self.draw_list = self._scene_draws()
             delivered = getattr(self, "_textures_delivered", False)
             failures = (tuple(self._scene.failures + prim_failures + sky_failures + water_failures)
                         if delivered else ())
+            if self._object_assets is not None:
+                failures += tuple(object_failures)
             if failures != getattr(self, "_reported_failures", ()):
                 self._reported_failures = failures
                 if failures:
@@ -429,6 +457,24 @@ class D3DTerrainView(D3DView):
             error = exc
         return [f"Sky not drawn: {error}"]
 
+    def _sync_objects(self):
+        """Upload pending object materials and bind the visible objects;
+        failures never stop the terrain."""
+        if self._objects is None:
+            return []
+        try:
+            has_terrain = self._model is not None and self._model.heights is not None
+            self._objects.set_lighting(self._scene.lighting if has_terrain else None)
+            self._objects.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
+            return list(self._objects.status)
+        except RendererError as exc:
+            if exc.status == -4:
+                raise  # a pending reset: render() resets and retries
+            error = exc
+        except Exception as exc:
+            error = exc
+        return [f"Objects not drawn: {error}"]
+
     def _sync_water(self):
         """Render the water's targets and bind its constants; failures never stop the terrain."""
         if self._water is None:
@@ -450,22 +496,35 @@ class D3DTerrainView(D3DView):
         return [f"Water not drawn: {self._water_error}"]
 
     def _scene_draws(self):
-        # Background sky, terrain, the prims in the editor's order (pass41), the
-        # opaque sky, water (pass42), then the transparent sky (pass43).
-        sky = self._sky
-        return ((sky.background_draws if sky is not None else []) + self._scene.draws
+        # Background sky and objects, then a depth-only clear (pass44), terrain,
+        # the prims in the editor's order (pass41), opaque objects (pass44), the
+        # opaque sky, water (pass42), then the transparent sky (pass43) and
+        # transparent objects.
+        sky, objects = self._sky, self._objects
+        background = objects.background_draws if objects is not None else []
+        return ((sky.background_draws if sky is not None else [])
+                + (background + [CLEAR_DEPTH_DRAW] if background else []) + self._scene.draws
                 + (self._prims.draws if self._prims is not None else [])
+                + (objects.opaque_draws if objects is not None else [])
                 + (sky.opaque_draws if sky is not None else [])
                 + (self._water.draws if self._water is not None else [])
-                + (sky.transparent_draws if sky is not None else []))
+                + (sky.transparent_draws if sky is not None else [])
+                + (objects.transparent_draws if objects is not None else []))
 
     def _reload_effect(self, name):
         prim_names = self._prims.effect_names if self._prims is not None else ()
         water_names = self._water.effect_names if self._water is not None else ()
         sky_names = self._sky.effect_names if self._sky is not None else ()
-        if self._scene is None or (name != TERRAIN_EFFECT and name not in prim_names + water_names + sky_names):
+        object_names = self._objects.effect_names if self._objects is not None else ()
+        if self._scene is None or (name != TERRAIN_EFFECT
+                                   and name not in prim_names + water_names + sky_names + object_names):
             return
         try:
+            if name in object_names:
+                self._objects.reload_effect(name)  # re-uploaded over the next frames
+                if name not in prim_names + water_names + sky_names and name != TERRAIN_EFFECT:
+                    self.message.emit(f"Reloading game effect: {name}")
+                    return
             if name in sky_names:
                 self._sky.reload_effect(name)  # rebuilt on the next frame
                 if name not in prim_names + water_names and name != TERRAIN_EFFECT:
@@ -485,5 +544,5 @@ class D3DTerrainView(D3DView):
 
     def cleanup(self):
         super().cleanup()
-        self._scene = self._prims = self._water = self._sky = None
+        self._scene = self._prims = self._water = self._sky = self._objects = None
         self.draw_list = []

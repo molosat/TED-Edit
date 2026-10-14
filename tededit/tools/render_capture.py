@@ -1,4 +1,4 @@
-"""Capture game-shader terrain, decals, tracks, water and sky domes on a hidden native Windows widget."""
+"""Capture game-shader terrain, decals, tracks, water, sky domes and map objects on a hidden native Windows widget."""
 
 import argparse
 from dataclasses import replace
@@ -11,7 +11,9 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from ..d3d.camera import EditorCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
-from ..d3d.renderer import DLL_PATH, Renderer
+from ..d3d.objects import load_object_assets, object_request
+from ..d3d.objects_scene import ObjectScene
+from ..d3d.renderer import CLEAR_DEPTH_DRAW, DLL_PATH, Renderer
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TerrainScene, load_texture_bytes, terrain_texture_names
 from ..d3d.sky import SKY_ASSETS_KEY, load_sky_assets, sky_settings
@@ -43,9 +45,12 @@ def _has_terrain(model):
 
 
 def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True,
-                  water=True, seconds=0., sky=True):
-    """Sky background, terrain, prims (pass41 order), opaque sky, water, lava or
-    ice (pass42), then transparent sky (pass43); returns top-down RGBA."""
+                  water=True, seconds=0., sky=True, objects=None):
+    """Sky background, background objects and a depth-only clear (pass44),
+    terrain, prims (pass41 order), opaque objects (pass44), opaque sky, water,
+    lava or ice (pass42), then transparent sky (pass43) and transparent
+    objects; returns top-down RGBA. ``objects`` is an ObjectAssets set, or
+    None to leave the objects out."""
     scene = TerrainScene(renderer, effects)
     scene.set_model(model)
     scene.set_document(document)
@@ -66,7 +71,22 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         sky_scene.sync(camera, width, height, seconds)
         for failure in sky_scene.failures:
             print(f"Sky: {failure}", file=sys.stderr)
-    draws = (sky_scene.background_draws if sky_scene else []) + scene.draws
+    object_scene = None
+    if objects is not None:
+        object_scene = ObjectScene(renderer, effects)
+        object_scene.set_model(model)
+        object_scene.set_document(document)
+        if _has_terrain(model):
+            object_scene.set_lighting(scene.lighting)
+        object_scene.set_sky(sky_scene)
+        object_scene.set_assets(objects)
+        object_scene.sync(camera, width, height, seconds, budget=None)
+        for failure in object_scene.status:
+            print(f"Objects: {failure}", file=sys.stderr)
+    draws = (sky_scene.background_draws if sky_scene else [])
+    if object_scene is not None and object_scene.background_draws:
+        draws = draws + object_scene.background_draws + [CLEAR_DEPTH_DRAW]
+    draws = draws + scene.draws
     if prims:
         prim_scene = PrimScene(renderer, effects)
         prim_scene.set_model(model)
@@ -79,6 +99,8 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         for failure in prim_scene.failures:
             print(f"Prims: {failure}", file=sys.stderr)
         draws = draws + prim_scene.draws
+    if object_scene is not None:
+        draws = draws + object_scene.opaque_draws
     if sky_scene is not None:
         draws = draws + sky_scene.opaque_draws
     if water:
@@ -97,6 +119,8 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     if sky_scene is not None:
         draws = draws + sky_scene.transparent_draws
         clear = sky_scene.clear_colour or clear
+    if object_scene is not None:
+        draws = draws + object_scene.transparent_draws
     return renderer.capture(width, height, draws, clear=clear)
 
 
@@ -115,6 +139,7 @@ def main(argv=None):
     parser.add_argument("--no-prims", action="store_true", help="Draw the terrain without decals and tracks")
     parser.add_argument("--no-water", action="store_true", help="Leave out water, lava and ice")
     parser.add_argument("--no-sky", action="store_true", help="Leave out the sky domes and the map's clear colour")
+    parser.add_argument("--no-objects", action="store_true", help="Leave out the map objects")
     args = parser.parse_args(argv)
     if not DLL_PATH.is_file():
         print(f"Render capture: missing {DLL_PATH}. Build native\\tedrender\\build.cmd "
@@ -148,6 +173,11 @@ def main(argv=None):
             textures[SKY_ASSETS_KEY] = load_sky_assets(data, settings.request if settings else None)
         for failure in failures:
             print(f"Texture lookup: {failure}", file=sys.stderr)
+        objects = None
+        if not args.no_objects:
+            # Types come from the unpatched XML, as the editor's (pass38 section 7).
+            xml = GameData(root, patches=False, mods=[args.mod] if args.mod else [])
+            objects = load_object_assets(data, object_request(model, document), xml_gamedata=xml)
         effects = EffectLibrary(data)
         widget = QWidget()
         widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
@@ -156,7 +186,7 @@ def main(argv=None):
         with Renderer(int(widget.winId()), args.width, args.height) as renderer:
             rgba = capture_scene(renderer, effects, model, document, textures, camera,
                                  args.width, args.height, prims=not args.no_prims, water=not args.no_water,
-                                 sky=not args.no_sky)
+                                 sky=not args.no_sky, objects=objects)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")

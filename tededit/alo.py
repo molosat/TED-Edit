@@ -6,7 +6,7 @@ ALO format reference, ALO format reference):
 - 0x200 skeleton: 0x201 info, 0x202 bones (0x203 name, 0x205 or 0x206 data:
   parent, visible, [billboard mode,] a 3x4 parent-local matrix).
 - 0x400 mesh: 0x401 name, 0x402 info (sub-mesh count, bounds, hidden,
-  collision), then per sub-mesh a 0x10100 material (0x10101 shader name,
+  collision-enabled), then per sub-mesh a 0x10100 material (0x10101 shader name,
   0x10102..0x10106 int/float/float3/texture/float4 parameters) followed by a
   0x10000 geometry container (0x10001 counts, 0x10002 vertex format name,
   0x10007 144-byte master vertices or legacy 0x10005, 0x10004 u16 indices,
@@ -77,6 +77,8 @@ class SubMesh:
 class Mesh:
     name: str
     hidden: bool
+    # The 0x402 collision flag: the mesh takes part in collision. It is still
+    # drawn (OBSERVED pass44: BatchMeshGloss rocks with the flag set).
     collision: bool
     bounds: tuple       # ((min x, y, z), (max x, y, z)) or None
     submeshes: tuple
@@ -95,12 +97,16 @@ class Bone:
 class AloModel:
     meshes: tuple
     bones: tuple
-    # object index (meshes, then lights, in file order) -> bone index
+    # object index (meshes and lights together, in file order) -> bone index
     connections: dict
     light_count: int = 0
     # 0x603 proxies: (name, bone index), e.g. a particle system (p_stars_med)
     # or a lens flare the engine attaches to the bone. Not drawn by this reader.
     proxies: tuple = ()
+    # Mesh index -> object index: meshes and lights share one numbering in
+    # file order (OBSERVED pass44: RB_CommandCenter's spot lights precede its
+    # meshes). Empty means the identity.
+    mesh_objects: tuple = ()
 
     def bone_index(self, name):
         name = name.casefold()
@@ -120,6 +126,8 @@ class AloModel:
 
     def mesh_bone(self, mesh_index):
         """The bone that places a mesh, or None (identity) when unconnected."""
+        if self.mesh_objects:
+            mesh_index = self.mesh_objects[mesh_index]
         bone = self.connections.get(mesh_index)
         return bone if bone is not None and 0 <= bone < len(self.bones) else None
 
@@ -276,10 +284,11 @@ def _bone(data, start, end):
 def parse_alo(data) -> AloModel:
     data = memoryview(bytes(data))
     meshes, bones, connections, lights, proxies = [], [], {}, 0, []
-    objects = 0
+    objects, mesh_objects = 0, []
     for ident, container, a, b in _chunks(data):
         if ident == 0x400:
             meshes.append(_mesh(data, a, b))
+            mesh_objects.append(objects)
             objects += 1
         elif ident == 0x1300:
             lights += 1
@@ -306,7 +315,7 @@ def parse_alo(data) -> AloModel:
     for bone in bones:
         if bone.parent is not None and not 0 <= bone.parent < len(bones):
             raise AloError(f"Bone {bone.name!r} has parent {bone.parent} out of range")
-    return AloModel(tuple(meshes), tuple(bones), connections, lights, tuple(proxies))
+    return AloModel(tuple(meshes), tuple(bones), connections, lights, tuple(proxies), tuple(mesh_objects))
 
 
 # --- static selection -----------------------------------------------------
@@ -321,17 +330,26 @@ def mesh_lod(name):
     return int(match.group(1)) if match else 0
 
 
+def mesh_alt(name):
+    """Damage variant from an ``_ALT<n>`` suffix (before any ``_LOD<n>``), or
+    None when the mesh has none and so belongs to every variant."""
+    match = _ALT.search(_LOD.sub("", name))
+    return int(match.group(1)) if match else None
+
+
 def static_meshes(model: AloModel, lod=0, alt=0):
-    """Indices of the meshes a static render draws: visible, not collision,
-    of the requested LOD (THEORY: the editor draws LOD 0, the most detailed)
-    and damage variant (``_ALT<n>``; 0, the undamaged model, by default)."""
+    """Indices of the meshes a static render draws: not hidden, of the
+    requested LOD (THEORY: the editor draws LOD 0, the most detailed) and
+    damage variant. DECOMPILED FUN_140111f60 / FUN_1400e56d0 (pass44): a mesh
+    without an ``_ALT<n>`` suffix is drawn with every variant; OBSERVED, a
+    collision-enabled mesh is drawn. Shadow-volume meshes are left to the
+    caller, which knows the effect's render phase."""
     out = []
     for i, mesh in enumerate(model.meshes):
-        if mesh.hidden or mesh.collision:
+        if mesh.hidden:
             continue
-        base = _LOD.sub("", mesh.name)
-        match = _ALT.search(base)
-        if (int(match.group(1)) if match else 0) != alt:
+        variant = mesh_alt(mesh.name)
+        if variant is not None and variant != alt:
             continue
         if mesh_lod(mesh.name) != lod:
             continue
@@ -385,6 +403,63 @@ def vertex_layout(vertex_format):
     fvf, fields = entry
     sizes = {"position": ("<f4", 3), "normal": ("<f4", 3), "colour": ("<u4",), "uv0": ("<f4", 2), "uv1": ("<f4", 2)}
     return fvf, np.dtype([(name, *sizes[name]) for name in fields])
+
+
+# D3DDECLTYPE and D3DDECLUSAGE values used by the ALO declarations.
+DECL_FLOAT2, DECL_FLOAT3, DECL_D3DCOLOR = 1, 2, 4
+USAGE_POSITION, USAGE_NORMAL, USAGE_TEXCOORD, USAGE_TANGENT, USAGE_BINORMAL, USAGE_COLOR = 0, 3, 5, 6, 7, 10
+_FIELDS = {"position": ("<f4", 3, DECL_FLOAT3, USAGE_POSITION, 0),
+           "normal": ("<f4", 3, DECL_FLOAT3, USAGE_NORMAL, 0),
+           "colour": ("<u4", 1, DECL_D3DCOLOR, USAGE_COLOR, 0),
+           "uv0": ("<f4", 2, DECL_FLOAT2, USAGE_TEXCOORD, 0),
+           "uv1": ("<f4", 2, DECL_FLOAT2, USAGE_TEXCOORD, 1),
+           "tangent": ("<f4", 3, DECL_FLOAT3, USAGE_TANGENT, 0),
+           "binormal": ("<f4", 3, DECL_FLOAT3, USAGE_BINORMAL, 0)}
+# OBSERVED (pass44, the object draws of every trace): the editor binds a vertex
+# declaration for each rigid-mesh format, fields in this order on stream 0
+# (alD3dVertNU2 stride 32, alD3dVertNU2U3U3 stride 56: tangent at 32,
+# binormal at 44). The colour and second-UV orders follow the FVF layouts above.
+DECLARATION_FORMATS = {
+    "alD3dVertN": ("position", "normal"),
+    "alD3dVertNU2": ("position", "normal", "uv0"),
+    "alD3dVertNU2C": ("position", "normal", "colour", "uv0"),
+    "alD3dVertNU2U2": ("position", "normal", "uv0", "uv1"),
+    "alD3dVertNU2U3U3": ("position", "normal", "uv0", "tangent", "binormal"),
+}
+
+
+def declaration_layout(vertex_format):
+    """(numpy dtype, elements) for a rigid format, where elements are
+    (offset, D3DDECLTYPE, D3DDECLUSAGE, usage index) rows; None when the
+    format is not a rigid one (skinned, grass)."""
+    fields = DECLARATION_FORMATS.get(vertex_format)
+    if fields is None:
+        return None
+    dtype = np.dtype([(name, _FIELDS[name][0], _FIELDS[name][1]) if _FIELDS[name][1] > 1
+                      else (name, _FIELDS[name][0]) for name in fields])
+    elements = tuple((dtype.fields[name][1], *_FIELDS[name][2:]) for name in fields)
+    return dtype, elements
+
+
+def declaration_vertices(submesh: SubMesh, vertex_format=None):
+    """(vertices, elements) of the sub-mesh in a rigid declaration layout,
+    by default its own format (pass the effect's _ALAMO_VERTEX_TYPE to follow
+    the engine)."""
+    vertex_format = vertex_format or submesh.vertex_format
+    layout = declaration_layout(vertex_format)
+    if layout is None:
+        raise AloError(f"Unsupported vertex format {vertex_format!r}")
+    dtype, elements = layout
+    src = submesh.vertices
+    out = np.zeros(len(src), dtype=dtype)
+    for name in dtype.names:
+        if name == "colour":
+            out[name] = _colour_bytes(src["colour"])
+        elif name.startswith("uv"):
+            out[name] = src["uv"][:, int(name[2])]
+        else:
+            out[name] = src[name]
+    return out, elements
 
 
 def engine_vertices(submesh: SubMesh):

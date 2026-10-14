@@ -1,0 +1,625 @@
+"""Map objects as static ALO meshes: types, assets, placement, colour and
+constants (pass44).
+
+Pure numpy, no Qt and no device, so the view and render_capture share one recipe.
+
+- Types (pass38 section 7 rule, as the Add Object list): the type's nearest
+  Land_Model_Name (Space_Model_Name on space maps), Scale_Factor,
+  In_Background, damage thresholds and alternates, No_Colorization_Color and
+  behaviours, from the unpatched XML.
+- Placement (OBSERVED, every object draw of the Naboo, Alderaan and water
+  traces): world = bone @ object, where object = Rz(z + 90) scaled by
+  Scale_Factor and translated to the stored position. No Layer_Z_Adjust.
+  THEORY: rotations about x and y compose like the domes', Rz Ry Rx Rz(90).
+- Damage variant (OBSERVED at health 1, see damage_alt): the alternate of the
+  last Land_Damage_Thresholds entry the health is at or below, else _ALT0.
+  A mesh without an _ALT suffix belongs to every variant (DECOMPILED
+  FUN_140111f60 / FUN_1400e56d0).
+- Team colour (DECOMPILED FUN_1401fda40 / FUN_1404a0300 / FUN_1401d0010,
+  OBSERVED trace_team): "Colorization" is (r, g, b, 1) / 255 from the owner's
+  faction Color for capture points and build pads, otherwise the type's
+  No_Colorization_Color when nonzero, otherwise the faction's. Owners past
+  the faction list are not drawn. A capture point also sets the float4
+  "Color" of its MeshAdditive* materials to (r, g, b, 1) of that colour
+  (DECOMPILED FUN_1404a1160 from FUN_14049ffa0 / FUN_1404a0110, OBSERVED).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from functools import lru_cache
+import math
+from pathlib import Path
+import threading
+import weakref
+
+import numpy as np
+
+from ..alo import AloError, parse_alo, static_meshes
+
+MODEL_TAGS = {"land": "LAND_MODEL_NAME", "space": "SPACE_MODEL_NAME"}
+DAMAGE_TAGS = {"land": ("LAND_DAMAGE_THRESHOLDS", "LAND_DAMAGE_ALTERNATES"),
+               # THEORY: the space counterparts; no space trace has damaged objects.
+               "space": ("SPACE_DAMAGE_THRESHOLDS", "SPACE_DAMAGE_ALTERNATES")}
+# Behaviours whose objects take the owner's faction Color (DECOMPILED FUN_1404a0300
+# reads the capture-point and build-pad components).
+TEAM_COLOUR_BEHAVIOURS = frozenset(("CAPTURE_POINT", "TACTICAL_BUILD_OBJECTS"))
+# Shader stems left to later phases: trees and grass (P5b wind), skinned
+# meshes (P5b; the editor does not draw units in their rest pose, pass44),
+# shadow volumes (P6), heat and occluded-unit passes.
+DEFERRED = {"TREE": "tree", "GRASS": "grass"}
+NOT_DRAWN = ("MESHSHADOWVOLUME", "RSKINSHADOWVOLUME", "MESHHEAT", "RSKINHEAT",
+             "MESHOCCLUDEDUNIT", "RSKINOCCLUDEDUNIT", "MESHCOLLISION")
+# DECOMPILED FUN_1401293c0: render phases the objects scene draws. Unknown
+# names (SemiOpaque) fall back to Opaque.
+OPAQUE_PHASES = ("OPAQUE", "TERRAINMESH")
+TRANSPARENT_PHASE = "TRANSPARENT"
+SKIPPED_PHASES = ("SHADOW", "HEAT", "OCCLUDED", "FISSURE", "WATER")
+# The rigid-mesh effects whose _ALAMO_RENDER_PHASE is "Transparent" (derived
+# from the effects; the scene reads the phase from each loaded effect, and
+# this table serves device-free tools such as the trace verifier).
+TRANSPARENT_STEMS = frozenset(("MESHADDITIVE", "MESHADDITIVEOFFSET", "MESHADDITIVEVCOLOR", "MESHALPHA",
+                               "MESHALPHAGLOSS", "MESHALPHASCROLL", "BATCHMESHALPHA", "MESHSHIELD", "NEBULA"))
+# OBSERVED (Naboo BatchMeshGloss/BatchMeshAlpha): m_distanceFadeVals.
+DISTANCE_FADE = np.array((-0.001, 11.0, 0, 0), dtype=np.float32)
+
+
+# --- types and factions -----------------------------------------------------
+
+@dataclass(frozen=True)
+class ObjectRequest:
+    """What the background loader resolves: the map kind and the type CRCs."""
+    kind: str
+    types: tuple
+
+
+@dataclass(frozen=True)
+class ObjectType:
+    crc: int
+    name: str
+    model: str
+    scale: float = 1.
+    in_background: bool = False
+    thresholds: tuple = ()
+    alternates: tuple = ()
+    no_colorization: tuple | None = None   # (r, g, b) 0..255, None when zero/absent
+    team_colour: bool = False              # capture point or build pad
+
+
+@dataclass(frozen=True)
+class Faction:
+    name: str
+    colour: tuple            # (r, g, b) 0..255
+    no_colorization: tuple   # (r, g, b) 0..255
+
+
+@dataclass(frozen=True, eq=False)
+class ObjectAssets:
+    request: ObjectRequest
+    types: dict              # crc -> ObjectType or None (unknown / no model)
+    models: dict             # model file name (upper case) -> AloModel
+    textures: dict           # texture name (lower case) -> bytes
+    factions: tuple
+    failures: tuple = ()
+
+
+def object_request(model, document=None):
+    """The request for a map snapshot, or None without objects."""
+    if model is None or not getattr(model, "objects", None):
+        return None
+    kind = "space" if getattr(document, "kind", getattr(model, "kind", "land")) == "space" else "land"
+    return ObjectRequest(kind, tuple(sorted({int(o.type_crc) for o in model.objects})))
+
+
+def _numbers(text):
+    out = []
+    for token in (text or "").replace(",", " ").split():
+        try:
+            out.append(float(token))
+        except ValueError:
+            pass
+    return out
+
+
+def _colour(text):
+    values = _numbers(text)
+    return tuple(values[:3]) if len(values) >= 3 else None
+
+
+def _bool(text):
+    return (text or "").strip().lower() in ("yes", "true", "1")
+
+
+def resolve_type(synth, definitions, name, crc, kind):
+    """ObjectType for one XML type name (no model: model "")."""
+    chain = synth._type_chain(definitions, name)
+
+    def text(tag):
+        node = synth._nearest(chain, tag)
+        return node.text.strip() if node is not None and node.text else ""
+
+    behaviours = set()
+    for tag in ("BEHAVIOR", "LANDBEHAVIOR" if kind == "land" else "SPACEBEHAVIOR"):
+        node = synth._nearest(chain, tag)
+        if node is not None:
+            behaviours.update(synth._tokens(node.text or ""))
+    scale = _numbers(text("SCALE_FACTOR"))
+    thresholds, alternates = (tuple(_numbers(text(tag))) for tag in DAMAGE_TAGS[kind])
+    plain = _colour(text("NO_COLORIZATION_COLOR"))
+    if plain is not None and not any(plain):
+        plain = None
+    return ObjectType(crc, name, text(MODEL_TAGS[kind]), scale[0] if scale else 1., _bool(text("IN_BACKGROUND")),
+                      thresholds, tuple(int(a) for a in alternates), plain,
+                      bool(behaviours & TEAM_COLOUR_BEHAVIOURS))
+
+
+def load_factions(read):
+    """Factions in FACTIONFILES.XML order with their Color and No_Colorization_Color.
+    THEORY: a missing No_Colorization_Color reads as white."""
+    from ..kernel import import_kernel_module
+    parser = import_kernel_module("xml_tolerant")
+    root, _warnings = parser.parse_bytes(read("DATA/XML/FACTIONFILES.XML"))
+    out = []
+    for entry in root.children:
+        path = (entry.text or "").strip().replace("\\", "/")
+        if not path:
+            continue
+        if not path.upper().startswith("DATA/"):
+            path = "DATA/XML/" + path
+        faction_root, _warnings = parser.parse_bytes(read(path))
+        for element in faction_root.children:
+            if element.tag.upper() != "FACTION":
+                continue
+            name = next((v for k, v in element.attrib.items() if k.upper() == "NAME"), None)
+            if not name:
+                continue
+            tags = {c.tag.upper(): (c.text or "") for c in element.children}
+            out.append(Faction(name, _colour(tags.get("COLOR")) or (255., 255., 255.),
+                               _colour(tags.get("NO_COLORIZATION_COLOR")) or (255., 255., 255.)))
+    return tuple(out)
+
+
+class ObjectAssetCache:
+    """Definitions, factions, types, ALOs and texture bytes shared by the
+    background loads of one game installation (thread safe)."""
+
+    def __init__(self, definitions=None):
+        self._lock = threading.Lock()
+        self.definitions = definitions
+        self.factions = None
+        self.names = None
+        self.types = {}
+        self.models = {}
+        self.textures = {}
+        # Cache key -> failure message, re-reported by every load that hits it.
+        self.failures = {}
+
+
+def _model_textures(model):
+    names = set()
+    for mesh in model.meshes:
+        if mesh.hidden:
+            continue
+        for sub in mesh.submeshes:
+            names.update(t for t in sub.textures.values() if t)
+    return names
+
+
+def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
+    """Resolve the request's types, ALOs and textures (background thread).
+
+    ``xml_gamedata`` reads the type XML (the editor's unpatched view, pass38
+    section 7); it defaults to ``gamedata``.
+    """
+    from ..gamedata import texture_path
+    from ..kernel import import_kernel_module
+    cache = cache or ObjectAssetCache()
+    failures = {}
+    if request is None:
+        return ObjectAssets(request, {}, {}, {}, (), ())
+    xml = xml_gamedata or gamedata
+    synth = import_kernel_module("ted_object_synth")
+    crc32 = import_kernel_module("crc").eaw_crc32
+    with cache._lock:
+        if cache.definitions is None:
+            cache.definitions = synth.load_definitions(xml.read, lambda: xml.list("DATA/XML/*.XML"))
+        if cache.names is None:
+            cache.names = {crc32(name): name for name in cache.definitions}
+        if cache.factions is None:
+            try:
+                cache.factions = load_factions(xml.read)
+            except Exception as exc:
+                cache.factions = ()
+                cache.failures["factions"] = f"Factions unreadable ({exc}); objects drawn with white team colours"
+
+        def failed(key):
+            if key in cache.failures:
+                failures[key] = cache.failures[key]
+
+        failed("factions")
+        types, models, textures = {}, {}, {}
+        for crc in request.types:
+            key = (request.kind, crc)
+            if key not in cache.types:
+                name = cache.names.get(crc)
+                otype = None
+                if name is not None:
+                    try:
+                        otype = resolve_type(synth, cache.definitions, name, crc, request.kind)
+                    except Exception as exc:
+                        cache.failures[("type", key)] = f"Object type {name}: XML unreadable ({exc})"
+                cache.types[key] = otype
+            failed(("type", key))
+            otype = types[crc] = cache.types[key]
+            if otype is None or not otype.model:
+                continue
+            model_key = Path(otype.model.replace("\\", "/")).name.upper()
+            if not model_key.endswith(".ALO"):
+                model_key += ".ALO"
+            if model_key not in cache.models:
+                try:
+                    cache.models[model_key] = parse_alo(gamedata.read("DATA/ART/MODELS/" + model_key))
+                except (OSError, AloError, ValueError, KeyError) as exc:
+                    cache.models[model_key] = None
+                    cache.failures[("model", model_key)] = f"Object model {otype.model} unavailable ({exc})"
+            failed(("model", model_key))
+            model = cache.models[model_key]
+            if model is None:
+                continue
+            models[model_key] = model
+            for texture in _model_textures(model):
+                tkey = texture.lower()
+                if tkey not in cache.textures:
+                    try:
+                        path = texture_path(gamedata, texture)
+                        if path is None:
+                            raise FileNotFoundError(texture)
+                        cache.textures[tkey] = gamedata.read(path)
+                    except Exception as exc:
+                        cache.textures[tkey] = None
+                        cache.failures[("texture", tkey)] = f"Object texture {texture}: {exc}"
+                failed(("texture", tkey))
+                if cache.textures[tkey] is not None:
+                    textures[tkey] = cache.textures[tkey]
+        return ObjectAssets(request, types, models, textures, cache.factions, tuple(failures.values()))
+
+
+def model_key(otype):
+    """The type's model as an upper-case file name with .ALO ("" without one)."""
+    return "" if otype is None or not otype.model else _model_file(otype.model)
+
+
+@lru_cache(maxsize=4096)
+def _model_file(model):
+    key = Path(model.replace("\\", "/")).name.upper()
+    return key if key.endswith(".ALO") else key + ".ALO"
+
+
+# --- per object ---------------------------------------------------------------
+
+def damage_alt(health, thresholds, alternates):
+    """The _ALT index for a health: the alternate of the last threshold the
+    health is at or below, else 0. OBSERVED at health 1 (pass44: [1]/[3] ALT3,
+    [1, .5, 0]/[1, 2, 3] ALT1, [1, .66, .33, 0]/[0, 1, 2, 3] ALT0,
+    [.66, .33, 0]/[1, 2, 3] ALT0); THEORY below 1."""
+    health = 1. if health is None else float(health)
+    alt = 0
+    for threshold, alternate in zip(thresholds, alternates):
+        if health <= threshold:
+            alt = int(alternate)
+    return alt
+
+
+def colorization(otype, owner, factions):
+    """(r, g, b, 1) in 0..1 for the material's Colorization, or None when the
+    editor does not draw the object (owner past the faction list). The array
+    is shared between calls: treat it as read-only."""
+    return _colorization(otype, 0 if owner is None else int(owner), tuple(factions))
+
+
+@lru_cache(maxsize=4096)
+def _colorization(otype, owner, factions):
+    if not factions:
+        # Factions unreadable (reported by the loader): draw every object,
+        # white unless the type has its own colour.
+        own = otype.no_colorization is not None and not otype.team_colour
+        rgb = otype.no_colorization if own else (255., 255., 255.)
+        colour = np.array((*(np.float32(c) / np.float32(255) for c in rgb), 1.), dtype=np.float32)
+        colour.setflags(write=False)
+        return colour
+    if not 0 <= owner < len(factions):
+        return None
+    faction = factions[owner]
+    if otype.team_colour:
+        rgb = faction.colour
+    elif otype.no_colorization is not None:
+        rgb = otype.no_colorization
+    else:
+        rgb = faction.no_colorization
+    colour = np.array((*(np.float32(c) / np.float32(255) for c in rgb), 1.), dtype=np.float32)
+    colour.setflags(write=False)
+    return colour
+
+
+def _rz(degrees):
+    a = math.radians(degrees)
+    return np.array(((math.cos(a), -math.sin(a), 0), (math.sin(a), math.cos(a), 0), (0, 0, 1)))
+
+
+def _ry(degrees):
+    a = math.radians(degrees)
+    return np.array(((math.cos(a), 0, math.sin(a)), (0, 1, 0), (-math.sin(a), 0, math.cos(a))))
+
+
+def _rx(degrees):
+    a = math.radians(degrees)
+    return np.array(((1, 0, 0), (0, math.cos(a), -math.sin(a)), (0, math.sin(a), math.cos(a))))
+
+
+def object_matrix(position, rotation, scale=1.):
+    """D3D row-vector object transform: column-vector Rz(z) Ry(y) Rx(x) Rz(90)
+    scaled by Scale_Factor, at the stored position (OBSERVED for z; THEORY x, y)."""
+    x, y, z = (float(v) for v in rotation)
+    r = _rz(z + 90.) if x == 0 and y == 0 else _rz(z) @ _ry(y) @ _rx(x) @ _rz(90.)
+    m = np.eye(4)
+    m[:3, :3] = r.T * float(scale)
+    m[3, :3] = np.asarray(position, dtype=float)
+    return m
+
+
+@dataclass(frozen=True, eq=False)
+class ObjectDraw:
+    """One sub-mesh of one placed object."""
+    objectid: int
+    model: str               # model key (upper case file name)
+    mesh: int
+    submesh: int
+    shader: str
+    world: np.ndarray = field(repr=False)        # 4x4 row-vector
+    centre: np.ndarray = field(repr=False)       # world-space bounds centre
+    radius: float = 0.
+    colour: np.ndarray | None = field(default=None, repr=False)
+    background: bool = False
+    # Per-object material values bound with the draw (name -> float4):
+    # Colorization, and a capture point's MeshAdditive "Color".
+    overrides: tuple = ()
+
+    @property
+    def material(self):
+        return (self.model, self.mesh, self.submesh)
+
+    @property
+    def stem(self):
+        return Path(self.shader.replace("\\", "/")).stem.upper()
+
+
+def _bounds(mesh, sub):
+    if mesh.bounds is not None:
+        low, high = (np.asarray(b, dtype=float) for b in mesh.bounds)
+        if np.all(np.isfinite(low)) and np.all(np.isfinite(high)) and np.all(high >= low):
+            return (low + high) / 2, float(np.linalg.norm(high - low)) / 2
+    p = sub.vertices["position"].astype(float)
+    low, high = p.min(axis=0), p.max(axis=0)
+    return (low + high) / 2, float(np.linalg.norm(high - low)) / 2
+
+
+# ALO bone billboard mode 5: the bone turns about z with the wind (THEORY
+# from the ALO format reference mode names). OBSERVED (lava, ice: RB_RIB_FLAG_ALT0 with
+# wind heading 0): rotation Rz(90) whatever the object's heading, at the bone's
+# placed position.
+BILLBOARD_WIND = 5
+
+
+def wind_world(world, heading=0., scale=1.):
+    """A wind billboard's world matrix: Rz(90 + heading) (THEORY: heading
+    adds; every trace has heading 0) at the placed bone's translation."""
+    m = np.eye(4)
+    m[:3, :3] = _rz(90. + float(heading)).T * float(scale)
+    m[3, :3] = np.asarray(world)[3, :3]
+    return m
+
+
+@dataclass(frozen=True, eq=False)
+class _Part:
+    """A drawable sub-mesh of one model and damage variant, in model space."""
+    mesh: int
+    submesh: int
+    shader: str
+    stem: str
+    bone: np.ndarray
+    wind: bool
+    centre: np.ndarray
+    radius: float
+    colour_param: bool       # a float4 "Color" (capture points recolour it)
+
+
+# Model parts by (model identity, alt). Entries hold only a weak reference to
+# the model, which also guards id reuse, and leave with the model, so a
+# dropped asset cache (new installation or mod) frees its ALOs.
+_PARTS = {}
+
+
+def _forget(identity):
+    for key in [k for k in list(_PARTS) if k[0] == identity]:
+        _PARTS.pop(key, None)
+
+
+def model_parts(model, alt):
+    """(parts, skipped) of a model's static meshes for one damage variant."""
+    key = (id(model), alt)
+    hit = _PARTS.get(key)
+    if hit is not None and hit[0]() is model:
+        return hit[1], hit[2]
+    parts, skipped = [], {}
+    for index in static_meshes(model, lod=0, alt=alt):
+        mesh = model.meshes[index]
+        bone = model.mesh_transform(index)
+        bone_index = model.mesh_bone(index)
+        wind = bone_index is not None and model.bones[bone_index].billboard == BILLBOARD_WIND
+        for number, sub in enumerate(mesh.submeshes):
+            stem = Path(sub.shader.replace("\\", "/")).stem.upper()
+            if stem in NOT_DRAWN:
+                continue
+            if stem in DEFERRED:
+                skipped[DEFERRED[stem]] = skipped.get(DEFERRED[stem], 0) + 1
+                continue
+            if sub.skinned or stem.startswith("RSKIN"):
+                skipped["skinned"] = skipped.get("skinned", 0) + 1
+                continue
+            centre, radius = _bounds(mesh, sub)
+            parts.append(_Part(index, number, sub.shader, stem, bone, wind, np.append(centre, 1.), radius,
+                               any(p.name == "Color" and p.kind == "float4" for p in sub.params)))
+    if len(_PARTS) > 4096:
+        _PARTS.clear()
+    _PARTS[key] = (weakref.ref(model, lambda _ref, identity=id(model): _forget(identity)), tuple(parts), skipped)
+    return tuple(parts), skipped
+
+
+def object_draws(obj, assets, wind_heading=0.):
+    """(draws, skipped) for one placed object: skipped counts reasons (tree,
+    grass, skinned, owner) for status reporting."""
+    otype = assets.types.get(int(obj.type_crc)) if assets is not None else None
+    key = model_key(otype)
+    model = assets.models.get(key) if key else None
+    if model is None:
+        return [], {}
+    colour = colorization(otype, getattr(obj, "owner", None), assets.factions)
+    if colour is None:
+        return [], {"owner": 1}
+    alt = damage_alt(getattr(obj, "health", None), otype.thresholds, otype.alternates)
+    parts, skipped = model_parts(model, alt)
+    placement = object_matrix(obj.position, obj.rotation, otype.scale)
+    out = []
+    for part in parts:
+        world = part.bone @ placement
+        if part.wind:
+            world = wind_world(world, wind_heading, otype.scale)
+        scale = float(np.sqrt(world[0, 0] ** 2 + world[0, 1] ** 2 + world[0, 2] ** 2))
+        overrides = [("Colorization", colour)]
+        if otype.team_colour and part.colour_param and part.stem.startswith("MESHADDITIVE"):
+            overrides.append(("Color", colour))
+        out.append(ObjectDraw(int(obj.objectid), key, part.mesh, part.submesh, part.shader, world,
+                              (part.centre @ world)[:3], part.radius * scale, colour, otype.in_background,
+                              tuple(overrides)))
+    return out, dict(skipped)
+
+
+def skipped_summary(skipped):
+    """One status line for the objects the scene leaves out."""
+    parts = []
+    names = {"tree": "tree", "grass": "grass", "skinned": "skinned (rest pose differs)"}
+    for reason in ("tree", "grass", "skinned"):
+        if skipped.get(reason):
+            parts.append(f"{skipped[reason]} {names[reason]}")
+    text = []
+    if parts:
+        text.append("Objects not drawn until Phase 5b: " + ", ".join(parts) + " sub-meshes")
+    if skipped.get("owner"):
+        text.append(f"{skipped['owner']} objects not drawn: owner past the faction list (as the editor)")
+    return text
+
+
+# --- constants ----------------------------------------------------------------
+
+def frame_constants(view, projection, eye, lighting, fow=None, background=False):
+    """Semantic -> value shared by every object draw in a frame.
+
+    OBSERVED (Naboo): the sph, light and fog constants equal the terrain's;
+    m_lightScale is 1; Batch* effects read the FOW planes and fade values.
+    OBSERVED (trace_space): In_Background objects light with the sky's
+    background context: m_sphAll from the sun alone, m_sphFill the ambient.
+    """
+    from .sky import sky_sph
+    from .terrain_lighting import sph_matrices
+    view = np.asarray(view, dtype=np.float32)
+    projection = np.asarray(projection, dtype=np.float32)
+    c = lighting.constants
+    out = {"VIEW": view, "PROJECTION": projection, "VIEWPROJECTION": view @ projection,
+           "VIEWINVERSE": np.linalg.inv(view.astype(np.float64)).astype(np.float32),
+           "EYE_POSITION": np.array((*eye, 1), dtype=np.float32),
+           "LIGHT_SCALE": np.ones(4, dtype=np.float32),
+           "SPH_LIGHT_ALL": np.asarray(sky_sph(lighting, "background") if background else c["m_sphAll"],
+                                       dtype=np.float32),
+           "SPH_LIGHT_FILL": np.asarray(sph_matrices([], lighting.ambient) if background else c["m_sphFill"],
+                                        dtype=np.float32),
+           "DISTANCE_FADE_VALS": DISTANCE_FADE}
+    for semantic, name in (("DIR_LIGHT_VEC_0", "m_light0Vector"), ("DIR_LIGHT_DIFFUSE_0", "m_light0Diffuse"),
+                           ("DIR_LIGHT_SPECULAR_0", "m_light0Specular"), ("FOG_VALS", "m_fogVals")):
+        if name in c:
+            out[semantic] = np.asarray(c[name], dtype=np.float32)
+    if fow is not None:
+        out["FOW_TEX_U"], out["FOW_TEX_V"] = (np.asarray(v, dtype=np.float32) for v in fow)
+    return out
+
+
+def draw_constants(world, view, projection, eye, lighting, overrides=()):
+    """Semantic (or name) -> value that depends on the object's world matrix.
+
+    OBSERVED (Naboo, error <= 2.4e-7): m_light0ObjVector is the world light
+    direction through the inverse world rotation, normalized; m_eyePosObj is
+    the eye through the inverse world matrix.
+    """
+    world = np.asarray(world, dtype=np.float64)
+    inverse = np.linalg.inv(world)
+    view = np.asarray(view, dtype=np.float64)
+    world_view = world @ view
+    light = np.asarray(lighting.constants["m_light0Vector"], dtype=np.float64)[:3]
+    obj_light = light @ np.linalg.inv(world[:3, :3])
+    norm = np.linalg.norm(obj_light)
+    obj_light = obj_light / norm if norm > 0 else obj_light
+    eye_obj = np.append(np.asarray(eye, dtype=np.float64), 1.) @ inverse
+    out = {"WORLD": world, "WORLDINVERSE": inverse, "WORLDVIEW": world_view,
+           "WORLDVIEWPROJECTION": world_view @ np.asarray(projection, dtype=np.float64),
+           "WORLDVIEWINVERSE": np.linalg.inv(world_view),
+           "EYE_OBJ_POSITION": np.array((*eye_obj[:3], 1.)),
+           "DIR_LIGHT_OBJ_VEC_0": np.array((*obj_light, 0.))}
+    for name, value in overrides:
+        out[name] = np.asarray(value, dtype=np.float64)
+    return {k: np.asarray(v, dtype=np.float32) for k, v in out.items()}
+
+
+DRAW_KEYS = (("WORLD", 16), ("WORLDINVERSE", 16), ("WORLDVIEW", 16), ("WORLDVIEWPROJECTION", 16),
+             ("WORLDVIEWINVERSE", 16), ("EYE_OBJ_POSITION", 4), ("DIR_LIGHT_OBJ_VEC_0", 4))
+
+
+def draw_constant_rows(worlds, view, projection, eye, lighting):
+    """``draw_constants`` for n world matrices at once, without overrides:
+    an (n, 88) float32 array laid out as DRAW_KEYS."""
+    worlds = np.asarray(worlds, dtype=np.float64).reshape(-1, 4, 4)
+    n = len(worlds)
+    inverse = np.linalg.inv(worlds)
+    world_view = worlds @ np.asarray(view, dtype=np.float64)
+    wvp = world_view @ np.asarray(projection, dtype=np.float64)
+    light = np.asarray(lighting.constants["m_light0Vector"], dtype=np.float64)[:3]
+    # The inverse of an affine matrix's 3x3 block is the inverse's 3x3 block.
+    obj_light = np.einsum("j,njk->nk", light, inverse[:, :3, :3])
+    norms = np.linalg.norm(obj_light, axis=1, keepdims=True)
+    obj_light = np.divide(obj_light, norms, out=obj_light.copy(), where=norms > 0)
+    eye_obj = np.einsum("j,njk->nk", np.append(np.asarray(eye, dtype=np.float64), 1.), inverse)
+    eye_obj[:, 3] = 1.
+    columns = (worlds.reshape(n, 16), inverse.reshape(n, 16), world_view.reshape(n, 16), wvp.reshape(n, 16),
+               np.linalg.inv(world_view).reshape(n, 16), eye_obj, np.hstack((obj_light, np.zeros((n, 1)))))
+    return np.hstack(columns).astype(np.float32)
+
+
+def visible(draws, view, projection, margin=1.):
+    """Bounding-sphere frustum test (a TED-Edit cull; the editor culls too,
+    OBSERVED: off-screen objects have no draws)."""
+    if not draws:
+        return np.zeros(0, dtype=bool)
+    vp = np.asarray(view, dtype=np.float64) @ np.asarray(projection, dtype=np.float64)
+    centres = np.array([np.append(d.centre, 1.) for d in draws])
+    radii = np.array([d.radius * margin for d in draws])
+    # Planes of the row-vector clip matrix: left, right, bottom, top, near, far.
+    cols = vp.T
+    planes = np.array((cols[3] + cols[0], cols[3] - cols[0], cols[3] + cols[1], cols[3] - cols[1],
+                       cols[2], cols[3] - cols[2]))
+    norms = np.linalg.norm(planes[:, :3], axis=1)
+    distance = centres @ planes.T / np.where(norms > 0, norms, 1)
+    return np.all(distance >= -radii[:, None], axis=1)
+
+
+def back_to_front(draws, eye):
+    """Transparent order (THEORY: by bounds-centre distance, farthest first)."""
+    eye = np.asarray(eye, dtype=float)
+    return sorted(range(len(draws)), key=lambda i: -float(np.linalg.norm(draws[i].centre - eye)))

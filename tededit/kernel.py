@@ -169,12 +169,14 @@ def _model_from_tree(path, ted, modules):
         errors["passability"] = error_message(exc)
     try:
         roster = ted_objects.objects_roster(ted)
+        states = _owner_health(ted_objects, ted)
         converted = []
         for obj in roster:
             if obj.objectid is None or obj.type_crc is None or obj.position is None or obj.rotation is None:
                 raise ValueError("Object record has an incomplete identity or transform")
             converted.append(ObjectInfo(
-                obj.objectid, obj.type_crc, tuple(obj.position), tuple(obj.rotation), obj.has_team_entry
+                obj.objectid, obj.type_crc, tuple(obj.position), tuple(obj.rotation), obj.has_team_entry,
+                *states.get(obj.occurrence_index, (None, None))
             ))
         objects = tuple(converted)
     except Exception as exc:
@@ -473,11 +475,31 @@ def object_capabilities(kind="land"):
     return writes, bool(edit.OBJECT_DELETE_VERIFIED)
 
 
+def _owner_health(ted_objects, ted):
+    """Record index -> (owner, health) from transform minis 0x02 (u32) and
+    0x03 (f32); a mini that is absent or malformed reads as None."""
+    import struct
+    out = {}
+    for index, record in enumerate(ted_objects._object_records(ted)):
+        minis = ted_objects._transform_minis(record) or ()
+        owner = health = None
+        for mini in minis:
+            if mini.mini_id == 0x02 and len(mini.payload) == 4:
+                owner = struct.unpack("<I", bytes(mini.payload))[0]
+            elif mini.mini_id == 0x03 and len(mini.payload) == 4:
+                health = struct.unpack("<f", bytes(mini.payload))[0]
+        out[index] = (owner, health)
+    return out
+
+
 def object_roster(data):
     m = _modules(editing=False)
+    tree = m.format.parse(data)
+    states = _owner_health(m.objects, tree)
     return tuple(ObjectInfo(obj.objectid, obj.type_crc, tuple(obj.position),
-                            tuple(obj.rotation), obj.has_team_entry)
-                 for obj in m.objects.objects_roster(m.format.parse(data)))
+                            tuple(obj.rotation), obj.has_team_entry,
+                            *states.get(obj.occurrence_index, (None, None)))
+                 for obj in m.objects.objects_roster(tree))
 
 
 def space_extent(tree):

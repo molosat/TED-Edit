@@ -18,19 +18,35 @@ _INT = ct.POINTER(ct.c_int)
 
 DRAW_FIELDS = ("effect", "mesh", "start_index", "primitive_count", "block", "preset",
                "post_preset", "texture", "topology", "texture_transform")
-TOPOLOGY_TRIANGLES, TOPOLOGY_LINES = 0, 1
+TOPOLOGY_TRIANGLES, TOPOLOGY_LINES, TOPOLOGY_CLEAR_DEPTH = 0, 1, 2
+# Engine shader LOD (FUN_1400be490): FIXEDFUNCTION 0, DX8 1, DX8ATI 2, DX9 3.
+SHADER_LOD_DX9 = 3
 STATE_RENDER, STATE_STAGE, STATE_SAMPLER, STATE_MATERIAL = 0, 1, 2, 3
 D3DLIGHT9_SIZE, D3DMATERIAL9_SIZE = 104, 68
 
 
 class Draw(ct.Structure):
     """Ten int32 fields. topology 1 draws a non-indexed line list whose
-    start_index is the first vertex; post_preset applies after BeginPass;
+    start_index is the first vertex; topology 2 draws nothing and clears depth
+    and stencil (see CLEAR_DEPTH_DRAW); post_preset applies after BeginPass;
     texture binds device stage 0; texture_transform sets D3DTS_TEXTURE0."""
     _fields_ = [(name, ct.c_int32) for name in DRAW_FIELDS]
 
 
 _DRAW = ct.POINTER(Draw)
+# A draw record that clears depth and stencil mid-frame (no effect or mesh).
+CLEAR_DEPTH_DRAW = (0, 0, 0, -1, -1, -1, -1, -1, TOPOLOGY_CLEAR_DEPTH, -1)
+
+
+# Bytes per D3DDECLTYPE, FLOAT1 (0) .. FLOAT16_4 (16).
+_DECL_TYPE_SIZE = (4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8)
+
+
+class BlockLayout:
+    """Keys and float counts of a parameter block, validated once."""
+
+    def __init__(self, keys, count, sizes, total):
+        self.keys, self.count, self.sizes, self.total = keys, count, sizes, total
 
 
 class RendererError(RuntimeError):
@@ -83,7 +99,8 @@ def load_dll():
                        "tr_set_render_state_preset", "tr_set_technique",
                        "tr_set_state_preset", "tr_set_prim_mesh", "tr_set_fixed_function",
                        "tr_set_texture_transform", "tr_create_target", "tr_render_target",
-                       "tr_bake_texture", "tr_read_texture"):
+                       "tr_bake_texture", "tr_read_texture", "tr_set_decl_mesh",
+                       "tr_effect_string", "tr_select_engine_technique", "tr_record_block"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -120,10 +137,15 @@ class Renderer:
             "tr_resize": [ct.c_int, ct.c_int], "tr_destroy": [],
             "tr_load_effect": [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int],
             "tr_effect_technique": [ct.c_int, ct.c_void_p, ct.c_int],
+            "tr_effect_string": [ct.c_int, ct.c_char_p, ct.c_void_p, ct.c_int],
+            "tr_select_engine_technique": [ct.c_int, ct.c_int],
+            "tr_set_decl_mesh": [ct.c_void_p, ct.c_int, ct.c_int, _INT, ct.c_int,
+                                 ct.c_void_p, ct.c_int, ct.c_int],
             "tr_load_texture": [ct.c_void_p, ct.c_int],
             "tr_create_alpha_texture": [ct.c_int, ct.c_int, ct.POINTER(ct.c_ubyte)],
             "tr_begin_param_block": [ct.c_int], "tr_end_param_block": [ct.c_int],
             "tr_delete_param_block": [ct.c_int],
+            "tr_record_block": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
             "tr_set_render_state_preset": [ct.c_int, _UINT, ct.c_int],
             "tr_set_technique": [ct.c_int, ct.c_char_p],
             "tr_set_mesh": [_FLOAT, _FLOAT, _UINT, ct.c_int, _UINT, ct.c_int],
@@ -222,6 +244,20 @@ class Renderer:
         self._check(self._dll.tr_effect_technique(effect, name, len(name)))
         return name.value.decode("utf-8", errors="replace")
 
+    def effect_string(self, effect, key):
+        """A global string parameter such as _ALAMO_RENDER_PHASE; raises
+        UnknownParameterError when the effect does not declare it."""
+        self._guard()
+        value = ct.create_string_buffer(1024)
+        self._check(self._dll.tr_effect_string(effect, self._key(key), value, len(value)))
+        return value.value.decode("utf-8", errors="replace")
+
+    def select_engine_technique(self, effect, max_lod=SHADER_LOD_DX9):
+        """Select the technique the engine would (skip max_viewport and LOD
+        annotations above max_lod; first that validates)."""
+        self._guard()
+        self._check(self._dll.tr_select_engine_technique(effect, int(max_lod)))
+
     def load_texture(self, data):
         self._guard()
         data = self._bytes(data)
@@ -260,6 +296,38 @@ class Renderer:
     def end_param_block(self, effect):
         self._guard()
         return self._check(self._dll.tr_end_param_block(effect))
+
+    def record_block(self, effect, values):
+        """Record a parameter block from (key, floats) pairs in one native call:
+        16 floats set a matrix, a multiple of 16 a matrix array, 4 a vector,
+        any other count a float array; keys the effect lacks are skipped.
+        Returns the block id."""
+        values = [(key, _floats(value).reshape(-1)) for key, value in values]
+        layout = self.block_layout([(key, value.size) for key, value in values])
+        return self.record_block_row(effect, layout, np.concatenate([value for _, value in values]))
+
+    def block_layout(self, keys):
+        """Validate (key, float count) pairs once for many record_block_row calls."""
+        names, sizes = [], []
+        for key, size in keys:
+            if not 1 <= int(size) <= 1024:
+                raise ValueError("Block values hold 1..1024 floats")
+            names.append(self._key(key))
+            sizes.append(int(size))
+        if not names or len(names) > 256:
+            raise ValueError("Expected 1..256 block values")
+        blob = b"\0".join(names) + b"\0"
+        return BlockLayout(ct.create_string_buffer(blob, len(blob)), len(names),
+                           np.ascontiguousarray(sizes, dtype=np.int32), int(sum(sizes)))
+
+    def record_block_row(self, effect, layout, row):
+        """Record one block from a float row laid out as ``layout``."""
+        self._guard()
+        row = _floats(row)
+        if row.shape != (layout.total,):
+            raise ValueError(f"Expected {layout.total} block floats, got {row.shape}")
+        return self._check(self._dll.tr_record_block(effect, layout.count, layout.keys,
+                                                     layout.sizes.ctypes.data_as(_INT), row.ctypes.data_as(_FLOAT)))
 
     def delete_param_block(self, block):
         self._guard()
@@ -308,6 +376,31 @@ class Renderer:
             pointer, count, size = indices.ctypes.data_as(ct.c_void_p), indices.size, indices.itemsize
         return self._check(self._dll.tr_set_prim_mesh(vertices.ctypes.data_as(ct.c_void_p),
             len(vertices), stride, int(fvf), pointer, count, size))
+
+    def set_decl_mesh(self, vertices, elements, indices):
+        """vertices: a structured array whose itemsize is the stride.
+        elements: (offset, D3DDECLTYPE, D3DDECLUSAGE, usage_index) rows on
+        stream 0. indices: a flat uint16/uint32 triangle list."""
+        self._guard()
+        vertices = np.ascontiguousarray(vertices)
+        if vertices.ndim != 1 or not len(vertices) or vertices.dtype.names is None:
+            raise ValueError("Vertices must be a nonempty structured array")
+        quads = np.ascontiguousarray(elements, dtype=np.int32)
+        if quads.ndim != 2 or quads.shape[1] != 4 or not 1 <= len(quads) <= 16:
+            raise ValueError("Expected one to sixteen (offset, type, usage, index) elements")
+        if any(not 0 <= t < len(_DECL_TYPE_SIZE) or o < 0 or o + _DECL_TYPE_SIZE[t] > vertices.dtype.itemsize
+               for o, t, _, _ in quads.tolist()):
+            raise ValueError("A vertex element lies outside the vertex stride")
+        indices = np.asarray(indices)
+        if (indices.dtype not in (np.uint16, np.uint32) or indices.ndim != 1 or not indices.size
+                or indices.size % 3):
+            raise ValueError("Indices must be a nonempty flat uint16/uint32 triangle list")
+        if indices.max() >= len(vertices):
+            raise ValueError("Mesh index out of bounds")
+        indices = np.ascontiguousarray(indices)
+        return self._check(self._dll.tr_set_decl_mesh(vertices.ctypes.data_as(ct.c_void_p),
+            len(vertices), vertices.dtype.itemsize, quads.ctypes.data_as(_INT), len(quads),
+            indices.ctypes.data_as(ct.c_void_p), indices.size, indices.itemsize))
 
     def set_fixed_function(self, world, view, projection, lights, materials):
         """Per-frame D3D transforms (row-vector 4x4), raw D3DLIGHT9 byte
@@ -392,7 +485,8 @@ class Renderer:
         if np.any(draws > _INT_MAX) or draws.size > _INT_MAX:
             raise ValueError("Draw field exceeds the C ABI")
         if (np.any(draws[:, :3] < 0) or np.any(draws[:, 3:] < -1)
-                or np.any(~np.isin(draws[:, 8], (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES)))):
+                or np.any(~np.isin(draws[:, 8], (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES,
+                                                 TOPOLOGY_CLEAR_DEPTH)))):
             raise ValueError("Invalid negative draw field or topology")
         return (Draw * len(draws))(*(Draw(*map(int, row)) for row in draws))
 

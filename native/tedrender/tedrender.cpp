@@ -58,14 +58,17 @@ template<class T> struct Com {
 struct Vertex { float position[3], normal[3]; unsigned int colour; };
 static_assert(sizeof(Vertex) == 28, "Vertex declaration stride");
 static_assert(sizeof(D3DLIGHT9) == 104 && sizeof(D3DMATERIAL9) == 68, "Fixed-function ABI");
-// Raw vertex and index bytes. fvf 0 selects the terrain declaration (Vertex);
-// prims use an FVF with their own stride and 16- or 32-bit (or no) indices.
+// Raw vertex and index bytes. fvf 0 selects the terrain declaration (Vertex)
+// unless the mesh carries its own vertex elements (ALO object formats); prims
+// use an FVF with their own stride and 16- or 32-bit (or no) indices.
 struct Mesh {
     std::vector<unsigned char> vertices, indices;
+    std::vector<D3DVERTEXELEMENT9> elements;
     UINT stride = 0, vertex_count = 0, index_count = 0, index_size = 4;
     DWORD fvf = 0;
     Com<IDirect3DVertexBuffer9> vb;
     Com<IDirect3DIndexBuffer9> ib;
+    Com<IDirect3DVertexDeclaration9> declaration;
 };
 // FILE textures hold original DDS/TGA bytes and ALPHA ones a coverage raster.
 // TARGET and CUBE are A8R8G8B8 render targets with their own D24S8 depth;
@@ -88,7 +91,9 @@ IDirect3DBaseTexture9* base(const Texture& t) {
 }
 // Ten int32 fields, exactly matching Python Draw (40 bytes).
 // topology 0 draws indexed triangles; 1 draws a non-indexed line list, where
-// start_index is the first vertex and primitive_count counts lines.
+// start_index is the first vertex and primitive_count counts lines; 2 draws
+// nothing and clears depth and stencil (the engine's background-to-scene
+// Clear(D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)), every other field -1 or 0.
 // post_preset applies after BeginPass (the engine's prim overrides), texture
 // binds device stage 0 and texture_transform sets D3DTS_TEXTURE0; -1 skips each.
 struct Draw {
@@ -96,7 +101,7 @@ struct Draw {
     int post_preset, texture, topology, texture_transform;
 };
 static_assert(sizeof(Draw) == 40, "Draw ABI stride");
-enum { TOPOLOGY_TRIANGLES = 0, TOPOLOGY_LINES = 1 };
+enum { TOPOLOGY_TRIANGLES = 0, TOPOLOGY_LINES = 1, TOPOLOGY_CLEAR_DEPTH = 2 };
 // STATE_MATERIAL selects one of the fixed-function materials by index.
 enum { STATE_RENDER = 0, STATE_STAGE = 1, STATE_SAMPLER = 2, STATE_MATERIAL = 3 };
 struct StateEntry { DWORD kind, stage, state, value; };
@@ -194,7 +199,11 @@ HRESULT make_declaration() {
     return device->CreateVertexDeclaration(elements, &declaration.p);
 }
 HRESULT upload(Mesh& mesh) {
-    mesh.vb.reset(); mesh.ib.reset();
+    mesh.vb.reset(); mesh.ib.reset(); mesh.declaration.reset();
+    if (!mesh.elements.empty()) {
+        const HRESULT decl = device->CreateVertexDeclaration(mesh.elements.data(), &mesh.declaration.p);
+        if (FAILED(decl)) return decl;
+    }
     const UINT vb_size = static_cast<UINT>(mesh.vertices.size());
     HRESULT hr = device->CreateVertexBuffer(vb_size, D3DUSAGE_WRITEONLY, mesh.fvf,
                                             D3DPOOL_DEFAULT, &mesh.vb.p, nullptr);
@@ -239,6 +248,13 @@ HRESULT apply_fixed_function() {
     }
     if (SUCCEEDED(hr)) hr = device->SetMaterial(&fixed_function.materials[0]);
     return hr;
+}
+bool is_cube_dds(const std::vector<char>& bytes) {
+    // "DDS " magic, then DDS_HEADER: dwCaps2 sits at header offset 108.
+    if (bytes.size() < 128 || std::memcmp(bytes.data(), "DDS ", 4)) return false;
+    DWORD caps2 = 0;
+    std::memcpy(&caps2, bytes.data() + 4 + 108, sizeof(caps2));
+    return (caps2 & 0x200) != 0;  // DDSCAPS2_CUBEMAP
 }
 HRESULT upload(Texture& texture) {
     texture.texture.reset(); texture.cube.reset(); texture.depth.reset();
@@ -299,6 +315,11 @@ HRESULT upload(Texture& texture) {
         return hr;
     }
     // June 2010 D3DX uses DEFAULT (rather than MANAGED) on a 9Ex device.
+    // A DDS whose dwCaps2 has DDSCAPS2_CUBEMAP becomes a cube texture
+    // (object reflection maps); everything else stays 2D as before.
+    if (is_cube_dds(texture.bytes))
+        return D3DXCreateCubeTextureFromFileInMemory(device.p, texture.bytes.data(),
+            static_cast<UINT>(texture.bytes.size()), &texture.cube.p);
     return D3DXCreateTextureFromFileInMemory(device.p, texture.bytes.data(),
         static_cast<UINT>(texture.bytes.size()), &texture.texture.p);
 }
@@ -349,7 +370,7 @@ int reset_device() {
     declaration.reset();
     // Cached render targets/depth are DEFAULT pool and cannot survive ResetEx.
     release_capture();
-    for (auto& m : meshes) { m.vb.reset(); m.ib.reset(); }
+    for (auto& m : meshes) { m.vb.reset(); m.ib.reset(); m.declaration.reset(); }
     for (auto& t : textures) if (!t.managed) { t.texture.reset(); t.cube.reset(); t.depth.reset(); }
     auto pp = presentation();
     HRESULT hr = device->ResetEx(&pp, nullptr);
@@ -482,13 +503,66 @@ TR_API tr_effect_technique(int id, char* name, int len) try {
     return 0;
 } TR_CATCH
 
+// Copy a global string parameter (for example _ALAMO_RENDER_PHASE or
+// _ALAMO_VERTEX_TYPE). UNKNOWN_KEY when the effect does not declare it.
+TR_API tr_effect_string(int id, const char* key, char* out, int len) try {
+    if (!valid_id(id, effects) || !key || !out || len < 1) return fail("Invalid effect string query", INVALID_ARGUMENT);
+    auto* e = effects[id].effect.p;
+    D3DXHANDLE h = e->GetParameterByName(nullptr, key);
+    D3DXPARAMETER_DESC desc = {};
+    if (!h || FAILED(e->GetParameterDesc(h, &desc)) || desc.Type != D3DXPT_STRING) {
+        std::snprintf(last_error, sizeof(last_error), "Unknown effect string: %s", key);
+        return UNKNOWN_KEY;
+    }
+    LPCSTR value = nullptr;
+    if (result(e->GetString(h, &value), "GetString")) return ERROR_NATIVE;
+    copy_text(out, len, value ? value : "");
+    return 0;
+} TR_CATCH
+
+namespace {
+// FUN_1400be490: the "LOD" annotation maps FIXEDFUNCTION 0, DX8 1, DX8ATI 2,
+// anything else (DX9, missing) 3.
+int technique_lod(ID3DXEffect* e, D3DXHANDLE technique) {
+    D3DXHANDLE a = e->GetAnnotationByName(technique, "LOD");
+    LPCSTR value = nullptr;
+    if (!a || FAILED(e->GetString(a, &value)) || !value) return 3;
+    if (!_stricmp(value, "FIXEDFUNCTION")) return 0;
+    if (!_stricmp(value, "DX8")) return 1;
+    if (!_stricmp(value, "DX8ATI")) return 2;
+    return 3;
+}
+} // namespace
+
+// The engine's choice (FUN_140127800): techniques in order, skipping
+// "max_viewport" and any whose LOD exceeds max_lod, first that validates.
+TR_API tr_select_engine_technique(int id, int max_lod) try {
+    if (ready()) return NOT_READY;
+    if (!valid_id(id, effects)) return fail("Invalid effect id", INVALID_ARGUMENT);
+    auto& e = effects[id];
+    D3DXEFFECT_DESC desc = {};
+    if (result(e.effect->GetDesc(&desc), "GetDesc")) return ERROR_NATIVE;
+    for (UINT i = 0; i < desc.Techniques; ++i) {
+        D3DXHANDLE t = e.effect->GetTechnique(i);
+        D3DXTECHNIQUE_DESC td = {};
+        if (!t || FAILED(e.effect->GetTechniqueDesc(t, &td))) continue;
+        if (td.Name && !_stricmp(td.Name, "max_viewport")) continue;
+        if (technique_lod(e.effect.p, t) > max_lod) continue;
+        if (FAILED(e.effect->ValidateTechnique(t))) continue;
+        if (result(e.effect->SetTechnique(t), "SetTechnique")) return ERROR_NATIVE;
+        e.technique = t;
+        return 0;
+    }
+    return fail("No technique passes the engine selection", UNKNOWN_KEY);
+} TR_CATCH
+
 TR_API tr_load_texture(const void* bytes, int size) try {
     if (ready()) return NOT_READY;
     if (!bytes || size <= 0) return fail("Empty texture", INVALID_ARGUMENT);
     Texture t;
     const char* data = static_cast<const char*>(bytes);
     t.bytes.assign(data, data + size);
-    if (result(upload(t), "D3DXCreateTextureFromFileInMemory")) return ERROR_NATIVE;
+    if (result(upload(t), "D3DXCreate(Cube)TextureFromFileInMemory")) return ERROR_NATIVE;
     return store_resource(std::move(t), textures);
 } TR_CATCH
 
@@ -531,6 +605,72 @@ TR_API tr_end_param_block(int id) try {
     }
     if (param_blocks.size() >= INT_MAX) {
         effects[id].effect->DeleteParameterBlock(b.handle);
+        return fail("Parameter block ID limit reached");
+    }
+    const int block_id = static_cast<int>(param_blocks.size());
+    param_blocks.push_back(std::move(b)); return block_id;
+} TR_CATCH
+
+// Record one parameter block from count values in a single call (the
+// per-object constants of a shared mesh effect). keys: count NUL-terminated
+// semantics or names, back to back; sizes: floats per value (16 SetMatrix, a
+// multiple of 16 on a matrix parameter SetMatrixArray, 4 SetVector, otherwise
+// SetFloatArray); values: the floats, concatenated.
+// Keys the effect lacks are skipped. Returns the block id.
+TR_API tr_record_block(int id, int count, const char* keys, const int* sizes, const float* values) try {
+    if (ready()) return NOT_READY;
+    if (!valid_id(id, effects) || recording_effect >= 0 || count <= 0 || count > 256 || !keys || !sizes || !values)
+        return fail("Invalid parameter block values", INVALID_ARGUMENT);
+    for (int i = 0; i < count; ++i)
+        if (sizes[i] <= 0 || sizes[i] > 1024) return fail("Invalid parameter block value size", INVALID_ARGUMENT);
+    auto* e = effects[id].effect.p;
+    if (result(e->BeginParameterBlock(), "BeginParameterBlock")) return ERROR_NATIVE;
+    recording_effect = id; recording_values.clear();
+    HRESULT hr = S_OK;
+    const char* key = keys;
+    const float* data = values;
+    for (int i = 0; i < count && SUCCEEDED(hr); ++i) {
+        D3DXHANDLE h = e->GetParameterBySemantic(nullptr, key);
+        if (!h) h = e->GetParameterByName(nullptr, key);
+        if (h) {
+            const int n = sizes[i];
+            D3DXPARAMETER_DESC desc = {};
+            const bool matrix_class = SUCCEEDED(e->GetParameterDesc(h, &desc))
+                && (desc.Class == D3DXPC_MATRIX_ROWS || desc.Class == D3DXPC_MATRIX_COLUMNS);
+            if (n == 16) {
+                D3DXMATRIX matrix; std::memcpy(&matrix, data, sizeof(matrix));
+                record_value(id, e, h, &matrix, sizeof(matrix));
+                hr = e->SetMatrix(h, &matrix);
+            } else if (matrix_class && n % 16 == 0) {
+                // A matrix array (the sph constants): as tr_set_matrix_array.
+                std::vector<D3DXMATRIX> matrices(static_cast<size_t>(n / 16));
+                std::memcpy(matrices.data(), data, static_cast<size_t>(n) * sizeof(float));
+                record_value(id, e, h, matrices.data(), static_cast<size_t>(n) * sizeof(float));
+                hr = e->SetMatrixArray(h, matrices.data(), static_cast<UINT>(n / 16));
+            } else if (n == 4) {
+                D3DXVECTOR4 vector(data[0], data[1], data[2], data[3]);
+                record_value(id, e, h, &vector, sizeof(vector));
+                hr = e->SetVector(h, &vector);
+            } else {
+                record_value(id, e, h, data, static_cast<size_t>(n) * sizeof(float));
+                hr = e->SetFloatArray(h, data, static_cast<UINT>(n));
+            }
+        }
+        data += sizes[i];
+        key += std::strlen(key) + 1;
+    }
+    ParamBlock b; b.effect = id; b.handle = e->EndParameterBlock();
+    b.values = std::move(recording_values); recording_effect = -1;
+    if (FAILED(hr)) {
+        if (b.handle) e->DeleteParameterBlock(b.handle);
+        return result(hr, "Record parameter block value");
+    }
+    if (!b.handle) return fail("EndParameterBlock failed");
+    for (size_t i = 0; i < param_blocks.size(); ++i) {
+        if (param_blocks[i].effect < 0) { param_blocks[i] = std::move(b); return static_cast<int>(i); }
+    }
+    if (param_blocks.size() >= INT_MAX) {
+        e->DeleteParameterBlock(b.handle);
         return fail("Parameter block ID limit reached");
     }
     const int block_id = static_cast<int>(param_blocks.size());
@@ -658,6 +798,48 @@ TR_API tr_set_prim_mesh(const void* vertices, int vertex_count, int stride, unsi
     return store_resource(std::move(m), meshes);
 } TR_CATCH
 
+// Raw vertex bytes described by element_count (offset, type, usage,
+// usage_index) quads on stream 0 (method DEFAULT), with 16- or 32-bit indices.
+// Used for the ALO formats, whose tangent/binormal and SHORT4 normals have no
+// FVF equivalent.
+TR_API tr_set_decl_mesh(const void* vertices, int vertex_count, int stride, const int* elements,
+                        int element_count, const void* indices, int index_count, int index_size) try {
+    if (ready()) return NOT_READY;
+    if (!vertices || vertex_count <= 0 || stride < 4 || stride > 256 || !elements || element_count <= 0
+        || element_count > 16 || !indices || index_count <= 0 || index_count % 3
+        || (index_size != 2 && index_size != 4)
+        || static_cast<size_t>(vertex_count) > UINT_MAX / static_cast<size_t>(stride)
+        || static_cast<size_t>(index_count) > UINT_MAX / 4
+        || (index_size == 2 && vertex_count > 65536))
+        return fail("Invalid declaration mesh arrays/counts", INVALID_ARGUMENT);
+    Mesh m;
+    for (int i = 0; i < element_count; ++i) {
+        const int* q = elements + 4 * static_cast<size_t>(i);
+        // Bytes per D3DDECLTYPE, FLOAT1 (0) .. FLOAT16_4 (16).
+        static const int type_size[] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8};
+        if (q[0] < 0 || q[0] >= stride || q[1] < 0 || q[1] > D3DDECLTYPE_FLOAT16_4 || q[0] + type_size[q[1]] > stride
+            || q[2] < 0 || q[2] > D3DDECLUSAGE_SAMPLE || q[3] < 0 || q[3] > 15)
+            return fail("Invalid vertex element", INVALID_ARGUMENT);
+        m.elements.push_back({0, static_cast<WORD>(q[0]), static_cast<BYTE>(q[1]), D3DDECLMETHOD_DEFAULT,
+                              static_cast<BYTE>(q[2]), static_cast<BYTE>(q[3])});
+    }
+    m.elements.push_back(D3DDECL_END());
+    for (int i = 0; i < index_count; ++i) {
+        const unsigned int index = index_size == 2 ? static_cast<const unsigned short*>(indices)[i]
+                                                   : static_cast<const unsigned int*>(indices)[i];
+        if (index >= static_cast<unsigned int>(vertex_count)) return fail("Mesh index out of bounds", INVALID_ARGUMENT);
+    }
+    const auto* vb = static_cast<const unsigned char*>(vertices);
+    m.vertices.assign(vb, vb + static_cast<size_t>(vertex_count) * static_cast<size_t>(stride));
+    const auto* ib = static_cast<const unsigned char*>(indices);
+    m.indices.assign(ib, ib + static_cast<size_t>(index_count) * static_cast<size_t>(index_size));
+    m.stride = static_cast<UINT>(stride);
+    m.vertex_count = static_cast<UINT>(vertex_count); m.index_count = static_cast<UINT>(index_count);
+    m.index_size = static_cast<UINT>(index_size);
+    if (result(upload(m), "Upload declaration mesh")) return ERROR_NATIVE;
+    return store_resource(std::move(m), meshes);
+} TR_CATCH
+
 TR_API tr_set_matrix(int id, const char* key, const float* values) try {
     ID3DXEffect* e = nullptr; D3DXHANDLE h = nullptr;
     const int status = parameter(id, key, e, h); if (status) return status;
@@ -765,6 +947,7 @@ int validate_draws(const Draw* draws, int draw_count) {
         return fail("Invalid draw list", INVALID_ARGUMENT);
     for (int i = 0; i < draw_count; ++i) {
         const auto& d = draws[i];
+        if (d.topology == TOPOLOGY_CLEAR_DEPTH) continue;
         if (!valid_id(d.effect, effects) || !valid_id(d.mesh, meshes))
             return fail("Invalid effect/mesh in draw list", INVALID_ARGUMENT);
         const auto& m = meshes[d.mesh];
@@ -809,6 +992,10 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
     HRESULT hr = device->CreateStateBlock(D3DSBT_ALL, &previous.p);
     for (int i = 0; i < draw_count && SUCCEEDED(hr); ++i) {
         const auto& d = draws[i];
+        if (d.topology == TOPOLOGY_CLEAR_DEPTH) {
+            hr = device->Clear(0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0);
+            continue;
+        }
         auto& e = effects[d.effect];
         auto& m = meshes[d.mesh];
         // External presets are not necessarily states saved by ID3DXEffect.
@@ -821,7 +1008,8 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
         if (SUCCEEDED(hr) && d.texture_transform >= 0)
             hr = device->SetTransform(D3DTS_TEXTURE0, &texture_transforms[d.texture_transform]);
         if (FAILED(hr)) break;
-        hr = m.fvf ? device->SetFVF(m.fvf) : device->SetVertexDeclaration(declaration.p);
+        hr = m.fvf ? device->SetFVF(m.fvf)
+                   : device->SetVertexDeclaration(m.declaration.p ? m.declaration.p : declaration.p);
         if (SUCCEEDED(hr)) hr = device->SetStreamSource(0, m.vb.p, 0, m.stride);
         if (SUCCEEDED(hr) && m.index_count) hr = device->SetIndices(m.ib.p);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
