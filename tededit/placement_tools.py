@@ -26,8 +26,8 @@ def line_positions(press, cursor, step):
              press[1] + k * step * dy / distance) for k in range(count)]
 
 
-def alo_x_extent(data):
-    """Union mesh bounds in nested ALO chunks; unavailable bounds return None."""
+def _alo_bounds(data):
+    """Read validated mesh x/y bounds from nested ALO chunks."""
     bounds = []
     def walk(start, end):
         while start < end:
@@ -48,34 +48,63 @@ def alo_x_extent(data):
                 if not all(math.isfinite(v) for v in (xmin, ymin, zmin, xmax, ymax, zmax)) or any(
                         lo > hi for lo, hi in ((xmin, xmax), (ymin, ymax), (zmin, zmax))):
                     raise ValueError("Invalid mesh bounds")
-                bounds.append((xmin, xmax))
+                bounds.append((xmin, ymin, xmax, ymax))
             start = stop
     try:
         walk(0, len(data))
     except (ValueError, struct.error, RecursionError):
         return None
-    return max(b[1] for b in bounds) - min(b[0] for b in bounds) if bounds else None
+    return bounds or None
+
+
+def alo_x_extent(data):
+    bounds = _alo_bounds(data)
+    return max(b[2] for b in bounds) - min(b[0] for b in bounds) if bounds else None
+
+
+def alo_obstacle_footprint(data, scale=1.):
+    """Fallback dimensions from the union's maximum x/y, with swapped axes."""
+    bounds = _alo_bounds(data)
+    if bounds is None:
+        return None
+    mx = abs(max(b[2] for b in bounds)) * scale
+    my = abs(max(b[3] for b in bounds)) * scale
+    return 2 * my, 2 * mx, -my, -mx
 
 
 def world_cell(x, y):
-    return int((x - 10.) / 20.), int((y - 10.) / 20.)
+    # int matches C truncation toward zero, including negative coordinates.
+    return int((x + 10.) / 20.), int((y + 10.) / 20.)
 
 
-def passability_row(cy, height):
-    """Passability cells are top-first relative to world y."""
-    return height - 1 - cy
+def footprint_cells(x, y, heading_degrees, w, h, xo, yo):
+    """Sample an unscaled obstacle rectangle every ten world units."""
+    if not all(math.isfinite(v) for v in (x, y, heading_degrees, w, h, xo, yo)):
+        return set()
+    angle = math.radians(heading_degrees)
+    c, s = math.cos(angle), math.sin(angle)
+    # Conservative superset: Fine_Tune_Occupied_Passability (default true)
+    # trims samples with vertical collision-geometry rays in the editor.
+    # TED-Edit does not reproduce that collision-shape test.
+    return {world_cell(x + c * lx - s * ly, y + s * lx + c * ly)
+            for u in range(max(0, math.ceil(w / 10.)))
+            for v in range(max(0, math.ceil(h / 10.)))
+            for lx, ly in [(u * 10. + xo, v * 10. + yo)]}
 
 
-def snap_position(x, y, passability, occupied=()):
+def snap_position(x, y, passability, blocked=frozenset(), bounds=None):
     if passability is None:
         return x, y
     height, width = passability.shape
-    blocked = {world_cell(*point[:2]) for point in occupied}
     cx, cy = world_cell(x, y)
     def free(ix, iy):
         if not (0 <= ix < width and 0 <= iy < height) or (ix, iy) in blocked:
             return False
-        code = int(passability[passability_row(iy, height), ix])
+        if bounds is not None:
+            lo, hi = bounds
+            if not (lo[0] < 20 * ix < hi[0] and lo[1] < 20 * iy < hi[1]):
+                return False
+        code = int(passability[iy, ix])
         return (code & 1) == code
     if free(cx, cy):
         return cx * 20., cy * 20.

@@ -418,12 +418,19 @@ plus 20 world units. The status bar reports this fallback.
 
 **Cell Snap** snaps land placements and dragged moves of objects without a
 team entry to free 20 by 20 world cells. It applies to each object in a line.
-Clear or zero-passability cells are free unless occupied. TED-Edit approximates
-occupied cells using each object's position; Petroglyph's runtime grid also
-marks object footprints. Snap searches nearby cells in the editor's ring order
-and keeps the unsnapped position if it finds no free cell. Snapped objects take
-their height from terrain. Cell Snap does not affect space maps or team-object
-moves.
+Cell indices are `int((x + 10) / 20)` and `int((y + 10) / 20)`, truncated
+toward zero. The snapped point is `(20 * cx, 20 * cy)`. Passability reads
+`[cy, cx]` without a row flip. Codes 0 and 1 are free only inside the strict
+playable bounds and outside land-obstacle footprints. Units do not block.
+With game data, obstacle dimensions come from XML or scaled land-model bounds.
+TED-Edit samples the rotated rectangle every 10 units. These rectangles are
+not trimmed to the model's collision shape, as they are in Petroglyph's editor.
+Without game data, only saved codes and playable bounds apply. A moving object
+does not block itself. Earlier objects in a line block only if they are land
+obstacles. Snap keeps the editor's ring order and searches rings 0 through 9.
+Out-of-grid cells are blocked. If no cell is free, it keeps the unsnapped point.
+Snapped objects take their height from terrain. Cell Snap does not affect
+space maps or team-object moves.
 
 Scatter Radius, Scatter Intensity, Current/List and Random Angle do nothing in
 Petroglyph's proven editor build and are therefore not offered. They feed only

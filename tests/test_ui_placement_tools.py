@@ -41,7 +41,7 @@ def test_click_with_snap(window, app, object_map):
     doc = setup_place(window, app, object_map)
     window.placement_dock.cell_snap.setChecked(True)
     click(window, 2.75, 2.75)
-    assert doc.object(13).position == pytest.approx((40,40,150))
+    assert doc.object(13).position == pytest.approx((60,60,225))
     assert doc.history.labels == ('Place object',)
     assert 'Placed 1 objects' in window.statusBar().currentMessage()
 
@@ -80,7 +80,7 @@ def test_snap_drag_non_team_and_team(window, app, object_map):
     doc = show_objects(window, app, object_map)
     window.placement_dock.cell_snap.setChecked(True)
     gesture(window, app, start=(1,1), end=(5.75,5.75))
-    assert doc.object(11).position == pytest.approx((100,100,375))
+    assert doc.object(11).position == pytest.approx((120,120,450))
     gesture(window, app, start=(4,4), end=(4.75,4.75))
     assert doc.object(12).position[:2] == pytest.approx((95,95), abs=1.5)
 
@@ -117,3 +117,74 @@ def test_model_extent_variant_and_unscaled_spacing(window, app, object_map):
     finally:
         window.document = previous
     assert reads[-1] == 'DATA/ART/MODELS/ship.alo'
+
+
+@pytest.mark.parametrize('heading,expected', [
+    (0, {(4, 5), (5, 5), (6, 5)}),
+    (45, {(4, 4), (5, 4), (5, 5), (6, 5)})])
+def test_xml_obstacle_dims_inheritance_and_units(window, app, object_map, heading, expected):
+    from types import SimpleNamespace
+    from tededit import kernel
+    from tededit.templates import XmlCatalogue
+    from tededit.placement_tools import footprint_cells
+    doc = setup_place(window, app, object_map)
+    synth = kernel.import_kernel_module('ted_object_synth')
+    xml = b"""<Objects><Prop Name="BASE"><Behavior>LAND_OBSTACLE</Behavior>
+        <Obstacle_Width>40</Obstacle_Width><Obstacle_Height>20</Obstacle_Height>
+        <Obstacle_X_Offset>-20</Obstacle_X_Offset><Obstacle_Y_Offset>-10</Obstacle_Y_Offset>
+        <Scale_Factor>10</Scale_Factor></Prop>
+        <Prop Name="PROP_A"><Variant_Of_Existing_Type>BASE</Variant_Of_Existing_Type></Prop>
+        <Unit Name="UNIT"><Variant_Of_Existing_Type>BASE</Variant_Of_Existing_Type>
+        <Behavior>SELECTABLE, LAND_UNIT</Behavior></Unit></Objects>"""
+    definitions = synth.load_definitions(lambda path: xml, lambda: ['DATA/XML/test.xml'])
+    window.template_provider.xml = XmlCatalogue(definitions, [], ('PROP_A', 'UNIT'), {'land':(), 'space':()})
+    def read(path):
+        pytest.fail('Explicit obstacle dimensions must not read or scale the model')
+    window.game_data = SimpleNamespace(read=read)
+    crc = kernel.import_kernel_module('crc').eaw_crc32
+    dims = doc.obstacle_footprint(crc('PROP_A'))
+    assert dims == (40, 20, -20, -10)
+    assert footprint_cells(100, 100, heading, *dims) == expected
+    assert doc.obstacle_footprint(crc('UNIT')) is None
+    doc.rotate_objects({11: heading})
+    doc.move_objects({11: (100, 100)})
+    assert doc.obstacle_cells() == expected
+    window.game_data = None
+    assert doc.obstacle_footprint(crc('PROP_A')) is None
+
+
+def test_xml_obstacle_alo_fallback_cache(window, app, object_map):
+    import struct
+    from types import SimpleNamespace
+    from tededit import kernel
+    from tededit.templates import XmlCatalogue
+    doc = setup_place(window, app, object_map)
+    synth = kernel.import_kernel_module('ted_object_synth')
+    xml = b"""<Objects><Prop Name="BASE"><LandBehavior>LAND_OBSTACLE</LandBehavior>
+        <Obstacle_Width>99</Obstacle_Width><Obstacle_Height>0</Obstacle_Height>
+        <Land_Model_Name>crate</Land_Model_Name><Scale_Factor>2</Scale_Factor></Prop>
+        <Prop Name="PROP_A"><Variant_Of_Existing_Type>BASE</Variant_Of_Existing_Type></Prop></Objects>"""
+    definitions = synth.load_definitions(lambda path: xml, lambda: ['DATA/XML/test.xml'])
+    window.template_provider.xml = XmlCatalogue(definitions, [], ('PROP_A',), {'land':(), 'space':()})
+    reads = []
+    def read(path):
+        reads.append(path)
+        body = struct.pack('<I6f', 1, -100, -100, 0, 40, 10, 1)
+        return struct.pack('<II', 0x402, len(body)) + body
+    window.game_data = SimpleNamespace(read=read)
+    assert doc.obstacle_footprint(doc.object(11).type_crc) == (40, 160, -20, -80)
+    assert doc.obstacle_footprint(doc.object(11).type_crc) == (40, 160, -20, -80)
+    assert reads == ['DATA/ART/MODELS/crate.alo']
+
+
+def test_obstacle_line_preview_matches_placement(window, app, object_map, monkeypatch):
+    doc = setup_place(window, app, object_map)
+    doc.obstacle_footprint = lambda crc: (10, 10, 0, 0)
+    window.placement_dock.cell_snap.setChecked(True)
+    monkeypatch.setattr(window, '_placement_geometry', lambda *args: ([(60,60), (60,60)], 45, False))
+    previews = []
+    monkeypatch.setattr(window.view, 'preview_placement', lambda positions, heading: previews.append(positions))
+    window._preview_placement(3,3,3,3,True)
+    assert [point[:2] for point in previews[0]] == [(60,60), (40,40)]
+    window._place_gesture(3,3,3,3,True)
+    assert [obj.position for obj in doc.objects[2:]] == previews[0]

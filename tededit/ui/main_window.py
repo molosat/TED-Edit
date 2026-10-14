@@ -327,6 +327,7 @@ class MainWindow(QMainWindow):
         self.tools_dock.configure(document, kernel.known_passability_codes())
         self.template_provider.document = document
         document.texture_catalog = self.texture_catalog
+        document.obstacle_footprint = self._obstacle_footprint
         self._refresh_templates()
         if not document.editable and document.heights is not None:
             self.layers_dock.notice.setText("This is not a land map; editing is read-only.")
@@ -1083,6 +1084,53 @@ class MainWindow(QMainWindow):
     def _property_rotate(self, oid, heading):
         self._object_command(lambda: self.document.rotate_object(oid, heading))
 
+    def _obstacle_footprint(self, type_crc):
+        """Resolve land obstacles from game XML; cache by catalogue and type."""
+        import math
+        from ..placement_tools import alo_obstacle_footprint
+        if self.game_data is None or self.template_provider.xml is None:
+            return None
+        catalogue = self.template_provider.xml
+        key = (id(self.game_data), id(catalogue), type_crc)
+        cache = getattr(self, "_obstacle_footprints", {})
+        if key not in cache:
+            dims = None
+            try:
+                synth = kernel.import_kernel_module("ted_object_synth")
+                crc = kernel.import_kernel_module("crc").eaw_crc32
+                names = getattr(self, "_obstacle_names", None)
+                if names is None or names[0] is not catalogue:
+                    names = (catalogue, {crc(name): name for name in catalogue.definitions})
+                    self._obstacle_names = names
+                chain = synth._type_chain(catalogue.definitions, names[1][type_crc])
+                behaviors = set()
+                for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
+                    node = synth._nearest(chain, tag)
+                    if node is not None:
+                        behaviors.update(synth._tokens(node.text))
+                if "LAND_OBSTACLE" in behaviors:
+                    def number(tag, default=0.):
+                        node = synth._nearest(chain, tag)
+                        return float(node.text.strip()) if node is not None else default
+                    dims = tuple(number(tag) for tag in ("OBSTACLE_WIDTH", "OBSTACLE_HEIGHT",
+                                                        "OBSTACLE_X_OFFSET", "OBSTACLE_Y_OFFSET"))
+                    if dims[0] == 0 or dims[1] == 0:
+                        node = synth._nearest(chain, "LAND_MODEL_NAME")
+                        name = node.text.strip() if node is not None else ""
+                        dims = None
+                        if name:
+                            if not name.lower().endswith(".alo"):
+                                name += ".alo"
+                            dims = alo_obstacle_footprint(self.game_data.read("DATA/ART/MODELS/" + name),
+                                                          number("SCALE_FACTOR", 1.))
+                    if dims is not None and not all(math.isfinite(v) for v in dims):
+                        dims = None
+            except (OSError, ValueError, KeyError):
+                dims = None
+            cache[key] = dims
+            self._obstacle_footprints = cache
+        return cache[key]
+
     def _placement_geometry(self, gx, gy, endx, endy, line):
         from ..placement_tools import facing_angle, line_positions, alo_x_extent
         press, cursor = grid_to_world(gx, gy), grid_to_world(endx, endy)
@@ -1121,7 +1169,9 @@ class MainWindow(QMainWindow):
         if self.document is None or self.placement_dock.choice is None:
             return
         points, heading, fallback = self._placement_geometry(gx, gy, endx, endy, line)
-        positions = self.document.placement_positions(points, cell_snap=self.placement_dock.cell_snap.isChecked())
+        crc = kernel.import_kernel_module("crc").eaw_crc32(self.placement_dock.choice.name)
+        positions = self.document.placement_positions(
+            points, cell_snap=self.placement_dock.cell_snap.isChecked(), type_crc=crc, heading=heading)
         self.view.preview_placement(positions, heading)
         message = f"Placement preview: {len(points)} objects"
         if fallback:

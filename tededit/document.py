@@ -62,6 +62,7 @@ class MapDocument:
         self.layer_names = opened.model.layer_names
         # Lowercase texture stems from game data; the window fills it in.
         self.texture_catalog = None
+        self.obstacle_footprint = lambda type_crc: None
         self.objects, self.errors, self.kind = opened.model.objects, dict(opened.model.errors), opened.model.kind
         self.space_extent = opened.model.space_extent
         self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
@@ -339,7 +340,8 @@ class MapDocument:
     def move_objects(self, positions, *, keep_z=False, cell_snap=False):
         """Move x/y pairs; space maps also accept explicit x/y/z triples."""
         operations = []
-        occupied = [obj.position for obj in self.objects if obj.objectid not in positions]
+        blocked = self.obstacle_cells(exclude=positions) if cell_snap else set()
+        bounds = self.playable_bounds() if cell_snap and self.kind == "land" else None
         for objectid, coordinates in positions.items():
             if len(coordinates) not in (2, 3):
                 raise kernel.WriteRefusal("invalid-position", "Position requires x/y or space x/y/z")
@@ -347,11 +349,9 @@ class MapDocument:
             x, y = coordinates[:2]
             if cell_snap and self.kind == "land" and not obj.has_team_entry:
                 from .placement_tools import snap_position
-                x, y = snap_position(x, y, self.passability, occupied)
-                occupied.append((x, y))
+                x, y = snap_position(x, y, self.passability, blocked, bounds)
                 object_keep_z = False
             else:
-                occupied.append((x, y))
                 object_keep_z = keep_z
             z = obj.position[2]
             if len(coordinates) == 3:
@@ -359,6 +359,8 @@ class MapDocument:
                     raise kernel.WriteRefusal("terrain-z", "Land object z follows terrain")
                 z = coordinates[2]
             position = kernel.object_position(self.tree, self.heights, x, y, z, keep_z=object_keep_z)
+            if cell_snap:
+                blocked.update(self._footprint_cells(obj.type_crc, position, obj.rotation[2]))
             operations.append(kernel.ObjectOperation("move", objectid, position))
         return self._apply_objects(operations, "Move objects")
 
@@ -696,16 +698,41 @@ class MapDocument:
             raise kernel.WriteRefusal("zone-resolution", "Select one existing zone")
         return self.zones[index]
 
-    def placement_positions(self, positions, *, cell_snap=False):
+    def playable_bounds(self):
+        """Playable x/y limits from c:1/c:103 minis 5 and 6."""
+        canvas = kernel.import_kernel_module("ted_canvas")
+        nodes = self.tree.find_all(canvas.BOUNDS_PATH)
+        if not nodes:
+            return None
+        minis = canvas._minis_by_id(nodes[0], "playable bounds")
+        return tuple(canvas._vec3_mini(minis, key, "playable bounds")[:2]
+                     for key in (5, 6))
+
+    def _footprint_cells(self, type_crc, position, heading):
+        from .placement_tools import footprint_cells
+        dims = self.obstacle_footprint(type_crc) if type_crc is not None else None
+        return footprint_cells(*position[:2], heading, *dims) if dims else set()
+
+    def obstacle_cells(self, *, exclude=()):
+        blocked = set()
+        if self.kind == "land":
+            for obj in self.objects:
+                if obj.objectid not in exclude:
+                    blocked.update(self._footprint_cells(obj.type_crc, obj.position, obj.rotation[2]))
+        return blocked
+
+    def placement_positions(self, positions, *, cell_snap=False, type_crc=None, heading=0.):
         from .placement_tools import snap_position
-        occupied = [obj.position for obj in self.objects]
+        blocked = self.obstacle_cells() if cell_snap else set()
+        bounds = self.playable_bounds() if cell_snap and self.kind == "land" else None
         result = []
         for x, y in positions:
             if cell_snap and self.kind == "land":
-                x, y = snap_position(x, y, self.passability, occupied)
+                x, y = snap_position(x, y, self.passability, blocked, bounds)
             position = kernel.object_position(self.tree, self.heights, x, y, 0.)
             result.append(position)
-            occupied.append(position)
+            if cell_snap and self.kind == "land":
+                blocked.update(self._footprint_cells(type_crc, position, heading))
         return result
 
     def place_object(self, provider, choice, x, y, *, heading=0., label="Place object", z=None,
@@ -716,7 +743,8 @@ class MapDocument:
     def place_objects(self, provider, choice, positions, *, heading=0., label="Place objects",
                       z=None, cell_snap=False):
         index, template = provider.resolve(choice)
-        points = self.placement_positions(positions, cell_snap=cell_snap)
+        crc = kernel.import_kernel_module("crc").eaw_crc32(choice.name)
+        points = self.placement_positions(positions, cell_snap=cell_snap, type_crc=crc, heading=heading)
         if z is not None and not (cell_snap and self.kind == "land"):
             points = [kernel.object_position(self.tree, self.heights, x, y, z, keep_z=True)
                       for x, y, _ in points]

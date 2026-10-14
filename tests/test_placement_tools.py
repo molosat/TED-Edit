@@ -4,7 +4,7 @@ import struct
 import numpy as np
 import pytest
 from tededit.placement_tools import (facing_angle, line_positions, alo_x_extent,
-                                    snap_position, world_cell, passability_row)
+                                    snap_position, world_cell, footprint_cells, alo_obstacle_footprint)
 
 
 @pytest.mark.parametrize('direction,expected', [(0,270), (90,0), (180,90), (270,180),
@@ -46,29 +46,52 @@ def test_nested_alo_union_and_bad_bounds():
     assert alo_x_extent(chunk(0x123, b'unknown')) is None
 
 
-def test_cell_conversion_and_flipped_row():
-    assert world_cell(0,0) == (0,0)
-    assert world_cell(-11,31) == (-1,1)
-    assert passability_row(1,4) == 2
-    grid = np.full((4,4), 256)
-    grid[2,1] = 1
-    assert snap_position(35,35,grid) == (20,20)
-    grid[2,1] = 0
-    assert snap_position(35,35,grid) == (20,20)
+def test_cell_conversion_and_direct_row():
+    assert world_cell(0, 0) == (0, 0)
+    assert world_cell(-31, 31) == (-1, 2)
+    assert world_cell(-11, -11) == (0, 0)
+    grid = np.full((80, 80), 256)
+    grid[12, 75] = 1
+    assert snap_position(1503.3, 243.3, grid) == (1500, 240)
+    grid[12, 75] = 0
+    assert snap_position(1503.3, 243.3, grid) == (1500, 240)
 
 
-def test_ring_order_and_occupied_cells():
-    grid = np.ones((7,7), dtype=np.uint16)
-    # Requested cell 3,3 is occupied. First ring visits 2,2 then 2,4.
-    assert snap_position(75,75,grid, [(75,75)]) == (40,40)
-    grid[passability_row(2,7),2] = 256
-    assert snap_position(75,75,grid, [(75,75)]) == (40,80)
-    # The editor's side loops intentionally omit the corners and last interior y.
+def test_ring_order_and_blocked_cells():
+    grid = np.ones((7, 7), dtype=np.uint16)
+    assert snap_position(63, 63, grid, {(3, 3)}) == (40, 40)
+    grid[2, 2] = 256
+    assert snap_position(63, 63, grid, {(3, 3)}) == (40, 80)
     grid[:] = 256
-    grid[passability_row(3,7),2] = 1
-    assert snap_position(75,75,grid) == (75,75)
-    grid[passability_row(2,7),1] = 1
-    assert snap_position(75,75,grid) == (20,40)
+    grid[3, 2] = 1
+    assert snap_position(63, 63, grid) == (63, 63)
+    grid[2, 1] = 1
+    assert snap_position(63, 63, grid) == (20, 40)
+
+
+@pytest.mark.parametrize('bounds,expected', [
+    (((640, 640), (3720, 3720)), (33, 185, 33, 185)),
+    (((655, 655), (3705, 3705)), (33, 185, 33, 185)),
+    (((1000, 1500), (3000, 2500)), (51, 149, 76, 124))])
+def test_strict_playable_bounds(bounds, expected):
+    grid = np.ones((200, 200), dtype=np.uint16)
+    xlo, xhi, ylo, yhi = expected
+    for cx, cy in ((xlo, ylo), (xhi, yhi)):
+        assert snap_position(cx * 20, cy * 20, grid, bounds=bounds) == (cx * 20, cy * 20)
+    for cx, cy in ((xlo - 1, ylo), (xhi + 1, yhi), (xlo, ylo - 1), (xhi, yhi + 1)):
+        grid[:] = 256
+        grid[cy, cx] = 1
+        assert snap_position(cx * 20 + 1, cy * 20 + 1, grid, bounds=bounds) == (cx * 20 + 1, cy * 20 + 1)
+
+
+def test_obstacle_rectangle_heading_and_fallback():
+    assert footprint_cells(100, 100, 0, 40, 20, -20, -10) == {(4, 5), (5, 5), (6, 5)}
+    assert footprint_cells(100, 100, 45, 40, 20, -20, -10) == {(5, 4), (4, 4), (6, 5), (5, 5)}
+    a = chunk(0x402, struct.pack('<I6f', 1, -100, -90, -3, 20, 5, 6))
+    b = chunk(0x402, struct.pack('<I6f', 1, -20, 0, 0, 40, 10, 1))
+    raw = chunk(0x400, a + b, True)
+    assert alo_obstacle_footprint(raw, 2) == (40, 160, -20, -80)
+    assert alo_obstacle_footprint(raw[:-1]) is None
 
 
 def test_out_of_bounds_and_no_free_cell():
@@ -116,21 +139,37 @@ def test_document_snap_place_and_team_move(object_map):
     doc, _ = object_map
     provider, choice = provider_for(doc)
     oid = doc.place_object(provider, choice, 55,55, cell_snap=True)
-    assert doc.object(oid).position == pytest.approx((40,40,150))
+    assert doc.object(oid).position == pytest.approx((60,60,225))
     doc.move_objects({11:(115,115),12:(95,95)}, cell_snap=True, keep_z=True)
-    assert doc.object(11).position == pytest.approx((100,100,375))
+    assert doc.object(11).position == pytest.approx((120,120,450))
     assert doc.object(12).position == pytest.approx((95,95,300))
 
 
-def test_document_snap_line_occupancy_and_top_row(object_map):
+def test_document_unit_does_not_block_and_obstacle_line(object_map):
     doc, _ = object_map
     provider, choice = provider_for(doc)
+    # Existing objects and earlier placements do not block without obstacle XML.
+    ids = doc.place_objects(provider, choice, [(20,20),(20,20)], cell_snap=True)
+    assert [doc.object(oid).position[:2] for oid in ids] == [(20,20), (20,20)]
+    doc.undo()
+    doc.obstacle_footprint = lambda crc: (10, 10, 0, 0) if crc == doc.object(11).type_crc else None
+    assert (1, 1) in doc.obstacle_cells()
+    doc.move_objects({11: (20,20)}, cell_snap=True)
+    assert doc.object(11).position[:2] == (20,20)  # excludes itself
+    ids = doc.place_objects(provider, choice, [(60,60),(60,60)], cell_snap=True)
+    assert [doc.object(oid).position[:2] for oid in ids] == [(60,60), (40,40)]
+
+
+def test_document_reads_playable_bound_minis(object_map):
+    from test_objects import fx
+    from tededit import kernel
+    doc, _ = object_map
+    bounds = fx.chunk(0x103, fx.mini(5, struct.pack('<3f', 20, 40, -100))
+                      + fx.mini(6, struct.pack('<3f', 100, 120, 100)))
+    # A separate parsed tree isolates the bounds reader from placement fixtures.
+    doc.tree = kernel.import_kernel_module('ted_format').parse(fx.chunk(1, bounds, container_bit=True))
+    assert doc.playable_bounds() == ((20,40), (100,120))
     doc.passability[:] = 256
-    doc.passability[passability_row(2, 8), 2] = 1
-    doc.passability[passability_row(1, 8), 1] = 1
-    ids = doc.place_objects(provider, choice, [(55,55),(55,55)], cell_snap=True)
-    assert doc.object(ids[0]).position[:2] == (40,40)
-    # The placed position lies in cell 1,1. The containing-cell approximation
-    # leaves 2,2 free, so a second snap can produce the same position.
-    assert doc.object(ids[1]).position[:2] == (40,40)
-    assert doc.history.labels == ('Place objects',)
+    doc.passability[3, 1] = 1  # x equals the lower bound: blocked
+    doc.passability[5, 2] = 1
+    assert snap_position(20, 60, doc.passability, bounds=doc.playable_bounds()) == (40,100)
