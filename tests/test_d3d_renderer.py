@@ -1,0 +1,136 @@
+"""Optional native smoke check; CPU/error-path checks need no native DLL."""
+
+import os
+import sys
+
+import numpy as np
+import pytest
+
+from tededit.d3d import renderer as module
+
+
+def test_missing_dll_has_actionable_import_error(monkeypatch):
+    path = module.DLL_PATH.parent / "missing-test-tedrender.dll"
+    assert not path.exists()
+    monkeypatch.setattr(module, "DLL_PATH", path)
+    with pytest.raises(ImportError, match=r"missing.*tedrender\.dll.*build\.cmd.*June 2010"):
+        module.Renderer(0, 320, 240)
+
+
+def test_absent_installed_dll_is_reported():
+    if module.DLL_PATH.is_file():
+        pytest.skip("DLL is installed; use the native test")
+    with pytest.raises(ImportError, match="VS 2022 x64"):
+        module.Renderer(0, 320, 240)
+
+
+def test_numpy_conversion_preserves_row_vector_matrix_and_sliced_arrays():
+    matrix = np.arange(16, dtype=np.float64).reshape(4, 4)
+    converted = module._floats(matrix, (4, 4))
+    np.testing.assert_array_equal(converted, matrix)
+    assert converted.dtype == np.float32 and converted.flags.c_contiguous
+    sliced = np.arange(24).reshape(4, 6)[:, :3]
+    converted = module._floats(sliced, (4, 3))
+    np.testing.assert_array_equal(converted, sliced)
+    assert converted.flags.c_contiguous
+    with pytest.raises(ValueError):
+        module._uints([-1, 0, 1])
+    with pytest.raises(ValueError):
+        module._uints([2**32])
+    with pytest.raises(ValueError):
+        module._floats([np.nan])
+
+
+def test_native_renderer_on_hidden_child_hwnd():
+    if not module.DLL_PATH.is_file():
+        pytest.skip("Build native/tedrender/build.cmd to enable the native smoke test")
+    if sys.platform != "win32":
+        pytest.skip("D3D9 requires Windows")
+    # Do not change the process platform for this test or create an offscreen HWND.
+    if os.environ.get("QT_QPA_PLATFORM", "").lower().split(":", 1)[0] in ("offscreen", "minimal"):
+        pytest.skip("A real native Qt Windows platform is required")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QWidget
+    app = QApplication.instance() or QApplication([])
+    if app.platformName().lower() != "windows":
+        pytest.skip("Run under Qt's default Windows platform")
+    parent = QWidget()
+    widget = QWidget(parent)
+    widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+    widget.resize(320, 240)
+    try:
+        with module.Renderer(int(widget.winId()), 320, 240) as renderer:
+            # Hidden-window presentation may be skipped as occluded, but must not fail.
+            assert isinstance(renderer.render(0.1, 0.2, 0.3, []), bool)
+            assert isinstance(renderer.resize(400, 300), bool)
+            assert isinstance(renderer.render(0.1, 0.2, 0.3, []), bool)
+    finally:
+        widget.close()
+        parent.close()
+
+
+def test_qt_lifecycle_and_orbit_without_dll(monkeypatch):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent, QWheelEvent
+    from PySide6.QtWidgets import QApplication
+    from tededit.ui import d3d_view
+
+    created = []
+
+    class FakeRenderer:
+        def __init__(self, hwnd, width, height):
+            self.calls = []
+            self.closed = False
+            created.append(self)
+
+        def resize(self, width, height):
+            self.calls.append(("resize", width, height))
+            return True
+
+        def render(self, r, g, b, draws):
+            self.calls.append(("render", draws))
+            return True
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(d3d_view, "Renderer", FakeRenderer)
+    # CPU widget checks do not need a default-platform HWND.
+    if QApplication.instance() is None:
+        monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    view = d3d_view.D3DView()
+    initialized = []
+    view.initialize_renderer = initialized.append
+    assert view.renderer is None
+    try:
+        view.show()
+        app.processEvents()
+        assert initialized == created and len(created) == 1
+        assert view.paintEngine() is None and view._timer.isActive()
+        view.render()
+        assert any(call[0] == "render" for call in created[0].calls)
+        view.resize(400, 300)
+        app.processEvents()
+        assert any(call[0] == "resize" for call in created[0].calls)
+        original_yaw, original_distance = view.yaw, view.distance
+        view._mouse = QPointF(10, 10)
+        move = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(30, 20), QPointF(30, 20),
+                           Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier)
+        view.mouseMoveEvent(move)
+        assert view.yaw < original_yaw
+        wheel = QWheelEvent(QPointF(30, 20), QPointF(30, 20),
+                            QPoint(), QPoint(0, 120),
+                            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                            Qt.ScrollPhase.NoScrollPhase, False)
+        view.wheelEvent(wheel)
+        assert view.distance < original_distance
+        view.hide()
+        assert not view._timer.isActive()
+        view.show()
+        assert len(created) == 1
+    finally:
+        view.close()
+        assert created[0].closed
+        app.processEvents()

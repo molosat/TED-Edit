@@ -1,0 +1,230 @@
+"""ctypes owner of the single-device tedrender C ABI. Use on the GUI thread."""
+
+import ctypes as ct
+import os
+from pathlib import Path
+import threading
+
+import numpy as np
+
+DLL_PATH = Path(__file__).resolve().parents[1] / "native" / "tedrender.dll"
+UNKNOWN_KEY = -2
+FRAME_SKIPPED = 1
+_INT_MAX = 2**31 - 1
+_FLOAT = ct.POINTER(ct.c_float)
+_UINT = ct.POINTER(ct.c_uint32)
+_INT = ct.POINTER(ct.c_int)
+
+
+class RendererError(RuntimeError):
+    def __init__(self, message, status=-1):
+        super().__init__(message)
+        self.status = status
+
+
+class UnknownParameterError(RendererError, KeyError):
+    """The effect has neither a matching semantic nor a matching name."""
+
+
+def _floats(value, shape=None):
+    array = np.ascontiguousarray(value, dtype=np.float32)
+    if shape is not None and array.shape != shape:
+        raise ValueError(f"Expected shape {shape}, got {array.shape}")
+    if not np.isfinite(array).all():
+        raise ValueError("Float arrays must be finite")
+    if array.size > _INT_MAX:
+        raise ValueError("Array exceeds the C ABI size limit")
+    return array
+
+
+def _uints(value, shape=None):
+    array = np.asarray(value)
+    if not np.issubdtype(array.dtype, np.integer) or np.any(array < 0) or np.any(array > 0xFFFFFFFF):
+        raise ValueError("Expected unsigned 32-bit integers")
+    if shape is not None and array.shape != shape:
+        raise ValueError(f"Expected shape {shape}, got {array.shape}")
+    if array.size > _INT_MAX:
+        raise ValueError("Array exceeds the C ABI size limit")
+    return np.ascontiguousarray(array, dtype=np.uint32)
+
+
+class Renderer:
+    """One native renderer per process, explicitly closed before HWND destruction.
+
+    Load methods return nonnegative resource IDs. Setters raise on failure;
+    render and resize return False for transient lost/occluded frames.
+    """
+
+    def __init__(self, hwnd: int, width: int, height: int):
+        self._closed = True
+        self._thread = threading.get_ident()
+        if not DLL_PATH.is_file():
+            raise ImportError(f"Native D3D9 renderer is missing: {DLL_PATH}. "
+                              "Build it with native\\tedrender\\build.cmd "
+                              "(VS 2022 x64 Build Tools and June 2010 DirectX SDK).")
+        if os.name != "nt" or ct.sizeof(ct.c_void_p) != 8:
+            raise ImportError("tedrender.dll requires 64-bit Python on Windows")
+        try:
+            self._dll = ct.CDLL(str(DLL_PATH))  # C ABI is cdecl, not stdcall.
+            self._bind()
+        except (OSError, AttributeError) as exc:
+            raise ImportError(f"Cannot load native D3D9 renderer {DLL_PATH}: {exc}. "
+                              "Rebuild for x64 and install the June 2010 DirectX "
+                              "runtime (D3DX9_43.dll) and VC++ x64 runtime.") from exc
+        self._check(self._dll.tr_create(ct.c_void_p(int(hwnd)), self._dimension(width),
+                                        self._dimension(height)))
+        self._closed = False
+
+    def _bind(self):
+        signatures = {
+            "tr_create": [ct.c_void_p, ct.c_int, ct.c_int],
+            "tr_resize": [ct.c_int, ct.c_int], "tr_destroy": [],
+            "tr_load_effect": [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int],
+            "tr_effect_technique": [ct.c_int, ct.c_void_p, ct.c_int],
+            "tr_load_texture": [ct.c_void_p, ct.c_int],
+            "tr_set_mesh": [_FLOAT, _FLOAT, _UINT, ct.c_int, _UINT, ct.c_int],
+            "tr_set_matrix": [ct.c_int, ct.c_char_p, _FLOAT],
+            "tr_set_matrix_array": [ct.c_int, ct.c_char_p, _FLOAT, ct.c_int],
+            "tr_set_vector": [ct.c_int, ct.c_char_p, _FLOAT],
+            "tr_set_float_array": [ct.c_int, ct.c_char_p, _FLOAT, ct.c_int],
+            "tr_set_texture": [ct.c_int, ct.c_char_p, ct.c_int],
+            "tr_render": [ct.c_float, ct.c_float, ct.c_float, _INT, ct.c_int],
+            "tr_last_error": [ct.c_void_p, ct.c_int],
+        }
+        for name, args in signatures.items():
+            function = getattr(self._dll, name)
+            function.argtypes, function.restype = args, ct.c_int
+
+    @staticmethod
+    def _dimension(value):
+        value = int(value)
+        if not 1 <= value <= _INT_MAX:
+            raise ValueError("Window dimensions must be positive C integers")
+        return value
+
+    @staticmethod
+    def _key(key):
+        encoded = key.encode("ascii")
+        if not encoded or b"\0" in encoded:
+            raise ValueError("Parameter key must be nonempty ASCII without NUL")
+        return encoded
+
+    def _guard(self):
+        if threading.get_ident() != self._thread:
+            raise RendererError("Use the renderer on its creating GUI thread")
+        if self._closed:
+            raise RendererError("Renderer is closed")
+
+    def _check(self, status, message=None):
+        if status < 0:
+            error = UnknownParameterError if status == UNKNOWN_KEY else RendererError
+            raise error(message or self.last_error() or f"Native renderer status {status}", status)
+        return status
+
+    def last_error(self):
+        buffer = ct.create_string_buffer(4096)
+        self._dll.tr_last_error(buffer, len(buffer))
+        return buffer.value.decode("utf-8", errors="replace")
+
+    def resize(self, width, height):
+        self._guard()
+        return self._check(self._dll.tr_resize(self._dimension(width), self._dimension(height))) == 0
+
+    def close(self):
+        if not self._closed:
+            self._guard()
+            self._check(self._dll.tr_destroy())
+            self._closed = True
+
+    destroy = close
+
+    def __enter__(self):
+        self._guard()
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    @staticmethod
+    def _bytes(data):
+        data = bytes(data)
+        if not data or len(data) > _INT_MAX:
+            raise ValueError("Binary data must be nonempty and fit a C integer")
+        return ct.create_string_buffer(data, len(data))
+
+    def load_effect(self, data):
+        self._guard()
+        data = self._bytes(data)
+        error = ct.create_string_buffer(4096)
+        status = self._dll.tr_load_effect(data, len(data), error, len(error))
+        return self._check(status, error.value.decode("utf-8", errors="replace"))
+
+    def effect_technique(self, effect):
+        self._guard()
+        name = ct.create_string_buffer(1024)
+        self._check(self._dll.tr_effect_technique(effect, name, len(name)))
+        return name.value.decode("utf-8", errors="replace")
+
+    def load_texture(self, data):
+        self._guard()
+        data = self._bytes(data)
+        return self._check(self._dll.tr_load_texture(data, len(data)))
+
+    def set_mesh(self, positions, normals, colors, indices):
+        self._guard()
+        positions = _floats(positions)
+        if positions.ndim != 2 or positions.shape[1] != 3 or not len(positions):
+            raise ValueError("Positions must be nonempty (n, 3)")
+        normals = _floats(normals, positions.shape)
+        colors = _uints(colors, (len(positions),))
+        indices = _uints(indices)
+        if indices.ndim != 1 or not indices.size or indices.size % 3:
+            raise ValueError("Indices must be a nonempty flat triangle list")
+        if indices.max() >= len(positions):
+            raise ValueError("Mesh index out of bounds")
+        return self._check(self._dll.tr_set_mesh(positions.ctypes.data_as(_FLOAT),
+            normals.ctypes.data_as(_FLOAT), colors.ctypes.data_as(_UINT), len(positions),
+            indices.ctypes.data_as(_UINT), indices.size))
+
+    def _set_array(self, function, effect, key, array, count=None):
+        self._guard()
+        args = [effect, self._key(key), array.ctypes.data_as(_FLOAT)]
+        if count is not None:
+            args.append(count)
+        self._check(getattr(self._dll, function)(*args))
+
+    def set_matrix(self, effect, key, matrix):
+        self._set_array("tr_set_matrix", effect, key, _floats(matrix, (4, 4)))
+
+    def set_matrix_array(self, effect, key, matrices):
+        array = _floats(matrices)
+        if array.ndim != 3 or array.shape[1:] != (4, 4) or not len(array):
+            raise ValueError("Expected nonempty (n, 4, 4) matrices")
+        self._set_array("tr_set_matrix_array", effect, key, array, len(array))
+
+    def set_vector(self, effect, key, vector):
+        self._set_array("tr_set_vector", effect, key, _floats(vector, (4,)))
+
+    def set_float_array(self, effect, key, values):
+        array = _floats(values)
+        if array.ndim != 1 or not array.size:
+            raise ValueError("Expected a nonempty float vector")
+        self._set_array("tr_set_float_array", effect, key, array, array.size)
+
+    def set_texture(self, effect, key, texture):
+        self._guard()
+        self._check(self._dll.tr_set_texture(effect, self._key(key), texture))
+
+    def render(self, r, g, b, draw_list):
+        self._guard()
+        colour = _floats((r, g, b), (3,))
+        draws = np.asarray(draw_list)
+        if draws.size == 0:
+            draws = np.empty((0, 2), dtype=np.int32)
+        if (draws.ndim != 2 or draws.shape[1] != 2
+                or not np.issubdtype(draws.dtype, np.integer)
+                or np.any(draws < 0) or np.any(draws > _INT_MAX) or draws.size > _INT_MAX):
+            raise ValueError("Draw list must contain (effect, mesh) integer pairs")
+        draws = np.ascontiguousarray(draws, dtype=np.int32)
+        status = self._dll.tr_render(*map(float, colour), draws.ctypes.data_as(_INT), len(draws))
+        return self._check(status) == 0

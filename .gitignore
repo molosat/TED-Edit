@@ -14,3 +14,9 @@ dist/
 packaging/staging/
 .build-tools/
 .build-temp/
+tededit/native/*.dll
+native/tedrender/build/
+native/tedrender/*.obj
+native/tedrender/*.exp
+native/tedrender/*.lib
+native/tedrender/*.pdb
