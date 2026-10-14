@@ -1,5 +1,5 @@
-"""Map objects (pass44): types, placement, colour, constants and ObjectScene
-with a fake native renderer. No game files."""
+"""Map objects (pass44, pass45): types, placement, colour, constants, LOD,
+skinning, wind and ObjectScene with a fake native renderer. No game files."""
 
 import struct
 from dataclasses import replace
@@ -33,6 +33,8 @@ def building_alo():
                      + bone("FLAG", 0, ((1, 0, 0, 5), (0, 1, 0, 0), (0, 0, 1, 20)), billboard=5), True)
     bump = (param(alo.PARAM_FLOAT4, "Colorization", (1, 1, 1, 1)), param(alo.PARAM_TEXTURE, "BaseTexture", "W_Body.tga"),
             param(alo.PARAM_FLOAT4, "Diffuse", (.5, .5, .5, 1)))
+    arm = vertices(QUAD + (6, 0, 0))
+    arm["bone_index"][:, 0] = 1    # palette entry 0 is reserved (pass45)
     meshes = [mesh("Body_ALT0", "MeshBumpColorize.fx", "alD3dVertNU2U3U3", vertices(QUAD + (0, 0, 0)), QUAD_INDICES, bump),
               mesh("Body_ALT1", "MeshBumpColorize.fx", "alD3dVertNU2U3U3", vertices(QUAD + (1, 0, 0)), QUAD_INDICES, bump),
               mesh("Flag", "MeshGloss.fx", "alD3dVertNU2", vertices(QUAD + (2, 0, 0)), QUAD_INDICES,
@@ -41,7 +43,7 @@ def building_alo():
                    (param(alo.PARAM_FLOAT4, "Color", (1, 1, 1, 0)),)),
               mesh("Shadow", "MeshShadowVolume.fx", "alD3dVertN", vertices(QUAD + (4, 0, 0)), QUAD_INDICES),
               mesh("Leaves", "Tree.fx", "alD3dVertNU2", vertices(QUAD + (5, 0, 0)), QUAD_INDICES),
-              mesh("Arm", "RSkinGloss.fx", "alD3dVertRSkinNU2", vertices(QUAD + (6, 0, 0)), QUAD_INDICES),
+              mesh("Arm", "RSkinGloss.fx", "alD3dVertRSkinNU2", arm, QUAD_INDICES),
               mesh("Hidden", "MeshGloss.fx", "alD3dVertNU2", vertices(QUAD + (7, 0, 0)), QUAD_INDICES, hidden=True),
               mesh("Collide", "MeshGloss.fx", "alD3dVertNU2", vertices(QUAD + (8, 0, 0)), QUAD_INDICES, collision=True)]
     # Object numbering: the light is object 0, so mesh i is object i + 1.
@@ -75,6 +77,13 @@ TYPES_XML = b"""<?xml version="1.0"?>
   <GenericObject Name="Broken">
     <Land_Model_Name>W_Missing.alo</Land_Model_Name>
   </GenericObject>
+  <GenericObject Name="Squad">
+    <Variant_Of_Existing_Type>House</Variant_Of_Existing_Type>
+    <Company_Units>House, House</Company_Units>
+  </GenericObject>
+  <GenericObject Name="Grove">
+    <Land_Model_Name>W_Grove.alo</Land_Model_Name>
+  </GenericObject>
 </GameObjectFiles>"""
 FACTION_FILES = b"<FactionFiles><File>Factions.xml</File></FactionFiles>"
 FACTIONS_XML = b"""<Factions>
@@ -83,9 +92,25 @@ FACTIONS_XML = b"""<Factions>
 </Factions>"""
 
 
+def grove_alo():
+    """Three LODs of a tree (the engine draws one per frame), an unsuffixed
+    trunk drawn at every LOD and a grass tuft; 30 units tall."""
+    tall = QUAD + (0, 0, 0)
+    tall[:2, 2] = 30.
+    crown = ((-10, -10, 0), (10, 10, 33))
+    meshes = [mesh("Crown_LOD0", "Tree.fx", "alD3dVertNU2", vertices(tall), QUAD_INDICES, bounds=crown),
+              mesh("Crown_LOD1", "Tree.fx", "alD3dVertNU2", vertices(tall + (0, 0, 1)), QUAD_INDICES, bounds=crown),
+              mesh("Crown_LOD2", "Tree.fx", "alD3dVertNU2", vertices(tall + (0, 0, 2)), QUAD_INDICES, bounds=crown),
+              mesh("Trunk", "MeshGloss.fx", "alD3dVertNU2", vertices(tall + (0, 0, 3)), QUAD_INDICES, bounds=crown),
+              mesh("Tuft", "Grass.fx", "alD3dVertGrass", vertices(QUAD + (0, 0, 4)), QUAD_INDICES, bounds=crown)]
+    return chunk(0x200, chunk(0x201, struct.pack("<I", 1) + bytes(124)) + bone("Root", None, IDENTITY_ROWS), True) \
+        + b"".join(meshes)
+
+
 def game():
     return FakeGameData({"DATA/XML/OBJECTS.XML": TYPES_XML, "DATA/XML/FACTIONFILES.XML": FACTION_FILES,
                          "DATA/XML/FACTIONS.XML": FACTIONS_XML, "DATA/ART/MODELS/W_HOUSE.ALO": building_alo(),
+                         "DATA/ART/MODELS/W_GROVE.ALO": grove_alo(),
                          "DATA/ART/TEXTURES/W_BODY.DDS": b"body", "DATA/ART/TEXTURES/W_FLAG.TGA": b"flag"})
 
 
@@ -125,13 +150,55 @@ def test_declaration_layouts_follow_the_traced_strides():
         assert dtype.itemsize == stride
     _, elements = alo.declaration_layout("alD3dVertNU2U3U3")
     assert elements == ((0, 2, 0, 0), (12, 2, 3, 0), (24, 1, 5, 0), (32, 2, 6, 0), (44, 2, 7, 0))
-    assert alo.declaration_layout("alD3dVertRSkinNU2") is None
+    assert alo.declaration_layout("alD3dVertB4I4RSkinNU2") is None
     sub = alo.parse_alo(building_alo()).meshes[0].submeshes[0]
     out, _ = alo.declaration_vertices(sub)
     np.testing.assert_array_equal(out["position"], QUAD)
     np.testing.assert_array_equal(out["uv0"], sub.vertices["uv"][:, 0])
     with pytest.raises(alo.AloError):
-        alo.declaration_vertices(sub, "alD3dVertGrass")
+        alo.declaration_vertices(sub, "alD3dVertB4I4RSkinNU2")
+
+
+def test_skinned_and_grass_declarations_follow_the_engine_tables():
+    # pass45: engine tables 0x140f08ff0 / 09010 / 09038 / 09158.
+    layouts = {"alD3dVertRSkinNU2": (24, ((0, 2, 0, 0), (12, 7, 3, 0), (20, 6, 5, 0))),
+               "alD3dVertRSkinNU2C": (32, ((0, 2, 0, 0), (12, 7, 3, 0), (20, 4, 10, 0), (24, 1, 5, 0))),
+               "alD3dVertRSkinNU2U3U3": (52, ((0, 2, 0, 0), (12, 7, 3, 0), (20, 1, 5, 0), (28, 2, 6, 0),
+                                              (40, 2, 7, 0))),
+               "alD3dVertGrass": (24, ((0, 2, 0, 0), (12, 6, 5, 0), (16, 1, 5, 1)))}
+    for name, (stride, elements) in layouts.items():
+        dtype, actual = alo.declaration_layout(name)
+        assert dtype.itemsize == stride and actual == elements, name
+    src = np.zeros(3, dtype=alo.MASTER_VERTEX)
+    src["normal"] = ((-0.5248640179634094, -0.40416187047958374, -0.7491134405136108),
+                     (0.9999655485153198, -0.008059858344495296, -0.001985847484320402), (0, 0, 1))
+    src["uv"][:, 0] = ((0.2914533019065857, 0.872077226638794), (0.9995005130767822, 0.000499725341796875),
+                       (-.5, 9.))
+    src["bone_index"][:, 0] = (1, 7, 2)
+    src["bone_weight"][:, :3] = (34.25, -34.0, 4.6)
+    sub = alo.SubMesh("RSkinGloss.fx", "alD3dVertRSkinNU2", (), src, np.array((0, 1, 2), np.uint16), (0, 1, 2))
+    out, _ = alo.declaration_vertices(sub)
+    # OBSERVED (EB_TLTower, RI_Infantry): trunc(n * 16384), w the palette index; trunc(uv * 4096).
+    assert out["normal_skin"].tolist() == [[-8599, -6621, -12273, 1], [16383, -132, -32, 7], [0, 0, 16384, 2]]
+    assert out["uv0_short"].tolist() == [[1193, 3572], [4093, 2], [-2048, 32767]]
+    grass, _ = alo.declaration_vertices(sub, "alD3dVertGrass")
+    assert grass["clump"].tolist() == [[34.25, -34.0]] * 3
+
+
+def test_engine_lod_and_alt_names():
+    assert [alo.engine_lod(n) for n in ("A", "A_LOD0", "A_LOD2", "A_ALT1_LOD12", "A_lod1", "A_LOD")] \
+        == [-1, 0, 2, 1, -1, 0]
+    assert [alo.engine_alt(n) for n in ("A", "B_ALT1", "B_ALT1_LOD2", "B_ALT", "B_alt2")] == [-1, 1, 1, 0, -1]
+    grove = alo.parse_alo(grove_alo())
+    assert alo.max_lod(grove) == 2 and alo.max_lod(alo.parse_alo(building_alo())) == 0
+    assert alo.object_meshes(grove) == [0, 1, 2, 3, 4]
+    low, high = alo.model_box(grove)
+    np.testing.assert_allclose(low, (-10, -10, 0))
+    np.testing.assert_allclose(high, (10, 10, 33))
+    house = alo.parse_alo(building_alo())
+    # Hidden meshes are not drawn but count towards the box (bounds through each mesh's bone).
+    assert 7 not in alo.object_meshes(house)
+    np.testing.assert_allclose(np.array(alo.model_box(house)), ((-1, -1, -1), (6, 1, 21)))
 
 
 # --- types, factions and colour ------------------------------------------------
@@ -193,13 +260,14 @@ def test_object_matrix_turns_by_heading_plus_90_and_scales():
     np.testing.assert_allclose(tilted[:3, :3], expected.T)
 
 
-def test_object_draws_place_meshes_on_their_bones_and_skip_deferred_families():
+def test_object_draws_place_meshes_on_their_bones():
     assets = assets_for()
     draws, skipped = module.object_draws(obj(7, "PAD", owner=1), assets, wind_heading=0.)
-    assert [(d.mesh, d.stem) for d in draws] == [(0, "MESHBUMPCOLORIZE"), (2, "MESHGLOSS"), (3, "MESHADDITIVE"),
-                                                 (8, "MESHGLOSS")]
-    assert skipped == {"tree": 1, "skinned": 1}
-    body, flag, glow, _ = draws
+    assert [(d.mesh, d.stem, d.kind) for d in draws] == [
+        (0, "MESHBUMPCOLORIZE", "rigid"), (2, "MESHGLOSS", "rigid"), (3, "MESHADDITIVE", "rigid"),
+        (5, "TREE", "tree"), (6, "RSKINGLOSS", "skin"), (8, "MESHGLOSS", "rigid")]
+    assert skipped == {"shadow": 1}
+    body, flag, glow, leaves, arm, _ = draws
     placement = module.object_matrix((100, 200, 5), (0, 0, 30), 2.)
     np.testing.assert_allclose(body.world, alo.parse_alo(building_alo()).mesh_transform(0) @ placement)
     # The wind billboard turns to Rz(90) whatever the heading, at the placed bone.
@@ -212,8 +280,52 @@ def test_object_draws_place_meshes_on_their_bones_and_skip_deferred_families():
     assert plain[0].mesh == 1 and [n for n, _ in plain[2].overrides] == ["Colorization"]
     assert module.object_draws(obj(9, "HOUSE", owner=5), assets) == ([], {"owner": 1})
     assert module.object_draws(obj(10, "BROKEN"), assets) == ([], {})
-    lines = module.skipped_summary({"tree": 2, "grass": 0, "skinned": 1, "owner": 3})
-    assert "2 tree" in lines[0] and "skinned" in lines[0] and "3 objects" in lines[1]
+    # A skinned sub-mesh draws in the rest pose: model space through its palette.
+    np.testing.assert_allclose(arm.world, placement)
+    palette = dict(arm.overrides)["SKINMATRIXARRAY"].reshape(24, 4, 4)
+    np.testing.assert_allclose(palette[0], np.eye(4))
+    np.testing.assert_allclose(palette[1:], np.repeat(placement[None], 23, axis=0), rtol=1e-6)
+    # The tree bends at its box centre with the box height times Scale_Factor.
+    np.testing.assert_allclose(leaves.bend, (*(np.array((2.5, 0, 10, 1)) @ placement)[:2], 2 * 22), atol=1e-9)
+    assert body.bend is None and leaves.max_lod == 0 and leaves.lod == -1
+    squad, reasons = module.object_draws(obj(11, "SQUAD"), assets_for(names=("SQUAD",)))
+    assert squad and reasons == {"shadow": 1, "members": 1}
+    lines = module.skipped_summary({"members": 2, "bones": 1, "owner": 3})
+    assert "2 companies" in lines[0] and "24 bones" in lines[1] and "3 objects" in lines[2]
+
+
+def test_lod_factor_and_choice_follow_the_engine():
+    _, view, projection = camera().matrices(640, 480)
+    centre = np.array((100., 200., 0.))
+    near = np.array((centre, (300., 300., 300.)))
+    far = np.array((centre + (0, 6000, 0), (20., 20., 20.)))
+    factors = module.lod_factors(np.array((near, far)), view, projection)
+    # The factor: 4 K max_i |ndc(c + e_i) - ndc(c)|^2, clamped to [0, 1].
+    vp = view @ projection
+
+    def ndc(p):
+        q = np.append(p, 1) @ vp
+        return q[:2] / q[3]
+    expected = min(1., max(np.sum((ndc(far[0] + np.eye(3)[i] * 20) - ndc(far[0])) ** 2) for i in range(3))
+                   * 4 * module.LOD_SCALE)
+    assert factors[0] == 1. and factors[1] == pytest.approx(expected) and 0 < expected < 1
+    assert module.chosen_lods([0., .34, .67, 1., .5], [2, 2, 2, 2, 0]).tolist() == [0, 1, 2, 2, 0]
+    behind = np.array((centre + (0, -9000, 0), (1., 1., 1.)))
+    assert module.lod_factors(behind[None], view, projection)[0] == 1.
+
+
+def test_wind_bend_and_grass_parameters():
+    wind = module.wind_vector(5.0556, 30)
+    np.testing.assert_allclose(wind, (5.0556 * np.cos(np.radians(30)), 5.0556 * .5, 0), atol=1e-12)
+    np.testing.assert_allclose(module.wind_grass_params(wind), (np.cos(np.radians(30)), .5, 0, 5.0556), rtol=1e-6)
+    assert module.wind_grass_params((0, 0, 0)).tolist() == [0, 0, 0, 0]
+    t, (cx, cy, h) = 12.92248, (250., 125., 20.)
+    tau = 2 * np.pi
+    amount = .5 * (np.sin(tau * t / 3 + tau * np.sin(tau * cx / 1000) * np.sin(tau * cy / 1000)) + 1)
+    bend = module.wind_bend([(cx, cy, h), (cx, cy, 0.)], t, wind)
+    np.testing.assert_allclose(bend[0], (*(amount * wind), 1 / h ** 2), rtol=1e-6)
+    assert bend[1][3] == 0.   # deviation: no division by zero
+    assert module.scene_time(28800 + 2.5) == pytest.approx(2.5)
 
 
 # --- constants -------------------------------------------------------------------
@@ -265,6 +377,7 @@ def test_visibility_and_transparent_order():
     behind = SimpleNamespace(centre=np.array((100., -5000., 0.)), radius=5.)
     assert module.visible([near, far, behind], view, projection).tolist() == [True, True, False]
     assert module.back_to_front([near, far], camera().eye) == [1, 0]
+    assert module.back_to_front([], camera().eye) == []
 
 
 # --- the scene ----------------------------------------------------------------------
@@ -273,6 +386,9 @@ class ObjectRenderer:
     """Records the calls ObjectScene makes; effect strings per shader name."""
 
     STRINGS = {b"MeshAdditive.fx": {"_ALAMO_RENDER_PHASE": "Transparent", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2"},
+               b"Tree.fx": {"_ALAMO_RENDER_PHASE": "Transparent", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2"},
+               b"Grass.fx": {"_ALAMO_RENDER_PHASE": "SemiOpaque", "_ALAMO_VERTEX_TYPE": "alD3dVertGrass"},
+               b"RSkinGloss.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertRSkinNU2"},
                b"MeshGloss.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2"},
                b"MeshBumpColorize.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2U3U3"}}
     PARAMETERS = {"Colorization", "BaseTexture", "Diffuse", "Color", "FOW_TEXTURE", "TIME"}
@@ -282,6 +398,8 @@ class ObjectRenderer:
         self.effects, self.meshes, self.textures, self.blocks, self.targets = {}, {}, {}, {}, {}
         self.values, self.presets, self.released, self.rendered = {}, {}, [], []
         self.fail_effect = None
+        self.fail_block = None     # effect name -> True to fail its blocks
+        self.fail_values = None    # effect name -> True to fail its frame values
         self.cube_shaders = set()
 
     def _id(self):
@@ -346,6 +464,35 @@ class ObjectRenderer:
         self.blocks[resource] = (effect, values)
         return resource
 
+    def set_values(self, effect, layout, row):
+        if self.fail_values is not None and self.fail_values(self.effects[effect]):
+            raise RendererError("values failed")
+        offset = 0
+        for key, size in zip(layout.keys, layout.sizes):
+            self.values[effect, key] = np.array(row[offset:offset + size])
+            offset += size
+
+    def record_block_rows(self, effects, layout, table, ids=None):
+        ids = [-1] * len(effects) if ids is None else [int(i) for i in ids]
+        out = list(ids)
+        for n, (effect, row) in enumerate(zip(effects, table)):
+            effect = int(effect)
+            if self.fail_block is not None and self.fail_block(self.effects[effect]):
+                return np.array(out), n, RendererError("block failed")
+            assert len(row) == sum(layout.sizes)
+            values, offset = {}, 0
+            for key, size in zip(layout.keys, layout.sizes):
+                values[key] = np.array(row[offset:offset + size])
+                offset += size
+            if ids[n] >= 0:
+                assert self.blocks[ids[n]][0] == effect
+                resource = ids[n]
+            else:
+                resource = self._id()
+            self.blocks[resource] = (effect, values)
+            out[n] = resource
+        return np.array(out), len(effects), None
+
     def delete_param_block(self, block):
         self.released.append(("block", block))
         del self.blocks[block]
@@ -391,10 +538,10 @@ def test_scene_draws_opaque_and_transparent_with_one_effect_per_material():
     assert scene.pending == 0 and scene.background_draws == []
     opaque, transparent = scene.opaque_draws, scene.transparent_draws
     shaders = [renderer.effects[d[0]] for d in opaque]
-    assert sorted(shaders) == sorted([b"MeshBumpColorize.fx", b"MeshGloss.fx", b"MeshGloss.fx"] * 2)
-    assert [renderer.effects[d[0]] for d in transparent] == [b"MeshAdditive.fx"] * 2
+    assert sorted(shaders) == sorted([b"MeshBumpColorize.fx", b"MeshGloss.fx", b"MeshGloss.fx", b"RSkinGloss.fx"] * 2)
+    assert sorted(renderer.effects[d[0]] for d in transparent) == [b"MeshAdditive.fx"] * 2 + [b"Tree.fx"] * 2
     # Materials are shared between objects: one effect per (model, mesh, sub-mesh).
-    assert len({d[0] for d in opaque + transparent}) == 4
+    assert len({d[0] for d in opaque + transparent}) == 6
     assert all(d[5] == scene_module.OBJECT_PRESET for d in opaque)
     assert all(d[5] == scene_module.OBJECT_TRANSPARENT_PRESET for d in transparent)
     assert renderer.presets[scene_module.OBJECT_PRESET][168] == 7
@@ -409,8 +556,15 @@ def test_scene_draws_opaque_and_transparent_with_one_effect_per_material():
     world = values["WORLD"].reshape(4, 4)
     np.testing.assert_allclose(values["WORLDVIEWPROJECTION"].reshape(4, 4), world @ view @ projection, rtol=1e-4,
                                atol=1e-3)
-    glow = renderer.blocks[transparent[0][4]][1]
-    assert "Color" in glow or "Color" in renderer.blocks[transparent[1][4]][1]
+    assert any("Color" in renderer.blocks[d[4]][1] for d in transparent
+               if renderer.effects[d[0]] == b"MeshAdditive.fx")
+    # Skinned draws carry their palette; trees their bend at the scene clock.
+    arm = next(d for d in opaque if renderer.effects[d[0]] == b"RSkinGloss.fx")
+    assert renderer.blocks[arm[4]][1]["SKINMATRIXARRAY"].size == 384
+    vertices, elements, _ = renderer.meshes[arm[1]]
+    assert vertices.dtype.itemsize == 24 and elements[1] == (12, 7, 3, 0)
+    tree = next(d for d in transparent if renderer.effects[d[0]] == b"Tree.fx")
+    assert renderer.blocks[tree[4]][1]["WIND_BEND_VECTOR"].size == 4
     # The ALO material and textures bind once on the material effect.
     effect = body[0]
     assert renderer.values[effect, "Diffuse"].tolist() == [.5, .5, .5, 1]
@@ -418,7 +572,7 @@ def test_scene_draws_opaque_and_transparent_with_one_effect_per_material():
     assert renderer.values[effect, "TIME"].tolist() == [2.]
     vertices, elements, _ = renderer.meshes[body[1]]
     assert vertices.dtype.itemsize == 56 and elements[3] == (32, 2, 6, 0)
-    assert any("2 tree" in line and "2 skinned" in line for line in scene.status)
+    assert scene.status == ["Object model W_Missing.alo unavailable (DATA/ART/MODELS/W_MISSING.ALO)"]
 
 
 def test_scene_uploads_within_its_budget_and_streams_the_rest(monkeypatch):
@@ -448,9 +602,49 @@ def test_scene_rerecords_only_changed_objects_and_new_cameras():
     kept = [b for b in blocks if b in renderer.blocks]
     assert len(kept) == len(changed)  # the other object's blocks survived
     assert renderer.effects == effects  # no material was rebuilt
+    before = {b: v[1]["WORLDVIEWPROJECTION"].copy() for b, v in renderer.blocks.items()}
     turned = replace(camera(), yaw_deg=40)
     scene.sync(turned, 640, 480)
-    assert not set(blocks) & set(renderer.blocks)
+    # Re-recorded in place: the same ids with the new camera's values.
+    shown = {d[4] for d in scene.draws}
+    assert shown and shown <= set(before)
+    assert all(not np.allclose(renderer.blocks[b][1]["WORLDVIEWPROJECTION"], before[b]) for b in shown)
+
+
+def test_scene_rerecords_only_trees_when_the_clock_moves():
+    scene, renderer = make_scene()
+    scene.sync(camera(), 640, 480, 1., budget=None)
+    values = {b: {k: v.copy() for k, v in entry[1].items()} for b, entry in renderer.blocks.items()}
+    scene.sync(camera(), 640, 480, 2.)
+    trees = {d[4] for d in scene.draws if renderer.effects[d[0]] == b"Tree.fx"}
+    assert len(trees) == 2
+    for block, entry in renderer.blocks.items():
+        moved = not np.array_equal(entry[1]["WIND_BEND_VECTOR"], values[block]["WIND_BEND_VECTOR"]) \
+            if "WIND_BEND_VECTOR" in entry[1] else False
+        assert moved == (block in trees) or not np.any(scene._wind_vector)
+    assert all(renderer.values[d[0], "TIME"].tolist() == [2.] for d in scene.draws
+               if (d[0], "TIME") in renderer.values)
+
+
+def test_scene_draws_the_lod_the_engine_picks():
+    grove = obj(20, "GROVE", position=(100., 200., 0.), rotation=(0., 0., 0.))
+    scene, renderer = make_scene(objects=(grove,), assets=assets_for(names=("GROVE",)))
+    scene.sync(replace(camera(), distance=60.), 640, 480, budget=None)
+    names = sorted(renderer.effects[d[0]] for d in scene.draws)
+    # One crown LOD, the trunk (no suffix) and the grass tuft (sorted with the transparent draws).
+    assert names == [b"Grass.fx", b"MeshGloss.fx", b"Tree.fx"]
+    assert len(scene.transparent_draws) == 2 and len(scene.opaque_draws) == 1
+    near_crown = next(d for d in scene.draws if renderer.effects[d[0]] == b"Tree.fx")
+    far = replace(camera(), distance=20000.)
+    scene.sync(far, 640, 480)
+    far_crown = next(d for d in scene.draws if renderer.effects[d[0]] == b"Tree.fx")
+    assert far_crown[1] != near_crown[1]   # another LOD's mesh
+    draws, _ = module.object_draws(grove, scene._assets)
+    _, view, projection = far.matrices(640, 480)
+    chosen = module.chosen_lods(module.lod_factors(draws[0].box[None], view, projection), [2])[0]
+    crown = next(d for d in draws if d.lod == chosen)
+    assert renderer.meshes[far_crown[1]][0]["position"][0][2] == pytest.approx(
+        scene._assets.models["W_GROVE.ALO"].meshes[crown.mesh].submeshes[0].vertices["position"][0][2])
 
 
 def test_scene_hides_reports_failures_and_retries_after_a_reset():
@@ -459,7 +653,8 @@ def test_scene_hides_reports_failures_and_retries_after_a_reset():
     scene, _ = make_scene(renderer=renderer)
     scene.sync(camera(), 640, 480, budget=None)
     assert any("MeshGloss.fx" in line and "bad bytecode" in line for line in scene.status)
-    assert {renderer.effects[d[0]] for d in scene.draws} == {b"MeshBumpColorize.fx", b"MeshAdditive.fx"}
+    assert {renderer.effects[d[0]] for d in scene.draws} == {b"MeshBumpColorize.fx", b"MeshAdditive.fx",
+                                                             b"RSkinGloss.fx", b"Tree.fx"}
     scene.set_visible(False)
     scene.sync(camera(), 640, 480)
     assert scene.draws == []
@@ -472,9 +667,10 @@ def test_scene_hides_reports_failures_and_retries_after_a_reset():
     renderer.fail_effect = None
     scene2.sync(camera(), 640, 480, budget=None)
     assert any(renderer.effects[d[0]] == b"MeshAdditive.fx" for d in scene2.transparent_draws)
-    missing, _ = make_scene(effects=library(missing=("MeshAdditive.fx",)))
+    missing, other = make_scene(effects=library(missing=("MeshAdditive.fx",)))
     missing.sync(camera(), 640, 480, budget=None)
-    assert missing.transparent_draws == [] and any("unavailable" in line for line in missing.status)
+    assert [other.effects[d[0]] for d in missing.transparent_draws] == [b"Tree.fx"] * 2
+    assert any("unavailable" in line for line in missing.status)
 
 
 def test_new_assets_keep_unchanged_materials_and_reload_drops_one_shader():
@@ -503,9 +699,10 @@ def test_background_objects_and_the_reflection_cube():
     scene.set_assets(space)
     scene.sync(camera(), 640, 480, budget=None)
     assert scene.background_draws and scene.opaque_draws == [] and scene.transparent_draws == []
-    block = renderer.blocks[scene.background_draws[0][4]][1]
+    effect = scene.background_draws[0][0]
     from tededit.d3d.sky import sky_sph
-    np.testing.assert_allclose(block["SPH_LIGHT_ALL"].reshape(3, 4, 4), sky_sph(scene.lighting, "background"))
+    np.testing.assert_allclose(renderer.values[effect, "SPH_LIGHT_ALL"].reshape(3, 4, 4),
+                               sky_sph(scene.lighting, "background"))
     cube = [t for t, spec in renderer.targets.items() if spec[2]]
     assert len(cube) == 1 and [f for _, f, _, _ in renderer.rendered] == list(range(6))
     assert renderer.rendered[0][2] == 0xFFFF0000 and renderer.rendered[0][3] == [("sky", 0)]
@@ -548,18 +745,23 @@ def test_model_parts_do_not_keep_models_alive():
 
 def test_a_failed_block_drops_only_its_material():
     renderer = ObjectRenderer()
-    original = renderer.record_block_row
-    def record(effect, layout, row):
-        if renderer.effects[effect] == b"MeshAdditive.fx":
-            raise RendererError("block failed")
-        return original(effect, layout, row)
-    renderer.record_block_row = record
+    renderer.fail_block = lambda name: name == b"MeshAdditive.fx"
     scene, _ = make_scene(renderer=renderer)
     scene.sync(camera(), 640, 480, budget=None)
-    assert scene.transparent_draws == [] and len(scene.opaque_draws) == 6
+    assert [renderer.effects[d[0]] for d in scene.transparent_draws] == [b"Tree.fx"] * 2
+    assert len(scene.opaque_draws) == 8
     assert any("block failed" in line for line in scene.status)
     scene.sync(replace(camera(), yaw_deg=40), 640, 480)
     assert len(scene.opaque_draws) > 0
+    # The frame constants set on each effect fail the same way.
+    renderer = ObjectRenderer()
+    renderer.fail_values = lambda name: name == b"Tree.fx"
+    scene, _ = make_scene(renderer=renderer)
+    scene.sync(camera(), 640, 480, budget=None)
+    assert [renderer.effects[d[0]] for d in scene.transparent_draws] == [b"MeshAdditive.fx"] * 2
+    assert any("values failed" in line for line in scene.status)
+    frame = next(d for d in scene.opaque_draws)
+    assert renderer.values[frame[0], "SPH_LIGHT_ALL"].size == 48 and "SPH_LIGHT_ALL" not in renderer.blocks[frame[4]][1]
 
 
 def test_unreadable_factions_still_draw_every_object():
@@ -571,17 +773,11 @@ def test_unreadable_factions_still_draw_every_object():
 
 def test_reload_clears_failures_of_retried_materials():
     renderer = ObjectRenderer()
-    original = renderer.record_block_row
-    renderer.fail = True
-    def record(effect, layout, row):
-        if renderer.fail and renderer.effects[effect] == b"MeshAdditive.fx":
-            raise RendererError("block failed")
-        return original(effect, layout, row)
-    renderer.record_block_row = record
+    renderer.fail_block = lambda name: name == b"MeshAdditive.fx"
     scene, _ = make_scene(renderer=renderer)
     scene.sync(camera(), 640, 480, budget=None)
     assert any("block failed" in line for line in scene.status)
-    renderer.fail = False
+    renderer.fail_block = None
     assert scene.reload_effect("MeshGloss.fx")
     scene.sync(replace(camera(), yaw_deg=40), 640, 480, budget=None)
     assert not any("block failed" in line for line in scene.status)

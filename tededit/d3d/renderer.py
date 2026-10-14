@@ -100,7 +100,8 @@ def load_dll():
                        "tr_set_state_preset", "tr_set_prim_mesh", "tr_set_fixed_function",
                        "tr_set_texture_transform", "tr_create_target", "tr_render_target",
                        "tr_bake_texture", "tr_read_texture", "tr_set_decl_mesh",
-                       "tr_effect_string", "tr_select_engine_technique", "tr_record_block"):
+                       "tr_effect_string", "tr_select_engine_technique", "tr_record_block",
+                       "tr_record_blocks", "tr_reset_generation", "tr_set_values"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -146,6 +147,9 @@ class Renderer:
             "tr_begin_param_block": [ct.c_int], "tr_end_param_block": [ct.c_int],
             "tr_delete_param_block": [ct.c_int],
             "tr_record_block": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
+            "tr_record_blocks": [ct.c_int, _INT, ct.c_int, ct.c_char_p, _INT, _FLOAT, _INT, _INT],
+            "tr_reset_generation": [],
+            "tr_set_values": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
             "tr_set_render_state_preset": [ct.c_int, _UINT, ct.c_int],
             "tr_set_technique": [ct.c_int, ct.c_char_p],
             "tr_set_mesh": [_FLOAT, _FLOAT, _UINT, ct.c_int, _UINT, ct.c_int],
@@ -329,6 +333,52 @@ class Renderer:
         return self._check(self._dll.tr_record_block(effect, layout.count, layout.keys,
                                                      layout.sizes.ctypes.data_as(_INT), row.ctypes.data_as(_FLOAT)))
 
+    def set_values(self, effect, layout, row):
+        """Set a float row laid out as ``layout`` on the effect itself (no
+        block); keys the effect lacks are skipped."""
+        self._guard()
+        row = _floats(row)
+        if row.shape != (layout.total,):
+            raise ValueError(f"Expected {layout.total} floats, got {row.shape}")
+        self._check(self._dll.tr_set_values(effect, layout.count, layout.keys, layout.sizes.ctypes.data_as(_INT),
+                                            row.ctypes.data_as(_FLOAT)))
+
+    def record_block_rows(self, effects, layout, table, ids=None):
+        """Record one block per row of ``table`` (rows x layout.total floats)
+        in one native call; row i belongs to ``effects[i]``. ``ids[i]`` is -1
+        for a new block or a block of the same effect to replace in place
+        (its id is kept). Returns (ids, done, error): the block ids, the rows
+        recorded, and the RendererError that stopped row ``done`` (None when
+        every row was recorded; that row's old block is left as it was).
+        A pending device reset raises."""
+        self._guard()
+        effects = np.ascontiguousarray(effects, dtype=np.int32).reshape(-1)
+        table = _floats(table)
+        rows = len(effects)
+        if table.shape != (rows, layout.total):
+            raise ValueError(f"Expected {rows} x {layout.total} block floats, got {table.shape}")
+        ids = (np.full(rows, -1, dtype=np.int32) if ids is None
+               else np.array(ids, dtype=np.int32).reshape(-1).copy())
+        if ids.shape != (rows,):
+            raise ValueError("Expected one block id per row")
+        done = ct.c_int(0)
+        status = self._dll.tr_record_blocks(rows, effects.ctypes.data_as(_INT), layout.count, layout.keys,
+                                            layout.sizes.ctypes.data_as(_INT), table.ctypes.data_as(_FLOAT),
+                                            ids.ctypes.data_as(_INT), ct.byref(done))
+        if status >= 0:
+            return ids, rows, None
+        error = UnknownParameterError if status == UNKNOWN_KEY else RendererError
+        exc = error(self.last_error() or f"Native renderer status {status}", status)
+        if status == -4:
+            raise exc
+        return ids, int(done.value), exc
+
+    @property
+    def reset_generation(self):
+        """Successful device resets so far; render-target contents are lost on each."""
+        self._guard()
+        return self._check(self._dll.tr_reset_generation())
+
     def delete_param_block(self, block):
         self._guard()
         self._check(self._dll.tr_delete_param_block(block))
@@ -475,20 +525,37 @@ class Renderer:
         """Accept (effect, mesh), the six-field terrain records or full
         ten-field Draw records; shorter rows get the no-op defaults."""
         defaults = (0, -1, -1, -1, -1, -1, TOPOLOGY_TRIANGLES, -1)
+        try:
+            # The common case, converted at once: ten-field integer records.
+            draws = np.asarray(draw_list)
+        except (ValueError, TypeError):
+            draws = None
+        if (draws is not None and draws.ndim == 2 and draws.shape[1] == 10
+                and np.issubdtype(draws.dtype, np.integer)):
+            return Renderer._draw_array(draws)
         rows = []
         for row in draw_list if not isinstance(draw_list, np.ndarray) or draw_list.ndim == 2 else (draw_list,):
-            row = np.asarray(row)
-            if row.ndim != 1 or len(row) not in (2, 6, 10) or not np.issubdtype(row.dtype, np.integer):
+            if not isinstance(row, tuple) or len(row) not in (2, 6, 10):
+                row = tuple(np.asarray(row).tolist()) if np.ndim(row) == 1 else ()
+            if len(row) not in (2, 6, 10):
                 raise ValueError("Expected (effect, mesh), six- or ten-field integer draw records")
-            rows.append(np.concatenate((row.astype(np.int64), defaults[len(row) - 2:])))
-        draws = np.array(rows, dtype=np.int64).reshape(-1, 10)
+            rows.append(row + defaults[len(row) - 2:])
+        draws = np.array(rows).reshape(-1, 10) if rows else np.zeros((0, 10), dtype=np.int64)
+        if not np.issubdtype(draws.dtype, np.integer):
+            raise ValueError("Expected (effect, mesh), six- or ten-field integer draw records")
+        return Renderer._draw_array(draws)
+
+    @staticmethod
+    def _draw_array(draws):
+        draws = np.asarray(draws, dtype=np.int64)
         if np.any(draws > _INT_MAX) or draws.size > _INT_MAX:
             raise ValueError("Draw field exceeds the C ABI")
         if (np.any(draws[:, :3] < 0) or np.any(draws[:, 3:] < -1)
                 or np.any(~np.isin(draws[:, 8], (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES,
                                                  TOPOLOGY_CLEAR_DEPTH)))):
             raise ValueError("Invalid negative draw field or topology")
-        return (Draw * len(draws))(*(Draw(*map(int, row)) for row in draws))
+        packed = np.ascontiguousarray(draws, dtype=np.int32)
+        return (Draw * len(packed)).from_buffer_copy(packed.tobytes())
 
     def render(self, r, g, b, draw_list):
         self._guard()

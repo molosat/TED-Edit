@@ -13,6 +13,8 @@ colour, using the design notes; space maps open with their
 star sphere and nebula.
 Phase 5a draws the map's objects as static ALO meshes through the game's mesh
 effects (planets and asteroids included), using
+the design notes. Phase 5b adds skinned meshes, trees,
+grass and the engine's mesh LOD choice, using
 the design notes.
 OpenGL remains the default and provides an approximate fallback.
 Choose **Settings > 3D renderer > Direct3D 9 (game shaders, experimental)**
@@ -207,10 +209,47 @@ GUI stays responsive. Order: `In_Background` objects (space planets) with the
 background sky, then a depth-only clear (topology 2), terrain, prims, the
 opaque objects (TerrainMesh first), the opaque sky, water, the transparent sky
 and the transparent objects sorted back to front. Objects outside the view
-frustum are culled. Tree, grass and skinned (RSkin) sub-meshes are counted and
-reported as "Objects not drawn until Phase 5b"; shadow, heat, occluded and
-collision effects are never drawn. The Layers dock Objects toggle is the
-editor's Hide Objects.
+frustum are culled. Shadow, heat, occluded and collision effects are never
+drawn. The Layers dock Objects toggle is the editor's Hide Objects.
+
+## Skinned meshes, trees, grass and LOD (Phase 5b)
+
+Phase 5b draws the families Phase 5a left out:
+
+- **LOD:** every mesh LOD of an object is placed, and each frame picks one per
+  object as the engine does: the object's model box (every mesh's bounds through
+  its bone) is placed in the world, and the largest squared screen distance
+  between its centre and the centre moved by one world-axis extent, times
+  4 × 10.995574, gives a factor f in [0, 1]. The drawn LOD is
+  clamp(int((maxLod + 1) · f), 0, maxLod); meshes without `_LOD` draw at
+  every LOD. Higher LOD numbers are more detailed.
+- **Skinned (RSkin*):** the editor draws placed units in their rest pose. The
+  sub-mesh's `alD3dVertRSkin*` declaration packs the normal as SHORT4
+  (trunc(n · 16384), w the palette index) and, for RSkinNU2, the UV as SHORT2
+  (trunc(uv · 4096)). The block carries `SKINMATRIXARRAY`: 24 row-vector 4×4
+  matrices (entry 0 identity, every other the object's placement) that D3DX
+  stores as the effect's float4x3 palette. Members a company spawns around
+  itself are not drawn; the status line counts the companies.
+- **Trees (`Tree.fx`):** each draw's block also carries `WIND_BEND_VECTOR`,
+  computed from the scene clock (seconds since the view started, wrapping at
+  28800 s), the map's wind (`wind_speed` along `wind_heading`) and the object's
+  box centre and scaled height. When only the clock moves, the tree blocks
+  alone are re-recorded.
+- **Grass (`Grass.fx`):** `alD3dVertGrass` (SHORT2 UV, the clump centre as a
+  second texture coordinate) and `WIND_GRASS_PARAMS` among the frame constants.
+  Grass, whose phase is SemiOpaque, sorts with the transparent draws.
+
+The frame's camera, lighting, fog, FOW and wind values are set once on each
+effect when they change (`tr_set_values`); each draw's block holds only its
+per-object values. All visible draws' blocks are recorded in one call per
+layout (`tr_record_blocks`), as direct blocks (the values and their setters,
+applied by the draw) rather than D3DX parameter blocks, and replaced in place so
+their IDs stay. The scene keeps the ready draws in flat arrays, so culling, the
+LOD choice, sorting and the draw records are vectorized; `Renderer._draws`
+converts uniform draw lists in one numpy step. The objects' reflection cube is
+re-rendered only when the sky, its lighting or the device changed
+(`tr_reset_generation`). Pass the trace's `m_time` to
+`render_capture --time` to match an editor frame's wind.
 
 ## C ABI and ownership
 
@@ -242,6 +281,9 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_set_vector(effect, key, v4)`, `tr_set_float_array(effect, key, floats, count)` | Four-component vector or count scalar floats |
 | `tr_set_texture(effect, key, texture_id)` | Binds an owned texture |
 | `tr_record_block(effect, count, keys, sizes, values)` | Records a parameter block in one call: count NUL-separated keys, their float counts and the concatenated floats; 16 floats set a matrix, a multiple of 16 on a matrix-class parameter a matrix array, 4 a vector, any other count a float array; keys the effect lacks are skipped; returns the block ID |
+| `tr_record_blocks(rows, effects, count, keys, sizes, values, ids, done)` | Records rows direct blocks with one layout (as `tr_record_block`): row i for effects[i] from values + i × (sum of sizes); ids[i] -1 for a new block or a block of that effect to replace in place; writes the IDs and the rows recorded to *done, and on a failure stops at row *done with its old block intact. Keys are looked up once per run of one effect, whose first row is also set on the effect so bad values fail here |
+| `tr_set_values(effect, count, keys, sizes, values)` | Sets values laid out as `tr_record_block`'s on the effect itself, without a block |
+| `tr_reset_generation()` | The number of successful device resets so far (each empties render targets) |
 | `tr_render(r, g, b, draw_list, draw_count)` | draw_count records of ten int32 fields (below); clears colour/depth/stencil and runs every technique pass |
 | `tr_capture(width, height, draws, draw_count, r, g, b, out_rgba)` | Same draw records; writes width*height*4 top-down RGBA bytes to the caller buffer; no Present |
 | `tr_create_target(w, h, cube)` | A8R8G8B8 render target (cube: w x w, six faces) with its own D24S8 depth; usable as a texture ID; recreated empty after reset |
@@ -291,7 +333,11 @@ Meshes and decoded textures use the default pool with retained CPU data for
 rebuilding after ResetEx. Alpha textures first try MANAGED, then DEFAULT on
 9Ex, with SYSTEMMEM staging for upload. Managed textures survive reset. Effect
 lost/reset callbacks bracket the rebuild; block texture references are cleared
-before reset and blocks are recreated against the new textures afterward.
+before reset and blocks are recreated against the new textures afterward. A
+block keeps each value's floats and setter (matrix, matrix array, vector, float
+array, texture) and the rebuild replays the same calls: the raw bytes of a
+4×4 matrix do not fit a float4x3 parameter such as the skin palette. Direct
+blocks need no rebuild.
 D3DXCreateTextureFromFileInMemory automatically uses the
 default pool on a 9Ex device, as specified in [Microsoft's loader documentation](https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dxcreatetexturefromfileinmemory).
 The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dpool).
@@ -307,8 +353,9 @@ The camera and missing-DLL checks work headlessly. The native smoke test skips
 without the DLL or under offscreen/minimal Qt platforms; with the DLL, it creates
 a hidden native child widget, captures at independent sizes, clears/presents,
 resizes, captures again after reset, draws an FVF triangle and a line list
-through a fixed-function effect, renders into a 2D and a cube target, bakes
-and reads back a mip level, and destroys the device.
+through a fixed-function effect, records batched blocks with a float4x3
+palette (in place, a failing row, and again after a reset), renders into a 2D
+and a cube target, bakes and reads back a mip level, and destroys the device.
 It does not verify the retail effect's pixels.
 
 MSVC compilation, SDK header compatibility, hardware presentation, retail FXO

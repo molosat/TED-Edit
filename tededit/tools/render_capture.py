@@ -140,6 +140,8 @@ def main(argv=None):
     parser.add_argument("--no-water", action="store_true", help="Leave out water, lava and ice")
     parser.add_argument("--no-sky", action="store_true", help="Leave out the sky domes and the map's clear colour")
     parser.add_argument("--no-objects", action="store_true", help="Leave out the map objects")
+    parser.add_argument("--time", type=float, default=0.,
+                        help="Scene clock in seconds (a trace's m_time) for wind, water and animated effects")
     args = parser.parse_args(argv)
     if not DLL_PATH.is_file():
         print(f"Render capture: missing {DLL_PATH}. Build native\\tedrender\\build.cmd "
@@ -186,7 +188,7 @@ def main(argv=None):
         with Renderer(int(widget.winId()), args.width, args.height) as renderer:
             rgba = capture_scene(renderer, effects, model, document, textures, camera,
                                  args.width, args.height, prims=not args.no_prims, water=not args.no_water,
-                                 sky=not args.no_sky, objects=objects)
+                                 seconds=args.time, sky=not args.no_sky, objects=objects)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")

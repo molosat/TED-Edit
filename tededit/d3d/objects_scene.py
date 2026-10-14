@@ -1,13 +1,20 @@
-"""Map objects as static ALO meshes in the native view and render_capture (pass44).
+"""Map objects as ALO meshes in the native view and render_capture (pass44,
+pass45).
 
 Types, ALOs and texture bytes arrive already parsed from the background
 loader (``ObjectAssets``); this module uploads them and binds constants.
 
 - One effect instance per material (model, mesh, sub-mesh, background), its
-  ALO material bound once; the per-object values (world, eye and light in
-  object space, team colour) and the frame's camera and lighting go into one
-  parameter block per draw, recorded in a single native call and re-recorded
-  only when the camera, the lighting or the object changes.
+  ALO material bound once. The frame's camera, lighting and wind are set on
+  each effect once per change; the per-object values (world, eye and light
+  in object space, team colour, a skin palette, a tree's wind bend) go into
+  one parameter block per draw.
+- Blocks are recorded many at a time in one native call, replaced in place,
+  and only when the camera, the lighting or the object changes, or (trees
+  only) when the scene clock moves.
+- The ready draws live in flat arrays rebuilt only when objects or materials
+  change, so a frame's culling, LOD choice (pass45), sorting and draw records
+  are vectorized rather than a Python loop over every placed sub-mesh.
 - Materials are uploaded a few at a time within a per-frame budget, so a
   large map never stalls the GUI thread; objects appear as their materials
   become ready.
@@ -18,14 +25,16 @@ loader (``ObjectAssets``); this module uploads them and binds constants.
 """
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import time
 
 import numpy as np
 
 from ..alo import AloError, declaration_vertices
-from .objects import (DRAW_KEYS, OPAQUE_PHASES, SKIPPED_PHASES, TRANSPARENT_PHASE, back_to_front,
-                      draw_constant_rows, frame_constants, object_draws, skipped_summary, visible)
+from .objects import (DRAW_KEYS, OPAQUE_PHASES, SKIPPED_PHASES, TRANSPARENT_PHASE, TREE, chosen_lods,
+                      draw_constant_rows, frame_constants, lod_factors, object_draws, scene_time,
+                      skipped_summary, visible, wind_bend, wind_vector)
 from .renderer import TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
 from .scene import solid_texture
 from .terrain_lighting import _read, terrain_lighting
@@ -38,6 +47,14 @@ OBJECT_PRESET, OBJECT_TRANSPARENT_PRESET = 7, 14
 _NOT_READY = -4
 # Effect-loading budget per frame (seconds).
 BUDGET = 0.025
+# Grass.fx's phase. OBSERVED (pass45): its draws interleave with the
+# Transparent ones in the back-to-front list, with RGBA colour writes, though
+# FUN_1401293c0 maps unknown phase names to Opaque (THEORY: its
+# _ALAMO_Z_SORT puts it in the sorted list).
+SEMI_OPAQUE_PHASE = "SEMIOPAQUE"
+BEND_KEY = ("WIND_BEND_VECTOR", 4)
+# Draw groups.
+_BACKGROUND, _OPAQUE, _TRANSPARENT = 0, 1, 2
 
 
 def _recoverable(exc):
@@ -53,6 +70,66 @@ class Material:
     shader: str
 
 
+class _Flat:
+    """The draws whose materials are ready, as arrays (rebuilt when objects
+    or materials change)."""
+
+    def __init__(self, entries):
+        n = len(entries)
+        self.entries = entries            # [(key, draw, material)]
+        self.keys = [e[0] for e in entries]
+        draws = [e[1] for e in entries]
+        self.centres = np.array([d.centre for d in draws], dtype=np.float64).reshape(n, 3)
+        self.radii = np.array([d.radius for d in draws], dtype=np.float64)
+        self.worlds = np.array([d.world for d in draws], dtype=np.float64).reshape(n, 4, 4)
+        self.lods = np.array([d.lod for d in draws], dtype=np.int64)
+        self.tree = np.array([d.kind == TREE and d.bend is not None for d in draws], dtype=bool)
+        self.background = np.array([d.background for d in draws], dtype=bool)
+        transparent = np.array([m.phase == TRANSPARENT_PHASE for _, _, m in entries], dtype=bool)
+        self.transparent = transparent
+        self.terrain_mesh = np.array([m.phase == "TERRAINMESH" for _, _, m in entries], dtype=bool)
+        self.group = np.where(self.background, _BACKGROUND, np.where(transparent, _TRANSPARENT, _OPAQUE))
+        # One LOD row per object: its box and highest LOD.
+        objects, rows = {}, []
+        boxes, max_lods = [], []
+        for draw in draws:
+            row = objects.get(draw.objectid)
+            if row is None:
+                row = objects[draw.objectid] = len(boxes)
+                boxes.append(draw.box if draw.box is not None else np.array((draw.world[3, :3], np.zeros(3))))
+                max_lods.append(draw.max_lod)
+            rows.append(row)
+        self.object_rows = np.array(rows, dtype=np.int64)
+        self.boxes = np.array(boxes, dtype=np.float64).reshape(-1, 2, 3)
+        self.max_lods = np.array(max_lods, dtype=np.int64)
+        self.sites = np.array([d.bend if d.bend is not None else (0., 0., 0.) for d in draws],
+                              dtype=np.float64).reshape(n, 3)
+        # Block layouts: the override names and sizes, and whether a bend follows.
+        self.layouts, layout_ids, self.overrides = [], {}, []
+        rows = []
+        for draw, tree in zip(draws, self.tree.tolist()):
+            names = tuple((name, int(np.asarray(value).size)) for name, value in draw.overrides)
+            rows.append(layout_ids.setdefault((names, tree), len(layout_ids)))
+            self.overrides.append(np.concatenate([np.asarray(v, dtype=np.float32).reshape(-1)
+                                                  for _, v in draw.overrides]) if names else None)
+        self.layouts = list(layout_ids)
+        self.layout_rows = np.array(rows, dtype=np.int64)
+        presets = np.where(transparent, OBJECT_TRANSPARENT_PRESET, OBJECT_PRESET)
+        self.rows = np.array([(m.effect, m.mesh, 0, m.primitives, -1, 0, -1, -1, TOPOLOGY_TRIANGLES, -1)
+                              for _, _, m in entries], dtype=np.int64).reshape(n, 10)
+        self.rows[:, 5] = presets
+        self.effects = self.rows[:, 0].astype(np.int32)
+        # The recorded state of each draw's block: id, frame serial and (trees)
+        # clock, and the scene's record of it ([block, serial, material key, clock]).
+        self.records = [None] * n
+        self.blocks = np.full(n, -1, dtype=np.int64)
+        self.serials = np.full(n, -1, dtype=np.int64)
+        self.times = np.full(n, np.nan)
+        self.selected_serial = None
+        self.selected = np.zeros(n, dtype=bool)
+        self.distance = np.zeros(n)
+
+
 class ObjectScene:
     def __init__(self, renderer, effects):
         self.renderer, self.effects = renderer, effects
@@ -61,6 +138,7 @@ class ObjectScene:
         self._external_lighting = None
         self.lighting = terrain_lighting(None)
         self._wind = 0.
+        self._wind_vector = np.zeros(3)
         self._fow = None
         self._settings_stale = True
         self._visible = True
@@ -77,13 +155,18 @@ class ObjectScene:
         self._white = None
         self._cube = None
         self._cube_users = set()
-        self._blocks = {}          # (objectid, index) -> (block id, frame key, material key)
+        self._cube_key = None      # what the cube faces were last rendered from
+        self._effect_frames = {}   # effect -> frame serial of its frame constants
+        # (objectid, index) -> [block id, frame serial, material key, clock]
+        self._blocks = {}
         self._object_blocks = {}   # objectid -> {(objectid, index)}
         self._effect_bytes = {}
         self._failed_effects = {}
         self._time_missing = set()
         self._dirty = True
         self._frame_key = None
+        self._serial = 0
+        self._flat = None
         self.failures = []
         self._lists = ([], [], [])
 
@@ -153,7 +236,10 @@ class ObjectScene:
         if lighting is None:
             lighting = terrain_lighting(self._document)
         self.lighting = lighting
-        wind = float(_read(self._document, "env.wind_heading", {"env": lighting.env}, 0.) or 0.)
+        env = {"env": lighting.env}
+        wind = float(_read(self._document, "env.wind_heading", env, 0.) or 0.)
+        speed = float(_read(self._document, "env.wind_speed", env, 0.) or 0.)
+        self._wind_vector = wind_vector(speed, wind)
         if wind != self._wind:
             self._wind = wind
             self._place(force=True)
@@ -172,11 +258,14 @@ class ObjectScene:
             self._drop_object(oid)
             draws, skipped = object_draws(obj, assets, self._wind) if assets is not None else ([], {})
             self._objects[oid], self._draws[oid], self._skipped[oid] = obj, draws, skipped
+            self._flat = None
         self._queue_missing()
 
     def _drop_object(self, oid):
         for key in list(self._object_blocks.pop(oid, ())):
             self._delete_block(key)
+        if oid in self._draws:
+            self._flat = None
         self._objects.pop(oid, None)
         self._draws.pop(oid, None)
         self._skipped.pop(oid, None)
@@ -186,9 +275,9 @@ class ObjectScene:
         if entry is None:
             return
         self._object_blocks.get(key[0], set()).discard(key)
-        block = entry[0]
+        self._flat = None
         try:
-            self.renderer.delete_param_block(block)
+            self.renderer.delete_param_block(entry[0])
         except RendererError:
             pass  # the block went with its effect
 
@@ -241,12 +330,14 @@ class ObjectScene:
     def _release_material(self, key):
         material = self._materials.pop(key, None)
         self._material_models.pop(key, None)
+        self._flat = None
         for block_key in [k for k, entry in self._blocks.items() if entry[2] == key]:
             self._delete_block(block_key)
         if material is None:
             return
         self._cube_users.discard(material.effect)
         self._time_missing.discard(material.effect)
+        self._effect_frames.pop(material.effect, None)
         self.renderer.release_effect(material.effect)
         self.renderer.release_mesh(material.mesh)
 
@@ -263,9 +354,12 @@ class ObjectScene:
         for texture in set(self._textures.values()) | {self._white, self._cube} - {None}:
             self.renderer.release_texture(texture)
         self._textures, self._white, self._cube, self._texture_sources = {}, None, None, {}
+        self._cube_key = None
         self._materials, self._pending, self._material_failures = {}, [], {}
         self._cube_users, self._time_missing, self._failed_effects = set(), set(), {}
+        self._effect_frames = {}
         self._frame_key = None
+        self._flat = None
         self._lists = ([], [], [])
 
     # --- building ---------------------------------------------------------
@@ -307,6 +401,7 @@ class ObjectScene:
             if key in self._materials:
                 continue
             self._materials[key] = self._load_material(key)
+            self._flat = None
 
     def _load_material(self, key):
         model_key, mesh_index, sub_index, background = key
@@ -332,7 +427,9 @@ class ObjectScene:
             if phase in SKIPPED_PHASES:
                 self.renderer.release_effect(effect)
                 return None
-            if phase not in OPAQUE_PHASES + (TRANSPARENT_PHASE,):
+            if phase == SEMI_OPAQUE_PHASE:
+                phase = TRANSPARENT_PHASE
+            elif phase not in OPAQUE_PHASES + (TRANSPARENT_PHASE,):
                 phase = "OPAQUE"  # DECOMPILED FUN_1401293c0: unknown names are Opaque
             vertex_type = self._string(effect, "_ALAMO_VERTEX_TYPE", sub.vertex_format)
             vertices, elements = declaration_vertices(sub, vertex_type)
@@ -385,10 +482,25 @@ class ObjectScene:
 
     # --- per frame --------------------------------------------------------
 
+    def _flatten(self):
+        entries = []
+        for oid, draws in self._draws.items():
+            for index, draw in enumerate(draws):
+                material = self._materials.get((*draw.material, draw.background))
+                if material is not None:
+                    entries.append(((oid, index), draw, material))
+        flat = _Flat(entries)
+        for i, key in enumerate(flat.keys):
+            entry = self._blocks.get(key)
+            if entry is not None:
+                flat.records[i] = entry
+                flat.blocks[i], flat.serials[i], flat.times[i] = entry[0], entry[1], entry[3]
+        return flat
+
     def sync(self, camera, width, height, seconds=0., budget=BUDGET):
         """Upload pending materials within the budget (None: all of them), then
-        record the visible draws' parameter blocks when the camera or lighting
-        changed."""
+        record the visible draws' parameter blocks when the camera, lighting
+        or (trees) the scene clock changed."""
         self._refresh_settings()
         if self._dirty:
             self._rebuild()
@@ -398,101 +510,190 @@ class ObjectScene:
             return
         _, view, projection = camera.matrices(width, height)
         eye = np.asarray(camera.eye, dtype=float)
-        frame_key = (view.tobytes(), projection.tobytes(), id(self.lighting),
+        clock = scene_time(seconds)
+        frame_key = (view.tobytes(), projection.tobytes(), id(self.lighting), self._wind_vector.tobytes(),
                      None if self._fow is None else self._fow[0].tobytes() + self._fow[1].tobytes())
         if frame_key != self._frame_key:
             self._frame_key = frame_key
+            self._serial += 1
             self.renderer.set_render_state_preset(OBJECT_PRESET, self._preset_states(7))
             self.renderer.set_render_state_preset(OBJECT_TRANSPARENT_PRESET, self._preset_states(15))
-        ready = []
-        for oid, draws in self._draws.items():
-            for index, draw in enumerate(draws):
-                material = self._materials.get((*draw.material, draw.background))
-                if material is not None:
-                    ready.append(((oid, index), draw, material))
-        mask = visible([d for _, d, _ in ready], view, projection)
-        shown = [entry for entry, keep in zip(ready, mask) if keep]
-        self._record([e for e in shown if self._blocks.get(e[0], (None, None))[1] != frame_key],
-                     view, projection, eye, frame_key)
-        # A material whose block failed was dropped (and reported) by _record.
-        shown = [e for e in shown if self._materials.get(self._blocks.get(e[0], (None, None, None))[2]) is e[2]]
-        background, opaque, transparent = [], [], []
-        for key, draw, material in shown:
-            entry = (draw, material, self._blocks[key][0])
-            if draw.background:
-                background.append(entry)
-            elif material.phase == TRANSPARENT_PHASE:
-                transparent.append(entry)
-            else:
-                opaque.append(entry)
-        # TerrainMesh-phase effects draw before the Opaque ones (FUN_1401293c0 phase 1).
-        opaque.sort(key=lambda e: e[1].phase != "TERRAINMESH")
-        order = back_to_front([e[0] for e in transparent], eye)
-        transparent = [transparent[i] for i in order]
-        background.sort(key=lambda e: e[1].phase == TRANSPARENT_PHASE)
-        for effect in {e[1].effect for e in background + opaque + transparent} - self._time_missing:
-            try:
-                self.renderer.set_float_array(effect, "TIME", np.array((seconds,), dtype=np.float32))
-            except UnknownParameterError:
-                self._time_missing.add(effect)
-        self._lists = tuple([self._draw(e) for e in group] for group in (background, opaque, transparent))
+        # A failed block drops its material, which invalidates the flat arrays;
+        # each pass drops at least one material, so this ends.
+        for _ in range(len(self._materials) + 2):
+            if self._flat is None:
+                self._flat = self._flatten()
+            flat = self._flat
+            if flat.selected_serial != self._serial:
+                self._select(flat, view, projection, eye)
+            if not self._frame_values(flat, view, projection, eye) or self._flat is not flat:
+                continue
+            stale = flat.selected & ((flat.serials != self._serial) | (flat.tree & (flat.times != clock)))
+            if self._record(flat, np.flatnonzero(stale), view, projection, eye, clock) and self._flat is flat:
+                break
+        if self._flat is None:
+            self._flat = self._flatten()
+            self._select(self._flat, view, projection, eye)
+        flat = self._flat
+        shown = np.flatnonzero(flat.selected & (flat.blocks >= 0))
+        rows = flat.rows[shown].copy()
+        rows[:, 4] = flat.blocks[shown]
+        group = flat.group[shown]
+        background = shown[group == _BACKGROUND]
+        # Background: opaque phases first (stable); opaque: TerrainMesh-phase
+        # effects first (FUN_1401293c0 phase 1); transparent: farthest first.
+        background_order = np.argsort(flat.transparent[background], kind="stable")
+        opaque = shown[group == _OPAQUE]
+        opaque_order = np.argsort(~flat.terrain_mesh[opaque], kind="stable")
+        transparent = shown[group == _TRANSPARENT]
+        transparent_order = np.argsort(-flat.distance[transparent], kind="stable")
+        lists = []
+        for chosen, order in ((group == _BACKGROUND, background_order), (group == _OPAQUE, opaque_order),
+                              (group == _TRANSPARENT, transparent_order)):
+            lists.append([tuple(row) for row in rows[chosen][order].tolist()])
+        self._set_time(clock, np.unique(rows[:, 0]))
+        self._lists = tuple(lists)
         self._render_cube()
 
-    def _record(self, entries, view, projection, eye, frame_key):
-        """Record the parameter blocks of the given (key, draw, material)
-        entries: the frame's constants and the per-object ones, computed for
-        all of them at once and passed to the device one row per draw."""
-        groups = {}
-        for entry in entries:
-            draw = entry[1]
-            groups.setdefault((draw.background, tuple(name for name, _ in draw.overrides)), []).append(entry)
-        for (background, names), group in groups.items():
-            frame = frame_constants(view, projection, eye, self.lighting, self._fow, background)
-            frame_keys = [(k, np.asarray(v).size) for k, v in frame.items()]
-            frame_row = np.concatenate([np.asarray(v, dtype=np.float32).reshape(-1) for v in frame.values()])
-            layout = self.renderer.block_layout(frame_keys + list(DRAW_KEYS) + [(n, 4) for n in names])
-            rows = draw_constant_rows([e[1].world for e in group], view, projection, eye, self.lighting)
-            overrides = np.array([[v for _, v in e[1].overrides] for e in group], dtype=np.float32).reshape(
-                len(group), -1)
-            table = np.hstack((np.broadcast_to(frame_row, (len(group), frame_row.size)), rows, overrides))
-            table = np.ascontiguousarray(table, dtype=np.float32)
-            for (key, draw, material), row in zip(group, table):
-                if key in self._blocks:
-                    self._delete_block(key)
-                material_key = (*draw.material, draw.background)
-                if self._materials.get(material_key) is not material:
-                    continue        # dropped earlier in this pass
-                try:
-                    block = self.renderer.record_block_row(material.effect, layout, row)
-                except Exception as exc:
-                    if not _recoverable(exc):
-                        raise
-                    # Drop only this material (its other draws too) and report it.
-                    self._release_material(material_key)
-                    self._materials[material_key] = None
-                    label = f"{material_key[0]}/{material_key[1]}.{material_key[2]}"
-                    self._material_failures[label] = f"Object {label} ({Path(material.shader).name}) not drawn: {exc}"
-                    continue
-                self._blocks[key] = (block, frame_key, material_key)
-                self._object_blocks.setdefault(key[0], set()).add(key)
+    def _select(self, flat, view, projection, eye):
+        """The frame's visible draws at their object's LOD (pass45) and the
+        transparent sort distances."""
+        mask = visible(None, view, projection, centres=flat.centres, radii=flat.radii)
+        lods = chosen_lods(lod_factors(flat.boxes, view, projection), flat.max_lods)
+        mask &= (flat.lods == -1) | (flat.lods == lods[flat.object_rows])
+        flat.selected = mask
+        flat.distance = np.linalg.norm(flat.centres - eye, axis=1) if len(flat.centres) else np.zeros(0)
+        flat.selected_serial = self._serial
 
-    def _draw(self, entry):
-        draw, material, block = entry
-        preset = OBJECT_TRANSPARENT_PRESET if material.phase == TRANSPARENT_PHASE else OBJECT_PRESET
-        return (material.effect, material.mesh, 0, material.primitives, block, preset, -1, -1,
-                TOPOLOGY_TRIANGLES, -1)
+    def _frame_values(self, flat, view, projection, eye):
+        """Set the frame constants on every effect a selected draw uses whose
+        values are older than this frame. Returns False when a failure
+        dropped a material (the caller rebuilds and retries)."""
+        effects, first = np.unique(flat.effects[flat.selected], return_index=True)
+        indices = np.flatnonzero(flat.selected)[first]
+        frames = {}
+        for effect, index in zip(effects.tolist(), indices.tolist()):
+            if self._effect_frames.get(effect) == self._serial:
+                continue
+            background = bool(flat.background[index])
+            if background not in frames:
+                frame = frame_constants(view, projection, eye, self.lighting, self._fow, background,
+                                        self._wind_vector)
+                frames[background] = (self.renderer.block_layout([(k, np.asarray(v).size) for k, v in frame.items()]),
+                                      np.concatenate([np.asarray(v, dtype=np.float32).reshape(-1)
+                                                      for v in frame.values()]))
+            layout, row = frames[background]
+            try:
+                self.renderer.set_values(effect, layout, row)
+            except Exception as exc:
+                if not _recoverable(exc):
+                    raise
+                self._fail_material(flat.entries[index], exc)
+                return False
+            self._effect_frames[effect] = self._serial
+        return True
+
+    def _fail_material(self, entry, error):
+        """Drop an entry's material (its other draws too) and report it."""
+        _, draw, material = entry
+        material_key = (*draw.material, draw.background)
+        self._release_material(material_key)
+        self._materials[material_key] = None
+        label = f"{material_key[0]}/{material_key[1]}.{material_key[2]}"
+        self._material_failures[label] = f"Object {label} ({Path(material.shader).name}) not drawn: {error}"
+
+    def _set_time(self, clock, effects):
+        for effect in set(int(e) for e in effects) - self._time_missing:
+            try:
+                self.renderer.set_float_array(effect, "TIME", np.array((clock,), dtype=np.float32))
+            except UnknownParameterError:
+                self._time_missing.add(effect)
+
+    def _record(self, flat, indices, view, projection, eye, clock):
+        """Record the blocks of the given flat draws: the per-object
+        constants, computed for all of them at once and passed to the device
+        in one native call per layout. Returns False when a failed block
+        dropped a material (the caller rebuilds and retries)."""
+        if not len(indices):
+            return True
+        intact = True
+        released = set()           # effects whose material a failed block dropped
+        layouts = flat.layout_rows[indices]
+        for layout_id in np.unique(layouts).tolist():
+            names, tree = flat.layouts[layout_id]
+            group = indices[layouts == layout_id]
+            # One run per effect, so the native call looks keys up once per run.
+            group = group[np.argsort(flat.effects[group], kind="stable")]
+            if released:
+                group = group[~np.isin(flat.effects[group], list(released))]
+                if not len(group):
+                    continue
+            layout = self.renderer.block_layout(list(DRAW_KEYS) + list(names) + ([BEND_KEY] if tree else []))
+            columns = [draw_constant_rows(flat.worlds[group], view, projection, eye, self.lighting)]
+            if names:
+                columns.append(np.stack([flat.overrides[i] for i in group.tolist()]))
+            if tree:
+                columns.append(wind_bend(flat.sites[group], clock, self._wind_vector))
+            table = np.ascontiguousarray(np.hstack(columns), dtype=np.float32)
+            intact &= self._record_rows(flat, group, layout, table, clock, released)
+        return intact
+
+    def _record_rows(self, flat, group, layout, table, clock, released):
+        start = 0
+        intact = True
+        while start < len(group):
+            rows = group[start:]
+            ids, done, error = self.renderer.record_block_rows(flat.effects[rows], layout, table[start:],
+                                                               flat.blocks[rows])
+            recorded = rows[:done]
+            flat.blocks[recorded], flat.serials[recorded], flat.times[recorded] = ids[:done], self._serial, clock
+            for i, block in zip(recorded.tolist(), ids[:done].tolist()):
+                entry = flat.records[i]
+                if entry is not None and entry[0] == block:
+                    entry[1], entry[3] = self._serial, clock     # replaced in place
+                    continue
+                key = flat.keys[i]
+                draw = flat.entries[i][1]
+                entry = flat.records[i] = self._blocks[key] = [block, self._serial,
+                                                                (*draw.material, draw.background), clock]
+                self._object_blocks.setdefault(key[0], set()).add(key)
+            if error is None:
+                break
+            # Drop only the failing draw's material (its other draws too) and report it.
+            failed = rows[done]
+            material = flat.entries[failed][2]
+            released.add(material.effect)
+            self._fail_material(flat.entries[failed], error)
+            intact = False
+            # The rest of the group, without that material's draws.
+            remaining = group[start + done + 1:]
+            keep = flat.effects[remaining] != material.effect
+            group = np.concatenate((group[:start + done + 1], remaining[keep]))
+            table = np.concatenate((table[:start + done + 1], table[start + done + 1:][keep]))
+            start += done + 1
+        return intact
 
     def _render_cube(self):
         """THEORY: reflective effects sample the water's sky cube (cleared to
-        the water sky colour, then the domes), rendered here when used."""
+        the water sky colour, then the domes), rendered here when used. The
+        faces do not depend on the camera (time 0, at the origin), so they
+        are re-rendered only when the sky, its lighting or the device (a reset
+        empties targets) changed; the editor renders its cube every frame."""
         if self._cube is None or not self._cube_users:
             return
         colour = (0., 0., 0.)
         if self._sky is not None and self._sky.clear_colour is not None:
             colour = self._sky.clear_colour
+        sky = self._sky
+        key = (self._cube, getattr(self.renderer, "reset_generation", None), id(sky),
+               getattr(sky, "version", None), id(getattr(sky, "lighting", None)), tuple(colour))
+        if key == self._cube_key:
+            return
+        self._cube_key = None
         for face in range(6):
-            draws = self._sky.cube_draws(face) if self._sky is not None else []
+            draws = sky.cube_draws(face) if sky is not None else []
             self.renderer.render_target(self._cube, draws, d3dcolor(colour), face)
+        self._cube_key = key
 
     @property
     def pending(self):
@@ -509,7 +710,7 @@ class ObjectScene:
 
     @property
     def transparent_draws(self):
-        """Transparent-phase objects, farthest first."""
+        """Transparent-phase objects, trees and grass, farthest first."""
         return list(self._lists[2])
 
     @property
@@ -518,7 +719,7 @@ class ObjectScene:
 
     @property
     def status(self):
-        """Failures and deferred families for the status line."""
+        """Failures and the objects left out, for the status line."""
         skipped = {}
         for reasons in self._skipped.values():
             for key, value in reasons.items():

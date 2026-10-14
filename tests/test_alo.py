@@ -49,8 +49,9 @@ def vertices(positions, colours=None):
     return records
 
 
-def mesh(name, shader, fmt, records, indices, params=(), hidden=False, collision=False):
-    info = struct.pack("<I6fIII", 1, -1, -1, -1, 1, 1, 1, 0, int(hidden), int(collision))
+def mesh(name, shader, fmt, records, indices, params=(), hidden=False, collision=False,
+         bounds=((-1, -1, -1), (1, 1, 1))):
+    info = struct.pack("<I6fIII", 1, *bounds[0], *bounds[1], 0, int(hidden), int(collision))
     material = chunk(0x10100, chunk(0x10101, cstring(shader)) + b"".join(params), True)
     geometry = chunk(0x10000, chunk(0x10001, struct.pack("<II", len(records), len(indices) // 3))
                      + chunk(0x10002, cstring(fmt)) + chunk(0x10007, records.tobytes())

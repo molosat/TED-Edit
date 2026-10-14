@@ -75,6 +75,46 @@ def _native_prim_draws(renderer):
     renderer.release_effect(effect)
 
 
+_BLOCK_EFFECT = b"""float4 Tint : TINT = {0, 0, 0, 1};
+float4x3 Bones[2] : BONES;
+float4 vs(float3 p : POSITION) : POSITION { return float4(mul(float4(p, 1), Bones[1]), 1); }
+float4 ps() : COLOR { return Tint; }
+technique t0 { pass p0 { ZEnable = FALSE; CullMode = NONE;
+    VertexShader = compile vs_2_0 vs(); PixelShader = compile ps_2_0 ps(); } }"""
+
+
+def _native_block_rows(renderer):
+    """Phase 5b batched blocks: a matrix-array palette and a vector per row,
+    a block replaced in place, and a failing row reported with its index."""
+    from tededit.d3d import prims
+    effect = renderer.load_effect(_BLOCK_EFFECT)
+    tri = np.zeros(3, dtype=prims.PRIM_VERTEX)
+    tri["position"] = ((-1, -1, .5), (-1, 3, .5), (3, -1, .5))
+    mesh = renderer.set_prim_mesh(tri, prims.FVF_PRIM, np.array((0, 1, 2), np.uint16))
+    layout = renderer.block_layout([("TINT", 4), ("BONES", 32)])
+    bones = np.concatenate((np.zeros(16), np.eye(4).reshape(-1)))
+    table = np.array([np.concatenate(((0, 1, 0, 1), bones)), np.concatenate(((0, 0, 1, 1), bones))])
+    ids, done, error = renderer.record_block_rows([effect, effect], layout, table)
+    assert error is None and done == 2 and ids[0] != ids[1]
+    draw = lambda block: [(effect, mesh, 0, 1, int(block), -1, -1, -1, 0, -1)]
+    np.testing.assert_allclose(renderer.capture(16, 16, draw(ids[0]), (0, 0, 0))[8, 8], (0, 255, 0, 255), atol=1)
+    np.testing.assert_allclose(renderer.capture(16, 16, draw(ids[1]), (0, 0, 0))[8, 8], (0, 0, 255, 255), atol=1)
+    table[0, :4] = (1, 0, 0, 1)
+    again, done, error = renderer.record_block_rows([effect], layout, table[:1], ids[:1])
+    assert error is None and again[0] == ids[0]
+    np.testing.assert_allclose(renderer.capture(16, 16, draw(ids[0]), (0, 0, 0))[8, 8], (255, 0, 0, 255), atol=1)
+    _, done, error = renderer.record_block_rows([effect, effect], layout, table, [ids[0], 10**6])
+    assert done == 1 and isinstance(error, module.RendererError)
+    # A reset rebuilds blocks from their recorded values: the float4x3 palette
+    # must come back in the parameter's own layout.
+    assert isinstance(renderer.resize(320, 240), bool)
+    np.testing.assert_allclose(renderer.capture(16, 16, draw(ids[1]), (0, 0, 0))[8, 8], (0, 0, 255, 255), atol=1)
+    for block in ids:
+        renderer.delete_param_block(int(block))
+    renderer.release_mesh(mesh)
+    renderer.release_effect(effect)
+
+
 def _native_targets(renderer):
     """Phase 3 render targets: clear, draw, read back, bake mips, cube faces, reset."""
     from tededit.d3d import prims
@@ -145,6 +185,7 @@ def test_native_renderer_on_hidden_child_hwnd():
             assert renderer.capture(96, 72, [], (0.3, 0.2, 0.1)).shape == (72, 96, 4)
             assert isinstance(renderer.render(0.1, 0.2, 0.3, []), bool)
             _native_prim_draws(renderer)
+            _native_block_rows(renderer)
             _native_targets(renderer)
     finally:
         widget.close()
@@ -382,3 +423,45 @@ def test_object_wrappers_pass_declarations_and_block_rows():
     with pytest.raises(ValueError):
         renderer.block_layout([("WORLD", 0)])
     assert renderer.record_block(3, [("WORLD", np.eye(4)), ("Color", (1, 2, 3, 4))]) == 11
+
+
+def test_block_rows_wrapper_reports_partial_batches():
+    import ctypes as ct
+    import threading
+    from types import SimpleNamespace
+    calls = {}
+
+    def record_blocks(rows, effects, count, keys, sizes, values, ids, done):
+        calls["args"] = (rows, np.ctypeslib.as_array(effects, shape=(rows,)).tolist(), count,
+                         np.ctypeslib.as_array(values, shape=(rows * 20,)).copy(),
+                         np.ctypeslib.as_array(ids, shape=(rows,)).tolist())
+        out = np.ctypeslib.as_array(ids, shape=(rows,))
+        stop = calls.get("stop", rows)
+        for i in range(stop):
+            out[i] = 40 + i if out[i] < 0 else out[i]
+        ct.cast(done, ct.POINTER(ct.c_int))[0] = stop
+        return 0 if stop == rows else -1
+    renderer = module.Renderer.__new__(module.Renderer)
+    renderer._closed = False
+    renderer._thread = threading.get_ident()
+    renderer._dll = SimpleNamespace(tr_record_blocks=record_blocks, tr_last_error=lambda buf, n: 0)
+    layout = renderer.block_layout([("WORLD", 16), ("Color", 4)])
+    table = np.arange(60, dtype=np.float32).reshape(3, 20)
+    ids, done, error = renderer.record_block_rows([3, 3, 5], layout, table, [-1, 7, -1])
+    assert ids.tolist() == [40, 7, 42] and done == 3 and error is None
+    assert calls["args"][:3] == (3, [3, 3, 5], 2) and calls["args"][4] == [-1, 7, -1]
+    np.testing.assert_array_equal(calls["args"][3], table.reshape(-1))
+    calls["stop"] = 1
+    ids, done, error = renderer.record_block_rows([3, 3, 5], layout, table)
+    assert done == 1 and isinstance(error, module.RendererError) and ids.tolist() == [40, -1, -1]
+    with pytest.raises(ValueError):
+        renderer.record_block_rows([3], layout, table)
+
+
+def test_draw_arrays_convert_at_once():
+    rows = np.array([(2, 3, 90, 20, 7, 0, -1, -1, 0, -1), (4, 5, 6, 7, -1, 1, 2, 3, 1, 0)], dtype=np.int64)
+    from_array = module.Renderer._draws(rows)
+    from_list = module.Renderer._draws([tuple(r) for r in rows.tolist()])
+    assert bytes(from_array) == bytes(from_list) and from_array[1].texture_transform == 0
+    with pytest.raises(ValueError):
+        module.Renderer._draws(np.array([(0, 1, 0, 1, -2, 0, -1, -1, 0, -1)]))

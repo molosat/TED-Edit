@@ -22,6 +22,13 @@ Pure numpy, no Qt and no device, so the view and render_capture share one recipe
   the faction list are not drawn. A capture point also sets the float4
   "Color" of its MeshAdditive* materials to (r, g, b, 1) of that colour
   (DECOMPILED FUN_1404a1160 from FUN_14049ffa0 / FUN_1404a0110, OBSERVED).
+- Phase 5b (pass45): every mesh LOD is placed and the scene picks one per
+  object and frame (``lod_factors`` / ``chosen_lods``, DECOMPILED
+  FUN_1400c3a80 with an OBSERVED screen scale); skinned sub-meshes draw in
+  the rest pose through a palette (``skin_palette``); Tree.fx bends with the
+  scene clock (``wind_bend``) and Grass.fx reads the scene wind
+  (``wind_grass_params``). Company members, which the editor spawns around a
+  company in formation with idle animations, are reported, not drawn.
 """
 
 from __future__ import annotations
@@ -35,7 +42,7 @@ import weakref
 
 import numpy as np
 
-from ..alo import AloError, parse_alo, static_meshes
+from ..alo import AloError, engine_lod, max_lod, model_box, object_meshes, parse_alo
 
 MODEL_TAGS = {"land": "LAND_MODEL_NAME", "space": "SPACE_MODEL_NAME"}
 DAMAGE_TAGS = {"land": ("LAND_DAMAGE_THRESHOLDS", "LAND_DAMAGE_ALTERNATES"),
@@ -44,12 +51,16 @@ DAMAGE_TAGS = {"land": ("LAND_DAMAGE_THRESHOLDS", "LAND_DAMAGE_ALTERNATES"),
 # Behaviours whose objects take the owner's faction Color (DECOMPILED FUN_1404a0300
 # reads the capture-point and build-pad components).
 TEAM_COLOUR_BEHAVIOURS = frozenset(("CAPTURE_POINT", "TACTICAL_BUILD_OBJECTS"))
-# Shader stems left to later phases: trees and grass (P5b wind), skinned
-# meshes (P5b; the editor does not draw units in their rest pose, pass44),
-# shadow volumes (P6), heat and occluded-unit passes.
-DEFERRED = {"TREE": "tree", "GRASS": "grass"}
-NOT_DRAWN = ("MESHSHADOWVOLUME", "RSKINSHADOWVOLUME", "MESHHEAT", "RSKINHEAT",
-             "MESHOCCLUDEDUNIT", "RSKINOCCLUDEDUNIT", "MESHCOLLISION")
+# Shader stems the objects scene leaves out: shadow volumes (Phase 6) and
+# the heat, occluded-unit and collision passes the editor does not draw.
+SHADOW_STEMS = ("MESHSHADOWVOLUME", "RSKINSHADOWVOLUME")
+NOT_DRAWN = SHADOW_STEMS + ("MESHHEAT", "RSKINHEAT", "MESHOCCLUDEDUNIT", "RSKINOCCLUDEDUNIT", "MESHCOLLISION")
+# Draw kinds (pass45): rigid meshes, Tree.fx (per-frame wind bend), Grass.fx
+# (scene wind) and skinned meshes (a bone palette).
+RIGID, TREE, GRASS, SKIN = "rigid", "tree", "grass", "skin"
+KIND_STEMS = {"TREE": TREE, "GRASS": GRASS}
+# AlamoEngineSkinning.fxh: float4x3 m_skinMatrixArray[24] : SKINMATRIXARRAY.
+MAX_BONES = 24
 # DECOMPILED FUN_1401293c0: render phases the objects scene draws. Unknown
 # names (SemiOpaque) fall back to Opaque.
 OPAQUE_PHASES = ("OPAQUE", "TERRAINMESH")
@@ -58,8 +69,11 @@ SKIPPED_PHASES = ("SHADOW", "HEAT", "OCCLUDED", "FISSURE", "WATER")
 # The rigid-mesh effects whose _ALAMO_RENDER_PHASE is "Transparent" (derived
 # from the effects; the scene reads the phase from each loaded effect, and
 # this table serves device-free tools such as the trace verifier).
+# Tree.fx is Transparent; Grass.fx is SemiOpaque, which OBSERVED (pass45)
+# draws in the sorted transparent list with RGBA colour writes.
 TRANSPARENT_STEMS = frozenset(("MESHADDITIVE", "MESHADDITIVEOFFSET", "MESHADDITIVEVCOLOR", "MESHALPHA",
-                               "MESHALPHAGLOSS", "MESHALPHASCROLL", "BATCHMESHALPHA", "MESHSHIELD", "NEBULA"))
+                               "MESHALPHAGLOSS", "MESHALPHASCROLL", "BATCHMESHALPHA", "MESHSHIELD", "NEBULA",
+                               "TREE", "GRASS"))
 # OBSERVED (Naboo BatchMeshGloss/BatchMeshAlpha): m_distanceFadeVals.
 DISTANCE_FADE = np.array((-0.001, 11.0, 0, 0), dtype=np.float32)
 
@@ -84,6 +98,7 @@ class ObjectType:
     alternates: tuple = ()
     no_colorization: tuple | None = None   # (r, g, b) 0..255, None when zero/absent
     team_colour: bool = False              # capture point or build pad
+    company_units: tuple = ()              # Company_Units type names (a company's members)
 
 
 @dataclass(frozen=True)
@@ -148,9 +163,11 @@ def resolve_type(synth, definitions, name, crc, kind):
     plain = _colour(text("NO_COLORIZATION_COLOR"))
     if plain is not None and not any(plain):
         plain = None
+    units = synth._nearest(chain, "COMPANY_UNITS")
     return ObjectType(crc, name, text(MODEL_TAGS[kind]), scale[0] if scale else 1., _bool(text("IN_BACKGROUND")),
                       thresholds, tuple(int(a) for a in alternates), plain,
-                      bool(behaviours & TEAM_COLOUR_BEHAVIOURS))
+                      bool(behaviours & TEAM_COLOUR_BEHAVIOURS),
+                      tuple(synth._tokens(units.text or "")) if units is not None else ())
 
 
 def load_factions(read):
@@ -380,9 +397,18 @@ class ObjectDraw:
     radius: float = 0.
     colour: np.ndarray | None = field(default=None, repr=False)
     background: bool = False
-    # Per-object material values bound with the draw (name -> float4):
-    # Colorization, and a capture point's MeshAdditive "Color".
+    # Per-object material values bound with the draw (name -> float array):
+    # Colorization, a capture point's MeshAdditive "Color", and a skinned
+    # sub-mesh's SKINMATRIXARRAY palette.
     overrides: tuple = ()
+    kind: str = RIGID
+    lod: int = -1            # the mesh's engine LOD, -1 for every LOD
+    # Per object (shared by its draws): the engine's LOD count and the world
+    # box (centre, half extents) that picks the LOD; the wind-bend site
+    # (box centre x, y and scaled height) of a tree.
+    max_lod: int = 0
+    box: np.ndarray | None = field(default=None, repr=False)     # (2, 3) centre, extents
+    bend: np.ndarray | None = field(default=None, repr=False)    # (cx, cy, h)
 
     @property
     def material(self):
@@ -431,6 +457,15 @@ class _Part:
     centre: np.ndarray
     radius: float
     colour_param: bool       # a float4 "Color" (capture points recolour it)
+    kind: str = RIGID
+    lod: int = -1
+
+
+@dataclass(frozen=True, eq=False)
+class _Shape:
+    """Per model: the engine's highest LOD and its box (None without bounds)."""
+    max_lod: int
+    box: tuple | None
 
 
 # Model parts by (model identity, alt). Entries hold only a weak reference to
@@ -444,40 +479,60 @@ def _forget(identity):
         _PARTS.pop(key, None)
 
 
-def model_parts(model, alt):
-    """(parts, skipped) of a model's static meshes for one damage variant."""
-    key = (id(model), alt)
-    hit = _PARTS.get(key)
+def _cached(model, key, build):
+    hit = _PARTS.get((id(model), key))
     if hit is not None and hit[0]() is model:
-        return hit[1], hit[2]
+        return hit[1]
+    value = build()
+    if len(_PARTS) > 4096:
+        _PARTS.clear()
+    _PARTS[(id(model), key)] = (weakref.ref(model, lambda _ref, identity=id(model): _forget(identity)), value)
+    return value
+
+
+def model_parts(model, alt):
+    """(parts, skipped) of a model's meshes for one damage variant, every LOD
+    included (each part carries its engine LOD; the scene picks one LOD per
+    object and frame)."""
+    return _cached(model, alt, lambda: _model_parts(model, alt))
+
+
+def model_shape(model):
+    """The model's _Shape: highest LOD and box (cached like model_parts)."""
+    return _cached(model, "shape", lambda: _Shape(max_lod(model), model_box(model)))
+
+
+def _model_parts(model, alt):
     parts, skipped = [], {}
-    for index in static_meshes(model, lod=0, alt=alt):
+    for index in object_meshes(model, alt=alt):
         mesh = model.meshes[index]
         bone = model.mesh_transform(index)
         bone_index = model.mesh_bone(index)
         wind = bone_index is not None and model.bones[bone_index].billboard == BILLBOARD_WIND
+        lod = engine_lod(mesh.name)
         for number, sub in enumerate(mesh.submeshes):
             stem = Path(sub.shader.replace("\\", "/")).stem.upper()
             if stem in NOT_DRAWN:
+                if stem in SHADOW_STEMS:
+                    skipped["shadow"] = skipped.get("shadow", 0) + 1
                 continue
-            if stem in DEFERRED:
-                skipped[DEFERRED[stem]] = skipped.get(DEFERRED[stem], 0) + 1
-                continue
+            kind = KIND_STEMS.get(stem, RIGID)
             if sub.skinned or stem.startswith("RSKIN"):
-                skipped["skinned"] = skipped.get("skinned", 0) + 1
-                continue
+                kind = SKIN
+                if len(sub.skin_map) > MAX_BONES:
+                    skipped["bones"] = skipped.get("bones", 0) + 1
+                    continue
             centre, radius = _bounds(mesh, sub)
-            parts.append(_Part(index, number, sub.shader, stem, bone, wind, np.append(centre, 1.), radius,
-                               any(p.name == "Color" and p.kind == "float4" for p in sub.params)))
-    if len(_PARTS) > 4096:
-        _PARTS.clear()
-    _PARTS[key] = (weakref.ref(model, lambda _ref, identity=id(model): _forget(identity)), tuple(parts), skipped)
+            # A skinned sub-mesh is stored in model space; its palette places it.
+            parts.append(_Part(index, number, sub.shader, stem, np.eye(4) if kind == SKIN else bone,
+                               wind and kind != SKIN, np.append(centre, 1.), radius,
+                               any(p.name == "Color" and p.kind == "float4" for p in sub.params), kind, lod))
     return tuple(parts), skipped
 
 
 def object_draws(obj, assets, wind_heading=0.):
-    """(draws, skipped) for one placed object: skipped counts reasons (tree,
-    grass, skinned, owner) for status reporting."""
+    """(draws, skipped) for one placed object: skipped counts reasons (owner,
+    shadow, bones, members) for status reporting."""
     otype = assets.types.get(int(obj.type_crc)) if assets is not None else None
     key = model_key(otype)
     model = assets.models.get(key) if key else None
@@ -488,7 +543,21 @@ def object_draws(obj, assets, wind_heading=0.):
         return [], {"owner": 1}
     alt = damage_alt(getattr(obj, "health", None), otype.thresholds, otype.alternates)
     parts, skipped = model_parts(model, alt)
+    skipped = dict(skipped)
+    if otype.company_units:
+        skipped["members"] = 1
+    shape = model_shape(model)
     placement = object_matrix(obj.position, obj.rotation, otype.scale)
+    if shape.box is not None:
+        box = object_box(shape.box, placement)
+        # DECOMPILED FUN_140126400: the bend reads the object's box centre and
+        # height (OBSERVED: the model box's z extent times Scale_Factor).
+        bend = np.array((box[0][0], box[0][1], float(otype.scale) * (shape.box[1][2] - shape.box[0][2])))
+    else:
+        # No bounds: a point box (LOD 0) and no bend.
+        box = np.array((placement[3, :3], np.zeros(3)))
+        bend = np.array((placement[3, 0], placement[3, 1], 0.))
+    palette = None
     out = []
     for part in parts:
         world = part.bone @ placement
@@ -498,30 +567,141 @@ def object_draws(obj, assets, wind_heading=0.):
         overrides = [("Colorization", colour)]
         if otype.team_colour and part.colour_param and part.stem.startswith("MESHADDITIVE"):
             overrides.append(("Color", colour))
+        if part.kind == SKIN:
+            if palette is None:
+                palette = skin_palette(placement)
+            overrides.append(("SKINMATRIXARRAY", palette))
         out.append(ObjectDraw(int(obj.objectid), key, part.mesh, part.submesh, part.shader, world,
                               (part.centre @ world)[:3], part.radius * scale, colour, otype.in_background,
-                              tuple(overrides)))
-    return out, dict(skipped)
+                              tuple(overrides), part.kind, part.lod, shape.max_lod, box,
+                              bend if part.kind == TREE else None))
+    return out, skipped
 
 
 def skipped_summary(skipped):
-    """One status line for the objects the scene leaves out."""
-    parts = []
-    names = {"tree": "tree", "grass": "grass", "skinned": "skinned (rest pose differs)"}
-    for reason in ("tree", "grass", "skinned"):
-        if skipped.get(reason):
-            parts.append(f"{skipped[reason]} {names[reason]}")
+    """Status lines for the objects and sub-meshes the scene leaves out."""
     text = []
-    if parts:
-        text.append("Objects not drawn until Phase 5b: " + ", ".join(parts) + " sub-meshes")
+    if skipped.get("members"):
+        text.append(f"{skipped['members']} companies' member units not drawn (the editor spawns them in "
+                    "formation with idle animations; their placed model is drawn)")
+    if skipped.get("bones"):
+        text.append(f"{skipped['bones']} skinned sub-meshes not drawn: more than {MAX_BONES} bones")
     if skipped.get("owner"):
         text.append(f"{skipped['owner']} objects not drawn: owner past the faction list (as the editor)")
     return text
 
 
+# --- skinning, LOD and wind (pass45) -------------------------------------------
+
+def skin_palette(placement):
+    """The SKINMATRIXARRAY palette of a placed skinned object in the rest
+    pose, as 24 row-vector 4x4 matrices (384 floats; the device keeps the
+    float4x3 part). OBSERVED (every trace, error <= 2e-4): entry 0 identity
+    (the exporter reserves it; no vertex uses it), every other entry the
+    object placement (inverse rest bone x rest bone x placement)."""
+    palette = np.repeat(np.asarray(placement, dtype=np.float32)[None], MAX_BONES, axis=0)
+    palette[0] = np.eye(4, dtype=np.float32)
+    palette.setflags(write=False)
+    return palette.reshape(-1)
+
+
+def object_box(box, placement):
+    """(centre, half extents) of a model box placed in the world: the centre
+    transformed and the extents through |M| (DECOMPILED FUN_1400e5a50)."""
+    low, high = (np.asarray(b, dtype=np.float64) for b in box)
+    m = np.asarray(placement, dtype=np.float64)
+    centre = np.append((low + high) / 2, 1.) @ m
+    extents = (high - low) / 2 @ np.abs(m[:3, :3])
+    return np.array((centre[:3], extents))
+
+
+# DAT_140bdbf40 (DECOMPILED FUN_1400c12b0 / FUN_1400c3160).
+LOD_SCALE = 10.995574
+# OBSERVED (pass45, 127 of 128 trace samples): the engine's projected offsets
+# are twice the NDC ones (a screen scale of FUN_1400c4600), so the factor is
+# 4 * LOD_SCALE times the squared NDC distance.
+LOD_NDC_SCALE = 4.
+
+
+def lod_factors(boxes, view, projection):
+    """The engine's dynamic-LOD factor in [0, 1] per object box ((n, 2, 3)
+    centres and half extents): the largest squared screen distance between
+    the box centre and the centre moved by one world-axis extent, scaled
+    (DECOMPILED FUN_1400c3160). THEORY: a box point behind the eye gives 1."""
+    boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 2, 3)
+    n = len(boxes)
+    if not n:
+        return np.zeros(0)
+    vp = np.asarray(view, dtype=np.float64) @ np.asarray(projection, dtype=np.float64)
+    points = np.repeat(boxes[:, :1], 4, axis=1)
+    for axis in range(3):
+        points[:, axis + 1, axis] += boxes[:, 1, axis]
+    clip = np.concatenate((points, np.ones((n, 4, 1))), axis=2) @ vp
+    w = clip[..., 3]
+    behind = np.any(w <= 1e-6, axis=1)
+    ndc = clip[..., :2] / np.where(w > 1e-6, w, 1.)[..., None]
+    distance = np.max(np.sum((ndc[:, 1:] - ndc[:, :1]) ** 2, axis=2), axis=1)
+    factor = np.clip(distance * LOD_SCALE * LOD_NDC_SCALE, 0., 1.)
+    factor[behind] = 1.
+    return factor
+
+
+def chosen_lods(factors, max_lods):
+    """DECOMPILED FUN_1400c3a80: clamp(int((maxLod + 1) * f), 0, maxLod),
+    with f the factor times the model's LOD bias (1; OBSERVED, LOD_Bias does
+    not apply to placed objects) capped at 1."""
+    max_lods = np.asarray(max_lods, dtype=np.int64)
+    return np.clip(((max_lods + 1) * np.asarray(factors, dtype=np.float64)).astype(np.int64), 0, max_lods)
+
+
+# alScene (DECOMPILED FUN_140122400): the bend period +0x1b8 and the wind
+# wavelength +0x1bc; the scene clock wraps at DAT_140bdfd90 (FUN_140122e20).
+BEND_PERIOD, WIND_WAVELENGTH, CLOCK_WRAP = 3.0, 1000.0, 28800.0
+
+
+def scene_time(seconds):
+    """The editor's scene clock for elapsed seconds (wraps at 28800 s).
+    Deviation: the engine also caps each frame's step at 1 s."""
+    return float(seconds) % CLOCK_WRAP
+
+
+def wind_vector(speed, heading):
+    """OBSERVED (pass45): the scene wind is wind_speed * (cos h, sin h, 0)."""
+    a = math.radians(float(heading))
+    return np.array((math.cos(a), math.sin(a), 0.)) * float(speed)
+
+
+def wind_grass_params(wind):
+    """WIND_GRASS_PARAMS (DECOMPILED FUN_140126530): the wind direction and
+    speed, (0, 0, 0, 0) without wind."""
+    wind = np.asarray(wind, dtype=np.float64)
+    speed = float(np.linalg.norm(wind))
+    direction = wind / speed if speed > 0 else np.zeros(3)
+    return np.array((*direction, speed), dtype=np.float32)
+
+
+def wind_bend(sites, seconds, wind):
+    """WIND_BEND_VECTOR per tree (DECOMPILED FUN_140126400 / FUN_140122770,
+    OBSERVED to 4 decimals): xyz = 0.5 (sin(2 pi t / 3 + 2 pi sin(2 pi cx /
+    1000) sin(2 pi cy / 1000)) + 1) * wind and w = 1 / h^2, for sites (n, 3)
+    of (cx, cy, h). Deviation: h = 0 gives w = 0 (no bend) where the engine
+    divides by zero."""
+    sites = np.asarray(sites, dtype=np.float64).reshape(-1, 3)
+    tau = 2 * math.pi
+    phase = (tau * float(seconds) / BEND_PERIOD
+             + tau * np.sin(tau * sites[:, 0] / WIND_WAVELENGTH) * np.sin(tau * sites[:, 1] / WIND_WAVELENGTH))
+    amount = 0.5 * (np.sin(phase) + 1.)
+    h2 = sites[:, 2] ** 2
+    w = np.divide(1., h2, out=np.zeros_like(h2), where=h2 > 0)
+    out = np.empty((len(sites), 4))
+    out[:, :3] = amount[:, None] * np.asarray(wind, dtype=np.float64)[None]
+    out[:, 3] = w
+    return out.astype(np.float32)
+
+
 # --- constants ----------------------------------------------------------------
 
-def frame_constants(view, projection, eye, lighting, fow=None, background=False):
+def frame_constants(view, projection, eye, lighting, fow=None, background=False, wind=None):
     """Semantic -> value shared by every object draw in a frame.
 
     OBSERVED (Naboo): the sph, light and fog constants equal the terrain's;
@@ -549,6 +729,8 @@ def frame_constants(view, projection, eye, lighting, fow=None, background=False)
             out[semantic] = np.asarray(c[name], dtype=np.float32)
     if fow is not None:
         out["FOW_TEX_U"], out["FOW_TEX_V"] = (np.asarray(v, dtype=np.float32) for v in fow)
+    if wind is not None:
+        out["WIND_GRASS_PARAMS"] = wind_grass_params(wind)
     return out
 
 
@@ -578,6 +760,11 @@ def draw_constants(world, view, projection, eye, lighting, overrides=()):
     return {k: np.asarray(v, dtype=np.float32) for k, v in out.items()}
 
 
+def draw_centres(draws):
+    """(n, 3) world bounds centres of draws."""
+    return np.array([d.centre for d in draws], dtype=np.float64).reshape(-1, 3)
+
+
 DRAW_KEYS = (("WORLD", 16), ("WORLDINVERSE", 16), ("WORLDVIEW", 16), ("WORLDVIEWPROJECTION", 16),
              ("WORLDVIEWINVERSE", 16), ("EYE_OBJ_POSITION", 4), ("DIR_LIGHT_OBJ_VEC_0", 4))
 
@@ -602,14 +789,20 @@ def draw_constant_rows(worlds, view, projection, eye, lighting):
     return np.hstack(columns).astype(np.float32)
 
 
-def visible(draws, view, projection, margin=1.):
+def visible(draws, view, projection, margin=1., centres=None, radii=None):
     """Bounding-sphere frustum test (a TED-Edit cull; the editor culls too,
-    OBSERVED: off-screen objects have no draws)."""
-    if not draws:
+    OBSERVED: off-screen objects have no draws). ``centres`` (n, 3) and
+    ``radii`` (n,) may be passed precomputed for the draws."""
+    if centres is None:
+        if not draws:
+            return np.zeros(0, dtype=bool)
+        centres = draw_centres(draws)
+        radii = np.array([d.radius for d in draws], dtype=np.float64)
+    if not len(centres):
         return np.zeros(0, dtype=bool)
     vp = np.asarray(view, dtype=np.float64) @ np.asarray(projection, dtype=np.float64)
-    centres = np.array([np.append(d.centre, 1.) for d in draws])
-    radii = np.array([d.radius * margin for d in draws])
+    centres = np.hstack((np.asarray(centres, dtype=np.float64), np.ones((len(centres), 1))))
+    radii = np.asarray(radii, dtype=np.float64) * margin
     # Planes of the row-vector clip matrix: left, right, bottom, top, near, far.
     cols = vp.T
     planes = np.array((cols[3] + cols[0], cols[3] - cols[0], cols[3] + cols[1], cols[3] - cols[1],
@@ -619,7 +812,12 @@ def visible(draws, view, projection, margin=1.):
     return np.all(distance >= -radii[:, None], axis=1)
 
 
-def back_to_front(draws, eye):
-    """Transparent order (THEORY: by bounds-centre distance, farthest first)."""
-    eye = np.asarray(eye, dtype=float)
-    return sorted(range(len(draws)), key=lambda i: -float(np.linalg.norm(draws[i].centre - eye)))
+def back_to_front(draws, eye, centres=None):
+    """Transparent order: farthest bounds centre first (OBSERVED pass45: the
+    editor sorts by the eye distance to the world sub-mesh bounds centre; no
+    inversion on any trace). Stable for ties."""
+    centres = draw_centres(draws) if centres is None else np.asarray(centres, dtype=np.float64)
+    if not len(centres):
+        return []
+    distance = np.linalg.norm(centres - np.asarray(eye, dtype=np.float64), axis=1)
+    return np.argsort(-distance, kind="stable").tolist()

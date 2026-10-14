@@ -360,6 +360,79 @@ def static_meshes(model: AloModel, lod=0, alt=0):
     return out
 
 
+# DECOMPILED (pass45): the engine reads a mesh's LOD and damage variant from
+# its name when the model loads. LOD (mesh +0x11c, FUN_1400e56d0): strstr
+# "_LOD" (case-sensitive, FUN_140a7bf08), then atoi of the one character after
+# it, -1 when absent. ALT (+0xc4, FUN_140111f60): strstr "_ALT" and atoi of
+# the rest, -1 when absent. A mesh with -1 belongs to every LOD or variant.
+
+
+def engine_lod(name):
+    """The engine's LOD of a mesh name: the digit after ``_LOD``, -1 without
+    one (higher numbers are more detailed, pass45)."""
+    at = name.find("_LOD")
+    return -1 if at < 0 else _atoi(name[at + 4:at + 5])
+
+
+def engine_alt(name):
+    """The engine's damage variant of a mesh name: atoi after ``_ALT``, -1
+    without one."""
+    at = name.find("_ALT")
+    return -1 if at < 0 else _atoi(name[at + 4:])
+
+
+def _atoi(text):
+    """C atoi: optional whitespace and sign, then leading digits; 0 without
+    any (the engine's value for a bare ``_LOD`` or ``_ALT``)."""
+    match = re.match(r"\s*([+-]?\d+)", text)
+    return int(match.group(1)) if match else 0
+
+
+def object_meshes(model: AloModel, alt=0):
+    """Indices of the meshes an object draws for a damage variant, at every
+    LOD (the caller picks the LOD per frame with ``engine_lod``): not hidden,
+    on a visible bone, with no ``_ALT`` suffix or the requested one."""
+    out = []
+    for i, mesh in enumerate(model.meshes):
+        if mesh.hidden:
+            continue
+        variant = engine_alt(mesh.name)
+        if variant != -1 and variant != alt:
+            continue
+        bone = model.mesh_bone(i)
+        if bone is not None and not _bone_visible(model, bone):
+            continue
+        out.append(i)
+    return out
+
+
+def max_lod(model: AloModel):
+    """DECOMPILED FUN_1400c3a80: the highest mesh LOD, from 0 (every mesh
+    counts, as in the engine)."""
+    return max([0] + [engine_lod(m.name) for m in model.meshes])
+
+
+def model_box(model: AloModel):
+    """(low, high) of the model's box: every mesh's 0x402 bounds (hidden,
+    shadow and every LOD included) through its bone, eight corners each.
+    OBSERVED (pass45): the box the engine's wind bend and dynamic LOD read.
+    None when no mesh has finite bounds."""
+    corners = []
+    for i, mesh in enumerate(model.meshes):
+        if mesh.bounds is None:
+            continue
+        low, high = (np.asarray(b, dtype=np.float64) for b in mesh.bounds)
+        if not (np.all(np.isfinite(low)) and np.all(np.isfinite(high))):
+            continue
+        box = np.array([(x, y, z, 1.) for x in (low[0], high[0]) for y in (low[1], high[1])
+                        for z in (low[2], high[2])])
+        corners.append(box @ model.mesh_transform(i))
+    if not corners:
+        return None
+    points = np.concatenate(corners)[:, :3]
+    return points.min(axis=0), points.max(axis=0)
+
+
 def _bone_visible(model, index):
     seen = set()
     while index is not None and index not in seen:
@@ -406,7 +479,7 @@ def vertex_layout(vertex_format):
 
 
 # D3DDECLTYPE and D3DDECLUSAGE values used by the ALO declarations.
-DECL_FLOAT2, DECL_FLOAT3, DECL_D3DCOLOR = 1, 2, 4
+DECL_FLOAT2, DECL_FLOAT3, DECL_D3DCOLOR, DECL_SHORT2, DECL_SHORT4 = 1, 2, 4, 6, 7
 USAGE_POSITION, USAGE_NORMAL, USAGE_TEXCOORD, USAGE_TANGENT, USAGE_BINORMAL, USAGE_COLOR = 0, 3, 5, 6, 7, 10
 _FIELDS = {"position": ("<f4", 3, DECL_FLOAT3, USAGE_POSITION, 0),
            "normal": ("<f4", 3, DECL_FLOAT3, USAGE_NORMAL, 0),
@@ -414,7 +487,14 @@ _FIELDS = {"position": ("<f4", 3, DECL_FLOAT3, USAGE_POSITION, 0),
            "uv0": ("<f4", 2, DECL_FLOAT2, USAGE_TEXCOORD, 0),
            "uv1": ("<f4", 2, DECL_FLOAT2, USAGE_TEXCOORD, 1),
            "tangent": ("<f4", 3, DECL_FLOAT3, USAGE_TANGENT, 0),
-           "binormal": ("<f4", 3, DECL_FLOAT3, USAGE_BINORMAL, 0)}
+           "binormal": ("<f4", 3, DECL_FLOAT3, USAGE_BINORMAL, 0),
+           # Packed (pass45, OBSERVED byte-exact): the skinned normal as
+           # SHORT4 trunc(n * 16384) with w the palette index (bone_index[0]),
+           # SHORT2 uv trunc(uv * 4096), and the grass clump centre
+           # (bone_weight x, y) as a second texture coordinate.
+           "normal_skin": ("<i2", 4, DECL_SHORT4, USAGE_NORMAL, 0),
+           "uv0_short": ("<i2", 2, DECL_SHORT2, USAGE_TEXCOORD, 0),
+           "clump": ("<f4", 2, DECL_FLOAT2, USAGE_TEXCOORD, 1)}
 # OBSERVED (pass44, the object draws of every trace): the editor binds a vertex
 # declaration for each rigid-mesh format, fields in this order on stream 0
 # (alD3dVertNU2 stride 32, alD3dVertNU2U3U3 stride 56: tangent at 32,
@@ -425,13 +505,27 @@ DECLARATION_FORMATS = {
     "alD3dVertNU2C": ("position", "normal", "colour", "uv0"),
     "alD3dVertNU2U2": ("position", "normal", "uv0", "uv1"),
     "alD3dVertNU2U3U3": ("position", "normal", "uv0", "tangent", "binormal"),
+    # DECOMPILED: the engine's D3DVERTEXELEMENT9 tables at 0x140f08ff0,
+    # 0x140f09010, 0x140f09038 and 0x140f09158 (pass45). RSkinNU2, RSkinNU2U3U3
+    # and Grass OBSERVED byte-exact; RSkinNU2C from the table only.
+    "alD3dVertRSkinNU2": ("position", "normal_skin", "uv0_short"),
+    "alD3dVertRSkinNU2C": ("position", "normal_skin", "colour", "uv0"),
+    "alD3dVertRSkinNU2U3U3": ("position", "normal_skin", "uv0", "tangent", "binormal"),
+    "alD3dVertGrass": ("position", "uv0_short", "clump"),
 }
+# THEORY: values past the int16 range clamp (no shipped vertex reaches them).
+_SHORT_MIN, _SHORT_MAX = -32768, 32767
+
+
+def _short(values, scale):
+    scaled = np.trunc(np.asarray(values, dtype=np.float32) * np.float32(scale))
+    return np.clip(scaled, _SHORT_MIN, _SHORT_MAX).astype(np.int16)
 
 
 def declaration_layout(vertex_format):
-    """(numpy dtype, elements) for a rigid format, where elements are
-    (offset, D3DDECLTYPE, D3DDECLUSAGE, usage index) rows; None when the
-    format is not a rigid one (skinned, grass)."""
+    """(numpy dtype, elements) for an engine format, where elements are
+    (offset, D3DDECLTYPE, D3DDECLUSAGE, usage index) rows; None for a format
+    without a known declaration (the four-weight B4I4 skins)."""
     fields = DECLARATION_FORMATS.get(vertex_format)
     if fields is None:
         return None
@@ -442,7 +536,7 @@ def declaration_layout(vertex_format):
 
 
 def declaration_vertices(submesh: SubMesh, vertex_format=None):
-    """(vertices, elements) of the sub-mesh in a rigid declaration layout,
+    """(vertices, elements) of the sub-mesh in an engine declaration layout,
     by default its own format (pass the effect's _ALAMO_VERTEX_TYPE to follow
     the engine)."""
     vertex_format = vertex_format or submesh.vertex_format
@@ -455,6 +549,13 @@ def declaration_vertices(submesh: SubMesh, vertex_format=None):
     for name in dtype.names:
         if name == "colour":
             out[name] = _colour_bytes(src["colour"])
+        elif name == "normal_skin":
+            out[name][:, :3] = _short(src["normal"], 16384)
+            out[name][:, 3] = np.minimum(src["bone_index"][:, 0], _SHORT_MAX)
+        elif name == "uv0_short":
+            out[name] = _short(src["uv"][:, 0], 4096)
+        elif name == "clump":
+            out[name] = src["bone_weight"][:, :2]
         elif name.startswith("uv"):
             out[name] = src["uv"][:, int(name[2])]
         else:

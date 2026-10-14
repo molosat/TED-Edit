@@ -54,6 +54,9 @@ class SkyScene:
         self._effect_bytes = {}
         self._missing = set()
         self._items = []           # (SkyItem, mesh id)
+        # Bumped whenever the items are rebuilt or dropped (cube renderers
+        # re-render their faces only when it or the device changes).
+        self.version = 0
         self._instances = {}       # (item index, role) -> effect id
         self._materials = {}       # item index -> [(binding, ...)]
         self._meshes, self._textures = [], []
@@ -160,6 +163,7 @@ class SkyScene:
     def _drop(self):
         self._release(self._meshes, self._textures, self._instances.values())
         self._items, self._instances, self._materials, self._meshes, self._textures = [], {}, {}, [], []
+        self.version += 1
         self._missing = set()
         self._camera = None
 
@@ -245,6 +249,7 @@ class SkyScene:
             raise
         self._release(self._meshes, self._textures, self._instances.values())
         self._items, self._meshes, self._textures, self._materials = built, meshes, textures, materials
+        self.version += 1
         self._instances, self._failed, self._missing = instances, failed, missing
         self.failures = failures
         self.renderer.set_render_state_preset(SKY_PRESET, ((22, 2),))

@@ -105,8 +105,18 @@ enum { TOPOLOGY_TRIANGLES = 0, TOPOLOGY_LINES = 1, TOPOLOGY_CLEAR_DEPTH = 2 };
 // STATE_MATERIAL selects one of the fixed-function materials by index.
 enum { STATE_RENDER = 0, STATE_STAGE = 1, STATE_SAMPLER = 2, STATE_MATERIAL = 3 };
 struct StateEntry { DWORD kind, stage, state, value; };
-struct BlockValue { D3DXHANDLE parameter; std::vector<unsigned char> data; int texture = -1; };
-struct ParamBlock { int effect = -1; D3DXHANDLE handle = nullptr; std::vector<BlockValue> values; };
+// How a block value was set, so a reset rebuilds it with the same call (a
+// float4x3 palette set from 4x4 matrices has no raw-byte equivalent).
+enum ValueKind { VALUE_TEXTURE = 0, VALUE_MATRIX = 1, VALUE_MATRIX_ARRAY = 2, VALUE_VECTOR = 3, VALUE_FLOATS = 4 };
+struct BlockValue {
+    D3DXHANDLE parameter; std::vector<float> data; int texture = -1; ValueKind kind = VALUE_TEXTURE;
+};
+// A D3DX parameter block (handle), or a direct block (Phase 5b,
+// tr_record_blocks): its values only, set with the recorded calls when a
+// draw applies it, which records far faster than a D3DX block.
+struct ParamBlock {
+    int effect = -1; D3DXHANDLE handle = nullptr; std::vector<BlockValue> values; bool direct = false;
+};
 std::vector<ParamBlock> param_blocks;
 std::vector<std::vector<StateEntry>> presets;
 std::vector<D3DMATRIX> texture_transforms;
@@ -120,18 +130,12 @@ struct FixedFunction {
 } fixed_function;
 int recording_effect = -1;
 std::vector<BlockValue> recording_values;
-void record_value(int id, ID3DXEffect* effect, D3DXHANDLE parameter, const void* data, size_t size, int texture = -1) {
+// Keep a value set while recording a block, to rebuild the block after a
+// reset with the same call: a texture id, or the floats and the setter.
+void record_value(int id, D3DXHANDLE parameter, ValueKind kind, const float* data, size_t count, int texture = -1) {
     if (recording_effect != id) return;
-    BlockValue value; value.parameter = parameter; value.texture = texture;
-    if (data) {
-        // SetVector accepts float2/float3 too; SetValue requires the actual
-        // parameter byte count when rebuilding a block after reset.
-        D3DXPARAMETER_DESC desc = {};
-        if (SUCCEEDED(effect->GetParameterDesc(parameter, &desc)))
-            size = std::min(size, static_cast<size_t>(desc.Bytes));
-        const auto* first = static_cast<const unsigned char*>(data);
-        value.data.assign(first, first + size);
-    }
+    BlockValue value; value.parameter = parameter; value.texture = texture; value.kind = kind;
+    if (data) value.data.assign(data, data + count);
     recording_values.push_back(std::move(value));
 }
 struct Effect {
@@ -152,6 +156,8 @@ std::vector<TextureBinding> texture_bindings;
 HWND window = nullptr;
 int width = 1, height = 1;
 bool reset_pending = false, effects_lost = false;
+// Successful device resets so far: render-target contents are lost on each.
+int reset_generation = 0;
 
 bool occupied(const Effect& e) { return e.effect.p != nullptr; }
 bool occupied(const Mesh& m) { return m.vertex_count > 0; }
@@ -342,6 +348,19 @@ void destroy() {
     pool.reset(); device.reset(); d3d.reset(); window = nullptr;
     reset_pending = effects_lost = false;
 }
+HRESULT replay_value(ID3DXEffect* e, const BlockValue& value) {
+    const float* data = value.data.data();
+    const UINT count = static_cast<UINT>(value.data.size());
+    switch (value.kind) {
+    case VALUE_TEXTURE: return e->SetTexture(value.parameter, base(textures[value.texture]));
+    case VALUE_MATRIX: return e->SetMatrix(value.parameter, reinterpret_cast<const D3DXMATRIX*>(data));
+    case VALUE_MATRIX_ARRAY:
+        return e->SetMatrixArray(value.parameter, reinterpret_cast<const D3DXMATRIX*>(data), count / 16);
+    case VALUE_VECTOR: return e->SetVector(value.parameter, reinterpret_cast<const D3DXVECTOR4*>(data));
+    case VALUE_FLOATS: return e->SetFloatArray(value.parameter, data, count);
+    }
+    return E_FAIL;
+}
 int reset_device() {
     if (recording_effect >= 0) return fail("End parameter recording before reset", INVALID_ARGUMENT);
     reset_pending = true;
@@ -390,20 +409,20 @@ int reset_device() {
     if (rebind_textures()) return ERROR_NATIVE;
     // Parameter blocks retain texture pointers: recreate with the new DEFAULT resources.
     for (auto& b : param_blocks) {
-        if (b.effect < 0) continue;
+        if (b.effect < 0 || b.direct) continue;
         auto* e = effects[b.effect].effect.p;
         if (result(e->BeginParameterBlock(), "Rebuild BeginParameterBlock")) return ERROR_NATIVE;
         HRESULT block_hr = S_OK;
         for (const auto& value : b.values) {
             if (FAILED(block_hr)) break;
-            block_hr = value.texture >= 0 ? e->SetTexture(value.parameter, base(textures[value.texture]))
-                : e->SetValue(value.parameter, value.data.data(), static_cast<UINT>(value.data.size()));
+            block_hr = replay_value(e, value);
         }
         b.handle = e->EndParameterBlock();
         if (result(block_hr, "Rebuild parameter value")) return ERROR_NATIVE;
         if (!b.handle) return fail("Rebuild EndParameterBlock failed");
     }
     effects_lost = reset_pending = false;
+    if (reset_generation < INT_MAX) ++reset_generation;
     return 0;
 }
 int parameter(int id, const char* key, ID3DXEffect*& effect, D3DXHANDLE& handle) {
@@ -460,6 +479,10 @@ TR_API tr_resize(int w, int h) try {
 } TR_CATCH
 
 TR_API tr_destroy() try { destroy(); return 0; } TR_CATCH
+
+// The number of successful device resets (each loses render-target contents),
+// so callers can re-render a target only when its contents went.
+TR_API tr_reset_generation() try { return reset_generation; } TR_CATCH
 
 TR_API tr_load_effect(const void* bytes, int size, char* err, int errlen) try {
     if (err && errlen > 0) err[0] = '\0';
@@ -611,6 +634,137 @@ TR_API tr_end_param_block(int id) try {
     param_blocks.push_back(std::move(b)); return block_id;
 } TR_CATCH
 
+namespace {
+// A block value's parameter, looked up once per effect for a batch of rows.
+struct BlockKey { D3DXHANDLE handle = nullptr; bool matrix_class = false; };
+
+std::vector<BlockKey> block_keys(ID3DXEffect* e, int count, const char* keys) {
+    std::vector<BlockKey> out(static_cast<size_t>(count));
+    const char* key = keys;
+    for (int i = 0; i < count; ++i) {
+        D3DXHANDLE h = e->GetParameterBySemantic(nullptr, key);
+        if (!h) h = e->GetParameterByName(nullptr, key);
+        D3DXPARAMETER_DESC desc = {};
+        out[i].handle = h;
+        out[i].matrix_class = h && SUCCEEDED(e->GetParameterDesc(h, &desc))
+            && (desc.Class == D3DXPC_MATRIX_ROWS || desc.Class == D3DXPC_MATRIX_COLUMNS);
+        key += std::strlen(key) + 1;
+    }
+    return out;
+}
+
+int check_block_args(int count, const char* keys, const int* sizes, const float* values) {
+    if (count <= 0 || count > 256 || !keys || !sizes || !values)
+        return fail("Invalid parameter block values", INVALID_ARGUMENT);
+    for (int i = 0; i < count; ++i)
+        if (sizes[i] <= 0 || sizes[i] > 1024) return fail("Invalid parameter block value size", INVALID_ARGUMENT);
+    return 0;
+}
+
+// Set the looked-up keys' values on effect id (16 floats SetMatrix, a
+// multiple of 16 on a matrix parameter SetMatrixArray, 4 SetVector,
+// otherwise SetFloatArray; keys the effect lacks are skipped), recording them
+// when a block of the effect is being recorded.
+HRESULT apply_values(int id, const std::vector<BlockKey>& keys, const int* sizes, const float* values) {
+    auto* e = effects[id].effect.p;
+    HRESULT hr = S_OK;
+    const float* data = values;
+    for (size_t i = 0; i < keys.size() && SUCCEEDED(hr); ++i) {
+        const D3DXHANDLE h = keys[i].handle;
+        const int n = sizes[i];
+        if (h) {
+            if (n == 16) {
+                D3DXMATRIX matrix; std::memcpy(&matrix, data, sizeof(matrix));
+                record_value(id, h, VALUE_MATRIX, data, 16);
+                hr = e->SetMatrix(h, &matrix);
+            } else if (keys[i].matrix_class && n % 16 == 0) {
+                // A matrix array (the sph constants, a skin palette): as tr_set_matrix_array.
+                std::vector<D3DXMATRIX> matrices(static_cast<size_t>(n / 16));
+                std::memcpy(matrices.data(), data, static_cast<size_t>(n) * sizeof(float));
+                record_value(id, h, VALUE_MATRIX_ARRAY, data, static_cast<size_t>(n));
+                hr = e->SetMatrixArray(h, matrices.data(), static_cast<UINT>(n / 16));
+            } else if (n == 4) {
+                D3DXVECTOR4 vector(data[0], data[1], data[2], data[3]);
+                record_value(id, h, VALUE_VECTOR, data, 4);
+                hr = e->SetVector(h, &vector);
+            } else {
+                record_value(id, h, VALUE_FLOATS, data, static_cast<size_t>(n));
+                hr = e->SetFloatArray(h, data, static_cast<UINT>(n));
+            }
+        }
+        data += n;
+    }
+    return hr;
+}
+
+// A direct block of effect id from the looked-up keys: the values and the
+// setter each would use in apply_values.
+void collect_values(int id, const std::vector<BlockKey>& keys, const int* sizes, const float* values,
+                    ParamBlock& out) {
+    out = ParamBlock{}; out.effect = id; out.direct = true;
+    out.values.reserve(keys.size());
+    const float* data = values;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const int n = sizes[i];
+        if (keys[i].handle) {
+            BlockValue value; value.parameter = keys[i].handle;
+            value.kind = n == 16 ? VALUE_MATRIX : keys[i].matrix_class && n % 16 == 0 ? VALUE_MATRIX_ARRAY
+                       : n == 4 ? VALUE_VECTOR : VALUE_FLOATS;
+            value.data.assign(data, data + n);
+            out.values.push_back(std::move(value));
+        }
+        data += n;
+    }
+}
+
+// Record one block of effect id from the looked-up keys (see apply_values).
+int record_values(int id, const std::vector<BlockKey>& keys, const int* sizes, const float* values,
+                  ParamBlock& out) {
+    auto* e = effects[id].effect.p;
+    if (result(e->BeginParameterBlock(), "BeginParameterBlock")) return ERROR_NATIVE;
+    recording_effect = id; recording_values.clear();
+    const HRESULT hr = apply_values(id, keys, sizes, values);
+    out = ParamBlock{}; out.effect = id; out.handle = e->EndParameterBlock();
+    out.values = std::move(recording_values); recording_effect = -1;
+    if (FAILED(hr)) {
+        if (out.handle) e->DeleteParameterBlock(out.handle);
+        out = ParamBlock{};
+        return result(hr, "Record parameter block value");
+    }
+    if (!out.handle) { out = ParamBlock{}; return fail("EndParameterBlock failed"); }
+    return 0;
+}
+
+int free_block(ParamBlock& b) {
+    if (b.handle && result(effects[b.effect].effect->DeleteParameterBlock(b.handle), "DeleteParameterBlock"))
+        return ERROR_NATIVE;
+    for (const auto& value : b.values)
+        if (value.texture >= 0) effects[b.effect].effect->SetTexture(value.parameter, nullptr);
+    b = ParamBlock{};
+    return 0;
+}
+
+// Store a recorded block in a free slot, or in place of block replace (an
+// existing block of the same effect, freed first); returns the id.
+int store_block(ParamBlock&& b, int replace) {
+    if (replace >= 0) {
+        int status = free_block(param_blocks[replace]);
+        if (status) { if (b.handle) effects[b.effect].effect->DeleteParameterBlock(b.handle); return status; }
+        param_blocks[replace] = std::move(b);
+        return replace;
+    }
+    for (size_t i = 0; i < param_blocks.size(); ++i) {
+        if (param_blocks[i].effect < 0) { param_blocks[i] = std::move(b); return static_cast<int>(i); }
+    }
+    if (param_blocks.size() >= INT_MAX) {
+        if (b.handle) effects[b.effect].effect->DeleteParameterBlock(b.handle);
+        return fail("Parameter block ID limit reached");
+    }
+    const int block_id = static_cast<int>(param_blocks.size());
+    param_blocks.push_back(std::move(b)); return block_id;
+}
+} // namespace
+
 // Record one parameter block from count values in a single call (the
 // per-object constants of a shared mesh effect). keys: count NUL-terminated
 // semantics or names, back to back; sizes: floats per value (16 SetMatrix, a
@@ -619,73 +773,70 @@ TR_API tr_end_param_block(int id) try {
 // Keys the effect lacks are skipped. Returns the block id.
 TR_API tr_record_block(int id, int count, const char* keys, const int* sizes, const float* values) try {
     if (ready()) return NOT_READY;
-    if (!valid_id(id, effects) || recording_effect >= 0 || count <= 0 || count > 256 || !keys || !sizes || !values)
-        return fail("Invalid parameter block values", INVALID_ARGUMENT);
-    for (int i = 0; i < count; ++i)
-        if (sizes[i] <= 0 || sizes[i] > 1024) return fail("Invalid parameter block value size", INVALID_ARGUMENT);
-    auto* e = effects[id].effect.p;
-    if (result(e->BeginParameterBlock(), "BeginParameterBlock")) return ERROR_NATIVE;
-    recording_effect = id; recording_values.clear();
-    HRESULT hr = S_OK;
-    const char* key = keys;
-    const float* data = values;
-    for (int i = 0; i < count && SUCCEEDED(hr); ++i) {
-        D3DXHANDLE h = e->GetParameterBySemantic(nullptr, key);
-        if (!h) h = e->GetParameterByName(nullptr, key);
-        if (h) {
-            const int n = sizes[i];
-            D3DXPARAMETER_DESC desc = {};
-            const bool matrix_class = SUCCEEDED(e->GetParameterDesc(h, &desc))
-                && (desc.Class == D3DXPC_MATRIX_ROWS || desc.Class == D3DXPC_MATRIX_COLUMNS);
-            if (n == 16) {
-                D3DXMATRIX matrix; std::memcpy(&matrix, data, sizeof(matrix));
-                record_value(id, e, h, &matrix, sizeof(matrix));
-                hr = e->SetMatrix(h, &matrix);
-            } else if (matrix_class && n % 16 == 0) {
-                // A matrix array (the sph constants): as tr_set_matrix_array.
-                std::vector<D3DXMATRIX> matrices(static_cast<size_t>(n / 16));
-                std::memcpy(matrices.data(), data, static_cast<size_t>(n) * sizeof(float));
-                record_value(id, e, h, matrices.data(), static_cast<size_t>(n) * sizeof(float));
-                hr = e->SetMatrixArray(h, matrices.data(), static_cast<UINT>(n / 16));
-            } else if (n == 4) {
-                D3DXVECTOR4 vector(data[0], data[1], data[2], data[3]);
-                record_value(id, e, h, &vector, sizeof(vector));
-                hr = e->SetVector(h, &vector);
-            } else {
-                record_value(id, e, h, data, static_cast<size_t>(n) * sizeof(float));
-                hr = e->SetFloatArray(h, data, static_cast<UINT>(n));
-            }
+    if (!valid_id(id, effects) || recording_effect >= 0) return fail("Invalid parameter block values", INVALID_ARGUMENT);
+    if (int status = check_block_args(count, keys, sizes, values)) return status;
+    ParamBlock b;
+    if (int status = record_values(id, block_keys(effects[id].effect.p, count, keys), sizes, values, b)) return status;
+    return store_block(std::move(b), -1);
+} TR_CATCH
+
+// Set count values on the effect itself, as tr_record_block lays them out but
+// without a block (Phase 5b: the frame constants every object draw of an
+// effect shares, set once per effect rather than in every draw's block).
+TR_API tr_set_values(int id, int count, const char* keys, const int* sizes, const float* values) try {
+    if (ready()) return NOT_READY;
+    if (!valid_id(id, effects) || recording_effect >= 0) return fail("Invalid effect values", INVALID_ARGUMENT);
+    if (int status = check_block_args(count, keys, sizes, values)) return status;
+    return result(apply_values(id, block_keys(effects[id].effect.p, count, keys), sizes, values), "Set effect value");
+} TR_CATCH
+
+// Record rows direct blocks with one layout (Phase 5b: the objects' per-draw
+// constants): row i belongs to effect_ids[i] and its floats start at
+// values + i * (sum of sizes). ids[i] is -1 for a new block or an existing
+// block of the same effect, replaced in place so its id is kept; ids receive
+// the block ids. Keys are looked up once per run of rows with one effect, and
+// the run's first row is set on the effect to surface a bad value here rather
+// than at draw time (the values are set again by every draw that applies a
+// block). *done counts the rows recorded: on a failure it is the failing row,
+// whose old block (if any) is left as it was, and later rows are not recorded.
+TR_API tr_record_blocks(int rows, const int* effect_ids, int count, const char* keys, const int* sizes,
+                        const float* values, int* ids, int* done) try {
+    if (!done) return fail("Invalid parameter block rows", INVALID_ARGUMENT);
+    *done = 0;
+    if (ready()) return NOT_READY;
+    if (rows < 0 || (rows && (!effect_ids || !ids)) || recording_effect >= 0)
+        return fail("Invalid parameter block rows", INVALID_ARGUMENT);
+    if (int status = check_block_args(count, keys, sizes, values)) return status;
+    size_t total = 0;
+    for (int i = 0; i < count; ++i) total += static_cast<size_t>(sizes[i]);
+    std::vector<BlockKey> handles;
+    int handles_effect = -1;
+    for (int row = 0; row < rows; ++row) {
+        const int id = effect_ids[row];
+        const int replace = ids[row];
+        if (!valid_id(id, effects)) return fail("Invalid effect in parameter block rows", INVALID_ARGUMENT);
+        if (replace < -1 || (replace >= 0 && (static_cast<size_t>(replace) >= param_blocks.size()
+                                              || param_blocks[replace].effect != id)))
+            return fail("Invalid parameter block to replace", INVALID_ARGUMENT);
+        const float* row_values = values + static_cast<size_t>(row) * total;
+        if (id != handles_effect) {
+            handles = block_keys(effects[id].effect.p, count, keys); handles_effect = id;
+            if (result(apply_values(id, handles, sizes, row_values), "Set parameter block value")) return ERROR_NATIVE;
         }
-        data += sizes[i];
-        key += std::strlen(key) + 1;
+        ParamBlock b;
+        collect_values(id, handles, sizes, row_values, b);
+        const int block_id = store_block(std::move(b), replace);
+        if (block_id < 0) return block_id;
+        ids[row] = block_id;
+        *done = row + 1;
     }
-    ParamBlock b; b.effect = id; b.handle = e->EndParameterBlock();
-    b.values = std::move(recording_values); recording_effect = -1;
-    if (FAILED(hr)) {
-        if (b.handle) e->DeleteParameterBlock(b.handle);
-        return result(hr, "Record parameter block value");
-    }
-    if (!b.handle) return fail("EndParameterBlock failed");
-    for (size_t i = 0; i < param_blocks.size(); ++i) {
-        if (param_blocks[i].effect < 0) { param_blocks[i] = std::move(b); return static_cast<int>(i); }
-    }
-    if (param_blocks.size() >= INT_MAX) {
-        e->DeleteParameterBlock(b.handle);
-        return fail("Parameter block ID limit reached");
-    }
-    const int block_id = static_cast<int>(param_blocks.size());
-    param_blocks.push_back(std::move(b)); return block_id;
+    return 0;
 } TR_CATCH
 
 TR_API tr_delete_param_block(int id) try {
     if (id < 0 || static_cast<size_t>(id) >= param_blocks.size() || param_blocks[id].effect < 0)
         return fail("Invalid parameter block", INVALID_ARGUMENT);
-    auto& b = param_blocks[id];
-    if (b.handle && result(effects[b.effect].effect->DeleteParameterBlock(b.handle), "DeleteParameterBlock"))
-        return ERROR_NATIVE;
-    for (const auto& value : b.values)
-        if (value.texture >= 0) effects[b.effect].effect->SetTexture(value.parameter, nullptr);
-    b = ParamBlock{}; return 0;
+    return free_block(param_blocks[id]);
 } TR_CATCH
 
 TR_API tr_set_render_state_preset(int id, const unsigned int* pairs, int count) try {
@@ -845,7 +996,7 @@ TR_API tr_set_matrix(int id, const char* key, const float* values) try {
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!values) return fail("Null matrix", INVALID_ARGUMENT);
     D3DXMATRIX matrix; std::memcpy(&matrix, values, sizeof(matrix));
-    record_value(id, e, h, &matrix, sizeof(matrix));
+    record_value(id, h, VALUE_MATRIX, values, 16);
     return result(e->SetMatrix(h, &matrix), "SetMatrix");
 } TR_CATCH
 
@@ -855,7 +1006,7 @@ TR_API tr_set_matrix_array(int id, const char* key, const float* values, int cou
     if (!values || count <= 0) return fail("Invalid matrix array", INVALID_ARGUMENT);
     std::vector<D3DXMATRIX> matrices(count);
     std::memcpy(matrices.data(), values, static_cast<size_t>(count) * sizeof(D3DXMATRIX));
-    record_value(id, e, h, matrices.data(), static_cast<size_t>(count) * sizeof(D3DXMATRIX));
+    record_value(id, h, VALUE_MATRIX_ARRAY, values, static_cast<size_t>(count) * 16);
     return result(e->SetMatrixArray(h, matrices.data(), static_cast<UINT>(count)), "SetMatrixArray");
 } TR_CATCH
 
@@ -864,7 +1015,7 @@ TR_API tr_set_vector(int id, const char* key, const float* values) try {
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!values) return fail("Null vector", INVALID_ARGUMENT);
     D3DXVECTOR4 vector(values[0], values[1], values[2], values[3]);
-    record_value(id, e, h, &vector, sizeof(vector));
+    record_value(id, h, VALUE_VECTOR, values, 4);
     return result(e->SetVector(h, &vector), "SetVector");
 } TR_CATCH
 
@@ -872,7 +1023,7 @@ TR_API tr_set_float_array(int id, const char* key, const float* values, int coun
     ID3DXEffect* e = nullptr; D3DXHANDLE h = nullptr;
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!values || count <= 0) return fail("Invalid float array", INVALID_ARGUMENT);
-    record_value(id, e, h, values, static_cast<size_t>(count) * sizeof(float));
+    record_value(id, h, VALUE_FLOATS, values, static_cast<size_t>(count));
     return result(e->SetFloatArray(h, values, static_cast<UINT>(count)), "SetFloatArray");
 } TR_CATCH
 
@@ -881,7 +1032,7 @@ TR_API tr_set_texture(int id, const char* key, int texture_id) try {
     const int status = parameter(id, key, e, h); if (status) return status;
     if (!valid_id(texture_id, textures)) return fail("Invalid texture id", INVALID_ARGUMENT);
     if (result(e->SetTexture(h, base(textures[texture_id])), "SetTexture")) return ERROR_NATIVE;
-    record_value(id, e, h, nullptr, 0, texture_id);
+    record_value(id, h, VALUE_TEXTURE, nullptr, 0, texture_id);
     if (recording_effect == id) return 0;
     texture_bindings.erase(std::remove_if(texture_bindings.begin(), texture_bindings.end(),
         [id, h](const TextureBinding& binding) { return binding.effect == id && binding.parameter == h; }),
@@ -982,6 +1133,15 @@ DWORD clear_colour(float r, float g, float b) {
     return D3DCOLOR_XRGB(byte(r), byte(g), byte(b));
 }
 
+HRESULT apply_block(ID3DXEffect* e, const ParamBlock& b) {
+    if (!b.direct) return e->ApplyParameterBlock(b.handle);
+    for (const auto& value : b.values) {
+        const HRESULT hr = replay_value(e, value);
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+
 int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
     int status = frame_result(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
                            colour, 1.0f, 0), "Clear");
@@ -1003,7 +1163,7 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
         hr = previous->Apply();
         if (SUCCEEDED(hr)) hr = apply_fixed_function();
         if (FAILED(hr)) break;
-        if (d.block >= 0) hr = e.effect->ApplyParameterBlock(param_blocks[d.block].handle);
+        if (d.block >= 0) hr = apply_block(e.effect.p, param_blocks[d.block]);
         if (SUCCEEDED(hr) && d.texture >= 0) hr = device->SetTexture(0, base(textures[d.texture]));
         if (SUCCEEDED(hr) && d.texture_transform >= 0)
             hr = device->SetTransform(D3DTS_TEXTURE0, &texture_transforms[d.texture_transform]);
