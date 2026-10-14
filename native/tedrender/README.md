@@ -15,6 +15,8 @@ Phase 5a draws the map's objects as static ALO meshes through the game's mesh
 effects (planets and asteroids included), using
 the design notes. Phase 5b adds skinned meshes, trees,
 grass and the engine's mesh LOD choice, using
+the design notes. Phase 6 adds the objects' stencil shadow
+volumes and the shadow darken pass (hard, or soft with a blur), using
 the design notes.
 OpenGL remains the default and provides an approximate fallback.
 Choose **Settings > 3D renderer > Direct3D 9 (game shaders, experimental)**
@@ -251,6 +253,31 @@ re-rendered only when the sky, its lighting or the device changed
 (`tr_reset_generation`). Pass the trace's `m_time` to
 `render_capture --time` to match an editor frame's wind.
 
+## Shadows (Phase 6)
+
+Phase 6 draws shadows:
+
+- **Volumes:** every `MeshShadowVolume` / `RSkinShadowVolume` sub-mesh of a
+  placed object, through the game's effect (technique `t0_zfail`: two-sided
+  z-fail stencil, ref 1, masks 0x3f, colour writes off). They draw after the
+  opaque sky and before the water. Frame constants add
+  `SHADOW_EXTRUSION_DISTANCE` (200, 0, 0, 0), and the volumes' projection
+  carries the shadow phase's depth bias (P[3][2] + 0.001). They are culled by
+  their bounds swept along the extrusion. Sun-facing card bones (billboard
+  mode 4) turn away from the sun.
+- **Darken:** one clip-space quad (topology 3) in the environment's shadow
+  colour (env 0x17, alpha 0) through `StencilDarken.fx`: stencil NOTEQUAL 0,
+  mask 0x4f, ZERO/SRCCOLOR. It is drawn only when volumes were drawn.
+- **Soft shadows** (off by default, as in the editor):
+  `StencilDarkenToAlpha.fx` writes alpha 0 where the stencil is set; a frame
+  copy (topology 4) copies the target, and `StencilDarkenFinalBlur.fx` samples
+  the copy on stages 0–3 (texture `FRAME_TEXTURE`, -2) to blend the shadow
+  colour by four blurred alpha taps. This needs destination alpha, so the
+  window's back buffer is A8R8G8B8 where available (`tr_back_buffer_alpha`);
+  the desktop format remains the fallback, and soft shadows then fall back to
+  hard ones. Captures and targets are always A8R8G8B8.
+- **Decal modes 8 and 9** now draw through their effects.
+
 ## C ABI and ownership
 
 Every export is `extern "C" __declspec(dllexport) int __cdecl`. There is one
@@ -261,7 +288,8 @@ and a context manager. The Qt widget cleans up on close and application exit.
 
 | Exports | Contract |
 | --- | --- |
-| `tr_create(HWND, width, height)`, `tr_resize(width, height)`, `tr_destroy()` | Windowed D3D9Ex device, D24S8 automatic depth/stencil, ResetEx on resize |
+| `tr_create(HWND, width, height)`, `tr_resize(width, height)`, `tr_destroy()` | Windowed D3D9Ex device with an A8R8G8B8 back buffer (the desktop format if that fails), D24S8 automatic depth/stencil, ResetEx on resize |
+| `tr_back_buffer_alpha()` | 1 when the back buffer keeps destination alpha (A8R8G8B8), else 0 |
 | `tr_load_effect(bytes, size, err, errlen)` | D3DXCreateEffect with a shared effect pool; returns effect ID |
 | `tr_effect_technique(effect, name, len)` | Copies the selected technique name |
 | `tr_effect_string(effect, key, out, len)` | Copies a string parameter such as `_ALAMO_RENDER_PHASE`; -2 when the effect lacks it |
@@ -299,7 +327,14 @@ primitive_count, block, preset, post_preset, texture, topology, texture_transfor
 indices and primitive count counts triangles. Topology 1 draws a non-indexed line
 list: start index is the first vertex and primitive count counts lines. Topology 2
 clears depth and stencil only (every other field ignored); it separates the
-background objects from the scene. A
+background objects from the scene. Topology 3 draws a non-indexed triangle list
+(start index is the first vertex, primitive count counts triangles) with
+identity world, view and projection transforms: the clip-space darken quads.
+Topology 4 draws nothing: it ends the scene, copies the bound render target
+into the frame copy (an A8R8G8B8 DEFAULT-pool texture sized to the target,
+point filter) and begins the scene again. A later draw whose texture is -2
+(`FRAME_TEXTURE`) binds the copy to stages 0–3; a list using -2 before any
+copy is rejected. A
 primitive count of -1 means the whole mesh (start 0). Block, presets, texture and
 texture transform -1 omit that feature. Presets apply before BeginPass, so effect
 states take precedence; post presets apply after BeginPass, as the engine's prim
@@ -324,8 +359,8 @@ Capture caches a non-multisampled A8R8G8B8 render target, matching D24S8 depth
 surface, and A8R8G8B8 system-memory readback surface by size. It renders with the
 same pass loop as the viewport, uses GetRenderTargetData, converts BGRA to RGBA
 row by row respecting surface pitch, and restores the previous render target,
-depth surface and viewport even on failure. Cached capture surfaces are released
-before device reset. Python `Renderer.capture(width, height, draw_list, clear)`
+depth surface and viewport even on failure. Cached capture surfaces and the frame
+copy are released before device reset. Python `Renderer.capture(width, height, draw_list, clear)`
 returns a contiguous `(height, width, 4)` uint8 array and raises on skipped or
 failed captures. All resource and capture calls use the creating GUI thread.
 
@@ -346,7 +381,7 @@ The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us
 
 ```bat
 set QT_QPA_PLATFORM=offscreen
-py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py tests/test_alo.py tests/test_d3d_sky.py tests/test_d3d_sky_scene.py tests/test_d3d_objects.py
+py -3.12 -m pytest tests/test_d3d_shadows.py tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py tests/test_alo.py tests/test_d3d_sky.py tests/test_d3d_sky_scene.py tests/test_d3d_objects.py
 ```
 
 The camera and missing-DLL checks work headlessly. The native smoke test skips
@@ -355,7 +390,10 @@ a hidden native child widget, captures at independent sizes, clears/presents,
 resizes, captures again after reset, draws an FVF triangle and a line list
 through a fixed-function effect, records batched blocks with a float4x3
 palette (in place, a failing row, and again after a reset), renders into a 2D
-and a cube target, bakes and reads back a mip level, and destroys the device.
+and a cube target, bakes and reads back a mip level, counts a z-fail stencil
+volume under an occluder and darkens it through a screen quad, writes stencil
+alpha, copies the frame and samples the copy (also after a reset), and
+destroys the device.
 It does not verify the retail effect's pixels.
 
 MSVC compilation, SDK header compatibility, hardware presentation, retail FXO

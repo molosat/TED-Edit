@@ -76,8 +76,10 @@ def test_main_frame_draws_opaque_then_transparent_with_their_own_effects(monkeyp
     assert len(opaque) == 1 and len(transparent) == 1 and scene.background_draws == []
     dome, sun = opaque[0], transparent[0]
     assert renderer.effects[dome[0]] == b"Skydome.fx" and renderer.effects[sun[0]] == b"MeshAdditive.fx"
-    assert dome[3] == 2 and dome[5] == module.SKY_PRESET and dome[6] == -1
+    # The opaque main dome writes RGB only (pass46), the sun keeps the plain preset.
+    assert dome[3] == 2 and dome[5] == module.SKY_OPAQUE_PRESET and dome[6] == -1 and sun[5] == module.SKY_PRESET
     assert renderer.presets[module.SKY_PRESET] == {22: 2} and renderer.presets[module.SKY_CUBE_PRESET] == {22: 3}
+    assert renderer.presets[module.SKY_OPAQUE_PRESET] == {22: 2, 168: 7}
     vertices, fvf, indices = renderer.prim_meshes[dome[1]]
     assert fvf == 338 and indices.dtype == np.uint16
     values = renderer.values

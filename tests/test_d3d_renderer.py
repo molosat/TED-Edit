@@ -155,6 +155,68 @@ def _native_targets(renderer):
     renderer.release_effect(effect)
 
 
+# Phase 6 stand-ins for the shadow effects: a z-fail stencil volume (colour
+# writes off), the hard darken, the alpha write and a pass that shows the
+# frame copy's alpha (the blur's input).
+_VOLUME_EFFECT = b"""technique t0 { pass p0 { Lighting = FALSE; ColorWriteEnable = 0; ZFunc = LESS;
+    ZWriteEnable = FALSE; StencilEnable = TRUE; StencilRef = 1; StencilMask = 0x3f; StencilWriteMask = 0x3f;
+    StencilFunc = ALWAYS; StencilPass = KEEP; StencilFail = KEEP; StencilZFail = INCR;
+    VertexShader = NULL; PixelShader = NULL; } }"""
+_DARKEN_EFFECT = b"""technique t0 { pass p0 { Lighting = FALSE; StencilEnable = TRUE; StencilFunc = NOTEQUAL;
+    StencilRef = 0; StencilMask = 0x4f; StencilWriteMask = 0; ZWriteEnable = FALSE; ZFunc = ALWAYS;
+    AlphaBlendEnable = TRUE; SrcBlend = ZERO; DestBlend = SRCCOLOR; VertexShader = NULL; PixelShader = NULL; } }"""
+_GROUND_EFFECT = b"""technique t0 { pass p0 { Lighting = FALSE; ColorOp[0] = SELECTARG1; ColorArg1[0] = DIFFUSE;
+    AlphaOp[0] = SELECTARG1; AlphaArg1[0] = DIFFUSE; ColorOp[1] = DISABLE; VertexShader = NULL; PixelShader = NULL; } }"""
+_TO_ALPHA_EFFECT = b"""technique t0 { pass p0 { Lighting = FALSE; StencilEnable = TRUE; StencilFunc = NOTEQUAL;
+    StencilRef = 0; StencilMask = 0x3f; ZWriteEnable = FALSE; ZFunc = ALWAYS; AlphaBlendEnable = FALSE;
+    ColorWriteEnable = ALPHA; VertexShader = NULL; PixelShader = NULL; } }"""
+_COPY_ALPHA_EFFECT = b"""sampler s0 : register(s0);
+float4 ps(float2 uv : TEXCOORD0) : COLOR { float a = tex2D(s0, uv).a; return float4(a, a, a, 1); }
+technique t0 { pass p0 { Lighting = FALSE; ZEnable = FALSE; StencilEnable = FALSE;
+    VertexShader = NULL; PixelShader = compile ps_2_0 ps(); } }"""
+
+
+def _native_shadows(renderer):
+    """Phase 6: a z-fail stencil count under an occluder, the hard darken
+    through a screen quad, and the soft path's alpha write, frame copy and
+    FRAME_TEXTURE binding; the copy survives a reset."""
+    from tededit.d3d import prims, shadows
+    plain, volume = renderer.load_effect(_GROUND_EFFECT), renderer.load_effect(_VOLUME_EFFECT)
+    darken, to_alpha = renderer.load_effect(_DARKEN_EFFECT), renderer.load_effect(_TO_ALPHA_EFFECT)
+    show = renderer.load_effect(_COPY_ALPHA_EFFECT)
+    renderer.set_fixed_function(np.eye(4), np.eye(4), np.eye(4), [], [prims.FRAME_MATERIAL])
+
+    def triangle(z, colour, left):
+        tri = np.zeros(3, dtype=prims.PRIM_VERTEX)
+        tri["position"] = (((-1, -1, z), (-1, 1, z), (0, -1, z)) if left else ((-1, -1, z), (-1, 3, z), (3, -1, z)))
+        tri["colour"] = colour
+        return renderer.set_prim_mesh(tri, prims.FVF_PRIM, np.array((0, 1, 2), np.uint16))
+
+    ground = triangle(.5, 0xFFC8C8C8, False)          # the whole frame at depth .5
+    caster = triangle(.9, 0xFFFF0000, True)           # behind the ground: z-fails on the left
+    quads = renderer.set_prim_mesh(shadows.darken_vertices(0x00404040), prims.FVF_LINE)
+    renderer.set_state_preset(15, shadows.DARKEN_STATES)
+    scene = [(plain, ground, 0, 1, -1, -1, -1, -1, 0, -1), (volume, caster, 0, 1, -1, -1, -1, -1, 0, -1)]
+    hard = scene + [(darken, quads, 0, 2, -1, 15, -1, -1, module.TOPOLOGY_SCREEN, -1)]
+    rgba = renderer.capture(32, 32, hard, (0, 0, 0))
+    # Darkened by 0x40 / 255 where the volume's stencil count is set, untouched elsewhere.
+    np.testing.assert_allclose(rgba[28, 4, :3], (50, 50, 50), atol=2)
+    np.testing.assert_allclose(rgba[4, 28, :3], (200, 200, 200), atol=1)
+    soft = scene + [(to_alpha, quads, 0, 2, -1, 15, -1, -1, module.TOPOLOGY_SCREEN, -1), module.COPY_FRAME_DRAW,
+                    (show, quads, 6, 2, -1, 15, -1, module.FRAME_TEXTURE, module.TOPOLOGY_SCREEN, -1)]
+    for _ in range(2):
+        rgba = renderer.capture(32, 32, soft, (0, 0, 0))
+        assert rgba[28, 4, 0] < 5 and rgba[4, 28, 0] > 250
+        assert isinstance(renderer.resize(300, 200), bool)  # the frame copy is rebuilt after a reset
+    with pytest.raises(module.RendererError):
+        renderer.capture(32, 32, scene + soft[-1:], (0, 0, 0))   # FRAME_TEXTURE before any copy
+    assert isinstance(renderer.back_buffer_alpha, bool)
+    for mesh in (ground, caster, quads):
+        renderer.release_mesh(mesh)
+    for effect in (plain, volume, darken, to_alpha, show):
+        renderer.release_effect(effect)
+
+
 def test_native_renderer_on_hidden_child_hwnd():
     if not module.DLL_PATH.is_file():
         pytest.skip("Build native/tedrender/build.cmd to enable the native smoke test")
@@ -187,6 +249,7 @@ def test_native_renderer_on_hidden_child_hwnd():
             _native_prim_draws(renderer)
             _native_block_rows(renderer)
             _native_targets(renderer)
+            _native_shadows(renderer)
     finally:
         widget.close()
         parent.close()
@@ -299,8 +362,14 @@ def test_draw_abi_ranges_blocks_and_legacy_pairs():
     assert len(module.Renderer._draws([])) == 0
     clear = module.Renderer._draws([module.CLEAR_DEPTH_DRAW])[0]
     assert clear.topology == module.TOPOLOGY_CLEAR_DEPTH == 2
+    # Phase 6: screen quads (3), the frame copy (4) and FRAME_TEXTURE (-2).
+    copy = module.Renderer._draws([module.COPY_FRAME_DRAW])[0]
+    assert copy.topology == module.TOPOLOGY_COPY_FRAME == 4
+    screen = module.Renderer._draws([(0, 1, 6, 2, -1, 15, -1, module.FRAME_TEXTURE, module.TOPOLOGY_SCREEN, -1)])[0]
+    assert (screen.texture, screen.topology) == (-2, 3)
     for invalid in ([(0, 1, -1, 1, -1, -1)], [(0, 1, 0, 1, -2, 0)], [(0, 1, 0)], [(0., 1.)],
-                    [(0, 1, 0, 1, -1, -1, -1, -1, 3, -1)], [(0, 1, 0, 1, -1, -1, -2, -1, 0, -1)]):
+                    [(0, 1, 0, 1, -1, -1, -1, -1, 5, -1)], [(0, 1, 0, 1, -1, -1, -2, -1, 0, -1)],
+                    [(0, 1, 0, 1, -1, -1, -1, -3, 0, -1)], [(0, 1, 0, 1, -1, -1, -1, -1, 0, -2)]):
         with pytest.raises(ValueError):
             module.Renderer._draws(invalid)
 

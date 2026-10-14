@@ -19,7 +19,7 @@ from .water import (BAKE_CLEAR, BAKE_SIZE, BAKED_EFFECT, BAKED_TECHNIQUE, CUBE_S
                     d3dcolor, reflection_camera, refraction_camera, water_chunks, water_constants,
                     water_settings, water_texture_parameters)
 
-# Render state presets beside the prims' 1..5 (tracks start at 16): env fog
+# Render state presets beside the prims' 1..5 (tracks start at 32): env fog
 # and the editor's cull mode, CW for the main and refraction passes and CCW
 # for the mirrored reflection (OBSERVED, pass42 section 5).
 WATER_PRESET, REFLECTION_PRESET, REFRACTION_PRESET = 6, 8, 9

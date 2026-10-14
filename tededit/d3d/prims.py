@@ -37,9 +37,11 @@ MARKER_MODE = 0
 DECAL_ATLAS = "D_MASTER_DECAL"
 # the design notes: these modes wait for later phases. Mode 13 is
 # empty: the editor draws it with whatever state the previous mode left.
-SKIPPED_MODES = {8: "stencil darken needs shadow volumes (render parity section 6)",
-                 9: "stencil darken blur needs shadow volumes (render parity section 6)",
-                 10: "heat needs the heat phase (render parity section 9)",
+# Modes 8 and 9 draw through their effects (pass46 section 6): a mode 8 decal
+# tests the stencil before any shadow volume has written it, so it leaves no
+# pixels; a mode 9 decal multiplies the frame by its vertex colour lifted
+# towards white by the atlas alpha, and clears the frame alpha.
+SKIPPED_MODES = {10: "heat needs the heat phase (render parity section 9)",
                  13: "mode 13 has no effect"}
 DRAWN_MODES = tuple(m for m in range(14) if m not in SKIPPED_MODES)
 
@@ -769,12 +771,12 @@ def d3d_material(diffuse=(1., 1., 1., 0.), ambient=(1., 1., 1., 0.),
 FRAME_MATERIAL = d3d_material((0., 0., 0., 1.), (0., 0., 0., 1.), (0., 0., 0., 1.), (0., 0., 0., 1.), 1.)
 
 # Fixed-function decal modes whose technique sets Lighting = false (PrimOpaque,
-# PrimAdditive, PrimAlpha; StencilDarken, mode 8, is skipped). The editor's
+# PrimAdditive, PrimAlpha, StencilDarken). The editor's
 # FUN_1400ecfd0 turns lighting back on after BeginPass, so their colour comes
 # from whatever material is left in the frame. a design decision (pass41 D5):
 # TED-Edit honours the technique, so texture x vertex colour (intensity and
 # alpha, D3) decides the result whatever drew earlier.
-UNLIT_DECAL_MODES = (0, 1, 2)
+UNLIT_DECAL_MODES = (0, 1, 2, 8)
 
 
 def prim_lights(lighting):

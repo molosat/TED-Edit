@@ -390,7 +390,8 @@ class ObjectRenderer:
                b"Grass.fx": {"_ALAMO_RENDER_PHASE": "SemiOpaque", "_ALAMO_VERTEX_TYPE": "alD3dVertGrass"},
                b"RSkinGloss.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertRSkinNU2"},
                b"MeshGloss.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2"},
-               b"MeshBumpColorize.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2U3U3"}}
+               b"MeshBumpColorize.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2U3U3"},
+               b"MeshShadowVolume.fx": {"_ALAMO_RENDER_PHASE": "Shadow", "_ALAMO_VERTEX_TYPE": "alD3dVertN"}}
     PARAMETERS = {"Colorization", "BaseTexture", "Diffuse", "Color", "FOW_TEXTURE", "TIME"}
 
     def __init__(self):
@@ -654,7 +655,8 @@ def test_scene_hides_reports_failures_and_retries_after_a_reset():
     scene.sync(camera(), 640, 480, budget=None)
     assert any("MeshGloss.fx" in line and "bad bytecode" in line for line in scene.status)
     assert {renderer.effects[d[0]] for d in scene.draws} == {b"MeshBumpColorize.fx", b"MeshAdditive.fx",
-                                                             b"RSkinGloss.fx", b"Tree.fx"}
+                                                             b"RSkinGloss.fx", b"Tree.fx",
+                                                             b"MeshShadowVolume.fx"}
     scene.set_visible(False)
     scene.sync(camera(), 640, 480)
     assert scene.draws == []
@@ -782,3 +784,118 @@ def test_reload_clears_failures_of_retried_materials():
     scene.sync(replace(camera(), yaw_deg=40), 640, 480, budget=None)
     assert not any("block failed" in line for line in scene.status)
     assert scene.transparent_draws
+
+
+# --- shadow volumes (pass46) ---------------------------------------------------
+
+def test_object_draws_keep_shadow_volumes_only_when_asked():
+    assets = assets_for()
+    plain, skipped = module.object_draws(obj(7, "PAD", owner=1), assets)
+    assert skipped == {"shadow": 1} and not any(d.shadow for d in plain)
+    with_shadows, skipped = module.object_draws(obj(7, "PAD", owner=1), assets, shadows=True)
+    assert "shadow" not in skipped
+    volumes = [d for d in with_shadows if d.shadow]
+    assert [d.stem for d in volumes] == ["MESHSHADOWVOLUME"]
+    assert [d.material for d in with_shadows if not d.shadow] == [d.material for d in plain]
+
+
+def test_shadow_projection_extrusions_and_swept_bounds():
+    projection = np.arange(16, dtype=np.float64).reshape(4, 4)
+    biased = module.shadow_projection(projection)
+    assert biased[3, 2] == projection[3, 2] + module.SHADOW_DEPTH_BIAS
+    biased[3, 2] = projection[3, 2]
+    np.testing.assert_array_equal(biased, projection)
+    rigid = SimpleNamespace(kind=module.RIGID, world=np.diag((2., 2., 2., 1.)))
+    skin = SimpleNamespace(kind=module.SKIN, world=np.diag((2., 2., 2., 1.)))
+    # A rigid volume extrudes in object space (scaled), a skinned one in world space.
+    np.testing.assert_allclose(module.shadow_extrusions([rigid, skin]), (400., 200.))
+    lighting = SimpleNamespace(constants={"m_light0Vector": np.array((0., 0., 2., 0.))})
+    centres, radii = module.shadow_bounds(np.array(((1., 2., 3.),)), np.array((5.,)), np.array((400.,)), lighting)
+    np.testing.assert_allclose(centres, ((1., 2., -197.),))   # half the extrusion away from the light
+    np.testing.assert_allclose(radii, (205.,))
+
+
+def test_shadow_volumes_draw_as_their_own_group_with_the_shadow_phase_constants():
+    scene, renderer = make_scene()
+    scene.sync(camera(), 640, 480, budget=None)
+    volumes = scene.shadow_draws
+    assert volumes and {renderer.effects[d[0]] for d in volumes} == {b"MeshShadowVolume.fx"}
+    assert all(d[5] == -1 for d in volumes)          # the effect sets every state
+    assert not {d[0] for d in volumes} & {d[0] for d in scene.opaque_draws + scene.transparent_draws}
+    assert scene.draws == scene.opaque_draws + volumes + scene.transparent_draws
+    _, view, projection = camera().matrices(640, 480)
+    biased = module.shadow_projection(projection)
+    effect = volumes[0][0]
+    np.testing.assert_allclose(renderer.values[effect, "SHADOW_EXTRUSION_DISTANCE"], (200, 0, 0, 0))
+    np.testing.assert_allclose(renderer.values[effect, "VIEWPROJECTION"].reshape(4, 4), view @ biased,
+                               rtol=1e-5, atol=1e-4)
+    values = renderer.blocks[volumes[0][4]][1]
+    world = values["WORLD"].reshape(4, 4)
+    np.testing.assert_allclose(values["WORLDVIEWPROJECTION"].reshape(4, 4), world @ view @ biased,
+                               rtol=1e-4, atol=1e-3)
+    # Other effects keep the plain projection and no extrusion.
+    body = scene.opaque_draws[0][0]
+    np.testing.assert_allclose(renderer.values[body, "VIEWPROJECTION"].reshape(4, 4), view @ projection,
+                               rtol=1e-5, atol=1e-4)
+    assert (body, "SHADOW_EXTRUSION_DISTANCE") not in renderer.values
+    # The Shadows layer: off leaves every other draw, on brings the volumes back.
+    opaque = scene.opaque_draws
+    scene.set_shadows(False)
+    scene.sync(camera(), 640, 480, budget=None)
+    assert scene.shadow_draws == [] and scene.opaque_draws == opaque
+    scene.set_shadows(True)
+    scene.sync(camera(), 640, 480, budget=None)
+    assert scene.shadow_draws == volumes
+
+
+def test_shadow_volume_in_another_phase_is_reported_not_drawn(monkeypatch):
+    monkeypatch.setitem(ObjectRenderer.STRINGS, b"MeshShadowVolume.fx",
+                        {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertN"})
+    scene, _ = make_scene()
+    scene.sync(camera(), 640, 480, budget=None)
+    assert scene.shadow_draws == []
+    assert any("MeshShadowVolume.fx" in line and "OPAQUE phase" in line for line in scene.status)
+
+
+def test_sun_cards_turn_away_from_the_sun():
+    world = np.eye(4)
+    world[3, :3] = (10., 20., 3.)
+    light = np.array((-0.539, 0.642, 0.545))           # Naboo's sun, towards the light
+    m = module.sun_world(world, light, 1.2)
+    away = -light[:2] / np.linalg.norm(light[:2])
+    np.testing.assert_allclose(m[1, :2] / 1.2, away)    # +y points away from the sun
+    np.testing.assert_allclose(m[3, :3], (10., 20., 3.))
+    np.testing.assert_allclose(m[:3, :3] @ m[:3, :3].T, np.eye(3) * 1.44, atol=1e-12)
+    # The card's own light vector then has x = 0 and y < 0 (OBSERVED pass46 §2).
+    obj_light = module.draw_constants(m, np.eye(4), np.eye(4), (0, 0, 0),
+                                      SimpleNamespace(constants={"m_light0Vector": np.append(light, 0.)}))
+    vector = obj_light["DIR_LIGHT_OBJ_VEC_0"]
+    assert abs(vector[0]) < 1e-6 and vector[1] < 0
+    # A light straight overhead keeps the placed matrix.
+    np.testing.assert_array_equal(module.sun_world(world, (0., 0., 1.)), world)
+
+
+def test_a_new_sun_replaces_only_objects_with_sun_cards(monkeypatch):
+    calls = []
+    real = scene_module.object_draws
+
+    def recording(obj, assets, wind=0., shadows=False, light=(0., 0., 1.)):
+        calls.append((obj.objectid, light))
+        draws, skipped = real(obj, assets, wind, shadows=shadows, light=light)
+        if obj.objectid == 8:
+            draws = [replace(d, sun=True) for d in draws]
+        return draws, skipped
+
+    monkeypatch.setattr(scene_module, "object_draws", recording)
+    scene, _ = make_scene()
+    scene.sync(camera(), 640, 480, budget=None)
+    calls.clear()
+    lighting = terrain_lighting(None)
+    sun = replace(lighting, constants={**lighting.constants, "m_light0Vector": np.array((.6, 0., .8, 0.))})
+    scene.set_lighting(sun)
+    scene.sync(camera(), 640, 480, budget=None)
+    assert calls == [(8, (.6, 0., .8))]
+    calls.clear()
+    scene.set_lighting(replace(sun))                     # same sun: nothing re-placed
+    scene.sync(camera(), 640, 480, budget=None)
+    assert calls == []

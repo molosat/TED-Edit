@@ -96,8 +96,9 @@ def test_batches_group_by_mode_ascending_in_map_order_and_cull_under_water():
 
 
 def test_skipped_modes_are_reported_not_drawn():
-    assert set(prims.SKIPPED_MODES) == {8, 9, 10, 13}
-    assert prims.DRAWN_MODES == (0, 1, 2, 3, 4, 5, 6, 7, 11, 12)
+    assert set(prims.SKIPPED_MODES) == {10, 13}
+    assert prims.DRAWN_MODES == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12)
+    assert prims.MODE_EFFECTS[8] == "StencilDarken" and prims.MODE_EFFECTS[9] == "StencilDarkenFinalBlur"
     assert prims.MODE_EFFECTS[7] == "PrimDiffuseAlpha" and prims.MODE_EFFECTS[13] is None
 
 
@@ -183,7 +184,7 @@ def test_fixed_function_records():
     # pass41 D5: unlit FF decal modes keep their technique's Lighting = false.
     _, unlit_after = prims.prim_render_states(lighting, unlit=True)
     assert dict((s, v) for _, _, s, v in unlit_after)[prims.RS["LIGHTING"]] == 0
-    assert prims.UNLIT_DECAL_MODES == (0, 1, 2)
+    assert prims.UNLIT_DECAL_MODES == (0, 1, 2, 8)
 
 
 def test_vectorized_arc_lengths_equal_the_kernel_bit_for_bit():

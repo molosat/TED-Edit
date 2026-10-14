@@ -76,6 +76,14 @@ TRANSPARENT_STEMS = frozenset(("MESHADDITIVE", "MESHADDITIVEOFFSET", "MESHADDITI
                                "TREE", "GRASS"))
 # OBSERVED (Naboo BatchMeshGloss/BatchMeshAlpha): m_distanceFadeVals.
 DISTANCE_FADE = np.array((-0.001, 11.0, 0, 0), dtype=np.float32)
+# Shadow volumes (pass46). DECOMPILED FUN_140126230 (SHADOW_EXTRUSION_DISTANCE)
+# sets FUN_140105490() = DAT_140f09378, a static 200.0 with no writers;
+# OBSERVED (every trace) m_extrusion (200, 0, 0, 0) on mesh and skin volumes.
+SHADOW_EXTRUSION = 200.
+# DECOMPILED FUN_1400ed350: the shadow phase adds 0.001 to the camera's z bias
+# (+0x38), which rebuilds the projection with P[3][2] + 0.001 (OBSERVED: the
+# volumes' m_viewProj and m_worldViewProj carry it).
+SHADOW_DEPTH_BIAS = 0.001
 
 
 # --- types and factions -----------------------------------------------------
@@ -409,6 +417,10 @@ class ObjectDraw:
     max_lod: int = 0
     box: np.ndarray | None = field(default=None, repr=False)     # (2, 3) centre, extents
     bend: np.ndarray | None = field(default=None, repr=False)    # (cx, cy, h)
+    # A shadow volume (MeshShadowVolume / RSkinShadowVolume, pass46).
+    shadow: bool = False
+    # On a sun-facing billboard bone: its world follows the sun.
+    sun: bool = False
 
     @property
     def material(self):
@@ -436,6 +448,29 @@ def _bounds(mesh, sub):
 BILLBOARD_WIND = 5
 
 
+# ALO bone billboard mode 4: OBSERVED (pass46, Naboo: the twelve W_Tree_Dec
+# "DecShadow" cards, the only mode 4 bones on the traces) the bone turns about
+# z so that its +y axis points horizontally away from the sun, whatever the
+# object's heading, at the placed bone's position: the card's shadow volume
+# then extrudes its full width.
+BILLBOARD_SUN = 4
+
+
+def sun_world(world, light, scale=1.):
+    """A sun-facing billboard's world matrix: x' = (dy, -dx), y' = (dx, dy)
+    for d the horizontal direction away from the light, scaled, at the
+    bone's translation. A light straight overhead keeps the placed matrix."""
+    away = -np.asarray(light, dtype=np.float64)[:2]
+    norm = float(np.linalg.norm(away))
+    if norm <= 1e-9:
+        return np.asarray(world, dtype=np.float64)
+    dx, dy = away / norm
+    m = np.eye(4)
+    m[:3, :3] = np.array(((dy, -dx, 0.), (dx, dy, 0.), (0., 0., 1.))) * float(scale)
+    m[3, :3] = np.asarray(world)[3, :3]
+    return m
+
+
 def wind_world(world, heading=0., scale=1.):
     """A wind billboard's world matrix: Rz(90 + heading) (THEORY: heading
     adds; every trace has heading 0) at the placed bone's translation."""
@@ -459,6 +494,8 @@ class _Part:
     colour_param: bool       # a float4 "Color" (capture points recolour it)
     kind: str = RIGID
     lod: int = -1
+    shadow: bool = False
+    sun: bool = False        # billboard mode 4: turns away from the sun
 
 
 @dataclass(frozen=True, eq=False)
@@ -508,13 +545,16 @@ def _model_parts(model, alt):
         mesh = model.meshes[index]
         bone = model.mesh_transform(index)
         bone_index = model.mesh_bone(index)
-        wind = bone_index is not None and model.bones[bone_index].billboard == BILLBOARD_WIND
+        billboard = model.bones[bone_index].billboard if bone_index is not None else 0
+        wind = billboard == BILLBOARD_WIND
         lod = engine_lod(mesh.name)
         for number, sub in enumerate(mesh.submeshes):
             stem = Path(sub.shader.replace("\\", "/")).stem.upper()
-            if stem in NOT_DRAWN:
-                if stem in SHADOW_STEMS:
-                    skipped["shadow"] = skipped.get("shadow", 0) + 1
+            shadow = stem in SHADOW_STEMS
+            if shadow:
+                # Kept as shadow parts; object_draws leaves them out unless asked.
+                skipped["shadow"] = skipped.get("shadow", 0) + 1
+            elif stem in NOT_DRAWN:
                 continue
             kind = KIND_STEMS.get(stem, RIGID)
             if sub.skinned or stem.startswith("RSKIN"):
@@ -526,13 +566,17 @@ def _model_parts(model, alt):
             # A skinned sub-mesh is stored in model space; its palette places it.
             parts.append(_Part(index, number, sub.shader, stem, np.eye(4) if kind == SKIN else bone,
                                wind and kind != SKIN, np.append(centre, 1.), radius,
-                               any(p.name == "Color" and p.kind == "float4" for p in sub.params), kind, lod))
+                               any(p.name == "Color" and p.kind == "float4" for p in sub.params), kind, lod,
+                               shadow, billboard == BILLBOARD_SUN and kind != SKIN))
     return tuple(parts), skipped
 
 
-def object_draws(obj, assets, wind_heading=0.):
+def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)):
     """(draws, skipped) for one placed object: skipped counts reasons (owner,
-    shadow, bones, members) for status reporting."""
+    shadow, bones, members) for status reporting. ``shadows`` adds the
+    shadow-volume sub-meshes as draws (``ObjectDraw.shadow``) instead of
+    counting them as skipped. ``light`` is the world sun vector (towards
+    the light) that sun-facing billboards turn from."""
     otype = assets.types.get(int(obj.type_crc)) if assets is not None else None
     key = model_key(otype)
     model = assets.models.get(key) if key else None
@@ -544,6 +588,10 @@ def object_draws(obj, assets, wind_heading=0.):
     alt = damage_alt(getattr(obj, "health", None), otype.thresholds, otype.alternates)
     parts, skipped = model_parts(model, alt)
     skipped = dict(skipped)
+    if shadows:
+        skipped.pop("shadow", None)
+    else:
+        parts = [part for part in parts if not part.shadow]
     if otype.company_units:
         skipped["members"] = 1
     shape = model_shape(model)
@@ -563,6 +611,8 @@ def object_draws(obj, assets, wind_heading=0.):
         world = part.bone @ placement
         if part.wind:
             world = wind_world(world, wind_heading, otype.scale)
+        elif part.sun:
+            world = sun_world(world, light, otype.scale)
         scale = float(np.sqrt(world[0, 0] ** 2 + world[0, 1] ** 2 + world[0, 2] ** 2))
         overrides = [("Colorization", colour)]
         if otype.team_colour and part.colour_param and part.stem.startswith("MESHADDITIVE"):
@@ -574,7 +624,7 @@ def object_draws(obj, assets, wind_heading=0.):
         out.append(ObjectDraw(int(obj.objectid), key, part.mesh, part.submesh, part.shader, world,
                               (part.centre @ world)[:3], part.radius * scale, colour, otype.in_background,
                               tuple(overrides), part.kind, part.lod, shape.max_lod, box,
-                              bend if part.kind == TREE else None))
+                              bend if part.kind == TREE else None, part.shadow, part.sun))
     return out, skipped
 
 
@@ -701,7 +751,7 @@ def wind_bend(sites, seconds, wind):
 
 # --- constants ----------------------------------------------------------------
 
-def frame_constants(view, projection, eye, lighting, fow=None, background=False, wind=None):
+def frame_constants(view, projection, eye, lighting, fow=None, background=False, wind=None, shadow=False):
     """Semantic -> value shared by every object draw in a frame.
 
     OBSERVED (Naboo): the sph, light and fog constants equal the terrain's;
@@ -731,7 +781,38 @@ def frame_constants(view, projection, eye, lighting, fow=None, background=False,
         out["FOW_TEX_U"], out["FOW_TEX_V"] = (np.asarray(v, dtype=np.float32) for v in fow)
     if wind is not None:
         out["WIND_GRASS_PARAMS"] = wind_grass_params(wind)
+    if shadow:
+        out["SHADOW_EXTRUSION_DISTANCE"] = np.array((SHADOW_EXTRUSION, 0, 0, 0), dtype=np.float32)
     return out
+
+
+def shadow_projection(projection):
+    """The shadow phase's projection: P[3][2] + SHADOW_DEPTH_BIAS (pass46)."""
+    out = np.array(projection, dtype=np.float64)
+    out[3, 2] += SHADOW_DEPTH_BIAS
+    return out
+
+
+def shadow_extrusions(draws):
+    """World-space extrusion length per shadow draw: a rigid volume extrudes
+    SHADOW_EXTRUSION in object space (scaled by its world matrix), a skinned
+    one SHADOW_EXTRUSION in world space (RSkinShadowVolume.fx)."""
+    return np.array([SHADOW_EXTRUSION if d.kind == SKIN else
+                     SHADOW_EXTRUSION * float(np.linalg.norm(np.asarray(d.world)[0, :3])) for d in draws],
+                    dtype=np.float64)
+
+
+def shadow_bounds(centres, radii, extrusions, lighting):
+    """Spheres that hold each volume: its bounds swept along the extrusion
+    (away from the light by ``extrusions``). A TED-Edit cull: OBSERVED on
+    Naboo, every volume the editor draws whose extruded geometry is in view
+    passes this test (pass46 section 5)."""
+    light = np.asarray(lighting.constants["m_light0Vector"], dtype=np.float64)[:3]
+    norm = np.linalg.norm(light)
+    light = light / norm if norm > 0 else light
+    half = np.asarray(extrusions, dtype=np.float64) / 2
+    return (np.asarray(centres, dtype=np.float64) - half[:, None] * light,
+            np.asarray(radii, dtype=np.float64) + half)
 
 
 def draw_constants(world, view, projection, eye, lighting, overrides=()):

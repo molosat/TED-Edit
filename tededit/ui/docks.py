@@ -20,9 +20,16 @@ LAYER_LABELS = {
     "decals": "Decals", "tracks": "Tracks", "zones": "AI Zones",
     # The editor's View Water: the D3D view's water, lava or ice (pass42).
     "water": "Water",
+    # The editor's View Shadows (on) and Soft Shadows (off): the D3D view's
+    # stencil shadow volumes and darken pass (pass46).
+    "shadows": "Shadows", "soft_shadows": "Soft shadows",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
-TOGGLE_ONLY_LAYERS = ("water",)
+TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows")
+# Layers that only the Direct3D 9 view draws, with their tooltips.
+D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
+                   "shadows": "Object shadows in the Direct3D 9 view (land maps)",
+                   "soft_shadows": "Blurred shadow edges in the Direct3D 9 view (the editor's Soft Shadows)"}
 
 
 class LayersDock(QDockWidget):
@@ -39,7 +46,7 @@ class LayersDock(QDockWidget):
         for key, label in LAYER_LABELS.items():
             row = QHBoxLayout()
             check = QCheckBox(label)
-            check.setChecked(key in ("height", "texture", "objects", "water"))
+            check.setChecked(key in ("height", "texture", "objects", "water", "shadows"))
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(0, 100)
             slider.setValue(defaults.get(key, 100))
@@ -75,14 +82,16 @@ class LayersDock(QDockWidget):
         values = {"height": model.heights, "light": model.light, "texture": model.layers,
                   "passability": model.passability, "objects": model.objects,
                   "decals": model.decals, "tracks": model.tracks, "zones": model.zones,
-                  "water": model.heights if model.kind != "space" else None}
+                  "water": model.heights if model.kind != "space" else None,
+                  "shadows": model.objects if model.kind != "space" else None,
+                  "soft_shadows": model.objects if model.kind != "space" else None}
         for key in LAYER_LABELS:
             error = model.errors.get(key, "")
             enabled = values[key] is not None and not error
             check, slider = self.checkboxes[key], self.sliders[key]
             check.setEnabled(enabled)
             slider.setEnabled(enabled)
-            note = "Water, lava and ice in the Direct3D 9 view" if key == "water" else ""
+            note = D3D_LAYER_NOTES.get(key, "")
             check.setToolTip(error or ("Unavailable" if not enabled else note))
             slider.setToolTip(error or f"Opacity: {slider.value()}%")
         self.elevation.setEnabled(self.checkboxes["height"].isEnabled())

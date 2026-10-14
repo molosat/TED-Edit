@@ -277,3 +277,60 @@ def test_native_view_orders_the_sky_and_uses_the_maps_clear_colour(app):
     assert scene.draws and set(map(tuple, scene.draws)) <= set(map(tuple, view.draw_list))
     view._scene = view._sky = view._water = None
     view.close()
+
+
+def test_native_view_puts_shadows_after_the_opaque_sky_and_before_water(app):
+    from test_d3d_scene import prepared_scene
+    scene, _ = prepared_scene()
+    view = D3DTerrainView()
+    calls = []
+    class Sky:
+        effect_names = ()
+        failures = []
+        background_draws, opaque_draws, transparent_draws = [], [("dome",)], [("sun",)]
+        clear_colour = None
+        def __getattr__(self, name):
+            return lambda *args: None
+    class Water:
+        effect_names = ()
+        failures = []
+        draws = [("water",)]
+        suspended = False
+        def __getattr__(self, name):
+            return lambda *args: None
+    class Objects:
+        effect_names = ()
+        status = []
+        background_draws, opaque_draws, transparent_draws = [], [("house",)], [("tree",)]
+        shadow_draws = [("volume",)]
+        def set_shadows(self, value):
+            calls.append(("objects shadows", value))
+        def __getattr__(self, name):
+            return lambda *args: None
+    class Shadows:
+        effect_names = ("StencilDarken",)
+        failures = ["Soft shadows unavailable; drawing hard shadows"]
+        def draws(self, volumes):
+            return [("darken", len(volumes))]
+        def set_soft(self, soft):
+            calls.append(("soft", soft))
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, args))
+    view._scene, view._sky, view._water, view._objects, view._shadows = scene, Sky(), Water(), Objects(), Shadows()
+    view._model = synthetic_model()
+    view._object_assets = object()
+    messages = []
+    view.message.connect(messages.append)
+    view._sync_scene(None)
+    assert view.draw_list == scene.draws + [("house",), ("dome",), ("volume",), ("darken", 1), ("water",),
+                                            ("sun",), ("tree",)]
+    assert ("sync", ()) in calls and ("objects shadows", True) in calls
+    assert "drawing hard shadows" in messages[-1]
+    # The Layers dock's toggles reach both scenes; space maps never cast.
+    view.set_show_shadows(False, True)
+    assert calls[-2:] == [("objects shadows", False), ("soft", True)]
+    view.set_show_shadows(True)
+    view._model = SimpleNamespace(heights=None)
+    assert not view._shadows_drawn()
+    view._scene = view._sky = view._water = view._objects = view._shadows = None
+    view.close()

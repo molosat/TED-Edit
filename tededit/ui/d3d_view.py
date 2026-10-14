@@ -15,6 +15,7 @@ from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
 from ..d3d.objects import object_request
 from ..d3d.objects_scene import ObjectScene
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, Renderer, RendererError
+from ..d3d.shadows import ShadowScene
 from ..d3d.sky import sky_settings
 from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
@@ -236,9 +237,11 @@ class D3DTerrainView(D3DView):
         super().__init__(parent)
         self._model = self._document = self._map_camera = None
         self._effects = self._scene = self._prims = self._water = self._sky = self._objects = None
+        self._shadows = None
         self._water_error = None
         self._show_water = True
         self._show_objects = True
+        self._show_shadows, self._soft_shadows = True, False
         self._object_assets = None
         self._raw_textures = {}
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
@@ -371,6 +374,20 @@ class D3DTerrainView(D3DView):
         if self._objects is not None:
             self._objects.set_visible(self._show_objects)
 
+    def set_show_shadows(self, show, soft=False):
+        """The Layers dock's Shadows and Soft shadows toggles (the editor's
+        View Shadows, on, and Soft Shadows, off: pass46)."""
+        self._show_shadows, self._soft_shadows = bool(show), bool(soft)
+        if self._objects is not None:
+            self._objects.set_shadows(self._shadows_drawn())
+        if self._shadows is not None:
+            self._shadows.set_soft(self._soft_shadows)
+
+    def _shadows_drawn(self):
+        # OBSERVED (trace_space): the editor draws no shadow volumes on space
+        # maps (THEORY: the engine's space mode has no shadow phase).
+        return self._show_shadows and self._model is not None and self._model.heights is not None
+
     def set_object_assets(self, assets):
         """Object types, ALOs and texture bytes from the background loader."""
         self._object_assets = assets
@@ -393,6 +410,9 @@ class D3DTerrainView(D3DView):
         self._water = WaterScene(renderer, self._effects)
         self._sky = SkyScene(renderer, self._effects)
         self._objects = ObjectScene(renderer, self._effects)
+        self._shadows = ShadowScene(renderer, self._effects)
+        self._shadows.set_soft(self._soft_shadows)
+        self._shadows.set_destination_alpha(renderer.back_buffer_alpha)
         self._water.set_terrain(self._scene)
         self._water.set_sky(self._sky)
         self._water.set_visible(self._show_water)
@@ -403,6 +423,7 @@ class D3DTerrainView(D3DView):
             scene.set_document(self._document)
             if self._model is not None:
                 scene.set_model(self._model)
+        self._objects.set_shadows(self._shadows_drawn())
         self._prims.set_decals(*self._decals)
         self._prims.set_tracks(*self._tracks)
         self._set_scene_textures()
@@ -465,8 +486,9 @@ class D3DTerrainView(D3DView):
         try:
             has_terrain = self._model is not None and self._model.heights is not None
             self._objects.set_lighting(self._scene.lighting if has_terrain else None)
+            self._objects.set_shadows(self._shadows_drawn())
             self._objects.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
-            return list(self._objects.status)
+            return list(self._objects.status) + self._sync_shadows()
         except RendererError as exc:
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
@@ -474,6 +496,21 @@ class D3DTerrainView(D3DView):
         except Exception as exc:
             error = exc
         return [f"Objects not drawn: {error}"]
+
+    def _sync_shadows(self):
+        """Load the darken pass; its failures leave the volumes undarkened."""
+        if self._shadows is None or not self._shadows_drawn():
+            return []
+        try:
+            self._shadows.set_lighting(self._scene.lighting)
+            self._shadows.sync()
+            return list(self._shadows.failures)
+        except RendererError as exc:
+            if exc.status == -4:
+                raise  # a pending reset: render() resets and retries
+            return [f"Shadows not drawn: {exc}"]
+        except Exception as exc:
+            return [f"Shadows not drawn: {exc}"]
 
     def _sync_water(self):
         """Render the water's targets and bind its constants; failures never stop the terrain."""
@@ -498,15 +535,17 @@ class D3DTerrainView(D3DView):
     def _scene_draws(self):
         # Background sky and objects, then a depth-only clear (pass44), terrain,
         # the prims in the editor's order (pass41), opaque objects (pass44), the
-        # opaque sky, water (pass42), then the transparent sky (pass43) and
-        # transparent objects.
+        # opaque sky, shadow volumes and their darken pass (pass46), water
+        # (pass42), then the transparent sky (pass43) and transparent objects.
         sky, objects = self._sky, self._objects
         background = objects.background_draws if objects is not None else []
+        volumes = objects.shadow_draws if objects is not None else []
         return ((sky.background_draws if sky is not None else [])
                 + (background + [CLEAR_DEPTH_DRAW] if background else []) + self._scene.draws
                 + (self._prims.draws if self._prims is not None else [])
                 + (objects.opaque_draws if objects is not None else [])
                 + (sky.opaque_draws if sky is not None else [])
+                + volumes + (self._shadows.draws(volumes) if self._shadows is not None else [])
                 + (self._water.draws if self._water is not None else [])
                 + (sky.transparent_draws if sky is not None else [])
                 + (objects.transparent_draws if objects is not None else []))
@@ -516,10 +555,17 @@ class D3DTerrainView(D3DView):
         water_names = self._water.effect_names if self._water is not None else ()
         sky_names = self._sky.effect_names if self._sky is not None else ()
         object_names = self._objects.effect_names if self._objects is not None else ()
-        if self._scene is None or (name != TERRAIN_EFFECT
-                                   and name not in prim_names + water_names + sky_names + object_names):
+        shadow_names = self._shadows.effect_names if self._shadows is not None else ()
+        if self._scene is None or (name != TERRAIN_EFFECT and name not in
+                                   prim_names + water_names + sky_names + object_names + shadow_names):
             return
         try:
+            if name in shadow_names:
+                self._shadows.reload_effect(name)
+                if name not in prim_names + water_names + sky_names + object_names and name != TERRAIN_EFFECT:
+                    self.draw_list = self._scene_draws()
+                    self.message.emit(f"Reloaded game effect: {name}")
+                    return
             if name in object_names:
                 self._objects.reload_effect(name)  # re-uploaded over the next frames
                 if name not in prim_names + water_names + sky_names and name != TERRAIN_EFFECT:
@@ -544,5 +590,5 @@ class D3DTerrainView(D3DView):
 
     def cleanup(self):
         super().cleanup()
-        self._scene = self._prims = self._water = self._sky = self._objects = None
+        self._scene = self._prims = self._water = self._sky = self._objects = self._shadows = None
         self.draw_list = []

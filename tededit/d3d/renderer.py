@@ -19,6 +19,10 @@ _INT = ct.POINTER(ct.c_int)
 DRAW_FIELDS = ("effect", "mesh", "start_index", "primitive_count", "block", "preset",
                "post_preset", "texture", "topology", "texture_transform")
 TOPOLOGY_TRIANGLES, TOPOLOGY_LINES, TOPOLOGY_CLEAR_DEPTH = 0, 1, 2
+TOPOLOGY_SCREEN, TOPOLOGY_COPY_FRAME = 3, 4
+_TOPOLOGIES = (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES, TOPOLOGY_CLEAR_DEPTH, TOPOLOGY_SCREEN, TOPOLOGY_COPY_FRAME)
+# A draw texture that binds the last frame copy to stages 0..3.
+FRAME_TEXTURE = -2
 # Engine shader LOD (FUN_1400be490): FIXEDFUNCTION 0, DX8 1, DX8ATI 2, DX9 3.
 SHADER_LOD_DX9 = 3
 STATE_RENDER, STATE_STAGE, STATE_SAMPLER, STATE_MATERIAL = 0, 1, 2, 3
@@ -28,14 +32,20 @@ D3DLIGHT9_SIZE, D3DMATERIAL9_SIZE = 104, 68
 class Draw(ct.Structure):
     """Ten int32 fields. topology 1 draws a non-indexed line list whose
     start_index is the first vertex; topology 2 draws nothing and clears depth
-    and stencil (see CLEAR_DEPTH_DRAW); post_preset applies after BeginPass;
-    texture binds device stage 0; texture_transform sets D3DTS_TEXTURE0."""
+    and stencil (see CLEAR_DEPTH_DRAW); topology 3 draws a non-indexed
+    triangle list with identity transforms (clip-space screen quads);
+    topology 4 draws nothing and copies the render target into the frame
+    copy (see COPY_FRAME_DRAW), which a later draw binds to stages 0..3 with
+    texture FRAME_TEXTURE; post_preset applies after BeginPass; texture binds
+    device stage 0; texture_transform sets D3DTS_TEXTURE0."""
     _fields_ = [(name, ct.c_int32) for name in DRAW_FIELDS]
 
 
 _DRAW = ct.POINTER(Draw)
 # A draw record that clears depth and stencil mid-frame (no effect or mesh).
 CLEAR_DEPTH_DRAW = (0, 0, 0, -1, -1, -1, -1, -1, TOPOLOGY_CLEAR_DEPTH, -1)
+# A draw record that copies the render target into the frame copy mid-frame.
+COPY_FRAME_DRAW = (0, 0, 0, -1, -1, -1, -1, -1, TOPOLOGY_COPY_FRAME, -1)
 
 
 # Bytes per D3DDECLTYPE, FLOAT1 (0) .. FLOAT16_4 (16).
@@ -101,7 +111,8 @@ def load_dll():
                        "tr_set_texture_transform", "tr_create_target", "tr_render_target",
                        "tr_bake_texture", "tr_read_texture", "tr_set_decl_mesh",
                        "tr_effect_string", "tr_select_engine_technique", "tr_record_block",
-                       "tr_record_blocks", "tr_reset_generation", "tr_set_values"):
+                       "tr_record_blocks", "tr_reset_generation", "tr_set_values",
+                       "tr_back_buffer_alpha"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -148,7 +159,7 @@ class Renderer:
             "tr_delete_param_block": [ct.c_int],
             "tr_record_block": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
             "tr_record_blocks": [ct.c_int, _INT, ct.c_int, ct.c_char_p, _INT, _FLOAT, _INT, _INT],
-            "tr_reset_generation": [],
+            "tr_reset_generation": [], "tr_back_buffer_alpha": [],
             "tr_set_values": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
             "tr_set_render_state_preset": [ct.c_int, _UINT, ct.c_int],
             "tr_set_technique": [ct.c_int, ct.c_char_p],
@@ -379,6 +390,13 @@ class Renderer:
         self._guard()
         return self._check(self._dll.tr_reset_generation())
 
+    @property
+    def back_buffer_alpha(self):
+        """True when the window back buffer keeps destination alpha (A8R8G8B8),
+        which soft shadows need; captures and targets always do."""
+        self._guard()
+        return self._check(self._dll.tr_back_buffer_alpha()) == 1
+
     def delete_param_block(self, block):
         self._guard()
         self._check(self._dll.tr_delete_param_block(block))
@@ -550,9 +568,9 @@ class Renderer:
         draws = np.asarray(draws, dtype=np.int64)
         if np.any(draws > _INT_MAX) or draws.size > _INT_MAX:
             raise ValueError("Draw field exceeds the C ABI")
-        if (np.any(draws[:, :3] < 0) or np.any(draws[:, 3:] < -1)
-                or np.any(~np.isin(draws[:, 8], (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES,
-                                                 TOPOLOGY_CLEAR_DEPTH)))):
+        fields = np.delete(draws[:, 3:], 7 - 3, axis=1)
+        if (np.any(draws[:, :3] < 0) or np.any(fields < -1) or np.any(draws[:, 7] < FRAME_TEXTURE)
+                or np.any(~np.isin(draws[:, 8], _TOPOLOGIES))):
             raise ValueError("Invalid negative draw field or topology")
         packed = np.ascontiguousarray(draws, dtype=np.int32)
         return (Draw * len(packed)).from_buffer_copy(packed.tobytes())

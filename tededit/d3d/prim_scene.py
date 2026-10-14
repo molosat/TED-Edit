@@ -21,8 +21,9 @@ from .water import MODE_NONE, water_mode
 # technique's Lighting = false for UNLIT_DECAL_MODES (pass41 D5).
 PRESET_TRIANGLES, PRESET_TRIANGLES_AFTER, PRESET_LINES, PRESET_LINES_AFTER = 1, 2, 3, 4
 PRESET_UNLIT_AFTER = 5
-# Water uses 6, 8 and 9 (water_scene); tracks follow from 16.
-PRESET_FIRST_TRACK = 16
+# Water uses 6, 8 and 9 (water_scene), objects 7 and 14, sky 10..13 and 16,
+# the shadow darken 15; tracks follow from 32.
+PRESET_FIRST_TRACK = 32
 # OBSERVED on every prim draw of object_render_trace (pass41 section 4).
 DISTANCE_FADE_VALS = (-0.001, 11.)
 _SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER, _LINEAR = 5, 6, 7, 2

@@ -56,15 +56,16 @@ def test_decals_draw_one_batch_per_drawn_mode_and_report_skipped_modes():
     scene, renderer, loaded, _ = scene_with(decals)
     effects = {v: k for k, v in scene._effects.items()}
     draws = scene.draws
-    assert [effects[d[0]] for d in draws] == ["PrimOpaque", "PrimAlpha"]
-    assert sorted(loaded) == ["PrimAlpha", "PrimOpaque"]
+    # Mode 8 (StencilDarken) draws through its effect since pass46.
+    assert [effects[d[0]] for d in draws] == ["PrimOpaque", "PrimAlpha", "StencilDarken"]
+    assert sorted(loaded) == ["PrimAlpha", "PrimOpaque", "StencilDarken"]
     for d in draws:
         vertices, fvf, indices = renderer.prim_meshes[d[1]]
         assert fvf == prims.FVF_PRIM and indices.dtype == np.uint16 and d[3] == len(indices) // 3
         # Modes 0 and 2 keep their technique's Lighting = false (pass41 D5).
         assert d[8] == TOPOLOGY_TRIANGLES and d[5] == module.PRESET_TRIANGLES and d[6] == module.PRESET_UNLIT_AFTER
         assert renderer.texture_data[d[7]] == b"atlas"
-    assert any("mode 8 not drawn" in f for f in scene.failures)
+    assert not any("mode 8 not drawn" in f for f in scene.failures)
     assert any("mode 13 not drawn" in f for f in scene.failures)
     world, view, projection, lights, materials = renderer.fixed_function
     assert len(lights) == 3 and materials == [prims.d3d_material()]

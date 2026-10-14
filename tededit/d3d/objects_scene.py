@@ -22,6 +22,10 @@ loader (``ObjectAssets``); this module uploads them and binds constants.
   arrive through a new asset set.
 - Failures are reported per material; a pending device reset (-4)
   propagates and the work is retried on the next frame.
+- Shadow volumes (pass46) are object draws of their own group: the
+  MeshShadowVolume / RSkinShadowVolume sub-meshes, culled by their swept
+  bounds and drawn with the shadow phase's biased projection. ShadowScene
+  (shadows.py) adds the darken pass after them.
 """
 
 from dataclasses import dataclass
@@ -32,15 +36,16 @@ import time
 import numpy as np
 
 from ..alo import AloError, declaration_vertices
-from .objects import (DRAW_KEYS, OPAQUE_PHASES, SKIPPED_PHASES, TRANSPARENT_PHASE, TREE, chosen_lods,
-                      draw_constant_rows, frame_constants, lod_factors, object_draws, scene_time,
-                      skipped_summary, visible, wind_bend, wind_vector)
+from .objects import (DRAW_KEYS, OPAQUE_PHASES, SHADOW_STEMS, SKIPPED_PHASES, TRANSPARENT_PHASE, TREE,
+                      chosen_lods, draw_constant_rows, frame_constants, lod_factors, object_draws, scene_time,
+                      shadow_bounds, shadow_extrusions, shadow_projection, skipped_summary, visible, wind_bend,
+                      wind_vector)
 from .renderer import TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
 from .scene import solid_texture
 from .terrain_lighting import _read, terrain_lighting
 from .water import CUBE_SIZE, d3dcolor, fow_texgen
 
-# Render state presets (sky 10..13, water 6/8/9, tracks from 16). OBSERVED on
+# Render state presets (sky 10..13 and 16, water 6/8/9, shadow darken 15, tracks from 32). OBSERVED on
 # every object draw: CULL CW, the environment's fog, colour writes RGB for
 # opaque and RGBA for transparent effects; the effects set Z and blending.
 OBJECT_PRESET, OBJECT_TRANSPARENT_PRESET = 7, 14
@@ -53,8 +58,9 @@ BUDGET = 0.025
 # _ALAMO_Z_SORT puts it in the sorted list).
 SEMI_OPAQUE_PHASE = "SEMIOPAQUE"
 BEND_KEY = ("WIND_BEND_VECTOR", 4)
+SHADOW_PHASE = "SHADOW"
 # Draw groups.
-_BACKGROUND, _OPAQUE, _TRANSPARENT = 0, 1, 2
+_BACKGROUND, _OPAQUE, _TRANSPARENT, _SHADOW = 0, 1, 2, 3
 
 
 def _recoverable(exc):
@@ -88,7 +94,13 @@ class _Flat:
         transparent = np.array([m.phase == TRANSPARENT_PHASE for _, _, m in entries], dtype=bool)
         self.transparent = transparent
         self.terrain_mesh = np.array([m.phase == "TERRAINMESH" for _, _, m in entries], dtype=bool)
-        self.group = np.where(self.background, _BACKGROUND, np.where(transparent, _TRANSPARENT, _OPAQUE))
+        self.shadow = np.array([d.shadow for d in draws], dtype=bool)
+        self.group = np.where(self.shadow, _SHADOW, np.where(
+            self.background, _BACKGROUND, np.where(transparent, _TRANSPARENT, _OPAQUE)))
+        # World extrusion length per shadow volume (0 elsewhere), for its cull.
+        self.extrusions = np.zeros(n)
+        if self.shadow.any():
+            self.extrusions[self.shadow] = shadow_extrusions([d for d in draws if d.shadow])
         # One LOD row per object: its box and highest LOD.
         objects, rows = {}, []
         boxes, max_lods = [], []
@@ -104,17 +116,19 @@ class _Flat:
         self.max_lods = np.array(max_lods, dtype=np.int64)
         self.sites = np.array([d.bend if d.bend is not None else (0., 0., 0.) for d in draws],
                               dtype=np.float64).reshape(n, 3)
-        # Block layouts: the override names and sizes, and whether a bend follows.
+        # Block layouts: the override names and sizes, whether a bend follows,
+        # and whether the draw is a shadow volume (its biased projection).
         self.layouts, layout_ids, self.overrides = [], {}, []
         rows = []
         for draw, tree in zip(draws, self.tree.tolist()):
             names = tuple((name, int(np.asarray(value).size)) for name, value in draw.overrides)
-            rows.append(layout_ids.setdefault((names, tree), len(layout_ids)))
+            rows.append(layout_ids.setdefault((names, tree, draw.shadow), len(layout_ids)))
             self.overrides.append(np.concatenate([np.asarray(v, dtype=np.float32).reshape(-1)
                                                   for _, v in draw.overrides]) if names else None)
         self.layouts = list(layout_ids)
         self.layout_rows = np.array(rows, dtype=np.int64)
-        presets = np.where(transparent, OBJECT_TRANSPARENT_PRESET, OBJECT_PRESET)
+        # Shadow volumes take no preset: their effect sets every state they use.
+        presets = np.where(self.shadow, -1, np.where(transparent, OBJECT_TRANSPARENT_PRESET, OBJECT_PRESET))
         self.rows = np.array([(m.effect, m.mesh, 0, m.primitives, -1, 0, -1, -1, TOPOLOGY_TRIANGLES, -1)
                               for _, _, m in entries], dtype=np.int64).reshape(n, 10)
         self.rows[:, 5] = presets
@@ -138,10 +152,12 @@ class ObjectScene:
         self._external_lighting = None
         self.lighting = terrain_lighting(None)
         self._wind = 0.
+        self._light = (0., 0., 1.)
         self._wind_vector = np.zeros(3)
         self._fow = None
         self._settings_stale = True
         self._visible = True
+        self._shadows = True
         self._sky = None
         self._objects = {}         # objectid -> ObjectInfo placed
         self._draws = {}           # objectid -> [ObjectDraw]
@@ -168,7 +184,7 @@ class ObjectScene:
         self._serial = 0
         self._flat = None
         self.failures = []
-        self._lists = ([], [], [])
+        self._lists = ([], [], [], [])
 
     # --- inputs -----------------------------------------------------------
 
@@ -200,6 +216,13 @@ class ObjectScene:
 
     def set_visible(self, visible):
         self._visible = bool(visible)
+
+    def set_shadows(self, shadows):
+        """Draw the shadow volumes (the Shadows layer)."""
+        if bool(shadows) != self._shadows:
+            self._shadows = bool(shadows)
+            if self._flat is not None:
+                self._flat.selected_serial = None
 
     def set_sky(self, sky):
         """The sky scene whose cube faces feed SKY_CUBE_TEXTURE (reflective effects)."""
@@ -240,23 +263,32 @@ class ObjectScene:
         wind = float(_read(self._document, "env.wind_heading", env, 0.) or 0.)
         speed = float(_read(self._document, "env.wind_speed", env, 0.) or 0.)
         self._wind_vector = wind_vector(speed, wind)
+        light = tuple(float(v) for v in np.asarray(lighting.constants["m_light0Vector"])[:3])
         if wind != self._wind:
-            self._wind = wind
+            # Wind billboards follow the wind heading.
+            self._wind, self._light = wind, light
             self._place(force=True)
+        elif light != self._light:
+            # Sun-facing billboards follow the sun.
+            self._light = light
+            self._place(force={oid for oid, draws in self._draws.items() if any(d.sun for d in draws)})
         self._frame_key = None
 
     def _place(self, force=False):
-        """Re-place changed objects only (all when the assets or wind change)."""
+        """Re-place changed objects only: ``force`` True re-places all of them
+        (new assets or wind), a set those objects too (the sun moved)."""
         objects = {} if self._model is None else {o.objectid: o for o in self._model.objects}
         assets = self._assets
         for oid in list(self._draws):
             if oid not in objects:
                 self._drop_object(oid)
         for oid, obj in objects.items():
-            if not force and self._objects.get(oid) == obj and oid in self._draws:
+            forced = force is True or (bool(force) and oid in force)
+            if not forced and self._objects.get(oid) == obj and oid in self._draws:
                 continue
             self._drop_object(oid)
-            draws, skipped = object_draws(obj, assets, self._wind) if assets is not None else ([], {})
+            draws, skipped = (object_draws(obj, assets, self._wind, shadows=True, light=self._light)
+                              if assets is not None else ([], {}))
             self._objects[oid], self._draws[oid], self._skipped[oid] = obj, draws, skipped
             self._flat = None
         self._queue_missing()
@@ -360,7 +392,7 @@ class ObjectScene:
         self._effect_frames = {}
         self._frame_key = None
         self._flat = None
-        self._lists = ([], [], [])
+        self._lists = ([], [], [], [])
 
     # --- building ---------------------------------------------------------
 
@@ -424,7 +456,10 @@ class ObjectScene:
             effect = self.renderer.load_effect(data)
             self.renderer.select_engine_technique(effect)
             phase = self._string(effect, "_ALAMO_RENDER_PHASE", "Opaque").upper()
-            if phase in SKIPPED_PHASES:
+            shadow = Path(name).stem.upper() in SHADOW_STEMS
+            if shadow and phase != SHADOW_PHASE:
+                raise RendererError(f"a shadow volume effect in the {phase} phase")
+            if phase in SKIPPED_PHASES and not shadow:
                 self.renderer.release_effect(effect)
                 return None
             if phase == SEMI_OPAQUE_PHASE:
@@ -505,7 +540,7 @@ class ObjectScene:
         if self._dirty:
             self._rebuild()
         self._upload(float("inf") if budget is None else budget)
-        self._lists = ([], [], [])
+        self._lists = ([], [], [], [])
         if not self._visible or not self._draws:
             return
         _, view, projection = camera.matrices(width, height)
@@ -548,8 +583,10 @@ class ObjectScene:
         transparent = shown[group == _TRANSPARENT]
         transparent_order = np.argsort(-flat.distance[transparent], kind="stable")
         lists = []
+        shadow = group == _SHADOW
         for chosen, order in ((group == _BACKGROUND, background_order), (group == _OPAQUE, opaque_order),
-                              (group == _TRANSPARENT, transparent_order)):
+                              (group == _TRANSPARENT, transparent_order),
+                              (shadow, np.arange(int(shadow.sum())))):
             lists.append([tuple(row) for row in rows[chosen][order].tolist()])
         self._set_time(clock, np.unique(rows[:, 0]))
         self._lists = tuple(lists)
@@ -558,7 +595,15 @@ class ObjectScene:
     def _select(self, flat, view, projection, eye):
         """The frame's visible draws at their object's LOD (pass45) and the
         transparent sort distances."""
-        mask = visible(None, view, projection, centres=flat.centres, radii=flat.radii)
+        centres, radii = flat.centres, flat.radii
+        if flat.shadow.any():
+            # A volume is tested by its bounds swept along the extrusion.
+            centres, radii = centres.copy(), radii.copy()
+            centres[flat.shadow], radii[flat.shadow] = shadow_bounds(
+                flat.centres[flat.shadow], flat.radii[flat.shadow], flat.extrusions[flat.shadow], self.lighting)
+        mask = visible(None, view, projection, centres=centres, radii=radii)
+        if not self._shadows:
+            mask &= ~flat.shadow
         lods = chosen_lods(lod_factors(flat.boxes, view, projection), flat.max_lods)
         mask &= (flat.lods == -1) | (flat.lods == lods[flat.object_rows])
         flat.selected = mask
@@ -575,14 +620,15 @@ class ObjectScene:
         for effect, index in zip(effects.tolist(), indices.tolist()):
             if self._effect_frames.get(effect) == self._serial:
                 continue
-            background = bool(flat.background[index])
-            if background not in frames:
-                frame = frame_constants(view, projection, eye, self.lighting, self._fow, background,
-                                        self._wind_vector)
-                frames[background] = (self.renderer.block_layout([(k, np.asarray(v).size) for k, v in frame.items()]),
-                                      np.concatenate([np.asarray(v, dtype=np.float32).reshape(-1)
-                                                      for v in frame.values()]))
-            layout, row = frames[background]
+            kind = (bool(flat.background[index]), bool(flat.shadow[index]))
+            if kind not in frames:
+                background, shadow = kind
+                frame = frame_constants(view, shadow_projection(projection) if shadow else projection, eye,
+                                        self.lighting, self._fow, background, self._wind_vector, shadow)
+                frames[kind] = (self.renderer.block_layout([(k, np.asarray(v).size) for k, v in frame.items()]),
+                                np.concatenate([np.asarray(v, dtype=np.float32).reshape(-1)
+                                                for v in frame.values()]))
+            layout, row = frames[kind]
             try:
                 self.renderer.set_values(effect, layout, row)
             except Exception as exc:
@@ -620,7 +666,7 @@ class ObjectScene:
         released = set()           # effects whose material a failed block dropped
         layouts = flat.layout_rows[indices]
         for layout_id in np.unique(layouts).tolist():
-            names, tree = flat.layouts[layout_id]
+            names, tree, shadow = flat.layouts[layout_id]
             group = indices[layouts == layout_id]
             # One run per effect, so the native call looks keys up once per run.
             group = group[np.argsort(flat.effects[group], kind="stable")]
@@ -629,7 +675,9 @@ class ObjectScene:
                 if not len(group):
                     continue
             layout = self.renderer.block_layout(list(DRAW_KEYS) + list(names) + ([BEND_KEY] if tree else []))
-            columns = [draw_constant_rows(flat.worlds[group], view, projection, eye, self.lighting)]
+            columns = [draw_constant_rows(flat.worlds[group], view,
+                                          shadow_projection(projection) if shadow else projection, eye,
+                                          self.lighting)]
             if names:
                 columns.append(np.stack([flat.overrides[i] for i in group.tolist()]))
             if tree:
@@ -714,8 +762,14 @@ class ObjectScene:
         return list(self._lists[2])
 
     @property
+    def shadow_draws(self):
+        """Shadow volumes (stencil only), drawn after the opaque sky (pass46);
+        empty while the Shadows layer is off."""
+        return list(self._lists[3])
+
+    @property
     def draws(self):
-        return self.background_draws + self.opaque_draws + self.transparent_draws
+        return self.background_draws + self.opaque_draws + self.shadow_draws + self.transparent_draws
 
     @property
     def status(self):

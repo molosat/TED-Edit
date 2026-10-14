@@ -93,6 +93,9 @@ class TerrainLighting:
     sun: tuple = ((1., 1., 1.), .75, (0., 0., 1.))
     fills: tuple = ()
     ambient: tuple = (0., 0., 0.)
+    # The shadow darken colour, env field 0x17 (pass46): the darken quads'
+    # diffuse is trunc(c * 255) per channel with alpha 0.
+    shadow_colour: tuple = (.5, .5, .5)
 
 
 def terrain_lighting(document, slots=(), layer_names=()):
@@ -141,4 +144,5 @@ def terrain_lighting(document, slots=(), layer_names=()):
                            float(e("fog_start", 1000)), float(e("fog_end", 10000)),
                            (sun_colour, intensity, tuple(map(float, direction))),
                            tuple((tuple(map(float, c)), tuple(map(float, d))) for c, d in fills),
-                           tuple(map(float, ambient)))
+                           tuple(map(float, ambient)),
+                           tuple(map(float, e("shadow_color", (.5, .5, .5)))))

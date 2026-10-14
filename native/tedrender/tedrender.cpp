@@ -96,12 +96,20 @@ IDirect3DBaseTexture9* base(const Texture& t) {
 // Clear(D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)), every other field -1 or 0.
 // post_preset applies after BeginPass (the engine's prim overrides), texture
 // binds device stage 0 and texture_transform sets D3DTS_TEXTURE0; -1 skips each.
+// topology 3 draws a non-indexed triangle list (start_index is the first
+// vertex) with identity world/view/projection transforms: the shadow darken
+// quads, whose vertices are already in clip space. topology 4 draws nothing
+// and copies the current render target into the frame-copy texture (the
+// engine's StretchRect before StencilDarkenFinalBlur); a later draw's texture
+// FRAME_TEXTURE (-2) binds that copy to stages 0..3.
 struct Draw {
     int effect, mesh, start_index, primitive_count, block, preset;
     int post_preset, texture, topology, texture_transform;
 };
 static_assert(sizeof(Draw) == 40, "Draw ABI stride");
-enum { TOPOLOGY_TRIANGLES = 0, TOPOLOGY_LINES = 1, TOPOLOGY_CLEAR_DEPTH = 2 };
+enum { TOPOLOGY_TRIANGLES = 0, TOPOLOGY_LINES = 1, TOPOLOGY_CLEAR_DEPTH = 2,
+       TOPOLOGY_SCREEN = 3, TOPOLOGY_COPY_FRAME = 4 };
+constexpr int FRAME_TEXTURE = -2;
 // STATE_MATERIAL selects one of the fixed-function materials by index.
 enum { STATE_RENDER = 0, STATE_STAGE = 1, STATE_SAMPLER = 2, STATE_MATERIAL = 3 };
 struct StateEntry { DWORD kind, stage, state, value; };
@@ -149,6 +157,12 @@ Com<ID3DXEffectPool> pool;
 Com<IDirect3DVertexDeclaration9> declaration;
 Com<IDirect3DSurface9> capture_target, capture_depth, capture_readback;
 int capture_width = 0, capture_height = 0;
+// The frame copy (TOPOLOGY_COPY_FRAME), sized lazily to the render target.
+Com<IDirect3DTexture9> frame_copy;
+UINT frame_copy_width = 0, frame_copy_height = 0;
+// A8R8G8B8 keeps destination alpha for soft shadows (StencilDarkenToAlpha);
+// D3DFMT_UNKNOWN (the desktop format) is the fallback.
+D3DFORMAT back_buffer_format = D3DFMT_A8R8G8B8;
 std::vector<Mesh> meshes;
 std::vector<Texture> textures;
 std::vector<Effect> effects;
@@ -177,6 +191,7 @@ template<class T> int store_resource(T&& value, std::vector<T>& values) {
 void release_capture() {
     capture_target.reset(); capture_depth.reset(); capture_readback.reset();
     capture_width = capture_height = 0;
+    frame_copy.reset(); frame_copy_width = frame_copy_height = 0;
 }
 int ready() {
     return device.p && !reset_pending ? 0 : fail("Renderer is not ready", NOT_READY);
@@ -185,7 +200,7 @@ D3DPRESENT_PARAMETERS presentation() {
     D3DPRESENT_PARAMETERS pp = {};
     pp.BackBufferWidth = static_cast<UINT>(width);
     pp.BackBufferHeight = static_cast<UINT>(height);
-    pp.BackBufferFormat = D3DFMT_UNKNOWN;
+    pp.BackBufferFormat = back_buffer_format;
     pp.BackBufferCount = 1;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.hDeviceWindow = window;
@@ -454,7 +469,10 @@ TR_API tr_create(HWND hwnd, int w, int h) try {
     if (!IsWindow(hwnd) || w < 1 || h < 1) return fail("Invalid HWND or size", INVALID_ARGUMENT);
     window = hwnd; width = w; height = h;
     HRESULT hr = Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d.p);
-    if (SUCCEEDED(hr)) {
+    // Prefer an A8R8G8B8 back buffer (destination alpha), then the desktop format.
+    for (D3DFORMAT format : {D3DFMT_A8R8G8B8, D3DFMT_UNKNOWN}) {
+        if (!d3d.p) break;
+        back_buffer_format = format;
         auto pp = presentation();
         hr = d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
             D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE, &pp, nullptr, &device.p);
@@ -463,12 +481,20 @@ TR_API tr_create(HWND hwnd, int w, int h) try {
             hr = d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
                 D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE, &pp, nullptr, &device.p);
         }
+        if (SUCCEEDED(hr)) break;
     }
     if (SUCCEEDED(hr)) hr = D3DXCreateEffectPool(&pool.p);
     if (SUCCEEDED(hr)) hr = make_declaration();
     if (FAILED(hr)) { result(hr, "Create D3D9Ex renderer (D24S8)"); destroy(); return ERROR_NATIVE; }
     last_error[0] = '\0';
     return 0;
+} TR_CATCH
+
+// 1 when the back buffer keeps destination alpha (A8R8G8B8), which the
+// soft-shadow path needs; 0 on the desktop-format fallback.
+TR_API tr_back_buffer_alpha() try {
+    if (!device.p) return fail("No renderer", NOT_READY);
+    return back_buffer_format == D3DFMT_A8R8G8B8 ? 1 : 0;
 } TR_CATCH
 
 TR_API tr_resize(int w, int h) try {
@@ -1096,20 +1122,26 @@ namespace {
 int validate_draws(const Draw* draws, int draw_count) {
     if (draw_count < 0 || (!draws && draw_count) || draw_count > INT_MAX / 10)
         return fail("Invalid draw list", INVALID_ARGUMENT);
+    bool copied = false;
     for (int i = 0; i < draw_count; ++i) {
         const auto& d = draws[i];
         if (d.topology == TOPOLOGY_CLEAR_DEPTH) continue;
+        if (d.topology == TOPOLOGY_COPY_FRAME) { copied = true; continue; }
         if (!valid_id(d.effect, effects) || !valid_id(d.mesh, meshes))
             return fail("Invalid effect/mesh in draw list", INVALID_ARGUMENT);
         const auto& m = meshes[d.mesh];
-        if (d.topology != TOPOLOGY_TRIANGLES && d.topology != TOPOLOGY_LINES)
+        if (d.topology != TOPOLOGY_TRIANGLES && d.topology != TOPOLOGY_LINES && d.topology != TOPOLOGY_SCREEN)
             return fail("Invalid draw topology", INVALID_ARGUMENT);
-        // Triangles count indices (three per primitive); lines count vertices (two).
-        const bool lines = d.topology == TOPOLOGY_LINES;
-        const size_t count = lines ? m.vertex_count : m.index_count;
+        if (d.texture == FRAME_TEXTURE && !copied)
+            return fail("A frame-copy draw precedes its frame copy", INVALID_ARGUMENT);
+        // Triangles count indices (three per primitive); lines count vertices
+        // (two); screen quads count vertices (three).
+        const bool lines = d.topology == TOPOLOGY_LINES, screen = d.topology == TOPOLOGY_SCREEN;
+        const size_t count = lines || screen ? m.vertex_count : m.index_count;
         const size_t per = lines ? 2 : 3;
-        if ((!lines && !m.index_count) || d.start_index < 0 || d.primitive_count < -1 || d.block < -1
-            || d.preset < -1 || d.post_preset < -1 || d.texture < -1 || d.texture_transform < -1
+        if ((d.topology == TOPOLOGY_TRIANGLES && !m.index_count) || d.start_index < 0 || d.primitive_count < -1
+            || d.block < -1 || d.preset < -1 || d.post_preset < -1
+            || (d.texture < -1 && d.texture != FRAME_TEXTURE) || d.texture_transform < -1
             || static_cast<size_t>(d.start_index) > count
             || (d.primitive_count >= 0 && static_cast<size_t>(d.primitive_count) > (count - d.start_index) / per)
             || (d.primitive_count == -1 && d.start_index != 0))
@@ -1142,6 +1174,30 @@ HRESULT apply_block(ID3DXEffect* e, const ParamBlock& b) {
     return S_OK;
 }
 
+// Copy the bound render target into frame_copy (A8R8G8B8, DEFAULT pool,
+// recreated when the target size changes) outside the scene, as the engine's
+// FUN_140106eb0 does (point filter).
+HRESULT copy_frame() {
+    Com<IDirect3DSurface9> source, destination;
+    D3DSURFACE_DESC desc = {};
+    HRESULT hr = device->GetRenderTarget(0, &source.p);
+    if (SUCCEEDED(hr)) hr = source->GetDesc(&desc);
+    if (SUCCEEDED(hr) && (!frame_copy.p || frame_copy_width != desc.Width || frame_copy_height != desc.Height)) {
+        frame_copy.reset(); frame_copy_width = frame_copy_height = 0;
+        hr = device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                                   D3DPOOL_DEFAULT, &frame_copy.p, nullptr);
+        if (SUCCEEDED(hr)) { frame_copy_width = desc.Width; frame_copy_height = desc.Height; }
+    }
+    if (SUCCEEDED(hr)) hr = frame_copy->GetSurfaceLevel(0, &destination.p);
+    if (SUCCEEDED(hr)) hr = device->EndScene();
+    if (SUCCEEDED(hr)) {
+        hr = device->StretchRect(source.p, nullptr, destination.p, nullptr, D3DTEXF_POINT);
+        const HRESULT begin = device->BeginScene();
+        if (SUCCEEDED(hr)) hr = begin;
+    }
+    return hr;
+}
+
 int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
     int status = frame_result(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
                            colour, 1.0f, 0), "Clear");
@@ -1156,6 +1212,12 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
             hr = device->Clear(0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0);
             continue;
         }
+        if (d.topology == TOPOLOGY_COPY_FRAME) {
+            // Unbind the previous draw's textures first: the copy may be one.
+            hr = previous->Apply();
+            if (SUCCEEDED(hr)) hr = copy_frame();
+            continue;
+        }
         auto& e = effects[d.effect];
         auto& m = meshes[d.mesh];
         // External presets are not necessarily states saved by ID3DXEffect.
@@ -1163,15 +1225,24 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
         hr = previous->Apply();
         if (SUCCEEDED(hr)) hr = apply_fixed_function();
         if (FAILED(hr)) break;
-        if (d.block >= 0) hr = apply_block(e.effect.p, param_blocks[d.block]);
+        if (d.topology == TOPOLOGY_SCREEN) {
+            D3DXMATRIX identity;
+            D3DXMatrixIdentity(&identity);
+            hr = device->SetTransform(D3DTS_WORLD, &identity);
+            if (SUCCEEDED(hr)) hr = device->SetTransform(D3DTS_VIEW, &identity);
+            if (SUCCEEDED(hr)) hr = device->SetTransform(D3DTS_PROJECTION, &identity);
+        }
+        if (SUCCEEDED(hr) && d.block >= 0) hr = apply_block(e.effect.p, param_blocks[d.block]);
         if (SUCCEEDED(hr) && d.texture >= 0) hr = device->SetTexture(0, base(textures[d.texture]));
+        for (DWORD stage = 0; stage < 4 && SUCCEEDED(hr) && d.texture == FRAME_TEXTURE; ++stage)
+            hr = device->SetTexture(stage, frame_copy.p);
         if (SUCCEEDED(hr) && d.texture_transform >= 0)
             hr = device->SetTransform(D3DTS_TEXTURE0, &texture_transforms[d.texture_transform]);
         if (FAILED(hr)) break;
         hr = m.fvf ? device->SetFVF(m.fvf)
                    : device->SetVertexDeclaration(m.declaration.p ? m.declaration.p : declaration.p);
         if (SUCCEEDED(hr)) hr = device->SetStreamSource(0, m.vb.p, 0, m.stride);
-        if (SUCCEEDED(hr) && m.index_count) hr = device->SetIndices(m.ib.p);
+        if (SUCCEEDED(hr) && m.index_count && d.topology != TOPOLOGY_SCREEN) hr = device->SetIndices(m.ib.p);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
@@ -1190,6 +1261,9 @@ int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
             if (SUCCEEDED(hr) && d.topology == TOPOLOGY_LINES)
                 hr = device->DrawPrimitive(D3DPT_LINELIST, static_cast<UINT>(d.start_index),
                     d.primitive_count < 0 ? m.vertex_count / 2 : static_cast<UINT>(d.primitive_count));
+            else if (SUCCEEDED(hr) && d.topology == TOPOLOGY_SCREEN)
+                hr = device->DrawPrimitive(D3DPT_TRIANGLELIST, static_cast<UINT>(d.start_index),
+                    d.primitive_count < 0 ? m.vertex_count / 3 : static_cast<UINT>(d.primitive_count));
             else if (SUCCEEDED(hr))
                 hr = device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, m.vertex_count,
                     static_cast<UINT>(d.start_index),

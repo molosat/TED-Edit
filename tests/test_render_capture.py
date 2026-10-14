@@ -93,3 +93,51 @@ def test_capture_scene_draws_prims_after_terrain():
             return np.zeros((height, width, 4), dtype=np.uint8)
     render_capture.capture_scene(TerrainOnly(), effects, model, None, textures, camera, 64, 48, prims=False)
     assert all(len(d) == 6 for d in terrain_only) and len(terrain_only) == len(captured) - 1
+
+
+def test_capture_scene_puts_shadows_after_the_opaque_sky_and_forces_opaque_alpha(monkeypatch):
+    from types import SimpleNamespace
+    from tededit.d3d.camera import EditorCamera
+    from test_ui_smoke import synthetic_model
+    calls = []
+    class Objects:
+        status = []
+        background_draws, opaque_draws, transparent_draws = [], [("house",)], [("tree",)]
+        def __init__(self, *args):
+            self.shadows = None
+        def set_shadows(self, value):
+            self.shadows = value
+            calls.append(("shadows", value))
+        @property
+        def shadow_draws(self):
+            return [("volume",)] if self.shadows else []
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+    class Shadows:
+        failures = []
+        def __init__(self, *args):
+            pass
+        def set_soft(self, soft):
+            calls.append(("soft", soft))
+        def draws(self, volumes):
+            return [("darken",)]
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+    monkeypatch.setattr(render_capture, "ObjectScene", Objects)
+    monkeypatch.setattr(render_capture, "ShadowScene", Shadows)
+    captured = []
+    class Capture(FakeRenderer):
+        def capture(self, width, height, draws, clear=(0.12, 0.16, 0.20)):
+            captured[:] = draws
+            return np.zeros((height, width, 4), dtype=np.uint8)
+    effects = SimpleNamespace(resolve=lambda name: SimpleNamespace(data=b"effect"))
+    camera = EditorCamera((50, 60, 7), 34, 70, 460)
+    rgba = render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera,
+                                        64, 48, prims=False, water=False, sky=False, objects=object(),
+                                        soft_shadows=True)
+    assert (rgba[..., 3] == 255).all()
+    assert captured[-4:] == [("house",), ("volume",), ("darken",), ("tree",)]
+    assert ("shadows", True) in calls and ("soft", True) in calls
+    render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera,
+                                 64, 48, prims=False, water=False, sky=False, objects=object(), shadows=False)
+    assert captured[-2:] == [("house",), ("tree",)] and calls[-1] == ("shadows", False)

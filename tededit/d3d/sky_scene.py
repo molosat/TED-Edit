@@ -20,10 +20,14 @@ from .sky import (SKY_ASSETS_KEY, cube_projection, cube_views, engine_constants,
                   material_values, sky_items, sky_settings, sky_sph, sun_vector)
 from .terrain_lighting import terrain_lighting
 
-# Render state presets after water's 6, 8 and 9 (tracks start at 16).
+# Render state presets after water's 6, 8 and 9 (tracks start at 32).
 # OBSERVED: CULL CW in the main frame, CCW in the cube faces and the mirrored
 # Ice reflection (D3DRS_CULLMODE 22). The effects set Z and blend states.
 SKY_PRESET, SKY_CUBE_PRESET, SKY_REFLECTION_PRESET = 10, 11, 12
+# Opaque main-frame sky meshes: CULL CW and colour writes RGB, as the
+# editor's Opaque phase (OBSERVED pass46: COLORWRITEENABLE 7), so the frame
+# alpha stays the clear's for the soft-shadow pass.
+SKY_OPAQUE_PRESET = 16
 # In_Background domes (space) draw before a depth-only clear (OBSERVED
 # trace_space Clear flags 6 after the nebula); TED-Edit instead stops them
 # writing depth (D3DRS_ZWRITEENABLE 14), which leaves the same depth buffer.
@@ -253,6 +257,7 @@ class SkyScene:
         self._instances, self._failed, self._missing = instances, failed, missing
         self.failures = failures
         self.renderer.set_render_state_preset(SKY_PRESET, ((22, 2),))
+        self.renderer.set_render_state_preset(SKY_OPAQUE_PRESET, ((22, 2), (168, 7)))
         self.renderer.set_render_state_preset(SKY_CUBE_PRESET, ((22, 3),))
         self.renderer.set_render_state_preset(SKY_REFLECTION_PRESET, ((22, 3),))
         self.renderer.set_render_state_preset(SKY_BACKGROUND_POST, ((14, 0),))
@@ -321,7 +326,8 @@ class SkyScene:
     def _main_draws(self, background, transparent):
         if self._camera is None:
             return []
-        return [self._draw(i, "main", SKY_PRESET, SKY_BACKGROUND_POST if background else -1)
+        preset = SKY_OPAQUE_PRESET if not background and not transparent else SKY_PRESET
+        return [self._draw(i, "main", preset, SKY_BACKGROUND_POST if background else -1)
                 for i, (item, _) in enumerate(self._items)
                 if item.in_background == background and item.transparent == transparent]
 

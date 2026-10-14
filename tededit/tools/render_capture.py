@@ -14,6 +14,7 @@ from ..d3d.effects import EffectLibrary
 from ..d3d.objects import load_object_assets, object_request
 from ..d3d.objects_scene import ObjectScene
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, DLL_PATH, Renderer
+from ..d3d.shadows import ShadowScene
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TerrainScene, load_texture_bytes, terrain_texture_names
 from ..d3d.sky import SKY_ASSETS_KEY, load_sky_assets, sky_settings
@@ -45,12 +46,15 @@ def _has_terrain(model):
 
 
 def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True,
-                  water=True, seconds=0., sky=True, objects=None):
+                  water=True, seconds=0., sky=True, objects=None, shadows=True, soft_shadows=False):
     """Sky background, background objects and a depth-only clear (pass44),
-    terrain, prims (pass41 order), opaque objects (pass44), opaque sky, water,
-    lava or ice (pass42), then transparent sky (pass43) and transparent
-    objects; returns top-down RGBA. ``objects`` is an ObjectAssets set, or
-    None to leave the objects out."""
+    terrain, prims (pass41 order), opaque objects (pass44), opaque sky,
+    shadow volumes and the darken pass (pass46), water, lava or ice (pass42),
+    then transparent sky (pass43) and transparent objects; returns top-down
+    RGBA with alpha 255, as the window presents it. ``objects`` is an
+    ObjectAssets set, or None to leave the objects (and shadows) out;
+    ``shadows`` draws the objects' shadows on land maps (the editor's View
+    Shadows), ``soft_shadows`` blurs them (View Soft Shadows)."""
     scene = TerrainScene(renderer, effects)
     scene.set_model(model)
     scene.set_document(document)
@@ -80,9 +84,20 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
             object_scene.set_lighting(scene.lighting)
         object_scene.set_sky(sky_scene)
         object_scene.set_assets(objects)
+        # OBSERVED (trace_space): no shadow volumes on space maps.
+        object_scene.set_shadows(shadows and _has_terrain(model))
         object_scene.sync(camera, width, height, seconds, budget=None)
         for failure in object_scene.status:
             print(f"Objects: {failure}", file=sys.stderr)
+    darken = []
+    if object_scene is not None and object_scene.shadow_draws:
+        shadow_scene = ShadowScene(renderer, effects)
+        shadow_scene.set_lighting(scene.lighting)
+        shadow_scene.set_soft(soft_shadows)
+        shadow_scene.sync()
+        for failure in shadow_scene.failures:
+            print(f"Shadows: {failure}", file=sys.stderr)
+        darken = object_scene.shadow_draws + shadow_scene.draws(object_scene.shadow_draws)
     draws = (sky_scene.background_draws if sky_scene else [])
     if object_scene is not None and object_scene.background_draws:
         draws = draws + object_scene.background_draws + [CLEAR_DEPTH_DRAW]
@@ -103,6 +118,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         draws = draws + object_scene.opaque_draws
     if sky_scene is not None:
         draws = draws + sky_scene.opaque_draws
+    draws = draws + darken
     if water:
         water_scene = WaterScene(renderer, effects)
         water_scene.set_model(model)
@@ -121,7 +137,11 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         clear = sky_scene.clear_colour or clear
     if object_scene is not None:
         draws = draws + object_scene.transparent_draws
-    return renderer.capture(width, height, draws, clear=clear)
+    rgba = renderer.capture(width, height, draws, clear=clear)
+    # The frame's alpha is a by-product (the darken pass clears it); the
+    # window presents opaque pixels.
+    rgba[..., 3] = 255
+    return rgba
 
 
 def main(argv=None):
@@ -140,6 +160,9 @@ def main(argv=None):
     parser.add_argument("--no-water", action="store_true", help="Leave out water, lava and ice")
     parser.add_argument("--no-sky", action="store_true", help="Leave out the sky domes and the map's clear colour")
     parser.add_argument("--no-objects", action="store_true", help="Leave out the map objects")
+    parser.add_argument("--no-shadows", action="store_true", help="Leave out the objects' shadows")
+    parser.add_argument("--soft-shadows", action="store_true",
+                        help="Blur the shadows (the editor's View Soft Shadows, off by default)")
     parser.add_argument("--time", type=float, default=0.,
                         help="Scene clock in seconds (a trace's m_time) for wind, water and animated effects")
     args = parser.parse_args(argv)
@@ -188,7 +211,8 @@ def main(argv=None):
         with Renderer(int(widget.winId()), args.width, args.height) as renderer:
             rgba = capture_scene(renderer, effects, model, document, textures, camera,
                                  args.width, args.height, prims=not args.no_prims, water=not args.no_water,
-                                 seconds=args.time, sky=not args.no_sky, objects=objects)
+                                 seconds=args.time, sky=not args.no_sky, objects=objects,
+                                 shadows=not args.no_shadows, soft_shadows=args.soft_shadows)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")
