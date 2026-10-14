@@ -32,7 +32,7 @@ class FakeRenderer:
         return self._id()
 
     def load_texture(self, data):
-        assert data == b"raw texture" or (len(data) == 22 and data[2] == 2)
+        assert data in (b"raw texture", b"atlas", b"track") or (len(data) == 22 and data[2] == 2)
         resource = self._id()
         self.texture_data[resource] = data
         return resource
@@ -86,6 +86,24 @@ class FakeRenderer:
 
     set_float_array = set_vector
     set_texture = set_vector
+
+    def set_state_preset(self, preset, quads):
+        self.state_presets = getattr(self, "state_presets", {})
+        self.state_presets[preset] = [tuple(map(int, q)) for q in quads]
+
+    def set_prim_mesh(self, vertices, fvf, indices=None):
+        resource = self._id()
+        self.prim_meshes = getattr(self, "prim_meshes", {})
+        self.prim_meshes[resource] = (vertices.copy(), fvf, None if indices is None else indices.copy())
+        return resource
+
+    def set_fixed_function(self, world, view, projection, lights, materials):
+        materials = [materials] if isinstance(materials, bytes) else list(materials)
+        self.fixed_function = (world, view, projection, list(lights), materials)
+
+    def set_texture_transform(self, transform, matrix):
+        self.texture_transforms = getattr(self, "texture_transforms", {})
+        self.texture_transforms[transform] = np.array(matrix)
 
     def release_effect(self, resource):
         self.released.append(("effect", resource))

@@ -1,4 +1,4 @@
-"""Capture game-shader land terrain on a hidden native Windows widget."""
+"""Capture game-shader land terrain, decals and tracks on a hidden native Windows widget."""
 
 import argparse
 from dataclasses import replace
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 from ..d3d.camera import EditorCamera, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.renderer import DLL_PATH, Renderer
+from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TerrainScene, load_texture_bytes, terrain_texture_names
 from ..document import MapDocument
 from ..gamedata import GameData, find_game_roots
@@ -34,6 +35,31 @@ def positive_int(value):
     return result
 
 
+def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True):
+    """Terrain then prims (pass41 order); returns top-down RGBA."""
+    scene = TerrainScene(renderer, effects)
+    scene.set_model(model)
+    scene.set_document(document)
+    scene.set_texture_bytes({k: v for k, v in textures.items() if not is_prim_texture_key(k)})
+    scene.sync(camera, width, height)
+    for failure in scene.failures:
+        print(f"Terrain: {failure}", file=sys.stderr)
+    draws = scene.draws
+    if prims:
+        prim_scene = PrimScene(renderer, effects)
+        prim_scene.set_model(model)
+        prim_scene.set_document(document)
+        prim_scene.set_lighting(scene.lighting)
+        prim_scene.set_decals(model.decals)
+        prim_scene.set_tracks(model.tracks)
+        prim_scene.set_texture_bytes(textures)
+        prim_scene.sync(camera, width, height)
+        for failure in prim_scene.failures:
+            print(f"Prims: {failure}", file=sys.stderr)
+        draws = draws + prim_scene.draws
+    return renderer.capture(width, height, draws)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("map", type=Path)
@@ -46,6 +72,7 @@ def main(argv=None):
     parser.add_argument("--fov", type=float, default=55.0)
     parser.add_argument("--editor-stretch", action="store_true",
                         help="Reproduce the editor's 4:3 frame stretched to the image, for diffs against its captures")
+    parser.add_argument("--no-prims", action="store_true", help="Draw the terrain without decals and tracks")
     args = parser.parse_args(argv)
     if not DLL_PATH.is_file():
         print(f"Render capture: missing {DLL_PATH}. Build native\\tedrender\\build.cmd "
@@ -68,7 +95,10 @@ def main(argv=None):
         if camera is None:
             raise ValueError("The map has no usable saved camera; pass --camera pitch,yaw,tx,ty,tz,distance")
         camera = replace(camera, fov_deg=args.fov, editor_aspect=args.editor_stretch)
-        textures, failures = load_texture_bytes(data, terrain_texture_names(model, document))
+        names = terrain_texture_names(model, document)
+        if not args.no_prims:
+            names.update(prim_texture_names(model))
+        textures, failures = load_texture_bytes(data, names)
         for failure in failures:
             print(f"Texture lookup: {failure}", file=sys.stderr)
         effects = EffectLibrary(data)
@@ -77,14 +107,8 @@ def main(argv=None):
         widget.resize(args.width, args.height)
         # winId creates the device HWND; it never needs to be shown or presented.
         with Renderer(int(widget.winId()), args.width, args.height) as renderer:
-            scene = TerrainScene(renderer, effects)
-            scene.set_model(model)
-            scene.set_document(document)
-            scene.set_texture_bytes(textures)
-            scene.sync(camera, args.width, args.height)
-            for failure in scene.failures:
-                print(f"Terrain: {failure}", file=sys.stderr)
-            rgba = renderer.capture(args.width, args.height, scene.draws)
+            rgba = capture_scene(renderer, effects, model, document, textures, camera,
+                                 args.width, args.height, prims=not args.no_prims)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")

@@ -82,6 +82,7 @@ def test_native_view_exposes_all_mainwindow_terrain_methods(app):
     # All unimplemented Phase 0 inputs accept the application's signatures.
     view.set_features(None, multiply=None, additive=None)
     view.set_tracks((), {}, True, 0.5)
+    view.set_decals((), True, 0.5)
     view.set_overlay(None, 0.5)
     view.set_show_objects(False)
     view.set_show_light(False)
@@ -131,4 +132,58 @@ def test_shader_reload_reports_error_and_keeps_draw_list(app):
     scene.effects.data = b"fixed effect"
     view._reload_effect(TERRAIN_EFFECT)
     assert view.draw_list != original and "Reloaded" in messages[-1]
+    view.close()
+
+
+def test_native_view_feeds_decals_tracks_and_prim_textures(app):
+    from dataclasses import replace
+    from tededit.d3d.prim_scene import ATLAS_KEY
+    from tededit.d3d.prims import DECAL_ATLAS
+    from tededit.features import DecalInfo
+    from test_d3d_scene import prepared_scene
+    scene, camera = prepared_scene()
+    view = D3DTerrainView()
+    decals = (DecalInfo((60., 60., 0.), 0., (25., 25.), 0, 1., (0, 0)),)
+    model = replace(synthetic_model(), decals=decals)
+    assert view.raw_texture_names(model, None)[ATLAS_KEY] == DECAL_ATLAS
+    view.set_decals(decals, True, 0.5)
+    view.set_tracks((), {}, False, 1.0)
+    prims = []
+    class Prims:
+        effect_names = ()
+        failures = []
+        draws = [("prim",)]
+        def __getattr__(self, name):
+            return lambda *args: prims.append((name, args))
+    view._scene, view._prims = scene, Prims()
+    view.set_texture_bytes({1: b"raw texture", ATLAS_KEY: b"atlas"})
+    assert scene._texture_bytes == {1: b"raw texture"}
+    assert ("set_texture_bytes", ({1: b"raw texture", ATLAS_KEY: b"atlas"},)) in prims
+    view.set_decals(decals, False, 1.0)
+    assert ("set_decals", (decals, False, 1.0)) in prims
+    assert view._scene_draws()[-1] == ("prim",) and view._scene_draws()[:-1] == scene.draws
+    view._scene = view._prims = None
+    view.close()
+
+
+def test_prim_failure_keeps_terrain_drawing(app):
+    from test_d3d_scene import prepared_scene
+    scene, camera = prepared_scene()
+    view = D3DTerrainView()
+    class Prims:
+        effect_names = ()
+        failures = []
+        draws = []
+        def set_lighting(self, lighting):
+            assert lighting is scene.lighting
+        def sync(self, *args):
+            raise ValueError("Decal mode 0 exceeds 65536 vertices")
+    view._scene, view._prims = scene, Prims()
+    view._textures_delivered = True
+    messages = []
+    view.message.connect(messages.append)
+    view._sync_scene(None)
+    assert view.draw_list == scene.draws and view.draw_list
+    assert "Decals and tracks not drawn" in messages[-1]
+    view._scene = view._prims = None
     view.close()

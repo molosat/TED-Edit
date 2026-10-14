@@ -57,9 +57,13 @@ template<class T> struct Com {
 };
 struct Vertex { float position[3], normal[3]; unsigned int colour; };
 static_assert(sizeof(Vertex) == 28, "Vertex declaration stride");
+static_assert(sizeof(D3DLIGHT9) == 104 && sizeof(D3DMATERIAL9) == 68, "Fixed-function ABI");
+// Raw vertex and index bytes. fvf 0 selects the terrain declaration (Vertex);
+// prims use an FVF with their own stride and 16- or 32-bit (or no) indices.
 struct Mesh {
-    std::vector<Vertex> vertices;
-    std::vector<unsigned int> indices;
+    std::vector<unsigned char> vertices, indices;
+    UINT stride = 0, vertex_count = 0, index_count = 0, index_size = 4;
+    DWORD fvf = 0;
     Com<IDirect3DVertexBuffer9> vb;
     Com<IDirect3DIndexBuffer9> ib;
 };
@@ -70,13 +74,33 @@ struct Texture {
     bool managed = false;
     Com<IDirect3DTexture9> texture;
 };
-// Six int32 fields, exactly matching Python Draw (24 bytes).
-struct Draw { int effect, mesh, start_index, primitive_count, block, preset; };
-static_assert(sizeof(Draw) == 24, "Draw ABI stride");
+// Ten int32 fields, exactly matching Python Draw (40 bytes).
+// topology 0 draws indexed triangles; 1 draws a non-indexed line list, where
+// start_index is the first vertex and primitive_count counts lines.
+// post_preset applies after BeginPass (the engine's prim overrides), texture
+// binds device stage 0 and texture_transform sets D3DTS_TEXTURE0; -1 skips each.
+struct Draw {
+    int effect, mesh, start_index, primitive_count, block, preset;
+    int post_preset, texture, topology, texture_transform;
+};
+static_assert(sizeof(Draw) == 40, "Draw ABI stride");
+enum { TOPOLOGY_TRIANGLES = 0, TOPOLOGY_LINES = 1 };
+// STATE_MATERIAL selects one of the fixed-function materials by index.
+enum { STATE_RENDER = 0, STATE_STAGE = 1, STATE_SAMPLER = 2, STATE_MATERIAL = 3 };
+struct StateEntry { DWORD kind, stage, state, value; };
 struct BlockValue { D3DXHANDLE parameter; std::vector<unsigned char> data; int texture = -1; };
 struct ParamBlock { int effect = -1; D3DXHANDLE handle = nullptr; std::vector<BlockValue> values; };
 std::vector<ParamBlock> param_blocks;
-std::vector<std::vector<std::pair<D3DRENDERSTATETYPE, DWORD>>> presets;
+std::vector<std::vector<StateEntry>> presets;
+std::vector<D3DMATRIX> texture_transforms;
+// Per-frame fixed-function inputs for prims: set on every draw after the
+// baseline state block is reapplied.
+struct FixedFunction {
+    bool set = false;
+    D3DMATRIX world = {}, view = {}, projection = {};
+    std::vector<D3DLIGHT9> lights;
+    std::vector<D3DMATERIAL9> materials;
+} fixed_function;
 int recording_effect = -1;
 std::vector<BlockValue> recording_values;
 void record_value(int id, ID3DXEffect* effect, D3DXHANDLE parameter, const void* data, size_t size, int texture = -1) {
@@ -113,7 +137,7 @@ int width = 1, height = 1;
 bool reset_pending = false, effects_lost = false;
 
 bool occupied(const Effect& e) { return e.effect.p != nullptr; }
-bool occupied(const Mesh& m) { return !m.vertices.empty(); }
+bool occupied(const Mesh& m) { return m.vertex_count > 0; }
 bool occupied(const Texture& t) { return !t.bytes.empty() || !t.alpha.empty(); }
 template<class T> bool valid_id(int id, const std::vector<T>& values) {
     return id >= 0 && static_cast<size_t>(id) < values.size() && occupied(values[id]);
@@ -159,24 +183,50 @@ HRESULT make_declaration() {
 }
 HRESULT upload(Mesh& mesh) {
     mesh.vb.reset(); mesh.ib.reset();
-    const UINT vb_size = static_cast<UINT>(mesh.vertices.size() * sizeof(Vertex));
-    const UINT ib_size = static_cast<UINT>(mesh.indices.size() * sizeof(unsigned int));
-    HRESULT hr = device->CreateVertexBuffer(vb_size, D3DUSAGE_WRITEONLY, 0,
+    const UINT vb_size = static_cast<UINT>(mesh.vertices.size());
+    HRESULT hr = device->CreateVertexBuffer(vb_size, D3DUSAGE_WRITEONLY, mesh.fvf,
                                             D3DPOOL_DEFAULT, &mesh.vb.p, nullptr);
-    if (FAILED(hr)) return hr;
-    hr = device->CreateIndexBuffer(ib_size, D3DUSAGE_WRITEONLY, D3DFMT_INDEX32,
-                                   D3DPOOL_DEFAULT, &mesh.ib.p, nullptr);
     if (FAILED(hr)) return hr;
     void* data = nullptr;
     hr = mesh.vb->Lock(0, 0, &data, 0);
     if (FAILED(hr)) return hr;
     std::memcpy(data, mesh.vertices.data(), vb_size);
     hr = mesh.vb->Unlock();
+    if (FAILED(hr) || !mesh.index_count) return hr;
+    const UINT ib_size = static_cast<UINT>(mesh.indices.size());
+    hr = device->CreateIndexBuffer(ib_size, D3DUSAGE_WRITEONLY,
+        mesh.index_size == 2 ? D3DFMT_INDEX16 : D3DFMT_INDEX32, D3DPOOL_DEFAULT, &mesh.ib.p, nullptr);
     if (FAILED(hr)) return hr;
     hr = mesh.ib->Lock(0, 0, &data, 0);
     if (FAILED(hr)) return hr;
     std::memcpy(data, mesh.indices.data(), ib_size);
     return mesh.ib->Unlock();
+}
+HRESULT apply_states(const std::vector<StateEntry>& states) {
+    HRESULT hr = S_OK;
+    for (const auto& e : states) {
+        if (e.kind == STATE_RENDER) hr = device->SetRenderState(static_cast<D3DRENDERSTATETYPE>(e.state), e.value);
+        else if (e.kind == STATE_STAGE)
+            hr = device->SetTextureStageState(e.stage, static_cast<D3DTEXTURESTAGESTATETYPE>(e.state), e.value);
+        else if (e.kind == STATE_MATERIAL)
+            hr = e.value < fixed_function.materials.size()
+                ? device->SetMaterial(&fixed_function.materials[e.value]) : D3DERR_INVALIDCALL;
+        else hr = device->SetSamplerState(e.stage, static_cast<D3DSAMPLERSTATETYPE>(e.state), e.value);
+        if (FAILED(hr)) break;
+    }
+    return hr;
+}
+HRESULT apply_fixed_function() {
+    if (!fixed_function.set) return S_OK;
+    HRESULT hr = device->SetTransform(D3DTS_WORLD, &fixed_function.world);
+    if (SUCCEEDED(hr)) hr = device->SetTransform(D3DTS_VIEW, &fixed_function.view);
+    if (SUCCEEDED(hr)) hr = device->SetTransform(D3DTS_PROJECTION, &fixed_function.projection);
+    for (DWORD i = 0; i < fixed_function.lights.size() && SUCCEEDED(hr); ++i) {
+        hr = device->SetLight(i, &fixed_function.lights[i]);
+        if (SUCCEEDED(hr)) hr = device->LightEnable(i, TRUE);
+    }
+    if (SUCCEEDED(hr)) hr = device->SetMaterial(&fixed_function.materials[0]);
+    return hr;
 }
 HRESULT upload(Texture& texture) {
     texture.texture.reset();
@@ -239,6 +289,7 @@ void destroy() {
     for (auto& b : param_blocks)
         if (b.handle) effects[b.effect].effect->DeleteParameterBlock(b.handle);
     param_blocks.clear(); presets.clear(); recording_values.clear(); recording_effect = -1;
+    texture_transforms.clear(); fixed_function = FixedFunction{};
     effects.clear(); meshes.clear(); textures.clear(); declaration.reset();
     pool.reset(); device.reset(); d3d.reset(); window = nullptr;
     reset_pending = effects_lost = false;
@@ -473,11 +524,55 @@ TR_API tr_delete_param_block(int id) try {
 TR_API tr_set_render_state_preset(int id, const unsigned int* pairs, int count) try {
     if (id < 0 || count < 0 || count > INT_MAX / 2 || (count && !pairs))
         return fail("Invalid render state preset", INVALID_ARGUMENT);
-    std::vector<std::pair<D3DRENDERSTATETYPE, DWORD>> states;
+    std::vector<StateEntry> states;
     for (int i = 0; i < count; ++i)
-        states.emplace_back(static_cast<D3DRENDERSTATETYPE>(pairs[2*i]), pairs[2*i+1]);
+        states.push_back({STATE_RENDER, 0, pairs[2*i], pairs[2*i+1]});
     if (static_cast<size_t>(id) >= presets.size()) presets.resize(static_cast<size_t>(id) + 1);
     presets[id] = std::move(states); return 0;
+} TR_CATCH
+
+// quads: count (kind, stage, state, value) records; kind 0 render state,
+// 1 texture stage state, 2 sampler state, 3 fixed-function material (value
+// indexes the materials of tr_set_fixed_function).
+TR_API tr_set_state_preset(int id, const unsigned int* quads, int count) try {
+    if (id < 0 || count < 0 || count > INT_MAX / 4 || (count && !quads))
+        return fail("Invalid state preset", INVALID_ARGUMENT);
+    std::vector<StateEntry> states;
+    for (int i = 0; i < count; ++i) {
+        const StateEntry e{quads[4*i], quads[4*i+1], quads[4*i+2], quads[4*i+3]};
+        if (e.kind > STATE_MATERIAL || e.stage > 15) return fail("Invalid state preset entry", INVALID_ARGUMENT);
+        states.push_back(e);
+    }
+    if (static_cast<size_t>(id) >= presets.size()) presets.resize(static_cast<size_t>(id) + 1);
+    presets[id] = std::move(states); return 0;
+} TR_CATCH
+
+// world/view/projection: 16 floats each, row-major D3DMATRIX order. lights:
+// light_count raw D3DLIGHT9 records (104 bytes); materials: material_count
+// raw D3DMATERIAL9 records (68 bytes). Every draw starts with material 0.
+TR_API tr_set_fixed_function(const float* world, const float* view, const float* projection,
+                             const void* lights, int light_count, const void* materials, int material_count) try {
+    if (!world || !view || !projection || !materials || light_count < 0 || light_count > 8
+        || material_count < 1 || material_count > 16 || (light_count && !lights))
+        return fail("Invalid fixed-function inputs", INVALID_ARGUMENT);
+    FixedFunction f;
+    std::memcpy(&f.world, world, sizeof(D3DMATRIX));
+    std::memcpy(&f.view, view, sizeof(D3DMATRIX));
+    std::memcpy(&f.projection, projection, sizeof(D3DMATRIX));
+    f.lights.resize(static_cast<size_t>(light_count));
+    if (light_count) std::memcpy(f.lights.data(), lights, sizeof(D3DLIGHT9) * static_cast<size_t>(light_count));
+    f.materials.resize(static_cast<size_t>(material_count));
+    std::memcpy(f.materials.data(), materials, sizeof(D3DMATERIAL9) * static_cast<size_t>(material_count));
+    f.set = true;
+    fixed_function = std::move(f);
+    return 0;
+} TR_CATCH
+
+TR_API tr_set_texture_transform(int id, const float* values) try {
+    if (id < 0 || id > 65535 || !values) return fail("Invalid texture transform", INVALID_ARGUMENT);
+    if (static_cast<size_t>(id) >= texture_transforms.size()) texture_transforms.resize(static_cast<size_t>(id) + 1);
+    std::memcpy(&texture_transforms[id], values, sizeof(D3DMATRIX));
+    return 0;
 } TR_CATCH
 
 TR_API tr_set_mesh(const float* positions, const float* normals, const unsigned int* colours,
@@ -487,17 +582,52 @@ TR_API tr_set_mesh(const float* positions, const float* normals, const unsigned 
         || index_count % 3 || static_cast<size_t>(vertex_count) > UINT_MAX / sizeof(Vertex)
         || static_cast<size_t>(index_count) > UINT_MAX / sizeof(unsigned int))
         return fail("Invalid triangle mesh arrays/counts", INVALID_ARGUMENT);
-    Mesh m;
-    m.vertices.resize(vertex_count);
-    m.indices.assign(indices, indices + index_count);
-    for (unsigned int index : m.indices)
-        if (index >= static_cast<unsigned int>(vertex_count)) return fail("Mesh index out of bounds", INVALID_ARGUMENT);
+    for (int i = 0; i < index_count; ++i)
+        if (indices[i] >= static_cast<unsigned int>(vertex_count)) return fail("Mesh index out of bounds", INVALID_ARGUMENT);
+    std::vector<Vertex> vertices(static_cast<size_t>(vertex_count));
     for (int i = 0; i < vertex_count; ++i) {
-        std::memcpy(m.vertices[i].position, positions + static_cast<size_t>(i) * 3, 3 * sizeof(float));
-        std::memcpy(m.vertices[i].normal, normals + static_cast<size_t>(i) * 3, 3 * sizeof(float));
-        m.vertices[i].colour = colours[i];
+        std::memcpy(vertices[i].position, positions + static_cast<size_t>(i) * 3, 3 * sizeof(float));
+        std::memcpy(vertices[i].normal, normals + static_cast<size_t>(i) * 3, 3 * sizeof(float));
+        vertices[i].colour = colours[i];
     }
+    Mesh m;
+    const auto* vb = reinterpret_cast<const unsigned char*>(vertices.data());
+    m.vertices.assign(vb, vb + vertices.size() * sizeof(Vertex));
+    const auto* ib = reinterpret_cast<const unsigned char*>(indices);
+    m.indices.assign(ib, ib + static_cast<size_t>(index_count) * sizeof(unsigned int));
+    m.stride = sizeof(Vertex); m.vertex_count = static_cast<UINT>(vertex_count);
+    m.index_count = static_cast<UINT>(index_count); m.index_size = 4;
     if (result(upload(m), "Upload mesh")) return ERROR_NATIVE;
+    return store_resource(std::move(m), meshes);
+} TR_CATCH
+
+// Raw FVF vertex bytes (stride bytes each) with 16- or 32-bit indices, or no
+// indices (index_count 0) for line lists.
+TR_API tr_set_prim_mesh(const void* vertices, int vertex_count, int stride, unsigned int fvf,
+                        const void* indices, int index_count, int index_size) try {
+    if (ready()) return NOT_READY;
+    if (!vertices || vertex_count <= 0 || stride < 12 || stride > 256 || !fvf || index_count < 0
+        || (index_count && (!indices || (index_size != 2 && index_size != 4)))
+        || static_cast<size_t>(vertex_count) > UINT_MAX / static_cast<size_t>(stride)
+        || static_cast<size_t>(index_count) > UINT_MAX / 4
+        || (index_count && index_size == 2 && vertex_count > 65536))
+        return fail("Invalid prim mesh arrays/counts", INVALID_ARGUMENT);
+    for (int i = 0; i < index_count; ++i) {
+        const unsigned int index = index_size == 2 ? static_cast<const unsigned short*>(indices)[i]
+                                                   : static_cast<const unsigned int*>(indices)[i];
+        if (index >= static_cast<unsigned int>(vertex_count)) return fail("Prim index out of bounds", INVALID_ARGUMENT);
+    }
+    Mesh m;
+    const auto* vb = static_cast<const unsigned char*>(vertices);
+    m.vertices.assign(vb, vb + static_cast<size_t>(vertex_count) * static_cast<size_t>(stride));
+    if (index_count) {
+        const auto* ib = static_cast<const unsigned char*>(indices);
+        m.indices.assign(ib, ib + static_cast<size_t>(index_count) * static_cast<size_t>(index_size));
+    }
+    m.stride = static_cast<UINT>(stride); m.fvf = fvf;
+    m.vertex_count = static_cast<UINT>(vertex_count); m.index_count = static_cast<UINT>(index_count);
+    m.index_size = index_count ? static_cast<UINT>(index_size) : 4;
+    if (result(upload(m), "Upload prim mesh")) return ERROR_NATIVE;
     return store_resource(std::move(m), meshes);
 } TR_CATCH
 
@@ -604,23 +734,35 @@ TR_API tr_release_texture(int id) try {
 
 namespace {
 int validate_draws(const Draw* draws, int draw_count) {
-    if (draw_count < 0 || (!draws && draw_count) || draw_count > INT_MAX / 6)
+    if (draw_count < 0 || (!draws && draw_count) || draw_count > INT_MAX / 10)
         return fail("Invalid draw list", INVALID_ARGUMENT);
     for (int i = 0; i < draw_count; ++i) {
         const auto& d = draws[i];
         if (!valid_id(d.effect, effects) || !valid_id(d.mesh, meshes))
             return fail("Invalid effect/mesh in draw list", INVALID_ARGUMENT);
-        const size_t count = meshes[d.mesh].indices.size();
-        if (d.start_index < 0 || d.primitive_count < -1 || d.block < -1 || d.preset < -1
+        const auto& m = meshes[d.mesh];
+        if (d.topology != TOPOLOGY_TRIANGLES && d.topology != TOPOLOGY_LINES)
+            return fail("Invalid draw topology", INVALID_ARGUMENT);
+        // Triangles count indices (three per primitive); lines count vertices (two).
+        const bool lines = d.topology == TOPOLOGY_LINES;
+        const size_t count = lines ? m.vertex_count : m.index_count;
+        const size_t per = lines ? 2 : 3;
+        if ((!lines && !m.index_count) || d.start_index < 0 || d.primitive_count < -1 || d.block < -1
+            || d.preset < -1 || d.post_preset < -1 || d.texture < -1 || d.texture_transform < -1
             || static_cast<size_t>(d.start_index) > count
-            || (d.primitive_count >= 0 && static_cast<size_t>(d.primitive_count) > (count - d.start_index) / 3)
+            || (d.primitive_count >= 0 && static_cast<size_t>(d.primitive_count) > (count - d.start_index) / per)
             || (d.primitive_count == -1 && d.start_index != 0))
             return fail("Invalid draw index range", INVALID_ARGUMENT);
         if (d.block >= 0 && (static_cast<size_t>(d.block) >= param_blocks.size()
             || param_blocks[d.block].effect != d.effect))
             return fail("Invalid parameter block", INVALID_ARGUMENT);
-        if (d.preset >= 0 && static_cast<size_t>(d.preset) >= presets.size())
+        if ((d.preset >= 0 && static_cast<size_t>(d.preset) >= presets.size())
+            || (d.post_preset >= 0 && static_cast<size_t>(d.post_preset) >= presets.size()))
             return fail("Invalid render state preset", INVALID_ARGUMENT);
+        if (d.texture >= 0 && !valid_id(d.texture, textures))
+            return fail("Invalid draw texture", INVALID_ARGUMENT);
+        if (d.texture_transform >= 0 && static_cast<size_t>(d.texture_transform) >= texture_transforms.size())
+            return fail("Invalid texture transform", INVALID_ARGUMENT);
     }
     return 0;
 }
@@ -641,12 +783,16 @@ int draw_frame(float r, float g, float b, const Draw* draws, int draw_count) {
         // External presets are not necessarily states saved by ID3DXEffect.
         // Restore the baseline between draws as well as after the frame.
         hr = previous->Apply();
+        if (SUCCEEDED(hr)) hr = apply_fixed_function();
         if (FAILED(hr)) break;
         if (d.block >= 0) hr = e.effect->ApplyParameterBlock(param_blocks[d.block].handle);
+        if (SUCCEEDED(hr) && d.texture >= 0) hr = device->SetTexture(0, textures[d.texture].texture.p);
+        if (SUCCEEDED(hr) && d.texture_transform >= 0)
+            hr = device->SetTransform(D3DTS_TEXTURE0, &texture_transforms[d.texture_transform]);
         if (FAILED(hr)) break;
-        hr = device->SetVertexDeclaration(declaration.p);
-        if (SUCCEEDED(hr)) hr = device->SetStreamSource(0, m.vb.p, 0, sizeof(Vertex));
-        if (SUCCEEDED(hr)) hr = device->SetIndices(m.ib.p);
+        hr = m.fvf ? device->SetFVF(m.fvf) : device->SetVertexDeclaration(declaration.p);
+        if (SUCCEEDED(hr)) hr = device->SetStreamSource(0, m.vb.p, 0, m.stride);
+        if (SUCCEEDED(hr) && m.index_count) hr = device->SetIndices(m.ib.p);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         if (SUCCEEDED(hr)) hr = device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
@@ -656,15 +802,19 @@ int draw_frame(float r, float g, float b, const Draw* draws, int draw_count) {
         if (SUCCEEDED(hr)) hr = e.effect->Begin(&passes, 0);
         if (FAILED(hr)) break;
         for (UINT pass = 0; pass < passes && SUCCEEDED(hr); ++pass) {
-            if (d.preset >= 0) for (const auto& state : presets[d.preset]) {
-                hr = device->SetRenderState(state.first, state.second);
-                if (FAILED(hr)) break;
-            }
+            // Presets apply before BeginPass, so the effect's states win;
+            // post presets follow BeginPass, as the engine's prim overrides do.
+            if (d.preset >= 0) hr = apply_states(presets[d.preset]);
             if (SUCCEEDED(hr)) hr = e.effect->BeginPass(pass);
             if (FAILED(hr)) break;
-            hr = device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0,
-                    static_cast<UINT>(m.vertices.size()), static_cast<UINT>(d.start_index),
-                    d.primitive_count < 0 ? static_cast<UINT>(m.indices.size() / 3) : static_cast<UINT>(d.primitive_count));
+            if (d.post_preset >= 0) hr = apply_states(presets[d.post_preset]);
+            if (SUCCEEDED(hr) && d.topology == TOPOLOGY_LINES)
+                hr = device->DrawPrimitive(D3DPT_LINELIST, static_cast<UINT>(d.start_index),
+                    d.primitive_count < 0 ? m.vertex_count / 2 : static_cast<UINT>(d.primitive_count));
+            else if (SUCCEEDED(hr))
+                hr = device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, m.vertex_count,
+                    static_cast<UINT>(d.start_index),
+                    d.primitive_count < 0 ? m.index_count / 3 : static_cast<UINT>(d.primitive_count));
             const HRESULT end = e.effect->EndPass();
             if (SUCCEEDED(hr)) hr = end;
         }
@@ -675,7 +825,7 @@ int draw_frame(float r, float g, float b, const Draw* draws, int draw_count) {
     if (SUCCEEDED(hr)) hr = restored;
     const HRESULT end = device->EndScene();
     if (SUCCEEDED(hr)) hr = end;
-    return frame_result(hr, "Effect pass / DrawIndexedPrimitive / EndScene");
+    return frame_result(hr, "Effect pass / Draw(Indexed)Primitive / EndScene");
 }
 
 int ensure_capture(int w, int h) {

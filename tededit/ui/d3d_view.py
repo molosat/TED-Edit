@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from ..d3d.camera import EditorCamera, map_camera
 from ..d3d.effects import EffectLibrary
+from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
 from ..d3d.renderer import Renderer, RendererError
 from ..terrain import build_mesh
@@ -209,13 +210,15 @@ class D3DTerrainView(D3DView):
         return tuple(map(int, np.unique(self._model.layers)))
 
     def raw_texture_names(self, model, document):
-        return terrain_texture_names(model, document)
+        return {**terrain_texture_names(model, document), **prim_texture_names(model)}
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._model = self._document = self._map_camera = None
-        self._effects = self._scene = None
+        self._effects = self._scene = self._prims = None
         self._raw_textures = {}
+        self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
+        self._clock = monotonic()
         self.initialize_renderer = self._initialize_scene
         self.before_render = self._sync_scene
 
@@ -239,6 +242,8 @@ class D3DTerrainView(D3DView):
     def set_document(self, document):
         if self._scene is not None:
             self._scene.set_document(document)
+        if self._prims is not None:
+            self._prims.set_document(document)
         if document is self._document:
             return
         self._document = document
@@ -263,6 +268,8 @@ class D3DTerrainView(D3DView):
         self._radius = max(float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0])) / 2, 20.0)
         if self._scene is not None:
             self._scene.set_model(model)
+        if self._prims is not None:
+            self._prims.set_model(model)
         if first and self._map_camera is None:
             self.reset_camera()
 
@@ -277,7 +284,13 @@ class D3DTerrainView(D3DView):
         # a delivered set, not for the empty set before the background load ends.
         self._textures_delivered = bool(textures)
         if self._scene is not None:
-            self._scene.set_texture_bytes(textures)
+            self._set_scene_textures()
+
+    def _set_scene_textures(self):
+        terrain = {k: v for k, v in self._raw_textures.items() if not is_prim_texture_key(k)}
+        self._scene.set_texture_bytes(terrain)
+        if self._prims is not None:
+            self._prims.set_texture_bytes(self._raw_textures)
 
     def set_textures(self, slot_images):
         # The native path consumes original DDS/TGA bytes.
@@ -286,12 +299,19 @@ class D3DTerrainView(D3DView):
 
     def set_features(self, rgba, origin_world_xy=None, world_per_pixel=None, opacity=1.0,
                      *, multiply=None, additive=None):
-        # P2 will render decals and tracks as prims.
+        # The baked decal raster belongs to the GL view; decals draw as prims here.
         pass
 
-    def set_tracks(self, tracks, textures, visible=True, opacity=1.0):
-        # P2 will render track ribbons with game effects.
-        pass
+    def set_decals(self, decals, visible=True, opacity=1.0):
+        self._decals = (tuple(decals or ()), visible, opacity)
+        if self._prims is not None:
+            self._prims.set_decals(*self._decals)
+
+    def set_tracks(self, tracks, textures=None, visible=True, opacity=1.0):
+        # Track textures arrive as raw bytes through set_texture_bytes.
+        self._tracks = (tuple(tracks or ()), visible, opacity)
+        if self._prims is not None:
+            self._prims.set_tracks(*self._tracks)
 
     def set_overlay(self, rgba, opacity=0.5):
         # P8 will render editor passability and brush overlays.
@@ -313,27 +333,53 @@ class D3DTerrainView(D3DView):
         if self._effects is None:
             return
         self._scene = TerrainScene(renderer, self._effects)
-        self._scene.set_document(self._document)
-        if self._model is not None:
-            self._scene.set_model(self._model)
-        self._scene.set_texture_bytes(self._raw_textures)
+        self._prims = PrimScene(renderer, self._effects)
+        for scene in (self._scene, self._prims):
+            scene.set_document(self._document)
+            if self._model is not None:
+                scene.set_model(self._model)
+        self._prims.set_decals(*self._decals)
+        self._prims.set_tracks(*self._tracks)
+        self._set_scene_textures()
 
     def _sync_scene(self, renderer):
         if self._scene is not None:
             self._scene.sync(self.camera, *self._pixel_size())
-            self.draw_list = self._scene.draws
-            failures = tuple(self._scene.failures) if getattr(self, "_textures_delivered", False) else ()
+            prim_failures = []
+            if self._prims is not None:
+                try:
+                    self._prims.set_lighting(self._scene.lighting)
+                    self._prims.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
+                    prim_failures = self._prims.failures
+                except RendererError as exc:
+                    if exc.status == -4:
+                        raise  # a pending reset: render() resets and retries
+                    prim_failures = [f"Decals and tracks not drawn: {exc}"]
+                except Exception as exc:
+                    # Terrain keeps rendering; the prims keep their last good draws.
+                    prim_failures = [f"Decals and tracks not drawn: {exc}"]
+            self.draw_list = self._scene_draws()
+            delivered = getattr(self, "_textures_delivered", False)
+            failures = tuple(self._scene.failures + prim_failures) if delivered else ()
             if failures != getattr(self, "_reported_failures", ()):
                 self._reported_failures = failures
                 if failures:
                     self.message.emit("; ".join(failures))
 
+    def _scene_draws(self):
+        # Terrain first, then the prims in the editor's order (pass41).
+        return self._scene.draws + (self._prims.draws if self._prims is not None else [])
+
     def _reload_effect(self, name):
-        if name != TERRAIN_EFFECT or self._scene is None:
+        prim_names = self._prims.effect_names if self._prims is not None else ()
+        if self._scene is None or (name != TERRAIN_EFFECT and name not in prim_names):
             return
         try:
-            self._scene.reload_effect(name)
-            self.draw_list = self._scene.draws
+            if name == TERRAIN_EFFECT:
+                self._scene.reload_effect(name)
+            else:
+                self._prims.reload_effect(name)
+            self.draw_list = self._scene_draws()
             self.message.emit(f"Reloaded game effect: {name}")
         except Exception as exc:
             # Failed edits keep the last usable effect and the existing scene.
@@ -341,5 +387,5 @@ class D3DTerrainView(D3DView):
 
     def cleanup(self):
         super().cleanup()
-        self._scene = None
+        self._scene = self._prims = None
         self.draw_list = []

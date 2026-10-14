@@ -3,6 +3,8 @@
 TED-Edit can load the game's compiled D3D9 effects into a native child HWND in
 its 3D tab. Phase 1 draws land terrain with `TerrainRenderBump`, technique
 `bump`, using the editor recipe in the design notes.
+Phase 2 draws decals and tracks after it through the game's Prim effects,
+using the design notes.
 OpenGL remains the default and provides an approximate fallback.
 Choose **Settings > 3D renderer > Direct3D 9 (game shaders, experimental)**
 to use it. If the DLL or its runtime cannot load, or Qt is not using the
@@ -74,7 +76,8 @@ py -3.12 -m tededit.tools.render_capture C:\maps\MAP.ted --out out.png --camera 
 optional. The default camera is the saved map camera. An explicit pose has
 pitch/yaw in degrees, then target x/y/z and distance in world units. Width and
 height default to 1280 and 720. The tool creates a hidden native QWidget for the
-device HWND, shares `TerrainScene` with the 3D tab, and writes PNG through QImage.
+device HWND, shares `TerrainScene` and `PrimScene` with the 3D tab, and writes PNG
+through QImage. `--no-prims` leaves out decals and tracks.
 It never shows the window or presents a frame. Missing DLLs and invalid scene
 inputs produce a clear stderr diagnostic and a nonzero exit code.
 
@@ -86,7 +89,7 @@ all of that chunk's layer passes. Chunks are row-major, passes ascend by slot,
 and cells use the editor's diagonal and triangle order. Each pass binds its own
 32 x 32 binary blend map, textures, texgen and materials through an effect
 parameter block. Vertex colours are white; the retail terrain shader ignores
-baked light bytes. No water, sky, decals, objects or shadows are drawn.
+baked light bytes. No water, sky, objects or shadows are drawn.
 
 Lighting uses the current environment marker through the kernel, including
 sun diffuse/specular, fill SH matrices, fog and cloud planes. Original colour,
@@ -106,6 +109,23 @@ The viewport follows its pane's aspect; `render_capture --editor-stretch`
 reproduces the editor's fixed 4:3 frame for comparisons. Matrices are float32
 D3DX row-vector matrices: `point @ world @ view @ projection`.
 
+## Decals and tracks (Phase 2)
+
+`PrimScene` (`tededit/d3d/prim_scene.py`) follows the terrain in the editor's
+order: every track (marker lines, ribbon, spline; tracks in reverse map order,
+as the editor draws a loaded map), then one decal batch per render mode,
+ascending. Geometry, colours and states come from `tededit/d3d/prims.py`, a
+float32 port of the editor's code with no Qt or DLL. Each mode loads its Prim
+effect from `DATA/ART/SHADERS/ENGINE/` and runs its first valid technique, as the
+editor does. Every frame sets WORLD identity, the camera's VIEW and PROJECTION,
+three directional lights and PrimDiffuseAlpha's material. Decal modes 0–2
+keep their techniques' `Lighting = false` (pass41 D5, a design decision not to
+copy the editor's left-over-material quirk). Decals bind
+`D_MASTER_DECAL` on stage 0; ribbons bind their track texture and a
+D3DTS_TEXTURE0 scroll. Modes 8, 9, 10 and 13 are skipped and reported. Effect
+hot reload covers the Prim effects. Map decals are drawn although the editor
+draws only decals placed in its session (pass41 D1, a flaw not copied).
+
 ## C ABI and ownership
 
 Every export is `extern "C" __declspec(dllexport) int __cdecl`. There is one
@@ -123,24 +143,37 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_create_alpha_texture(w, h, alpha)` | Copy uint8 alpha to white A4R4G4B4, falling back to A8R8G8B8; returns texture ID |
 | `tr_begin_param_block(effect)`, `tr_end_param_block(effect)`, `tr_delete_param_block(id)` | Record setters; end returns an owned block ID; delete before releasing its textures |
 | `tr_set_render_state_preset(id, pairs, count)` | Copy count uint32 D3DRS/value pairs |
+| `tr_set_state_preset(id, quads, count)` | Copy count uint32 (kind, stage, state, value) records: kind 0 render state, 1 texture stage state, 2 sampler state, 3 material index |
+| `tr_set_prim_mesh(vertices, vertex_count, stride, fvf, indices, index_count, index_size)` | Copies raw FVF vertices and 16- or 32-bit triangle indices, or no indices (index_count 0) for line lists; returns mesh ID |
+| `tr_set_fixed_function(world, view, projection, lights, light_count, materials, material_count)` | Per-frame row-vector matrices, up to 8 raw D3DLIGHT9 (104 bytes, enabled as lights 0..n-1) and 1–16 raw D3DMATERIAL9 (68 bytes); applied before every draw with material 0 |
+| `tr_set_texture_transform(id, m16)` | Stores a D3DTS_TEXTURE0 matrix for draws to select |
 | `tr_load_texture(bytes, size)` | D3DX DDS/TGA decoder; returns texture ID |
 | `tr_set_mesh(positions, normals, colors, vertex_count, indices, index_count)` | Copies xyz/xyz/D3DCOLOR arrays and uint32 triangle indices; returns mesh ID |
 | `tr_set_matrix(effect, key, m16)`, `tr_set_matrix_array(effect, key, matrices, count)` | Row-vector float32 matrices; count is matrices, not floats |
 | `tr_set_vector(effect, key, v4)`, `tr_set_float_array(effect, key, floats, count)` | Four-component vector or count scalar floats |
 | `tr_set_texture(effect, key, texture_id)` | Binds an owned texture |
-| `tr_render(r, g, b, draw_list, draw_count)` | draw_count records of six int32 fields (below); clears colour/depth/stencil and runs every technique pass |
+| `tr_render(r, g, b, draw_list, draw_count)` | draw_count records of ten int32 fields (below); clears colour/depth/stencil and runs every technique pass |
 | `tr_capture(width, height, draws, draw_count, r, g, b, out_rgba)` | Same draw records; writes width*height*4 top-down RGBA bytes to the caller buffer; no Present |
 | `tr_release_effect(id)`, `tr_release_mesh(id)`, `tr_release_texture(id)` | Release replaced resources; IDs are reusable and must be removed from draw lists before release |
 | `tr_last_error(buf, len)` | Copies the last diagnostic into a NUL-terminated caller buffer |
 
 Draw records have the C layout `struct Draw { int32_t effect, mesh, start_index,
-primitive_count, block, preset; };` (24 bytes, no pointers). Start index counts
-indices, primitive count counts triangles; -1 means the whole mesh (start 0).
-Block/preset -1 omit that feature. Python still accepts `(effect, mesh)` pairs
-for the standalone spike and expands them to full records. Presets apply before
-BeginPass, so effect states take precedence. Device state is restored between
-draws and after the frame, including failure paths. Rebuild the DLL with the
-wrapper: the Phase 0 draw ABI is incompatible and rejected by the export probe.
+primitive_count, block, preset, post_preset, texture, topology, texture_transform; };`
+(40 bytes, no pointers). Topology 0 draws indexed triangles: start index counts
+indices and primitive count counts triangles. Topology 1 draws a non-indexed line
+list: start index is the first vertex and primitive count counts lines. A
+primitive count of -1 means the whole mesh (start 0). Block, presets, texture and
+texture transform -1 omit that feature. Presets apply before BeginPass, so effect
+states take precedence; post presets apply after BeginPass, as the engine's prim
+overrides do. Texture binds device stage 0. Python still accepts `(effect, mesh)`
+pairs and six-field terrain records and expands them to full records. Device
+state, including transforms and material, is restored between draws and after the
+frame, including failure paths, from a D3DSBT_ALL state block taken at frame start.
+Such a block records only the lights that existed when it was created, so lights
+0..n-1 set by `tr_set_fixed_function` stay set and enabled after the first prim
+frame. Every prim draw sets them again, and the terrain's shaders ignore
+fixed-function lighting. Rebuild the DLL with the wrapper:
+earlier draw ABIs are incompatible and rejected by the export probe.
 
 Status functions return 0 for success, 1 for a transient skipped frame/reset,
 -1 for native failure, -2 for an unknown parameter key, -3 for invalid arguments,
@@ -171,13 +204,14 @@ The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us
 
 ```bat
 set QT_QPA_PLATFORM=offscreen
-py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py
+py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py
 ```
 
 The camera and missing-DLL checks work headlessly. The native smoke test skips
 without the DLL or under offscreen/minimal Qt platforms; with the DLL, it creates
 a hidden native child widget, captures at independent sizes, clears/presents,
-resizes, captures again after reset, and destroys the device.
+resizes, captures again after reset, draws an FVF triangle and a line list
+through a fixed-function effect, and destroys the device.
 It does not verify the retail effect's pixels.
 
 MSVC compilation, SDK header compatibility, hardware presentation, retail FXO

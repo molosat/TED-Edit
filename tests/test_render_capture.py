@@ -66,3 +66,30 @@ def test_capture_camera_argument():
     assert render_capture.camera_argument("map") == "map"
     with pytest.raises(argparse.ArgumentTypeError, match="pitch,yaw"):
         render_capture.camera_argument("34,70,50")
+
+
+def test_capture_scene_draws_prims_after_terrain():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from tededit.d3d.camera import EditorCamera
+    from tededit.d3d.prim_scene import ATLAS_KEY
+    from tededit.features import DecalInfo
+    from test_ui_smoke import synthetic_model
+    model = replace(synthetic_model(), decals=(DecalInfo((60., 60., 0.), 0., (25., 25.), 2, 1., (0, 0)),))
+    captured = []
+    class Capture(FakeRenderer):
+        def capture(self, width, height, draws):
+            captured.extend(draws)
+            return np.zeros((height, width, 4), dtype=np.uint8)
+    effects = SimpleNamespace(resolve=lambda name: SimpleNamespace(data=b"effect"))
+    textures = {1: b"raw texture", ATLAS_KEY: b"atlas"}
+    camera = EditorCamera((50, 60, 7), 34, 70, 460)
+    render_capture.capture_scene(Capture(), effects, model, None, textures, camera, 64, 48)
+    assert len(captured[0]) == 6 and len(captured[-1]) == 10
+    terrain_only = []
+    class TerrainOnly(Capture):
+        def capture(self, width, height, draws):
+            terrain_only.extend(draws)
+            return np.zeros((height, width, 4), dtype=np.uint8)
+    render_capture.capture_scene(TerrainOnly(), effects, model, None, textures, camera, 64, 48, prims=False)
+    assert all(len(d) == 6 for d in terrain_only) and len(terrain_only) == len(captured) - 1

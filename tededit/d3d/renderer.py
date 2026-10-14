@@ -16,9 +16,18 @@ _UINT = ct.POINTER(ct.c_uint32)
 _INT = ct.POINTER(ct.c_int)
 
 
+DRAW_FIELDS = ("effect", "mesh", "start_index", "primitive_count", "block", "preset",
+               "post_preset", "texture", "topology", "texture_transform")
+TOPOLOGY_TRIANGLES, TOPOLOGY_LINES = 0, 1
+STATE_RENDER, STATE_STAGE, STATE_SAMPLER, STATE_MATERIAL = 0, 1, 2, 3
+D3DLIGHT9_SIZE, D3DMATERIAL9_SIZE = 104, 68
+
+
 class Draw(ct.Structure):
-    _fields_ = [(name, ct.c_int32) for name in
-                ("effect", "mesh", "start_index", "primitive_count", "block", "preset")]
+    """Ten int32 fields. topology 1 draws a non-indexed line list whose
+    start_index is the first vertex; post_preset applies after BeginPass;
+    texture binds device stage 0; texture_transform sets D3DTS_TEXTURE0."""
+    _fields_ = [(name, ct.c_int32) for name in DRAW_FIELDS]
 
 
 _DRAW = ct.POINTER(Draw)
@@ -71,7 +80,9 @@ def load_dll():
         for export in ("tr_create", "tr_capture", "tr_release_effect",
                        "tr_release_mesh", "tr_release_texture", "tr_create_alpha_texture",
                        "tr_begin_param_block", "tr_end_param_block", "tr_delete_param_block",
-                       "tr_set_render_state_preset", "tr_set_technique"):
+                       "tr_set_render_state_preset", "tr_set_technique",
+                       "tr_set_state_preset", "tr_set_prim_mesh", "tr_set_fixed_function",
+                       "tr_set_texture_transform"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -115,6 +126,11 @@ class Renderer:
             "tr_set_render_state_preset": [ct.c_int, _UINT, ct.c_int],
             "tr_set_technique": [ct.c_int, ct.c_char_p],
             "tr_set_mesh": [_FLOAT, _FLOAT, _UINT, ct.c_int, _UINT, ct.c_int],
+            "tr_set_state_preset": [ct.c_int, _UINT, ct.c_int],
+            "tr_set_prim_mesh": [ct.c_void_p, ct.c_int, ct.c_int, ct.c_uint32,
+                                 ct.c_void_p, ct.c_int, ct.c_int],
+            "tr_set_fixed_function": [_FLOAT, _FLOAT, _FLOAT, ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int],
+            "tr_set_texture_transform": [ct.c_int, _FLOAT],
             "tr_set_matrix": [ct.c_int, ct.c_char_p, _FLOAT],
             "tr_set_matrix_array": [ct.c_int, ct.c_char_p, _FLOAT, ct.c_int],
             "tr_set_vector": [ct.c_int, ct.c_char_p, _FLOAT],
@@ -255,6 +271,66 @@ class Renderer:
             raise ValueError("Expected preset id and (state, value) pairs")
         self._check(self._dll.tr_set_render_state_preset(preset, pairs.ctypes.data_as(_UINT), len(pairs)))
 
+    def set_state_preset(self, preset, quads):
+        """quads: (kind, stage, state, value) rows; kind STATE_RENDER,
+        STATE_STAGE (texture stage state), STATE_SAMPLER or STATE_MATERIAL
+        (value indexes set_fixed_function's materials)."""
+        self._guard()
+        quads = _uints(quads) if len(quads) else np.empty((0, 4), dtype=np.uint32)
+        if quads.ndim != 2 or quads.shape[1] != 4 or not 0 <= preset <= _INT_MAX:
+            raise ValueError("Expected preset id and (kind, stage, state, value) rows")
+        if np.any(quads[:, 0] > STATE_MATERIAL) or np.any(quads[:, 1] > 15):
+            raise ValueError("Invalid state kind or stage")
+        self._check(self._dll.tr_set_state_preset(preset, quads.ctypes.data_as(_UINT), len(quads)))
+
+    def set_prim_mesh(self, vertices, fvf, indices=None):
+        """vertices: a structured array whose itemsize is the FVF stride.
+        indices: uint16 or uint32 triangle-list indices, or None for line lists."""
+        self._guard()
+        vertices = np.ascontiguousarray(vertices)
+        if vertices.ndim != 1 or not len(vertices) or vertices.dtype.names is None:
+            raise ValueError("Prim vertices must be a nonempty structured array")
+        stride = vertices.dtype.itemsize
+        if indices is None or not len(indices):
+            pointer, count, size = None, 0, 4
+        else:
+            indices = np.asarray(indices)
+            if indices.dtype not in (np.uint16, np.uint32) or indices.ndim != 1 or indices.size % 3:
+                raise ValueError("Prim indices must be a flat uint16/uint32 triangle list")
+            if indices.max() >= len(vertices):
+                raise ValueError("Prim index out of bounds")
+            indices = np.ascontiguousarray(indices)
+            pointer, count, size = indices.ctypes.data_as(ct.c_void_p), indices.size, indices.itemsize
+        return self._check(self._dll.tr_set_prim_mesh(vertices.ctypes.data_as(ct.c_void_p),
+            len(vertices), stride, int(fvf), pointer, count, size))
+
+    def set_fixed_function(self, world, view, projection, lights, materials):
+        """Per-frame D3D transforms (row-vector 4x4), raw D3DLIGHT9 byte
+        records (enabled as lights 0..n-1) and raw D3DMATERIAL9 records (one
+        bytes object or a list). Draws start with material 0; a STATE_MATERIAL
+        preset entry selects another."""
+        self._guard()
+        matrices = [_floats(m, (4, 4)) for m in (world, view, projection)]
+        lights = list(lights)
+        materials = [materials] if isinstance(materials, (bytes, bytearray)) else list(materials)
+        if len(lights) > 8 or any(len(light) != D3DLIGHT9_SIZE for light in lights):
+            raise ValueError("Expected up to eight 104-byte D3DLIGHT9 records")
+        if not 1 <= len(materials) <= 16 or any(len(m) != D3DMATERIAL9_SIZE for m in materials):
+            raise ValueError("Expected one to sixteen 68-byte D3DMATERIAL9 records")
+        light_bytes = ct.create_string_buffer(b"".join(map(bytes, lights)) or b"\0",
+                                              max(1, D3DLIGHT9_SIZE * len(lights)))
+        material_bytes = ct.create_string_buffer(b"".join(map(bytes, materials)),
+                                                 D3DMATERIAL9_SIZE * len(materials))
+        self._check(self._dll.tr_set_fixed_function(*(m.ctypes.data_as(_FLOAT) for m in matrices),
+            light_bytes, len(lights), material_bytes, len(materials)))
+
+    def set_texture_transform(self, transform, matrix):
+        self._guard()
+        array = _floats(matrix, (4, 4))
+        if not 0 <= transform <= 65535:
+            raise ValueError("Texture transform id must be 0..65535")
+        self._check(self._dll.tr_set_texture_transform(transform, array.ctypes.data_as(_FLOAT)))
+
     def _set_array(self, function, effect, key, array, count=None):
         self._guard()
         args = [effect, self._key(key), array.ctypes.data_as(_FLOAT)]
@@ -298,17 +374,21 @@ class Renderer:
 
     @staticmethod
     def _draws(draw_list):
-        draws = np.asarray(draw_list)
-        if draws.size == 0:
-            draws = np.empty((0, 6), dtype=np.int32)
-        if (draws.ndim != 2 or draws.shape[1] not in (2, 6)
-                or not np.issubdtype(draws.dtype, np.integer)
-                or np.any(draws > _INT_MAX) or draws.size > _INT_MAX):
-            raise ValueError("Expected (effect, mesh) or six-field draw records")
-        if draws.shape[1] == 2:
-            draws = np.column_stack((draws, np.tile((0, -1, -1, -1), (len(draws), 1))))
-        if np.any(draws[:, :3] < 0) or np.any(draws[:, 3:] < -1):
-            raise ValueError("Invalid negative draw field")
+        """Accept (effect, mesh), the six-field terrain records or full
+        ten-field Draw records; shorter rows get the no-op defaults."""
+        defaults = (0, -1, -1, -1, -1, -1, TOPOLOGY_TRIANGLES, -1)
+        rows = []
+        for row in draw_list if not isinstance(draw_list, np.ndarray) or draw_list.ndim == 2 else (draw_list,):
+            row = np.asarray(row)
+            if row.ndim != 1 or len(row) not in (2, 6, 10) or not np.issubdtype(row.dtype, np.integer):
+                raise ValueError("Expected (effect, mesh), six- or ten-field integer draw records")
+            rows.append(np.concatenate((row.astype(np.int64), defaults[len(row) - 2:])))
+        draws = np.array(rows, dtype=np.int64).reshape(-1, 10)
+        if np.any(draws > _INT_MAX) or draws.size > _INT_MAX:
+            raise ValueError("Draw field exceeds the C ABI")
+        if (np.any(draws[:, :3] < 0) or np.any(draws[:, 3:] < -1)
+                or np.any(~np.isin(draws[:, 8], (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES)))):
+            raise ValueError("Invalid negative draw field or topology")
         return (Draw * len(draws))(*(Draw(*map(int, row)) for row in draws))
 
     def render(self, r, g, b, draw_list):

@@ -1639,6 +1639,8 @@ class MainWindow(QMainWindow):
         self._apply_terrain_features()
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_tracks"):
             self.terrain_view.set_tracks((), {})
+        if self.terrain_view is not None and hasattr(self.terrain_view, "set_decals"):
+            self.terrain_view.set_decals(())
 
     def _apply_terrain_features(self):
         view = self.terrain_view
@@ -1658,6 +1660,9 @@ class MainWindow(QMainWindow):
         states = tuple(self.layers_dock.state(family) for family in ("decals", "tracks"))
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_tracks"):
             self.terrain_view.set_tracks(model.tracks, textures, *states[1])
+        if self.terrain_view is not None and hasattr(self.terrain_view, "set_decals"):
+            # The D3D view draws decals as game prims rather than the baked raster.
+            self.terrain_view.set_decals(model.decals, *states[0])
         shape = model.heights.shape if model.heights is not None else None
         signature = (self._game_generation, self._map_generation, shape,
                      model.decals, model.tracks, states, id(shared_cache),

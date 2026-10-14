@@ -41,6 +41,40 @@ def test_numpy_conversion_preserves_row_vector_matrix_and_sliced_arrays():
         module._floats([np.nan])
 
 
+# Smallest FF effect: unlit vertex colour, no texture.
+_FF_EFFECT = b"""technique t0 { pass p0 { Lighting = FALSE; ZEnable = FALSE;
+    ColorOp[0] = SELECTARG1; ColorArg1[0] = DIFFUSE; AlphaOp[0] = SELECTARG1; AlphaArg1[0] = DIFFUSE;
+    ColorOp[1] = DISABLE; VertexShader = NULL; PixelShader = NULL; } }"""
+
+
+def _native_prim_draws(renderer):
+    """A FVF triangle (16-bit indices) and a line list through an FF effect."""
+    from tededit.d3d import prims
+    effect = renderer.load_effect(_FF_EFFECT)
+    tri = np.zeros(3, dtype=prims.PRIM_VERTEX)
+    tri["position"] = ((-1, -1, .5), (-1, 3, .5), (3, -1, .5))
+    tri["colour"] = 0xFF00FF00
+    mesh = renderer.set_prim_mesh(tri, prims.FVF_PRIM, np.array((0, 1, 2), np.uint16))
+    line = np.zeros(2, dtype=prims.LINE_VERTEX)
+    line["position"] = ((-1, 0, .5), (1, 0, .5))
+    line["colour"] = 0xFFFF0000
+    lines = renderer.set_prim_mesh(line, prims.FVF_LINE)
+    renderer.set_fixed_function(np.eye(4), np.eye(4), np.eye(4), [],
+                                [prims.FRAME_MATERIAL, prims.d3d_material()])
+    renderer.set_state_preset(1, [(module.STATE_RENDER, 0, 22, 1), (module.STATE_MATERIAL, 0, 0, 1)])
+    renderer.set_state_preset(2, [(module.STATE_RENDER, 0, 137, 0)])
+    renderer.set_texture_transform(0, np.eye(4))
+    rgba = renderer.capture(32, 32, [(effect, mesh, 0, 1, -1, 1, 2, -1, 0, 0)], (0, 0, 0))
+    np.testing.assert_allclose(rgba[16, 16], (0, 255, 0, 255), atol=1)
+    rgba = renderer.capture(32, 32, [(effect, lines, 0, 1, -1, 1, 2, -1, 1, -1)], (0, 0, 0))
+    assert (rgba[..., 0] > 200).any() and not (rgba[..., 1] > 200).any()
+    with pytest.raises(module.RendererError):
+        renderer.capture(32, 32, [(effect, lines, 0, 2, -1, -1, -1, -1, 1, -1)], (0, 0, 0))
+    renderer.release_mesh(mesh)
+    renderer.release_mesh(lines)
+    renderer.release_effect(effect)
+
+
 def test_native_renderer_on_hidden_child_hwnd():
     if not module.DLL_PATH.is_file():
         pytest.skip("Build native/tedrender/build.cmd to enable the native smoke test")
@@ -70,6 +104,7 @@ def test_native_renderer_on_hidden_child_hwnd():
             assert isinstance(renderer.resize(400, 300), bool)
             assert renderer.capture(96, 72, [], (0.3, 0.2, 0.1)).shape == (72, 96, 4)
             assert isinstance(renderer.render(0.1, 0.2, 0.3, []), bool)
+            _native_prim_draws(renderer)
     finally:
         widget.close()
         parent.close()
@@ -168,17 +203,65 @@ def test_capture_wrapper_without_dll():
 
 def test_draw_abi_ranges_blocks_and_legacy_pairs():
     import ctypes
-    assert ctypes.sizeof(module.Draw) == 24
-    assert [getattr(module.Draw, name).offset for name, _ in module.Draw._fields_] == list(range(0, 24, 4))
+    assert ctypes.sizeof(module.Draw) == 40
+    assert [getattr(module.Draw, name).offset for name, _ in module.Draw._fields_] == list(range(0, 40, 4))
     legacy = module.Renderer._draws([(0, 4)])[0]
     assert (legacy.effect, legacy.mesh, legacy.start_index, legacy.primitive_count,
             legacy.block, legacy.preset) == (0, 4, 0, -1, -1, -1)
-    draws = module.Renderer._draws([(2, 3, 90, 20, 7, 0)])
+    assert (legacy.post_preset, legacy.texture, legacy.topology, legacy.texture_transform) == (-1, -1, 0, -1)
+    # Terrain (six-field) and prim (ten-field) records mix in one frame.
+    draws = module.Renderer._draws([(2, 3, 90, 20, 7, 0), (4, 5, 6, 7, -1, 1, 2, 3, 1, 0)])
     assert (draws[0].start_index, draws[0].primitive_count, draws[0].block) == (90, 20, 7)
+    assert (draws[0].post_preset, draws[0].texture, draws[0].topology) == (-1, -1, 0)
+    assert (draws[1].post_preset, draws[1].texture, draws[1].topology, draws[1].texture_transform) == (2, 3, 1, 0)
     assert len(module.Renderer._draws([])) == 0
-    for invalid in ([(0, 1, -1, 1, -1, -1)], [(0, 1, 0, 1, -2, 0)], [(0, 1, 0)], [(0., 1.)]):
+    for invalid in ([(0, 1, -1, 1, -1, -1)], [(0, 1, 0, 1, -2, 0)], [(0, 1, 0)], [(0., 1.)],
+                    [(0, 1, 0, 1, -1, -1, -1, -1, 2, -1)], [(0, 1, 0, 1, -1, -1, -2, -1, 0, -1)]):
         with pytest.raises(ValueError):
             module.Renderer._draws(invalid)
+
+
+def test_prim_wrappers_validate_and_pass_raw_records():
+    import threading
+    from types import SimpleNamespace
+    from tededit.d3d import prims
+    calls = {}
+    def record(name, result=0):
+        def call(*args):
+            calls[name] = args
+            return result
+        return call
+    renderer = module.Renderer.__new__(module.Renderer)
+    renderer._closed = False
+    renderer._thread = threading.get_ident()
+    renderer._dll = SimpleNamespace(tr_set_prim_mesh=record("mesh", 9), tr_set_state_preset=record("preset"),
+                                    tr_set_fixed_function=record("ff"), tr_set_texture_transform=record("tt"))
+    vertices = np.zeros(4, dtype=prims.PRIM_VERTEX)
+    assert renderer.set_prim_mesh(vertices, prims.FVF_PRIM, np.array((0, 1, 2), np.uint16)) == 9
+    assert calls["mesh"][1:4] == (4, 36, 0x152) and calls["mesh"][5:] == (3, 2)
+    lines = np.zeros(6, dtype=prims.LINE_VERTEX)
+    renderer.set_prim_mesh(lines, prims.FVF_LINE)
+    assert calls["mesh"][1:4] == (6, 24, 0x142) and calls["mesh"][4:] == (None, 0, 4)
+    with pytest.raises(ValueError):
+        renderer.set_prim_mesh(vertices, prims.FVF_PRIM, np.array((0, 1, 4), np.uint16))
+    with pytest.raises(ValueError):
+        renderer.set_prim_mesh(vertices, prims.FVF_PRIM, np.array((0, 1, 2), np.int64))
+    renderer.set_state_preset(3, [(module.STATE_STAGE, 0, 24, 2), (module.STATE_MATERIAL, 0, 0, 1)])
+    assert calls["preset"][0] == 3 and calls["preset"][2] == 2
+    with pytest.raises(ValueError):
+        renderer.set_state_preset(3, [(4, 0, 0, 0)])
+    light = prims.d3d_light((1, 1, 1, 1), (0, 0, 0, 0), (0, 0, 0, 1), (0, 0, -1))
+    renderer.set_fixed_function(np.eye(4), np.eye(4), np.eye(4), [light] * 3,
+                                [prims.FRAME_MATERIAL, prims.d3d_material()])
+    assert calls["ff"][4] == 3 and calls["ff"][6] == 2
+    with pytest.raises(ValueError):
+        renderer.set_fixed_function(np.eye(4), np.eye(4), np.eye(4), [light[:-1]], prims.d3d_material())
+    with pytest.raises(ValueError):
+        renderer.set_fixed_function(np.eye(4), np.eye(4), np.eye(4), [], [])
+    renderer.set_texture_transform(2, np.eye(4))
+    assert calls["tt"][0] == 2
+    with pytest.raises(ValueError):
+        renderer.set_texture_transform(-1, np.eye(4))
 
 
 def test_alpha_texture_wrapper_passes_contiguous_bytes():

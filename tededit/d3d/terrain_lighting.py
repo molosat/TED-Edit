@@ -82,6 +82,11 @@ class TerrainLighting:
     fog_enabled: bool
     cloud_texture: str
     layers: dict
+    # Fixed-function lights for prims (pass41 D4): diffuse, specular, ambient
+    # and direction (away from the light) per light, plus fog start and end.
+    fixed_lights: tuple = ()
+    fog_start: float = 1000.
+    fog_end: float = 10000.
 
 
 def terrain_lighting(document, slots=(), layer_names=()):
@@ -96,6 +101,10 @@ def terrain_lighting(document, slots=(), layer_names=()):
         colour = np.asarray(e(f"fill{i}_diffuse", (.75, .75, .75))) * e(f"fill{i}_intensity", .5)
         fills.append((colour, light_direction(e(f"fill{i}_z", angle), e(f"fill{i}_tilt", -10))))
     ambient = np.asarray(e("sun_ambient", (0, 0, 0)))
+    fixed_lights = ({"diffuse": (*np.float32(sun), 1.), "specular": (*np.float32(spec), 0.),
+                     "ambient": (*np.float32(ambient), 1.), "direction": tuple(-direction)},) + tuple(
+        {"diffuse": (*np.float32(colour), 1.), "specular": (0., 0., 0., 0.),
+         "ambient": (0., 0., 0., 0.), "direction": tuple(-d)} for colour, d in fills)
     size = e("wind_size", 500)
     if size <= 0:
         size = 500
@@ -121,4 +130,5 @@ def terrain_lighting(document, slots=(), layer_names=()):
             bool(l("hole", False)), bool(l("hard_edge", False)))
     cloud = _read(document, "terrain.cloud_texture", None, e("cloud_texture", "W_Clouds00"))
     return TerrainLighting(env, constants, tuple(e("fog_color", (.5, .5, .5))),
-                           bool(e("fog_enabled", False)), cloud, layers)
+                           bool(e("fog_enabled", False)), cloud, layers, fixed_lights,
+                           float(e("fog_start", 1000)), float(e("fog_end", 10000)))

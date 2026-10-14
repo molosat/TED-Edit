@@ -1,0 +1,403 @@
+"""Decal and track prims drawn after the terrain, shared by the view and capture.
+
+The order is the editor's (pass41): every track (markers, textured ribbon,
+spline), then one decal batch per render mode, ascending. Each prim goes
+through its mode's game effect with the first valid technique, plus the
+engine's fixed-function inputs and render states from prims.py.
+"""
+
+import numpy as np
+
+from .prims import (DECAL_ATLAS, DRAWN_MODES, FVF_LINE, FVF_PRIM, MARKER_MODE, UNLIT_DECAL_MODES,
+                    MODE_EFFECTS, SKIPPED_MODES, STATE_SAMPLER, TRACK_MODE, TerrainSampler, d3d_material,
+                    decal_batches, prim_lights, prim_render_states, sampler_states,
+                    track_address_modes, track_prims, track_stage_states, track_texture_transform)
+from .renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
+from .scene import solid_texture
+from .terrain_lighting import _read, terrain_lighting
+
+# Preset ids after the terrain's preset 0. PRESET_UNLIT_AFTER keeps the
+# technique's Lighting = false for UNLIT_DECAL_MODES (pass41 D5).
+PRESET_TRIANGLES, PRESET_TRIANGLES_AFTER, PRESET_LINES, PRESET_LINES_AFTER = 1, 2, 3, 4
+PRESET_UNLIT_AFTER = 5
+PRESET_FIRST_TRACK = 7
+# OBSERVED on every prim draw of object_render_trace (pass41 section 4).
+DISTANCE_FADE_VALS = (-0.001, 11.)
+_SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER, _LINEAR = 5, 6, 7, 2
+ATLAS_KEY = "decal_atlas"
+_EXTERNAL = object()
+_NOT_READY = -4  # renderer status: a device reset is pending; the view retries
+
+
+def _recoverable(exc):
+    """Per-item failures are reported and skipped; a pending reset is not one."""
+    return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
+
+
+def track_texture_key(name):
+    return ("track", name.lower())
+
+
+def prim_texture_names(model):
+    """Raw texture requests for the prims: the decal atlas and each track texture."""
+    names = {}
+    if model is not None and model.decals:
+        names[ATLAS_KEY] = DECAL_ATLAS
+    for track in (model.tracks or ()) if model is not None else ():
+        if track.texture:
+            names[track_texture_key(track.texture)] = track.texture
+    return names
+
+
+def is_prim_texture_key(key):
+    return key == ATLAS_KEY or (isinstance(key, tuple) and key[:1] == ("track",))
+
+
+def water_level(document):
+    """Water plane height, or None when the map has no water.
+
+    THEORY (pass41): the culling test reads terrain +0x200 (level) and +0x204
+    (water on); they are taken to be water_table_height and a nonzero
+    water_render_mode.
+    """
+    mode = _read(document, "terrain.water_render_mode", None, 0)
+    if not mode:
+        return None
+    return float(_read(document, "terrain.water_table_height", None, 0.))
+
+
+def _stage0_filters():
+    return [(STATE_SAMPLER, 0, state, _LINEAR) for state in (_SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER)]
+
+
+def _scaled_alpha(vertices, opacity):
+    if opacity >= 1 or not len(vertices):
+        return vertices
+    vertices = vertices.copy()
+    colour = vertices["colour"].astype(np.uint64)
+    alpha = np.rint((colour >> 24) * max(0., opacity)).astype(np.uint64)
+    vertices["colour"] = ((alpha << 24) | (colour & 0xFFFFFF)).astype(np.uint32)
+    return vertices
+
+
+class PrimScene:
+    def __init__(self, renderer, effects):
+        self.renderer, self.effects = renderer, effects
+        self._model = self._document = None
+        self._decals, self._decal_state = (), (True, 1.)
+        self._tracks, self._track_state = (), (True, 1.)
+        self._texture_bytes = {}
+        # Geometry depends on the heights and the water level only; both caches
+        # survive document, layer, texture and opacity changes.
+        self._sampler = self._heights_key = None
+        self._water = None
+        self._cache, self._track_cache = {}, {}
+        self._dirty = True
+        self._effects = {}        # effect name -> renderer id
+        self._failed_effects = {}
+        self._missing = set()
+        self._meshes, self._textures = [], []
+        self._specs = []          # draws with the effect by name
+        self._tracks_built = []
+        self.lighting = terrain_lighting(None)
+        # The document whose lighting is current, or _EXTERNAL when the owner
+        # supplies TerrainScene's (reading the environment costs ~1 s on Naboo).
+        self._lighting_source = None
+        self.failures, self.skipped = [], {}
+
+    # --- inputs -----------------------------------------------------------
+
+    def _drop_geometry(self):
+        self._sampler, self._cache, self._track_cache = None, {}, {}
+
+    def set_model(self, model):
+        heights = None if model is None else model.heights
+        key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
+        if key != self._heights_key:
+            self._heights_key = key
+            self._drop_geometry()
+            self._dirty = True
+        elif model is not self._model:
+            self._dirty = True
+        self._model = model
+
+    def set_document(self, document):
+        # Lighting and fog are re-read on every rebuild, which only re-uploads
+        # meshes; geometry is recomputed only when the water level changes.
+        water = water_level(document)
+        if water != self._water:
+            self._water = water
+            self._drop_geometry()
+            self._dirty = True
+        if document is not self._document:
+            self._document = document
+            self._dirty = True
+
+    def set_lighting(self, lighting):
+        """Use the terrain's environment lighting instead of reading it again."""
+        if lighting is not self.lighting:
+            self.lighting, self._lighting_source = lighting, _EXTERNAL
+            self._dirty = True
+
+    def set_decals(self, decals, visible=True, opacity=1.0):
+        state = tuple(decals or ()), (bool(visible), float(opacity))
+        if state != (self._decals, self._decal_state):
+            self._decals, self._decal_state = state
+            self._dirty = True
+
+    def set_tracks(self, tracks, visible=True, opacity=1.0):
+        state = tuple(tracks or ()), (bool(visible), float(opacity))
+        if state != (self._tracks, self._track_state):
+            self._tracks, self._track_state = state
+            self._dirty = True
+
+    def set_texture_bytes(self, textures):
+        textures = {k: v for k, v in dict(textures).items() if is_prim_texture_key(k)}
+        if textures != self._texture_bytes:
+            self._texture_bytes = textures
+            self._dirty = True
+
+    @property
+    def effect_names(self):
+        """Loaded prim effects and those that failed, which a fixed file may reload."""
+        return tuple(self._effects) + tuple(self._failed_effects)
+
+    @property
+    def draws(self):
+        out = []
+        for name, *fields in self._specs:
+            effect = self._effects.get(name)
+            if effect is not None:
+                out.append((effect, *fields))
+        return out
+
+    # --- effects and globals ------------------------------------------------
+
+    def _bind(self, effect, method, key, value):
+        if (effect, key) in self._missing:
+            return
+        try:
+            getattr(self.renderer, method)(effect, key, value)
+        except UnknownParameterError:
+            self._missing.add((effect, key))
+
+    def _bind_globals(self, effect, camera_args):
+        for key, value in self.lighting.constants.items():
+            method = ("set_matrix_array" if value.ndim == 3 else
+                      "set_float_array" if len(value) == 2 else "set_vector")
+            self._bind(effect, method, key, value)
+        self._bind(effect, "set_float_array", "DISTANCE_FADE_VALS", np.array(DISTANCE_FADE_VALS, dtype=np.float32))
+        if camera_args is None:
+            return
+        camera, width, height = camera_args
+        world, view, projection = camera.matrices(width, height)
+        world_view = world @ view
+        for key, value in (("WORLD", world), ("VIEW", view), ("PROJECTION", projection),
+                           ("WORLDVIEW", world_view), ("VIEWPROJECTION", view @ projection),
+                           ("WORLDVIEWPROJECTION", world_view @ projection),
+                           ("WORLDINVERSE", np.linalg.inv(world)), ("VIEWINVERSE", np.linalg.inv(view)),
+                           ("WORLDVIEWINVERSE", np.linalg.inv(world_view))):
+            self._bind(effect, "set_matrix", key, value)
+        for key in ("EYE_POSITION", "EYE_OBJ_POSITION"):
+            self._bind(effect, "set_vector", key, (*camera.eye, 1))
+        self._bind(effect, "set_vector", "RESOLUTION_CONSTANTS", (width, height, .5 / width, .5 / height))
+
+    def _load_effect(self, name):
+        effect = self.renderer.load_effect(self.effects.resolve(name).data)
+        self._missing = {entry for entry in self._missing if entry[0] != effect}
+        return effect
+
+    def _ensure_effects(self, names):
+        for name in names:
+            if name in self._effects or name in self._failed_effects:
+                continue
+            try:
+                self._effects[name] = self._load_effect(name)
+            except Exception as exc:
+                self._failed_effects[name] = str(exc)
+
+    def reload_effect(self, name):
+        """Replace one prim effect; a failed load keeps the previous one."""
+        if name not in self._effects and name not in self._failed_effects:
+            return False
+        candidate = self._load_effect(name)
+        old = self._effects.get(name)
+        self._effects[name] = candidate
+        self._failed_effects.pop(name, None)
+        if old is not None:
+            self.renderer.release_effect(old)
+            self._missing = {entry for entry in self._missing if entry[0] != old}
+        return True
+
+    # --- building ---------------------------------------------------------
+
+    def _release(self, meshes, textures):
+        for mesh in meshes:
+            self.renderer.release_mesh(mesh)
+        for texture in textures:
+            self.renderer.release_texture(texture)
+
+    def _sampler_for(self, model):
+        if self._sampler is None:
+            self._sampler = TerrainSampler(model.heights, water=self._water)
+        return self._sampler
+
+    def _track_prims(self, sampler, track):
+        """Cached per track; a failure is cached too, as its message."""
+        try:
+            built = self._track_cache.get(track)
+        except TypeError:
+            return track_prims(sampler, track)
+        if built is None:
+            try:
+                built = track_prims(sampler, track)
+            except Exception as exc:
+                built = f"{type(exc).__name__}: {exc}"
+            self._track_cache[track] = built
+        if isinstance(built, str):
+            raise ValueError(built)
+        return built
+
+    def _rebuild(self):
+        model = self._model
+        if self._lighting_source is not _EXTERNAL and self._lighting_source is not self._document:
+            self.lighting, self._lighting_source = terrain_lighting(self._document), self._document
+        sampler = self._sampler_for(model)
+        meshes, textures, specs, failures, tracks_built = [], [], [], [], []
+        decals = self._decals if self._decal_state[0] and self._decal_state[1] > 0 else ()
+        tracks = self._tracks if self._track_state[0] and self._track_state[1] > 0 else ()
+        before, after = prim_render_states(self.lighting)
+        line_before, line_after = prim_render_states(self.lighting, lines=True)
+        filters = _stage0_filters()
+        self.renderer.set_state_preset(PRESET_TRIANGLES, before + sampler_states() + filters)
+        self.renderer.set_state_preset(PRESET_TRIANGLES_AFTER, after)
+        self.renderer.set_state_preset(PRESET_LINES, line_before + sampler_states() + filters)
+        self.renderer.set_state_preset(PRESET_LINES_AFTER, line_after)
+        self.renderer.set_state_preset(PRESET_UNLIT_AFTER, prim_render_states(self.lighting, unlit=True)[1])
+        track_textures, skipped, atlas = {}, {}, None
+        white = []
+
+        def texture(key, name):
+            """Load once; bad or missing bytes fall back to white and are reported."""
+            data = self._texture_bytes.get(key)
+            if data is not None:
+                try:
+                    resource = self.renderer.load_texture(data)
+                    textures.append(resource)
+                    return resource
+                except Exception as exc:
+                    if not _recoverable(exc):
+                        raise
+                    failures.append(f"Prim texture {name} failed to load ({exc}); using white")
+            else:
+                failures.append(f"Missing prim texture {name}; using white")
+            if not white:
+                white.append(self.renderer.load_texture(solid_texture(255, 255, 255)))
+                textures.append(white[0])
+            return white[0]
+
+        try:
+            # The editor draws a loaded map's tracks in reverse file order (pass41 T2).
+            for number, track in reversed(list(enumerate(tracks))):
+                item_meshes, item_specs = [], []
+                try:
+                    built = self._track_prims(sampler, track)
+                    key = track_texture_key(track.texture or "")
+                    if len(built.ribbon_indices) and key not in track_textures:
+                        track_textures[key] = texture(key, track.texture or "(no track texture)")
+                    lines = np.concatenate((built.markers, built.spline))
+                    line_mesh = self.renderer.set_prim_mesh(lines, FVF_LINE) if len(lines) else None
+                    if line_mesh is not None:
+                        item_meshes.append(line_mesh)
+
+                    def line_draw(start, count):
+                        return (MODE_EFFECTS[MARKER_MODE], line_mesh, start, count, -1,
+                                PRESET_LINES, PRESET_LINES_AFTER, -1, TOPOLOGY_LINES, -1)
+                    if len(built.markers):
+                        item_specs.append(line_draw(0, len(built.markers) // 2))
+                    ribbon = len(built.ribbon_indices) > 0
+                    if ribbon:
+                        mesh = self.renderer.set_prim_mesh(_scaled_alpha(built.ribbon, self._track_state[1]),
+                                                           FVF_PRIM, built.ribbon_indices)
+                        item_meshes.append(mesh)
+                        preset = PRESET_FIRST_TRACK + number
+                        address_u, address_v = track_address_modes(track)
+                        self.renderer.set_state_preset(preset, before + sampler_states(address_u, address_v)
+                                                       + filters + track_stage_states())
+                        item_specs.append((MODE_EFFECTS[TRACK_MODE], mesh, 0, len(built.ribbon_indices) // 3, -1,
+                                           preset, PRESET_TRIANGLES_AFTER, track_textures[key],
+                                           TOPOLOGY_TRIANGLES, number))
+                    if len(built.spline):
+                        item_specs.append(line_draw(len(built.markers), len(built.spline) // 2))
+                except Exception as exc:
+                    self._release(item_meshes, ())
+                    if not _recoverable(exc):
+                        raise
+                    failures.append(f"Track {number} skipped: {exc}")
+                    continue
+                meshes.extend(item_meshes)
+                specs.extend(item_specs)
+                if ribbon:
+                    tracks_built.append((number, track))
+
+            for batch in decal_batches(sampler, decals, self._cache, failures):
+                if batch.mode not in DRAWN_MODES:
+                    skipped[batch.mode] = skipped.get(batch.mode, 0) + len(batch.sources)
+                    continue
+                try:
+                    if atlas is None:
+                        atlas = texture(ATLAS_KEY, DECAL_ATLAS)
+                    mesh = self.renderer.set_prim_mesh(_scaled_alpha(batch.vertices, self._decal_state[1]),
+                                                       FVF_PRIM, batch.indices)
+                except Exception as exc:
+                    if not _recoverable(exc):
+                        raise
+                    failures.append(f"Decal mode {batch.mode} batch skipped ({len(batch.sources)} decals): {exc}")
+                    continue
+                meshes.append(mesh)
+                after_preset = PRESET_UNLIT_AFTER if batch.mode in UNLIT_DECAL_MODES else PRESET_TRIANGLES_AFTER
+                specs.append((MODE_EFFECTS[batch.mode], mesh, 0, batch.primitive_count, -1,
+                              PRESET_TRIANGLES, after_preset, atlas, TOPOLOGY_TRIANGLES, -1))
+        except Exception:
+            self._release(meshes, textures)
+            raise
+        self._release(self._meshes, self._textures)
+        self._meshes, self._textures, self._specs = meshes, textures, specs
+        self._tracks_built, self.skipped = tracks_built, skipped
+        self._ensure_effects(sorted({spec[0] for spec in specs}))
+        for name, error in sorted(self._failed_effects.items()):
+            if any(spec[0] == name for spec in specs):
+                failures.append(f"Prim effect {name} unavailable: {error}")
+        for mode, count in sorted(skipped.items()):
+            failures.append(f"Decal render mode {mode} not drawn ({count} decals): {SKIPPED_MODES[mode]}")
+        self.failures = failures
+        self._dirty = False
+
+    def clear(self):
+        self._release(self._meshes, self._textures)
+        self._meshes, self._textures, self._specs, self._tracks_built = [], [], [], []
+        for effect in self._effects.values():
+            self.renderer.release_effect(effect)
+        self._effects, self._failed_effects, self._missing = {}, {}, set()
+
+    def sync(self, camera, width, height, seconds=0.):
+        model = self._model
+        if model is None or model.heights is None or min(model.heights.shape) < 2:
+            if self._specs or self._meshes:
+                self._release(self._meshes, self._textures)
+                self._meshes, self._textures, self._specs, self._tracks_built = [], [], [], []
+            self._dirty = True
+            return
+        if self._dirty:
+            self._rebuild()
+        if not self._specs:
+            return
+        world, view, projection = camera.matrices(width, height)
+        lights = prim_lights(self.lighting)
+        # PrimDiffuseAlpha's material, which its technique also sets; the lit
+        # prims (mode 7, shader modes) never see the editor's leftovers (D5).
+        self.renderer.set_fixed_function(world, view, projection, lights, d3d_material())
+        for number, track in self._tracks_built:
+            self.renderer.set_texture_transform(number, track_texture_transform(track, seconds))
+        for effect in self._effects.values():
+            self._bind_globals(effect, (camera, width, height))
