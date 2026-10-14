@@ -162,11 +162,15 @@ def decal_image(atlas_rgba, decal, cells=4, world_per_pixel=.5):
         return None
 
 
-def track_image(texture_rgba, track, world_per_pixel=2.):
-    """Rasterise the kernel ribbon with interpolated UVs and vertex alpha."""
-    texture = _texture(texture_rgba)
-    if texture is None:
-        return None
+class TrackMesh(NamedTuple):
+    xy: np.ndarray
+    triangles: np.ndarray
+    uv: np.ndarray
+    alpha: np.ndarray
+
+
+def track_mesh(track):
+    """Shared static ribbon geometry/attributes; scroll is applied at draw time."""
     try:
         points = np.asarray(track.points, dtype=float)
         widths = np.asarray(track.widths, dtype=float)
@@ -178,8 +182,7 @@ def track_image(texture_rgba, track, world_per_pixel=2.):
         p = {name: float(props.get(name, default)) for name, default in zip(names, defaults)}
         if (points.ndim != 2 or len(points) < 2 or points.shape[1] != 3
                 or widths.shape != (len(points),) or p["spacing"] <= 0
-                or world_per_pixel <= 0
-                or not np.isfinite(np.r_[points.ravel(), widths, list(p.values()), world_per_pixel]).all()):
+                or not np.isfinite(np.r_[points.ravel(), widths, list(p.values())]).all()):
             return None
         ncol = 3
         vertices, triangles = _ribbon(points, widths, p["spacing"], ncol)
@@ -204,6 +207,28 @@ def track_image(texture_rgba, track, world_per_pixel=2.):
             (alpha[:, None] * np.array([p["edge1_opacity"], p["edge_middle"], p["edge2_opacity"]])).ravel()))
         if not np.isfinite(attributes).all():
             return None
+        if np.any(np.ptp(vertices, axis=0) <= 0):
+            return None
+        return TrackMesh(vertices, np.asarray(triangles, dtype=np.uint32),
+                         attributes[:, :2], attributes[:, 2])
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+        return None
+
+
+def track_image(texture_rgba, track, world_per_pixel=2.):
+    """Rasterise the shared ribbon with interpolated UVs and vertex alpha at t=0."""
+    texture = _texture(texture_rgba)
+    if texture is None:
+        return None
+    mesh = track_mesh(track)
+    if mesh is None:
+        return None
+    try:
+        if not np.isfinite(world_per_pixel) or world_per_pixel <= 0:
+            return None
+        vertices, triangles, uv, alpha = mesh
+        attributes = np.column_stack((uv, alpha))
+        props = dict(track.properties)
         origin, (width, height) = _bounds(vertices, world_per_pixel)
         if width <= 0 or height <= 0:
             return None
@@ -243,7 +268,8 @@ def track_image(texture_rgba, track, world_per_pixel=2.):
                 continue
             uv_alpha = np.stack(weights, axis=-1)[inside] @ attributes[indices]
             sampled = _sample(texture, uv_alpha[:, 0], uv_alpha[:, 1],
-                              repeat_u=not p["clamp_u"], repeat_v=not p["clamp_v"])/255.
+                              repeat_u=not float(props.get("clamp_u", False)),
+                              repeat_v=not float(props.get("clamp_v", False)))/255.
             sa = np.clip(sampled[:, 3] * uv_alpha[:, 2], 0, 1)
             region = canvas[lo[1]:hi[1], lo[0]:hi[0]]
             dest = region[inside]
@@ -280,7 +306,9 @@ def composite_features(model, atlas, track_textures, world_per_pixel=2.0, cache=
     for family, items in (("decals", model.decals), ("tracks", model.tracks)):
         for feature in items or ():
             mode = feature.render_mode if family == "decals" else None
-            if mode == 10:
+            # StencilDarken.fx only draws where shadow volumes marked stencil.
+            # The preview has no shadow volumes; heat likewise has no terrain draw.
+            if mode in (8, 9, 10):
                 continue
             key = (family, feature)
             try:
@@ -317,7 +345,7 @@ def composite_features(model, atlas, track_textures, world_per_pixel=2.0, cache=
                 u = ((x-origin[0])/source_step-.5)/max(image.shape[1]-1, 1)
                 v = ((y-origin[1])/source_step-.5)/max(image.shape[0]-1, 1)
                 source = _sample(premult, u, v)
-                if mode in (3, 6, 8, 9):
+                if mode in (3, 6):
                     region = multiply[y0:y1, lo[0]:hi[0]]
                     factor = 1 - source[..., 3, None] + source[..., :3]
                     region[:] = np.rint(np.clip(region * factor, 0, 255)).astype(np.uint8)

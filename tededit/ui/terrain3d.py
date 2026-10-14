@@ -6,17 +6,60 @@ mark it dirty, allowing callers to set a model before Qt creates the context.
 
 import ctypes
 import math
+from dataclasses import dataclass
+from time import monotonic
 
 import numpy as np
 import shiboken6
 from OpenGL import GL
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import QEvent, QTimer, Qt, Signal
 from PySide6.QtGui import QOffscreenSurface, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from ..model import MapModel
+from ..feature_preview import track_mesh, _texture
 from ..terrain import (CELL_SIZE, TEXTURE_REPEAT_CELLS, TEXTURE_SIZE,
                        build_mesh, object_markers, texture_array)
+
+
+def track_scroll_offset(u_scroll, v_scroll, seconds):
+    """FUN_1400d62f0: frac(scroll * elapsed), including negative scroll."""
+    return tuple(value - math.floor(value) for value in
+                 (u_scroll * seconds, v_scroll * seconds))
+
+
+def track_animation_needed(tracks, widget_visible, layer_visible=True, opacity=1.):
+    if not widget_visible or not layer_visible or opacity <= 0:
+        return False
+    for track in tracks:
+        props = dict(track.properties)
+        if any(float(props.get(name, 0)) != 0 for name in ("u_scroll", "v_scroll")):
+            return True
+    return False
+
+
+def draped_track_vertices(heights, ribbon):
+    """Bilinear height in the terrain mesh's world units, plus a small lift."""
+    h, w = heights.shape
+    grid = np.clip(ribbon.xy / CELL_SIZE, (0, 0), (w-1, h-1))
+    x, y = grid.T
+    ix, iy = np.floor(grid).astype(int).T
+    jx, jy = np.minimum(ix+1, w-1), np.minimum(iy+1, h-1)
+    tx, ty = x-ix, y-iy
+    z = ((1-ty)*((1-tx)*heights[iy, ix]+tx*heights[iy, jx])
+         + ty*((1-tx)*heights[jy, ix]+tx*heights[jy, jx]))
+    return np.ascontiguousarray(np.column_stack((ribbon.xy, z+.05, ribbon.uv,
+                                                 ribbon.alpha)), dtype=np.float32)
+
+
+@dataclass
+class _TrackDraw:
+    track: object
+    vertices: np.ndarray
+    indices: np.ndarray
+    image: np.ndarray
+    started: float | None = None
+
 
 def fog_parameters(sample):
     """Validated clip-space distance fog, or None without a cinematic eye/target.
@@ -152,6 +195,83 @@ void main() { colour = vec4(marker_colour,1.0); }
 """
 
 
+_TRACK_VERTEX = """#version 330 core
+layout(location=0) in vec3 position;
+layout(location=1) in vec2 uv;
+layout(location=2) in float alpha;
+uniform mat4 mvp;
+out vec2 grid;
+out vec2 track_uv;
+out float vertex_alpha;
+out vec3 world_position;
+out vec3 fog_position;
+void main() {
+    gl_Position = mvp * vec4(position, 1.0);
+    grid = position.xy / 20.0;
+    track_uv = uv;
+    vertex_alpha = alpha;
+    world_position = position;
+    fog_position = vec3(gl_Position.x, gl_Position.y, gl_Position.w);
+}
+"""
+
+_TRACK_FRAGMENT = """#version 330 core
+in vec2 grid;
+in vec2 track_uv;
+in float vertex_alpha;
+in vec3 world_position;
+in vec3 fog_position;
+uniform sampler2D track_texture;
+uniform sampler2D surface;
+uniform vec2 grid_extent;
+uniform vec2 scroll;
+uniform bvec2 clamp_uv;
+uniform vec3 eye;
+uniform bool has_light;
+uniform float family_opacity;
+uniform bool has_fog;
+uniform float fog_near;
+uniform float fog_far;
+uniform vec3 fog_colour;
+out vec4 colour;
+vec4 terrain_surface_at(vec2 coordinate) {
+    ivec2 size = textureSize(surface, 0);
+    if (min(size.x, size.y) < 2)
+        return texture(surface, (coordinate+vec2(0.5))/vec2(size));
+    ivec2 cell = clamp(ivec2(floor(coordinate)), ivec2(0), size-2);
+    vec2 t = clamp(coordinate-vec2(cell), 0.0, 1.0);
+    vec4 bl = texelFetch(surface, cell, 0);
+    vec4 br = texelFetch(surface, cell+ivec2(1,0), 0);
+    vec4 tl = texelFetch(surface, cell+ivec2(0,1), 0);
+    vec4 tr = texelFetch(surface, cell+ivec2(1,1), 0);
+    // Same diagonal and linear attributes as build_mesh's terrain triangles.
+    if (t.x+t.y <= 1.0) return bl*(1.0-t.x-t.y)+br*t.x+tl*t.y;
+    return tr*(t.x+t.y-1.0)+br*(1.0-t.y)+tl*(1.0-t.x);
+}
+void main() {
+    if (any(lessThan(grid, vec2(0.0))) || any(greaterThan(grid, grid_extent))) discard;
+    vec2 uv = track_uv + scroll;
+    // Match the raster's endpoint-to-texel-centre mapping on clamped axes.
+    vec2 size = vec2(textureSize(track_texture, 0));
+    if (clamp_uv.x) uv.x = (clamp(uv.x, 0.0, 1.0)*(size.x-1.0)+0.5)/size.x;
+    if (clamp_uv.y) uv.y = (clamp(uv.y, 0.0, 1.0)*(size.y-1.0)+0.5)/size.y;
+    vec4 texel = texture(track_texture, uv);
+    vec4 terrain_surface = terrain_surface_at(grid);
+    vec3 N = normalize(terrain_surface.xyz);
+    vec3 L = normalize(vec3(-0.4,-0.6,1.0));
+    float illumination = has_light ? terrain_surface.w : max(dot(N, L), 0.0);
+    vec3 H = normalize(L + normalize(eye-world_position));
+    vec3 rgb = texel.rgb * illumination;
+    rgb += 0.15 * pow(max(dot(N, H), 0.0), 32.0);
+    if (has_fog) {
+        float factor = clamp((length(fog_position)-fog_near)/(fog_far-fog_near), 0.0, 1.0);
+        rgb = mix(rgb, fog_colour, factor);
+    }
+    colour = vec4(rgb, clamp(texel.a * vertex_alpha * family_opacity, 0.0, 1.0));
+}
+"""
+
+
 class Terrain3DView(QOpenGLWidget):
     """Orbit: left drag; pan: middle/shift-left; zoom: wheel; reset: R."""
 
@@ -197,6 +317,63 @@ class Terrain3DView(QOpenGLWidget):
         self._framed = True
         self._failure = None
         self._cinematic_camera = None
+        self._tracks = []
+        self._track_signature = None
+        self._tracks_visible = True
+        self._tracks_opacity = 1.
+        self._tracks_dirty = True
+        self._track_gl = []
+        self._track_program = self._surface_tex = 0
+        self._track_timer = QTimer(self)
+        self._track_timer.setInterval(33)
+        self._track_timer.timeout.connect(self._animate_tracks)
+
+    def _sync_track_timer(self):
+        running = (self._failure is None and track_animation_needed(
+            (item.track for item in self._tracks), self.isVisible(),
+            self._tracks_visible, self._tracks_opacity))
+        if running:
+            if not self._track_timer.isActive():
+                self._track_timer.start()
+        else:
+            self._track_timer.stop()
+
+    def _animate_tracks(self):
+        self._sync_track_timer()
+        if self._track_timer.isActive():
+            self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_track_timer()
+
+    def hideEvent(self, event):
+        self._track_timer.stop()
+        super().hideEvent(event)
+
+    def set_tracks(self, tracks, textures, visible=True, opacity=1.):
+        if not math.isfinite(opacity) or not 0 <= opacity <= 1:
+            raise ValueError("Track opacity must be in 0..1")
+        tracks = tuple(tracks or ())
+        signature = (tracks, tuple((name, id(image)) for name, image in sorted(textures.items())))
+        if signature != self._track_signature:
+            previous = {item.track: item.started for item in self._tracks}
+            prepared = []
+            if self._model is not None and self._model.heights is not None:
+                for track in tracks:
+                    ribbon = track_mesh(track)
+                    image = _texture(textures.get(track.texture.lower()))
+                    if ribbon is None or image is None or not np.any(ribbon.alpha > 0):
+                        continue
+                    prepared.append(_TrackDraw(track, draped_track_vertices(self._model.heights, ribbon),
+                        np.ascontiguousarray(ribbon.triangles.ravel()),
+                        np.ascontiguousarray(np.clip(image, 0, 255), dtype=np.uint8), previous.get(track)))
+            self._tracks = prepared
+            self._track_signature = signature
+            self._tracks_dirty = True
+        self._tracks_visible, self._tracks_opacity = bool(visible), float(opacity)
+        self._sync_track_timer()
+        self.update()
 
     def set_cinematic_camera(self, sample=None):
         """A temporary camera override; disabling restores the orbit view."""
@@ -208,6 +385,20 @@ class Terrain3DView(QOpenGLWidget):
     def set_model(self, model: MapModel) -> None:
         mesh = build_mesh(model)
         markers = object_markers(model)
+        # Delete old per-model resources immediately if the context is available;
+        # otherwise the next upload deletes them while current.
+        if self._track_gl or self._surface_tex:
+            context = self.context()
+            if context is not None and context.isValid():
+                self.makeCurrent()
+                try:
+                    self._delete_tracks()
+                finally:
+                    self.doneCurrent()
+        self._tracks = []
+        self._track_signature = None
+        self._tracks_dirty = True
+        self._track_timer.stop()
         self._model, self._mesh, self._markers = model, mesh, markers
         self._mesh_dirty = True
         self._textures = texture_array(self._slot_images, slots=mesh.slot_remap)
@@ -419,15 +610,17 @@ class Terrain3DView(QOpenGLWidget):
     def _release_resources(self) -> None:
         """GL-only cleanup; also callable after the C++ widget is destroyed."""
         self._delete_mesh()
+        self._delete_tracks()
         textures = [n for n in (self._terrain_tex, self._overlay_tex, self._features_tex,
                                self._features_multiply_tex, self._features_additive_tex) if n]
         if textures:
             GL.glDeleteTextures(textures)
-        for program in (self._program, self._marker_program):
+        for program in (self._program, self._marker_program, self._track_program):
             if program:
                 GL.glDeleteProgram(program)
         self._terrain_tex = self._overlay_tex = self._features_tex = self._program = self._marker_program = 0
         self._features_multiply_tex = self._features_additive_tex = 0
+        self._track_program = 0
         self._features_dirty = True
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
 
@@ -442,6 +635,7 @@ class Terrain3DView(QOpenGLWidget):
         return super().event(event)
 
     def closeEvent(self, event) -> None:
+        self._track_timer.stop()
         self.cleanup()
         self._disconnect_context_cleanup()
         super().closeEvent(event)
@@ -549,6 +743,117 @@ class Terrain3DView(QOpenGLWidget):
                 GL.glTexParameteri(GL.GL_TEXTURE_2D, direction, GL.GL_CLAMP_TO_EDGE)
         self._features_dirty = False
 
+    def _delete_tracks(self):
+        for item in self._track_gl:
+            buffers = [item[name] for name in ("vbo", "ebo") if item[name]]
+            if buffers:
+                GL.glDeleteBuffers(len(buffers), buffers)
+            if item["vao"]:
+                GL.glDeleteVertexArrays(1, [item["vao"]])
+            if item["texture"]:
+                GL.glDeleteTextures([item["texture"]])
+        self._track_gl = []
+        if self._surface_tex:
+            GL.glDeleteTextures([self._surface_tex])
+        self._surface_tex = 0
+        self._tracks_dirty = True
+
+    def _upload_tracks(self):
+        self._delete_tracks()
+        if self._tracks:
+            # Normals and normalized light bytes are exactly those of build_mesh.
+            h, w = self._model.heights.shape
+            surface = np.ascontiguousarray(self._mesh.vertices[:, 3:7].reshape(h, w, 4))
+            self._surface_tex = int(GL.glGenTextures(1))
+            GL.glActiveTexture(GL.GL_TEXTURE1)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self._surface_tex)
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA32F, w, h, 0,
+                            GL.GL_RGBA, GL.GL_FLOAT, surface)
+            for parameter in (GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER):
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, parameter, GL.GL_LINEAR)
+            for direction in (GL.GL_TEXTURE_WRAP_S, GL.GL_TEXTURE_WRAP_T):
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, direction, GL.GL_CLAMP_TO_EDGE)
+        for track in self._tracks:
+            item = dict(vao=0, vbo=0, ebo=0, texture=0)
+            self._track_gl.append(item)  # Retain partially allocated handles for cleanup.
+            item["vao"] = int(GL.glGenVertexArrays(1))
+            GL.glBindVertexArray(item["vao"])
+            item["vbo"], item["ebo"] = map(int, GL.glGenBuffers(2))
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, item["vbo"])
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, track.vertices.nbytes, track.vertices, GL.GL_STATIC_DRAW)
+            self._attributes((3, 2, 1))
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, item["ebo"])
+            GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, track.indices.nbytes, track.indices, GL.GL_STATIC_DRAW)
+            item["texture"] = int(GL.glGenTextures(1))
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, item["texture"])
+            h, w = track.image.shape[:2]
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0,
+                            GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, track.image)
+            for parameter in (GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER):
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, parameter, GL.GL_LINEAR)
+            props = dict(track.track.properties)
+            for direction, name in ((GL.GL_TEXTURE_WRAP_S, "clamp_u"), (GL.GL_TEXTURE_WRAP_T, "clamp_v")):
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, direction,
+                                   GL.GL_CLAMP_TO_EDGE if float(props.get(name, False)) else GL.GL_REPEAT)
+        GL.glBindVertexArray(0)
+        self._tracks_dirty = False
+
+    def _draw_tracks(self, mvp, fog):
+        if self._tracks_dirty:
+            self._upload_tracks()
+        if not self._tracks or not self._tracks_visible or self._tracks_opacity <= 0:
+            return
+        if not self._track_program:
+            self._track_program = self._compile(_TRACK_VERTEX, _TRACK_FRAGMENT)
+        GL.glUseProgram(self._track_program)
+        uniform = lambda name: GL.glGetUniformLocation(self._track_program, name)
+        GL.glUniformMatrix4fv(uniform("mvp"), 1, False, mvp)
+        GL.glUniform1i(uniform("track_texture"), 0)
+        GL.glUniform1i(uniform("surface"), 1)
+        GL.glActiveTexture(GL.GL_TEXTURE1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._surface_tex)
+        GL.glUniform1i(uniform("has_light"), self._mesh.has_light and self._show_light)
+        GL.glUniform1f(uniform("family_opacity"), self._tracks_opacity)
+        h, w = self._model.heights.shape
+        GL.glUniform2f(uniform("grid_extent"), w-1, h-1)
+        direction, _, _ = self._camera_basis()
+        eye = (self._target + self._distance * direction if self._cinematic_camera is None
+               else self._cinematic_camera.camera)
+        GL.glUniform3f(uniform("eye"), *eye)
+        GL.glUniform1i(uniform("has_fog"), fog is not None)
+        if fog is not None:
+            near, far, colour = fog
+            GL.glUniform1f(uniform("fog_near"), near)
+            GL.glUniform1f(uniform("fog_far"), far)
+            GL.glUniform3f(uniform("fog_colour"), *colour)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDepthMask(False)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA,
+                              GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glPolygonOffset(-1., -1.)
+        try:
+            now = monotonic()
+            for track, item in zip(self._tracks, self._track_gl):
+                if track.started is None:
+                    track.started = now
+                props = dict(track.track.properties)
+                scroll = track_scroll_offset(float(props.get("u_scroll", 0)),
+                                             float(props.get("v_scroll", 0)), now-track.started)
+                GL.glUniform2f(uniform("scroll"), *scroll)
+                GL.glUniform2i(uniform("clamp_uv"), bool(float(props.get("clamp_u", False))),
+                               bool(float(props.get("clamp_v", False))))
+                GL.glActiveTexture(GL.GL_TEXTURE0)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, item["texture"])
+                GL.glBindVertexArray(item["vao"])
+                GL.glDrawElements(GL.GL_TRIANGLES, track.indices.size, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+        finally:
+            GL.glDepthMask(True)
+            GL.glDisable(GL.GL_BLEND)
+            GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+
     def _camera_basis(self):
         direction = np.array([math.cos(self._elevation) * math.cos(self._yaw),
                               math.cos(self._elevation) * math.sin(self._yaw),
@@ -653,6 +958,8 @@ class Terrain3DView(QOpenGLWidget):
         GL.glUniform2f(uniform("grid_extent"), w - 1, h - 1)
         GL.glBindVertexArray(self._vao)
         GL.glDrawElements(GL.GL_TRIANGLES, self._mesh.indices.size, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+        if not preview:
+            self._draw_tracks(mvp, fog)
         if not preview and self._show_objects and len(self._markers):
             GL.glUseProgram(self._marker_program)
             GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, mvp)
@@ -719,6 +1026,7 @@ class _OffscreenTerrain:
     _compile = staticmethod(Terrain3DView._compile)
     _attributes = staticmethod(Terrain3DView._attributes)
     _delete_mesh = Terrain3DView._delete_mesh
+    _delete_tracks = Terrain3DView._delete_tracks
     _release_resources = Terrain3DView._release_resources
     _upload_mesh = Terrain3DView._upload_mesh
     _upload_textures = Terrain3DView._upload_textures
@@ -746,6 +1054,8 @@ class _OffscreenTerrain:
         self._terrain_tex = self._corners_tex = self._overlay_tex = self._features_tex = 0
         self._features_multiply_tex = self._features_additive_tex = 0
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
+        self._track_gl = []
+        self._track_program = self._surface_tex = 0
 
 
 def render_gl_preview(model, images, size=512):

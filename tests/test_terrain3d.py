@@ -490,3 +490,153 @@ def test_features_and_cinematic_fog_render_and_cleanup(gl_view):
         assert all(not GL.glIsTexture(handle) for handle in handles)
     finally:
         view.doneCurrent()
+
+
+def preview_track(**properties):
+    from tededit.features import TrackInfo
+    return TrackInfo("track.tga", ((10., 0., 99.), (10., 40., -99.)),
+                     (10., 10.), tuple(properties.items()))
+
+
+@pytest.mark.parametrize("scroll,seconds,expected", [
+    ((.25, .5), 3., (.75, .5)), ((-.25, -.5), 3., (.25, .5)),
+    ((-1., 2.), 1., (0., 0.)), ((.5, -.5), 0., (0., 0.)),
+    ((.25, -.125), 1000003., (.75, .625)),
+])
+def test_track_scroll_fraction_without_gl(scroll, seconds, expected):
+    from tededit.ui.terrain3d import track_scroll_offset
+    assert track_scroll_offset(*scroll, seconds) == pytest.approx(expected)
+
+
+def test_draped_track_height_scale_and_shared_attributes():
+    from tededit.feature_preview import track_mesh
+    from tededit.ui.terrain3d import draped_track_vertices
+    heights = np.array([[0, 20, 40], [20, 60, 80], [40, 80, 120]], np.float32)
+    ribbon = track_mesh(preview_track(spacing=10, u_stretch=20, opacity=.4))
+    vertices = draped_track_vertices(heights, ribbon)
+    assert vertices.dtype == np.float32 and vertices.flags.c_contiguous
+    np.testing.assert_allclose(vertices[:, :2], ribbon.xy)
+    np.testing.assert_allclose(vertices[:, 2],
+        [sample_height(heights, x, y)+.05 for x, y in ribbon.xy], atol=1e-5)
+    np.testing.assert_allclose(vertices[:, 3:5], ribbon.uv)
+    np.testing.assert_allclose(vertices[:, 5], ribbon.alpha)
+
+
+def test_track_animation_decision_and_timer_without_gl(cpu_view, monkeypatch):
+    from tededit.ui.terrain3d import track_animation_needed
+    view, _ = cpu_view
+    moving = preview_track(u_scroll=-.25)
+    static = preview_track()
+    assert not track_animation_needed((static,), True)
+    assert not track_animation_needed((), True)
+    assert track_animation_needed((static, moving), True)
+    for visible, layer, opacity in ((False, True, 1), (True, False, 1), (True, True, 0)):
+        assert not track_animation_needed((moving,), visible, layer, opacity)
+    monkeypatch.setattr(view, "isVisible", lambda: True)
+    image = np.full((2, 2, 4), 255, np.uint8)
+    view.set_tracks((moving,), {"track.tga": image}, True, .4)
+    assert view._track_timer.isActive() and view._track_timer.interval() == 33
+    updates = []
+    monkeypatch.setattr(view, "update", lambda: updates.append(True))
+    view._animate_tracks()
+    assert updates == [True]
+    view.set_tracks((moving,), {"track.tga": image}, False, .4)
+    assert not view._track_timer.isActive()
+    view.set_tracks((moving,), {"track.tga": image}, True, 0)
+    assert not view._track_timer.isActive()
+    monkeypatch.setattr(view, "isVisible", lambda: False)
+    view.set_tracks((moving,), {"track.tga": image})
+    updates.clear()
+    view._animate_tracks()
+    assert not updates and not view._track_timer.isActive()
+    monkeypatch.setattr(view, "isVisible", lambda: True)
+    view.set_tracks((static,), {"track.tga": image})
+    assert not view._track_timer.isActive()
+    view.set_tracks((moving,), {})
+    assert not view._tracks and not view._track_timer.isActive()
+    view.set_tracks((preview_track(u_scroll=1, opacity=0),), {"track.tga": image})
+    assert not view._tracks and not view._track_timer.isActive()
+    view.set_tracks((moving,), {"track.tga": image})
+    view.set_model(view._model)
+    assert not view._tracks and not view._track_timer.isActive()
+
+
+def test_track_upload_draw_order_scroll_and_cleanup_without_gl(cpu_view, monkeypatch):
+    from types import SimpleNamespace
+    from tededit.ui import terrain3d
+    view, _ = cpu_view
+    gl = terrain3d.GL
+    first = preview_track(u_scroll=-.25, clamp_u=True)
+    second = preview_track(v_scroll=.5, clamp_v=True)
+    image = np.full((2, 3, 4), 255, np.uint8)
+    view.set_tracks((first, second), {"track.tga": image}, True, .3)
+    names = iter(range(100, 200))
+    uploads, parameters, deleted, depths, draws, uniforms, blends, enabled = [], [], [], [], [], [], [], []
+    monkeypatch.setattr(gl, "glGenTextures", lambda n: next(names))
+    monkeypatch.setattr(gl, "glGenVertexArrays", lambda n: next(names))
+    monkeypatch.setattr(gl, "glGenBuffers", lambda n: [next(names) for _ in range(n)])
+    for name in ("glActiveTexture", "glBindTexture", "glBindVertexArray", "glBindBuffer",
+                 "glBufferData", "glEnableVertexAttribArray", "glVertexAttribPointer",
+                 "glUseProgram", "glUniformMatrix4fv", "glUniform1i", "glUniform2i",
+                 "glUniform3f", "glDisable", "glPolygonOffset"):
+        monkeypatch.setattr(gl, name, lambda *a: None)
+    monkeypatch.setattr(gl, "glTexImage2D", lambda *a: uploads.append(a))
+    monkeypatch.setattr(gl, "glTexParameteri", lambda *a: parameters.append(a))
+    monkeypatch.setattr(gl, "glDeleteTextures", lambda handles: deleted.extend(handles))
+    monkeypatch.setattr(gl, "glDeleteBuffers", lambda n, handles: deleted.extend(handles))
+    monkeypatch.setattr(gl, "glDeleteVertexArrays", lambda n, handles: deleted.extend(handles))
+    monkeypatch.setattr(gl, "glDeleteProgram", deleted.append)
+    monkeypatch.setattr(gl, "glDepthMask", depths.append)
+    monkeypatch.setattr(gl, "glEnable", enabled.append)
+    monkeypatch.setattr(gl, "glBlendFuncSeparate", lambda *a: blends.append(a))
+    monkeypatch.setattr(gl, "glGetUniformLocation", lambda program, name: name)
+    monkeypatch.setattr(gl, "glUniform2f", lambda *a: uniforms.append(a))
+    monkeypatch.setattr(gl, "glUniform1f", lambda *a: uniforms.append(a))
+    monkeypatch.setattr(gl, "glDrawElements", lambda *a: draws.append(a))
+    monkeypatch.setattr(view, "_compile", lambda *a: 300)
+    monkeypatch.setattr(terrain3d, "monotonic", lambda: 100.)
+    view._draw_tracks(np.eye(4, dtype=np.float32), None)
+    assert len(draws) == 2 and depths == [False, True]
+    assert blends == [(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA)]
+    assert gl.GL_DEPTH_TEST in enabled and gl.GL_POLYGON_OFFSET_FILL in enabled
+    assert [item.track for item in view._tracks] == [first, second]
+    assert [item.started for item in view._tracks] == [100., 100.]
+    assert ("family_opacity", .3) in uniforms
+    assert [value for value in uniforms if value[0] == "scroll"] == [("scroll", 0., 0.)]*2
+    assert uploads[0][2] == gl.GL_RGBA32F
+    np.testing.assert_array_equal(uploads[0][-1], view._mesh.vertices[:, 3:7].reshape(3, 3, 4))
+    assert [value[2] for value in parameters if value[1] == gl.GL_TEXTURE_WRAP_S] == [
+        gl.GL_CLAMP_TO_EDGE, gl.GL_CLAMP_TO_EDGE, gl.GL_REPEAT]
+    assert [value[2] for value in parameters if value[1] == gl.GL_TEXTURE_WRAP_T] == [
+        gl.GL_CLAMP_TO_EDGE, gl.GL_REPEAT, gl.GL_CLAMP_TO_EDGE]
+    monkeypatch.setattr(terrain3d, "monotonic", lambda: 103.)
+    uniforms.clear()
+    view._draw_tracks(np.eye(4, dtype=np.float32), None)
+    assert [value for value in uniforms if value[0] == "scroll"] == [
+        ("scroll", .25, 0.), ("scroll", 0., .5)]
+    assert len(uploads) == 3  # Animation changes uniforms, never reuploads meshes/textures.
+    view.set_tracks((first, second), {"track.tga": image}, False, .3)
+    assert [item.started for item in view._tracks] == [100., 100.]
+    handles = [view._surface_tex] + [handle for item in view._track_gl for handle in item.values()]
+    monkeypatch.setattr(view, "context", lambda: SimpleNamespace(isValid=lambda: True))
+    monkeypatch.setattr(view, "makeCurrent", lambda: None)
+    monkeypatch.setattr(view, "doneCurrent", lambda: None)
+    view.set_model(view._model)
+    assert sorted(deleted) == sorted(handles)
+    assert not view._track_gl and not view._surface_tex
+    view._release_resources()
+    assert 300 in deleted and not view._track_program
+
+
+def test_track_shader_illumination_specular_alpha_and_fog():
+    from tededit.ui.terrain3d import _TRACK_FRAGMENT, _TRACK_VERTEX
+    assert "track_uv + scroll" in _TRACK_FRAGMENT
+    assert "vec3(gl_Position.x, gl_Position.y, gl_Position.w)" in _TRACK_VERTEX
+    assert "has_light ? terrain_surface.w : max(dot(N, L), 0.0)" in _TRACK_FRAGMENT
+    assert "terrain_surface_at(grid)" in _TRACK_FRAGMENT
+    assert "if (t.x+t.y <= 1.0) return bl*(1.0-t.x-t.y)+br*t.x+tl*t.y" in _TRACK_FRAGMENT
+    assert "return tr*(t.x+t.y-1.0)+br*(1.0-t.y)+tl*(1.0-t.x)" in _TRACK_FRAGMENT
+    assert "normalize(vec3(-0.4,-0.6,1.0))" in _TRACK_FRAGMENT
+    assert "rgb += 0.15 * pow(max(dot(N, H), 0.0), 32.0)" in _TRACK_FRAGMENT
+    assert "texel.a * vertex_alpha * family_opacity" in _TRACK_FRAGMENT
+    assert "rgb = mix(rgb, fog_colour, factor)" in _TRACK_FRAGMENT

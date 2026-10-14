@@ -15,7 +15,7 @@ from .. import brushes, kernel
 from ..document import MapDocument, SaveRefused
 from ..gamedata import find_game_roots, texture_stems
 from ..kernel import error_message
-from ..feature_preview import composite_features, decal_image, track_image
+from ..feature_preview import composite_features, decal_image
 from ..model import MapModel
 from ..preview import export_preview, preview_path, render_preview
 from ..templates import TemplateProvider, IN_MAP_NOTICE
@@ -1530,6 +1530,8 @@ class MainWindow(QMainWindow):
         self._feature_composite_signature = None
         self._feature_composite = None
         self._apply_terrain_features()
+        if self.terrain_view is not None and hasattr(self.terrain_view, "set_tracks"):
+            self.terrain_view.set_tracks((), {})
 
     def _apply_terrain_features(self):
         view = self.terrain_view
@@ -1547,6 +1549,8 @@ class MainWindow(QMainWindow):
             return
         atlas, textures, shared_cache = self.view.feature_preview_data()
         states = tuple(self.layers_dock.state(family) for family in ("decals", "tracks"))
+        if self.terrain_view is not None and hasattr(self.terrain_view, "set_tracks"):
+            self.terrain_view.set_tracks(model.tracks, textures, *states[1])
         shape = model.heights.shape if model.heights is not None else None
         signature = (self._game_generation, self._map_generation, shape,
                      model.decals, model.tracks, states, id(shared_cache),
@@ -1557,32 +1561,30 @@ class MainWindow(QMainWindow):
         self._feature_composite_serial += 1
         self._feature_composite = None
         self._apply_terrain_features()
-        families = (model.decals if states[0][0] and states[0][1] > 0 else (),
-                    model.tracks if states[1][0] and states[1][1] > 0 else ())
-        if shape is None or not any(families) or (atlas is None and not textures):
+        decals = model.decals if states[0][0] and states[0][1] > 0 else ()
+        if shape is None or not decals or atlas is None:
             return
-        snapshot = replace(model, decals=families[0], tracks=families[1])
+        # Tracks are drawn by the animated GL pass, never baked into the 3D drape.
+        snapshot = replace(model, decals=decals, tracks=())
         # The GUI owns its cache. A worker receives a shallow snapshot; only
         # opacity-adjusted arrays are copied, never altered in the shared cache.
         cache, textures = dict(shared_cache), dict(textures)
 
         def build():
-            for family, items, (_, opacity) in zip(("decals", "tracks"), families, states):
-                for feature in items or ():
-                    key = (family, feature)
-                    if key not in cache:
-                        cache[key] = (decal_image(atlas, feature) if family == "decals" else
-                                      track_image(textures.get(feature.texture.lower()), feature))
-                    result = cache[key]
-                    if result is not None and opacity != 1:
-                        rgba, origin, step = result
-                        rgba = rgba.copy()
-                        rgba[..., 3] = np.rint(rgba[..., 3]*opacity).astype(np.uint8)
-                        cache[key] = rgba, origin, step
+            opacity = states[0][1]
+            for feature in decals:
+                key = ("decals", feature)
+                if key not in cache:
+                    cache[key] = decal_image(atlas, feature)
+                result = cache[key]
+                if result is not None and opacity != 1:
+                    rgba, origin, step = result
+                    rgba = rgba.copy()
+                    rgba[..., 3] = np.rint(rgba[..., 3]*opacity).astype(np.uint8)
+                    cache[key] = rgba, origin, step
             return composite_features(snapshot, atlas, textures, cache=cache)
 
-        # Myrkr's cold ribbon previews alone take hundreds of milliseconds;
-        # compositing also scales with map/feature area. Keep rebuilds off Qt.
+        # Decal compositing scales with map/feature area. Keep rebuilds off Qt.
         key = ("feature_composite", self._game_generation, self._map_generation,
                self._feature_composite_serial)
         self._start_task(key, build)

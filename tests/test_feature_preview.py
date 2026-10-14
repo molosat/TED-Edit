@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from tededit import kernel
-from tededit.feature_preview import composite_features, decal_image, track_image
+from tededit.feature_preview import composite_features, decal_image, track_image, track_mesh
 from tededit.features import DecalInfo, TrackInfo
 from tededit.model import MapModel
 
@@ -140,6 +140,7 @@ def test_bad_decals_return_none(changes):
     dict(points=((0, 0, 0), (np.nan, 10, 0))), dict(widths=(1,)), dict(widths=(np.inf, 20))])
 def test_degenerate_tracks_return_none(changes):
     assert track_image(texture(), replace(track(), **changes)) is None
+    assert track_mesh(replace(track(), **changes)) is None
 
 
 def test_preview_ribbon_matches_kernel_and_handles_horizontal_tangents():
@@ -352,7 +353,7 @@ def test_composite_populates_cache_once(monkeypatch):
     np.testing.assert_array_equal(first[0], second[0])
 
 
-@pytest.mark.parametrize("mode", [3, 6, 8, 9])
+@pytest.mark.parametrize("mode", [3, 6])
 def test_composite_modulate_darkens_and_outside_is_white(mode):
     feature = decal(render_mode=mode, position=(10, 10, 0), scale=(8, 8), angle=np.pi/4)
     snapshot = replace(model(), heights=np.zeros((3, 3), np.float32), decals=(feature,), tracks=())
@@ -379,8 +380,9 @@ def test_composite_additive_texel_times_alpha(mode):
     assert np.all(result.multiply == 255)
 
 
-def test_composite_heat_produces_nothing():
-    feature = decal(render_mode=10)
+@pytest.mark.parametrize("mode", [8, 9, 10])
+def test_composite_stencil_and_heat_produce_nothing(mode):
+    feature = decal(render_mode=mode)
     snapshot = replace(model(), heights=np.zeros((3, 3), np.float32), decals=(feature,), tracks=())
     assert composite_features(snapshot, atlas(), {}) is None
     mixed = composite_features(replace(snapshot, decals=(feature, decal(render_mode=2))), atlas(), {})
@@ -388,6 +390,47 @@ def test_composite_heat_produces_nothing():
     for actual, expected in zip((mixed.over, mixed.multiply, mixed.additive),
                                 (alpha_only.over, alpha_only.multiply, alpha_only.additive)):
         np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("stretch", [0., 25.])
+def test_track_mesh_attributes_and_raster_share_the_same_triangles(monkeypatch, stretch):
+    from tededit import feature_preview
+    feature = replace(track(u_stretch=stretch, opacity=.8, start_opacity=.2,
+        end_opacity=.3, edge1_opacity=.1, edge_middle=.7, edge2_opacity=.4),
+        points=((20, 20, 0), (40, 60, 0), (80, 100, 0)), widths=(20, 20, 20))
+    mesh = track_mesh(feature)
+    xy, triangles = feature_preview._ribbon(feature.points, feature.widths, 10, 3)
+    np.testing.assert_array_equal(mesh.xy, xy)
+    np.testing.assert_array_equal(mesh.triangles, triangles)
+    centres = xy.reshape(-1, 3, 2)[:, 1]
+    distance = np.r_[0., np.cumsum(np.linalg.norm(np.diff(centres, axis=0), axis=1))]
+    np.testing.assert_allclose(mesh.uv[:, 0], np.repeat(distance/(stretch or distance[-1]), 3))
+    np.testing.assert_array_equal(mesh.uv[:, 1], np.tile([0, .5, 1], len(centres)))
+    rows = np.full(len(centres), .8); rows[0] *= .2; rows[-1] *= .3
+    np.testing.assert_allclose(mesh.alpha, (rows[:, None]*[.1, .7, .4]).ravel())
+    # Independently interpolate mesh attributes at covered pixel centres and
+    # compare texels/alpha to the raster, including the start/end/edge fades.
+    image, origin, step = track_image(texture(), feature, world_per_pixel=1)
+    attributes = np.column_stack((mesh.uv, mesh.alpha))
+    checked = 0
+    for indices in mesh.triangles:
+        verts = mesh.xy[indices]
+        centre = verts.mean(axis=0)
+        px = np.floor(centre-np.asarray(origin)).astype(int)
+        point = np.asarray(origin)+(px+.5)*step
+        weights = np.linalg.solve(np.vstack((verts.T, np.ones(3))), np.r_[point, 1.])
+        if min(weights) <= 1e-6:
+            continue
+        u, v, alpha = weights @ attributes[indices]
+        expected = feature_preview._sample(texture(), u, v, repeat_u=True, repeat_v=True)
+        expected[3] *= alpha
+        np.testing.assert_allclose(image[px[1], px[0]], np.rint(expected), atol=1)
+        checked += 1
+    assert checked > 10
+    # Rasterisation must consume the shared helper rather than recomputing it.
+    changed = mesh._replace(alpha=np.zeros_like(mesh.alpha))
+    monkeypatch.setattr(feature_preview, "track_mesh", lambda value: changed)
+    assert not track_image(texture(), feature)[0].any()
 
 
 @pytest.mark.parametrize("mode", [None, 2, 5, 7, 11, 12, 13])
@@ -470,6 +513,33 @@ def test_terrain_composite_family_visibility_opacity_and_stale_results(qt_app, m
     assert received[-1] == (None,)
     window._task_finished(key, result)
     assert received[-1] == (None,)
+    window.terrain_view = None
+    window.close()
+
+
+def test_3d_composite_excludes_visible_tracks_and_forwards_layer_state(qt_app, monkeypatch):
+    from tededit.ui import main_window
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, remove=lambda *a: None))
+    window = main_window.MainWindow()
+    jobs, tracks = [], []
+    monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
+    window.show_model(replace(model(), heights=np.zeros((10, 10), np.float32)))
+    window.terrain_view = SimpleNamespace(set_features=lambda *a, **kw: None,
+        set_tracks=lambda *a: tracks.append(a))
+    window.view.set_feature_textures(atlas(), {"river.tga": texture()})
+    monkeypatch.setattr(window.layers_dock, "state", lambda family: (True, .35) if
+        family == "tracks" else (True, 1.))
+    window._rebuild_terrain_features()
+    result = jobs[-1][1]()
+    expected = composite_features(replace(window.model, tracks=()), atlas(), {})
+    for actual, wanted in zip((result.over, result.multiply, result.additive),
+                             (expected.over, expected.multiply, expected.additive)):
+        np.testing.assert_array_equal(actual, wanted)
+    assert tracks[-1][0] == window.model.tracks and tracks[-1][2:] == (True, .35)
+    np.testing.assert_array_equal(tracks[-1][1]["river.tga"], texture())
+    window._clear_terrain_features()
+    assert tracks[-1] == ((), {})
     window.terrain_view = None
     window.close()
 

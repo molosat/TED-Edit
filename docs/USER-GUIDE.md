@@ -749,11 +749,14 @@ The exporter refuses the game's own Data folder.
   TED-Edit numbers them) and the connection order those IDs determine.
 - The 2D view previews decals with their atlas slot and tracks with their
   texture on the editor's ribbon mesh, using the editor's texture stretch and
-  opacity rules. Both views honour decal render modes: modes 3, 6, 8 and 9
-  multiply, modes 1 and 4 add, mode 0 is opaque, and Heat (10) is skipped.
-  Other modes use alpha-over. Depth, stencil, bump lighting and distortion
-  effects are approximated. Tracks show unlit texels at time zero, with no
-  texture scrolling. The 3D view also drapes decals and tracks on the terrain.
+  opacity rules. Both views honour decal render modes: modes 3 and 6
+  multiply, modes 1 and 4 add, mode 0 is opaque, and other modes use
+  alpha-over. Stencil Darken (8, 9) and Heat (10) are skipped: the editor
+  draws them only inside stencil shadows or as screen distortion. Depth and
+  bump effects are approximated. The 2D view shows tracks unlit at time zero.
+  The 3D view drapes decals on the terrain and draws tracks as their own
+  meshes, lit like the terrain with the track shader's specular highlight,
+  and animates U and V scroll as the editor does.
 - Cinematic fog uses clip-space distance when looking through the cinematic
   camera. Colour comes from mini `0x01` (decompiled). Spline and Linear keys
   use eased lerps; Cut and Rotate hold. A single fog key activates at its frame.
