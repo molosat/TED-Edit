@@ -87,13 +87,20 @@ class TerrainLighting:
     fixed_lights: tuple = ()
     fog_start: float = 1000.
     fog_end: float = 10000.
+    # The SH inputs before projection, for scenes that light the sky with a
+    # different light context (pass43 section 4): sun colour (unscaled),
+    # intensity and direction; (colour * intensity, direction) per fill; ambient.
+    sun: tuple = ((1., 1., 1.), .75, (0., 0., 1.))
+    fills: tuple = ()
+    ambient: tuple = (0., 0., 0.)
 
 
 def terrain_lighting(document, slots=(), layer_names=()):
     env = current_environment(document)
     def e(name, default):
         return _read(document, "env."+name, {"env": env}, default)
-    sun = np.asarray(e("sun_diffuse", (1, 1, 1)), dtype=np.float32) * e("sun_intensity", .75)
+    sun_colour, intensity = tuple(map(float, e("sun_diffuse", (1, 1, 1)))), float(e("sun_intensity", .75))
+    sun = np.asarray(sun_colour, dtype=np.float32) * intensity
     spec = np.asarray(e("sun_specular", (1, 1, 1)), dtype=np.float32) * (2*e("sun_intensity", .75))
     direction = light_direction(e("sun_z", 0), e("sun_tilt", 45))
     fills = []
@@ -131,4 +138,7 @@ def terrain_lighting(document, slots=(), layer_names=()):
     cloud = _read(document, "terrain.cloud_texture", None, e("cloud_texture", "W_Clouds00"))
     return TerrainLighting(env, constants, tuple(e("fog_color", (.5, .5, .5))),
                            bool(e("fog_enabled", False)), cloud, layers, fixed_lights,
-                           float(e("fog_start", 1000)), float(e("fog_end", 10000)))
+                           float(e("fog_start", 1000)), float(e("fog_end", 10000)),
+                           (sun_colour, intensity, tuple(map(float, direction))),
+                           tuple((tuple(map(float, c)), tuple(map(float, d))) for c, d in fills),
+                           tuple(map(float, ambient)))

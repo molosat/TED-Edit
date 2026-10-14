@@ -1,4 +1,4 @@
-"""Capture game-shader land terrain, decals, tracks and water on a hidden native Windows widget."""
+"""Capture game-shader terrain, decals, tracks, water and sky domes on a hidden native Windows widget."""
 
 import argparse
 from dataclasses import replace
@@ -9,11 +9,13 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QWidget
 
-from ..d3d.camera import EditorCamera, map_camera
+from ..d3d.camera import EditorCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.renderer import DLL_PATH, Renderer
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TerrainScene, load_texture_bytes, terrain_texture_names
+from ..d3d.sky import SKY_ASSETS_KEY, load_sky_assets, sky_settings
+from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..document import MapDocument
 from ..gamedata import GameData, find_game_roots
@@ -36,18 +38,35 @@ def positive_int(value):
     return result
 
 
+def _has_terrain(model):
+    return model.heights is not None and min(model.heights.shape) >= 2
+
+
 def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True,
-                  water=True, seconds=0.):
-    """Terrain, prims (pass41 order), then water, lava or ice (pass42); returns top-down RGBA."""
+                  water=True, seconds=0., sky=True):
+    """Sky background, terrain, prims (pass41 order), opaque sky, water, lava or
+    ice (pass42), then transparent sky (pass43); returns top-down RGBA."""
     scene = TerrainScene(renderer, effects)
     scene.set_model(model)
     scene.set_document(document)
     scene.set_texture_bytes({k: v for k, v in textures.items()
-                             if not is_prim_texture_key(k) and not is_water_texture_key(k)})
+                             if not is_prim_texture_key(k) and not is_water_texture_key(k)
+                             and not is_sky_texture_key(k)})
     scene.sync(camera, width, height)
     for failure in scene.failures:
         print(f"Terrain: {failure}", file=sys.stderr)
-    draws = scene.draws
+    sky_scene = None
+    if sky:
+        sky_scene = SkyScene(renderer, effects)
+        sky_scene.set_model(model)
+        sky_scene.set_document(document)
+        if _has_terrain(model):
+            sky_scene.set_lighting(scene.lighting)
+        sky_scene.set_texture_bytes(textures)
+        sky_scene.sync(camera, width, height, seconds)
+        for failure in sky_scene.failures:
+            print(f"Sky: {failure}", file=sys.stderr)
+    draws = (sky_scene.background_draws if sky_scene else []) + scene.draws
     if prims:
         prim_scene = PrimScene(renderer, effects)
         prim_scene.set_model(model)
@@ -60,18 +79,25 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         for failure in prim_scene.failures:
             print(f"Prims: {failure}", file=sys.stderr)
         draws = draws + prim_scene.draws
+    if sky_scene is not None:
+        draws = draws + sky_scene.opaque_draws
     if water:
         water_scene = WaterScene(renderer, effects)
         water_scene.set_model(model)
         water_scene.set_document(document)
         water_scene.set_lighting(scene.lighting)
         water_scene.set_terrain(scene)
+        water_scene.set_sky(sky_scene)
         water_scene.set_texture_bytes(textures)
         water_scene.sync(camera, width, height, seconds)
         for failure in water_scene.failures:
             print(f"Water: {failure}", file=sys.stderr)
         draws = draws + water_scene.draws
-    return renderer.capture(width, height, draws)
+    clear = (0.12, 0.16, 0.20)
+    if sky_scene is not None:
+        draws = draws + sky_scene.transparent_draws
+        clear = sky_scene.clear_colour or clear
+    return renderer.capture(width, height, draws, clear=clear)
 
 
 def main(argv=None):
@@ -88,6 +114,7 @@ def main(argv=None):
                         help="Reproduce the editor's 4:3 frame stretched to the image, for diffs against its captures")
     parser.add_argument("--no-prims", action="store_true", help="Draw the terrain without decals and tracks")
     parser.add_argument("--no-water", action="store_true", help="Leave out water, lava and ice")
+    parser.add_argument("--no-sky", action="store_true", help="Leave out the sky domes and the map's clear colour")
     args = parser.parse_args(argv)
     if not DLL_PATH.is_file():
         print(f"Render capture: missing {DLL_PATH}. Build native\\tedrender\\build.cmd "
@@ -100,7 +127,7 @@ def main(argv=None):
             raise RuntimeError("D3D9 capture requires Qt's windows platform; unset QT_QPA_PLATFORM")
         document = MapDocument.from_bytes(args.map.read_bytes(), path=args.map)
         model = document.to_model()
-        if model.heights is None or min(model.heights.shape) < 2:
+        if getattr(document, "kind", "land") != "space" and not _has_terrain(model):
             raise ValueError("Capture requires a land heightfield with at least two rows and columns")
         root = args.game or next(iter(find_game_roots()), None)
         if root is None:
@@ -109,13 +136,16 @@ def main(argv=None):
         camera = map_camera(document) if args.camera == "map" else args.camera
         if camera is None:
             raise ValueError("The map has no usable saved camera; pass --camera pitch,yaw,tx,ty,tz,distance")
-        camera = replace(camera, fov_deg=args.fov, editor_aspect=args.editor_stretch)
-        names = terrain_texture_names(model, document)
+        camera = for_document(replace(camera, fov_deg=args.fov, editor_aspect=args.editor_stretch), document)
+        names = terrain_texture_names(model, document) if _has_terrain(model) else {}
         if not args.no_prims:
             names.update(prim_texture_names(model))
         if not args.no_water:
             names.update(water_texture_names(document))
         textures, failures = load_texture_bytes(data, names)
+        if not args.no_sky:
+            settings = sky_settings(document)
+            textures[SKY_ASSETS_KEY] = load_sky_assets(data, settings.request if settings else None)
         for failure in failures:
             print(f"Texture lookup: {failure}", file=sys.stderr)
         effects = EffectLibrary(data)
@@ -125,7 +155,8 @@ def main(argv=None):
         # winId creates the device HWND; it never needs to be shown or presented.
         with Renderer(int(widget.winId()), args.width, args.height) as renderer:
             rgba = capture_scene(renderer, effects, model, document, textures, camera,
-                                 args.width, args.height, prims=not args.no_prims, water=not args.no_water)
+                                 args.width, args.height, prims=not args.no_prims, water=not args.no_water,
+                                 sky=not args.no_sky)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")

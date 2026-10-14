@@ -8,13 +8,18 @@ import numpy as np
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
-from ..d3d.camera import EditorCamera, map_camera
+from ..d3d.camera import EditorCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
 from ..d3d.renderer import Renderer, RendererError
+from ..d3d.sky import sky_settings
+from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..terrain import build_mesh
+
+
+DEFAULT_CLEAR = (0.12, 0.16, 0.20)
 
 
 class D3DView(QWidget):
@@ -38,6 +43,8 @@ class D3DView(QWidget):
         self.initialize_renderer = None
         self.before_render = None
         self.camera = EditorCamera((0, 0, 0), 55, -90, 500)
+        # TED-Edit's background until a map supplies its own (pass43 section 6).
+        self.clear_colour = DEFAULT_CLEAR
         self._radius = 100.0
         self._mouse = None
         self._failed = False
@@ -117,7 +124,7 @@ class D3DView(QWidget):
         try:
             if self.before_render is not None:
                 self.before_render(self.renderer)
-            rendered = self.renderer.render(0.12, 0.16, 0.20, self.draw_list)
+            rendered = self.renderer.render(*self.clear_colour, self.draw_list)
             self._frames += int(rendered)
             self.frame_status.emit("Presented" if rendered else f"Frame skipped: {self.renderer.last_error()}")
             elapsed = monotonic() - self._fps_start
@@ -129,7 +136,7 @@ class D3DView(QWidget):
                 # A pending device reset prevents parameter updates. Let the
                 # frame path reset it, then retry scene binding next frame.
                 try:
-                    self.renderer.render(0.12, 0.16, 0.20, [])
+                    self.renderer.render(*self.clear_colour, [])
                 except Exception as reset_exc:
                     self._fail(reset_exc)
             else:
@@ -211,13 +218,19 @@ class D3DTerrainView(D3DView):
         return tuple(map(int, np.unique(self._model.layers)))
 
     def raw_texture_names(self, model, document):
-        return {**terrain_texture_names(model, document), **prim_texture_names(model),
-                **water_texture_names(document)}
+        terrain = terrain_texture_names(model, document) if model.heights is not None else {}
+        return {**terrain, **prim_texture_names(model), **water_texture_names(document)}
+
+    def sky_request(self, document):
+        """The dome names the background texture task resolves (pass43)."""
+        settings = sky_settings(document)
+        return None if settings is None else settings.request
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._model = self._document = self._map_camera = None
-        self._effects = self._scene = self._prims = self._water = None
+        self._effects = self._scene = self._prims = self._water = self._sky = None
+        self._water_error = None
         self._show_water = True
         self._raw_textures = {}
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
@@ -249,6 +262,8 @@ class D3DTerrainView(D3DView):
             self._prims.set_document(document)
         if self._water is not None:
             self._water.set_document(document)
+        if self._sky is not None:
+            self._sky.set_document(document)
         if document is self._document:
             return
         self._document = document
@@ -261,7 +276,7 @@ class D3DTerrainView(D3DView):
     def reset_map_camera(self):
         self._map_camera = map_camera(self._document)
         if self._map_camera is not None:
-            self.camera = replace(self._map_camera)
+            self.camera = for_document(replace(self._map_camera), self._document)
         else:
             self.message.emit("The map has no saved camera; using the terrain home view")
             self.reset_camera()
@@ -277,11 +292,13 @@ class D3DTerrainView(D3DView):
             self._prims.set_model(model)
         if self._water is not None:
             self._water.set_model(model)
+        if self._sky is not None:
+            self._sky.set_model(model)
         if first and self._map_camera is None:
             self.reset_camera()
 
     def reset_camera(self):
-        self.camera = EditorCamera((0, 0, 0), 55, -90, 500)
+        self.camera = for_document(EditorCamera((0, 0, 0), 55, -90, 500), self._document)
         if self._model is not None:
             self.frame_bounds(build_mesh(self._model).bounds)
 
@@ -295,8 +312,10 @@ class D3DTerrainView(D3DView):
 
     def _set_scene_textures(self):
         terrain = {k: v for k, v in self._raw_textures.items()
-                   if not is_prim_texture_key(k) and not is_water_texture_key(k)}
+                   if not is_prim_texture_key(k) and not is_water_texture_key(k) and not is_sky_texture_key(k)}
         self._scene.set_texture_bytes(terrain)
+        if self._sky is not None:
+            self._sky.set_texture_bytes(self._raw_textures)
         if self._prims is not None:
             self._prims.set_texture_bytes(self._raw_textures)
         if self._water is not None:
@@ -351,9 +370,11 @@ class D3DTerrainView(D3DView):
         self._scene = TerrainScene(renderer, self._effects)
         self._prims = PrimScene(renderer, self._effects)
         self._water = WaterScene(renderer, self._effects)
+        self._sky = SkyScene(renderer, self._effects)
         self._water.set_terrain(self._scene)
+        self._water.set_sky(self._sky)
         self._water.set_visible(self._show_water)
-        for scene in (self._scene, self._prims, self._water):
+        for scene in (self._scene, self._prims, self._water, self._sky):
             scene.set_document(self._document)
             if self._model is not None:
                 scene.set_model(self._model)
@@ -377,14 +398,36 @@ class D3DTerrainView(D3DView):
                 except Exception as exc:
                     # Terrain keeps rendering; the prims keep their last good draws.
                     prim_failures = [f"Decals and tracks not drawn: {exc}"]
+            sky_failures = self._sync_sky()
             water_failures = self._sync_water()
             self.draw_list = self._scene_draws()
             delivered = getattr(self, "_textures_delivered", False)
-            failures = tuple(self._scene.failures + prim_failures + water_failures) if delivered else ()
+            failures = (tuple(self._scene.failures + prim_failures + sky_failures + water_failures)
+                        if delivered else ())
             if failures != getattr(self, "_reported_failures", ()):
                 self._reported_failures = failures
                 if failures:
                     self.message.emit("; ".join(failures))
+
+    def _sync_sky(self):
+        """Bind the sky domes and the map's clear colour; failures never stop the terrain."""
+        if self._sky is None:
+            return []
+        try:
+            # Land shares the terrain's lighting; space (no terrain) reads its own,
+            # never the previous map's.
+            has_terrain = self._model is not None and self._model.heights is not None
+            self._sky.set_lighting(self._scene.lighting if has_terrain else None)
+            self._sky.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
+            self.clear_colour = self._sky.clear_colour or DEFAULT_CLEAR
+            return list(self._sky.failures)
+        except RendererError as exc:
+            if exc.status == -4:
+                raise  # a pending reset: render() resets and retries
+            error = exc
+        except Exception as exc:
+            error = exc
+        return [f"Sky not drawn: {error}"]
 
     def _sync_water(self):
         """Render the water's targets and bind its constants; failures never stop the terrain."""
@@ -407,16 +450,27 @@ class D3DTerrainView(D3DView):
         return [f"Water not drawn: {self._water_error}"]
 
     def _scene_draws(self):
-        # Terrain, the prims in the editor's order (pass41), then water (pass42).
-        return (self._scene.draws + (self._prims.draws if self._prims is not None else [])
-                + (self._water.draws if self._water is not None else []))
+        # Background sky, terrain, the prims in the editor's order (pass41), the
+        # opaque sky, water (pass42), then the transparent sky (pass43).
+        sky = self._sky
+        return ((sky.background_draws if sky is not None else []) + self._scene.draws
+                + (self._prims.draws if self._prims is not None else [])
+                + (sky.opaque_draws if sky is not None else [])
+                + (self._water.draws if self._water is not None else [])
+                + (sky.transparent_draws if sky is not None else []))
 
     def _reload_effect(self, name):
         prim_names = self._prims.effect_names if self._prims is not None else ()
         water_names = self._water.effect_names if self._water is not None else ()
-        if self._scene is None or (name != TERRAIN_EFFECT and name not in prim_names + water_names):
+        sky_names = self._sky.effect_names if self._sky is not None else ()
+        if self._scene is None or (name != TERRAIN_EFFECT and name not in prim_names + water_names + sky_names):
             return
         try:
+            if name in sky_names:
+                self._sky.reload_effect(name)  # rebuilt on the next frame
+                if name not in prim_names + water_names and name != TERRAIN_EFFECT:
+                    self.message.emit(f"Reloading game effect: {name}")
+                    return
             if name == TERRAIN_EFFECT:
                 self._scene.reload_effect(name)
             elif name in water_names:
@@ -431,5 +485,5 @@ class D3DTerrainView(D3DView):
 
     def cleanup(self):
         super().cleanup()
-        self._scene = self._prims = self._water = None
+        self._scene = self._prims = self._water = self._sky = None
         self.draw_list = []

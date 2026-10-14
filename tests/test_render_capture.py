@@ -46,7 +46,7 @@ def test_capture_uses_shared_scene_on_hidden_widget(app, monkeypatch, tmp_path):
             return self
         def __exit__(self, *args):
             self.closed = True
-        def capture(self, width, height, draws):
+        def capture(self, width, height, draws, clear=(0.12, 0.16, 0.20)):
             assert draws and not widgets[0].isVisible()
             return np.full((height, width, 4), (10, 20, 30, 255), dtype=np.uint8)
     monkeypatch.setattr(render_capture, "QWidget", HiddenWidget)
@@ -78,7 +78,7 @@ def test_capture_scene_draws_prims_after_terrain():
     model = replace(synthetic_model(), decals=(DecalInfo((60., 60., 0.), 0., (25., 25.), 2, 1., (0, 0)),))
     captured = []
     class Capture(FakeRenderer):
-        def capture(self, width, height, draws):
+        def capture(self, width, height, draws, clear=(0.12, 0.16, 0.20)):
             captured.extend(draws)
             return np.zeros((height, width, 4), dtype=np.uint8)
     effects = SimpleNamespace(resolve=lambda name: SimpleNamespace(data=b"effect"))
@@ -88,7 +88,7 @@ def test_capture_scene_draws_prims_after_terrain():
     assert len(captured[0]) == 6 and len(captured[-1]) == 10
     terrain_only = []
     class TerrainOnly(Capture):
-        def capture(self, width, height, draws):
+        def capture(self, width, height, draws, clear=(0.12, 0.16, 0.20)):
             terrain_only.extend(draws)
             return np.zeros((height, width, 4), dtype=np.uint8)
     render_capture.capture_scene(TerrainOnly(), effects, model, None, textures, camera, 64, 48, prims=False)

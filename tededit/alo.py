@@ -1,0 +1,405 @@
+"""Read Alamo .alo meshes, materials and skeletons for static rendering (no Qt).
+
+Chunk layout (format references: the particle editor's MIT ``AloModel.cpp``,
+ALO format reference, ALO format reference):
+
+- 0x200 skeleton: 0x201 info, 0x202 bones (0x203 name, 0x205 or 0x206 data:
+  parent, visible, [billboard mode,] a 3x4 parent-local matrix).
+- 0x400 mesh: 0x401 name, 0x402 info (sub-mesh count, bounds, hidden,
+  collision), then per sub-mesh a 0x10100 material (0x10101 shader name,
+  0x10102..0x10106 int/float/float3/texture/float4 parameters) followed by a
+  0x10000 geometry container (0x10001 counts, 0x10002 vertex format name,
+  0x10007 144-byte master vertices or legacy 0x10005, 0x10004 u16 indices,
+  0x10006 skin bone map).
+- 0x600 connections: 0x601 counts, 0x602 object -> bone, 0x603 proxies (name, bone).
+
+Every vertex is stored as the same 144-byte master record; the vertex format
+name only selects the fields the engine uploads (see ``vertex_layout``).
+Matrices are returned as D3D row-vector 4x4 float32 (points are
+``[x, y, z, 1] @ m``). Skinning, trees and grass reuse these structures.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+import struct
+
+import numpy as np
+
+MASTER_VERTEX = np.dtype([
+    ("position", "<f4", 3), ("normal", "<f4", 3), ("uv", "<f4", (4, 2)),
+    ("tangent", "<f4", 3), ("binormal", "<f4", 3), ("colour", "<f4", 4),
+    ("reserved", "<f4", 4), ("bone_index", "<u4", 4), ("bone_weight", "<f4", 4)])
+assert MASTER_VERTEX.itemsize == 144
+# The legacy 0x10005 record is the same without the trailing weights (128 bytes).
+LEGACY_VERTEX = np.dtype({"names": [n for n in MASTER_VERTEX.names if n != "bone_weight"],
+                          "formats": [MASTER_VERTEX.fields[n][0] for n in MASTER_VERTEX.names if n != "bone_weight"],
+                          "offsets": [MASTER_VERTEX.fields[n][1] for n in MASTER_VERTEX.names if n != "bone_weight"],
+                          "itemsize": 128})
+
+PARAM_INT, PARAM_FLOAT, PARAM_FLOAT3, PARAM_TEXTURE, PARAM_FLOAT4 = 0x10102, 0x10103, 0x10104, 0x10105, 0x10106
+_PARAM_KINDS = {PARAM_INT: "int", PARAM_FLOAT: "float", PARAM_FLOAT3: "float3",
+                PARAM_TEXTURE: "texture", PARAM_FLOAT4: "float4"}
+_MAX_DEPTH = 16
+
+
+class AloError(ValueError):
+    """Malformed, truncated or unsupported ALO data."""
+
+
+@dataclass(frozen=True)
+class Param:
+    kind: str          # "int", "float", "float3", "float4" or "texture"
+    name: str
+    value: object      # int, float, tuple of floats, or a texture file name
+
+
+@dataclass(frozen=True)
+class SubMesh:
+    shader: str
+    vertex_format: str
+    params: tuple
+    vertices: np.ndarray = field(repr=False)   # MASTER_VERTEX records
+    indices: np.ndarray = field(repr=False)    # uint16 triangle list
+    skin_map: tuple = ()                       # 0x10006 sub-mesh bone -> skeleton bone
+
+    @property
+    def textures(self):
+        return {p.name: p.value for p in self.params if p.kind == "texture"}
+
+    @property
+    def skinned(self):
+        return self.vertex_format.startswith(("alD3dVertRSkin", "alD3dVertB4I4"))
+
+
+@dataclass(frozen=True)
+class Mesh:
+    name: str
+    hidden: bool
+    collision: bool
+    bounds: tuple       # ((min x, y, z), (max x, y, z)) or None
+    submeshes: tuple
+
+
+@dataclass(frozen=True)
+class Bone:
+    name: str
+    parent: int | None
+    visible: bool
+    billboard: int     # 0 none; otherwise the 0x206 billboard mode
+    local: np.ndarray = field(repr=False)  # 4x4 row-vector, parent-local
+
+
+@dataclass(frozen=True)
+class AloModel:
+    meshes: tuple
+    bones: tuple
+    # object index (meshes, then lights, in file order) -> bone index
+    connections: dict
+    light_count: int = 0
+    # 0x603 proxies: (name, bone index), e.g. a particle system (p_stars_med)
+    # or a lens flare the engine attaches to the bone. Not drawn by this reader.
+    proxies: tuple = ()
+
+    def bone_index(self, name):
+        name = name.casefold()
+        return next((i for i, b in enumerate(self.bones) if b.name.casefold() == name), -1)
+
+    def bone_world(self, index):
+        """Object-space 4x4 transform of a bone (parents applied)."""
+        matrix = np.eye(4, dtype=np.float64)
+        seen = set()
+        while index is not None:
+            if index in seen or not 0 <= index < len(self.bones):
+                raise AloError(f"Bad bone hierarchy at {index}")
+            seen.add(index)
+            matrix = matrix @ self.bones[index].local.astype(np.float64)
+            index = self.bones[index].parent
+        return matrix
+
+    def mesh_bone(self, mesh_index):
+        """The bone that places a mesh, or None (identity) when unconnected."""
+        bone = self.connections.get(mesh_index)
+        return bone if bone is not None and 0 <= bone < len(self.bones) else None
+
+    def mesh_transform(self, mesh_index):
+        bone = self.mesh_bone(mesh_index)
+        return np.eye(4) if bone is None else self.bone_world(bone)
+
+
+def _chunks(data, offset=0, end=None):
+    end = len(data) if end is None else end
+    while offset < end:
+        if end - offset < 8:
+            raise AloError(f"Truncated chunk header at {offset}")
+        ident, size = struct.unpack_from("<II", data, offset)
+        length = size & 0x7FFFFFFF
+        body = offset + 8
+        if body + length > end:
+            raise AloError(f"Chunk 0x{ident:X} at {offset} overruns its parent")
+        yield ident, bool(size & 0x80000000), body, body + length
+        offset = body + length
+
+
+def _minis(data, offset, end):
+    while offset < end:
+        if end - offset < 2:
+            raise AloError(f"Truncated mini chunk at {offset}")
+        ident, size = data[offset], data[offset + 1]
+        if offset + 2 + size > end:
+            raise AloError(f"Mini chunk {ident} at {offset} overruns its chunk")
+        yield ident, offset + 2, offset + 2 + size
+        offset += 2 + size
+
+
+def _string(data, start, end):
+    raw = bytes(data[start:end])
+    return raw.split(b"\0", 1)[0].decode("latin-1")
+
+
+def _param(data, kind, start, end):
+    name, value = "", None
+    for ident, a, b in _minis(data, start, end):
+        if ident == 1:
+            name = _string(data, a, b)
+        elif ident == 2:
+            raw = bytes(data[a:b])
+            if kind == "int":
+                value = struct.unpack("<i", raw[:4])[0] if len(raw) >= 4 else 0
+            elif kind == "float":
+                value = struct.unpack("<f", raw[:4])[0] if len(raw) >= 4 else 0.
+            elif kind in ("float3", "float4"):
+                n = 3 if kind == "float3" else 4
+                if len(raw) < 4 * n:
+                    raise AloError(f"Short {kind} parameter {name!r}")
+                value = struct.unpack(f"<{n}f", raw[:4 * n])
+            else:
+                value = _string(data, a, b)
+    return Param(kind, name, value)
+
+
+def _geometry(data, start, end):
+    counts = fmt = vertices = indices = None
+    skin = ()
+    for ident, container, a, b in _chunks(data, start, end):
+        if ident == 0x10001:
+            if b - a < 8:
+                raise AloError("Short sub-mesh counts")
+            counts = struct.unpack_from("<II", data, a)
+        elif ident == 0x10002:
+            fmt = _string(data, a, b)
+        elif ident in (0x10007, 0x10005):
+            dtype = MASTER_VERTEX if ident == 0x10007 else LEGACY_VERTEX
+            if (b - a) % dtype.itemsize:
+                raise AloError(f"Vertex chunk size {b - a} is not a multiple of {dtype.itemsize}")
+            raw = np.frombuffer(data, dtype=dtype, count=(b - a) // dtype.itemsize, offset=a)
+            if dtype is LEGACY_VERTEX:
+                full = np.zeros(len(raw), dtype=MASTER_VERTEX)
+                for name in LEGACY_VERTEX.names:
+                    full[name] = raw[name]
+                raw = full
+            vertices = np.array(raw)
+        elif ident == 0x10004:
+            if (b - a) % 2:
+                raise AloError("Odd index chunk size")
+            indices = np.frombuffer(data, dtype="<u2", count=(b - a) // 2, offset=a).copy()
+        elif ident == 0x10006:
+            skin = tuple(struct.unpack_from(f"<{(b - a) // 4}I", data, a))
+    if counts is None or vertices is None or indices is None:
+        raise AloError("Sub-mesh geometry lacks counts, vertices or indices")
+    vertex_count, triangle_count = counts
+    if len(vertices) != vertex_count or len(indices) != 3 * triangle_count:
+        raise AloError(f"Sub-mesh counts {counts} disagree with {len(vertices)} vertices, {len(indices)} indices")
+    if len(indices) and int(indices.max()) >= vertex_count:
+        raise AloError("Sub-mesh index out of range")
+    return fmt or "", vertices, indices, skin
+
+
+def _material(data, start, end):
+    shader, params = "", []
+    for ident, container, a, b in _chunks(data, start, end):
+        if ident == 0x10101:
+            shader = _string(data, a, b)
+        elif ident in _PARAM_KINDS and not container:
+            params.append(_param(data, _PARAM_KINDS[ident], a, b))
+    return shader, tuple(params)
+
+
+def _mesh(data, start, end):
+    name, hidden, collision, bounds = "", False, False, None
+    submeshes, material = [], None
+    for ident, container, a, b in _chunks(data, start, end):
+        if ident == 0x401:
+            name = _string(data, a, b)
+        elif ident == 0x402 and b - a >= 40:
+            values = struct.unpack_from("<I6fIII", data, a)
+            bounds = (values[1:4], values[4:7])
+            hidden, collision = bool(values[8]), bool(values[9])
+        elif ident == 0x10100:
+            material = _material(data, a, b)
+        elif ident == 0x10000:
+            if material is None:
+                raise AloError(f"Mesh {name!r}: geometry without a material")
+            fmt, vertices, indices, skin = _geometry(data, a, b)
+            submeshes.append(SubMesh(material[0], fmt, material[1], vertices, indices, skin))
+            material = None
+    return Mesh(name, hidden, collision, bounds, tuple(submeshes))
+
+
+def _matrix(values):
+    """File 3x4 (rows act on column vectors) -> D3D row-vector 4x4."""
+    m = np.eye(4, dtype=np.float32)
+    rows = np.asarray(values, dtype=np.float32).reshape(3, 4)
+    m[:3, :3] = rows[:, :3].T
+    m[3, :3] = rows[:, 3]
+    return m
+
+
+def _bone(data, start, end):
+    name, parent, visible, billboard, local = "", None, True, 0, np.eye(4, dtype=np.float32)
+    for ident, container, a, b in _chunks(data, start, end):
+        if ident == 0x203:
+            name = _string(data, a, b)
+        elif ident in (0x205, 0x206):
+            size = 56 if ident == 0x205 else 60
+            if b - a < size:
+                raise AloError(f"Short bone data for {name!r}")
+            head = struct.unpack_from("<II" if ident == 0x205 else "<III", data, a)
+            parent = None if head[0] == 0xFFFFFFFF else head[0]
+            visible = bool(head[1])
+            billboard = head[2] if ident == 0x206 else 0
+            local = _matrix(struct.unpack_from("<12f", data, a + 4 * len(head)))
+    return Bone(name, parent, visible, billboard, local)
+
+
+def parse_alo(data) -> AloModel:
+    data = memoryview(bytes(data))
+    meshes, bones, connections, lights, proxies = [], [], {}, 0, []
+    objects = 0
+    for ident, container, a, b in _chunks(data):
+        if ident == 0x400:
+            meshes.append(_mesh(data, a, b))
+            objects += 1
+        elif ident == 0x1300:
+            lights += 1
+            objects += 1
+        elif ident == 0x200:
+            for child, _, ca, cb in _chunks(data, a, b):
+                if child == 0x202:
+                    bones.append(_bone(data, ca, cb))
+        elif ident == 0x600:
+            for child, _, ca, cb in _chunks(data, a, b):
+                if child == 0x602:
+                    values = {i: struct.unpack_from("<I", data, x)[0]
+                              for i, x, y in _minis(data, ca, cb) if y - x == 4}
+                    if 2 in values and 3 in values:
+                        connections[values[2]] = values[3]
+                elif child == 0x603:
+                    name, bone_index = "", None
+                    for i, x, y in _minis(data, ca, cb):
+                        if i == 5:
+                            name = _string(data, x, y)
+                        elif i == 6 and y - x == 4:
+                            bone_index = struct.unpack_from("<I", data, x)[0]
+                    proxies.append((name, bone_index))
+    for bone in bones:
+        if bone.parent is not None and not 0 <= bone.parent < len(bones):
+            raise AloError(f"Bone {bone.name!r} has parent {bone.parent} out of range")
+    return AloModel(tuple(meshes), tuple(bones), connections, lights, tuple(proxies))
+
+
+# --- static selection -----------------------------------------------------
+
+_LOD = re.compile(r"_LOD(\d+)$", re.IGNORECASE)
+_ALT = re.compile(r"_ALT(\d+)$", re.IGNORECASE)
+
+
+def mesh_lod(name):
+    """LOD level from a ``_LOD<n>`` suffix (0, the most detailed, when absent)."""
+    match = _LOD.search(name)
+    return int(match.group(1)) if match else 0
+
+
+def static_meshes(model: AloModel, lod=0, alt=0):
+    """Indices of the meshes a static render draws: visible, not collision,
+    of the requested LOD (THEORY: the editor draws LOD 0, the most detailed)
+    and damage variant (``_ALT<n>``; 0, the undamaged model, by default)."""
+    out = []
+    for i, mesh in enumerate(model.meshes):
+        if mesh.hidden or mesh.collision:
+            continue
+        base = _LOD.sub("", mesh.name)
+        match = _ALT.search(base)
+        if (int(match.group(1)) if match else 0) != alt:
+            continue
+        if mesh_lod(mesh.name) != lod:
+            continue
+        bone = model.mesh_bone(i)
+        if bone is not None and not _bone_visible(model, bone):
+            continue
+        out.append(i)
+    return out
+
+
+def _bone_visible(model, index):
+    seen = set()
+    while index is not None and index not in seen:
+        seen.add(index)
+        if not model.bones[index].visible:
+            return False
+        index = model.bones[index].parent
+    return True
+
+
+# --- engine vertex layouts ------------------------------------------------
+
+D3DFVF_XYZ, D3DFVF_NORMAL, D3DFVF_DIFFUSE, D3DFVF_TEX1, D3DFVF_TEX2 = 0x2, 0x10, 0x40, 0x100, 0x200
+
+
+def _colour_bytes(colour):
+    """float RGBA -> D3DCOLOR bytes (B, G, R, A), truncated like the engine."""
+    c = np.clip(np.asarray(colour, dtype=np.float32), 0, 1) * np.float32(255)
+    c = c.astype(np.uint32)
+    return (c[:, 3] << 24) | (c[:, 0] << 16) | (c[:, 1] << 8) | c[:, 2]
+
+
+# Format name -> (FVF, fields). Fields are ("position"|"normal"|"colour"|"uv0"|"uv1").
+# OBSERVED (pass43): alD3dVertNU2C is FVF 338 (stride 36), alD3dVertNU2 FVF 274 (32).
+VERTEX_FORMATS = {
+    "alD3dVertN": (D3DFVF_XYZ | D3DFVF_NORMAL, ("position", "normal")),
+    "alD3dVertNU2": (D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1, ("position", "normal", "uv0")),
+    "alD3dVertNU2C": (D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_TEX1,
+                      ("position", "normal", "colour", "uv0")),
+    "alD3dVertNU2U2": (D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX2, ("position", "normal", "uv0", "uv1")),
+}
+
+
+def vertex_layout(vertex_format):
+    """(FVF, numpy dtype) of the engine's upload for a format, or None when the
+    format needs a vertex declaration this static path does not build (bump
+    tangents, skinning)."""
+    entry = VERTEX_FORMATS.get(vertex_format)
+    if entry is None:
+        return None
+    fvf, fields = entry
+    sizes = {"position": ("<f4", 3), "normal": ("<f4", 3), "colour": ("<u4",), "uv0": ("<f4", 2), "uv1": ("<f4", 2)}
+    return fvf, np.dtype([(name, *sizes[name]) for name in fields])
+
+
+def engine_vertices(submesh: SubMesh):
+    """The sub-mesh's vertices in its engine layout (see ``vertex_layout``)."""
+    layout = vertex_layout(submesh.vertex_format)
+    if layout is None:
+        raise AloError(f"Unsupported vertex format {submesh.vertex_format!r}")
+    fvf, dtype = layout
+    src = submesh.vertices
+    out = np.zeros(len(src), dtype=dtype)
+    for name in dtype.names:
+        if name == "colour":
+            out[name] = _colour_bytes(src["colour"])
+        elif name.startswith("uv"):
+            out[name] = src["uv"][:, int(name[2])]
+        else:
+            out[name] = src[name]
+    return fvf, out

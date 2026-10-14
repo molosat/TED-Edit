@@ -67,6 +67,17 @@ EDITOR_DISTANCE_RANGE = (0., 60000.)
 # TED-Edit keeps the horizontal FOV but uses the pane's aspect, so nothing is
 # distorted; pass aspect=EDITOR_ASPECT only to reproduce editor captures.
 EDITOR_ASPECT = 4 / 3
+# OBSERVED (pass43, trace_space): on a space map the editor's projection has
+# near 10 and far ~100000 instead (P[2][2] -1.0001, P[3][2] -10.001).
+SPACE_NEAR, SPACE_FAR = 10., 100000.
+
+
+def for_document(camera, document):
+    """The camera with the near/far planes the editor uses for the map's kind."""
+    if camera is not None and getattr(document, "kind", None) == "space":
+        from dataclasses import replace
+        return replace(camera, near=SPACE_NEAR, far=SPACE_FAR)
+    return camera
 
 
 def editor_projection(fov_deg=55., near=1., far=60000., aspect=EDITOR_ASPECT) -> np.ndarray:
@@ -139,6 +150,6 @@ def map_camera(document) -> EditorCamera | None:
     if any(value is None for value in values):
         return None
     try:
-        return EditorCamera(*values)
+        return for_document(EditorCamera(*values), document)
     except (TypeError, ValueError):
         return None

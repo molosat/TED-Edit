@@ -163,3 +163,16 @@ def test_degenerate_look_at_is_rejected():
         look_at_rh((0, 0, 0), (0, 0, 0))
     with pytest.raises(ValueError, match="parallel"):
         look_at_rh((0, 0, 1), (0, 0, 0), (0, 0, 1))
+
+
+def test_space_maps_use_the_editors_space_planes():
+    from types import SimpleNamespace
+    from tededit.d3d.camera import SPACE_FAR, SPACE_NEAR, for_document
+    camera = EditorCamera((0, 0, 0), 34, 0, 900)
+    space = for_document(camera, SimpleNamespace(kind="space"))
+    assert (space.near, space.far) == (SPACE_NEAR, SPACE_FAR) == (10., 100000.)
+    _, _, projection = space.matrices(800, 600)
+    # OBSERVED trace_space: P[2][2] -1.0001, P[3][2] -10.001.
+    assert projection[2, 2] == pytest.approx(-1.0001, abs=1e-6) and projection[3, 2] == pytest.approx(-10.001, abs=1e-5)
+    assert for_document(camera, SimpleNamespace(kind="land")) is camera
+    assert for_document(None, SimpleNamespace(kind="space")) is None

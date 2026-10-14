@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from PySide6.QtWidgets import QWidget
@@ -223,4 +224,56 @@ def test_native_view_routes_water_textures_toggle_and_failures(app, monkeypatch)
     assert "Water not drawn: TerrainWater.fx missing" in messages[-1]
     assert view.draw_list[:len(scene.draws)] == scene.draws
     view._scene = view._water = None
+    view.close()
+
+
+def test_native_view_orders_the_sky_and_uses_the_maps_clear_colour(app):
+    from tededit.d3d.sky import SKY_ASSETS_KEY
+    from tededit.ui.d3d_view import DEFAULT_CLEAR
+    from test_d3d_scene import prepared_scene
+    scene, camera = prepared_scene()
+    view = D3DTerrainView()
+    calls = []
+    class Sky:
+        effect_names = ("Skydome.fx",)
+        failures = []
+        background_draws, opaque_draws, transparent_draws = [("background",)], [("dome",)], [("sun",)]
+        clear_colour = (.7, .73, .85)
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, args))
+    class Water:
+        effect_names = ()
+        failures = []
+        draws = [("water",)]
+        suspended = False
+        def __getattr__(self, name):
+            return lambda *args: None
+    view._scene, view._sky, view._water = scene, Sky(), Water()
+    view._model = synthetic_model()  # land: the sky shares the terrain's lighting
+    assets = object()
+    view.set_texture_bytes({1: b"raw texture", SKY_ASSETS_KEY: assets})
+    assert scene._texture_bytes == {1: b"raw texture"}
+    assert ("set_texture_bytes", ({1: b"raw texture", SKY_ASSETS_KEY: assets},)) in calls
+    assert view.clear_colour == DEFAULT_CLEAR
+    view._sync_scene(None)
+    assert view.clear_colour == (.7, .73, .85)
+    assert ("set_lighting", (scene.lighting,)) in calls
+    assert view.draw_list == [("background",)] + scene.draws + [("dome",), ("water",), ("sun",)]
+    # A space map (no terrain) never keeps the previous land map's lighting.
+    view._model = SimpleNamespace(heights=None)
+    view._sync_sky()
+    assert calls[-2] == ("set_lighting", (None,))
+    view._model = synthetic_model()
+    # A failing sky keeps everything else drawing and reports it.
+    class Broken(Sky):
+        def sync(self, *args):
+            raise ValueError("Skydome.fx missing")
+    view._sky = Broken()
+    view._textures_delivered = True
+    messages = []
+    view.message.connect(messages.append)
+    view._sync_scene(None)
+    assert "Sky not drawn: Skydome.fx missing" in messages[-1]
+    assert scene.draws and set(map(tuple, scene.draws)) <= set(map(tuple, view.draw_list))
+    view._scene = view._sky = view._water = None
     view.close()

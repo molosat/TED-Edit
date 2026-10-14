@@ -8,6 +8,9 @@ using the design notes.
 Phase 3 draws water, lava and ice through `TerrainWater/Lava/Ice`, with
 reflection, refraction and sky-cube render targets, using
 the design notes.
+Phase 4 draws the sky domes from the game's ALO models and clears to the map's
+colour, using the design notes; space maps open with their
+star sphere and nebula.
 OpenGL remains the default and provides an approximate fallback.
 Choose **Settings > 3D renderer > Direct3D 9 (game shaders, experimental)**
 to use it. If the DLL or its runtime cannot load, or Qt is not using the
@@ -79,9 +82,11 @@ py -3.12 -m tededit.tools.render_capture C:\maps\MAP.ted --out out.png --camera 
 optional. The default camera is the saved map camera. An explicit pose has
 pitch/yaw in degrees, then target x/y/z and distance in world units. Width and
 height default to 1280 and 720. The tool creates a hidden native QWidget for the
-device HWND, shares `TerrainScene` and `PrimScene` with the 3D tab, and writes PNG
-through QImage. `--no-prims` leaves out decals and tracks; `--no-water`
-leaves out water, lava and ice (drawn with the scroll clock at 0).
+device HWND, shares `TerrainScene`, `PrimScene`, `WaterScene` and `SkyScene`
+with the 3D tab, and writes PNG through QImage. `--no-prims` leaves out decals and tracks; `--no-water`
+leaves out water, lava and ice (drawn with the scroll clock at 0); `--no-sky`
+leaves out the sky domes and the map's clear colour (the pre-Phase 4 frame). Space
+maps are accepted and use the space camera planes (near 10, far 100000).
 It never shows the window or presents a frame. Missing DLLs and invalid scene
 inputs produce a clear stderr diagnostic and a nonzero exit code.
 
@@ -146,7 +151,27 @@ rebuild with the editor's top-down orthographic camera, ambient 0.5 and a
 white cloud texture. Missing water textures use white and are reported;
 other failures suspend the water and report "Water not drawn" while the
 terrain keeps drawing. The Layers dock Water toggle is the editor's View
-Water. Sky domes (P4) and objects (P5) are not in the cube or the passes yet.
+Water. Phase 4 renders the sky domes into the cube faces and Ice's reflection;
+objects (P5) are not in the passes yet.
+
+## Sky domes (Phase 4)
+
+`SkyScene` (`tededit/d3d/sky_scene.py`) draws the environment's primary and
+secondary domes. `tededit/d3d/sky.py` (no Qt or DLL) resolves the dome types
+from the game XML, reads their ALOs through `tededit/alo.py`, and computes
+each sub-mesh's world (the terrain box centre or the space origin, the dome
+angles, `Scale_Factor` and the mesh's bone; the sun billboard faces the eye),
+its `m_sphAll` per pass and its engine constants. The background texture
+request parses the models and textures (`SKY_ASSETS_KEY`). Each item has one
+effect instance per pass (main, cube, reflection). Order: `In_Background`
+domes (space) first without depth writes, then terrain, prims and the opaque
+sky meshes, water, and the transparent sky meshes. The cube faces draw the
+domes at the origin with the sun at intensity 0.5 and `m_time` 0. Land frames
+clear to `water_sky_color`; space frames clear to black (the editor keeps the
+previous map's colour). A missing texture uses white; a missing effect or
+mesh drops that item; each is reported as "Sky not drawn: ..." while the rest
+of the view keeps drawing. Planets, asteroids and the domes' particle proxies
+are Phase 5. The native DLL is unchanged.
 
 ## C ABI and ownership
 
@@ -230,7 +255,7 @@ The usual managed pool is [unsupported on 9Ex](https://learn.microsoft.com/en-us
 
 ```bat
 set QT_QPA_PLATFORM=offscreen
-py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py
+py -3.12 -m pytest tests/test_d3d_camera.py tests/test_d3d_effects.py tests/test_d3d_scene.py tests/test_d3d_renderer.py tests/test_d3d_terrain.py tests/test_d3d_prims.py tests/test_d3d_prim_scene.py tests/test_d3d_water.py tests/test_d3d_water_scene.py tests/test_ui_d3d.py tests/test_render_capture.py tests/test_gamedata.py tests/test_ui_gamedata.py tests/test_preview.py tests/test_alo.py tests/test_d3d_sky.py tests/test_d3d_sky_scene.py
 ```
 
 The camera and missing-DLL checks work headlessly. The native smoke test skips

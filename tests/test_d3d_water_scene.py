@@ -208,3 +208,33 @@ def test_pending_reset_during_rebuild_is_retried(monkeypatch):
         scene.sync(camera, 640, 480)
     scene.sync(camera, 640, 480)
     assert scene.draws and calls["n"] > 1
+
+
+class SkyStub:
+    def __init__(self):
+        self.faces, self.reflections = [], []
+
+    def cube_draws(self, face):
+        self.faces.append(face)
+        return [("sky", face)]
+
+    def reflection_draws(self, camera, width, height, seconds=0.):
+        self.reflections.append((camera, seconds))
+        return [("sky", "reflection")]
+
+
+@pytest.mark.parametrize("mode", [water_module.MODE_WATER, water_module.MODE_ICE])
+def test_sky_domes_draw_into_the_cube_and_the_ice_reflection(monkeypatch, mode):
+    scene, renderer, terrain, camera, loaded, settings = build(mode, monkeypatch=monkeypatch)
+    sky = SkyStub()
+    scene.set_sky(sky)
+    renderer.passes.clear()
+    scene.sync(camera, 640, 480, seconds=2.)
+    cube = [p for p in renderer.passes if renderer.targets[p[0]][2]]
+    reflection = [p for p in renderer.passes if renderer.targets[p[0]][:2] == (512, 512)][:1]
+    if mode == water_module.MODE_WATER:
+        # pass43: the domes after the clear; Water at LOD 2 hides them in its reflection.
+        assert [p[3] for p in cube] == [[("sky", face)] for face in range(6)] and sky.faces == list(range(6))
+        assert ("sky", "reflection") not in reflection[0][3] and not sky.reflections
+    else:
+        assert reflection[0][3][-1] == ("sky", "reflection") and sky.reflections[0][1] == 2.

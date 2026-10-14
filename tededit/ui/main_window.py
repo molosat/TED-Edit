@@ -1730,7 +1730,10 @@ class MainWindow(QMainWindow):
         if raw_slots is not None and hasattr(self.terrain_view, "raw_texture_names"):
             names = self.terrain_view.raw_texture_names(self.model, self.document)
         name_key = tuple(names.items()) if isinstance(names, dict) else names
-        key = ("textures", self._game_generation, self._map_generation, used, raw_slots is not None, name_key)
+        sky = None
+        if raw_slots is not None and hasattr(self.terrain_view, "sky_request"):
+            sky = self.terrain_view.sky_request(self.document)
+        key = ("textures", self._game_generation, self._map_generation, used, raw_slots is not None, name_key, sky)
         if self._textures_requested == key:
             return
         self._textures_requested = key
@@ -1739,8 +1742,19 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Loading terrain slot textures…")
         if raw_slots is not None:
             from ..d3d.scene import load_texture_bytes
+            from ..d3d.sky import SKY_ASSETS_KEY, load_sky_assets
             from ..gamedata import GameData
-            self._start_task(key, lambda: load_texture_bytes(GameData(root, **options), names))
+
+            def load():
+                # ALOs are parsed here, off the GUI thread (pass43).
+                gamedata = GameData(root, **options)
+                textures, failures = load_texture_bytes(gamedata, names)
+                if sky is None:  # a view without a sky scene
+                    return textures, failures
+                assets = load_sky_assets(gamedata, sky)
+                textures[SKY_ASSETS_KEY] = assets
+                return textures, failures + list(assets.failures)
+            self._start_task(key, load)
         else:
             self._start_task(key, lambda: load_slot_images(root, names, **options))
 

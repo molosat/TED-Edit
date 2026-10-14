@@ -2,8 +2,8 @@
 
 Per frame the editor clears a 128x128 sky cube, renders a 512x512 reflection
 (Water, Ice) and refraction (Water) of the baked terrain chunks, then draws
-the water chunks through the mode's game effect. Sky domes and objects are
-later phases; their absence leaves the cube and the targets' clear colours.
+the water chunks through the mode's game effect. The sky scene (pass43) draws
+its domes into the cube faces and the Ice reflection; objects are a later phase.
 """
 
 from dataclasses import replace
@@ -55,6 +55,7 @@ class WaterScene:
         self.settings = None
         self.lighting = terrain_lighting(None)
         self._terrain = None
+        self._sky = None
         self._visible = True
         self._texture_bytes = {}
         self._heights_key = None
@@ -110,6 +111,10 @@ class WaterScene:
     def set_terrain(self, terrain):
         """The TerrainScene whose chunk passes the reflections bake."""
         self._terrain = terrain
+
+    def set_sky(self, sky):
+        """The SkyScene whose domes the sky cube and the Ice reflection draw."""
+        self._sky = sky
 
     def set_visible(self, visible):
         self._visible = bool(visible)
@@ -375,14 +380,16 @@ class WaterScene:
         for parameter, role in water_texture_parameters(settings.mode).items():
             if role in textures:
                 self._bind(effect, "set_texture", parameter, textures[role])
-        self._render_targets(settings, camera, width, height)
+        self._render_targets(settings, camera, width, height, seconds)
 
-    def _render_targets(self, settings, camera, width, height):
+    def _render_targets(self, settings, camera, width, height, seconds=0.):
         sky = d3dcolor(settings.sky_colour)
         cube = self._targets.get("sky_cube")
         if cube is not None:
             for face in range(6):
-                self.renderer.render_target(cube, [], sky, face)
+                # DECOMPILED FUN_1401e9d90: cleared to the water sky colour, then the domes.
+                draws = self._sky.cube_draws(face) if self._sky is not None else []
+                self.renderer.render_target(cube, draws, sky, face)
         if not (settings.needs_reflection or settings.needs_refraction):
             return
         if self._baked is not None and self._terrain is not None:
@@ -401,4 +408,8 @@ class WaterScene:
                 for key in ("m_sphAll", "m_fogVals"):
                     self._bind_value(self._baked, key, self.lighting.constants[key])
                 self._bind_camera(self._baked, pass_camera, width, height)
+            if (preset == REFLECTION_PRESET and settings.mode != MODE_WATER and self._sky is not None):
+                # OBSERVED trace_ice #22: the dome after the chunks. Water at LOD 2
+                # hides the domes and clears white (FUN_1401e9250, pass42 section 2).
+                draws = draws + self._sky.reflection_draws(pass_camera, width, height, seconds)
             self.renderer.render_target(target, draws, clear)
