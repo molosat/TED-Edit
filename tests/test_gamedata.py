@@ -45,6 +45,51 @@ def pack(root, meg, filename, files):
     return loose(root, "Data/" + filename, meg.build(files))
 
 
+def test_mod_loose_overrides_base_and_last_mod_wins(tmp_path):
+    root = install(tmp_path)
+    first, last = tmp_path / "first-mod", tmp_path / "last-mod"
+    loose(root, "Data/XML/X.xml", b"base")
+    loose(first, "Data/XML/X.xml", b"first mod")
+    loose(last, "Data/XML/X.xml", b"last mod")
+    data = gd.GameData(root, mods=[first, last])
+    assert data.read("data/xml/x.xml") == b"last mod"
+    assert data.loose_path("data/xml/x.xml") == last / "Data/XML/X.xml"
+    assert gd.GameData(root, mods=[]).read("data/xml/x.xml") == b"base"
+    assert gd.GameData(root).read("data/xml/x.xml") == b"base"
+
+
+def test_mod_manifest_meg_overrides_base_loose_and_ignores_unlisted(meg, tmp_path):
+    root = install(tmp_path)
+    mod = tmp_path / "mod"
+    loose(root, "Data/XML/X.xml", b"base loose")
+    pack(root, meg, "base.meg", [(r"DATA\XML\Y.XML", b"base packed")])
+    pack(mod, meg, "first.meg", [(r"DATA\XML\X.XML", b"mod first")])
+    pack(mod, meg, "last.meg", [(r"DATA\XML\X.XML", b"mod last"),
+                               (r"DATA\XML\Y.XML", b"mod packed")])
+    pack(mod, meg, "ignored.meg", [(r"DATA\XML\Y.XML", b"ignored")])
+    manifest(mod, "first.meg", "last.meg")
+    data = gd.GameData(root, mods=[mod])
+    assert data.read("DATA/XML/X.XML") == b"mod last"
+    assert data.read("DATA/XML/Y.XML") == b"mod packed"
+    assert data.loose_path("DATA/XML/X.XML") is None
+    assert gd.GameData(root).read("DATA/XML/Y.XML") == b"base packed"
+    assert gd.GameData(root)._cache_key() != data._cache_key()
+
+
+def test_mod_loose_wins_over_its_own_megs(meg, tmp_path):
+    root = install(tmp_path)
+    mod = tmp_path / "mod"
+    pack(mod, meg, "mod.meg", [(r"DATA\XML\X.XML", b"packed")])
+    loose(mod, "Data/XML/X.xml", b"loose")
+    assert gd.GameData(root, mods=[mod]).read("DATA/XML/X.XML") == b"loose"
+
+
+def test_mod_root_requires_data(tmp_path):
+    root = install(tmp_path)
+    with pytest.raises(FileNotFoundError, match="No Data directory"):
+        gd.GameData(root, mods=[tmp_path / "missing"])
+
+
 def test_find_roots_environment_and_steam_libraries(monkeypatch, tmp_path):
     steam = tmp_path / "steam"
     library = tmp_path / "extra"

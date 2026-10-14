@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QSettings, QThreadPool, QTimer, Qt, Slot
-from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
 from .. import brushes, kernel
@@ -36,6 +36,31 @@ from .new_map_dialog import NewMapDialog
 
 
 def create_terrain_view(parent):
+    """Use the chosen renderer, with a reported OpenGL fallback if unavailable."""
+    from PySide6.QtGui import QGuiApplication
+    settings = getattr(parent, "settings", None) or QSettings("tededit", "tededit")
+    reason = ""
+    if settings.value("terrainRenderer", "OpenGL") == "Direct3D9":
+        try:
+            from ..d3d.renderer import load_dll
+            load_dll()
+            if QGuiApplication.platformName().lower() != "windows":
+                raise RuntimeError(f"Direct3D 9 requires Qt's windows platform (current: {QGuiApplication.platformName()})")
+            from .d3d_view import D3DTerrainView
+            return D3DTerrainView(parent)
+        except (ImportError, OSError, RuntimeError) as exc:
+            reason = f"Using OpenGL (approximate): {exc}"
+            if hasattr(parent, "statusBar"):
+                parent.statusBar().showMessage(reason)
+    try:
+        view = _create_opengl_terrain_view(parent)
+    except Exception as exc:
+        raise RuntimeError(f"{reason}\n{exc}" if reason else str(exc)) from exc
+    view.renderer_fallback_reason = reason
+    return view
+
+
+def _create_opengl_terrain_view(parent):
     """Probe before constructing a widget which needs desktop GL."""
     from PySide6.QtGui import QGuiApplication, QOpenGLContext, QSurfaceFormat
     if QGuiApplication.platformName() in ("offscreen", "minimal"):
@@ -72,6 +97,7 @@ class MainWindow(QMainWindow):
         self._selection_order = []
         self._object_drag_origin = self._object_drag_positions = None
         self.game_data = self._game_root = None
+        self._mods = ()
         self.texture_catalog = None
         self._game_generation = self._map_generation = 0
         self._tasks = {}
@@ -204,12 +230,27 @@ class MainWindow(QMainWindow):
         self.convert_water_action = self._action(tools_menu, "Convert Water", self.convert_water)
         view_menu = self.menuBar().addMenu("&View")
         self._action(view_menu, "&Fit", self.view.fit, "F")
+        self.map_camera_action = self._action(view_menu, "Map camera", self._reset_map_camera)
         for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
                      self.cinematics_dock, self.events_dock, self.settings_dock, self.features_dock):
             view_menu.addAction(dock.toggleViewAction())
         settings_menu = self.menuBar().addMenu("&Settings")
         self._action(settings_menu, "Game folder…", self.choose_game_folder)
-        self.mod_folder_action = self._action(settings_menu, "Mod folder…", self.choose_mod_folder)
+        self.mod_folder_action = self._action(settings_menu, "Choose mod folder…", self.choose_mod_folder)
+        self.clear_mod_folder_action = self._action(settings_menu, "Clear mod folder", self.clear_mod_folder)
+        renderer_menu = settings_menu.addMenu("3D renderer")
+        self.renderer_actions = {}
+        self.renderer_group = QActionGroup(self)
+        self.renderer_group.setExclusive(True)
+        selected = self.settings.value("terrainRenderer", "OpenGL")
+        for key, text in (("OpenGL", "OpenGL (approximate)"),
+                          ("Direct3D9", "Direct3D 9 (game shaders, experimental)")):
+            action = self._action(renderer_menu, text,
+                                  lambda _checked=False, choice=key: self.set_terrain_renderer(choice))
+            action.setCheckable(True)
+            self.renderer_group.addAction(action)
+            action.setChecked(key == selected or key == "OpenGL" and selected not in ("OpenGL", "Direct3D9"))
+            self.renderer_actions[key] = action
         self._action(settings_menu, "Template index…", self.choose_template_index)
         help_menu = self.menuBar().addMenu("&Help")
         self.about_action = self._action(help_menu, "&About", self.show_about)
@@ -1269,6 +1310,8 @@ class MainWindow(QMainWindow):
             return
         self._end_stroke()
         if self._confirm_unsaved():
+            if self.terrain_view is not None and hasattr(self.terrain_view, "cleanup"):
+                self.terrain_view.cleanup()
             self._detach_document()
             event.accept()
         else:
@@ -1290,11 +1333,44 @@ class MainWindow(QMainWindow):
             self.set_game_folder(path)
 
     def choose_mod_folder(self):
-        path = QFileDialog.getExistingDirectory(self, "Choose mod folder",
+        path = QFileDialog.getExistingDirectory(self, "Choose mod folder (contains Data)",
                                                 str(self.settings.value("modFolder", "")))
         if path:
             self.settings.setValue("modFolder", path)
+            if self._game_root is not None:
+                self.set_game_folder(self._game_root)
         return path
+
+    def clear_mod_folder(self):
+        self.settings.remove("modFolder")
+        if self._game_root is not None:
+            self.set_game_folder(self._game_root)
+        else:
+            self.statusBar().showMessage("Mod folder cleared")
+
+    def set_terrain_renderer(self, choice):
+        self.settings.setValue("terrainRenderer", choice)
+        self.renderer_actions[choice].setChecked(True)
+        if self.terrain_view is None:
+            return
+        selected = self.tabs.currentIndex()
+        self._terrain_failure_timer.stop()
+        old = self.terrain_view
+        if hasattr(old, "cleanup"):
+            old.cleanup()
+        self.terrain_view = None
+        self._textures_requested = None
+        self._terrain_dirty = True
+        self._tab_changed(1)
+        self.tabs.setCurrentIndex(selected)
+
+    def _reset_map_camera(self):
+        self.tabs.setCurrentIndex(1)
+        view = self.terrain_view
+        if view is not None and hasattr(view, "reset_map_camera"):
+            view.reset_map_camera()
+        else:
+            self.statusBar().showMessage("Map camera requires the Direct3D 9 renderer")
 
     def test_in_game(self, _checked=False):
         self._end_stroke()
@@ -1317,13 +1393,16 @@ class MainWindow(QMainWindow):
         self._end_stroke()
         if self.model is None or self.model.heights is None:
             return False
+        # Choosing a destination can start a mod reindex. Keep the currently
+        # loaded data snapshot for this preview while that worker completes.
+        game_data = self.game_data
         folder = self.choose_mod_folder()
         if not folder:
             return False
         try:
             source = self.document if self.document is not None else self.model
             path = preview_path(source, folder)
-            image = render_preview(source, self.game_data)
+            image = render_preview(source, self.game_data or game_data)
             dialog = PreviewDialog(image, path, self)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return False
@@ -1354,6 +1433,8 @@ class MainWindow(QMainWindow):
         self._game_generation += 1
         self._game_root = Path(root) if root else None
         self.game_data = None
+        mod = self.settings.value("modFolder", "")
+        self._mods = (Path(mod),) if mod else ()
         self.template_provider.game = {}
         self.template_provider.xml = None
         self._set_texture_catalog(None)
@@ -1365,13 +1446,16 @@ class MainWindow(QMainWindow):
         self._clear_terrain_features()
         if self.terrain_view is not None:
             self.terrain_view.set_textures({})
+            if hasattr(self.terrain_view, "set_game_data"):
+                self.terrain_view.set_game_data(None)
         if self._game_root is None:
             self.settings.remove("gameFolder")
             self.statusBar().showMessage("Game folder cleared")
             return
         self.statusBar().showMessage("Indexing game object type names…")
         selected = self._game_root
-        self._start_task(("names", self._game_generation), lambda: index_install(selected))
+        options = {"mods": self._mods} if self._mods else {}
+        self._start_task(("names", self._game_generation), lambda: index_install(selected, **options))
 
     @Slot(object, object)
     def _task_finished(self, key, result):
@@ -1385,18 +1469,22 @@ class MainWindow(QMainWindow):
                 return
             self.game_data, names = result
             root = self.game_data.root
+            options = {"mods": self._mods} if self._mods else {}
             self._start_task(("templates", self._game_generation),
-                             lambda: build_object_templates(root, names))
+                             lambda: build_object_templates(root, names, **options))
             self._set_texture_catalog(texture_stems(self.game_data))
             self._refresh_track_textures()
             self.settings.setValue("gameFolder", str(self.game_data.root))
             self.set_type_names(names)
-            self.statusBar().showMessage(f"Game data ready: {len(names)} object type names")
+            if self.terrain_view is not None and hasattr(self.terrain_view, "set_game_data"):
+                self.terrain_view.set_game_data(self.game_data)
+            self.statusBar().showMessage(f"Game data ready: {len(names)} object type names{self._mod_status()}")
             self._request_textures()
             self._request_feature_textures()
         elif key[0] == "templates":
             root = self._game_root
-            self._start_task(("xml", self._game_generation), lambda: build_xml_catalogue(root))
+            options = {"mods": self._mods} if self._mods else {}
+            self._start_task(("xml", self._game_generation), lambda: build_xml_catalogue(root, **options))
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Object templates unavailable. {result}")
                 return
@@ -1404,14 +1492,14 @@ class MainWindow(QMainWindow):
             self._refresh_templates()
             land = len(result["land"].templates) if "land" in result else 0
             space = len(result["space"].templates) if "space" in result else 0
-            self.statusBar().showMessage(f"Object templates ready: {land} land, {space} space")
+            self.statusBar().showMessage(f"Object templates ready: {land} land, {space} space{self._mod_status()}")
         elif key[0] == "xml":
             self.template_provider.xml = None if isinstance(result, Exception) else result
             self._refresh_templates()
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
             else:
-                self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types")
+                self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types{self._mod_status()}")
         elif key[0] == "feature_composite":
             if key[2] != self._map_generation or key[3] != self._feature_composite_serial:
                 return
@@ -1436,8 +1524,14 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Textures unavailable; using palette colours. {result}")
                 return
             images, failures = result
-            self.terrain_view.set_textures(images)
-            self.statusBar().showMessage(f"Loaded {len(images)} terrain textures; {len(failures)} palette fallbacks")
+            if getattr(self.terrain_view, "raw_texture_slots", None) is not None:
+                self.terrain_view.set_texture_bytes(images)
+            else:
+                self.terrain_view.set_textures(images)
+            self.statusBar().showMessage(f"Loaded {len(images)} terrain textures; {len(failures)} fallbacks{self._mod_status()}")
+
+    def _mod_status(self):
+        return f"; active mod: {self._mods[-1]}" if self._mods else ""
 
     def set_type_names(self, names):
         resolved = {}
@@ -1459,6 +1553,10 @@ class MainWindow(QMainWindow):
         if self.terrain_view is None:
             try:
                 view = create_terrain_view(self)
+                if hasattr(view, "message"):
+                    view.message.connect(self.statusBar().showMessage)
+                if hasattr(view, "set_game_data"):
+                    view.set_game_data(self.game_data)
                 if hasattr(view, "failed"):
                     view.failed.connect(self._defer_terrain_failure)
                 old = self.tabs.widget(1)
@@ -1475,6 +1573,9 @@ class MainWindow(QMainWindow):
                 self._terrain_failed(str(exc))
                 return
         self._sync_terrain()
+        reason = getattr(self.terrain_view, "renderer_fallback_reason", "")
+        if reason:
+            self.statusBar().showMessage(reason)
 
     @Slot(str)
     def _defer_terrain_failure(self, message):
@@ -1483,6 +1584,9 @@ class MainWindow(QMainWindow):
             self._terrain_failure_timer.start(0)
 
     def _terrain_failed(self, message):
+        self._terrain_failure_timer.stop()
+        if self.terrain_view is not None and hasattr(self.terrain_view, "cleanup"):
+            self.terrain_view.cleanup()
         self.terrain_view = None
         self._textures_requested = None
         self._terrain_dirty = True
@@ -1496,6 +1600,7 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(1)
         self.tabs.blockSignals(False)
         old.deleteLater()
+        self.statusBar().showMessage(f"3D view unavailable: {message}")
 
     def _check_terrain_context(self):
         view = self.terrain_view
@@ -1510,6 +1615,8 @@ class MainWindow(QMainWindow):
         try:
             if self._terrain_dirty:
                 self.terrain_view.set_model(self.model)
+                if hasattr(self.terrain_view, "set_document"):
+                    self.terrain_view.set_document(self.document)
                 self._terrain_dirty = False
                 self._apply_terrain_features()
             visible, opacity = self.layers_dock.state("passability")
@@ -1603,20 +1710,29 @@ class MainWindow(QMainWindow):
         if self._feature_textures_requested == key:
             return
         self._feature_textures_requested = key
-        self._start_task(key, lambda: load_feature_textures(root, names))
+        options = {"mods": self._mods} if self._mods else {}
+        self._start_task(key, lambda: load_feature_textures(root, names, **options))
 
     def _request_textures(self):
         if self.game_data is None or self.model is None or self.terrain_view is None or self.tabs.currentIndex() != 1:
             return
-        used = tuple(sorted(map(int, np.unique(self.model.layers)))) if self.model.layers is not None else ()
-        key = ("textures", self._game_generation, self._map_generation, used)
+        raw_slots = getattr(self.terrain_view, "raw_texture_slots", None)
+        used = (tuple(raw_slots) if raw_slots is not None else
+                tuple(sorted(map(int, np.unique(self.model.layers)))) if self.model.layers is not None else ())
+        names = tuple(name if slot in used else "" for slot, name in enumerate(self.model.layer_names))
+        key = ("textures", self._game_generation, self._map_generation, used, raw_slots is not None, names)
         if self._textures_requested == key:
             return
         self._textures_requested = key
-        root, names = self.game_data.root, self.model.layer_names
-        names = tuple(name if slot in used else "" for slot, name in enumerate(names))
+        root = self.game_data.root
+        options = {"mods": self._mods} if self._mods else {}
         self.statusBar().showMessage("Loading terrain slot textures…")
-        self._start_task(key, lambda: load_slot_images(root, names))
+        if raw_slots is not None:
+            from ..d3d.scene import load_texture_bytes
+            from ..gamedata import GameData
+            self._start_task(key, lambda: load_texture_bytes(GameData(root, **options), names))
+        else:
+            self._start_task(key, lambda: load_slot_images(root, names, **options))
 
     def update_readout(self, gx, gy):
         model = self.model

@@ -25,24 +25,30 @@ class Task(QRunnable):
         self.signals.finished.emit(self.key, result)
 
 
-def index_install(root):
-    data = GameData(root)
+def _mod_options(mods):
+    # Preserve the existing empty-mod call contract, including test providers
+    # which replace GameData with a minimal root-only reader.
+    return {"mods": mods} if mods else {}
+
+
+def index_install(root, mods=()):
+    data = GameData(root, **_mod_options(mods))
     return data, type_names(data)
 
 
-def build_object_templates(root, names):
+def build_object_templates(root, names, mods=()):
     # Each job owns its GameData and archive cache.
     from ..game_templates import load_or_build
-    return load_or_build(GameData(root), names)
+    return load_or_build(GameData(root, **_mod_options(mods)), names)
 
 
-def build_xml_catalogue(root):
+def build_xml_catalogue(root, mods=()):
     """Read the editor's Add Object list without constructing any templates."""
     from .. import kernel
     from ..templates import XmlCatalogue
 
     # Petroglyph's Add Object tree ignores patches: pass38, section 7.
-    game = GameData(root, patches=False)
+    game = GameData(root, patches=False, **_mod_options(mods))
     synth = kernel.import_kernel_module("ted_object_synth")
     parser = kernel.import_kernel_module("xml_tolerant")
     definitions = synth.load_definitions(game.read, lambda: game.list("DATA/XML/*.XML"))
@@ -72,10 +78,10 @@ def build_xml_catalogue(root):
     return XmlCatalogue(definitions, factions, tuple(names), offered)
 
 
-def load_slot_images(root, names):
+def load_slot_images(root, names, mods=()):
     # Each job owns its archive cache; switching installs or indexing names can
     # never mutate the same GameData concurrently.
-    data = GameData(root)
+    data = GameData(root, **_mod_options(mods))
     images, failures = {}, []
     for slot, name in enumerate(names):
         if not name:
@@ -94,9 +100,9 @@ def load_slot_images(root, names):
     return images, failures
 
 
-def load_feature_textures(root, names):
+def load_feature_textures(root, names, mods=()):
     """Load the decal atlas and requested tracks with a job-owned archive cache."""
-    data = GameData(root)
+    data = GameData(root, **_mod_options(mods))
     images, failures = {}, []
     atlas_name = "d_master_decal.dds"
     for name in dict.fromkeys((atlas_name, *(name.lower() for name in names if name))):

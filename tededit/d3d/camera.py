@@ -1,6 +1,7 @@
 """D3DX row-vector matrices for a right-handed, Z-up world (angles in radians)."""
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -52,3 +53,86 @@ def orbit_eye(target, yaw, pitch, distance) -> np.ndarray:
     direction = (math.cos(pitch) * math.cos(yaw),
                  math.cos(pitch) * math.sin(yaw), math.sin(pitch))
     return np.ascontiguousarray(target + distance * np.asarray(direction), dtype=np.float32)
+
+
+# DECOMPILED (FUN_140282fe0, defaults block DAT_140f0d220 read live): the
+# editor clamps pitch to 0..80, yaw to -360..360 and distance to 0..60000; FOV
+# is fixed at 55. Its zoom-dependent pitch blend is disabled (threshold -1).
+EDITOR_PITCH_RANGE = (0., 80.)
+EDITOR_YAW_RANGE = (-360., 360.)
+EDITOR_DISTANCE_RANGE = (0., 60000.)
+# OBSERVED (live projection matrix, 2026-10-13): x scale cot(27.5 deg), y scale
+# x * 4/3, near 1, far 60000, whatever the pane's shape. The 4:3 image is
+# stretched to the pane, so FOV is horizontal and the aspect is fixed.
+EDITOR_ASPECT = 4 / 3
+
+
+def editor_projection(fov_deg=55., near=1., far=60000.) -> np.ndarray:
+    """The editor's fixed-aspect projection: horizontal FOV, 4:3, D3D depth 0..1."""
+    vertical = 2 * math.atan(math.tan(math.radians(fov_deg) / 2) / EDITOR_ASPECT)
+    return perspective_fov_rh(vertical, EDITOR_ASPECT, near, far)
+
+
+def editor_camera_eye(target, pitch_deg, yaw_deg, distance) -> np.ndarray:
+    """DECOMPILED FUN_140282fe0: T(target) Rx(90) Ry(-yaw) Rx(-pitch), eye on local +Z.
+
+    eye = target + distance * (-sin(y)*cos(p), -cos(y)*cos(p), sin(p)), after
+    the editor's clamps. Pitch is elevation; yaw 0 looks north from the south.
+    """
+    pitch = math.radians(min(max(pitch_deg, EDITOR_PITCH_RANGE[0]), EDITOR_PITCH_RANGE[1]))
+    yaw = math.radians(min(max(yaw_deg, EDITOR_YAW_RANGE[0]), EDITOR_YAW_RANGE[1]))
+    distance = min(max(distance, EDITOR_DISTANCE_RANGE[0]), EDITOR_DISTANCE_RANGE[1])
+    direction = np.array((-math.sin(yaw) * math.cos(pitch), -math.cos(yaw) * math.cos(pitch),
+                          math.sin(pitch)))
+    return np.asarray(target, dtype=float) + distance * direction
+
+
+@dataclass
+class EditorCamera:
+    """RH, Z-up, horizontal 55-degree FOV at a fixed 4:3 aspect; D3DX row-vector matrices.
+
+    OBSERVED: projected map objects land on the editor's capture of the same pose.
+
+    Saved pitch/yaw are decoded through fields.read_field, in degrees.
+    Point transforms are [x,y,z,1] @ world @ view @ projection; depth is 0..1.
+    """
+
+    target: object
+    pitch_deg: float
+    yaw_deg: float
+    distance: float
+    fov_deg: float = 55.0
+    near: float = 1.0
+    far: float = 60000.0
+
+    def __post_init__(self):
+        self.target = _xyz(self.target, "target").copy()
+        self.matrices(1, 1)  # Validate the pose and projection before native use.
+
+    @property
+    def eye(self):
+        return editor_camera_eye(self.target, self.pitch_deg, self.yaw_deg, self.distance)
+
+    def matrices(self, width, height):
+        if not all(math.isfinite(v) and v > 0 for v in (width, height)):
+            raise ValueError("Camera dimensions must be finite and positive")
+        # At a pole +Z is parallel to the sight line; use a stable alternate up.
+        up = (0, 1, 0) if abs(math.cos(math.radians(self.pitch_deg))) < 1e-6 else (0, 0, 1)
+        # The pane size is validated only: the editor stretches a 4:3 frame to fit.
+        return (np.eye(4, dtype=np.float32), look_at_rh(self.eye, self.target, up),
+                editor_projection(self.fov_deg, self.near, self.far))
+
+
+def map_camera(document) -> EditorCamera | None:
+    """Read the saved kernel camera, returning None when its pose is absent."""
+    if document is None:
+        return None
+    from ..fields import read_field
+    values = [read_field(document, "camera." + name).value
+              for name in ("target", "pitch", "yaw", "distance")]
+    if any(value is None for value in values):
+        return None
+    try:
+        return EditorCamera(*values)
+    except (TypeError, ValueError):
+        return None

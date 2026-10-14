@@ -1,0 +1,134 @@
+"""Renderer selection and the native view's editor contract without a GPU."""
+
+import ast
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtWidgets import QWidget
+
+from tededit.d3d import renderer
+from tededit.ui import main_window
+from tededit.ui.d3d_view import D3DTerrainView
+from test_ui_smoke import app, isolated_settings, synthetic_model
+
+
+def test_renderer_default_and_missing_dll_fallback(app, monkeypatch):
+    monkeypatch.setattr(main_window, "_create_opengl_terrain_view", lambda parent: QWidget(parent))
+    monkeypatch.setattr(renderer, "DLL_PATH", Path("missing-phase0-tedrender.dll"))
+    window = main_window.MainWindow()
+    assert window.settings.value("terrainRenderer", "OpenGL") == "OpenGL"
+    assert window.renderer_actions["OpenGL"].isChecked()
+    window.renderer_actions["Direct3D9"].trigger()
+    window.tabs.setCurrentIndex(1)
+    assert not isinstance(window.terrain_view, D3DTerrainView)
+    assert "OpenGL (approximate)" in window.statusBar().currentMessage()
+    assert "missing" in window.statusBar().currentMessage()
+    window.close()
+
+
+def test_renderer_non_windows_platform_falls_back(app, monkeypatch):
+    monkeypatch.setattr(renderer, "load_dll", lambda: object())
+    monkeypatch.setattr(main_window, "_create_opengl_terrain_view", lambda parent: QWidget(parent))
+    window = main_window.MainWindow()
+    window.set_terrain_renderer("Direct3D9")
+    window.tabs.setCurrentIndex(1)
+    assert "windows platform" in window.statusBar().currentMessage()
+    assert "offscreen" in window.statusBar().currentMessage()
+    window.close()
+
+
+def test_renderer_selects_d3d_when_dll_loads_on_windows(app, monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+    monkeypatch.setattr(renderer, "load_dll", lambda: object())
+    monkeypatch.setattr(QGuiApplication, "platformName", lambda: "windows")
+    window = main_window.MainWindow()
+    window.set_terrain_renderer("Direct3D9")
+    view = main_window.create_terrain_view(window)
+    assert isinstance(view, D3DTerrainView) and view.renderer is None
+    view.close()
+    window.close()
+
+
+def test_switch_replaces_existing_widget_and_preserves_tab(app, monkeypatch):
+    class FakeView(QWidget):
+        def cleanup(self):
+            self.cleaned = True
+    monkeypatch.setattr(main_window, "create_terrain_view", FakeView)
+    window = main_window.MainWindow()
+    window.tabs.setCurrentIndex(1)
+    original = window.terrain_view
+    window.tabs.setCurrentIndex(0)
+    window.renderer_actions["Direct3D9"].trigger()
+    assert original.cleaned
+    assert window.terrain_view is not original
+    assert window.tabs.widget(1) is window.terrain_view
+    assert window.tabs.currentIndex() == 0
+    assert window.settings.value("terrainRenderer") == "Direct3D9"
+    window.close()
+
+
+def test_native_view_exposes_all_mainwindow_terrain_methods(app):
+    tree = ast.parse(Path(main_window.__file__).read_text(encoding="utf-8-sig"))
+    methods = {node.func.attr for node in ast.walk(tree) if isinstance(node, ast.Call)
+               and isinstance(node.func, ast.Attribute)
+               and isinstance(node.func.value, ast.Attribute)
+               and isinstance(node.func.value.value, ast.Name)
+               and node.func.value.value.id == "self" and node.func.value.attr == "terrain_view"}
+    methods.update(("set_features", "set_tracks", "set_cinematic_camera", "reset_camera",
+                    "cleanup", "reset_map_camera", "set_game_data", "set_document"))
+    view = D3DTerrainView()
+    assert all(callable(getattr(view, name, None)) for name in methods)
+    assert hasattr(view, "failed") and hasattr(view, "message")
+    # All unimplemented Phase 0 inputs accept the application's signatures.
+    view.set_features(None, multiply=None, additive=None)
+    view.set_tracks((), {}, True, 0.5)
+    view.set_overlay(None, 0.5)
+    view.set_show_objects(False)
+    view.set_show_light(False)
+    view.set_cinematic_camera(None)
+    view.set_model(synthetic_model())
+    view.set_textures({})
+    view.set_texture_bytes({0: b"raw DDS"})
+    view.cleanup()
+    assert view.renderer is None
+    view.close()
+
+
+def test_native_map_camera_resets_and_keeps_orbit_pose_during_edits(app, monkeypatch):
+    from tededit.d3d.camera import EditorCamera
+    from tededit.ui import d3d_view
+    saved = EditorCamera((10, 20, 30), 34, 70, 460)
+    monkeypatch.setattr(d3d_view, "map_camera", lambda document: saved)
+    view = D3DTerrainView()
+    view.set_model(synthetic_model())
+    view.set_document(object())
+    assert view.camera.pitch_deg == 34 and view.camera.yaw_deg == 70
+    view.camera.pitch_deg = 60
+    view.camera.target[0] = 999
+    view.set_model(synthetic_model())
+    assert view.camera.pitch_deg == 60
+    view.reset_map_camera()
+    assert view.camera.pitch_deg == 34
+    np.testing.assert_allclose(view.camera.target, (10, 20, 30))
+    np.testing.assert_allclose(saved.target, (10, 20, 30))
+    view.close()
+
+
+def test_shader_reload_reports_error_and_keeps_draw_list(app):
+    from tededit.d3d.scene import TERRAIN_EFFECT
+    from test_d3d_scene import prepared_scene
+    scene, camera = prepared_scene()
+    view = D3DTerrainView()
+    view._scene = scene
+    view.draw_list = scene.draws
+    original = list(view.draw_list)
+    messages = []
+    view.message.connect(messages.append)
+    scene.effects.data = b"invalid"
+    view._reload_effect(TERRAIN_EFFECT)
+    assert view.draw_list == original
+    assert "keeping previous" in messages[-1] and "D3DXCreateEffect" in messages[-1]
+    scene.effects.data = b"fixed effect"
+    view._reload_effect(TERRAIN_EFFECT)
+    assert view.draw_list != original and "Reloaded" in messages[-1]
+    view.close()

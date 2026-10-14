@@ -1,14 +1,18 @@
 """Native child HWND hosting the optional D3D9 renderer."""
 
 import math
+from dataclasses import replace
 from time import monotonic
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
-from ..d3d.camera import look_at_rh, orbit_eye, perspective_fov_rh
-from ..d3d.renderer import Renderer
+from ..d3d.camera import EditorCamera, map_camera
+from ..d3d.effects import EffectLibrary
+from ..d3d.scene import TERRAIN_EFFECT, TerrainScene
+from ..d3d.renderer import Renderer, RendererError
+from ..terrain import build_mesh
 
 
 class D3DView(QWidget):
@@ -31,8 +35,7 @@ class D3DView(QWidget):
         self.draw_list = []
         self.initialize_renderer = None
         self.before_render = None
-        self.target = np.zeros(3, dtype=np.float32)
-        self.yaw, self.pitch, self.distance = -math.pi / 2, math.radians(55), 500.0
+        self.camera = EditorCamera((0, 0, 0), 55, -90, 500)
         self._radius = 100.0
         self._mouse = None
         self._failed = False
@@ -63,14 +66,25 @@ class D3DView(QWidget):
         self.distance = self._radius / math.sin(math.radians(55) / 2) * 1.2
 
     def camera_matrices(self):
-        eye = orbit_eye(self.target, self.yaw, self.pitch, self.distance)
-        view = look_at_rh(eye, self.target, (0, 0, 1))
-        width, height = self._pixel_size()
-        projection = perspective_fov_rh(math.radians(55), width / height, 1.0, 10000.0)
-        return eye, view, projection
+        _, view, projection = self.camera.matrices(*self._pixel_size())
+        return self.camera.eye, view, projection
+
+    # Radian aliases retain the standalone spike's interface. Orbit and capture
+    # both use the same degree-based EditorCamera internally.
+    target = property(lambda self: self.camera.target,
+                      lambda self, value: setattr(self.camera, "target", np.asarray(value, dtype=float)))
+    yaw = property(lambda self: math.radians(self.camera.yaw_deg),
+                   lambda self, value: setattr(self.camera, "yaw_deg", math.degrees(value)))
+    pitch = property(lambda self: math.radians(self.camera.pitch_deg),
+                     lambda self, value: setattr(self.camera, "pitch_deg", math.degrees(value)))
+    distance = property(lambda self: self.camera.distance,
+                        lambda self, value: setattr(self.camera, "distance", value))
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._start_renderer()
+
+    def _start_renderer(self):
         if self._failed:
             return
         try:
@@ -108,6 +122,16 @@ class D3DView(QWidget):
             if elapsed >= 1.0:
                 self.frame_rate.emit(self._frames / elapsed)
                 self._frames, self._fps_start = 0, monotonic()
+        except RendererError as exc:
+            if exc.status == -4:
+                # A pending device reset prevents parameter updates. Let the
+                # frame path reset it, then retry scene binding next frame.
+                try:
+                    self.renderer.render(0.12, 0.16, 0.20, [])
+                except Exception as reset_exc:
+                    self._fail(reset_exc)
+            else:
+                self._fail(exc)
         except Exception as exc:
             self._fail(exc)
 
@@ -126,8 +150,13 @@ class D3DView(QWidget):
         self.cleanup()
         super().closeEvent(event)
 
+    def event(self, event):
+        if event.type() == QEvent.Type.DeferredDelete:
+            self.cleanup()
+        return super().event(event)
+
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             self._mouse = event.position()
             self.setFocus()
             event.accept()
@@ -135,12 +164,21 @@ class D3DView(QWidget):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._mouse is not None and event.buttons() & Qt.MouseButton.LeftButton:
+        if self._mouse is not None:
             delta = event.position() - self._mouse
             self._mouse = event.position()
-            self.yaw -= delta.x() * 0.008
-            self.pitch = float(np.clip(self.pitch + delta.y() * 0.008,
-                                       math.radians(5), math.radians(89)))
+            buttons = event.buttons()
+            pan = bool(buttons & Qt.MouseButton.MiddleButton or
+                       buttons & Qt.MouseButton.LeftButton and
+                       event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            if pan:
+                _, view, projection = self.camera.matrices(*self._pixel_size())
+                scale = 2 * self.distance / projection[1, 1] / max(self.height(), 1)
+                self.target += (-delta.x() * view[:3, 0] + delta.y() * view[:3, 1]) * scale
+            elif buttons & Qt.MouseButton.LeftButton:
+                self.yaw -= delta.x() * 0.008
+                self.pitch = float(np.clip(self.pitch + delta.y() * 0.008,
+                                           math.radians(5), math.radians(89)))
             event.accept()
 
     def mouseReleaseEvent(self, event):
@@ -151,3 +189,139 @@ class D3DView(QWidget):
         self.distance = float(np.clip(self.distance * math.exp(-event.angleDelta().y() / 120 * 0.15),
                                       self._radius * 0.05, self._radius * 100))
         event.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_R and hasattr(self, "reset_camera"):
+            self.reset_camera()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+
+class D3DTerrainView(D3DView):
+    """Phase 0 heightfield using layer 0 and the game's TerrainRenderBaked FXO."""
+
+    message = Signal(str)
+    raw_texture_slots = (0,)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._model = self._document = self._map_camera = None
+        self._effects = self._scene = None
+        self._raw_textures = {}
+        self.initialize_renderer = self._initialize_scene
+        self.before_render = self._sync_scene
+
+    def set_game_data(self, gamedata):
+        if self._effects is not None and self._effects.gamedata is gamedata:
+            return
+        # The device owns scene resources; recreate it when changing mounts so
+        # no effects or textures from the previous installation remain bound.
+        self.cleanup()
+        if self._effects is not None:
+            self._effects.changed.disconnect(self._reload_effect)
+            self._effects.deleteLater()
+        self._effects = EffectLibrary(gamedata, self) if gamedata is not None else None
+        if self._effects is not None:
+            self._effects.changed.connect(self._reload_effect)
+        self._raw_textures = {}
+        self._failed = False
+        if self.isVisible():
+            self._start_renderer()
+
+    def set_document(self, document):
+        if document is self._document:
+            return
+        self._document = document
+        self._map_camera = map_camera(document)
+        if self._map_camera is not None:
+            self.reset_map_camera()
+        else:
+            self.reset_camera()
+
+    def reset_map_camera(self):
+        self._map_camera = map_camera(self._document)
+        if self._map_camera is not None:
+            self.camera = replace(self._map_camera)
+        else:
+            self.message.emit("The map has no saved camera; using the terrain home view")
+            self.reset_camera()
+
+    def set_model(self, model):
+        first = self._model is None
+        self._model = model
+        mesh = build_mesh(model)
+        self._radius = max(float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0])) / 2, 20.0)
+        if self._scene is not None:
+            self._scene.set_model(model)
+        if first and self._map_camera is None:
+            self.reset_camera()
+
+    def reset_camera(self):
+        self.camera = EditorCamera((0, 0, 0), 55, -90, 500)
+        if self._model is not None:
+            self.frame_bounds(build_mesh(self._model).bounds)
+
+    def set_texture_bytes(self, textures):
+        self._raw_textures = dict(textures)
+        if self._scene is not None:
+            self._scene.set_texture_bytes(textures)
+
+    def set_textures(self, slot_images):
+        # P1 will add decoded texture/material inputs; P0 consumes raw DDS/TGA.
+        if not slot_images:
+            self.set_texture_bytes({})
+
+    def set_features(self, rgba, origin_world_xy=None, world_per_pixel=None, opacity=1.0,
+                     *, multiply=None, additive=None):
+        # P2 will render decals and tracks as prims.
+        pass
+
+    def set_tracks(self, tracks, textures, visible=True, opacity=1.0):
+        # P2 will render track ribbons with game effects.
+        pass
+
+    def set_overlay(self, rgba, opacity=0.5):
+        # P8 will render editor passability and brush overlays.
+        pass
+
+    def set_show_objects(self, show):
+        # P5a will load ALO objects and honour their visibility.
+        pass
+
+    def set_show_light(self, show):
+        # P1 will apply and toggle terrain lighting and baked shadows.
+        pass
+
+    def set_cinematic_camera(self, sample=None):
+        # P8 will add cinematic look-through alongside editor overlays.
+        pass
+
+    def _initialize_scene(self, renderer):
+        if self._effects is None:
+            return
+        self._scene = TerrainScene(renderer, self._effects)
+        if self._model is not None:
+            self._scene.set_model(self._model)
+        self._scene.set_texture_bytes(self._raw_textures)
+
+    def _sync_scene(self, renderer):
+        if self._scene is not None:
+            self._scene.sync(self.camera, *self._pixel_size())
+            self.draw_list = self._scene.draws
+
+    def _reload_effect(self, name):
+        if name != TERRAIN_EFFECT or self._scene is None:
+            return
+        try:
+            self._scene.reload_effect(name)
+            self.draw_list = self._scene.draws
+            self.message.emit(f"Reloaded game effect: {name}")
+        except Exception as exc:
+            # Failed edits keep the last usable effect and the existing scene.
+            self.message.emit(f"Effect reload failed; keeping previous {name}: {exc}")
+
+    def cleanup(self):
+        super().cleanup()
+        self._scene = None
+        self.draw_list = []

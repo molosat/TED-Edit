@@ -1,0 +1,97 @@
+"""Capture Phase 0 game-shader terrain on a hidden native Windows widget."""
+
+import argparse
+from dataclasses import replace
+from pathlib import Path
+import sys
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QApplication, QWidget
+
+from ..d3d.camera import EditorCamera, map_camera
+from ..d3d.effects import EffectLibrary
+from ..d3d.renderer import DLL_PATH, Renderer
+from ..d3d.scene import TerrainScene, load_texture_bytes
+from ..document import MapDocument
+from ..gamedata import GameData, find_game_roots
+
+
+def camera_argument(value):
+    if value == "map":
+        return value
+    try:
+        pitch, yaw, tx, ty, tz, distance = map(float, value.split(","))
+        return EditorCamera((tx, ty, tz), pitch, yaw, distance)
+    except (ValueError, TypeError) as exc:
+        raise argparse.ArgumentTypeError("Camera must be map or pitch,yaw,tx,ty,tz,distance (degrees/world units)") from exc
+
+
+def positive_int(value):
+    result = int(value)
+    if result < 1:
+        raise argparse.ArgumentTypeError("Dimensions must be positive")
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("map", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--width", type=positive_int, default=1280)
+    parser.add_argument("--height", type=positive_int, default=720)
+    parser.add_argument("--game", type=Path)
+    parser.add_argument("--mod", type=Path)
+    parser.add_argument("--camera", type=camera_argument, default="map")
+    parser.add_argument("--fov", type=float, default=55.0)
+    args = parser.parse_args(argv)
+    if not DLL_PATH.is_file():
+        print(f"Render capture: missing {DLL_PATH}. Build native\\tedrender\\build.cmd "
+              "with VS 2022 x64 and the June 2010 DirectX SDK.", file=sys.stderr)
+        return 1
+    widget = None
+    try:
+        app = QApplication.instance() or QApplication([sys.argv[0]])
+        if app.platformName().lower() != "windows":
+            raise RuntimeError("D3D9 capture requires Qt's windows platform; unset QT_QPA_PLATFORM")
+        document = MapDocument.from_bytes(args.map.read_bytes(), path=args.map)
+        model = document.to_model()
+        if model.heights is None or min(model.heights.shape) < 2:
+            raise ValueError("Capture requires a land heightfield with at least two rows and columns")
+        root = args.game or next(iter(find_game_roots()), None)
+        if root is None:
+            raise FileNotFoundError("No game installation found; pass --game ROOT or set TEDEDIT_GAME")
+        data = GameData(root, mods=[args.mod] if args.mod else [])
+        camera = map_camera(document) if args.camera == "map" else args.camera
+        if camera is None:
+            raise ValueError("The map has no usable saved camera; pass --camera pitch,yaw,tx,ty,tz,distance")
+        camera = replace(camera, fov_deg=args.fov)
+        textures, failures = load_texture_bytes(data, model.layer_names[:1])
+        if 0 not in textures:
+            raise FileNotFoundError("Cannot load terrain layer 0 colour texture: " + "; ".join(failures))
+        effects = EffectLibrary(data)
+        widget = QWidget()
+        widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        widget.resize(args.width, args.height)
+        # winId creates the device HWND; it never needs to be shown or presented.
+        with Renderer(int(widget.winId()), args.width, args.height) as renderer:
+            scene = TerrainScene(renderer, effects)
+            scene.set_model(model)
+            scene.set_texture_bytes(textures)
+            scene.sync(camera, args.width, args.height)
+            rgba = renderer.capture(args.width, args.height, scene.draws)
+        image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
+        if not image.save(str(args.out), "PNG"):
+            raise OSError(f"Could not write PNG: {args.out}")
+        print(f"Captured {args.width}x{args.height}: {args.out}")
+        return 0
+    except Exception as exc:
+        print(f"Render capture failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if widget is not None:
+            widget.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

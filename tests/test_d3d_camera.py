@@ -5,7 +5,84 @@ import math
 import numpy as np
 import pytest
 
-from tededit.d3d.camera import look_at_rh, orbit_eye, perspective_fov_rh
+from tededit.d3d.camera import EditorCamera, editor_camera_eye, look_at_rh, orbit_eye, perspective_fov_rh
+
+
+def test_editor_camera_pose_and_clip_centre():
+    camera = EditorCamera((125, 200, 30), 50, -35, 460)
+    world, view, projection = camera.matrices(960, 540)
+    for matrix in (world, view, projection):
+        assert matrix.shape == (4, 4) and matrix.dtype == np.float32 and matrix.flags.c_contiguous
+    clip = np.append(camera.target, 1) @ world @ view @ projection
+    np.testing.assert_allclose(clip[:2] / clip[3], (0, 0), atol=2e-7)
+    # DECOMPILED FUN_140282fe0: yaw 0 sits south of the target, yaw 90 west.
+    np.testing.assert_allclose(editor_camera_eye((10, 20, 30), 0, 0, 5), (10, 15, 30), atol=1e-6)
+    np.testing.assert_allclose(editor_camera_eye((10, 20, 30), 0, 90, 5), (5, 20, 30), atol=1e-6)
+    # Pitch clamps to 80 (Overhead asks for 89) and distance to 0..60000.
+    np.testing.assert_allclose(editor_camera_eye((0, 0, 0), 89, 0, 1),
+                               editor_camera_eye((0, 0, 0), 80, 0, 1))
+    assert editor_camera_eye((0, 0, 0), 90, 0, 1e6)[2] <= 60000
+
+
+def test_editor_camera_fixed_four_by_three_projection_and_clip_depth():
+    camera = EditorCamera((0, 0, 0), 30, 20, 460, fov_deg=55)
+    world, view, projection = camera.matrices(1200, 600)
+    inverse_view = np.linalg.inv(view.astype(float))
+    for distance, expected in ((camera.near, 0), (camera.far, 1)):
+        point = np.array((0, 0, -distance, 1)) @ inverse_view
+        clip = point @ world @ view @ projection
+        assert clip[2] / clip[3] == pytest.approx(expected, abs=2e-7)
+    # OBSERVED live editor matrix: 1.92098 and 2.56131, near 1, far 60000, for a 2271x1250 pane.
+    assert (camera.near, camera.far) == (1, 60000)
+    assert projection[0, 0] == pytest.approx(1.9209821, abs=1e-6)
+    assert projection[1, 1] == pytest.approx(2.5613096, abs=1e-6)
+    np.testing.assert_array_equal(projection, camera.matrices(2271, 1250)[2])
+
+
+def test_editor_camera_from_kernel_fields(monkeypatch):
+    from types import SimpleNamespace
+    from tededit import fields
+    from tededit.d3d.camera import map_camera
+    values = {"camera.target": (30, 40, 5), "camera.pitch": 34,
+              "camera.yaw": 120, "camera.distance": 460}
+    calls = []
+    document = object()
+    def read(doc, name):
+        assert doc is document
+        calls.append(name)
+        return SimpleNamespace(value=values[name])
+    monkeypatch.setattr(fields, "read_field", read)
+    camera = map_camera(document)
+    assert set(calls) == set(values)
+    assert camera.pitch_deg == 34 and camera.yaw_deg == 120 and camera.distance == 460
+    np.testing.assert_allclose(camera.target, (30, 40, 5))
+    values["camera.distance"] = None
+    assert map_camera(document) is None
+
+
+def test_editor_camera_pole_and_invalid_dimensions():
+    camera = EditorCamera((0, 0, 0), 90, 0, 100)
+    assert np.isfinite(camera.matrices(640, 480)[1]).all()
+    with pytest.raises(ValueError):
+        camera.matrices(640, 0)
+
+
+def test_saved_camera_reads_actual_kernel_record():
+    import sys
+    from tededit import kernel
+    from tededit.document import MapDocument
+    from tededit.d3d.camera import map_camera
+    try:
+        tools = kernel.locate_kernel()
+    except kernel.KernelNotFound as exc:
+        pytest.skip(str(exc))
+    sys.path.insert(0, str(tools / "tests"))
+    import ted_fixtures as fx
+    record = fx.camera_stream(target=(20, 30, 7), pitch=34, yaw=70, distance=460)
+    document = MapDocument.from_bytes(fx.land_map(extra_terrain=fx.chunk(0x10C, record)), "camera.ted")
+    camera = map_camera(document)
+    assert camera.pitch_deg == 34 and camera.yaw_deg == 70 and camera.distance == 460
+    np.testing.assert_allclose(camera.target, (20, 30, 7))
 
 
 def test_projection_matches_hand_computed_d3dx_matrix():

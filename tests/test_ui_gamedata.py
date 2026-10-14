@@ -203,3 +203,55 @@ def test_texture_catalog_reaches_open_document(app, settings, monkeypatch, tmp_p
     assert window.texture_catalog is None and window.document.texture_catalog is None
     window.document = None
     window.close()
+
+
+def test_mod_selection_mounts_data_and_clear_restores_base(app, settings, monkeypatch, tmp_path):
+    root, mod = tmp_path / "game", tmp_path / "mod"
+    for folder, name in ((root, "Base_Type"), (mod, "Mod_Type")):
+        xml = folder / "Data/XML/Units.xml"
+        xml.parent.mkdir(parents=True)
+        xml.write_text(f'<Objects><Unit Name="{name}"/></Objects>')
+    monkeypatch.setattr(main_window, "build_object_templates", lambda root, names, **options: {})
+    monkeypatch.setattr(main_window, "build_xml_catalogue", lambda root, **options: SimpleNamespace(names=()))
+    window = MainWindow()
+    window.set_game_folder(root)
+    wait_until(lambda: not window.progress.text())
+    assert type_crc("Base_Type") in window.type_names
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(mod))
+    window.mod_folder_action.trigger()
+    wait_until(lambda: not window.progress.text())
+    assert window.game_data.mods == (mod.resolve(),)
+    assert type_crc("Mod_Type") in window.type_names and type_crc("Base_Type") not in window.type_names
+    assert str(mod) in window.statusBar().currentMessage()
+    window.clear_mod_folder_action.trigger()
+    wait_until(lambda: not window.progress.text())
+    assert not settings.contains("modFolder") and window.game_data.mods == ()
+    assert type_crc("Base_Type") in window.type_names
+    window.close()
+
+
+def test_raw_texture_hook_resolves_mod_layer_zero_without_decoding(app, settings, monkeypatch, tmp_path):
+    root, mod = tmp_path / "game", tmp_path / "mod"
+    for folder, payload in ((root, b"base DDS"), (mod, b"mod DDS")):
+        texture = folder / "Data/Art/Textures/texture0.dds"
+        texture.parent.mkdir(parents=True)
+        texture.write_bytes(payload)
+    class RawTerrain(FakeTerrain):
+        raw_texture_slots = (0,)
+        def set_game_data(self, data):
+            self.data = data
+        def set_texture_bytes(self, images):
+            self.images = images
+    monkeypatch.setattr(main_window, "create_terrain_view", RawTerrain)
+    monkeypatch.setattr(background, "decode_dds", lambda raw: pytest.fail("Native terrain must receive original bytes"))
+    settings.setValue("modFolder", str(mod))
+    window = MainWindow()
+    # No painted sample uses slot 0, but the baked base pass still needs it.
+    window.show_model(synthetic_model())
+    window.set_game_folder(root)
+    wait_until(lambda: window.game_data is not None)
+    window.tabs.setCurrentIndex(1)
+    wait_until(lambda: bool(window.terrain_view.images))
+    assert window.terrain_view.images == {0: b"mod DDS"}
+    assert window.terrain_view.data is window.game_data
+    window.close()

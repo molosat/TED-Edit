@@ -1,4 +1,4 @@
-// Single-device, single-thread spike. Call everything on the HWND's GUI thread.
+// Single-device renderer. Call everything on the HWND's GUI thread.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>  // Must precede the legacy DirectX SDK headers.
@@ -73,6 +73,8 @@ Com<IDirect3D9Ex> d3d;
 Com<IDirect3DDevice9Ex> device;
 Com<ID3DXEffectPool> pool;
 Com<IDirect3DVertexDeclaration9> declaration;
+Com<IDirect3DSurface9> capture_target, capture_depth, capture_readback;
+int capture_width = 0, capture_height = 0;
 std::vector<Mesh> meshes;
 std::vector<Texture> textures;
 std::vector<Effect> effects;
@@ -81,8 +83,24 @@ HWND window = nullptr;
 int width = 1, height = 1;
 bool reset_pending = false, effects_lost = false;
 
+bool occupied(const Effect& e) { return e.effect.p != nullptr; }
+bool occupied(const Mesh& m) { return !m.vertices.empty(); }
+bool occupied(const Texture& t) { return !t.bytes.empty(); }
 template<class T> bool valid_id(int id, const std::vector<T>& values) {
-    return id >= 0 && static_cast<size_t>(id) < values.size();
+    return id >= 0 && static_cast<size_t>(id) < values.size() && occupied(values[id]);
+}
+template<class T> int store_resource(T&& value, std::vector<T>& values) {
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (!occupied(values[i])) { values[i] = std::move(value); return static_cast<int>(i); }
+    }
+    if (values.size() >= INT_MAX) return fail("Resource ID limit reached");
+    const int id = static_cast<int>(values.size());
+    values.push_back(std::move(value));
+    return id;
+}
+void release_capture() {
+    capture_target.reset(); capture_depth.reset(); capture_readback.reset();
+    capture_width = capture_height = 0;
 }
 int ready() {
     return device.p && !reset_pending ? 0 : fail("Renderer is not ready", NOT_READY);
@@ -137,7 +155,16 @@ HRESULT upload(Texture& texture) {
     return D3DXCreateTextureFromFileInMemory(device.p, texture.bytes.data(),
         static_cast<UINT>(texture.bytes.size()), &texture.texture.p);
 }
+int rebind_textures() {
+    // Replaying setter order also restores shared pool parameters after an old
+    // effect/texture is unbound during replacement.
+    for (const auto& binding : texture_bindings)
+        if (result(effects[binding.effect].effect->SetTexture(binding.parameter,
+                   textures[binding.texture].texture.p), "Rebind texture")) return ERROR_NATIVE;
+    return 0;
+}
 void destroy() {
+    release_capture();
     texture_bindings.clear();
     effects.clear(); meshes.clear(); textures.clear(); declaration.reset();
     pool.reset(); device.reset(); d3d.reset(); window = nullptr;
@@ -150,7 +177,7 @@ int reset_device() {
         for (const auto& binding : texture_bindings)
             effects[binding.effect].effect->SetTexture(binding.parameter, nullptr);
         for (auto& e : effects) {
-            e.effect->OnLostDevice();
+            if (occupied(e)) e.effect->OnLostDevice();
         }
         effects_lost = true;
         device->SetStreamSource(0, nullptr, 0, 0);
@@ -160,6 +187,8 @@ int reset_device() {
         for (DWORD i = 0; i < 4; ++i) device->SetTexture(D3DVERTEXTEXTURESAMPLER0 + i, nullptr);
     }
     declaration.reset();
+    // Cached render targets/depth are DEFAULT pool and cannot survive ResetEx.
+    release_capture();
     for (auto& m : meshes) { m.vb.reset(); m.ib.reset(); }
     for (auto& t : textures) t.texture.reset();
     auto pp = presentation();
@@ -167,15 +196,12 @@ int reset_device() {
     if (hr == D3DERR_DEVICELOST || hr == S_PRESENT_OCCLUDED) return FRAME_SKIPPED;
     if (result(hr, "ResetEx")) return ERROR_NATIVE;
     if (result(make_declaration(), "CreateVertexDeclaration")) return ERROR_NATIVE;
-    for (auto& m : meshes) if (result(upload(m), "Recreate mesh")) return ERROR_NATIVE;
-    for (auto& t : textures) if (result(upload(t), "Recreate texture")) return ERROR_NATIVE;
+    for (auto& m : meshes) if (occupied(m) && result(upload(m), "Recreate mesh")) return ERROR_NATIVE;
+    for (auto& t : textures) if (occupied(t) && result(upload(t), "Recreate texture")) return ERROR_NATIVE;
     for (auto& e : effects) {
-        if (result(e.effect->OnResetDevice(), "Effect OnResetDevice")) return ERROR_NATIVE;
+        if (occupied(e) && result(e.effect->OnResetDevice(), "Effect OnResetDevice")) return ERROR_NATIVE;
     }
-    // Replay in setter order: shared pool parameters keep their most recent value.
-    for (const auto& binding : texture_bindings)
-        if (result(effects[binding.effect].effect->SetTexture(binding.parameter,
-                   textures[binding.texture].texture.p), "Rebind texture")) return ERROR_NATIVE;
+    if (rebind_textures()) return ERROR_NATIVE;
     effects_lost = reset_pending = false;
     return 0;
 }
@@ -260,9 +286,7 @@ TR_API tr_load_effect(const void* bytes, int size, char* err, int errlen) try {
         result(hr, "Find/set first valid technique");
     }
     if (FAILED(hr)) { copy_text(err, errlen, last_error); return ERROR_NATIVE; }
-    const int id = static_cast<int>(effects.size());
-    effects.push_back(std::move(e));
-    return id;
+    return store_resource(std::move(e), effects);
 } catch (const std::exception& e) {
     fail(e.what()); copy_text(err, errlen, last_error); return ERROR_NATIVE;
 } catch (...) {
@@ -285,9 +309,7 @@ TR_API tr_load_texture(const void* bytes, int size) try {
     const char* data = static_cast<const char*>(bytes);
     t.bytes.assign(data, data + size);
     if (result(upload(t), "D3DXCreateTextureFromFileInMemory")) return ERROR_NATIVE;
-    const int id = static_cast<int>(textures.size());
-    textures.push_back(std::move(t));
-    return id;
+    return store_resource(std::move(t), textures);
 } TR_CATCH
 
 TR_API tr_set_mesh(const float* positions, const float* normals, const unsigned int* colours,
@@ -308,9 +330,7 @@ TR_API tr_set_mesh(const float* positions, const float* normals, const unsigned 
         m.vertices[i].colour = colours[i];
     }
     if (result(upload(m), "Upload mesh")) return ERROR_NATIVE;
-    const int id = static_cast<int>(meshes.size());
-    meshes.push_back(std::move(m));
-    return id;
+    return store_resource(std::move(m), meshes);
 } TR_CATCH
 
 TR_API tr_set_matrix(int id, const char* key, const float* values) try {
@@ -357,18 +377,57 @@ TR_API tr_set_texture(int id, const char* key, int texture_id) try {
     return 0;
 } TR_CATCH
 
-TR_API tr_render(float r, float g, float b, const int* draws, int draw_count) try {
-    if (!device.p) return fail("No renderer", NOT_READY);
+TR_API tr_release_effect(int id) try {
+    if (!valid_id(id, effects)) return fail("Invalid effect id", INVALID_ARGUMENT);
+    // Clear pool references even when the replacement omits this parameter.
+    // Rebind surviving effects afterward because the parameter may be shared.
+    for (const auto& binding : texture_bindings)
+        if (binding.effect == id && result(effects[id].effect->SetTexture(binding.parameter, nullptr),
+                                          "Unbind released effect texture")) return ERROR_NATIVE;
+    texture_bindings.erase(std::remove_if(texture_bindings.begin(), texture_bindings.end(),
+        [id](const TextureBinding& binding) { return binding.effect == id; }), texture_bindings.end());
+    effects[id] = Effect{};
+    return rebind_textures();
+} TR_CATCH
+
+TR_API tr_release_mesh(int id) try {
+    if (!valid_id(id, meshes)) return fail("Invalid mesh id", INVALID_ARGUMENT);
+    // Remove device references as well as our ownership of the buffers.
+    device->SetStreamSource(0, nullptr, 0, 0);
+    device->SetIndices(nullptr);
+    meshes[id] = Mesh{};
+    return 0;
+} TR_CATCH
+
+TR_API tr_release_texture(int id) try {
+    if (!valid_id(id, textures)) return fail("Invalid texture id", INVALID_ARGUMENT);
+    for (const auto& binding : texture_bindings) {
+        if (binding.texture == id) {
+            if (result(effects[binding.effect].effect->SetTexture(binding.parameter, nullptr),
+                       "Unbind released texture")) return ERROR_NATIVE;
+        }
+    }
+    texture_bindings.erase(std::remove_if(texture_bindings.begin(), texture_bindings.end(),
+        [id](const TextureBinding& binding) { return binding.texture == id; }), texture_bindings.end());
+    for (DWORD i = 0; i < 16; ++i) device->SetTexture(i, nullptr);
+    for (DWORD i = 0; i < 4; ++i) device->SetTexture(D3DVERTEXTEXTURESAMPLER0 + i, nullptr);
+    textures[id] = Texture{};
+    return rebind_textures();
+} TR_CATCH
+
+namespace {
+int validate_draws(const int* draws, int draw_count) {
     if (draw_count < 0 || (!draws && draw_count) || draw_count > INT_MAX / 2)
         return fail("Invalid draw list", INVALID_ARGUMENT);
     for (int i = 0; i < draw_count; ++i)
         if (!valid_id(draws[2*i], effects) || !valid_id(draws[2*i+1], meshes))
             return fail("Invalid effect/mesh in draw list", INVALID_ARGUMENT);
-    if (reset_pending) { const int status = reset_device(); if (status) return status; }
-    int status = frame_result(device->CheckDeviceState(window), "CheckDeviceState");
-    if (status) return status;
+    return 0;
+}
+
+int draw_frame(float r, float g, float b, const int* draws, int draw_count) {
     const auto byte = [](float value) { return static_cast<DWORD>(std::clamp(value, 0.0f, 1.0f) * 255.0f); };
-    status = frame_result(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
+    int status = frame_result(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
                            D3DCOLOR_XRGB(byte(r), byte(g), byte(b)), 1.0f, 0), "Clear");
     if (status) return status;
     status = frame_result(device->BeginScene(), "BeginScene");
@@ -400,9 +459,108 @@ TR_API tr_render(float r, float g, float b, const int* draws, int draw_count) tr
     }
     const HRESULT end = device->EndScene();
     if (SUCCEEDED(hr)) hr = end;
-    status = frame_result(hr, "Effect pass / DrawIndexedPrimitive / EndScene");
+    return frame_result(hr, "Effect pass / DrawIndexedPrimitive / EndScene");
+}
+
+int ensure_capture(int w, int h) {
+    if (capture_width == w && capture_height == h && capture_target.p) return 0;
+    Com<IDirect3DSurface9> target, depth, readback;
+    HRESULT hr = device->CreateRenderTarget(static_cast<UINT>(w), static_cast<UINT>(h),
+        D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &target.p, nullptr);
+    if (SUCCEEDED(hr)) hr = device->CreateDepthStencilSurface(static_cast<UINT>(w), static_cast<UINT>(h),
+        D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &depth.p, nullptr);
+    if (SUCCEEDED(hr)) hr = device->CreateOffscreenPlainSurface(static_cast<UINT>(w), static_cast<UINT>(h),
+        D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &readback.p, nullptr);
+    if (result(hr, "Create capture surfaces (A8R8G8B8/D24S8)")) return ERROR_NATIVE;
+    capture_target = std::move(target); capture_depth = std::move(depth);
+    capture_readback = std::move(readback); capture_width = w; capture_height = h;
+    return 0;
+}
+
+struct CaptureState {
+    Com<IDirect3DSurface9> target, depth;
+    D3DVIEWPORT9 viewport = {};
+    bool saved = false;
+    HRESULT save() {
+        HRESULT hr = device->GetRenderTarget(0, &target.p);
+        if (SUCCEEDED(hr)) {
+            hr = device->GetDepthStencilSurface(&depth.p);
+            if (hr == D3DERR_NOTFOUND) hr = S_OK;
+        }
+        if (SUCCEEDED(hr)) hr = device->GetViewport(&viewport);
+        saved = SUCCEEDED(hr);
+        return hr;
+    }
+    HRESULT restore() {
+        if (!saved) return S_OK;
+        // Temporarily detach depth so different target sizes are compatible.
+        HRESULT hr = device->SetDepthStencilSurface(nullptr);
+        const HRESULT rt = device->SetRenderTarget(0, target.p);
+        const HRESULT ds = device->SetDepthStencilSurface(depth.p);
+        const HRESULT vp = device->SetViewport(&viewport);
+        saved = false;
+        if (FAILED(hr)) return hr;
+        if (FAILED(rt)) return rt;
+        if (FAILED(ds)) return ds;
+        return vp;
+    }
+    ~CaptureState() { if (saved) restore(); }
+};
+} // namespace
+
+TR_API tr_render(float r, float g, float b, const int* draws, int draw_count) try {
+    if (!device.p) return fail("No renderer", NOT_READY);
+    int status = validate_draws(draws, draw_count);
+    if (status) return status;
+    if (reset_pending) { status = reset_device(); if (status) return status; }
+    status = frame_result(device->CheckDeviceState(window), "CheckDeviceState");
+    if (status) return status;
+    status = draw_frame(r, g, b, draws, draw_count);
     if (status) return status;
     return frame_result(device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0), "PresentEx");
+} TR_CATCH
+
+TR_API tr_capture(int w, int h, const int* draws, int draw_count,
+                  float r, float g, float b, unsigned char* out_rgba) try {
+    if (!device.p) return fail("No renderer", NOT_READY);
+    if (w <= 0 || h <= 0 || w > INT_MAX / 4 || !out_rgba)
+        return fail("Invalid capture size or output buffer", INVALID_ARGUMENT);
+    int status = validate_draws(draws, draw_count);
+    if (status) return status;
+    if (reset_pending) { status = reset_device(); if (status) return status; }
+    status = ensure_capture(w, h);
+    if (status) return status;
+    CaptureState previous;
+    if (result(previous.save(), "Save render target/depth/viewport")) return ERROR_NATIVE;
+    HRESULT hr = device->SetDepthStencilSurface(nullptr);
+    if (SUCCEEDED(hr)) hr = device->SetRenderTarget(0, capture_target.p);
+    if (SUCCEEDED(hr)) hr = device->SetDepthStencilSurface(capture_depth.p);
+    D3DVIEWPORT9 viewport = {0, 0, static_cast<DWORD>(w), static_cast<DWORD>(h), 0.0f, 1.0f};
+    if (SUCCEEDED(hr)) hr = device->SetViewport(&viewport);
+    status = frame_result(hr, "Set capture render target/depth/viewport");
+    if (!status) status = draw_frame(r, g, b, draws, draw_count);
+    if (!status) status = frame_result(device->GetRenderTargetData(capture_target.p, capture_readback.p),
+                                     "GetRenderTargetData");
+    if (!status) {
+        D3DLOCKED_RECT locked = {};
+        status = result(capture_readback->LockRect(&locked, nullptr, D3DLOCK_READONLY), "Lock capture readback");
+        if (!status) {
+            for (int y = 0; y < h; ++y) {
+                const auto* src = static_cast<const unsigned char*>(locked.pBits)
+                                + static_cast<size_t>(y) * locked.Pitch;
+                auto* dst = out_rgba + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+                for (int x = 0; x < w; ++x) {
+                    dst[4*x] = src[4*x+2]; dst[4*x+1] = src[4*x+1];
+                    dst[4*x+2] = src[4*x]; dst[4*x+3] = src[4*x+3];
+                }
+            }
+            status = result(capture_readback->UnlockRect(), "Unlock capture readback");
+        }
+    }
+    // Restore even on shader/readback errors; retain the original diagnostic.
+    hr = previous.restore();
+    if (!status) status = frame_result(hr, "Restore render target/depth/viewport");
+    return status;  // No CheckDeviceState/Present: hidden device windows can capture.
 } TR_CATCH
 
 TR_API tr_last_error(char* buf, int len) try {

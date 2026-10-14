@@ -60,6 +60,25 @@ def test_cancel_does_not_write(app, monkeypatch, tmp_path, cancel_folder):
     window.close()
 
 
+def test_export_keeps_loaded_data_while_mod_picker_reindexes(app, monkeypatch, tmp_path):
+    window = MainWindow()
+    window.show_model(synthetic_model())
+    loaded = object()
+    window.game_data = loaded
+    def choose():
+        window.game_data = None  # The background index has not delivered yet.
+        return str(tmp_path / "mod")
+    monkeypatch.setattr(window, "choose_mod_folder", choose)
+    inputs = []
+    monkeypatch.setattr(main_window, "render_preview", lambda source, data:
+                        inputs.append(data) or np.zeros((512, 512, 4), np.uint8))
+    monkeypatch.setattr(main_window, "PreviewDialog", lambda *args:
+                        SimpleNamespace(exec=lambda: QDialog.DialogCode.Rejected))
+    assert not window.export_lobby_preview()
+    assert inputs == [loaded]
+    window.close()
+
+
 def test_dialog_requires_explicit_replace_for_existing_file(app, tmp_path):
     path = tmp_path / "preview.DDS"
     image = np.full((512, 512, 4), [255, 0, 0, 255], np.uint8)

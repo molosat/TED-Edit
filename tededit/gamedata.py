@@ -75,11 +75,14 @@ class GameData:
     Missing reads raise FileNotFoundError. MEG parsing is deferred until a lookup
     needs it; the kernel's bytes-only API requires caching each parsed archive.
     Retail patches mount by default; ``patches=False`` gives the editor's view.
+    ``mods`` mount above both game installs in list order (last wins), each
+    with its own loose tree and ordered MEGs.
     ``collisions`` records (CRC, first name, other name) from type-name indexing.
     """
 
-    def __init__(self, root: str | Path, *, patches: bool = True):
+    def __init__(self, root: str | Path, *, patches: bool = True, mods=None):
         self.root = Path(root).expanduser().resolve()
+        self.mods = tuple(Path(mod).expanduser().resolve() for mod in (mods or ()))
         self._patches = patches
         data = _child(self.root, "Data")
         if data is None or not data.is_dir():
@@ -94,8 +97,13 @@ class GameData:
             fallback_data = _child(fallback, "Data")
             if fallback_data is not None and fallback_data.is_dir():
                 roots.insert(0, fallback.resolve())
+        # Mods are whole layers above both installs; the last mod wins, including
+        # its packed files over lower layers' loose files.
+        roots.extend(self.mods)
         for layer in roots:
             data = _child(layer, "Data")
+            if data is None or not data.is_dir():
+                raise FileNotFoundError(f"No Data directory in {layer}")
             loose = {_path("Data/" + p.relative_to(data).as_posix()): p
                      for p in sorted(data.rglob("*")) if p.is_file()}
             manifest = loose.get("DATA/MEGAFILES.XML")
@@ -153,6 +161,11 @@ class GameData:
             raise FileNotFoundError(path)
         file, entry = source
         return file.read_bytes() if entry is None else self._archives[file].read(entry)
+
+    def loose_path(self, path: str) -> Path | None:
+        """Physical path if the winning source is loose, otherwise None."""
+        source = self._source(_path(path))
+        return source[0] if source is not None and source[1] is None else None
 
     def list(self, glob: str = "DATA/*") -> list[str]:
         """List unique matching virtual paths (wildcards also match subfolders)."""

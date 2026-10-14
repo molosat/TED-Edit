@@ -60,9 +60,15 @@ def test_native_renderer_on_hidden_child_hwnd():
     widget.resize(320, 240)
     try:
         with module.Renderer(int(widget.winId()), 320, 240) as renderer:
+            # Capture must succeed on an occluded hidden HWND and use its own
+            # size; the BGRA readback becomes top-down RGBA in the wrapper.
+            rgba = renderer.capture(80, 60, [], (0.1, 0.2, 0.3))
+            assert rgba.shape == (60, 80, 4) and rgba.dtype == np.uint8
+            np.testing.assert_allclose(rgba[0, 0], (25, 51, 76, 255), atol=1)
             # Hidden-window presentation may be skipped as occluded, but must not fail.
             assert isinstance(renderer.render(0.1, 0.2, 0.3, []), bool)
             assert isinstance(renderer.resize(400, 300), bool)
+            assert renderer.capture(96, 72, [], (0.3, 0.2, 0.1)).shape == (72, 96, 4)
             assert isinstance(renderer.render(0.1, 0.2, 0.3, []), bool)
     finally:
         widget.close()
@@ -106,6 +112,7 @@ def test_qt_lifecycle_and_orbit_without_dll(monkeypatch):
     try:
         view.show()
         app.processEvents()
+
         assert initialized == created and len(created) == 1
         assert view.paintEngine() is None and view._timer.isActive()
         view.render()
@@ -134,3 +141,35 @@ def test_qt_lifecycle_and_orbit_without_dll(monkeypatch):
         view.close()
         assert created[0].closed
         app.processEvents()
+
+
+def test_capture_wrapper_without_dll():
+    import threading
+    from types import SimpleNamespace
+    calls = []
+    def capture(width, height, draws, count, r, g, b, output):
+        calls.append((width, height, count, r, g, b))
+        rgba = np.ctypeslib.as_array(output, shape=(height * width * 4,)).reshape(height, width, 4)
+        rgba[:] = (10, 20, 30, 255)
+        return 0
+    renderer = module.Renderer.__new__(module.Renderer)
+    renderer._closed = False
+    renderer._thread = threading.get_ident()
+    renderer._dll = SimpleNamespace(tr_capture=capture)
+    rgba = renderer.capture(8, 6, [(0, 1)], (0.1, 0.2, 0.3))
+    assert rgba.shape == (6, 8, 4) and rgba.flags.c_contiguous and rgba.dtype == np.uint8
+    np.testing.assert_array_equal(rgba[-1, -1], (10, 20, 30, 255))
+    assert calls[0][:3] == (8, 6, 1)
+    with pytest.raises(ValueError):
+        renderer.capture(0, 6, [])
+    with pytest.raises(ValueError):
+        renderer.capture(8, 6, [(0, -1)])
+
+
+def test_capture_command_missing_dll_is_clear(monkeypatch, capsys, tmp_path):
+    from tededit.tools import render_capture
+    monkeypatch.setattr(render_capture, "DLL_PATH", tmp_path / "missing-tedrender.dll")
+    assert render_capture.main(["absent.ted", "--out", str(tmp_path / "out.png")]) == 1
+    error = capsys.readouterr().err
+    assert "missing" in error and "build.cmd" in error and "June 2010" in error
+    assert not (tmp_path / "out.png").exists()

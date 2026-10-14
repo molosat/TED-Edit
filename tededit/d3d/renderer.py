@@ -48,6 +48,29 @@ def _uints(value, shape=None):
     return np.ascontiguousarray(array, dtype=np.uint32)
 
 
+def load_dll():
+    """Probe DLL/runtime availability without creating the single D3D device."""
+    if not DLL_PATH.is_file():
+        raise ImportError(f"Native D3D9 renderer is missing: {DLL_PATH}. "
+                          "Build it with native\\tedrender\\build.cmd "
+                          "(VS 2022 x64 Build Tools and June 2010 DirectX SDK).")
+    if os.name != "nt" or ct.sizeof(ct.c_void_p) != 8:
+        raise ImportError("tedrender.dll requires 64-bit Python on Windows")
+    try:
+        dll = ct.CDLL(str(DLL_PATH))
+        # A spike-era DLL can load successfully but cannot support the scene's
+        # capture and replacement lifecycle. Fall back before creating a HWND.
+        for export in ("tr_create", "tr_capture", "tr_release_effect",
+                       "tr_release_mesh", "tr_release_texture"):
+            getattr(dll, export)
+        return dll
+    except (OSError, AttributeError) as exc:
+        raise ImportError(f"Cannot load native D3D9 renderer {DLL_PATH}: {exc}. "
+                          "Rebuild native\\tedrender\\build.cmd and install "
+                          "the June 2010 DirectX runtime (D3DX9_43.dll) "
+                          "and VC++ x64 runtime.") from exc
+
+
 class Renderer:
     """One native renderer per process, explicitly closed before HWND destruction.
 
@@ -58,14 +81,8 @@ class Renderer:
     def __init__(self, hwnd: int, width: int, height: int):
         self._closed = True
         self._thread = threading.get_ident()
-        if not DLL_PATH.is_file():
-            raise ImportError(f"Native D3D9 renderer is missing: {DLL_PATH}. "
-                              "Build it with native\\tedrender\\build.cmd "
-                              "(VS 2022 x64 Build Tools and June 2010 DirectX SDK).")
-        if os.name != "nt" or ct.sizeof(ct.c_void_p) != 8:
-            raise ImportError("tedrender.dll requires 64-bit Python on Windows")
         try:
-            self._dll = ct.CDLL(str(DLL_PATH))  # C ABI is cdecl, not stdcall.
+            self._dll = load_dll()  # C ABI is cdecl, not stdcall.
             self._bind()
         except (OSError, AttributeError) as exc:
             raise ImportError(f"Cannot load native D3D9 renderer {DLL_PATH}: {exc}. "
@@ -89,6 +106,10 @@ class Renderer:
             "tr_set_float_array": [ct.c_int, ct.c_char_p, _FLOAT, ct.c_int],
             "tr_set_texture": [ct.c_int, ct.c_char_p, ct.c_int],
             "tr_render": [ct.c_float, ct.c_float, ct.c_float, _INT, ct.c_int],
+            "tr_capture": [ct.c_int, ct.c_int, _INT, ct.c_int,
+                           ct.c_float, ct.c_float, ct.c_float, ct.POINTER(ct.c_ubyte)],
+            "tr_release_effect": [ct.c_int], "tr_release_mesh": [ct.c_int],
+            "tr_release_texture": [ct.c_int],
             "tr_last_error": [ct.c_void_p, ct.c_int],
         }
         for name, args in signatures.items():
@@ -215,9 +236,20 @@ class Renderer:
         self._guard()
         self._check(self._dll.tr_set_texture(effect, self._key(key), texture))
 
-    def render(self, r, g, b, draw_list):
+    def release_effect(self, effect):
         self._guard()
-        colour = _floats((r, g, b), (3,))
+        self._check(self._dll.tr_release_effect(effect))
+
+    def release_mesh(self, mesh):
+        self._guard()
+        self._check(self._dll.tr_release_mesh(mesh))
+
+    def release_texture(self, texture):
+        self._guard()
+        self._check(self._dll.tr_release_texture(texture))
+
+    @staticmethod
+    def _draws(draw_list):
         draws = np.asarray(draw_list)
         if draws.size == 0:
             draws = np.empty((0, 2), dtype=np.int32)
@@ -225,6 +257,25 @@ class Renderer:
                 or not np.issubdtype(draws.dtype, np.integer)
                 or np.any(draws < 0) or np.any(draws > _INT_MAX) or draws.size > _INT_MAX):
             raise ValueError("Draw list must contain (effect, mesh) integer pairs")
-        draws = np.ascontiguousarray(draws, dtype=np.int32)
+        return np.ascontiguousarray(draws, dtype=np.int32)
+
+    def render(self, r, g, b, draw_list):
+        self._guard()
+        colour = _floats((r, g, b), (3,))
+        draws = self._draws(draw_list)
         status = self._dll.tr_render(*map(float, colour), draws.ctypes.data_as(_INT), len(draws))
         return self._check(status) == 0
+
+    def capture(self, width, height, draw_list, clear=(0.12, 0.16, 0.20)):
+        """Render without Present; return tightly packed, top-down uint8 RGBA."""
+        self._guard()
+        width, height = self._dimension(width), self._dimension(height)
+        colour = _floats(clear, (3,))
+        draws = self._draws(draw_list)
+        rgba = np.empty((height, width, 4), dtype=np.uint8)
+        status = self._dll.tr_capture(width, height, draws.ctypes.data_as(_INT), len(draws),
+            *map(float, colour), rgba.ctypes.data_as(ct.POINTER(ct.c_ubyte)))
+        self._check(status)
+        if status != 0:
+            raise RendererError(self.last_error() or "Capture skipped: device is not ready", status)
+        return rgba
