@@ -1,5 +1,6 @@
 """UI-free terrain, object, field and feature edits with guarded save."""
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,6 +43,19 @@ class ObjectClipboardEntry:
     kind: str = "land"
 
 
+def _replay(base, operations, path, light, preview):
+    current = kernel.stage_operations(base, list(operations))
+    opened = kernel.open_document(path, current)
+    # A resized bake cannot be copied into the differently sized original
+    # checkpoint. Restore its read-only light on the current replay grid.
+    if (light is not None and opened.model.light is not None
+            and light.shape == opened.model.light.shape
+            and not np.array_equal(light, opened.model.light)):
+        current = kernel.retain_baked_lighting(current, preview)
+        opened = kernel.open_document(path, current)
+    return current, opened
+
+
 class MapDocument:
     """Heights are exact s16 samples; brush amounts and model heights are world units.
 
@@ -78,6 +92,10 @@ class MapDocument:
         self.light = self._readonly(opened.model.light)
         self._saved = self._snapshots()
         self._lit_heights = None if self.heights is None else self.heights.copy()
+        # Set by recover: the autosaved copy's light was stale for its heights.
+        self.recovered_lighting_stale = False
+        # Set by recover: the map file changed after the autosaved edits began.
+        self.source_changed = False
         self.clamps = 0
         self.callbacks = []
         self.history = History(self, max_entries)
@@ -383,16 +401,61 @@ class MapDocument:
         return self.rotate_objects({objectid: heading})
 
     def _replay_operations(self):
-        current = kernel.stage_operations(self._object_base_bytes, self.pending_operations)
-        opened = kernel.open_document(self.path, current)
-        # A resized bake cannot be copied into the differently sized original
-        # checkpoint. Restore its read-only light on the current replay grid.
-        if (self.light is not None and opened.model.light is not None
-                and self.light.shape == opened.model.light.shape
-                and not np.array_equal(self.light, opened.model.light)):
-            current = kernel.retain_baked_lighting(current, self.preview_bytes)
-            opened = kernel.open_document(self.path, current)
-        return current, opened
+        return _replay(self._object_base_bytes, self.pending_operations, self.path,
+                       self.light, self.preview_bytes)
+
+    def autosave_job(self):
+        """Capture the current state and return a callable that stages it.
+
+        The capture runs on the caller's thread; the callable may run on a
+        worker. It returns map bytes that went through the same kernel replay
+        and gates as save, and it never touches this document: not its file,
+        its dirty state or its history.
+        """
+        if self.history.stroke is not None:
+            raise SaveRefused("active-stroke", "finish the stroke before autosaving")
+        base, operations, path = self._object_base_bytes, tuple(self.pending_operations), self.path
+        light, preview = self.light, self.preview_bytes
+        planes = {name: plane.copy() for name in ("heights", "layers", "passability")
+                  if (plane := getattr(self, name)) is not None}
+
+        def stage():
+            current, opened = _replay(base, operations, path, light, preview)
+            baseline = {"heights": opened.heights, "layers": opened.model.layers,
+                        "passability": opened.model.passability}
+            changed = {name: plane for name, plane in planes.items()
+                       if baseline.get(name) is not None and not np.array_equal(plane, baseline[name])}
+            return kernel.stage_document(current, changed)
+        return stage
+
+    @property
+    def source_digest(self):
+        """SHA-256 of the file state this document's edits started from."""
+        return hashlib.sha256(self.original_bytes).hexdigest()
+
+    @classmethod
+    def recover(cls, data: bytes, path: str | Path | None = None, *, source_digest=None,
+                lighting_stale=False, **kwargs):
+        """Open autosaved bytes as an unsaved edit of the map at ``path``.
+
+        The document keeps ``path`` and is dirty against the file on disk, so
+        Save writes the recovered state there and Revert reloads the original.
+        ``source_digest`` is the digest of the file the edits started from;
+        when the file on disk no longer matches it, ``source_changed`` is set
+        and Save to ``path`` is refused with source-changed (Save As works).
+        """
+        document = cls(path, data, **kwargs)
+        disk = None
+        if document.path is not None and document.path.is_file():
+            disk = document.path.read_bytes()
+        document.source_changed = (disk is not None and source_digest is not None
+                                   and hashlib.sha256(disk).hexdigest() != source_digest)
+        # Save compares the disk with original_bytes before replacing it; an
+        # empty value never matches an existing file.
+        document.original_bytes = disk if disk is not None and not document.source_changed else b""
+        document._saved_transform_state = (disk, *document._saved_transform_state[1:])
+        document.recovered_lighting_stale = bool(lighting_stale and document.heights is not None)
+        return document
 
     def _apply_map_transform(self, operation, label):
         if self.kind != "land" or not self.editable:
@@ -939,7 +1002,8 @@ class MapDocument:
 
     @property
     def lighting_stale(self):
-        return self.heights is not None and not np.array_equal(self.heights, self._lit_heights)
+        return self.heights is not None and (self.recovered_lighting_stale
+                                             or not np.array_equal(self.heights, self._lit_heights))
 
     def _notify(self):
         for callback in tuple(self.callbacks):
@@ -1052,6 +1116,7 @@ class MapDocument:
         self._saved_transform_state = self._transform_state
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
+            self.recovered_lighting_stale = False
         self.clamps = 0
         self._notify()
         return result
@@ -1083,6 +1148,7 @@ class MapDocument:
         self._object_preview_bytes = staged
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
+            self.recovered_lighting_stale = False
         result = SaveResult(target, True, (), {}, self.clamps, recompute_lighting,
                             self.lighting_stale, backup_path)
         self.clamps = 0

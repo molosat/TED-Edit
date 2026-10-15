@@ -2,16 +2,18 @@
 
 import math
 from dataclasses import replace
+from datetime import datetime
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSettings, QThreadPool, QTimer, Qt, Slot
+from PySide6.QtCore import QByteArray, QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
 from .. import brushes, kernel
+from ..autosave import AutosaveStore
 from ..document import MapDocument, SaveRefused
 from ..gamedata import find_game_roots, texture_stems
 from ..kernel import error_message
@@ -33,6 +35,10 @@ from .cinematics import CinematicsDock
 from .events_dock import EventsDock
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
 from .new_map_dialog import NewMapDialog
+
+AUTOSAVE_MINUTES = (0, 2, 5, 10)
+DEFAULT_AUTOSAVE_MINUTES = 10
+WINDOW_STATE_VERSION = 1
 
 
 def create_terrain_view(parent):
@@ -183,8 +189,17 @@ class MainWindow(QMainWindow):
         self.placement_dock.changed.connect(self._update_object_actions)
         self.progress = QLabel()
         self.statusBar().addPermanentWidget(self.progress)
+        self.autosave = AutosaveStore()
+        self._autosave_revision = 0
+        self._autosaved_revision = None
+        self._autosave_task = None
+        self._autosave_running = set()
+        self._autosave_serial = 0
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.timeout.connect(self.autosave_now)
         self._make_menus()
         self._load_template_setting()
+        self._restore_layout()
         self.statusBar().showMessage("Open a .ted map")
         self._update_actions()
         self._find_game()
@@ -257,6 +272,17 @@ class MainWindow(QMainWindow):
             action.setChecked(key == selected or key == "OpenGL" and selected not in ("OpenGL", "Direct3D9"))
             self.renderer_actions[key] = action
         self._action(settings_menu, "Template index…", self.choose_template_index)
+        autosave_menu = settings_menu.addMenu("Autosave")
+        self.autosave_actions = {}
+        self.autosave_group = QActionGroup(self)
+        self.autosave_group.setExclusive(True)
+        for minutes in AUTOSAVE_MINUTES:
+            action = self._action(autosave_menu, f"Every {minutes} minutes" if minutes else "Off",
+                                  lambda _checked=False, m=minutes: self.set_autosave_minutes(m))
+            action.setCheckable(True)
+            self.autosave_group.addAction(action)
+            self.autosave_actions[minutes] = action
+        self._apply_autosave_minutes(self.autosave_minutes())
         help_menu = self.menuBar().addMenu("&Help")
         self.about_action = self._action(help_menu, "&About", self.show_about)
         for text, key, factor in (("Smaller brush", "[", 1 / 1.25), ("Larger brush", "]", 1.25)):
@@ -365,6 +391,8 @@ class MainWindow(QMainWindow):
 
     def show_document(self, document):
         self._detach_document()
+        # The previous map was saved, unchanged or discarded on the way here.
+        self._clear_autosave()
         self.document = document
         self.settings_dock.configure(document)
         document.callbacks.append(self._document_changed)
@@ -491,6 +519,7 @@ class MainWindow(QMainWindow):
     def _document_changed(self, document):
         if document is not self.document:
             return
+        self._autosave_revision += 1
         self.tools_dock.height_map.refresh()
         if (self.model.width, self.model.height) != (document.width, document.height):
             # Recreate dimension-dependent rasters, scene bounds, feature grids
@@ -1391,6 +1420,7 @@ class MainWindow(QMainWindow):
             f"planes: {', '.join(result.changed_planes) or 'none'} | cells: {cells} | "
             f"clamps: {result.clamps} | objects: {result.object_operations} | lighting: {lighting} | backup: {result.backup_path or 'none'}")
         self._remember(result.path)
+        self._clear_autosave()
         self._update_actions()
         return True
 
@@ -1408,7 +1438,10 @@ class MainWindow(QMainWindow):
                                       | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
         if answer == QMessageBox.StandardButton.Save:
             return self.save_map()
-        return answer == QMessageBox.StandardButton.Discard
+        if answer == QMessageBox.StandardButton.Discard:
+            self._clear_autosave()
+            return True
+        return False
 
     def closeEvent(self, event):
         if not self.events_dock.confirm_unsaved():
@@ -1419,6 +1452,15 @@ class MainWindow(QMainWindow):
             return
         self._end_stroke()
         if self._confirm_unsaved():
+            self._save_layout()
+            self.autosave_timer.stop()
+            # The map is saved, unchanged or explicitly discarded here, so the
+            # recovery copy has no edits left to protect.
+            try:
+                self.autosave.close()
+            except OSError as exc:
+                # Closing still proceeds; a leftover copy is offered at the next launch.
+                print(f"TED-Edit: could not remove the autosave copy: {exc}", file=sys.stderr)
             if self.terrain_view is not None and hasattr(self.terrain_view, "cleanup"):
                 self.terrain_view.cleanup()
             self._detach_document()
@@ -2050,3 +2092,161 @@ class MainWindow(QMainWindow):
         paths = self._drop_paths(event)
         if paths and self.open_map(paths[0]):
             event.acceptProposedAction()
+
+    def _restore_layout(self):
+        geometry = self.settings.value("windowGeometry")
+        state = self.settings.value("windowState")
+        restored = [False, False]
+        if isinstance(geometry, (QByteArray, bytes)) and geometry:
+            restored[0] = self.restoreGeometry(QByteArray(geometry))
+        if isinstance(state, (QByteArray, bytes)) and state:
+            restored[1] = self.restoreState(QByteArray(state), WINDOW_STATE_VERSION)
+        # A stored layout Qt cannot read leaves the default one in place.
+        self.layout_restored = tuple(restored)
+
+    def _save_layout(self):
+        self.settings.setValue("windowGeometry", self.saveGeometry())
+        self.settings.setValue("windowState", self.saveState(WINDOW_STATE_VERSION))
+
+    def autosave_minutes(self):
+        try:
+            minutes = int(self.settings.value("autosaveMinutes", DEFAULT_AUTOSAVE_MINUTES))
+        except (TypeError, ValueError):
+            minutes = DEFAULT_AUTOSAVE_MINUTES
+        return minutes if minutes in AUTOSAVE_MINUTES else DEFAULT_AUTOSAVE_MINUTES
+
+    def set_autosave_minutes(self, minutes):
+        self.settings.setValue("autosaveMinutes", minutes)
+        self._apply_autosave_minutes(minutes)
+
+    def _apply_autosave_minutes(self, minutes):
+        self.autosave_actions[minutes].setChecked(True)
+        if minutes:
+            self.autosave_timer.start(minutes * 60_000)
+        else:
+            self.autosave_timer.stop()
+
+    def _clear_autosave(self):
+        self._autosaved_revision = None
+        # A staging job still running belongs to the state being left behind.
+        self._autosave_task = None
+        try:
+            self.autosave.clear()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not remove the autosave copy: {exc}")
+
+    def autosave_now(self):
+        """Stage the unsaved map on a worker and keep it as a recovery copy.
+
+        The map file, the dirty state and the history are left alone.
+        """
+        doc = self.document
+        if doc is None or self._autosave_task is not None:
+            return False
+        if not doc.dirty:
+            self._clear_autosave()
+            return False
+        if self._autosaved_revision == self._autosave_revision and self.autosave.exists():
+            return False
+        if doc.history.stroke is not None:
+            QTimer.singleShot(2000, self, self.autosave_now)
+            return False
+        try:
+            job = doc.autosave_job()
+        except Exception as exc:
+            self.statusBar().showMessage(f"Autosave failed: {error_message(exc)}")
+            return False
+        self._autosave_serial += 1
+        task = Task(("autosave", self._autosave_serial), job)
+        task.signals.finished.connect(self._autosave_finished)
+        self._autosave_running.add(task)
+        self._autosave_task = (task, doc, self._autosave_revision, doc.path, doc.lighting_stale,
+                               doc.source_digest)
+        QThreadPool.globalInstance().start(task)
+        return True
+
+    def _autosave_finished(self, key, result):
+        self._autosave_running = {task for task in self._autosave_running if task.key != key}
+        pending = self._autosave_task
+        if pending is None or key != pending[0].key:
+            return
+        self._autosave_task = None
+        _, doc, revision, path, lighting_stale, digest = pending
+        if doc is not self.document or not doc.dirty:
+            return
+        if isinstance(result, Exception):
+            self.statusBar().showMessage(f"Autosave failed: {error_message(result)}")
+            return
+        try:
+            self.autosave.write(result, path, lighting_stale=lighting_stale, source_digest=digest)
+        except Exception as exc:
+            self.statusBar().showMessage(f"Autosave failed: {error_message(exc)}")
+            return
+        self._autosaved_revision = revision
+        self.statusBar().showMessage(f"Autosaved a recovery copy at {datetime.now():%H:%M}", 5000)
+
+    def offer_recovery(self):
+        """Offer the copies left by sessions that did not exit cleanly."""
+        try:
+            orphans = self.autosave.orphans()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not check for autosaved maps: {exc}")
+            return False
+        recovered = False
+        for orphan in orphans:
+            if recovered:
+                orphan.release()
+                continue
+            box = QMessageBox(QMessageBox.Icon.Question, "Recover unsaved map",
+                              f"TED-Edit did not close normally. An autosaved copy of {orphan.name} "
+                              f"from {orphan.saved_at_local} holds changes that were not saved.\n\n"
+                              "Recover it? The recovered map opens unsaved; the file on disk is not changed.",
+                              parent=self)
+            recover = box.addButton("Recover", QMessageBox.ButtonRole.AcceptRole)
+            discard = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+            later = box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(recover)
+            box.setEscapeButton(later)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is discard:
+                orphan.discard()
+            elif clicked is recover:
+                recovered = self._recover(orphan)
+            else:
+                orphan.release()
+        return recovered
+
+    def _recover(self, orphan):
+        try:
+            data = orphan.read()
+            document = MapDocument.recover(data, orphan.map_path, source_digest=orphan.source_digest,
+                                           lighting_stale=orphan.lighting_stale)
+        except Exception as exc:
+            orphan.release()
+            QMessageBox.critical(self, "Recovery failed", error_message(exc))
+            return False
+        self._end_stroke()
+        if not self._confirm_unsaved():
+            orphan.release()
+            return False
+        self.show_document(document)
+        try:
+            # Take the copy over before removing the orphan, so that a crash
+            # in between still leaves one.
+            self.autosave.write(data, orphan.map_path, lighting_stale=orphan.lighting_stale,
+                                source_digest=orphan.source_digest)
+            self._autosaved_revision = self._autosave_revision
+        except Exception as exc:
+            orphan.release()
+            self.statusBar().showMessage(f"Recovered {orphan.name}, but could not keep a recovery copy: "
+                                         f"{error_message(exc)}")
+            return True
+        orphan.discard()
+        if document.source_changed:
+            QMessageBox.warning(self, "Map changed on disk",
+                                f"{orphan.name} changed on disk after this copy was made. Saving over it "
+                                "is refused so that neither version is lost; use Save As to keep the "
+                                "recovered map.")
+        self.statusBar().showMessage(f"Recovered {orphan.name} from its autosave; it is not saved yet")
+        return True

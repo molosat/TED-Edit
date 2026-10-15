@@ -42,7 +42,8 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication.instance() or QApplication([sys.argv[0]])
     window = MainWindow()
     window.show()
-    if args.path:
+    # A recovered map takes the window; a path given as well is left unopened.
+    if not window.offer_recovery() and args.path:
         window.open_map(args.path)
     return app.exec()
 

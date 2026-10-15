@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,8 @@ def document_kind(tree) -> str:
 
 
 _readonly_parse_cache = OrderedDict()
+# The autosave worker and the GUI thread both read through this cache.
+_readonly_parse_lock = threading.Lock()
 _READONLY_PARSE_CACHE_SIZE = 4
 
 
@@ -66,15 +69,17 @@ def parse_readonly(raw: bytes):
     if type(raw) is not bytes:
         return import_kernel_module("ted_format").parse(raw)
     key = id(raw)
-    cached = _readonly_parse_cache.get(key)
-    if cached is not None and cached[0] is raw:
-        _readonly_parse_cache.move_to_end(key)
-        return cached[1]
+    with _readonly_parse_lock:
+        cached = _readonly_parse_cache.get(key)
+        if cached is not None and cached[0] is raw:
+            _readonly_parse_cache.move_to_end(key)
+            return cached[1]
     tree = import_kernel_module("ted_format").parse(raw)
-    _readonly_parse_cache[key] = (raw, tree)
-    _readonly_parse_cache.move_to_end(key)
-    while len(_readonly_parse_cache) > _READONLY_PARSE_CACHE_SIZE:
-        _readonly_parse_cache.popitem(last=False)
+    with _readonly_parse_lock:
+        _readonly_parse_cache[key] = (raw, tree)
+        _readonly_parse_cache.move_to_end(key)
+        while len(_readonly_parse_cache) > _READONLY_PARSE_CACHE_SIZE:
+            _readonly_parse_cache.popitem(last=False)
     return tree
 
 

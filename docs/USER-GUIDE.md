@@ -107,6 +107,26 @@ Settings errors appear in the settings dock.
 When opening another map or closing with unsaved changes, the application
 offers **Save**, **Discard** and **Cancel**.
 
+### Autosave and recovery
+
+While a map has unsaved edits, TED-Edit keeps a recovery copy every 10
+minutes (**Settings > Autosave**: Off, 2, 5 or 10 minutes). The copy lives in
+your local application data folder (`TED-Edit\autosave`), never next to the
+map. Autosave does not change the map file, the unsaved marker or the Undo
+history. The copy is removed when you save, discard the changes, undo back
+to the saved state (at the next autosave) or close normally.
+
+If TED-Edit closes without that (a crash or a power cut), the next launch
+offers the copy: **Recover** opens it as an unsaved edit of the original map,
+so **Save** writes it to the map's own file and **Revert** goes back to the
+file on disk (if the map file changed since the copy was made, TED-Edit warns
+and refuses to save over it; use **Save As**); **Discard** deletes the copy; **Later** keeps it for the next
+launch. A copy belonging to another TED-Edit window that is still open is
+never offered.
+
+The window size and the arrangement of the docks are restored at the next
+launch.
+
 ## Cut, Copy and Paste objects
 
 With **Select** active, select objects and choose **Edit > Copy objects**
