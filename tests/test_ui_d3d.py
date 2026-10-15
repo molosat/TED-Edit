@@ -385,7 +385,7 @@ def test_native_view_places_the_overlays_and_follows_the_tool(app):
         status = []
         background_draws, opaque_draws, transparent_draws = [], [("house",)], [("tree",)]
         shadow_draws, heat_draws = [], []
-        def object_boxes(self, ids=None):
+        def object_boxes(self, ids=None, select=False):
             return {7: np.array(((1., 2., 3.), (4., 5., 6.)))}
         def __getattr__(self, name):
             return lambda *args: None

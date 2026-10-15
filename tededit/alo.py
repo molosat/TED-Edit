@@ -12,6 +12,9 @@ ALO format reference, ALO format reference):
   0x10007 144-byte master vertices or legacy 0x10005, 0x10004 u16 indices,
   0x10006 skin bone map).
 - 0x600 connections: 0x601 counts, 0x602 object -> bone, 0x603 proxies (name, bone).
+- 0x1300 light: 0x1301 name, 0x1302 info (type, colour, intensity, far
+  attenuation end and start, hotspot and falloff angles; DECOMPILED loader
+  FUN_140110900, pass52).
 
 Every vertex is stored as the same 144-byte master record; the vertex format
 name only selects the fields the engine uploads (see ``vertex_layout``).
@@ -93,6 +96,25 @@ class Bone:
     local: np.ndarray = field(repr=False)  # 4x4 row-vector, parent-local
 
 
+# 0x1302 light types (alLightSource +0xec, DECOMPILED FUN_140110500).
+LIGHT_OMNI, LIGHT_DIRECTIONAL, LIGHT_SPOT = 0, 1, 2
+
+
+@dataclass(frozen=True)
+class Light:
+    """A model's light object (chunk 0x1300). ``obj`` is its index in the
+    shared mesh-and-light object numbering that the 0x602 connections use."""
+    name: str
+    kind: int
+    colour: tuple       # RGB
+    intensity: float
+    far: float          # attenuation end: no light beyond it
+    near: float         # attenuation start: full light within it
+    hotspot: float      # spot cone angles in radians
+    falloff: float
+    obj: int
+
+
 @dataclass(frozen=True)
 class AloModel:
     meshes: tuple
@@ -107,6 +129,12 @@ class AloModel:
     # file order (OBSERVED pass44: RB_CommandCenter's spot lights precede its
     # meshes). Empty means the identity.
     mesh_objects: tuple = ()
+    lights: tuple = ()      # Light records in file order
+
+    def light_transform(self, light):
+        """Object-space 4x4 transform of a light (its connected bone)."""
+        bone = self.connections.get(light.obj)
+        return self.bone_world(bone) if bone is not None and 0 <= bone < len(self.bones) else np.eye(4)
 
     def bone_index(self, name):
         name = name.casefold()
@@ -281,9 +309,24 @@ def _bone(data, start, end):
     return Bone(name, parent, visible, billboard, local)
 
 
+def _light(data, start, end, obj):
+    name, info = "", None
+    for child, _, a, b in _chunks(data, start, end):
+        if child == 0x1301:
+            name = _string(data, a, b)
+        elif child == 0x1302 and b - a >= 36:
+            info = struct.unpack_from("<I8f", data, a)
+    if info is None:
+        # No info: a light with no colour, which adds nothing to the SH.
+        return None
+    kind, r, g, b_, intensity, far, near, hotspot, falloff = info
+    return Light(name, int(kind), (r, g, b_), intensity, far, near, hotspot, falloff, obj)
+
+
 def parse_alo(data) -> AloModel:
     data = memoryview(bytes(data))
     meshes, bones, connections, lights, proxies = [], [], {}, 0, []
+    light_records = []
     objects, mesh_objects = 0, []
     for ident, container, a, b in _chunks(data):
         if ident == 0x400:
@@ -291,6 +334,9 @@ def parse_alo(data) -> AloModel:
             mesh_objects.append(objects)
             objects += 1
         elif ident == 0x1300:
+            light = _light(data, a, b, objects)
+            if light is not None:
+                light_records.append(light)
             lights += 1
             objects += 1
         elif ident == 0x200:
@@ -315,7 +361,8 @@ def parse_alo(data) -> AloModel:
     for bone in bones:
         if bone.parent is not None and not 0 <= bone.parent < len(bones):
             raise AloError(f"Bone {bone.name!r} has parent {bone.parent} out of range")
-    return AloModel(tuple(meshes), tuple(bones), connections, lights, tuple(proxies), tuple(mesh_objects))
+    return AloModel(tuple(meshes), tuple(bones), connections, lights, tuple(proxies), tuple(mesh_objects),
+                    tuple(light_records))
 
 
 # --- static selection -----------------------------------------------------
@@ -388,13 +435,15 @@ def _atoi(text):
     return int(match.group(1)) if match else 0
 
 
-def object_meshes(model: AloModel, alt=0):
+def object_meshes(model: AloModel, alt=0, shown=()):
     """Indices of the meshes an object draws for a damage variant, at every
-    LOD (the caller picks the LOD per frame with ``engine_lod``): not hidden,
-    on a visible bone, with no ``_ALT`` suffix or the requested one."""
+    LOD (the caller picks the LOD per frame with ``engine_lod``): not hidden
+    (or named, case-insensitively, in ``shown``: the sub-objects a behaviour
+    unhides), on a visible bone, with no ``_ALT`` suffix or the requested one."""
+    shown = {name.lower() for name in shown}
     out = []
     for i, mesh in enumerate(model.meshes):
-        if mesh.hidden:
+        if mesh.hidden and mesh.name.lower() not in shown:
             continue
         variant = engine_alt(mesh.name)
         if variant != -1 and variant != alt:
@@ -420,6 +469,32 @@ def model_box(model: AloModel):
     corners = []
     for i, mesh in enumerate(model.meshes):
         if mesh.bounds is None:
+            continue
+        low, high = (np.asarray(b, dtype=np.float64) for b in mesh.bounds)
+        if not (np.all(np.isfinite(low)) and np.all(np.isfinite(high))):
+            continue
+        box = np.array([(x, y, z, 1.) for x in (low[0], high[0]) for y in (low[1], high[1])
+                        for z in (low[2], high[2])])
+        corners.append(box @ model.mesh_transform(i))
+    if not corners:
+        return None
+    points = np.concatenate(corners)[:, :3]
+    return points.min(axis=0), points.max(axis=0)
+
+
+def collision_box(model: AloModel, extra=()):
+    """(low, high) of the meshes with the 0x402 collision flag through their
+    bones, or None when no mesh has it. DECOMPILED FUN_1400c3350 (pass52):
+    the model keeps this box at +0x120 beside the full box (+0x108), from
+    the sub-objects whose flag bit 7 (the collision flag) is set; without
+    one it is a unit box at the origin. The selection highlight reads it
+    (FUN_14007a2a0 -> FUN_1401cd950 -> FUN_1400c30c0). ``extra`` names
+    meshes whose flag a behaviour sets (a raised base shield's sub-mesh,
+    FUN_140455460)."""
+    extra = {name.lower() for name in extra}
+    corners = []
+    for i, mesh in enumerate(model.meshes):
+        if not (mesh.collision or mesh.name.lower() in extra) or mesh.bounds is None:
             continue
         low, high = (np.asarray(b, dtype=np.float64) for b in mesh.bounds)
         if not (np.all(np.isfinite(low)) and np.all(np.isfinite(high))):

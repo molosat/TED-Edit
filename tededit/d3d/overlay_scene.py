@@ -83,6 +83,7 @@ class OverlayScene:
         self.lighting = terrain_lighting(None)
         self._passability = self._wireframe = False
         self._obstacles = frozenset()
+        self._shields = {}
         self._boundary_visible = True
         self._brush = None             # (x, y, radius) or None
         self._selection = ()           # ((centre, extents, select box), ...)
@@ -141,10 +142,12 @@ class OverlayScene:
             self._terrain_dirty = True
             self._presets_for = None  # fog follows the mode
 
-    def set_obstacles(self, cells):
+    def set_obstacles(self, cells, shields=None):
+        """Object-occupied cells (x, y) and base-shield ring cells {(x, y): bits}."""
         cells = frozenset(cells or ())
-        if cells != self._obstacles:
-            self._obstacles = cells
+        shields = dict(shields or {})
+        if cells != self._obstacles or shields != self._shields:
+            self._obstacles, self._shields = cells, shields
             self._terrain_dirty = True
 
     def set_boundary_visible(self, visible):
@@ -253,7 +256,8 @@ class OverlayScene:
         model = self._model
         mask = overlays.obstacle_mask(model.heights.shape, self._obstacles)
         if self._passability and model.passability is not None:
-            return overlays.passability_colours(overlays.overlay_flags(model.passability, mask))
+            return overlays.passability_colours(overlays.overlay_flags(
+                model.passability, mask, overlays.shield_mask(model.heights.shape, self._shields)))
         return overlays.wireframe_colours(mask)
 
     def _build_terrain(self):

@@ -43,7 +43,8 @@ import weakref
 
 import numpy as np
 
-from ..alo import AloError, engine_lod, max_lod, model_box, object_meshes, parse_alo
+from ..alo import (LIGHT_DIRECTIONAL, LIGHT_OMNI, LIGHT_SPOT, AloError, collision_box, engine_lod, max_lod,
+                   model_box, object_meshes, parse_alo)
 
 MODEL_TAGS = {"land": "LAND_MODEL_NAME", "space": "SPACE_MODEL_NAME"}
 # DECOMPILED (pass50): the type table has only Land_Damage_Thresholds
@@ -127,6 +128,16 @@ class ObjectType:
     company_units: tuple = ()              # Company_Units type names (a company's members)
     select_box: float = 0.                 # Scale_Factor x Select_Box_Scale of a SELECTABLE type, else 0
     range_radius: float = 0.               # View > Show Object Ranges ring radius, 0 for none
+    lod_bias: float = 4.                   # LOD_Bias, DEFAULT_LOD_BIAS when absent (pass52)
+    # A raised base shield (BASE_SHIELD behaviour, Base_Shield_Always_Off
+    # false): the Shield_Sub_Mesh name ("" for none) and Shield_Normal_Color
+    # (None when absent: the ALO's Color stays). pass52.
+    shield_mesh: str = ""
+    shield_colour: tuple | None = None
+    # Occlusion_Silhouette_Enabled (type +0xd9; False when absent, THEORY):
+    # the editor draws the unit's silhouette where terrain or an object
+    # hides it (pass52; TED-Edit does not, a recorded deviation).
+    silhouette: bool = False
 
 
 @dataclass(frozen=True)
@@ -195,11 +206,19 @@ def resolve_type(synth, definitions, name, crc, kind):
     box = _numbers(text("SELECT_BOX_SCALE"))
     select_box = (float(np.float32(scale[0] if scale else 1.) * np.float32(box[0]))
                   if "SELECTABLE" in behaviours and box else 0.)
+    bias = _numbers(text("LOD_BIAS"))
+    shield, shield_colour = "", None
+    if "BASE_SHIELD" in behaviours and not _bool(text("BASE_SHIELD_ALWAYS_OFF")):
+        shield = text("SHIELD_SUB_MESH") or DEFAULT_SHIELD_SUB_MESH
+        values = _numbers(text("SHIELD_NORMAL_COLOR"))
+        shield_colour = tuple(values[:4]) if len(values) >= 4 else None
     return ObjectType(crc, name, text(MODEL_TAGS[kind]), scale[0] if scale else 1., _bool(text("IN_BACKGROUND")),
                       thresholds, tuple(int(a) for a in alternates), plain,
                       bool(behaviours & TEAM_COLOUR_BEHAVIOURS),
                       tuple(synth._tokens(units.text or "")) if units is not None else (),
-                      select_box, range_radius(synth, definitions, chain, behaviours))
+                      select_box, range_radius(synth, definitions, chain, behaviours),
+                      bias[0] if bias else DEFAULT_LOD_BIAS, shield, shield_colour,
+                      _bool(text("OCCLUSION_SILHOUETTE_ENABLED")))
 
 
 def _first(synth, chain, tag, default=0.):
@@ -291,10 +310,13 @@ class ObjectAssetCache:
         self.failures = {}
 
 
-def _model_textures(model):
+def _model_textures(model, shown=()):
+    """Texture names of the model's drawn meshes: the visible ones and the
+    hidden ones named in ``shown`` (a raised base shield's sub-meshes)."""
+    shown = {name.lower() for name in shown}
     names = set()
     for mesh in model.meshes:
-        if mesh.hidden:
+        if mesh.hidden and mesh.name.lower() not in shown:
             continue
         for sub in mesh.submeshes:
             names.update(t for t in sub.textures.values() if t)
@@ -363,7 +385,7 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
             if model is None:
                 continue
             models[model_key] = model
-            for texture in _model_textures(model):
+            for texture in _model_textures(model, shield_meshes(otype.shield_mesh)):
                 tkey = texture.lower()
                 if tkey not in cache.textures:
                     try:
@@ -496,6 +518,10 @@ class ObjectDraw:
     shadow: bool = False
     # On a sun-facing billboard bone: its world follows the sun.
     sun: bool = False
+    # Per object: the type's LOD_Bias (pass52) and the world collision box
+    # (centre, half extents) the selection highlight uses.
+    lod_bias: float = 4.
+    select: np.ndarray | None = field(default=None, repr=False)
 
     @property
     def material(self):
@@ -578,6 +604,7 @@ class _Shape:
     """Per model: the engine's highest LOD and its box (None without bounds)."""
     max_lod: int
     box: tuple | None
+    collision: tuple | None = None   # collision_box, None without collision meshes
 
 
 # Model parts by (model identity, alt). Entries hold only a weak reference to
@@ -602,21 +629,35 @@ def _cached(model, key, build):
     return value
 
 
-def model_parts(model, alt):
+def model_parts(model, alt, shield=""):
     """(parts, skipped) of a model's meshes for one damage variant, every LOD
     included (each part carries its engine LOD; the scene picks one LOD per
-    object and frame)."""
-    return _cached(model, alt, lambda: _model_parts(model, alt))
+    object and frame). ``shield`` names a raised base shield's sub-mesh,
+    drawn with shield_cone although the ALO hides them (shield_meshes)."""
+    return _cached(model, (alt, shield), lambda: _model_parts(model, alt, shield))
 
 
-def model_shape(model):
-    """The model's _Shape: highest LOD and box (cached like model_parts)."""
-    return _cached(model, "shape", lambda: _Shape(max_lod(model), model_box(model)))
+def model_shape(model, shield=""):
+    """The model's _Shape: highest LOD and box (cached like model_parts);
+    a raised shield's sub-mesh joins the collision box."""
+    return _cached(model, ("shape", shield),
+                   lambda: _Shape(max_lod(model), model_box(model),
+                                  collision_box(model, (shield,) if shield else ())))
 
 
-def _model_parts(model, alt):
+def shield_meshes(shield):
+    """The sub-objects a raised base shield shows. DECOMPILED FUN_140455460
+    (BaseShieldBehaviorClass): for the type's Shield_Sub_Mesh (ModelClass
+    +0xa8) and the sub-object named "shield_cone" it clears the hidden flag
+    (+0x30 bit 0) when the shield is up, and sets the sub-mesh's collision
+    flag (bit 7). OBSERVED trace_c_units: both are drawn for
+    E_Ground_Base_Shield and R_Ground_Base_Shield_Small."""
+    return (shield, SHIELD_CONE) if shield else ()
+
+
+def _model_parts(model, alt, shield=""):
     parts, skipped = [], {}
-    for index in object_meshes(model, alt=alt):
+    for index in object_meshes(model, alt=alt, shown=shield_meshes(shield)):
         mesh = model.meshes[index]
         bone = model.mesh_transform(index)
         bone_index = model.mesh_bone(index)
@@ -646,12 +687,15 @@ def _model_parts(model, alt):
     return tuple(parts), skipped
 
 
-def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)):
+def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.), lighting=None):
     """(draws, skipped) for one placed object: skipped counts reasons (owner,
     shadow, bones, members) for status reporting. ``shadows`` adds the
     shadow-volume sub-meshes as draws (``ObjectDraw.shadow``) instead of
     counting them as skipped. ``light`` is the world sun vector (towards
-    the light) that sun-facing billboards turn from."""
+    the light) that sun-facing billboards turn from. With ``lighting`` (a
+    TerrainLighting) every draw not In_Background carries its object's
+    SPH_LIGHT_FILL and SPH_LIGHT_ALL, the frame's plus the model's own
+    lights (object_sph, pass52)."""
     otype = assets.types.get(int(obj.type_crc)) if assets is not None else None
     key = model_key(otype)
     model = assets.models.get(key) if key else None
@@ -661,7 +705,7 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
     if colour is None:
         return [], {"owner": 1}
     alt = damage_alt(getattr(obj, "health", None), otype.thresholds, otype.alternates)
-    parts, skipped = model_parts(model, alt)
+    parts, skipped = model_parts(model, alt, otype.shield_mesh)
     skipped = dict(skipped)
     if shadows:
         skipped.pop("shadow", None)
@@ -669,7 +713,7 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
         parts = [part for part in parts if not part.shadow]
     if otype.company_units:
         skipped["members"] = 1
-    shape = model_shape(model)
+    shape = model_shape(model, otype.shield_mesh)
     placement = object_matrix(obj.position, obj.rotation, otype.scale)
     if shape.box is not None:
         box = object_box(shape.box, placement)
@@ -680,6 +724,15 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
         # No bounds: a point box (LOD 0) and no bend.
         box = np.array((placement[3, :3], np.zeros(3)))
         bend = np.array((placement[3, 0], placement[3, 1], 0.))
+    select = object_box(shape.collision if shape.collision is not None else UNIT_BOX, placement)
+    sph = ()
+    if lighting is not None and not otype.in_background:
+        # Only a model with lights in reach differs from the frame's SH,
+        # which the effect's frame constants already carry.
+        lights = model_lights(model, placement)
+        if lights:
+            fill, every = object_sph(lighting, lights)
+            sph = (("SPH_LIGHT_FILL", fill), ("SPH_LIGHT_ALL", every))
     palette = None
     out = []
     for part in parts:
@@ -689,9 +742,14 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
         elif part.sun:
             world = sun_world(world, light, otype.scale)
         scale = float(np.sqrt(world[0, 0] ** 2 + world[0, 1] ** 2 + world[0, 2] ** 2))
-        overrides = [("Colorization", colour)]
+        overrides = [("Colorization", colour), *sph]
         if otype.team_colour and part.colour_param and part.stem.startswith("MESHADDITIVE"):
             overrides.append(("Color", colour))
+        elif otype.shield_colour is not None and part.colour_param and part.stem == "MESHSHIELD":
+            # DECOMPILED FUN_1404551f0: every MeshShield material's float4
+            # Color takes Shield_Normal_Color (Shield_Upgraded_Color once
+            # upgraded, never in the editor). OBSERVED (0.2, 0.2, 0.8, 1).
+            overrides.append(("Color", np.asarray(otype.shield_colour, dtype=np.float32)))
         if part.kind == SKIN:
             if palette is None:
                 palette = skin_palette(placement)
@@ -699,7 +757,8 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
         out.append(ObjectDraw(int(obj.objectid), key, part.mesh, part.submesh, part.shader, world,
                               (part.centre @ world)[:3], part.radius * scale, colour, otype.in_background,
                               tuple(overrides), part.kind, part.lod, shape.max_lod, box,
-                              bend if part.kind == TREE else None, part.shadow, part.sun))
+                              bend if part.kind == TREE else None, part.shadow, part.sun, float(otype.lod_bias),
+                              select))
     return out, skipped
 
 
@@ -730,6 +789,79 @@ def skin_palette(placement):
     return palette.reshape(-1)
 
 
+# DECOMPILED FUN_140455390 / FUN_140455460: the cone a raised base shield
+# also shows (PTR 0x140f0f3c0). THEORY: the default Shield_Sub_Mesh is
+# "shield" (no shipped base shield sets the tag; OBSERVED its "shield" mesh
+# drawn on trace_c_units).
+SHIELD_CONE = "shield_cone"
+DEFAULT_SHIELD_SUB_MESH = "shield"
+
+# A model without collision meshes keeps a unit box at its origin as its
+# collision box (DECOMPILED FUN_1400c3350: centre 0, extents 2 x 0.5).
+UNIT_BOX = (np.full(3, -1.), np.full(3, 1.))
+
+
+def model_lights(model, placement):
+    """(colour, direction) world-space SH lights a placed model's own light
+    objects add to its draws (DECOMPILED pass52: FUN_1400c12b0 copies the
+    frame's light context once the model has a light and FUN_140110500 adds
+    each light to it with FUN_140179a20, the same projection as the sun and
+    fills; OBSERVED trace_c_units, the T2B's m_sphFill to 2e-7).
+
+    For each light, d = light position - object origin and r = |d|: no light
+    beyond the attenuation end; otherwise the colour x intensity x
+    min((end - r) / (end - start), 1). An omni light shines along d / r, a
+    directional or spot light along its bone's z axis (normalized for a spot);
+    a spot also scales by clamp((d/r . z - cos(falloff/2)) /
+    (cos(hotspot/2) - cos(falloff/2)), 0, 1) (loader FUN_140110900)."""
+    lights = getattr(model, "lights", ())
+    if not lights:
+        return []
+    placement = np.asarray(placement, dtype=np.float64)
+    origin = placement[3, :3]
+    out = []
+    for light in lights:
+        world = model.light_transform(light) @ placement
+        d = world[3, :3] - origin
+        r = float(np.linalg.norm(d))
+        if not r <= light.far:
+            continue
+        span = light.far - light.near
+        attenuation = min((light.far - r) / span, 1.) if span > 0 else 1.
+        colour = np.asarray(light.colour, dtype=np.float64) * light.intensity * attenuation
+        if light.kind == LIGHT_OMNI:
+            if r <= 0:
+                continue
+            direction = d / r
+        elif light.kind in (LIGHT_DIRECTIONAL, LIGHT_SPOT):
+            direction = world[2, :3].copy()
+            if light.kind == LIGHT_SPOT:
+                norm = float(np.linalg.norm(direction))
+                direction = direction / norm if norm > 0 else direction
+                outer, inner = math.cos(light.falloff * .5), math.cos(light.hotspot * .5)
+                along = float(np.dot(d / r, direction)) if r > 0 else 0.
+                scale = (along - outer) / (inner - outer) if inner != outer else 0.
+                colour = colour * min(max(scale, 0.), 1.)
+        else:
+            continue
+        out.append((colour, direction))
+    return out
+
+
+def object_sph(lighting, lights=()):
+    """(SPH_LIGHT_FILL, SPH_LIGHT_ALL) of one object: the frame's fills and
+    ambient (plus the sun for ALL) with the object's own lights added."""
+    from .terrain_lighting import sph_matrices
+    if not lights:
+        return (np.asarray(lighting.constants["m_sphFill"], dtype=np.float32),
+                np.asarray(lighting.constants["m_sphAll"], dtype=np.float32))
+    fills = [(np.asarray(c, dtype=np.float64), np.asarray(d, dtype=np.float64)) for c, d in lighting.fills]
+    sun_colour, intensity, direction = lighting.sun
+    sun = (np.asarray(sun_colour, dtype=np.float64) * np.float32(intensity), np.asarray(direction, dtype=np.float64))
+    lights = list(lights)
+    return (sph_matrices(fills + lights, lighting.ambient), sph_matrices(fills + [sun] + lights, lighting.ambient))
+
+
 def object_box(box, placement):
     """(centre, half extents) of a model box placed in the world: the centre
     transformed and the extents through |M| (DECOMPILED FUN_1400e5a50)."""
@@ -742,10 +874,13 @@ def object_box(box, placement):
 
 # DAT_140bdbf40 (DECOMPILED FUN_1400c12b0 / FUN_1400c3160).
 LOD_SCALE = 10.995574
-# OBSERVED (pass45, 127 of 128 trace samples): the engine's projected offsets
-# are twice the NDC ones (a screen scale of FUN_1400c4600), so the factor is
-# 4 * LOD_SCALE times the squared NDC distance.
-LOD_NDC_SCALE = 4.
+# The model's LOD bias (+0x1a0) multiplies the clamped factor and the product
+# is capped at 1 (DECOMPILED FUN_1400c3a80; DAT_140f09400 is 1). It is the
+# type's LOD_Bias, 4 when the type has none (OBSERVED pass52 by reading the
+# running editor's models: 4 for trees, T2B and MPTL, 0.5 for the AT-AT, 1
+# for the SPMAT, 5 for the Stormtrooper, as their XML). pass45's "4 x the
+# NDC distance" was this default bias.
+DEFAULT_LOD_BIAS = 4.
 
 
 # DAT_140bd3adc (DECOMPILED FUN_1400c3a80): the model keeps its LOD until
@@ -755,14 +890,16 @@ LOD_NDC_SCALE = 4.
 LOD_HYSTERESIS = 0.1
 
 
-def lod_factors(boxes, view, projection):
+def lod_factors(boxes, view, projection, biases=DEFAULT_LOD_BIAS):
     """The engine's dynamic-LOD factor in [0, 1] per object box ((n, 2, 3)
     centres and half extents): the largest squared screen distance between
     the box centre and the centre moved by one world-axis extent, scaled
     (DECOMPILED FUN_1400c3160). FUN_1400c4600 divides each point by its own
     w with no test, so a point behind the eye projects through the mirror
     image like any other; an infinite distance clamps to 1 and NaN to 0
-    (the engine's `0 <= f` test fails for NaN)."""
+    (the engine's `0 <= f` test fails for NaN). The clamped factor is then
+    multiplied by the model's LOD bias and capped at 1 (``biases``: one per
+    box or a scalar; DEFAULT_LOD_BIAS when the type has no LOD_Bias)."""
     boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 2, 3)
     n = len(boxes)
     if not n:
@@ -775,8 +912,9 @@ def lod_factors(boxes, view, projection):
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         ndc = clip[..., :2] / clip[..., 3:4]
         distance = np.max(np.sum((ndc[:, 1:] - ndc[:, :1]) ** 2, axis=2), axis=1)
-        factor = distance * LOD_SCALE * LOD_NDC_SCALE
-    return np.clip(np.nan_to_num(factor, nan=0., posinf=1., neginf=0.), 0., 1.)
+        factor = distance * LOD_SCALE
+    factor = np.clip(np.nan_to_num(factor, nan=0., posinf=1., neginf=0.), 0., 1.)
+    return np.minimum(factor * np.asarray(biases, dtype=np.float64), 1.)
 
 
 def chosen_lods(factors, max_lods):

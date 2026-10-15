@@ -373,6 +373,8 @@ class MainWindow(QMainWindow):
         self.template_provider.document = document
         document.texture_catalog = self.texture_catalog
         document.obstacle_footprint = self._obstacle_footprint
+        document.shield_occupation = self._shield_occupation
+        document.occupancy = self._occupancy
         self._refresh_templates()
         if not document.editable and document.heights is not None:
             self.layers_dock.notice.setText("This is not a land map; editing is read-only.")
@@ -777,7 +779,8 @@ class MainWindow(QMainWindow):
             self._resolve_footprints(missing)
         self._footprints_cached_only = True
         try:
-            view.set_obstacles(document.obstacle_cells())
+            # The runtime occupancy (pass52); types still resolving occupy nothing yet.
+            view.set_obstacles(document.occupied_cells(), document.shield_cells())
         finally:
             self._footprints_cached_only = False
 
@@ -787,12 +790,14 @@ class MainWindow(QMainWindow):
     def _uncached_footprints(self, types):
         if self.game_data is None or self.template_provider.xml is None:
             return ()
-        cache = getattr(self, "_obstacle_footprints", {})
+        # The runtime occupancy arrives only from the worker (the 2D
+        # footprint may already be cached by a synchronous placement lookup).
+        cache = getattr(self, "_occupancies", {})
         return tuple(sorted(t for t in types if self._footprint_key(t) not in cache))
 
     def _resolve_footprints(self, types):
         from ..gamedata import GameData
-        from ..placement_tools import obstacle_footprint
+        from ..placement_tools import obstacle_footprint, occupancy
         catalogue, root, mods = self.template_provider.xml, getattr(self.game_data, "root", None), self._mods
         if root is None:
             return
@@ -802,10 +807,12 @@ class MainWindow(QMainWindow):
         crc = kernel.import_kernel_module("crc").eaw_crc32
 
         def resolve():
-            # Its own GameData: the window's is used on the GUI thread.
+            # Its own GameData: the window's is used on the GUI thread. Each
+            # type's 2D footprint and its runtime occupancy (models parsed).
             data = GameData(root, mods=list(mods)) if mods else GameData(root)
             names = {crc(name): name for name in catalogue.definitions}
-            return {t: obstacle_footprint(data, catalogue, names, t) for t in types}
+            return {t: (obstacle_footprint(data, catalogue, names, t), occupancy(data, catalogue, names, t))
+                    for t in types}
         self._start_task(key, resolve)
 
     def _terrain_objects_picked(self, ids, additive):
@@ -1224,6 +1231,33 @@ class MainWindow(QMainWindow):
     def _property_rotate(self, oid, heading):
         self._object_command(lambda: self.document.rotate_object(oid, heading))
 
+    def _occupancy(self, type_crc):
+        """A type's runtime occupancy (placement_tools.occupancy) once the
+        footprint worker has resolved it, else None (nothing occupied yet:
+        it parses models, so it never runs on the GUI thread)."""
+        if self.game_data is None or self.template_provider.xml is None:
+            return None
+        return getattr(self, "_occupancies", {}).get(self._footprint_key(type_crc))
+
+    def _shield_occupation(self, type_crc):
+        """A raised base shield's (radius, passability bits) from game XML,
+        cached by catalogue and type (XML lookups only, no file reads)."""
+        from ..placement_tools import shield_occupation
+        catalogue = self.template_provider.xml
+        if catalogue is None:
+            return None
+        key = (id(catalogue), type_crc)
+        cache = getattr(self, "_shield_occupations", {})
+        if key not in cache:
+            names = getattr(self, "_obstacle_names", None)
+            if names is None or names[0] is not catalogue:
+                crc = kernel.import_kernel_module("crc").eaw_crc32
+                names = (catalogue, {crc(name): name for name in catalogue.definitions})
+                self._obstacle_names = names
+            cache[key] = shield_occupation(catalogue, names[1], type_crc)
+            self._shield_occupations = cache
+        return cache[key]
+
     def _obstacle_footprint(self, type_crc):
         """Resolve land obstacles from game XML; cache by catalogue and type."""
         from ..placement_tools import obstacle_footprint
@@ -1593,11 +1627,14 @@ class MainWindow(QMainWindow):
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Obstacle footprints unavailable. {result}")
                 # No footprint for the batch, so a persistent failure is not re-queued on every edit.
-                result = {t: None for t in key[4]}
+                result = {t: (None, None) for t in key[4]}
             if key[2:4] == (id(self.game_data), id(self.template_provider.xml)):
                 cache = getattr(self, "_obstacle_footprints", {})
-                cache.update({self._footprint_key(t): footprint for t, footprint in result.items()})
+                cache.update({self._footprint_key(t): footprint for t, (footprint, _) in result.items()})
                 self._obstacle_footprints = cache
+                runtime = getattr(self, "_occupancies", {})
+                runtime.update({self._footprint_key(t): value for t, (_, value) in result.items()})
+                self._occupancies = runtime
                 self._push_obstacles()
         elif key[0] == "feature_composite":
             if key[2] != self._map_generation or key[3] != self._feature_composite_serial:

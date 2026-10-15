@@ -81,10 +81,17 @@ def obstacle_cells(document, root, mods=()):
     return document_obstacle_cells(document, root, mods)
 
 
+def shield_cells(document, root, mods=()):
+    """The document's base-shield ring cells {(x, y): bits} (pass52)."""
+    from ..placement_tools import document_shield_cells
+    return document_shield_cells(document, root, mods)
+
+
 def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True,
                   water=True, seconds=0., sky=True, objects=None, shadows=True, soft_shadows=False,
                   heat=True, bloom=False, passability=False, wireframe=False, obstacles=(), brush=None,
-                  selection=(), track_tool=None, boundary=True, fog=True, ranges=False, heat_debug=False):
+                  selection=(), track_tool=None, boundary=True, fog=True, ranges=False, heat_debug=False,
+                  shields=None):
     """Sky background, background objects and a depth-only clear (pass44),
     terrain, prims (pass41 order), opaque objects (pass44), opaque sky,
     shadow volumes and the darken pass (pass46), water, lava or ice (pass42),
@@ -98,7 +105,8 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     objects with the transparent phase and skips the distortion (View > Heat
     Distortions > Heat Debug, pass51). The editor's overlays (pass48):
     ``passability`` and ``wireframe`` replace the terrain passes (with the
-    ``obstacles`` cells as occupied), ``brush`` (x, y, radius) draws the blob,
+    ``obstacles`` cells as occupied and the ``shields`` ring cells
+    {(x, y): bits} marked, pass52), ``brush`` (x, y, radius) draws the blob,
     ``selection`` highlights those object ids, ``track_tool`` (track, point)
     shows the Tracks tool's display (and hides the boundary), and
     ``boundary`` draws the playable-area lines that close the editor's frame,
@@ -162,13 +170,13 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     overlays.set_document(document)
     overlays.set_lighting(scene.lighting if _has_terrain(model) else getattr(sky_scene, "lighting", None))
     overlays.set_terrain_overlay(passability, wireframe)
-    overlays.set_obstacles(obstacles)
+    overlays.set_obstacles(obstacles, shields)
     overlays.set_boundary_visible(boundary and track_tool is None)
     overlays.set_texture_bytes(textures)
     if brush is not None:
         overlays.set_brush(brush[:2], brush[2])
     if selection:
-        boxes = object_scene.object_boxes(selection) if object_scene is not None else {}
+        boxes = object_scene.object_boxes(selection, select=True) if object_scene is not None else {}
         positions = {obj.objectid: obj.position for obj in model.objects or ()}
         select = select_boxes(model.objects, types, selection)
         overlays.set_selection([(*(boxes[oid] if oid in boxes else (positions[oid], (0., 0., 0.))),
@@ -318,9 +326,10 @@ def main(argv=None):
             # Types come from the unpatched XML, as the editor's (pass38 section 7).
             xml = GameData(root, patches=False, mods=[args.mod] if args.mod else [])
             objects = load_object_assets(data, object_request(model, document), xml_gamedata=xml)
-        obstacles = ()
+        obstacles, shields = (), {}
         if (args.passability or args.wireframe) and _has_terrain(model):
             obstacles = obstacle_cells(document, root, mods=[args.mod] if args.mod else [])
+            shields = shield_cells(document, root, mods=[args.mod] if args.mod else [])
         effects = EffectLibrary(data)
         widget = QWidget()
         widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
@@ -332,7 +341,7 @@ def main(argv=None):
                                  seconds=args.time, sky=not args.no_sky, objects=objects,
                                  shadows=not args.no_shadows, soft_shadows=args.soft_shadows,
                                  heat=not args.no_heat, bloom=args.bloom, passability=args.passability,
-                                 wireframe=args.wireframe, obstacles=obstacles, brush=args.brush,
+                                 wireframe=args.wireframe, obstacles=obstacles, shields=shields, brush=args.brush,
                                  selection=args.select, track_tool=args.tracks_tool,
                                  boundary=not args.no_boundary, fog=not args.no_fog, ranges=args.ranges,
                                  heat_debug=args.heat_debug)

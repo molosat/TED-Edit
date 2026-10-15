@@ -82,9 +82,25 @@ def obstacle_mask(shape, cells):
     return mask
 
 
-def overlay_flags(codes, obstacles):
+def shield_mask(shape, cells):
+    """(bits, mask) arrays of the base-shield ring cells {(x, y): bits}
+    inside the grid (Document.shield_cells)."""
+    bits = np.zeros(shape, dtype=np.uint32)
+    mask = np.zeros(shape, dtype=bool)
+    for (x, y), value in (cells or {}).items():
+        if 0 <= x < shape[1] and 0 <= y < shape[0]:
+            bits[y, x] |= np.uint32(value)
+            mask[y, x] = True
+    return bits, mask
+
+
+def overlay_flags(codes, obstacles, shields=None):
     """The editor's runtime cell flags: the map's passability codes, with an
     object-occupied cell losing Clear and gaining Obstacle (0x4).
+
+    ``shields`` (shield_mask) adds each base-shield ring cell's secondary
+    occupants' bits, the cell then losing Clear when any other bit is set
+    (DECOMPILED FUN_14038c380, pass52; OBSERVED trace_c_passwire).
 
     OBSERVED on Naboo (trace_o_pass2, trace_o_wire3): every occupied vertex
     draws as code & ~1 | 4 would. THEORY: the editor's occupancy pass makes
@@ -93,6 +109,11 @@ def overlay_flags(codes, obstacles):
     """
     flags = np.asarray(codes).astype(np.uint32).copy()
     flags[obstacles] = (flags[obstacles] & ~np.uint32(_CLEAR)) | np.uint32(_OBSTACLE)
+    if shields is not None:
+        bits, mask = shields
+        merged = flags | bits
+        stripped = np.where(merged & ~np.uint32(_CLEAR), merged & ~np.uint32(_CLEAR), merged)
+        flags = np.where(mask, stripped, flags).astype(np.uint32)
     return flags
 
 

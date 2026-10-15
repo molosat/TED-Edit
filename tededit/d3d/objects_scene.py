@@ -128,17 +128,19 @@ class _Flat:
             self.extrusions[self.shadow] = shadow_extrusions([d for d in draws if d.shadow])
         # One LOD row per object: its box and highest LOD.
         objects, rows = {}, []
-        boxes, max_lods = [], []
+        boxes, max_lods, biases = [], [], []
         for draw in draws:
             row = objects.get(draw.objectid)
             if row is None:
                 row = objects[draw.objectid] = len(boxes)
                 boxes.append(draw.box if draw.box is not None else np.array((draw.world[3, :3], np.zeros(3))))
                 max_lods.append(draw.max_lod)
+                biases.append(draw.lod_bias)
             rows.append(row)
         self.object_rows = np.array(rows, dtype=np.int64)
         self.boxes = np.array(boxes, dtype=np.float64).reshape(-1, 2, 3)
         self.max_lods = np.array(max_lods, dtype=np.int64)
+        self.lod_biases = np.array(biases, dtype=np.float64)
         self.object_ids = np.array(list(objects), dtype=np.int64)
         # The LOD each object last chose and the factor it chose at (-1: none).
         self.last_factors = np.full(len(boxes), -1.)
@@ -190,6 +192,7 @@ class ObjectScene:
         self._assets = None
         self._external_lighting = None
         self.lighting = terrain_lighting(None)
+        self._sph_key = None
         self._wind = 0.
         self._light = (0., 0., 1.)
         self._wind_vector = np.zeros(3)
@@ -319,7 +322,15 @@ class ObjectScene:
         speed = float(_read(self._document, "env.wind_speed", env, 0.) or 0.)
         self._wind_vector = wind_vector(speed, wind)
         light = tuple(float(v) for v in np.asarray(lighting.constants["m_light0Vector"])[:3])
-        if wind != self._wind:
+        # Each object's draws carry its SH (frame fills and sun plus the
+        # model's own lights, pass52): a lighting change re-places them all.
+        sph = b"".join(np.asarray(lighting.constants[k], dtype=np.float32).tobytes()
+                       for k in ("m_sphFill", "m_sphAll"))
+        if sph != self._sph_key:
+            self._sph_key = sph
+            self._wind, self._light = wind, light
+            self._place(force=True)
+        elif wind != self._wind:
             # Wind billboards follow the wind heading.
             self._wind, self._light = wind, light
             self._place(force=True)
@@ -344,7 +355,8 @@ class ObjectScene:
             if not forced and self._objects.get(oid) == obj and oid in self._draws:
                 continue
             self._drop_object(oid)
-            draws, skipped = (object_draws(obj, assets, self._wind, shadows=True, light=self._light)
+            draws, skipped = (object_draws(obj, assets, self._wind, shadows=True, light=self._light,
+                                           lighting=self.lighting)
                               if assets is not None else ([], {}))
             self._objects[oid], self._draws[oid], self._skipped[oid] = obj, draws, skipped
             self._flat = None
@@ -740,7 +752,7 @@ class ObjectScene:
         # its LOD until its factor moves LOD_HYSTERESIS from the one it chose
         # at. The choice runs for the objects in view, and persists across
         # flat rebuilds by objectid.
-        lods, kept = hysteresis_lods(lod_factors(flat.boxes, view, projection), flat.max_lods,
+        lods, kept = hysteresis_lods(lod_factors(flat.boxes, view, projection, flat.lod_biases), flat.max_lods,
                                      flat.last_factors, flat.last_lods)
         seen = np.zeros(len(flat.boxes), dtype=bool)
         seen[flat.object_rows[mask & ~flat.shadow]] = True
@@ -933,13 +945,15 @@ class ObjectScene:
             self.renderer.render_target(self._cube, draws, d3dcolor(colour), face)
         self._cube_key = key
 
-    def object_boxes(self, ids=None):
+    def object_boxes(self, ids=None, select=False):
         """{objectid: (centre, half extents)} of the objects with draws: the
         placed model box, or a point box at the position (extents 0) for a
-        model without bounds. ``ids`` limits the result."""
+        model without bounds. ``select`` gives the collision box the
+        selection highlight uses instead (pass52). ``ids`` limits the result."""
         wanted = self._draws if ids is None else {oid: self._draws[oid] for oid in ids if oid in self._draws}
-        return {oid: np.asarray(draws[0].box, dtype=np.float64) for oid, draws in wanted.items()
-                if draws and draws[0].box is not None}
+        key = "select" if select else "box"
+        return {oid: np.asarray(getattr(draws[0], key), dtype=np.float64) for oid, draws in wanted.items()
+                if draws and getattr(draws[0], key) is not None}
 
     @property
     def pending(self):

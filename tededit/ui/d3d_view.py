@@ -280,6 +280,7 @@ class D3DTerrainView(D3DView):
         # selection, the tool and the cursor's terrain point.
         self._passability_on, self._wireframe_on = False, False
         self._obstacles = frozenset()
+        self._shields = {}
         self._brush = None
         self._tool = None
         self._selection = ()
@@ -451,11 +452,13 @@ class D3DTerrainView(D3DView):
     def terrain_overlay_active(self):
         return self._passability_on or self._wireframe_on or self._tool == PASSABILITY_TOOL
 
-    def set_obstacles(self, cells):
-        """Object-occupied cells (x, y), which the overlay shows as obstacles."""
+    def set_obstacles(self, cells, shields=None):
+        """Object-occupied cells (x, y), which the overlay shows as obstacles,
+        and base-shield ring cells {(x, y): passability bits}."""
         self._obstacles = frozenset(cells or ())
+        self._shields = dict(shields or {})
         if self._overlays is not None:
-            self._overlays.set_obstacles(self._obstacles)
+            self._overlays.set_obstacles(self._obstacles, self._shields)
 
     def _push_terrain_overlay(self):
         # The passability brush shows the overlay as View Passability does
@@ -500,14 +503,15 @@ class D3DTerrainView(D3DView):
         else:
             self._overlays.set_brush(None)
 
-    def _selection_boxes(self, ids=None):
-        """(centre, extents) per object: the model box placed in the world,
-        else the position (extents 0, which the highlight widens to 10)."""
+    def _selection_boxes(self, ids=None, select=False):
+        """(centre, extents) per object: the model box placed in the world
+        (``select``: the collision box the highlight uses, pass52), else the
+        position (extents 0, which the highlight widens to 10)."""
         model = self._model
         if model is None:
             return {}
         wanted = None if ids is None else set(ids)
-        boxes = self._objects.object_boxes(wanted) if self._objects is not None else {}
+        boxes = self._objects.object_boxes(wanted, select=select) if self._objects is not None else {}
         out = {}
         for obj in model.objects or ():
             if wanted is not None and obj.objectid not in wanted:
@@ -721,7 +725,7 @@ class D3DTerrainView(D3DView):
         self._post = PostScene(renderer, self._effects)
         self._overlays = OverlayScene(renderer, self._effects)
         self._push_terrain_overlay()
-        self._overlays.set_obstacles(self._obstacles)
+        self._overlays.set_obstacles(self._obstacles, self._shields)
         self._overlays.set_boundary_visible(self._tool != "Tracks")
         self._post.set_heat(self._heat)
         self._post.set_bloom(self._bloom)
@@ -855,7 +859,7 @@ class D3DTerrainView(D3DView):
         try:
             has_terrain = self._model is not None and self._model.heights is not None
             self._overlays.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
-            boxes = self._selection_boxes(self._selection) if self._selection else {}
+            boxes = self._selection_boxes(self._selection, select=True) if self._selection else {}
             select = (select_boxes(self._model.objects, self._types(), self._selection)
                       if self._selection and self._model is not None else {})
             self._overlays.set_selection([(*boxes[oid], select.get(oid, 0.))

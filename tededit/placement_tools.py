@@ -2,6 +2,8 @@
 import math
 import struct
 
+import numpy as np
+
 
 def facing_angle(press, cursor):
     dx, dy = cursor[0] - press[0], cursor[1] - press[1]
@@ -72,6 +74,98 @@ def alo_obstacle_footprint(data, scale=1.):
     return 2 * my, 2 * mx, -my, -mx
 
 
+def _footprint_chain(synth, catalogue, names, type_crc):
+    """The type chain a LAND_OBSTACLE type's footprint reads, else None:
+    its Obstacle_Proxy_Type's when it has one. DECOMPILED FUN_1402e28a0
+    (pass52): the sizes, Fine_Tune_Occupied_Passability and the ray-tested
+    model all come from type +0xdb8 when set (OBSERVED trace_c_passwire:
+    E_Ground_Turbolaser_Tower occupies its build pad's cells)."""
+    chain = synth._type_chain(catalogue.definitions, names[type_crc])
+    behaviors = set()
+    for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
+        node = synth._nearest(chain, tag)
+        if node is not None:
+            behaviors.update(synth._tokens(node.text))
+    if "LAND_OBSTACLE" not in behaviors:
+        return None
+    proxy = synth._nearest(chain, "OBSTACLE_PROXY_TYPE")
+    if proxy is not None and (proxy.text or "").strip():
+        try:
+            chain = synth._type_chain(catalogue.definitions, proxy.text.strip())
+        except (KeyError, ValueError):
+            pass
+    return chain
+
+
+def _model_name(synth, chain):
+    node = synth._nearest(chain, "LAND_MODEL_NAME")
+    name = node.text.strip() if node is not None and node.text else ""
+    if name and not name.lower().endswith(".alo"):
+        name += ".alo"
+    return name
+
+
+def occupancy(game_data, catalogue, names, type_crc):
+    """(dims, triangles) of the editor's runtime occupancy for a
+    LAND_OBSTACLE type, else None. DECOMPILED FUN_1402e28a0 (pass52), on the
+    footprint type (_footprint_chain):
+
+    - dims (width, height, x offset, y offset): Obstacle_Width and the
+      other sizes when set, else from the model's collision box
+      (FUN_14026b9c0 to FUN_14026bb00: 2|half y|, 2|half x|, -|half y|,
+      -|half x| times Scale_Factor; a model without collision meshes has
+      the unit box);
+    - triangles: with Fine_Tune_Occupied_Passability (default true) the
+      collision triangles ((N, 3, 3), model space times Scale_Factor) whose
+      vertical rays (z -1000 to 1000) keep a sample (FUN_1400c1e20 tests
+      the sub-objects with the collision flag, +0x30 bit 7; none keeps no
+      sample); None when every sample counts. THEORY: a sub-object's ray
+      test is its collision triangles.
+    """
+    from . import kernel
+    from .alo import AloError, collision_box, parse_alo
+    try:
+        synth = kernel.import_kernel_module("ted_object_synth")
+        chain = _footprint_chain(synth, catalogue, names, type_crc)
+        if chain is None:
+            return None
+
+        def number(tag, default=0.):
+            node = synth._nearest(chain, tag)
+            return float(node.text.strip()) if node is not None and (node.text or "").strip() else default
+        scale = number("SCALE_FACTOR", 1.)
+        dims = tuple(number(tag) for tag in ("OBSTACLE_WIDTH", "OBSTACLE_HEIGHT",
+                                            "OBSTACLE_X_OFFSET", "OBSTACLE_Y_OFFSET"))
+        node = synth._nearest(chain, "FINE_TUNE_OCCUPIED_PASSABILITY")
+        fine = node is None or (node.text or "").strip().lower() not in ("no", "false", "0")
+        name = _model_name(synth, chain)
+        model = parse_alo(game_data.read("DATA/ART/MODELS/" + name)) if name else None
+    except (OSError, ValueError, KeyError, AloError):
+        return None
+    if dims[0] == 0 or dims[1] == 0:
+        box = collision_box(model) if model is not None else None
+        half = np.ones(3) if box is None else (np.asarray(box[1]) - np.asarray(box[0])) / 2
+        hx, hy = abs(float(half[0])) * scale, abs(float(half[1])) * scale
+        dims = (2 * hy, 2 * hx, -hy, -hx)
+    if not all(math.isfinite(v) for v in dims):
+        return None
+    if not fine:
+        return dims, None
+    if model is None:
+        return dims, np.zeros((0, 3, 3))
+    triangles = []
+    for index, mesh in enumerate(model.meshes):
+        if not mesh.collision:
+            continue
+        bone = model.mesh_transform(index)
+        for sub in mesh.submeshes:
+            p = np.c_[sub.vertices["position"].astype(np.float64), np.ones(len(sub.vertices))] @ bone
+            triangles.append(p[np.asarray(sub.indices, dtype=np.int64).reshape(-1, 3), :3])
+    if not triangles:
+        return dims, np.zeros((0, 3, 3))
+    return dims, np.concatenate(triangles) * scale
+
+
 def obstacle_footprint(game_data, catalogue, names, type_crc):
     """(width, height, x offset, y offset) of a LAND_OBSTACLE type from the
     game XML (``names``: CRC -> type name of ``catalogue``), with the ALO
@@ -79,13 +173,8 @@ def obstacle_footprint(game_data, catalogue, names, type_crc):
     from . import kernel
     try:
         synth = kernel.import_kernel_module("ted_object_synth")
-        chain = synth._type_chain(catalogue.definitions, names[type_crc])
-        behaviors = set()
-        for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
-            node = synth._nearest(chain, tag)
-            if node is not None:
-                behaviors.update(synth._tokens(node.text))
-        if "LAND_OBSTACLE" not in behaviors:
+        chain = _footprint_chain(synth, catalogue, names, type_crc)
+        if chain is None:
             return None
 
         def number(tag, default=0.):
@@ -109,9 +198,122 @@ def obstacle_footprint(game_data, catalogue, names, type_crc):
         return None
 
 
-def document_obstacle_cells(document, root, mods=()):
+# DECOMPILED (pass52): the CellPassabilityType names and bits the type tags
+# OverridePassability / SecondaryOccupationPassability take (the enum's
+# registration beside 0x140c3fca0).
+CELL_PASSABILITY = {"clear": 0x1, "steep": 0x2, "rebelwall": 0x8, "empirewall": 0x10, "water": 0x20,
+                    "shield": 0x40, "infantryonly": 0x80, "impassable": 0x100}
+CELL_SIZE = 20.
+
+
+def shield_occupation(catalogue, names, type_crc):
+    """(Base_Shield_Radius, SecondaryOccupationPassability bits) of a raised
+    base shield type, else None. DECOMPILED FUN_140455460: a BASE_SHIELD
+    type whose shield is up (Base_Shield_Always_Off false) adds itself as a
+    secondary occupant of the ring of cells at its radius (FUN_140454e80);
+    a cell's runtime flags OR every secondary occupant's type +0x1694
+    (SecondaryOccupationPassability, FUN_14038c380). THEORY: the tag reads 0
+    when absent (the small shields have none and draw no ring)."""
+    from . import kernel
+    try:
+        synth = kernel.import_kernel_module("ted_object_synth")
+        chain = synth._type_chain(catalogue.definitions, names[type_crc])
+    except (KeyError, ValueError, OSError):
+        return None
+
+    def text(tag):
+        node = synth._nearest(chain, tag)
+        return (node.text or "").strip() if node is not None else ""
+    behaviors = set()
+    for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
+        node = synth._nearest(chain, tag)
+        if node is not None:
+            behaviors.update(synth._tokens(node.text or ""))
+    if "BASE_SHIELD" not in behaviors or text("BASE_SHIELD_ALWAYS_OFF").lower() in ("yes", "true", "1"):
+        return None
+    try:
+        radius = float(text("BASE_SHIELD_RADIUS") or 0.)
+    except ValueError:
+        return None
+    bits = 0
+    for name in text("SECONDARYOCCUPATIONPASSABILITY").replace("|", " ").replace(",", " ").split():
+        bits |= CELL_PASSABILITY.get(name.lower(), 0)
+    return (radius, bits) if math.isfinite(radius) and radius > 0 else None
+
+
+def shield_ring_cells(x, y, radius):
+    """The cells (x, y) FUN_140454e80 marks for a shield of ``radius`` at
+    (x, y): a midpoint circle of R = int(radius / 20 + 0.5) cells about the
+    object's cell (FUN_140454850 keeps each row's leftmost and rightmost
+    point), each row filled from its ends inward to one short of the
+    neighbouring rows' ends so that the ring is connected; the first and
+    last rows are filled whole. The caller clips to the grid."""
+    if not all(math.isfinite(v) for v in (x, y, radius)):
+        return set()
+    r = int(radius / CELL_SIZE + 0.5)
+    rows = [[1 << 30, -(1 << 30)] for _ in range(2 * r + 1)]
+
+    def plot(px, py):
+        for col, row in ((r + px, r + py), (r + py, r + px), (r + py, r - px), (r + px, r - py),
+                         (r - px, r - py), (r - py, r - px), (r - py, r + px), (r - px, r + py)):
+            if 0 <= row < len(rows):
+                rows[row][0] = min(rows[row][0], col)
+                rows[row][1] = max(rows[row][1], col)
+    # The editor's midpoint loop, step for step (y steps on the decision
+    # value before its update).
+    d, px, py, outer, inner = 1 - r, 0, r, 5 - 2 * r, 3
+    plot(0, r)
+    while r > 0:
+        if d >= 0:
+            py -= 1
+        px += 1
+        plot(px, py)
+        step = outer if d >= 0 else inner
+        outer += 4 if d >= 0 else 2
+        d += step
+        inner += 2
+        if not px < py:
+            break
+    cx = int((x + CELL_SIZE / 2) / CELL_SIZE) - r
+    cy = int((y + CELL_SIZE / 2) / CELL_SIZE) - r
+    cells = set()
+    last = len(rows) - 1
+    for n, (low, high) in enumerate(rows):
+        if low > high:
+            continue
+        spans = [(low, high)]
+        if 0 < n < last:
+            left = low
+            for neighbour in (rows[n - 1][0], rows[n + 1][0]):
+                if low < neighbour:
+                    left = max(left, neighbour - 1)
+            right = high
+            for neighbour in (rows[n - 1][1], rows[n + 1][1]):
+                if neighbour < high:
+                    right = min(right, neighbour + 1)
+            spans = [(low, left), (right, high)]
+        for a, b in spans:
+            cells.update((cx + c, cy + n) for c in range(a, b + 1))
+    return cells
+
+
+def document_shield_cells(document, root, mods=()):
+    """{cell: bits} of the document's raised base shields resolved from the
+    game at ``root`` (verifiers and the capture tool)."""
+    from . import kernel
+    from .ui.background import build_xml_catalogue
+    catalogue = build_xml_catalogue(root, mods=list(mods))
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    names = {crc(name): name for name in catalogue.definitions}
+    document.shield_occupation = lambda type_crc: shield_occupation(catalogue, names, type_crc)
+    return document.shield_cells()
+
+
+def document_obstacle_cells(document, root, mods=(), refined=True):
     """The document's object-occupied cells with the footprints resolved from
-    the game at ``root`` as the editor window resolves them (no Qt app)."""
+    the game at ``root`` as the editor window resolves them (no Qt app):
+    the runtime occupancy (Document.occupied_cells), or with ``refined``
+    false every footprint sample (Document.obstacle_cells)."""
     from . import kernel
     from .gamedata import GameData
     from .ui.background import build_xml_catalogue
@@ -119,14 +321,22 @@ def document_obstacle_cells(document, root, mods=()):
     data = GameData(root, mods=list(mods)) if mods else GameData(root)
     crc = kernel.import_kernel_module("crc").eaw_crc32
     names = {crc(name): name for name in catalogue.definitions}
-    cache = {}
+    cache, meshes = {}, {}
 
     def footprint(type_crc):
         if type_crc not in cache:
             cache[type_crc] = obstacle_footprint(data, catalogue, names, type_crc)
         return cache[type_crc]
+
+    def runtime(type_crc):
+        if type_crc not in meshes:
+            meshes[type_crc] = occupancy(data, catalogue, names, type_crc)
+        return meshes[type_crc]
     document.obstacle_footprint = footprint
-    return document.obstacle_cells()
+    if not refined:
+        return document.obstacle_cells()
+    document.occupancy = runtime
+    return document.occupied_cells()
 
 
 def world_cell(x, y):
@@ -134,19 +344,63 @@ def world_cell(x, y):
     return int((x + 10.) / 20.), int((y + 10.) / 20.)
 
 
-def footprint_cells(x, y, heading_degrees, w, h, xo, yo):
-    """Sample an unscaled obstacle rectangle every ten world units."""
+def footprint_cells(x, y, heading_degrees, w, h, xo, yo, triangles=None):
+    """Sample an unscaled obstacle rectangle every ten world units.
+
+    ``triangles`` (occupied_triangles: the footprint model's collision
+    triangles placed in the world, (N, 3, 2) x/y) keeps only the samples a
+    vertical ray through them hits (Fine_Tune_Occupied_Passability,
+    DECOMPILED FUN_1402e28a0; an empty array keeps none). Without it every
+    sample counts (the superset the 2D placement blocking uses)."""
     if not all(math.isfinite(v) for v in (x, y, heading_degrees, w, h, xo, yo)):
         return set()
     angle = math.radians(heading_degrees)
     c, s = math.cos(angle), math.sin(angle)
-    # Conservative superset: Fine_Tune_Occupied_Passability (default true)
-    # trims samples with vertical collision-geometry rays in the editor.
-    # TED-Edit does not reproduce that collision-shape test.
-    return {world_cell(x + c * lx - s * ly, y + s * lx + c * ly)
-            for u in range(max(0, math.ceil(w / 10.)))
-            for v in range(max(0, math.ceil(h / 10.)))
-            for lx, ly in [(u * 10. + xo, v * 10. + yo)]}
+    samples = [(x + c * lx - s * ly, y + s * lx + c * ly)
+               for u in range(max(0, math.ceil(w / 10.)))
+               for v in range(max(0, math.ceil(h / 10.)))
+               for lx, ly in [(u * 10. + xo, v * 10. + yo)]]
+    if triangles is not None:
+        hits = vertical_hits(np.asarray(samples, dtype=np.float64).reshape(-1, 2), triangles)
+        samples = [p for p, hit in zip(samples, hits) if hit]
+    return {world_cell(px, py) for px, py in samples}
+
+
+def vertical_hits(points, triangles):
+    """Per (x, y) point: whether a vertical line through it crosses any of
+    the (N, 3, 2) projected triangles (edges inclusive; edge-on triangles
+    never)."""
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    tris = np.asarray(triangles, dtype=np.float64).reshape(-1, 3, 2)
+    if not len(points) or not len(tris):
+        return np.zeros(len(points), dtype=bool)
+    a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
+    area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    keep = np.abs(area) > 1e-9
+    a, b, c, area = a[keep], b[keep], c[keep], area[keep]
+    out = np.zeros(len(points), dtype=bool)
+    for start in range(0, len(points), 256):
+        p = points[start:start + 256, None, :]
+
+        def edge(u, v):
+            return (v[:, 0] - u[:, 0]) * (p[..., 1] - u[:, 1]) - (v[:, 1] - u[:, 1]) * (p[..., 0] - u[:, 0])
+        sign = np.sign(area)
+        inside = (edge(a, b) * sign >= 0) & (edge(b, c) * sign >= 0) & (edge(c, a) * sign >= 0)
+        out[start:start + 256] = inside.any(axis=1)
+    return out
+
+
+def occupied_triangles(local, position, rotation):
+    """The footprint model's collision triangles ((N, 3, 3) model space,
+    scaled; occupancy_mesh) placed by the object's rotation at its
+    position, as (N, 3, 2) x/y for vertical_hits. The engine casts its rays
+    through the placed model (FUN_1402e28a0: the object's own model, or the
+    Obstacle_Proxy_Type's model under the object's rotation)."""
+    from .d3d.objects import object_matrix
+    local = np.asarray(local, dtype=np.float64).reshape(-1, 3)
+    m = object_matrix(position, rotation, 1.)
+    world = local @ m[:3, :3] + m[3, :3]
+    return world[:, :2].reshape(-1, 3, 2)
 
 
 def snap_position(x, y, passability, blocked=frozenset(), bounds=None):

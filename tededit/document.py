@@ -63,6 +63,12 @@ class MapDocument:
         # Lowercase texture stems from game data; the window fills it in.
         self.texture_catalog = None
         self.obstacle_footprint = lambda type_crc: None
+        # (radius, passability bits) of a raised base shield type, else None;
+        # the window fills it in (placement_tools.shield_occupation).
+        self.shield_occupation = lambda type_crc: None
+        # (dims, triangles) of the editor's runtime occupancy of a type
+        # (placement_tools.occupancy), None for a type that occupies nothing.
+        self.occupancy = lambda type_crc: None
         self.objects, self.errors, self.kind = opened.model.objects, dict(opened.model.errors), opened.model.kind
         self.space_extent = opened.model.space_extent
         self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
@@ -712,6 +718,53 @@ class MapDocument:
         from .placement_tools import footprint_cells
         dims = self.obstacle_footprint(type_crc) if type_crc is not None else None
         return footprint_cells(*position[:2], heading, *dims) if dims else set()
+
+    def occupied_cells(self):
+        """The cells the editor's runtime occupancy marks (pass52): each
+        LAND_OBSTACLE footprint sample (runtime dims) kept only where a
+        vertical ray hits the footprint model's collision triangles; a type
+        without Fine_Tune_Occupied_Passability keeps every sample
+        (placement_tools.occupancy).
+
+        Each object's cells are kept between calls while its type, position,
+        rotation and occupancy entry are unchanged: the ray tests take about
+        0.5 s on a shipped 6000-object map, and the overlay asks again on
+        every edit."""
+        from .placement_tools import footprint_cells, occupied_triangles
+        cells = set()
+        if self.kind != "land":
+            return cells
+        previous, memo = getattr(self, "_occupied_memo", {}), {}
+        for obj in self.objects:
+            runtime = self.occupancy(obj.type_crc)
+            if not runtime:
+                continue
+            key = (int(obj.type_crc), tuple(float(v) for v in obj.position),
+                   tuple(float(v) for v in obj.rotation))
+            hit = previous.get(key) or memo.get(key)
+            if hit is not None and hit[0] is runtime:
+                own = hit[1]
+            else:
+                dims, mesh = runtime
+                triangles = None if mesh is None else occupied_triangles(mesh, obj.position, obj.rotation)
+                own = frozenset(footprint_cells(*obj.position[:2], obj.rotation[2], *dims, triangles=triangles))
+            memo[key] = (runtime, own)
+            cells.update(own)
+        self._occupied_memo = memo
+        return cells
+
+    def shield_cells(self):
+        """{(x, y): bits} of the cells raised base shields occupy as
+        secondary occupants (placement_tools.shield_ring_cells, pass52)."""
+        from .placement_tools import shield_ring_cells
+        cells = {}
+        if self.kind == "land":
+            for obj in self.objects:
+                shield = self.shield_occupation(obj.type_crc)
+                if shield:
+                    for cell in shield_ring_cells(obj.position[0], obj.position[1], shield[0]):
+                        cells[cell] = cells.get(cell, 0) | int(shield[1])
+        return cells
 
     def obstacle_cells(self, *, exclude=()):
         blocked = set()

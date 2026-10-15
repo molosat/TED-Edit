@@ -957,9 +957,9 @@ def test_a_new_sun_replaces_only_objects_with_sun_cards(monkeypatch):
     calls = []
     real = scene_module.object_draws
 
-    def recording(obj, assets, wind=0., shadows=False, light=(0., 0., 1.)):
+    def recording(obj, assets, wind=0., shadows=False, light=(0., 0., 1.), lighting=None):
         calls.append((obj.objectid, light))
-        draws, skipped = real(obj, assets, wind, shadows=shadows, light=light)
+        draws, skipped = real(obj, assets, wind, shadows=shadows, light=light, lighting=lighting)
         if obj.objectid == 8:
             draws = [replace(d, sun=True) for d in draws]
         return draws, skipped

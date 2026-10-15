@@ -69,12 +69,15 @@ def test_obstacle_footprints_resolve_off_the_gui_thread(window, app, object_map,
         resolved.append(type_crc)
         return (40., 40., 0., 0.)
     monkeypatch.setattr(placement_tools, "obstacle_footprint", footprint)
+    # The runtime occupancy resolves in the same task (pass52).
+    monkeypatch.setattr(placement_tools, "occupancy",
+                        lambda data, catalogue, names, type_crc: ((40., 40., 0., 0.), None))
     monkeypatch.setattr("tededit.gamedata.GameData", lambda root, **kw: SimpleNamespace(root=root))
     tasks = []
     monkeypatch.setattr(window, "_start_task", lambda key, operation: tasks.append((key, operation)))
     window._push_obstacles()
     # Nothing resolves on the GUI thread: no obstacles yet, one task queued.
-    assert resolved == [] and view.last("set_obstacles") == (set(),) and len(tasks) == 1
+    assert resolved == [] and view.last("set_obstacles") == (set(), {}) and len(tasks) == 1
     key, operation = tasks[0]
     window._task_finished(key, operation())
     assert sorted(resolved) == sorted({obj.type_crc for obj in doc.objects})
