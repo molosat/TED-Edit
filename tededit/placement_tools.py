@@ -72,6 +72,63 @@ def alo_obstacle_footprint(data, scale=1.):
     return 2 * my, 2 * mx, -my, -mx
 
 
+def obstacle_footprint(game_data, catalogue, names, type_crc):
+    """(width, height, x offset, y offset) of a LAND_OBSTACLE type from the
+    game XML (``names``: CRC -> type name of ``catalogue``), with the ALO
+    fallback when the XML sizes are zero; None for other types."""
+    from . import kernel
+    try:
+        synth = kernel.import_kernel_module("ted_object_synth")
+        chain = synth._type_chain(catalogue.definitions, names[type_crc])
+        behaviors = set()
+        for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
+            node = synth._nearest(chain, tag)
+            if node is not None:
+                behaviors.update(synth._tokens(node.text))
+        if "LAND_OBSTACLE" not in behaviors:
+            return None
+
+        def number(tag, default=0.):
+            node = synth._nearest(chain, tag)
+            return float(node.text.strip()) if node is not None else default
+        dims = tuple(number(tag) for tag in ("OBSTACLE_WIDTH", "OBSTACLE_HEIGHT",
+                                            "OBSTACLE_X_OFFSET", "OBSTACLE_Y_OFFSET"))
+        if dims[0] == 0 or dims[1] == 0:
+            node = synth._nearest(chain, "LAND_MODEL_NAME")
+            name = node.text.strip() if node is not None else ""
+            dims = None
+            if name:
+                if not name.lower().endswith(".alo"):
+                    name += ".alo"
+                dims = alo_obstacle_footprint(game_data.read("DATA/ART/MODELS/" + name),
+                                              number("SCALE_FACTOR", 1.))
+        if dims is not None and not all(math.isfinite(v) for v in dims):
+            return None
+        return dims
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def document_obstacle_cells(document, root, mods=()):
+    """The document's object-occupied cells with the footprints resolved from
+    the game at ``root`` as the editor window resolves them (no Qt app)."""
+    from . import kernel
+    from .gamedata import GameData
+    from .ui.background import build_xml_catalogue
+    catalogue = build_xml_catalogue(root, mods=list(mods))
+    data = GameData(root, mods=list(mods)) if mods else GameData(root)
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    names = {crc(name): name for name in catalogue.definitions}
+    cache = {}
+
+    def footprint(type_crc):
+        if type_crc not in cache:
+            cache[type_crc] = obstacle_footprint(data, catalogue, names, type_crc)
+        return cache[type_crc]
+    document.obstacle_footprint = footprint
+    return document.obstacle_cells()
+
+
 def world_cell(x, y):
     # int matches C truncation toward zero, including negative coordinates.
     return int((x + 10.) / 20.), int((y + 10.) / 20.)

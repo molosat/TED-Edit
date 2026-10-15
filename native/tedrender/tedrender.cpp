@@ -120,8 +120,11 @@ enum { TOPOLOGY_TRIANGLES = 0, TOPOLOGY_LINES = 1, TOPOLOGY_CLEAR_DEPTH = 2,
        TOPOLOGY_SCREEN = 3, TOPOLOGY_COPY_FRAME = 4, TOPOLOGY_COPY_TARGET = 5,
        TOPOLOGY_CLEAR_COLOUR = 6, TOPOLOGY_SET_TARGET = 7 };
 constexpr int FRAME_TEXTURE = -2;
-// STATE_MATERIAL selects one of the fixed-function materials by index.
-enum { STATE_RENDER = 0, STATE_STAGE = 1, STATE_SAMPLER = 2, STATE_MATERIAL = 3 };
+// STATE_MATERIAL selects one of the fixed-function materials by index;
+// STATE_TRANSFORM sets transform `state` (VIEW, PROJECTION or WORLD) to the
+// matrix stored with tr_set_texture_transform under id `value` (Phase 8: the
+// engine draws prims with a depth-biased projection).
+enum { STATE_RENDER = 0, STATE_STAGE = 1, STATE_SAMPLER = 2, STATE_MATERIAL = 3, STATE_TRANSFORM = 4 };
 struct StateEntry { DWORD kind, stage, state, value; };
 // How a block value was set, so a reset rebuilds it with the same call (a
 // float4x3 palette set from 4x4 matrices has no raw-byte equivalent).
@@ -273,6 +276,10 @@ HRESULT apply_states(const std::vector<StateEntry>& states) {
         else if (e.kind == STATE_MATERIAL)
             hr = e.value < fixed_function.materials.size()
                 ? device->SetMaterial(&fixed_function.materials[e.value]) : D3DERR_INVALIDCALL;
+        else if (e.kind == STATE_TRANSFORM)
+            hr = e.value < texture_transforms.size()
+                ? device->SetTransform(static_cast<D3DTRANSFORMSTATETYPE>(e.state), &texture_transforms[e.value])
+                : D3DERR_INVALIDCALL;
         else hr = device->SetSamplerState(e.stage, static_cast<D3DSAMPLERSTATETYPE>(e.state), e.value);
         if (FAILED(hr)) break;
     }
@@ -956,14 +963,18 @@ TR_API tr_set_render_state_preset(int id, const unsigned int* pairs, int count) 
 
 // quads: count (kind, stage, state, value) records; kind 0 render state,
 // 1 texture stage state, 2 sampler state, 3 fixed-function material (value
-// indexes the materials of tr_set_fixed_function).
+// indexes the materials of tr_set_fixed_function), 4 transform (state is
+// D3DTS_VIEW, D3DTS_PROJECTION or D3DTS_WORLD; value is a stored matrix id).
 TR_API tr_set_state_preset(int id, const unsigned int* quads, int count) try {
     if (id < 0 || count < 0 || count > INT_MAX / 4 || (count && !quads))
         return fail("Invalid state preset", INVALID_ARGUMENT);
     std::vector<StateEntry> states;
     for (int i = 0; i < count; ++i) {
         const StateEntry e{quads[4*i], quads[4*i+1], quads[4*i+2], quads[4*i+3]};
-        if (e.kind > STATE_MATERIAL || e.stage > 15) return fail("Invalid state preset entry", INVALID_ARGUMENT);
+        if (e.kind > STATE_TRANSFORM || e.stage > 15
+            || (e.kind == STATE_TRANSFORM && e.state != D3DTS_VIEW && e.state != D3DTS_PROJECTION
+                && e.state != 256u))  // D3DTS_WORLD
+            return fail("Invalid state preset entry", INVALID_ARGUMENT);
         states.push_back(e);
     }
     if (static_cast<size_t>(id) >= presets.size()) presets.resize(static_cast<size_t>(id) + 1);

@@ -1,0 +1,418 @@
+"""Editor overlays for the D3D9 view, from pass48 (no Qt, no DLL).
+
+The geometry, colours and states of the editor's View > Passability and View >
+Wireframe terrain overlay, the playable-area boundary, the terrain brush blob
+and the selected-object highlight, plus the ray picking the view's tools use.
+pass48 records the evidence for each value: OBSERVED in d3d9trace captures,
+DECOMPILED from the editor, or THEORY.
+"""
+
+import math
+
+import numpy as np
+
+from .prims import LINE_VERTEX, PRIM_VERTEX, RS, STATE_RENDER, STATE_SAMPLER, STATE_STAGE, prim_render_states
+from .terrain_passes import chunk_geometry, chunk_grid
+
+F = np.float32
+CELL = 20.0
+
+PASSABILITY_EFFECT = "TerrainPassability.fx"
+# The brush blob's texture ("editor_select_overlay.tga", 0x140bd0c40, the
+# Terrain_Editor_Brush material) and the selection highlight's
+# ("select_overlay.tga", 0x140bd0c28, PTR 0x140f08768 in FUN_14007a2a0). The
+# game ships them as EDITOR_SELECT_OVERLAY.DDS and SELECT_OVERLAY.DDS, which
+# texture_path prefers; OBSERVED byte-equal to the traced textures.
+BRUSH_TEXTURE = "editor_select_overlay.tga"
+HIGHLIGHT_TEXTURE = "select_overlay.tga"
+
+# Overlay colours (D3DCOLOR ARGB).
+BOUNDARY_COLOUR = 0xFFFFFF00     # playable area (OBSERVED, FUN_140068590)
+EXTENT_COLOUR = 0xFFFF00FF       # space map extent (OBSERVED, FUN_140068b80)
+BLOB_COLOUR = 0xFFFF00FF         # FUN_14006ced0 tint (255, 0, 255, 255)
+SELECTION_COLOUR = 0xFFFF00FF    # FUN_14007a2a0 tint (255, 0, 255, 255)
+WIRE_COLOUR = 0xFF00FF00         # Wireframe's fresh vertex colour (OBSERVED trace_o_wire3)
+OBSTACLE_COLOUR = 0xFFFF00FF     # an object-occupied vertex in Wireframe (OBSERVED)
+
+# TerrainPassability's materialDiffuse/materialSpecular as the editor binds
+# them (OBSERVED material: diffuse = ambient (1, 0.5, 1, 1), specular 0).
+PASSABILITY_DIFFUSE = (1.0, 0.5, 1.0, 1.0)
+PASSABILITY_SPECULAR = (0.0, 0.0, 0.0, 0.0)
+
+BOUNDARY_LIFT = F(0.01)    # land boundary: max(terrain, water) + 0.01 (OBSERVED)
+BLOB_LIFT = F(0.1)         # brush blob: terrain + 0.1 (OBSERVED trace_o_brush2)
+SELECTION_FALLBACK = 10.0  # extents of an object without a box (DECOMPILED FUN_14007a2a0)
+
+# Bits of the editor's per-cell flags (FUN_1401e48c0 reads +0x14 of the 0x1c cell).
+_CLEAR, _STEEP, _OBSTACLE, _BIT3, _BIT4, _WATER, _INFANTRY, _IMPASSABLE = (
+    0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x80, 0x100)
+
+
+def passability_colours(flags):
+    """FUN_1401e48c0 per vertex, in its test order (DECOMPILED).
+
+    The first set bit of 0x2, 0x4, 0x8, 0x10, 0x80 decides; otherwise
+    Impassable (0x100) is white and anything else the Clear green (or 0);
+    Water (0x20) adds blue to Steep, Shallow-water (0x10), Infantry-only and
+    the default branch.
+    """
+    flags = np.asarray(flags).astype(np.uint32)
+    clear = np.where(flags & _CLEAR, np.uint32(0xFF00FF00), np.uint32(0))
+    water = (flags & _WATER) != 0
+    out = np.where(flags & _IMPASSABLE, np.uint32(0xFFFFFFFF), clear)
+    out = np.where(water, out | np.uint32(0xFF0000FF), out)
+    out = np.where(flags & _INFANTRY, np.where(water, clear | np.uint32(0xFF0080FF),
+                                               clear | np.uint32(0xFF008000)), out)
+    out = np.where(flags & _BIT4, np.where(water, np.uint32(0xFF00FFFF), clear | np.uint32(0x0000FFFF)), out)
+    out = np.where(flags & _BIT3, np.uint32(0xFF00FFFF), out)
+    out = np.where(flags & _OBSTACLE, clear | np.uint32(0xFFFF00FF), out)
+    out = np.where(flags & _STEEP, np.where(water, clear | np.uint32(0xFFFF00FF),
+                                            clear | np.uint32(0xFFFF0000)), out)
+    return out.astype(np.uint32)
+
+
+def obstacle_mask(shape, cells):
+    """A (rows, columns) mask of the obstacle cells (x, y) inside the grid."""
+    mask = np.zeros(shape, dtype=bool)
+    if cells:
+        xy = np.array(sorted(cells), dtype=np.int64).reshape(-1, 2)
+        inside = (xy[:, 0] >= 0) & (xy[:, 0] < shape[1]) & (xy[:, 1] >= 0) & (xy[:, 1] < shape[0])
+        mask[xy[inside, 1], xy[inside, 0]] = True
+    return mask
+
+
+def overlay_flags(codes, obstacles):
+    """The editor's runtime cell flags: the map's passability codes, with an
+    object-occupied cell losing Clear and gaining Obstacle (0x4).
+
+    OBSERVED on Naboo (trace_o_pass2, trace_o_wire3): every occupied vertex
+    draws as code & ~1 | 4 would. THEORY: the editor's occupancy pass makes
+    exactly that change; its occupied set is a subset of TED-Edit's
+    obstacle_cells (Fine_Tune_Occupied_Passability, see placement_tools).
+    """
+    flags = np.asarray(codes).astype(np.uint32).copy()
+    flags[obstacles] = (flags[obstacles] & ~np.uint32(_CLEAR)) | np.uint32(_OBSTACLE)
+    return flags
+
+
+def wireframe_colours(obstacles):
+    """View > Wireframe on a freshly opened map: green, occupied vertices
+    magenta (OBSERVED trace_o_wire3). The editor keeps the last passability
+    colours instead once View > Passability has been on (trace_o_wire2);
+    TED-Edit does not copy that (pass48 D2)."""
+    return np.where(obstacles, np.uint32(OBSTACLE_COLOUR), np.uint32(WIRE_COLOUR)).astype(np.uint32)
+
+
+def chunk_vertices(heights, normals, colours, cx, cy):
+    """One 32 x 32 overlay chunk (FVF 338): the terrain chunk's positions and
+    normals with the per-vertex overlay colour; uv is the world x, y
+    (OBSERVED, unused: the technique samples no texture)."""
+    positions, chunk_normals = chunk_geometry(heights, normals, cx, cy)
+    out = np.zeros(1024, dtype=PRIM_VERTEX)
+    out["position"] = positions
+    out["normal"] = chunk_normals
+    out["colour"] = chunk_grid(colours, cx, cy).reshape(-1)
+    out["uv"] = positions[:, :2]
+    return out
+
+
+def chunk_keys(shape):
+    """Every chunk (cx, cy) of a heightfield, row by row."""
+    rows, columns = shape
+    return [(cx, cy) for cy in range(max(1, math.ceil((rows - 1) / 31)))
+            for cx in range(max(1, math.ceil((columns - 1) / 31)))]
+
+
+# --- Boundary lines -------------------------------------------------------
+
+def _segment(out, a, b, colour):
+    out.append((a, colour, (0., 0.)))
+    out.append((b, colour, (0., 0.)))
+
+
+def land_boundary(heights, bounds, water=0.):
+    """FUN_140064b60: the playable rectangle draped per 20-unit segment at
+    max(terrain at the segment end's cell, water level) + 0.01 (OBSERVED on
+    four land maps: top and bottom per x step, then left and right per y step).
+    """
+    if bounds is None:
+        return np.zeros(0, dtype=LINE_VERTEX)
+    (x0, y0), (x1, y1) = ((F(v) for v in point) for point in bounds)
+    heights = np.asarray(heights, dtype=np.float32)
+    rows, columns = heights.shape
+    level = F(water)
+
+    def z(x, y):
+        r = min(max(int(float(y) / CELL), 0), rows - 1)
+        c = min(max(int(float(x) / CELL), 0), columns - 1)
+        return F(max(heights[r, c], level) + BOUNDARY_LIFT)
+
+    out = []
+    step = F(CELL)
+    for x in np.arange(x0, x1, step, dtype=np.float32):
+        for y in (y1, y0):
+            _segment(out, (x, y, z(x, y)), (x + step, y, z(x + step, y)), BOUNDARY_COLOUR)
+    for y in np.arange(y0, y1, step, dtype=np.float32):
+        for x in (x0, x1):
+            _segment(out, (x, y, z(x, y)), (x, y + step, z(x, y + step)), BOUNDARY_COLOUR)
+    return np.array(out, dtype=LINE_VERTEX)
+
+
+def space_rectangle(bounds, colour):
+    """FUN_140068b80 / FUN_140068590 on space: four lines at z = 0 (OBSERVED)."""
+    (x0, y0), (x1, y1) = bounds
+    out = []
+    for a, b in (((x0, y0), (x0, y1)), ((x0, y1), (x1, y1)), ((x1, y0), (x1, y1)), ((x0, y0), (x1, y0))):
+        _segment(out, (*a, 0.), (*b, 0.), colour)
+    return np.array(out, dtype=LINE_VERTEX)
+
+
+def map_bounds(document):
+    """Bounds minis of c:1/c:103: land playable 5/6; space extent 4/5 and
+    playable 7/8 (OBSERVED against the traced lines). None when absent."""
+    if document is None:
+        return None
+    from .. import kernel
+    canvas = kernel.import_kernel_module("ted_canvas")
+    nodes = document.tree.find_all(canvas.BOUNDS_PATH)
+    if not nodes:
+        return None
+    minis = canvas._minis_by_id(nodes[0], "map bounds")
+
+    def pair(a, b):
+        if a not in minis or b not in minis:
+            return None
+        return tuple(tuple(canvas._vec3_mini(minis, key, "map bounds")[:2]) for key in (a, b))
+    if document.kind == "space":
+        return {"extent": pair(4, 5), "playable": pair(7, 8)}
+    return {"playable": pair(5, 6)}
+
+
+def boundary_lines(kind, bounds, heights=None, water=0.):
+    """The frame's boundary line list: land, the draped playable rectangle;
+    space, the magenta extent then the yellow playable rectangle (one draw
+    each in the editor; TED-Edit keeps the two ranges)."""
+    if not bounds:
+        return []
+    if kind == "space":
+        return [space_rectangle(bounds[key], colour)
+                for key, colour in (("extent", EXTENT_COLOUR), ("playable", BOUNDARY_COLOUR))
+                if bounds.get(key) is not None]
+    if heights is None or bounds.get("playable") is None:
+        return []
+    lines = land_boundary(heights, bounds["playable"], water)
+    return [lines] if len(lines) else []
+
+
+# --- Brush blob and selection highlight -------------------------------------
+
+def brush_blob(heights, centre, radius):
+    """The terrain blob FUN_1400cf8d0 builds for a 2r x 2r square at the
+    cursor: every terrain vertex from floor((c - r) / 20) to ceil((c + r) / 20)
+    on each axis, z = terrain + 0.1, uv across the square, two triangles per
+    cell (OBSERVED trace_o_brush2). Clamped to the map (THEORY at the edge)."""
+    heights = np.asarray(heights, dtype=np.float32)
+    rows, columns = heights.shape
+    cx, cy, r = F(centre[0]), F(centre[1]), F(radius)
+    if not (np.isfinite(cx) and np.isfinite(cy) and r > 0):
+        return np.zeros(0, LINE_VERTEX), np.zeros(0, np.uint16)
+    left, bottom = cx - r, cy - r
+    x0 = max(int(math.floor(float(left / F(CELL)))), 0)
+    x1 = min(int(math.ceil(float((cx + r) / F(CELL)))), columns - 1)
+    y0 = max(int(math.floor(float(bottom / F(CELL)))), 0)
+    y1 = min(int(math.ceil(float((cy + r) / F(CELL)))), rows - 1)
+    if x1 <= x0 or y1 <= y0:
+        return np.zeros(0, LINE_VERTEX), np.zeros(0, np.uint16)
+    xs, ys = np.arange(x0, x1 + 1), np.arange(y0, y1 + 1)
+    gx, gy = np.meshgrid(xs, ys)
+    x, y = (gx * CELL).astype(np.float32), (gy * CELL).astype(np.float32)
+    out = np.zeros(gx.size, dtype=LINE_VERTEX)
+    out["position"] = np.stack((x, y, heights[gy, gx] + BLOB_LIFT), axis=-1).reshape(-1, 3)
+    out["colour"] = BLOB_COLOUR
+    size = F(2) * r
+    out["uv"] = np.stack(((x - left) / size, (y - bottom) / size), axis=-1).reshape(-1, 2)
+    nx = len(xs)
+    r_, c_ = np.divmod(np.arange((len(ys) - 1) * (nx - 1)), nx - 1)
+    a = r_ * nx + c_
+    indices = np.stack((a, a + 1, a + 1 + nx, a, a + 1 + nx, a + nx), axis=-1).ravel()
+    return out, indices.astype(np.uint16 if gx.size <= 65536 else np.uint32)
+
+
+# The highlight quad: a unit square fan (OBSERVED vertices and uv).
+_QUAD = ((0., 0.), (1., 0.), (1., 1.), (0., 1.))
+_QUAD_UV = ((0., 1.), (1., 1.), (1., 0.), (0., 0.))
+
+
+def selection_size(extents):
+    """2 * |extents| (OBSERVED 108.220963 for extents (34.81, 32.91, 25.16));
+    an object without a box uses extents 10 (DECOMPILED FUN_14007a2a0)."""
+    extents = np.asarray(extents, dtype=np.float64)
+    if not np.any(extents):
+        extents = np.full(3, SELECTION_FALLBACK)
+    return F(2) * F(np.linalg.norm(extents))
+
+
+def selection_quad(centre, extents):
+    """The highlight of one selected object: a flat square at the box centre's
+    height, the editor's world matrix (scale s, translation centre - s/2 in
+    x and y) baked into the vertices. Returns 4 vertices and 6 indices (the
+    fan's two triangles)."""
+    size = selection_size(extents)
+    cx, cy, cz = (F(v) for v in centre)
+    ox, oy = cx - size / F(2), cy - size / F(2)
+    out = np.zeros(4, dtype=LINE_VERTEX)
+    out["position"] = [(ox + size * F(u), oy + size * F(v), cz) for u, v in _QUAD]
+    out["colour"] = SELECTION_COLOUR
+    out["uv"] = _QUAD_UV
+    return out, np.array((0, 1, 2, 0, 2, 3), dtype=np.uint16)
+
+
+# --- Render states ----------------------------------------------------------
+# Each overlay's engine states (applied before BeginPass) and the states that
+# follow BeginPass; together with the technique they give the traced states.
+
+_LINEAR_FILTERS = [(STATE_SAMPLER, 0, state, 2) for state in (5, 6, 7)]
+_TSS_COLOROP, _TSS_COLORARG1, _TSS_COLORARG2, _TSS_ALPHAOP, _TSS_ALPHAARG1 = 1, 2, 3, 4, 5
+AMBIENTMATERIALSOURCE = 147
+
+
+def _replace(quads, name, value):
+    state = RS[name] if isinstance(name, str) else name
+    return [q for q in quads if not (q[0] == STATE_RENDER and q[2] == state)] + [(STATE_RENDER, 0, state, value)]
+
+
+def passability_states(lighting, wire=False, fog=True):
+    """The terrain's engine states for the overlay chunks (OBSERVED): cull CW,
+    the environment's fog values, RGB writes. Fog is enabled as the scene's
+    under View Passability and off under View Wireframe alone (OBSERVED in
+    every pass48 capture). The wire draws run TerrainPassability's pass 1
+    alone, so they also carry pass 0's AmbientMaterialSource = COLOR1, which
+    the editor's pass loop leaves set."""
+    before, _ = prim_render_states(lighting)
+    drop = {RS[name] for name in ("COLORVERTEX", "DIFFUSEMATERIALSOURCE", "ZFUNC", "ZWRITEENABLE")}
+    quads = [q for q in before if q[2] not in drop]
+    quads = _replace(quads, "CULLMODE", 2)
+    quads = _replace(quads, "FOGENABLE", int(bool(fog) and lighting.fog_enabled))
+    if wire:
+        quads = _replace(quads, AMBIENTMATERIALSOURCE, 1)
+    return quads
+
+
+def boundary_states(lighting):
+    """PrimOpaque lines with the line overrides (OBSERVED). The editor leaves
+    the alpha write bit as the frame last set it (RGBA on most land frames,
+    RGB on space, Hide Objects and Soft Shadows frames); it is inert, since
+    nothing reads the frame's alpha after the boundary. TED-Edit writes RGBA."""
+    before, after = prim_render_states(lighting, lines=True)
+    return _replace(before, "COLORWRITEENABLE", 15), after
+
+
+def blob_states(lighting, selection=False):
+    """PrimAlpha, unlit and unfogged: the brush blob (CLAMP, RGB writes) and
+    the selection highlight (WRAP, RGBA writes), OBSERVED."""
+    before, _ = prim_render_states(lighting, unlit=True)
+    address = 1 if selection else 3
+    before = before + [(STATE_SAMPLER, 0, 1, address), (STATE_SAMPLER, 0, 2, address)] + _LINEAR_FILTERS
+    if not selection:
+        # OBSERVED: the editor loads the brush texture with one level, so
+        # nothing below level 0 bleeds into the clamped edge; TED-Edit's loader
+        # builds mips, and MIPFILTER NONE samples level 0 alone (pass48 D5).
+        before = before + [(STATE_SAMPLER, 0, 7, 0)]
+    if selection:
+        before = _replace(before, "COLORWRITEENABLE", 15)
+    after = [(STATE_RENDER, 0, RS["FOGENABLE"], 0), (STATE_RENDER, 0, RS["LIGHTING"], 0)]
+    return before, after
+
+
+def expected_render_states(quads):
+    """{D3DRS name: value} that a state list sets, for the trace verifier."""
+    names = {value: name for name, value in RS.items()}
+    names[AMBIENTMATERIALSOURCE] = "AMBIENTMATERIALSOURCE"
+    return {names.get(state, str(state)): value for kind, _, state, value in quads if kind == STATE_RENDER}
+
+
+# --- Picking ----------------------------------------------------------------
+
+def view_ray(camera, width, height, px, py):
+    """World ray (origin, unit direction) through pixel (px, py)."""
+    _, view, projection = camera.matrices(width, height)
+    inverse = np.linalg.inv(np.asarray(view, dtype=np.float64) @ np.asarray(projection, dtype=np.float64))
+    x, y = 2.0 * px / max(width, 1) - 1.0, 1.0 - 2.0 * py / max(height, 1)
+    near = np.array((x, y, 0.0, 1.0)) @ inverse
+    far = np.array((x, y, 1.0, 1.0)) @ inverse
+    near, far = near[:3] / near[3], far[:3] / far[3]
+    direction = far - near
+    length = np.linalg.norm(direction)
+    if not np.isfinite(length) or length == 0:
+        return None
+    return near, direction / length
+
+
+def _bilinear(heights, x, y):
+    rows, columns = heights.shape
+    fx = np.clip(x / CELL, 0, columns - 1)
+    fy = np.clip(y / CELL, 0, rows - 1)
+    ix = np.minimum(np.floor(fx).astype(np.int64), columns - 2)
+    iy = np.minimum(np.floor(fy).astype(np.int64), rows - 2)
+    tx, ty = fx - ix, fy - iy
+    h00, h10 = heights[iy, ix], heights[iy, ix + 1]
+    h01, h11 = heights[iy + 1, ix], heights[iy + 1, ix + 1]
+    return (h00 * (1 - tx) + h10 * tx) * (1 - ty) + (h01 * (1 - tx) + h11 * tx) * ty
+
+
+def _slab(origin, direction, low, high):
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inverse = 1.0 / direction
+        t0, t1 = (low - origin) * inverse, (high - origin) * inverse
+    near = np.nanmax(np.minimum(t0, t1), axis=-1)
+    far = np.nanmin(np.maximum(t0, t1), axis=-1)
+    return near, far
+
+
+def pick_terrain(heights, origin, direction, step=5.0):
+    """First intersection of the ray with the bilinear heightfield, or None."""
+    heights = np.asarray(heights, dtype=np.float64)
+    if heights.ndim != 2 or min(heights.shape) < 2:
+        return None
+    rows, columns = heights.shape
+    origin, direction = np.asarray(origin, dtype=np.float64), np.asarray(direction, dtype=np.float64)
+    low = np.array((0.0, 0.0, float(heights.min()) - 1.0))
+    high = np.array(((columns - 1) * CELL, (rows - 1) * CELL, float(heights.max()) + 1.0))
+    near, far = _slab(origin, direction, low, high)
+    near = max(float(near), 0.0)
+    if not far >= near:
+        return None
+    t = np.append(np.arange(near, far, step), far)
+    points = origin + t[:, None] * direction
+    above = points[:, 2] - _bilinear(heights, points[:, 0], points[:, 1])
+    hits = np.flatnonzero(above <= 0)
+    if not len(hits):
+        return None
+    i = int(hits[0])
+    if i == 0:
+        return points[0]
+    a, b = t[i - 1], t[i]
+    for _ in range(30):
+        mid = (a + b) / 2
+        p = origin + mid * direction
+        if p[2] - _bilinear(heights, np.array([p[0]]), np.array([p[1]]))[0] <= 0:
+            b = mid
+        else:
+            a = mid
+    return origin + b * direction
+
+
+def pick_boxes(origin, direction, boxes):
+    """Index of the nearest (centre, extents) box the ray enters, or None."""
+    if not len(boxes):
+        return None
+    boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 2, 3)
+    extents = np.maximum(boxes[:, 1], 1.0)
+    near, far = _slab(np.asarray(origin, dtype=np.float64), np.asarray(direction, dtype=np.float64),
+                      boxes[:, 0] - extents, boxes[:, 0] + extents)
+    near = np.maximum(near, 0.0)
+    hit = far >= near
+    if not hit.any():
+        return None
+    candidates = np.flatnonzero(hit)
+    return int(candidates[np.argmin(near[candidates])])

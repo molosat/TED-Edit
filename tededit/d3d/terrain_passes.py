@@ -60,8 +60,25 @@ def stencil_normals(z, cell=20.0):
     return n
 
 
+_NORMALS_CACHE = []   # [(key, normals)], most recent last
+_NORMALS_CACHE_SIZE = 2
+
+
 def editor_normals(z, cell=20.0):
-    return quantize_normals(stencil_normals(z, cell))
+    """The editor's quantized vertex normals. The terrain, the prims and the
+    overlays ask for the same heights in one sync, and the quantization costs
+    seconds on a large map, so the last results are kept (read-only)."""
+    z = np.ascontiguousarray(z, dtype=np.float32)
+    key = (z.shape, float(cell), hash(z.tobytes()))
+    for i, (cached, normals) in enumerate(_NORMALS_CACHE):
+        if cached == key:
+            _NORMALS_CACHE.append(_NORMALS_CACHE.pop(i))
+            return normals
+    normals = quantize_normals(stencil_normals(z, cell))
+    normals.flags.writeable = False
+    _NORMALS_CACHE.append((key, normals))
+    del _NORMALS_CACHE[:-_NORMALS_CACHE_SIZE]
+    return normals
 
 
 def chunk_grid(grid, cx, cy):

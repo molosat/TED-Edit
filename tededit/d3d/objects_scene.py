@@ -757,6 +757,14 @@ class ObjectScene:
             self.renderer.render_target(self._cube, draws, d3dcolor(colour), face)
         self._cube_key = key
 
+    def object_boxes(self, ids=None):
+        """{objectid: (centre, half extents)} of the objects with draws: the
+        placed model box, or a point box at the position (extents 0) for a
+        model without bounds. ``ids`` limits the result."""
+        wanted = self._draws if ids is None else {oid: self._draws[oid] for oid in ids if oid in self._draws}
+        return {oid: np.asarray(draws[0].box, dtype=np.float64) for oid, draws in wanted.items()
+                if draws and draws[0].box is not None}
+
     @property
     def pending(self):
         return len(self._pending)

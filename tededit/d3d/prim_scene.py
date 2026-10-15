@@ -6,14 +6,17 @@ through its mode's game effect with the first valid technique, plus the
 engine's fixed-function inputs and render states from prims.py.
 """
 
+from dataclasses import replace
+
 import numpy as np
 
 from .prims import (DECAL_ATLAS, DRAWN_MODES, FVF_LINE, FVF_PRIM, HEAT_MODE, MARKER_MODE, UNLIT_DECAL_MODES,
-                    MODE_EFFECTS, SKIPPED_MODES, STATE_SAMPLER, TRACK_MODE, TerrainSampler, d3d_material,
-                    decal_batches, prim_lights, prim_render_states, sampler_states,
+                    MODE_EFFECTS, RS, SKIPPED_MODES, STATE_RENDER, STATE_SAMPLER, TRACK_MODE, TerrainSampler,
+                    d3d_material, decal_batches, prim_lights, prim_render_states, sampler_states, track_markers,
                     track_address_modes, track_prims, track_stage_states, track_texture_transform)
-from .renderer import (TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError,
-                       copy_target_draw)
+from .camera import prim_projection
+from .renderer import (D3DTS_PROJECTION, STATE_TRANSFORM, TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError,
+                       UnknownParameterError, copy_target_draw)
 from .scene import solid_texture
 from .terrain_lighting import _read, terrain_lighting
 from .water import MODE_NONE, water_mode
@@ -22,9 +25,15 @@ from .water import MODE_NONE, water_mode
 # technique's Lighting = false for UNLIT_DECAL_MODES (pass41 D5).
 PRESET_TRIANGLES, PRESET_TRIANGLES_AFTER, PRESET_LINES, PRESET_LINES_AFTER = 1, 2, 3, 4
 PRESET_UNLIT_AFTER = 5
-# Water uses 6, 8 and 9 (water_scene), objects 7 and 14, sky 10..13 and 16,
-# the shadow darken 15; tracks follow from 32.
+# Water uses 6, 8 and 9 (water_scene), objects 7, 14 and 18, sky 10..13 and
+# 16, the shadow darken 15, the post heat 17, the overlays 24..30; tracks
+# follow from 32.
 PRESET_FIRST_TRACK = 32
+RIBBON_DEPTH_WRITES = (STATE_RENDER, 0, RS["ZWRITEENABLE"], 0)
+# The stored-matrix id of the depth-biased prim projection (track texture
+# transforms use the track numbers below it).
+PRIM_PROJECTION = 4096
+PRIM_PROJECTION_STATE = (STATE_TRANSFORM, 0, D3DTS_PROJECTION, PRIM_PROJECTION)
 # OBSERVED on every prim draw of object_render_trace (pass41 section 4).
 DISTANCE_FADE_VALS = (-0.001, 11.)
 _SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER, _LINEAR = 5, 6, 7, 2
@@ -76,6 +85,20 @@ def _stage0_filters():
     return [(STATE_SAMPLER, 0, state, _LINEAR) for state in (_SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER)]
 
 
+# DECOMPILED FUN_1400ad7f0 (pass48): in the Tracks tool every click sets the
+# current track's display flags to 7 (markers, spline, ribbon) and every other
+# track's to 4 (ribbon only).
+TOOL_CURRENT_FLAGS, TOOL_OTHER_FLAGS = 7, 4
+
+
+def with_display_flags(track, flags):
+    """The track drawn with other display flags; the map is not changed."""
+    props = tuple((key, flags if key == "display_flags" else value) for key, value in track.properties)
+    if not any(key == "display_flags" for key, _ in props):
+        props += (("display_flags", flags),)
+    return replace(track, properties=props)
+
+
 def _scaled_alpha(vertices, opacity):
     if opacity >= 1 or not len(vertices):
         return vertices
@@ -92,6 +115,7 @@ class PrimScene:
         self._model = self._document = None
         self._decals, self._decal_state = (), (True, 1.)
         self._tracks, self._track_state = (), (True, 1.)
+        self._track_tool = None    # (current track, selected point) while the Tracks tool is active
         self._texture_bytes = {}
         # Geometry depends on the heights and the water level only; both caches
         # survive document, layer, texture and opacity changes.
@@ -159,6 +183,15 @@ class PrimScene:
             self._tracks, self._track_state = state
             self._dirty = True
 
+    def set_track_tool(self, active, current=-1, point=-1):
+        """The Tracks tool's display: the current track with markers and
+        spline, its selected point yellow, the others ribbon only (pass48).
+        TED-Edit shows this without writing the flags into the map (D4)."""
+        state = (int(current), int(point)) if active else None
+        if state != self._track_tool:
+            self._track_tool = state
+            self._dirty = True
+
     def set_texture_bytes(self, textures):
         textures = {k: v for k, v in dict(textures).items() if is_prim_texture_key(k)}
         if textures != self._texture_bytes:
@@ -202,7 +235,9 @@ class PrimScene:
         if camera_args is None:
             return
         camera, width, height = camera_args
-        world, view, projection = camera.matrices(width, height)
+        world, view, _ = camera.matrices(width, height)
+        # Shader prims read the same depth-biased projection (THEORY, pass48).
+        projection = prim_projection(camera, width, height)
         world_view = world @ view
         for key, value in (("WORLD", world), ("VIEW", view), ("PROJECTION", projection),
                            ("WORLDVIEW", world_view), ("VIEWPROJECTION", view @ projection),
@@ -280,6 +315,8 @@ class PrimScene:
         tracks = self._tracks if self._track_state[0] and self._track_state[1] > 0 else ()
         before, after = prim_render_states(self.lighting)
         line_before, line_after = prim_render_states(self.lighting, lines=True)
+        # Every prim draws with the engine's depth-biased projection (pass48).
+        before, line_before = before + [PRIM_PROJECTION_STATE], line_before + [PRIM_PROJECTION_STATE]
         filters = _stage0_filters()
         self.renderer.set_state_preset(PRESET_TRIANGLES, before + sampler_states() + filters)
         self.renderer.set_state_preset(PRESET_TRIANGLES_AFTER, after)
@@ -310,10 +347,21 @@ class PrimScene:
 
         try:
             # The editor draws a loaded map's tracks in reverse file order (pass41 T2).
+            if len(tracks) > PRIM_PROJECTION:
+                failures.append(f"Only the first {PRIM_PROJECTION} tracks are drawn")
+                tracks = tracks[:PRIM_PROJECTION]
             for number, track in reversed(list(enumerate(tracks))):
                 item_meshes, item_specs = [], []
                 try:
+                    point = -1
+                    if self._track_tool is not None:
+                        current, point = self._track_tool
+                        track = with_display_flags(track, TOOL_CURRENT_FLAGS if number == current
+                                                   else TOOL_OTHER_FLAGS)
+                        point = point if number == current else -1
                     built = self._track_prims(sampler, track)
+                    if point >= 0 and len(built.markers):
+                        built = replace(built, markers=track_markers(sampler, track, selected=point))
                     key = track_texture_key(track.texture or "")
                     if len(built.ribbon_indices) and key not in track_textures:
                         track_textures[key] = texture(key, track.texture or "(no track texture)")
@@ -334,8 +382,11 @@ class PrimScene:
                         item_meshes.append(mesh)
                         preset = PRESET_FIRST_TRACK + number
                         address_u, address_v = track_address_modes(track)
+                        # PrimDiffuseAlpha sets no depth writes; the editor draws ribbons
+                        # without them (OBSERVED pass48 section 6), which matters once
+                        # the biased depth would hide objects behind a ribbon.
                         self.renderer.set_state_preset(preset, before + sampler_states(address_u, address_v)
-                                                       + filters + track_stage_states())
+                                                       + filters + track_stage_states() + [RIBBON_DEPTH_WRITES])
                         item_specs.append((MODE_EFFECTS[TRACK_MODE], mesh, 0, len(built.ribbon_indices) // 3, -1,
                                            preset, PRESET_TRIANGLES_AFTER, track_textures[key],
                                            TOPOLOGY_TRIANGLES, number))
@@ -444,6 +495,7 @@ class PrimScene:
         if not self._specs:
             return
         world, view, projection = camera.matrices(width, height)
+        self.renderer.set_texture_transform(PRIM_PROJECTION, prim_projection(camera, width, height))
         lights = prim_lights(self.lighting)
         # PrimDiffuseAlpha's material, which its technique also sets; the lit
         # prims (mode 7, shader modes) never see the editor's leftovers (D5).

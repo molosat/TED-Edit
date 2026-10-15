@@ -66,6 +66,20 @@ def _native_prim_draws(renderer):
     renderer.set_texture_transform(0, np.eye(4))
     rgba = renderer.capture(32, 32, [(effect, mesh, 0, 1, -1, 1, 2, -1, 0, 0)], (0, 0, 0))
     np.testing.assert_allclose(rgba[16, 16], (0, 255, 0, 255), atol=1)
+    # STATE_TRANSFORM (Phase 8): a preset sets the projection to a stored
+    # matrix for its draw only; the next draw starts from the frame's again.
+    away = np.eye(4)
+    away[3, 0] = 10.0
+    renderer.set_texture_transform(4096, away)
+    renderer.set_state_preset(3, [(module.STATE_TRANSFORM, 0, module.D3DTS_PROJECTION, 4096)])
+    rgba = renderer.capture(32, 32, [(effect, mesh, 0, 1, -1, 3, -1, -1, 0, -1)], (0, 0, 0))
+    np.testing.assert_allclose(rgba[16, 16], (0, 0, 0, 255), atol=1)
+    rgba = renderer.capture(32, 32, [(effect, mesh, 0, 1, -1, 3, -1, -1, 0, -1),
+                                     (effect, mesh, 0, 1, -1, 1, -1, -1, 0, -1)], (0, 0, 0))
+    np.testing.assert_allclose(rgba[16, 16], (0, 255, 0, 255), atol=1)
+    renderer.set_state_preset(3, [(module.STATE_TRANSFORM, 0, module.D3DTS_PROJECTION, 70000)])
+    with pytest.raises(module.RendererError):
+        renderer.capture(32, 32, [(effect, mesh, 0, 1, -1, 3, -1, -1, 0, -1)], (0, 0, 0))
     rgba = renderer.capture(32, 32, [(effect, lines, 0, 1, -1, 1, 2, -1, 1, -1)], (0, 0, 0))
     assert (rgba[..., 0] > 200).any() and not (rgba[..., 1] > 200).any()
     with pytest.raises(module.RendererError):
@@ -479,8 +493,11 @@ def test_prim_wrappers_validate_and_pass_raw_records():
         renderer.set_prim_mesh(vertices, prims.FVF_PRIM, np.array((0, 1, 2), np.int64))
     renderer.set_state_preset(3, [(module.STATE_STAGE, 0, 24, 2), (module.STATE_MATERIAL, 0, 0, 1)])
     assert calls["preset"][0] == 3 and calls["preset"][2] == 2
-    with pytest.raises(ValueError):
-        renderer.set_state_preset(3, [(4, 0, 0, 0)])
+    renderer.set_state_preset(3, [(module.STATE_TRANSFORM, 0, module.D3DTS_PROJECTION, 4096)])
+    assert calls["preset"][2] == 1
+    for bad in ((module.STATE_TRANSFORM, 0, 0, 0), (module.STATE_TRANSFORM, 0, 17, 0), (5, 0, 0, 0)):
+        with pytest.raises(ValueError):
+            renderer.set_state_preset(3, [bad])
     light = prims.d3d_light((1, 1, 1, 1), (0, 0, 0, 0), (0, 0, 0, 1), (0, 0, -1))
     renderer.set_fixed_function(np.eye(4), np.eye(4), np.eye(4), [light] * 3,
                                 [prims.FRAME_MATERIAL, prims.d3d_material()])

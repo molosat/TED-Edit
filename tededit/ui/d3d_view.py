@@ -8,12 +8,14 @@ import numpy as np
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
-from ..d3d.camera import EditorCamera, for_document, map_camera
+from ..d3d.camera import EditorCamera, LookThroughCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
 from ..d3d.objects import object_request
 from ..d3d.objects_scene import ObjectScene
+from ..d3d.overlay_scene import OverlayScene, is_overlay_texture_key, overlay_texture_names
+from ..d3d.overlays import pick_boxes, pick_terrain, view_ray
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, Renderer, RendererError
 from ..d3d.post import PostScene
 from ..d3d.shadows import ShadowScene
@@ -27,7 +29,8 @@ DEFAULT_CLEAR = (0.12, 0.16, 0.20)
 
 
 class D3DView(QWidget):
-    """Orbit with left drag, zoom with the wheel. All native calls stay in Qt."""
+    """Orbit with a left or right drag, pan with a middle or Shift + left
+    drag, zoom with the wheel. All native calls stay in Qt."""
 
     failed = Signal(str)
     frame_rate = Signal(float)
@@ -42,11 +45,14 @@ class D3DView(QWidget):
             self.setAttribute(attribute)
         self.setMinimumSize(160, 120)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
         self.renderer = None
         self.draw_list = []
         self.initialize_renderer = None
         self.before_render = None
         self.camera = EditorCamera((0, 0, 0), 55, -90, 500)
+        # A cinematic look-through camera that overrides the orbit view.
+        self.look_through = None
         # TED-Edit's background until a map supplies its own (pass43 section 6).
         self.clear_colour = DEFAULT_CLEAR
         self._radius = 100.0
@@ -78,9 +84,15 @@ class D3DView(QWidget):
         self._radius = max(float(np.linalg.norm(bounds[1] - bounds[0])) / 2, 20.0)
         self.distance = self._radius / math.sin(math.radians(55) / 2) * 1.2
 
+    @property
+    def view_camera(self):
+        """The camera the frame is drawn and picked with."""
+        return self.look_through if self.look_through is not None else self.camera
+
     def camera_matrices(self):
-        _, view, projection = self.camera.matrices(*self._pixel_size())
-        return self.camera.eye, view, projection
+        camera = self.view_camera
+        _, view, projection = camera.matrices(*self._pixel_size())
+        return camera.eye, view, projection
 
     # Radian aliases retain the standalone spike's interface. Orbit and capture
     # both use the same degree-based EditorCamera internally.
@@ -169,7 +181,7 @@ class D3DView(QWidget):
         return super().event(event)
 
     def mousePressEvent(self, event):
-        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self._mouse = event.position()
             self.setFocus()
             event.accept()
@@ -188,14 +200,15 @@ class D3DView(QWidget):
                 _, view, projection = self.camera.matrices(*self._pixel_size())
                 scale = 2 * self.distance / projection[1, 1] / max(self.height(), 1)
                 self.target += (-delta.x() * view[:3, 0] + delta.y() * view[:3, 1]) * scale
-            elif buttons & Qt.MouseButton.LeftButton:
+            elif buttons & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton):
                 self.yaw -= delta.x() * 0.008
                 self.pitch = float(np.clip(self.pitch + delta.y() * 0.008,
                                            math.radians(5), math.radians(89)))
             event.accept()
 
     def mouseReleaseEvent(self, event):
-        self._mouse = None
+        if not event.buttons():
+            self._mouse = None
         event.accept()
 
     def wheelEvent(self, event):
@@ -211,10 +224,31 @@ class D3DView(QWidget):
             super().keyPressEvent(event)
 
 
+# Tools whose left click picks rather than orbits (a drag still orbits).
+PICK_TOOLS = ("Select", "Tracks")
+CLICK_SLOP = 4  # pixels a click may move and still pick
+PASSABILITY_TOOL = "Paint passability"
+TRACK_PICK_PIXELS = 12
+
+
 class D3DTerrainView(D3DView):
-    """Land terrain using the game's TerrainRenderBump FXO and editor passes."""
+    """Land terrain using the game's TerrainRenderBump FXO and editor passes.
+
+    The editing interface (pass48): with a brush tool a left drag paints
+    (stroke_* signals in grid units, as the 2D map view's) and the brush blob
+    follows the cursor; with the Select tool a left click picks the object
+    under the cursor (Ctrl toggles it in the selection; Shift + left pans);
+    with the Tracks tool it picks the nearest control point. A right drag
+    always orbits.
+    """
 
     message = Signal(str)
+    stroke_started = Signal(float, float)
+    stroke_moved = Signal(float, float)
+    stroke_finished = Signal()
+    objects_picked = Signal(object, bool)
+    feature_picked = Signal(str, int, int)
+    cursor_moved = Signal(float, float)
     @property
     def raw_texture_slots(self):
         if self._model is None or self._model.layers is None:
@@ -223,7 +257,8 @@ class D3DTerrainView(D3DView):
 
     def raw_texture_names(self, model, document):
         terrain = terrain_texture_names(model, document) if model.heights is not None else {}
-        return {**terrain, **prim_texture_names(model), **water_texture_names(document)}
+        return {**terrain, **prim_texture_names(model), **water_texture_names(document),
+                **overlay_texture_names()}
 
     def sky_request(self, document):
         """The dome names the background texture task resolves (pass43)."""
@@ -238,8 +273,19 @@ class D3DTerrainView(D3DView):
         super().__init__(parent)
         self._model = self._document = self._map_camera = None
         self._effects = self._scene = self._prims = self._water = self._sky = self._objects = None
-        self._shadows = self._post = None
+        self._shadows = self._post = self._overlays = None
         self._water_error = None
+        # Overlays (pass48): View Passability / Wireframe, the brush, the
+        # selection, the tool and the cursor's terrain point.
+        self._passability_on, self._wireframe_on = False, False
+        self._obstacles = frozenset()
+        self._brush = None
+        self._tool = None
+        self._selection = ()
+        self._track_selection = (-1, -1)
+        self._hover = None
+        self._painting = False
+        self._click = None
         self._show_water = True
         self._show_objects = True
         self._show_shadows, self._soft_shadows = True, False
@@ -279,6 +325,8 @@ class D3DTerrainView(D3DView):
             self._sky.set_document(document)
         if self._objects is not None:
             self._objects.set_document(document)
+        if self._overlays is not None:
+            self._overlays.set_document(document)
         if document is self._document:
             return
         self._document = document
@@ -311,6 +359,8 @@ class D3DTerrainView(D3DView):
             self._sky.set_model(model)
         if self._objects is not None:
             self._objects.set_model(model)
+        if self._overlays is not None:
+            self._overlays.set_model(model)
         if first and self._map_camera is None:
             self.reset_camera()
 
@@ -329,7 +379,8 @@ class D3DTerrainView(D3DView):
 
     def _set_scene_textures(self):
         terrain = {k: v for k, v in self._raw_textures.items()
-                   if not is_prim_texture_key(k) and not is_water_texture_key(k) and not is_sky_texture_key(k)}
+                   if not is_prim_texture_key(k) and not is_water_texture_key(k) and not is_sky_texture_key(k)
+                   and not is_overlay_texture_key(k)}
         self._scene.set_texture_bytes(terrain)
         if self._sky is not None:
             self._sky.set_texture_bytes(self._raw_textures)
@@ -337,6 +388,8 @@ class D3DTerrainView(D3DView):
             self._prims.set_texture_bytes(self._raw_textures)
         if self._water is not None:
             self._water.set_texture_bytes(self._raw_textures)
+        if self._overlays is not None:
+            self._overlays.set_texture_bytes(self._raw_textures)
 
     def set_textures(self, slot_images):
         # The native path consumes original DDS/TGA bytes.
@@ -366,8 +419,196 @@ class D3DTerrainView(D3DView):
             self._water.set_visible(self._show_water)
 
     def set_overlay(self, rgba, opacity=0.5):
-        # P8 will render editor passability and brush overlays.
-        pass
+        """The Layers dock's Passability: the editor's View Passability
+        overlay, drawn opaque as the editor does (pass48 D1); opacity 0 hides it."""
+        self._passability_on = rgba is not None and opacity > 0
+        self._push_terrain_overlay()
+
+    def set_wireframe(self, show):
+        """The Layers dock's Wireframe (the editor's View Wireframe, off)."""
+        self._wireframe_on = bool(show)
+        self._push_terrain_overlay()
+
+    @property
+    def terrain_overlay_active(self):
+        return self._passability_on or self._wireframe_on or self._tool == PASSABILITY_TOOL
+
+    def set_obstacles(self, cells):
+        """Object-occupied cells (x, y), which the overlay shows as obstacles."""
+        self._obstacles = frozenset(cells or ())
+        if self._overlays is not None:
+            self._overlays.set_obstacles(self._obstacles)
+
+    def _push_terrain_overlay(self):
+        # The passability brush shows the overlay as View Passability does
+        # (DECOMPILED 0x1400a4520, pass48).
+        if self._scene is not None:
+            self._scene.set_fog_off(self._wireframe_on)
+        if self._overlays is not None:
+            self._overlays.set_terrain_overlay(self._passability_on or self._tool == PASSABILITY_TOOL,
+                                               self._wireframe_on)
+
+    def set_brush(self, brush):
+        """The active terrain brush (or None): the blob follows the cursor."""
+        self._brush = brush
+        self._push_brush()
+
+    def set_tool(self, tool):
+        """The active tool: brush strokes, picking, the Tracks display and the
+        boundary (hidden in the Tracks tool, DECOMPILED FUN_140074b00)."""
+        self._tool = tool
+        self._push_tracks()
+        self._push_terrain_overlay()
+        if self._overlays is not None:
+            self._overlays.set_boundary_visible(tool != "Tracks")
+
+    def set_selection(self, ids):
+        """Selected object ids, highlighted in the editor's way (pass48)."""
+        self._selection = tuple(ids or ())
+
+    def set_track_selection(self, index=-1, point=-1):
+        self._track_selection = (int(index), int(point))
+        self._push_tracks()
+
+    def _push_tracks(self):
+        if self._prims is not None:
+            self._prims.set_track_tool(self._tool == "Tracks", *self._track_selection)
+
+    def _push_brush(self):
+        if self._overlays is None:
+            return
+        if self._brush is not None and self._hover is not None:
+            self._overlays.set_brush(self._hover[:2], self._brush.radius)
+        else:
+            self._overlays.set_brush(None)
+
+    def _selection_boxes(self, ids=None):
+        """(centre, extents) per object: the model box placed in the world,
+        else the position (extents 0, which the highlight widens to 10)."""
+        model = self._model
+        if model is None:
+            return {}
+        wanted = None if ids is None else set(ids)
+        boxes = self._objects.object_boxes(wanted) if self._objects is not None else {}
+        out = {}
+        for obj in model.objects or ():
+            if wanted is not None and obj.objectid not in wanted:
+                continue
+            box = boxes.get(obj.objectid)
+            out[obj.objectid] = box if box is not None else np.array((obj.position, (0., 0., 0.)), dtype=np.float64)
+        return out
+
+    # --- picking and tool input ---------------------------------------------
+
+    def _ray(self, position):
+        ratio = self.devicePixelRatioF()
+        width, height = self._pixel_size()
+        return view_ray(self.view_camera, width, height, position.x() * ratio, position.y() * ratio)
+
+    def _terrain_point(self, position):
+        if self._model is None or self._model.heights is None:
+            return None
+        ray = self._ray(position)
+        return None if ray is None else pick_terrain(self._model.heights, *ray)
+
+    def _brush_active(self):
+        return self._brush is not None and self._model is not None and self._model.heights is not None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            if self._brush_active():
+                point = self._terrain_point(event.position())
+                self.setFocus()
+                if point is not None:
+                    self._painting = True
+                    self._hover = point
+                    self._push_brush()
+                    self.stroke_started.emit(point[0] / 20.0, point[1] / 20.0)
+                event.accept()
+                return
+            if self._tool in PICK_TOOLS:
+                self._click = event.position()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._brush_active() or self._painting:
+            point = self._terrain_point(event.position())
+            if point is not None:
+                self._hover = point
+                self.cursor_moved.emit(point[0] / 20.0, point[1] / 20.0)
+                if self._painting:
+                    self.stroke_moved.emit(point[0] / 20.0, point[1] / 20.0)
+            elif not self._painting:
+                self._hover = None
+            self._push_brush()
+        if self._painting:
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._painting:
+            self._painting = False
+            self.stroke_finished.emit()
+            event.accept()
+            return
+        click, self._click = self._click, None
+        if (event.button() == Qt.MouseButton.LeftButton and click is not None
+                and (event.position() - click).manhattanLength() <= CLICK_SLOP):
+            additive = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            if self._tool == "Tracks":
+                self._pick_track(event.position())
+            else:
+                self._pick_object(event.position(), additive)
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        if not self._painting:
+            self._hover = None
+            self._push_brush()
+        super().leaveEvent(event)
+
+    def _pick_object(self, position, additive):
+        ray = self._ray(position)
+        if ray is None or self._model is None or not self._show_objects:
+            return
+        boxes = self._selection_boxes()
+        ids = list(boxes)
+        hit = pick_boxes(*ray, [boxes[oid] for oid in ids])
+        if hit is None:
+            # Like a click on empty ground: clears unless adding.
+            if not additive:
+                self.objects_picked.emit([], False)
+            return
+        self.objects_picked.emit([ids[hit]], additive)
+
+    def _pick_track(self, position):
+        """The control point nearest the click on screen, within a few pixels."""
+        model = self._model
+        if model is None or model.heights is None or not model.tracks or not self._tracks[1]:
+            return
+        width, height = self._pixel_size()
+        _, view, projection = self.view_camera.matrices(width, height)
+        transform = np.asarray(view, dtype=np.float64) @ np.asarray(projection, dtype=np.float64)
+        ratio = self.devicePixelRatioF()
+        click = np.array((position.x() * ratio, position.y() * ratio))
+        best = None
+        for index, track in enumerate(model.tracks):
+            if not track.points:
+                continue
+            xy = np.asarray([p[:2] for p in track.points], dtype=np.float64)
+            rows = np.clip(np.rint(xy[:, 1] / 20).astype(int), 0, model.heights.shape[0] - 1)
+            cols = np.clip(np.rint(xy[:, 0] / 20).astype(int), 0, model.heights.shape[1] - 1)
+            points = np.c_[xy, model.heights[rows, cols], np.ones(len(xy))] @ transform
+            front = points[:, 3] > 0
+            w = np.where(front, points[:, 3], 1.0)
+            screen = np.c_[(points[:, 0] / w + 1) * width / 2, (1 - points[:, 1] / w) * height / 2]
+            distance = np.where(front, np.linalg.norm(screen - click, axis=1), np.inf)
+            point = int(np.argmin(distance))
+            if distance[point] <= TRACK_PICK_PIXELS * ratio and (best is None or distance[point] < best[0]):
+                best = (distance[point], index, point)
+        if best is not None:
+            self.feature_picked.emit("tracks", best[1], best[2])
 
     def set_show_objects(self, show):
         """The Layers dock's Objects toggle (the editor's Hide Objects, which
@@ -409,8 +650,17 @@ class D3DTerrainView(D3DView):
         pass
 
     def set_cinematic_camera(self, sample=None):
-        # P8 will add cinematic look-through alongside editor overlays.
-        pass
+        """The Cinematics dock's look-through (a TED-Edit aid, as in the
+        OpenGL view): draw from the sample's camera until it is cleared."""
+        camera = None
+        if sample is not None and sample.camera is not None and sample.target is not None:
+            try:
+                camera = for_document(LookThroughCamera(sample.camera, sample.target, sample.fov, sample.roll),
+                                      self._document)
+            except (TypeError, ValueError):
+                camera = None  # a degenerate sample (eye on the target) keeps the orbit view
+        self.look_through = camera
+        self.update()
 
     def _initialize_scene(self, renderer):
         if self._effects is None:
@@ -424,6 +674,10 @@ class D3DTerrainView(D3DView):
         self._shadows.set_soft(self._soft_shadows)
         self._shadows.set_destination_alpha(renderer.back_buffer_alpha)
         self._post = PostScene(renderer, self._effects)
+        self._overlays = OverlayScene(renderer, self._effects)
+        self._push_terrain_overlay()
+        self._overlays.set_obstacles(self._obstacles)
+        self._overlays.set_boundary_visible(self._tool != "Tracks")
         self._post.set_heat(self._heat)
         self._post.set_bloom(self._bloom)
         self._water.set_terrain(self._scene)
@@ -432,23 +686,25 @@ class D3DTerrainView(D3DView):
         self._objects.set_sky(self._sky)
         self._objects.set_visible(self._show_objects)
         self._objects.set_assets(self._object_assets)
-        for scene in (self._scene, self._prims, self._water, self._sky, self._objects):
+        for scene in (self._scene, self._prims, self._water, self._sky, self._objects, self._overlays):
             scene.set_document(self._document)
             if self._model is not None:
                 scene.set_model(self._model)
         self._objects.set_shadows(self._shadows_drawn())
         self._prims.set_decals(*self._decals)
         self._prims.set_tracks(*self._tracks)
+        self._push_tracks()
+        self._push_brush()
         self._set_scene_textures()
 
     def _sync_scene(self, renderer):
         if self._scene is not None:
-            self._scene.sync(self.camera, *self._pixel_size())
+            self._scene.sync(self.view_camera, *self._pixel_size())
             prim_failures = []
             if self._prims is not None:
                 try:
                     self._prims.set_lighting(self._scene.lighting)
-                    self._prims.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
+                    self._prims.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
                     prim_failures = self._prims.failures
                 except RendererError as exc:
                     if exc.status == -4:
@@ -461,9 +717,11 @@ class D3DTerrainView(D3DView):
             object_failures = self._sync_objects()
             water_failures = self._sync_water()
             post_failures = self._sync_post()
+            overlay_failures = self._sync_overlays()
             self.draw_list = self._scene_draws()
             delivered = getattr(self, "_textures_delivered", False)
-            failures = (tuple(self._scene.failures + prim_failures + sky_failures + water_failures + post_failures)
+            failures = (tuple(self._scene.failures + prim_failures + sky_failures + water_failures + post_failures
+                              + overlay_failures)
                         if delivered else ())
             if self._object_assets is not None:
                 failures += tuple(object_failures)
@@ -481,7 +739,7 @@ class D3DTerrainView(D3DView):
             # never the previous map's.
             has_terrain = self._model is not None and self._model.heights is not None
             self._sky.set_lighting(self._scene.lighting if has_terrain else None)
-            self._sky.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
+            self._sky.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
             self.clear_colour = self._sky.clear_colour or DEFAULT_CLEAR
             return list(self._sky.failures)
         except RendererError as exc:
@@ -501,7 +759,7 @@ class D3DTerrainView(D3DView):
             has_terrain = self._model is not None and self._model.heights is not None
             self._objects.set_lighting(self._scene.lighting if has_terrain else None)
             self._objects.set_shadows(self._shadows_drawn())
-            self._objects.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
+            self._objects.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
             return list(self._objects.status) + self._sync_shadows()
         except RendererError as exc:
             if exc.status == -4:
@@ -542,6 +800,25 @@ class D3DTerrainView(D3DView):
         except Exception as exc:
             return [f"Heat and bloom not drawn: {exc}"]
 
+    def _sync_overlays(self):
+        """Passability, wireframe, brush, selection and boundary (pass48);
+        failures leave the frame without them (the terrain draws instead)."""
+        if self._overlays is None:
+            return []
+        try:
+            has_terrain = self._model is not None and self._model.heights is not None
+            self._overlays.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
+            boxes = self._selection_boxes(self._selection) if self._selection else {}
+            self._overlays.set_selection([boxes[oid] for oid in self._selection if oid in boxes])
+            self._overlays.sync(self.view_camera, *self._pixel_size())
+            return list(self._overlays.failures)
+        except RendererError as exc:
+            if exc.status == -4:
+                raise  # a pending reset: render() resets and retries
+            return [f"Overlays not drawn: {exc}"]
+        except Exception as exc:
+            return [f"Overlays not drawn: {exc}"]
+
     def _sky_lighting(self):
         return getattr(self._sky, "lighting", None) if self._sky is not None else None
 
@@ -551,7 +828,7 @@ class D3DTerrainView(D3DView):
             return []
         try:
             self._water.set_lighting(self._scene.lighting)
-            self._water.sync(self.camera, *self._pixel_size(), monotonic() - self._clock)
+            self._water.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
             if self._water.suspended and self._water_error is not None:
                 return [f"Water not drawn: {self._water_error}"]
             self._water_error = None
@@ -571,20 +848,28 @@ class D3DTerrainView(D3DView):
         # opaque sky, shadow volumes and their darken pass (pass46), water
         # (pass42), the transparent sky (pass43) and transparent objects, then
         # the scene copy, heat phase and composite, and bloom (pass47).
-        sky, objects = self._sky, self._objects
+        # Overlays (pass48): View Passability or Wireframe replace the terrain
+        # passes; the brush blob follows the prims, the selection highlight the
+        # transparent objects, and the boundary lines close the frame.
+        sky, objects, overlays = self._sky, self._objects, self._overlays
         background = objects.background_draws if objects is not None else []
         volumes = objects.shadow_draws if objects is not None else []
+        overlay_terrain = overlays.terrain_draws if overlays is not None else []
         return ((sky.background_draws if sky is not None else [])
-                + (background + [CLEAR_DEPTH_DRAW] if background else []) + self._scene.draws
+                + (background + [CLEAR_DEPTH_DRAW] if background else [])
+                + (overlay_terrain or self._scene.draws)
                 + (self._prims.draws if self._prims is not None else [])
+                + (overlays.brush_draws if overlays is not None else [])
                 + (objects.opaque_draws if objects is not None else [])
                 + (sky.opaque_draws if sky is not None else [])
                 + volumes + (self._shadows.draws(volumes) if self._shadows is not None else [])
                 + (self._water.draws if self._water is not None else [])
                 + (sky.transparent_draws if sky is not None else [])
                 + (objects.transparent_draws if objects is not None else [])
+                + (overlays.selection_draws if overlays is not None else [])
                 + (self._post.draws(objects.heat_draws if objects is not None else ())
-                   if self._post is not None else []))
+                   if self._post is not None else [])
+                + (overlays.boundary_draws if overlays is not None else []))
 
     def _reload_effect(self, name):
         prim_names = self._prims.effect_names if self._prims is not None else ()
@@ -593,6 +878,11 @@ class D3DTerrainView(D3DView):
         object_names = self._objects.effect_names if self._objects is not None else ()
         shadow_names = self._shadows.effect_names if self._shadows is not None else ()
         post_names = self._post.effect_names if self._post is not None else ()
+        if self._overlays is not None and name in self._overlays.effect_names:
+            self._overlays.reload_effect(name)  # reloaded on the next frame
+            if name not in (prim_names + water_names + sky_names + object_names + shadow_names + post_names):
+                self.message.emit(f"Reloading game effect: {name}")
+                return
         if self._scene is None or (name != TERRAIN_EFFECT and name not in
                                    prim_names + water_names + sky_names + object_names + shadow_names
                                    + post_names):
@@ -634,5 +924,5 @@ class D3DTerrainView(D3DView):
     def cleanup(self):
         super().cleanup()
         self._scene = self._prims = self._water = self._sky = self._objects = self._shadows = None
-        self._post = None
+        self._post = self._overlays = None
         self.draw_list = []

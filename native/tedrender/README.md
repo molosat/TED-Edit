@@ -309,6 +309,34 @@ Phase 7 draws the editor's post passes. `PostScene`
 - **Decal mode 10** (`PrimHeat`) draws with a copy of the frame before its
   batch bound to `SceneTexture`, which the engine leaves unbound (pass47 D3).
 
+## Editor overlays (Phase 8)
+
+Phase 8 draws the editor's overlays. `OverlayScene`
+(`tededit/d3d/overlay_scene.py`) builds them from `tededit/d3d/overlays.py`:
+
+- **View Passability / Wireframe:** `TerrainPassability.fx` loaded twice, each
+  instance restricted to one pass by `tr_set_effect_pass`; every chunk's solid
+  pass, then every chunk's wire pass, replace the terrain passes. FVF 0x152
+  chunks carry the per-vertex colours; the material is bound as
+  `materialDiffuse`/`materialSpecular`.
+- **Brush blob and selection highlight:** FVF 0x142 triangle lists through
+  `PrimAlpha`, the blob with `editor_select_overlay.tga` sampled at level 0
+  only (MIPFILTER NONE: the editor's copy has no mips), the highlight with
+  `select_overlay.tga`; the boundary is a `PrimOpaque` line list after the
+  post tail.
+- **View Wireframe** turns fog off for the whole frame
+  (`TerrainScene.set_fog_off`).
+- **Track ribbons** draw without depth writes (`PrimDiffuseAlpha` sets none,
+  and every draw starts with them on).
+- **Prim depth bias:** the engine draws prims with near 1.3 (k = −0.3). A
+  state preset entry of kind 4 (`STATE_TRANSFORM`) sets D3DTS_PROJECTION to a
+  matrix stored with `tr_set_texture_transform`; `PrimScene` stores the biased
+  projection under id 4096 and puts the entry in its presets. Once
+  `tr_set_fixed_function` has set the frame's world, view and projection,
+  they are set again before each draw, so the bias stays with the draws whose
+  preset selects it. The matrices are CPU-side and survive
+  a device reset.
+
 ## C ABI and ownership
 
 Every export is `extern "C" __declspec(dllexport) int __cdecl`. There is one
@@ -331,10 +359,10 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_create_alpha_texture(w, h, alpha)` | Copy uint8 alpha to white A4R4G4B4, falling back to A8R8G8B8; returns texture ID |
 | `tr_begin_param_block(effect)`, `tr_end_param_block(effect)`, `tr_delete_param_block(id)` | Record setters; end returns an owned block ID; delete before releasing its textures |
 | `tr_set_render_state_preset(id, pairs, count)` | Copy count uint32 D3DRS/value pairs |
-| `tr_set_state_preset(id, quads, count)` | Copy count uint32 (kind, stage, state, value) records: kind 0 render state, 1 texture stage state, 2 sampler state, 3 material index |
+| `tr_set_state_preset(id, quads, count)` | Copy count uint32 (kind, stage, state, value) records: kind 0 render state, 1 texture stage state, 2 sampler state, 3 material index, 4 transform (state D3DTS_VIEW, D3DTS_PROJECTION or D3DTS_WORLD set to the matrix stored under id value by `tr_set_texture_transform`) |
 | `tr_set_prim_mesh(vertices, vertex_count, stride, fvf, indices, index_count, index_size)` | Copies raw FVF vertices and 16- or 32-bit triangle indices, or no indices (index_count 0) for line lists; returns mesh ID |
 | `tr_set_fixed_function(world, view, projection, lights, light_count, materials, material_count)` | Per-frame row-vector matrices, up to 8 raw D3DLIGHT9 (104 bytes, enabled as lights 0..n-1) and 1–16 raw D3DMATERIAL9 (68 bytes); applied before every draw with material 0 |
-| `tr_set_texture_transform(id, m16)` | Stores a D3DTS_TEXTURE0 matrix for draws to select |
+| `tr_set_texture_transform(id, m16)` | Stores a matrix (id 0..65535) for draws to select as D3DTS_TEXTURE0, or for a kind 4 preset entry to set as a transform |
 | `tr_load_texture(bytes, size)` | D3DX DDS/TGA decoder (cube DDS files, `DDSCAPS2_CUBEMAP`, become cube textures); returns texture ID |
 | `tr_set_mesh(positions, normals, colors, vertex_count, indices, index_count)` | Copies xyz/xyz/D3DCOLOR arrays and uint32 triangle indices; returns mesh ID |
 | `tr_set_decl_mesh(vertices, vertex_count, stride, elements, element_count, indices, index_count, index_size)` | Copies raw vertices with 1–16 stream-0 elements given as int32 (offset, D3DDECLTYPE, D3DDECLUSAGE, usage index) quads, and 16- or 32-bit triangle indices; the mesh owns its vertex declaration; returns mesh ID |

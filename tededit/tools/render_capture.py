@@ -1,5 +1,5 @@
-"""Capture game-shader terrain, decals, tracks, water, sky domes, map objects, heat and bloom on a hidden native
-Windows widget."""
+"""Capture game-shader terrain, decals, tracks, water, sky domes, map objects, heat, bloom and the editor's
+overlays on a hidden native Windows widget."""
 
 import argparse
 from dataclasses import replace
@@ -14,6 +14,7 @@ from ..d3d.camera import EditorCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.objects import load_object_assets, object_request
 from ..d3d.objects_scene import ObjectScene
+from ..d3d.overlay_scene import OverlayScene, overlay_texture_names
 from ..d3d.post import PostScene
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, DLL_PATH, Renderer
 from ..d3d.shadows import ShadowScene
@@ -47,9 +48,43 @@ def _has_terrain(model):
     return model.heights is not None and min(model.heights.shape) >= 2
 
 
+def brush_argument(value):
+    try:
+        x, y, radius = map(float, value.split(","))
+    except (ValueError, TypeError) as exc:
+        raise argparse.ArgumentTypeError("Brush must be x,y,radius (world units)") from exc
+    if radius <= 0:
+        raise argparse.ArgumentTypeError("Brush radius must be positive")
+    return x, y, radius
+
+
+def ids_argument(value):
+    try:
+        return tuple(int(v) for v in value.split(",") if v.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected comma-separated object ids") from exc
+
+
+def track_argument(value):
+    try:
+        parts = [int(v) for v in value.split(",")]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Tracks tool must be TRACK or TRACK,POINT") from exc
+    if not 1 <= len(parts) <= 2:
+        raise argparse.ArgumentTypeError("Tracks tool must be TRACK or TRACK,POINT")
+    return parts[0], parts[1] if len(parts) == 2 else -1
+
+
+def obstacle_cells(document, root, mods=()):
+    """The document's object-occupied cells, resolved as the editor window does."""
+    from ..placement_tools import document_obstacle_cells
+    return document_obstacle_cells(document, root, mods)
+
+
 def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True,
                   water=True, seconds=0., sky=True, objects=None, shadows=True, soft_shadows=False,
-                  heat=True, bloom=False):
+                  heat=True, bloom=False, passability=False, wireframe=False, obstacles=(), brush=None,
+                  selection=(), track_tool=None, boundary=True):
     """Sky background, background objects and a depth-only clear (pass44),
     terrain, prims (pass41 order), opaque objects (pass44), opaque sky,
     shadow volumes and the darken pass (pass46), water, lava or ice (pass42),
@@ -59,10 +94,16 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     ``shadows`` draws the objects' shadows on land maps (the editor's View
     Shadows), ``soft_shadows`` blurs them (View Soft Shadows). ``heat`` and
     ``bloom`` add the passes after the transparent phase (pass47; the
-    editor's View Heat, on, and Bloom, off)."""
+    editor's View Heat, on, and Bloom, off). The editor's overlays (pass48):
+    ``passability`` and ``wireframe`` replace the terrain passes (with the
+    ``obstacles`` cells as occupied), ``brush`` (x, y, radius) draws the blob,
+    ``selection`` highlights those object ids, ``track_tool`` (track, point)
+    shows the Tracks tool's display (and hides the boundary), and
+    ``boundary`` draws the playable-area lines that close the editor's frame."""
     scene = TerrainScene(renderer, effects)
     scene.set_model(model)
     scene.set_document(document)
+    scene.set_fog_off(wireframe)  # View > Wireframe: no fog in the frame (pass48 section 2)
     scene.set_texture_bytes({k: v for k, v in textures.items()
                              if not is_prim_texture_key(k) and not is_water_texture_key(k)
                              and not is_sky_texture_key(k)})
@@ -106,7 +147,25 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     draws = (sky_scene.background_draws if sky_scene else [])
     if object_scene is not None and object_scene.background_draws:
         draws = draws + object_scene.background_draws + [CLEAR_DEPTH_DRAW]
-    draws = draws + scene.draws
+    overlays = OverlayScene(renderer, effects)
+    overlays.set_model(model)
+    overlays.set_document(document)
+    overlays.set_lighting(scene.lighting if _has_terrain(model) else getattr(sky_scene, "lighting", None))
+    overlays.set_terrain_overlay(passability, wireframe)
+    overlays.set_obstacles(obstacles)
+    overlays.set_boundary_visible(boundary and track_tool is None)
+    overlays.set_texture_bytes(textures)
+    if brush is not None:
+        overlays.set_brush(brush[:2], brush[2])
+    if selection:
+        boxes = object_scene.object_boxes(selection) if object_scene is not None else {}
+        positions = {obj.objectid: obj.position for obj in model.objects or ()}
+        overlays.set_selection([boxes[oid] if oid in boxes else (positions[oid], (0., 0., 0.))
+                                for oid in selection if oid in boxes or oid in positions])
+    overlays.sync(camera, width, height)
+    for failure in overlays.failures:
+        print(f"Overlays: {failure}", file=sys.stderr)
+    draws = draws + (overlays.terrain_draws or scene.draws)
     if prims:
         prim_scene = PrimScene(renderer, effects)
         prim_scene.set_model(model)
@@ -115,10 +174,13 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         prim_scene.set_decals(model.decals)
         prim_scene.set_tracks(model.tracks)
         prim_scene.set_texture_bytes(textures)
+        if track_tool is not None:
+            prim_scene.set_track_tool(True, *track_tool)
         prim_scene.sync(camera, width, height)
         for failure in prim_scene.failures:
             print(f"Prims: {failure}", file=sys.stderr)
         draws = draws + prim_scene.draws
+    draws = draws + overlays.brush_draws
     if object_scene is not None:
         draws = draws + object_scene.opaque_draws
     if sky_scene is not None:
@@ -142,6 +204,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         clear = sky_scene.clear_colour or clear
     if object_scene is not None:
         draws = draws + object_scene.transparent_draws
+    draws = draws + overlays.selection_draws
     if heat or bloom:
         post = PostScene(renderer, effects)
         post.set_heat(heat)
@@ -151,6 +214,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         for failure in post.failures:
             print(f"Post: {failure}", file=sys.stderr)
         draws = draws + post.draws(object_scene.heat_draws if object_scene is not None else ())
+    draws = draws + overlays.boundary_draws
     rgba = renderer.capture(width, height, draws, clear=clear)
     # The frame's alpha is a by-product (the darken pass clears it); the
     # window presents opaque pixels.
@@ -180,6 +244,15 @@ def main(argv=None):
     parser.add_argument("--no-heat", action="store_true",
                         help="Leave out the heat distortion (the editor's View Heat, on by default)")
     parser.add_argument("--bloom", action="store_true", help="Add bloom (the editor's View Bloom, off by default)")
+    parser.add_argument("--passability", action="store_true",
+                        help="The editor's View Passability overlay (object-occupied cells included)")
+    parser.add_argument("--wireframe", action="store_true", help="The editor's View Wireframe overlay")
+    parser.add_argument("--brush", type=brush_argument, help="Draw the brush blob at x,y with radius (world units)")
+    parser.add_argument("--select", type=ids_argument, default=(),
+                        help="Highlight these object ids (comma-separated) as selected")
+    parser.add_argument("--tracks-tool", type=track_argument,
+                        help="The Tracks tool's display with TRACK (and POINT) selected; hides the boundary")
+    parser.add_argument("--no-boundary", action="store_true", help="Leave out the playable-area boundary lines")
     parser.add_argument("--time", type=float, default=0.,
                         help="Scene clock in seconds (a trace's m_time) for wind, water and animated effects")
     args = parser.parse_args(argv)
@@ -209,6 +282,8 @@ def main(argv=None):
             names.update(prim_texture_names(model))
         if not args.no_water:
             names.update(water_texture_names(document))
+        if args.brush is not None or args.select:
+            names.update(overlay_texture_names())
         textures, failures = load_texture_bytes(data, names)
         if not args.no_sky:
             settings = sky_settings(document)
@@ -220,6 +295,9 @@ def main(argv=None):
             # Types come from the unpatched XML, as the editor's (pass38 section 7).
             xml = GameData(root, patches=False, mods=[args.mod] if args.mod else [])
             objects = load_object_assets(data, object_request(model, document), xml_gamedata=xml)
+        obstacles = ()
+        if (args.passability or args.wireframe) and _has_terrain(model):
+            obstacles = obstacle_cells(document, root, mods=[args.mod] if args.mod else [])
         effects = EffectLibrary(data)
         widget = QWidget()
         widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
@@ -230,7 +308,10 @@ def main(argv=None):
                                  args.width, args.height, prims=not args.no_prims, water=not args.no_water,
                                  seconds=args.time, sky=not args.no_sky, objects=objects,
                                  shadows=not args.no_shadows, soft_shadows=args.soft_shadows,
-                                 heat=not args.no_heat, bloom=args.bloom)
+                                 heat=not args.no_heat, bloom=args.bloom, passability=args.passability,
+                                 wireframe=args.wireframe, obstacles=obstacles, brush=args.brush,
+                                 selection=args.select, track_tool=args.tracks_tool,
+                                 boundary=not args.no_boundary)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")

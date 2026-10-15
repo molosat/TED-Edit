@@ -80,6 +80,20 @@ def for_document(camera, document):
     return camera
 
 
+# The engine draws its prims (decals, tracks, the brush blob) with the camera's
+# depth bias k = -0.3: near' = near * (1 - k), far' = far - near * k
+# (DECOMPILED FUN_1400eb760 at 0x1400eb875; OBSERVED near 1.3 on every prim
+# draw of the pass48 captures, against 1.0 for terrain, objects and the
+# boundary). It pulls them in front of the terrain they lie on.
+PRIM_DEPTH_BIAS = -0.3
+
+
+def prim_projection(camera, width, height):
+    """The camera's projection with the engine's prim depth bias."""
+    near = camera.near * (1 - PRIM_DEPTH_BIAS)
+    return camera.projection(width, height, near, camera.far - camera.near * PRIM_DEPTH_BIAS)
+
+
 def editor_projection(fov_deg=55., near=1., far=60000., aspect=EDITOR_ASPECT) -> np.ndarray:
     """Horizontal-FOV projection at the given aspect, D3D depth 0..1."""
     vertical = 2 * math.atan(math.tan(math.radians(fov_deg) / 2) / aspect)
@@ -130,14 +144,50 @@ class EditorCamera:
     def eye(self):
         return editor_camera_eye(self.target, self.pitch_deg, self.yaw_deg, self.distance)
 
+    def projection(self, width, height, near=None, far=None):
+        aspect = EDITOR_ASPECT if self.editor_aspect else width / height
+        return editor_projection(self.fov_deg, self.near if near is None else near,
+                                 self.far if far is None else far, aspect)
+
     def matrices(self, width, height):
         if not all(math.isfinite(v) and v > 0 for v in (width, height)):
             raise ValueError("Camera dimensions must be finite and positive")
         # At a pole +Z is parallel to the sight line; use a stable alternate up.
         up = (0, 1, 0) if abs(math.cos(math.radians(self.pitch_deg))) < 1e-6 else (0, 0, 1)
-        aspect = EDITOR_ASPECT if self.editor_aspect else width / height
         return (np.eye(4, dtype=np.float32), look_at_rh(self.eye, self.target, up),
-                editor_projection(self.fov_deg, self.near, self.far, aspect))
+                self.projection(width, height))
+
+
+@dataclass(frozen=True)
+class LookThroughCamera:
+    """A cinematic camera sample shown in the view (TED-Edit's look-through,
+    as the OpenGL view has it): eye, target, roll and a vertical FOV, as the
+    OpenGL view reads the sample. Not an editor parity item."""
+
+    eye: tuple
+    target: tuple
+    fov_deg: float = 55.0
+    roll_deg: float = 0.0
+    near: float = 1.0
+    far: float = 60000.0
+    editor_aspect: bool = False
+
+    def __post_init__(self):
+        object.__setattr__(self, "eye", _xyz(self.eye, "eye").copy())
+        object.__setattr__(self, "target", _xyz(self.target, "target").copy())
+        object.__setattr__(self, "fov_deg", float(np.clip(self.fov_deg, 0.01, 179.)))
+        self.matrices(1, 1)
+
+    def projection(self, width, height, near=None, far=None):
+        return perspective_fov_rh(math.radians(self.fov_deg), width / height, self.near if near is None else near,
+                                  self.far if far is None else far)
+
+    def matrices(self, width, height):
+        if not all(math.isfinite(v) and v > 0 for v in (width, height)):
+            raise ValueError("Camera dimensions must be finite and positive")
+        from ..cinematic_eval import camera_basis
+        _, _, up = camera_basis(tuple(self.eye), tuple(self.target), self.roll_deg)
+        return np.eye(4, dtype=np.float32), look_at_rh(self.eye, self.target, up), self.projection(width, height)
 
 
 def map_camera(document) -> EditorCamera | None:

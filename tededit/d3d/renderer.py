@@ -29,7 +29,8 @@ _TOPOLOGIES = (TOPOLOGY_TRIANGLES, TOPOLOGY_LINES, TOPOLOGY_CLEAR_DEPTH, TOPOLOG
 FRAME_TEXTURE = -2
 # Engine shader LOD (FUN_1400be490): FIXEDFUNCTION 0, DX8 1, DX8ATI 2, DX9 3.
 SHADER_LOD_DX9 = 3
-STATE_RENDER, STATE_STAGE, STATE_SAMPLER, STATE_MATERIAL = 0, 1, 2, 3
+STATE_RENDER, STATE_STAGE, STATE_SAMPLER, STATE_MATERIAL, STATE_TRANSFORM = 0, 1, 2, 3, 4
+D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_WORLD = 2, 3, 256
 D3DLIGHT9_SIZE, D3DMATERIAL9_SIZE = 104, 68
 
 
@@ -456,14 +457,19 @@ class Renderer:
 
     def set_state_preset(self, preset, quads):
         """quads: (kind, stage, state, value) rows; kind STATE_RENDER,
-        STATE_STAGE (texture stage state), STATE_SAMPLER or STATE_MATERIAL
-        (value indexes set_fixed_function's materials)."""
+        STATE_STAGE (texture stage state), STATE_SAMPLER, STATE_MATERIAL
+        (value indexes set_fixed_function's materials) or STATE_TRANSFORM
+        (state D3DTS_VIEW, D3DTS_PROJECTION or D3DTS_WORLD set to the matrix
+        stored by set_texture_transform under id value)."""
         self._guard()
         quads = _uints(quads) if len(quads) else np.empty((0, 4), dtype=np.uint32)
         if quads.ndim != 2 or quads.shape[1] != 4 or not 0 <= preset <= _INT_MAX:
             raise ValueError("Expected preset id and (kind, stage, state, value) rows")
-        if np.any(quads[:, 0] > STATE_MATERIAL) or np.any(quads[:, 1] > 15):
+        if np.any(quads[:, 0] > STATE_TRANSFORM) or np.any(quads[:, 1] > 15):
             raise ValueError("Invalid state kind or stage")
+        transforms = quads[quads[:, 0] == STATE_TRANSFORM]
+        if np.any(~np.isin(transforms[:, 2], (D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_WORLD))):
+            raise ValueError("A transform entry must set VIEW, PROJECTION or WORLD")
         self._check(self._dll.tr_set_state_preset(preset, quads.ctypes.data_as(_UINT), len(quads)))
 
     def set_prim_mesh(self, vertices, fvf, indices=None):

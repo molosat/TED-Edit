@@ -371,3 +371,90 @@ def test_native_view_ends_with_heat_and_bloom_and_follows_the_layers(app):
     assert calls[-2:] == [("set_heat", (False,)), ("set_bloom", (True,))]
     view._scene = view._objects = view._post = None
     view.close()
+
+
+def test_native_view_places_the_overlays_and_follows_the_tool(app):
+    from test_d3d_scene import prepared_scene
+    scene, _ = prepared_scene()
+    view = D3DTerrainView()
+    calls = []
+    class Objects:
+        effect_names = ()
+        status = []
+        background_draws, opaque_draws, transparent_draws = [], [("house",)], [("tree",)]
+        shadow_draws, heat_draws = [], []
+        def object_boxes(self, ids=None):
+            return {7: np.array(((1., 2., 3.), (4., 5., 6.)))}
+        def __getattr__(self, name):
+            return lambda *args: None
+    class Prims:
+        effect_names = ()
+        failures = []
+        draws = [("ribbon",)]
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: calls.append((name, args))
+    class Overlays:
+        effect_names = ("TerrainPassability",)
+        failures = ["Overlay texture editor_select_overlay.tga missing; drawing white"]
+        terrain_draws, brush_draws, selection_draws, boundary_draws = [("pass",)], [("blob",)], [("ring",)], [("line",)]
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: calls.append((name, args))
+    view._scene, view._objects, view._prims, view._overlays = scene, Objects(), Prims(), Overlays()
+    view._model = synthetic_model()
+    view._textures_delivered = True
+    messages = []
+    view.message.connect(messages.append)
+    view.set_selection([7])
+    view._sync_scene(None)
+    # The overlay terrain replaces the terrain passes; the blob follows the
+    # prims, the highlight the transparent objects, the boundary closes the frame.
+    assert view.draw_list == [("pass",), ("ribbon",), ("blob",), ("house",), ("tree",), ("ring",), ("line",)]
+    selection = [c for c in calls if c[0] == "set_selection"][-1][1][0]
+    assert len(selection) == 1 and selection[0].tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert "editor_select_overlay" in messages[-1]
+    # The Tracks tool hides the boundary and shows the track display; the
+    # passability brush shows the overlay (DECOMPILED 0x1400a4520).
+    view.set_track_selection(1, 2)
+    view.set_tool("Tracks")
+    assert ("set_boundary_visible", (False,)) in calls and ("set_track_tool", (True, 1, 2)) in calls
+    view.set_tool("Paint passability")
+    assert calls[-1] == ("set_boundary_visible", (True,)) and ("set_terrain_overlay", (True, False)) in calls
+    assert view.terrain_overlay_active
+    view.set_wireframe(True)
+    assert calls[-1] == ("set_terrain_overlay", (True, True))
+    # With no overlay terrain the game terrain draws.
+    Overlays.terrain_draws = []
+    view._sync_scene(None)
+    assert view.draw_list[:len(scene.draws)] == scene.draws
+    view._scene = view._objects = view._prims = view._overlays = None
+    view.close()
+
+
+def test_native_view_looks_through_the_cinematic_camera(app):
+    from tededit.cinematic_eval import CinematicSample
+    from tededit.d3d.camera import look_at_rh, perspective_fov_rh, prim_projection
+    view = D3DTerrainView()
+    orbit = view.camera
+    sample = CinematicSample(camera=(100., 0., 50.), target=(100., 200., 50.), fov=40., roll=0.)
+    view.set_cinematic_camera(sample)
+    camera = view.view_camera
+    assert camera is not orbit and view.camera is orbit
+    eye, matrix, projection = view.camera_matrices()
+    np.testing.assert_allclose(eye, (100, 0, 50))
+    np.testing.assert_allclose(matrix, look_at_rh((100, 0, 50), (100, 200, 50)), atol=1e-6)
+    width, height = view._pixel_size()
+    np.testing.assert_allclose(projection, perspective_fov_rh(np.radians(40.), width / height, 1., 60000.))
+    # The prims keep the engine's depth bias through the look-through camera.
+    biased = prim_projection(camera, width, height)
+    assert biased[0, 0] == projection[0, 0] and biased[3, 2] / biased[2, 2] == np.float32(1.3)
+    # Roll turns the up vector about the sight line.
+    view.set_cinematic_camera(CinematicSample((100., 0., 50.), (100., 200., 50.), 40., 90.))
+    up = view.camera_matrices()[1][:3, 1]
+    np.testing.assert_allclose(np.abs(up), (1, 0, 0), atol=1e-6)
+    # A degenerate sample or clearing it restores the orbit view.
+    view.set_cinematic_camera(CinematicSample((1., 1., 1.), (1., 1., 1.), 40., 0.))
+    assert view.view_camera is orbit
+    view.set_cinematic_camera(sample)
+    view.set_cinematic_camera(None)
+    assert view.view_camera is orbit
+    view.close()

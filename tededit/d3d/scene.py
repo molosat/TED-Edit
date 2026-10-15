@@ -1,6 +1,7 @@
 """Phase 1 land terrain shared by the native viewport and offscreen capture."""
 
 import struct
+from dataclasses import replace
 
 import numpy as np
 
@@ -73,7 +74,8 @@ class TerrainScene:
         self.chunk_meshes = {}
         # Bumped whenever meshes, textures, blocks or the effect change.
         self.generation = 0
-        self.lighting = terrain_lighting(None)
+        self.lighting = self._environment_lighting = terrain_lighting(None)
+        self._fog_off = False
         self.failures = []
 
     @property
@@ -87,6 +89,17 @@ class TerrainScene:
     @property
     def texture(self):
         return next(iter(self._textures), None)
+
+    def set_fog_off(self, off):
+        """View > Wireframe turns fog off for every draw of the frame
+        (OBSERVED pass48 §2). The other scenes take this lighting, so the
+        switch reaches them without a terrain rebuild."""
+        if bool(off) != self._fog_off:
+            self._fog_off = bool(off)
+            self.lighting = self._frame_lighting(self._environment_lighting)
+
+    def _frame_lighting(self, lighting):
+        return replace(lighting, fog_enabled=False) if self._fog_off and lighting.fog_enabled else lighting
 
     def set_model(self, model):
         self._model = model
@@ -243,7 +256,8 @@ class TerrainScene:
             raise
         self._release_resources(self._blocks, self._meshes, self._textures)
         self._meshes, self._textures, self._blocks = meshes, textures, blocks
-        self._pass_inputs, self._draws, self.lighting, self.failures = inputs, draws, lighting, failures
+        self._pass_inputs, self._draws, self.failures = inputs, draws, failures
+        self._environment_lighting, self.lighting = lighting, self._frame_lighting(lighting)
         self.chunk_meshes = chunk_meshes
         self.generation += 1
         self._dirty = False

@@ -95,6 +95,7 @@ class MainWindow(QMainWindow):
         self.template_provider = TemplateProvider(None)
         self.object_clipboard = []
         self._selection_order = []
+        self._track_selection = (-1, -1)
         self._object_drag_origin = self._object_drag_positions = None
         self.game_data = self._game_root = None
         self._mods = ()
@@ -351,6 +352,7 @@ class MainWindow(QMainWindow):
 
     def _detach_document(self):
         self._selection_order = []
+        self._track_selection = (-1, -1)
         self.view.clear_track_placement()
         self.settings_dock.configure(None)
         self.features_dock.configure(None)
@@ -530,6 +532,7 @@ class MainWindow(QMainWindow):
         self.view.clear_track_placement()
         self.view.object_tool = self.tools_dock.tool
         self.view.decal_placement = False
+        self._sync_terrain_tool()
         if self.tools_dock.tool != "AI Zones":
             self.features_dock.clear_zone_mode()
             self.view._zone_drag = None
@@ -721,6 +724,8 @@ class MainWindow(QMainWindow):
         rows = [i for i, obj in enumerate(self.model.objects) if obj.objectid in ids]
         self.view.select_objects(rows)
         self.objects_dock.select_rows(rows)
+        if self.terrain_view is not None and hasattr(self.terrain_view, "set_selection"):
+            self.terrain_view.set_selection(self._selection_order)
         self._update_object_actions()
 
     def _dock_selection(self, rows):
@@ -737,6 +742,97 @@ class MainWindow(QMainWindow):
             self.tools_dock.set_tool(tool)
         self.view.select_feature(family, index, point)
         self.view.decal_placement = False
+        if family == "tracks":
+            self._track_selection = (index, point)
+            if self.terrain_view is not None and hasattr(self.terrain_view, "set_track_selection"):
+                self.terrain_view.set_track_selection(index, point)
+
+    def _sync_terrain_tool(self):
+        """The 3D view's tool, brush, selection and track selection (pass48)."""
+        view = self.terrain_view
+        if view is None or not hasattr(view, "set_tool"):
+            return
+        from ..features import TOOLS
+        tool = self.tools_dock.tool
+        editable = self.document is not None and self.document.editable
+        view.set_tool(tool)
+        view.set_brush(self.tools_dock.brush() if editable and tool not in ("Select", "Place", *TOOLS) else None)
+        view.set_selection(self._selection_order)
+        view.set_track_selection(*self._track_selection)
+        self._push_obstacles()
+
+    def _push_obstacles(self):
+        """Occupied cells show as obstacles in the 3D overlay (pass48). Types
+        whose footprint is not cached yet resolve on a worker (they read
+        game XML and models); the cells are pushed again when they arrive."""
+        view = self.terrain_view
+        if view is None or not hasattr(view, "set_obstacles"):
+            return
+        document = self.document
+        if document is None or document.kind != "land" or not view.terrain_overlay_active:
+            view.set_obstacles(())
+            return
+        missing = self._uncached_footprints({obj.type_crc for obj in document.objects})
+        if missing:
+            self._resolve_footprints(missing)
+        self._footprints_cached_only = True
+        try:
+            view.set_obstacles(document.obstacle_cells())
+        finally:
+            self._footprints_cached_only = False
+
+    def _footprint_key(self, type_crc):
+        return id(self.game_data), id(self.template_provider.xml), type_crc
+
+    def _uncached_footprints(self, types):
+        if self.game_data is None or self.template_provider.xml is None:
+            return ()
+        cache = getattr(self, "_obstacle_footprints", {})
+        return tuple(sorted(t for t in types if self._footprint_key(t) not in cache))
+
+    def _resolve_footprints(self, types):
+        from ..gamedata import GameData
+        from ..placement_tools import obstacle_footprint
+        catalogue, root, mods = self.template_provider.xml, getattr(self.game_data, "root", None), self._mods
+        if root is None:
+            return
+        key = ("footprints", self._game_generation, id(self.game_data), id(catalogue), types)
+        if key in self._tasks:
+            return
+        crc = kernel.import_kernel_module("crc").eaw_crc32
+
+        def resolve():
+            # Its own GameData: the window's is used on the GUI thread.
+            data = GameData(root, mods=list(mods)) if mods else GameData(root)
+            names = {crc(name): name for name in catalogue.definitions}
+            return {t: obstacle_footprint(data, catalogue, names, t) for t in types}
+        self._start_task(key, resolve)
+
+    def _terrain_objects_picked(self, ids, additive):
+        """A click in the 3D view with the Select tool (Ctrl toggles)."""
+        if self.model is None:
+            return
+        if additive:
+            current = list(self._selection_order)
+            for oid in ids:
+                if oid in current:
+                    current.remove(oid)
+                else:
+                    current.append(oid)
+            ids = current
+        self._set_selection(ids)
+
+    def _terrain_feature_picked(self, family, index, point):
+        self.features_dock.select(family, index, point)
+        self._feature_dock_selected(family, index, point)
+
+    def _connect_terrain_view(self, view):
+        """Route the D3D view's editing input to the same handlers as the 2D view."""
+        for signal, slot in (("stroke_started", self._begin_stroke), ("stroke_moved", self._move_stroke),
+                             ("stroke_finished", self._end_stroke), ("objects_picked", self._terrain_objects_picked),
+                             ("feature_picked", self._terrain_feature_picked), ("cursor_moved", self.update_readout)):
+            if hasattr(view, signal):
+                getattr(view, signal).connect(slot)
 
     def _run_feature(self, command):
         try:
@@ -1130,48 +1226,21 @@ class MainWindow(QMainWindow):
 
     def _obstacle_footprint(self, type_crc):
         """Resolve land obstacles from game XML; cache by catalogue and type."""
-        import math
-        from ..placement_tools import alo_obstacle_footprint
+        from ..placement_tools import obstacle_footprint
         if self.game_data is None or self.template_provider.xml is None:
             return None
         catalogue = self.template_provider.xml
         key = (id(self.game_data), id(catalogue), type_crc)
         cache = getattr(self, "_obstacle_footprints", {})
         if key not in cache:
-            dims = None
-            try:
-                synth = kernel.import_kernel_module("ted_object_synth")
+            if getattr(self, "_footprints_cached_only", False):
+                return None  # resolving on a worker (_push_obstacles)
+            names = getattr(self, "_obstacle_names", None)
+            if names is None or names[0] is not catalogue:
                 crc = kernel.import_kernel_module("crc").eaw_crc32
-                names = getattr(self, "_obstacle_names", None)
-                if names is None or names[0] is not catalogue:
-                    names = (catalogue, {crc(name): name for name in catalogue.definitions})
-                    self._obstacle_names = names
-                chain = synth._type_chain(catalogue.definitions, names[1][type_crc])
-                behaviors = set()
-                for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
-                    node = synth._nearest(chain, tag)
-                    if node is not None:
-                        behaviors.update(synth._tokens(node.text))
-                if "LAND_OBSTACLE" in behaviors:
-                    def number(tag, default=0.):
-                        node = synth._nearest(chain, tag)
-                        return float(node.text.strip()) if node is not None else default
-                    dims = tuple(number(tag) for tag in ("OBSTACLE_WIDTH", "OBSTACLE_HEIGHT",
-                                                        "OBSTACLE_X_OFFSET", "OBSTACLE_Y_OFFSET"))
-                    if dims[0] == 0 or dims[1] == 0:
-                        node = synth._nearest(chain, "LAND_MODEL_NAME")
-                        name = node.text.strip() if node is not None else ""
-                        dims = None
-                        if name:
-                            if not name.lower().endswith(".alo"):
-                                name += ".alo"
-                            dims = alo_obstacle_footprint(self.game_data.read("DATA/ART/MODELS/" + name),
-                                                          number("SCALE_FACTOR", 1.))
-                    if dims is not None and not all(math.isfinite(v) for v in dims):
-                        dims = None
-            except (OSError, ValueError, KeyError):
-                dims = None
-            cache[key] = dims
+                names = (catalogue, {crc(name): name for name in catalogue.definitions})
+                self._obstacle_names = names
+            cache[key] = obstacle_footprint(self.game_data, catalogue, names[1], type_crc)
             self._obstacle_footprints = cache
         return cache[key]
 
@@ -1520,6 +1589,16 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
             else:
                 self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types{self._mod_status()}")
+        elif key[0] == "footprints":
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Obstacle footprints unavailable. {result}")
+                # No footprint for the batch, so a persistent failure is not re-queued on every edit.
+                result = {t: None for t in key[4]}
+            if key[2:4] == (id(self.game_data), id(self.template_provider.xml)):
+                cache = getattr(self, "_obstacle_footprints", {})
+                cache.update({self._footprint_key(t): footprint for t, footprint in result.items()})
+                self._obstacle_footprints = cache
+                self._push_obstacles()
         elif key[0] == "feature_composite":
             if key[2] != self._map_generation or key[3] != self._feature_composite_serial:
                 return
@@ -1587,6 +1666,7 @@ class MainWindow(QMainWindow):
                     view.set_game_data(self.game_data)
                 if hasattr(view, "failed"):
                     view.failed.connect(self._defer_terrain_failure)
+                self._connect_terrain_view(view)
                 old = self.tabs.widget(1)
                 self.tabs.blockSignals(True)
                 self.tabs.removeTab(1)
@@ -1650,6 +1730,9 @@ class MainWindow(QMainWindow):
                 self._apply_terrain_features()
             visible, opacity = self.layers_dock.state("passability")
             self.terrain_view.set_overlay(self._rasters.get("passability") if visible else None, opacity)
+            if hasattr(self.terrain_view, "set_wireframe"):
+                self.terrain_view.set_wireframe(self.layers_dock.state("wireframe")[0])
+                self._sync_terrain_tool()
             self.terrain_view.set_show_objects(self.layers_dock.state("objects")[0])
             if hasattr(self.terrain_view, "set_show_light"):
                 self.terrain_view.set_show_light(self.layers_dock.state("light")[0])

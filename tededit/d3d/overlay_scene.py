@@ -1,0 +1,447 @@
+"""Editor overlays drawn by the native renderer, shared by the view and capture.
+
+pass48 records the evidence. Four groups of draws, each placed in the frame
+where the editor draws it:
+
+- terrain_draws: View > Passability or View > Wireframe replace the terrain
+  passes with every chunk through TerrainPassability's pass 0 (solid, lit,
+  vertex colour, emissive 0.3), then every chunk through its pass 1 (black
+  wireframe);
+- brush_draws: the brush blob after the prims;
+- selection_draws: the highlight of each selected object, twice, after the
+  transparent objects;
+- boundary_draws: the playable-area lines after the post-processing tail.
+
+Overlays that follow the cursor (the blob) or the selection rebuild only
+their own small meshes; the terrain overlay re-uploads only chunks whose
+vertices (heights, normals or colours) changed.
+"""
+
+import numpy as np
+
+from . import overlays
+from .camera import prim_projection
+from .prim_scene import PRIM_PROJECTION, PRIM_PROJECTION_STATE
+from .prims import FVF_LINE, FVF_PRIM, MODE_EFFECTS, d3d_material, prim_lights
+from .renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
+from .scene import WHOLE_CHUNK, solid_texture
+from .terrain_lighting import terrain_lighting
+from .terrain_passes import editor_normals
+
+# Preset ids 24..30 lie between the other scenes' fixed ids (0..18: terrain,
+# prims, water, objects, sky, darken and the heat presets) and the track
+# presets (32 and up).
+PRESET_PASS_SOLID, PRESET_PASS_WIRE = 24, 25
+PRESET_BOUNDARY, PRESET_BOUNDARY_AFTER = 26, 27
+PRESET_BLOB, PRESET_BLOB_AFTER, PRESET_SELECTION = 28, 29, 30
+OPAQUE_EFFECT, ALPHA_EFFECT = MODE_EFFECTS[0], MODE_EFFECTS[2]   # PrimOpaque, PrimAlpha
+BRUSH_TEXTURE_KEY, HIGHLIGHT_TEXTURE_KEY = "editor_select_overlay", "select_overlay"
+_TEXTURES = {BRUSH_TEXTURE_KEY: overlays.BRUSH_TEXTURE, HIGHLIGHT_TEXTURE_KEY: overlays.HIGHLIGHT_TEXTURE}
+_NOT_READY = -4
+
+
+def _recoverable(exc):
+    return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
+
+
+def is_overlay_texture_key(key):
+    return key in _TEXTURES
+
+
+def overlay_texture_names():
+    return dict(_TEXTURES)
+
+
+class OverlayScene:
+    def __init__(self, renderer, effects):
+        self.renderer, self.effects = renderer, effects
+        self._model = self._document = None
+        self.lighting = terrain_lighting(None)
+        self._passability = self._wireframe = False
+        self._obstacles = frozenset()
+        self._boundary_visible = True
+        self._brush = None             # (x, y, radius) or None
+        self._selection = ()           # ((centre, extents), ...)
+        self._texture_bytes = {}       # key -> bytes
+        # Resources.
+        self._effects, self._failed_effects = {}, {}
+        self._chunks = {}              # (cx, cy) -> (mesh, vertex bytes)
+        self._heights_key = self._normals = None
+        self._terrain_failures = []
+        self._terrain_dirty = True
+        self._boundary = []            # [(mesh, vertex count)]
+        self._boundary_failures, self._boundary_dirty = [], True
+        self._blob = self._blob_key = None
+        self._blob_failures = []
+        self._selection_mesh = self._selection_key = None
+        self._selection_failures = []
+        self._textures = {}            # key -> renderer texture
+        self._texture_failures = {}    # key -> message
+        self._texture_dirty = True
+        self._presets_for = None
+        self._needed = []
+
+    # --- inputs -------------------------------------------------------------
+
+    def set_model(self, model):
+        heights = None if model is None else model.heights
+        key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
+        if key != self._heights_key:
+            # Chunks stay: the next build re-uploads only those whose vertices changed.
+            self._heights_key, self._normals = key, None
+            self._blob_key = None
+            self._terrain_dirty = True
+        if model is not self._model:
+            self._model = model
+            self._terrain_dirty = self._boundary_dirty = True
+
+    def set_document(self, document):
+        if document is not self._document:
+            self._document = document
+            self._boundary_dirty = True
+
+    def set_lighting(self, lighting):
+        if lighting is not None and lighting is not self.lighting:
+            self.lighting = lighting
+            self._presets_for = None
+
+    def set_terrain_overlay(self, passability=False, wireframe=False):
+        state = bool(passability), bool(wireframe)
+        if state != (self._passability, self._wireframe):
+            self._passability, self._wireframe = state
+            self._terrain_dirty = True
+            self._presets_for = None  # fog follows the mode
+
+    def set_obstacles(self, cells):
+        cells = frozenset(cells or ())
+        if cells != self._obstacles:
+            self._obstacles = cells
+            self._terrain_dirty = True
+
+    def set_boundary_visible(self, visible):
+        self._boundary_visible = bool(visible)
+
+    def set_brush(self, centre=None, radius=None):
+        """The blob at the cursor's terrain point, or None to hide it."""
+        self._brush = None if centre is None or not radius else (float(centre[0]), float(centre[1]), float(radius))
+
+    def set_selection(self, boxes):
+        """(centre, extents) per selected object, in selection order."""
+        self._selection = tuple((tuple(map(float, c)), tuple(map(float, e))) for c, e in boxes or ())
+
+    def set_texture_bytes(self, textures):
+        data = {key: value for key, value in dict(textures).items() if key in _TEXTURES}
+        if data.keys() != self._texture_bytes.keys() or any(data[k] is not self._texture_bytes[k] for k in data):
+            self._texture_bytes = data
+            self._texture_dirty = True
+
+    @property
+    def effect_names(self):
+        return (overlays.PASSABILITY_EFFECT, OPAQUE_EFFECT, ALPHA_EFFECT)
+
+    @property
+    def failures(self):
+        """Every current failure, reported on each sync until it clears."""
+        out = list(self._terrain_failures) + list(self._boundary_failures)
+        if self._brush is not None:
+            out += self._blob_failures
+            if self._blob is not None and BRUSH_TEXTURE_KEY in self._texture_failures:
+                out.append(self._texture_failures[BRUSH_TEXTURE_KEY])
+        if self._selection:
+            out += self._selection_failures
+            if self._selection_mesh is not None and HIGHLIGHT_TEXTURE_KEY in self._texture_failures:
+                out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
+        return out + self._effect_failures(self._needed)
+
+    # --- effects ------------------------------------------------------------
+
+    def _effect(self, key):
+        """Overlay effect instances: (name, pass) -> renderer id, or None."""
+        if key in self._effects:
+            return self._effects[key]
+        if key in self._failed_effects:
+            return None
+        name, pass_index = key
+        effect = None
+        try:
+            effect = self.renderer.load_effect(self.effects.resolve(name).data)
+            if pass_index >= 0:
+                self.renderer.set_effect_pass(effect, pass_index)
+            if name == overlays.PASSABILITY_EFFECT:
+                for parameter, value in (("materialDiffuse", overlays.PASSABILITY_DIFFUSE),
+                                         ("materialSpecular", overlays.PASSABILITY_SPECULAR)):
+                    try:
+                        self.renderer.set_vector(effect, parameter, value)
+                    except UnknownParameterError:
+                        pass  # a mod may drop the parameter; its default stays
+        except Exception as exc:
+            if effect is not None:
+                self.renderer.release_effect(effect)
+            if not _recoverable(exc):
+                raise
+            self._failed_effects[key] = f"{name}: {exc}"
+            return None
+        self._effects[key] = effect
+        return effect
+
+    def reload_effect(self, name):
+        """Drop every instance of the effect; the next sync loads the new file."""
+        for key in [k for k in self._effects if k[0] == name]:
+            self.renderer.release_effect(self._effects.pop(key))
+        for key in [k for k in self._failed_effects if k[0] == name]:
+            del self._failed_effects[key]
+
+    def _effect_failures(self, keys):
+        return [f"Overlay effect unavailable: {self._failed_effects[k]}" for k in keys if k in self._failed_effects]
+
+    # --- building -----------------------------------------------------------
+
+    def _release_chunks(self):
+        for mesh, _ in self._chunks.values():
+            self.renderer.release_mesh(mesh)
+        self._chunks = {}
+
+    def _terrain_on(self):
+        model = self._model
+        return ((self._passability or self._wireframe) and model is not None and model.heights is not None
+                and min(model.heights.shape) >= 2)
+
+    def _colours(self):
+        model = self._model
+        mask = overlays.obstacle_mask(model.heights.shape, self._obstacles)
+        if self._passability and model.passability is not None:
+            return overlays.passability_colours(overlays.overlay_flags(model.passability, mask))
+        return overlays.wireframe_colours(mask)
+
+    def _build_terrain(self):
+        if not self._terrain_on():
+            self._release_chunks()
+            self._terrain_failures, self._terrain_dirty = [], False
+            return
+        model = self._model
+        failures = []
+        if self._passability and model.passability is None:
+            failures.append("Passability overlay: the map has no passability; drawing the wireframe colours")
+        if self._normals is None:
+            self._normals = editor_normals(model.heights)
+        colours = self._colours()
+        keys = overlays.chunk_keys(model.heights.shape)
+        chunks = {}
+        try:
+            for key in keys:
+                vertices = overlays.chunk_vertices(model.heights, self._normals, colours, *key)
+                data = vertices.tobytes()
+                old = self._chunks.get(key)
+                if old is not None and old[1] == data:
+                    chunks[key] = old
+                    continue
+                try:
+                    mesh = self.renderer.set_prim_mesh(vertices, FVF_PRIM, WHOLE_CHUNK)
+                except Exception as exc:
+                    if not _recoverable(exc):
+                        raise
+                    failures.append(f"Overlay chunk {key} not drawn: {exc}")
+                    continue
+                chunks[key] = (mesh, data)
+        except Exception:
+            for key, entry in chunks.items():
+                if self._chunks.get(key) is not entry:
+                    self.renderer.release_mesh(entry[0])
+            raise
+        for key, entry in self._chunks.items():
+            if chunks.get(key) is not entry:
+                self.renderer.release_mesh(entry[0])
+        self._chunks = chunks
+        self._terrain_failures, self._terrain_dirty = failures, False
+
+    def _water(self):
+        from .terrain_lighting import _read
+        return float(_read(self._document, "terrain.water_table_height", None, 0.)) if self._document else 0.
+
+    def _build_boundary(self):
+        for mesh, _ in self._boundary:
+            self.renderer.release_mesh(mesh)
+        self._boundary, failures = [], []
+        model, document = self._model, self._document
+        if model is not None and document is not None:
+            try:
+                kind = "space" if model.heights is None else "land"
+                lines = overlays.boundary_lines(kind, overlays.map_bounds(document), model.heights, self._water())
+                for array in lines:
+                    self._boundary.append((self.renderer.set_prim_mesh(array, FVF_LINE), len(array)))
+            except Exception as exc:
+                if not _recoverable(exc):
+                    raise
+                failures.append(f"Map boundary not drawn: {exc}")
+        self._boundary_failures, self._boundary_dirty = failures, False
+
+    def _release_textures(self):
+        for texture in self._textures.values():
+            self.renderer.release_texture(texture)
+        self._textures, self._texture_failures = {}, {}
+
+    def _sync_texture(self):
+        if not self._texture_dirty or (self._brush is None and not self._selection):
+            return
+        self._release_textures()
+        for key, name in _TEXTURES.items():
+            data = self._texture_bytes.get(key)
+            try:
+                if data is None:
+                    raise ValueError("not loaded")
+                self._textures[key] = self.renderer.load_texture(data)
+            except Exception as exc:
+                if not _recoverable(exc):
+                    raise
+                self._texture_failures[key] = f"Missing overlay texture {name} ({exc}); using white"
+                self._textures[key] = self.renderer.load_texture(solid_texture(255, 255, 255))
+        self._texture_dirty = False
+
+    def _sync_blob(self):
+        model = self._model
+        key = None
+        if self._brush is not None and model is not None and model.heights is not None:
+            key = self._brush
+        if key == self._blob_key:
+            return
+        if self._blob is not None:
+            self.renderer.release_mesh(self._blob[0])
+        # The key is recorded only once the blob is settled, so a pending
+        # device reset retries the upload on the next sync.
+        self._blob, self._blob_key, self._blob_failures = None, None, []
+        if key is not None:
+            vertices, indices = overlays.brush_blob(model.heights, key[:2], key[2])
+            if len(indices):
+                try:
+                    self._blob = (self.renderer.set_prim_mesh(vertices, FVF_LINE, indices), len(indices) // 3)
+                except Exception as exc:
+                    if not _recoverable(exc):
+                        raise
+                    self._blob_failures = [f"Brush outline not drawn: {exc}"]
+        self._blob_key = key
+
+    def _sync_selection(self):
+        if self._selection == self._selection_key:
+            return
+        if self._selection_mesh is not None:
+            self.renderer.release_mesh(self._selection_mesh)
+        self._selection_mesh, self._selection_key, self._selection_failures = None, None, []
+        if self._selection:
+            quads = [overlays.selection_quad(centre, extents) for centre, extents in self._selection]
+            vertices = np.concatenate([q[0] for q in quads])
+            indices = np.concatenate([q[1] + 4 * i for i, q in enumerate(quads)]).astype(np.uint32)
+            try:
+                self._selection_mesh = self.renderer.set_prim_mesh(vertices, FVF_LINE, indices)
+            except Exception as exc:
+                if not _recoverable(exc):
+                    raise
+                self._selection_failures = [f"Selection highlight not drawn: {exc}"]
+        self._selection_key = self._selection
+
+    def _sync_presets(self):
+        if self._presets_for is self.lighting:
+            return
+        lighting = self.lighting
+        fog = self._passability
+        self.renderer.set_state_preset(PRESET_PASS_SOLID, overlays.passability_states(lighting, fog=fog))
+        self.renderer.set_state_preset(PRESET_PASS_WIRE, overlays.passability_states(lighting, wire=True, fog=fog))
+        before, after = overlays.boundary_states(lighting)
+        self.renderer.set_state_preset(PRESET_BOUNDARY, before)
+        self.renderer.set_state_preset(PRESET_BOUNDARY_AFTER, after)
+        before, after = overlays.blob_states(lighting)
+        # The blob is a prim: it draws with the depth-biased projection (pass48).
+        self.renderer.set_state_preset(PRESET_BLOB, before + [PRIM_PROJECTION_STATE])
+        self.renderer.set_state_preset(PRESET_BLOB_AFTER, after)
+        self.renderer.set_state_preset(PRESET_SELECTION, overlays.blob_states(lighting, selection=True)[0])
+        self._presets_for = lighting
+
+    def sync(self, camera, width, height):
+        self._sync_presets()
+        if self._terrain_dirty:
+            self._build_terrain()
+        if self._boundary_dirty:
+            self._build_boundary()
+        self._sync_blob()
+        self._sync_selection()
+        self._sync_texture()
+        needed = []
+        if self._chunks and self._terrain_on():
+            needed += [(overlays.PASSABILITY_EFFECT, 0), (overlays.PASSABILITY_EFFECT, 1)]
+        if self._boundary:
+            needed.append((OPAQUE_EFFECT, -1))
+        if self._blob is not None or self._selection_mesh is not None:
+            needed.append((ALPHA_EFFECT, -1))
+        for key in needed:
+            self._effect(key)
+        self._needed = needed
+        if self._chunks or self._boundary or self._blob or self._selection_mesh:
+            world, view, projection = camera.matrices(width, height)
+            # The same per-frame inputs PrimScene sets (pass41 D4).
+            self.renderer.set_fixed_function(world, view, projection, prim_lights(self.lighting), d3d_material())
+            if self._blob is not None:
+                self.renderer.set_texture_transform(PRIM_PROJECTION, prim_projection(camera, width, height))
+
+    # --- draws --------------------------------------------------------------
+
+    @property
+    def replaces_terrain(self):
+        return bool(self.terrain_draws)
+
+    @property
+    def terrain_draws(self):
+        if not self._chunks or not self._terrain_on():
+            return []
+        solid = self._effects.get((overlays.PASSABILITY_EFFECT, 0))
+        wire = self._effects.get((overlays.PASSABILITY_EFFECT, 1))
+        if solid is None or wire is None:
+            return []
+        chunks = [self._chunks[key][0] for key in sorted(self._chunks, key=lambda k: (k[1], k[0]))]
+        count = WHOLE_CHUNK.size // 3
+        return ([(solid, mesh, 0, count, -1, PRESET_PASS_SOLID, -1, -1, TOPOLOGY_TRIANGLES, -1) for mesh in chunks]
+                + [(wire, mesh, 0, count, -1, PRESET_PASS_WIRE, -1, -1, TOPOLOGY_TRIANGLES, -1) for mesh in chunks])
+
+    @property
+    def brush_draws(self):
+        effect = self._effects.get((ALPHA_EFFECT, -1)) if self._blob is not None else None
+        texture = self._textures.get(BRUSH_TEXTURE_KEY)
+        if effect is None or texture is None:
+            return []
+        mesh, count = self._blob
+        return [(effect, mesh, 0, count, -1, PRESET_BLOB, PRESET_BLOB_AFTER, texture, TOPOLOGY_TRIANGLES, -1)]
+
+    @property
+    def selection_draws(self):
+        """Each highlight twice in a row (OBSERVED trace_o_select4)."""
+        effect = self._effects.get((ALPHA_EFFECT, -1)) if self._selection_mesh is not None else None
+        texture = self._textures.get(HIGHLIGHT_TEXTURE_KEY)
+        if effect is None or texture is None:
+            return []
+        draw = [(effect, self._selection_mesh, 6 * i, 2, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, texture,
+                 TOPOLOGY_TRIANGLES, -1) for i in range(len(self._selection_key))]
+        return [d for d in draw for _ in range(2)]
+
+    @property
+    def boundary_draws(self):
+        if not self._boundary_visible or not self._boundary:
+            return []
+        effect = self._effects.get((OPAQUE_EFFECT, -1))
+        if effect is None:
+            return []
+        return [(effect, mesh, 0, count // 2, -1, PRESET_BOUNDARY, PRESET_BOUNDARY_AFTER, -1, TOPOLOGY_LINES, -1)
+                for mesh, count in self._boundary]
+
+    def clear(self):
+        self._release_chunks()
+        for mesh, _ in self._boundary:
+            self.renderer.release_mesh(mesh)
+        for entry in (self._blob, (self._selection_mesh,) if self._selection_mesh is not None else None):
+            if entry is not None:
+                self.renderer.release_mesh(entry[0])
+        self._release_textures()
+        for effect in self._effects.values():
+            self.renderer.release_effect(effect)
+        self._effects, self._failed_effects = {}, {}
+        self._boundary, self._blob, self._selection_mesh = [], None, None
+        self._terrain_dirty = self._boundary_dirty = self._texture_dirty = True
+        self._blob_key = self._selection_key = self._presets_for = None
+        self._needed = []
