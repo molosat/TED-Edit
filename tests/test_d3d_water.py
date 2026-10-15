@@ -163,3 +163,23 @@ def test_settings_from_fields(monkeypatch):
     assert result.effect == "TerrainLava.fx"
     assert module.water_texture_names(SimpleNamespace()) == {
         "bump_high": "w_lava01.tga", "bump_low": "w_lava00.tga", "texture2": module.EMPTY_TEXTURE}
+
+
+def test_hole_layers_add_water_cells():
+    """DECOMPILED FUN_14014d1c0, OBSERVED trace_hole (pass49): a corner on a
+    hole layer makes its cells water even above the level."""
+    heights = np.full((63, 63), 5., dtype=np.float32)
+    holes = np.zeros((63, 63), dtype=bool)
+    holes[3, 4] = True
+    assert module.water_chunk(heights, 0., 0, 0) is None
+    vertices, indices = module.water_chunk(heights, 0., 0, 0, 10., .25, holes)
+    assert len(indices) == 4 * 6 and len(vertices) == 9
+    # Above the level: depth clamps to 0, so the alpha is the edge opacity.
+    assert set((vertices["colour"] >> 24).tolist()) == {int(np.float32(.25) * np.float32(255))}
+    assert [(c[0], c[1]) for c in module.water_chunks(heights, settings(), holes)] == [(0, 0)]
+    lighting = SimpleNamespace(layers={0: SimpleNamespace(hidden=False), 2: SimpleNamespace(hidden=True)})
+    layers = np.zeros((4, 4), dtype=np.uint8)
+    layers[1, 2] = 2
+    np.testing.assert_array_equal(module.hole_vertices(layers, lighting), layers == 2)
+    assert module.hole_vertices(None, lighting) is None
+    assert module.hole_vertices(layers, SimpleNamespace(layers={0: SimpleNamespace(hidden=False)})) is None

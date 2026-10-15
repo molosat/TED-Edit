@@ -197,3 +197,43 @@ def test_capture_scene_puts_shadows_after_the_opaque_sky_and_forces_opaque_alpha
     render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera,
                                  64, 48, prims=False, water=False, sky=False, objects=object(), shadows=False)
     assert captured[-3:-1] == [("house",), ("tree",)] and calls[-1] == ("shadows", False)
+
+
+def test_capture_scene_view_fog_and_water_tracks_after_the_water(monkeypatch):
+    """pass49: --no-fog is View Fog off; track_type 0 tracks draw right after
+    the water chunks."""
+    from types import SimpleNamespace
+    from tededit.d3d.camera import EditorCamera
+    from test_ui_smoke import synthetic_model
+    fog_off = []
+    real_fog_off = render_capture.TerrainScene.set_fog_off
+    def record(self, off):
+        fog_off.append(off)
+        return real_fog_off(self, off)
+    monkeypatch.setattr(render_capture.TerrainScene, "set_fog_off", record)
+    class Prims:
+        failures = []
+        draws, water_track_draws = [("prim",)], [("water track",)]
+        def __init__(self, *args):
+            pass
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+    class Water(Prims):
+        draws = [("water",)]
+    monkeypatch.setattr(render_capture, "PrimScene", Prims)
+    monkeypatch.setattr(render_capture, "WaterScene", Water)
+    captured = []
+    class Capture(FakeRenderer):
+        def capture(self, width, height, draws, clear=(0.12, 0.16, 0.20)):
+            captured[:] = draws
+            return np.zeros((height, width, 4), dtype=np.uint8)
+    effects = SimpleNamespace(resolve=lambda name: SimpleNamespace(data=b"effect"))
+    camera = EditorCamera((50, 60, 7), 34, 70, 460)
+    render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera,
+                                 64, 48, sky=False, heat=False)
+    assert fog_off[-1] is False
+    assert captured[-3:] == [("prim",), ("water",), ("water track",)]
+    render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera,
+                                 64, 48, sky=False, heat=False, water=False, fog=False)
+    assert fog_off[-1] is True
+    assert ("water track",) not in captured and captured[-1] == ("prim",)

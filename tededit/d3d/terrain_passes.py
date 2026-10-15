@@ -82,7 +82,10 @@ def editor_normals(z, cell=20.0):
 
 
 def chunk_grid(grid, cx, cy):
-    """THEORY: partial final chunks repeat the last row/column by clamping."""
+    """THEORY: partial final chunks repeat the last row/column by clamping.
+    Every shipped land map is a whole number of 31-cell chunks (pass49), so
+    no trace can show the editor's rule; a map whose size is not 31k + 1
+    would settle it."""
     rows = np.minimum(31 * cy + np.arange(32), grid.shape[0] - 1)
     cols = np.minimum(31 * cx + np.arange(32), grid.shape[1] - 1)
     return grid[rows[:, None], cols]
@@ -111,11 +114,25 @@ class TerrainPass:
         return self.indices.size // 3
 
 
+def baked_chunk_indices(slots, cx, cy, hidden_slots=()):
+    """The chunk's TerrainRenderBaked triangle list: every cell, row-major,
+    (a, a+1, b+1), (a, b+1, b), except cells whose four corners are all on
+    hole layers (OBSERVED trace_hole, pass49: 1626 of 1922 triangles where
+    the hole cuts chunk (3, 3))."""
+    grid = chunk_grid(np.asarray(slots), cx, cy)
+    hole = np.isin(grid, list(set(hidden_slots)))
+    keep = ~(hole[:-1, :-1] & hole[:-1, 1:] & hole[1:, :-1] & hole[1:, 1:])
+    r, c = np.nonzero(keep)
+    a = r * 32 + c
+    return np.stack((a, a + 1, a + 33, a, a + 33, a + 32), axis=-1).ravel().astype(np.uint32)
+
+
 def terrain_passes(slots, hidden_slots=(), hard_slots=()):
     """Yield row-major chunks, ascending slots, and row-major cells per pass.
 
-    THEORY: callers map layer_hole to record +0x82 and layer_hard_edge to
-    +0x81. Pass40 establishes the offsets, not these serialized field names.
+    DECOMPILED FUN_1400b5c00 (pass49): the layer loader stores mini 0x23
+    layer_hole at record +0x82 (hidden slots) and mini 0x12 layer_hard_edge
+    at +0x81 (hard slots). OBSERVED trace_hole: no passes for a hole slot.
     """
     slots = np.asarray(slots)
     if slots.ndim != 2 or min(slots.shape) < 2 or not np.issubdtype(slots.dtype, np.integer):

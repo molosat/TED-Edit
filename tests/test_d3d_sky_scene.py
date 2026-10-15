@@ -114,11 +114,62 @@ def test_cube_faces_bind_their_own_instances(monkeypatch):
     assert scene.cube_draws(5)[0][0] == dome  # one instance for all faces
 
 
-def test_reflection_draws_opaque_domes_only(monkeypatch):
+def test_reflection_draws_opaque_then_transparent(monkeypatch):
+    """OBSERVED trace_ice_sun (pass49): the sun's mesh is in Ice's reflection."""
     scene, renderer, camera = build(monkeypatch)
     draws = scene.reflection_draws(camera, 512, 512, 1.)
-    assert len(draws) == 1 and draws[0][5] == module.SKY_REFLECTION_PRESET
-    assert renderer.effects[draws[0][0]] == b"Skydome.fx"
+    assert len(draws) == 2 and {d[5] for d in draws} == {module.SKY_REFLECTION_PRESET}
+    assert [renderer.effects[d[0]] for d in draws] == [b"Skydome.fx", b"MeshAdditive.fx"]
+
+
+def test_fixed_function_items_get_engine_transforms_fog_and_lights(monkeypatch):
+    """pass49: a technique without a vertex shader (MeshAlpha's sph_t1) draws
+    with the item's world and the pass's view and projection as device
+    transforms, the environment's vertex fog in the main frame (none in the
+    cube) and the frame's fixed-function lights."""
+    from tededit.d3d import prims
+    from tededit.d3d.renderer import D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_TRANSFORM
+
+    class FixedRenderer(SkyRenderer):
+        def effect_fixed_function(self, effect):
+            return self.effects[effect] == b"MeshAdditive.fx"
+
+    lighting = replace(terrain_lighting(None), fog_enabled=True, fog_colour=(1., .5, 0.))
+    renderer = FixedRenderer()
+    scene, renderer, camera = build(monkeypatch, renderer=renderer)
+    scene.set_lighting(lighting)
+    scene.sync(camera, 640, 480, 3.)
+    sun = scene.transparent_draws[0]
+    index = next(i for i, (item, _) in enumerate(scene._items) if item.transparent)
+    assert scene._fixed == {index} and sun[5] == module.SKY_FF_PRESET + 3 * index
+    assert scene.opaque_draws[0][5] == module.SKY_OPAQUE_PRESET  # shader items unchanged
+    preset = renderer.state_presets[sun[5]]
+    base = module.SKY_FF_MATRIX + 9 * index
+    assert [(q[2], q[3]) for q in preset if q[0] == STATE_TRANSFORM] == [
+        (D3DTS_WORLD, base), (D3DTS_VIEW, base + 1), (D3DTS_PROJECTION, base + 2)]
+    states = {q[2]: q[3] for q in preset if q[0] == prims.STATE_RENDER}
+    assert states[prims.RS["FOGENABLE"]] == 1 and states[prims.RS["FOGCOLOR"]] == 0xFFFF7F00
+    assert states[22] == 2 and prims.RS["COLORWRITEENABLE"] not in states
+    _, view, projection = camera.matrices(640, 480)
+    np.testing.assert_allclose(renderer.texture_transforms[base], renderer.values[sun[0], "WORLD"])
+    np.testing.assert_allclose(renderer.texture_transforms[base + 1], view)
+    np.testing.assert_allclose(renderer.texture_transforms[base + 2], projection)
+    assert renderer.fixed_function[3] == prims.prim_lights(lighting)
+    cube = [d for d in scene.cube_draws(2) if d[0] == scene._instance(index, "cube")][0]
+    cube_states = {q[2]: q[3] for q in renderer.state_presets[cube[5]] if q[0] == prims.STATE_RENDER}
+    assert cube[5] == module.SKY_FF_PRESET + 3 * index + 1
+    assert cube_states[prims.RS["FOGENABLE"]] == 0 and cube_states[22] == 3
+    assert cube_states[prims.RS["COLORWRITEENABLE"]] == 7
+
+
+def test_failed_technique_probe_draws_the_item_as_a_shader_technique(monkeypatch):
+    class ProbeFails(SkyRenderer):
+        def effect_fixed_function(self, effect):
+            raise RendererError("no pass", status=-1)
+
+    scene, _, _ = build(monkeypatch, renderer=ProbeFails())
+    assert scene._fixed == frozenset() and len(scene.draws) == 2
+    assert any("technique probe failed" in f for f in scene.failures)
 
 
 def test_background_domes_draw_first_without_depth_writes(monkeypatch):

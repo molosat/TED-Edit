@@ -84,7 +84,7 @@ def obstacle_cells(document, root, mods=()):
 def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True,
                   water=True, seconds=0., sky=True, objects=None, shadows=True, soft_shadows=False,
                   heat=True, bloom=False, passability=False, wireframe=False, obstacles=(), brush=None,
-                  selection=(), track_tool=None, boundary=True):
+                  selection=(), track_tool=None, boundary=True, fog=True):
     """Sky background, background objects and a depth-only clear (pass44),
     terrain, prims (pass41 order), opaque objects (pass44), opaque sky,
     shadow volumes and the darken pass (pass46), water, lava or ice (pass42),
@@ -99,15 +99,18 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     ``obstacles`` cells as occupied), ``brush`` (x, y, radius) draws the blob,
     ``selection`` highlights those object ids, ``track_tool`` (track, point)
     shows the Tracks tool's display (and hides the boundary), and
-    ``boundary`` draws the playable-area lines that close the editor's frame."""
+    ``boundary`` draws the playable-area lines that close the editor's frame.
+    ``fog`` is the editor's View Fog (on); water tracks (track_type 0) draw
+    right after the water (pass49)."""
     scene = TerrainScene(renderer, effects)
     scene.set_model(model)
     scene.set_document(document)
-    scene.set_fog_off(wireframe)  # View > Wireframe: no fog in the frame (pass48 section 2)
+    # View > Wireframe and View Fog off: no fog in the frame (pass48 section 2, pass49).
+    scene.set_fog_off(wireframe or not fog)
     scene.set_texture_bytes({k: v for k, v in textures.items()
                              if not is_prim_texture_key(k) and not is_water_texture_key(k)
                              and not is_sky_texture_key(k)})
-    scene.sync(camera, width, height)
+    scene.sync(camera, width, height, seconds)
     for failure in scene.failures:
         print(f"Terrain: {failure}", file=sys.stderr)
     sky_scene = None
@@ -166,6 +169,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     for failure in overlays.failures:
         print(f"Overlays: {failure}", file=sys.stderr)
     draws = draws + (overlays.terrain_draws or scene.draws)
+    prim_scene = None
     if prims:
         prim_scene = PrimScene(renderer, effects)
         prim_scene.set_model(model)
@@ -176,7 +180,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         prim_scene.set_texture_bytes(textures)
         if track_tool is not None:
             prim_scene.set_track_tool(True, *track_tool)
-        prim_scene.sync(camera, width, height)
+        prim_scene.sync(camera, width, height, seconds)
         for failure in prim_scene.failures:
             print(f"Prims: {failure}", file=sys.stderr)
         draws = draws + prim_scene.draws
@@ -198,6 +202,8 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         for failure in water_scene.failures:
             print(f"Water: {failure}", file=sys.stderr)
         draws = draws + water_scene.draws
+        if prim_scene is not None:
+            draws = draws + prim_scene.water_track_draws
     clear = (0.12, 0.16, 0.20)
     if sky_scene is not None:
         draws = draws + sky_scene.transparent_draws
@@ -247,6 +253,7 @@ def main(argv=None):
     parser.add_argument("--passability", action="store_true",
                         help="The editor's View Passability overlay (object-occupied cells included)")
     parser.add_argument("--wireframe", action="store_true", help="The editor's View Wireframe overlay")
+    parser.add_argument("--no-fog", action="store_true", help="The editor's View Fog off (on by default)")
     parser.add_argument("--brush", type=brush_argument, help="Draw the brush blob at x,y with radius (world units)")
     parser.add_argument("--select", type=ids_argument, default=(),
                         help="Highlight these object ids (comma-separated) as selected")
@@ -311,7 +318,7 @@ def main(argv=None):
                                  heat=not args.no_heat, bloom=args.bloom, passability=args.passability,
                                  wireframe=args.wireframe, obstacles=obstacles, brush=args.brush,
                                  selection=args.select, track_tool=args.tracks_tool,
-                                 boundary=not args.no_boundary)
+                                 boundary=not args.no_boundary, fog=not args.no_fog)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")

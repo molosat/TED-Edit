@@ -256,3 +256,33 @@ def test_a_failed_batch_upload_is_skipped_but_a_pending_reset_propagates():
     scene, _ = failing_scene(decals, (), {module.ATLAS_KEY: b"atlas"}, fail_meshes=size, fail_status=-4)
     with pytest.raises(module.RendererError):
         scene.sync(EditorCamera((0, 0, 0), 34, 70, 460), 640, 480)
+
+
+def test_water_tracks_draw_after_the_water_with_the_plain_projection(monkeypatch):
+    """DECOMPILED FUN_1400fcc60, OBSERVED trace_water (pass49): track_type 0
+    tracks draw in the water phase (unbiased projection, RGBA writes), and
+    not at all without water."""
+    kernel_or_skip()
+    water = replace(track("W_Road.tga", 80), properties=tuple(
+        (k, 0 if k == "track_type" else v) for k, v in track("W_Road.tga", 80).properties))
+    tracks = [track("W_Road.tga", 0), water]
+    scene, renderer, _, model = scene_with((), tracks)
+    # No water in the map: the water track is not drawn anywhere.
+    assert len(scene.draws) == 3 and scene.water_track_draws == []
+    assert all(d[9] in (-1, 0) for d in scene.draws)
+    monkeypatch.setattr(module, "water_level", lambda document: -5.)
+    scene.set_document(object())
+    camera = EditorCamera((100, 100, 0), 34, 70, 460)
+    scene.sync(camera, 640, 480, seconds=1.25)
+    assert len(scene.draws) == 3 and len(scene.water_track_draws) == 3
+    markers, ribbon, spline = scene.water_track_draws
+    assert markers[5] == spline[5] == module.PRESET_LINES_WATER and ribbon[9] == 1
+    ribbon_preset = renderer.state_presets[ribbon[5]]
+    assert module.PRIM_PROJECTION_STATE not in ribbon_preset
+    assert module.PRIM_PROJECTION_STATE not in renderer.state_presets[module.PRESET_LINES_WATER]
+    assert (prims.STATE_RENDER, 0, prims.RS["COLORWRITEENABLE"], 15) in ribbon_preset
+    terrain_ribbon = renderer.state_presets[scene.draws[1][5]]
+    assert module.PRIM_PROJECTION_STATE in terrain_ribbon
+    assert (prims.STATE_RENDER, 0, prims.RS["COLORWRITEENABLE"], 7) in terrain_ribbon
+    vertices = renderer.prim_meshes[ribbon[1]][0]
+    np.testing.assert_allclose(vertices["position"][:, 2], -4.)  # the water level + 1

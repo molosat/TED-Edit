@@ -1738,6 +1738,8 @@ class MainWindow(QMainWindow):
                 self.terrain_view.set_show_light(self.layers_dock.state("light")[0])
             if hasattr(self.terrain_view, "set_show_water"):
                 self.terrain_view.set_show_water(self.layers_dock.state("water")[0])
+            if hasattr(self.terrain_view, "set_show_fog"):
+                self.terrain_view.set_show_fog(self.layers_dock.state("fog")[0])
             if hasattr(self.terrain_view, "set_show_shadows"):
                 self.terrain_view.set_show_shadows(self.layers_dock.state("shadows")[0],
                                                    self.layers_dock.state("soft_shadows")[0])

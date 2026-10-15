@@ -142,7 +142,8 @@ def load_dll():
                        "tr_bake_texture", "tr_read_texture", "tr_set_decl_mesh",
                        "tr_effect_string", "tr_select_engine_technique", "tr_record_block",
                        "tr_record_blocks", "tr_reset_generation", "tr_set_values",
-                       "tr_back_buffer_alpha", "tr_set_effect_pass", "tr_adapter_vendor"):
+                       "tr_back_buffer_alpha", "tr_set_effect_pass", "tr_adapter_vendor",
+                       "tr_effect_fixed_function"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -180,6 +181,7 @@ class Renderer:
             "tr_load_effect": [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int],
             "tr_effect_technique": [ct.c_int, ct.c_void_p, ct.c_int],
             "tr_effect_string": [ct.c_int, ct.c_char_p, ct.c_void_p, ct.c_int],
+            "tr_effect_fixed_function": [ct.c_int],
             "tr_select_engine_technique": [ct.c_int, ct.c_int],
             "tr_set_decl_mesh": [ct.c_void_p, ct.c_int, ct.c_int, _INT, ct.c_int,
                                  ct.c_void_p, ct.c_int, ct.c_int],
@@ -297,6 +299,12 @@ class Renderer:
         value = ct.create_string_buffer(1024)
         self._check(self._dll.tr_effect_string(effect, self._key(key), value, len(value)))
         return value.value.decode("utf-8", errors="replace")
+
+    def effect_fixed_function(self, effect):
+        """True when the effect's technique draws through the fixed-function
+        vertex pipeline (its first pass has no vertex shader)."""
+        self._guard()
+        return self._check(self._dll.tr_effect_fixed_function(effect)) == 1
 
     def select_engine_technique(self, effect, max_lod=SHADER_LOD_DX9):
         """Select the technique the engine would (skip max_viewport and LOD

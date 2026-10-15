@@ -7,8 +7,8 @@ import numpy as np
 
 from ..gamedata import texture_path
 from .renderer import UnknownParameterError
-from .terrain_lighting import terrain_lighting
-from .terrain_passes import chunk_geometry, editor_normals, terrain_passes
+from .terrain_lighting import cloud_planes, terrain_lighting
+from .terrain_passes import baked_chunk_indices, chunk_geometry, editor_normals, terrain_passes
 
 TERRAIN_EFFECT = "TerrainRenderBump.fx"
 TERRAIN_PRESET = 0
@@ -66,11 +66,13 @@ class TerrainScene:
         self._texture_bytes = {}
         self._dirty = True
         self._camera_args = None
+        self._seconds = 0.
         self._missing = set()
         self._meshes, self._textures, self._blocks, self._draws = [], [], [], []
         self._pass_inputs = []
-        # (cx, cy) -> (mesh, first index of the whole-chunk triangle list),
-        # which the water bake and reflections draw (pass42 section 6).
+        # (cx, cy) -> (mesh, first index of the whole-chunk triangle list,
+        # its triangle count), which the water bake and reflections draw
+        # (pass42 section 6; hole cells left out, pass49).
         self.chunk_meshes = {}
         # Bumped whenever meshes, textures, blocks or the effect change.
         self.generation = 0
@@ -138,6 +140,9 @@ class TerrainScene:
             method = ("set_matrix_array" if value.ndim == 3 else
                       "set_float_array" if len(value) == 2 else "set_vector")
             self._bind(effect, method, key, value)
+        # The cloud layer scrolls with the scene clock (pass49).
+        for key, value in zip(("m_cloudTexU", "m_cloudTexV"), cloud_planes(self.lighting, self._seconds)):
+            self._bind(effect, "set_vector", key, value)
         if self._camera_args is not None:
             self._bind_camera(effect, *self._camera_args)
 
@@ -215,8 +220,8 @@ class TerrainScene:
         slots = (np.zeros_like(model.heights, dtype=np.uint8) if model.layers is None else model.layers)
         lighting = terrain_lighting(self._document, np.unique(slots), model.layer_names)
         normals = editor_normals(model.heights)
-        passes = list(terrain_passes(slots, (s for s, l in lighting.layers.items() if l.hidden),
-                                     (s for s, l in lighting.layers.items() if l.hard)))
+        hidden = [s for s, l in lighting.layers.items() if l.hidden]
+        passes = list(terrain_passes(slots, hidden, (s for s, l in lighting.layers.items() if l.hard)))
         try:
             def texture(key, fallback):
                 data = self._texture_bytes.get(key)
@@ -236,10 +241,11 @@ class TerrainScene:
             chunk_meshes = {}
             for (cx, cy), chunk_passes in chunks.items():
                 positions, n = chunk_geometry(model.heights, normals, cx, cy)
-                indices = np.concatenate([p.indices for p in chunk_passes] + [WHOLE_CHUNK])
+                whole = baked_chunk_indices(slots, cx, cy, hidden) if hidden else WHOLE_CHUNK
+                indices = np.concatenate([p.indices for p in chunk_passes] + [whole])
                 mesh = self.renderer.set_mesh(positions, n, np.full(1024, 0xFFFFFFFF, dtype=np.uint32), indices)
                 meshes.append(mesh)
-                chunk_meshes[cx, cy] = (mesh, indices.size - WHOLE_CHUNK.size)
+                chunk_meshes[cx, cy] = (mesh, indices.size - whole.size, whole.size // 3)
                 start = 0
                 for p in chunk_passes:
                     blend = self.renderer.create_alpha_texture(p.alpha)
@@ -262,8 +268,9 @@ class TerrainScene:
         self.generation += 1
         self._dirty = False
 
-    def sync(self, camera, width, height):
-        self._camera_args = camera, width, height
+    def sync(self, camera, width, height, seconds=0.):
+        """``seconds`` is the scene clock since the map opened (cloud scroll)."""
+        self._camera_args, self._seconds = (camera, width, height), float(seconds)
         if self._model is None or self._model.heights is None or min(self._model.heights.shape) < 2:
             if self._dirty:
                 self._release_resources(self._blocks, self._meshes, self._textures)

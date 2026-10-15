@@ -14,7 +14,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .renderer import TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
+from .prims import RS, STATE_RENDER, STATE_SAMPLER, d3d_material, prim_lights
+from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_TRANSFORM, TOPOLOGY_TRIANGLES,
+                       RendererError, UnknownParameterError)
 from .scene import solid_texture
 from .sky import (SKY_ASSETS_KEY, cube_projection, cube_views, engine_constants, item_world,
                   material_values, sky_items, sky_settings, sky_sph, sun_vector)
@@ -32,8 +34,24 @@ SKY_OPAQUE_PRESET = 16
 # trace_space Clear flags 6 after the nebula); TED-Edit instead stops them
 # writing depth (D3DRS_ZWRITEENABLE 14), which leaves the same depth buffer.
 SKY_BACKGROUND_POST = 13
+# Fixed-function items (a technique whose pass has no vertex shader, as the
+# shipped MeshAlpha and MeshAlphaScroll, whose shader techniques are
+# commented out): one preset and three stored matrices (world, view,
+# projection) per item and role, from these ids up.
+SKY_FF_PRESET, SKY_FF_MATRIX = 8192, 8192
 _NOT_READY = -4
 ROLES = ("main", "cube", "reflection")
+# Engine fixed-function states (OBSERVED trace_domes_a and trace_domes_b,
+# pass49): vertex range fog and the material sources the prims also use,
+# trilinear filtering on stage 0.
+_FF_STATES = (("COLORVERTEX", 0), ("LOCALVIEWER", 0), ("NORMALIZENORMALS", 1),
+              ("DIFFUSEMATERIALSOURCE", 0), ("SPECULARMATERIALSOURCE", 0),
+              ("FOGVERTEXMODE", 3), ("RANGEFOGENABLE", 1))
+_SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER, _LINEAR = 5, 6, 7, 2
+
+
+def _float_bits(value):
+    return int(np.array(value, dtype=np.float32).view(np.uint32))
 
 
 def _recoverable(exc):
@@ -62,6 +80,7 @@ class SkyScene:
         # re-render their faces only when it or the device changes).
         self.version = 0
         self._instances = {}       # (item index, role) -> effect id
+        self._fixed = frozenset()  # item indices drawn through the fixed-function pipeline
         self._materials = {}       # item index -> [(binding, ...)]
         self._meshes, self._textures = [], []
         self._failed = {}          # effect name -> error
@@ -182,7 +201,7 @@ class SkyScene:
             failures = list(assets.failures) + failures
         else:
             items = []
-        meshes, textures, built, materials, failed, instances = [], [], [], {}, {}, {}
+        meshes, textures, built, materials, failed, instances, fixed = [], [], [], {}, {}, {}, set()
         white = []
         loaded = {}
 
@@ -246,6 +265,14 @@ class SkyScene:
                     continue
                 meshes.append(mesh)
                 instances.update(loaded_roles)
+                try:
+                    if self._fixed_function(loaded_roles[index, "main"]):
+                        fixed.add(index)
+                except Exception as exc:
+                    if not _recoverable(exc):
+                        raise
+                    failures.append(f"Sky dome {item.dome.name}: technique probe failed, "
+                                    f"drawn as a shader technique: {exc}")
                 built.append((item, mesh))
                 materials[index] = material
         except Exception:
@@ -255,6 +282,7 @@ class SkyScene:
         self._items, self._meshes, self._textures, self._materials = built, meshes, textures, materials
         self.version += 1
         self._instances, self._failed, self._missing = instances, failed, missing
+        self._fixed = frozenset(fixed)
         self.failures = failures
         self.renderer.set_render_state_preset(SKY_PRESET, ((22, 2),))
         self.renderer.set_render_state_preset(SKY_OPAQUE_PRESET, ((22, 2), (168, 7)))
@@ -282,17 +310,56 @@ class SkyScene:
             raise
         return effect
 
+    def _fixed_function(self, effect):
+        probe = getattr(self.renderer, "effect_fixed_function", None)
+        return bool(probe(effect)) if probe is not None else False
+
     def _instance(self, index, role):
         return self._instances[index, role]
 
     def _draw(self, index, role, preset, post=-1):
         item, mesh = self._items[index]
+        if index in self._fixed:
+            preset = SKY_FF_PRESET + 3 * index + ROLES.index(role)
         return (self._instance(index, role), mesh, 0, item.primitive_count, -1, preset, post, -1,
                 TOPOLOGY_TRIANGLES, -1)
 
     def _bind_pass(self, index, role, world, view, projection, eye, seconds, sph):
         constants = engine_constants(world, view, projection, eye, seconds, sph, self.lighting)
         self._bind_constants(self._instance(index, role), constants)
+        if index in self._fixed:
+            self._bind_fixed_function(index, role, world, view, projection)
+
+    def _bind_fixed_function(self, index, role, world, view, projection):
+        """A fixed-function item: the engine sets the transforms and the fog
+        the technique leaves out (OBSERVED trace_domes_a / trace_domes_b,
+        pass49). World is the item's (bone only in the cube), view and
+        projection the pass's; the main frame fogs with the environment's
+        linear vertex range fog; the cube fogs nothing and writes RGB.
+        Colour writes otherwise follow the shader items' presets this replaces
+        (RGB for opaque main items, SKY_OPAQUE_PRESET; untraced for FF). The technique sets the material, texture, blending and
+        MeshAlphaScroll's texture transform. Lights are the frame's
+        (prim_lights, OBSERVED equal in the main frame); the cube's (sun
+        colour * 0.5, fills * 0.1) are not reproduced: deviation D6, pass49."""
+        slot = ROLES.index(role)
+        base = SKY_FF_MATRIX + 3 * (3 * index + slot)
+        for offset, matrix in enumerate((world, view, projection)):
+            self.renderer.set_texture_transform(base + offset, np.asarray(matrix, dtype=np.float32))
+        item = self._items[index][0]
+        fog = role != "cube" and self.lighting.fog_enabled
+        r, g, b = (int(np.clip(c, 0, 1) * 255) for c in self.lighting.fog_colour)
+        states = [(STATE_RENDER, 0, 22, 2 if role == "main" else 3),
+                  (STATE_RENDER, 0, RS["FOGENABLE"], int(fog)),
+                  (STATE_RENDER, 0, RS["FOGCOLOR"], 0xFF000000 | r << 16 | g << 8 | b),
+                  (STATE_RENDER, 0, RS["FOGSTART"], _float_bits(self.lighting.fog_start)),
+                  (STATE_RENDER, 0, RS["FOGEND"], _float_bits(self.lighting.fog_end))]
+        states += [(STATE_RENDER, 0, RS[name], value) for name, value in _FF_STATES]
+        if role == "cube" or (role == "main" and not item.transparent and not item.in_background):
+            states.append((STATE_RENDER, 0, RS["COLORWRITEENABLE"], 7))
+        states += [(STATE_SAMPLER, 0, state, _LINEAR) for state in (_SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER)]
+        states += [(STATE_TRANSFORM, 0, kind, base + offset)
+                   for offset, kind in enumerate((D3DTS_WORLD, D3DTS_VIEW, D3DTS_PROJECTION))]
+        self.renderer.set_state_preset(SKY_FF_PRESET + 3 * index + slot, states)
 
     # --- per frame --------------------------------------------------------
 
@@ -313,7 +380,11 @@ class SkyScene:
                 raise
         if not self._items:
             return
-        _, view, projection = camera.matrices(width, height)
+        world0, view, projection = camera.matrices(width, height)
+        if self._fixed:
+            # Fixed-function items light with the frame's lights, the same
+            # per-frame inputs PrimScene sets (pass41 D4).
+            self.renderer.set_fixed_function(world0, view, projection, prim_lights(self.lighting), d3d_material())
         eye = np.asarray(camera.eye, dtype=float)
         sun = sun_vector(self.lighting)
         sph_main, sph_background = sky_sph(self.lighting, "main"), sky_sph(self.lighting, "background")
@@ -370,8 +441,8 @@ class SkyScene:
         """Bind the Ice reflection pass and return its sky draws.
 
         OBSERVED (trace_ice #22): the dome after the baked chunks, culled CCW.
-        THEORY: Transparent-phase sky meshes (the sun) are left out; no trace
-        has an Ice map whose sky has a sun.
+        OBSERVED (trace_ice_sun, pass49): Transparent-phase sky meshes draw
+        too, after the opaque ones (Day_Snow's MeshAdditive after its dome).
         """
         if not self._items:
             return []
@@ -380,8 +451,10 @@ class SkyScene:
         sun = sun_vector(self.lighting)
         sph = sky_sph(self.lighting, "main")
         out = []
-        for index, (item, _) in enumerate(self._items):
-            if item.transparent or item.in_background:
+        order = sorted(range(len(self._items)), key=lambda i: self._items[i][0].transparent)
+        for index in order:
+            item, _ = self._items[index]
+            if item.in_background:
                 continue
             world = item_world(item, self.settings, self._heights, eye, view, sun)
             self._bind_pass(index, "reflection", world, view, projection, eye, seconds, sph)

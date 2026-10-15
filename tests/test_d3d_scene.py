@@ -223,3 +223,16 @@ def test_generated_flat_normal_grey_and_cloud_fallbacks():
     assert any(tuple(decode_tga(data)[0, 0]) == (128, 128, 128, 255)
                for data in scene.renderer.texture_data.values() if data != b"raw texture")
     assert scene.failures and scene.draws
+
+
+def test_cloud_planes_follow_the_scene_clock():
+    """pass49: m_cloudTexU/V carry -velocity * seconds / size in w."""
+    from dataclasses import replace
+    scene, camera = prepared_scene()
+    renderer = scene.renderer
+    scene.lighting = scene._environment_lighting = replace(scene.lighting, cloud=(1000., (40., -20.)))
+    scene.sync(camera, 640, 480, 2.5)
+    np.testing.assert_allclose(renderer.values[scene.effect, "m_cloudTexU"], (.001, 0, 0, -.1))
+    np.testing.assert_allclose(renderer.values[scene.effect, "m_cloudTexV"], (0, .001, 0, .05))
+    scene.reload_effect()  # a reloaded effect gets the same clock
+    np.testing.assert_allclose(renderer.values[scene.effect, "m_cloudTexU"], (.001, 0, 0, -.1))

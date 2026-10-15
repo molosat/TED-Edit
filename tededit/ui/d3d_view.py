@@ -287,6 +287,7 @@ class D3DTerrainView(D3DView):
         self._painting = False
         self._click = None
         self._show_water = True
+        self._show_fog = True
         self._show_objects = True
         self._show_shadows, self._soft_shadows = True, False
         self._heat, self._bloom = True, False
@@ -330,6 +331,9 @@ class D3DTerrainView(D3DView):
         if document is self._document:
             return
         self._document = document
+        # The editor's scene clock starts when a map opens (DECOMPILED
+        # FUN_140122400 / FUN_140122e20, pass49): sky, water and clouds.
+        self._clock = monotonic()
         self._map_camera = map_camera(document)
         if self._map_camera is not None:
             self.reset_map_camera()
@@ -418,6 +422,13 @@ class D3DTerrainView(D3DView):
         if self._water is not None:
             self._water.set_visible(self._show_water)
 
+    def set_show_fog(self, show):
+        """The Layers dock's Fog toggle (the editor's View Fog, on): off turns
+        the environment's distance fog off for the frame (DECOMPILED
+        FUN_140073770 / FUN_1401c69d0; OBSERVED trace_fogoff, pass49)."""
+        self._show_fog = bool(show)
+        self._push_terrain_overlay()
+
     def set_overlay(self, rgba, opacity=0.5):
         """The Layers dock's Passability: the editor's View Passability
         overlay, drawn opaque as the editor does (pass48 D1); opacity 0 hides it."""
@@ -443,7 +454,7 @@ class D3DTerrainView(D3DView):
         # The passability brush shows the overlay as View Passability does
         # (DECOMPILED 0x1400a4520, pass48).
         if self._scene is not None:
-            self._scene.set_fog_off(self._wireframe_on)
+            self._scene.set_fog_off(self._wireframe_on or not self._show_fog)
         if self._overlays is not None:
             self._overlays.set_terrain_overlay(self._passability_on or self._tool == PASSABILITY_TOOL,
                                                self._wireframe_on)
@@ -699,7 +710,7 @@ class D3DTerrainView(D3DView):
 
     def _sync_scene(self, renderer):
         if self._scene is not None:
-            self._scene.sync(self.view_camera, *self._pixel_size())
+            self._scene.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
             prim_failures = []
             if self._prims is not None:
                 try:
@@ -846,7 +857,7 @@ class D3DTerrainView(D3DView):
         # Background sky and objects, then a depth-only clear (pass44), terrain,
         # the prims in the editor's order (pass41), opaque objects (pass44), the
         # opaque sky, shadow volumes and their darken pass (pass46), water
-        # (pass42), the transparent sky (pass43) and transparent objects, then
+        # (pass42) and water tracks (pass49), the transparent sky (pass43) and transparent objects, then
         # the scene copy, heat phase and composite, and bloom (pass47).
         # Overlays (pass48): View Passability or Wireframe replace the terrain
         # passes; the brush blob follows the prims, the selection highlight the
@@ -864,6 +875,7 @@ class D3DTerrainView(D3DView):
                 + (sky.opaque_draws if sky is not None else [])
                 + volumes + (self._shadows.draws(volumes) if self._shadows is not None else [])
                 + (self._water.draws if self._water is not None else [])
+                + (self._prims.water_track_draws if self._prims is not None and self._show_water else [])
                 + (sky.transparent_draws if sky is not None else [])
                 + (objects.transparent_draws if objects is not None else [])
                 + (overlays.selection_draws if overlays is not None else [])

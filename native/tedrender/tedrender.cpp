@@ -605,6 +605,19 @@ TR_API tr_effect_technique(int id, char* name, int len) try {
     return 0;
 } TR_CATCH
 
+// 1 when the current technique's first pass has no vertex shader (the
+// fixed-function vertex pipeline, as MeshAlpha's sph_t1), else 0. The engine
+// then supplies world, view and projection transforms, lights and fog.
+TR_API tr_effect_fixed_function(int id) try {
+    if (!valid_id(id, effects)) return fail("Invalid effect", INVALID_ARGUMENT);
+    auto& e = effects[id];
+    D3DXHANDLE pass = e.technique ? e.effect->GetPass(e.technique, 0) : nullptr;
+    D3DXPASS_DESC desc = {};
+    if (!pass) return fail("Effect technique has no pass", INVALID_ARGUMENT);
+    if (result(e.effect->GetPassDesc(pass, &desc), "GetPassDesc")) return ERROR_NATIVE;
+    return desc.pVertexShaderFunction ? 0 : 1;
+} TR_CATCH
+
 // Copy a global string parameter (for example _ALAMO_RENDER_PHASE or
 // _ALAMO_VERTEX_TYPE). UNKNOWN_KEY when the effect does not declare it.
 TR_API tr_effect_string(int id, const char* key, char* out, int len) try {

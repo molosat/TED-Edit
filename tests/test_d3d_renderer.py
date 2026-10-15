@@ -266,6 +266,12 @@ def _native_post(renderer):
     assert renderer.effect_technique(filtered) == "t1"
     cleanup, passes = renderer.load_effect(_CLEANUP_EFFECT), renderer.load_effect(_PASSES_EFFECT)
     show = renderer.load_effect(_SHOW_EFFECT)
+    # pass49: a technique whose first pass has no vertex shader is fixed-function.
+    shaded = renderer.load_effect(b"float4 vs(float4 p : POSITION) : POSITION { return p; } "
+                                  b"technique t0 { pass p0 { VertexShader = compile vs_2_0 vs(); } }")
+    assert renderer.effect_fixed_function(cleanup) and renderer.effect_fixed_function(show)
+    assert not renderer.effect_fixed_function(shaded)
+    renderer.release_effect(shaded)
     renderer.set_fixed_function(np.eye(4), np.eye(4), np.eye(4), [], [prims.FRAME_MATERIAL])
     grey = renderer.set_prim_mesh(shadows.darken_vertices(0xFF404040), prims.FVF_LINE)
 

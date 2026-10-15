@@ -104,8 +104,8 @@ def test_water_targets_bake_and_draws(monkeypatch):
     assert {d[5] for d in reflection[3]} == {module.REFLECTION_PRESET}
     assert {d[5] for d in refraction[3]} == {module.REFRACTION_PRESET}
     assert renderer.presets[module.REFLECTION_PRESET][22] == 3 and renderer.presets[module.REFRACTION_PRESET][22] == 2
-    mesh, start = terrain.chunk_meshes[0, 0]
-    assert reflection[3][0][1:4] == (mesh, start, 1922)
+    mesh, start, count = terrain.chunk_meshes[0, 0]
+    assert count == 1922 and reflection[3][0][1:4] == (mesh, start, 1922)
     # Each pass binds its own camera on the baked effect.
     mirrored = reflection[4][scene._baked, "VIEW"]
     assert np.linalg.det(mirrored[:3, :3]) < 0
@@ -238,3 +238,54 @@ def test_sky_domes_draw_into_the_cube_and_the_ice_reflection(monkeypatch, mode):
         assert ("sky", "reflection") not in reflection[0][3] and not sky.reflections
     else:
         assert reflection[0][3][-1] == ("sky", "reflection") and sky.reflections[0][1] == 2.
+
+
+def test_hole_layers_rebuild_the_water_and_cut_the_baked_chunks(monkeypatch):
+    """pass49: hole corners add water cells; all-hole cells leave the baked
+    reflection chunks; a changed hole set rebuilds the water."""
+    from tededit.d3d.terrain_passes import baked_chunk_indices
+    scene, renderer, terrain, camera, _, settings = build(monkeypatch=monkeypatch)
+    before = len(scene.draws)
+    layers = np.zeros((63, 63), dtype=np.uint8)
+    layers[30:40, 50:60] = 1
+    model = replace(terrain._model, layers=layers)
+    monkeypatch.setattr(module, "hole_vertices", lambda layers, lighting: water_module.hole_vertices(
+        layers, SimpleNamespace(layers={0: SimpleNamespace(hidden=False), 1: SimpleNamespace(hidden=True)})))
+    scene.set_model(model)
+    scene.sync(camera, 640, 480)
+    holes = layers == 1
+    assert len(scene.draws) == len(water_module.water_chunks(model.heights, settings, holes)) > before
+    # Painting a layer that is not a hole keeps the water meshes.
+    painted = layers.copy()
+    painted[0:5, 0:5] = 2
+    scene.set_model(replace(model, layers=painted))
+    assert not scene._dirty
+    # The terrain's baked list drops the all-hole cells.
+    from tededit.d3d.terrain_lighting import terrain_lighting
+    base = terrain_lighting(None, [0, 1])
+    hidden_terrain = replace(base, layers={0: base.layers[0], 1: replace(base.layers[1], hidden=True)})
+    monkeypatch.setattr("tededit.d3d.scene.terrain_lighting", lambda *args: hidden_terrain)
+    terrain.set_model(model)
+    terrain.sync(camera, 640, 480)
+    mesh, start, count = terrain.chunk_meshes[1, 1]
+    assert count * 3 == baked_chunk_indices(layers, 1, 1, {1}).size < 1922 * 3
+    np.testing.assert_array_equal(renderer.mesh_data[mesh][3][start:], baked_chunk_indices(layers, 1, 1, {1}))
+
+
+def test_a_new_hole_set_rebuilds_the_water_once(monkeypatch):
+    """pass49: a lighting change that adds a hole layer rebuilds the water, and
+    the next set_model of the same map does not rebuild it again."""
+    scene, renderer, terrain, camera, _, _ = build(monkeypatch=monkeypatch)
+    layers = np.zeros((63, 63), dtype=np.uint8)
+    layers[30:40, 50:60] = 1
+    model = replace(terrain._model, layers=layers)
+    scene.set_model(model)
+    scene.sync(camera, 640, 480)
+    lighting = scene.lighting
+    holes = replace(lighting, layers={**lighting.layers,
+                                      1: SimpleNamespace(hidden=True)})
+    scene.set_lighting(holes)
+    assert scene._dirty
+    scene.sync(camera, 640, 480)
+    scene.set_model(model)
+    assert not scene._dirty

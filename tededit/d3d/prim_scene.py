@@ -1,7 +1,8 @@
 """Decal and track prims drawn after the terrain, shared by the view and capture.
 
 The order is the editor's (pass41): every track (markers, textured ribbon,
-spline), then one decal batch per render mode, ascending. Each prim goes
+spline), then one decal batch per render mode, ascending. Water tracks
+(track_type 0) are not in that run: they draw after the water (pass49). Each prim goes
 through its mode's game effect with the first valid technique, plus the
 engine's fixed-function inputs and render states from prims.py.
 """
@@ -25,9 +26,11 @@ from .water import MODE_NONE, water_mode
 # technique's Lighting = false for UNLIT_DECAL_MODES (pass41 D5).
 PRESET_TRIANGLES, PRESET_TRIANGLES_AFTER, PRESET_LINES, PRESET_LINES_AFTER = 1, 2, 3, 4
 PRESET_UNLIT_AFTER = 5
+# Water tracks' lines: the plain projection (pass49).
+PRESET_LINES_WATER = 19
 # Water uses 6, 8 and 9 (water_scene), objects 7, 14 and 18, sky 10..13 and
-# 16, the shadow darken 15, the post heat 17, the overlays 24..30; tracks
-# follow from 32.
+# 16, the shadow darken 15, the post heat 17, the water tracks' lines 19,
+# the overlays 24..30; tracks follow from 32.
 PRESET_FIRST_TRACK = 32
 RIBBON_DEPTH_WRITES = (STATE_RENDER, 0, RS["ZWRITEENABLE"], 0)
 # The stored-matrix id of the depth-biased prim projection (track texture
@@ -128,6 +131,7 @@ class PrimScene:
         self._missing = set()
         self._meshes, self._textures = [], []
         self._specs = []          # draws with the effect by name
+        self._water_specs = []    # water tracks, drawn after the water (pass49)
         self._tracks_built = []
         # Mode 10's frame copy: a full-size target and the effect it is bound to.
         self._heat_target = self._heat_size = self._heat_bound = self._heat_failure = None
@@ -215,6 +219,16 @@ class PrimScene:
             if effect is not None:
                 out.append((effect, *fields))
         return out
+
+    @property
+    def water_track_draws(self):
+        """Tracks of track_type 0, which the editor draws in the water phase
+        right after the water, with the plain projection (DECOMPILED
+        FUN_1400fcc60: task type 5 in phase 7, FUN_140102c50 case 5; OBSERVED
+        trace_water). They exist only while the map has water (mode not
+        None); the caller adds them only while View Water is on."""
+        return [(effect, *fields) for name, *fields in self._water_specs
+                if (effect := self._effects.get(name)) is not None]
 
     # --- effects and globals ------------------------------------------------
 
@@ -310,17 +324,21 @@ class PrimScene:
         if self._lighting_source is not _EXTERNAL and self._lighting_source is not self._document:
             self.lighting, self._lighting_source = terrain_lighting(self._document), self._document
         sampler = self._sampler_for(model)
-        meshes, textures, specs, failures, tracks_built = [], [], [], [], []
+        meshes, textures, specs, water_specs, failures, tracks_built = [], [], [], [], [], []
         decals = self._decals if self._decal_state[0] and self._decal_state[1] > 0 else ()
         tracks = self._tracks if self._track_state[0] and self._track_state[1] > 0 else ()
         before, after = prim_render_states(self.lighting)
         line_before, line_after = prim_render_states(self.lighting, lines=True)
-        # Every prim draws with the engine's depth-biased projection (pass48).
+        # Every prim draws with the engine's depth-biased projection (pass48),
+        # except the water tracks, which also write RGBA (pass49).
+        water_before = prim_render_states(self.lighting, water=True)[0]
+        water_line_before = prim_render_states(self.lighting, lines=True, water=True)[0]
         before, line_before = before + [PRIM_PROJECTION_STATE], line_before + [PRIM_PROJECTION_STATE]
         filters = _stage0_filters()
         self.renderer.set_state_preset(PRESET_TRIANGLES, before + sampler_states() + filters)
         self.renderer.set_state_preset(PRESET_TRIANGLES_AFTER, after)
         self.renderer.set_state_preset(PRESET_LINES, line_before + sampler_states() + filters)
+        self.renderer.set_state_preset(PRESET_LINES_WATER, water_line_before + sampler_states() + filters)
         self.renderer.set_state_preset(PRESET_LINES_AFTER, line_after)
         self.renderer.set_state_preset(PRESET_UNLIT_AFTER, prim_render_states(self.lighting, unlit=True)[1])
         track_textures, skipped, atlas = {}, {}, None
@@ -352,6 +370,11 @@ class PrimScene:
                 tracks = tracks[:PRIM_PROJECTION]
             for number, track in reversed(list(enumerate(tracks))):
                 item_meshes, item_specs = [], []
+                # DECOMPILED FUN_1400fcc60 (pass49): track_type 0 (track +0x1a8)
+                # draws in the water phase, and only while the map has water.
+                on_water = int(dict(track.properties).get("track_type", 2)) == 0
+                if on_water and self._water is None:
+                    continue
                 try:
                     point = -1
                     if self._track_tool is not None:
@@ -372,7 +395,8 @@ class PrimScene:
 
                     def line_draw(start, count):
                         return (MODE_EFFECTS[MARKER_MODE], line_mesh, start, count, -1,
-                                PRESET_LINES, PRESET_LINES_AFTER, -1, TOPOLOGY_LINES, -1)
+                                PRESET_LINES_WATER if on_water else PRESET_LINES, PRESET_LINES_AFTER, -1,
+                                TOPOLOGY_LINES, -1)
                     if len(built.markers):
                         item_specs.append(line_draw(0, len(built.markers) // 2))
                     ribbon = len(built.ribbon_indices) > 0
@@ -385,7 +409,8 @@ class PrimScene:
                         # PrimDiffuseAlpha sets no depth writes; the editor draws ribbons
                         # without them (OBSERVED pass48 section 6), which matters once
                         # the biased depth would hide objects behind a ribbon.
-                        self.renderer.set_state_preset(preset, before + sampler_states(address_u, address_v)
+                        self.renderer.set_state_preset(preset, (water_before if on_water else before)
+                                                       + sampler_states(address_u, address_v)
                                                        + filters + track_stage_states() + [RIBBON_DEPTH_WRITES])
                         item_specs.append((MODE_EFFECTS[TRACK_MODE], mesh, 0, len(built.ribbon_indices) // 3, -1,
                                            preset, PRESET_TRIANGLES_AFTER, track_textures[key],
@@ -399,7 +424,7 @@ class PrimScene:
                     failures.append(f"Track {number} skipped: {exc}")
                     continue
                 meshes.extend(item_meshes)
-                specs.extend(item_specs)
+                (water_specs if on_water else specs).extend(item_specs)
                 if ribbon:
                     tracks_built.append((number, track))
 
@@ -427,11 +452,11 @@ class PrimScene:
             self._release(meshes, textures)
             raise
         self._release(self._meshes, self._textures)
-        self._meshes, self._textures, self._specs = meshes, textures, specs
+        self._meshes, self._textures, self._specs, self._water_specs = meshes, textures, specs, water_specs
         self._tracks_built, self.skipped = tracks_built, skipped
-        self._ensure_effects(sorted({spec[0] for spec in specs} - {HEAT_COPY}))
+        self._ensure_effects(sorted({spec[0] for spec in specs + water_specs} - {HEAT_COPY}))
         for name, error in sorted(self._failed_effects.items()):
-            if any(spec[0] == name for spec in specs):
+            if any(spec[0] == name for spec in specs + water_specs):
                 failures.append(f"Prim effect {name} unavailable: {error}")
         for mode, count in sorted(skipped.items()):
             failures.append(f"Decal render mode {mode} not drawn ({count} decals): {SKIPPED_MODES[mode]}")
@@ -476,6 +501,7 @@ class PrimScene:
     def clear(self):
         self._release(self._meshes, self._textures)
         self._meshes, self._textures, self._specs, self._tracks_built = [], [], [], []
+        self._water_specs = []
         self._drop_heat_target()
         for effect in self._effects.values():
             self.renderer.release_effect(effect)
@@ -484,15 +510,16 @@ class PrimScene:
     def sync(self, camera, width, height, seconds=0.):
         model = self._model
         if model is None or model.heights is None or min(model.heights.shape) < 2:
-            if self._specs or self._meshes:
+            if self._specs or self._water_specs or self._meshes:
                 self._release(self._meshes, self._textures)
                 self._meshes, self._textures, self._specs, self._tracks_built = [], [], [], []
+                self._water_specs = []
             self._dirty = True
             return
         if self._dirty:
             self._rebuild()
         self._sync_heat_target(width, height)
-        if not self._specs:
+        if not self._specs and not self._water_specs:
             return
         world, view, projection = camera.matrices(width, height)
         self.renderer.set_texture_transform(PRIM_PROJECTION, prim_projection(camera, width, height))

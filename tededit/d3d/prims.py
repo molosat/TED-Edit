@@ -792,19 +792,21 @@ def _float_state(value):
     return _bits(F(value))
 
 
-def prim_render_states(lighting, lines=False, unlit=False):
+def prim_render_states(lighting, lines=False, unlit=False, water=False):
     """Engine states around every prim draw: (before Begin, after BeginPass).
 
     Before: the frame defaults and FUN_1400ef050's cull/zfunc. After:
     FUN_1400ecfd0 turns fog off and lighting on (triangles), FUN_1400ecb40
     lighting off (lines). unlit keeps lighting off for UNLIT_DECAL_MODES, the
-    technique's own state (a deliberate deviation, pass41 D5).
+    technique's own state (a deliberate deviation, pass41 D5). water: the
+    water phase's tracks write RGBA (COLORWRITEENABLE 15, OBSERVED
+    trace_water, pass49) where the terrain phase writes RGB.
     """
     r, g, b = (int(np.clip(c, 0, 1) * 255) for c in lighting.fog_colour)
     before = [(STATE_RENDER, 0, RS[name], value) for name, value in (
         ("CULLMODE", 1), ("ZFUNC", 4), ("ALPHAREF", 8), ("ALPHAFUNC", 5),
         ("COLORVERTEX", 0), ("LOCALVIEWER", 0), ("NORMALIZENORMALS", 1),
-        ("DIFFUSEMATERIALSOURCE", 0), ("SPECULARMATERIALSOURCE", 0), ("COLORWRITEENABLE", 7),
+        ("DIFFUSEMATERIALSOURCE", 0), ("SPECULARMATERIALSOURCE", 0), ("COLORWRITEENABLE", 15 if water else 7),
         ("FOGVERTEXMODE", 3), ("RANGEFOGENABLE", 1), ("FOGCOLOR", 0xFF000000 | r << 16 | g << 8 | b),
         ("FOGSTART", _float_state(lighting.fog_start)), ("FOGEND", _float_state(lighting.fog_end)))]
     after = [(STATE_RENDER, 0, RS["FOGENABLE"], 0), (STATE_RENDER, 0, RS["LIGHTING"], 0 if lines or unlit else 1)]

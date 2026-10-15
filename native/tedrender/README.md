@@ -352,6 +352,7 @@ and a context manager. The Qt widget cleans up on close and application exit.
 | `tr_load_effect(bytes, size, err, errlen)` | D3DXCreateEffect with a shared effect pool; returns effect ID |
 | `tr_effect_technique(effect, name, len)` | Copies the selected technique name |
 | `tr_effect_string(effect, key, out, len)` | Copies a string parameter such as `_ALAMO_RENDER_PHASE`; -2 when the effect lacks it |
+| `tr_effect_fixed_function(effect)` | 1 when pass 0 of the selected technique binds no vertex shader (a fixed-function technique such as `MeshAlpha`'s), else 0 |
 | `tr_select_engine_technique(effect, max_lod)` | The engine's choice: skips `max_viewport` techniques, LOD annotations above max_lod (FIXEDFUNCTION 0, DX8 1, DX8ATI 2, other 3) and techniques whose `VENDOR_FILTER_0..9` equals the adapter's vendor id, and selects the first that validates |
 | `tr_adapter_vendor()` | The device adapter's PCI vendor id (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel) |
 | `tr_set_effect_pass(effect, pass)` | Restricts the effect's draws to one pass of its technique; -1 restores every pass but a trailing `AlamoCleanup` pass. Selecting a technique clears the restriction |

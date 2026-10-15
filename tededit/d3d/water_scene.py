@@ -16,7 +16,7 @@ from .terrain_lighting import terrain_lighting
 from . import water as water_module
 from .water import (BAKE_CLEAR, BAKE_SIZE, BAKED_EFFECT, BAKED_TECHNIQUE, CUBE_SIZE, FVF_WATER,
                     MODE_WATER, REFLECTION_SIZE, WATER_TECHNIQUE, bake_camera, bake_lighting, baked_texgen,
-                    d3dcolor, reflection_camera, refraction_camera, water_chunks, water_constants,
+                    d3dcolor, hole_vertices, reflection_camera, refraction_camera, water_chunks, water_constants,
                     water_settings, water_texture_parameters)
 
 # Render state presets beside the prims' 1..5 (tracks start at 32): env fog
@@ -46,6 +46,10 @@ def water_texture_names(document):
     if document is None:
         return {}
     return {water_texture_key(role): name for role, name in water_module.water_texture_names(document).items()}
+
+
+def _holes(lighting):
+    return frozenset(slot for slot, layer in lighting.layers.items() if layer.hidden)
 
 
 class WaterScene:
@@ -79,9 +83,17 @@ class WaterScene:
         self._dirty = True
         self._suspended = False
 
-    def set_model(self, model):
+    def _model_key(self, model):
         heights = None if model is None else model.heights
         key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
+        layers = None if model is None else model.layers
+        # Hole layers cut the terrain and show the water (pass49). Only the hole
+        # mask matters, so painting other layers does not rebuild the water.
+        holes = hole_vertices(layers, self.lighting)
+        return key, None if holes is None else hash(np.packbits(holes).tobytes())
+
+    def set_model(self, model):
+        key = self._model_key(model)
         if key != self._heights_key:
             self._heights_key = key
             self._mark_dirty()
@@ -95,6 +107,10 @@ class WaterScene:
     def set_lighting(self, lighting):
         """The terrain's lighting: env constants, fog and the current environment."""
         if lighting is not self.lighting:
+            if _holes(lighting) != _holes(self.lighting):
+                self._mark_dirty()
+                self.lighting = lighting
+                self._heights_key = self._model_key(self._model)
             self.lighting = lighting
             self._settings_stale = True
 
@@ -263,7 +279,8 @@ class WaterScene:
                         raise
                     failures.append(f"Water texture {texture_name} failed to load ({exc}); using white")
                     roles[role] = white
-            for cx, cy, vertices, indices in water_chunks(model.heights, settings):
+            holes = hole_vertices(model.layers, self.lighting)
+            for cx, cy, vertices, indices in water_chunks(model.heights, settings, holes):
                 try:
                     mesh = self.renderer.set_prim_mesh(vertices, FVF_WATER, indices)
                 except Exception as exc:
@@ -327,7 +344,7 @@ class WaterScene:
             for entry, draw in zip(inputs, bake_draws):
                 by_chunk.setdefault((entry[2].cx, entry[2].cy), []).append(draw)
             clear = d3dcolor(BAKE_CLEAR)
-            for (cx, cy), (mesh, start) in sorted(terrain.chunk_meshes.items(), key=lambda item: item[0][::-1]):
+            for (cx, cy), (mesh, start, count) in sorted(terrain.chunk_meshes.items(), key=lambda item: item[0][::-1]):
                 self._bind_camera(effect, bake_camera(self._model.heights, cx, cy), BAKE_SIZE, BAKE_SIZE)
                 self.renderer.render_target(self._bake_target, by_chunk.get((cx, cy), []), clear)
                 texture = self.renderer.bake_texture(self._bake_target)
@@ -341,7 +358,7 @@ class WaterScene:
                 finally:
                     block = self.renderer.end_param_block(self._baked)
                 blocks.append(block)
-                draws.append((self._baked, mesh, start, 31 * 31 * 2, block, WATER_PRESET, -1, -1, 0, -1))
+                draws.append((self._baked, mesh, start, count, block, WATER_PRESET, -1, -1, 0, -1))
         except Exception:
             self._release(blocks=blocks)
             self._release(textures=baked)

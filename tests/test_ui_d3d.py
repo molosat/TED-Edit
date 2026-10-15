@@ -151,6 +151,7 @@ def test_native_view_feeds_decals_tracks_and_prim_textures(app):
     view.set_tracks((), {}, False, 1.0)
     prims = []
     class Prims:
+        water_track_draws = []
         effect_names = ()
         failures = []
         draws = [("prim",)]
@@ -172,6 +173,7 @@ def test_prim_failure_keeps_terrain_drawing(app):
     scene, camera = prepared_scene()
     view = D3DTerrainView()
     class Prims:
+        water_track_draws = []
         effect_names = ()
         failures = []
         draws = []
@@ -388,6 +390,7 @@ def test_native_view_places_the_overlays_and_follows_the_tool(app):
         def __getattr__(self, name):
             return lambda *args: None
     class Prims:
+        water_track_draws = []
         effect_names = ()
         failures = []
         draws = [("ribbon",)]
@@ -457,4 +460,50 @@ def test_native_view_looks_through_the_cinematic_camera(app):
     view.set_cinematic_camera(sample)
     view.set_cinematic_camera(None)
     assert view.view_camera is orbit
+    view.close()
+
+
+def test_native_view_view_fog_water_tracks_and_the_scene_clock(app, monkeypatch):
+    from tededit.ui import d3d_view
+    """pass49: View Fog (on) and Wireframe both turn fog off; water tracks
+    follow the water and hide with it; a new map restarts the scene clock."""
+    from test_d3d_scene import prepared_scene
+    scene, _ = prepared_scene()
+    view = D3DTerrainView()
+    fog = []
+    scene.set_fog_off = fog.append
+    class Prims:
+        effect_names = ()
+        failures = []
+        draws = [("ribbon",)]
+        water_track_draws = [("water ribbon",)]
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+    class Water:
+        effect_names = ()
+        failures = []
+        draws = [("water",)]
+        suspended = False
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+    view._scene, view._prims, view._water = scene, Prims(), Water()
+    view.set_show_fog(False)
+    view.set_show_fog(True)
+    view.set_wireframe(True)
+    assert fog == [True, False, True]
+    draws = view._scene_draws()
+    assert draws.index(("water ribbon",)) == draws.index(("water",)) + 1
+    assert draws.index(("ribbon",)) < draws.index(("water",))
+    view.set_show_water(False)
+    assert ("water ribbon",) not in view._scene_draws()
+    view._scene = view._prims = view._water = None
+    monkeypatch.setattr(d3d_view, "map_camera", lambda document: None)
+    times = iter((100., 250.))
+    monkeypatch.setattr(d3d_view, "monotonic", lambda: next(times))
+    view.set_document(object())
+    assert view._clock == 100.
+    clock = view._clock
+    document = view._document
+    view.set_document(document)  # the same document keeps the clock
+    assert view._clock == clock
     view.close()

@@ -29,16 +29,19 @@ LAYER_LABELS = {
     # The editor's View Wireframe (off): the D3D view's terrain wireframe
     # overlay (pass48).
     "wireframe": "Wireframe",
+    # The editor's View Fog (on): the environment's distance fog (pass49).
+    "fog": "Fog",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
-TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "wireframe")
+TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "wireframe", "fog")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
                    "soft_shadows": "Blurred shadow edges in the Direct3D 9 view (the editor's Soft Shadows)",
                    "heat": "Heat distortion in the Direct3D 9 view (the editor's Heat)",
                    "bloom": "Bloom glow in the Direct3D 9 view, from the map's environment (the editor's Bloom)",
-                   "wireframe": "Terrain wireframe overlay in the Direct3D 9 view (the editor's Wireframe)"}
+                   "wireframe": "Terrain wireframe overlay in the Direct3D 9 view (the editor's Wireframe)",
+                   "fog": "The environment's distance fog in the Direct3D 9 view (the editor's View Fog)"}
 
 
 class LayersDock(QDockWidget):
@@ -55,7 +58,7 @@ class LayersDock(QDockWidget):
         for key, label in LAYER_LABELS.items():
             row = QHBoxLayout()
             check = QCheckBox(label)
-            check.setChecked(key in ("height", "texture", "objects", "water", "shadows", "heat"))
+            check.setChecked(key in ("height", "texture", "objects", "water", "shadows", "heat", "fog"))
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(0, 100)
             slider.setValue(defaults.get(key, 100))
@@ -95,7 +98,8 @@ class LayersDock(QDockWidget):
                   "shadows": model.objects if model.kind != "space" else None,
                   "soft_shadows": model.objects if model.kind != "space" else None,
                   "heat": model.kind, "bloom": model.kind,
-                  "wireframe": model.heights if model.kind != "space" else None}
+                  "wireframe": model.heights if model.kind != "space" else None,
+                  "fog": model.heights if model.kind != "space" else None}
         for key in LAYER_LABELS:
             error = model.errors.get(key, "")
             enabled = values[key] is not None and not error

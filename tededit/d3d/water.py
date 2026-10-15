@@ -259,10 +259,24 @@ def edge_alpha(depth, fade_depth, fade_opacity):
     return (np.clip(value, 0, 1) * _F(255)).astype(np.float32).astype(np.uint32)
 
 
-def water_chunk(heights, level, cx, cy, fade_depth=10., fade_opacity=0.):
+def hole_vertices(layers, lighting):
+    """Vertices whose layer slot is a hole layer (layer_hole, record +0x82),
+    as a boolean grid, or None when the map has none."""
+    hidden = [slot for slot, layer in lighting.layers.items() if layer.hidden]
+    if layers is None or not hidden:
+        return None
+    return np.isin(np.asarray(layers), hidden)
+
+
+def water_chunk(heights, level, cx, cy, fade_depth=10., fade_opacity=0., holes=None):
     """One chunk's water mesh: (vertices, uint16 indices), or None when no cell
-    has a corner below the level. Cells and used vertices are row-major; each
-    cell is (a, a+1, b+1), (a, b+1, b) with b the next row."""
+    has a corner below the level or on a hole layer. Cells and used vertices
+    are row-major; each cell is (a, a+1, b+1), (a, b+1, b) with b the next row.
+
+    DECOMPILED FUN_14014d1c0 (pass49): a cell is water when any corner's
+    height is below the level or that corner's layer slot (the vertex
+    record's byte 2) has the hole flag (+0x82), so holes show the water
+    plane wherever the terrain is cut away. ``holes`` is hole_vertices'."""
     z = np.asarray(heights, dtype=np.float32)
     rows, cols = z.shape
     level = _F(level)
@@ -273,6 +287,9 @@ def water_chunk(heights, level, cx, cy, fade_depth=10., fade_opacity=0.):
     block = z[r0:r1 + 1, c0:c1 + 1]
     corners = np.minimum(np.minimum(block[:-1, :-1], block[:-1, 1:]), np.minimum(block[1:, :-1], block[1:, 1:]))
     cells = corners < level
+    if holes is not None:
+        hole = np.asarray(holes, dtype=bool)[r0:r1 + 1, c0:c1 + 1]
+        cells |= hole[:-1, :-1] | hole[:-1, 1:] | hole[1:, :-1] | hole[1:, 1:]
     if not cells.any():
         return None
     used = np.zeros(block.shape, dtype=bool)
@@ -300,7 +317,7 @@ def water_chunk(heights, level, cx, cy, fade_depth=10., fade_opacity=0.):
     return vertices, indices.astype(np.uint16)
 
 
-def water_chunks(heights, settings):
+def water_chunks(heights, settings, holes=None):
     """Row-major (cx, cy, vertices, indices) for every chunk with water."""
     if heights is None or min(np.shape(heights)) < 2:
         return []
@@ -309,7 +326,7 @@ def water_chunks(heights, settings):
     for cy in range(ny):
         for cx in range(nx):
             mesh = water_chunk(heights, settings.level, cx, cy, settings.edge_fade_depth,
-                               settings.edge_fade_opacity)
+                               settings.edge_fade_opacity, holes)
             if mesh is not None:
                 out.append((cx, cy, *mesh))
     return out

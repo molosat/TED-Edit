@@ -5,9 +5,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tededit.d3d.terrain_passes import (chunk_geometry, editor_normal_table,
+from tededit.d3d.terrain_passes import (baked_chunk_indices, chunk_geometry, editor_normal_table,
     editor_normals, quantize_normals, stencil_normals, terrain_passes)
-from tededit.d3d.terrain_lighting import (current_environment, fog_values,
+from tededit.d3d.terrain_lighting import (cloud_planes, current_environment, fog_values,
     light_direction, sph_matrices, terrain_lighting, texgen)
 
 
@@ -129,9 +129,46 @@ def test_current_environment_slot_fields_and_defaults(monkeypatch):
         sph_matrices([(np.full(3, .75), light_direction(0, 45))]), atol=5e-8)
 
 
-def test_missing_current_marker_uses_theory_fallback(monkeypatch):
+def test_missing_current_marker_uses_env_zero(monkeypatch):
     from tededit.d3d import terrain_lighting as module
     def absent(raw):
         raise module.kernel.WriteRefusal("missing", "no current marker")
     monkeypatch.setattr(module.kernel, "current_env", absent)
     assert current_environment(SimpleNamespace(preview_bytes=b"fixture")) == 0
+
+
+def test_cloud_planes_scroll_with_the_scene_clock(monkeypatch):
+    """OBSERVED trace_cloud (pass49): wind_size 1000, wind_speed2 40 and
+    wind_heading 30 degrees give U.w -0.431054562 and V.w -0.248869479 at
+    m_time 12.443471; the planes never rotate."""
+    from tededit.d3d import terrain_lighting as module
+    values = {"env.wind_size": 1000., "env.wind_speed2": 40., "env.wind_heading": 30.}
+    monkeypatch.setattr(module.kernel, "current_env", lambda raw: 0)
+    monkeypatch.setattr(module.fields, "read_value", lambda doc, name, target: values.get(name))
+    lighting = terrain_lighting(SimpleNamespace(preview_bytes=b"fixture"))
+    assert lighting.cloud[0] == 1000.
+    np.testing.assert_allclose(lighting.cloud[1], (40 * np.cos(np.pi / 6), 20.), rtol=1e-6)
+    u, v = cloud_planes(lighting, 12.443471)
+    assert u.dtype == v.dtype == np.float32
+    np.testing.assert_allclose(u, (.001, 0, 0, -.431054562), rtol=1e-6)
+    np.testing.assert_allclose(v, (0, .001, 0, -.248869479), rtol=1e-6)
+    # Time 0 (and the default environment) is the static plane.
+    np.testing.assert_array_equal(cloud_planes(lighting, 0.)[0], lighting.constants["m_cloudTexU"])
+    still = terrain_lighting(None)
+    assert still.cloud == (500., (0., 0.))
+    np.testing.assert_allclose(cloud_planes(still, 99.)[1], (0, .002, 0, 0))
+
+
+def test_baked_chunks_leave_out_cells_whose_corners_are_all_holes():
+    """OBSERVED trace_hole (pass49): the reflection's TerrainRenderBaked list
+    keeps a cell unless all four corners are on hole layers."""
+    slots = np.zeros((32, 32), dtype=np.uint8)
+    slots[0:2, 0:2] = 1     # cell (0, 0) all hole
+    slots[5, 5] = 1         # one corner: cells around it stay
+    whole = baked_chunk_indices(slots, 0, 0)
+    assert whole.size == 31 * 31 * 6
+    np.testing.assert_array_equal(whole[:6], (0, 1, 33, 0, 33, 32))
+    cut = baked_chunk_indices(slots, 0, 0, {1})
+    assert cut.size == (31 * 31 - 1) * 6
+    np.testing.assert_array_equal(cut[:6], (1, 2, 34, 1, 34, 33))
+    assert baked_chunk_indices(slots, 0, 0, {7}).size == whole.size

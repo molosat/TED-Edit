@@ -51,7 +51,8 @@ def current_environment(document):
             return kernel.current_env(document.preview_bytes)
         except (kernel.KernelNotFound, kernel.WriteRefusal, ImportError, ValueError):
             pass
-    # THEORY: env 0 when the kernel cannot expose a usable current marker.
+    # DECOMPILED (pass49): the environment manager's constructor
+    # FUN_1401bf020 sets the current index (+0xa0) to 0.
     return 0
 
 
@@ -100,6 +101,25 @@ class TerrainLighting:
     # fields 0x24 weather_cutoff, 0x23 bloom_strength and 0x28 bloom_size.
     # The defaults are SceneBloom.fx's own.
     bloom: tuple = (1., .1, .25)
+    # The cloud layer's size and velocity (world units per second), pass49.
+    cloud: tuple = (500., (0., 0.))
+
+
+def cloud_planes(lighting, seconds):
+    """m_cloudTexU and m_cloudTexV at scene time ``seconds``.
+
+    DECOMPILED (pass49): FUN_1400fca20 inverts diag(size) with translation
+    offset (FUN_140160a60); FUN_1400b33a0 adds velocity * dt to the offset
+    every scene tick (dt clamped to 1 s, FUN_140122e20) from the map's open;
+    FUN_1401e94f0 sets size = wind_size and velocity = wind_speed2 *
+    (cos, sin)(wind_heading degrees). OBSERVED trace_cloud: U.w and V.w equal
+    -velocity * m_time / size; the planes never rotate with the heading.
+    """
+    size, (vx, vy) = lighting.cloud
+    size, t = np.float32(size), np.float32(seconds)
+    inverse = np.float32(1) / size
+    return (np.array((inverse, 0, 0, -(np.float32(vx) * t) / size), dtype=np.float32),
+            np.array((0, inverse, 0, -(np.float32(vy) * t) / size), dtype=np.float32))
 
 
 def terrain_lighting(document, slots=(), layer_names=()):
@@ -129,7 +149,7 @@ def terrain_lighting(document, slots=(), layer_names=()):
                  "m_sphFill": sph_matrices(fills, ambient),
                  "m_sphAll": sph_matrices(fills + [(sun, direction)], ambient),
                  "m_fogVals": fog_values(e("fog_start", 1000), e("fog_end", 10000)),
-                 # THEORY: inverse wind_size; no heading or animated scroll.
+                 # The planes at time 0; TerrainScene binds cloud_planes per frame.
                  "m_cloudTexU": np.array((1/size, 0, 0, 0), dtype=np.float32),
                  "m_cloudTexV": np.array((0, 1/size, 0, 0), dtype=np.float32)}
     layers = {}
@@ -140,7 +160,8 @@ def terrain_lighting(document, slots=(), layer_names=()):
         colour = layer_names[slot] if slot < len(layer_names) else ""
         layers[int(slot)] = LayerLighting(u, v, np.array((*l("diffuse", (1, 1, 1)), 1), dtype=np.float32),
             np.array((*l("specular", (.7, .7, .7)), 1), dtype=np.float32), l("color", colour), l("normal", ""),
-            # THEORY: serialized hole/hard_edge correspond to +0x82/+0x81.
+            # DECOMPILED FUN_1400b5c00 (pass49): mini 0x23 layer_hole loads to
+            # record +0x82 and mini 0x12 layer_hard_edge to +0x81.
             bool(l("hole", False)), bool(l("hard_edge", False)))
     cloud = _read(document, "terrain.cloud_texture", None, e("cloud_texture", "W_Clouds00"))
     return TerrainLighting(env, constants, tuple(e("fog_color", (.5, .5, .5))),
@@ -151,4 +172,12 @@ def terrain_lighting(document, slots=(), layer_names=()):
                            tuple(map(float, ambient)),
                            tuple(map(float, e("shadow_color", (.5, .5, .5)))),
                            (float(e("weather_cutoff", 1.)), float(e("bloom_strength", .1)),
-                            float(e("bloom_size", .25))))
+                            float(e("bloom_size", .25))),
+                           (float(size), _cloud_velocity(e("wind_speed2", 0.), e("wind_heading", 0.))))
+
+
+def _cloud_velocity(speed, heading):
+    """wind_speed2 * (cos h, sin h), h = wind_heading in degrees (FUN_1401e94f0)."""
+    h = np.float32(heading) * np.float32(2 * np.pi) / np.float32(360)
+    speed = np.float32(speed)
+    return float(speed * np.float32(np.cos(h))), float(speed * np.float32(np.sin(h)))
