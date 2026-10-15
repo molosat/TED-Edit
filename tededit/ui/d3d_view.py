@@ -394,6 +394,9 @@ class D3DTerrainView(D3DView):
             self._water.set_texture_bytes(self._raw_textures)
         if self._overlays is not None:
             self._overlays.set_texture_bytes(self._raw_textures)
+        if self._objects is not None:
+            # TerrainMesh-phase objects sample the terrain's cloud texture (pass50).
+            self._objects.set_cloud_texture(self._raw_textures.get("cloud"))
 
     def set_textures(self, slot_images):
         # The native path consumes original DDS/TGA bytes.

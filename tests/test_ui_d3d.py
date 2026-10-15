@@ -507,3 +507,21 @@ def test_native_view_view_fog_water_tracks_and_the_scene_clock(app, monkeypatch)
     view.set_document(document)  # the same document keeps the clock
     assert view._clock == clock
     view.close()
+
+
+def test_native_view_hands_the_terrain_cloud_texture_to_the_objects(app):
+    from test_d3d_scene import prepared_scene
+    scene, _ = prepared_scene()
+    view = D3DTerrainView()
+    calls = []
+
+    class Objects:
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, args))
+    view._scene, view._objects = scene, Objects()
+    view.set_texture_bytes({1: b"raw texture", "cloud": b"clouds"})
+    assert ("set_cloud_texture", (b"clouds",)) in calls
+    view.set_texture_bytes({1: b"raw texture"})
+    assert calls[-1] == ("set_cloud_texture", (None,))
+    view._scene = view._objects = None
+    view.close()

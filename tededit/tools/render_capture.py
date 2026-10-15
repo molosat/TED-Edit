@@ -132,6 +132,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         if _has_terrain(model):
             object_scene.set_lighting(scene.lighting)
         object_scene.set_sky(sky_scene)
+        object_scene.set_cloud_texture(textures.get("cloud"))
         object_scene.set_assets(objects)
         # OBSERVED (trace_space): no shadow volumes on space maps.
         object_scene.set_shadows(shadows and _has_terrain(model))

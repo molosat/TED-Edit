@@ -37,12 +37,14 @@ import numpy as np
 
 from ..alo import AloError, declaration_vertices
 from .objects import (DRAW_KEYS, HEAT_PHASE, OPAQUE_PHASES, SHADOW_STEMS, SKIPPED_PHASES, TRANSPARENT_PHASE, TREE,
-                      chosen_lods, draw_constant_rows, frame_constants, lod_factors, object_draws, scene_time,
+                      draw_constant_rows, frame_constants, hysteresis_lods, lod_factors, object_draws, scene_time,
                       shadow_bounds, shadow_extrusions, shadow_projection, skipped_summary, visible, wind_bend,
                       wind_vector)
-from .renderer import STATE_RENDER, STATE_SAMPLER, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
+from .prims import RS, d3d_material, prim_lights
+from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_RENDER, STATE_SAMPLER, STATE_TRANSFORM,
+                       TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError)
 from .scene import solid_texture
-from .terrain_lighting import _read, terrain_lighting
+from .terrain_lighting import _read, cloud_planes, terrain_lighting
 from .water import CUBE_SIZE, d3dcolor, fow_texgen
 
 # Render state presets (sky 10..13 and 16, water 6/8/9, shadow darken 15, tracks from 32). OBSERVED on
@@ -54,6 +56,18 @@ OBJECT_PRESET, OBJECT_TRANSPARENT_PRESET = 7, 14
 # sampler filters LINEAR as earlier draws left it; the effect sets none.
 OBJECT_HEAT_PRESET = 18
 _HEAT_SAMPLERS = tuple((STATE_SAMPLER, 0, state, 2) for state in (5, 6, 7))
+# Fixed-function objects (effects whose only valid technique has no vertex
+# shader: the shipped MeshAlpha and MeshAlphaScroll). OBSERVED (pass50
+# trace_objs, every MeshAlpha / MeshAlphaScroll object draw): the engine sets
+# WORLD to the draw's world matrix (bone . placement), VIEW and PROJECTION to
+# the frame's, lights 0..2 to the frame's lights, linear vertex range fog from
+# the environment and trilinear filtering on stage 0; the technique sets the
+# material, texture and blending. One preset and one stored world matrix per
+# draw from these ids (view and projection: the two ids below them).
+OBJECT_FF_PRESET, OBJECT_FF_MATRIX, OBJECT_FF_LIMIT = 16384, 16386, 16000
+_FF_STATES = (("COLORVERTEX", 0), ("LOCALVIEWER", 0), ("NORMALIZENORMALS", 1),
+              ("DIFFUSEMATERIALSOURCE", 0), ("SPECULARMATERIALSOURCE", 0),
+              ("FOGVERTEXMODE", 3), ("RANGEFOGENABLE", 1))
 _NOT_READY = -4
 # Effect-loading budget per frame (seconds).
 BUDGET = 0.025
@@ -68,6 +82,10 @@ SHADOW_PHASE = "SHADOW"
 _BACKGROUND, _OPAQUE, _TRANSPARENT, _SHADOW, _HEAT = 0, 1, 2, 3, 4
 
 
+def _float_bits(value):
+    return int(np.array(value, dtype=np.float32).view(np.uint32))
+
+
 def _recoverable(exc):
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
@@ -79,6 +97,7 @@ class Material:
     primitives: int
     phase: str
     shader: str
+    fixed: bool = False      # fixed-function technique: transforms, not constants
 
 
 class _Flat:
@@ -120,6 +139,10 @@ class _Flat:
         self.object_rows = np.array(rows, dtype=np.int64)
         self.boxes = np.array(boxes, dtype=np.float64).reshape(-1, 2, 3)
         self.max_lods = np.array(max_lods, dtype=np.int64)
+        self.object_ids = np.array(list(objects), dtype=np.int64)
+        # The LOD each object last chose and the factor it chose at (-1: none).
+        self.last_factors = np.full(len(boxes), -1.)
+        self.last_lods = np.zeros(len(boxes), dtype=np.int64)
         self.sites = np.array([d.bend if d.bend is not None else (0., 0., 0.) for d in draws],
                               dtype=np.float64).reshape(n, 3)
         # Block layouts: the override names and sizes, whether a bend follows,
@@ -140,6 +163,15 @@ class _Flat:
                               for _, _, m in entries], dtype=np.int64).reshape(n, 10)
         self.rows[:, 5] = presets
         self.effects = self.rows[:, 0].astype(np.int32)
+        # Fixed-function draws take no parameter block; each gets its own
+        # preset with its world matrix (ObjectScene._fixed_presets), up to
+        # OBJECT_FF_LIMIT of them.
+        self.fixed = np.array([m.fixed for _, _, m in entries], dtype=bool).reshape(n)
+        self.fixed_slots = np.full(n, -1, dtype=np.int64)
+        fixed = np.flatnonzero(self.fixed)
+        self.fixed_slots[fixed[:OBJECT_FF_LIMIT]] = np.arange(min(len(fixed), OBJECT_FF_LIMIT))
+        self.fixed_dropped = max(0, len(fixed) - OBJECT_FF_LIMIT)
+        self.fixed_key = None
         # The recorded state of each draw's block: id, frame serial and (trees)
         # clock, and the scene's record of it ([block, serial, material key, clock]).
         self.records = [None] * n
@@ -186,6 +218,10 @@ class ObjectScene:
         self._effect_bytes = {}
         self._failed_effects = {}
         self._time_missing = set()
+        self._cloud_users = {}       # effect -> the cloud planes last set (bytes) or None
+        self._cloud_data = self._cloud = None   # the terrain's cloud texture bytes, its resource
+        self._cloud_stale = self._failed_cloud = False
+        self._lod_state = {}         # objectid -> (factor, LOD) last chosen (hysteresis)
         self._dirty = True
         self._frame_key = None
         self._serial = 0
@@ -208,6 +244,10 @@ class ObjectScene:
         self._place()
 
     def set_document(self, document):
+        if document is not self._document:
+            # Another map: its objects start their LOD choice afresh, as the
+            # engine's new instances do (pass50 §3).
+            self._lod_state = {}
         self._document = document
         self._settings_stale = True
 
@@ -289,6 +329,8 @@ class ObjectScene:
         for oid in list(self._draws):
             if oid not in objects:
                 self._drop_object(oid)
+        for oid in [oid for oid in self._lod_state if oid not in objects]:
+            del self._lod_state[oid]
         for oid, obj in objects.items():
             forced = force is True or (bool(force) and oid in force)
             if not forced and self._objects.get(oid) == obj and oid in self._draws:
@@ -356,6 +398,40 @@ class ObjectScene:
         self._texture_sources[key] = data
         return resource
 
+    def set_cloud_texture(self, data):
+        """The terrain's cloud texture bytes (the terrain texture load's
+        "cloud" entry), which TerrainMesh-phase materials sample; None for
+        white. Bound materials take the new texture at once."""
+        if data is self._cloud_data:
+            return
+        self._cloud_data = data
+        if self._cloud is not None:
+            self.renderer.release_texture(self._cloud)
+            self._cloud = None
+        self._failed_cloud = False
+        self._material_failures.pop("texture cloud", None)
+        # Rebound in sync, where a pending device reset is handled; the flag
+        # clears only once every material has the new texture.
+        self._cloud_stale = bool(self._cloud_users)
+
+    def _rebind_clouds(self):
+        if self._cloud_stale:
+            texture = self._cloud_texture()
+            for effect in list(self._cloud_users):
+                self.renderer.set_texture(effect, "m_cloudTexture", texture)
+            self._cloud_stale = False
+
+    def _cloud_texture(self):
+        if self._cloud is None and self._cloud_data is not None and not self._failed_cloud:
+            try:
+                self._cloud = self.renderer.load_texture(self._cloud_data)
+            except Exception as exc:
+                if not _recoverable(exc):
+                    raise
+                self._failed_cloud = True
+                self._material_failures["texture cloud"] = f"Cloud texture failed to load ({exc}); using white"
+        return self._white_texture() if self._cloud is None else self._cloud
+
     def _white_texture(self):
         if self._white is None:
             self._white = self.renderer.load_texture(solid_texture(255, 255, 255))
@@ -376,6 +452,7 @@ class ObjectScene:
             return
         self._cube_users.discard(material.effect)
         self._time_missing.discard(material.effect)
+        self._cloud_users.pop(material.effect, None)
         self._effect_frames.pop(material.effect, None)
         self.renderer.release_effect(material.effect)
         self.renderer.release_mesh(material.mesh)
@@ -390,12 +467,14 @@ class ObjectScene:
             self._delete_block(key)
         for key in list(self._materials):
             self._release_material(key)
-        for texture in set(self._textures.values()) | {self._white, self._cube} - {None}:
+        for texture in set(self._textures.values()) | {self._white, self._cube, self._cloud} - {None}:
             self.renderer.release_texture(texture)
         self._textures, self._white, self._cube, self._texture_sources = {}, None, None, {}
+        self._cloud, self._failed_cloud = None, False
         self._cube_key = None
         self._materials, self._pending, self._material_failures = {}, [], {}
         self._cube_users, self._time_missing, self._failed_effects = set(), set(), {}
+        self._cloud_users = {}
         self._effect_frames = {}
         self._frame_key = None
         self._flat = None
@@ -478,11 +557,17 @@ class ObjectScene:
             vertex_type = self._string(effect, "_ALAMO_VERTEX_TYPE", sub.vertex_format)
             vertices, elements = declaration_vertices(sub, vertex_type)
             mesh = self.renderer.set_decl_mesh(vertices, elements, sub.indices)
-            self._bind_material(effect, sub)
+            self._bind_material(effect, sub, phase)
             self._material_models[key] = model
-            return Material(effect, mesh, len(sub.indices) // 3, phase, sub.shader)
+            probe = getattr(self.renderer, "effect_fixed_function", None)
+            fixed = bool(probe(effect)) if probe is not None else False
+            return Material(effect, mesh, len(sub.indices) // 3, phase, sub.shader, fixed)
         except (AloError, Exception) as exc:
             if effect is not None:
+                # A bind that failed part-way may have registered the effect.
+                self._cloud_users.pop(effect, None)
+                self._cube_users.discard(effect)
+                self._time_missing.discard(effect)
                 self.renderer.release_effect(effect)
             if mesh is not None:
                 self.renderer.release_mesh(mesh)
@@ -498,7 +583,7 @@ class ObjectScene:
         except UnknownParameterError:
             return default
 
-    def _bind_material(self, effect, sub):
+    def _bind_material(self, effect, sub, phase="OPAQUE"):
         from .sky import material_values
         for name, kind, value in material_values(sub.params):
             try:
@@ -518,6 +603,19 @@ class ObjectScene:
             self.renderer.set_texture(effect, "FOW_TEXTURE", self._white_texture())
         except UnknownParameterError:
             pass
+        # TerrainMesh-phase effects sample the terrain's cloud texture with the
+        # terrain's cloud planes (OBSERVED pass50 trace_objs draw 177:
+        # CloudSampler holds the terrain's texture, m_cloudTexU/V equal the
+        # terrain draws'). Every effect declares them (AlamoEngine.fxh); of
+        # the shipped ones only TerrainMeshBump and TerrainMeshGloss sample
+        # them, so only TerrainMesh-phase materials get them. The texture is
+        # the terrain's (set_cloud_texture); white until it arrives.
+        if phase == "TERRAINMESH":
+            try:
+                self.renderer.set_texture(effect, "m_cloudTexture", self._cloud_texture())
+                self._cloud_users[effect] = None
+            except UnknownParameterError:
+                pass
         try:
             self.renderer.set_texture(effect, "SKY_CUBE_TEXTURE", self._cube_texture())
             self._cube_users.add(effect)
@@ -534,6 +632,10 @@ class ObjectScene:
                 if material is not None:
                     entries.append(((oid, index), draw, material))
         flat = _Flat(entries)
+        for row, oid in enumerate(flat.object_ids.tolist()):
+            state = self._lod_state.get(oid)
+            if state is not None:
+                flat.last_factors[row], flat.last_lods[row] = state
         for i, key in enumerate(flat.keys):
             entry = self._blocks.get(key)
             if entry is not None:
@@ -549,6 +651,7 @@ class ObjectScene:
         if self._dirty:
             self._rebuild()
         self._upload(float("inf") if budget is None else budget)
+        self._rebind_clouds()
         self._lists = ([], [], [], [], [])
         if not self._visible or not self._draws:
             return
@@ -574,16 +677,20 @@ class ObjectScene:
                 self._select(flat, view, projection, eye)
             if not self._frame_values(flat, view, projection, eye) or self._flat is not flat:
                 continue
-            stale = flat.selected & ((flat.serials != self._serial) | (flat.tree & (flat.times != clock)))
+            stale = flat.selected & ~flat.fixed & ((flat.serials != self._serial)
+                                                   | (flat.tree & (flat.times != clock)))
             if self._record(flat, np.flatnonzero(stale), view, projection, eye, clock) and self._flat is flat:
                 break
         if self._flat is None:
             self._flat = self._flatten()
             self._select(self._flat, view, projection, eye)
         flat = self._flat
-        shown = np.flatnonzero(flat.selected & (flat.blocks >= 0))
+        self._fixed_presets(flat, view, projection)
+        shown = np.flatnonzero(flat.selected & ((flat.blocks >= 0) | (flat.fixed_slots >= 0)))
         rows = flat.rows[shown].copy()
-        rows[:, 4] = flat.blocks[shown]
+        rows[:, 4] = np.where(flat.fixed[shown], -1, flat.blocks[shown])
+        fixed_shown = flat.fixed[shown]
+        rows[fixed_shown, 5] = OBJECT_FF_PRESET + 2 * flat.fixed_slots[shown][fixed_shown] + 2
         group = flat.group[shown]
         background = shown[group == _BACKGROUND]
         # Background: opaque phases first (stable); opaque: TerrainMesh-phase
@@ -602,7 +709,7 @@ class ObjectScene:
                               (group == _TRANSPARENT, transparent_order),
                               (shadow, np.arange(int(shadow.sum()))), (group == _HEAT, heat_order)):
             lists.append([tuple(row) for row in rows[chosen][order].tolist()])
-        self._set_time(clock, np.unique(rows[:, 0]))
+        self._set_time(clock, np.unique(rows[:, 0]), seconds)
         self._lists = tuple(lists)
         self._render_cube()
 
@@ -618,7 +725,19 @@ class ObjectScene:
         mask = visible(None, view, projection, centres=centres, radii=radii)
         if not self._shadows:
             mask &= ~flat.shadow
-        lods = chosen_lods(lod_factors(flat.boxes, view, projection), flat.max_lods)
+        # The engine's hysteresis (DECOMPILED FUN_1400c3a80): an object keeps
+        # its LOD until its factor moves LOD_HYSTERESIS from the one it chose
+        # at. The choice runs for the objects in view, and persists across
+        # flat rebuilds by objectid.
+        lods, kept = hysteresis_lods(lod_factors(flat.boxes, view, projection), flat.max_lods,
+                                     flat.last_factors, flat.last_lods)
+        seen = np.zeros(len(flat.boxes), dtype=bool)
+        seen[flat.object_rows[mask & ~flat.shadow]] = True
+        changed = seen & ((kept != flat.last_factors) | (lods != flat.last_lods))
+        flat.last_factors[seen], flat.last_lods[seen] = kept[seen], lods[seen]
+        for oid, factor, lod in zip(flat.object_ids[changed].tolist(), kept[changed].tolist(),
+                                    lods[changed].tolist()):
+            self._lod_state[oid] = (factor, lod)
         mask &= (flat.lods == -1) | (flat.lods == lods[flat.object_rows])
         flat.selected = mask
         flat.distance = np.linalg.norm(flat.centres - eye, axis=1) if len(flat.centres) else np.zeros(0)
@@ -662,12 +781,27 @@ class ObjectScene:
         label = f"{material_key[0]}/{material_key[1]}.{material_key[2]}"
         self._material_failures[label] = f"Object {label} ({Path(material.shader).name}) not drawn: {error}"
 
-    def _set_time(self, clock, effects):
-        for effect in set(int(e) for e in effects) - self._time_missing:
+    def _set_time(self, clock, effects, seconds=0.):
+        effects = set(int(e) for e in effects)
+        for effect in effects - self._time_missing:
             try:
                 self.renderer.set_float_array(effect, "TIME", np.array((clock,), dtype=np.float32))
             except UnknownParameterError:
                 self._time_missing.add(effect)
+        # The cloud planes scroll with the unwrapped scene clock, as the
+        # terrain's do (TerrainScene._bind_globals). Every effect declares
+        # them (AlamoEngine.fxh); only those that bind the cloud texture read
+        # them, and they are set again only when they move.
+        users = [e for e in effects if e in self._cloud_users]
+        if users:
+            planes = cloud_planes(self.lighting, seconds)
+            key = planes[0].tobytes() + planes[1].tobytes()
+            for effect in users:
+                if self._cloud_users[effect] == key:
+                    continue
+                for name, value in zip(("m_cloudTexU", "m_cloudTexV"), planes):
+                    self.renderer.set_vector(effect, name, value)
+                self._cloud_users[effect] = key
 
     def _record(self, flat, indices, view, projection, eye, clock):
         """Record the blocks of the given flat draws: the per-object
@@ -734,6 +868,37 @@ class ObjectScene:
             table = np.concatenate((table[:start + done + 1], table[start + done + 1:][keep]))
             start += done + 1
         return intact
+
+    def _fixed_presets(self, flat, view, projection):
+        """Per frame: the frame's view, projection and lights for the
+        fixed-function draws; their presets (world matrix, frame states) are
+        rebuilt only with the flat arrays or the lighting."""
+        slots = np.flatnonzero(flat.fixed_slots >= 0)
+        if not len(slots):
+            return
+        self.renderer.set_texture_transform(OBJECT_FF_MATRIX - 2, np.asarray(view, dtype=np.float32))
+        self.renderer.set_texture_transform(OBJECT_FF_MATRIX - 1, np.asarray(projection, dtype=np.float32))
+        self.renderer.set_fixed_function(np.eye(4), view, projection, prim_lights(self.lighting), d3d_material())
+        key = (id(self.lighting), getattr(self.renderer, "reset_generation", None))
+        if flat.fixed_key == key:
+            return
+        lighting = self.lighting
+        common = [(STATE_RENDER, 0, RS["FOGSTART"], _float_bits(lighting.fog_start)),
+                  (STATE_RENDER, 0, RS["FOGEND"], _float_bits(lighting.fog_end))]
+        common += [(STATE_RENDER, 0, RS[name], value) for name, value in _FF_STATES]
+        common += [(STATE_SAMPLER, 0, state, 2) for state in (5, 6, 7)]
+        common += [(STATE_TRANSFORM, 0, D3DTS_VIEW, OBJECT_FF_MATRIX - 2),
+                   (STATE_TRANSFORM, 0, D3DTS_PROJECTION, OBJECT_FF_MATRIX - 1)]
+        for i in slots.tolist():
+            slot = int(flat.fixed_slots[i])
+            # RGBA for transparent and heat phases, background or not (as _Flat's presets).
+            writes = 15 if flat.transparent[i] or flat.group[i] == _HEAT else 7
+            states = [(STATE_RENDER, 0, state, value) for state, value in self._preset_states(writes)]
+            matrix = OBJECT_FF_MATRIX + 2 * slot
+            self.renderer.set_texture_transform(matrix, np.asarray(flat.worlds[i], dtype=np.float32))
+            self.renderer.set_state_preset(OBJECT_FF_PRESET + 2 * slot + 2, states + common
+                                           + [(STATE_TRANSFORM, 0, D3DTS_WORLD, matrix)])
+        flat.fixed_key = key
 
     def _render_cube(self):
         """THEORY: reflective effects sample the water's sky cube (cleared to
@@ -808,4 +973,6 @@ class ObjectScene:
             for key, value in reasons.items():
                 skipped[key] = skipped.get(key, 0) + value
         assets = list(self._assets.failures) if self._assets is not None else []
-        return assets + list(self._material_failures.values()) + skipped_summary(skipped)
+        dropped = self._flat.fixed_dropped if self._flat is not None else 0
+        extra = [f"{dropped} fixed-function object sub-meshes not drawn (over {OBJECT_FF_LIMIT})"] if dropped else []
+        return assets + list(self._material_failures.values()) + skipped_summary(skipped) + extra

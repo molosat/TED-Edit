@@ -513,19 +513,42 @@ DECLARATION_FORMATS = {
     "alD3dVertRSkinNU2U3U3": ("position", "normal_skin", "uv0", "tangent", "binormal"),
     "alD3dVertGrass": ("position", "uv0_short", "clump"),
 }
-# THEORY: values past the int16 range clamp (no shipped vertex reaches them).
-_SHORT_MIN, _SHORT_MAX = -32768, 32767
 
 
 def _short(values, scale):
-    scaled = np.trunc(np.asarray(values, dtype=np.float32) * np.float32(scale))
-    return np.clip(scaled, _SHORT_MIN, _SHORT_MAX).astype(np.int16)
+    """DECOMPILED (pass50, the vertex converters FUN_1400e9be0, FUN_1400e9c70,
+    FUN_1400e9d40 and FUN_1400e9840): (short)(int)(x * scale) in float32.
+    cvttss2si truncates toward zero (INT_MIN when out of the int32 range or
+    NaN) and the store keeps the low 16 bits, so values past the int16 range
+    wrap; they do not clamp."""
+    scaled = np.asarray(values, dtype=np.float32) * np.float32(scale)
+    with np.errstate(invalid="ignore"):
+        inside = np.isfinite(scaled) & (np.abs(scaled.astype(np.float64)) < 2. ** 31)
+        ints = np.where(inside, np.trunc(np.where(inside, scaled, 0)), -2. ** 31).astype(np.int64)
+    return _low16(ints)
+
+
+def _low16(values):
+    return (np.asarray(values, dtype=np.int64) & 0xFFFF).astype(np.uint16).view(np.int16)
+
+
+def skin_upload_format(vertex_format):
+    """The format the engine uploads a sub-mesh in when its effect asks for
+    the matching RSkin type: OBSERVED (pass50 trace_objs, NI_EWOK and
+    W_ALLSHADERS_NOTEXT) the four-weight alD3dVertB4I4* sub-meshes are drawn
+    in the one-bone alD3dVertRSkin* layout of their RSkin effect, byte-exact
+    with the first bone index as the palette index. Other formats map to
+    themselves."""
+    if vertex_format.startswith("alD3dVertB4I4"):
+        return "alD3dVertRSkin" + vertex_format[len("alD3dVertB4I4"):]
+    return vertex_format
 
 
 def declaration_layout(vertex_format):
     """(numpy dtype, elements) for an engine format, where elements are
     (offset, D3DDECLTYPE, D3DDECLUSAGE, usage index) rows; None for a format
-    without a known declaration (the four-weight B4I4 skins)."""
+    without its own declaration (the four-weight B4I4 skins upload in the
+    RSkin layout, see ``skin_upload_format``)."""
     fields = DECLARATION_FORMATS.get(vertex_format)
     if fields is None:
         return None
@@ -551,7 +574,8 @@ def declaration_vertices(submesh: SubMesh, vertex_format=None):
             out[name] = _colour_bytes(src["colour"])
         elif name == "normal_skin":
             out[name][:, :3] = _short(src["normal"], 16384)
-            out[name][:, 3] = np.minimum(src["bone_index"][:, 0], _SHORT_MAX)
+            # The low 16 bits of the ALO's first bone index (the converters' 16-bit copy).
+            out[name][:, 3] = _low16(src["bone_index"][:, 0])
         elif name == "uv0_short":
             out[name] = _short(src["uv"][:, 0], 4096)
         elif name == "clump":

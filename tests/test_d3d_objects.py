@@ -180,7 +180,8 @@ def test_skinned_and_grass_declarations_follow_the_engine_tables():
     out, _ = alo.declaration_vertices(sub)
     # OBSERVED (EB_TLTower, RI_Infantry): trunc(n * 16384), w the palette index; trunc(uv * 4096).
     assert out["normal_skin"].tolist() == [[-8599, -6621, -12273, 1], [16383, -132, -32, 7], [0, 0, 16384, 2]]
-    assert out["uv0_short"].tolist() == [[1193, 3572], [4093, 2], [-2048, 32767]]
+    # DECOMPILED (pass50): past the int16 range the value wraps (9 * 4096 = 36864).
+    assert out["uv0_short"].tolist() == [[1193, 3572], [4093, 2], [-2048, 36864 - 65536]]
     grass, _ = alo.declaration_vertices(sub, "alD3dVertGrass")
     assert grass["clump"].tolist() == [[34.25, -34.0]] * 3
 
@@ -234,7 +235,13 @@ def test_damage_alternates_follow_the_observed_rule():
     assert module.damage_alt(1., (1., .66, .33, 0.), (0, 1, 2, 3)) == 0
     assert module.damage_alt(1., (.66, .33, 0.), (1, 2, 3)) == 0
     assert module.damage_alt(None, (), ()) == 0
-    assert module.damage_alt(.3, (.66, .33, 0.), (1, 2, 3)) == 2   # THEORY below 1
+    # OBSERVED pass50 (trace_objs barracks): inclusive, compared in float32,
+    # so 0.66 and 0.33 read from XML reach their own alternate.
+    thresholds, alternates = (1., .66, .33, 0.), (0, 1, 2, 3)
+    assert [module.damage_alt(h, thresholds, alternates) for h in (.8, .66, .5, .33, .1, 0.)] == [0, 1, 1, 2, 2, 3]
+    assert module.damage_alt(np.float32(.66), (np.float64(.66),), (1,)) == 1
+    # Space types read the Land tags too (DECOMPILED: no Space_Damage tag).
+    assert module.DAMAGE_TAGS["space"] == module.DAMAGE_TAGS["land"]
 
 
 def test_colorization_by_behaviour_type_and_faction():
@@ -310,8 +317,28 @@ def test_lod_factor_and_choice_follow_the_engine():
                    * 4 * module.LOD_SCALE)
     assert factors[0] == 1. and factors[1] == pytest.approx(expected) and 0 < expected < 1
     assert module.chosen_lods([0., .34, .67, 1., .5], [2, 2, 2, 2, 0]).tolist() == [0, 1, 2, 2, 0]
+    # Behind the eye the engine divides by w with no test (FUN_1400c4600):
+    # the mirror image's factor, not a special case.
     behind = np.array((centre + (0, -9000, 0), (1., 1., 1.)))
-    assert module.lod_factors(behind[None], view, projection)[0] == 1.
+    mirror = module.lod_factors(behind[None], view, projection)[0]
+
+    def factor(box):
+        return min(1., max(np.sum((ndc(box[0] + np.eye(3)[i] * box[1][i]) - ndc(box[0])) ** 2)
+                           for i in range(3)) * 4 * module.LOD_SCALE)
+    assert mirror == pytest.approx(factor(behind)) and mirror < 1
+    # A point on the eye plane (w = 0) gives inf -> 1; NaN (0 / 0) gives 0.
+    with np.errstate(all="ignore"):
+        assert module.lod_factors(np.array(((camera().eye, (0., 0., 0.)),)), view, projection)[0] == 0.
+
+
+def test_lod_hysteresis_keeps_the_last_choice():
+    lods, kept = module.hysteresis_lods([.5, .5, .5, .3], [2, 2, 2, 2], [-1., .45, .58, .41], [0, 0, 2, 1])
+    # New (-1) and moved by >= 0.1: re-chosen at the new factor; otherwise kept.
+    assert lods.tolist() == [1, 0, 2, 0] and kept.tolist() == [.5, .45, .58, .3]
+    assert module.lod_range(.4, 2) == (0, 1) and module.lod_range(.05, 2) == (0, 0)
+    # A kept LOD never exceeds the model's highest (a reloaded model with fewer LODs).
+    assert module.hysteresis_lods([.5], [0], [.45], [2])[0].tolist() == [0]
+    assert module.lod_range(.95, 2) == (2, 2) and module.lod_range(.7, 1) == (1, 1)
 
 
 def test_wind_bend_and_grass_parameters():
@@ -923,3 +950,145 @@ def test_heat_phase_objects_are_their_own_farthest_first_group(monkeypatch):
     blocks = [d[4] for d in heat]
     world = [renderer.blocks[b][1]["WORLD"].reshape(4, 4)[3, :3] for b in blocks]
     assert np.linalg.norm(world[0] - eye) >= np.linalg.norm(world[1] - eye) - 1e-3
+
+
+class FixedCloudRenderer(ObjectRenderer):
+    """MeshAdditive.fx as a fixed-function technique (MeshAlpha's shape) and
+    MeshGloss.fx as a TerrainMesh-phase effect. Every effect accepts the
+    cloud parameters, as AlamoEngine.fxh declares them for all."""
+
+    CLOUD = {"m_cloudTexture", "m_cloudTexU", "m_cloudTexV"}
+    STRINGS = {**ObjectRenderer.STRINGS,
+               b"MeshGloss.fx": {"_ALAMO_RENDER_PHASE": "TerrainMesh", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2"}}
+
+    def __init__(self):
+        super().__init__()
+        self.transforms, self.fixed_function = {}, []
+
+    def effect_fixed_function(self, effect):
+        return self.effects[effect] == b"MeshAdditive.fx"
+
+    def set_fixed_function(self, world, view, projection, lights, materials):
+        self.fixed_function.append((np.array(view), np.array(projection), list(lights)))
+
+    def set_texture_transform(self, transform, matrix):
+        self.transforms[transform] = np.array(matrix)
+
+    def _set(self, effect, key, value):
+        if key in self.CLOUD:
+            self.values[effect, key] = value
+            return
+        super()._set(effect, key, value)
+
+    set_vector = set_float_array = set_texture = _set
+
+
+def test_terrain_mesh_objects_sample_the_terrain_clouds():
+    from tededit.d3d.terrain_lighting import cloud_planes
+    renderer = FixedCloudRenderer()
+    scene, _ = make_scene(renderer=renderer)
+    lighting = replace(terrain_lighting(None), cloud=(250., (5., -2.)))
+    scene.set_lighting(lighting)
+    scene.sync(camera(), 640, 480, 10., budget=None)
+    gloss = {d[0] for d in scene.draws if renderer.effects[d[0]] == b"MeshGloss.fx"}
+    assert gloss
+    # White until the terrain's texture load delivers the cloud bytes, then those.
+    assert all(renderer.textures[renderer.values[e, "m_cloudTexture"]] != b"clouds" for e in gloss)
+    scene.set_cloud_texture(b"clouds")
+    scene.sync(camera(), 640, 480, 10., budget=None)     # rebinds in sync
+    for effect in gloss:
+        assert renderer.textures[renderer.values[effect, "m_cloudTexture"]] == b"clouds"
+    scene.set_cloud_texture(b"clouds2")
+    scene.sync(camera(), 640, 480, 10., budget=None)
+    assert {renderer.textures[renderer.values[e, "m_cloudTexture"]] for e in gloss} == {b"clouds2"}
+    for effect in gloss:
+        for key, plane in zip(("m_cloudTexU", "m_cloudTexV"), cloud_planes(scene.lighting, 10.)):
+            np.testing.assert_allclose(renderer.values[effect, key], plane)
+    # Only the TerrainMesh-phase effect gets them, though every effect declares them.
+    assert not any(key in renderer.CLOUD for (effect, key) in renderer.values if effect not in gloss)
+    # Unmoving planes are not set again.
+    calls = []
+    renderer.set_vector = lambda effect, key, value: calls.append(key)
+    scene.sync(camera(), 640, 480, 10., budget=None)
+    assert calls == []
+    # The planes scroll with the unwrapped clock.
+    del renderer.set_vector
+    scene.sync(camera(), 640, 480, 30000., budget=None)
+    effect = next(iter(gloss))
+    np.testing.assert_allclose(renderer.values[effect, "m_cloudTexU"], cloud_planes(scene.lighting, 30000.)[0])
+
+
+def test_fixed_function_objects_draw_with_their_world_transform():
+    renderer = FixedCloudRenderer()
+    scene, _ = make_scene(renderer=renderer)
+    scene.sync(camera(), 640, 480, budget=None)
+    fixed = [d for d in scene.draws if renderer.effects[d[0]] == b"MeshAdditive.fx"]
+    assert len(fixed) == 2 and all(d[4] == -1 for d in fixed)
+    _, view, projection = camera().matrices(640, 480)
+    np.testing.assert_allclose(renderer.fixed_function[-1][0], view)
+    worlds = {}
+    for d in fixed:
+        assert d[5] >= scene_module.OBJECT_FF_PRESET + 2
+        quads = renderer.presets[d[5]]
+        transforms = {state: value for kind, _, state, value in quads if kind == scene_module.STATE_TRANSFORM}
+        np.testing.assert_allclose(renderer.transforms[transforms[scene_module.D3DTS_VIEW]], view)
+        worlds[d[5]] = renderer.transforms[transforms[scene_module.D3DTS_WORLD]]
+        states = {state: value for kind, _, state, value in quads if kind == scene_module.STATE_RENDER}
+        assert states[168] == 15 and states[scene_module.RS["FOGVERTEXMODE"]] == 3
+    # Each object at its own placement.
+    expected = sorted(tuple(np.round(d.world[3, :3], 3)) for o in (obj(7, "PAD", owner=1), obj(8, "HOUSE"))
+                      for d in module.object_draws(o, scene._assets)[0] if d.shader.endswith("MeshAdditive.fx"))
+    assert sorted(tuple(np.round(w[3, :3], 3)) for w in worlds.values()) == expected
+
+
+def test_scene_lods_keep_their_choice_within_the_hysteresis():
+    grove = obj(20, "GROVE", position=(100., 200., 0.), rotation=(0., 0., 0.))
+    house = obj(8, "HOUSE")
+    scene, renderer = make_scene(objects=(grove, house), assets=assets_for(names=("GROVE", "HOUSE")))
+    box = module.object_draws(grove, scene._assets)[0][0].box
+
+    def at(value):
+        """A camera distance where (maxLod + 1) x factor is ``value``."""
+        lo, hi = 1., 1e6
+        for _ in range(80):
+            mid = (lo * hi) ** .5
+            _, view, projection = replace(camera(), distance=mid).matrices(640, 480)
+            if 3 * module.lod_factors(box[None], view, projection)[0] > value:
+                lo = mid
+            else:
+                hi = mid
+        return replace(camera(), distance=lo)
+
+    def crown_lod(cam):
+        scene.sync(cam, 640, 480, budget=None)
+        crowns = {float(m.submeshes[0].vertices["position"][0][2]): int(m.name[-1])
+                  for m in scene._assets.models["W_GROVE.ALO"].meshes if m.name.startswith("Crown_LOD")}
+        drawn = [crowns.get(float(renderer.meshes[d[1]][0]["position"][0][2])) for d in scene.draws
+                 if renderer.effects[d[0]] == b"Tree.fx"]
+        (lod,) = [x for x in drawn if x is not None]
+        return lod
+    assert crown_lod(at(1.05)) == 1
+    assert crown_lod(at(.95)) == 1          # moved 0.1 / 3 in factor: kept
+    scene.set_model(objects_model((grove, obj(8, "HOUSE", position=(150., 250., 5.)))))
+    assert crown_lod(at(.95)) == 1          # kept across a flat rebuild
+    assert crown_lod(at(.6)) == 0           # moved past the hysteresis
+    scene.set_model(objects_model((house,)))
+    assert 20 not in scene._lod_state       # a deleted object forgets its choice
+    scene._lod_state[8] = (.5, 1)
+    scene.set_document(object())            # another map starts afresh
+    assert scene._lod_state == {}
+
+
+def test_a_material_that_fails_after_its_cloud_bind_is_forgotten():
+    renderer = FixedCloudRenderer()
+    renderer.cube_shaders = {b"MeshGloss.fx"}
+
+    def broken(*args, **kwargs):
+        raise RendererError("no cube target")
+    renderer.create_target = broken
+    scene, _ = make_scene(renderer=renderer)
+    scene.sync(camera(), 640, 480, budget=None)
+    assert scene._cloud_users == {} and any("MeshGloss" in s for s in scene.status)
+    # New cloud bytes then rebind nothing (no released effect is touched).
+    scene.set_cloud_texture(b"clouds")
+    scene.sync(camera(), 640, 480, budget=None)

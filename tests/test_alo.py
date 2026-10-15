@@ -149,3 +149,18 @@ def test_out_of_range_indices_are_rejected():
     data = mesh("Bad", "Skydome.fx", "alD3dVertNU2C", vertices(np.zeros((3, 3))), (0, 1, 5))
     with pytest.raises(alo.AloError, match="out of range"):
         alo.parse_alo(data)
+
+
+def test_b4i4_skins_upload_in_the_rskin_layout():
+    assert alo.skin_upload_format("alD3dVertB4I4NU2") == "alD3dVertRSkinNU2"
+    assert alo.skin_upload_format("alD3dVertB4I4NU2U3U3") == "alD3dVertRSkinNU2U3U3"
+    assert alo.skin_upload_format("alD3dVertNU2") == "alD3dVertNU2"
+
+
+def test_short_packing_truncates_and_wraps_like_the_engine():
+    # (short)(int)(x * scale): toward zero, then the low 16 bits.
+    values = np.array([0.5, -0.5, 1.99999, 8.25, -8.25, 3e9, np.nan], dtype=np.float32)
+    packed = alo._short(values, 4096)
+    assert packed.dtype == np.int16
+    assert packed.tolist() == [2048, -2048, 8191, 33792 - 65536, -33792 + 65536, 0, 0]
+    assert alo._low16([70000, 5]).tolist() == [70000 - 65536, 5]

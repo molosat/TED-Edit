@@ -10,7 +10,8 @@ Pure numpy, no Qt and no device, so the view and render_capture share one recipe
 - Placement (OBSERVED, every object draw of the Naboo, Alderaan and water
   traces): world = bone @ object, where object = Rz(z + 90) scaled by
   Scale_Factor and translated to the stored position. No Layer_Z_Adjust.
-  THEORY: rotations about x and y compose like the domes', Rz Ry Rx Rz(90).
+  Rotations about x and y compose like the domes', Rz Ry Rx Rz(90)
+  (OBSERVED pass50 trace_objs: rocks at (30, 0, z), (0, 30, z), (20, 40, 60)).
 - Damage variant (OBSERVED at health 1, see damage_alt): the alternate of the
   last Land_Damage_Thresholds entry the health is at or below, else _ALT0.
   A mesh without an _ALT suffix belongs to every variant (DECOMPILED
@@ -45,15 +46,22 @@ import numpy as np
 from ..alo import AloError, engine_lod, max_lod, model_box, object_meshes, parse_alo
 
 MODEL_TAGS = {"land": "LAND_MODEL_NAME", "space": "SPACE_MODEL_NAME"}
+# DECOMPILED (pass50): the type table has only Land_Damage_Thresholds
+# (0x140f12b40, type +0xea8) and Land_Damage_Alternates; the exe has no
+# Space_Damage_* tag, so space objects use the same fields.
 DAMAGE_TAGS = {"land": ("LAND_DAMAGE_THRESHOLDS", "LAND_DAMAGE_ALTERNATES"),
-               # THEORY: the space counterparts; no space trace has damaged objects.
-               "space": ("SPACE_DAMAGE_THRESHOLDS", "SPACE_DAMAGE_ALTERNATES")}
+               "space": ("LAND_DAMAGE_THRESHOLDS", "LAND_DAMAGE_ALTERNATES")}
 # Behaviours whose objects take the owner's faction Color (DECOMPILED FUN_1404a0300
 # reads the capture-point and build-pad components).
 TEAM_COLOUR_BEHAVIOURS = frozenset(("CAPTURE_POINT", "TACTICAL_BUILD_OBJECTS"))
 # Shader stems the objects scene leaves out: shadow volumes (Phase 6, drawn
-# only as shadow parts) and the occluded-unit and collision passes the editor
-# does not draw. MeshHeat/RSkinHeat draw in the heat phase (Phase 7, pass47).
+# only as shadow parts), collision meshes, and ALO sub-meshes with an
+# occluded-unit shader (no traced map has one). The editor's occluded
+# silhouettes are engine-made: OBSERVED pass50 (trace_land, 96 draws) it draws
+# spawned company members' RSkin meshes again in the Occluded phase (ZFUNC
+# GREATER, no depth write, alpha blend) with Color = the owner faction's Color
+# at alpha 128/255, never a placed object; TED-Edit draws no members (pass45
+# §4). MeshHeat/RSkinHeat draw in the heat phase (Phase 7, pass47).
 SHADOW_STEMS = ("MESHSHADOWVOLUME", "RSKINSHADOWVOLUME")
 NOT_DRAWN = SHADOW_STEMS + ("MESHOCCLUDEDUNIT", "RSKINOCCLUDEDUNIT", "MESHCOLLISION")
 # Draw kinds (pass45): rigid meshes, Tree.fx (per-frame wind bend), Grass.fx
@@ -80,7 +88,10 @@ HEAT_STEMS = frozenset(("MESHHEAT", "RSKINHEAT"))
 # draws in the sorted transparent list with RGBA colour writes.
 TRANSPARENT_STEMS = frozenset(("MESHADDITIVE", "MESHADDITIVEOFFSET", "MESHADDITIVEVCOLOR", "MESHALPHA",
                                "MESHALPHAGLOSS", "MESHALPHASCROLL", "BATCHMESHALPHA", "MESHSHIELD", "NEBULA",
-                               "TREE", "GRASS"))
+                               "TREE", "GRASS", "RSKINALPHA", "RSKINALPHAGLOSS", "RSKINADDITIVE",
+                               "RSKINADDITIVEVCOLOR"))
+# The effects whose phase is "TerrainMesh" (phase 1, drawn before Opaque).
+TERRAIN_MESH_STEMS = frozenset(("TERRAINMESHBUMP", "TERRAINMESHGLOSS", "MESHADDITIVEREFLECTION"))
 # OBSERVED (Naboo BatchMeshGloss/BatchMeshAlpha): m_distanceFadeVals.
 DISTANCE_FADE = np.array((-0.001, 11.0, 0, 0), dtype=np.float32)
 # Shadow volumes (pass46). DECOMPILED FUN_140126230 (SHADOW_EXTRUSION_DISTANCE)
@@ -331,13 +342,16 @@ def _model_file(model):
 
 def damage_alt(health, thresholds, alternates):
     """The _ALT index for a health: the alternate of the last threshold the
-    health is at or below, else 0. OBSERVED at health 1 (pass44: [1]/[3] ALT3,
-    [1, .5, 0]/[1, 2, 3] ALT1, [1, .66, .33, 0]/[0, 1, 2, 3] ALT0,
-    [.66, .33, 0]/[1, 2, 3] ALT0); THEORY below 1."""
-    health = 1. if health is None else float(health)
+    health is at or below, else 0, compared as float32 (the engine's health
+    and Land_Damage_Thresholds are floats). OBSERVED at health 1 (pass44:
+    [1]/[3] ALT3, [1, .5, 0]/[1, 2, 3] ALT1, [1, .66, .33, 0]/[0, 1, 2, 3]
+    ALT0, [.66, .33, 0]/[1, 2, 3] ALT0) and below it (pass50 trace_objs,
+    [1, .66, .33, 0]/[0, 1, 2, 3]: 0.8 ALT0, 0.66 ALT1, 0.5 ALT1, 0.33 ALT2,
+    0.1 ALT2, 0 ALT3; 0.66 and 0.33 hit their threshold only in float32)."""
+    health = np.float32(1. if health is None else health)
     alt = 0
     for threshold, alternate in zip(thresholds, alternates):
-        if health <= threshold:
+        if health <= np.float32(threshold):
             alt = int(alternate)
     return alt
 
@@ -390,7 +404,8 @@ def _rx(degrees):
 
 def object_matrix(position, rotation, scale=1.):
     """D3D row-vector object transform: column-vector Rz(z) Ry(y) Rx(x) Rz(90)
-    scaled by Scale_Factor, at the stored position (OBSERVED for z; THEORY x, y)."""
+    scaled by Scale_Factor, at the stored position (OBSERVED for z, pass44;
+    for x and y, pass50 trace_objs)."""
     x, y, z = (float(v) for v in rotation)
     r = _rz(z + 90.) if x == 0 and y == 0 else _rz(z) @ _ry(y) @ _rx(x) @ _rz(90.)
     m = np.eye(4)
@@ -448,10 +463,10 @@ def _bounds(mesh, sub):
     return (low + high) / 2, float(np.linalg.norm(high - low)) / 2
 
 
-# ALO bone billboard mode 5: the bone turns about z with the wind (THEORY
-# from the ALO format reference mode names). OBSERVED (lava, ice: RB_RIB_FLAG_ALT0 with
-# wind heading 0): rotation Rz(90) whatever the object's heading, at the bone's
-# placed position.
+# ALO bone billboard mode 5: the bone turns about z with the wind. OBSERVED
+# (lava, ice: RB_RIB_FLAG_ALT0): rotation Rz(90 + wind heading) whatever the
+# object's heading, at the bone's placed position (heading 0 on lava and ice;
+# 60 on trace_icewind60, where Rz(90) alone fails, pass50).
 BILLBOARD_WIND = 5
 
 
@@ -479,8 +494,8 @@ def sun_world(world, light, scale=1.):
 
 
 def wind_world(world, heading=0., scale=1.):
-    """A wind billboard's world matrix: Rz(90 + heading) (THEORY: heading
-    adds; every trace has heading 0) at the placed bone's translation."""
+    """A wind billboard's world matrix: Rz(90 + heading) at the placed
+    bone's translation (OBSERVED heading 0 and 60, pass50)."""
     m = np.eye(4)
     m[:3, :3] = _rz(90. + float(heading)).T * float(scale)
     m[3, :3] = np.asarray(world)[3, :3]
@@ -680,11 +695,21 @@ LOD_SCALE = 10.995574
 LOD_NDC_SCALE = 4.
 
 
+# DAT_140bd3adc (DECOMPILED FUN_1400c3a80): the model keeps its LOD until
+# the factor moves this far from the factor it was last chosen at (+0x1a4;
+# the constructors FUN_1400c04e0 / FUN_1400c0790 start it at -1, so the
+# first frame always chooses).
+LOD_HYSTERESIS = 0.1
+
+
 def lod_factors(boxes, view, projection):
     """The engine's dynamic-LOD factor in [0, 1] per object box ((n, 2, 3)
     centres and half extents): the largest squared screen distance between
     the box centre and the centre moved by one world-axis extent, scaled
-    (DECOMPILED FUN_1400c3160). THEORY: a box point behind the eye gives 1."""
+    (DECOMPILED FUN_1400c3160). FUN_1400c4600 divides each point by its own
+    w with no test, so a point behind the eye projects through the mirror
+    image like any other; an infinite distance clamps to 1 and NaN to 0
+    (the engine's `0 <= f` test fails for NaN)."""
     boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 2, 3)
     n = len(boxes)
     if not n:
@@ -694,13 +719,11 @@ def lod_factors(boxes, view, projection):
     for axis in range(3):
         points[:, axis + 1, axis] += boxes[:, 1, axis]
     clip = np.concatenate((points, np.ones((n, 4, 1))), axis=2) @ vp
-    w = clip[..., 3]
-    behind = np.any(w <= 1e-6, axis=1)
-    ndc = clip[..., :2] / np.where(w > 1e-6, w, 1.)[..., None]
-    distance = np.max(np.sum((ndc[:, 1:] - ndc[:, :1]) ** 2, axis=2), axis=1)
-    factor = np.clip(distance * LOD_SCALE * LOD_NDC_SCALE, 0., 1.)
-    factor[behind] = 1.
-    return factor
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        ndc = clip[..., :2] / clip[..., 3:4]
+        distance = np.max(np.sum((ndc[:, 1:] - ndc[:, :1]) ** 2, axis=2), axis=1)
+        factor = distance * LOD_SCALE * LOD_NDC_SCALE
+    return np.clip(np.nan_to_num(factor, nan=0., posinf=1., neginf=0.), 0., 1.)
 
 
 def chosen_lods(factors, max_lods):
@@ -709,6 +732,28 @@ def chosen_lods(factors, max_lods):
     not apply to placed objects) capped at 1."""
     max_lods = np.asarray(max_lods, dtype=np.int64)
     return np.clip(((max_lods + 1) * np.asarray(factors, dtype=np.float64)).astype(np.int64), 0, max_lods)
+
+
+def hysteresis_lods(factors, max_lods, last_factors, last_lods):
+    """(lods, factors kept) with the engine's hysteresis (DECOMPILED
+    FUN_1400c3a80): an object re-chooses only when its factor differs from
+    the one it last chose at by LOD_HYSTERESIS or more; otherwise it keeps
+    its LOD and that factor. Use -1 as the last factor of a new object."""
+    factors = np.asarray(factors, dtype=np.float64)
+    last_factors = np.asarray(last_factors, dtype=np.float64)
+    redo = np.abs(factors - last_factors) >= LOD_HYSTERESIS
+    # A kept LOD never exceeds the model's highest (a reloaded model may have fewer).
+    kept = np.minimum(np.asarray(last_lods, dtype=np.int64), np.asarray(max_lods, dtype=np.int64))
+    lods = np.where(redo, chosen_lods(factors, max_lods), kept)
+    return lods, np.where(redo, factors, last_factors)
+
+
+def lod_range(factor, max_lod):
+    """(lowest, highest) LOD the engine can show at this factor: any LOD
+    chosen at a factor within LOD_HYSTERESIS of it (FUN_1400c3a80)."""
+    low = chosen_lods([max(0., factor - LOD_HYSTERESIS)], [max_lod])[0]
+    high = chosen_lods([min(1., factor + LOD_HYSTERESIS)], [max_lod])[0]
+    return int(low), int(high)
 
 
 # alScene (DECOMPILED FUN_140122400): the bend period +0x1b8 and the wind
