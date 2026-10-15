@@ -7,8 +7,8 @@ import pytest
 
 from tededit.d3d import particles as P
 from tededit.d3d.particle_scene import WeatherScenario, WeatherTimeline
-from tededit.particle_alo import GROUND_DISAPPEAR, GROUP_BOX, GROUP_EXACT, parse_particle_alo
-from test_particle_alo import emitter, f32, group, system, u32
+from tededit.particle_alo import GROUND_DISAPPEAR, GROUP_BOX, GROUP_CUBE, GROUP_EXACT, parse_particle_alo
+from test_particle_alo import emitter, f32, group, system, track, u32
 
 # A camera 50 units behind the origin along -y, looking +y, z up.
 CAMERA = P.Camera(np.array((0., -50., 0.)), np.array((1., 0., 0.)), np.array((0., 0., 1.)),
@@ -275,3 +275,201 @@ def test_freeze_without_skip_marks_the_emitter_frozen():
     assert state.frozen and state.clock <= 1.
     (out,) = P.batch_vertices(b, state, CAMERA)
     assert out.centres == pytest.approx(state.pos[np.flatnonzero(state.age >= 0.)])
+
+
+def test_randint_range_draws_as_randint():
+    for lo, hi, n in ((0, 0, 5), (0, 1, 50), (-25, 0, 300), (0, 100, 1000), (7, 3, 40), (0, 40000, 64), (-3, -3, 0)):
+        a, b = P.Random(11), P.Random(11)
+        expected = a.randint(np.full(n, lo), np.full(n, hi))
+        assert b.randint_range(n, lo, hi).tolist() == expected.tolist()
+        assert a.state == b.state
+
+
+def _sample_reference(table, t, byte):
+    """pass53's per-entry sampling (masks over the linear part)."""
+    i = t.astype(np.int64)
+    out = np.empty(t.shape, dtype=np.int64 if byte else np.float64)
+    low, high = i < 1, i >= 31
+    mid = ~(low | high)
+    out[low], out[high] = table[0], table[31]
+    im, f = i[mid], t[mid] - i[mid]
+    if byte:
+        out[mid] = (table[im] * (1. - f) + table[im + 1].astype(np.float64) * f).astype(np.int64)
+    else:
+        out[mid] = (1. - f) * table[im] + f * table[im + 1]
+    return out
+
+
+def test_track_sampling_matches_the_per_entry_formula():
+    rng = np.random.default_rng(2)
+    t = np.concatenate(([0., .5, 1., 1.5, 30., 30.999, 31., 40.], rng.uniform(0., 31.5, 500)))
+    floats = rng.uniform(-3., 9., 32).astype(np.float32)
+    colours = rng.integers(0, 256, (4, 32)).astype(np.uint8)
+    got = P.sample_float(floats, t)
+    assert got.dtype == np.float64 and got.tobytes() == _sample_reference(floats, t, False).tobytes()
+    rows = P.sample_bytes(colours, None, P.track_points(t))
+    for k in range(4):
+        assert rows[k].tolist() == _sample_reference(colours[k], t, True).tolist()
+
+
+def _reference_vertices(system, state, camera, view_projection=None):
+    """pass53's per-emitter vertex build (before the frame-time work), kept
+    as the reference: [(instance, vertex bytes, centre bytes)]."""
+    d = state.d
+    alive = np.flatnonzero((state.age >= 0.) & state.enabled)
+    if not alive.size:
+        return []
+    age = state.age[alive] / state.life[alive] * 31.
+    size = np.maximum(.5 * _sample_reference(d.tracks[4].table, age, False) * (1. + state.random_scale[alive]), 0.)
+    channels = [np.clip(_sample_reference(d.tracks[i].table, age, True) + state.colour_offset[alive, i], 0, 255)
+                .astype(np.float64) for i in range(4)]
+    side = max(1, int(math.isqrt(max(1, d.texture_size))))
+    index = _sample_reference(d.tracks[5].table, age, False).astype(np.int64)
+    du = 1. / side
+    rot = (state.angle[alive] * (P.ROTATION_STEPS / P.TWO_PI)).astype(np.int64)
+    if d.random_rotation_direction:
+        rot = np.where(state.reverse[alive], 255 - rot, rot)
+    rot = np.clip(rot, 0, 255)
+    u, v = (index % side) * du, (index // side) * du
+    uv = np.empty((len(alive), d.vertices, 2))
+    if d.vertices == 4:
+        uv[:, :, 0] = np.stack((u, u, u + du, u + du), axis=1)
+        uv[:, :, 1] = np.stack((v + du, v, v, v + du), axis=1)
+    else:
+        uv[:, :, 0] = np.stack((u + .5 * du, u + du, u), axis=1)
+        uv[:, :, 1] = np.stack((v, v + du, v + du), axis=1)
+    inst = state.instance_of(alive)
+    colour = P._pack(channels, d, rot)
+    sel = np.arange(len(alive))
+    fade = None
+    if d.weather:
+        centre = P.weather_centre(camera, d)
+        centres = centre + P.wrap_cube(state.pos[alive] - centre, d.position.side)
+        if d.weather_fade_length != 0.:
+            dist = np.linalg.norm(centres - camera.eye, axis=1)
+            fade = np.clip((dist - d.weather_fade_start) / d.weather_fade_length, 0., 1.)
+    else:
+        centres = system.world_points(state, alive)
+    if view_projection is not None:
+        starts = np.flatnonzero(np.r_[True, inst[1:] != inst[:-1]])
+        low = np.minimum.reduceat(centres, starts, axis=0) - P._reach(d)
+        high = np.maximum.reduceat(centres, starts, axis=0) + P._reach(d)
+        corners = np.where(P._BOX_CORNERS[None], high[:, None, :], low[:, None, :])
+        clip = corners @ view_projection[:3] + view_projection[3]
+        w = clip[..., 3]
+        out = (np.all(clip[..., 0] > w, axis=1) | np.all(clip[..., 0] < -w, axis=1)
+               | np.all(clip[..., 1] > w, axis=1) | np.all(clip[..., 1] < -w, axis=1)
+               | np.all(clip[..., 2] > w, axis=1) | np.all(clip[..., 2] < 0, axis=1) | np.all(w <= 0, axis=1))
+        sel = sel[np.repeat(~out, np.diff(np.r_[starts, len(alive)]))]
+        if not sel.size:
+            return []
+    if d.sorted and d.blend in (P.FROZEN_SORTED_BLENDS if state.frozen else P.SORTED_BLENDS) and not d.no_depth_test:
+        dist = ((centres[sel] - camera.eye) ** 2).sum(axis=1)
+        sel = sel[np.lexsort((-dist, inst[sel]))]
+    alive, inst, centres = alive[sel], inst[sel], centres[sel]
+    size, rot = size[sel], rot[sel]
+    if fade is None:
+        colour = colour[sel]
+    else:
+        channels = [c[sel] for c in channels]
+        fade = fade[sel]
+        if d.blend in (1, 4):
+            for i in range(3):
+                channels[i] = np.floor(channels[i] * fade)
+        elif d.blend in (2, 5, 7):
+            channels[3] = np.floor(channels[3] * fade)
+        colour = P._pack(channels, d, rot)
+    nv = d.vertices
+    base = P.CORNERS[nv][rot]
+    if d.world_oriented:
+        if d.link_to_system:
+            ax = system.rotations[inst][:, :, 0]
+            ay = system.rotations[inst][:, :, 1]
+            ax = ax / np.maximum(np.linalg.norm(ax, axis=1, keepdims=True), 1e-12)
+            ay = ay / np.maximum(np.linalg.norm(ay, axis=1, keepdims=True), 1e-12)
+            offsets = base[..., 0:1] * ax[:, None, :] + base[..., 1:2] * ay[:, None, :]
+        else:
+            offsets = base[..., 0:1] * np.array((1., 0., 0.)) + base[..., 1:2] * np.array((0., 1., 0.))
+    else:
+        offsets = base[..., 0:1] * camera.right + base[..., 1:2] * camera.up
+    offsets = offsets * size[:, None, None]
+    if d.has_tail:
+        velocity = state.velocity[alive]
+        if d.link_to_system:
+            velocity = P._rotate_by(system.rotations, inst, velocity)
+        tails = P._tails(d, velocity, centres, size, camera, nv)
+        if tails is not None:
+            mask, tail_offsets = tails
+            offsets[mask] = tail_offsets
+    vertices = np.empty((len(alive), nv), dtype=P.VERTEX)
+    vertices["position"] = centres[:, None, :] + offsets
+    vertices["colour"] = colour[:, None]
+    vertices["uv"] = uv[sel]
+    starts = np.flatnonzero(np.r_[True, inst[1:] != inst[:-1]])
+    ends = np.r_[starts[1:], len(inst)]
+    return [(int(inst[s]), vertices[s:e].reshape(-1).tobytes(), centres[s:e].tobytes())
+            for s, e in zip(starts.tolist(), ends.tolist())]
+
+
+def test_frame_batches_match_the_per_emitter_build():
+    """One numpy pass over many emitters gives each emitter what pass53's
+    per-emitter build gave (sorted and unsorted blends, triangles, tails,
+    world-oriented and linked emitters, weather with its fade, culled
+    instances, varying colour, scale and atlas tracks)."""
+    tracks = ([track(10, 250, ((90, .3), (200, .7)), byte=True), track(255, 0, byte=True),
+               track(30, 30, byte=True), track(255, 40, ((128, .5),), byte=True),
+               track(4., 30., ((12., .4),)), track(0., 63.), track(.2, .4)])
+
+    def spread_tracked(blend, props=None):
+        base = {0x04: u32(blend), 0x0F: f32(10.), 0x2A: u32(20), 0x10: u32(64), 0x23: b"\x01"}
+        base.update(props or {})
+        return emitter(props=base, tracks=tracks, life=group(GROUP_EXACT, value=(10., 0., 0.)),
+                       position=group(GROUP_BOX, low=(-40., -40., -40.), high=(40., 40., 40.)),
+                       speed=group(GROUP_BOX, low=(-3., -3., 1.), high=(3., 3., 4.)))
+    tail = emitter(props={0x0F: f32(5.), 0x2A: u32(10), 0x41: b"\x01", 0x42: f32(2.)}, tracks=tracks,
+                   life=group(GROUP_EXACT, value=(5., 0., 0.)), speed=group(GROUP_EXACT, value=(10., 0., 0.)),
+                   position=group(GROUP_BOX, low=(-9., -9., -9.), high=(9., 9., 9.)))
+    rain = emitter(props={0x04: u32(2), 0x3D: b"\x01", 0x2A: u32(200), 0x0F: f32(1.), 0x3F: f32(5.),
+                          0x40: f32(40.), 0x47: f32(30.)}, tracks=tracks,
+                   life=group(GROUP_EXACT, value=(1., 0., 0.)), position=group(GROUP_CUBE, side=60.),
+                   speed=group(GROUP_EXACT, value=(0., 0., -20.)))
+    turn = np.array(((0., -1., 0.), (1., 0., 0.), (0., 0., 1.)))
+    far = P.Transform(np.eye(3), np.array((0., -500., 0.)))     # behind the camera: culled
+    systems = [batch(spread_tracked(2), spread_tracked(1, {0x05: u32(0)}), spread_tracked(11), tail,
+                     spread_tracked(3, {0x2E: b"\x01"}), spread_tracked(1, {0x2E: b"\x01", 0x08: b"\x01"}),
+                     transforms=(P.IDENTITY, far, P.Transform(turn * 2., np.array((30., 0., 0.)))), seed=3),
+               batch(spread_tracked(5), quad_emitter(), seed=9), batch(rain, seed=5)]
+    for b in systems:
+        for _ in range(12):
+            b.advance(.1)
+    view = np.eye(4)
+    view[:3, :3] = np.stack((CAMERA.right, CAMERA.up, -CAMERA.forward), axis=1)
+    view[3, :3] = -CAMERA.eye @ view[:3, :3]
+    projection = np.diag((1., 1., -1.0001, 0.))
+    projection[3, 2], projection[2, 3] = -.10001, -1.
+    items = [(b, s) for b in systems for s in b.emitters]
+    for vp in (None, view @ projection):
+        together = P.frame_batches(items, CAMERA, vp)
+        assert sum(len(x) for x in together) > 10 and (vp is not None or all(together))
+        for (b, s), got in zip(items, together):
+            assert [(x.instance, x.vertices.tobytes(), x.centres.tobytes()) for x in got] == \
+                   _reference_vertices(b, s, CAMERA, vp)
+    culled = P.batch_vertices(systems[0], systems[0].emitters[0], CAMERA, view @ projection)
+    assert [x.instance for x in culled] == [0, 2]
+
+
+def test_a_held_system_keeps_its_snapshot():
+    b = batch(quad_emitter())
+    b.advance(.05)
+    state = b.emitters[0]
+    first = P.particle_data(b, state)
+    b.held = True
+    b.step(.1)
+    assert P.particle_data(b, state) is first          # the frame keeps drawing the last snapshot
+    b.held = False
+    second = P.particle_data(b, state)
+    assert second is not first and second["key"] == b.changes and second["alive"].size > first["alive"].size
+    fresh = batch(quad_emitter())
+    fresh.held = True                                   # its first step is queued: nothing to draw yet
+    fresh.advance(.05)
+    assert P.particle_data(fresh, fresh.emitters[0]) is None and fresh.emitters[0].cache is None

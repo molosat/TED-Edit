@@ -123,6 +123,23 @@ class Random:
         """r x p x 2/32767 - p (DAT_140c10c40)."""
         return self.raw(n) * (2. * INV_32767) * p - p
 
+    def randint_range(self, n, lo, hi):
+        """randint for n draws between the same bounds: the same draws, in
+        the same order, as randint(np.full(n, lo), np.full(n, hi))."""
+        lo, hi = min(int(lo), int(hi)), max(int(lo), int(hi))
+        if not n or hi <= lo:
+            return np.full(n, lo, dtype=np.int64)
+        span = min(hi - lo, 0x7FFE)
+        mask = (1 << (int(np.floor(np.log2(span))) + 1)) - 1
+        out = np.empty(n, dtype=np.int64)
+        todo = np.arange(n)
+        while todo.size:
+            r = self.raw(todo.size).astype(np.int64) & mask
+            ok = r <= span
+            out[todo[ok]] = r[ok]
+            todo = todo[~ok]
+        return out + lo
+
     def randint(self, lo, hi):
         """FUN_140172cf0, element-wise over arrays of bounds: a draw masked
         to the span's power of two, redrawn until within the span."""
@@ -195,34 +212,32 @@ def sample_lifetimes(group, rng, n):
 
 # --- tracks ---------------------------------------------------------------
 
-def sample_float(table, t):
+def track_points(t):
+    """Where age/life x 31 falls in a 32-entry table: (entry, fraction,
+    below 1, from 31). The entry and fraction are those of the linear part
+    (1 <= t < 31); the ends take the first or last entry as they are."""
+    i = t.astype(np.int64)
+    low = i < 1
+    high = i >= 31
+    i = np.clip(i, 0, 30)
+    return i, t - i, low, high
+
+
+def sample_float(table, t, points=None):
     """age/life x 31 into a 32-entry float table: entry 0 below 1, the last
-    from 31, linear between."""
-    i = t.astype(np.int64)
-    out = np.empty(t.shape, dtype=np.float64)
-    low = i < 1
-    high = i >= 31
-    mid = ~(low | high)
-    out[low] = table[0]
-    out[high] = table[31]
-    im = i[mid]
-    f = t[mid] - im
-    out[mid] = (1. - f) * table[im] + f * table[im + 1]
-    return out
+    from 31, linear between. ``table`` may be (k, 32) for k tracks at once."""
+    i, f, low, high = track_points(t) if points is None else points
+    table = np.asarray(table)
+    mid = (1. - f) * table[..., i] + f * table[..., i + 1]
+    return np.where(low, table[..., :1], np.where(high, table[..., 31:], mid))
 
 
-def sample_bytes(table, t):
-    i = t.astype(np.int64)
-    out = np.empty(t.shape, dtype=np.int64)
-    low = i < 1
-    high = i >= 31
-    mid = ~(low | high)
-    out[low] = table[0]
-    out[high] = table[31]
-    im = i[mid]
-    f = t[mid] - im
-    out[mid] = (table[im] * (1. - f) + table[im + 1].astype(np.float64) * f).astype(np.int64)
-    return out
+def sample_bytes(table, t, points=None):
+    """As sample_float for a byte (colour) table, truncated to integers."""
+    i, f, low, high = track_points(t) if points is None else points
+    table = np.asarray(table)
+    mid = (table[..., i] * (1. - f) + table[..., i + 1].astype(np.float64) * f).astype(np.int64)
+    return np.where(low, table[..., :1].astype(np.int64), np.where(high, table[..., 31:].astype(np.int64), mid))
 
 
 # --- base corners --------------------------------------------------------------
@@ -282,7 +297,12 @@ class EmitterState:
         self.blocked = False     # +0x108 (a death child after its burst)
         self.spawned_weather = False
         self.frozen = False      # the freeze time reached (+0x268)
-        self.cache, self.cache_key = None, -1   # _particle_data's arrays and the system's change count
+        self.cache = None        # particle_data's snapshot (its "key": the system's change count then)
+        self.acceleration = np.asarray(definition.acceleration, dtype=np.float64)
+        self.colour_tables = definition.colour_tables
+        # The random colour spans: x 100 as a signed byte (FUN_14013a460).
+        self.colour_ranges = [int(np.int8(np.int32(c * 100.) & 0xFF)) for c in definition.random_colours]
+        self.vertex_cache, self.vertex_key = (), None   # ParticleSystems.batches' last batches and their key
 
     def _allocate(self, instances):
         n, total = self.n, self.n * instances
@@ -452,10 +472,10 @@ def ground_collider(heights, level=None, cell=20.):
         return None
     level = None if level is None else float(level)
 
-    def surface(p):
+    def surface(p, normals=True):
         n = len(p)
         if z is None:
-            return np.full(n, level), np.tile((0., 0., 1.), (n, 1))
+            return np.full(n, level), (np.tile((0., 0., 1.), (n, 1)) if normals else None)
         h, w = z.shape
         gx = np.clip(p[:, 0] / cell, 0., w - 1.)
         gy = np.clip(p[:, 1] / cell, 0., h - 1.)
@@ -466,6 +486,8 @@ def ground_collider(heights, level=None, cell=20.):
         lower = tx + ty <= 1.
         height = np.where(lower, h00 + tx * (h10 - h00) + ty * (h01 - h00),
                           h11 + (1. - tx) * (h01 - h11) + (1. - ty) * (h10 - h11))
+        if not normals:
+            return (height if level is None else np.where(level > height, level, height)), None
         nx = np.where(lower, h00 - h10, h01 - h11) / cell
         ny = np.where(lower, h00 - h01, h10 - h11) / cell
         normal = np.stack((nx, ny, np.ones(n)), axis=1)
@@ -479,8 +501,8 @@ def ground_collider(heights, level=None, cell=20.):
     def collide(p0, p1):
         p0 = np.asarray(p0, dtype=np.float64)
         p1 = np.asarray(p1, dtype=np.float64)
-        h0, _ = surface(p0)
-        h1, _ = surface(p1)
+        ends, _ = surface(np.concatenate((p0, p1)), normals=False)
+        h0, h1 = ends[:len(p0)], ends[len(p0):]
         f0, f1 = p0[:, 2] - h0, p1[:, 2] - h1
         hit = (f0 >= 0.) & (f1 < 0.)
         t = np.where(hit, f0 / np.where(hit, f0 - f1, 1.), 0.)
@@ -511,6 +533,9 @@ class SystemBatch:
         self.ground = None                   # callable(p0, p1) -> (hit, point, normal) or None
         self.intensity = 1.                  # +0x2d0, the spawn factor (weather intensity)
         self.changes = 0                     # bumped whenever a particle or placement may change
+        self.held = False                    # keep the vertex snapshots (particle_data) as they are
+        self.queued = 0                      # work queued for it (ParticleSystems.advance)
+        self.unshown = False                 # its queued work changed something not yet shown
         self.emitters = []
         pools = {e.index: e.pool_size() for e in system.emitters}
         # A child's pool is its own times its parent's (FUN_140139b90 via FUN_14014a570).
@@ -605,16 +630,25 @@ class SystemBatch:
 
     def advance(self, dt):
         """FUN_140147730: accumulate, then step by the accumulated time."""
+        dt = self.accumulate(dt)
+        if dt is None:
+            return False
+        self.step(dt)
+        return True
+
+    def accumulate(self, dt):
+        """FUN_140147730's throttle alone: the time to step by now (the whole
+        accumulated time once it reaches 0.1 s; the first update after
+        creation at once), or None. ``advance`` is accumulate, then step."""
         if self.started:
             self.pending += dt
             if self.pending < THROTTLE:
-                return False
+                return None
             dt, self.pending = self.pending, 0.
         if dt == 0.:
-            return False
+            return None
         self.started = True
-        self.step(dt)
-        return True
+        return dt
 
     def step(self, dt):
         self.changes += 1
@@ -704,13 +738,13 @@ class SystemBatch:
         life = sample_lifetimes(d.particle_life, rng, m)
         velocity = sample_group(d.speed, rng, m)
         state.random_scale[slots] = rng.symmetric(m, d.random_scale)
-        rc = [int(np.int8(np.int32(c * 100.) & 0xFF)) for c in d.random_colours]
+        rc = state.colour_ranges
         if d.grayscale:
-            g = rng.randint(np.zeros(m), np.full(m, rc[0]))
+            g = rng.randint_range(m, 0, rc[0])
             offsets = [g, g, g]
         else:
-            offsets = [rng.randint(np.zeros(m), np.full(m, rc[i])) for i in range(3)]
-        alpha = rng.randint(np.full(m, -rc[3]), np.zeros(m))
+            offsets = [rng.randint_range(m, 0, rc[i]) for i in range(3)]
+        alpha = rng.randint_range(m, -rc[3], 0)
         state.colour_offset[slots] = np.stack(offsets + [alpha], axis=1)
         state.reverse[slots] = (rng.unit(m) < .5) if d.random_rotation_direction else False
         state.angle[slots] = 0.
@@ -823,17 +857,21 @@ class SystemBatch:
                 return
         dtc = dts[:, None]
         inst = state.instance_of(slots)
-        accel = np.asarray(d.acceleration, dtype=np.float64)
+        accel = state.acceleration
         batch = not d.affected_by_wind
         tiny = (-.01 < d.gravity < .01) and float(accel @ accel) <= .01
-        add = np.zeros((len(slots), 3))
+        inward = d.inward_acceleration != 0. and not (batch and -.01 < d.inward_acceleration < .01)
+        # The added acceleration: one row for every particle unless it
+        # depends on the instance or the position (each row the same sums).
+        rows = inward or (d.object_space_acceleration and not (batch and tiny))
+        add = np.zeros((len(slots), 3) if rows else 3)
         if not (batch and tiny):
             if d.object_space_acceleration:
                 add += _rotate_by(self.rotations, inst, np.tile(accel, (len(slots), 1)))
             else:
                 add += accel
-            add[:, 2] -= d.gravity
-        if d.inward_acceleration != 0. and not (batch and -.01 < d.inward_acceleration < .01):
+            add[..., 2] -= d.gravity
+        if inward:
             rel = state.pos[slots] - self.translations[inst]
             norm = np.linalg.norm(rel, axis=1, keepdims=True)
             add += np.divide(rel, norm, out=np.zeros_like(rel), where=norm > 0) * d.inward_acceleration
@@ -847,7 +885,7 @@ class SystemBatch:
         if d.link_to_system:
             v = _rotate_by(self._inverse_rotations(), inst, v)
         state.velocity[slots] = v
-        before = state.pos[slots].copy()
+        before = state.pos[slots]
         state.pos[slots] = before + v * dtc
         if children and d.life_child != NO_CHILD:
             self._life_children(state, slots, before, dts)
@@ -918,9 +956,9 @@ class SystemBatch:
         state.base_velocity[:] = sample_group(d.speed, rng, m)
         state.velocity[:] = state.base_velocity
         state.random_scale[:] = rng.symmetric(m, d.random_scale)
-        rc = [int(np.int8(np.int32(c * 100.) & 0xFF)) for c in d.random_colours]
-        offs = [rng.randint(np.zeros(m), np.full(m, rc[i])) for i in range(3)]
-        state.colour_offset[:] = np.stack(offs + [rng.randint(np.full(m, -rc[3]), np.zeros(m))], axis=1)
+        rc = state.colour_ranges
+        offs = [rng.randint_range(m, 0, rc[i]) for i in range(3)]
+        state.colour_offset[:] = np.stack(offs + [rng.randint_range(m, -rc[3], 0)], axis=1)
         state.age[:] = rng.unit(m) * d.lifetime
         state.reverse[:] = (rng.unit(m) < .5) if d.random_rotation_direction else False
         state.pos[:] = sample_group(d.position, rng, m)
@@ -1017,56 +1055,51 @@ def _reach(d):
 _BOX_CORNERS = np.array([[(b >> k) & 1 for k in range(3)] for b in range(8)], dtype=bool)
 
 
-def _cull(alive, inst, centres, reach, instances, view_projection):
-    """Keep the particles of the instances whose box (centres +- reach)
-    is in the view. THEORY (pass53): the editor culls a particle task by its
-    group's box."""
-    if view_projection is None or not len(alive):
-        return np.ones(len(alive), dtype=bool)
-    starts = np.flatnonzero(np.r_[True, inst[1:] != inst[:-1]])
-    low = np.minimum.reduceat(centres, starts, axis=0) - reach
-    high = np.maximum.reduceat(centres, starts, axis=0) + reach
-    corners = np.where(_BOX_CORNERS[None], high[:, None, :], low[:, None, :])     # (groups, 8, 3)
-    clip = corners @ view_projection[:3] + view_projection[3]
-    w = clip[..., 3]
-    out = (np.all(clip[..., 0] > w, axis=1) | np.all(clip[..., 0] < -w, axis=1)
-           | np.all(clip[..., 1] > w, axis=1) | np.all(clip[..., 1] < -w, axis=1)
-           | np.all(clip[..., 2] > w, axis=1) | np.all(clip[..., 2] < 0, axis=1) | np.all(w <= 0, axis=1))
-    keep_group = ~out
-    sizes = np.diff(np.r_[starts, len(alive)])
-    return np.repeat(keep_group, sizes)
-
-
 def _pack(channels, d, rot):
     """D3DCOLOR from the channels; a bump emitter's RGB is its rotation step's entry."""
-    r, g, b, a = (c.astype(np.uint32) for c in channels)
+    r, g, b, a = np.asarray(channels).astype(np.uint32)
     colour = (a << 24) | (r << 16) | (g << 8) | b
     if d.blend == BLEND_BUMP:
         colour = (colour & np.uint32(0xFF000000)) | BUMP_COLOURS[rot]
     return colour
 
 
-def _particle_data(system, state):
+def particle_data(system, state):
     """The camera-independent part of an emitter's vertices (FUN_140138a50):
     the live slots in slot order, their centres, sizes, colours, atlas cells
-    and rotation steps. Kept until the system changes (a step, the spawn
-    factor or the placements), so a moving camera only re-culls, re-sorts
-    and re-builds the corners."""
-    if state.cache_key == system.changes and state.cache is not None:
-        return state.cache or None
+    and rotation steps (a weather emitter's positions, a tailed emitter's
+    velocities). Kept until the system changes (a step, the spawn factor or
+    the placements), so a moving camera only re-culls, re-sorts and
+    re-builds the corners; while the system is ``held`` (work queued for it,
+    ParticleSystems.advance) the last snapshot stays, so the frame shows the
+    particles as they were when it was taken (none before the first), and
+    the frame never reads the state the worker may be changing."""
+    data = state.cache
+    if system.held:
+        if data is None:
+            return None
+    elif data is None or data["key"] != system.changes:
+        data = snapshot(system, state)
+    return data if "alive" in data else None
+
+
+def snapshot(system, state, publish=True):
+    """Take particle_data's snapshot of the emitter now: a new dict, never
+    changed once published as ``state.cache`` (a frame may read it while
+    ParticleSystems' worker takes the next one)."""
     d = state.d
     alive = np.flatnonzero((state.age >= 0.) & state.enabled)
-    data = {}
+    data = {"key": system.changes, "frozen": state.frozen}
     if alive.size:
-        age = state.age[alive] / state.life[alive] * 31.
+        points = track_points(state.age[alive] / state.life[alive] * 31.)
         # Size (FUN_14013e2f0): 0.5 x scale x (1 + random scale) x the group's size factor (1), 0 when negative.
-        size = np.maximum(.5 * sample_float(d.tracks[4].table, age) * (1. + state.random_scale[alive]), 0.)
+        size = np.maximum(.5 * sample_float(d.tracks[4].table, None, points) * (1. + state.random_scale[alive]), 0.)
         # Colour: track + offset, clamped (faded later for weather), x the group colour (1).
-        channels = [np.clip(sample_bytes(d.tracks[i].table, age) + state.colour_offset[alive, i], 0, 255)
-                    .astype(np.float64) for i in range(4)]
+        channels = np.clip(sample_bytes(state.colour_tables, None, points) + state.colour_offset[alive].T,
+                           0, 255).astype(np.float64)
         # Atlas frame.
         side = max(1, int(math.isqrt(max(1, d.texture_size))))
-        index = sample_float(d.tracks[5].table, age).astype(np.int64)
+        index = sample_float(d.tracks[5].table, None, points).astype(np.int64)
         du = 1. / side
         # Rotation index (FUN_140141600): angle x 256 / 2 pi, reversed for a
         # reverse-spinning particle, clamped to 0..255.
@@ -1075,96 +1108,202 @@ def _particle_data(system, state):
             rot = np.where(state.reverse[alive], 255 - rot, rot)
         rot = np.clip(rot, 0, 255)
         u, v = (index % side) * du, (index // side) * du
-        uv = np.empty((len(alive), d.vertices, 2))
+        uv = np.empty((len(alive), d.vertices, 2), dtype=np.float32)     # as the vertex stores it
         if d.vertices == 4:
-            uv[:, :, 0] = np.stack((u, u, u + du, u + du), axis=1)
-            uv[:, :, 1] = np.stack((v + du, v, v, v + du), axis=1)
+            uv[:, 0, 0] = uv[:, 1, 0] = u
+            uv[:, 2, 0] = uv[:, 3, 0] = u + du
+            uv[:, 0, 1] = uv[:, 3, 1] = v + du
+            uv[:, 1, 1] = uv[:, 2, 1] = v
         else:
-            uv[:, :, 0] = np.stack((u + .5 * du, u + du, u), axis=1)
-            uv[:, :, 1] = np.stack((v, v + du, v + du), axis=1)
-        data = dict(alive=alive, inst=state.instance_of(alive), size=size, channels=channels,
+            uv[:, 0, 0] = u + .5 * du
+            uv[:, 1, 0] = u + du
+            uv[:, 2, 0] = u
+            uv[:, 0, 1] = v
+            uv[:, 1, 1] = uv[:, 2, 1] = v + du
+        data.update(alive=alive, inst=state.instance_of(alive), size=size, channels=channels,
                     colour=_pack(channels, d, rot), uv=uv, rot=rot,
-                    centres=None if d.weather else system.world_points(state, alive), reach=_reach(d))
-    state.cache, state.cache_key = data, system.changes
-    return data or None
+                    centres=None if d.weather else system.world_points(state, alive), reach=_reach(d),
+                    positions=state.pos[alive] if d.weather else None,
+                    velocity=state.velocity[alive] if d.has_tail else None)
+        if not d.weather:
+            data["box"] = _boxes(data["centres"], data["inst"], data["reach"])
+    if publish:
+        state.cache = data
+    return data
 
 
 def batch_vertices(system: SystemBatch, state: EmitterState, camera: Camera, view_projection=None):
     """FUN_140134480 + FUN_140138a50 for one emitter of every instance:
     [EmitterBatch] of the instances with something (in view) to draw."""
-    d = state.d
-    data = _particle_data(system, state)
-    if data is None:
-        return []
-    alive, inst = data["alive"], data["inst"]
-    sel = np.arange(len(alive))
-    fade = None
-    if d.weather:
-        centre = weather_centre(camera, d)
-        local = wrap_cube(state.pos[alive] - centre, d.position.side)
-        centres = centre + local
-        if d.weather_fade_length != 0.:
-            # THEORY (pass53): the near fade by the distance from the eye.
-            dist = np.linalg.norm(centres - camera.eye, axis=1)
-            fade = np.clip((dist - d.weather_fade_start) / d.weather_fade_length, 0., 1.)
-    else:
-        centres = data["centres"]
-    keep = _cull(alive, inst, centres, data["reach"], state.instances, view_projection)
-    if not np.all(keep):
-        sel = sel[keep]
-        if not sel.size:
-            return []
-    # Order (FUN_14013e5e0 / FUN_14013e7e0): the sorted blends far to near
-    # (OBSERVED descending squared distance), the others in slot order.
-    if d.sorted and d.blend in (FROZEN_SORTED_BLENDS if state.frozen else SORTED_BLENDS) and not d.no_depth_test:
-        dist = ((centres[sel] - camera.eye) ** 2).sum(axis=1)
-        sel = sel[np.lexsort((-dist, inst[sel]))]
-    alive, inst, centres = alive[sel], inst[sel], centres[sel]
-    size, rot = data["size"][sel], data["rot"][sel]
-    if fade is None:
-        colour = data["colour"][sel]
-    else:
-        channels = [c[sel] for c in data["channels"]]
-        fade = fade[sel]
-        if d.blend in (1, 4):
-            for i in range(3):
-                channels[i] = np.floor(channels[i] * fade)
-        elif d.blend in (2, 5, 7):
-            channels[3] = np.floor(channels[3] * fade)
-        colour = _pack(channels, d, rot)
-    nv = d.vertices
-    base = CORNERS[nv][rot]                                   # (n, nv, 2)
-    if d.world_oriented:
-        if d.link_to_system:
-            # THEORY: a linked world-oriented emitter lies in its system's xy plane.
-            ax = system.rotations[inst][:, :, 0]
-            ay = system.rotations[inst][:, :, 1]
-            ax = ax / np.maximum(np.linalg.norm(ax, axis=1, keepdims=True), 1e-12)
-            ay = ay / np.maximum(np.linalg.norm(ay, axis=1, keepdims=True), 1e-12)
-            offsets = base[..., 0:1] * ax[:, None, :] + base[..., 1:2] * ay[:, None, :]
+    return frame_batches([(system, state)], camera, view_projection)[0]
+
+
+def _boxes(centres, inst, reach):
+    """Each instance's box (centres +- reach) for the cull: (low, high,
+    particles per instance), instances in slot order."""
+    starts = np.flatnonzero(np.r_[True, inst[1:] != inst[:-1]])
+    low = np.minimum.reduceat(centres, starts, axis=0) - reach
+    high = np.maximum.reduceat(centres, starts, axis=0) + reach
+    return low, high, np.diff(np.r_[starts, len(inst)])
+
+
+def _visible(low, high, view_projection):
+    """Whether each box (low, high) is in the view. THEORY (pass53): the
+    editor culls a particle task by its group's box."""
+    corners = np.where(_BOX_CORNERS[None], high[:, None, :], low[:, None, :])     # (boxes, 8, 3)
+    clip = corners @ view_projection[:3] + view_projection[3]
+    w = clip[..., 3]
+    out = (np.all(clip[..., 0] > w, axis=1) | np.all(clip[..., 0] < -w, axis=1)
+           | np.all(clip[..., 1] > w, axis=1) | np.all(clip[..., 1] < -w, axis=1)
+           | np.all(clip[..., 2] > w, axis=1) | np.all(clip[..., 2] < 0, axis=1) | np.all(w <= 0, axis=1))
+    return ~out
+
+
+_X_AXIS, _Y_AXIS = np.array((1., 0., 0.)), np.array((0., 1., 0.))
+
+
+def frame_batches(items, camera: Camera, view_projection=None, snapshots=None):
+    """batch_vertices for many emitters at once: ``items`` are (system,
+    state) pairs, drawn from their particle_data (or the given
+    ``snapshots``, one per item); returns one [EmitterBatch] list per item.
+    The per-particle work runs over every item's particles together (one
+    numpy pass per vertex count), each value computed by the same
+    operations as for one emitter alone."""
+    if snapshots is None:
+        snapshots = [particle_data(system, state) for system, state in items]
+    out = [[] for _ in items]
+    groups = {}
+    for k, ((system, state), data) in enumerate(zip(items, snapshots)):
+        if data is not None and "alive" in data:
+            groups.setdefault(state.d.vertices, []).append(k)
+    for nv, members in groups.items():
+        _frame_group(items, snapshots, members, nv, camera, view_projection, out)
+    return out
+
+
+def _sorted(d, frozen):
+    return d.sorted and d.blend in (FROZEN_SORTED_BLENDS if frozen else SORTED_BLENDS) and not d.no_depth_test
+
+
+def _frame_group(items, snapshots, members, nv, camera, view_projection, out):
+    """frame_batches for the items of one vertex count."""
+    eye = camera.eye
+    parts = []      # per item: (k, system, state, data, centres, colour)
+    lows, highs, box_sizes = [], [], []
+    for k in members:
+        system, state = items[k]
+        d = state.d
+        data = snapshots[k]
+        colour = data["colour"]
+        if d.weather:
+            centre = weather_centre(camera, d)
+            local = wrap_cube(data["positions"] - centre, d.position.side)
+            centres = centre + local
+            if d.weather_fade_length != 0.:
+                # THEORY (pass53): the near fade by the distance from the eye.
+                dist = np.linalg.norm(centres - eye, axis=1)
+                fade = np.clip((dist - d.weather_fade_start) / d.weather_fade_length, 0., 1.)
+                channels = data["channels"].copy()
+                if d.blend in (1, 4):
+                    channels[:3] = np.floor(channels[:3] * fade)
+                elif d.blend in (2, 5, 7):
+                    channels[3] = np.floor(channels[3] * fade)
+                colour = _pack(channels, d, data["rot"])
         else:
-            offsets = base[..., 0:1] * np.array((1., 0., 0.)) + base[..., 1:2] * np.array((0., 1., 0.))
+            centres = data["centres"]
+        if view_projection is not None:
+            box = _boxes(centres, data["inst"], data["reach"]) if d.weather else data["box"]
+            lows.append(box[0])
+            highs.append(box[1])
+            box_sizes.append(box[2])
+        parts.append((k, system, state, data, centres, colour))
+    counts = np.array([len(p[3]["alive"]) for p in parts], dtype=np.int64)
+    offsets_of = np.cumsum(counts) - counts
+    item = np.repeat(np.arange(len(parts)), counts)
+    inst = np.concatenate([p[3]["inst"] for p in parts])
+    centres = np.concatenate([p[4] for p in parts])
+    if view_projection is not None:
+        keep = np.repeat(_visible(np.concatenate(lows), np.concatenate(highs), view_projection),
+                         np.concatenate(box_sizes))
+        sel = np.flatnonzero(keep)
+        if not sel.size:
+            return
     else:
-        offsets = base[..., 0:1] * camera.right + base[..., 1:2] * camera.up
-    offsets = offsets * size[:, None, None]
-    if d.has_tail:
-        velocity = state.velocity[alive]
+        sel = np.arange(len(item))
+    # Order (FUN_14013e5e0 / FUN_14013e7e0): within each instance the sorted
+    # blends far to near (OBSERVED descending squared distance), the others
+    # in slot order. Items and instances keep their order.
+    by_item = np.array([_sorted(p[2].d, p[3]["frozen"]) for p in parts])
+    key = item[sel] * (np.int64(1) << 32) + inst[sel]
+    if by_item.any():
+        far = np.zeros(len(sel))
+        by = by_item[item[sel]]
+        far[by] = -((centres[sel[by]] - eye) ** 2).sum(axis=1)
+        sel = sel[np.lexsort((far, key))]
+    item, inst, centres = item[sel], inst[sel], centres[sel]
+    size = np.concatenate([p[3]["size"] for p in parts])[sel]
+    rot = np.concatenate([p[3]["rot"] for p in parts])[sel]
+    colour = np.concatenate([p[5] for p in parts])[sel]
+    uv = np.concatenate([p[3]["uv"] for p in parts])[sel]
+    # The corners (FUN_14013e890): the rotation step's base corners along
+    # two axes, x the size: the camera plane, the world xy plane when world
+    # oriented, or (THEORY) a linked world-oriented emitter's system xy
+    # plane. The first two are tables of the 256 steps for this frame.
+    m = len(sel)
+    first = np.searchsorted(item, np.arange(len(parts) + 1))
+    corners = CORNERS[nv]
+    tables = {}
+    table_of = np.zeros(len(parts), dtype=np.int64)
+    linked = []
+    for j, (k, system, state, data, _, _) in enumerate(parts):
+        d = state.d
+        if first[j] == first[j + 1]:
+            continue
+        if not d.world_oriented:
+            table_of[j] = tables.setdefault("camera", len(tables))
+        elif d.link_to_system:
+            linked.append(j)
+        else:
+            table_of[j] = tables.setdefault("world", len(tables))
+    table = np.zeros((max(len(tables), 1) * ROTATION_STEPS, nv, 3))
+    for name, t in tables.items():
+        ax, ay = (camera.right, camera.up) if name == "camera" else (_X_AXIS, _Y_AXIS)
+        table[t * ROTATION_STEPS:(t + 1) * ROTATION_STEPS] = corners[..., 0:1] * ax + corners[..., 1:2] * ay
+    offsets = table[rot + table_of[item] * ROTATION_STEPS]
+    for j in linked:
+        a, b = first[j], first[j + 1]
+        system = parts[j][1]
+        rotations = system.rotations[inst[a:b]]
+        x, y = rotations[:, :, 0], rotations[:, :, 1]
+        ax = x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
+        ay = y / np.maximum(np.linalg.norm(y, axis=1, keepdims=True), 1e-12)
+        base = corners[rot[a:b]]
+        offsets[a:b] = base[..., 0:1] * ax[:, None, :] + base[..., 1:2] * ay[:, None, :]
+    offsets *= size[:, None, None]
+    for j, (k, system, state, data, _, _) in enumerate(parts):
+        a, b = first[j], first[j + 1]
+        d = state.d
+        if a == b or not d.has_tail:
+            continue
+        # The item's particles in this frame's order: its selected rows.
+        velocity = data["velocity"][sel[a:b] - offsets_of[j]]
         if d.link_to_system:
-            velocity = _rotate_by(system.rotations, inst, velocity)
-        tails = _tails(d, velocity, centres, size, camera, nv)
+            velocity = _rotate_by(system.rotations, inst[a:b], velocity)
+        tails = _tails(d, velocity, centres[a:b], size[a:b], camera, nv)
         if tails is not None:
             mask, tail_offsets = tails
-            offsets[mask] = tail_offsets
-    vertices = np.empty((len(alive), nv), dtype=VERTEX)
-    vertices["position"] = centres[:, None, :] + offsets
-    vertices["colour"] = colour[:, None]
-    vertices["uv"] = data["uv"][sel]
-    out = []
-    starts = np.flatnonzero(np.r_[True, inst[1:] != inst[:-1]])
-    ends = np.r_[starts[1:], len(inst)]
-    for s, e in zip(starts.tolist(), ends.tolist()):
-        out.append(EmitterBatch(d, vertices[s:e].reshape(-1), nv, centres[s:e], int(inst[s])))
-    return out
+            offsets[a:b][mask] = tail_offsets
+    vertices = np.empty((m, nv), dtype=VERTEX)
+    raw = vertices.view(np.float32).reshape(m, nv, 6)
+    raw[..., 0:3] = centres[:, None, :] + offsets
+    raw.view(np.uint32)[..., 3] = colour[:, None]
+    raw[..., 4:6] = uv
+    runs = np.flatnonzero(np.r_[True, (item[1:] != item[:-1]) | (inst[1:] != inst[:-1])])
+    ends = np.r_[runs[1:], m]
+    for s, e in zip(runs.tolist(), ends.tolist()):
+        j = int(item[s])
+        out[parts[j][0]].append(EmitterBatch(parts[j][2].d, vertices[s:e].reshape(-1), nv, centres[s:e],
+                                             int(inst[s])))
 
 
 def emitter_vertices(system, state, camera):

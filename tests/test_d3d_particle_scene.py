@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from tededit.d3d import particle_scene as S
 from tededit.d3d.camera import EditorCamera
@@ -264,3 +265,107 @@ def test_mixed_quads_and_triangles_share_one_index_list():
     for draw in scene.transparent_draws:
         start, primitives = draw[2], draw[3]
         assert 0 <= start and start + 3 * primitives <= len(indices)
+
+
+def _states(sim):
+    out = []
+    for g in sim.groups:
+        b = g.batch
+        out.append((b.rng.state, b.pending, b.intensity, b.changes))
+        for s in b.emitters:
+            out.append(tuple(a.tobytes() for a in (s.pos, s.base_velocity, s.velocity, s.age, s.life, s.angle,
+                                                   s.colour_offset, s.enabled, s.free, s.top))
+                       + (s.clock, s.last))
+    return out
+
+
+def _queued_run(mode, frames=90):
+    a = assets(**{"P_A.ALO": system(spread(2), spread(1, {0x05: u32(0)}, "tri")),
+                  "P_B.ALO": system(spread(5))})
+    sim = S.ParticleSystems(4).set_sources([place("one", "P_A.ALO"), place("two", "P_A.ALO", 50.),
+                                            place("three", "P_B.ALO")], a)
+    if mode == "worker":
+        sim.start_worker()
+    dts = np.random.default_rng(6).uniform(1 / 140, 1 / 25, frames)
+    for dt in dts:
+        sim.advance(dt, 0. if mode == "budget" else None)
+    sim.flush()
+    sim.stop_worker()
+    return sim
+
+
+def test_queued_steps_reach_the_same_states():
+    """The view's queue (on a budget or on the worker) runs each system's
+    steps in order with the same times: the same particles as at once."""
+    now = _queued_run("now")
+    camera = S.Camera.from_matrices(*[np.asarray(m, float) for m in CAMERA.matrices(640, 480)[1:]])
+    expected = [(s.key, b.instance, b.vertices.tobytes()) for s, b in now.batches(camera)]
+    assert expected
+    for mode in ("budget", "worker"):
+        sim = _queued_run(mode)
+        assert sim.pending == 0 and _states(sim) == _states(now), mode
+        assert [(s.key, b.instance, b.vertices.tobytes()) for s, b in sim.batches(camera)] == expected, mode
+
+
+def test_a_budget_spreads_the_steps_and_holds_their_systems():
+    a = assets(**{"P_A.ALO": system(spread()), "P_B.ALO": system(spread(1))})
+    sim = S.ParticleSystems().set_sources([place("one", "P_A.ALO"), place("two", "P_B.ALO")], a)
+    sim.advance(.1, 0.)              # the first op only: P_A's step
+    first, second = (g.batch for g in sim.groups)
+    assert sim.pending == 3 and first.held and second.held     # P_A snapshot, P_B step and snapshot
+    version = sim.version
+    for _ in range(S.MAX_STEP_LAG):
+        sim.advance(.001, 0.)
+    assert sim.pending == 0 and not first.held and not second.held
+    assert sim.version > version
+    assert all(s.cache["key"] == g.batch.changes for g in sim.groups for s in g.batch.emitters)
+
+
+def test_the_worker_waits_for_the_frame_and_flush_overrides():
+    a = assets(**{"P_A.ALO": system(spread())})
+    sim = S.ParticleSystems().set_sources([place("one", "P_A.ALO")], a)
+    sim.start_worker()
+    try:
+        sim.frame_begin()
+        sim.advance(.1)
+        assert sim.pending == 2                 # step, snapshot: the frame is still running
+        sim.flush()                             # no deadlock: a flush runs the work now
+        assert sim.pending == 0 and not sim.groups[0].batch.held
+        sim.frame_end(1e30)
+        sim.advance(.1)
+        sim.flush()
+        assert sim.pending == 0
+    finally:
+        sim.stop_worker()
+    sim.advance(.1)                             # without the worker: at once
+    assert sim.pending == 0
+
+
+def test_a_worker_failure_reaches_the_frame():
+    scene = scene_with([place("one", "P_A.ALO")], assets(**{"P_A.ALO": system(spread())}))
+    scene.set_worker(True)
+    scene.sync(CAMERA, 640, 480, .1)
+    scene.sim.flush()
+
+    def broken(dt):
+        raise ValueError("boom")
+    scene.sim.groups[0].batch.step = broken
+    scene.sync(CAMERA, 640, 480, .2)
+    with pytest.raises(RuntimeError, match="boom"):
+        scene.sim.flush()
+    with pytest.raises(RuntimeError, match="boom"):
+        scene.sync(CAMERA, 640, 480, .1)
+    scene.close()
+    assert scene.sim._worker is None
+
+
+def test_a_held_systems_changes_show_when_its_work_is_done():
+    a = assets(**{"P_A.ALO": system(spread())})
+    sim = S.ParticleSystems().set_sources([place("one", "P_A.ALO")], a)
+    batch_ = sim.groups[0].batch
+    batch_.queued, batch_.held = 2, True
+    version = sim.version
+    sim._finish(batch_, True)                   # a snapshot that changed what is shown
+    assert sim.version == version and batch_.held
+    sim._finish(batch_, False)                  # then work that changed nothing
+    assert sim.version == version + 1 and not batch_.held

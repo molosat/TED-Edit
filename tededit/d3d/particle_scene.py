@@ -19,13 +19,22 @@ emitter is one draw through the prim effect of its blend mode
 (MODE_EFFECTS), heat emitters through mode 2 in the heat phase. Transparent
 draws merge with the transparent objects far to near (one sorted list,
 pass50 section 5); background draws follow the background objects.
+
+Frame time: the view queues each system's steps (10 a second each) with a
+snapshot of its vertex data, and a worker thread runs them between the
+frames' own Python work (ParticleSystems.advance, frame_begin/frame_end);
+the frame draws each system's last snapshot, so the systems go through the
+editor's states, a few frames late, and no frame waits for a step. Capture
+and the verifier step at once.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 import threading
+from time import perf_counter
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -33,8 +42,8 @@ import numpy as np
 
 from ..alo import AloError, _bone_visible, engine_alt
 from ..particle_alo import is_particle_alo, parse_particle_alo
-from .particles import (DEPTH_TEXTURE_BLENDS, QUAD_INDICES, Camera, Random, SystemBatch, Transform,
-                        batch_vertices, ground_collider)
+from .particles import (DEPTH_TEXTURE_BLENDS, QUAD_INDICES, VERTEX, Camera, Random, SystemBatch, Transform,
+                        frame_batches, ground_collider, particle_data, snapshot)
 from .prims import FVF_LINE, MODE_EFFECTS, RS, STATE_RENDER, STATE_SAMPLER
 from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_TRANSFORM, TOPOLOGY_TRIANGLES,
                        RendererError, UnknownParameterError)
@@ -51,6 +60,17 @@ _ALPHATESTENABLE = 15
 PARTICLE_WORLD, PARTICLE_VIEW, PARTICLE_PROJECTION = 4097, 4098, 4099
 # The editor's clock (pass49): a frame's dt is capped at 1 s.
 MAX_FRAME_DT = 1.
+# The view's share of a frame for the systems' queued steps (seconds), and
+# the frames a step may wait before it runs regardless (ParticleSystems.advance).
+STEP_BUDGET = .003
+MAX_STEP_LAG = 4
+# The worker (ParticleSystems._may_start): how soon after a frame's Python
+# work it may start work of any length, the frames after which work starts
+# even during a frame (a tick at 60 Hz), and the frames after which the frame
+# waits for the queue (a starved thread).
+WORKER_WINDOW_START = .002
+WORKER_URGENT_LAG = 6
+MAX_WORKER_LAG = 120
 # The heat emitters' mode (FUN_140138810: isHeatParticle draws as mode 2).
 HEAT_DRAW_MODE = 2
 BACKGROUND, TRANSPARENT, HEAT = "background", "transparent", "heat"
@@ -399,6 +419,7 @@ class _Group:
     file: str
     sources: list           # ParticleSource per instance
     batch: SystemBatch
+    intensity: float | None = None   # the last spawn factor passed to the batch
 
 
 def _seed(key):
@@ -424,6 +445,17 @@ class ParticleSystems:
         self.scenario = None
         self._serial = 0
         self.version = 0          # bumped whenever a particle may have changed
+        self._queue = deque()     # (frame, batch, "step" | "intensity" | "snapshot", value), oldest first
+        self._cost = {}           # (id(batch), kind) -> its recent run time (seconds)
+        self._frame = 0
+        # The worker thread (start_worker) and what it shares with the frame.
+        self._lock = threading.Condition()
+        self._worker = None
+        self._running = self._stopping = False
+        self._flushing = 0
+        self._in_frame = False
+        self._window = None       # (opened, closes): the frame's idle time (frame_end), None: no frames
+        self.error = None
 
     @property
     def keys(self):
@@ -433,6 +465,7 @@ class ParticleSystems:
         """Keep the placements whose key and file are unchanged (their
         particles live on, moved ones re-placed), drop the others and start
         the new ones in a new batch per file."""
+        self.flush()
         self.assets = assets
         self.failures = []
         wanted, missing = {}, {}
@@ -468,6 +501,8 @@ class ParticleSystems:
             batch.ground = self._ground
             groups.append(_Group(file, members, batch))
         self.groups = groups
+        live = {id(group.batch) for group in groups}
+        self._cost = {key: value for key, value in self._cost.items() if key[0] in live}
         self.version += 1
         for file, count in sorted(missing.items()):
             if assets is not None and not any(file in f for f in assets.failures):
@@ -476,6 +511,7 @@ class ParticleSystems:
 
     def set_ground(self, collider):
         """The ground the systems' emitters collide with (particles.ground_collider)."""
+        self.flush()
         self._ground = collider
         for group in self.groups:
             group.batch.ground = collider
@@ -484,6 +520,7 @@ class ParticleSystems:
         """The scene wind (wind_speed x (cos, sin)(heading), as the objects'),
         which wind-affected emitters take: THEORY (pass53) that the editor's
         particle group +0x21c is the same scene wind."""
+        self.flush()
         self._wind = np.asarray(wind, dtype=np.float64).copy()
         for group in self.groups:
             group.batch.wind = self._wind.copy()
@@ -491,24 +528,228 @@ class ParticleSystems:
 
     def set_timeline(self, scenario):
         """Run ``scenario``'s phases (None: no weather) on the weather sources."""
+        self.flush()
         self.scenario = scenario
         self.timeline = None if scenario is None else WeatherTimeline(
             scenario, Random(_seed(("weather", scenario.name) + ((self.seed,) if self.seed else ()))))
 
-    def advance(self, dt):
-        """Advance every system by a frame of ``dt`` seconds (capped at 1 s)."""
+    def advance(self, dt, budget=None):
+        """Advance every system by a frame of ``dt`` seconds (capped at 1 s).
+
+        Each system's clock and throttle run here, frame by frame, as the
+        editor's. Without ``budget`` or a worker the work they call for (a
+        step, a new spawn factor) runs now (capture, the verifier). With
+        either (the view) it is queued, with a snapshot of the system's
+        vertex data after it: the worker thread (start_worker) runs the
+        queue as it comes; else it runs oldest first while this frame's
+        share stays under the ``budget`` (seconds), work queued
+        ``MAX_STEP_LAG`` frames ago or more regardless. A system's work runs
+        in its order with the same arguments, so its particles go through
+        the same states as without a queue; until its snapshot is taken the
+        frame draws its last one. The 10 Hz steps thus leave the frame (or
+        spread over the frames between them) and each system shows a few
+        frames late."""
         dt = min(max(float(dt), 0.), MAX_FRAME_DT)
+        queued = budget is not None or self._worker is not None
+        if not queued:
+            self.flush()
+        self._frame += 1
         intensity = self.timeline.advance(dt) if self.timeline is not None else None
+        with self._lock:
+            for group in self.groups:
+                batch = group.batch
+                work = []
+                if (intensity is not None and intensity != group.intensity and group.sources
+                        and group.sources[0].weather):
+                    group.intensity = intensity
+                    work.append(("intensity", intensity))
+                step = batch.accumulate(dt)
+                if step is not None:
+                    work.append(("step", step))
+                if not work:
+                    continue
+                if queued:
+                    work.append(("snapshot", None))
+                    batch.held = True
+                batch.queued += len(work)
+                self._queue.extend((self._frame, batch, kind, value) for kind, value in work)
+            if self._worker is not None:
+                self._lock.notify_all()
+                late = bool(self._queue) and self._frame - self._queue[0][0] > MAX_WORKER_LAG
+        if self._worker is None:
+            self._run_queue(budget)
+        elif late:
+            # The worker has fallen far behind (a starved thread): wait for it.
+            self.flush()
+
+    @property
+    def pending(self):
+        """Queued work (steps, spawn factors, snapshots) not yet run."""
+        return len(self._queue)
+
+    def flush(self):
+        """Run every queued step, spawn factor and snapshot now (wait for
+        the worker to run them)."""
+        if self._worker is None:
+            self._run_queue(None)
+            return
+        with self._lock:
+            self._flushing += 1
+            self._lock.notify_all()
+            try:
+                while (self._queue or self._running) and self.error is None:
+                    if not self._worker.is_alive():
+                        raise RuntimeError("Particle step thread ended with work queued")
+                    self._lock.wait(.1)
+            finally:
+                self._flushing -= 1
+        self._raise_error()
+
+    def _raise_error(self):
+        if self.error is not None:
+            raise RuntimeError(f"Particle step failed: {self.error}") from self.error
+
+    def start_worker(self):
+        """Run the queued work on a background thread from now on (the
+        view): the frame keeps only the vertex build. numpy releases the
+        GIL in its loops and the renderer's ctypes calls release it too, so
+        the thread mostly runs while the frame waits on the device."""
+        if self._worker is None:
+            self._stopping = False
+            self._worker = threading.Thread(target=self._work, name="particle steps", daemon=True)
+            self._worker.start()
+
+    def stop_worker(self):
+        """Stop the worker after the work it is running; the rest of the
+        queue stays (flush or advance runs it here)."""
+        worker = self._worker
+        if worker is None:
+            return
+        with self._lock:
+            self._stopping = True
+            self._lock.notify_all()
+        worker.join()
+        self._worker = None
+
+    def frame_begin(self):
+        """The frame's own Python work starts: the worker starts no more
+        work until frame_end (the two would take turns on the GIL, and the
+        frame would wait for each turn)."""
+        with self._lock:
+            self._in_frame = True
+
+    def frame_end(self, next_frame):
+        """The frame's Python work is done (the device draws and presents,
+        then the event loop waits): the worker may run work it expects to
+        finish before ``next_frame`` (perf_counter seconds), and work of any
+        length right at the window's start."""
+        with self._lock:
+            self._in_frame = False
+            self._window = (perf_counter(), float(next_frame))
+            self._lock.notify_all()
+
+    def _may_start(self, frame, batch, kind):
+        """Whether the worker may start this work now (under the lock):
+        not during the frame's Python work, and only if it should end before
+        the next frame, unless it waited a tick's worth of frames (a slow
+        machine's frames leave no idle time; the frame then shares the GIL)."""
+        if self._flushing or self._frame - frame >= WORKER_URGENT_LAG:
+            return True
+        if self._in_frame:
+            return False
+        if self._window is None:
+            return True
+        opened, closes = self._window
+        now = perf_counter()
+        return now + self._cost.get((id(batch), kind), 0.) <= closes or now - opened <= WORKER_WINDOW_START
+
+    def _work(self):
+        while True:
+            with self._lock:
+                while not self._stopping and not (self._queue and self._may_start(*self._queue[0][:3])):
+                    self._lock.wait()
+                if self._stopping:
+                    return
+                _, batch, kind, value = self._queue[0]
+                self._running = True
+            try:
+                changed = self._run_op(batch, kind, value)
+            except Exception as exc:     # reported by the next frame (flush / check)
+                with self._lock:
+                    self.error = exc
+                    self._running = False
+                    self._lock.notify_all()
+                return
+            with self._lock:
+                self._queue.popleft()
+                self._finish(batch, changed)
+                self._running = False
+                self._lock.notify_all()
+
+    def check(self):
+        """Raise the worker's failure, if any (the frame reports it). The
+        failure stays: these systems stop, and the scene keeps reporting it
+        until it replaces them (another map, the Particles layer)."""
+        self._raise_error()
+
+    def _run_op(self, batch, kind, value):
+        """Run one piece of queued work; whether it changed what the frame
+        shows (a snapshot) or would (a step or spawn factor)."""
+        began = perf_counter()
         changed = False
-        for group in self.groups:
-            if intensity is not None and group.sources and group.sources[0].weather:
-                before = group.batch.intensity
-                group.batch.set_intensity(intensity)
-                changed |= group.batch.intensity != before
-            changed |= bool(group.batch.advance(dt))
-        if changed:
-            # Only a step (10 a second) or a new spawn factor changes a particle.
-            self.version += 1
+        if kind == "intensity":
+            before = batch.intensity
+            batch.set_intensity(value)
+            changed = batch.intensity != before
+        elif kind == "step":
+            batch.step(value)
+            changed = True
+        else:
+            # Take every emitter's snapshot first, then publish them together.
+            stale = [state for state in batch.emitters if state.cache is None or state.cache["key"] != batch.changes]
+            taken = [snapshot(batch, state, publish=False) for state in stale]
+            for state, data in zip(stale, taken):
+                state.cache = data
+            changed = bool(stale)
+        key = (id(batch), kind)
+        self._cost[key] = .5 * (self._cost.get(key, 0.) + perf_counter() - began)
+        return changed
+
+    def _finish(self, batch, changed):
+        """Count one piece of a batch's work done (under the lock). A held
+        system's changes show when its last queued work is done."""
+        batch.unshown |= changed
+        batch.queued -= 1
+        if not batch.queued:
+            batch.held = False
+            if batch.unshown:
+                batch.unshown = False
+                self.version += 1
+
+    def _run_queue(self, budget):
+        """Run the queue's oldest work here: all of it without a budget;
+        else the overdue work, then more while this frame's share stays
+        within the budget, or within the queue's estimated cost spread over
+        the frames left before its oldest work falls due, if that is more."""
+        queue = self._queue
+        if not queue:
+            return
+        start = perf_counter()
+        allowance = None
+        if budget is not None:
+            left = max(1, MAX_STEP_LAG - (self._frame - queue[0][0]))
+            cost = sum(self._cost.get((id(batch), kind), 0.) for _, batch, kind, _ in queue)
+            allowance = max(budget, cost / left)
+        first = True
+        while queue:
+            frame, batch, kind, value = queue[0]
+            if (allowance is not None and not first and self._frame - frame < MAX_STEP_LAG
+                    and perf_counter() - start + self._cost.get((id(batch), kind), 0.) > allowance):
+                break
+            first = False
+            changed = self._run_op(batch, kind, value)
+            queue.popleft()
+            self._finish(batch, changed)
 
     def warm(self, seconds, frame=1. / 60.):
         """Run ``seconds`` of frames from the current state (capture)."""
@@ -516,11 +757,30 @@ class ParticleSystems:
             self.advance(frame)
 
     def batches(self, camera, view_projection=None):
-        """[(source, EmitterBatch)] of the emitters in view, per placement."""
+        """[(source, EmitterBatch)] of the emitters in view, per placement.
+        Each emitter's batches are kept until its system changes or the
+        camera moves, so a frame only rebuilds the systems that stepped."""
         out = []
+        view = (camera.eye.tobytes(), camera.right.tobytes(), camera.up.tobytes(), camera.forward.tobytes(),
+                float(camera.sx), float(camera.sy),
+                None if view_projection is None else np.asarray(view_projection, dtype=np.float64).tobytes())
+        stale, snapshots = [], []
         for group in self.groups:
             for state in group.batch.emitters:
-                for batch in batch_vertices(group.batch, state, camera, view_projection):
+                particle_data(group.batch, state)
+                data = state.cache
+                if data is None:            # held before its first snapshot: nothing to draw yet
+                    state.vertex_cache, state.vertex_key = (), None
+                elif state.vertex_key != (data["key"], view):
+                    stale.append((group.batch, state))
+                    snapshots.append(data)
+        if stale:
+            built = frame_batches(stale, camera, view_projection, snapshots)
+            for (system, state), data, batches in zip(stale, snapshots, built):
+                state.vertex_cache, state.vertex_key = batches, (data["key"], view)
+        for group in self.groups:
+            for state in group.batch.emitters:
+                for batch in state.vertex_cache:
                     out.append((group.sources[batch.instance], batch))
         return out
 
@@ -530,6 +790,7 @@ class ParticleScene:
 
     def __init__(self, renderer, effects):
         self.renderer, self.effects = renderer, effects
+        self._worker = False
         self.sim = ParticleSystems()
         self._model = self._document = None
         self._objects = self._sky = None
@@ -551,6 +812,8 @@ class ParticleScene:
         self.lighting = None
         self.seconds = 0.
         self.failures = []
+        # sync's share of a frame for queued steps (None: step at once).
+        self.step_budget = STEP_BUDGET
 
     # --- inputs -----------------------------------------------------------
 
@@ -563,7 +826,7 @@ class ParticleScene:
         if document is not self._document:
             if self._document is not None:
                 # Another map: its systems start afresh with its clock.
-                self.sim = ParticleSystems()
+                self._replace_sim(ParticleSystems())
                 self.seconds = 0.
             self._document = document
             self._dirty = True
@@ -588,6 +851,39 @@ class ParticleScene:
             self.lighting = lighting
             self._dirty = True
 
+    def set_worker(self, on):
+        """Step the systems on a background thread (the view); off, sync
+        runs the steps within ``step_budget``."""
+        self._worker = bool(on)
+        if self._worker:
+            self.sim.start_worker()
+        else:
+            self._replace_sim(self.sim, worker=False)
+
+    def _replace_sim(self, sim, worker=None):
+        old, self.sim = self.sim, sim
+        if old is not sim:
+            old.stop_worker()
+        if worker is None:
+            worker = self._worker
+        if worker:
+            sim.start_worker()
+        else:
+            # The steps run here from now on (the rest of the queue too).
+            sim.stop_worker()
+
+    def close(self):
+        """Stop the worker thread (the view is going away)."""
+        self.sim.stop_worker()
+
+    def frame_begin(self):
+        """The view's frame starts its Python work (ParticleSystems.frame_begin)."""
+        self.sim.frame_begin()
+
+    def frame_end(self, next_frame):
+        """The view's frame hands over to the device (ParticleSystems.frame_end)."""
+        self.sim.frame_end(next_frame)
+
     def set_visible(self, visible):
         """The Particles layer (on, as the editor, which has no switch)."""
         visible = bool(visible)
@@ -596,7 +892,7 @@ class ParticleScene:
             if visible:
                 # The editor restarts stopped emitters when they show again
                 # (FUN_14014a2a0); TED-Edit starts them afresh.
-                self.sim = ParticleSystems()
+                self._replace_sim(ParticleSystems())
                 self._dirty = True
 
     def set_objects_visible(self, visible):
@@ -764,7 +1060,8 @@ class ParticleScene:
     # --- frame ---------------------------------------------------------------
 
     def sync(self, camera, width, height, dt=0.):
-        """Advance the systems by ``dt`` and record this frame's draws."""
+        """Advance the systems by ``dt`` and record this frame's draws (the
+        steps queued: set_worker, step_budget)."""
         failures = []
         if not self._visible:
             self._lists = ([], [], [], [], [])
@@ -779,14 +1076,17 @@ class ParticleScene:
             if scenario is not self.sim.scenario:
                 self.sim.set_timeline(scenario)
             self._dirty = False
+        self.sim.check()
         self.seconds += min(max(float(dt), 0.), MAX_FRAME_DT)
-        self.sim.advance(dt)
+        self.sim.advance(dt, self.step_budget)
         self.draw_frame(camera, width, height, failures)
 
     def warm(self, camera, width, height, seconds, frame=1. / 60.):
         """Capture: run ``seconds`` of frames from a fresh start (the editor's
-        systems start when the map opens) and record the last frame."""
-        self.sim = ParticleSystems().set_sources(self.sources(), self._assets) if self._visible else ParticleSystems()
+        systems start when the map opens) and record the last frame. The new
+        systems step at once, worker or not."""
+        self._replace_sim(ParticleSystems().set_sources(self.sources(), self._assets) if self._visible
+                          else ParticleSystems(), worker=False)
         self.sim.set_wind(self.wind())
         self.sim.set_ground(self.ground())
         self._dirty = False
@@ -854,7 +1154,8 @@ class ParticleScene:
         if not specs:
             self.failures = self._status(failures)
             return
-        all_vertices = np.concatenate(vertices)
+        # The same records joined as plain words (structured concatenation is slow).
+        all_vertices = np.concatenate([v.view(np.float32) for v in vertices]).view(VERTEX)
         # One index list for every batch, in batch order (quads 0 1 2 2 3 0, triangles 0 1 2).
         k = np.array([b.per_particle for b in kept], dtype=np.int64)
         counts = np.array([b.count for b in kept], dtype=np.int64)

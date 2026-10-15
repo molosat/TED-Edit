@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import replace
-from time import monotonic
+from time import monotonic, perf_counter
 
 import numpy as np
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
@@ -307,7 +307,7 @@ class D3DTerrainView(D3DView):
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
         self._clock = monotonic()
         self.initialize_renderer = self._initialize_scene
-        self.before_render = self._sync_scene
+        self.before_render = self._sync_frame
 
     def set_game_data(self, gamedata):
         if self._effects is not None and self._effects.gamedata is gamedata:
@@ -764,6 +764,8 @@ class D3DTerrainView(D3DView):
         self._post = PostScene(renderer, self._effects)
         self._overlays = OverlayScene(renderer, self._effects)
         self._particles = ParticleScene(renderer, self._effects)
+        # The systems step on a worker thread; the frame builds their vertices.
+        self._particles.set_worker(True)
         self._particles.set_visible(self._show_particles)
         self._particles.set_objects_visible(self._show_objects)
         self._particles.set_object_assets(self._object_assets)
@@ -792,6 +794,19 @@ class D3DTerrainView(D3DView):
         self._push_tracks()
         self._push_brush()
         self._set_scene_textures()
+
+    def _sync_frame(self, renderer):
+        """The frame's scene work, during which the particle worker waits
+        (it runs while the device draws and the event loop idles)."""
+        particles = self._particles
+        start = perf_counter()
+        if particles is not None:
+            particles.frame_begin()
+        try:
+            self._sync_scene(renderer)
+        finally:
+            if particles is not None:
+                particles.frame_end(start + self._timer.interval() / 1000.)
 
     def _sync_scene(self, renderer):
         if self._scene is not None:
@@ -1063,5 +1078,7 @@ class D3DTerrainView(D3DView):
         super().cleanup()
         self._scene = self._prims = self._water = self._sky = self._objects = self._shadows = None
         self._post = self._overlays = None
+        if self._particles is not None:
+            self._particles.close()
         self._particles = None
         self.draw_list = []
