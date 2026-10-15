@@ -1745,6 +1745,10 @@ class MainWindow(QMainWindow):
                                                    self.layers_dock.state("soft_shadows")[0])
             if hasattr(self.terrain_view, "set_post"):
                 self.terrain_view.set_post(self.layers_dock.state("heat")[0], self.layers_dock.state("bloom")[0])
+            if hasattr(self.terrain_view, "set_heat_debug"):
+                self.terrain_view.set_heat_debug(self.layers_dock.state("heat_debug")[0])
+            if hasattr(self.terrain_view, "set_show_ranges"):
+                self.terrain_view.set_show_ranges(self.layers_dock.state("ranges")[0])
         except Exception as exc:
             self._terrain_failed(str(exc))
             return

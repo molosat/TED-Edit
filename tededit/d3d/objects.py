@@ -125,6 +125,8 @@ class ObjectType:
     no_colorization: tuple | None = None   # (r, g, b) 0..255, None when zero/absent
     team_colour: bool = False              # capture point or build pad
     company_units: tuple = ()              # Company_Units type names (a company's members)
+    select_box: float = 0.                 # Scale_Factor x Select_Box_Scale of a SELECTABLE type, else 0
+    range_radius: float = 0.               # View > Show Object Ranges ring radius, 0 for none
 
 
 @dataclass(frozen=True)
@@ -190,10 +192,61 @@ def resolve_type(synth, definitions, name, crc, kind):
     if plain is not None and not any(plain):
         plain = None
     units = synth._nearest(chain, "COMPANY_UNITS")
+    box = _numbers(text("SELECT_BOX_SCALE"))
+    select_box = (float(np.float32(scale[0] if scale else 1.) * np.float32(box[0]))
+                  if "SELECTABLE" in behaviours and box else 0.)
     return ObjectType(crc, name, text(MODEL_TAGS[kind]), scale[0] if scale else 1., _bool(text("IN_BACKGROUND")),
                       thresholds, tuple(int(a) for a in alternates), plain,
                       bool(behaviours & TEAM_COLOUR_BEHAVIOURS),
-                      tuple(synth._tokens(units.text or "")) if units is not None else ())
+                      tuple(synth._tokens(units.text or "")) if units is not None else (),
+                      select_box, range_radius(synth, definitions, chain, behaviours))
+
+
+def _first(synth, chain, tag, default=0.):
+    node = synth._nearest(chain, tag)
+    values = _numbers(node.text) if node is not None else []
+    return np.float32(values[0] if values else default)
+
+
+def _grenade(synth, chain):
+    node = synth._nearest(chain, "PROJECTILE_CATEGORY")
+    return node is not None and (node.text or "").strip().upper() == "GRENADE"
+
+
+def range_radius(synth, definitions, chain, behaviours):
+    """The ring View > Show Object Ranges draws for a placed object of the
+    type (FUN_140064720 and FUN_14026d630, DECOMPILED; radii OBSERVED
+    trace_c_ranges and trace_c_ranges2): Base_Shield_Radius when positive;
+    else, for a TURRET type, the lob range Max_Speed^2 / (Projectile_Grenade_
+    Gravity x Projectile_Grenade_Gravity_Lob_Mod) of a GRENADE first
+    projectile (or of the type itself), else Targeting_Max_Attack_Distance.
+    A placed object in the editor has no active ability and is not deployed,
+    so the ability and Deployed_Max_Attack_Distance_Multiplier branches never
+    apply. 0 when no ring is drawn."""
+    shield = _first(synth, chain, "BASE_SHIELD_RADIUS")
+    if shield > 0:
+        return float(shield)
+    if "TURRET" not in behaviours:
+        return 0.
+    grenade = chain if _grenade(synth, chain) else None
+    if grenade is None:
+        node = synth._nearest(chain, "PROJECTILE_TYPES")
+        names = (node.text or "").replace(",", " ").split() if node is not None else []
+        if names:
+            try:
+                projectile = synth._type_chain(definitions, names[0])
+            except (KeyError, ValueError):
+                projectile = None
+            if projectile and _grenade(synth, projectile):
+                grenade = projectile
+    if grenade is not None:
+        speed = _first(synth, grenade, "MAX_SPEED")
+        lob = (_first(synth, grenade, "PROJECTILE_GRENADE_GRAVITY")
+               * _first(synth, grenade, "PROJECTILE_GRENADE_GRAVITY_LOB_MOD", 1.))
+        radius = speed * speed / lob if lob > 0 else np.float32(0)
+    else:
+        radius = _first(synth, chain, "TARGETING_MAX_ATTACK_DISTANCE")
+    return float(radius) if np.isfinite(radius) and radius > 0 else 0.
 
 
 def load_factions(read):

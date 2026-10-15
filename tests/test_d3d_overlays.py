@@ -9,7 +9,7 @@ import pytest
 from tededit.d3d import overlay_scene as scene_module
 from tededit.d3d import overlays as ov
 from tededit.d3d import prim_scene
-from tededit.d3d.camera import EditorCamera, PRIM_DEPTH_BIAS, prim_projection
+from tededit.d3d.camera import EditorCamera, PRIM_PLANE_OFFSET, prim_projection
 from tededit.d3d.prims import RS, STATE_RENDER, STATE_SAMPLER, TrackPrims
 from tededit.d3d.renderer import (D3DTS_PROJECTION, STATE_TRANSFORM, TOPOLOGY_LINES, TOPOLOGY_TRIANGLES,
                                   RendererError)
@@ -112,6 +112,46 @@ def test_brush_blob_clamps_to_the_map_and_vanishes_outside():
     assert len(ov.brush_blob(heights, (40., 40.), 0.)[1]) == 0
 
 
+def test_brush_blob_takes_one_column_past_an_exact_multiple():
+    # DECOMPILED FUN_1400b7400: floor((c + r) * 0.05) + 1, so a square ending
+    # on a grid line still takes the next column (ceil would stop on it).
+    heights = np.zeros((20, 20), dtype=np.float32)
+    vertices, _ = ov.brush_blob(heights, (100., 100.), 20.)
+    xs = sorted(set(vertices["position"][:, 0].tolist()))
+    assert xs == [80., 100., 120., 140.]
+    # At the far edge TED-Edit stops at the last grid vertex (the editor adds
+    # one off-map column, a recorded deviation).
+    vertices, _ = ov.brush_blob(heights, (370., 370.), 20.)
+    assert vertices["position"][:, 0].max() == 380.
+
+
+def test_editor_height_is_the_clamped_float32_bilinear():
+    heights = np.array([[0., 10.], [20., 40.]], dtype=np.float32)
+    assert ov.editor_height(heights, np.float32(10.), np.float32(10.)) == np.float32(17.5)
+    # Past the grid the corners clamp and the edge height holds.
+    assert ov.editor_height(heights, np.float32(500.), np.float32(-30.)) == np.float32(10.)
+
+
+def test_range_rings_follow_the_traced_segments():
+    # OBSERVED trace_c_ranges2: 72 five-degree segments per ring, the second
+    # end turned by five degrees, z = max(terrain + 1, water + 1) per end.
+    heights = np.full((200, 200), 30., dtype=np.float32)
+    rings = ov.range_rings([((2000., 2000., 0.), 240.), ((1000., 1000., 0.), 740.)], heights, water=50.)
+    assert len(rings) == 288 and set(rings["colour"].tolist()) == {ov.RANGE_COLOUR}
+    first = rings["position"][:144]
+    np.testing.assert_allclose(first[0], (2240., 2000., 51.), atol=1e-3)
+    np.testing.assert_allclose(first[1], (2000. + 240. * np.cos(np.radians(5)), 2000. + 240. * np.sin(np.radians(5)), 51.),
+                               atol=1e-3)
+    np.testing.assert_allclose(first[1], first[2], atol=1e-3)     # segments chain
+    np.testing.assert_allclose(np.hypot(*(first[:, :2] - 2000.).T), 240., atol=1e-3)
+    land = ov.range_rings([((2000., 2000., 0.), 100.)], heights, water=0.)
+    assert set(land["position"][:, 2].tolist()) == {31.}
+    # Space: the object's z; nothing for a zero or non-finite radius.
+    space = ov.range_rings([((0., 0., -40.), 50.), ((0., 0., 0.), 0.), ((0., 0., 0.), float("nan"))])
+    assert len(space) == 144 and set(space["position"][:, 2].tolist()) == {-40.}
+    assert len(ov.range_rings([])) == 0
+
+
 def test_selection_quad_is_twice_the_box_extent():
     vertices, indices = ov.selection_quad((1934.43, 1934.12, 157.32), (34.81, 32.91, 25.16))
     size = float(ov.selection_size((34.81, 32.91, 25.16)))
@@ -120,6 +160,11 @@ def test_selection_quad_is_twice_the_box_extent():
     assert vertices["uv"].tolist() == [[0, 1], [1, 1], [1, 0], [0, 0]]
     assert indices.tolist() == [0, 1, 2, 0, 2, 3]
     assert float(ov.selection_size((0, 0, 0))) == pytest.approx(2 * np.sqrt(300.))
+    # A SELECTABLE type's Scale_Factor x Select_Box_Scale above 1 replaces it
+    # (DECOMPILED FUN_14007a2a0; OBSERVED 48 for an AT-ST, trace_c_select_atst).
+    assert float(ov.selection_size((34.81, 32.91, 25.16), 48.)) == 48.
+    assert float(ov.selection_size((0, 0, 0), 1.)) == pytest.approx(2 * np.sqrt(300.))
+    assert ov.selection_quad((0., 0., 0.), (1., 1., 1.), 48.)[0]["position"][0].tolist()[:2] == [-24., -24.]
 
 
 # --- states and projection --------------------------------------------------------------
@@ -147,7 +192,12 @@ def test_prim_projection_is_the_traced_depth_biased_one():
     p = prim_projection(camera, 640, 480)
     # OBSERVED on every prim draw: P[2][2] -1.0000217, P[3][2] -1.3000282 (near 1.3).
     assert p[2, 2] == pytest.approx(-1.0000217, abs=1e-6) and p[3, 2] == pytest.approx(-1.3000282, abs=1e-6)
-    assert camera.near * (1 - PRIM_DEPTH_BIAS) == pytest.approx(1.3)
+    assert camera.near + PRIM_PLANE_OFFSET == pytest.approx(1.3)
+    # DECOMPILED (pass51): the bias adds 0.3 to near and far, so a space camera
+    # (near 10) draws its prims from 10.3, not 13.
+    from dataclasses import replace
+    space = prim_projection(replace(camera, near=10., far=100000.), 640, 480)
+    assert -space[3, 2] / -space[2, 2] == pytest.approx(10.3, rel=1e-5)
 
 
 # --- picking ----------------------------------------------------------------------------
@@ -249,6 +299,13 @@ def test_passability_replaces_the_terrain_with_solid_then_wire_chunks(monkeypatc
     assert fog in renderer.state_presets[scene_module.PRESET_PASS_SOLID]
     vertices, _, _ = renderer.prim_meshes[scene.terrain_draws[0][1]]
     assert vertices["colour"][0] == ov.WIRE_COLOUR
+    # Both on: passability colours, fog off (Wireframe wins, OBSERVED trace_c_passwire).
+    scene.set_terrain_overlay(passability=True, wireframe=True)
+    scene.sync(CAMERA, 640, 480)
+    assert fog in renderer.state_presets[scene_module.PRESET_PASS_SOLID]
+    assert fog in renderer.state_presets[scene_module.PRESET_PASS_WIRE]
+    vertices, _, _ = renderer.prim_meshes[scene.terrain_draws[0][1]]
+    assert vertices["colour"][3 * 32 + 3] == 0xFFFF00FF
 
 
 def test_a_passability_edit_reuploads_only_the_changed_chunk(monkeypatch):
@@ -295,8 +352,35 @@ def test_brush_selection_and_boundary_draws(monkeypatch):
                                                                  scene_module.PRESET_BOUNDARY_AFTER)
     lines, fvf, _ = renderer.prim_meshes[boundary[1]]
     assert boundary[3] == len(lines) // 2 and set(lines["colour"].tolist()) == {ov.BOUNDARY_COLOUR}
+    # View > Show Object Ranges: one more line draw after the boundary, same states.
+    scene.set_ranges([((100., 100., 0.), 60.), ((300., 300., 0.), 40.)])
+    scene.sync(CAMERA, 640, 480)
+    boundary2, rings = scene.boundary_draws
+    assert boundary2 == boundary and rings[5:9] == boundary[5:9] and rings[3] == 144
+    lines, _, _ = renderer.prim_meshes[rings[1]]
+    assert len(lines) == 288 and set(lines["colour"].tolist()) == {ov.RANGE_COLOUR}
+    mesh = rings[1]
+    # Unchanged rings keep their mesh and read the water level (a document
+    # read) only when they rebuild: a new model or document.
+    reads = []
+    real_water = scene._water
+    scene._water = lambda: reads.append(1) or real_water()
+    for _ in range(3):
+        scene.set_ranges(scene._ranges_source)
+        scene.sync(CAMERA, 640, 480)
+    assert scene.boundary_draws[1][1] == mesh and reads == []
+    scene.set_model(replace(scene._model))
+    scene.sync(CAMERA, 640, 480)
+    assert reads and scene.boundary_draws[1][1] != mesh   # (the boundary rebuild reads it too)
+    mesh = scene.boundary_draws[1][1]
     scene.set_boundary_visible(False)
     assert scene.boundary_draws == []
+    scene.set_boundary_visible(True)
+    scene.set_ranges(())
+    scene.sync(CAMERA, 640, 480)
+    lone, = scene.boundary_draws        # the boundary alone (rebuilt for the new model)
+    assert lone[3] == boundary[3] and ("mesh", mesh) in renderer.released
+    scene.set_boundary_visible(False)
     scene.set_brush(None)
     scene.set_selection(())
     scene.sync(CAMERA, 640, 480)

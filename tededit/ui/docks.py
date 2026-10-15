@@ -26,22 +26,32 @@ LAYER_LABELS = {
     # The editor's View Heat (on) and Bloom (off): the D3D view's heat
     # distortion and bloom passes after the transparent phase (pass47).
     "heat": "Heat", "bloom": "Bloom",
+    # The editor's View > Heat Distortions > Heat Debug (off): the heat
+    # objects drawn plainly in the transparent phase (pass51).
+    "heat_debug": "Heat debug",
     # The editor's View Wireframe (off): the D3D view's terrain wireframe
     # overlay (pass48).
     "wireframe": "Wireframe",
     # The editor's View Fog (on): the environment's distance fog (pass49).
     "fog": "Fog",
+    # The editor's View > Show Object Ranges (off): yellow range rings (pass51).
+    "ranges": "Object ranges",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
-TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "wireframe", "fog")
+TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
+                      "ranges")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
                    "soft_shadows": "Blurred shadow edges in the Direct3D 9 view (the editor's Soft Shadows)",
                    "heat": "Heat distortion in the Direct3D 9 view (the editor's Heat)",
                    "bloom": "Bloom glow in the Direct3D 9 view, from the map's environment (the editor's Bloom)",
+                   "heat_debug": ("Heat-distortion objects drawn as plain transparent objects in the Direct3D 9 view "
+                                  "(the editor's Heat Debug)"),
                    "wireframe": "Terrain wireframe overlay in the Direct3D 9 view (the editor's Wireframe)",
-                   "fog": "The environment's distance fog in the Direct3D 9 view (the editor's View Fog)"}
+                   "fog": "The environment's distance fog in the Direct3D 9 view (the editor's View Fog)",
+                   "ranges": ("Shield and weapon range rings of placed objects in the Direct3D 9 view "
+                              "(the editor's Show Object Ranges)")}
 
 
 class LayersDock(QDockWidget):
@@ -97,9 +107,10 @@ class LayersDock(QDockWidget):
                   "water": model.heights if model.kind != "space" else None,
                   "shadows": model.objects if model.kind != "space" else None,
                   "soft_shadows": model.objects if model.kind != "space" else None,
-                  "heat": model.kind, "bloom": model.kind,
+                  "heat": model.kind, "bloom": model.kind, "heat_debug": model.kind,
                   "wireframe": model.heights if model.kind != "space" else None,
-                  "fog": model.heights if model.kind != "space" else None}
+                  "fog": model.heights if model.kind != "space" else None,
+                  "ranges": model.objects}
         for key in LAYER_LABELS:
             error = model.errors.get(key, "")
             enabled = values[key] is not None and not error

@@ -250,7 +250,7 @@ class PrimScene:
             return
         camera, width, height = camera_args
         world, view, _ = camera.matrices(width, height)
-        # Shader prims read the same depth-biased projection (THEORY, pass48).
+        # Shader prims read the same depth-biased projection (OBSERVED object_render_trace, pass48).
         projection = prim_projection(camera, width, height)
         world_view = world @ view
         for key, value in (("WORLD", world), ("VIEW", view), ("PROJECTION", projection),

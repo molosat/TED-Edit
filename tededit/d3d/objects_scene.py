@@ -197,6 +197,7 @@ class ObjectScene:
         self._settings_stale = True
         self._visible = True
         self._shadows = True
+        self._heat_debug = False
         self._sky = None
         self._objects = {}         # objectid -> ObjectInfo placed
         self._draws = {}           # objectid -> [ObjectDraw]
@@ -263,6 +264,13 @@ class ObjectScene:
 
     def set_visible(self, visible):
         self._visible = bool(visible)
+
+    def set_heat_debug(self, on):
+        """View > Heat Distortions > Heat Debug (off): heat-phase items draw
+        in the transparent phase, sorted with it (DECOMPILED: the item phase
+        11 becomes 8 while DAT_140f61d83 is set, whatever View Heat says;
+        OBSERVED trace_c_heatdebug)."""
+        self._heat_debug = bool(on)
 
     def set_shadows(self, shadows):
         """Draw the shadow volumes (the Shadows layer)."""
@@ -692,6 +700,8 @@ class ObjectScene:
         fixed_shown = flat.fixed[shown]
         rows[fixed_shown, 5] = OBJECT_FF_PRESET + 2 * flat.fixed_slots[shown][fixed_shown] + 2
         group = flat.group[shown]
+        if self._heat_debug:
+            group = np.where(group == _HEAT, _TRANSPARENT, group)
         background = shown[group == _BACKGROUND]
         # Background: opaque phases first (stable); opaque: TerrainMesh-phase
         # effects first (FUN_1401293c0 phase 1); transparent: farthest first.
@@ -700,6 +710,7 @@ class ObjectScene:
         opaque_order = np.argsort(~flat.terrain_mesh[opaque], kind="stable")
         transparent = shown[group == _TRANSPARENT]
         transparent_order = np.argsort(-flat.distance[transparent], kind="stable")
+        # The rows keep their heat preset (its sampler states) under Heat Debug.
         # The heat phase sorts as Transparent does (DECOMPILED FUN_1400edd90).
         heat = shown[group == _HEAT]
         heat_order = np.argsort(-flat.distance[heat], kind="stable")
@@ -957,7 +968,8 @@ class ObjectScene:
     @property
     def heat_draws(self):
         """Heat-phase objects (MeshHeat, RSkinHeat), farthest first: drawn into
-        the cleared distortion frame by the post scene (pass47)."""
+        the cleared distortion frame by the post scene (pass47); empty under
+        Heat Debug, which draws them with the transparent phase."""
         return list(self._lists[4])
 
     @property

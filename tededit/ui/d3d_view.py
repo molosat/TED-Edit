@@ -14,7 +14,8 @@ from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
 from ..d3d.objects import object_request
 from ..d3d.objects_scene import ObjectScene
-from ..d3d.overlay_scene import OverlayScene, is_overlay_texture_key, overlay_texture_names
+from ..d3d.overlay_scene import (OverlayScene, is_overlay_texture_key, object_rings, overlay_texture_names,
+                                 select_boxes)
 from ..d3d.overlays import pick_boxes, pick_terrain, view_ray
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, Renderer, RendererError
 from ..d3d.post import PostScene
@@ -291,6 +292,9 @@ class D3DTerrainView(D3DView):
         self._show_objects = True
         self._show_shadows, self._soft_shadows = True, False
         self._heat, self._bloom = True, False
+        self._heat_debug = False
+        self._show_ranges = False
+        self._rings_for, self._rings = None, ()
         self._object_assets = None
         self._raw_textures = {}
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
@@ -648,6 +652,33 @@ class D3DTerrainView(D3DView):
             self._post.set_heat(self._heat)
             self._post.set_bloom(self._bloom)
 
+    def set_heat_debug(self, on):
+        """The Layers dock's Heat debug toggle (the editor's View > Heat
+        Distortions > Heat Debug, off: pass51)."""
+        self._heat_debug = bool(on)
+        if self._post is not None:
+            self._post.set_heat_debug(self._heat_debug)
+        if self._objects is not None:
+            self._objects.set_heat_debug(self._heat_debug)
+
+    def set_show_ranges(self, show):
+        """The Layers dock's Object ranges toggle (the editor's View > Show
+        Object Ranges, off: pass51)."""
+        self._show_ranges = bool(show)
+
+    def _types(self):
+        assets = self._object_assets
+        return assets.types if assets is not None else {}
+
+    def _range_rings(self):
+        """The rings, rebuilt only when the model or the loaded types change."""
+        model = self._model
+        if not self._show_ranges or model is None:
+            return ()
+        if self._rings_for is None or self._rings_for[0] is not model or self._rings_for[1] is not self._object_assets:
+            self._rings_for, self._rings = (model, self._object_assets), object_rings(model.objects, self._types())
+        return self._rings
+
     def _shadows_drawn(self):
         # OBSERVED (trace_space): the editor draws no shadow volumes on space
         # maps (THEORY: the engine's space mode has no shadow phase).
@@ -694,6 +725,8 @@ class D3DTerrainView(D3DView):
         self._overlays.set_boundary_visible(self._tool != "Tracks")
         self._post.set_heat(self._heat)
         self._post.set_bloom(self._bloom)
+        self._post.set_heat_debug(self._heat_debug)
+        self._objects.set_heat_debug(self._heat_debug)
         self._water.set_terrain(self._scene)
         self._water.set_sky(self._sky)
         self._water.set_visible(self._show_water)
@@ -823,7 +856,11 @@ class D3DTerrainView(D3DView):
             has_terrain = self._model is not None and self._model.heights is not None
             self._overlays.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
             boxes = self._selection_boxes(self._selection) if self._selection else {}
-            self._overlays.set_selection([boxes[oid] for oid in self._selection if oid in boxes])
+            select = (select_boxes(self._model.objects, self._types(), self._selection)
+                      if self._selection and self._model is not None else {})
+            self._overlays.set_selection([(*boxes[oid], select.get(oid, 0.))
+                                          for oid in self._selection if oid in boxes])
+            self._overlays.set_ranges(self._range_rings())
             self._overlays.sync(self.view_camera, *self._pixel_size())
             return list(self._overlays.failures)
         except RendererError as exc:

@@ -271,3 +271,25 @@ def test_policy_and_supported_space_paths(environment_map, monkeypatch, tmp_path
     with pytest.raises(kernel.WriteRefusal, match="unsupported-kind"):
         unsupported.add_environment()
     assert not unsupported.dirty and not unsupported.history.labels
+
+
+def test_render_environment_lookup_is_kept_until_the_marker_changes(environment_map, monkeypatch):
+    """The renderer's current environment costs one kernel parse per marker or
+    list change, not one per scene per document change."""
+    from tededit.d3d import terrain_lighting as module
+    doc, _ = environment_map
+    calls = []
+    real = module.kernel.current_env
+    monkeypatch.setattr(module.kernel, "current_env", lambda raw: calls.append(raw) or real(raw))
+    assert [module.current_environment(doc) for _ in range(3)] == [0, 0, 0]
+    assert len(calls) == 1
+    # A field edit changes the bytes but not the marker: no new lookup.
+    doc.set_field("env.fog_start", {"env": 1}, 250.0)
+    assert module.current_environment(doc) == 0 and len(calls) == 1
+    doc.select_environment(1)
+    assert module.current_environment(doc) == 1 and len(calls) == 2
+    doc.add_environment()
+    assert module.current_environment(doc) == real(doc.preview_bytes) and len(calls) == 3
+    doc.undo()
+    doc.undo()
+    assert module.current_environment(doc) == real(doc.preview_bytes) == 0

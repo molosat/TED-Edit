@@ -81,17 +81,20 @@ def for_document(camera, document):
 
 
 # The engine draws its prims (decals, tracks, the brush blob) with the camera's
-# depth bias k = -0.3: near' = near * (1 - k), far' = far - near * k
-# (DECOMPILED FUN_1400eb760 at 0x1400eb875; OBSERVED near 1.3 on every prim
-# draw of the pass48 captures, against 1.0 for terrain, objects and the
-# boundary). It pulls them in front of the terrain they lie on.
-PRIM_DEPTH_BIAS = -0.3
+# near and far planes both moved out by 0.3 world units (DECOMPILED pass51: the
+# prim draw functions FUN_1400ff510, FUN_1400ff9f0, FUN_1400ffdd0,
+# FUN_140100290, FUN_140100b30 and FUN_140102c50 add DAT_140bde2dc = 0.3 to the
+# camera's +0x30 near and +0x34 far before the projection is rebuilt, on land
+# and space maps alike; OBSERVED near 1.3 on every prim draw of the pass48
+# captures, against 1.0 for terrain, objects and the boundary). It pulls them
+# in front of the terrain they lie on. (The camera's +0x38 factor that
+# FUN_1400eb760 multiplies the near plane by is the shadow phase's 0.001.)
+PRIM_PLANE_OFFSET = 0.3
 
 
 def prim_projection(camera, width, height):
     """The camera's projection with the engine's prim depth bias."""
-    near = camera.near * (1 - PRIM_DEPTH_BIAS)
-    return camera.projection(width, height, near, camera.far - camera.near * PRIM_DEPTH_BIAS)
+    return camera.projection(width, height, camera.near + PRIM_PLANE_OFFSET, camera.far + PRIM_PLANE_OFFSET)
 
 
 def editor_projection(fov_deg=55., near=1., far=60000., aspect=EDITOR_ASPECT) -> np.ndarray:

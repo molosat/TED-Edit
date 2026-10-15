@@ -17,7 +17,10 @@ DECOMPILED FUN_1400ed350 / FUN_1400effc0, OBSERVED in every trace:
    BloomCutoff, BloomStrength and BloomSize.
 
 The View menu defaults are the editor's: Heat on, Bloom off (pass47
-section 7). Each draw's m_resolutionConstants is (w, h, 0.5 / w, 0.5 / h) of
+section 7). View > Heat Distortions > Heat Debug (off) keeps the scene copy
+but skips the clear, the distortion copy and the SceneHeat quad; the heat
+items draw with the transparent phase instead (DECOMPILED FUN_1400ed350,
+FUN_1400eff20, FUN_1400f0310; OBSERVED trace_c_heatdebug, pass51). Each draw's m_resolutionConstants is (w, h, 0.5 / w, 0.5 / h) of
 the target it draws into. The quads are clip-space triangles drawn with
 identity transforms (topology 3), where the engine draws a four-vertex strip
 with float2 positions at +-1.005: the same pixels.
@@ -79,6 +82,7 @@ class PostScene:
     def __init__(self, renderer, effects):
         self.renderer, self.effects = renderer, effects
         self.heat, self.bloom = True, False     # the editor's View defaults
+        self.heat_debug = False
         self.lighting = None
         self._effects = {}           # role -> effect id
         self._failed = {}            # effect name -> error
@@ -95,6 +99,10 @@ class PostScene:
     def set_heat(self, on):
         """View > Heat (on by default)."""
         self.heat = bool(on)
+
+    def set_heat_debug(self, on):
+        """View > Heat Distortions > Heat Debug (off by default)."""
+        self.heat_debug = bool(on)
 
     def set_bloom(self, on):
         """View > Bloom (off by default)."""
@@ -291,11 +299,12 @@ class PostScene:
 
     def draws(self, heat_draws=()):
         """The frame's tail after the transparent phase: ``heat_draws`` are
-        the heat phase's (drawn only while Heat is on)."""
-        heat = self.heat and HEAT in self._blocks
+        the heat phase's (drawn only while Heat is on and Heat Debug off)."""
+        heat = self.heat and HEAT in self._blocks and not self.heat_debug
+        debug = self.heat and self.heat_debug
         bloom = (self.bloom and all(role in self._effects for role in (BRIGHT, BLUR, COMBINE))
                  and COMBINE in self._blocks)
-        if not (heat or bloom) or self._mesh is None or not self._targets:
+        if not (heat or debug or bloom) or self._mesh is None or not self._targets:
             return []
         t = self._targets
         out = [copy_target_draw(t["scene"])]

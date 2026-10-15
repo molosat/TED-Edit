@@ -29,6 +29,7 @@ HIGHLIGHT_TEXTURE = "select_overlay.tga"
 # Overlay colours (D3DCOLOR ARGB).
 BOUNDARY_COLOUR = 0xFFFFFF00     # playable area (OBSERVED, FUN_140068590)
 EXTENT_COLOUR = 0xFFFF00FF       # space map extent (OBSERVED, FUN_140068b80)
+RANGE_COLOUR = 0xFFFFFF00        # object range rings (OBSERVED trace_c_ranges, FUN_140064720)
 BLOB_COLOUR = 0xFFFF00FF         # FUN_14006ced0 tint (255, 0, 255, 255)
 SELECTION_COLOUR = 0xFFFF00FF    # FUN_14007a2a0 tint (255, 0, 255, 255)
 WIRE_COLOUR = 0xFF00FF00         # Wireframe's fresh vertex colour (OBSERVED trace_o_wire3)
@@ -204,23 +205,89 @@ def boundary_lines(kind, bounds, heights=None, water=0.):
     return [lines] if len(lines) else []
 
 
+# --- Object range rings ------------------------------------------------------
+
+RANGE_STEP = 5.0                    # degrees per segment (DAT_140bd3af4)
+RANGE_LIFT = F(1.0)                 # land: max(terrain, water) + 1 per end (DAT_140bca2c8)
+_DEGREES = F(0.017453292)           # DAT_140bd3acc
+_COS5, _SIN5 = F(0.9961947), F(0.08715574)   # DAT_140bd3ae4, DAT_140bd3ad8
+
+
+def editor_height(heights, x, y):
+    """FUN_1400b6220: the bilinear terrain height at (x, y) in float32, each
+    corner's index clamped to the grid on its own and the fractions taken
+    from the unclamped cell (DECOMPILED)."""
+    heights = np.asarray(heights, dtype=np.float32)
+    rows, columns = heights.shape
+    inv = F(1.0 / CELL)
+    x, y = np.asarray(x, dtype=np.float32), np.asarray(y, dtype=np.float32)
+    ix, iy = np.floor(inv * x).astype(np.int64), np.floor(inv * y).astype(np.int64)
+    tx = (x - ix.astype(np.float32) * F(CELL)) * inv
+    ty = (y - iy.astype(np.float32) * F(CELL)) * inv
+
+    def h(r, c):
+        return heights[np.clip(r, 0, rows - 1), np.clip(c, 0, columns - 1)]
+    a = (h(iy + 1, ix) - h(iy, ix)) * ty + h(iy, ix)
+    b = (h(iy + 1, ix + 1) - h(iy, ix + 1)) * ty + h(iy, ix + 1)
+    return ((b - a) * tx + a).astype(np.float32)
+
+
+def range_rings(rings, heights=None, water=0.):
+    """FUN_140064720: one line list of 72 five-degree segments per (centre,
+    radius), in the given order (the editor walks its object list, which
+    holds the map's objects last first, OBSERVED). A segment runs from
+    c + r(cos a, sin a) to that offset turned by five degrees; on land each
+    end sits at max(terrain + 1, water + 1), on space at the object's z
+    (DECOMPILED; OBSERVED trace_c_ranges2)."""
+    out = []
+    angles = np.arange(0, 360, RANGE_STEP, dtype=np.float32) * _DEGREES
+    cos = np.cos(angles).astype(np.float32)
+    sin = np.sin(angles).astype(np.float32)
+    level = F(water) + RANGE_LIFT
+    for centre, radius in rings:
+        cx, cy, cz = (F(v) for v in centre)
+        r = F(radius)
+        if not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(cz) and np.isfinite(r) and r > 0):
+            continue
+        dx, dy = cos * r, sin * r
+        ax, ay = cx + dx, cy + dy
+        bx = (dx * _COS5 - dy * _SIN5) + cx
+        by = dx * _SIN5 + dy * _COS5 + cy
+        if heights is not None:
+            az = np.maximum(editor_height(heights, ax, ay) + RANGE_LIFT, level)
+            bz = np.maximum(editor_height(heights, bx, by) + RANGE_LIFT, level)
+        else:
+            az = bz = np.full(len(angles), cz, dtype=np.float32)
+        ring = np.zeros(2 * len(angles), dtype=LINE_VERTEX)
+        ring["position"][0::2] = np.stack((ax, ay, az), axis=-1)
+        ring["position"][1::2] = np.stack((bx, by, bz), axis=-1)
+        ring["colour"] = RANGE_COLOUR
+        out.append(ring)
+    return np.concatenate(out) if out else np.zeros(0, dtype=LINE_VERTEX)
+
+
 # --- Brush blob and selection highlight -------------------------------------
 
 def brush_blob(heights, centre, radius):
     """The terrain blob FUN_1400cf8d0 builds for a 2r x 2r square at the
-    cursor: every terrain vertex from floor((c - r) / 20) to ceil((c + r) / 20)
-    on each axis, z = terrain + 0.1, uv across the square, two triangles per
-    cell (OBSERVED trace_o_brush2). Clamped to the map (THEORY at the edge)."""
+    cursor: every terrain vertex from floor((c - r) * 0.05) to
+    floor((c + r) * 0.05) + 1 on each axis (FUN_1400b7400, float32 multiply,
+    DECOMPILED), z = terrain + 0.1, uv across the square, two triangles per
+    cell (OBSERVED trace_o_brush2). The editor clamps the range to [0,
+    columns], one vertex past the grid, and draws that column at x = 20 *
+    columns with the edge heights (FUN_1400b6b50); TED-Edit stops at the last
+    grid vertex and draws nothing off the map (a recorded deviation, pass51)."""
     heights = np.asarray(heights, dtype=np.float32)
     rows, columns = heights.shape
     cx, cy, r = F(centre[0]), F(centre[1]), F(radius)
     if not (np.isfinite(cx) and np.isfinite(cy) and r > 0):
         return np.zeros(0, LINE_VERTEX), np.zeros(0, np.uint16)
     left, bottom = cx - r, cy - r
-    x0 = max(int(math.floor(float(left / F(CELL)))), 0)
-    x1 = min(int(math.ceil(float((cx + r) / F(CELL)))), columns - 1)
-    y0 = max(int(math.floor(float(bottom / F(CELL)))), 0)
-    y1 = min(int(math.ceil(float((cy + r) / F(CELL)))), rows - 1)
+    inv = F(1.0 / CELL)
+    x0 = max(int(math.floor(float(left * inv))), 0)
+    x1 = min(int(math.floor(float((cx + r) * inv))) + 1, columns - 1)
+    y0 = max(int(math.floor(float(bottom * inv))), 0)
+    y1 = min(int(math.floor(float((cy + r) * inv))) + 1, rows - 1)
     if x1 <= x0 or y1 <= y0:
         return np.zeros(0, LINE_VERTEX), np.zeros(0, np.uint16)
     xs, ys = np.arange(x0, x1 + 1), np.arange(y0, y1 + 1)
@@ -243,21 +310,26 @@ _QUAD = ((0., 0.), (1., 0.), (1., 1.), (0., 1.))
 _QUAD_UV = ((0., 1.), (1., 1.), (1., 0.), (0., 0.))
 
 
-def selection_size(extents):
+def selection_size(extents, select_box=0.):
     """2 * |extents| (OBSERVED 108.220963 for extents (34.81, 32.91, 25.16));
-    an object without a box uses extents 10 (DECOMPILED FUN_14007a2a0)."""
+    an object without a box uses extents 10. A SELECTABLE type's
+    Scale_Factor x Select_Box_Scale replaces it when above 1 (DECOMPILED
+    FUN_14007a2a0 and FUN_140080ab0; OBSERVED 48 = 1.6 x 30 for an AT-ST,
+    trace_c_select_atst)."""
+    if F(select_box) > F(1):
+        return F(select_box)
     extents = np.asarray(extents, dtype=np.float64)
     if not np.any(extents):
         extents = np.full(3, SELECTION_FALLBACK)
     return F(2) * F(np.linalg.norm(extents))
 
 
-def selection_quad(centre, extents):
+def selection_quad(centre, extents, select_box=0.):
     """The highlight of one selected object: a flat square at the box centre's
     height, the editor's world matrix (scale s, translation centre - s/2 in
     x and y) baked into the vertices. Returns 4 vertices and 6 indices (the
     fan's two triangles)."""
-    size = selection_size(extents)
+    size = selection_size(extents, select_box)
     cx, cy, cz = (F(v) for v in centre)
     ox, oy = cx - size / F(2), cy - size / F(2)
     out = np.zeros(4, dtype=LINE_VERTEX)

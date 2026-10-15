@@ -413,7 +413,17 @@ def test_native_view_places_the_overlays_and_follows_the_tool(app):
     # prims, the highlight the transparent objects, the boundary closes the frame.
     assert view.draw_list == [("pass",), ("ribbon",), ("blob",), ("house",), ("tree",), ("ring",), ("line",)]
     selection = [c for c in calls if c[0] == "set_selection"][-1][1][0]
-    assert len(selection) == 1 and selection[0].tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert len(selection) == 1 and np.asarray(selection[0][:2]).tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert selection[0][2] == 0. and [c for c in calls if c[0] == "set_ranges"][-1][1][0] == ()
+    # A SELECTABLE type's Scale_Factor x Select_Box_Scale; the Object ranges
+    # toggle (off by default) gives the rings, the map's last object first.
+    view.set_object_assets(SimpleNamespace(types={
+        0xABCD: SimpleNamespace(select_box=48., range_radius=240.),
+        0x1234: SimpleNamespace(select_box=0., range_radius=550.)}))
+    view.set_show_ranges(True)
+    view._sync_scene(None)
+    assert [c for c in calls if c[0] == "set_selection"][-1][1][0][0][2] == 48.
+    assert [c for c in calls if c[0] == "set_ranges"][-1][1][0] == (((80, 20, 0), 550.), ((40, 60, 5), 240.))
     assert "editor_select_overlay" in messages[-1]
     # The Tracks tool hides the boundary and shows the track display; the
     # passability brush shows the overlay (DECOMPILED 0x1400a4520).

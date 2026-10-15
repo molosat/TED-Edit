@@ -84,6 +84,40 @@ TYPES_XML = b"""<?xml version="1.0"?>
   <GenericObject Name="Grove">
     <Land_Model_Name>W_Grove.alo</Land_Model_Name>
   </GenericObject>
+  <GenericObject Name="Shield">
+    <Variant_Of_Existing_Type>House</Variant_Of_Existing_Type>
+    <Base_Shield_Radius>740</Base_Shield_Radius>
+    <Select_Box_Scale>180</Select_Box_Scale>
+    <Behavior>SELECTABLE</Behavior>
+  </GenericObject>
+  <GenericObject Name="Walker">
+    <Variant_Of_Existing_Type>House</Variant_Of_Existing_Type>
+    <Scale_Factor>1.6</Scale_Factor>
+    <Select_Box_Scale>30</Select_Box_Scale>
+    <Behavior>SELECTABLE</Behavior>
+    <LandBehavior>WALK_LOCOMOTOR, TURRET, TARGETING</LandBehavior>
+    <Targeting_Max_Attack_Distance>240.0</Targeting_Max_Attack_Distance>
+    <Projectile_Types>Proj_Laser</Projectile_Types>
+  </GenericObject>
+  <GenericObject Name="Mortar">
+    <Variant_Of_Existing_Type>Walker</Variant_Of_Existing_Type>
+    <Projectile_Types>Proj_Grenade, Proj_Laser</Projectile_Types>
+  </GenericObject>
+  <GenericObject Name="Trooper">
+    <Variant_Of_Existing_Type>House</Variant_Of_Existing_Type>
+    <Behavior>SELECTABLE</Behavior>
+    <LandBehavior>TARGETING</LandBehavior>
+    <Targeting_Max_Attack_Distance>140.0</Targeting_Max_Attack_Distance>
+  </GenericObject>
+  <Projectile Name="Proj_Laser">
+    <Max_Speed>10.0</Max_Speed>
+  </Projectile>
+  <Projectile Name="Proj_Grenade">
+    <Max_Speed>30.0</Max_Speed>
+    <Projectile_Category>GRENADE</Projectile_Category>
+    <Projectile_Grenade_Gravity>1.636363636</Projectile_Grenade_Gravity>
+    <Projectile_Grenade_Gravity_Lob_Mod>1.0</Projectile_Grenade_Gravity_Lob_Mod>
+  </Projectile>
 </GameObjectFiles>"""
 FACTION_FILES = b"<FactionFiles><File>Factions.xml</File></FactionFiles>"
 FACTIONS_XML = b"""<Factions>
@@ -218,6 +252,20 @@ def test_types_resolve_through_variants_with_their_fields():
     assert any("W_Missing.alo" in f for f in assets.failures)
     space = assets_for("space", ("MOON",))
     assert space.types[crc("MOON")].in_background
+
+
+def test_types_carry_the_range_ring_and_the_selection_box():
+    # DECOMPILED FUN_14026d630 / FUN_140064720; radii OBSERVED trace_c_ranges2
+    # (shield 740, AT-ST 240, SPMAT lob range 30^2 / 1.636 = 550).
+    assets = assets_for(names=("HOUSE", "SHIELD", "WALKER", "MORTAR", "TROOPER"))
+    house, shield, walker, mortar, trooper = (assets.types[crc(n)] for n in
+                                              ("HOUSE", "SHIELD", "WALKER", "MORTAR", "TROOPER"))
+    assert shield.range_radius == 740. and walker.range_radius == 240.
+    assert mortar.range_radius == pytest.approx(550., abs=1e-3)
+    assert trooper.range_radius == 0. and house.range_radius == 0.   # no TURRET behaviour
+    # Scale_Factor x Select_Box_Scale of a SELECTABLE type (OBSERVED 48, trace_c_select_atst).
+    assert walker.select_box == pytest.approx(48.) and shield.select_box == 360.
+    assert house.select_box == 0. and trooper.select_box == 0.
 
 
 def test_cache_parses_each_model_once_across_requests():
@@ -950,6 +998,18 @@ def test_heat_phase_objects_are_their_own_farthest_first_group(monkeypatch):
     blocks = [d[4] for d in heat]
     world = [renderer.blocks[b][1]["WORLD"].reshape(4, 4)[3, :3] for b in blocks]
     assert np.linalg.norm(world[0] - eye) >= np.linalg.norm(world[1] - eye) - 1e-3
+    # View > Heat Distortions > Heat Debug: the heat items join the
+    # transparent phase's farthest-first sort (DECOMPILED, OBSERVED trace_c_heatdebug).
+    scene.set_heat_debug(True)
+    scene.sync(camera(), 640, 480, 2., budget=None)
+    assert scene.heat_draws == [] and all(d in scene.transparent_draws for d in heat)
+    transparent = scene.transparent_draws
+    distance = [np.linalg.norm(renderer.blocks[d[4]][1]["WORLD"].reshape(4, 4)[3, :3] - eye) for d in transparent
+                if d[4] >= 0 and "WORLD" in renderer.blocks[d[4]][1]]
+    assert all(a >= b - 1e-3 for a, b in zip(distance, distance[1:]))
+    scene.set_heat_debug(False)
+    scene.sync(camera(), 640, 480, 2., budget=None)
+    assert scene.heat_draws == heat
 
 
 class FixedCloudRenderer(ObjectRenderer):

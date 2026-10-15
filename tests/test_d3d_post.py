@@ -133,8 +133,16 @@ def test_heat_tail_copies_clears_and_composites():
     assert renderer.bindings[effect, "DistortionTexture"] == t["distortion"]
     np.testing.assert_allclose(renderer.blocks[block][1]["m_resolutionConstants"],
                                module.resolution_constants(2271, 1250))
+    # Heat Debug keeps only the scene copy (OBSERVED trace_c_heatdebug: one
+    # StretchRect, no 0x008080FF clear, no SceneHeat quad).
+    assert not scene.heat_debug
+    scene.set_heat_debug(True)
+    assert scene.draws([]) == [copy_target_draw(t["scene"])]
+    scene.set_heat_debug(False)
     scene.set_heat(False)
     assert scene.draws([heat_draw]) == []
+    scene.set_heat_debug(True)
+    assert scene.draws([]) == []
 
 
 def test_bloom_chain_ping_pongs_with_the_env_constants():

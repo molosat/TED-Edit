@@ -25,6 +25,9 @@ class StubPost:
     def set_bloom(self, on):
         StubPost.calls.append(("bloom", on))
 
+    def set_heat_debug(self, on):
+        StubPost.calls.append(("heat_debug", on))
+
     def set_lighting(self, lighting):
         pass
 
@@ -54,7 +57,8 @@ def test_capture_scene_ends_with_heat_and_bloom_and_their_flags():
     camera = EditorCamera((50, 60, 7), 34, 70, 460)
     render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera, 64, 48,
                                  prims=False, water=False, sky=False)
-    assert captured[-1] == ("post", ()) and StubPost.calls == [("heat", True), ("bloom", False), ("sync", 64, 48)]
+    assert captured[-1] == ("post", ()) and StubPost.calls == [("heat", True), ("bloom", False),
+                                                                 ("heat_debug", False), ("sync", 64, 48)]
     StubPost.calls = []
     render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera, 64, 48,
                                  prims=False, water=False, sky=False, heat=False, bloom=True)
@@ -63,6 +67,9 @@ def test_capture_scene_ends_with_heat_and_bloom_and_their_flags():
     render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera, 64, 48,
                                  prims=False, water=False, sky=False, heat=False)
     assert StubPost.calls == [] and ("post", ()) not in captured
+    render_capture.capture_scene(Capture(), effects, synthetic_model(), None, {1: b"raw texture"}, camera, 64, 48,
+                                 prims=False, water=False, sky=False, heat_debug=True)
+    assert ("heat_debug", True) in StubPost.calls
 
 
 def test_capture_uses_shared_scene_on_hidden_widget(app, monkeypatch, tmp_path):

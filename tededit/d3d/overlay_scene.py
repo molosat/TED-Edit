@@ -10,7 +10,8 @@ where the editor draws it:
 - brush_draws: the brush blob after the prims;
 - selection_draws: the highlight of each selected object, twice, after the
   transparent objects;
-- boundary_draws: the playable-area lines after the post-processing tail.
+- boundary_draws: the playable-area lines after the post-processing tail,
+  then View > Show Object Ranges' rings (pass51) in the same state.
 
 Overlays that follow the cursor (the blob) or the selection rebuild only
 their own small meshes; the terrain overlay re-uploads only chunks whose
@@ -44,6 +45,29 @@ def _recoverable(exc):
     return not (isinstance(exc, RendererError) and exc.status == _NOT_READY)
 
 
+def object_rings(objects, types):
+    """(position, radius) per View > Show Object Ranges ring, in the editor's
+    draw order: its object list holds the map's objects last first (OBSERVED
+    trace_c_ranges2). ``types``: type CRC -> ObjectType or None."""
+    rings = []
+    for obj in reversed(objects or ()):
+        otype = types.get(int(obj.type_crc))
+        if otype is not None and otype.range_radius > 0:
+            rings.append((tuple(obj.position), otype.range_radius))
+    return tuple(rings)
+
+
+def select_boxes(objects, types, ids):
+    """{objectid: the type's Scale_Factor x Select_Box_Scale} for ``ids``."""
+    wanted = set(ids)
+    out = {}
+    for obj in objects or ():
+        if obj.objectid in wanted:
+            otype = types.get(int(obj.type_crc))
+            out[obj.objectid] = otype.select_box if otype is not None else 0.
+    return out
+
+
 def is_overlay_texture_key(key):
     return key in _TEXTURES
 
@@ -61,7 +85,9 @@ class OverlayScene:
         self._obstacles = frozenset()
         self._boundary_visible = True
         self._brush = None             # (x, y, radius) or None
-        self._selection = ()           # ((centre, extents), ...)
+        self._selection = ()           # ((centre, extents, select box), ...)
+        self._ranges = ()              # ((centre, radius), ...) in draw order
+        self._ranges_source = None     # the caller's rings object they came from
         self._texture_bytes = {}       # key -> bytes
         # Resources.
         self._effects, self._failed_effects = {}, {}
@@ -71,6 +97,9 @@ class OverlayScene:
         self._terrain_dirty = True
         self._boundary = []            # [(mesh, vertex count)]
         self._boundary_failures, self._boundary_dirty = [], True
+        self._rings = self._rings_key = None   # (mesh, vertex count), build key
+        self._rings_for = None                 # (model, document) the rings were built for
+        self._ring_failures = []
         self._blob = self._blob_key = None
         self._blob_failures = []
         self._selection_mesh = self._selection_key = None
@@ -126,8 +155,20 @@ class OverlayScene:
         self._brush = None if centre is None or not radius else (float(centre[0]), float(centre[1]), float(radius))
 
     def set_selection(self, boxes):
-        """(centre, extents) per selected object, in selection order."""
-        self._selection = tuple((tuple(map(float, c)), tuple(map(float, e))) for c, e in boxes or ())
+        """(centre, extents[, select box]) per selected object, in selection
+        order; the select box is the type's Scale_Factor x Select_Box_Scale
+        (0 when the type has none, see overlays.selection_size)."""
+        self._selection = tuple((tuple(map(float, b[0])), tuple(map(float, b[1])), float(b[2]) if len(b) > 2 else 0.)
+                                for b in boxes or ())
+
+    def set_ranges(self, rings):
+        """View > Show Object Ranges: (object position, radius) per ring in
+        the editor's draw order, or () with the toggle off. The view passes
+        the same tuple every frame until the model changes."""
+        if isinstance(rings, tuple) and rings is self._ranges_source:
+            return
+        self._ranges_source = rings
+        self._ranges = tuple((tuple(map(float, c)), float(r)) for c, r in rings or ())
 
     def set_texture_bytes(self, textures):
         data = {key: value for key, value in dict(textures).items() if key in _TEXTURES}
@@ -143,6 +184,8 @@ class OverlayScene:
     def failures(self):
         """Every current failure, reported on each sync until it clears."""
         out = list(self._terrain_failures) + list(self._boundary_failures)
+        if self._ranges:
+            out += self._ring_failures
         if self._brush is not None:
             out += self._blob_failures
             if self._blob is not None and BRUSH_TEXTURE_KEY in self._texture_failures:
@@ -327,7 +370,7 @@ class OverlayScene:
             self.renderer.release_mesh(self._selection_mesh)
         self._selection_mesh, self._selection_key, self._selection_failures = None, None, []
         if self._selection:
-            quads = [overlays.selection_quad(centre, extents) for centre, extents in self._selection]
+            quads = [overlays.selection_quad(*entry) for entry in self._selection]
             vertices = np.concatenate([q[0] for q in quads])
             indices = np.concatenate([q[1] + 4 * i for i, q in enumerate(quads)]).astype(np.uint32)
             try:
@@ -342,7 +385,9 @@ class OverlayScene:
         if self._presets_for is self.lighting:
             return
         lighting = self.lighting
-        fog = self._passability
+        # Wireframe wins: with both overlays on, every chunk draws unfogged in
+        # passability colours (OBSERVED trace_c_passwire, pass51).
+        fog = self._passability and not self._wireframe
         self.renderer.set_state_preset(PRESET_PASS_SOLID, overlays.passability_states(lighting, fog=fog))
         self.renderer.set_state_preset(PRESET_PASS_WIRE, overlays.passability_states(lighting, wire=True, fog=fog))
         before, after = overlays.boundary_states(lighting)
@@ -355,26 +400,56 @@ class OverlayScene:
         self.renderer.set_state_preset(PRESET_SELECTION, overlays.blob_states(lighting, selection=True)[0])
         self._presets_for = lighting
 
+    def _sync_rings(self):
+        model = self._model
+        heights = None if model is None else model.heights
+        key = self._ranges if self._ranges and model is not None else None
+        # The model and document by identity, not value: the water level is a
+        # document read (milliseconds), and an edit replaces the model.
+        built = self._rings_for
+        same_inputs = built is None if key is None else (
+            built is not None and built[0] is model and built[1] is self._document)
+        if key == self._rings_key and same_inputs:
+            return
+        if self._rings is not None:
+            self.renderer.release_mesh(self._rings[0])
+        # As the blob: the key is recorded once settled, so a pending reset retries.
+        self._rings, self._rings_key, self._ring_failures = None, None, []
+        self._rings_for = None
+        if key is not None:
+            water = self._water() if heights is not None else 0.
+            vertices = overlays.range_rings(self._ranges, heights, water)
+            if len(vertices):
+                try:
+                    self._rings = (self.renderer.set_prim_mesh(vertices, FVF_LINE), len(vertices))
+                except Exception as exc:
+                    if not _recoverable(exc):
+                        raise
+                    self._ring_failures = [f"Object ranges not drawn: {exc}"]
+        self._rings_key = key
+        self._rings_for = (model, self._document) if key is not None else None
+
     def sync(self, camera, width, height):
         self._sync_presets()
         if self._terrain_dirty:
             self._build_terrain()
         if self._boundary_dirty:
             self._build_boundary()
+        self._sync_rings()
         self._sync_blob()
         self._sync_selection()
         self._sync_texture()
         needed = []
         if self._chunks and self._terrain_on():
             needed += [(overlays.PASSABILITY_EFFECT, 0), (overlays.PASSABILITY_EFFECT, 1)]
-        if self._boundary:
+        if self._boundary or self._rings is not None:
             needed.append((OPAQUE_EFFECT, -1))
         if self._blob is not None or self._selection_mesh is not None:
             needed.append((ALPHA_EFFECT, -1))
         for key in needed:
             self._effect(key)
         self._needed = needed
-        if self._chunks or self._boundary or self._blob or self._selection_mesh:
+        if self._chunks or self._boundary or self._rings or self._blob or self._selection_mesh:
             world, view, projection = camera.matrices(width, height)
             # The same per-frame inputs PrimScene sets (pass41 D4).
             self.renderer.set_fixed_function(world, view, projection, prim_lights(self.lighting), d3d_material())
@@ -422,26 +497,31 @@ class OverlayScene:
 
     @property
     def boundary_draws(self):
-        if not self._boundary_visible or not self._boundary:
+        """The boundary lines, then the range rings in one draw with the same
+        states (OBSERVED trace_c_ranges2); FUN_140074b00 skips both, with the
+        ruler, in the Tracks tool (doc+0x180 == 10, DECOMPILED)."""
+        if not self._boundary_visible:
             return []
-        effect = self._effects.get((OPAQUE_EFFECT, -1))
+        meshes = list(self._boundary) + ([self._rings] if self._rings is not None else [])
+        effect = self._effects.get((OPAQUE_EFFECT, -1)) if meshes else None
         if effect is None:
             return []
         return [(effect, mesh, 0, count // 2, -1, PRESET_BOUNDARY, PRESET_BOUNDARY_AFTER, -1, TOPOLOGY_LINES, -1)
-                for mesh, count in self._boundary]
+                for mesh, count in meshes]
 
     def clear(self):
         self._release_chunks()
         for mesh, _ in self._boundary:
             self.renderer.release_mesh(mesh)
-        for entry in (self._blob, (self._selection_mesh,) if self._selection_mesh is not None else None):
+        for entry in (self._blob, self._rings,
+                      (self._selection_mesh,) if self._selection_mesh is not None else None):
             if entry is not None:
                 self.renderer.release_mesh(entry[0])
         self._release_textures()
         for effect in self._effects.values():
             self.renderer.release_effect(effect)
         self._effects, self._failed_effects = {}, {}
-        self._boundary, self._blob, self._selection_mesh = [], None, None
+        self._boundary, self._blob, self._selection_mesh, self._rings = [], None, None, None
         self._terrain_dirty = self._boundary_dirty = self._texture_dirty = True
-        self._blob_key = self._selection_key = self._presets_for = None
+        self._blob_key = self._selection_key = self._presets_for = self._rings_key = self._rings_for = None
         self._needed = []

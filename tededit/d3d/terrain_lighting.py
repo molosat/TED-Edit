@@ -43,14 +43,60 @@ def sph_matrices(lights, ambient=(0, 0, 0)):
     return np.ascontiguousarray(m.transpose(2, 0, 1), dtype=np.float32)
 
 
+# The current environment marker record (mini 0x25 holds the index) and the
+# environment list it indexes.
+_ENV_MARKER = (("c", 1), ("c", 0x100), ("c", 8))
+_ENV_LIST = (("c", 1), ("c", 0x100), ("c", 4))
+
+
+def _env_marker(document):
+    """The marker record's bytes and the list's record count from the field
+    view's parse (``fields.view``, which every lighting read shares), or None
+    if they cannot be read."""
+    try:
+        tree = fields.view(document).ted
+        markers, lists = tree.find_all(_ENV_MARKER), tree.find_all(_ENV_LIST)
+    except Exception:
+        return None
+    if len(markers) != 1 or len(lists) != 1:
+        return None
+    payload = getattr(markers[0].body, "payload", None)
+    children = getattr(lists[0].body, "children", None)
+    if payload is None or children is None:
+        return None
+    return bytes(payload), len(children)
+
+
 def current_environment(document):
+    """The map's current environment index.
+
+    The kernel reads it by parsing the whole map again (0.2-0.4 s on Naboo),
+    and every scene asks on each document change. The answer is kept on the
+    document with the marker record's bytes and the list's length, read from
+    the field view's parse that the lighting reads share: a change that leaves
+    both alone (an object edit, a field edit) costs no kernel lookup.
+    """
     if document is not None and hasattr(document, "preview_bytes"):
-        try:
-            # Kernel exposes the observed c:1/c:100/c:8 mini 0x25 marker
-            # through ted_envsets, although it is not a registry field.
-            return kernel.current_env(document.preview_bytes)
-        except (kernel.KernelNotFound, kernel.WriteRefusal, ImportError, ValueError):
-            pass
+        data = document.preview_bytes
+        cached = getattr(document, "_current_env_cache", None)
+        if cached is not None and cached[0] is data:
+            return cached[2]
+        marker = _env_marker(document)
+        if cached is not None and marker is not None and cached[1] == marker:
+            env = cached[2]
+        else:
+            try:
+                # Kernel exposes the observed c:1/c:100/c:8 mini 0x25 marker
+                # through ted_envsets, although it is not a registry field.
+                env = kernel.current_env(data)
+            except (kernel.KernelNotFound, kernel.WriteRefusal, ImportError, ValueError):
+                env = None
+        if env is not None:
+            try:
+                document._current_env_cache = (data, marker, env)
+            except AttributeError:  # a document type without attribute storage
+                pass
+            return env
     # DECOMPILED (pass49): the environment manager's constructor
     # FUN_1401bf020 sets the current index (+0xa0) to 0.
     return 0
