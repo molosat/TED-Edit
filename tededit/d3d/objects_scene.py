@@ -232,6 +232,7 @@ class ObjectScene:
         self._flat = None
         self.failures = []
         self._lists = ([], [], [], [], [])
+        self._distances = ([], [], [], [], [])
 
     # --- inputs -----------------------------------------------------------
 
@@ -673,6 +674,7 @@ class ObjectScene:
         self._upload(float("inf") if budget is None else budget)
         self._rebind_clouds()
         self._lists = ([], [], [], [], [])
+        self._distances = ([], [], [], [], [])
         if not self._visible or not self._draws:
             return
         _, view, projection = camera.matrices(width, height)
@@ -726,14 +728,17 @@ class ObjectScene:
         # The heat phase sorts as Transparent does (DECOMPILED FUN_1400edd90).
         heat = shown[group == _HEAT]
         heat_order = np.argsort(-flat.distance[heat], kind="stable")
-        lists = []
+        lists, distances = [], []
         shadow = group == _SHADOW
+        shown_distance = flat.distance[shown]
         for chosen, order in ((group == _BACKGROUND, background_order), (group == _OPAQUE, opaque_order),
                               (group == _TRANSPARENT, transparent_order),
                               (shadow, np.arange(int(shadow.sum()))), (group == _HEAT, heat_order)):
             lists.append([tuple(row) for row in rows[chosen][order].tolist()])
+            distances.append(shown_distance[chosen][order].tolist())
         self._set_time(clock, np.unique(rows[:, 0]), seconds)
         self._lists = tuple(lists)
+        self._distances = tuple(distances)
         self._render_cube()
 
     def _select(self, flat, view, projection, eye):
@@ -972,6 +977,16 @@ class ObjectScene:
     def transparent_draws(self):
         """Transparent-phase objects, trees and grass, farthest first."""
         return list(self._lists[2])
+
+    @property
+    def transparent_distances(self):
+        """The eye distances of transparent_draws (the sort key), for merging
+        other far-to-near lists (particles, pass53)."""
+        return list(self._distances[2])
+
+    @property
+    def heat_distances(self):
+        return list(self._distances[4])
 
     @property
     def shadow_draws(self):

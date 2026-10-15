@@ -36,10 +36,12 @@ LAYER_LABELS = {
     "fog": "Fog",
     # The editor's View > Show Object Ranges (off): yellow range rings (pass51).
     "ranges": "Object ranges",
+    # Particle systems (pass53): the editor has no switch and always draws them.
+    "particles": "Particles",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
 TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
-                      "ranges")
+                      "ranges", "particles")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
@@ -51,7 +53,9 @@ D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "wireframe": "Terrain wireframe overlay in the Direct3D 9 view (the editor's Wireframe)",
                    "fog": "The environment's distance fog in the Direct3D 9 view (the editor's View Fog)",
                    "ranges": ("Shield and weapon range rings of placed objects in the Direct3D 9 view "
-                              "(the editor's Show Object Ranges)")}
+                              "(the editor's Show Object Ranges)"),
+                   "particles": ("Particle systems (smoke, sparks, weather, space dust) in the Direct3D 9 view; "
+                                 "the editor always draws them")}
 
 
 class LayersDock(QDockWidget):
@@ -68,7 +72,7 @@ class LayersDock(QDockWidget):
         for key, label in LAYER_LABELS.items():
             row = QHBoxLayout()
             check = QCheckBox(label)
-            check.setChecked(key in ("height", "texture", "objects", "water", "shadows", "heat", "fog"))
+            check.setChecked(key in ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles"))
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(0, 100)
             slider.setValue(defaults.get(key, 100))
@@ -110,7 +114,7 @@ class LayersDock(QDockWidget):
                   "heat": model.kind, "bloom": model.kind, "heat_debug": model.kind,
                   "wireframe": model.heights if model.kind != "space" else None,
                   "fog": model.heights if model.kind != "space" else None,
-                  "ranges": model.objects}
+                  "ranges": model.objects, "particles": model.kind}
         for key in LAYER_LABELS:
             error = model.errors.get(key, "")
             enabled = values[key] is not None and not error

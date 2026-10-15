@@ -17,10 +17,12 @@ from ..d3d.objects_scene import ObjectScene
 from ..d3d.overlay_scene import (OverlayScene, is_overlay_texture_key, object_rings, overlay_texture_names,
                                  select_boxes)
 from ..d3d.overlays import pick_boxes, pick_terrain, view_ray
+from ..d3d.particle_scene import (ParticleScene, merge_far_first, object_sources, particle_request, sky_sources,
+                                  weather_scenario_name)
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, Renderer, RendererError
 from ..d3d.post import PostScene
 from ..d3d.shadows import ShadowScene
-from ..d3d.sky import sky_settings
+from ..d3d.sky import SKY_ASSETS_KEY, sky_settings
 from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..terrain import build_mesh
@@ -275,6 +277,10 @@ class D3DTerrainView(D3DView):
         self._model = self._document = self._map_camera = None
         self._effects = self._scene = self._prims = self._water = self._sky = self._objects = None
         self._shadows = self._post = self._overlays = None
+        self._particles = None
+        self._show_particles = True
+        self._particle_assets = None
+        self._last_frame = None
         self._water_error = None
         # Overlays (pass48): View Passability / Wireframe, the brush, the
         # selection, the tool and the cursor's terrain point.
@@ -333,6 +339,8 @@ class D3DTerrainView(D3DView):
             self._objects.set_document(document)
         if self._overlays is not None:
             self._overlays.set_document(document)
+        if self._particles is not None:
+            self._particles.set_document(document)
         if document is self._document:
             return
         self._document = document
@@ -370,6 +378,8 @@ class D3DTerrainView(D3DView):
             self._objects.set_model(model)
         if self._overlays is not None:
             self._overlays.set_model(model)
+        if self._particles is not None:
+            self._particles.set_model(model)
         if first and self._map_camera is None:
             self.reset_camera()
 
@@ -638,6 +648,33 @@ class D3DTerrainView(D3DView):
         self._show_objects = bool(show)
         if self._objects is not None:
             self._objects.set_visible(self._show_objects)
+        if self._particles is not None:
+            # Hide Objects also stops the objects' emitters (pass53).
+            self._particles.set_objects_visible(self._show_objects)
+
+    def set_show_particles(self, show):
+        """The Layers dock's Particles toggle (on; the editor always draws
+        its particles: pass53)."""
+        self._show_particles = bool(show)
+        if self._particles is not None:
+            self._particles.set_visible(self._show_particles)
+
+    def particle_request(self):
+        """The particle systems the background task resolves (pass53), or
+        None until the object assets and the textures (with the sky domes)
+        they come from have arrived."""
+        if self._model is None or self._object_assets is None or not getattr(self, "_textures_delivered", False):
+            return None
+        sky = self._raw_textures.get(SKY_ASSETS_KEY)
+        sources = object_sources(self._model, self._object_assets) + sky_sources(
+            sky, sky_settings(self._document) if sky is not None else None, self._model.heights)
+        return particle_request(sources, weather_scenario_name(self._document))
+
+    def set_particle_assets(self, assets):
+        """Particle systems and textures from the background loader."""
+        self._particle_assets = assets
+        if self._particles is not None:
+            self._particles.set_assets(assets)
 
     def set_show_shadows(self, show, soft=False):
         """The Layers dock's Shadows and Soft shadows toggles (the editor's
@@ -693,6 +730,8 @@ class D3DTerrainView(D3DView):
         self._object_assets = assets
         if self._objects is not None:
             self._objects.set_assets(assets)
+        if self._particles is not None:
+            self._particles.set_object_assets(assets)
 
     def set_show_light(self, show):
         # Baked bytes are ignored by the game's terrain vertex shader (pass40).
@@ -724,6 +763,11 @@ class D3DTerrainView(D3DView):
         self._shadows.set_destination_alpha(renderer.back_buffer_alpha)
         self._post = PostScene(renderer, self._effects)
         self._overlays = OverlayScene(renderer, self._effects)
+        self._particles = ParticleScene(renderer, self._effects)
+        self._particles.set_visible(self._show_particles)
+        self._particles.set_objects_visible(self._show_objects)
+        self._particles.set_object_assets(self._object_assets)
+        self._particles.set_assets(self._particle_assets)
         self._push_terrain_overlay()
         self._overlays.set_obstacles(self._obstacles, self._shields)
         self._overlays.set_boundary_visible(self._tool != "Tracks")
@@ -737,7 +781,8 @@ class D3DTerrainView(D3DView):
         self._objects.set_sky(self._sky)
         self._objects.set_visible(self._show_objects)
         self._objects.set_assets(self._object_assets)
-        for scene in (self._scene, self._prims, self._water, self._sky, self._objects, self._overlays):
+        for scene in (self._scene, self._prims, self._water, self._sky, self._objects, self._overlays,
+                      self._particles):
             scene.set_document(self._document)
             if self._model is not None:
                 scene.set_model(self._model)
@@ -769,6 +814,7 @@ class D3DTerrainView(D3DView):
             water_failures = self._sync_water()
             post_failures = self._sync_post()
             overlay_failures = self._sync_overlays()
+            particle_failures = self._sync_particles()
             self.draw_list = self._scene_draws()
             delivered = getattr(self, "_textures_delivered", False)
             failures = (tuple(self._scene.failures + prim_failures + sky_failures + water_failures + post_failures
@@ -776,6 +822,8 @@ class D3DTerrainView(D3DView):
                         if delivered else ())
             if self._object_assets is not None:
                 failures += tuple(object_failures)
+            if self._particle_assets is not None:
+                failures += tuple(particle_failures)
             if failures != getattr(self, "_reported_failures", ()):
                 self._reported_failures = failures
                 if failures:
@@ -874,6 +922,28 @@ class D3DTerrainView(D3DView):
         except Exception as exc:
             return [f"Overlays not drawn: {exc}"]
 
+    def _sync_particles(self):
+        """Advance the particle systems by the frame time and record their
+        draws (pass53); failures leave the frame without them."""
+        if self._particles is None:
+            return []
+        now = monotonic()
+        dt = 0. if self._last_frame is None else now - self._last_frame
+        self._last_frame = now
+        try:
+            has_terrain = self._model is not None and self._model.heights is not None
+            self._particles.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
+            self._particles.set_sky_assets(self._raw_textures.get(SKY_ASSETS_KEY),
+                                           getattr(self._sky, "settings", None) if self._sky is not None else None)
+            self._particles.sync(self.view_camera, *self._pixel_size(), dt)
+            return list(self._particles.failures)
+        except RendererError as exc:
+            if exc.status == -4:
+                raise  # a pending reset: render() resets and retries
+            return [f"Particles not drawn: {exc}"]
+        except Exception as exc:
+            return [f"Particles not drawn: {exc}"]
+
     def _sky_lighting(self):
         return getattr(self._sky, "lighting", None) if self._sky is not None else None
 
@@ -906,8 +976,16 @@ class D3DTerrainView(D3DView):
         # Overlays (pass48): View Passability or Wireframe replace the terrain
         # passes; the brush blob follows the prims, the selection highlight the
         # transparent objects, and the boundary lines close the frame.
-        sky, objects, overlays = self._sky, self._objects, self._overlays
-        background = objects.background_draws if objects is not None else []
+        sky, objects, overlays, particles = self._sky, self._objects, self._overlays, self._particles
+        background = ((objects.background_draws if objects is not None else [])
+                      + (particles.background_draws if particles is not None else []))
+        transparent = (objects.transparent_draws, objects.transparent_distances) if objects is not None else ([], [])
+        heat = (objects.heat_draws, objects.heat_distances) if objects is not None else ([], [])
+        if particles is not None:
+            # Particles sort with the transparent (and heat) objects far to near (pass53).
+            transparent = (merge_far_first(*transparent, particles.transparent_draws,
+                                           particles.transparent_distances), None)
+            heat = (merge_far_first(*heat, particles.heat_draws, particles.heat_distances), None)
         volumes = objects.shadow_draws if objects is not None else []
         overlay_terrain = overlays.terrain_draws if overlays is not None else []
         return ((sky.background_draws if sky is not None else [])
@@ -921,10 +999,9 @@ class D3DTerrainView(D3DView):
                 + (self._water.draws if self._water is not None else [])
                 + (self._prims.water_track_draws if self._prims is not None and self._show_water else [])
                 + (sky.transparent_draws if sky is not None else [])
-                + (objects.transparent_draws if objects is not None else [])
+                + transparent[0]
                 + (overlays.selection_draws if overlays is not None else [])
-                + (self._post.draws(objects.heat_draws if objects is not None else ())
-                   if self._post is not None else [])
+                + (self._post.draws(heat[0]) if self._post is not None else [])
                 + (overlays.boundary_draws if overlays is not None else []))
 
     def _reload_effect(self, name):
@@ -934,6 +1011,11 @@ class D3DTerrainView(D3DView):
         object_names = self._objects.effect_names if self._objects is not None else ()
         shadow_names = self._shadows.effect_names if self._shadows is not None else ()
         post_names = self._post.effect_names if self._post is not None else ()
+        if self._particles is not None and name in self._particles.effect_names:
+            try:
+                self._particles.reload_effect(name)  # drawn with it from the next frame
+            except Exception as exc:
+                self.message.emit(f"Effect reload failed; keeping previous {name}: {exc}")
         if self._overlays is not None and name in self._overlays.effect_names:
             self._overlays.reload_effect(name)  # reloaded on the next frame
             if name not in (prim_names + water_names + sky_names + object_names + shadow_names + post_names):
@@ -981,4 +1063,5 @@ class D3DTerrainView(D3DView):
         super().cleanup()
         self._scene = self._prims = self._water = self._sky = self._objects = self._shadows = None
         self._post = self._overlays = None
+        self._particles = None
         self.draw_list = []

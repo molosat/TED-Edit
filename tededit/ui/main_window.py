@@ -104,7 +104,9 @@ class MainWindow(QMainWindow):
         self._tasks = {}
         self._textures_requested = None
         self._object_assets_requested = None
+        self._particle_assets_requested = None
         self._object_asset_cache = None
+        self._particle_asset_cache = None
         self._feature_textures_requested = None
         self._feature_composite_serial = 0
         self._feature_composite_signature = None
@@ -394,6 +396,7 @@ class MainWindow(QMainWindow):
         self._map_generation += 1
         self._textures_requested = None
         self._object_assets_requested = None
+        self._particle_assets_requested = None
         self._feature_textures_requested = None
         self._rasters = {}
         self._render_rasters()
@@ -1467,6 +1470,7 @@ class MainWindow(QMainWindow):
         self.terrain_view = None
         self._textures_requested = None
         self._object_assets_requested = None
+        self._particle_assets_requested = None
         self._terrain_dirty = True
         self._tab_changed(1)
         self.tabs.setCurrentIndex(selected)
@@ -1533,6 +1537,7 @@ class MainWindow(QMainWindow):
         self.progress.setText("Indexing object names…" if "names" in active else
                               "Loading terrain textures…" if "textures" in active else
                               "Loading map objects…" if "object_assets" in active else
+                              "Loading particles…" if "particle_assets" in active else
                               "Loading feature textures…" if "feature_textures" in active else
                               "Building object templates…" if "templates" in active else
                               "Loading XML object catalogue…" if "xml" in active else "")
@@ -1543,6 +1548,7 @@ class MainWindow(QMainWindow):
         self.game_data = None
         # Parsed object types, ALOs and textures are shared by one installation's loads.
         self._object_asset_cache = None
+        self._particle_asset_cache = None
         mod = self.settings.value("modFolder", "")
         self._mods = (Path(mod),) if mod else ()
         self.template_provider.game = {}
@@ -1552,6 +1558,7 @@ class MainWindow(QMainWindow):
         self.set_type_names({})
         self._textures_requested = None
         self._object_assets_requested = None
+        self._particle_assets_requested = None
         self._feature_textures_requested = None
         self.view.set_feature_textures(None, {})
         self._clear_terrain_features()
@@ -1663,6 +1670,15 @@ class MainWindow(QMainWindow):
                 return
             if hasattr(self.terrain_view, "set_object_assets"):
                 self.terrain_view.set_object_assets(result)
+            self._request_particle_assets()
+        elif key[0] == "particle_assets":
+            if key != self._particle_assets_requested or self.terrain_view is None:
+                return
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Particles unavailable in the 3D view. {result}")
+                return
+            if hasattr(self.terrain_view, "set_particle_assets"):
+                self.terrain_view.set_particle_assets(result)
         elif key == self._textures_requested and self.terrain_view is not None:
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Textures unavailable; using palette colours. {result}")
@@ -1670,6 +1686,7 @@ class MainWindow(QMainWindow):
             images, failures = result
             if getattr(self.terrain_view, "raw_texture_slots", None) is not None:
                 self.terrain_view.set_texture_bytes(images)
+                self._request_particle_assets()
             else:
                 self.terrain_view.set_textures(images)
             self.statusBar().showMessage(f"Loaded {len(images)} terrain textures; {len(failures)} fallbacks{self._mod_status()}")
@@ -1735,6 +1752,7 @@ class MainWindow(QMainWindow):
         self.terrain_view = None
         self._textures_requested = None
         self._object_assets_requested = None
+        self._particle_assets_requested = None
         self._terrain_dirty = True
         old = self.tabs.widget(1)
         label = QLabel(f"3D view unavailable.\n{message}\nThe 2D map remains available.")
@@ -1786,12 +1804,15 @@ class MainWindow(QMainWindow):
                 self.terrain_view.set_heat_debug(self.layers_dock.state("heat_debug")[0])
             if hasattr(self.terrain_view, "set_show_ranges"):
                 self.terrain_view.set_show_ranges(self.layers_dock.state("ranges")[0])
+            if hasattr(self.terrain_view, "set_show_particles"):
+                self.terrain_view.set_show_particles(self.layers_dock.state("particles")[0])
         except Exception as exc:
             self._terrain_failed(str(exc))
             return
         self._rebuild_terrain_features()
         self._request_textures()
         self._request_object_assets()
+        self._request_particle_assets()
 
         self._update_cinematic()
 
@@ -1944,6 +1965,34 @@ class MainWindow(QMainWindow):
             # Types come from the unpatched XML, as the Add Object list (pass38 section 7).
             return load_object_assets(GameData(root, **options), request, cache,
                                       xml_gamedata=GameData(root, patches=False, **options))
+        self._start_task(key, load)
+
+    def _request_particle_assets(self):
+        """Resolve the particle systems the objects' and domes' proxies and
+        the weather name, off the GUI thread (pass53), once the object and
+        sky assets they come from have arrived; the shared cache parses each
+        system and texture once per installation."""
+        view = self.terrain_view
+        if (self.game_data is None or self.model is None or view is None or self.tabs.currentIndex() != 1
+                or not hasattr(view, "particle_request")):
+            return
+        request = view.particle_request()
+        if request is None:
+            return
+        key = ("particle_assets", self._game_generation, self._map_generation, request)
+        if self._particle_assets_requested == key:
+            return
+        self._particle_assets_requested = key
+        from ..d3d.particle_scene import ParticleAssetCache, load_particle_assets
+        from ..gamedata import GameData
+        if self._particle_asset_cache is None:
+            self._particle_asset_cache = ParticleAssetCache()
+        cache, root = self._particle_asset_cache, self.game_data.root
+        options = {"mods": self._mods} if self._mods else {}
+
+        def load():
+            return load_particle_assets(GameData(root, **options), request, cache,
+                                        xml_gamedata=GameData(root, patches=False, **options))
         self._start_task(key, load)
 
     def update_readout(self, gx, gy):

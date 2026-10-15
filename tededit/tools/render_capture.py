@@ -1,5 +1,5 @@
-"""Capture game-shader terrain, decals, tracks, water, sky domes, map objects, heat, bloom and the editor's
-overlays on a hidden native Windows widget."""
+"""Capture game-shader terrain, decals, tracks, water, sky domes, map objects, particles, heat, bloom and the
+editor's overlays on a hidden native Windows widget."""
 
 import argparse
 from dataclasses import replace
@@ -15,6 +15,8 @@ from ..d3d.effects import EffectLibrary
 from ..d3d.objects import load_object_assets, object_request
 from ..d3d.objects_scene import ObjectScene
 from ..d3d.overlay_scene import OverlayScene, object_rings, overlay_texture_names, select_boxes
+from ..d3d.particle_scene import (ParticleAssetCache, ParticleScene, load_particle_assets, merge_far_first,
+                                  object_sources, particle_request, sky_sources, weather_scenario_name)
 from ..d3d.post import PostScene
 from ..d3d.renderer import CLEAR_DEPTH_DRAW, DLL_PATH, Renderer
 from ..d3d.shadows import ShadowScene
@@ -91,7 +93,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
                   water=True, seconds=0., sky=True, objects=None, shadows=True, soft_shadows=False,
                   heat=True, bloom=False, passability=False, wireframe=False, obstacles=(), brush=None,
                   selection=(), track_tool=None, boundary=True, fog=True, ranges=False, heat_debug=False,
-                  shields=None):
+                  shields=None, particles=None, particle_seconds=None):
     """Sky background, background objects and a depth-only clear (pass44),
     terrain, prims (pass41 order), opaque objects (pass44), opaque sky,
     shadow volumes and the darken pass (pass46), water, lava or ice (pass42),
@@ -113,7 +115,12 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     followed by the object range rings with ``ranges`` (View > Show Object
     Ranges, pass51).
     ``fog`` is the editor's View Fog (on); water tracks (track_type 0) draw
-    right after the water (pass49)."""
+    right after the water (pass49). ``particles`` (ParticleAssets, None to
+    leave them out) runs the particle systems for ``particle_seconds``
+    (default ``seconds``) from the map's opening and draws their last frame:
+    background ones after the background objects, transparent ones merged
+    with the transparent objects far to near, heat ones in the heat phase
+    (pass53)."""
     scene = TerrainScene(renderer, effects)
     scene.set_model(model)
     scene.set_document(document)
@@ -161,9 +168,23 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         for failure in shadow_scene.failures:
             print(f"Shadows: {failure}", file=sys.stderr)
         darken = object_scene.shadow_draws + shadow_scene.draws(object_scene.shadow_draws)
+    particle_scene = None
+    if particles is not None:
+        particle_scene = ParticleScene(renderer, effects)
+        particle_scene.set_model(model)
+        particle_scene.set_document(document)
+        particle_scene.set_object_assets(objects)
+        particle_scene.set_sky_assets(textures.get(SKY_ASSETS_KEY) if sky else None, sky_settings(document))
+        particle_scene.set_assets(particles)
+        particle_scene.set_lighting(scene.lighting if _has_terrain(model) else getattr(sky_scene, "lighting", None))
+        particle_scene.warm(camera, width, height, seconds if particle_seconds is None else particle_seconds)
+        for failure in particle_scene.failures:
+            print(f"Particles: {failure}", file=sys.stderr)
     draws = (sky_scene.background_draws if sky_scene else [])
-    if object_scene is not None and object_scene.background_draws:
-        draws = draws + object_scene.background_draws + [CLEAR_DEPTH_DRAW]
+    background = (object_scene.background_draws if object_scene is not None else []) + (
+        particle_scene.background_draws if particle_scene is not None else [])
+    if background:
+        draws = draws + background + [CLEAR_DEPTH_DRAW]
     types = getattr(objects, "types", None) or {}
     overlays = OverlayScene(renderer, effects)
     overlays.set_model(model)
@@ -226,8 +247,14 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     if sky_scene is not None:
         draws = draws + sky_scene.transparent_draws
         clear = sky_scene.clear_colour or clear
-    if object_scene is not None:
-        draws = draws + object_scene.transparent_draws
+    transparent = ((object_scene.transparent_draws, object_scene.transparent_distances)
+                   if object_scene is not None else ([], []))
+    heat_draws = (object_scene.heat_draws, object_scene.heat_distances) if object_scene is not None else ([], [])
+    if particle_scene is not None:
+        transparent = (merge_far_first(*transparent, particle_scene.transparent_draws,
+                                       particle_scene.transparent_distances), None)
+        heat_draws = (merge_far_first(*heat_draws, particle_scene.heat_draws, particle_scene.heat_distances), None)
+    draws = draws + transparent[0]
     draws = draws + overlays.selection_draws
     if heat or bloom:
         post = PostScene(renderer, effects)
@@ -238,7 +265,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         post.sync(width, height)
         for failure in post.failures:
             print(f"Post: {failure}", file=sys.stderr)
-        draws = draws + post.draws(object_scene.heat_draws if object_scene is not None else ())
+        draws = draws + post.draws(heat_draws[0])
     draws = draws + overlays.boundary_draws
     rgba = renderer.capture(width, height, draws, clear=clear)
     # The frame's alpha is a by-product (the darken pass clears it); the
@@ -286,6 +313,10 @@ def main(argv=None):
                         help="The editor's View > Show Object Ranges rings (off by default)")
     parser.add_argument("--time", type=float, default=0.,
                         help="Scene clock in seconds (a trace's m_time) for wind, water and animated effects")
+    parser.add_argument("--no-particles", action="store_true", help="Leave out the particle systems")
+    parser.add_argument("--particle-time", type=float,
+                        help="Seconds the particle systems run from the map's opening before the frame "
+                             "(default: --time; at 0 no system has stepped, so none is drawn)")
     args = parser.parse_args(argv)
     if not DLL_PATH.is_file():
         print(f"Render capture: missing {DLL_PATH}. Build native\\tedrender\\build.cmd "
@@ -326,6 +357,13 @@ def main(argv=None):
             # Types come from the unpatched XML, as the editor's (pass38 section 7).
             xml = GameData(root, patches=False, mods=[args.mod] if args.mod else [])
             objects = load_object_assets(data, object_request(model, document), xml_gamedata=xml)
+        particles = None
+        if not args.no_particles:
+            xml = GameData(root, patches=False, mods=[args.mod] if args.mod else [])
+            sources = object_sources(model, objects) + sky_sources(textures.get(SKY_ASSETS_KEY),
+                                                                    sky_settings(document), model.heights)
+            particles = load_particle_assets(data, particle_request(sources, weather_scenario_name(document)),
+                                             ParticleAssetCache(), xml_gamedata=xml)
         obstacles, shields = (), {}
         if (args.passability or args.wireframe) and _has_terrain(model):
             obstacles = obstacle_cells(document, root, mods=[args.mod] if args.mod else [])
@@ -344,7 +382,8 @@ def main(argv=None):
                                  wireframe=args.wireframe, obstacles=obstacles, shields=shields, brush=args.brush,
                                  selection=args.select, track_tool=args.tracks_tool,
                                  boundary=not args.no_boundary, fog=not args.no_fog, ranges=args.ranges,
-                                 heat_debug=args.heat_debug)
+                                 heat_debug=args.heat_debug, particles=particles,
+                                 particle_seconds=args.particle_time)
         image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
         if not image.save(str(args.out), "PNG"):
             raise OSError(f"Could not write PNG: {args.out}")

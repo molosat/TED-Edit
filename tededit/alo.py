@@ -11,7 +11,8 @@ ALO format reference, ALO format reference):
   0x10000 geometry container (0x10001 counts, 0x10002 vertex format name,
   0x10007 144-byte master vertices or legacy 0x10005, 0x10004 u16 indices,
   0x10006 skin bone map).
-- 0x600 connections: 0x601 counts, 0x602 object -> bone, 0x603 proxies (name, bone).
+- 0x600 connections: 0x601 counts, 0x602 object -> bone, 0x603 proxies (name, bone,
+  hidden, alt-decrease-stay-hidden).
 - 0x1300 light: 0x1301 name, 0x1302 info (type, colour, intensity, far
   attenuation end and start, hotspot and falloff angles; DECOMPILED loader
   FUN_140110900, pass52).
@@ -130,6 +131,9 @@ class AloModel:
     # meshes). Empty means the identity.
     mesh_objects: tuple = ()
     lights: tuple = ()      # Light records in file order
+    # Per proxy, parallel to ``proxies``: (hidden, alt_decrease_stay_hidden),
+    # the 0x603 minis 7 and 8 (DECOMPILED FUN_1400c0d80, pass53).
+    proxy_flags: tuple = ()
 
     def light_transform(self, light):
         """Object-space 4x4 transform of a light (its connected bone)."""
@@ -326,6 +330,7 @@ def _light(data, start, end, obj):
 def parse_alo(data) -> AloModel:
     data = memoryview(bytes(data))
     meshes, bones, connections, lights, proxies = [], [], {}, 0, []
+    proxy_flags = []
     light_records = []
     objects, mesh_objects = 0, []
     for ident, container, a, b in _chunks(data):
@@ -351,18 +356,23 @@ def parse_alo(data) -> AloModel:
                     if 2 in values and 3 in values:
                         connections[values[2]] = values[3]
                 elif child == 0x603:
-                    name, bone_index = "", None
+                    name, bone_index, hidden, stay_hidden = "", None, False, False
                     for i, x, y in _minis(data, ca, cb):
                         if i == 5:
                             name = _string(data, x, y)
                         elif i == 6 and y - x == 4:
                             bone_index = struct.unpack_from("<I", data, x)[0]
+                        elif i == 7 and y > x:
+                            hidden = data[x] != 0
+                        elif i == 8 and y > x:
+                            stay_hidden = data[x] != 0
                     proxies.append((name, bone_index))
+                    proxy_flags.append((hidden, stay_hidden))
     for bone in bones:
         if bone.parent is not None and not 0 <= bone.parent < len(bones):
             raise AloError(f"Bone {bone.name!r} has parent {bone.parent} out of range")
     return AloModel(tuple(meshes), tuple(bones), connections, lights, tuple(proxies), tuple(mesh_objects),
-                    tuple(light_records))
+                    tuple(light_records), tuple(proxy_flags))
 
 
 # --- static selection -----------------------------------------------------
