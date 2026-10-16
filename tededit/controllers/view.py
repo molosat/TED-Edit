@@ -1,0 +1,158 @@
+"""View state shown by both shells (the design notes recorded test results): layer
+visibility and opacity and elevation colours. Persisted in settings; it
+edits no document."""
+
+from .base import ToolController
+from .schema import Applicability, Command, Setting, StateSource
+
+LAYER_LABELS = {
+    "height": "Height", "light": "Baked light", "texture": "Texture layer",
+    "passability": "Passability", "objects": "Objects",
+    "decals": "Decals", "tracks": "Tracks", "zones": "AI Zones",
+    # The editor's View Water: the D3D view's water, lava or ice (pass42).
+    "water": "Water",
+    # The editor's View Shadows (on) and Soft Shadows (off): the D3D view's
+    # stencil shadow volumes and darken pass (pass46).
+    "shadows": "Shadows", "soft_shadows": "Soft shadows",
+    # The editor's View Heat (on) and Bloom (off): the D3D view's heat
+    # distortion and bloom passes after the transparent phase (pass47).
+    "heat": "Heat", "bloom": "Bloom",
+    # The editor's View > Heat Distortions > Heat Debug (off): the heat
+    # objects drawn plainly in the transparent phase (pass51).
+    "heat_debug": "Heat debug",
+    # The editor's View Wireframe (off): the D3D view's terrain wireframe
+    # overlay (pass48).
+    "wireframe": "Wireframe",
+    # The editor's View Fog (on): the environment's distance fog (pass49).
+    "fog": "Fog",
+    # The editor's View > Show Object Ranges (off): yellow range rings (pass51).
+    "ranges": "Object ranges",
+    # Particle systems (pass53): the editor has no switch and always draws them.
+    "particles": "Particles",
+}
+# Layers drawn all-or-nothing, without an opacity slider.
+TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
+                      "ranges", "particles")
+# Layers that only the Direct3D 9 view draws, with their tooltips.
+D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
+                   "shadows": "Object shadows in the Direct3D 9 view (land maps)",
+                   "soft_shadows": "Blurred shadow edges in the Direct3D 9 view (the editor's Soft Shadows)",
+                   "heat": "Heat distortion in the Direct3D 9 view (the editor's Heat)",
+                   "bloom": "Bloom glow in the Direct3D 9 view, from the map's environment (the editor's Bloom)",
+                   "heat_debug": ("Heat-distortion objects drawn as plain transparent objects in the Direct3D 9 view "
+                                  "(the editor's Heat Debug)"),
+                   "wireframe": "Terrain wireframe overlay in the Direct3D 9 view (the editor's Wireframe)",
+                   "fog": "The environment's distance fog in the Direct3D 9 view (the editor's View Fog)",
+                   "ranges": ("Shield and weapon range rings of placed objects in the Direct3D 9 view "
+                              "(the editor's Show Object Ranges)"),
+                   "particles": ("Particle systems (smoke, sparks, weather, space dust) in the Direct3D 9 view; "
+                                 "the editor always draws them")}
+
+DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles")
+DEFAULT_OPACITY = {"height": 100, "light": 25, "texture": 35, "passability": 35, "objects": 100}
+SETTINGS_GROUP = "view/"
+
+
+def _layer_settings():
+    settings = []
+    for order, (key, label) in enumerate(LAYER_LABELS.items()):
+        settings.append(Setting(f"{key}_visible", bool, key in DEFAULT_VISIBLE, label, "Layers", 2 * order,
+                                state_source=StateSource.VIEW,
+                                applicability=lambda c, k=key: c.layer_applicability(k, slider=False)))
+        settings.append(Setting(f"{key}_opacity", int, DEFAULT_OPACITY.get(key, 100), f"{label} opacity",
+                                "Layers", 2 * order + 1, state_source=StateSource.VIEW, range=(0, 100),
+                                applicability=lambda c, k=key: c.layer_applicability(k, slider=True)))
+    settings.append(Setting("elevation", bool, False, "Elevation colours", "Layers", 2 * len(LAYER_LABELS),
+                            state_source=StateSource.VIEW, applicability=lambda c: c.elevation_applicability()))
+    return tuple(settings)
+
+
+def layer_data(model):
+    """The data each layer draws; None marks a layer this model cannot show."""
+    space = model.kind == "space"
+    return {"height": model.heights, "light": model.light, "texture": model.layers,
+            "passability": model.passability, "objects": model.objects, "decals": model.decals,
+            "tracks": model.tracks, "zones": model.zones,
+            "water": None if space else model.heights, "shadows": None if space else model.objects,
+            "soft_shadows": None if space else model.objects, "heat": model.kind, "bloom": model.kind,
+            "heat_debug": model.kind, "wireframe": None if space else model.heights,
+            "fog": None if space else model.heights, "ranges": model.objects, "particles": model.kind}
+
+
+class ViewController(ToolController):
+    id = "view"
+    title = "View"
+    attribute = "view"
+    SETTINGS = _layer_settings()
+    COMMANDS = (
+        Command("view.fit", "&Fit", "fit", target_document="none", shortcut=("F",), transaction_boundary="view"),
+        Command("view.map_camera", "Map camera", "map_camera", target_document="none",
+                transaction_boundary="view"),
+    )
+
+    def __init__(self, hub):
+        super().__init__(hub)
+        self.model = None
+        self.notice = ""
+
+    def attached(self):
+        settings = getattr(self.host, "settings", None)
+        if settings is not None:
+            for setting in self.SETTINGS:
+                stored = settings.value(SETTINGS_GROUP + setting.name)
+                if stored is None:
+                    continue
+                try:
+                    value = (stored in (True, "true", "1", 1)) if setting.type is bool else int(stored)
+                except (TypeError, ValueError):
+                    continue
+                if not setting.check(self, value):
+                    self._values[setting.name] = value
+        self.changed.connect(self._persist)
+
+    def _persist(self, name):
+        settings = getattr(self.host, "settings", None)
+        if settings is not None:
+            settings.setValue(SETTINGS_GROUP + name, self._values[name])
+
+    def configure_model(self, model):
+        self.model = model
+        self.notice = ("Space map; object editing available, terrain tools unavailable." if model.kind == "space"
+                       else "No readable heightfield; showing objects on a neutral canvas." if model.heights is None
+                       else "")
+        self.refresh()
+
+    def layer_available(self, key):
+        model = self.model
+        return (model is not None and layer_data(model)[key] is not None
+                and not model.errors.get(key, ""))
+
+    def layer_applicability(self, key, *, slider):
+        model = self.model
+        if model is None:
+            return Applicability.when(False, "Open a map")
+        error = model.errors.get(key, "")
+        enabled = self.layer_available(key)
+        if slider:
+            tooltip = error or f"Opacity: {self.get(f'{key}_opacity')}%"
+        else:
+            tooltip = error or ("Unavailable" if not enabled else D3D_LAYER_NOTES.get(key, ""))
+        return Applicability.when(enabled, error or "Unavailable", tooltip)
+
+    def elevation_applicability(self):
+        if self.model is None:
+            return Applicability.when(True)  # the old checkbox stayed enabled before a map opened
+        return Applicability.when(self.layer_available("height"), "No heightfield",
+                                  self.model.errors.get("height", ""))
+
+    def state(self, key):
+        return self.layer_available(key) and self.get(f"{key}_visible"), self.get(f"{key}_opacity") / 100
+
+    def show_layer(self, key):
+        self.set(f"{key}_visible", True)
+
+    def fit(self):
+        self.host.view.fit()
+
+    def map_camera(self):
+        self.host._reset_map_camera()

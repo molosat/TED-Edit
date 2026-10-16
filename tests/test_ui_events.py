@@ -30,6 +30,28 @@ def load(window, object_map):
     return dock, doc
 
 
+def test_frame_editor_tracks_undo_redo_before_stepping(app):
+    dock = EventsDock()
+    document = ReplayDocument.new("map.ted")
+    document.add_entry("Move", 10, 0, [])
+    dock.set_document(document)
+    dock.table.selectRow(0)
+    dock.current_frame.setValue(20)
+    dock.current_frame.editingFinished.emit()
+    assert document.entry(0).frame == 20
+    dock.undo_button.click()
+    assert document.entry(0).frame == 10
+    assert dock.current_frame.value() == 10
+    dock.redo_button.click()
+    assert document.entry(0).frame == dock.current_frame.value() == 20
+    dock.undo_button.click()
+    dock.current_frame.stepUp()
+    dock.current_frame.editingFinished.emit()
+    assert document.entry(0).frame == 11
+    dock.release()
+    dock.deleteLater()
+
+
 def test_dock_buttons_fields_history_and_overlay(window, app, object_map):
     dock, _ = load(window, object_map)
     assert isinstance(dock, EventsDock)

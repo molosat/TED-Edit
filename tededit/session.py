@@ -1,0 +1,162 @@
+"""Shell-independent owner of the map, cinematic and replay documents.
+
+the design notes recorded test results: the session holds each document (and through it
+the path, dirty state and undo history), the object selection in pick order,
+the selected records of the record editors and the playback positions.
+Docks, controllers and shells read and write these here; none of them owns a
+document, so a shell can be rebuilt without losing anything.
+"""
+
+from dataclasses import dataclass
+
+from PySide6.QtCore import QObject, Signal
+
+KINDS = ("map", "cinematic", "replay")
+
+
+def _history(kind, document):
+    if document is None:
+        return 0, 0, ()
+    if kind == "map":
+        history = getattr(document, "history", None)
+        if history is None:
+            return 0, 0, ()
+        return len(history._undo), len(history._redo), tuple(history.labels)
+    return len(getattr(document, "_undo", ())), len(getattr(document, "_redo", ())), ()
+
+
+@dataclass(frozen=True)
+class DocumentState:
+    kind: str
+    identity: int | None
+    path: str | None
+    dirty: bool
+    undo_depth: int
+    redo_depth: int
+    undo_labels: tuple
+
+
+@dataclass(frozen=True)
+class SessionSnapshot:
+    documents: tuple
+    selection: tuple
+    records: tuple
+    playback: tuple
+    target: str
+
+    def document(self, kind):
+        return next(state for state in self.documents if state.kind == kind)
+
+
+class Session(QObject):
+    document_replaced = Signal(str, object)
+    document_edited = Signal(str, object)
+    selection_changed = Signal(tuple)
+    record_changed = Signal(str, object)
+    playback_changed = Signal(str, int)
+    target_changed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.documents = dict.fromkeys(KINDS)
+        self._listeners = {}
+        self.selection = ()
+        self.records = {}
+        self.playback = {"cinematic": 0, "replay": 0}
+        self.target = "map"
+
+    @property
+    def map_document(self):
+        return self.documents["map"]
+
+    @property
+    def cinematic_document(self):
+        return self.documents["cinematic"]
+
+    @property
+    def replay_document(self):
+        return self.documents["replay"]
+
+    def document(self, kind):
+        return self.documents[kind]
+
+    def set_document(self, kind, document):
+        if kind not in KINDS:
+            raise ValueError(f"Unknown document kind: {kind}")
+        old = self.documents[kind]
+        listener = self._listeners.pop(kind, None)
+        callbacks = getattr(old, "callbacks", None)
+        if listener is not None and callbacks is not None and listener in callbacks:
+            callbacks.remove(listener)
+        self.documents[kind] = document
+        callbacks = getattr(document, "callbacks", None)
+        if callbacks is not None:
+            def listener(changed, kind=kind):
+                self.document_edited.emit(kind, changed)
+            # First, so controllers see an edit before the views and docks do.
+            callbacks.insert(0, listener)
+            self._listeners[kind] = listener
+        self.document_replaced.emit(kind, document)
+
+    def path(self, kind):
+        return getattr(self.documents[kind], "path", None)
+
+    def dirty(self, kind):
+        document = self.documents[kind]
+        return bool(document is not None and document.dirty)
+
+    def dirty_kinds(self):
+        return tuple(kind for kind in KINDS if self.dirty(kind))
+
+    def can_undo(self, kind):
+        document = self.documents[kind]
+        return bool(document is not None and document.can_undo)
+
+    def can_redo(self, kind):
+        document = self.documents[kind]
+        return bool(document is not None and document.can_redo)
+
+    def undo(self, kind):
+        return bool(self.can_undo(kind) and self.documents[kind].undo())
+
+    def redo(self, kind):
+        return bool(self.can_redo(kind) and self.documents[kind].redo())
+
+    def set_selection(self, ids):
+        ids = tuple(dict.fromkeys(ids))
+        if ids != self.selection:
+            self.selection = ids
+            self.selection_changed.emit(ids)
+
+    def record(self, key, default=None):
+        return self.records.get(key, default)
+
+    def set_record(self, key, value):
+        if self.records.get(key, object()) != value:
+            self.records[key] = value
+            self.record_changed.emit(key, value)
+
+    def set_playback(self, kind, frame):
+        frame = int(frame)
+        if self.playback.get(kind) != frame:
+            self.playback[kind] = frame
+            self.playback_changed.emit(kind, frame)
+
+    def set_target(self, kind):
+        if kind not in KINDS:
+            raise ValueError(f"Unknown document kind: {kind}")
+        if kind != self.target:
+            self.target = kind
+            self.target_changed.emit(kind)
+
+    def snapshot(self):
+        states = []
+        for kind in KINDS:
+            document = self.documents[kind]
+            undo, redo, labels = _history(kind, document)
+            path = getattr(document, "path", None)
+            states.append(DocumentState(kind, None if document is None else id(document),
+                                        None if path is None else str(path),
+                                        self.dirty(kind), undo, redo, labels))
+        return SessionSnapshot(tuple(states), self.selection, tuple(sorted(self.records.items())),
+                               tuple(sorted(self.playback.items())), self.target)

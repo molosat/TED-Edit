@@ -12,17 +12,22 @@ from ..cinematic import CinematicDocument, TRACK_NAMES, codec
 from ..cinematic_eval import evaluate
 from ..cinematic_actors import CinematicActors
 from ..replay import ReplayEntry
+from ..session import Session
 
 
 class CinematicsDock(QDockWidget):
     changed = Signal()
     frame_changed = Signal(int)
 
-    def __init__(self, parent=None, settings=None):
+    def __init__(self, parent=None, settings=None, session=None):
         super().__init__("Cinematics", parent)
         self.setObjectName("cinematicsDock")
         self.settings = settings
-        self.document = self.map_document = None
+        self.session = session if session is not None else Session(self)
+        self.map_document = None
+        self._attached = None
+        self._syncing_playback = False
+        self._frame_display_text = None
         self.actor_provider = self.replay_document = self._actor_game_data = None
         self._actor_type_name = None
         self._actor_names = {}
@@ -55,6 +60,7 @@ class CinematicsDock(QDockWidget):
         self.timeline.setRange(0, 600)
         self.current_frame = QSpinBox()
         self.current_frame.setRange(-2147483648, 2147483647)
+        self.current_frame.setKeyboardTracking(False)
         self.timeline.valueChanged.connect(self.current_frame.setValue)
         self.current_frame.valueChanged.connect(self._seek)
         frame_row = QHBoxLayout()
@@ -90,7 +96,10 @@ class CinematicsDock(QDockWidget):
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
         self.setWidget(body)
-        self.refresh()
+        self.session.document_replaced.connect(self._on_replaced)
+        self.session.playback_changed.connect(self._playback_changed)
+        self.tracks.currentIndexChanged.connect(self._slot_selected)
+        self._attach(self.session.cinematic_document, keep_position=True)
 
     @property
     def slot_id(self):
@@ -98,7 +107,7 @@ class CinematicsDock(QDockWidget):
 
     @property
     def frame(self):
-        return self.current_frame.value()
+        return self.session.playback["cinematic"]
 
     def set_map_document(self, document):
         self.map_document = document
@@ -191,19 +200,76 @@ class CinematicsDock(QDockWidget):
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
         return self.save() if answer == QMessageBox.StandardButton.Save else answer == QMessageBox.StandardButton.Discard
 
+    @property
+    def document(self):
+        return self.session.cinematic_document
+
+    def _frame_has_pending_text(self):
+        return (self._frame_display_text is not None
+                and self.current_frame.lineEdit().text() != self._frame_display_text)
+
+    def _display_playback(self, frame):
+        self._syncing_playback = True
+        blocked = self.current_frame.blockSignals(True)
+        timeline_blocked = self.timeline.blockSignals(True)
+        try:
+            self.current_frame.setValue(frame)
+            self.timeline.setRange(min(self.timeline.minimum(), frame), max(self.timeline.maximum(), frame))
+            self.timeline.setValue(frame)
+            self._frame_display_text = self.current_frame.lineEdit().text()
+        finally:
+            self.timeline.blockSignals(timeline_blocked)
+            self.current_frame.blockSignals(blocked)
+            self._syncing_playback = False
+
+    def _playback_changed(self, kind, frame):
+        if kind == "cinematic" and not self._frame_has_pending_text():
+            self._display_playback(frame)
+
+    def release(self):
+        """Disconnect from the session and the document before this dock is retired."""
+        try:
+            self.session.document_replaced.disconnect(self._on_replaced)
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            self.session.playback_changed.disconnect(self._playback_changed)
+        except (RuntimeError, TypeError):
+            pass
+        if self._attached is not None and self._document_changed in self._attached.callbacks:
+            self._attached.callbacks.remove(self._document_changed)
+        self._attached = None
+
     def set_document(self, document):
-        if self.document is not None:
-            self.document.callbacks.remove(self._document_changed)
-        self.document = document
+        self.session.set_document("cinematic", document)
+
+    def _on_replaced(self, kind, document):
+        if kind == "cinematic":
+            self._attach(document, keep_position=False)
+
+    def _slot_selected(self, *_):
+        self.session.set_record("cinematic.slot", self.tracks.currentData())
+
+    def _attach(self, document, *, keep_position):
+        if self._attached is not None and self._document_changed in self._attached.callbacks:
+            self._attached.callbacks.remove(self._document_changed)
+        self._attached = document
+        slot = self.session.record("cinematic.slot") if keep_position else None
         self.tracks.blockSignals(True)
         self.tracks.clear()
         slots = [track.slot_id for track in document.tec.slots] if document else list(TRACK_NAMES)
-        for slot in slots:
-            self.tracks.addItem(TRACK_NAMES.get(slot, f"Unknown slot {slot} (preserved)"), slot)
+        for value in slots:
+            self.tracks.addItem(TRACK_NAMES.get(value, f"Unknown slot {value} (preserved)"), value)
+        index = self.tracks.findData(slot) if slot is not None else -1
+        self.tracks.setCurrentIndex(index if index >= 0 else 0)
         self.tracks.blockSignals(False)
+        self.session.set_record("cinematic.slot", self.tracks.currentData())
         if document is not None:
             document.callbacks.append(self._document_changed)
-        self.current_frame.setValue(0)
+        if not keep_position:
+            self.session.set_record("cinematic.row", -1)
+            self.session.set_playback("cinematic", 0)  # a new document, never reconstruction
+        self._display_playback(self.session.playback["cinematic"])
         self._document_changed(document)
 
     def new_cinematic(self, *_):
@@ -259,11 +325,11 @@ class CinematicsDock(QDockWidget):
         self.changed.emit()
 
     def _seek(self, frame):
+        if self._syncing_playback or self._refreshing:
+            return
+        self.session.set_playback("cinematic", frame)
+        self._display_playback(frame)
         self.begin_actor_preview()
-        self.timeline.blockSignals(True)
-        self.timeline.setRange(min(self.timeline.minimum(), frame), max(self.timeline.maximum(), frame))
-        self.timeline.setValue(frame)
-        self.timeline.blockSignals(False)
         self.frame_changed.emit(frame)
 
     def refresh(self, *_):
@@ -274,9 +340,10 @@ class CinematicsDock(QDockWidget):
             self._refresh_table()
         finally:
             self._refreshing = False
+        self.session.set_record("cinematic.row", self.table.currentRow())
 
     def _refresh_table(self):
-        selected = self.table.currentRow()
+        selected = self.table.currentRow() if self.table.rowCount() else self.session.record("cinematic.row", -1)
         self.table.blockSignals(True)
         self.table.clear()
         self.table.setRowCount(0)
@@ -376,6 +443,10 @@ class CinematicsDock(QDockWidget):
                 field_value = tuple(vector)
             else:
                 field_value = value
+            # Qt emits editingFinished on focus changes even for untouched
+            # cells. Such a notification must not reselect the old row.
+            if getattr(self.document.key(self.slot_id, row), field) == field_value:
+                return None
             return self.document.set_key_field(self.slot_id, row, field, field_value)
         index = self._operate(operation)
         if field == "frame" and index is not None:
@@ -409,6 +480,8 @@ class CinematicsDock(QDockWidget):
             self._operate(lambda: self.document.unlink_key(self.slot_id, self.table.currentRow()))
 
     def update_buttons(self):
+        if not self._refreshing:
+            self.session.set_record("cinematic.row", self.table.currentRow())
         editable = self.document is not None and self.slot_id in TRACK_NAMES
         key = None
         if editable and self.table.currentRow() >= 0:

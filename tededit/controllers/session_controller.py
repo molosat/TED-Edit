@@ -1,0 +1,209 @@
+"""Map-wide settings and commands (the design notes recorded test results, §2.2).
+
+Commands that need a dialog (Open, Save As, Shift Map...) ask the host to run
+the dialog; the map edits themselves run here and report through status.
+"""
+
+from .. import kernel
+from .base import ToolController
+from .schema import Applicability, Command, Setting, StateSource
+
+AUTOSAVE_MINUTES = (0, 2, 5, 10)
+RENDERERS = (("OpenGL", "OpenGL (approximate)"),
+             ("Direct3D9", "Direct3D 9 (game shaders, experimental)"))
+
+
+def _doc(controller):
+    return controller.session.map_document
+
+
+def _can_save_now(controller):
+    doc = _doc(controller)
+    return doc is not None and (doc.editable or getattr(doc, "objects_editable", False))
+
+
+def _can_save(controller):
+    return Applicability.when(_can_save_now(controller), "Open an editable map")
+
+
+def _test_game(controller):
+    doc = _doc(controller)
+    return Applicability.when(_can_save_now(controller) or (doc is not None and not doc.dirty and doc.path is not None),
+                              "Open a map saved on disk")
+
+
+def _revert(controller):
+    doc = _doc(controller)
+    return Applicability.when(doc is not None and doc.path is not None, "Open a map saved on disk")
+
+
+def _export(controller):
+    doc, model = _doc(controller), getattr(controller.host, "model", None)
+    return Applicability.when(model is not None and model.heights is not None
+                              and (doc is None or doc.path is not None), "Open a land map saved on disk")
+
+
+def _land_transform(controller):
+    doc = _doc(controller)
+    return Applicability.when(doc is not None and doc.editable and doc.kind == "land",
+                              "Open an editable land map")
+
+
+def _undo(controller):
+    doc = _doc(controller)
+    return Applicability.when(doc is not None and doc.can_undo, "Nothing to undo")
+
+
+def _redo(controller):
+    doc = _doc(controller)
+    return Applicability.when(doc is not None and doc.can_redo, "Nothing to redo")
+
+
+class SessionController(ToolController):
+    id = "session"
+    title = "Session"
+    attribute = "session_controller"
+
+    SETTINGS = (
+        Setting("autosave_minutes", int, 10, "Autosave", "Settings", 2, state_source=StateSource.SESSION,
+                choices=tuple((m, f"Every {m} minutes" if m else "Off") for m in AUTOSAVE_MINUTES)),
+        Setting("renderer", str, "OpenGL", "3D renderer", "Settings", 3, state_source=StateSource.SESSION,
+                choices=RENDERERS, modern=True),
+    )
+
+    COMMANDS = (
+        Command("file.new_land", "New &Land...", "new_land", shortcut=("Ctrl+L",), transaction_boundary="file",
+                legacy_alias="New Land"),
+        Command("file.new_space", "New &Space...", "new_space", shortcut=("Ctrl+P",), transaction_boundary="file",
+                legacy_alias="New Space"),
+        Command("file.open", "&Open…", "open", shortcut=("std:Open",), transaction_boundary="file"),
+        Command("file.save", "&Save", "save", shortcut=("Ctrl+S",), availability=_can_save,
+                transaction_boundary="file"),
+        Command("file.save_as", "Save &As…", "save_as", shortcut=("Ctrl+Shift+S",), availability=_can_save,
+                transaction_boundary="file"),
+        Command("file.revert", "&Revert", "revert", shortcut=("Ctrl+R",), availability=_revert,
+                transaction_boundary="file"),
+        Command("file.export_preview", "Export lobby preview…", "export_preview", availability=_export,
+                transaction_boundary="file", legacy_alias="Generate Map Preview"),
+        Command("file.test_in_game", "Test in game…", "test_in_game", shortcut=("Ctrl+G",),
+                availability=_test_game, transaction_boundary="file"),
+        Command("app.quit", "&Quit", "quit", target_document="none", shortcut=("std:Quit",),
+                transaction_boundary="none"),
+        Command("edit.undo", "Undo", "undo", shortcut=("Ctrl+Z",), availability=_undo),
+        Command("edit.redo", "Redo", "redo", shortcut=("Ctrl+Y", "Ctrl+Shift+Z"), availability=_redo),
+        Command("map.shift", "Shift Map...", "shift_map", availability=_land_transform, legacy_alias="Shift Map"),
+        Command("map.rotate", "Rotate Map...", "rotate_map", availability=_land_transform,
+                legacy_alias="Rotate Map"),
+        Command("map.resize", "Resize Map...", "resize_map", availability=_land_transform,
+                legacy_alias="Resize Map"),
+        Command("settings.game_folder", "Game folder…", "choose_game_folder", target_document="none",
+                transaction_boundary="none"),
+        Command("settings.mod_folder", "Choose mod folder…", "choose_mod_folder", target_document="none",
+                transaction_boundary="none"),
+        Command("settings.clear_mod_folder", "Clear mod folder", "clear_mod_folder", target_document="none",
+                transaction_boundary="none"),
+        Command("settings.template_index", "Template index…", "choose_template_index", target_document="none",
+                transaction_boundary="none"),
+        Command("help.about", "&About", "about", target_document="none", transaction_boundary="none"),
+    )
+
+    # Dialog-backed commands: the host runs the dialog and calls back.
+    def new_land(self):
+        return self.host.new_land()
+
+    def new_space(self):
+        return self.host.new_space()
+
+    def open(self, path=None):
+        return self.host.open_map(path) if path else self.host.choose_map()
+
+    def save(self, path=None):
+        return self.host.save_map(path=path) if path else self.host.save_map()
+
+    def save_as(self):
+        return self.host.save_as()
+
+    def revert(self):
+        return self.host.revert_map()
+
+    def export_preview(self):
+        return self.host.export_lobby_preview()
+
+    def test_in_game(self):
+        return self.host.test_in_game()
+
+    def quit(self):
+        return self.host.close()
+
+    def choose_game_folder(self):
+        return self.host.choose_game_folder()
+
+    def choose_mod_folder(self):
+        return self.host.choose_mod_folder()
+
+    def clear_mod_folder(self):
+        return self.host.clear_mod_folder()
+
+    def choose_template_index(self):
+        return self.host.choose_template_index()
+
+    def about(self):
+        return self.host.show_about()
+
+    # Edits that run here.
+    def undo(self):
+        self.hub.end_stroke()
+        doc = _doc(self)
+        return bool(doc is not None and doc.undo())
+
+    def redo(self):
+        self.hub.end_stroke()
+        doc = _doc(self)
+        return bool(doc is not None and doc.redo())
+
+    def _history_text(self, verb, label):
+        return f"{verb} {label}" if label else verb
+
+    def undo_text(self):
+        doc = _doc(self)
+        return self._history_text("Undo", doc.history.undo_label if doc is not None else None)
+
+    def redo_text(self):
+        doc = _doc(self)
+        return self._history_text("Redo", doc.history.redo_label if doc is not None else None)
+
+    def shift_map(self, **parameters):
+        return self.shift(**parameters) if parameters else self.host.shift_map()
+
+    def rotate_map(self, **parameters):
+        return self.rotate(**parameters) if parameters else self.host.rotate_map()
+
+    def resize_map(self, **parameters):
+        return self.resize(**parameters) if parameters else self.host.resize_map()
+
+    def _transform(self, operation, message):
+        try:
+            result = operation()
+        except Exception as exc:
+            self.report("error", kernel.error_message(exc))
+            return False
+        self.report("info", message(result))
+        return result
+
+    def shift(self, dx, dy, move_tracks=False, move_decals=False):
+        doc = _doc(self)
+        return self._transform(lambda: doc.shift_map(dx, dy, move_tracks=move_tracks, move_decals=move_decals),
+                               lambda changed: "Map shifted" if changed else "Map unchanged")
+
+    def resize(self, width_patches, height_patches):
+        doc = _doc(self)
+        return self._transform(lambda: doc.resize_map(width_patches, height_patches),
+                               lambda changed: "Map resized" if changed else "Map unchanged")
+
+    def rotate(self, angle):
+        doc = _doc(self)
+
+        def message(deleted):
+            noun = "object" if len(deleted) == 1 else "objects"
+            return f"Map rotated; {len(deleted)} {noun} deleted"
+        return self._transform(lambda: doc.rotate_map(angle), message)

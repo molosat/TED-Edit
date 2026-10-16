@@ -1,0 +1,264 @@
+"""Setting and command schema shared by both shells (the design notes recorded test results).
+
+Each controller declares its settings and commands once. Providers (choices,
+applicability, availability, validation, value state and dynamic ranges) are
+callables that take the controller; shells evaluate them when they refresh,
+so both shells show the same state and the same reasons.
+"""
+
+from dataclasses import dataclass
+from enum import Enum
+import math
+from typing import Any, Callable
+
+
+class StateSource(str, Enum):
+    TOOL = "tool"
+    VIEW = "view"
+    SESSION = "session"
+    RECORDS = "records"
+
+
+class CommitPolicy(str, Enum):
+    IMMEDIATE = "immediate"
+    EDITING_FINISHED = "editing-finished"
+    EXPLICIT = "explicit"
+    PREVIEW = "preview"
+
+
+class ValueState(str, Enum):
+    CONCRETE = "concrete"
+    UNSET = "unset"
+    MIXED = "mixed"
+
+
+class Visibility(str, Enum):
+    ENABLED = "enabled"
+    READ_ONLY = "read-only"
+    HIDDEN = "hidden"
+
+
+@dataclass(frozen=True)
+class Applicability:
+    visibility: Visibility = Visibility.ENABLED
+    reason: str = ""
+    tooltip: str | None = None  # None leaves the widget's own tooltip alone
+
+    @property
+    def enabled(self):
+        return self.visibility is Visibility.ENABLED
+
+    @property
+    def hidden(self):
+        return self.visibility is Visibility.HIDDEN
+
+    @classmethod
+    def when(cls, condition, reason="", tooltip=None):
+        if condition:
+            return cls(Visibility.ENABLED, "", tooltip)
+        return cls(Visibility.READ_ONLY, reason, tooltip)
+
+
+ENABLED = Applicability()
+
+
+@dataclass(frozen=True)
+class Choice:
+    value: Any
+    label: str
+    enabled: bool = True
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Parameter:
+    name: str
+    type: type
+    label: str
+
+
+def _provided(provider, controller):
+    return provider(controller) if callable(provider) else provider
+
+
+_GENERATED = {bool: "bool", int: "int", float: "float", str: "text"}
+
+
+@dataclass(frozen=True)
+class Setting:
+    name: str
+    type: type
+    default: Any
+    label: str
+    group: str
+    pane_order: int
+    state_source: StateSource = StateSource.TOOL
+    editor_id: str = ""
+    range: Any = None
+    decimals: int | None = None
+    choices: Any = None
+    applicability: Callable | None = None
+    validation: Callable | None = None
+    commit_policy: CommitPolicy = CommitPolicy.IMMEDIATE
+    value_state: Callable | None = None
+    target_document: str | None = None
+    key_hint: str | None = None
+    legacy_alias: str | None = None
+    modern: bool = False
+
+    @property
+    def editor(self):
+        if self.editor_id:
+            return self.editor_id
+        if self.choices is not None:
+            return "choice"
+        return _GENERATED.get(self.type, "text")
+
+    @property
+    def bespoke(self):
+        return self.editor not in ("choice", *_GENERATED.values())
+
+    def applies(self, controller):
+        return self.applicability(controller) if self.applicability is not None else ENABLED
+
+    def choice_list(self, controller):
+        if self.choices is None:
+            return ()
+        return tuple(item if isinstance(item, Choice) else Choice(*item)
+                     for item in _provided(self.choices, controller))
+
+    def bounds(self, controller):
+        return _provided(self.range, controller)
+
+    def state_of(self, controller):
+        return self.value_state(controller) if self.value_state is not None else ValueState.CONCRETE
+
+    def coerce(self, value):
+        if value is None or self.type is object:
+            return value
+        if self.type is bool:
+            return bool(value)
+        if self.type is int:
+            return int(value)
+        if self.type is float:
+            value = float(value)
+            return round(value, self.decimals) if self.decimals is not None else value
+        if self.type is str:
+            return str(value)
+        return value
+
+    def check(self, controller, value):
+        """'' when value is acceptable, otherwise the reason it is not."""
+        if value is None:
+            return "" if self.default is None or self.type is object else "A value is required"
+        try:
+            coerced = self.coerce(value)
+        except (TypeError, ValueError):
+            return f"Expected {self.type.__name__}"
+        if isinstance(coerced, float) and not math.isfinite(coerced):
+            return "Expected a finite number"
+        bounds = self.bounds(controller)
+        if (bounds is not None and isinstance(coerced, (int, float))
+                and not isinstance(coerced, bool)):
+            low, high = bounds
+            if not low <= coerced <= high:
+                return f"Expected {low}..{high}"
+        if self.validation is not None:
+            return self.validation(controller, coerced) or ""
+        return ""
+
+
+@dataclass(frozen=True)
+class Command:
+    id: str
+    label: str
+    handler: str
+    target_document: str = "map"           # "map", "cinematic", "replay" or "none"
+    parameters: tuple = ()
+    availability: Callable | None = None   # controller -> Applicability (reason = unavailable_reason)
+    transaction_boundary: str = "undo-entry"   # "undo-entry", "file", "view" or "none"
+    shortcut: tuple = ()
+    legacy_alias: str | None = None
+    modern: bool = False
+
+    def state(self, controller):
+        return self.availability(controller) if self.availability is not None else ENABLED
+
+
+class SchemaError(ValueError):
+    pass
+
+
+class Registry:
+    """Every controller's settings (keyed "<controller id>.<name>") and commands."""
+
+    def __init__(self):
+        self._controllers = {}
+        self._settings = {}
+        self._commands = {}
+
+    def add(self, controller):
+        if not controller.id or controller.id in self._controllers:
+            raise SchemaError(f"Duplicate or empty controller id: {controller.id!r}")
+        settings = {}
+        for setting in controller.SETTINGS:
+            key = f"{controller.id}.{setting.name}"
+            if key in self._settings or key in settings:
+                raise SchemaError(f"Duplicate setting {key}")
+            settings[key] = (controller, setting)
+        commands = {}
+        for command in controller.COMMANDS:
+            if command.id in self._commands or command.id in commands:
+                raise SchemaError(f"Duplicate command {command.id}")
+            if not callable(getattr(controller, command.handler, None)):
+                raise SchemaError(f"{command.id}: {type(controller).__name__} has no handler "
+                                  f"{command.handler}")
+            commands[command.id] = (controller, command)
+        self._controllers[controller.id] = controller
+        self._settings.update(settings)
+        self._commands.update(commands)
+
+    def controllers(self):
+        return tuple(self._controllers.values())
+
+    def controller(self, controller_id):
+        return self._controllers[controller_id]
+
+    def setting(self, key):
+        try:
+            return self._settings[key]
+        except KeyError:
+            raise SchemaError(f"Unknown setting {key}") from None
+
+    def command(self, command_id):
+        try:
+            return self._commands[command_id]
+        except KeyError:
+            raise SchemaError(f"Unknown command {command_id}") from None
+
+    def settings(self):
+        return tuple(self._settings.items())
+
+    def commands(self):
+        return tuple(self._commands.items())
+
+    def state(self, command_id):
+        controller, command = self.command(command_id)
+        return command.state(controller)
+
+    def run(self, command_id, **parameters):
+        controller, command = self.command(command_id)
+        state = command.state(controller)
+        if not state.enabled:
+            controller.report("warning", state.reason or f"{command.label} is unavailable")
+            return None
+        return getattr(controller, command.handler)(**parameters)
+
+    def find(self, text):
+        """Keys and command ids whose label or legacy alias contains text (the palette's matcher)."""
+        needle = text.casefold()
+        found = [key for key, (_, setting) in self._settings.items()
+                 if needle in setting.label.casefold() or needle in (setting.legacy_alias or "").casefold()]
+        found += [cid for cid, (_, command) in self._commands.items()
+                  if needle in command.label.casefold() or needle in (command.legacy_alias or "").casefold()]
+        return tuple(found)

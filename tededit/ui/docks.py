@@ -14,80 +14,40 @@ from ..brushes import Brush
 from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slot_palette
 from .height_map import HeightMapPanel
 
-LAYER_LABELS = {
-    "height": "Height", "light": "Baked light", "texture": "Texture layer",
-    "passability": "Passability", "objects": "Objects",
-    "decals": "Decals", "tracks": "Tracks", "zones": "AI Zones",
-    # The editor's View Water: the D3D view's water, lava or ice (pass42).
-    "water": "Water",
-    # The editor's View Shadows (on) and Soft Shadows (off): the D3D view's
-    # stencil shadow volumes and darken pass (pass46).
-    "shadows": "Shadows", "soft_shadows": "Soft shadows",
-    # The editor's View Heat (on) and Bloom (off): the D3D view's heat
-    # distortion and bloom passes after the transparent phase (pass47).
-    "heat": "Heat", "bloom": "Bloom",
-    # The editor's View > Heat Distortions > Heat Debug (off): the heat
-    # objects drawn plainly in the transparent phase (pass51).
-    "heat_debug": "Heat debug",
-    # The editor's View Wireframe (off): the D3D view's terrain wireframe
-    # overlay (pass48).
-    "wireframe": "Wireframe",
-    # The editor's View Fog (on): the environment's distance fog (pass49).
-    "fog": "Fog",
-    # The editor's View > Show Object Ranges (off): yellow range rings (pass51).
-    "ranges": "Object ranges",
-    # Particle systems (pass53): the editor has no switch and always draws them.
-    "particles": "Particles",
-}
-# Layers drawn all-or-nothing, without an opacity slider.
-TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
-                      "ranges", "particles")
-# Layers that only the Direct3D 9 view draws, with their tooltips.
-D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
-                   "shadows": "Object shadows in the Direct3D 9 view (land maps)",
-                   "soft_shadows": "Blurred shadow edges in the Direct3D 9 view (the editor's Soft Shadows)",
-                   "heat": "Heat distortion in the Direct3D 9 view (the editor's Heat)",
-                   "bloom": "Bloom glow in the Direct3D 9 view, from the map's environment (the editor's Bloom)",
-                   "heat_debug": ("Heat-distortion objects drawn as plain transparent objects in the Direct3D 9 view "
-                                  "(the editor's Heat Debug)"),
-                   "wireframe": "Terrain wireframe overlay in the Direct3D 9 view (the editor's Wireframe)",
-                   "fog": "The environment's distance fog in the Direct3D 9 view (the editor's View Fog)",
-                   "ranges": ("Shield and weapon range rings of placed objects in the Direct3D 9 view "
-                              "(the editor's Show Object Ranges)"),
-                   "particles": ("Particle systems (smoke, sparks, weather, space dust) in the Direct3D 9 view; "
-                                 "the editor always draws them")}
+from ..controllers.view import D3D_LAYER_NOTES, DEFAULT_OPACITY, LAYER_LABELS, TOGGLE_ONLY_LAYERS  # noqa: F401
+from .bindings import Links, dock_context
 
 
 class LayersDock(QDockWidget):
     changed = Signal()
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, controllers=None, binder=None) -> None:
         super().__init__("Layers", parent)
         self.setObjectName("layersDock")
+        self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.controller = self.controllers.view
+        self._links = Links()
         body = QWidget()
         layout = QVBoxLayout(body)
         self.checkboxes: dict[str, QCheckBox] = {}
         self.sliders: dict[str, QSlider] = {}
-        defaults = {"height": 100, "light": 25, "texture": 35, "passability": 35, "objects": 100}
         for key, label in LAYER_LABELS.items():
             row = QHBoxLayout()
             check = QCheckBox(label)
-            check.setChecked(key in ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles"))
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(0, 100)
-            slider.setValue(defaults.get(key, 100))
             slider.setAccessibleName(f"{label} opacity")
+            slider.setToolTip(f"Opacity: {self.controller.get(f'{key}_opacity')}%")
             slider.valueChanged.connect(lambda value, s=slider: s.setToolTip(f"Opacity: {value}%"))
-            slider.setToolTip(f"Opacity: {defaults.get(key, 100)}%")
-            check.toggled.connect(lambda _value: self.changed.emit())
-            slider.valueChanged.connect(lambda _value: self.changed.emit())
             self.checkboxes[key], self.sliders[key] = check, slider
             row.addWidget(check)
             row.addWidget(slider)
             slider.setVisible(key not in TOGGLE_ONLY_LAYERS)
             layout.addLayout(row)
+            self.binder.bind(check, f"view.{key}_visible")
+            self.binder.bind(slider, f"view.{key}_opacity")
         self.elevation = QCheckBox("Elevation colours")
-        self.elevation.toggled.connect(lambda _value: self.changed.emit())
+        self.binder.bind(self.elevation, "view.elevation")
         layout.addWidget(self.elevation)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
@@ -100,36 +60,14 @@ class LayersDock(QDockWidget):
         scroll.setWidgetResizable(True)
         scroll.setWidget(body)
         self.setWidget(scroll)
-        for key in LAYER_LABELS:
-            self.checkboxes[key].setEnabled(False)
-            self.sliders[key].setEnabled(False)
+        self._links.connect(self.controller.changed, lambda _name: self.changed.emit())
+
+    def release(self):
+        self._links.release()
 
     def configure(self, model: MapModel) -> None:
-        values = {"height": model.heights, "light": model.light, "texture": model.layers,
-                  "passability": model.passability, "objects": model.objects,
-                  "decals": model.decals, "tracks": model.tracks, "zones": model.zones,
-                  "water": model.heights if model.kind != "space" else None,
-                  "shadows": model.objects if model.kind != "space" else None,
-                  "soft_shadows": model.objects if model.kind != "space" else None,
-                  "heat": model.kind, "bloom": model.kind, "heat_debug": model.kind,
-                  "wireframe": model.heights if model.kind != "space" else None,
-                  "fog": model.heights if model.kind != "space" else None,
-                  "ranges": model.objects, "particles": model.kind}
-        for key in LAYER_LABELS:
-            error = model.errors.get(key, "")
-            enabled = values[key] is not None and not error
-            check, slider = self.checkboxes[key], self.sliders[key]
-            check.setEnabled(enabled)
-            slider.setEnabled(enabled)
-            note = D3D_LAYER_NOTES.get(key, "")
-            check.setToolTip(error or ("Unavailable" if not enabled else note))
-            slider.setToolTip(error or f"Opacity: {slider.value()}%")
-        self.elevation.setEnabled(self.checkboxes["height"].isEnabled())
-        self.elevation.setToolTip(model.errors.get("height", ""))
-        self.notice.setText("Space map; object editing available, terrain tools unavailable."
-                            if model.kind == "space" else
-                            "No readable heightfield; showing objects on a neutral canvas."
-                            if model.heights is None else "")
+        self.controller.configure_model(model)
+        self.notice.setText(self.controller.notice)
         while self.legend.count():
             item = self.legend.takeAt(0)
             if item.widget():
@@ -154,9 +92,9 @@ class LayersDock(QDockWidget):
         label.setToolTip(text)
         self.legend.addWidget(label)
 
+
     def state(self, key: str) -> tuple[bool, float]:
-        check = self.checkboxes[key]
-        return check.isEnabled() and check.isChecked(), self.sliders[key].value() / 100
+        return self.controller.state(key)
 
 
 class ObjectsDock(QDockWidget):
@@ -369,9 +307,11 @@ class PropertiesDock(QDockWidget):
     move_requested = Signal(int, float, float, object)
     heading_requested = Signal(int, float)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, controllers=None, binder=None):
         super().__init__("Properties", parent)
         self.setObjectName("propertiesDock")
+        self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder.register_editor("objects.properties", self)
         self.objectid = None
         body = QWidget()
         form = QFormLayout(body)
@@ -422,16 +362,18 @@ class PropertiesDock(QDockWidget):
 class PlacementDock(QDockWidget):
     changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, controllers=None, binder=None):
         super().__init__("Place type", parent)
         self.setObjectName("placementDock")
+        self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.controller = self.controllers.objects
+        self._links = Links()
         self.provider = None
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search available type names…")
         self.types = QComboBox()
         self.cell_snap = QCheckBox("Cell Snap")
         self.spacing = QDoubleSpinBox()
-        self.spacing.setRange(0., 100.)
         self.spacing.setDecimals(2)
         self.spacing.setSingleStep(.01)
         self.spacing.setPrefix("Spacing: ")
@@ -442,15 +384,37 @@ class PlacementDock(QDockWidget):
         for widget in (self.search, self.types, self.cell_snap, self.spacing, self.notice):
             layout.addWidget(widget)
         self.setWidget(body)
-        self.search.textChanged.connect(self.refresh)
-        self.types.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        self.binder.bind(self.search, "objects.type_search")
+        self.binder.bind(self.cell_snap, "objects.cell_snap")
+        self.binder.bind(self.spacing, "objects.spacing")
+        self.binder.register_editor("objects.placement_type", self.types)
+        self._links.connect(self.controller.changed, self._controller_changed)
+        self._links.connect(self.controller.availability_changed, self._availability)
+        self.types.currentIndexChanged.connect(self._type_chosen)
+        self._availability()
+
+    def release(self):
+        self._links.release()
+
+    def _controller_changed(self, name):
+        if name in ("type_search", "placement_type"):
+            self.refresh()
+
+    def _availability(self):
+        self.types.setEnabled(self.controller.applicability("placement_type").enabled)
+
+    def _type_chosen(self, *_):
+        self.controller.set("placement_type", self.types.currentData())
+        self.changed.emit()
 
     def refresh(self, *_):
         from ..templates import IN_MAP_NOTICE
-        previous = self.types.currentData()
+        if self.provider is None:
+            return  # construction has no catalogue yet; keep controller state
+        previous = self.controller.get("placement_type")
         self.types.blockSignals(True)
         self.types.clear()
-        query = self.search.text().strip().casefold()
+        query = self.controller.get("type_search").strip().casefold()
         if self.provider is not None:
             for choice in self.provider.choices():
                 if query not in choice.name.casefold():
@@ -466,6 +430,8 @@ class PlacementDock(QDockWidget):
         self.types.blockSignals(False)
         self.notice.setText(IN_MAP_NOTICE if self.provider is not None
                             and any(not self.provider.enabled(choice) for choice in self.provider.choices()) else "")
+        if self.types.currentData() != previous:
+            self.controller.set("placement_type", self.types.currentData())
         self.changed.emit()
 
     @property

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget,
     QVBoxLayout, QWidget)
 
 from ..replay import EVENT_TYPES, OpaqueEntry, ReplayDocument, hard_point_crc
+from ..session import Session
 
 
 class UIntSpinBox(QDoubleSpinBox):
@@ -28,11 +29,16 @@ class EventsDock(QDockWidget):
     changed = Signal()
     frame_changed = Signal(int)
 
-    def __init__(self, parent=None, settings=None):
+    def __init__(self, parent=None, settings=None, session=None):
         super().__init__("Events", parent)
         self.setObjectName("eventsDock")
         self.settings = settings
-        self.document = self.map_document = None
+        self.session = session if session is not None else Session(self)
+        self.map_document = None
+        self._attached = None
+        self._syncing_playback = False
+        self._frame_display_text = None
+        self._frame_user_changed = False
         self._folder = None
         self._refreshing = False
         body = QWidget()
@@ -98,7 +104,7 @@ class EventsDock(QDockWidget):
         layout.addLayout(editors)
         self.current_frame.setKeyboardTracking(False)
         self.current_frame.valueChanged.connect(self._frame_changed)
-        self.current_frame.editingFinished.connect(lambda: self._edit_selected("frame", self.frame))
+        self.current_frame.editingFinished.connect(self._finish_frame_edit)
         self.player.currentIndexChanged.connect(lambda value: self._edit_selected("player", value))
         self.type_combo.currentTextChanged.connect(lambda value: self._edit_selected("type", value))
         self.target.editingFinished.connect(lambda: self._edit_selected("target", self.target.value()))
@@ -128,11 +134,13 @@ class EventsDock(QDockWidget):
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
         self.setWidget(body)
-        self.refresh()
+        self.session.document_replaced.connect(self._on_replaced)
+        self.session.playback_changed.connect(self._playback_changed)
+        self._attach(self.session.replay_document, keep_position=True)
 
     @property
     def frame(self):
-        return self.current_frame.value()
+        return self.session.playback["replay"]
 
     def selected_entry(self):
         if self.document is not None:
@@ -170,16 +178,81 @@ class EventsDock(QDockWidget):
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
         return self.save() if answer == QMessageBox.StandardButton.Save else answer == QMessageBox.StandardButton.Discard
 
+    @property
+    def document(self):
+        return self.session.replay_document
+
+    def _frame_has_pending_text(self):
+        return (self._frame_user_changed or self._frame_display_text is not None
+                and self.current_frame.lineEdit().text() != self._frame_display_text)
+
+    def _display_playback(self, frame):
+        self._syncing_playback = True
+        blocked = self.current_frame.blockSignals(True)
+        try:
+            self.current_frame.setValue(frame)
+            self._frame_display_text = self.current_frame.lineEdit().text()
+        finally:
+            self.current_frame.blockSignals(blocked)
+            self._syncing_playback = False
+
+    def _playback_changed(self, kind, frame):
+        if kind == "replay" and not self._frame_has_pending_text():
+            self._display_playback(frame)
+
+    def _frame_changed(self, value):
+        if self._syncing_playback or self._refreshing:
+            return
+        self._frame_user_changed = True  # spin step or interpreted user text; controller writes are blocked
+        self.session.set_playback("replay", value)
+        self._display_playback(value)
+        self.frame_changed.emit(value)
+
+    def _finish_frame_edit(self):
+        if self._syncing_playback or self._refreshing or not self.current_frame.isEnabled() \
+                or not self.current_frame.hasAcceptableInput() or not self._frame_has_pending_text():
+            return
+        value = int(self.current_frame.valueFromText(self.current_frame.cleanText()))
+        self._frame_user_changed = False
+        self.session.set_playback("replay", value)
+        self._display_playback(value)
+        self._edit_selected("frame", value)  # harmless with an empty replay
+
+    def release(self):
+        try:
+            self.session.document_replaced.disconnect(self._on_replaced)
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            self.session.playback_changed.disconnect(self._playback_changed)
+        except (RuntimeError, TypeError):
+            pass
+        if self._attached is not None and self._document_changed in self._attached.callbacks:
+            self._attached.callbacks.remove(self._document_changed)
+        self._attached = None
+
     def set_document(self, document):
-        if self.document is not None:
-            self.document.callbacks.remove(self._document_changed)
-        self.document = document
+        self.session.set_document("replay", document)
+
+    def _on_replaced(self, kind, document):
+        if kind == "replay":
+            self._attach(document, keep_position=False)
+
+    def _attach(self, document, *, keep_position):
+        if self._attached is not None and self._document_changed in self._attached.callbacks:
+            self._attached.callbacks.remove(self._document_changed)
+        self._attached = document
         if document is not None:
             document.callbacks.append(self._document_changed)
             if self.map_document is not None:
                 document.set_is_space(self.map_document.kind == "space")
+        if not keep_position:
+            self.session.set_record("replay.row", -1)
+            self.session.set_playback("replay", 0)
+        self._frame_user_changed = False
+        self._display_playback(self.session.playback["replay"])
         self.notice.clear()
-        self._document_changed()
+        self._document_changed(restore=keep_position)
 
     def new_replay(self, *_):
         if self.confirm_unsaved():
@@ -231,8 +304,8 @@ class EventsDock(QDockWidget):
             path += ".rec"
         return self.save_path(path)
 
-    def _document_changed(self, *_):
-        self.refresh()
+    def _document_changed(self, *_, restore=False):
+        self.refresh(restore=restore)
         self.changed.emit()
 
     def _operate(self, operation):
@@ -245,12 +318,12 @@ class EventsDock(QDockWidget):
             self.notice.setText(str(exc))
             return None
 
-    def refresh(self, *_):
+    def refresh(self, *_, restore=False):
         if self._refreshing:
             return
         self._refreshing = True
         try:
-            selected = self.table.currentRow()
+            selected = self.table.currentRow() if self.table.rowCount() else self.session.record("replay.row", -1)
             self.table.setRowCount(0)
             doc = self.document
             self.filename.setText((doc.path.name if doc.path else "Untitled.rec") + (" *" if doc.dirty else "")
@@ -284,16 +357,20 @@ class EventsDock(QDockWidget):
             self.compatibility_note.setText("\n".join(notes))
         finally:
             self._refreshing = False
-        self._selection_changed()
+        self._selection_changed(restore=restore)
 
-    def _selection_changed(self):
+    def _selection_changed(self, *, restore=False):
         if self._refreshing:
             return
+        self.session.set_record("replay.row", self.table.currentRow())
         self._refreshing = True
         try:
             entry = self.selected_entry()
             if entry:
-                self.current_frame.setValue(entry.frame)
+                if not restore:  # an actual user row selection preserves today's seek behaviour
+                    self._frame_user_changed = False
+                    self.session.set_playback("replay", entry.frame)
+                    self._display_playback(entry.frame)
                 self.player.setCurrentIndex(entry.player if entry.player < 12 else -1)
                 self.type_combo.setCurrentText(entry.type)
                 for spin, value in zip(self.position_spins, entry.position):
@@ -329,9 +406,7 @@ class EventsDock(QDockWidget):
         self.target_button.setEnabled(attack and len(ids) == 1)
         self.position_button.setEnabled(move and len(ids) == 1)
 
-    def _frame_changed(self, value):
-        if not self._refreshing:
-            self.frame_changed.emit(value)
+
 
     def _total_frames_changed(self, value):
         if not self._refreshing and self.document:

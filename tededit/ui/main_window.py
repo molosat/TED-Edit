@@ -20,6 +20,11 @@ from ..kernel import error_message
 from ..feature_preview import composite_features, decal_image
 from ..model import MapModel
 from ..preview import export_preview, preview_path, render_preview
+from ..session import Session
+from ..controllers import Controllers
+from ..controllers.objects import OBJECT_COMMANDS
+from .bindings import Binder
+from .prompts import QtPrompts
 from ..templates import TemplateProvider, IN_MAP_NOTICE
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
@@ -91,7 +96,12 @@ class MainWindow(QMainWindow):
         self.resize(1100, 750)
         self.setAcceptDrops(True)
         self.settings = QSettings("tededit", "tededit")
-        self.document = self.model = None
+        self.session = Session(self)
+        self.model = None
+        self.controllers = Controllers(self.session, host=self, prompts=QtPrompts(self))
+        self.binder = Binder(self.controllers.registry, self)
+        for controller in self.controllers.all():
+            controller.status.connect(self._controller_status)
         self._rasters = {}
         self._elevation_limits = self._pending_window = self._stroke_settings = None
         self._stroke_position = None
@@ -99,10 +109,7 @@ class MainWindow(QMainWindow):
         self._height_stale = False
         self.type_names = {}
         self.template_provider = TemplateProvider(None)
-        self.object_clipboard = []
-        self._selection_order = []
         self._track_selection = (-1, -1)
-        self._object_drag_origin = self._object_drag_positions = None
         self.game_data = self._game_root = None
         self._mods = ()
         self.texture_catalog = None
@@ -135,10 +142,10 @@ class MainWindow(QMainWindow):
         self.tools_dock.height_map.message.connect(self.statusBar().showMessage)
         self.properties_dock = PropertiesDock(self)
         self.placement_dock = PlacementDock(self)
-        self.cinematics_dock = CinematicsDock(self, self.settings)
+        self.cinematics_dock = CinematicsDock(self, self.settings, session=self.session)
         self.cinematics_dock.changed.connect(self._update_cinematic)
         self.cinematics_dock.frame_changed.connect(self._update_cinematic)
-        self.events_dock = EventsDock(self, self.settings)
+        self.events_dock = EventsDock(self, self.settings, session=self.session)
         self.events_dock.changed.connect(self._update_replay)
         self.events_dock.frame_changed.connect(self._update_replay)
         self.settings_dock = SettingsDock(self)
@@ -154,7 +161,7 @@ class MainWindow(QMainWindow):
                            (Qt.DockWidgetArea.RightDockWidgetArea, self.features_dock)):
             self.addDockWidget(area, dock)
         self.tabifyDockWidget(self.cinematics_dock, self.events_dock)
-        self.layers_dock.changed.connect(self.update_layers)
+        self.controllers.view.changed.connect(lambda _name: self.update_layers())
         self.features_dock.selected.connect(self._feature_dock_selected)
         self.view.feature_selected.connect(self.features_dock.select)
         self.features_dock.requested.connect(self._feature_command)
@@ -204,6 +211,62 @@ class MainWindow(QMainWindow):
         self._update_actions()
         self._find_game()
 
+    @property
+    def document(self):
+        """The map document; the session owns it."""
+        return self.session.documents["map"]
+
+    @document.setter
+    def document(self, value):
+        # A temporary stand-in (tests use one) is stored without the session's
+        # change listener; real documents go through show_document().
+        self.session.documents["map"] = value
+
+    @property
+    def _selection_order(self):
+        return list(self.session.selection)
+
+    @_selection_order.setter
+    def _selection_order(self, ids):
+        self.session.set_selection(ids)
+
+    @property
+    def object_clipboard(self):
+        return self.controllers.objects.clipboard
+
+    @object_clipboard.setter
+    def object_clipboard(self, entries):
+        self.controllers.objects.clipboard = entries
+
+    def _controller_status(self, level, text):
+        # "notice" failures stay in the owning panel, as Legacy shows them today.
+        if text and level in ("info", "warning", "error"):
+            self.statusBar().showMessage(text)
+
+    @staticmethod
+    def _key_sequence(key):
+        """A "std:" key names a platform standard key (the old menus used them); others are literal."""
+        if key.startswith("std:"):
+            return QKeySequence(getattr(QKeySequence.StandardKey, key[4:]))
+        return QKeySequence(key)
+
+    def _command_action(self, menu, command_id):
+        _, command = self.controllers.registry.command(command_id)
+        action = QAction(command.label, self)
+        if command.shortcut:
+            action.setShortcuts([self._key_sequence(key) for key in command.shortcut])
+        action.triggered.connect(lambda _checked=False, c=command_id: self.controllers.registry.run(c))
+        (menu if menu is not None else self).addAction(action)
+        self.command_actions[command_id] = action
+        return action
+
+    def _sync_command(self, command_id):
+        state = self.controllers.registry.state(command_id)
+        action = self.command_actions[command_id]
+        action.setEnabled(state.enabled)
+        if state.tooltip is not None:
+            action.setToolTip(state.tooltip)
+
     def _action(self, menu, text, slot, shortcuts=None):
         action = QAction(text, self)
         if shortcuts:
@@ -213,51 +276,52 @@ class MainWindow(QMainWindow):
         return action
 
     def _make_menus(self):
+        self.command_actions = {}
         file_menu = self.menuBar().addMenu("&File")
-        self.new_land_action = self._action(file_menu, "New &Land...", self.new_land, "Ctrl+L")
-        self.new_space_action = self._action(file_menu, "New &Space...", self.new_space, "Ctrl+P")
-        self._action(file_menu, "&Open…", self.choose_map, QKeySequence.StandardKey.Open)
+        self.new_land_action = self._command_action(file_menu, "file.new_land")
+        self.new_space_action = self._command_action(file_menu, "file.new_space")
+        self._command_action(file_menu, "file.open")
         self.recent_menu = file_menu.addMenu("Recent files")
         self._refresh_recent()
-        self.save_action = self._action(file_menu, "&Save", self.save_map, "Ctrl+S")
-        self.save_as_action = self._action(file_menu, "Save &As…", self.save_as, "Ctrl+Shift+S")
-        self.revert_action = self._action(file_menu, "&Revert", self.revert_map, "Ctrl+R")
-        self.export_preview_action = self._action(file_menu, "Export lobby preview…", self.export_lobby_preview)
-        self.test_game_action = self._action(file_menu, "Test in game…", self.test_in_game, "Ctrl+G")
+        self.save_action = self._command_action(file_menu, "file.save")
+        self.save_as_action = self._command_action(file_menu, "file.save_as")
+        self.revert_action = self._command_action(file_menu, "file.revert")
+        self.export_preview_action = self._command_action(file_menu, "file.export_preview")
+        self.test_game_action = self._command_action(file_menu, "file.test_in_game")
         self.lighting_action = QAction("Recompute lighting on save", self)
         self.lighting_action.setCheckable(True)
         file_menu.addAction(self.lighting_action)
         self.lighting_action.toggled.connect(self.tools_dock.recompute_lighting.setChecked)
         self.tools_dock.recompute_lighting.toggled.connect(self.lighting_action.setChecked)
         file_menu.addSeparator()
-        self._action(file_menu, "&Quit", self.close, QKeySequence.StandardKey.Quit)
+        self._command_action(file_menu, "app.quit")
         edit_menu = self.menuBar().addMenu("&Edit")
-        self.undo_action = self._action(edit_menu, "Undo", self.undo, "Ctrl+Z")
-        self.redo_action = self._action(edit_menu, "Redo", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
-        self.delete_action = self._action(edit_menu, "Delete objects", self.delete_selected, "Delete")
+        self.undo_action = self._command_action(edit_menu, "edit.undo")
+        self.redo_action = self._command_action(edit_menu, "edit.redo")
+        self.delete_action = self._command_action(edit_menu, "objects.delete")
         self.delete_decal_action = self._action(edit_menu, "Delete decal",
             lambda: self._feature_command("decals", "delete"), "Delete")
-        self.cut_action = self._action(edit_menu, "Cut objects", self.cut_selected, "Ctrl+X")
-        self.copy_action = self._action(edit_menu, "Copy objects", self.copy_selected, "Ctrl+C")
-        self.paste_action = self._action(edit_menu, "Paste objects", self.paste_selected, "Ctrl+V")
-        self.duplicate_action = self._action(edit_menu, "Duplicate objects", self.duplicate_selected, "Ctrl+D")
-        self.rotate_action = self._action(edit_menu, "Rotate heading +15°", lambda: self.rotate_selected(15.), "R")
+        self.cut_action = self._command_action(edit_menu, "objects.cut")
+        self.copy_action = self._command_action(edit_menu, "objects.copy")
+        self.paste_action = self._command_action(edit_menu, "objects.paste")
+        self.duplicate_action = self._command_action(edit_menu, "objects.duplicate")
+        self.rotate_action = self._command_action(edit_menu, "objects.rotate")
         tools_menu = self.menuBar().addMenu("&Tools")
-        self.shift_map_action = self._action(tools_menu, "Shift Map...", self.shift_map)
-        self.rotate_map_action = self._action(tools_menu, "Rotate Map...", self.rotate_map)
-        self.resize_map_action = self._action(tools_menu, "Resize Map...", self.resize_map)
+        self.shift_map_action = self._command_action(tools_menu, "map.shift")
+        self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
+        self.resize_map_action = self._command_action(tools_menu, "map.resize")
         self.reset_passability_action = self._action(tools_menu, "Reset Passability", self.reset_passability)
         self.convert_water_action = self._action(tools_menu, "Convert Water", self.convert_water)
         view_menu = self.menuBar().addMenu("&View")
-        self._action(view_menu, "&Fit", self.view.fit, "F")
-        self.map_camera_action = self._action(view_menu, "Map camera", self._reset_map_camera)
+        self._command_action(view_menu, "view.fit")
+        self.map_camera_action = self._command_action(view_menu, "view.map_camera")
         for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
                      self.cinematics_dock, self.events_dock, self.settings_dock, self.features_dock):
             view_menu.addAction(dock.toggleViewAction())
         settings_menu = self.menuBar().addMenu("&Settings")
-        self._action(settings_menu, "Game folder…", self.choose_game_folder)
-        self.mod_folder_action = self._action(settings_menu, "Choose mod folder…", self.choose_mod_folder)
-        self.clear_mod_folder_action = self._action(settings_menu, "Clear mod folder", self.clear_mod_folder)
+        self._command_action(settings_menu, "settings.game_folder")
+        self.mod_folder_action = self._command_action(settings_menu, "settings.mod_folder")
+        self.clear_mod_folder_action = self._command_action(settings_menu, "settings.clear_mod_folder")
         renderer_menu = settings_menu.addMenu("3D renderer")
         self.renderer_actions = {}
         self.renderer_group = QActionGroup(self)
@@ -271,7 +335,8 @@ class MainWindow(QMainWindow):
             self.renderer_group.addAction(action)
             action.setChecked(key == selected or key == "OpenGL" and selected not in ("OpenGL", "Direct3D9"))
             self.renderer_actions[key] = action
-        self._action(settings_menu, "Template index…", self.choose_template_index)
+        self.controllers.session_controller.set("renderer", selected if selected in ("OpenGL", "Direct3D9") else "OpenGL")
+        self._command_action(settings_menu, "settings.template_index")
         autosave_menu = settings_menu.addMenu("Autosave")
         self.autosave_actions = {}
         self.autosave_group = QActionGroup(self)
@@ -284,7 +349,7 @@ class MainWindow(QMainWindow):
             self.autosave_actions[minutes] = action
         self._apply_autosave_minutes(self.autosave_minutes())
         help_menu = self.menuBar().addMenu("&Help")
-        self.about_action = self._action(help_menu, "&About", self.show_about)
+        self.about_action = self._command_action(help_menu, "help.about")
         for text, key, factor in (("Smaller brush", "[", 1 / 1.25), ("Larger brush", "]", 1.25)):
             action = QAction(text, self)
             action.setShortcut(key)
@@ -355,7 +420,7 @@ class MainWindow(QMainWindow):
         self._remember(path)
         if self.model.errors:
             details = "; ".join(f"{layer}: {message}" for layer, message in self.model.errors.items())
-            self.statusBar().showMessage(f"{self.layers_dock.notice.text()} Some layers are unavailable. {details}")
+            self.statusBar().showMessage(f"{self.controllers.view.notice} Some layers are unavailable. {details}")
         return True
 
     def revert_map(self, *_):
@@ -387,13 +452,13 @@ class MainWindow(QMainWindow):
         self.features_dock.clear_zone_mode()
         if self.document is not None and self._document_changed in self.document.callbacks:
             self.document.callbacks.remove(self._document_changed)
-        self.document = None
+        self.session.set_document("map", None)
 
     def show_document(self, document):
         self._detach_document()
         # The previous map was saved, unchanged or discarded on the way here.
         self._clear_autosave()
-        self.document = document
+        self.session.set_document("map", document)
         self.settings_dock.configure(document)
         document.callbacks.append(self._document_changed)
         self._show_snapshot(document.to_model())
@@ -407,7 +472,8 @@ class MainWindow(QMainWindow):
         document.occupancy = self._occupancy
         self._refresh_templates()
         if not document.editable and document.heights is not None:
-            self.layers_dock.notice.setText("This is not a land map; editing is read-only.")
+            self.controllers.view.notice = "This is not a land map; editing is read-only."
+            self.layers_dock.notice.setText(self.controllers.view.notice)
         self._update_actions()
 
     def show_model(self, model: MapModel):
@@ -443,7 +509,7 @@ class MainWindow(QMainWindow):
         self.update_layers()
         self.view.fit()
         self.setWindowTitle(f"{model.path.name} — TED-Edit")
-        self.statusBar().showMessage(self.layers_dock.notice.text() or f"{model.width} × {model.height} vertices")
+        self.statusBar().showMessage(self.controllers.view.notice or f"{model.width} × {model.height} vertices")
         self._request_feature_textures()
 
     @staticmethod
@@ -475,7 +541,7 @@ class MainWindow(QMainWindow):
                 full_shade = hillshade(model.heights) if window is not None else shade
                 colour[..., :3] = np.rint(colour[..., :3] * full_shade[..., None]).astype(np.uint8)
                 self._rasters["elevation"] = colour
-                if self.layers_dock.elevation.isChecked():
+                if self.controllers.view.get("elevation"):
                     affected = None
             else:
                 colour = elevation_ramp(model.heights[output], limits=limits)
@@ -494,13 +560,17 @@ class MainWindow(QMainWindow):
                     self._rasters[key][window] = render(values[window])
         return affected
 
+    def _layer_state(self, key):
+        dock = self.layers_dock
+        return dock.state(key) if dock is not None else self.controllers.view.state(key)
+
     def update_layers(self, window=None):
         if self.model is None:
             return
         planes = []
         for key in ("height", "light", "texture", "passability"):
-            visible, opacity = self.layers_dock.state(key)
-            raster_key = "elevation" if key == "height" and self.layers_dock.elevation.isChecked() else key
+            visible, opacity = self._layer_state(key)
+            raster_key = "elevation" if key == "height" and self.controllers.view.get("elevation") else key
             if visible and raster_key in self._rasters:
                 raster = self._rasters[raster_key]
                 planes.append((raster if window is None else raster[window], opacity))
@@ -509,9 +579,9 @@ class MainWindow(QMainWindow):
             shape = (window[0].stop-window[0].start, window[1].stop-window[1].start)
         rgba = composite(planes) if planes else np.zeros(shape + (4,), np.uint8)
         self.view.set_raster(rgba, window)
-        self.view.set_objects_visible(*self.layers_dock.state("objects"))
+        self.view.set_objects_visible(*self._layer_state("objects"))
         for family in self.view.feature_items:
-            self.view.set_features_visible(family, *self.layers_dock.state(family))
+            self.view.set_features_visible(family, *self._layer_state(family))
         self._rebuild_terrain_features()
         if self.tabs.currentIndex() == 1:
             self._sync_terrain()
@@ -635,19 +705,15 @@ class MainWindow(QMainWindow):
         self.view._drawing = False
         self.view._zone_drag = None
         self.view._object_drag = False
-        self._object_drag_origin = self._object_drag_positions = None
+        self.controllers.objects.end_drag()
         if hasattr(self, "undo_action"):
             self._update_actions()
 
     def undo(self):
-        self._end_stroke()
-        if self.document is not None:
-            self.document.undo()
+        self.controllers.session_controller.undo()
 
     def redo(self):
-        self._end_stroke()
-        if self.document is not None:
-            self.document.redo()
+        self.controllers.session_controller.redo()
 
     def _update_actions(self):
         doc = self.document
@@ -656,24 +722,16 @@ class MainWindow(QMainWindow):
         path = doc.path if doc is not None else self.model.path if self.model else None
         name = path.name if path else "Untitled" if doc is not None else None
         self.setWindowTitle(f"{name}{' *' if dirty else ''} — TED-Edit" if name else "TED-Edit")
-        can_save = doc is not None and (doc.editable or getattr(doc, "objects_editable", False))
-        self.save_action.setEnabled(can_save)
-        self.save_as_action.setEnabled(can_save)
-        self.test_game_action.setEnabled(can_save or (doc is not None and not doc.dirty and doc.path is not None))
-        self.revert_action.setEnabled(doc is not None and doc.path is not None)
+        for command_id in self.command_actions:
+            self._sync_command(command_id)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
-        for action in (self.shift_map_action, self.rotate_map_action, self.resize_map_action):
-            action.setEnabled(doc is not None and doc.editable and doc.kind == "land")
         for action in (self.reset_passability_action, self.convert_water_action):
             action.setEnabled(doc is not None and doc.editable and doc.kind == "land"
                               and doc.history.stroke is None)
-        self.export_preview_action.setEnabled(self.model is not None and self.model.heights is not None
-                                             and (doc is None or doc.path is not None))
-        for action, available, label, verb in (
-                (self.undo_action, doc is not None and doc.can_undo, doc.history.undo_label if doc else None, "Undo"),
-                (self.redo_action, doc is not None and doc.can_redo, doc.history.redo_label if doc else None, "Redo")):
-            action.setEnabled(available)
-            action.setText(f"{verb} {label}" if label else verb)
+        session = self.controllers.session_controller
+        self.undo_action.setText(session.undo_text())
+        self.redo_action.setText(session.redo_text())
+        self.controllers.refresh()
         self._update_object_actions()
 
     def reset_passability(self, _checked=False):
@@ -705,54 +763,37 @@ class MainWindow(QMainWindow):
 
     def shift_map(self, _checked=False):
         doc = self.document
-        if doc is None or not self.shift_map_action.isEnabled():
+        if doc is None or not self.controllers.registry.state("map.shift").enabled:
             return
         dialog = ShiftMapDialog(doc.width, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        try:
-            changed = doc.shift_map(dialog.dx.value(), dialog.dy.value(),
-                                   move_tracks=dialog.move_tracks.isChecked(),
-                                   move_decals=dialog.move_decals.isChecked())
-            self.statusBar().showMessage("Map shifted" if changed else "Map unchanged")
-        except Exception as exc:
-            self.statusBar().showMessage(error_message(exc))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.controllers.session_controller.shift(dialog.dx.value(), dialog.dy.value(),
+                                                      move_tracks=dialog.move_tracks.isChecked(),
+                                                      move_decals=dialog.move_decals.isChecked())
 
     def resize_map(self, _checked=False):
         doc = self.document
-        if doc is None or not self.resize_map_action.isEnabled():
+        if doc is None or not self.controllers.registry.state("map.resize").enabled:
             return
         dialog = ResizeMapDialog(doc.width, doc.height, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        try:
-            changed = doc.resize_map(dialog.width_patches.value(), dialog.height_patches.value())
-            self.statusBar().showMessage("Map resized" if changed else "Map unchanged")
-        except Exception as exc:
-            self.statusBar().showMessage(error_message(exc))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.controllers.session_controller.resize(dialog.width_patches.value(), dialog.height_patches.value())
 
     def rotate_map(self, _checked=False):
-        doc = self.document
-        if doc is None or not self.rotate_map_action.isEnabled():
+        if self.document is None or not self.controllers.registry.state("map.rotate").enabled:
             return
         dialog = RotateMapDialog(self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        try:
-            deleted = doc.rotate_map(dialog.angle.value())
-            noun = "object" if len(deleted) == 1 else "objects"
-            self.statusBar().showMessage(f"Map rotated; {len(deleted)} {noun} deleted")
-        except Exception as exc:
-            self.statusBar().showMessage(error_message(exc))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.controllers.session_controller.rotate(dialog.angle.value())
 
     def _set_selection(self, ids):
         if self.model is None:
             return
         incoming = list(ids)
         ids = set(incoming) & {obj.objectid for obj in self.model.objects}
-        self._selection_order = [oid for oid in self._selection_order if oid in ids]
-        self._selection_order.extend(oid for oid in incoming
-                                     if oid in ids and oid not in self._selection_order)
+        order = [oid for oid in self._selection_order if oid in ids]
+        order.extend(oid for oid in incoming if oid in ids and oid not in order)
+        self._selection_order = order
         if self.document is not None:
             self.document.selection = ids
         rows = [i for i, obj in enumerate(self.model.objects) if obj.objectid in ids]
@@ -915,7 +956,7 @@ class MainWindow(QMainWindow):
                 return
             self._set_selection(())
             self.tools_dock.set_tool("AI Zones")
-            self.layers_dock.checkboxes["zones"].setChecked(True)
+            self.controllers.view.show_layer("zones")
             self.view.select_feature("zones", index, center=False)
             self._zone_brush_changed()
             self.view.set_zone_mode(mode)
@@ -1001,7 +1042,7 @@ class MainWindow(QMainWindow):
             if family == "decals":
                 if command == "add":
                     self.tools_dock.set_tool("Decals")
-                    self.layers_dock.checkboxes[family].setChecked(True)
+                    self.controllers.view.show_layer(family)
                     self.view.decal_placement = True
                     self.statusBar().showMessage("Click to place a decal with the current settings")
                     return
@@ -1026,7 +1067,7 @@ class MainWindow(QMainWindow):
                     return count
                 if command == "new_track":
                     self.tools_dock.set_tool("Tracks")
-                    self.layers_dock.checkboxes[family].setChecked(True)
+                    self.controllers.view.show_layer(family)
                     self.view.start_track_placement()
                     return
                 if command == "finish_track":
@@ -1119,49 +1160,35 @@ class MainWindow(QMainWindow):
         saved_doc = doc if doc is not None and doc.path is not None else None
         self.cinematics_dock.set_map_document(saved_doc)
         self.events_dock.set_map_document(saved_doc)
-        editable = doc is not None and getattr(doc, "objects_editable", False)
-        writes = deletes = False
-        if editable:
-            try:
-                writes, deletes = kernel.object_capabilities(getattr(doc, "kind", "land"))
-            except Exception:
-                editable = False
-        ids = self.view.selected_ids()
-        active = doc is not None and doc.history.stroke is not None
-        selected = editable and bool(ids) and not active and self.tools_dock.tool == "Select"
-        self.delete_action.setEnabled(selected and deletes)
-        self.rotate_action.setEnabled(selected and writes)
-        self.duplicate_action.setEnabled(selected and templates.IN_MAP_DUPLICATE_VERIFIED)
-        self.copy_action.setEnabled(selected and templates.IN_MAP_DUPLICATE_VERIFIED)
-        self.cut_action.setEnabled(selected and deletes and templates.IN_MAP_DUPLICATE_VERIFIED)
-        self.paste_action.setEnabled(bool(editable and not active and self.tools_dock.tool == "Select"
-                                         and self.object_clipboard and templates.IN_MAP_DUPLICATE_VERIFIED))
-        self.duplicate_action.setToolTip("Duplicate selected objects" if templates.IN_MAP_DUPLICATE_VERIFIED else IN_MAP_NOTICE)
-        choice = self.placement_dock.choice
-        can_place = editable and choice is not None and self.template_provider.enabled(choice) and not active
+        objects = self.controllers.objects
+        editable, writes, _ = objects.capabilities()
+        for command_id in OBJECT_COMMANDS:
+            self._sync_command(command_id)
+        can_place = objects.can_place()
         self.tools_dock.buttons["Place"].setEnabled(can_place)
         self.tools_dock.buttons["Place"].setToolTip("Click to place the selected type" if can_place else IN_MAP_NOTICE)
         self.view.objects_editable = bool(editable and writes)
         if self.tools_dock.tool == "Place":
             self.view.objects_editable = bool(can_place)
+        ids = objects.selected_ids()
         obj = next((obj for obj in self.model.objects if obj.objectid in ids), None) if self.model and len(ids) == 1 else None
-        self.properties_dock.configure(obj, self.type_names, bool(editable and not active),
-                                       move_enabled=writes, space=doc is not None and getattr(doc, "kind", None) == "space")
-        self.placement_dock.search.setEnabled(editable)
-        self.placement_dock.types.setEnabled(editable)
+        self.properties_dock.configure(obj, self.type_names, bool(editable and not objects.active()),
+                                       move_enabled=writes, space=objects.space())
+        objects.refresh()
         self._update_cinematic()
         self._update_replay()
 
     def _update_replay(self, *_):
-        self.view.set_replay(self.events_dock.document, self.events_dock.frame)
+        self.view.set_replay(self.session.replay_document, self.session.playback["replay"])
         self._update_cinematic()
 
     def _update_cinematic(self, *_):
         dock = self.cinematics_dock
-        dock.set_actor_context(self.game_data, self.events_dock.document,
+        dock.set_actor_context(self.game_data, self.session.replay_document,
                                self.template_provider.type_name, self.type_names)
         try:
-            self.view.set_cinematic(dock.document, dock.frame, dock.resolver)
+            self.view.set_cinematic(self.session.cinematic_document, self.session.playback["cinematic"],
+                                    dock.resolver)
             if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
                 self.terrain_view.set_cinematic_camera(dock.sample() if dock.look_through.isChecked() else None)
         except Exception as exc:
@@ -1171,97 +1198,53 @@ class MainWindow(QMainWindow):
             dock.notice.setText(f"Camera preview unavailable: {exc}")
 
     def _object_command(self, command):
-        try:
-            return command()
-        except Exception as exc:
-            self.statusBar().showMessage(f"Object edit refused: {error_message(exc)}")
-            self._update_object_actions()
-            return None
+        return self.controllers.objects._edit(command)
 
     def _begin_object_drag(self, gx, gy):
-        if self.document is None or not self.document.objects_editable:
-            return
-        self._object_drag_origin = np.array(grid_to_world(gx, gy))
-        self._object_drag_positions = {oid: self.document.object(oid).position[:2]
-                                       for oid in self.document.selection}
+        self.controllers.objects.begin_drag(gx, gy)
 
     def _move_object_drag(self, gx, gy, keep_z):
-        if self._object_drag_origin is None:
-            return
-        delta = np.array(grid_to_world(gx, gy)) - self._object_drag_origin
-        if not np.any(delta):
-            return
-        if self.document.history.stroke is None:
-            self.document.begin_stroke("Move objects")
-            self._update_actions()
-        positions = {oid: tuple(np.asarray(position)+delta) for oid, position in self._object_drag_positions.items()}
-        self._object_command(lambda: self.document.move_objects(positions, keep_z=keep_z,
-            cell_snap=self.placement_dock.cell_snap.isChecked()))
+        self.controllers.objects.move_drag(gx, gy, keep_z)
 
     def delete_selected(self, *_):
         if self.document is not None and self.tools_dock.tool == "Decals":
             self._feature_command("decals", "delete")
             return
-        if self.document is not None and self.delete_action.isEnabled():
-            self._object_command(lambda: self.document.delete_objects(sorted(self.document.selection)))
+        if self.document is not None and self.controllers.registry.state("objects.delete").enabled:
+            self.controllers.objects.delete()
 
     def rotate_selected(self, delta=15.):
-        if self.document is not None and self.rotate_action.isEnabled():
-            headings = {oid: self.document.object(oid).rotation[2]+delta for oid in self.document.selection}
-            self._object_command(lambda: self.document.rotate_objects(headings))
+        if self.document is not None and self.controllers.registry.state("objects.rotate").enabled:
+            self.controllers.objects.rotate(delta)
 
     def copy_selected(self, *_):
-        if self.document is not None and self.copy_action.isEnabled():
-            ids = [oid for oid in self._selection_order if oid in self.document.selection]
-            clipboard = self._object_command(lambda: self.document.copy_objects(
-                ids, provider=self.template_provider))
-            if clipboard is not None:
-                self.object_clipboard = clipboard
-                self._update_object_actions()
+        if self.document is not None and self.controllers.registry.state("objects.copy").enabled:
+            self.controllers.objects.copy()
 
     def cut_selected(self, *_):
-        # Petroglyph's Cut runs its Copy snapshot, then its Delete; same here.
-        if self.document is not None and self.cut_action.isEnabled():
-            ids = [oid for oid in self._selection_order if oid in self.document.selection]
-            clipboard = self._object_command(lambda: self.document.copy_objects(
-                ids, provider=self.template_provider))
-            if clipboard is None:
-                return
-            self.object_clipboard = clipboard
-            self._object_command(lambda: self.document.delete_objects(sorted(self.document.selection)))
-            self._update_object_actions()
+        if self.document is not None and self.controllers.registry.state("objects.cut").enabled:
+            self.controllers.objects.cut()
+
+    def _paste_point(self):
+        point = self.view.cursor_world_position
+        if point is None:
+            centre = self.view.mapToScene(self.view.viewport().rect().center())
+            point = (*grid_to_world(centre.x(), -centre.y()), 0.)
+        return point
 
     def paste_selected(self, *_):
-        if self.document is not None and self.paste_action.isEnabled():
-            point = self.view.cursor_world_position
-            if point is None:
-                centre = self.view.mapToScene(self.view.viewport().rect().center())
-                point = (*grid_to_world(centre.x(), -centre.y()), 0.)
-            ids = self._object_command(lambda: self.document.paste_objects(
-                self.template_provider, self.object_clipboard, *point))
-            if ids is not None:
-                # The document callback receives a set; restore clipboard order
-                # before selecting so a subsequent Copy keeps paste order.
-                self._selection_order = list(ids)
-                self._set_selection(ids)
-                message = f"Pasted {len(ids)} objects; skipped {len(self.object_clipboard) - len(ids)}"
-                if self.document.paste_clone_count:
-                    message += (f"; cloned {self.document.paste_clone_count} objects"
-                                " because game XML was unavailable for their types")
-                self.statusBar().showMessage(message)
+        if self.document is not None and self.controllers.registry.state("objects.paste").enabled:
+            self.controllers.objects.paste(self._paste_point())
 
     def duplicate_selected(self, *_):
-        if self.document is not None and self.duplicate_action.isEnabled():
-            ids = self._object_command(lambda: self.document.duplicate_objects(self.template_provider,
-                                                                             sorted(self.document.selection)))
-            if ids:
-                self._set_selection(ids)
+        if self.document is not None and self.controllers.registry.state("objects.duplicate").enabled:
+            self.controllers.objects.duplicate()
 
     def _property_move(self, oid, x, y, z=None):
-        self._object_command(lambda: self.document.move_object(oid, x, y, z=z))
+        self.controllers.objects.move_object(oid, x, y, z)
 
     def _property_rotate(self, oid, heading):
-        self._object_command(lambda: self.document.rotate_object(oid, heading))
+        self.controllers.objects.rotate_object(oid, heading)
 
     def _occupancy(self, type_crc):
         """A type's runtime occupancy (placement_tools.occupancy) once the
@@ -1311,67 +1294,21 @@ class MainWindow(QMainWindow):
         return cache[key]
 
     def _placement_geometry(self, gx, gy, endx, endy, line):
-        from ..placement_tools import facing_angle, line_positions, alo_x_extent
-        press, cursor = grid_to_world(gx, gy), grid_to_world(endx, endy)
-        heading = facing_angle(press, cursor)
-        fallback = False
-        if line:
-            choice = self.placement_dock.choice
-            key = (id(self.game_data), id(self.template_provider.xml), choice.name, self.document.kind)
-            cache = getattr(self, "_placement_extents", {})
-            if key not in cache:
-                extent = None
-                if self.game_data is not None and self.template_provider.xml is not None:
-                    try:
-                        synth = kernel.import_kernel_module("ted_object_synth")
-                        chain = synth._type_chain(self.template_provider.xml.definitions, choice.name)
-                        tag = "LAND_MODEL_NAME" if self.document.kind == "land" else "SPACE_MODEL_NAME"
-                        node = synth._nearest(chain, tag)
-                        name = node.text.strip() if node is not None else ""
-                        if name:
-                            if not name.lower().endswith(".alo"):
-                                name += ".alo"
-                            extent = alo_x_extent(self.game_data.read("DATA/ART/MODELS/" + name))
-                    except (OSError, ValueError, KeyError):
-                        pass
-                cache[key] = extent
-                self._placement_extents = cache
-            extent = cache[key]
-            fallback = extent is None or extent + self.placement_dock.spacing.value() <= 0
-            step = self.placement_dock.spacing.value() + (20. if fallback else extent)
-            points = line_positions(press, cursor, step)
-        else:
-            points = [press]
-        return points, heading, fallback
+        return self.controllers.objects.placement_geometry(gx, gy, endx, endy, line)
 
     def _preview_placement(self, gx, gy, endx, endy, line):
-        if self.document is None or self.placement_dock.choice is None:
+        objects = self.controllers.objects
+        if self.document is None or objects.get("placement_type") is None:
             return
         points, heading, fallback = self._placement_geometry(gx, gy, endx, endy, line)
-        crc = kernel.import_kernel_module("crc").eaw_crc32(self.placement_dock.choice.name)
-        positions = self.document.placement_positions(
-            points, cell_snap=self.placement_dock.cell_snap.isChecked(), type_crc=crc, heading=heading)
-        self.view.preview_placement(positions, heading)
-        message = f"Placement preview: {len(points)} objects"
-        if fallback:
-            message += "; model bounds unavailable, using Spacing + 20 world units"
-        self.statusBar().showMessage(message)
+        self.view.preview_placement(objects.preview_positions(points, heading, fallback), heading)
 
     def _place_gesture(self, gx, gy, endx, endy, line):
-        choice = self.placement_dock.choice
-        if self.document is None or choice is None or not self.tools_dock.buttons["Place"].isEnabled():
+        objects = self.controllers.objects
+        if self.document is None or objects.get("placement_type") is None or not objects.can_place():
             return
         points, heading, fallback = self._placement_geometry(gx, gy, endx, endy, line)
-        ids = self._object_command(lambda: self.document.place_objects(
-            self.template_provider, choice, points, heading=heading,
-            label="Place line" if line else "Place object",
-            cell_snap=self.placement_dock.cell_snap.isChecked()))
-        if ids:
-            self._set_selection(ids)
-            message = f"Placed {len(ids)} objects"
-            if fallback:
-                message += "; model bounds unavailable, using Spacing + 20 world units"
-            self.statusBar().showMessage(message)
+        objects.place(points, heading, fallback, line)
 
     def _place_object(self, gx, gy):
         self._place_gesture(gx, gy, gx, gy, False)
@@ -1502,6 +1439,7 @@ class MainWindow(QMainWindow):
     def set_terrain_renderer(self, choice):
         self.settings.setValue("terrainRenderer", choice)
         self.renderer_actions[choice].setChecked(True)
+        self.controllers.session_controller.set("renderer", choice)
         if self.terrain_view is None:
             return
         selected = self.tabs.currentIndex()
@@ -1825,29 +1763,29 @@ class MainWindow(QMainWindow):
                     self.terrain_view.set_document(self.document)
                 self._terrain_dirty = False
                 self._apply_terrain_features()
-            visible, opacity = self.layers_dock.state("passability")
+            visible, opacity = self._layer_state("passability")
             self.terrain_view.set_overlay(self._rasters.get("passability") if visible else None, opacity)
             if hasattr(self.terrain_view, "set_wireframe"):
-                self.terrain_view.set_wireframe(self.layers_dock.state("wireframe")[0])
+                self.terrain_view.set_wireframe(self._layer_state("wireframe")[0])
                 self._sync_terrain_tool()
-            self.terrain_view.set_show_objects(self.layers_dock.state("objects")[0])
+            self.terrain_view.set_show_objects(self._layer_state("objects")[0])
             if hasattr(self.terrain_view, "set_show_light"):
-                self.terrain_view.set_show_light(self.layers_dock.state("light")[0])
+                self.terrain_view.set_show_light(self._layer_state("light")[0])
             if hasattr(self.terrain_view, "set_show_water"):
-                self.terrain_view.set_show_water(self.layers_dock.state("water")[0])
+                self.terrain_view.set_show_water(self._layer_state("water")[0])
             if hasattr(self.terrain_view, "set_show_fog"):
-                self.terrain_view.set_show_fog(self.layers_dock.state("fog")[0])
+                self.terrain_view.set_show_fog(self._layer_state("fog")[0])
             if hasattr(self.terrain_view, "set_show_shadows"):
-                self.terrain_view.set_show_shadows(self.layers_dock.state("shadows")[0],
-                                                   self.layers_dock.state("soft_shadows")[0])
+                self.terrain_view.set_show_shadows(self._layer_state("shadows")[0],
+                                                   self._layer_state("soft_shadows")[0])
             if hasattr(self.terrain_view, "set_post"):
-                self.terrain_view.set_post(self.layers_dock.state("heat")[0], self.layers_dock.state("bloom")[0])
+                self.terrain_view.set_post(self._layer_state("heat")[0], self._layer_state("bloom")[0])
             if hasattr(self.terrain_view, "set_heat_debug"):
-                self.terrain_view.set_heat_debug(self.layers_dock.state("heat_debug")[0])
+                self.terrain_view.set_heat_debug(self._layer_state("heat_debug")[0])
             if hasattr(self.terrain_view, "set_show_ranges"):
-                self.terrain_view.set_show_ranges(self.layers_dock.state("ranges")[0])
+                self.terrain_view.set_show_ranges(self._layer_state("ranges")[0])
             if hasattr(self.terrain_view, "set_show_particles"):
-                self.terrain_view.set_show_particles(self.layers_dock.state("particles")[0])
+                self.terrain_view.set_show_particles(self._layer_state("particles")[0])
         except Exception as exc:
             self._terrain_failed(str(exc))
             return
@@ -1883,7 +1821,7 @@ class MainWindow(QMainWindow):
         if model is None:
             return
         atlas, textures, shared_cache = self.view.feature_preview_data()
-        states = tuple(self.layers_dock.state(family) for family in ("decals", "tracks"))
+        states = tuple(self._layer_state(family) for family in ("decals", "tracks"))
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_tracks"):
             self.terrain_view.set_tracks(model.tracks, textures, *states[1])
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_decals"):
@@ -2120,6 +2058,7 @@ class MainWindow(QMainWindow):
         self._apply_autosave_minutes(minutes)
 
     def _apply_autosave_minutes(self, minutes):
+        self.controllers.session_controller.set("autosave_minutes", minutes)
         self.autosave_actions[minutes].setChecked(True)
         if minutes:
             self.autosave_timer.start(minutes * 60_000)

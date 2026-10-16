@@ -1,0 +1,167 @@
+"""Tool-controller base (the design notes recorded test results).
+
+A controller holds its tool's settings as declared in SETTINGS, performs edits
+through the session's documents and their undo histories, and reports through
+status(level, text). It owns no widget; shells bind widgets to it.
+"""
+
+from PySide6.QtCore import QObject, Signal
+
+from .. import kernel
+from .schema import StateSource
+
+
+class Prompts:
+    """Headless prompts: queued answers for tests, defaults otherwise."""
+
+    def __init__(self):
+        self.asked = []
+        self.answers = []
+        self.paths = []
+
+    def _answer(self, kind, title, text, default):
+        self.asked.append((kind, title, text))
+        return self.answers.pop(0) if self.answers else default
+
+    def confirm(self, title, text, *, buttons=("Yes", "No"), default="No"):
+        return self.ask(title, text, buttons=buttons, default=default) == buttons[0]
+
+    def ask(self, title, text, *, buttons=("Save", "Discard", "Cancel"), default="Cancel"):
+        return self._answer("ask", title, text, default)
+
+    def warn(self, title, text):
+        self.asked.append(("warn", title, text))
+
+    def error(self, title, text):
+        self.asked.append(("error", title, text))
+
+    def choose_open(self, title, directory, pattern):
+        self.asked.append(("open", title, pattern))
+        return self.paths.pop(0) if self.paths else ""
+
+    def choose_save(self, title, directory, pattern):
+        self.asked.append(("save", title, pattern))
+        return self.paths.pop(0) if self.paths else ""
+
+
+class ToolController(QObject):
+    changed = Signal(str)
+    status = Signal(str, str)
+    availability_changed = Signal()
+
+    id = ""
+    title = ""
+    attribute = ""
+    rail = None
+    legacy_tools = ()
+    SETTINGS = ()
+    COMMANDS = ()
+
+    def __init__(self, hub):
+        super().__init__(hub.session)
+        self.hub = hub
+        self.session = hub.session
+        self.configured = None
+        self._has_configuration = False
+        self._settings = {setting.name: setting for setting in self.SETTINGS}
+        self._values = {setting.name: setting.default for setting in self.SETTINGS}
+        self._previews = {}
+
+    @property
+    def host(self):
+        return self.hub.host
+
+    @property
+    def prompts(self):
+        return self.hub.prompts
+
+    @property
+    def map_document(self):
+        """Only a never-configured controller follows the session implicitly.
+        configure(None) explicitly disables it even while a session map exists."""
+        return self.configured if self._has_configuration else self.session.map_document
+
+    def attached(self):
+        """Called once every controller of the hub exists."""
+
+    def configure(self, document):
+        self.configured = document
+        self._has_configuration = True
+        self.refresh()
+
+    def setting(self, name):
+        return self._settings[name]
+
+    def get(self, name):
+        setting = self._settings[name]
+        if setting.state_source is StateSource.RECORDS and hasattr(self, "record_value"):
+            return self.record_value(name)
+        return self._values[name]
+
+    def set(self, name, value, *, force=False):
+        setting = self._settings[name]
+        error = setting.check(self, value)
+        if error:
+            self.report("warning", f"{setting.label}: {error}")
+            return False
+        value = setting.coerce(value)
+        if setting.state_source is StateSource.RECORDS and hasattr(self, "commit_record"):
+            return bool(self.commit_record(name, value))
+        if self._values.get(name) == value and not force:
+            return True
+        self._values[name] = value
+        self.changed.emit(name)
+        return True
+
+    def load(self, values):
+        """Replace several values at once (a record load), then announce each change."""
+        changed = [name for name, value in values.items() if self._values.get(name) != value]
+        self._values.update(values)
+        for name in changed:
+            self.changed.emit(name)
+
+    def preview(self, name, value):
+        self._previews.setdefault(name, self._values[name])
+        self._values[name] = self._settings[name].coerce(value)
+        self.changed.emit(name)
+
+    def commit_preview(self, name):
+        self._previews.pop(name, None)
+        return True
+
+    def cancel_preview(self, name):
+        if name in self._previews:
+            self._values[name] = self._previews.pop(name)
+            self.changed.emit(name)
+
+    def applicability(self, name):
+        return self._settings[name].applies(self)
+
+    def choices(self, name):
+        return self._settings[name].choice_list(self)
+
+    def command_state(self, command_id):
+        return next(command for command in self.COMMANDS if command.id == command_id).state(self)
+
+    def report(self, level, text):
+        self.status.emit(level, text)
+
+    def guarded(self, prefix, operation):
+        """Run operation; report a refusal or failure instead of raising (§6)."""
+        try:
+            return operation()
+        except Exception as exc:
+            message = kernel.error_message(exc)
+            self.report("error", f"{prefix}: {message}" if prefix else message)
+            return None
+
+    def refresh(self):
+        self.availability_changed.emit()
+
+    def close_transients(self):
+        """Cancel uncommitted previews; subclasses also drop transient gestures."""
+        for name in tuple(self._previews):
+            self.cancel_preview(name)
+
+    def values(self):
+        return dict(self._values)
