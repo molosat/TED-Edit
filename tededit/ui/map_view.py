@@ -5,7 +5,7 @@ import math
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QTransform, QWheelEvent
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QWidget
 
 from ..model import MapModel
 from ..features import PendingTrack
@@ -202,6 +202,22 @@ class MapView(QGraphicsView):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def cancel_gestures(self):
+        """Drop uncommitted pointer gestures and their previews (§2.4 step 2).
+        A running document stroke is closed by the controllers, not here."""
+        self._placement_drag = None
+        self.clear_placement_preview()
+        self._decal_drag = None
+        self._zone_drag = None
+        self._drawing = False
+        self._object_drag = False
+        if self._pan_position is not None:
+            self._pan_position = None
+            self.unsetCursor()
+        grabber = QWidget.mouseGrabber()
+        if grabber is not None and grabber in (self, self.viewport()):
+            grabber.releaseMouse()
 
     def show_model(self, model: MapModel) -> None:
         self.clear_track_placement()
@@ -887,4 +903,3 @@ class MapView(QGraphicsView):
     @property
     def pending_track_points(self):
         return self.pending_track.points
-

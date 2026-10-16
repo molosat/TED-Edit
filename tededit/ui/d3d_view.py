@@ -5,7 +5,8 @@ from dataclasses import replace
 from time import monotonic, perf_counter
 
 import numpy as np
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QPlatformSurfaceEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document, map_camera
@@ -19,7 +20,7 @@ from ..d3d.overlay_scene import (OverlayScene, is_overlay_texture_key, object_ri
 from ..d3d.overlays import pick_boxes, pick_terrain, view_ray
 from ..d3d.particle_scene import (ParticleScene, merge_far_first, object_sources, particle_request, sky_sources,
                                   weather_scenario_name)
-from ..d3d.renderer import CLEAR_DEPTH_DRAW, Renderer, RendererError
+from ..d3d.renderer import CLEAR_DEPTH_DRAW, Renderer, RendererError, WindowLostError
 from ..d3d.post import PostScene
 from ..d3d.shadows import ShadowScene
 from ..d3d.sky import SKY_ASSETS_KEY, sky_settings
@@ -31,6 +32,20 @@ from ..terrain import build_mesh
 DEFAULT_CLEAR = (0.12, 0.16, 0.20)
 
 
+class _SurfaceWatch(QObject):
+    """Releases the device before Qt destroys the native window it presents to."""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self._view = view
+
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Type.PlatformSurface and event.surfaceEventType()
+                == QPlatformSurfaceEvent.SurfaceEventType.SurfaceAboutToBeDestroyed):
+            self._view._surface_destroying()
+        return False
+
+
 class D3DView(QWidget):
     """Orbit with a left or right drag, pan with a middle or Shift + left
     drag, zoom with the wheel. All native calls stay in Qt."""
@@ -38,6 +53,10 @@ class D3DView(QWidget):
     failed = Signal(str)
     frame_rate = Signal(float)
     frame_status = Signal(str)
+    # perf_counter() of the first successful present after expect_first_present().
+    first_presented = Signal(float)
+    # The new HWND, once the renderer has been recreated on it.
+    native_window_replaced = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -67,6 +86,12 @@ class D3DView(QWidget):
         self._timer.setInterval(16)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self.render)
+        self.native_window_generation = 0
+        self._hwnd = None
+        self._suspended = False
+        self._awaiting_present = False
+        self._surface_watch = _SurfaceWatch(self)
+        self._watched_handle = None
         # The top-level close can destroy the child without sending it closeEvent.
         QApplication.instance().aboutToQuit.connect(self.cleanup)
 
@@ -116,12 +141,23 @@ class D3DView(QWidget):
         if self._failed:
             return
         try:
+            hwnd = int(self.winId())
+            if self.renderer is not None and hwnd != self._hwnd:
+                self._replace_native_window()
+                return
             if self.renderer is None:
-                self.renderer = Renderer(int(self.winId()), *self._pixel_size())
+                replaced = self._hwnd is not None and hwnd != self._hwnd
+                self.renderer = Renderer(hwnd, *self._pixel_size())
+                self._hwnd = hwnd
+                self._watch_surface()
                 if self.initialize_renderer is not None:
                     self.initialize_renderer(self.renderer)
+                if replaced:
+                    self.native_window_generation += 1
+                    self.native_window_replaced.emit(hwnd)
             self._frames, self._fps_start = 0, monotonic()
-            self._timer.start()
+            if not self._suspended:
+                self._timer.start()
         except Exception as exc:
             self._fail(exc)
 
@@ -134,11 +170,16 @@ class D3DView(QWidget):
         if self.renderer is not None:
             try:
                 self.renderer.resize(*self._pixel_size())
+            except WindowLostError:
+                self._replace_native_window()
             except Exception as exc:
                 self._fail(exc)
 
     def render(self):
-        if self.renderer is None or not self.isVisible() or self._failed:
+        if self.renderer is None or not self.isVisible() or self._failed or self._suspended:
+            return
+        if int(self.winId()) != self._hwnd:
+            self._replace_native_window()
             return
         try:
             if self.before_render is not None:
@@ -146,22 +187,78 @@ class D3DView(QWidget):
             rendered = self.renderer.render(*self.clear_colour, self.draw_list)
             self._frames += int(rendered)
             self.frame_status.emit("Presented" if rendered else f"Frame skipped: {self.renderer.last_error()}")
+            if rendered and self._awaiting_present:
+                self._awaiting_present = False
+                self.first_presented.emit(perf_counter())
             elapsed = monotonic() - self._fps_start
             if elapsed >= 1.0:
                 self.frame_rate.emit(self._frames / elapsed)
                 self._frames, self._fps_start = 0, monotonic()
+        except WindowLostError:
+            self._replace_native_window()
         except RendererError as exc:
             if exc.status == -4:
                 # A pending device reset prevents parameter updates. Let the
                 # frame path reset it, then retry scene binding next frame.
                 try:
                     self.renderer.render(*self.clear_colour, [])
+                except WindowLostError:
+                    self._replace_native_window()
                 except Exception as reset_exc:
                     self._fail(reset_exc)
             else:
                 self._fail(exc)
         except Exception as exc:
             self._fail(exc)
+
+    def _watch_surface(self):
+        handle = self.windowHandle()
+        if handle is not None and handle is not self._watched_handle:
+            handle.installEventFilter(self._surface_watch)
+            self._watched_handle = handle
+
+    def _surface_destroying(self):
+        """Qt is about to destroy the HWND: the one device goes first (§2.4)."""
+        if self.renderer is not None:
+            self.cleanup()
+
+    def _replace_native_window(self):
+        """The HWND changed: release the one device, then recreate it on the new
+        window; initialize_renderer rebuilds every scene from retained CPU data.
+        The cameras are untouched, so the view keeps its pose."""
+        self.cleanup()
+        self._failed = False
+        if self.isVisible():
+            self._start_renderer()
+
+    def _check_native_window(self):
+        if self._failed or not self.isVisible() or self._hwnd is None:
+            return
+        if self.renderer is None or int(self.winId()) != self._hwnd:
+            self._start_renderer()
+
+    def expect_first_present(self):
+        """Arm first_presented for the next successful present (swap readiness)."""
+        self._awaiting_present = True
+
+    @property
+    def rendering_suspended(self):
+        return self._suspended
+
+    def suspend_rendering(self):
+        self._suspended = True
+        self._timer.stop()
+
+    def resume_rendering(self):
+        self._suspended = False
+        if self.isVisible() and not self._failed:
+            self._start_renderer()   # restarts the frame timer; recreates on a new HWND
+            self.render()            # present without waiting for the frame timer's phase
+
+    def cancel_gestures(self):
+        self._mouse = None
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
 
     def _fail(self, exc):
         self._failed = True
@@ -179,8 +276,12 @@ class D3DView(QWidget):
         super().closeEvent(event)
 
     def event(self, event):
-        if event.type() == QEvent.Type.DeferredDelete:
+        kind = event.type()
+        if kind == QEvent.Type.DeferredDelete:
             self.cleanup()
+        elif kind == QEvent.Type.WinIdChange and self._hwnd is not None:
+            # Let Qt finish creating the new window before the device is rebuilt.
+            QTimer.singleShot(0, self._check_native_window)
         return super().event(event)
 
     def mousePressEvent(self, event):
@@ -600,6 +701,13 @@ class D3DTerrainView(D3DView):
             self._push_brush()
         super().leaveEvent(event)
 
+    def cancel_gestures(self):
+        super().cancel_gestures()
+        self._painting = False
+        self._click = None
+        self._hover = None
+        self._push_brush()
+
     def _pick_object(self, position, additive):
         ray = self._ray(position)
         if ray is None or self._model is None or not self._show_objects:
@@ -875,6 +983,8 @@ class D3DTerrainView(D3DView):
             self._objects.set_shadows(self._shadows_drawn())
             self._objects.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
             return list(self._objects.status) + self._sync_shadows()
+        except WindowLostError:
+            raise  # target rendering lost the HWND; render() recreates the device
         except RendererError as exc:
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries
@@ -973,6 +1083,8 @@ class D3DTerrainView(D3DView):
                 return [f"Water not drawn: {self._water_error}"]
             self._water_error = None
             return list(self._water.failures)
+        except WindowLostError:
+            raise  # target rendering lost the HWND; render() recreates the device
         except RendererError as exc:
             if exc.status == -4:
                 raise  # a pending reset: render() resets and retries

@@ -1,0 +1,119 @@
+"""Modern theme: tokens, QSS, QStyle, custom widgets and the theme-leak check (§5, §8.6)."""
+
+import re
+from dataclasses import fields
+
+import pytest
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
+
+from tededit.ui import theme
+from tededit.ui.theme import tokens as tk
+from tededit.ui.theme.qss import stylesheet
+from tededit.ui.theme.style import ModernStyle, modern_style
+from tededit.ui.theme.widgets import RailButton, StatusStrip
+from test_ui_smoke import app  # noqa: F401  (offscreen)
+
+HEX = re.compile(r"^#[0-9a-f]{6}$")
+
+
+def test_dark_and_light_define_every_colour():
+    for palette in (tk.DARK, tk.LIGHT):
+        for field in fields(tk.Palette):
+            assert HEX.match(getattr(palette, field.name)), field.name
+    assert tk.DARK != tk.LIGHT
+    assert tk.tokens().variant == "dark" and tk.tokens("light").palette is tk.LIGHT
+    with pytest.raises(ValueError):
+        tk.tokens("sepia")
+
+
+def test_scales_and_shell_metrics():
+    assert list(tk.SPACING) == sorted(tk.SPACING) and tk.SPACING[0] == 0
+    assert tk.TYPE_SCALE["caption"] < tk.TYPE_SCALE["body"] < tk.TYPE_SCALE["title"] < tk.TYPE_SCALE["heading"]
+    assert tk.RADII["small"] < tk.RADII["medium"] < tk.RADII["large"]
+    assert (tk.RAIL_WIDTH, tk.CONTEXT_BAR_HEIGHT, tk.MIN_MODERN_SIZE) == (56, 44, (1024, 768))
+
+
+def test_stylesheet_is_scoped_generated_and_flat():
+    dark, light = stylesheet(tk.tokens("dark")), stylesheet(tk.tokens("light"))
+    assert dark != light
+    assert tk.DARK.window in dark and tk.DARK.accent in dark and tk.LIGHT.window in light
+    assert '[tedTheme="modern"]' in dark
+    for banned in ("shadow", "blur"):
+        assert banned not in dark.lower()
+
+
+def test_style_is_fusion_based_and_reads_tokens(app):
+    style = modern_style()
+    assert isinstance(style, ModernStyle) and style is modern_style()
+    assert style.baseStyle().name().lower() == "fusion"
+    palette = style.qpalette()
+    assert palette.window().color().name() == tk.DARK.window
+    assert palette.highlight().color().name() == tk.DARK.accent
+
+
+def _tree():
+    root = QFrame()
+    layout = QVBoxLayout(root)
+    layout.addWidget(QLabel("a"))
+    layout.addWidget(QPushButton("b"))
+    scroll = QScrollArea()
+    scroll.setWidget(QLabel("inside"))
+    layout.addWidget(scroll)
+    return root
+
+
+def test_apply_theme_marks_every_widget_and_leaves_legacy_alone(app):
+    before_style, before_sheet = app.style().name(), app.styleSheet()
+    legacy = QPushButton("legacy")
+    root = _tree()
+    assert theme.unthemed_widgets(root)              # nothing themed yet
+    theme.apply_theme(root)
+    assert theme.unthemed_widgets(root) == []
+    assert root.property(theme.THEME_PROPERTY) == "modern"
+    assert root.palette().window().color().name() == tk.DARK.window
+    assert root.findChild(QPushButton).property("tedThemeVariant") == "dark"
+    assert (app.style().name(), app.styleSheet()) == (before_style, before_sheet)
+    assert legacy.style() is not modern_style() and legacy.property(theme.THEME_PROPERTY) is None
+    late = QLabel("late", root)                      # added after theming: a leak
+    assert theme.unthemed_widgets(root) == [late]
+    theme.themed(late)
+    assert theme.unthemed_widgets(root) == []
+    root.deleteLater()
+    legacy.deleteLater()
+
+
+def test_exempt_subtrees_are_not_reported(app):
+    root = _tree()
+    view = QWidget(root)
+    QLabel("view child", view)
+    theme.apply_theme(root)
+    view.setProperty(theme.THEME_PROPERTY, None)
+    for child in view.findChildren(QWidget):
+        child.setProperty(theme.THEME_PROPERTY, None)
+    assert set(theme.unthemed_widgets(root)) == {view, *view.findChildren(QWidget)}
+    assert theme.unthemed_widgets(root, exempt=(view,)) == []
+    root.deleteLater()
+
+
+def test_rail_button_is_custom_painted_and_fits_the_rail(app):
+    button = RailButton("Height", "1")
+    theme.themed(button)
+    button.resize(button.sizeHint())
+    assert button.isCheckable() and button.sizeHint().width() <= tk.RAIL_WIDTH
+    assert button.toolTip() == "Height (1)" and button.accessibleName() == "Height"
+    button.deferred = True
+    assert not button.grab().isNull()                # paints offscreen without error
+    button.setChecked(True)
+    assert not button.grab().isNull()
+
+
+def test_status_strip_segments(app):
+    strip = StatusStrip()
+    theme.themed(strip)
+    strip.resize(600, strip.sizeHint().height())
+    strip.set_segment("renderer", "Direct3D 9 · 16.6 ms")
+    strip.set_segment("cursor", "x 10 y 20")
+    strip.set_segment("renderer", "OpenGL")
+    assert list(strip.segments) == ["renderer", "cursor"] and strip.segment("renderer") == "OpenGL"
+    assert strip.sizeHint().height() == tk.STATUS_HEIGHT
+    assert not strip.grab().isNull()

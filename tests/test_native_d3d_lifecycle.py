@@ -1,0 +1,203 @@
+"""Native HWND loss and replacement on real D3D9. Native only."""
+
+import ctypes
+import sys
+
+import pytest
+
+pytestmark = pytest.mark.native_windows
+
+if sys.platform != "win32":
+    pytest.skip("Windows only", allow_module_level=True)
+
+
+@pytest.fixture(scope="module")
+def app():
+    from tededit.tools import hotswap_spike
+    hotswap_spike.keep_display_awake()
+    return hotswap_spike.application()
+
+
+def test_destroyed_window_returns_window_lost(app):
+    from tededit.d3d.renderer import Renderer, WindowLostError
+    user32 = ctypes.windll.user32
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    user32.CreateWindowExW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+    hwnd = user32.CreateWindowExW(0, "STATIC", "tededit-lifecycle", 0, 0, 0, 64, 64, None, None, None, None)
+    assert hwnd
+    renderer = Renderer(hwnd, 64, 64)
+    try:
+        renderer.render(0.1, 0.1, 0.1, [])
+        assert user32.DestroyWindow(hwnd)
+        with pytest.raises(WindowLostError):
+            renderer.render(0.1, 0.1, 0.1, [])
+        with pytest.raises(WindowLostError):
+            renderer.resize(80, 80)
+    finally:
+        renderer.close()
+
+
+@pytest.fixture
+def native_windows():
+    user32 = ctypes.windll.user32
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    user32.CreateWindowExW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+    user32.IsWindow.argtypes = [ctypes.c_void_p]
+    windows = set()
+
+    def create():
+        hwnd = user32.CreateWindowExW(0, "STATIC", "tededit-pending-reset", 0x10000000,
+                                     0, 0, 200, 150, None, None, None, None)
+        assert hwnd
+        windows.add(hwnd)
+        return hwnd
+
+    def destroy(hwnd):
+        assert user32.DestroyWindow(hwnd)
+        windows.remove(hwnd)
+        assert not user32.IsWindow(hwnd)
+
+    try:
+        yield create, destroy
+    finally:
+        for hwnd in windows:
+            assert user32.DestroyWindow(hwnd)
+
+
+def _pend_reset(renderer):
+    from tededit.d3d.renderer import NOT_READY, RendererError
+
+    generation = renderer.reset_generation
+    # Beyond D3D9's back-buffer caps, but a valid positive C int. ResetEx
+    # rejects the size, leaving reset_pending set before we destroy the HWND.
+    try:
+        assert not renderer.resize((1 << 31) - 1, 64)
+    except RendererError as exc:
+        assert exc.status == -1 and "ResetEx" in str(exc)
+    assert renderer.reset_generation == generation
+    with pytest.raises(RendererError) as caught:
+        renderer.create_target(1, 1)
+    assert caught.value.status == NOT_READY, "the regression needs an actual pending native reset"
+
+
+def _auxiliary_render(renderer, operation, target):
+    if operation == "capture":
+        return renderer.capture(8, 6, [])
+    return renderer.render_target(target, [])
+
+
+@pytest.mark.parametrize("operation", ["capture", "render_target"])
+def test_pending_reset_with_destroyed_window_returns_window_lost(app, native_windows, operation):
+    from tededit.d3d.renderer import WINDOW_LOST, Renderer, WindowLostError
+
+    create, destroy = native_windows
+    hwnd = create()
+    renderer = Renderer(hwnd, 200, 150)
+    try:
+        target = renderer.create_target(8, 6)
+        _pend_reset(renderer)
+        destroy(hwnd)
+        with pytest.raises(WindowLostError, match="Renderer window was destroyed") as caught:
+            _auxiliary_render(renderer, operation, target)
+        assert caught.value.status == WINDOW_LOST
+        # The early rejection leaves the reset pending and remains safe to retry.
+        with pytest.raises(WindowLostError):
+            _auxiliary_render(renderer, operation, target)
+    finally:
+        renderer.close()
+
+
+@pytest.mark.parametrize("operation", ["capture", "render_target"])
+def test_pending_reset_auxiliary_window_loss_recovers_and_presents(app, native_windows, monkeypatch, operation):
+    from tededit.d3d.renderer import WINDOW_LOST, WindowLostError
+    from tededit.tools import hotswap_spike
+    from tededit.ui.d3d_view import D3DView
+
+    create, destroy = native_windows
+    # Real device windows controlled by the test let us destroy the old HWND
+    # inside before_render, after the view's check, without Qt's surface watcher
+    # releasing the device first.
+    current, replacement = [create()], None
+    view = D3DView()
+    monkeypatch.setattr(view, "winId", lambda: current[0])
+    view.resize(200, 150)
+    losses, failures, replaced, presented, rebuilt = [], [], [], [], []
+    view.failed.connect(failures.append)
+    view.native_window_replaced.connect(replaced.append)
+    view.first_presented.connect(presented.append)
+    view.initialize_renderer = rebuilt.append
+    try:
+        view.show()
+        assert view.renderer is not None, failures
+        view._timer.stop()
+        old = view.renderer
+        target = old.create_target(8, 6)
+        view.camera.yaw_deg, view.camera.distance = 41.0, 777.0
+
+        def before_render(renderer):
+            nonlocal replacement
+            if renderer is old:
+                _pend_reset(renderer)
+                # Show the replacement above the Qt host, before destroying the
+                # old window so Windows cannot reuse its HWND.
+                replacement = create()
+                destroy(current[0])
+                current[0] = replacement
+                try:
+                    _auxiliary_render(renderer, operation, target)
+                except WindowLostError as exc:
+                    losses.append(exc.status)
+                    raise
+
+        view.before_render = before_render
+        view.expect_first_present()
+        view.render()
+        assert losses == [WINDOW_LOST] and failures == [] and presented == []
+        assert old._closed and view.renderer is not old and not view._failed
+        assert replaced == [replacement] and view._hwnd == replacement
+        assert rebuilt == [old, view.renderer] and view.native_window_generation == 1
+        assert (view.camera.yaw_deg, view.camera.distance) == (41.0, 777.0)
+        assert hotswap_spike.wait_for(lambda: bool(presented), 3000)
+        assert failures == [] and not view._failed
+    finally:
+        view.cleanup()
+        view.close()
+        view.deleteLater()
+        app.processEvents()
+
+
+def test_forced_hwnd_replacement_recreates_and_presents(app):
+    from PySide6.QtWidgets import QMainWindow
+    from tededit.tools import hotswap_spike
+    from tededit.ui.d3d_view import D3DView
+    window = QMainWindow()
+    window.resize(800, 600)
+    view = D3DView()
+    window.setCentralWidget(view)
+    window.show()
+    try:
+        assert hotswap_spike.wait_for(lambda: view.renderer is not None)
+        view.camera.yaw_deg = 41.0
+        replaced, presented, failures = [], [], []
+        view.native_window_replaced.connect(replaced.append)
+        view.first_presented.connect(presented.append)
+        view.failed.connect(failures.append)
+        before = int(view.winId())
+        method = hotswap_spike.force_new_native_window(view)
+        assert method is not None, "no way to force a new HWND on this Qt build (see the spike record)"
+        view.expect_first_present()
+        assert hotswap_spike.wait_for(lambda: presented, 3000)
+        assert failures == []
+        assert int(view.winId()) != before and replaced and replaced[-1] == int(view.winId())
+        assert view.native_window_generation >= 1 and view.camera.yaw_deg == 41.0
+    finally:
+        view.cleanup()
+        window.close()
+        window.deleteLater()
+        app.processEvents()

@@ -18,7 +18,7 @@
 
 namespace {
 constexpr int ERROR_NATIVE = -1, UNKNOWN_KEY = -2, INVALID_ARGUMENT = -3;
-constexpr int NOT_READY = -4, FRAME_SKIPPED = 1;
+constexpr int NOT_READY = -4, WINDOW_LOST = -5, FRAME_SKIPPED = 1;
 char last_error[4096] = {};
 // Set when the process is terminating: other DLLs (d3d9, d3dx9) may already be
 // gone, so global COM pointers must be abandoned rather than released.
@@ -404,6 +404,7 @@ HRESULT replay_value(ID3DXEffect* e, const BlockValue& value) {
     return E_FAIL;
 }
 int reset_device() {
+    if (!IsWindow(window)) return fail("Renderer window was destroyed", WINDOW_LOST);
     if (recording_effect >= 0) return fail("End parameter recording before reset", INVALID_ARGUMENT);
     reset_pending = true;
     // Repeat this cleanup on retries too: a failed reconstruction may have
@@ -551,6 +552,8 @@ TR_API tr_back_buffer_alpha() try {
 
 TR_API tr_resize(int w, int h) try {
     if (!device.p) return fail("No renderer", NOT_READY);
+    // Qt can replace a native child window (reparenting); ResetEx would use the dead HWND.
+    if (!IsWindow(window)) return fail("Renderer window was destroyed", WINDOW_LOST);
     if (w < 1 || h < 1) return FRAME_SKIPPED;
     width = w; height = h;
     return reset_device();
@@ -1550,6 +1553,8 @@ struct CaptureState {
 
 TR_API tr_render(float r, float g, float b, const Draw* draws, int draw_count) try {
     if (!device.p) return fail("No renderer", NOT_READY);
+    // Qt can replace a native child window (reparenting); ResetEx would use the dead HWND.
+    if (!IsWindow(window)) return fail("Renderer window was destroyed", WINDOW_LOST);
     int status = validate_draws(draws, draw_count);
     if (status) return status;
     if (reset_pending) { status = reset_device(); if (status) return status; }

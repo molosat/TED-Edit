@@ -9,6 +9,8 @@ import numpy as np
 
 DLL_PATH = Path(__file__).resolve().parents[1] / "native" / "tedrender.dll"
 UNKNOWN_KEY = -2
+NOT_READY = -4
+WINDOW_LOST = -5
 FRAME_SKIPPED = 1
 _INT_MAX = 2**31 - 1
 _FLOAT = ct.POINTER(ct.c_float)
@@ -93,6 +95,11 @@ class RendererError(RuntimeError):
     def __init__(self, message, status=-1):
         super().__init__(message)
         self.status = status
+
+
+class WindowLostError(RendererError):
+    """The HWND the device presents to was destroyed (Qt replaced the native window).
+    The view recreates the renderer on its new window; this is not a renderer failure."""
 
 
 class UnknownParameterError(RendererError, KeyError):
@@ -244,7 +251,7 @@ class Renderer:
 
     def _check(self, status, message=None):
         if status < 0:
-            error = UnknownParameterError if status == UNKNOWN_KEY else RendererError
+            error = {UNKNOWN_KEY: UnknownParameterError, WINDOW_LOST: WindowLostError}.get(status, RendererError)
             raise error(message or self.last_error() or f"Native renderer status {status}", status)
         return status
 

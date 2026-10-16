@@ -7,7 +7,7 @@ mark it dirty, allowing callers to set a model before Qt creates the context.
 import ctypes
 import math
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, perf_counter
 
 import numpy as np
 import shiboken6
@@ -15,6 +15,7 @@ from OpenGL import GL
 from PySide6.QtCore import QEvent, QTimer, Qt, Signal
 from PySide6.QtGui import QOffscreenSurface, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtWidgets import QWidget
 
 from ..model import MapModel
 from ..feature_preview import track_mesh, _texture
@@ -276,6 +277,9 @@ class Terrain3DView(QOpenGLWidget):
     """Orbit: left drag; pan: middle/shift-left; zoom: wheel; reset: R."""
 
     failed = Signal(str)
+    first_presented = Signal(float)
+    native_window_replaced = Signal(int)  # Never emitted: no device is bound to an HWND here.
+    native_window_generation = 0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -327,9 +331,12 @@ class Terrain3DView(QOpenGLWidget):
         self._track_timer = QTimer(self)
         self._track_timer.setInterval(33)
         self._track_timer.timeout.connect(self._animate_tracks)
+        self._suspended = False
+        self._awaiting_present = False
+        self.frameSwapped.connect(self._frame_swapped)
 
     def _sync_track_timer(self):
-        running = (self._failure is None and track_animation_needed(
+        running = (self._failure is None and not self._suspended and track_animation_needed(
             (item.track for item in self._tracks), self.isVisible(),
             self._tracks_visible, self._tracks_opacity))
         if running:
@@ -350,6 +357,35 @@ class Terrain3DView(QOpenGLWidget):
     def hideEvent(self, event):
         self._track_timer.stop()
         super().hideEvent(event)
+
+    def _frame_swapped(self):
+        if self._awaiting_present and self._failure is None:
+            self._awaiting_present = False
+            self.first_presented.emit(perf_counter())
+
+    def expect_first_present(self):
+        self._awaiting_present = True
+        self.update()
+
+    @property
+    def rendering_suspended(self):
+        return self._suspended
+
+    def suspend_rendering(self):
+        self._suspended = True
+        self._track_timer.stop()
+        self.setUpdatesEnabled(False)
+
+    def resume_rendering(self):
+        self._suspended = False
+        self.setUpdatesEnabled(True)
+        self._sync_track_timer()
+        self.update()
+
+    def cancel_gestures(self):
+        self._last_mouse = None
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
 
     def set_tracks(self, tracks, textures, visible=True, opacity=1.):
         if not math.isfinite(opacity) or not 0 <= opacity <= 1:
