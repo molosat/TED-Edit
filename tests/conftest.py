@@ -1,4 +1,6 @@
 import dataclasses
+import os
+import sys
 
 import pytest
 
@@ -33,3 +35,27 @@ def isolated_session_state(monkeypatch, tmp_path_factory):
     path = str(root / "tededit.ini")
     monkeypatch.setattr(main_window, "QSettings",
                         lambda *args: QSettings(path, QSettings.Format.IniFormat))
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "native_windows: needs Qt's windows platform with real D3D9/OpenGL presentation; "
+        "run without QT_QPA_PLATFORM and collect only the native test files")
+
+
+def _offscreen_platform():
+    platform = os.environ.get("QT_QPA_PLATFORM", "").lower().split(":", 1)[0]
+    return platform in ("offscreen", "minimal")
+
+
+def pytest_collection_modifyitems(config, items):
+    # Checked after collection: importing any tests/test_ui_*.py module sets
+    # QT_QPA_PLATFORM=offscreen, so a mixed collection always skips these.
+    if sys.platform == "win32" and not _offscreen_platform():
+        return
+    skip = pytest.mark.skip(reason="native Windows test: run on Windows without QT_QPA_PLATFORM, "
+                                   "collecting only tests/test_native_*.py")
+    for item in items:
+        if "native_windows" in item.keywords:
+            item.add_marker(skip)
