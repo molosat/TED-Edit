@@ -3,7 +3,8 @@ HWND replacement, with a fake renderer (no GPU, offscreen)."""
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtWidgets import QWidget
 
 from tededit.d3d import renderer as renderer_module
 from tededit.d3d.renderer import RendererError, WindowLostError
@@ -68,6 +69,62 @@ def view(app, fake):
     widget.close()
     widget.deleteLater()
     app.processEvents()
+
+
+@pytest.mark.parametrize("view_type", [D3DView, D3DTerrainView])
+@pytest.mark.parametrize("parent_shown", [False, True])
+def test_parented_view_initializes_before_native_window_events(app, fake, monkeypatch,
+                                                              view_type, parent_shown):
+    set_attribute = D3DView.setAttribute
+
+    def native_attribute(view, attribute, *args):
+        set_attribute(view, attribute, *args)
+        if attribute == Qt.WidgetAttribute.WA_NativeWindow:
+            # Offscreen Qt need not emit the Windows plugin's synchronous event.
+            app.sendEvent(view, QEvent(QEvent.Type.WinIdChange))
+
+    monkeypatch.setattr(D3DView, "setAttribute", native_attribute)
+    parent = QWidget()
+    parent.resize(240, 180)
+    widget = None
+    try:
+        if parent_shown:
+            parent.show()
+            app.processEvents()
+        # WA_NativeWindow can synchronously send WinIdChange in __init__.
+        widget = view_type(parent)
+        assert widget.renderer is None and widget._hwnd is None
+        assert widget.native_window_generation == 0 and not widget._failed
+        assert not widget.rendering_suspended and not widget._awaiting_present
+        failures, presented, replaced = [], [], []
+        widget.failed.connect(failures.append)
+        widget.first_presented.connect(presented.append)
+        widget.native_window_replaced.connect(replaced.append)
+        parent.show()
+        widget.show()
+        app.processEvents()
+        assert isinstance(widget.renderer, fake), failures
+        assert widget._hwnd == int(widget.winId()) == widget.renderer.hwnd
+        widget.expect_first_present()
+        widget.render()
+        assert len(presented) == 1 and failures == []
+
+        # WinIdChange must still schedule device recreation after construction.
+        old = widget.renderer
+        widget.winId = lambda: old.hwnd + 31
+        app.sendEvent(widget, QEvent(QEvent.Type.WinIdChange))
+        app.processEvents()
+        assert old.closed and widget.renderer is not old
+        assert widget._hwnd == old.hwnd + 31 == widget.renderer.hwnd
+        assert replaced == [old.hwnd + 31] and widget.native_window_generation == 1
+        assert failures == [] and not widget._failed
+    finally:
+        if widget is not None:
+            widget.close()
+            assert widget.renderer is None and not widget._timer.isActive()
+        parent.close()
+        parent.deleteLater()
+        app.processEvents()
 
 
 def test_first_present_is_emitted_once_per_request(view):

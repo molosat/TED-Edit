@@ -283,12 +283,6 @@ class Terrain3DView(QOpenGLWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        fmt = QSurfaceFormat()
-        fmt.setVersion(3, 3)
-        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
-        fmt.setDepthBufferSize(24)
-        self.setFormat(fmt)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._model = None
         self._mesh = None
         self._markers = np.empty((0, 6), dtype=np.float32)
@@ -333,6 +327,13 @@ class Terrain3DView(QOpenGLWidget):
         self._track_timer.timeout.connect(self._animate_tracks)
         self._suspended = False
         self._awaiting_present = False
+        # Configure Qt only once lifecycle callbacks can use all view state.
+        fmt = QSurfaceFormat()
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+        fmt.setDepthBufferSize(24)
+        self.setFormat(fmt)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.frameSwapped.connect(self._frame_swapped)
 
     def _sync_track_timer(self):
@@ -665,7 +666,8 @@ class Terrain3DView(QOpenGLWidget):
         self._cleanup_context(self._gl_context, self._cleanup_surface)
 
     def event(self, event) -> bool:
-        if event.type() == QEvent.Type.DeferredDelete:
+        if (event.type() == QEvent.Type.DeferredDelete
+                and getattr(self, "_track_timer", None) is not None):
             self.cleanup()
             self._disconnect_context_cleanup()
         return super().event(event)

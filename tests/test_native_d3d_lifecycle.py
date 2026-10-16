@@ -11,11 +11,60 @@ if sys.platform != "win32":
     pytest.skip("Windows only", allow_module_level=True)
 
 
+from test_document_save import make_map  # noqa: F401  (synthetic land map fixture)
+
+
 @pytest.fixture(scope="module")
 def app():
     from tededit.tools import hotswap_spike
     hotswap_spike.keep_display_awake()
     return hotswap_spike.application()
+
+
+def test_main_window_opens_land_map_and_presents_d3d_terrain(app, monkeypatch, tmp_path, make_map):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QMessageBox
+    from tededit.tools import hotswap_spike
+    from tededit.ui import main_window
+    from tededit.ui.d3d_view import D3DTerrainView
+
+    settings = QSettings(str(tmp_path / "native-ui.ini"), QSettings.Format.IniFormat)
+    settings.setValue("terrainRenderer", "Direct3D9")
+    monkeypatch.setattr(main_window, "QSettings", lambda *args: settings)
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    monkeypatch.setenv("TEDEDIT_AUTOSAVE_DIR", str(tmp_path / "autosave"))
+    monkeypatch.setattr(QMessageBox, "critical",
+                        lambda *args: pytest.fail(f"Unexpected dialog: {args[2]}"))
+    document, _ = make_map(14, 14, lighting=True)
+    window = main_window.MainWindow()
+    view = None
+    try:
+        window.show()
+        app.processEvents()
+        assert window.open_map(document.path)
+        window.tabs.setCurrentIndex(1)
+        view = window.terrain_view
+        assert isinstance(view, D3DTerrainView), window.statusBar().currentMessage()
+        assert window.tabs.currentWidget() is view
+        assert window.document is not None and window.model.heights is not None
+        assert view._model is window.model
+        failures, presented = [], []
+        view.failed.connect(failures.append)
+        view.first_presented.connect(presented.append)
+        view.expect_first_present()
+        assert hotswap_spike.wait_for(lambda: bool(presented) or bool(failures), 3000), \
+            window.statusBar().currentMessage()
+        assert failures == [] and presented, window.statusBar().currentMessage()
+        assert window.terrain_view is view and window.tabs.currentWidget() is view
+        assert view.renderer is not None and not view._failed
+        assert view._hwnd == int(view.winId()) and hotswap_spike.native_window_alive(view._hwnd)
+    finally:
+        if view is not None:
+            view.cleanup()
+        window._detach_document()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
 
 
 def test_destroyed_window_returns_window_lost(app):

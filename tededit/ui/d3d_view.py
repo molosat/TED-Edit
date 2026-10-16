@@ -60,14 +60,6 @@ class D3DView(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        for attribute in (Qt.WidgetAttribute.WA_NativeWindow,
-                          Qt.WidgetAttribute.WA_PaintOnScreen,
-                          Qt.WidgetAttribute.WA_NoSystemBackground,
-                          Qt.WidgetAttribute.WA_OpaquePaintEvent):
-            self.setAttribute(attribute)
-        self.setMinimumSize(160, 120)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMouseTracking(True)
         self.renderer = None
         self.draw_list = []
         self.initialize_renderer = None
@@ -92,6 +84,16 @@ class D3DView(QWidget):
         self._awaiting_present = False
         self._surface_watch = _SurfaceWatch(self)
         self._watched_handle = None
+        # A parented widget can receive WinIdChange synchronously here. Every
+        # field used by the event handlers and cleanup must already exist.
+        for attribute in (Qt.WidgetAttribute.WA_NativeWindow,
+                          Qt.WidgetAttribute.WA_PaintOnScreen,
+                          Qt.WidgetAttribute.WA_NoSystemBackground,
+                          Qt.WidgetAttribute.WA_OpaquePaintEvent):
+            self.setAttribute(attribute)
+        self.setMinimumSize(160, 120)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
         # The top-level close can destroy the child without sending it closeEvent.
         QApplication.instance().aboutToQuit.connect(self.cleanup)
 
@@ -277,9 +279,9 @@ class D3DView(QWidget):
 
     def event(self, event):
         kind = event.type()
-        if kind == QEvent.Type.DeferredDelete:
+        if kind == QEvent.Type.DeferredDelete and getattr(self, "_timer", None) is not None:
             self.cleanup()
-        elif kind == QEvent.Type.WinIdChange and self._hwnd is not None:
+        elif kind == QEvent.Type.WinIdChange and getattr(self, "_hwnd", None) is not None:
             # Let Qt finish creating the new window before the device is rebuilt.
             QTimer.singleShot(0, self._check_native_window)
         return super().event(event)
@@ -374,7 +376,7 @@ class D3DTerrainView(D3DView):
         return object_request(model, document)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        # The base constructor can dispatch to this class's overrides.
         self._model = self._document = self._map_camera = None
         self._effects = self._scene = self._prims = self._water = self._sky = self._objects = None
         self._shadows = self._post = self._overlays = None
@@ -407,6 +409,7 @@ class D3DTerrainView(D3DView):
         self._raw_textures = {}
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
         self._clock = monotonic()
+        super().__init__(parent)
         self.initialize_renderer = self._initialize_scene
         self.before_render = self._sync_frame
 
