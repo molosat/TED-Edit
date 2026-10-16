@@ -1,15 +1,16 @@
 """Cinematic Events page for standalone Game Recordings."""
 
-from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget,
-    QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
+    QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget)
 
-from ..replay import EVENT_TYPES, OpaqueEntry, ReplayDocument, hard_point_crc
-from ..session import Session
+from ..replay import EVENT_TYPES, OpaqueEntry
+from ..controllers import Controllers
+from .bindings import Links, dock_context
+from .prompts import QtPrompts
 
 
 class UIntSpinBox(QDoubleSpinBox):
@@ -29,25 +30,31 @@ class EventsDock(QDockWidget):
     changed = Signal()
     frame_changed = Signal(int)
 
-    def __init__(self, parent=None, settings=None, session=None):
+    def __init__(self, parent=None, settings=None, session=None, controllers=None, binder=None):
         super().__init__("Events", parent)
         self.setObjectName("eventsDock")
-        self.settings = settings
-        self.session = session if session is not None else Session(self)
-        self.map_document = None
+        if controllers is None and session is not None and getattr(parent, "controllers", None) is None:
+            controllers = Controllers(session, prompts=QtPrompts(parent))
+        self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder = self.binder.scope(self)
+        self.controller = self.controllers.events
+        if settings is not None:
+            self.controller.store = settings
+        self.settings = self.controller.store
+        self.session = self.controllers.session
+        self._links = Links()
         self._attached = None
         self._syncing_playback = False
         self._frame_display_text = None
         self._frame_user_changed = False
-        self._folder = None
         self._refreshing = False
         body = QWidget()
         layout = QVBoxLayout(body)
         file_row = QHBoxLayout()
-        for label, method in (("New", self.new_replay), ("Open", self.choose_open),
-                              ("Save", self.save), ("Save As", self.save_as)):
+        for label, command_id in (("New", "replay.new"), ("Open", "replay.open"),
+                                   ("Save", "replay.save"), ("Save As", "replay.save_as")):
             button = QPushButton(label)
-            button.clicked.connect(method)
+            self.binder.bind_command(button, command_id)
             file_row.addWidget(button)
             if label == "Save":
                 self.save_button = button
@@ -64,7 +71,7 @@ class EventsDock(QDockWidget):
         self.total_frames = QSpinBox()
         self.total_frames.setRange(100, 3600)
         self.total_frames.setKeyboardTracking(False)
-        self.total_frames.valueChanged.connect(self._total_frames_changed)
+        self.binder.bind(self.total_frames, "events.total_frames")
         header.addWidget(self.total_frames)
         layout.addLayout(header)
         self.table = QTableWidget(0, 9)
@@ -111,21 +118,23 @@ class EventsDock(QDockWidget):
         self.hard_point.editingFinished.connect(lambda: self._edit_selected("hard_point", self.hard_point.value()))
         self.hard_point_name.returnPressed.connect(self._name_crc)
         action_row = QHBoxLayout()
-        for attr, label, method in (("add_button", "Add Event", self.add_event),
-                ("delete_button", "Delete Event", self.delete_event),
-                ("undo_button", "Undo", self.undo), ("redo_button", "Redo", self.redo)):
+        for attr, label, command_id in (("add_button", "Add Event", "replay.add_event"),
+                ("delete_button", "Delete Event", "replay.delete_event"),
+                ("undo_button", "Undo", "replay.undo"), ("redo_button", "Redo", "replay.redo")):
             button = QPushButton(label)
             setattr(self, attr, button)
-            button.clicked.connect(method)
+            self.binder.bind_command(button, command_id, run=attr != "add_button")
+            if attr == "add_button":
+                button.clicked.connect(self.add_event)
             action_row.addWidget(button)
         layout.addLayout(action_row)
         selection_row = QHBoxLayout()
-        for attr, label, method in (("objects_button", "Objects From Selection", self.objects_from_selection),
-                ("target_button", "Target From Selection", self.target_from_selection),
-                ("position_button", "Position From Selection", self.position_from_selection)):
+        for attr, label, command_id in (("objects_button", "Objects From Selection", "replay.objects_from_selection"),
+                ("target_button", "Target From Selection", "replay.target_from_selection"),
+                ("position_button", "Position From Selection", "replay.position_from_selection")):
             button = QPushButton(label)
             setattr(self, attr, button)
-            button.clicked.connect(method)
+            self.binder.bind_command(button, command_id)
             selection_row.addWidget(button)
         layout.addLayout(selection_row)
         self.compatibility_note = QLabel()
@@ -134,6 +143,10 @@ class EventsDock(QDockWidget):
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
         self.setWidget(body)
+        self.binder.register_editor("events.frame", self.current_frame)  # verification criteria adds prepare=self.prepare_frame_pending
+        self.binder.register_editor("events.entries", self.table)
+        self._links.connect(self.controller.status, self._status)
+        self._links.connect(self.session.record_changed, self._record_changed)
         self.session.document_replaced.connect(self._on_replaced)
         self.session.playback_changed.connect(self._playback_changed)
         self._attach(self.session.replay_document, keep_position=True)
@@ -142,41 +155,11 @@ class EventsDock(QDockWidget):
     def frame(self):
         return self.session.playback["replay"]
 
-    def selected_entry(self):
-        if self.document is not None:
-            try:
-                return self.document.entry(self.table.currentRow())
-            except (ValueError, IndexError):
-                pass
-        return None
 
-    def selected_ids(self):
-        return sorted(getattr(self.map_document, "selection", ()))
 
-    def set_map_document(self, document):
-        self.map_document = document
-        if self.document:
-            self.document.set_is_space(document is not None and document.kind == "space")
-        self.update_buttons()
 
-    def folder(self):
-        if self.settings is not None and (last := self.settings.value("replayFolder")):
-            return str(last)
-        if self._folder:
-            return str(self._folder)
-        return str(self.map_document.path.parent) if self.map_document else ""
 
-    def _remember(self, path):
-        self._folder = Path(path).parent
-        if self.settings is not None:
-            self.settings.setValue("replayFolder", str(self._folder))
 
-    def confirm_unsaved(self):
-        if self.document is None or not self.document.dirty:
-            return True
-        answer = QMessageBox.question(self, "Unsaved replay", "Save replay changes?",
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
-        return self.save() if answer == QMessageBox.StandardButton.Save else answer == QMessageBox.StandardButton.Discard
 
     @property
     def document(self):
@@ -230,6 +213,8 @@ class EventsDock(QDockWidget):
         if self._attached is not None and self._document_changed in self._attached.callbacks:
             self._attached.callbacks.remove(self._document_changed)
         self._attached = None
+        self._links.release()
+        self.binder.release()
 
     def set_document(self, document):
         self.session.set_document("replay", document)
@@ -244,8 +229,6 @@ class EventsDock(QDockWidget):
         self._attached = document
         if document is not None:
             document.callbacks.append(self._document_changed)
-            if self.map_document is not None:
-                document.set_is_space(self.map_document.kind == "space")
         if not keep_position:
             self.session.set_record("replay.row", -1)
             self.session.set_playback("replay", 0)
@@ -254,71 +237,18 @@ class EventsDock(QDockWidget):
         self.notice.clear()
         self._document_changed(restore=keep_position)
 
-    def new_replay(self, *_):
-        if self.confirm_unsaved():
-            path = str(self.map_document.path.resolve()) if self.map_document else ""
-            self._operate(lambda: self.set_document(ReplayDocument.new(path,
-                is_space=self.map_document is not None and self.map_document.kind == "space")))
 
-    def open_replay(self, path):
-        if not self.confirm_unsaved():
-            return False
-        try:
-            document = ReplayDocument.open(path)
-        except Exception as exc:
-            self.notice.setText(str(exc))
-            return False
-        self._remember(path)
-        self.set_document(document)
-        return True
 
-    def choose_open(self, *_):
-        path, _ = QFileDialog.getOpenFileName(self, "Open replay", self.folder(), "Game Recordings (*.rec)")
-        if path:
-            self.open_replay(path)
 
-    def save(self, *_):
-        if self.document is None:
-            return False
-        return self.save_as() if self.document.path is None else self.save_path(self.document.path)
 
-    def save_path(self, path):
-        try:
-            if self.map_document is not None:
-                self.document.set_map_path(self.map_document.path.resolve())
-            self.document.save(path)
-            self._remember(path)
-            self.notice.clear()
-            return True
-        except Exception as exc:
-            self.notice.setText(str(exc))
-            return False
 
-    def save_as(self, *_):
-        if self.document is None:
-            return False
-        path, _ = QFileDialog.getSaveFileName(self, "Save replay", self.folder(), "Game Recordings (*.rec)")
-        if not path:
-            return False
-        if not Path(path).suffix:
-            path += ".rec"
-        return self.save_path(path)
 
     def _document_changed(self, *_, restore=False):
         self.refresh(restore=restore)
         self.changed.emit()
 
-    def _operate(self, operation):
-        try:
-            result = operation()
-            self.notice.clear()
-            return result
-        except Exception as exc:
-            self.refresh()
-            self.notice.setText(str(exc))
-            return None
 
-    def refresh(self, *_, restore=False):
+    def refresh(self, *_, restore=True):
         if self._refreshing:
             return
         self._refreshing = True
@@ -329,7 +259,6 @@ class EventsDock(QDockWidget):
             self.filename.setText((doc.path.name if doc.path else "Untitled.rec") + (" *" if doc.dirty else "")
                                   if doc else "No replay open")
             self.map_path.setText(f"Map: {doc.map_path or ''}" if doc else "Map:")
-            self.total_frames.setValue(doc.frame_count if doc and doc.frame_count is not None else 600)
             entries = doc.entries if doc else []
             self.table.setRowCount(len(entries))
             for row, entry in enumerate(entries):
@@ -387,13 +316,6 @@ class EventsDock(QDockWidget):
         doc = self.document
         entry = self.selected_entry()
         ids = self.selected_ids()
-        self.add_button.setEnabled(doc is not None)
-        self.delete_button.setEnabled(entry is not None)
-        self.undo_button.setEnabled(doc is not None and doc.can_undo)
-        self.redo_button.setEnabled(doc is not None and doc.can_redo)
-        self.save_button.setEnabled(doc is not None)
-        self.save_as_button.setEnabled(doc is not None)
-        self.total_frames.setEnabled(doc is not None)
         opaque = doc is not None and 0 <= self.table.currentRow() < len(doc.entries) and entry is None
         for widget in (self.current_frame, self.player, self.type_combo):
             widget.setEnabled(doc is not None and not opaque)
@@ -402,27 +324,12 @@ class EventsDock(QDockWidget):
             widget.setEnabled(move)
         for widget in (self.target, self.hard_point, self.hard_point_name):
             widget.setEnabled(attack)
-        self.objects_button.setEnabled(entry is not None and bool(ids))
-        self.target_button.setEnabled(attack and len(ids) == 1)
-        self.position_button.setEnabled(move and len(ids) == 1)
-
-
-
-    def _total_frames_changed(self, value):
-        if not self._refreshing and self.document:
-            self._operate(lambda: self.document.set_frame_count(value))
+        self.controller.refresh()
 
     def _edit_selected(self, field, value):
         if not self._refreshing and self.selected_entry() is not None:
             self.edit_field(self.table.currentRow(), field, value)
 
-    def edit_field(self, row, field, value):
-        if self._refreshing:
-            return
-        index = self._operate(lambda: self.document.set_entry_field(row, field, value))
-        if index is not None:
-            self.table.selectRow(index)
-            self._selection_changed()
 
     def _table_edited(self, item):
         if self._refreshing:
@@ -439,8 +346,7 @@ class EventsDock(QDockWidget):
             else:
                 value = text if field == "type" else int(text, 0)
             index = self.document.set_entry_field(row, field, value)
-            self.table.selectRow(index)
-            self._selection_changed()
+            self.controller._select_row(index)
         self._operate(operation)
 
     def _position_edited(self, axis):
@@ -450,42 +356,94 @@ class EventsDock(QDockWidget):
             position[axis] = self.position_spins[axis].value()
             self._edit_selected("position", position)
 
-    def _name_crc(self):
-        if self.hard_point_name.isEnabled():
-            self._operate(lambda: self.document.set_entry_field(self.table.currentRow(),
-                "hard_point", hard_point_crc(self.hard_point_name.text())))
+    @property
+    def map_document(self):
+        return self.controller.sidecar
+
+    def selected_entry(self):
+        return self.controller.selected_entry()
+
+    def selected_ids(self):
+        return self.controller.selected_ids()
+
+    def set_map_document(self, document):
+        self.controller.set_sidecar(document)
+
+    def folder(self):
+        return self.controller.folder()
+
+    def confirm_unsaved(self):
+        return self.controller.confirm_unsaved()
+
+    def new_replay(self, *_):
+        self.controller.new()
+
+    def open_replay(self, path):
+        return self.controller.open(path)
+
+    def choose_open(self, *_):
+        return self.controller.open()
+
+    def save(self, *_):
+        return self.controller.save()
+
+    def save_path(self, path):
+        return self.controller.save_path(path)
+
+    def save_as(self, *_):
+        return self.controller.save_as()
+
+    def _operate(self, operation):
+        return self.controller._operate(operation)
+
+    def _run(self, command_id):
+        if self.controllers.registry.state(command_id).enabled:
+            return self.controllers.registry.run(command_id)
+        return None
+
+    def edit_field(self, row, field, value):
+        if not self._refreshing:
+            self.controller.edit_field(row, field, value)
 
     def add_event(self, *_):
-        if self.document is None:
-            return
-        # Default Move at the origin; selected IDs and current player/frame are retained.
-        index = self._operate(lambda: self.document.add_entry("Move", self.frame,
-            max(0, self.player.currentIndex()), self.selected_ids()))
-        if index is not None:
-            self.table.selectRow(index)
-            self._selection_changed()
+        if self.document is not None:
+            self.controller.add_event(self.player.currentIndex())
 
     def delete_event(self, *_):
-        if self.delete_button.isEnabled():
-            self._operate(lambda: self.document.delete_entry(self.table.currentRow()))
+        return self._run("replay.delete_event")
 
     def undo(self, *_):
-        if self.document:
-            self.document.undo()
+        self.controller.undo()
 
     def redo(self, *_):
-        if self.document:
-            self.document.redo()
+        self.controller.redo()
 
     def objects_from_selection(self, *_):
-        if self.objects_button.isEnabled():
-            self._edit_selected("object_ids", self.selected_ids())
+        return self._run("replay.objects_from_selection")
 
     def target_from_selection(self, *_):
-        if self.target_button.isEnabled():
-            self._edit_selected("target", self.selected_ids()[0])
+        return self._run("replay.target_from_selection")
 
     def position_from_selection(self, *_):
-        if self.position_button.isEnabled():
-            self._operate(lambda: self.document.set_entry_field(self.table.currentRow(),
-                "position", self.map_document.object(self.selected_ids()[0]).position))
+        return self._run("replay.position_from_selection")
+
+    def _name_crc(self):
+        if self.hard_point_name.isEnabled():
+            self.controller.set_hard_point_name(self.table.currentRow(), self.hard_point_name.text())
+
+    def _status(self, level, text):
+        if level == "notice":
+            self.refresh()
+            self.notice.setText(text)
+        elif level == "ok":
+            self.notice.clear()
+
+    def _record_changed(self, key, value):
+        if key == "replay.row" and value is not None and value >= 0 and value != self.table.currentRow() \
+                and value < self.table.rowCount():
+            blocked = self.table.blockSignals(True)
+            try:
+                self.table.selectRow(value)
+            finally:
+                self.table.blockSignals(blocked)
+            self._selection_changed(restore=True)  # controller record restoration must not seek

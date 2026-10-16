@@ -18,6 +18,7 @@ class Controllers:
         self.host = host
         self.prompts = prompts if prompts is not None else Prompts()
         self.pending_window = None
+        self.strokes = StrokeEngine(self)
         self.registry = Registry()
         self._items = []
         for cls in CONTROLLER_CLASSES:
@@ -34,10 +35,6 @@ class Controllers:
     def by_id(self, controller_id):
         return self.registry.controller(controller_id)
 
-    def tool(self):
-        """The active tool name. verification criteria moves this into the session controller."""
-        dock = getattr(self.host, "tools_dock", None)
-        return dock.tool if dock is not None else "Select"
 
     def for_tool(self, tool):
         return next((c for c in self._items if tool in c.legacy_tools), None)
@@ -55,11 +52,6 @@ class Controllers:
         else:
             self.close_strokes()
 
-    def close_strokes(self):
-        document = self.session.map_document
-        if document is not None and getattr(document, "history", None) is not None \
-                and document.history.stroke is not None:
-            document.end_stroke()
 
     def close_transients(self):
         self.close_strokes()
@@ -70,6 +62,24 @@ class Controllers:
         for controller in self._items:
             controller.refresh()
 
+    def close_strokes(self):
+        self.strokes.end()
+        document = self.session.map_document
+        if document is not None and getattr(document, "history", None) is not None \
+                and document.history.stroke is not None:
+            document.end_stroke()
+
+    def configure_tools(self, document, codes):
+        """What ToolsDock.configure(document, codes) configured before controllers."""
+        self.passability.set_codes(codes)
+        for controller in (self.height, self.texture, self.passability, self.water, self.session_controller):
+            controller.configure(document)
+
+    def tool(self):
+        """The active tool name (the session controller's tool setting)."""
+        return self.session_controller.get("tool")
+
+
 from .session_controller import SessionController  # noqa: E402
 from .view import ViewController  # noqa: E402
 
@@ -78,3 +88,20 @@ CONTROLLER_CLASSES.extend([SessionController, ViewController])
 from .objects import ObjectsController  # noqa: E402
 
 CONTROLLER_CLASSES.append(ObjectsController)
+
+from .terrain import (HeightController, PassabilityController, StrokeEngine,  # noqa: E402
+                      TextureController, WaterController)
+
+CONTROLLER_CLASSES.extend([HeightController, TextureController, PassabilityController, WaterController])
+
+from .features import DecalsController, TracksController, ZonesController  # noqa: E402
+
+CONTROLLER_CLASSES.extend([DecalsController, TracksController, ZonesController])
+
+from .environment import EnvironmentController  # noqa: E402
+
+CONTROLLER_CLASSES.append(EnvironmentController)
+
+from .sequences import CinematicsController, EventsController  # noqa: E402
+
+CONTROLLER_CLASSES.extend([CinematicsController, EventsController])

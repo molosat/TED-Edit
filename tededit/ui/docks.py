@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 
 from ..model import MapModel
 from ..kernel import layer_index_max
-from ..brushes import Brush
+from ..controllers.terrain import BRUSH_SETTINGS, TOOL_NAMES
 from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slot_palette
 from .height_map import HeightMapPanel
 
@@ -25,6 +25,7 @@ class LayersDock(QDockWidget):
         super().__init__("Layers", parent)
         self.setObjectName("layersDock")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder = self.binder.scope(self)
         self.controller = self.controllers.view
         self._links = Links()
         body = QWidget()
@@ -64,6 +65,7 @@ class LayersDock(QDockWidget):
 
     def release(self):
         self._links.release()
+        self.binder.release()
 
     def configure(self, model: MapModel) -> None:
         self.controller.configure_model(model)
@@ -176,12 +178,15 @@ class ObjectsDock(QDockWidget):
 
 class ToolsDock(QDockWidget):
     changed = Signal()
-    TOOLS = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise",
-             "Paint texture", "Paint passability", "Decals", "Tracks", "AI Zones")
+    TOOLS = TOOL_NAMES
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, controllers=None, binder=None):
         super().__init__("Tools", parent)
         self.setObjectName("toolsDock")
+        self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder = self.binder.scope(self)
+        self.controller = self.controllers.session_controller
+        self._links = Links()
         body = QWidget()
         layout = QVBoxLayout(body)
         self.group = QButtonGroup(self)
@@ -193,114 +198,80 @@ class ToolsDock(QDockWidget):
             self.group.addButton(button)
             self.buttons[tool] = button
             layout.addWidget(button)
-        self.buttons["Select"].setChecked(True)
-        self.group.buttonClicked.connect(self._changed)
+        self.binder.register_editor("session.tool", self)
+        self.group.buttonClicked.connect(lambda button: self.controller.set("tool", button.text(), force=True))
         form = QFormLayout()
-        self.shape = QComboBox()
-        self.shape.addItems(["circle", "square"])
-        self.radius = QDoubleSpinBox()
-        self.radius.setRange(1, 100000)
-        self.radius.setValue(100)
+        self.shape, self.falloff = QComboBox(), QComboBox()
+        self.radius, self.strength, self.target = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
         self.radius.setSuffix(" world units")
-        self.strength = QDoubleSpinBox()
-        self.strength.setRange(0, 1000000)
         self.strength.setDecimals(3)
-        self.strength.setValue(1)
-        self.falloff = QComboBox()
-        self.falloff.addItems(["smooth", "linear", "constant", "spherical"])
-        self.target = QDoubleSpinBox()
-        self.target.setRange(-100000, 100000)
         self.target.setDecimals(3)
         self.seed = QSpinBox()
-        self.seed.setRange(-2147483647, 2147483647)
-        self.texture = QComboBox()
-        self.passability = QComboBox()
-        for label, control in (("Shape", self.shape), ("Radius", self.radius),
-                               ("Strength", self.strength), ("Falloff", self.falloff),
-                               ("Target height", self.target), ("Noise seed", self.seed),
-                               ("Texture slot", self.texture), ("Passability code", self.passability)):
+        self.texture, self.passability = QComboBox(), QComboBox()
+        for label, control, key in (("Shape", self.shape, "height.shape"), ("Radius", self.radius, "height.radius"),
+                                    ("Strength", self.strength, "height.strength"),
+                                    ("Falloff", self.falloff, "height.falloff"),
+                                    ("Target height", self.target, "height.target"),
+                                    ("Noise seed", self.seed, "height.seed"),
+                                    ("Texture slot", self.texture, "texture.slot"),
+                                    ("Passability code", self.passability, "passability.code")):
             form.addRow(label, control)
-            if isinstance(control, QComboBox):
-                control.currentIndexChanged.connect(self._changed)
-            else:
-                control.valueChanged.connect(self._changed)
+            self.binder.bind(control, key)
         layout.addLayout(form)
-        self.height_map = HeightMapPanel(self)
+        self.height_map = HeightMapPanel(self, self.controllers, self.binder)
         layout.addWidget(self.height_map)
         self.recompute_lighting = QCheckBox("Recompute lighting on save")
-        self.recompute_lighting.setToolTip("Height edits make baked lighting stale.")
+        self.binder.bind(self.recompute_lighting, "session.recompute_lighting")
         layout.addWidget(self.recompute_lighting)
         layout.addStretch()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(body)
         self.setWidget(scroll)
+        self._links.connect(self.controller.changed, self._session_changed)
+        self._links.connect(self.controller.availability_changed, self._sync_buttons)
+        # The old dock announced every tool-option change (the window re-reads the brush).
+        for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("slot",)), ("passability", ("code",))):
+            self._links.connect(getattr(self.controllers, name).changed,
+                                lambda key, keys=keys: self.changed.emit() if key in keys else None)
         self.configure(None, {})
+
+    def release(self):
+        self._links.release()
+        self.height_map.release()
+        self.binder.release()
 
     @property
     def tool(self):
-        return self.group.checkedButton().text()
+        return self.controller.get("tool")
 
     def set_tool(self, tool):
         if tool == "Navigate":  # older callers
             tool = "Select"
-        self.buttons[tool].setChecked(True)
-        self._changed()
+        self.controller.set("tool", tool, force=True)
 
     def brush(self):
-        return Brush(self.shape.currentText(), self.radius.value(), self.strength.value(),
-                     self.falloff.currentText())
+        return self.controllers.height.brush()
 
     def configure(self, document, codes):
+        self.controllers.configure_tools(document, codes)
         self.height_map.configure(document)
-        editable = document is not None and document.editable
-        self._terrain_editable = editable
-        self.recompute_lighting.setEnabled(editable)
-        if not editable:
-            self.recompute_lighting.setChecked(False)
-        for tool, button in self.buttons.items():
-            from ..features import TOOLS, capability
-            available = editable
-            if tool in TOOLS:
-                # Tool selection is read-only browsing; every authoring command
-                # lives in FeaturesDock and remains evidence-gated.
-                kind = getattr(document, "kind", "unknown")
-                available = document is not None and kind == "land"
-                button.setToolTip("Select to inspect. " + capability(TOOLS[tool],
-                    kind).reason)
-            elif tool == "Paint texture":
-                available = available and document.layers is not None and "texture" not in document.errors
-            elif tool == "Paint passability":
-                available = available and document.passability is not None
-            button.setEnabled(tool == "Select" or available)
-        if not self.buttons[self.tool].isEnabled():
-            self.set_tool("Select")
-        self.texture.clear()
-        if document is not None:
-            maximum, palette = layer_index_max(), slot_palette()
-            for slot, name in enumerate(document.layer_names):
-                if not name or slot > maximum:
-                    continue
-                colour = palette[slot]
-                swatch = QPixmap(14, 14)
-                swatch.fill(QColor(*map(int, colour)))
-                self.texture.addItem(QIcon(swatch), f"{slot}: {name}", slot)
-            self.texture.setCurrentIndex(0 if self.texture.count() else -1)
-        self.passability.clear()
-        for code, name in codes.items():
-            self.passability.addItem(f"{name} (0x{code:X})", code)
-        self._changed()
-
-    def _changed(self, *_):
-        from ..features import TOOLS
-        terrain = self._terrain_editable and self.tool not in TOOLS
-        for control in (self.shape, self.radius, self.strength, self.falloff):
-            control.setEnabled(terrain)
-        self.target.setEnabled(terrain and self.tool == "Set height")
-        self.seed.setEnabled(terrain and self.tool == "Noise")
-        self.texture.setEnabled(terrain and self.tool == "Paint texture")
-        self.passability.setEnabled(terrain and self.tool == "Paint passability")
+        self._sync_buttons()
         self.changed.emit()
+
+    def _session_changed(self, name):
+        if name == "tool":
+            self._sync_buttons()
+            self.changed.emit()
+
+    def _sync_buttons(self):
+        for choice in self.controller.choices("tool"):
+            button = self.buttons[choice.value]
+            button.setEnabled(choice.enabled)
+            tooltip = self.controller.tool_tooltip(choice.value)
+            if tooltip is not None:
+                button.setToolTip(tooltip)
+        self.buttons[self.tool].setChecked(True)
 
 
 class PropertiesDock(QDockWidget):
@@ -311,6 +282,7 @@ class PropertiesDock(QDockWidget):
         super().__init__("Properties", parent)
         self.setObjectName("propertiesDock")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder = self.binder.scope(self)
         self.binder.register_editor("objects.properties", self)
         self.objectid = None
         body = QWidget()
@@ -331,6 +303,9 @@ class PropertiesDock(QDockWidget):
         self.heading.editingFinished.connect(self._rotate)
         self.setWidget(body)
         self.configure(None, {}, False)
+
+    def release(self):
+        self.binder.release()
 
     def configure(self, obj, names, editable, *, move_enabled=True, space=False):
         self.objectid = obj.objectid if obj else None
@@ -366,6 +341,7 @@ class PlacementDock(QDockWidget):
         super().__init__("Place type", parent)
         self.setObjectName("placementDock")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder = self.binder.scope(self)
         self.controller = self.controllers.objects
         self._links = Links()
         self.provider = None
@@ -395,6 +371,7 @@ class PlacementDock(QDockWidget):
 
     def release(self):
         self._links.release()
+        self.binder.release()
 
     def _controller_changed(self, name):
         if name in ("type_search", "placement_type"):

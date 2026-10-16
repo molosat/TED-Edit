@@ -59,12 +59,50 @@ def _redo(controller):
     return Applicability.when(doc is not None and doc.can_redo, "Nothing to redo")
 
 
+from .schema import Choice
+from .terrain import TOOL_NAMES
+
+
+def _tool_available(controller, tool, place):
+    doc = controller.map_document
+    editable = doc is not None and doc.editable
+    from ..features import TOOLS
+    if tool == "Select":
+        return True
+    if tool in TOOLS:
+        # Tool selection is read-only browsing; authoring stays evidence-gated.
+        return doc is not None and getattr(doc, "kind", "unknown") == "land"
+    if tool == "Place":
+        return doc is not None and place
+    if tool == "Paint texture":
+        return editable and doc.layers is not None and "texture" not in doc.errors
+    if tool == "Paint passability":
+        return editable and doc.passability is not None
+    return editable
+
+
+def _tool_choices(controller):
+    place = controller.hub.objects.can_place()
+    return tuple(Choice(tool, tool, _tool_available(controller, tool, place), controller.tool_tooltip(tool) or "")
+                 for tool in TOOL_NAMES)
+
+
+def _lighting(controller):
+    doc = controller.map_document
+    return Applicability.when(doc is not None and doc.editable, "Open an editable map",
+                              "Height edits make baked lighting stale.")
+
+
 class SessionController(ToolController):
     id = "session"
     title = "Session"
     attribute = "session_controller"
 
     SETTINGS = (
+        Setting("tool", str, "Select", "Tool", "Tools", 0, choices=_tool_choices),
+        Setting("recompute_lighting", bool, False, "Recompute lighting on save", "Tools", 1,
+                applicability=_lighting),
+
         Setting("autosave_minutes", int, 10, "Autosave", "Settings", 2, state_source=StateSource.SESSION,
                 choices=tuple((m, f"Every {m} minutes" if m else "Off") for m in AUTOSAVE_MINUTES)),
         Setting("renderer", str, "OpenGL", "3D renderer", "Settings", 3, state_source=StateSource.SESSION,
@@ -207,3 +245,21 @@ class SessionController(ToolController):
             noun = "object" if len(deleted) == 1 else "objects"
             return f"Map rotated; {len(deleted)} {noun} deleted"
         return self._transform(lambda: doc.rotate_map(angle), message)
+
+    def tool_tooltip(self, tool):
+        from ..features import TOOLS, capability
+        from ..templates import IN_MAP_NOTICE
+        if tool in TOOLS:
+            return "Select to inspect. " + capability(TOOLS[tool], getattr(self.map_document, "kind", "unknown")).reason
+        if tool == "Place":
+            return "Click to place the selected type" if self.hub.objects.can_place() else IN_MAP_NOTICE
+        return None
+
+    def configure(self, document):
+        super().configure(document)
+        editable = document is not None and document.editable
+        if not editable:
+            self.set("recompute_lighting", False)
+        # Configure judges Place by editability (the selected type is checked later), as before.
+        if not _tool_available(self, self.get("tool"), editable):
+            self.set("tool", "Select", force=True)

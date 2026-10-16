@@ -1,47 +1,46 @@
 """Cinematic track editor; table columns expose every typed wire field."""
 
 from dataclasses import fields
-from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWidget,
-    QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+    QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton,
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from ..cinematic import CinematicDocument, TRACK_NAMES, codec
-from ..cinematic_eval import evaluate
-from ..cinematic_actors import CinematicActors
-from ..replay import ReplayEntry
-from ..session import Session
+from ..cinematic import TRACK_NAMES, codec
+from ..controllers import Controllers
+from .bindings import Links, dock_context
+from .prompts import QtPrompts
 
 
 class CinematicsDock(QDockWidget):
     changed = Signal()
     frame_changed = Signal(int)
 
-    def __init__(self, parent=None, settings=None, session=None):
+    def __init__(self, parent=None, settings=None, session=None, controllers=None, binder=None):
         super().__init__("Cinematics", parent)
         self.setObjectName("cinematicsDock")
-        self.settings = settings
-        self.session = session if session is not None else Session(self)
-        self.map_document = None
+        if controllers is None and session is not None and getattr(parent, "controllers", None) is None:
+            controllers = Controllers(session, prompts=QtPrompts(parent))
+        self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder = self.binder.scope(self)
+        self.controller = self.controllers.cinematics
+        if settings is not None:
+            self.controller.store = settings
+        self.settings = self.controller.store
+        self.session = self.controllers.session
+        self._links = Links()
         self._attached = None
+        self._refreshing = self._editing_field = False
         self._syncing_playback = False
         self._frame_display_text = None
-        self.actor_provider = self.replay_document = self._actor_game_data = None
-        self._actor_type_name = None
-        self._actor_names = {}
-        self._actor_results = {}
-        self._actor_notes = []
-        self._folder = None
-        self._refreshing = self._editing_field = False
         body = QWidget()
         layout = QVBoxLayout(body)
         file_row = QHBoxLayout()
-        for label, method in (("New", self.new_cinematic), ("Open", self.choose_open),
-                              ("Save", self.save), ("Save As", self.save_as)):
+        for label, command_id in (("New", "cinematic.new"), ("Open", "cinematic.open"),
+                                   ("Save", "cinematic.save"), ("Save As", "cinematic.save_as")):
             button = QPushButton(label)
-            button.clicked.connect(method)
+            self.binder.bind_command(button, command_id)
             file_row.addWidget(button)
         layout.addLayout(file_row)
         self.filename = QLabel("No cinematic open")
@@ -71,24 +70,26 @@ class CinematicsDock(QDockWidget):
         key_row = QHBoxLayout()
         self.add_button, self.delete_button = QPushButton("Add Key"), QPushButton("Delete Key")
         self.undo_button, self.redo_button = QPushButton("Undo"), QPushButton("Redo")
-        for button, operation in ((self.add_button, self.add_key), (self.delete_button, self.delete_key),
-                                  (self.undo_button, self.undo), (self.redo_button, self.redo)):
-            button.clicked.connect(operation)
+        for button in (self.add_button, self.delete_button, self.undo_button, self.redo_button):
             key_row.addWidget(button)
         layout.addLayout(key_row)
         link_row = QHBoxLayout()
         self.link_button, self.unlink_button = QPushButton("Link To Selected Object"), QPushButton("Unlink")
-        self.link_button.clicked.connect(self.link_key)
-        self.unlink_button.clicked.connect(self.unlink_key)
+        for button, command_id in ((self.add_button, "cinematic.add_key"), (self.delete_button, "cinematic.delete_key"),
+                                   (self.undo_button, "cinematic.undo"), (self.redo_button, "cinematic.redo"),
+                                   (self.link_button, "cinematic.link_key"),
+                                   (self.unlink_button, "cinematic.unlink_key")):
+            self.binder.bind_command(button, command_id)
         link_row.addWidget(self.link_button)
         link_row.addWidget(self.unlink_button)
         layout.addLayout(link_row)
         self.look_through = QCheckBox("Look Through Camera (3D)")
+        self.binder.bind(self.look_through, "cinematics.look_through")
         self.look_through.toggled.connect(lambda *_: self.changed.emit())
         layout.addWidget(self.look_through)
         self.preview_actor_animations = QCheckBox("Preview actor animations")
-        self.preview_actor_animations.setChecked(True)
-        self.preview_actor_animations.toggled.connect(self._actor_preview_changed)
+        self.binder.bind(self.preview_actor_animations, "cinematics.preview_actor_animations")
+        self.preview_actor_animations.toggled.connect(lambda *_: self.changed.emit())
         layout.addWidget(self.preview_actor_animations)
         self.actor_note = QLabel()
         layout.addWidget(self.actor_note)
@@ -96,6 +97,12 @@ class CinematicsDock(QDockWidget):
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
         self.setWidget(body)
+        for key, widget in (("cinematics.slot", self.tracks), ("cinematics.frame", self.current_frame),
+                            ("cinematics.keys", self.table)):
+            self.binder.register_editor(key, widget)
+        self._links.connect(self.controller.status, self._status)
+        self._links.connect(self.controller.notes_changed, self._show_notes)
+        self._links.connect(self.session.record_changed, self._record_changed)
         self.session.document_replaced.connect(self._on_replaced)
         self.session.playback_changed.connect(self._playback_changed)
         self.tracks.currentIndexChanged.connect(self._slot_selected)
@@ -109,96 +116,15 @@ class CinematicsDock(QDockWidget):
     def frame(self):
         return self.session.playback["cinematic"]
 
-    def set_map_document(self, document):
-        self.map_document = document
-        self.begin_actor_preview()
-        self.update_buttons()
 
-    def set_actor_context(self, game_data=None, replay_document=None, type_name=None,
-                          names=None, actor_provider=None):
-        if game_data is not self._actor_game_data or actor_provider is not None:
-            self._actor_game_data = game_data
-            self.actor_provider = actor_provider or (CinematicActors(game_data) if game_data is not None else None)
-        self.replay_document = replay_document
-        self._actor_type_name = type_name
-        self._actor_names = names or {}
-        self.begin_actor_preview()
 
-    def begin_actor_preview(self):
-        self._actor_results.clear()
-        self._actor_notes.clear()
-        self.actor_note.clear()
-        self.actor_note.setToolTip("")
 
-    def _actor_preview_changed(self, *_):
-        self.begin_actor_preview()
-        self.changed.emit()
 
-    def _actor_note(self, text):
-        if text and text not in self._actor_notes:
-            self._actor_notes.append(text)
-        self.actor_note.setText("; ".join(self._actor_notes[:2]))
-        self.actor_note.setToolTip("; ".join(self._actor_notes))
 
-    def resolver(self, objectid):
-        if self.map_document is None:
-            return None
-        try:
-            obj = self.map_document.object(objectid)
-        except (KeyError, ValueError):
-            return None
-        ordinary = obj.position, obj.rotation[2]
-        if not self.preview_actor_animations.isChecked() or self.replay_document is None:
-            return ordinary
-        if objectid in self._actor_results:
-            return self._actor_results[objectid]
-        start = max((entry.frame for entry in self.replay_document.entries
-                     if isinstance(entry, ReplayEntry) and entry.type == "Animation"
-                     and objectid in entry.object_ids and entry.frame <= self.frame), default=None)
-        if start is None:
-            return ordinary
-        provider = self.actor_provider
-        if provider is None:
-            self._actor_note("Actor attachment unavailable: no game data")
-            return ordinary
-        name = self._actor_type_name(obj) if self._actor_type_name else self._actor_names.get(obj.type_crc)
-        if not name:
-            self._actor_note(f"Actor attachment unavailable: type name for object {objectid} is missing")
-            return ordinary
-        attachment = provider.attachment_position(name, getattr(self.map_document, "kind", "land") == "space",
-            self.frame-start, obj.position, obj.rotation[2])
-        if provider.bone:
-            self._actor_note(f"{provider.bone}: {provider.file}")
-        elif provider.reason:
-            self._actor_note(provider.reason)
-        result = (*ordinary, attachment) if attachment is not None else ordinary
-        self._actor_results[objectid] = result
-        return result
 
-    def sample(self):
-        self.begin_actor_preview()
-        return evaluate(self.document, self.frame, self.resolver) if self.document else None
 
-    def folder(self):
-        if self.settings is not None and (last := self.settings.value("cinematicFolder")):
-            return str(last)
-        if self._folder:
-            return str(self._folder)
-        if self.map_document is not None:
-            return str(self.map_document.path.parent)
-        return ""
 
-    def _remember(self, path):
-        self._folder = Path(path).parent
-        if self.settings is not None:
-            self.settings.setValue("cinematicFolder", str(self._folder))
 
-    def confirm_unsaved(self):
-        if self.document is None or not self.document.dirty:
-            return True
-        answer = QMessageBox.question(self, "Unsaved cinematic", "Save cinematic changes?",
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
-        return self.save() if answer == QMessageBox.StandardButton.Save else answer == QMessageBox.StandardButton.Discard
 
     @property
     def document(self):
@@ -239,6 +165,8 @@ class CinematicsDock(QDockWidget):
         if self._attached is not None and self._document_changed in self._attached.callbacks:
             self._attached.callbacks.remove(self._document_changed)
         self._attached = None
+        self._links.release()
+        self.binder.release()
 
     def set_document(self, document):
         self.session.set_document("cinematic", document)
@@ -272,55 +200,13 @@ class CinematicsDock(QDockWidget):
         self._display_playback(self.session.playback["cinematic"])
         self._document_changed(document)
 
-    def new_cinematic(self, *_):
-        if self.confirm_unsaved():
-            self.set_document(CinematicDocument.new())
 
-    def open_cinematic(self, path):
-        if not self.confirm_unsaved():
-            return False
-        try:
-            document = CinematicDocument.open(path)
-        except Exception as exc:
-            self.notice.setText(str(exc))
-            return False
-        self._remember(path)
-        self.set_document(document)
-        return True
 
-    def choose_open(self, *_):
-        path, _ = QFileDialog.getOpenFileName(self, "Open cinematic", self.folder(), "Cinematic cameras (*.tec *.TEC)")
-        if path:
-            self.open_cinematic(path)
 
-    def save(self, *_):
-        if self.document is None:
-            return False
-        if self.document.path is None:
-            return self.save_as()
-        return self.save_path(self.document.path)
 
-    def save_path(self, path):
-        try:
-            self.document.save(path)
-            self._remember(path)
-            return True
-        except Exception as exc:
-            self.notice.setText(str(exc))
-            return False
 
-    def save_as(self, *_):
-        if self.document is None:
-            return False
-        path, _ = QFileDialog.getSaveFileName(self, "Save cinematic", self.folder(), "Cinematic cameras (*.tec)")
-        if not path:
-            return False
-        if not Path(path).suffix:
-            path += ".tec"
-        return self.save_path(path)
 
     def _document_changed(self, *_):
-        self.begin_actor_preview()
         self.refresh()
         self.changed.emit()
 
@@ -329,7 +215,6 @@ class CinematicsDock(QDockWidget):
             return
         self.session.set_playback("cinematic", frame)
         self._display_playback(frame)
-        self.begin_actor_preview()
         self.frame_changed.emit(frame)
 
     def refresh(self, *_):
@@ -385,7 +270,6 @@ class CinematicsDock(QDockWidget):
                 self.table.selectRow(min(max(selected, 0), len(records)-1))
         else:
             self.filename.setText("No cinematic open")
-            self.look_through.setChecked(False)
         self.table.blockSignals(False)
         self.update_buttons()
 
@@ -416,15 +300,6 @@ class CinematicsDock(QDockWidget):
             widget.setToolTip("Stored but inert in the engine")
         return widget
 
-    def _operate(self, operation):
-        try:
-            result = operation()
-            self.notice.clear()
-            return result
-        except Exception as exc:
-            self.notice.setText(str(exc))
-            self.refresh()
-            return None
 
     def edit_field(self, row, field, value, axis=None):
         if self._refreshing or self._editing_field:
@@ -435,66 +310,105 @@ class CinematicsDock(QDockWidget):
         finally:
             self._editing_field = False
 
-    def _edit_field(self, row, field, value, axis=None):
-        def operation():
-            if axis is not None:
-                vector = list(getattr(self.document.key(self.slot_id, row), field))
-                vector[axis] = value
-                field_value = tuple(vector)
-            else:
-                field_value = value
-            # Qt emits editingFinished on focus changes even for untouched
-            # cells. Such a notification must not reselect the old row.
-            if getattr(self.document.key(self.slot_id, row), field) == field_value:
-                return None
-            return self.document.set_key_field(self.slot_id, row, field, field_value)
-        index = self._operate(operation)
-        if field == "frame" and index is not None:
-            self.table.selectRow(index)
+    @property
+    def map_document(self):
+        return self.controller.sidecar
+
+    @property
+    def actor_provider(self):
+        return self.controller.actor_provider
+
+    @property
+    def replay_document(self):
+        return self.controller.replay_document
+
+    def set_map_document(self, document):
+        self.controller.set_sidecar(document)
+
+    def set_actor_context(self, *args, **kwargs):
+        self.controller.set_actor_context(*args, **kwargs)
+
+    def begin_actor_preview(self):
+        self.controller.begin_actor_preview()
+
+    def resolver(self, objectid):
+        return self.controller.resolver(objectid)
+
+    def sample(self):
+        return self.controller.sample()
+
+    def folder(self):
+        return self.controller.folder()
+
+    def confirm_unsaved(self):
+        return self.controller.confirm_unsaved()
+
+    def new_cinematic(self, *_):
+        self.controller.new()
+
+    def open_cinematic(self, path):
+        return self.controller.open(path)
+
+    def choose_open(self, *_):
+        return self.controller.open()
+
+    def save(self, *_):
+        return self.controller.save()
+
+    def save_path(self, path):
+        return self.controller.save_path(path)
+
+    def save_as(self, *_):
+        return self.controller.save_as()
+
+    def _run(self, command_id):
+        if self.controllers.registry.state(command_id).enabled:
+            return self.controllers.registry.run(command_id)
+        return None
 
     def add_key(self, *_):
-        index = self._operate(lambda: self.document.add_key(self.slot_id, self.frame))
-        if index is not None:
-            self.table.selectRow(index)
+        return self._run("cinematic.add_key")
 
     def delete_key(self, *_):
-        self._operate(lambda: self.document.delete_key(self.slot_id, self.table.currentRow()))
+        return self._run("cinematic.delete_key")
 
     def undo(self, *_):
-        if self.document:
-            self.document.undo()
+        self.controller.undo()
 
     def redo(self, *_):
-        if self.document:
-            self.document.redo()
+        self.controller.redo()
 
     def link_key(self, *_):
-        if not self.link_button.isEnabled():
-            return
-        obj = self.map_document.object(next(iter(self.map_document.selection)))
-        self._operate(lambda: self.document.link_key(self.slot_id, self.table.currentRow(),
-                                                    obj.objectid, obj.position, obj.rotation[2]))
+        return self._run("cinematic.link_key")
 
     def unlink_key(self, *_):
-        if self.unlink_button.isEnabled():
-            self._operate(lambda: self.document.unlink_key(self.slot_id, self.table.currentRow()))
+        return self._run("cinematic.unlink_key")
+
+    def _status(self, level, text):
+        if level == "notice":
+            self.notice.setText(text)
+            self.refresh()
+        elif level == "ok":
+            self.notice.clear()
+
+    def _show_notes(self):
+        notes = self.controller.actor_notes
+        self.actor_note.setText("; ".join(notes[:2]))
+        self.actor_note.setToolTip("; ".join(notes))
+
+    def _record_changed(self, key, value):
+        if key == "cinematic.slot" and value != self.tracks.currentData():
+            index = self.tracks.findData(value)
+            if index >= 0:
+                self.tracks.setCurrentIndex(index)
+        elif key == "cinematic.row" and value is not None and value >= 0 and value != self.table.currentRow() \
+                and value < self.table.rowCount():
+            self.table.selectRow(value)
+
+    def _edit_field(self, row, field, value, axis=None):
+        self.controller.edit_field(row, field, value, axis)
 
     def update_buttons(self):
         if not self._refreshing:
             self.session.set_record("cinematic.row", self.table.currentRow())
-        editable = self.document is not None and self.slot_id in TRACK_NAMES
-        key = None
-        if editable and self.table.currentRow() >= 0:
-            try:
-                key = self.document.key(self.slot_id, self.table.currentRow())
-            except (IndexError, ValueError):
-                pass
-        self.add_button.setEnabled(editable)
-        self.delete_button.setEnabled(key is not None)
-        self.undo_button.setEnabled(self.document is not None and self.document.can_undo)
-        self.redo_button.setEnabled(self.document is not None and self.document.can_redo)
-        position_key = key is not None and self.slot_id in (0, 1)
-        one_object = self.map_document is not None and len(getattr(self.map_document, "selection", ())) == 1
-        self.link_button.setEnabled(position_key and one_object)
-        self.unlink_button.setEnabled(position_key and key.index != -1)
-        self.look_through.setEnabled(self.document is not None)
+        self.controller.refresh()

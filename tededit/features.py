@@ -343,3 +343,11 @@ def hint_replacement(hints, index, token):
     if any(t == token for t, _ in hints):
         raise kernel.WriteRefusal("duplicate-hint-token", "The zone already has this hint token")
     return tuple((token, value) if i == index else h for i, h in enumerate(hints))
+
+
+class PendingTrack:
+    """A track being drawn: owned by the Tracks controller, extended by the views."""
+
+    def __init__(self):
+        self.active = False
+        self.points = []

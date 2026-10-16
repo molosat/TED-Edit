@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPainterPath, Q
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
 
 from ..model import MapModel
+from ..features import PendingTrack
 from ..feature_preview import decal_image, track_image
 from ..raster import RGBA, grid_to_world, world_to_grid
 
@@ -97,8 +98,7 @@ class MapView(QGraphicsView):
         self.object_tool = "Select"
         self.objects_editable = False
         self.decal_placement = False
-        self.track_placement = False
-        self.pending_track_points = []
+        self.pending_track = PendingTrack()
         self._pending_track_item = None
         self._decal_drag = None
         self.zone_mode = ""
@@ -875,3 +875,16 @@ class MapView(QGraphicsView):
         if self._outline is not None:
             self._outline.hide()
         super().leaveEvent(event)
+
+    @property
+    def track_placement(self):
+        return self.pending_track.active
+
+    @track_placement.setter
+    def track_placement(self, active):
+        self.pending_track.active = bool(active)
+
+    @property
+    def pending_track_points(self):
+        return self.pending_track.points
+

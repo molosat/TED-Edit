@@ -5,7 +5,7 @@ setting key so coverage checks can find them. A shell owns one Binder and
 releases it when the shell is retired, so no signal reaches a retired widget.
 """
 
-from PySide6.QtCore import QObject, Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QLineEdit
 
@@ -22,6 +22,14 @@ def _swatch(slot):
 DECORATIONS = {"layer_swatches": _swatch}
 
 
+def _write_text(editor, value):
+    text = "" if value is None else str(value)
+    # setText resets the cursor and undo history even when the text matches.
+    # Controller notifications also reach the editor that produced the value.
+    if editor.text() != text:
+        editor.setText(text)
+
+
 class Links:
     """Signal connections owned by one object; release() disconnects them all."""
 
@@ -32,8 +40,9 @@ class Links:
         signal.connect(slot)
         self._items.append((signal, slot))
 
-    def release(self):
-        for signal, slot in self._items:
+    def release(self, *, destroyed=False):
+        # Qt has already disconnected a destroyed sender's signals.
+        for signal, slot in (() if destroyed else self._items):
             try:
                 signal.disconnect(slot)
             except (RuntimeError, TypeError):
@@ -57,6 +66,65 @@ class _Binding:
         self.tristate = widget.isTristate() if isinstance(widget, QCheckBox) else False
 
 
+class _BindingScope:
+    """One dock's registrations in a shared Binder."""
+
+    def __init__(self, binder, owner):
+        self._binder = binder
+        self._releases = set()
+        self._links = Links()
+        self._links.connect(owner.destroyed, lambda: self.release(_destroyed=True))
+
+    def scope(self, owner):
+        return self._binder.scope(owner)
+
+    def bind(self, widget, key, **kwargs):
+        return self._binder.bind(widget, key, _scope=self, **kwargs)
+
+    def bind_command(self, trigger, command_id, **kwargs):
+        return self._binder.bind_command(trigger, command_id, _scope=self, **kwargs)
+
+    def register_editor(self, key, widget, **kwargs):
+        return self._binder.register_editor(key, widget, _scope=self, **kwargs)
+
+    def refresh(self, *_):
+        self._binder.refresh()
+
+    def release(self, *, _destroyed=False):
+        self._links.release(destroyed=_destroyed)
+        for release in tuple(self._releases):
+            release(destroyed=_destroyed)
+        self._binder._scopes.discard(self)
+
+
+class _SpinFocus(QObject):
+    """Keep Qt from interpreting an untouched indeterminate display as a number."""
+
+    def __init__(self, binding, parent):
+        super().__init__(parent)
+        self.binding = binding
+
+    def eventFilter(self, watched, event):
+        binding = self.binding
+        if event.type() is QEvent.Type.FocusOut:
+            _record_spin_display(binding)
+        if event.type() in (QEvent.Type.ShowToParent, QEvent.Type.FocusIn, QEvent.Type.FocusOut) \
+                and binding.value_state is not ValueState.CONCRETE and not binding.edited:
+            # QAbstractSpinBox restores its hidden value on focus in and fixes
+            # empty input on focus out. Neither is a user edit.
+            binding.widget.lineEdit().clear()
+            return event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut)
+        return False
+
+
+def _record_spin_display(binding):
+    # Qt formats steps with line-edit signals blocked. The first step can also
+    # restore the hidden number without valueChanged. FocusIn/ShowToParent keep
+    # untouched placeholders empty, so a filled display here records an edit.
+    if binding.value_state is not ValueState.CONCRETE and binding.widget.lineEdit().text():
+        binding.edited = True
+
+
 def _reader(widget, setting):
     if isinstance(widget, QComboBox):
         if widget.isEditable():
@@ -74,14 +142,14 @@ def _reader(widget, setting):
 def _writer(widget, setting):
     if isinstance(widget, QComboBox):
         if widget.isEditable():
-            return lambda value: widget.setEditText("" if value is None else str(value))
+            return lambda value: _write_text(widget.lineEdit(), value)
         if setting.choices is not None:
             return lambda value: widget.setCurrentIndex(widget.findData(value))
         return lambda value: widget.setCurrentIndex(widget.findText("" if value is None else str(value)))
     if isinstance(widget, QAbstractButton):
         return lambda value: widget.setChecked(bool(value))
     if isinstance(widget, QLineEdit):
-        return lambda value: widget.setText("" if value is None else str(value))
+        return lambda value: _write_text(widget, value)
     if isinstance(widget, (QAbstractSpinBox, QAbstractSlider)):
         return lambda value: widget.setValue(0 if value is None else value)
     raise TypeError(f"No generated binding for {type(widget).__name__}")
@@ -119,6 +187,36 @@ class Binder(QObject):
         self._links = Links()
         self._watched = set()
         self._writing = 0
+        self._spin_filters = []
+        self._releases = set()
+        self._scopes = set()
+
+    def scope(self, owner):
+        scope = _BindingScope(self, owner)
+        self._scopes.add(scope)
+        return scope
+
+    @staticmethod
+    def _unregister(index, key, widget):
+        items = index[key]
+        items.remove(widget)
+        if not items:
+            del index[key]
+
+    def _track(self, widget, links, cleanup, scope):
+        def release(*_, destroyed=False):
+            if release not in self._releases:
+                return
+            self._releases.remove(release)
+            if scope is not None:
+                scope._releases.discard(release)
+            links.release(destroyed=destroyed)
+            cleanup()
+
+        self._releases.add(release)
+        if scope is not None:
+            scope._releases.add(release)
+        links.connect(widget.destroyed, lambda: release(destroyed=True))
 
     def _watch(self, controller):
         if id(controller) in self._watched:
@@ -127,40 +225,85 @@ class Binder(QObject):
         self._links.connect(controller.changed, lambda name, c=controller: self._controller_changed(c, name))
         self._links.connect(controller.availability_changed, self.refresh)
 
-    def bind(self, widget, key, *, read=None, write=None, signal=None):
+    def bind(self, widget, key, *, read=None, write=None, signal=None, _scope=None):
         controller, setting = self.registry.setting(key)
         self._watch(controller)
         binding = _Binding(widget, key, controller, setting,
                            read or _reader(widget, setting), write or _writer(widget, setting))
         self._bindings.append(binding)
         self.widgets.setdefault(key, []).append(widget)
+        links = Links()
+        focus_filter = None
         if isinstance(widget, QLineEdit):
-            self._links.connect(widget.textEdited, lambda *_, b=binding: self._mark_edited(b))
+            links.connect(widget.textEdited, lambda *_, b=binding: self._mark_edited(b))
         elif isinstance(widget, QAbstractSpinBox):
-            self._links.connect(widget.lineEdit().textEdited,
+            links.connect(widget.lineEdit().textEdited,
                                 lambda *_, b=binding: self._mark_edited(b))
-        self._links.connect(signal if signal is not None else _signal(widget, setting),
-                            lambda *_, b=binding: self._from_widget(b))
+            if setting.value_state is not None:
+                focus_filter = _SpinFocus(binding, self)
+                widget.installEventFilter(focus_filter)
+                widget.lineEdit().installEventFilter(focus_filter)
+                self._spin_filters.append(focus_filter)
+            links.connect(widget.editingFinished, lambda b=binding: self._finish_spin(b))
+        spin_finished = (isinstance(widget, QAbstractSpinBox) and signal is None
+                         and setting.commit_policy is CommitPolicy.EDITING_FINISHED
+                         and widget.keyboardTracking())
+        if not spin_finished:
+            links.connect(signal if signal is not None else _signal(widget, setting),
+                                lambda *_, b=binding: self._from_widget(b))
+
+        def cleanup():
+            self._bindings.remove(binding)
+            self._unregister(self.widgets, key, widget)
+            if focus_filter is not None:
+                self._spin_filters.remove(focus_filter)
+                try:
+                    widget.removeEventFilter(focus_filter)
+                    widget.lineEdit().removeEventFilter(focus_filter)
+                except RuntimeError:
+                    pass  # the widget may be in its destroyed signal
+                focus_filter.deleteLater()
+            if binding.pending and setting.commit_policy is CommitPolicy.PREVIEW:
+                binding.pending = False
+                controller.cancel_preview(setting.name)
+
+        self._track(widget, links, cleanup, _scope)
         self._sync_choices(binding)
         self._to_widget(binding)
         self._apply(binding)
         return widget
 
-    def bind_command(self, trigger, command_id, *, run=True):
+    def bind_command(self, trigger, command_id, *, run=True, _scope=None):
         controller, command = self.registry.command(command_id)
         self._watch(controller)
         self.triggers.setdefault(command_id, []).append(trigger)
-        self._commands.append((trigger, controller, command))
+        registration = (trigger, controller, command)
+        self._commands.append(registration)
+        links = Links()
         if run:
             signal = trigger.triggered if isinstance(trigger, QAction) else trigger.clicked
-            self._links.connect(signal, lambda *_, c=command_id: self.registry.run(c))
+            links.connect(signal, lambda *_, c=command_id: self.registry.run(c))
+
+        def cleanup():
+            self._commands.remove(registration)
+            self._unregister(self.triggers, command_id, trigger)
+
+        self._track(trigger, links, cleanup, _scope)
         self._apply_command(trigger, controller, command)
         return trigger
 
-    def register_editor(self, key, widget, *, prepare=None):
+    def register_editor(self, key, widget, *, prepare=None, _scope=None):
         self.editors.setdefault(key, []).append(widget)
+        registration = (key, widget, prepare)
         if prepare is not None:
-            self._editor_preparers.append((key, widget, prepare))
+            self._editor_preparers.append(registration)
+
+        def cleanup():
+            self._unregister(self.editors, key, widget)
+            if prepare is not None:
+                self._editor_preparers.remove(registration)
+
+        self._track(widget, Links(), cleanup, _scope)
         return widget
 
     def refresh(self, *_):
@@ -174,6 +317,10 @@ class Binder(QObject):
 
     def release(self):
         self.cancel_pending()
+        for scope in tuple(self._scopes):
+            scope.release()
+        for release in tuple(self._releases):
+            release()
         self._links.release()
         self._watched.clear()
         self._bindings.clear()
@@ -193,6 +340,16 @@ class Binder(QObject):
     def _mark_edited(self, binding):
         if not self._writing:
             binding.edited = True
+
+    def _finish_spin(self, binding):
+        _record_spin_display(binding)
+        # valueChanged does not fire when the user enters the hidden previous
+        # value. Steps do not emit textEdited, so also finish a changed concrete
+        # number. Untouched mixed/unset displays must keep their hidden values.
+        changed = (binding.value_state is ValueState.CONCRETE
+                   and binding.read() != binding.controller.get(binding.setting.name))
+        if (binding.edited or changed) and binding.widget.hasAcceptableInput():
+            self._from_widget(binding)
 
     def commit_pending(self, key=None):
         """Apply explicit drafts or finish previews, optionally for one setting."""
@@ -235,6 +392,11 @@ class Binder(QObject):
             if isinstance(widget, QComboBox) and not widget.isEditable() and widget.currentIndex() < 0:
                 return
         value = binding.read()
+        if isinstance(widget, QAbstractSpinBox) and not binding.edited \
+                and setting.commit_policy is not CommitPolicy.EXPLICIT \
+                and binding.value_state is ValueState.CONCRETE and value == controller.get(setting.name):
+            return  # Qt may repeat valueChanged on Return after delivering the value
+        binding.edited = False
         if setting.commit_policy is CommitPolicy.EXPLICIT:
             binding.pending, binding.pending_value = True, value
         elif setting.commit_policy is CommitPolicy.PREVIEW:
@@ -247,6 +409,10 @@ class Binder(QObject):
             if controller.preview(setting.name, value) is False:
                 self._to_widget(binding)
         elif not controller.set(setting.name, value):
+            self._to_widget(binding)
+        elif binding.value_state is not setting.state_of(controller):
+            # An explicit edit can resolve mixed/unset to the same stored
+            # number, in which case the controller need not emit changed.
             self._to_widget(binding)
 
     def _to_widget(self, binding):

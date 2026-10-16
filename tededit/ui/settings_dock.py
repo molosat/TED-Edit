@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, 
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import fields, kernel
+from .bindings import Binder, dock_context
 
 
 class FloatSpin(QDoubleSpinBox):
@@ -167,21 +168,33 @@ class FieldEditor(QWidget):
 
 
 class SettingsDock(QDockWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, controllers=None, binder=None):
         super().__init__("Settings", parent)
         self.setObjectName("settingsDock")
+        self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder = self.binder.scope(self)
+        self.controller = self.controllers.environment
+        self._page_binder = None
+        self.binder.register_editor("environment.fields", self)
+        self.binder.register_editor("environment.targets", self)
+        self.controller.status.connect(self._status)
+        self.controller.changed.connect(self._controller_changed)
         self.document = None
         self.editors, self.selectors = {}, {}
         self.environment_buttons = {}
         self.material_set_buttons = {}
         self.environment_current = self.environment_available = None
         self._loading = False
-        self.configure(None)
+        self.configure(self.controller.map_document)
 
     def configure(self, document):
         if self.document is not None and self.refresh in self.document.callbacks:
             self.document.callbacks.remove(self.refresh)
         self.document = document
+        if self._page_binder is not None:
+            self._page_binder.release()
+            self._page_binder.deleteLater()
+            self._page_binder = None
         old = self.widget()
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -197,6 +210,14 @@ class SettingsDock(QDockWidget):
         self.environment_buttons = {}
         self.material_set_buttons = {}
         self.environment_current = self.environment_available = None
+        was_loading = self._loading
+        self._loading = True  # controller notifications must not refresh the previous page against a new document
+        try:
+            if not self.controller._has_configuration or document is not self.controller.map_document:
+                self.controller.configure(document)
+        finally:
+            self._loading = was_loading
+        self._page_binder = Binder(self.controllers.registry, self)
         if document is None:
             body.setEnabled(False)
             return
@@ -219,13 +240,14 @@ class SettingsDock(QDockWidget):
                 selector = QComboBox()
                 self.selectors[group] = selector
                 form.addRow("Layer slot" if group == "Layer materials" else "Environment index", selector)
-                selector.currentIndexChanged.connect(lambda *_: self.refresh())
+                selector.currentIndexChanged.connect(lambda *_, g=group, s=selector: self._target_chosen(g, s))
             if group == "Layer materials":
                 for action in ("save", "load"):
                     button = QPushButton(f"Material Set {action.capitalize()}...")
                     button.setObjectName(f"material_set_{action}")
                     self.material_set_buttons[action] = button
                     form.addRow(button)
+                    self._page_binder.bind_command(button, f"materials.{action}", run=False)
                     button.clicked.connect(lambda checked=False, action=action: self._material_set_action(action))
             for spec in specs:
                 target = spec.targets[0] if spec.targets else None
@@ -247,122 +269,28 @@ class SettingsDock(QDockWidget):
         form.addRow("Available", self.environment_available)
         self.environment_current = QComboBox()
         self.environment_current.setObjectName("currentEnvironment")
-        self.environment_current.setToolTip("Map current environment; updates fog and cloud mirrors")
         form.addRow("Current environment", self.environment_current)
-        self.environment_current.currentIndexChanged.connect(self._select_environment)
+        self._page_binder.bind(self.environment_current, "environment.environment")
         for key, caption in (("add", "Add"), ("remove", "Remove"), ("mirror_sun", "Mirror Sun"),
                              ("save", "Save..."), ("load", "Load..."), ("merge", "Merge...")):
             button = QPushButton(caption)
             button.setObjectName(f"environment_{key}")
             self.environment_buttons[key] = button
             form.addRow("Environment Set" if key == "save" else "", button)
-            button.clicked.connect(lambda checked=False, action=key: self._environment_action(action))
+            if key in ("save", "load", "merge"):
+                self._page_binder.bind_command(button, f"environment.{key}", run=False)
+                button.clicked.connect(lambda checked=False, action=key: self._environment_action(action))
+            else:
+                self._page_binder.bind_command(button, f"environment.{key}")
         self.tabs.addTab(page, "Environment")
 
-    def _select_environment(self, index):
-        if not self._loading and index >= 0:
-            self._environment_action("select", self.environment_current.itemData(index))
 
-    def _material_set_action(self, action):
-        if (self._loading or self.document is None or not self.document.editable
-                or self.document.kind != "land"):
-            return
-        try:
-            dialog = QFileDialog.getSaveFileName if action == "save" else QFileDialog.getOpenFileName
-            filename, _ = dialog(self, f"{action.capitalize()} Material Set", "", "Material Files (*.tem)")
-            if not filename:
-                return
-            path = Path(filename)
-            if action == "save":
-                if path.suffix.lower() != ".tem":
-                    path = path.with_suffix(".tem")
-                path.write_bytes(self.document.export_material_set())
-            else:
-                self.document.load_material_set(path.read_bytes())
-            self.notice.clear()
-        except Exception as exc:
-            self.notice.setText(kernel.error_message(exc))
-        self.refresh()
 
     def _refresh_texture_selector(self):
-        # The main window's brush picker also needs the reopened layer names.
-        tools = getattr(self.parent(), "tools_dock", None)
-        if tools is None:
-            return
-        selector = tools.texture
-        items = [(slot, f"{slot}: {name}") for slot, name in enumerate(self.document.layer_names)
-                 if name and slot <= kernel.layer_index_max()]
-        if items == [(selector.itemData(i), selector.itemText(i)) for i in range(selector.count())]:
-            return
-        from ..raster import slot_palette
-        palette = slot_palette()
-        selected = selector.currentData()
-        selector.blockSignals(True)
-        try:
-            selector.clear()
-            for slot, label in items:
-                swatch = QPixmap(14, 14)
-                swatch.fill(QColor(*map(int, palette[slot])))
-                selector.addItem(QIcon(swatch), label, slot)
-            index = selector.findData(selected)
-            selector.setCurrentIndex(index if index >= 0 else (0 if items else -1))
-        finally:
-            selector.blockSignals(False)
+        # The brush picker shows the reopened layer names (material-set load, undo).
+        self.controllers.texture.refresh()
 
-    def _environment_action(self, action, index=None):
-        if self._loading or self.document is None or not self.document.settings_editable:
-            return
-        try:
-            if action == "select":
-                self.document.select_environment(index)
-            elif action in ("save", "load", "merge"):
-                dialog = QFileDialog.getSaveFileName if action == "save" else QFileDialog.getOpenFileName
-                filename, _ = dialog(self, f"{action.capitalize()} Environment Set", "", "Environment Sets (*.tee)")
-                if not filename:
-                    return
-                path = Path(filename)
-                if action == "save":
-                    if path.suffix.lower() != ".tee":
-                        path = path.with_suffix(".tee")
-                    path.write_bytes(self.document.export_environment_set())
-                else:
-                    method = self.document.load_environment_set if action == "load" else self.document.merge_environment_set
-                    method(path.read_bytes())
-            else:
-                method = {"add": self.document.add_environment, "remove": self.document.remove_environment,
-                          "mirror_sun": self.document.mirror_sun}[action]
-                method()
-            self.notice.clear()
-        except Exception as exc:
-            self.notice.setText(kernel.error_message(exc))
-        self.refresh()
 
-    def _refresh_environments(self, current):
-        combo = self.environment_current
-        if combo is None:
-            return
-        combo.blockSignals(True)
-        try:
-            combo.clear()
-            try:
-                count = self.document.environment_count()
-                index = self.document.current_environment()
-            except Exception as exc:
-                self.environment_available.setText("Unavailable")
-                combo.setToolTip(kernel.error_message(exc))
-                count, index = 0, -1
-            else:
-                self.environment_available.setText(str(count))
-                for target in range(count):
-                    name = current.get("env.name", {"env": target}).value
-                    combo.addItem(name or f"Environment {target + 1}", target)
-                combo.setCurrentIndex(index)
-            enabled = self.document.settings_editable and count > 0
-            combo.setEnabled(enabled)
-            for key, button in self.environment_buttons.items():
-                button.setEnabled(enabled and (key != "remove" or count > 1))
-        finally:
-            combo.blockSignals(False)
 
     def target(self, spec):
         selector = self.selectors.get(spec.group)
@@ -379,36 +307,86 @@ class SettingsDock(QDockWidget):
             for editor in self.editors.values():
                 editor.spec = specs_by_name[editor.spec.name]
             self._refresh_environments(current)
-            for button in self.material_set_buttons.values():
-                button.setEnabled(self.document.editable and self.document.kind == "land")
             self._refresh_texture_selector()
             for group, selector in self.selectors.items():
-                selected = selector.currentData()
+                selected = (self.controller.get("targets") or {}).get(group)
                 specs = [editor.spec for editor in self.editors.values() if editor.spec.group == group]
                 targets = specs[0].targets
-                selector.blockSignals(True)
-                selector.clear()
-                for target in targets:
-                    if group == "Layer materials":
-                        texture = current.get("terrain.layer_color", target).value
-                        label = f"{target['slot']}: {texture or '(unset)'}"
-                    else:
-                        label = str(target["env"])
-                    selector.addItem(label, target)
-                index = selector.findData(selected)
-                selector.setCurrentIndex(index if index >= 0 else 0)
-                selector.setEnabled(self.document.settings_editable and bool(targets))
-                selector.blockSignals(False)
+                blocked = selector.blockSignals(True)
+                try:
+                    selector.clear()
+                    for target in targets:
+                        label = (f"{target['slot']}: {current.get('terrain.layer_color', target).value or '(unset)'}"
+                                 if group == "Layer materials" else str(target["env"]))
+                        selector.addItem(label, target)
+                    selector.setCurrentIndex(selector.findData(selected))
+                    selector.setEnabled(self.document.settings_editable and bool(targets))
+                finally:
+                    selector.blockSignals(blocked)
             for editor in self.editors.values():
                 read = current.get(editor.spec.name, self.target(editor.spec))
                 editor.load(read)
         finally:
             self._loading = False
 
-    def commit(self, spec, value):
+    def release(self):
+        self.binder.release()
+        if self.document is not None and self.refresh in self.document.callbacks:
+            self.document.callbacks.remove(self.refresh)
+        if self._page_binder is not None:
+            self._page_binder.release()
+            self._page_binder = None
         try:
-            self.document.set_field(spec.name, self.target(spec), value)
+            self.controller.status.disconnect(self._status)
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            self.controller.changed.disconnect(self._controller_changed)
+        except (RuntimeError, TypeError):
+            pass
+
+    def _controller_changed(self, name):
+        if name == "targets":
+            self.refresh()
+
+    def _target_chosen(self, group, selector):
+        if not self._loading:
+            targets = dict(self.controller.get("targets") or {})
+            targets[group] = selector.currentData()
+            self.controller.set("targets", targets)
+            self.refresh()
+
+    def _status(self, level, text):
+        if level == "notice":
+            self.notice.setText(text)
+        elif level == "ok":
             self.notice.clear()
-        except Exception as exc:
-            self.notice.setText(kernel.error_message(exc))
+
+    def _material_set_action(self, action):
+        if self._loading:
+            return
+        dialog = QFileDialog.getSaveFileName if action == "save" else QFileDialog.getOpenFileName
+        filename, _ = dialog(self, f"{action.capitalize()} Material Set", "", "Material Files (*.tem)")
+        if filename:
+            self.controllers.registry.run(f"materials.{action}", path=filename)
+        self.refresh()
+
+    def _environment_action(self, action):
+        if self._loading:
+            return
+        dialog = QFileDialog.getSaveFileName if action == "save" else QFileDialog.getOpenFileName
+        filename, _ = dialog(self, f"{action.capitalize()} Environment Set", "", "Environment Sets (*.tee)")
+        if filename:
+            self.controllers.registry.run(f"environment.{action}", path=filename)
+        self.refresh()
+
+    def _refresh_environments(self, current):
+        if self.environment_current is None:
+            return
+        count, error = self.controller.environment_count()
+        self.environment_available.setText("Unavailable" if error else str(count))
+        self.controller.reload()
+
+    def commit(self, spec, value):
+        self.controller.commit_field(spec.name, self.target(spec), value)
         self.refresh()

@@ -23,6 +23,7 @@ from ..preview import export_preview, preview_path, render_preview
 from ..session import Session
 from ..controllers import Controllers
 from ..controllers.objects import OBJECT_COMMANDS
+from ..controllers.features import ZONE_MODE_STATUS
 from .bindings import Binder
 from .prompts import QtPrompts
 from ..templates import TemplateProvider, IN_MAP_NOTICE
@@ -103,9 +104,7 @@ class MainWindow(QMainWindow):
         for controller in self.controllers.all():
             controller.status.connect(self._controller_status)
         self._rasters = {}
-        self._elevation_limits = self._pending_window = self._stroke_settings = None
-        self._stroke_position = None
-        self._stroke_distance = 0.0
+        self._elevation_limits = None
         self._height_stale = False
         self.type_names = {}
         self.template_provider = TemplateProvider(None)
@@ -132,6 +131,7 @@ class MainWindow(QMainWindow):
         self._terrain_failure_timer.timeout.connect(lambda: self._terrain_failed(self._terrain_failure_message))
         self.tabs = QTabWidget(self)
         self.view = MapView(self)
+        self.view.pending_track = self.controllers.tracks.pending
         self.tabs.addTab(self.view, "2D Map")
         self.tabs.addTab(QLabel("Select this tab to load the 3D terrain view."), "3D View")
         self.setCentralWidget(self.tabs)
@@ -143,11 +143,9 @@ class MainWindow(QMainWindow):
         self.properties_dock = PropertiesDock(self)
         self.placement_dock = PlacementDock(self)
         self.cinematics_dock = CinematicsDock(self, self.settings, session=self.session)
-        self.cinematics_dock.changed.connect(self._update_cinematic)
-        self.cinematics_dock.frame_changed.connect(self._update_cinematic)
+        self.controllers.cinematics.updated.connect(self._update_cinematic)
         self.events_dock = EventsDock(self, self.settings, session=self.session)
-        self.events_dock.changed.connect(self._update_replay)
-        self.events_dock.frame_changed.connect(self._update_replay)
+        self.controllers.events.updated.connect(self._update_replay)
         self.settings_dock = SettingsDock(self)
         self.features_dock = FeaturesDock(self)
         for area, dock in ((Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock),
@@ -175,8 +173,8 @@ class MainWindow(QMainWindow):
         self.view.zone_cells_requested.connect(self._zone_cells)
         self.view.zone_connect_requested.connect(self._zone_connect)
         self.view.zone_centre_requested.connect(self._zone_centre)
-        self.features_dock.controls["zones"]["brush"].currentTextChanged.connect(self._zone_brush_changed)
-        self.features_dock.controls["zones"]["cell_radius"].valueChanged.connect(self._zone_brush_changed)
+        self.controllers.zones.changed.connect(
+            lambda name: self._zone_brush_changed() if name in ("brush", "cell_radius") else None)
         self.tools_dock.changed.connect(self._tool_changed)
         self.objects_dock.selection_changed.connect(self._dock_selection)
         self.view.selection_changed.connect(self._set_selection)
@@ -291,8 +289,11 @@ class MainWindow(QMainWindow):
         self.lighting_action = QAction("Recompute lighting on save", self)
         self.lighting_action.setCheckable(True)
         file_menu.addAction(self.lighting_action)
-        self.lighting_action.toggled.connect(self.tools_dock.recompute_lighting.setChecked)
-        self.tools_dock.recompute_lighting.toggled.connect(self.lighting_action.setChecked)
+        session = self.controllers.session_controller
+        self.lighting_action.setChecked(session.get("recompute_lighting"))
+        self.lighting_action.toggled.connect(lambda checked: session.set("recompute_lighting", checked))
+        session.changed.connect(lambda name: self.lighting_action.setChecked(session.get(name))
+                                if name == "recompute_lighting" else None)
         file_menu.addSeparator()
         self._command_action(file_menu, "app.quit")
         edit_menu = self.menuBar().addMenu("&Edit")
@@ -310,8 +311,8 @@ class MainWindow(QMainWindow):
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
         self.resize_map_action = self._command_action(tools_menu, "map.resize")
-        self.reset_passability_action = self._action(tools_menu, "Reset Passability", self.reset_passability)
-        self.convert_water_action = self._action(tools_menu, "Convert Water", self.convert_water)
+        self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
+        self.convert_water_action = self._command_action(tools_menu, "water.convert")
         view_menu = self.menuBar().addMenu("&View")
         self._command_action(view_menu, "view.fit")
         self.map_camera_action = self._command_action(view_menu, "view.map_camera")
@@ -350,12 +351,9 @@ class MainWindow(QMainWindow):
         self._apply_autosave_minutes(self.autosave_minutes())
         help_menu = self.menuBar().addMenu("&Help")
         self.about_action = self._command_action(help_menu, "help.about")
-        for text, key, factor in (("Smaller brush", "[", 1 / 1.25), ("Larger brush", "]", 1.25)):
-            action = QAction(text, self)
-            action.setShortcut(key)
-            action.triggered.connect(lambda _checked=False, f=factor:
-                                     self.tools_dock.radius.setValue(self.tools_dock.radius.value() * f))
-            self.addAction(action)
+        self._command_action(None, "brush.smaller")
+        self._command_action(None, "brush.larger")
+
 
     def show_about(self):
         try:
@@ -463,7 +461,7 @@ class MainWindow(QMainWindow):
         document.callbacks.append(self._document_changed)
         self._show_snapshot(document.to_model())
         self._height_stale = document.lighting_stale
-        self.tools_dock.recompute_lighting.setChecked(document.lighting_stale)
+        self.controllers.session_controller.set("recompute_lighting", document.lighting_stale)
         self.tools_dock.configure(document, kernel.known_passability_codes())
         self.template_provider.document = document
         document.texture_catalog = self.texture_catalog
@@ -590,6 +588,7 @@ class MainWindow(QMainWindow):
         if document is not self.document:
             return
         self._autosave_revision += 1
+        self.controllers.height.refresh_range()
         self.tools_dock.height_map.refresh()
         if (self.model.width, self.model.height) != (document.width, document.height):
             # Recreate dimension-dependent rasters, scene bounds, feature grids
@@ -597,7 +596,7 @@ class MainWindow(QMainWindow):
             self._show_snapshot(document.to_model())
             self._set_selection(document.selection)
             if document.lighting_stale and not self._height_stale:
-                self.tools_dock.recompute_lighting.setChecked(True)
+                self.controllers.session_controller.set("recompute_lighting", True)
             self._height_stale = document.lighting_stale
             self._update_actions()
             return
@@ -609,7 +608,7 @@ class MainWindow(QMainWindow):
             self._request_feature_textures()
             self.features_dock.configure(self.model, editable_land=document.editable)
             if self.tools_dock.tool == "AI Zones":
-                self.view.select_feature("zones", self.features_dock.selectors["zones"].currentIndex(), center=False)
+                self.view.select_feature("zones", self.controllers.zones.record, center=False)
         if previous_objects != self.model.objects:
             self.view.sync_objects(self.model, document.selection)
             self.view.set_type_names(self.type_names)
@@ -623,7 +622,7 @@ class MainWindow(QMainWindow):
         self._terrain_dirty = True
         self.update_layers(affected)
         if document.lighting_stale and not self._height_stale:
-            self.tools_dock.recompute_lighting.setChecked(True)
+            self.controllers.session_controller.set("recompute_lighting", True)
         self._height_stale = document.lighting_stale
         self._update_actions()
 
@@ -645,63 +644,16 @@ class MainWindow(QMainWindow):
             self.features_dock.show()
             self.features_dock.raise_()
             if self.tools_dock.tool == "AI Zones":
-                self.view.select_feature("zones", self.features_dock.selectors["zones"].currentIndex(), center=False)
+                self.view.select_feature("zones", self.controllers.zones.record, center=False)
         self._update_object_actions()
 
-    def _begin_stroke(self, gx, gy):
-        if self.document is None or not self.document.editable:
-            return
-        tool = self.tools_dock.tool
-        self._stroke_settings = (tool, self.tools_dock.brush(), self.tools_dock.target.value(),
-                                 self.tools_dock.seed.value(), self.tools_dock.texture.currentData(),
-                                 self.tools_dock.passability.currentData())
-        self.document.begin_stroke(tool)
-        self._update_actions()
-        self._stroke_position = np.array(grid_to_world(gx, gy), dtype=float)
-        self._stroke_distance = 0
-        self._stroke_step(self._stroke_position)
-        self._update_actions()
 
-    def _stroke_step(self, centre):
-        tool, brush, target, seed, slot, code = self._stroke_settings
-        plane = "layers" if tool == "Paint texture" else "passability" if tool == "Paint passability" else "heights"
-        rows, columns, _ = brushes.weights(brush, centre, self.document.width, self.document.height)
-        operations = {"Raise": brushes.raise_height, "Lower": brushes.lower_height,
-                      "Smooth": brushes.smooth, "Flatten": brushes.flatten,
-                      "Set height": brushes.set_height, "Noise": brushes.noise,
-                      "Paint texture": brushes.paint_texture_slot, "Paint passability": brushes.paint_passability}
-        kwargs = {"Set height": {"target": target}, "Noise": {"seed": seed},
-                  "Paint texture": {"slot": slot}, "Paint passability": {"code": code}}.get(tool, {})
-        self._pending_window = ((rows, columns), plane)
-        try:
-            operations[tool](self.document, brush, centre, **kwargs)
-        except Exception as exc:
-            self._end_stroke()
-            QMessageBox.critical(self, "Brush refused", error_message(exc))
-        finally:
-            self._pending_window = None
 
-    def _move_stroke(self, gx, gy):
-        if self._stroke_settings is None:
-            return
-        end = np.array(grid_to_world(gx, gy), dtype=float)
-        start = self._stroke_position.copy()
-        delta = end - start
-        length = float(np.linalg.norm(delta))
-        spacing = self._stroke_settings[1].radius / 4
-        travel = spacing - self._stroke_distance
-        while length > 0 and travel <= length:
-            self._stroke_step(start + delta * (travel / length))
-            if self._stroke_settings is None:
-                return
-            travel += spacing
-        self._stroke_distance = (self._stroke_distance + length) % spacing
-        self._stroke_position = end
 
     def _end_stroke(self):
         if self.document is not None and self.document.history.stroke is not None:
             self.document.end_stroke()
-        self._stroke_settings = None
+        self.controllers.strokes.end()
         self.view._drawing = False
         self.view._zone_drag = None
         self.view._object_drag = False
@@ -725,41 +677,14 @@ class MainWindow(QMainWindow):
         for command_id in self.command_actions:
             self._sync_command(command_id)
         self.lighting_action.setEnabled(doc is not None and doc.editable)
-        for action in (self.reset_passability_action, self.convert_water_action):
-            action.setEnabled(doc is not None and doc.editable and doc.kind == "land"
-                              and doc.history.stroke is None)
         session = self.controllers.session_controller
         self.undo_action.setText(session.undo_text())
         self.redo_action.setText(session.redo_text())
         self.controllers.refresh()
         self._update_object_actions()
 
-    def reset_passability(self, _checked=False):
-        self._passability_command("reset_passability", "Reset Passability", confirm=True)
 
-    def convert_water(self, _checked=False):
-        self._passability_command("convert_water", "Convert Water")
 
-    def _passability_command(self, kind, label, *, confirm=False):
-        doc = self.document
-        if (doc is None or not doc.editable or doc.kind != "land"
-                or doc.history.stroke is not None):
-            return
-        if confirm and QMessageBox.question(
-                self, label, "Replace every passability code, including painted codes? This can be undone.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-            return
-        before = doc.passability.copy()
-        try:
-            self._pending_window = (None, "passability")
-            getattr(doc, kind)()
-            count = int(np.count_nonzero(before != doc.passability))
-            self.statusBar().showMessage(f"{label}: {count} cells changed")
-        except Exception as exc:
-            self.statusBar().showMessage(error_message(exc))
-        finally:
-            self._pending_window = None
 
     def shift_map(self, _checked=False):
         doc = self.document
@@ -914,83 +839,13 @@ class MainWindow(QMainWindow):
             if hasattr(view, signal):
                 getattr(view, signal).connect(slot)
 
-    def _run_feature(self, command):
-        try:
-            return command()
-        except Exception as exc:
-            self.statusBar().showMessage(f"Feature edit refused: {error_message(exc)}")
-            return None
 
-    def _place_decal(self, gx, gy):
-        if self.document is None:
-            return
-        x, y = grid_to_world(gx, gy)
-        settings = self.features_dock.decal_settings()
-        if self._run_feature(lambda: self.document.add_decal(x, y, **settings)):
-            self.features_dock.select("decals", len(self.document.decals)-1)
 
-    def _move_decal(self, index, dx, dy):
-        if self.document is None or not 0 <= index < len(self.document.decals or ()):
-            return
-        x, y = self.document.decals[index].position[:2]
-        wx, wy = grid_to_world(dx, dy)
-        self._run_feature(lambda: self.document.move_decal(index, x+wx, y+wy))
 
-    def _zone_brush_changed(self, *_):
-        controls = self.features_dock.controls["zones"]
-        self.view.zone_brush = controls["brush"].currentText()
-        self.view.zone_radius = controls["cell_radius"].value()
 
-    def _zone_mode_changed(self, mode):
-        self.view.set_zone_mode("")
-        if not mode or self.document is None:
-            return
 
-        def activate():
-            gate = self.document.feature_capability("zones", mode)
-            if not gate.enabled:
-                self.features_dock.clear_zone_mode()
-                raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
-            index = self.features_dock.selectors["zones"].currentIndex()
-            if index < 0:
-                return
-            self._set_selection(())
-            self.tools_dock.set_tool("AI Zones")
-            self.controllers.view.show_layer("zones")
-            self.view.select_feature("zones", index, center=False)
-            self._zone_brush_changed()
-            self.view.set_zone_mode(mode)
-            self.statusBar().showMessage({"paint_cells": "Drag to paint unowned cells into the selected zone",
-                "erase_cells": "Drag to erase cells from the selected zone", "connect": "Click another zone to toggle the selected connection type",
-                "set_centre": "Click to set the selected zone centre"}[mode])
-        self._run_feature(activate)
 
-    def _zone_cells(self, index, mode, cells):
-        if self.document is not None:
-            command = self.document.paint_zone_cells if mode == "paint_cells" else self.document.erase_zone_cells
-            self._run_feature(lambda: command(index, cells))
 
-    def _zone_connect(self, index, other):
-        if self.document is None:
-            return
-
-        def execute():
-            from ..features import connection_code
-            type_name = self.features_dock.controls["zones"]["connection_type"].currentText()
-            code = connection_code(type_name)
-            zone, target = self.document.zones[index], self.document.zones[other]
-            connected = dict(zone.connections).get(target.zone_id, 0) & code
-            command = self.document.disconnect_zones if connected else self.document.connect_zones
-            return command(index, other, type_name)
-        self._run_feature(execute)
-
-    def _zone_centre(self, index, gx, gy):
-        if self.document is not None:
-            def execute():
-                x, y = grid_to_world(gx, gy)
-                centre = kernel.object_position(self.document.tree, self.document.heights, x, y, 0.)
-                return self.document.set_zone_centre(index, centre)
-            self._run_feature(execute)
 
     def _track_placement_changed(self, active, count):
         self.cancel_track_shortcut.setEnabled(active)
@@ -1013,136 +868,6 @@ class MainWindow(QMainWindow):
                     names.append(Path(name).stem + ".tga")
         self.features_dock.set_track_textures(names)
 
-    def _feature_command(self, family, command):
-        doc, dock = self.document, self.features_dock
-        if doc is None:
-            return
-        if family == "tracks" and command == "cancel_track":
-            self.view.clear_track_placement()
-            return
-        index = dock.selectors[family].currentIndex()
-        point = dock.point_selector.currentIndex()
-        c = dock.controls[family]
-
-        def position(key):
-            return tuple(float(v.strip()) for v in c[key].text().strip("()[] ").split(","))
-
-        def execute():
-            gate = doc.feature_capability(family, "new_track" if command == "finish_track" else command)
-            if not gate.enabled:
-                raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
-            if family == "zones" and command in dock.ZONE_MODES:
-                label = next(label for label, value in dock.BUTTONS["zones"].items() if value == command)
-                button = dock.commands["zones"][label]
-                if button.isChecked():
-                    self._zone_mode_changed(command)
-                else:
-                    button.setChecked(True)
-                return
-            if family == "decals":
-                if command == "add":
-                    self.tools_dock.set_tool("Decals")
-                    self.controllers.view.show_layer(family)
-                    self.view.decal_placement = True
-                    self.statusBar().showMessage("Click to place a decal with the current settings")
-                    return
-                settings = dock.decal_settings()
-                if command == "move":
-                    return doc.move_decal(index, *position("position")[:2])
-                if command == "rotate":
-                    return doc.rotate_decal(index, settings["angle"])
-                if command == "scale":
-                    return doc.scale_decal(index, *settings["scale"])
-                if command == "set":
-                    return doc.set_decal_fields(index, **settings)
-                return doc.delete_decal(index)
-            if family == "tracks":
-                if command == "apply_river_passability":
-                    self._pending_window = (None, "passability")
-                    try:
-                        count = doc.apply_river_passability(index)
-                    finally:
-                        self._pending_window = None
-                    self.statusBar().showMessage(f"Apply river passability: {int(count)} cells became Water")
-                    return count
-                if command == "new_track":
-                    self.tools_dock.set_tool("Tracks")
-                    self.controllers.view.show_layer(family)
-                    self.view.start_track_placement()
-                    return
-                if command == "finish_track":
-                    if not self.view.track_placement:
-                        return
-                    result = doc.new_track(tuple(self.view.pending_track_points))
-                    if result:
-                        self.view.clear_track_placement()
-                        new_index = len(doc.tracks) - 1
-                        dock.select("tracks", new_index)
-                        self.view.select_feature("tracks", new_index, center=False)
-                    return result
-                if command == "set_texture":
-                    return doc.set_track_texture(index, c["texture"].currentText())
-                if command == "add":
-                    tree = kernel.import_kernel_module("ted_format").parse(doc.preview_bytes)
-                    tracks = kernel.import_kernel_module("ted_tracks").read_tracks(tree).tracks
-                    return doc.add_track(record=tracks[index].to_bytes())
-                if command == "add_point":
-                    return doc.add_control_point(index, *position("point_position"), width=c["point_width"].value())
-                if command == "move_point":
-                    return doc.move_control_point(index, point, *position("point_position"))
-                if command == "delete_point":
-                    return doc.delete_control_point(index, point)
-                if command == "delete":
-                    return doc.delete_track(index)
-                if command == "set_point":
-                    return doc.set_control_point_properties(index, point, width=c["point_width"].value())
-                if command == "set_width":
-                    return doc.set_track_width(index, point, c["track_width"].value())
-                props = dict(doc.tracks[index].properties)
-                values = {key: control.currentIndex() if isinstance(control, QComboBox) else control.value()
-                          for key, control in c.items() if key in props and key not in ("texture", "counts")}
-                values["segment_width"] = int(values["segment_width"])
-                # Z Adjust has a river-only kernel constraint.
-                if values.get("track_type") != 2:
-                    values.pop("z_adjust", None)
-                return doc.set_track_properties(index, **values)
-            if command == "reset_connections":
-                return doc.reset_zone_connections()
-            if command == "auto_connect":
-                return doc.auto_connect_zones()
-            if command == "generate":
-                if not doc.editable or doc.kind != "land":
-                    raise kernel.WriteRefusal("read-only-map", "Zone generation requires editable land")
-                results = doc.generate_zones(preserve=c["preserve"].isChecked())
-                self.statusBar().showMessage(f"Generate zones: {len(doc.zones or ())} zones")
-                guards = tuple(dict.fromkeys(guard for result in results for guard in result.guards))
-                if guards:
-                    QMessageBox.warning(self, "AI zone generation safe fallbacks",
-                        "Petroglyph's editor would crash on this map. "
-                        f"Crash guards: {', '.join(guards)}. TED-Edit applied safe fallbacks.")
-                return results
-            hint = dock.hints.currentRow()
-            if command == "set":
-                return doc.set_zone_parameters(index, name=c["name"].text())
-            if command == "add_hint":
-                return doc.add_hint(index, c["token"].currentText(), c["value"].value())
-            if command == "set_hint_value":
-                return doc.set_hint_value(index, hint, c["value"].value())
-            if command == "replace_hint":
-                return doc.replace_hint_token(index, hint, c["token"].currentText())
-            if command == "remove_hint":
-                return doc.remove_hint(index, hint)
-            if command == "delete":
-                return doc.delete_zone(index)
-            # Pass 29: the editor names a new zone New Zone N and centres it on the
-            # ground point under the viewport centre; rename it with Apply parameters.
-            view_centre = self.view.mapToScene(self.view.viewport().rect().center())
-            x, y = grid_to_world(view_centre.x(), -view_centre.y())
-            return doc.add_zone(None, kernel.object_position(doc.tree, doc.heights, x, y, 0.))
-
-        if self._run_feature(execute) and family == "zones" and command == "add":
-            self.features_dock.select("zones", len(doc.zones) - 1)
-            self.view.select_feature("zones", len(doc.zones) - 1, center=False)
 
     def _update_object_actions(self, *_):
         if not hasattr(self, "delete_action"):
@@ -1152,21 +877,19 @@ class MainWindow(QMainWindow):
         feature_capability = getattr(doc, "feature_capability", None)
         decal_gate = feature_capability("decals", "delete") if callable(feature_capability) else None
         self.delete_decal_action.setEnabled(bool(doc is not None and self.tools_dock.tool == "Decals"
-            and doc.history.stroke is None and self.features_dock.selectors["decals"].currentIndex() >= 0
+            and doc.history.stroke is None and self.controllers.decals.record >= 0
             and decal_gate is not None and decal_gate.enabled))
         self.delete_decal_action.setToolTip(decal_gate.reason if decal_gate else "Open a map")
         # Sidecar docks use the map's on-disk path for folders and recordings.
         # Attach after the first save rather than inventing an on-disk source.
         saved_doc = doc if doc is not None and doc.path is not None else None
-        self.cinematics_dock.set_map_document(saved_doc)
-        self.events_dock.set_map_document(saved_doc)
+        self.controllers.cinematics.set_sidecar(saved_doc)
+        self.controllers.events.set_sidecar(saved_doc)
         objects = self.controllers.objects
         editable, writes, _ = objects.capabilities()
         for command_id in OBJECT_COMMANDS:
             self._sync_command(command_id)
         can_place = objects.can_place()
-        self.tools_dock.buttons["Place"].setEnabled(can_place)
-        self.tools_dock.buttons["Place"].setToolTip("Click to place the selected type" if can_place else IN_MAP_NOTICE)
         self.view.objects_editable = bool(editable and writes)
         if self.tools_dock.tool == "Place":
             self.view.objects_editable = bool(can_place)
@@ -1174,7 +897,7 @@ class MainWindow(QMainWindow):
         obj = next((obj for obj in self.model.objects if obj.objectid in ids), None) if self.model and len(ids) == 1 else None
         self.properties_dock.configure(obj, self.type_names, bool(editable and not objects.active()),
                                        move_enabled=writes, space=objects.space())
-        objects.refresh()
+        self.controllers.refresh()
         self._update_cinematic()
         self._update_replay()
 
@@ -1182,20 +905,6 @@ class MainWindow(QMainWindow):
         self.view.set_replay(self.session.replay_document, self.session.playback["replay"])
         self._update_cinematic()
 
-    def _update_cinematic(self, *_):
-        dock = self.cinematics_dock
-        dock.set_actor_context(self.game_data, self.session.replay_document,
-                               self.template_provider.type_name, self.type_names)
-        try:
-            self.view.set_cinematic(self.session.cinematic_document, self.session.playback["cinematic"],
-                                    dock.resolver)
-            if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
-                self.terrain_view.set_cinematic_camera(dock.sample() if dock.look_through.isChecked() else None)
-        except Exception as exc:
-            self.view.set_cinematic(None)
-            if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
-                self.terrain_view.set_cinematic_camera(None)
-            dock.notice.setText(f"Camera preview unavailable: {exc}")
 
     def _object_command(self, command):
         return self.controllers.objects._edit(command)
@@ -1344,7 +1053,7 @@ class MainWindow(QMainWindow):
         if path is None and self.document.path is None:
             return self.save_as()
         try:
-            options = {"recompute_lighting": self.tools_dock.recompute_lighting.isChecked()}
+            options = {"recompute_lighting": self.controllers.session_controller.get("recompute_lighting")}
             result = self.document.save(**options) if path is None else self.document.save_copy(path, **options)
         except SaveRefused as exc:
             QMessageBox.critical(self, "Save refused", error_message(exc))
@@ -1381,10 +1090,10 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
-        if not self.events_dock.confirm_unsaved():
+        if not self.controllers.events.confirm_unsaved():
             event.ignore()
             return
-        if not self.cinematics_dock.confirm_unsaved():
+        if not self.controllers.cinematics.confirm_unsaved():
             event.ignore()
             return
         self._end_stroke()
@@ -1401,6 +1110,11 @@ class MainWindow(QMainWindow):
             if self.terrain_view is not None and hasattr(self.terrain_view, "cleanup"):
                 self.terrain_view.cleanup()
             self._detach_document()
+            for dock in (self.layers_dock, self.tools_dock, self.properties_dock,
+                         self.placement_dock, self.cinematics_dock, self.events_dock,
+                         self.settings_dock, self.features_dock):
+                dock.release()
+            self.binder.release()
             event.accept()
         else:
             event.ignore()
@@ -2189,3 +1903,99 @@ class MainWindow(QMainWindow):
                                 "recovered map.")
         self.statusBar().showMessage(f"Recovered {orphan.name} from its autosave; it is not saved yet")
         return True
+
+    @property
+    def _pending_window(self):
+        """The raster window the running edit touches (read by _document_changed)."""
+        return self.controllers.pending_window
+
+    @_pending_window.setter
+    def _pending_window(self, value):
+        self.controllers.pending_window = value
+
+    def _begin_stroke(self, gx, gy):
+        self.controllers.strokes.begin(gx, gy)
+
+    def _move_stroke(self, gx, gy):
+        self.controllers.strokes.move(gx, gy)
+
+    def reset_passability(self, _checked=False):
+        self.controllers.registry.run("passability.reset")
+
+    def convert_water(self, _checked=False):
+        self.controllers.registry.run("water.convert")
+
+    def begin_decal_placement(self):
+        self.view.decal_placement = True
+
+    def start_track_placement(self):
+        self.view.start_track_placement()
+
+    def clear_track_placement(self):
+        self.view.clear_track_placement()
+
+    def select_feature_record(self, family, index, in_view=False):
+        self.features_dock.select(family, index)
+        if in_view:
+            self.view.select_feature(family, index, center=False)
+
+    def view_centre_world(self):
+        centre = self.view.mapToScene(self.view.viewport().rect().center())
+        return grid_to_world(centre.x(), -centre.y())
+
+    def _run_feature(self, command):
+        return self.controllers.decals._run(command)
+
+    def _place_decal(self, gx, gy):
+        self.controllers.decals.place_at(gx, gy)
+
+    def _move_decal(self, index, dx, dy):
+        self.controllers.decals.move_by(index, dx, dy)
+
+    def _zone_brush_changed(self, *_):
+        zones = self.controllers.zones
+        self.view.zone_brush = zones.get("brush")
+        self.view.zone_radius = zones.get("cell_radius")
+
+    def _zone_mode_changed(self, mode):
+        self.view.set_zone_mode("")
+        zones = self.controllers.zones
+        if not mode or self.document is None or not zones.activate_mode(mode):
+            return
+        self._set_selection(())
+        self.controllers.session_controller.set("tool", "AI Zones", force=True)
+        self.controllers.view.show_layer("zones")
+        self.view.select_feature("zones", zones.record, center=False)
+        self._zone_brush_changed()
+        self.view.set_zone_mode(mode)
+        self.statusBar().showMessage(ZONE_MODE_STATUS[mode])
+
+    def _zone_cells(self, index, mode, cells):
+        if self.document is not None:
+            self.controllers.zones.paint(index, mode, cells)
+
+    def _zone_connect(self, index, other):
+        if self.document is not None:
+            self.controllers.zones.connect(index, other)
+
+    def _zone_centre(self, index, gx, gy):
+        if self.document is not None:
+            self.controllers.zones.set_centre(index, gx, gy)
+
+    def _feature_command(self, family, command):
+        return self.controllers.by_id(family).execute(command)
+
+    def _update_cinematic(self, *_):
+        cinematics = self.controllers.cinematics
+        cinematics.set_actor_context(self.game_data, self.session.replay_document,
+                                     self.template_provider.type_name, self.type_names)
+        try:
+            self.view.set_cinematic(self.session.cinematic_document, self.session.playback["cinematic"],
+                                    cinematics.resolver)
+            if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
+                self.terrain_view.set_cinematic_camera(cinematics.sample() if cinematics.get("look_through") else None)
+        except Exception as exc:
+            self.view.set_cinematic(None)
+            if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
+                self.terrain_view.set_cinematic_camera(None)
+            cinematics.report("notice", f"Camera preview unavailable: {exc}")
