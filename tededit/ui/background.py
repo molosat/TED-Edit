@@ -1,5 +1,6 @@
 """Qt worker tasks: disk/archive work stays outside the GUI thread."""
 
+import shiboken6
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
 from ..dds import decode_dds, decode_tga
@@ -22,7 +23,18 @@ class Task(QRunnable):
             result = self.operation()
         except Exception as exc:
             result = exc
-        self.signals.finished.emit(self.key, result)
+        # The receiver can be gone by now: PySide deletes this parentless
+        # signals object while tearing the application down at exit, and the
+        # global pool still waits for running workers. Nobody is left to take
+        # the result, so it is dropped.
+        if not shiboken6.isValid(self.signals):
+            return
+        try:
+            self.signals.finished.emit(self.key, result)
+        except RuntimeError:
+            # Deleted between the check and the emit; anything else is real.
+            if shiboken6.isValid(self.signals):
+                raise
 
 
 def _mod_options(mods):

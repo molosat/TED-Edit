@@ -8,6 +8,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
+import shiboken6
 from PySide6.QtCore import QByteArray, QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
@@ -114,6 +115,8 @@ class MainWindow(QMainWindow):
         self.texture_catalog = None
         self._game_generation = self._map_generation = 0
         self._tasks = {}
+        # Set once the window accepts its close: no worker starts or reports after it.
+        self._closed = False
         self._textures_requested = None
         self._object_assets_requested = None
         self._particle_assets_requested = None
@@ -1100,6 +1103,7 @@ class MainWindow(QMainWindow):
         if self._confirm_unsaved():
             self._save_layout()
             self.autosave_timer.stop()
+            self._detach_tasks()
             # The map is saved, unchanged or explicitly discarded here, so the
             # recovery copy has no edits left to protect.
             try:
@@ -1218,7 +1222,33 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Lobby preview written: {written}")
         return True
 
+    def _detach_tasks(self):
+        """Cancel queued workers and cut running ones off from the closing window.
+
+        A running QRunnable cannot be stopped; it finishes on its own and its
+        result is dropped, so it can neither reach the released docks nor
+        chain a further load (templates -> xml) after the window closed.
+        """
+        self._closed = True
+        pool = QThreadPool.globalInstance()
+        for task in (*self._tasks.values(), *self._autosave_running):
+            # A finished task whose result is still queued was already
+            # auto-deleted by the pool, possibly between the check and the
+            # take; only its signals object remains. A taken task stays
+            # parented to the pool until exit, which closing this window is.
+            if shiboken6.isValid(task):
+                try:
+                    pool.tryTake(task)
+                except RuntimeError:
+                    pass
+            task.signals.finished.disconnect()
+        self._tasks.clear()
+        self._autosave_running.clear()
+        self._autosave_task = None
+
     def _start_task(self, key, operation):
+        if self._closed:
+            return
         task = Task(key, operation)
         self._tasks[key] = task
         task.signals.finished.connect(self._task_finished)
@@ -1271,6 +1301,9 @@ class MainWindow(QMainWindow):
 
     @Slot(object, object)
     def _task_finished(self, key, result):
+        # A result posted just before close can still arrive after the disconnect.
+        if self._closed:
+            return
         self._tasks.pop(key, None)
         self._update_progress()
         if key[1] != self._game_generation:
@@ -1819,6 +1852,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _autosave_finished(self, key, result):
+        if self._closed:
+            return
         self._autosave_running = {task for task in self._autosave_running if task.key != key}
         pending = self._autosave_task
         if pending is None or key != pending[0].key:
