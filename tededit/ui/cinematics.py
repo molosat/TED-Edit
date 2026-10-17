@@ -437,7 +437,7 @@ class CinematicsDock(QDockWidget):
     def update_buttons(self):
         if not self._refreshing:
             self.session.set_record("cinematic.row", self.table.currentRow())
-        self.controller.refresh()
+        self.controller.request_refresh()
 
     def _commit_prepared_frame(self, document, frame):
         if self.document is not document:

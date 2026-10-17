@@ -307,7 +307,7 @@ class SettingsDock(QDockWidget):
 
     def _refresh_texture_selector(self):
         # The brush picker shows the reopened layer names (material-set load, undo).
-        self.controllers.texture.refresh()
+        self.controllers.texture.request_refresh()
 
 
 

@@ -138,7 +138,7 @@ class EnvironmentController(ToolController):
         """The document changed under the panel: re-announce the current environment."""
         self.normalize_targets()
         self.changed.emit("environment")
-        self.refresh()
+        self.request_refresh()
 
     def _apply(self, operation):
         try:

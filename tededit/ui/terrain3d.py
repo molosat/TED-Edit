@@ -13,9 +13,9 @@ import numpy as np
 import shiboken6
 from OpenGL import GL
 from PySide6.QtCore import QEvent, QTimer, Qt, Signal
-from PySide6.QtGui import QOffscreenSurface, QSurfaceFormat
+from PySide6.QtGui import QOffscreenSurface, QResizeEvent, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from ..model import MapModel
 from ..feature_preview import track_mesh, _texture
@@ -327,6 +327,9 @@ class Terrain3DView(QOpenGLWidget):
         self._track_timer.timeout.connect(self._animate_tracks)
         self._suspended = False
         self._awaiting_present = False
+        self._resume_needs_frame = False
+        self._pending_resize = False
+        self._framebuffer_geometry = None
         # Configure Qt only once lifecycle callbacks can use all view state.
         fmt = QSurfaceFormat()
         fmt.setVersion(3, 3)
@@ -353,6 +356,8 @@ class Terrain3DView(QOpenGLWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self._pending_resize and not self._suspended:
+            self.resizeEvent(QResizeEvent(self.size(), self.size()))
         self._sync_track_timer()
 
     def hideEvent(self, event):
@@ -360,7 +365,8 @@ class Terrain3DView(QOpenGLWidget):
         super().hideEvent(event)
 
     def _frame_swapped(self):
-        if self._awaiting_present and self._failure is None:
+        if (self._awaiting_present and not self._suspended and not self._resume_needs_frame
+                and self._failure is None):
             self._awaiting_present = False
             self.first_presented.emit(perf_counter())
 
@@ -374,14 +380,35 @@ class Terrain3DView(QOpenGLWidget):
 
     def suspend_rendering(self):
         self._suspended = True
+        self._resume_needs_frame = True
         self._track_timer.stop()
         self.setUpdatesEnabled(False)
 
     def resume_rendering(self):
+        # Resolve posted chrome requests while resize events still coalesce.
+        self.setUpdatesEnabled(False)
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
         self._suspended = False
+        if self._pending_resize and self.isVisible():
+            # Qt's resize handler also sends a paint event. Keep updates off
+            # until the final FBO exists, then request one asynchronous frame.
+            self.resizeEvent(QResizeEvent(self.size(), self.size()))
         self.setUpdatesEnabled(True)
         self._sync_track_timer()
         self.update()
+
+    def resizeEvent(self, event):
+        if self._suspended:
+            # Qt's resizeEvent recreates the FBO even with updates disabled.
+            # Only deliver the final size, after all destination layout work.
+            self._pending_resize = True
+            return
+        self._pending_resize = False
+        geometry = (event.size(), self.devicePixelRatioF())
+        if self.isValid() and geometry == self._framebuffer_geometry:
+            return
+        super().resizeEvent(event)
+        self._framebuffer_geometry = geometry
 
     def cancel_gestures(self):
         self._last_mouse = None
@@ -929,10 +956,11 @@ class Terrain3DView(QOpenGLWidget):
         return np.ascontiguousarray((projection @ view).T)
 
     def paintGL(self) -> None:
-        if self._failure is not None:
+        if self._failure is not None or self._suspended:
             return
         try:
             self._paint_gl()
+            self._resume_needs_frame = False
         except Exception as exc:
             self._failure = str(exc)
             self.failed.emit(self._failure)

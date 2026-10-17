@@ -1,6 +1,7 @@
 """The Legacy shell: today's docks and tabs, re-bound to the controllers."""
 
 from PySide6.QtCore import QByteArray, Qt
+import shiboken6
 
 from ..cinematics import CinematicsDock
 from ..docks import LayersDock, ObjectsDock, PlacementDock, PropertiesDock, ToolsDock
@@ -39,6 +40,9 @@ class LegacyShell(Shell):
             self.docks[name] = dock
 
     def bind(self):
+        if self._parked:
+            self.resume()
+            return
         window, docks, links = self.window, self.docks, self.links
         links.connect(docks["tools"].height_map.message, window.statusBar().showMessage)
         links.connect(docks["features"].selected, window._feature_dock_selected)
@@ -46,35 +50,104 @@ class LegacyShell(Shell):
         links.connect(docks["objects"].selection_changed, window._dock_selection)
         links.connect(docks["properties"].move_requested, window._property_move)
         links.connect(docks["properties"].heading_requested, window._property_rotate)
-        links.connect(docks["placement"].changed, window._update_object_actions)
+        links.connect(docks["placement"].changed, window._request_object_actions)
+
+    def sync(self):
+        """Bespoke views missed notifications while parked; controllers stayed live."""
+        docks = self.docks
+        if self.needs_refresh("document.map", "session", "height", "texture", "passability", "water"):
+            docks["tools"].sync()
+        if self.needs_refresh("document.map", "selection", "records", "decals", "tracks", "zones"):
+            docks["features"].sync()
+        if self.needs_refresh("document.map", "environment"):
+            docks["settings"].refresh()
+        for name, kind in (("cinematics", "cinematic"), ("events", "replay")):
+            if not self.needs_refresh("document." + kind, name, "records", "playback"):
+                continue
+            dock = docks[name]
+            # Reattach using the session's selected row rather than a stale row.
+            blocked = dock.table.blockSignals(True)
+            dock.table.setRowCount(0)
+            dock.table.blockSignals(blocked)
+            dock._attach(dock.document, keep_position=True)
 
     def mount(self):
         window = self.window
+        installed = getattr(self, "_docks_installed", False)
         for name, area in DOCKS:
             dock = self.docks[name]
-            window.addDockWidget(area, dock)
-            dock.show()
-        window.tabifyDockWidget(self.docks["cinematics"], self.docks["events"])
+            if not installed:
+                window.addDockWidget(area, dock)
+            dock.setVisible(getattr(self, "_dock_visibility", {}).get(name, True))
+        if not installed:
+            window.tabifyDockWidget(self.docks["cinematics"], self.docks["events"])
+        self._docks_installed = True
+        self._layout_restored = False
         for name, _area in DOCKS:
             window.view_menu.addAction(self.docks[name].toggleViewAction())
 
+    def layout_ready(self):
+        if not self._layout_restored:
+            self.restore_layout(getattr(self, "_unmounted_layout", None))
+        self.window.layout().activate()
+
     def unmount(self):
         window = self.window
+        # Capture before hiding any dock or changing the central chrome. Dock
+        # sizes alone cannot describe splitters, tab groups or floating docks.
+        self._unmounted_layout = self.save_layout()
+        self._floating_geometries = {name: dock.geometry() for name, dock in self.docks.items()
+                                     if dock.isFloating()}
+        self._dock_visibility = {name: not self.docks[name].isHidden() for name, _ in DOCKS}
         for name, _area in DOCKS:
             dock = self.docks[name]
             window.view_menu.removeAction(dock.toggleViewAction())
-            window.removeDockWidget(dock)
+            # Retain QMainWindow's dock geometry, tab groups and floating state.
             dock.hide()
+
+    def retire(self):
+        for dock in self.docks.values():
+            if shiboken6.isValid(dock):
+                self.window.removeDockWidget(dock)
+                # restoreState searches child docks by objectName. Retired
+                # widgets must not shadow a replacement before DeferredDelete.
+                dock.hide()
+                dock.setParent(None)
+        super().retire()
 
     def save_layout(self):
         from ..main_window import WINDOW_STATE_VERSION
+        if self._parked:
+            return QByteArray(self._unmounted_layout)
+        if self.window.updatesEnabled():
+            self._raised_docks = [name for name, dock in self.docks.items()
+                                  if self.window.tabifiedDockWidgets(dock) and not dock.visibleRegion().isEmpty()]
+        self.window.layout().activate()
         return self.window.saveState(WINDOW_STATE_VERSION)
 
     def restore_layout(self, data):
         from ..main_window import WINDOW_STATE_VERSION
         if not isinstance(data, (QByteArray, bytes)) or not len(data):
             return False
-        return bool(self.window.restoreState(QByteArray(data), WINDOW_STATE_VERSION))
+        if bytes(data) == bytes(getattr(self, "_unmounted_layout", b"")):
+            # Showing docks in construction order can select the other tab.
+            # Re-expose the live tab after activation before comparing state.
+            for name in getattr(self, "_raised_docks", ()):
+                self.docks[name].raise_()
+        # Compare only after the destination's final outer layout activation.
+        # A redundant restore redistributes docks and resizes the viewport;
+        # rearranged splitters must still restore when Qt retained stale sizes.
+        restored = (self.window.saveState(WINDOW_STATE_VERSION) == QByteArray(data)
+                    or bool(self.window.restoreState(QByteArray(data), WINDOW_STATE_VERSION)))
+        if restored:
+            if bytes(data) == bytes(getattr(self, "_unmounted_layout", b"")):
+                # Qt clamps floating windows to the current screen on restore.
+                # For the same parked layout, retain their exact live geometry
+                # (including a window straddling screens) after restoring docks.
+                for name, geometry in self._floating_geometries.items():
+                    self.docks[name].setGeometry(geometry)
+            self._layout_restored = True
+        return restored
 
     def wants_3d(self):
         return self.window.view_host.current_workspace() == 1

@@ -2,6 +2,7 @@
 
 import ctypes
 import sys
+from time import perf_counter
 
 import pytest
 
@@ -19,6 +20,93 @@ def app():
     from tededit.tools import hotswap_spike
     hotswap_spike.keep_display_awake()
     return hotswap_spike.application()
+
+
+@pytest.fixture
+def presenting_view(app):
+    from PySide6.QtWidgets import QWidget
+    from tededit.d3d.renderer import load_dll
+    from tededit.tools import hotswap_spike
+    from tededit.ui.d3d_view import D3DView
+
+    try:
+        load_dll()
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"tedrender.dll unavailable: {exc}")
+    # A child can grow beyond a monitor's width without the window manager
+    # clamping a top-level window's geometry to its maximum tracking size.
+    host = QWidget()
+    host.resize(800, 600)
+    view = D3DView(host)
+    view.resize(640, 480)
+    failures, presented = [], []
+    view.failed.connect(failures.append)
+    view.first_presented.connect(presented.append)
+    try:
+        view.expect_first_present()
+        host.show()
+        view.show()
+        assert hotswap_spike.wait_for(lambda: presented or failures, 3000)
+        assert presented and failures == []
+        yield view
+    finally:
+        view.cleanup()
+        view.close()
+        host.close()
+        host.deleteLater()
+        app.processEvents()
+
+
+def test_resize_within_back_buffer_does_not_reset_and_presents_new_size(presenting_view):
+    from tededit.tools import hotswap_spike
+
+    view = presenting_view
+    renderer = view.renderer
+    count, generation, allocation = renderer.reset_count(), renderer.reset_generation, renderer.back_buffer_size
+    presented = []
+    view.first_presented.connect(presented.append)
+    view.expect_first_present()
+    start = perf_counter()
+    view.resize(320, 240)
+    assert hotswap_spike.wait_for(lambda: presented, 3000)
+    assert renderer.view_size == view._pixel_size()
+    assert all(v <= b for v, b in zip(renderer.view_size, allocation))
+    assert renderer.reset_count() == count and renderer.reset_generation == generation
+    assert renderer.back_buffer_size == allocation and view.renderer is renderer
+    print(f"WITHIN_BUFFER_RESIZE_MS {(presented[0] - start) * 1000:.6f}")
+
+
+def test_resize_past_back_buffer_resets_exactly_once(presenting_view):
+    from tededit.tools import hotswap_spike
+
+    view = presenting_view
+    renderer = view.renderer
+    count, generation = renderer.reset_count(), renderer.reset_generation
+    buffer_w, buffer_h = renderer.back_buffer_size
+    ratio = view.devicePixelRatioF()
+    presented = []
+    view.first_presented.connect(presented.append)
+    view.expect_first_present()
+    # Grow one dimension only, by more than the DPI rounding error.
+    view.resize(int(buffer_w / ratio) + 2, 240)
+    assert hotswap_spike.wait_for(lambda: presented, 3000)
+    assert renderer.view_size == view._pixel_size()
+    assert renderer.view_size[0] > buffer_w
+    assert renderer.back_buffer_size[0] >= renderer.view_size[0]
+    assert renderer.back_buffer_size[1] >= buffer_h
+    assert renderer.reset_count() == count + 1 and renderer.reset_generation == generation + 1
+    assert view.renderer is renderer and view.native_window_generation == 0
+    # A failed allocation must not poison the retained buffer size and prevent
+    # recovery on this same HWND when Qt subsequently supplies a valid size.
+    allocation = renderer.back_buffer_size
+    _pend_reset(renderer)
+    assert renderer.reset_count() == count + 1
+    assert renderer.resize(*view._pixel_size())
+    assert renderer.back_buffer_size == allocation
+    assert renderer.reset_count() == count + 2
+    presented.clear()
+    view.expect_first_present()
+    assert hotswap_spike.wait_for(lambda: presented, 3000)
 
 
 def test_main_window_opens_land_map_and_presents_d3d_terrain(app, monkeypatch, tmp_path, make_map):

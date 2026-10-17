@@ -85,6 +85,7 @@ class D3DView(QWidget):
         self._awaiting_present = False
         self._surface_watch = _SurfaceWatch(self)
         self._watched_handle = None
+        self._screens = []
         # A parented widget can receive WinIdChange synchronously here. Every
         # field used by the event handlers and cleanup must already exist.
         for attribute in (Qt.WidgetAttribute.WA_NativeWindow,
@@ -97,6 +98,9 @@ class D3DView(QWidget):
         self.setMouseTracking(True)
         # The top-level close can destroy the child without sending it closeEvent.
         QApplication.instance().aboutToQuit.connect(self.cleanup)
+        QApplication.instance().screenAdded.connect(self._screens_changed)
+        QApplication.instance().screenRemoved.connect(self._screens_changed)
+        self._screens_changed()
 
     def paintEngine(self):
         return None
@@ -171,6 +175,26 @@ class D3DView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._display_changed()
+
+    def _screens_changed(self, *args):
+        for screen in self._screens:
+            try:
+                for signal in (screen.geometryChanged, screen.logicalDotsPerInchChanged,
+                               screen.physicalDotsPerInchChanged):
+                    signal.disconnect(self._display_changed)
+            except RuntimeError:  # a removed screen's QObject may already be gone
+                pass
+        self._screens = list(QApplication.screens())
+        for screen in self._screens:
+            for signal in (screen.geometryChanged, screen.logicalDotsPerInchChanged,
+                           screen.physicalDotsPerInchChanged):
+                signal.connect(self._display_changed)
+        self._display_changed()
+
+    def _display_changed(self, *args):
+        # tr_resize re-evaluates physical monitor modes even at the same view
+        # size. Keep all display/DPI notifications coalesced during a swap.
         size = self._pixel_size()
         if self._suspended:
             self._pending_resize = size
@@ -232,6 +256,7 @@ class D3DView(QWidget):
         handle = self.windowHandle()
         if handle is not None and handle is not self._watched_handle:
             handle.installEventFilter(self._surface_watch)
+            handle.screenChanged.connect(self._display_changed)
             self._watched_handle = handle
 
     def _surface_destroying(self):
@@ -269,7 +294,7 @@ class D3DView(QWidget):
     def resume_rendering(self):
         if self._suspended:
             # Resolve queued chrome/layout changes while resize events still
-            # coalesce, before resetting the device and presenting readiness.
+            # coalesce, before resizing the view and presenting readiness.
             QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
         self._suspended = False
         if self.isVisible() and not self._failed:
@@ -306,6 +331,8 @@ class D3DView(QWidget):
         elif kind == QEvent.Type.WinIdChange and getattr(self, "_hwnd", None) is not None:
             # Let Qt finish creating the new window before the device is rebuilt.
             QTimer.singleShot(0, self, self._check_native_window)
+        elif kind == QEvent.Type.DevicePixelRatioChange and getattr(self, "_timer", None) is not None:
+            QTimer.singleShot(0, self, self._display_changed)
         return super().event(event)
 
     def mousePressEvent(self, event):

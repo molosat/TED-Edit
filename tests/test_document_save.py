@@ -24,7 +24,7 @@ def make_map(tmp_path):
     def make(width=7, height=5, *, lighting=False, names=None, kind=1):
         count = width*height
         samples = [(i*512) % 16000 - 8000 for i in range(count)]
-        cells = [(h & 0xFFFF) | ((i % 16) << 16) | ((40+i) << 24)
+        cells = [(h & 0xFFFF) | ((i % 16) << 16) | (((40 + i) % 256) << 24)
                  for i, h in enumerate(samples)]
         layers = fx.layer_list(fx.retail_like_names() if names is None else names)
         extra = fx.passability_chunk(([1, 2, 32, 128, 256, 4]*count)[:count])
@@ -60,6 +60,17 @@ def assert_only_offsets(before, after, allowed):
     assert len(before) == len(after)
     actual = {i for i, (a, b) in enumerate(zip(before, after)) if a != b}
     assert actual and actual <= set(allowed)
+
+
+@pytest.mark.parametrize("width,height", [(33, 33), (257, 257)])
+def test_make_map_scales_with_bounded_high_byte(make_map, width, height):
+    doc, raw = make_map(width, height, lighting=True)
+    count = width * height
+    cells = struct.unpack_from(f"<{count}I", raw, sample_offset(raw))
+    assert doc.heights.shape == (height, width)
+    assert [cell >> 24 for cell in cells] == [(40 + i) % 256 for i in range(count)]
+    assert [cell & 0xFFFF for cell in cells] == [((i * 512) % 16000 - 8000) & 0xFFFF for i in range(count)]
+    assert [(cell >> 16) & 0xFF for cell in cells] == [i % 16 for i in range(count)]
 
 
 def test_open_bytes_and_exact_planes(make_map):

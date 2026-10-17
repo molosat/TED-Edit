@@ -405,7 +405,7 @@ class EventsDock(QDockWidget):
             widget.setEnabled(move)
         for widget in (self.target, self.hard_point, self.hard_point_name):
             widget.setEnabled(attack)
-        self.controller.refresh()
+        self.controller.request_refresh()
 
     def _edit_selected(self, field, value):
         entry = self.selected_entry()

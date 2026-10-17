@@ -2,11 +2,39 @@
 
 import os
 import sys
+import threading
 
 import numpy as np
 import pytest
 
 from tededit.d3d import renderer as module
+
+
+def test_resize_diagnostics_use_native_sizes_and_actual_reset_count():
+    from types import SimpleNamespace
+
+    def sizes(*outputs):
+        for output, value in zip(outputs, (320, 240, 3840, 2160)):
+            output._obj.value = value
+        return 0
+
+    renderer = module.Renderer.__new__(module.Renderer)
+    renderer._closed = False
+    renderer._thread = threading.get_ident()
+    renderer._dll = SimpleNamespace(tr_get_sizes=sizes, tr_reset_count=lambda: 7,
+                                    tr_destroy=lambda: 0)
+    try:
+        assert renderer.view_size == (320, 240)
+        assert renderer.back_buffer_size == (3840, 2160)
+        assert renderer.reset_count() == 7
+        renderer._dll.tr_reset_count = lambda: module.NOT_READY
+        with pytest.raises(module.RendererError) as caught:
+            renderer._check(renderer._dll.tr_reset_count(), "not ready")
+        assert caught.value.status == module.NOT_READY
+    finally:
+        renderer.close()
+    with pytest.raises(module.RendererError, match="closed"):
+        renderer.reset_count()
 
 
 def test_missing_dll_has_actionable_import_error(monkeypatch):
@@ -97,6 +125,15 @@ technique t0 { pass p0 { ZEnable = FALSE; CullMode = NONE;
     VertexShader = compile vs_2_0 vs(); PixelShader = compile ps_2_0 ps(); } }"""
 
 
+def _force_native_reset(renderer, width, height):
+    """Exercise resource reconstruction even with monitor-sized back buffers."""
+    before = renderer.reset_count()
+    buffer_width, _ = renderer.back_buffer_size
+    assert renderer.resize(buffer_width + 2, height)
+    assert renderer.resize(width, height)
+    assert renderer.reset_count() == before + 1
+
+
 def _native_block_rows(renderer):
     """Phase 5b batched blocks: a matrix-array palette and a vector per row,
     a block replaced in place, and a failing row reported with its index."""
@@ -121,7 +158,7 @@ def _native_block_rows(renderer):
     assert done == 1 and isinstance(error, module.RendererError)
     # A reset rebuilds blocks from their recorded values: the float4x3 palette
     # must come back in the parameter's own layout.
-    assert isinstance(renderer.resize(320, 240), bool)
+    _force_native_reset(renderer, 320, 240)
     np.testing.assert_allclose(renderer.capture(16, 16, draw(ids[1]), (0, 0, 0))[8, 8], (0, 0, 255, 255), atol=1)
     for block in ids:
         renderer.delete_param_block(int(block))
@@ -159,7 +196,7 @@ def _native_targets(renderer):
     with pytest.raises(module.RendererError):
         renderer.render_target(target, [(effect, mesh, 0, 1, -1, -1, -1, target, 0, -1)])
     # Targets bind like textures and survive a reset (contents are re-rendered).
-    assert isinstance(renderer.resize(200, 150), bool)
+    _force_native_reset(renderer, 200, 150)
     assert renderer.render_target(target, [], 0xFF405060)
     assert tuple(renderer.read_texture(target, 16, 8)[0, 0]) == (0x40, 0x50, 0x60, 0xFF)
     np.testing.assert_array_equal(renderer.read_texture(baked, 1, 1, level=4)[0, 0], (0, 0, 255, 255))
@@ -221,7 +258,7 @@ def _native_shadows(renderer):
     for _ in range(2):
         rgba = renderer.capture(32, 32, soft, (0, 0, 0))
         assert rgba[28, 4, 0] < 5 and rgba[4, 28, 0] > 250
-        assert isinstance(renderer.resize(300, 200), bool)  # the frame copy is rebuilt after a reset
+        _force_native_reset(renderer, 300, 200)  # the frame copy is rebuilt after a reset
     with pytest.raises(module.RendererError):
         renderer.capture(32, 32, scene + soft[-1:], (0, 0, 0))   # FRAME_TEXTURE before any copy
     assert isinstance(renderer.back_buffer_alpha, bool)
@@ -299,7 +336,7 @@ def _native_post(renderer):
         np.testing.assert_allclose(rgba[8, 8, :3], (64, 64, 192), atol=1)
         np.testing.assert_array_equal(renderer.read_texture(small, 4, 4)[2, 2, :3], (255, 255, 0))
         np.testing.assert_array_equal(renderer.read_texture(big, 16, 16)[8, 8, :3], (255, 255, 0))
-        assert isinstance(renderer.resize(260, 180), bool)   # targets and bindings survive a reset
+        _force_native_reset(renderer, 260, 180)  # targets and bindings survive a reset
     for bad in ([module.set_target_draw(big), quad(show, 6)],               # samples the bound target
                 [module.set_target_draw(small), module.copy_target_draw(small)],
                 [module.set_target_draw(small), module.CLEAR_DEPTH_DRAW],     # no depth surface there

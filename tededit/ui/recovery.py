@@ -37,6 +37,8 @@ class RendererRecovery(QObject):
             self._queue_recovery(message)
 
     def _switch_finished(self, destination, ok, message):
+        if self.window.interface_switcher.pending is not None:
+            return  # a refused re-entrant request is not the active switch's outcome
         if self.recovery_pending:
             if not self._recovering:
                 self._recovery_timer.start(0)  # finish the accepted recovery or resume after another switch
@@ -102,6 +104,7 @@ class RendererRecovery(QObject):
             self._recovery_timer.start(50)
             return
         self.cancel_recovery()
+        window.interface_switcher.release_parked()
         window._update_actions()
         window.controllers.session_controller.report(
             "error", f"3D view unavailable: {message}. Switched to Legacy's 2D map; "

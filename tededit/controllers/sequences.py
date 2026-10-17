@@ -51,13 +51,13 @@ class SequenceController(ToolController):
     def _replaced(self, kind, document):
         if kind == self.kind:
             self.document_replaced(document)
-            self.refresh()
+            self.request_refresh()
             self.updated.emit()
 
     def _edited(self, kind, document):
         if kind == self.kind:
             self.document_edited()
-            self.refresh()
+            self.request_refresh()
             self.updated.emit()
 
     def _played(self, kind, frame):
@@ -88,7 +88,7 @@ class SequenceController(ToolController):
 
     def set_sidecar(self, document):
         self.sidecar = document
-        self.refresh()
+        self.hub.request_refresh(self)
 
     def set_document(self, document):
         self.session.set_document(self.kind, document)
@@ -269,7 +269,7 @@ class CinematicsController(SequenceController):
         if key == "cinematic.slot":
             self.changed.emit("slot")
         elif key == "cinematic.row":
-            self.refresh()
+            self.request_refresh()
 
     def _setting_changed(self, name):
         if name == "preview_actor_animations":
@@ -309,7 +309,7 @@ class CinematicsController(SequenceController):
     def set_sidecar(self, document):
         self.sidecar = document
         self.begin_actor_preview()
-        self.refresh()
+        self.hub.request_refresh(self)
 
     def new(self):
         if self.confirm_unsaved():
@@ -501,7 +501,7 @@ class EventsController(SequenceController):
         self.sidecar = document
         if self.document is not None:
             self.document.set_is_space(document is not None and document.kind == "space")
-        self.refresh()
+        self.request_refresh()
 
     def before_save(self):
         if self.sidecar is not None:

@@ -150,7 +150,7 @@ def load_dll():
                        "tr_effect_string", "tr_select_engine_technique", "tr_record_block",
                        "tr_record_blocks", "tr_reset_generation", "tr_set_values",
                        "tr_back_buffer_alpha", "tr_set_effect_pass", "tr_adapter_vendor",
-                       "tr_effect_fixed_function"):
+                       "tr_effect_fixed_function", "tr_reset_count", "tr_get_sizes"):
             getattr(dll, export)
         return dll
     except (OSError, AttributeError) as exc:
@@ -199,6 +199,7 @@ class Renderer:
             "tr_record_block": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
             "tr_record_blocks": [ct.c_int, _INT, ct.c_int, ct.c_char_p, _INT, _FLOAT, _INT, _INT],
             "tr_reset_generation": [], "tr_back_buffer_alpha": [],
+            "tr_reset_count": [], "tr_get_sizes": [_INT, _INT, _INT, _INT],
             "tr_set_effect_pass": [ct.c_int, ct.c_int], "tr_adapter_vendor": [],
             "tr_set_values": [ct.c_int, ct.c_int, ct.c_char_p, _INT, _FLOAT],
             "tr_set_render_state_preset": [ct.c_int, _UINT, ct.c_int],
@@ -263,6 +264,27 @@ class Renderer:
     def resize(self, width, height):
         self._guard()
         return self._check(self._dll.tr_resize(self._dimension(width), self._dimension(height))) == 0
+
+    def reset_count(self):
+        """Actual successful ResetEx calls (ordinary within-buffer resizes do none)."""
+        self._guard()
+        return self._check(self._dll.tr_reset_count())
+
+    def _sizes(self):
+        self._guard()
+        sizes = [ct.c_int() for _ in range(4)]
+        self._check(self._dll.tr_get_sizes(*(ct.byref(value) for value in sizes)))
+        return tuple(value.value for value in sizes)
+
+    @property
+    def view_size(self):
+        """Current native view size in pixels, independent of allocation size."""
+        return self._sizes()[:2]
+
+    @property
+    def back_buffer_size(self):
+        """Allocated swap-chain size in pixels, for lifecycle diagnostics."""
+        return self._sizes()[2:]
 
     def close(self):
         if not self._closed:

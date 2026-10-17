@@ -181,6 +181,63 @@ def test_suspended_resizes_reset_once_to_final_pixel_size_before_render(view):
     assert calls == [("resize", view._pixel_size())]
 
 
+def test_screen_changes_recheck_allocation_and_coalesce_dpi_resizes(view, monkeypatch):
+    from PySide6.QtCore import QObject, Signal
+
+    class Screen(QObject):
+        geometryChanged = Signal(object)
+        logicalDotsPerInchChanged = Signal(float)
+        physicalDotsPerInchChanged = Signal(float)
+
+    screen = Screen()
+    calls = []
+    view.renderer.resize = lambda *size: calls.append(size) or True
+    monkeypatch.setattr(d3d_view.QApplication, "screens", lambda: [screen])
+    view._screens_changed()  # screen added, even with unchanged view dimensions
+    assert calls == [view._pixel_size()]
+    view._screens_changed()  # reconnecting must not double-connect DPI signals
+    calls.clear()
+    screen.geometryChanged.emit(None)
+    assert calls == [view._pixel_size()]
+    calls.clear()
+    view.suspend_rendering()
+    monkeypatch.setattr(view, "devicePixelRatioF", lambda: 2.0)
+    screen.logicalDotsPerInchChanged.emit(192.0)
+    screen.physicalDotsPerInchChanged.emit(192.0)
+    assert calls == []
+    view.resume_rendering()
+    assert calls == [(view.width() * 2, view.height() * 2)]
+    monkeypatch.setattr(d3d_view.QApplication, "screens", lambda: [])
+    view._screens_changed()  # removed screen is disconnected; allocation is rechecked
+    calls.clear()
+    screen.geometryChanged.emit(None)
+    assert calls == []
+
+
+def test_device_pixel_ratio_event_resizes_without_logical_resize(app, view, monkeypatch):
+    calls = []
+    view.renderer.resize = lambda *size: calls.append(size) or True
+    monkeypatch.setattr(view, "devicePixelRatioF", lambda: 1.5)
+    app.sendEvent(view, QEvent(QEvent.Type.DevicePixelRatioChange))
+    app.processEvents()
+    assert calls and calls[-1] == view._pixel_size() == (300, 225)
+
+
+def test_display_resize_window_loss_uses_existing_replacement_path(view):
+    old = view.renderer
+    failures = []
+    view.failed.connect(failures.append)
+
+    def lose_window(*size):
+        view.winId = lambda: old.hwnd + 42
+        raise WindowLostError("Renderer window was destroyed", renderer_module.WINDOW_LOST)
+
+    old.resize = lose_window
+    view._display_changed()
+    assert old.closed and view.renderer.hwnd == old.hwnd + 42
+    assert failures == [] and view.native_window_generation == 1
+
+
 def test_window_lost_during_deferred_resize_recovers_and_presents(view):
     failures, presented, sizes, rebuilt = [], [], [], []
     view.failed.connect(failures.append)

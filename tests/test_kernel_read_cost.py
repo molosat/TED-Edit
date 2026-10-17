@@ -1,11 +1,51 @@
 """Kernel discovery and evidence caches retain their configuration boundaries."""
 
 import dataclasses
+import importlib
 import sys
 
 import pytest
 
 from tededit import kernel
+
+
+def test_module_objects_are_cached_per_configuration(monkeypatch):
+    original = importlib.import_module
+    calls = []
+
+    def counted(name):
+        calls.append(name)
+        return original(name)
+
+    locate = kernel.locate_kernel
+    monkeypatch.setattr(kernel, "locate_kernel", lambda: locate())
+    monkeypatch.setattr(importlib, "import_module", counted)
+    for configuration in ("module-cache-first", "module-cache-second"):
+        monkeypatch.setattr(sys, "_MEIPASS", configuration, raising=False)
+        first = kernel.import_kernel_module("ted_format")
+        for _ in range(20):
+            assert kernel.import_kernel_module("ted_format") is first
+    assert calls == ["eaw_formats.ted_format", "eaw_formats.ted_format"]
+
+
+def test_module_import_failure_is_not_cached(monkeypatch):
+    original = importlib.import_module
+    calls = []
+
+    def recoverable(name):
+        calls.append(name)
+        if len(calls) == 1:
+            raise ImportError("temporarily unavailable")
+        return original(name)
+
+    locate = kernel.locate_kernel
+    monkeypatch.setattr(kernel, "locate_kernel", lambda: locate())
+    monkeypatch.setattr(importlib, "import_module", recoverable)
+    with pytest.raises(ImportError, match="temporarily unavailable"):
+        kernel.import_kernel_module("ted_format")
+    module = kernel.import_kernel_module("ted_format")
+    assert kernel.import_kernel_module("ted_format") is module
+    assert len(calls) == 2
 
 
 def test_modules_share_import_discovery_per_configuration(monkeypatch):

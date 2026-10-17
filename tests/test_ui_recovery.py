@@ -1,6 +1,7 @@
 """Recovery to Legacy 2D and Retry 3D (§2.5, §6) with substitute views (offscreen)."""
 
 import shiboken6
+import pytest
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QApplication, QDialog
@@ -61,6 +62,81 @@ def test_layout_failure_rolls_back_without_recovery(map_window, app):
     settle(window, app)
     assert window.interface_switcher.last_failure_stage == "layout"
     assert window.renderer_failure == "" and not window.renderer_recovery.recoveries
+
+
+def test_refused_request_during_timeout_rollback_preserves_recovery(make_window, app, fake_3d, monkeypatch):
+    from test_ui_interface_switch import switch
+
+    window = make_window()
+    assert switch(window, app, "modern") == (True, "")
+    switcher = window.interface_switcher
+    fake_3d.present_after_ms = None
+    assert switcher.request("legacy", workspace=1)
+    p, refused, outcomes = switcher.pending, [], []
+    original = window._sync_shell_panels
+
+    def sync():
+        if switcher.pending is p and p.state == "rollback" and not refused:
+            before = switcher.last_failure_stage
+            assert not switcher.request("modern")
+            assert switcher.pending is p and switcher.last_failure_stage == before
+            assert not window.renderer_recovery.recovery_pending
+            refused.append(True)
+        original()
+
+    monkeypatch.setattr(window, "_sync_shell_panels", sync)
+    switcher.finished.connect(lambda destination, ok, message:
+                              outcomes.append((ok, switcher.last_failure_stage)))
+    switcher._timed_out()
+    assert refused and outcomes[-1] == (False, "timeout")
+    assert window.renderer_recovery.recovery_pending
+    settle(window, app)
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.renderer_recovery.recoveries and not window.renderer_recovery.recovery_pending
+    assert window.settings.value("interface") == "modern"
+
+
+@pytest.mark.parametrize("source_name", ["legacy", "modern"])
+@pytest.mark.parametrize("step", ["serialize", "persist"])
+def test_commit_failure_keeps_healthy_3d_workspace(make_window, app, monkeypatch, source_name, step):
+    from test_ui_interface_switch import switch
+    from tededit.ui.shells import shell_class
+
+    window = make_window()
+    if source_name == "modern":
+        assert switch(window, app, "modern") == (True, "")
+    else:
+        window.tabs.setCurrentIndex(1)
+        app.processEvents()
+    source, view = window.shell, window.terrain_view
+    destination = "modern" if source_name == "legacy" else "legacy"
+    failures = []
+
+    def fail_once(original):
+        def call(*args, **kwargs):
+            value = original(*args, **kwargs)
+            if not failures:
+                failures.append(True)
+                raise RuntimeError("commit failure")
+            return value
+        return call
+
+    with monkeypatch.context() as patch:
+        if step == "serialize":
+            cls = shell_class(destination)
+            patch.setattr(cls, "save_layout", fail_once(cls.save_layout))
+        else:
+            patch.setattr(window.settings, "setValue", fail_once(window.settings.setValue))
+        ok, message = switch(window, app, destination, workspace=1)
+    settle(window, app)
+    recovery = window.renderer_recovery
+    assert not ok and "during commit: commit failure" in message
+    assert window.interface_switcher.last_failure_stage == "commit"
+    assert not recovery.recovery_pending and not recovery._recovery_timer.isActive() and recovery.recoveries == []
+    assert window.shell is source and not source._parked and window.view_host.current_workspace() == 1
+    assert window.terrain_view is view and view.isVisible() and not view.rendering_suspended
+    assert window.renderer_failure == "" and "3D view unavailable" not in window.statusBar().currentMessage()
+    assert "during commit" in window.statusBar().currentMessage()
 
 
 def test_later_failure_in_modern_recovers_and_keeps_the_session(map_window, app, fake_3d):

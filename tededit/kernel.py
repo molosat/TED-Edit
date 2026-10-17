@@ -35,9 +35,16 @@ def locate_kernel() -> Path:
 
 def import_kernel_module(name):
     """Lazily import an eaw_formats module using the configured tools directory."""
+    return _import_module(name, os.environ.get("TEDEDIT_FORMAT_DIR"), getattr(sys, "frozen", False),
+                          getattr(sys, "_MEIPASS", None), locate_kernel)
+
+
+@lru_cache(maxsize=256)
+def _import_module(name, configured, frozen, bundle, locator):
+    """Retain module objects, not just discovery, within a configuration."""
     from importlib import import_module
 
-    tools = _configured_tools()
+    tools = _import_tools(configured, frozen, bundle, locator)
     if tools not in sys.path:
         sys.path.insert(0, tools)
     return import_module(f"eaw_formats.{name}")

@@ -191,10 +191,49 @@ std::vector<Texture> textures;
 std::vector<Effect> effects;
 std::vector<TextureBinding> texture_bindings;
 HWND window = nullptr;
+// View pixels and allocated swap-chain pixels are independent. All scene
+// matrices/targets use the view (or an explicit auxiliary target) size.
 int width = 1, height = 1;
+int back_buffer_width = 1, back_buffer_height = 1;
 bool reset_pending = false, effects_lost = false;
 // Successful device resets so far: render-target contents are lost on each.
 int reset_generation = 0;
+// Count actual successful ResetEx calls, even if resource rebuilding fails.
+int reset_count = 0;
+
+BOOL CALLBACK monitor_size(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
+    auto* size = reinterpret_cast<SIZE*>(data);
+    MONITORINFOEXW info = {};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    // Display modes are physical pixels, unaffected by process DPI awareness.
+    if (GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info)) &&
+        EnumDisplaySettingsExW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode, 0)) {
+        size->cx = std::max(size->cx, static_cast<LONG>(mode.dmPelsWidth));
+        size->cy = std::max(size->cy, static_cast<LONG>(mode.dmPelsHeight));
+    }
+    return TRUE;
+}
+SIZE required_back_buffer() {
+    SIZE size = {std::max(width, back_buffer_width), std::max(height, back_buffer_height)};
+    EnumDisplayMonitors(nullptr, nullptr, monitor_size, reinterpret_cast<LPARAM>(&size));
+    // Keep the high-water allocation when a screen disappears. Shrinking it
+    // would introduce a reset even though the view still fits.
+    return size;
+}
+HRESULT set_viewport(const D3DVIEWPORT9& viewport) {
+    HRESULT hr = device->SetViewport(&viewport);
+    const RECT rect = {static_cast<LONG>(viewport.X), static_cast<LONG>(viewport.Y),
+                       static_cast<LONG>(viewport.X + viewport.Width),
+                       static_cast<LONG>(viewport.Y + viewport.Height)};
+    if (SUCCEEDED(hr)) hr = device->SetScissorRect(&rect);
+    return hr;
+}
+HRESULT view_viewport() {
+    const D3DVIEWPORT9 viewport = {0, 0, static_cast<DWORD>(width), static_cast<DWORD>(height), 0.0f, 1.0f};
+    return set_viewport(viewport);
+}
 
 bool occupied(const Effect& e) { return e.effect.p != nullptr; }
 bool occupied(const Mesh& m) { return m.vertex_count > 0; }
@@ -221,11 +260,13 @@ int ready() {
 }
 D3DPRESENT_PARAMETERS presentation() {
     D3DPRESENT_PARAMETERS pp = {};
-    pp.BackBufferWidth = static_cast<UINT>(width);
-    pp.BackBufferHeight = static_cast<UINT>(height);
+    const SIZE size = required_back_buffer();
+    pp.BackBufferWidth = static_cast<UINT>(size.cx);
+    pp.BackBufferHeight = static_cast<UINT>(size.cy);
     pp.BackBufferFormat = back_buffer_format;
     pp.BackBufferCount = 1;
-    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    // PresentEx source/destination rectangles require COPY and one buffer.
+    pp.SwapEffect = D3DSWAPEFFECT_COPY;
     pp.hDeviceWindow = window;
     pp.Windowed = TRUE;
     pp.EnableAutoDepthStencil = TRUE;
@@ -435,9 +476,17 @@ int reset_device() {
     for (auto& m : meshes) { m.vb.reset(); m.ib.reset(); m.declaration.reset(); }
     for (auto& t : textures) if (!t.managed) { t.texture.reset(); t.cube.reset(); t.depth.reset(); }
     auto pp = presentation();
+    // ResetEx clears these in/out fields on return; retain the requested size.
+    const UINT allocated_width = pp.BackBufferWidth, allocated_height = pp.BackBufferHeight;
     HRESULT hr = device->ResetEx(&pp, nullptr);
     if (hr == D3DERR_DEVICELOST || hr == S_PRESENT_OCCLUDED) return FRAME_SKIPPED;
     if (result(hr, "ResetEx")) return ERROR_NATIVE;
+    // Only successful allocations advance the high-water size. A rejected
+    // oversized resize must be recoverable by a later valid tr_resize.
+    back_buffer_width = static_cast<int>(allocated_width);
+    back_buffer_height = static_cast<int>(allocated_height);
+    if (reset_count < INT_MAX) ++reset_count;
+    if (result(view_viewport(), "Set view viewport after reset")) return ERROR_NATIVE;
     if (result(make_declaration(), "CreateVertexDeclaration")) return ERROR_NATIVE;
     for (auto& m : meshes) if (occupied(m) && result(upload(m), "Recreate mesh")) return ERROR_NATIVE;
     for (auto& t : textures) if (occupied(t) && !base(t) && result(upload(t), "Recreate texture")) return ERROR_NATIVE;
@@ -516,6 +565,7 @@ TR_API tr_create(HWND hwnd, int w, int h) try {
     if (device.p) return fail("Only one renderer may exist", INVALID_ARGUMENT);
     if (!IsWindow(hwnd) || w < 1 || h < 1) return fail("Invalid HWND or size", INVALID_ARGUMENT);
     window = hwnd; width = w; height = h;
+    back_buffer_width = back_buffer_height = 1;
     HRESULT hr = Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d.p);
     // Prefer an A8R8G8B8 back buffer (destination alpha), then the desktop format.
     for (D3DFORMAT format : {D3DFMT_A8R8G8B8, D3DFMT_UNKNOWN}) {
@@ -529,10 +579,15 @@ TR_API tr_create(HWND hwnd, int w, int h) try {
             hr = d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
                 D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE, &pp, nullptr, &device.p);
         }
-        if (SUCCEEDED(hr)) break;
+        if (SUCCEEDED(hr)) {
+            back_buffer_width = static_cast<int>(pp.BackBufferWidth);
+            back_buffer_height = static_cast<int>(pp.BackBufferHeight);
+            break;
+        }
     }
     if (SUCCEEDED(hr)) hr = D3DXCreateEffectPool(&pool.p);
     if (SUCCEEDED(hr)) hr = make_declaration();
+    if (SUCCEEDED(hr)) hr = view_viewport();
     if (SUCCEEDED(hr)) {
         D3DADAPTER_IDENTIFIER9 identifier = {};
         hr = d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &identifier);
@@ -556,7 +611,12 @@ TR_API tr_resize(int w, int h) try {
     if (!IsWindow(window)) return fail("Renderer window was destroyed", WINDOW_LOST);
     if (w < 1 || h < 1) return FRAME_SKIPPED;
     width = w; height = h;
-    return reset_device();
+    const SIZE required = required_back_buffer();
+    if (reset_pending || required.cx > back_buffer_width || required.cy > back_buffer_height)
+        return reset_device();
+    // Projection, picking, water, particles and post targets are supplied by
+    // the scene layer from the view's pixel size before the next draw.
+    return frame_result(view_viewport(), "Set resized view viewport");
 } TR_CATCH
 
 TR_API tr_destroy() try { destroy(); return 0; } TR_CATCH
@@ -564,6 +624,17 @@ TR_API tr_destroy() try { destroy(); return 0; } TR_CATCH
 // The number of successful device resets (each loses render-target contents),
 // so callers can re-render a target only when its contents went.
 TR_API tr_reset_generation() try { return reset_generation; } TR_CATCH
+
+TR_API tr_reset_count() try { return reset_count; } TR_CATCH
+
+// Native allocation evidence for lifecycle tests and diagnostics.
+TR_API tr_get_sizes(int* view_w, int* view_h, int* buffer_w, int* buffer_h) try {
+    if (ready()) return NOT_READY;  // pending dimensions are not an allocation yet
+    if (!view_w || !view_h || !buffer_w || !buffer_h) return fail("Missing size output", INVALID_ARGUMENT);
+    *view_w = width; *view_h = height;
+    *buffer_w = back_buffer_width; *buffer_h = back_buffer_height;
+    return 0;
+} TR_CATCH
 
 TR_API tr_load_effect(const void* bytes, int size, char* err, int errlen) try {
     if (err && errlen > 0) err[0] = '\0';
@@ -1323,9 +1394,17 @@ HRESULT apply_block(ID3DXEffect* e, const ParamBlock& b) {
 // recreated when the target size changes) outside the scene, as the engine's
 // FUN_140106eb0 does (point filter).
 HRESULT stretch_into(IDirect3DSurface9* source, IDirect3DSurface9* destination) {
-    HRESULT hr = device->EndScene();
+    // The active viewport is the source area, including captures and bloom
+    // targets. Never scale the unused part of a monitor-sized back buffer.
+    D3DVIEWPORT9 viewport = {};
+    HRESULT hr = device->GetViewport(&viewport);
+    if (FAILED(hr)) return hr;
+    const RECT rect = {static_cast<LONG>(viewport.X), static_cast<LONG>(viewport.Y),
+                       static_cast<LONG>(viewport.X + viewport.Width),
+                       static_cast<LONG>(viewport.Y + viewport.Height)};
+    hr = device->EndScene();
     if (SUCCEEDED(hr)) {
-        hr = device->StretchRect(source, nullptr, destination, nullptr, D3DTEXF_POINT);
+        hr = device->StretchRect(source, &rect, destination, nullptr, D3DTEXF_POINT);
         const HRESULT begin = device->BeginScene();
         if (SUCCEEDED(hr)) hr = begin;
     }
@@ -1334,14 +1413,14 @@ HRESULT stretch_into(IDirect3DSurface9* source, IDirect3DSurface9* destination) 
 
 HRESULT copy_frame() {
     Com<IDirect3DSurface9> source, destination;
-    D3DSURFACE_DESC desc = {};
+    D3DVIEWPORT9 viewport = {};
     HRESULT hr = device->GetRenderTarget(0, &source.p);
-    if (SUCCEEDED(hr)) hr = source->GetDesc(&desc);
-    if (SUCCEEDED(hr) && (!frame_copy.p || frame_copy_width != desc.Width || frame_copy_height != desc.Height)) {
+    if (SUCCEEDED(hr)) hr = device->GetViewport(&viewport);
+    if (SUCCEEDED(hr) && (!frame_copy.p || frame_copy_width != viewport.Width || frame_copy_height != viewport.Height)) {
         frame_copy.reset(); frame_copy_width = frame_copy_height = 0;
-        hr = device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+        hr = device->CreateTexture(viewport.Width, viewport.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
                                    D3DPOOL_DEFAULT, &frame_copy.p, nullptr);
-        if (SUCCEEDED(hr)) { frame_copy_width = desc.Width; frame_copy_height = desc.Height; }
+        if (SUCCEEDED(hr)) { frame_copy_width = viewport.Width; frame_copy_height = viewport.Height; }
     }
     if (SUCCEEDED(hr)) hr = frame_copy->GetSurfaceLevel(0, &destination.p);
     if (SUCCEEDED(hr)) hr = stretch_into(source.p, destination.p);
@@ -1385,20 +1464,20 @@ struct FrameTarget {
         bound = id;  // the frame target is no longer bound: restore() must run
         hr = device->SetDepthStencilSurface(nullptr);
         bound_viewport = {0, 0, static_cast<DWORD>(t.width), static_cast<DWORD>(t.height), 0.0f, 1.0f};
-        if (SUCCEEDED(hr)) hr = device->SetViewport(&bound_viewport);
+        if (SUCCEEDED(hr)) hr = set_viewport(bound_viewport);
         return hr;
     }
     HRESULT restore() {
         if (bound < 0) return S_OK;
         HRESULT hr = device->SetRenderTarget(0, target.p);
         const HRESULT ds = device->SetDepthStencilSurface(depth.p);
-        const HRESULT vp = device->SetViewport(&viewport);
+        const HRESULT vp = set_viewport(viewport);
         bound = -1;
         if (FAILED(hr)) return hr;
         return FAILED(ds) ? ds : vp;
     }
     // The frame's state block restores the frame viewport before each draw.
-    HRESULT reapply_viewport() { return bound >= 0 ? device->SetViewport(&bound_viewport) : S_OK; }
+    HRESULT reapply_viewport() { return bound >= 0 ? set_viewport(bound_viewport) : S_OK; }
 };
 
 int draw_frame(DWORD colour, const Draw* draws, int draw_count) {
@@ -1523,6 +1602,7 @@ int ensure_capture(int w, int h) {
 struct CaptureState {
     Com<IDirect3DSurface9> target, depth;
     D3DVIEWPORT9 viewport = {};
+    RECT scissor = {};
     bool saved = false;
     HRESULT save() {
         HRESULT hr = device->GetRenderTarget(0, &target.p);
@@ -1531,6 +1611,7 @@ struct CaptureState {
             if (hr == D3DERR_NOTFOUND) hr = S_OK;
         }
         if (SUCCEEDED(hr)) hr = device->GetViewport(&viewport);
+        if (SUCCEEDED(hr)) hr = device->GetScissorRect(&scissor);
         saved = SUCCEEDED(hr);
         return hr;
     }
@@ -1541,11 +1622,12 @@ struct CaptureState {
         const HRESULT rt = device->SetRenderTarget(0, target.p);
         const HRESULT ds = device->SetDepthStencilSurface(depth.p);
         const HRESULT vp = device->SetViewport(&viewport);
+        const HRESULT sr = device->SetScissorRect(&scissor);
         saved = false;
         if (FAILED(hr)) return hr;
         if (FAILED(rt)) return rt;
         if (FAILED(ds)) return ds;
-        return vp;
+        return FAILED(vp) ? vp : sr;
     }
     ~CaptureState() { if (saved) restore(); }
 };
@@ -1560,9 +1642,12 @@ TR_API tr_render(float r, float g, float b, const Draw* draws, int draw_count) t
     if (reset_pending) { status = reset_device(); if (status) return status; }
     status = frame_result(device->CheckDeviceState(window), "CheckDeviceState");
     if (status) return status;
+    status = frame_result(view_viewport(), "Set frame view viewport");
+    if (status) return status;
     status = draw_frame(clear_colour(r, g, b), draws, draw_count);
     if (status) return status;
-    return frame_result(device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0), "PresentEx");
+    const RECT rect = {0, 0, width, height};
+    return frame_result(device->PresentEx(&rect, &rect, nullptr, nullptr, 0), "PresentEx");
 } TR_CATCH
 
 TR_API tr_capture(int w, int h, const Draw* draws, int draw_count,
@@ -1581,7 +1666,7 @@ TR_API tr_capture(int w, int h, const Draw* draws, int draw_count,
     if (SUCCEEDED(hr)) hr = device->SetRenderTarget(0, capture_target.p);
     if (SUCCEEDED(hr)) hr = device->SetDepthStencilSurface(capture_depth.p);
     D3DVIEWPORT9 viewport = {0, 0, static_cast<DWORD>(w), static_cast<DWORD>(h), 0.0f, 1.0f};
-    if (SUCCEEDED(hr)) hr = device->SetViewport(&viewport);
+    if (SUCCEEDED(hr)) hr = set_viewport(viewport);
     status = frame_result(hr, "Set capture render target/depth/viewport");
     if (!status) status = draw_frame(clear_colour(r, g, b), draws, draw_count);
     if (!status) status = frame_result(device->GetRenderTargetData(capture_target.p, capture_readback.p),
@@ -1654,7 +1739,7 @@ TR_API tr_render_target(int target, int face, unsigned int argb, const Draw* dra
     if (SUCCEEDED(hr)) hr = device->SetRenderTarget(0, surface.p);
     if (SUCCEEDED(hr)) hr = device->SetDepthStencilSurface(t.depth.p);
     D3DVIEWPORT9 viewport = {0, 0, static_cast<DWORD>(t.width), static_cast<DWORD>(t.height), 0.0f, 1.0f};
-    if (SUCCEEDED(hr)) hr = device->SetViewport(&viewport);
+    if (SUCCEEDED(hr)) hr = set_viewport(viewport);
     status = frame_result(hr, "Set target render target/depth/viewport");
     if (!status) status = draw_frame(static_cast<DWORD>(argb), draws, draw_count);
     hr = previous.restore();

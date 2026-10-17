@@ -92,7 +92,24 @@ def _create_opengl_terrain_view(parent):
     return Terrain3DView(parent)
 
 
+# Notification rounds one shell refresh release may run while each round raises
+# new action requests; one more pass then updates actions without notifying.
+_SHELL_REFRESH_PASSES = 8
+
+
 class MainWindow(QMainWindow):
+    def createPopupMenu(self):
+        menu = super().createPopupMenu()
+        if menu is not None:
+            active = {dock.toggleViewAction() for dock in self.shell.docks.values()}
+            # Qt includes hidden child docks in its default menu, even when
+            # their shell is parked (or retired pending DeferredDelete).
+            from PySide6.QtWidgets import QDockWidget
+            for dock in self.findChildren(QDockWidget):
+                if dock.toggleViewAction() not in active:
+                    menu.removeAction(dock.toggleViewAction())
+        return menu
+
     def _dock(self, name):
         shell = self.__dict__.get("shell")
         return None if shell is None else shell.docks.get(name)
@@ -170,6 +187,15 @@ class MainWindow(QMainWindow):
         self.controllers.zones.changed.connect(
             lambda name: self._zone_brush_changed() if name in ("brush", "cell_radius") else None)
         self.shell = None
+        self._shell_refresh_depth = 0
+        self._shell_refresh_tokens = []
+        self._shell_refresh_anonymous = []
+        self._shell_refresh_notifications = 0
+        self._shell_refresh_actions = 0
+        self._actions_requested = self._object_actions_requested = False
+        self._shell_refresh_timer = QTimer(self)
+        self._shell_refresh_timer.setSingleShot(True)
+        self._shell_refresh_timer.timeout.connect(self._drain_shell_refresh)
         session = self.controllers.session_controller
         session.changed.connect(self._session_setting_changed)
         for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("slot",)), ("passability", ("code",))):
@@ -179,7 +205,7 @@ class MainWindow(QMainWindow):
             lambda name: self._zone_mode_changed(self.controllers.zones.get("zone_mode"))
             if name == "zone_mode" else None)
         self.controllers.objects.changed.connect(
-            lambda name: self._update_object_actions() if name in ("placement_type", "spacing", "cell_snap") else None)
+            lambda name: self._request_object_actions() if name in ("placement_type", "spacing", "cell_snap") else None)
         self.view.selection_changed.connect(self._set_selection)
         self.view.cursor_moved.connect(self.update_readout)
         self.view.stroke_started.connect(self._begin_stroke)
@@ -209,7 +235,7 @@ class MainWindow(QMainWindow):
         self._load_template_setting()
         self._restore_layout()
         self.statusBar().showMessage("Open a .ted map")
-        self._update_actions()
+        self._request_actions()
         self._find_game()
 
     @property
@@ -485,7 +511,7 @@ class MainWindow(QMainWindow):
             self.controllers.view.notice = "This is not a land map; editing is read-only."
             if self.layers_dock is not None:
                 self.layers_dock.notice.setText(self.controllers.view.notice)
-        self._update_actions()
+        self._request_actions()
 
     def show_model(self, model: MapModel):
         """Keep the viewer snapshot entry point for read-only callers and tests."""
@@ -494,7 +520,7 @@ class MainWindow(QMainWindow):
         self._configure_tools(None, {})
         self.template_provider.document = None
         self._refresh_templates()
-        self._update_actions()
+        self._request_actions()
 
     def _show_snapshot(self, model):
         self.model = model
@@ -611,7 +637,7 @@ class MainWindow(QMainWindow):
             if document.lighting_stale and not self._height_stale:
                 self.controllers.session_controller.set("recompute_lighting", True)
             self._height_stale = document.lighting_stale
-            self._update_actions()
+            self._request_actions()
             return
         previous_objects = self.model.objects
         previous_features = (self.model.decals, self.model.tracks, self.model.zones)
@@ -638,7 +664,7 @@ class MainWindow(QMainWindow):
         if document.lighting_stale and not self._height_stale:
             self.controllers.session_controller.set("recompute_lighting", True)
         self._height_stale = document.lighting_stale
-        self._update_actions()
+        self._request_actions()
 
     def _tool_changed(self):
         self.view._placement_drag = None
@@ -666,7 +692,7 @@ class MainWindow(QMainWindow):
                 dock.raise_()
             if tool == "AI Zones":
                 self.view.select_feature("zones", self.controllers.zones.record, center=False)
-        self._update_object_actions()
+        self._request_object_actions()
 
 
 
@@ -680,13 +706,108 @@ class MainWindow(QMainWindow):
         self.view._object_drag = False
         self.controllers.objects.end_drag()
         if hasattr(self, "undo_action"):
-            self._update_actions()
+            self._request_actions()
 
     def undo(self):
         self.controllers.session_controller.undo()
 
     def redo(self):
         self.controllers.session_controller.redo()
+
+    def _request_actions(self):
+        if self._shell_refresh_depth or self._shell_refresh_notifications:
+            self._actions_requested = True
+        else:
+            self._update_actions()
+
+    def _request_object_actions(self, *_):
+        if self._shell_refresh_depth or self._shell_refresh_notifications:
+            self._object_actions_requested = True
+        else:
+            self._update_object_actions()
+
+    def _sync_refresh_deferral(self):
+        self._shell_refresh_depth = len(self._shell_refresh_tokens)
+        self.controllers.defer_refresh = bool(self._shell_refresh_depth or self._shell_refresh_actions)
+        if self.shell is not None:
+            self.binder.deferred = bool(self._shell_refresh_depth or self._shell_refresh_notifications)
+
+    def _begin_shell_refresh(self, token=None):
+        if token is None:
+            token = object()
+            self._shell_refresh_anonymous.append(token)
+        if token not in self._shell_refresh_tokens:
+            self._shell_refresh_tokens.append(token)
+        self._sync_refresh_deferral()
+        return token
+
+    def _end_shell_refresh(self, token=None):
+        if token is None:
+            if not self._shell_refresh_anonymous:
+                return
+            token = self._shell_refresh_anonymous[-1]
+        self._release_shell_refresh(token)
+
+    def _release_shell_refresh(self, token):
+        """Consume this opening before callbacks, which may open another scope."""
+        if token not in self._shell_refresh_tokens:
+            return
+        self._shell_refresh_tokens.remove(token)
+        if token in self._shell_refresh_anonymous:
+            self._shell_refresh_anonymous.remove(token)
+        self._sync_refresh_deferral()
+        if self._shell_refresh_depth or self._shell_refresh_notifications:
+            return
+        # Controller notifications invalidate many bindings. Count this batch
+        # separately so re-entrant releases leave the drain to this caller and
+        # the binder refreshes once after all action/notification batches settle.
+        self._shell_refresh_notifications += 1
+        self._sync_refresh_deferral()
+        try:
+            try:
+                passes = 0
+                while not self._shell_refresh_depth:
+                    passes += 1
+                    self._shell_refresh_actions += 1
+                    self._sync_refresh_deferral()
+                    try:
+                        if self._actions_requested:
+                            self._actions_requested = False
+                            self._update_actions()
+                        if not self._shell_refresh_depth and self._object_actions_requested:
+                            self._object_actions_requested = False
+                            self._update_object_actions()
+                    finally:
+                        self._shell_refresh_actions -= 1
+                        self._sync_refresh_deferral()
+                    if self._shell_refresh_depth:
+                        break
+                    if passes > _SHELL_REFRESH_PASSES:
+                        break  # the final pass updated actions without another notification round
+                    self.controllers.refresh()
+                    # Requests from either updates or notifications belong to the
+                    # next batch; clearing each flag before its update preserves them.
+                    if not (self._actions_requested or self._object_actions_requested):
+                        break
+            finally:
+                self._shell_refresh_notifications -= 1
+                self._sync_refresh_deferral()
+            if not self._shell_refresh_depth:
+                self.binder.refresh()
+        finally:
+            # Even the capped action-only pass emits Qt signals. Preserve any
+            # requests they raise, with at most one bounded drain per event turn.
+            if (not self._closed and not self._shell_refresh_depth
+                    and (self._actions_requested or self._object_actions_requested)
+                    and not self._shell_refresh_timer.isActive()):
+                self._shell_refresh_timer.start(0)
+
+    @Slot()
+    def _drain_shell_refresh(self):
+        if (self._closed or self._shell_refresh_depth or self._shell_refresh_notifications
+                or not (self._actions_requested or self._object_actions_requested)):
+            return
+        self._end_shell_refresh(self._begin_shell_refresh())
 
     def _update_actions(self):
         doc = self.document
@@ -703,7 +824,7 @@ class MainWindow(QMainWindow):
         self.undo_action.setText(session.undo_text())
         self.redo_action.setText(session.redo_text())
         self.controllers.refresh()
-        self._update_object_actions()
+        self._request_object_actions()
 
 
 
@@ -749,7 +870,7 @@ class MainWindow(QMainWindow):
             self.objects_dock.select_rows(rows)
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_selection"):
             self.terrain_view.set_selection(self._selection_order)
-        self._update_object_actions()
+        self._request_object_actions()
 
     def _dock_selection(self, rows):
         if self.model is not None:
@@ -874,7 +995,7 @@ class MainWindow(QMainWindow):
 
     def _track_placement_changed(self, active, count):
         self.cancel_track_shortcut.setEnabled(active)
-        self.controllers.tracks.refresh()
+        self.controllers.tracks.request_refresh()
         self.statusBar().showMessage(
             f"New track: {count} points placed; at least three needed. Click to add, Finish track to create, Escape to cancel."
             if active else "Track placement cleared")
@@ -1054,7 +1175,14 @@ class MainWindow(QMainWindow):
         if self.placement_dock is not None:
             self.placement_dock.provider = self.template_provider
             self.placement_dock.refresh()
-        self.controllers.objects.refresh()
+            self.placement_dock._template_inputs = self._template_inputs()
+        self.controllers.request_refresh(self.controllers.objects)
+
+    def _template_inputs(self):
+        provider = self.template_provider
+        objects = self.controllers.objects
+        return (provider, getattr(self.document, "objects", ()), dict(provider.names), provider.index,
+                dict(provider.game), provider.xml, objects.get("type_search"), objects.get("placement_type"))
 
     def choose_template_index(self):
         path, _ = QFileDialog.getOpenFileName(self, "Template index", "", "Template indexes (*.json)")
@@ -1087,7 +1215,7 @@ class MainWindow(QMainWindow):
             result = self.document.save(**options) if path is None else self.document.save_copy(path, **options)
         except SaveRefused as exc:
             QMessageBox.critical(self, "Save refused", error_message(exc))
-            self._update_actions()
+            self._request_actions()
             return False
         cells = ", ".join(f"{plane}: {count}" for plane, count in result.cell_counts.items()) or "0"
         lighting = "recomputed" if result.lighting_recomputed else "stale" if result.lighting_stale else "unchanged"
@@ -1097,7 +1225,7 @@ class MainWindow(QMainWindow):
             f"clamps: {result.clamps} | objects: {result.object_operations} | lighting: {lighting} | backup: {result.backup_path or 'none'}")
         self._remember(result.path)
         self._clear_autosave()
-        self._update_actions()
+        self._request_actions()
         return True
 
     def save_as(self, _checked=False):
@@ -1135,6 +1263,7 @@ class MainWindow(QMainWindow):
             self.renderer_recovery.cancel_recovery()
             self._save_layout()
             self.autosave_timer.stop()
+            self._shell_refresh_timer.stop()
             self._detach_tasks()
             # The map is saved, unchanged or explicitly discarded here, so the
             # recovery copy has no edits left to protect.
@@ -1146,6 +1275,7 @@ class MainWindow(QMainWindow):
             if self.terrain_view is not None and hasattr(self.terrain_view, "cleanup"):
                 self.terrain_view.cleanup()
             self._detach_document()
+            self.interface_switcher.release_parked()
             self.shell.unbind()
             self.binder.release()
             event.accept()
@@ -2081,6 +2211,9 @@ class MainWindow(QMainWindow):
     def _replace_shell(self, name, workspace=None):
         """Replace the shell without a transaction (startup and tests). The
         InterfaceSwitcher (verification criteria) runs the same steps with rollback."""
+        switcher = getattr(self, "interface_switcher", None)
+        if switcher is not None:
+            switcher.release_parked()
         shell = shell_class(name)(self)
         try:
             shell.build()
@@ -2103,22 +2236,29 @@ class MainWindow(QMainWindow):
     def _sync_shell_panels(self):
         """Fill a newly mounted shell's unbound panels from the live session;
         no controller is reconfigured."""
+        if self.shell.name == "legacy":
+            self.shell.sync()
         objects = self.objects_dock
         if objects is not None:
-            objects.set_type_names(self.type_names)
-            if self.model is not None:
+            names_changed = objects.names != self.type_names
+            if names_changed:
+                objects.names = dict(self.type_names)
+            if self.model is not None and (names_changed or objects.model is not self.model):
                 objects.configure(self.model)
         layers = self.layers_dock
         if layers is not None and self.model is not None:
             notice = self.controllers.view.notice   # show_document may have set a read-only notice
-            layers.configure(self.model)            # the legend; the controller keeps its model
+            if getattr(layers, "_legend_model", None) is not self.model:
+                layers.configure(self.model, configure_controller=False)
             self.controllers.view.notice = notice
             layers.notice.setText(notice)
-        self._refresh_templates()
-        if self.model is not None:
+        placement = self.placement_dock
+        if placement is not None and getattr(placement, "_template_inputs", None) != self._template_inputs():
+            self._refresh_templates()
+        if self.model is not None and self.shell.needs_refresh("document.map", "selection", "objects"):
             self._set_selection(self.session.selection)
         self._sync_tool_views()
-        self._update_actions()
+        self._request_actions()
 
     def views(self):
         return tuple(view for view in (self.view, self.terrain_view) if view is not None)

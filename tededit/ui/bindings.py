@@ -200,19 +200,36 @@ class Links:
 
     def __init__(self):
         self._items = []
+        self._paused = False
 
     def connect(self, signal, slot):
-        signal.connect(slot)
+        if not self._paused:
+            signal.connect(slot)
         self._items.append((signal, slot))
+
+    def pause(self):
+        if self._paused:
+            return
+        for signal, slot in self._items:
+            signal.disconnect(slot)
+        self._paused = True
+
+    def resume(self):
+        if not self._paused:
+            return
+        for signal, slot in self._items:
+            signal.connect(slot)
+        self._paused = False
 
     def release(self, *, destroyed=False):
         # Qt has already disconnected a destroyed sender's signals.
-        for signal, slot in (() if destroyed else self._items):
+        for signal, slot in (() if destroyed or self._paused else self._items):
             try:
                 signal.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
         self._items.clear()
+        self._paused = False
 
 
 class _Binding:
@@ -253,7 +270,7 @@ class _BindingScope:
         return self._binder.register_editor(key, widget, _scope=self, **kwargs)
 
     def refresh(self, *_):
-        self._binder.refresh()
+        self._binder.request_refresh()
 
     def release(self, *, _destroyed=False):
         self._links.release(destroyed=_destroyed)
@@ -355,6 +372,10 @@ class Binder(QObject):
         self._spin_filters = []
         self._releases = set()
         self._scopes = set()
+        self.deferred = False
+        self._suspended = False
+        self._resync = False
+        self._dirty = set()
 
     def scope(self, owner):
         scope = _BindingScope(self, owner)
@@ -388,7 +409,7 @@ class Binder(QObject):
             return
         self._watched.add(id(controller))
         self._links.connect(controller.changed, lambda name, c=controller: self._controller_changed(c, name))
-        self._links.connect(controller.availability_changed, self.refresh)
+        self._links.connect(controller.availability_changed, lambda c=controller: self.request_refresh(c))
 
     def bind(self, widget, key, *, read=None, write=None, signal=None, _scope=None):
         controller, setting = self.registry.setting(key)
@@ -433,9 +454,10 @@ class Binder(QObject):
                 controller.cancel_preview(setting.name)
 
         self._track(widget, links, cleanup, _scope)
-        self._sync_choices(binding)
-        self._to_widget(binding)
-        self._apply(binding)
+        if not self.deferred:
+            self._sync_choices(binding)
+            self._to_widget(binding)
+            self._apply(binding)
         return widget
 
     def bind_command(self, trigger, command_id, *, run=True, _scope=None):
@@ -447,14 +469,15 @@ class Binder(QObject):
         links = Links()
         if run:
             signal = trigger.triggered if isinstance(trigger, QAction) else trigger.clicked
-            links.connect(signal, lambda *_, c=command_id: self.registry.run(c))
+            links.connect(signal, lambda *_, c=command_id: None if self._suspended else self.registry.run(c))
 
         def cleanup():
             self._commands.remove(registration)
             self._unregister(self.triggers, command_id, trigger)
 
         self._track(trigger, links, cleanup, _scope)
-        self._apply_command(trigger, controller, command)
+        if not self.deferred:
+            self._apply_command(trigger, controller, command)
         return trigger
 
     def register_editor(self, key, widget, *, prepare=None, _scope=None):
@@ -471,14 +494,39 @@ class Binder(QObject):
         self._track(widget, Links(), cleanup, _scope)
         return widget
 
+    def suspend(self):
+        self._suspended = True
+        self._links.pause()
+
+    def resume(self):
+        self._suspended = False
+        self._resync = True
+        self._links.resume()
+
+    def request_refresh(self, controller=None):
+        self._dirty.update(self.registry.controllers() if controller is None else (controller,))
+        if not self.deferred and not self._suspended:
+            self.refresh()
+
     def refresh(self, *_):
+        if self.deferred or self._suspended:
+            return
+        dirty, self._dirty = self._dirty, set()
+        resync, self._resync = self._resync, False
+        # An explicit refresh remains a full invalidation. Availability signals
+        # only invalidate their controller, leaving unrelated inputs alone.
+        all_bindings = resync or not dirty
+        states = {}
         for binding in self._bindings:
+            if not all_bindings and binding.controller not in dirty:
+                continue
             choices_changed = self._sync_choices(binding)
-            if choices_changed or binding.value_state is not binding.setting.state_of(binding.controller):
+            if resync or choices_changed or binding.value_state is not binding.setting.state_of(binding.controller):
                 self._to_widget(binding)
-            self._apply(binding)
+            self._apply(binding, states)
         for trigger, controller, command in self._commands:
-            self._apply_command(trigger, controller, command)
+            if all_bindings or controller in dirty:
+                self._apply_command(trigger, controller, command)
 
     def release(self):
         self.cancel_pending()
@@ -494,13 +542,17 @@ class Binder(QObject):
         self._prepared = None
 
     def _controller_changed(self, controller, name):
+        if self.deferred:
+            self._resync = True
+            self.request_refresh()
+            return
         key = f"{controller.id}.{name}"
         for binding in self._bindings:
             if binding.key == key:
                 self._sync_choices(binding)
                 self._to_widget(binding)
         # One setting can gate another (the tool gates Target height).
-        self.refresh()
+        self.request_refresh()
 
     def _mark_edited(self, binding):
         if not self._writing:
@@ -544,7 +596,7 @@ class Binder(QObject):
             self._to_widget(binding)
 
     def _from_widget(self, binding):
-        if self._writing:
+        if self._writing or self._suspended:
             return
         widget, setting, controller = binding.widget, binding.setting, binding.controller
         if isinstance(widget, (QLineEdit, QAbstractSpinBox)) and not widget.hasAcceptableInput():
@@ -657,8 +709,14 @@ class Binder(QObject):
         return rebuild
 
     @staticmethod
-    def _apply(binding):
-        state = binding.setting.applies(binding.controller)
+    def _apply(binding, states=None):
+        key = (binding.controller, binding.setting.applicability)
+        if states is None:
+            state = binding.setting.applies(binding.controller)
+        else:
+            if key not in states:
+                states[key] = binding.setting.applies(binding.controller)
+            state = states[key]
         widget = binding.widget
         if state.hidden:
             if not widget.isHidden():

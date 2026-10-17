@@ -214,22 +214,30 @@ class FeaturesDock(QDockWidget):
         return self.controllers.decals.decal_settings()
 
     def _gates(self, family):
-        self._controller(family).refresh()
+        self._controller(family).request_refresh()
 
     def set_track_placement(self, active, count):
-        self.controllers.tracks.refresh()  # the pending track is shared with the views
+        self.controllers.tracks.request_refresh()  # the pending track is shared with the views
 
     def set_track_textures(self, names):
         self.controllers.tracks.set_textures(names)
 
     def _refresh_track_textures(self):
         combo = self.controls["tracks"]["texture"]
+        names = self.controllers.tracks.texture_names()
+        if self._combo_matches(combo, names):
+            return
         current = combo.currentText()
         blocked = combo.blockSignals(True)
         combo.clear()
-        combo.addItems(self.controllers.tracks.texture_names())
+        combo.addItems(names)
         combo.setEditText(current)
         combo.blockSignals(blocked)
+
+    @staticmethod
+    def _combo_matches(combo, labels):
+        return combo.count() == len(labels) and all(
+            combo.itemText(index) == label for index, label in enumerate(labels))
 
     def configure(self, model, *, editable_land=False):
         for family in self.selectors:
@@ -243,8 +251,9 @@ class FeaturesDock(QDockWidget):
             controller = self._controller(family)
             labels = controller.labels()
             blocked = selector.blockSignals(True)
-            selector.clear()
-            selector.addItems(labels)
+            if not self._combo_matches(selector, labels):
+                selector.clear()
+                selector.addItems(labels)
             selector.setCurrentIndex(controller.record)
             selector.setEnabled(bool(labels))
             selector.blockSignals(blocked)
@@ -265,9 +274,10 @@ class FeaturesDock(QDockWidget):
         if family == "tracks":
             points = self.point_selector
             blocked = points.blockSignals(True)
-            points.clear()
-            if record:
-                points.addItems([str(i) for i in range(len(record.points))])
+            labels = [str(i) for i in range(len(record.points))] if record else []
+            if not self._combo_matches(points, labels):
+                points.clear()
+                points.addItems(labels)
             points.setCurrentIndex(controller.point)
             points.setEnabled(bool(record and record.points))
             points.blockSignals(blocked)

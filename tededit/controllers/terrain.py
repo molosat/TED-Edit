@@ -91,7 +91,7 @@ class TerrainController(ToolController):
 
     def _session_changed(self, name):
         if name == "tool":
-            self.refresh()
+            self.request_refresh()
 
     def terrain_editable(self):
         doc = self.map_document
@@ -240,7 +240,7 @@ class TextureController(TerrainController):
         values = [choice.value for choice in self.choices("slot")]
         self._values["slot"] = values[0] if values else None
         self.changed.emit("slot")
-        self.refresh()
+        self.request_refresh()
 
     def refresh(self):
         # Keep the chosen slot when it still exists (material-set load, undo).

@@ -509,7 +509,8 @@ def scenario_device_reset(view_factory, rounds):
     def reset():
         shown = perf_counter()
         width, height = view._pixel_size()
-        view.renderer.resize(width + 2, height + 2)   # forces ResetEx
+        buffer_width, _ = view.renderer.back_buffer_size
+        view.renderer.resize(buffer_width + 2, height)  # grow the allocation to force ResetEx
         view.renderer.resize(width, height)
         return shown, "resize_reset"
 

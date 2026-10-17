@@ -162,7 +162,7 @@ class FeatureController(ToolController):
         values.update(self.record_values(self.current()))
         self.load({name: self._fit(name, value) for name, value in values.items()})
         self.record_loaded.emit()
-        self.refresh()
+        self.request_refresh()
 
     def position(self, key):
         return tuple(float(v.strip()) for v in self.get(key).strip("()[] ").split(","))
@@ -381,7 +381,7 @@ class TracksController(FeatureController):
         self.point = point
         record = self.current()
         self.load({name: self._fit(name, value) for name, value in self.point_values(record).items()})
-        self.refresh()
+        self.request_refresh()
         return record is not None and 0 <= point < len(record.points)
 
     def command_selected(self, command, selected, records, kind):
@@ -533,7 +533,7 @@ class ZonesController(FeatureController):
     def select_hint(self, row):
         self.hint = row
         self.load({name: self._fit(name, value) for name, value in self.hint_values(self.current()).items()})
-        self.refresh()
+        self.request_refresh()
 
     def refresh(self):
         # A zone mode whose command closed is switched off (the old checkable buttons did this).

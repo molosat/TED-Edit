@@ -16,6 +16,34 @@ from tededit.ui.bindings import Binder
 from test_controller_base import app  # noqa: F401
 
 
+def test_availability_refresh_leaves_other_controllers_applicability_alone(app):
+    calls = []
+
+    class Controller(ToolController):
+        SETTINGS = (Setting("value", int, 10, "Value", "Test", 0,
+                            applicability=lambda c: calls.append(c.id) or c.state),)
+
+    from tededit.controllers.schema import Applicability
+    first = Controller(SimpleNamespace(session=Session(), host=None))
+    second = Controller(SimpleNamespace(session=Session(), host=None))
+    first.id, second.id = "first", "second"
+    first.state = second.state = Applicability()
+    registry = Registry()
+    registry.add(first)
+    registry.add(second)
+    binder = Binder(registry)
+    spins = QSpinBox(), QSpinBox(), QSpinBox()
+    binder.bind(spins[0], "first.value")
+    binder.bind(spins[1], "first.value")
+    binder.bind(spins[2], "second.value")
+    calls.clear()
+    first.state = Applicability.when(False, "disabled")
+    first.refresh()
+    assert calls == ["first"]  # shared provider evaluated once; second's inputs did not change
+    assert not spins[0].isEnabled() and not spins[1].isEnabled() and spins[2].isEnabled()
+    binder.release()
+
+
 def bound(setting, widget):
     class Controller(ToolController):
         id = "sample"

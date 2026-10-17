@@ -87,7 +87,7 @@ class ToolController(QObject):
     def configure(self, document):
         self.configured = document
         self._has_configuration = True
-        self.refresh()
+        self.request_refresh()
 
     def setting(self, name):
         return self._settings[name]
@@ -158,6 +158,13 @@ class ToolController(QObject):
     def refresh(self):
         self.availability_changed.emit()
 
+    def request_refresh(self):
+        request = getattr(self.hub, "request_refresh", None)
+        if request is None:
+            self.refresh()
+        else:
+            request(self)
+
     def close_transients(self):
         """Cancel uncommitted previews; subclasses also drop transient gestures."""
         for name in tuple(self._previews):
@@ -176,5 +183,5 @@ class ToolController(QObject):
         except Exception as exc:
             self.report("error", kernel.error_message(exc))
             raise
-        self.refresh()
+        self.request_refresh()
         return result

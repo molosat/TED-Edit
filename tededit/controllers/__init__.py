@@ -21,6 +21,7 @@ class Controllers:
         self.strokes = StrokeEngine(self)
         self.registry = Registry()
         self._items = []
+        self.defer_refresh = False
         for cls in CONTROLLER_CLASSES:
             controller = cls(self)
             setattr(self, cls.attribute, controller)
@@ -40,7 +41,9 @@ class Controllers:
         return next((c for c in self._items if tool in c.legacy_tools), None)
 
     def notify_actions(self):
-        update = getattr(self.host, "_update_actions", None)
+        update = getattr(self.host, "_request_actions", None)
+        if update is None:
+            update = getattr(self.host, "_update_actions", None)
         if callable(update):
             update()
 
@@ -59,7 +62,13 @@ class Controllers:
             controller.close_transients()
 
     def refresh(self):
+        if self.defer_refresh:
+            return
         for controller in self._items:
+            controller.refresh()
+
+    def request_refresh(self, controller):
+        if not self.defer_refresh:
             controller.refresh()
 
     def close_strokes(self):

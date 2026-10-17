@@ -69,8 +69,10 @@ class LayersDock(QDockWidget):
             if resource is not None:
                 resource.release()
 
-    def configure(self, model: MapModel) -> None:
-        self.controller.configure_model(model)
+    def configure(self, model: MapModel, *, configure_controller=True) -> None:
+        self._legend_model = model
+        if configure_controller:
+            self.controller.configure_model(model)
         self.notice.setText(self.controller.notice)
         while self.legend.count():
             item = self.legend.takeAt(0)

@@ -120,7 +120,7 @@ class ViewController(ToolController):
         self.notice = ("Space map; object editing available, terrain tools unavailable." if model.kind == "space"
                        else "No readable heightfield; showing objects on a neutral canvas." if model.heights is None
                        else "")
-        self.refresh()
+        self.request_refresh()
 
     def layer_available(self, key):
         model = self.model

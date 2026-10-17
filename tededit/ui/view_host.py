@@ -2,7 +2,7 @@
 window's tabs, with both views) never changes parent. Shells only place chrome
 in the frame's top, left, right and bottom regions."""
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 
 REGIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
@@ -55,7 +55,7 @@ class ShellFrame(QWidget):
 
     def take(self, name, widget):
         region = self.regions[name]
-        region.layout().removeWidget(widget)
+        # Keep parked chrome in its region: no reparent/polish on a round trip.
         region.hide()
 
 
@@ -67,7 +67,42 @@ class ViewHost(QObject):
         self.window, self.tabs = window, tabs
         self.frame = ShellFrame(tabs)
         self._legacy_index = tabs.currentIndex()
+        self._viewport_stack = tabs.widget(0).parentWidget()
+        self._held_layout = None
         window.setCentralWidget(self.frame)
+
+    def suspend_layout(self):
+        # Hold the shared viewport's geometry while ancestors lay out chrome
+        # and docks. Disabling paints alone still delivers every resize to Qt.
+        if self._held_layout is None:
+            layout = self._viewport_stack.layout()
+            self._held_layout = (layout, layout.isEnabled())
+            layout.setEnabled(False)
+
+    def resume_layout(self):
+        if self._held_layout is None:
+            return
+        # Drain chrome size-hint requests before releasing the viewport. Both
+        # renderers remain suspended until it has its one final geometry.
+        layout, enabled = self._held_layout
+        try:
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+        finally:
+            self._held_layout = None
+            layout.setEnabled(enabled)
+            if enabled:
+                # Disabled layouts miss ancestor resizes without becoming dirty.
+                # activate() alone can therefore leave the current page unchanged.
+                layout.invalidate()
+                layout.activate()
+                # QStackedLayout in StackOne mode only sizes the current page.
+                # Size hidden pages too, before rendering resumes or a later show
+                # delivers their deferred resize event.
+                rect = self._viewport_stack.contentsRect()
+                for index in range(self.tabs.count()):
+                    page = self.tabs.widget(index)
+                    if page.geometry() != rect:
+                        page.setGeometry(rect)
 
     def three_d_active(self):
         return self.tabs.currentIndex() == 1
@@ -82,6 +117,10 @@ class ViewHost(QObject):
         return self.tabs.widget(1)
 
     def set_3d_widget(self, widget):
+        if self._held_layout is not None:
+            suspend = getattr(widget, "suspend_rendering", None)
+            if callable(suspend):
+                suspend()
         return _replace_tab(self.tabs, widget)
 
     def view_widgets(self):
@@ -107,7 +146,6 @@ class ViewHost(QObject):
             return
         for name, widget in shell.chrome().items():
             self.frame.take(name, widget)
-        shell.restore_chrome()
         self.tabs.tabBar().show()
         blocked = self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(self._legacy_index)

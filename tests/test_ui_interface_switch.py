@@ -122,6 +122,8 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
     window.controllers.cinematics.new()
     controller.set("frame", 7)
     assert switch(window, app, "modern") == (True, "")
+    # Force the construction path; ordinary return visits reuse parked docks.
+    window.interface_switcher.release_parked()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     doc = controller.document
     documents = (doc, window.session.cinematic_document)
@@ -430,6 +432,7 @@ def test_playback_survives_real_destination_construction_and_failure(map_window,
         assert window.session.playback == {"cinematic": 13, "replay": 7}
         raise RuntimeError("after real record dock construction")
 
+    window.interface_switcher.release_parked()
     with monkeypatch.context() as patch:
         patch.setattr(LegacyShell, "build", build_then_fail)
         ok, message = switch(window, app, "legacy", workspace=0)
@@ -472,6 +475,7 @@ def test_nondefault_panel_state_survives_success_and_rollback(make_window, app, 
         original_build(self)
         raise RuntimeError("after destination construction")
 
+    window.interface_switcher.release_parked()
     with monkeypatch.context() as patch:
         patch.setattr(LegacyShell, "build", build_then_fail)
         assert not switch(window, app, "legacy")[0]
@@ -498,6 +502,643 @@ def test_injected_failures_roll_back(map_window, app):
         assert window.settings.value("interface") is None, stage
         assert f"{stage} boom" in window.statusBar().currentMessage(), stage
         assert not window.interface_switcher.blocker.active, stage
+
+
+@pytest.mark.parametrize("source_name", ["legacy", "modern"])
+@pytest.mark.parametrize("present_keys", range(8))
+@pytest.mark.parametrize("step", ["park", "serialize", "release", "windowState", "modernLayout", "interface"])
+def test_commit_failure_restores_settings_and_can_retry(make_window, app, monkeypatch,
+                                                      source_name, present_keys, step):
+    window = make_window()
+    if source_name == "modern":
+        assert switch(window, app, "modern") == (True, "")
+    source, switcher = window.shell, window.interface_switcher
+    destination = "modern" if source_name == "legacy" else "legacy"
+    from tededit.ui.shells import shell_class
+
+    keys = ("interface", "windowState", "modernLayout")
+    for index, key in enumerate(keys):
+        if present_keys & (1 << index):
+            window.settings.setValue(key, source_name if key == "interface" else QByteArray(b"old layout"))
+        else:
+            window.settings.remove(key)
+    before = [(window.settings.contains(key), window.settings.value(key)) for key in keys]
+    writes, failed = [], []
+    original_write = window.settings.setValue
+
+    def write(key, value):
+        writes.append(key)
+        original_write(key, value)
+        if key == step and not failed:
+            failed.append(step)
+            raise RuntimeError("commit boom")  # include writes which mutate before raising
+
+    def fail_once(original):
+        def call(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if not failed:
+                failed.append(step)
+                raise RuntimeError("commit boom")
+            return result
+        return call
+
+    with monkeypatch.context() as patch:
+        patch.setattr(window.settings, "setValue", write)
+        if step in ("park", "release"):
+            method = "_park" if step == "park" else "_release_view"
+            patch.setattr(switcher, method, fail_once(getattr(switcher, method)))
+        elif step == "serialize":
+            cls = shell_class(destination)
+            patch.setattr(cls, "save_layout", fail_once(cls.save_layout))
+        ok, message = switch(window, app, destination)
+    assert failed == [step] and not ok and "commit boom" in message
+    assert switcher.last_failure_stage == "commit" and "during commit" in message
+    assert [(window.settings.contains(key), window.settings.value(key)) for key in keys] == before
+    if step in ("park", "serialize", "release"):
+        assert writes == []
+    assert window.shell is source and not source._parked and source.name not in switcher.parked
+    assert switcher.pending is None and not switcher.blocker.active and window.updatesEnabled()
+    assert window.layout().isEnabled() and window.view_host._held_layout is None
+    assert window._shell_refresh_depth == 0 and not window.controllers.defer_refresh and not window.binder.deferred
+    assert window.terrain_view is None or not window.terrain_view.rendering_suspended
+    window.controllers.events.new()
+    window.controllers.events.document.add_entry("Move", 10, 0, [])
+    assert window.controllers.events.document.undo()  # the restored editor remains usable
+    assert switch(window, app, destination) == (True, "")
+    assert window.settings.value("interface") == destination
+    assert all(window.settings.contains(key) for key in keys)
+    assert window.settings.value("windowState") != QByteArray(b"old layout")
+    assert window.settings.value("modernLayout") != QByteArray(b"old layout")
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("stage", ["construction", "binding", "layout", "initialization", "rendering", "timeout", "commit"])
+def test_rollback_preserves_outer_refresh(make_window, app, fake_3d, monkeypatch, depth, stage):
+    window = make_window()
+    switcher, source = window.interface_switcher, window.shell
+    # Observe rollback itself, before any renderer recovery can start a separate switch.
+    window.renderer_recovery.cancel_recovery()
+    switcher.finished.disconnect(window.renderer_recovery._switch_finished)
+    for _ in range(depth):
+        window._begin_shell_refresh()
+    before = (window._shell_refresh_depth, window.controllers.defer_refresh, window.binder.deferred)
+    refreshed = []
+    original_refresh = window.binder.refresh
+    monkeypatch.setattr(window.binder, "refresh", lambda: refreshed.append(True) or original_refresh())
+    if stage in ("rendering", "timeout"):
+        fake_3d.present_after_ms = None
+        assert switcher.request("modern") and switcher.pending.stage == "rendering"
+        if stage == "rendering":
+            window.terrain_view.failed.emit("rendering boom")
+        else:
+            switcher._timed_out()
+    else:
+        if stage == "commit":
+            original_release = switcher._release_view
+            failed = []
+
+            def fail_release(p):
+                original_release(p)
+                if not failed:
+                    failed.append(True)
+                    raise RuntimeError("commit boom")
+            monkeypatch.setattr(switcher, "_release_view", fail_release)
+        else:
+            switcher.faults[stage] = f"{stage} boom"
+        assert not switch(window, app, "modern")[0]
+    assert switcher.pending is None and window.shell is source and not source._parked
+    assert switcher.last_failure_stage == stage
+    assert (window._shell_refresh_depth, window.controllers.defer_refresh, window.binder.deferred) == before
+    assert refreshed == []
+    window._request_actions()
+    for remaining in reversed(range(depth)):
+        window._end_shell_refresh()
+        assert window._shell_refresh_depth == remaining
+        assert window.controllers.defer_refresh == window.binder.deferred == bool(remaining)
+    assert refreshed == [True] and not window._actions_requested
+    assert not switcher.blocker.active and window.updatesEnabled()
+
+
+@pytest.mark.parametrize("kind", ["terrain", "objects"])
+def test_switch_drains_requests_from_availability_notifications(make_window, object_map, fake_3d,
+                                                               monkeypatch, kind):
+    from tededit.ui.bindings import Binder
+
+    window = make_window()
+    window.show_document(object_map[0])
+    delivered, refreshed = [], []
+    original = Binder.refresh
+
+    def refresh(binder, *args):
+        if binder is window.binder and window.shell.name == "modern" and not binder.deferred:
+            refreshed.append(True)
+        return original(binder, *args)
+
+    monkeypatch.setattr(Binder, "refresh", refresh)
+
+    def notify():
+        if window.shell.name != "modern" or not window._shell_refresh_notifications or delivered:
+            return
+        delivered.append(True)
+        if kind == "terrain":
+            brushes.raise_height(window.document, Brush(radius=55, strength=25), (60, 40))
+        else:
+            window._set_selection([11])
+
+    window.controllers.session_controller.availability_changed.connect(notify)
+    fake_3d.present_after_ms = None
+    assert window.interface_switcher.request("modern")
+    # No event-loop spin: the release must have applied requests on return.
+    assert delivered == [True]
+    if kind == "terrain":
+        assert window.document.dirty and " *" in window.windowTitle()
+        assert window.undo_action.text() == "Undo Raise"
+    else:
+        assert window.document.selection == {11} and window.delete_action.isEnabled()
+    assert not window._actions_requested and not window._object_actions_requested
+    assert window._shell_refresh_depth == window._shell_refresh_notifications == 0
+    assert not window.controllers.defer_refresh and not window.binder.deferred
+    assert refreshed == [True]
+    window.terrain_view.first_presented.emit(0.0)
+    assert window.interface_switcher.pending is None
+
+
+def test_refresh_drains_requests_raised_while_draining(map_window, monkeypatch):
+    window = map_window
+    delivered, drained, titles = [], [], []
+    original_actions, original_objects = window._update_actions, window._update_object_actions
+
+    def notify():
+        if not delivered:
+            delivered.append(True)
+            window._request_object_actions()
+
+    def actions():
+        original_actions()
+        titles.append(window.windowTitle())
+
+    def objects():
+        original_objects()
+        if delivered and not drained:
+            drained.append(True)
+            brushes.raise_height(window.document, Brush(radius=55, strength=25), (60, 40))
+            window._request_object_actions()
+
+    window.controllers.session_controller.availability_changed.connect(notify)
+    monkeypatch.setattr(window, "_update_actions", actions)
+    monkeypatch.setattr(window, "_update_object_actions", objects)
+    token = window._begin_shell_refresh()
+    window._end_shell_refresh(token)
+    assert drained == [True] and titles == [window.windowTitle()]
+    assert " *" in window.windowTitle() and window.undo_action.text() == "Undo Raise"
+    assert not window._actions_requested and not window._object_actions_requested
+    assert window._shell_refresh_depth == window._shell_refresh_notifications == 0
+
+
+@pytest.mark.parametrize("hold_scope", [False, True])
+def test_reentrant_release_leaves_drain_to_outermost_release(map_window, monkeypatch, hold_scope):
+    window = map_window
+    opened, updates, refreshed, nested_states = [], [], [], []
+    original_actions, original_refresh = window._update_actions, window.binder.refresh
+
+    def actions():
+        updates.append(True)
+        original_actions()
+
+    def notify():
+        if opened:
+            return
+        token = window._begin_shell_refresh()
+        opened.append(token)
+        window._request_actions()
+        window._request_object_actions()
+        if not hold_scope:
+            window._end_shell_refresh(token)
+        # A nested release must not deliver notifications or drain recursively.
+        nested_states.append((len(updates), len(refreshed)))
+
+    monkeypatch.setattr(window, "_update_actions", actions)
+    monkeypatch.setattr(window.binder, "refresh", lambda: refreshed.append(True) or original_refresh())
+    window.controllers.session_controller.availability_changed.connect(notify)
+    token = window._begin_shell_refresh()
+    window._end_shell_refresh(token)
+    if hold_scope:
+        assert window._actions_requested and window._object_actions_requested
+        assert not updates and not refreshed and window._shell_refresh_depth == 1
+        window._end_shell_refresh(opened[0])
+    assert nested_states == [(0, 0)]
+    assert updates == refreshed == [True]
+    assert not window._actions_requested and not window._object_actions_requested
+    assert window._shell_refresh_depth == window._shell_refresh_notifications == 0
+
+
+@pytest.mark.parametrize("kind", ["actions", "object_actions"])
+def test_plain_action_requests_update_once(make_window, monkeypatch, kind):
+    window = make_window()
+    calls = []
+    original = getattr(window, f"_update_{kind}")
+    monkeypatch.setattr(window, f"_update_{kind}", lambda: calls.append(True) or original())
+    getattr(window, f"_request_{kind}")()
+    assert calls == [True]
+    assert not window._actions_requested and not window._object_actions_requested
+    assert window._shell_refresh_depth == window._shell_refresh_notifications == 0
+
+
+def test_endless_notification_requests_drain_in_bounded_passes(make_window, monkeypatch):
+    from tededit.ui import main_window as main_window_module
+    window = make_window()
+    rounds, updates = [], []
+    original = window._update_actions
+
+    def refresh():
+        if window.controllers.defer_refresh:
+            return  # as Controllers.refresh: _update_actions refreshes while deferred
+        rounds.append(True)
+        window._request_actions()  # every notification round asks again
+
+    monkeypatch.setattr(window.controllers, "refresh", refresh)
+    monkeypatch.setattr(window, "_update_actions", lambda: updates.append(True) or original())
+    window._begin_shell_refresh()
+    window._request_actions()
+    window._end_shell_refresh()
+    assert len(rounds) == main_window_module._SHELL_REFRESH_PASSES
+    assert len(updates) == main_window_module._SHELL_REFRESH_PASSES + 1
+    assert not window._actions_requested
+    assert window._shell_refresh_depth == window._shell_refresh_notifications == 0
+
+
+def test_final_action_pass_requests_drain_on_event_loop(map_window, app, fake_3d):
+    window = map_window
+    rounds, undone = [], []
+
+    def notify():
+        if window.shell.name != "modern" or not window._shell_refresh_notifications:
+            return
+        rounds.append(True)
+        if len(rounds) < main_window._SHELL_REFRESH_PASSES:
+            window._request_actions()
+        elif len(rounds) == main_window._SHELL_REFRESH_PASSES:
+            brushes.raise_height(window.document, Brush(radius=55, strength=25), (60, 40))
+
+    def undo_on_title(title):
+        if " *" in title:
+            window.windowTitleChanged.disconnect(undo_on_title)
+            undone.append(window.document.undo())
+
+    window.controllers.session_controller.availability_changed.connect(notify)
+    window.windowTitleChanged.connect(undo_on_title)
+    fake_3d.present_after_ms = None
+    assert window.interface_switcher.request("modern")
+    window.terrain_view.first_presented.emit(0.0)
+    assert window.interface_switcher.pending is None and window.shell.name == "modern"
+    assert undone == [True] and not window.document.dirty
+    assert " *" in window.windowTitle() and window._actions_requested
+    assert window._shell_refresh_depth == 0
+
+    app.processEvents()
+    assert " *" not in window.windowTitle()
+    assert not window._actions_requested and not window._object_actions_requested
+    assert window._shell_refresh_depth == window._shell_refresh_notifications == 0
+    assert not window._shell_refresh_timer.isActive()
+
+
+@pytest.mark.parametrize("kind", ["actions", "object_actions"])
+def test_endless_action_requests_follow_up_once_per_event_turn(make_window, app, monkeypatch, kind):
+    window = make_window()
+    updates, follow_ups = [], []
+    original = getattr(window, f"_update_{kind}")
+
+    def update():
+        updates.append(True)
+        original()
+        getattr(window, f"_request_{kind}")()
+
+    monkeypatch.setattr(window, f"_update_{kind}", update)
+    window._shell_refresh_timer.timeout.connect(lambda: follow_ups.append(True))
+    token = window._begin_shell_refresh()
+    getattr(window, f"_request_{kind}")()
+    window._end_shell_refresh(token)
+    cap = main_window._SHELL_REFRESH_PASSES + 1
+    assert len(updates) == cap and not follow_ups
+    assert window._shell_refresh_timer.isActive()
+    timer_id = window._shell_refresh_timer.timerId()
+    # Another synchronous release must coalesce with the already queued timer.
+    window._end_shell_refresh(window._begin_shell_refresh())
+    assert window._shell_refresh_timer.timerId() == timer_id
+    assert len(updates) == 2 * cap and not follow_ups
+
+    for turn in range(1, 4):
+        app.processEvents()
+        assert len(follow_ups) == turn
+        assert len(updates) == (turn + 2) * cap
+        assert window._shell_refresh_depth == window._shell_refresh_notifications == 0
+        assert window._shell_refresh_timer.isActive()
+
+    monkeypatch.setattr(window, f"_update_{kind}", original)
+    app.processEvents()
+    assert len(follow_ups) == 4
+    assert not window._actions_requested and not window._object_actions_requested
+    assert not window._shell_refresh_timer.isActive()
+
+
+def test_settled_refresh_does_not_schedule_follow_up(make_window, app):
+    window = make_window()
+    follow_ups = []
+    window._shell_refresh_timer.timeout.connect(lambda: follow_ups.append(True))
+    token = window._begin_shell_refresh()
+    window._request_actions()
+    window._request_object_actions()
+    window._end_shell_refresh(token)
+    assert not window._actions_requested and not window._object_actions_requested
+    assert not window._shell_refresh_timer.isActive()
+    app.processEvents()
+    assert not follow_ups
+
+
+def test_close_cancels_pending_refresh_follow_up(make_window, app, monkeypatch):
+    window = make_window()
+    original = window._update_actions
+    follow_ups = []
+
+    def update():
+        original()
+        window._request_actions()
+
+    monkeypatch.setattr(window, "_update_actions", update)
+    token = window._begin_shell_refresh()
+    window._request_actions()
+    window._end_shell_refresh(token)
+    assert window._shell_refresh_timer.isActive()
+    monkeypatch.setattr(window, "_update_actions", original)
+    window._shell_refresh_timer.timeout.connect(lambda: follow_ups.append(True))
+    assert window.close() and window._closed
+    app.processEvents()
+    assert not follow_ups and not window._shell_refresh_timer.isActive()
+
+
+def test_destroying_window_cancels_pending_refresh_follow_up(make_window, app, monkeypatch):
+    import shiboken6
+
+    # Manage this window separately: make_window's teardown needs live widgets.
+    window = MainWindow()
+    follow_ups, destroyed = [], []
+    original = window._update_actions
+
+    def update():
+        original()
+        window._request_actions()
+
+    monkeypatch.setattr(window, "_update_actions", update)
+    token = window._begin_shell_refresh()
+    window._request_actions()
+    window._end_shell_refresh(token)
+    assert window._shell_refresh_timer.isActive()
+    window._shell_refresh_timer.timeout.connect(lambda: follow_ups.append(True))
+    window._shell_refresh_timer.destroyed.connect(lambda: destroyed.append(True))
+    window._detach_document()
+    window.autosave.close()
+    window.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    assert destroyed == [True] and not follow_ups and not shiboken6.isValid(window)
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+@pytest.mark.parametrize("operation", ["forward_end", "rollback_begin", "rollback_end"])
+@pytest.mark.parametrize("after", [False, True])
+def test_partial_refresh_failure_restores_caller_state(make_window, app, monkeypatch, depth, operation, after):
+    window = make_window()
+    switcher, source = window.interface_switcher, window.shell
+    switcher.finished.disconnect(window.renderer_recovery._switch_finished)
+    for _ in range(depth):
+        window._begin_shell_refresh()
+    before = (depth, bool(depth), bool(depth))
+    method = "_begin_shell_refresh" if operation == "rollback_begin" else "_end_shell_refresh"
+    original = getattr(window, method)
+    calls = []
+
+    def fail(*args):
+        calls.append(True)
+        target = 2 if operation == "rollback_begin" else 1
+        if len(calls) != target:
+            return original(*args)
+        if after:
+            original(*args)
+        raise RuntimeError("partial refresh boom")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(window, method, fail)
+        if operation != "forward_end":
+            switcher.faults["initialization" if operation == "rollback_begin" else "layout"] = "forward boom"
+        ok, message = switch(window, app, "modern")
+    assert not ok and "partial refresh boom" in message
+    assert window.shell is source and not source._parked and switcher.pending is None
+    assert (window._shell_refresh_depth, window.controllers.defer_refresh, window.binder.deferred) == before
+    for _ in range(depth):
+        window._end_shell_refresh()
+    assert window._shell_refresh_depth == 0
+
+
+@pytest.mark.parametrize("change", ["close_outer", "open_outer", "binder_callback"])
+def test_refresh_ownership_survives_callbacks_and_pending_presentation(make_window, fake_3d,
+                                                                    monkeypatch, change):
+    from tededit.ui.bindings import Binder
+
+    window = make_window()
+    switcher = window.interface_switcher
+    switcher.finished.disconnect(window.renderer_recovery._switch_finished)
+    fake_3d.present_after_ms = None
+    opened = []
+    if change == "close_outer":
+        window._begin_shell_refresh()
+    if change == "binder_callback":
+        original = Binder.refresh
+
+        def refresh(binder, *args):
+            if binder is window.binder and window.shell.name == "modern" and not opened:
+                opened.append(window._begin_shell_refresh())
+            return original(binder, *args)
+
+        monkeypatch.setattr(Binder, "refresh", refresh)
+    assert switcher.request("modern") and switcher.pending.stage == "rendering"
+    if change == "close_outer":
+        window._end_shell_refresh()
+    elif change == "open_outer":
+        opened.append(window._begin_shell_refresh())
+    original_park = switcher._park
+
+    def fail_commit(shell):
+        original_park(shell)
+        raise RuntimeError("commit after presentation boom")
+
+    monkeypatch.setattr(switcher, "_park", fail_commit)
+    assert not switcher._commit()
+    assert switcher.pending is None and window.shell.name == "legacy"
+    assert switcher.last_failure_stage == "commit"
+    expected = int(change != "close_outer")
+    assert window._shell_refresh_depth == expected
+    assert window.controllers.defer_refresh == window.binder.deferred == bool(expected)
+    for token in opened:
+        window._end_shell_refresh(token)
+    assert window._shell_refresh_depth == 0
+    assert not window.controllers.defer_refresh and not window.binder.deferred
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_close_from_final_refresh_stops_transaction(make_window, fake_3d, monkeypatch, accepted, raises):
+    from tededit.ui.bindings import Binder
+
+    window = make_window()
+    switcher = window.interface_switcher
+    fake_3d.present_after_ms = None
+    monkeypatch.setattr(window, "_confirm_unsaved", lambda: accepted)
+    original, closed, results = Binder.refresh, [], []
+    switcher.finished.connect(lambda destination, ok, message: results.append((ok, message)))
+
+    def refresh(binder, *args):
+        if binder is window.binder and window.shell.name == "modern" and not closed:
+            closed.append(switcher.pending)
+            window.close()
+            if raises:
+                raise RuntimeError("refresh callback's own error")
+        return original(binder, *args)
+
+    monkeypatch.setattr(Binder, "refresh", refresh)
+    assert not switcher.request("modern")
+    p = closed[0]
+    assert switcher.pending is None and p.state == "ended"
+    assert p.view is None and p.view_released
+    assert window.terrain_view.armed == 0
+    assert window.terrain_view.receivers("2first_presented(double)") == 0
+    assert not switcher._timer.isActive() and not switcher.blocker.active
+    assert not switcher._commit(p=p) and not switcher._rollback(RuntimeError("duplicate"), p)
+    assert not switcher._commit() and not switcher._rollback(RuntimeError("duplicate"))
+    assert window.isVisible() != accepted
+    assert not results[-1][0]
+    if raises:
+        assert "refresh callback's own error" in results[-1][1]
+        assert "AttributeError" not in results[-1][1]
+    assert window._shell_refresh_depth == 0
+    assert not window.controllers.defer_refresh and not window.binder.deferred
+
+
+@pytest.mark.parametrize("boundary", ["sync", "activation", "restore_layout", "posted_events", "layout_ready",
+                                      "resume_layout", "commit_park", "commit_serialize"])
+def test_callback_boundaries_stop_forward_work(make_window, fake_3d, monkeypatch, boundary):
+    from tededit.ui.shells.modern import ModernShell
+
+    window = make_window()
+    switcher = window.interface_switcher
+    fake_3d.present_after_ms = None
+    window.settings.setValue("modernLayout", QByteArray(b"{}"))
+    owner, method = {
+        "sync": (window, "_sync_shell_panels"),
+        "activation": (window.layout(), "activate"),
+        "restore_layout": (ModernShell, "restore_layout"),
+        "posted_events": (QApplication, "sendPostedEvents"),
+        "layout_ready": (ModernShell, "layout_ready"),
+        "resume_layout": (window.view_host, "resume_layout"),
+        "commit_park": (switcher, "_park"),
+        "commit_serialize": (ModernShell, "save_layout"),
+    }[boundary]
+    original, stopped = getattr(owner, method), []
+
+    def callback(*args, **kwargs):
+        result = original(*args, **kwargs)
+        p = switcher.pending
+        if p is not None and p.state == "active" and not stopped:
+            stopped.append(p)
+            switcher.abort("callback aborted")
+        return result
+
+    monkeypatch.setattr(owner, method, callback)
+    if boundary.startswith("commit"):
+        assert switcher.request("modern")
+        assert not switcher._commit()
+    else:
+        assert not switcher.request("modern")
+    assert stopped and switcher.pending is None and window.shell.name == "legacy"
+    p = stopped[0]
+    assert p.state == "ended" and p.view_released
+    assert not switcher._timer.isActive() and not switcher.blocker.active
+    if not boundary.startswith("commit"):
+        assert p.view is None
+        assert window.terrain_view is None or window.terrain_view.armed == 0
+    if window.terrain_view is not None:
+        assert window.terrain_view.receivers("2first_presented(double)") == 0
+    assert window._shell_refresh_depth == 0
+
+
+def test_presentation_callbacks_belong_to_one_transaction(make_window, fake_3d):
+    window = make_window()
+    fake_3d.present_after_ms = None
+    switcher = window.interface_switcher
+    assert switcher.request("modern")
+    old = switcher.pending
+    switcher.abort("first attempt aborted")
+    assert switcher.request("modern")
+    current = switcher.pending
+    assert old.view is current.view
+    old.presented_slot(1.0)
+    old.failed_slot("stale failure")
+    assert switcher.pending is current and current.state == "active"
+    assert switcher._commit(p=current)
+    assert switcher.pending is None and window.shell.name == "modern"
+
+
+@pytest.mark.parametrize("operation", ["initial_begin", "forward_end", "rollback_begin", "rollback_end",
+                                       "construction_end", "refusal_end", "finalizer_end",
+                                       "finalizer_construction", "finalizer_refusal"])
+@pytest.mark.parametrize("after", [False, True])
+def test_refresh_exceptions_are_structured_and_counted(make_window, fake_3d, monkeypatch, operation, after):
+    from tededit.ui.interface_switch import _RefreshScope
+
+    window = make_window()
+    switcher = window.interface_switcher
+    switcher.finished.disconnect(window.renderer_recovery._switch_finished)
+    fake_3d.present_after_ms = None
+    outer = window._begin_shell_refresh()
+    results, calls = [], []
+    switcher.finished.connect(lambda destination, ok, message:
+                              results.append((ok, message, switcher.last_failure_stage)))
+    method = "_begin_shell_refresh" if operation.endswith("begin") else "_end_shell_refresh"
+    owner = window
+    if operation.startswith("finalizer"):
+        owner, method = _RefreshScope, "end"
+    original = getattr(owner, method)
+
+    def fail(*args):
+        calls.append(True)
+        target = 2 if operation in ("rollback_begin", "finalizer_end") else 1
+        if len(calls) != target:
+            return original(*args)
+        if after:
+            original(*args)
+        raise RuntimeError(f"{operation} boom")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, method, fail)
+        if operation in ("construction_end", "finalizer_construction"):
+            switcher.faults["construction"] = "construction boom"
+        elif operation in ("refusal_end", "finalizer_refusal"):
+            patch.setattr(window.shell, "validate_pending", lambda: (window.view, "invalid field"))
+        elif operation in ("rollback_begin", "rollback_end"):
+            switcher.faults["initialization" if operation == "rollback_begin" else "layout"] = "original boom"
+        assert not switcher.request("modern")
+    assert results and not results[-1][0] and results[-1][2]
+    assert f"{operation} boom" in results[-1][1]
+    assert "failed during" in results[-1][1]
+    if operation in ("construction_end", "finalizer_construction"):
+        assert "construction boom" in results[-1][1] and "; cleanup:" in results[-1][1]
+    if operation in ("rollback_begin", "rollback_end"):
+        assert "original boom" in results[-1][1] and "; cleanup:" in results[-1][1]
+    assert switcher.pending is None and not switcher.blocker.active
+    assert window._shell_refresh_depth == 1
+    assert window.controllers.defer_refresh and window.binder.deferred
+    window._end_shell_refresh(outer)
+    assert window._shell_refresh_depth == 0
+    assert not window.controllers.defer_refresh and not window.binder.deferred
 
 
 def test_deferred_rendering_failure_does_not_recreate_renderer(map_window, app, fake_3d):
