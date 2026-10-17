@@ -24,6 +24,7 @@ def app():
 
 @pytest.fixture
 def presenting_view(app):
+    from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtWidgets import QWidget
     from tededit.d3d.renderer import load_dll
     from tededit.tools import hotswap_spike
@@ -54,6 +55,7 @@ def presenting_view(app):
         view.close()
         host.close()
         host.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
 
 
@@ -133,7 +135,8 @@ def test_main_window_opens_land_map_and_presents_d3d_terrain(app, monkeypatch, t
         window.tabs.setCurrentIndex(1)
         view = window.terrain_view
         assert isinstance(view, D3DTerrainView), window.statusBar().currentMessage()
-        assert window.tabs.currentWidget() is view
+        assert window.tabs.currentWidget() is window.view_host.shortcut_owner()
+        assert window.view_host.widget_3d() is view
         assert window.document is not None and window.model.heights is not None
         assert view._model is window.model
         failures, presented = [], []
@@ -143,7 +146,8 @@ def test_main_window_opens_land_map_and_presents_d3d_terrain(app, monkeypatch, t
         assert hotswap_spike.wait_for(lambda: bool(presented) or bool(failures), 3000), \
             window.statusBar().currentMessage()
         assert failures == [] and presented, window.statusBar().currentMessage()
-        assert window.terrain_view is view and window.tabs.currentWidget() is view
+        assert window.terrain_view is view and window.view_host.widget_3d() is view
+        assert window.tabs.currentWidget() is window.view_host.shortcut_owner()
         assert view.renderer is not None and not view._failed
         assert view._hwnd == int(view.winId()) and hotswap_spike.native_window_alive(view._hwnd)
     finally:

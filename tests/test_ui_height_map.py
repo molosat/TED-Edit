@@ -86,6 +86,8 @@ def test_load_red_channel_and_history(window, height_map, monkeypatch, tmp_path)
 
 
 def test_load_resized_grid_status_and_undo(window, canvas_map, monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
     doc, raw = canvas_map()
     window.show_document(doc)
     rows = [[0, 255], [255, 0]]

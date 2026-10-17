@@ -7,6 +7,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import pytest
 
 pytest.importorskip("PySide6")
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow
 
 from tededit import kernel
@@ -32,6 +33,7 @@ def dock(app, material_map):
     widget.configure(None)
     parent.close()
     parent.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
 
 

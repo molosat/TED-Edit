@@ -4,6 +4,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QPushButton, QVBoxLayout
 
 from .bindings import dock_context
+from .command_dispatch import CommandDispatcher
 
 
 class HeightMapPanel(QGroupBox):
@@ -33,8 +34,8 @@ class HeightMapPanel(QGroupBox):
         self.binder.bind_command(self.load_button, "height.load_png", run=False)
         self.binder.bind_command(self.recompute_button, "height.recompute")
         self.binder.bind_command(self.export_button, "height.export_png", run=False)
-        self.load_button.clicked.connect(self.load)
-        self.export_button.clicked.connect(self.export)
+        self.binder._links.connect(self.load_button.clicked, self.load)
+        self.binder._links.connect(self.export_button.clicked, self.export)
         self.configure(self.controller.map_document)
 
     def release(self):
@@ -54,8 +55,8 @@ class HeightMapPanel(QGroupBox):
     def load(self, _checked=False):
         if not self.isEnabled():
             return False
-        path, _ = QFileDialog.getOpenFileName(self, "Load height map", "", "PNG images (*.png)")
-        return self.controller.load_png(path) if path else False
+        dispatcher = getattr(self.controllers.host, "command_dispatcher", None) or CommandDispatcher(self)
+        return dispatcher.dispatch("height.load_png")
 
     def recompute(self, _checked=False):
         return self.controller.recompute() if self.isEnabled() else False
@@ -63,5 +64,5 @@ class HeightMapPanel(QGroupBox):
     def export(self, _checked=False):
         if not self.isEnabled():
             return False
-        path, _ = QFileDialog.getSaveFileName(self, "Export height map", "", "PNG images (*.png)")
-        return self.controller.export_png(path) if path else False
+        dispatcher = getattr(self.controllers.host, "command_dispatcher", None) or CommandDispatcher(self)
+        return dispatcher.dispatch("height.export_png")

@@ -60,7 +60,7 @@ def _redo(controller):
 
 
 from .schema import Choice
-from .terrain import TOOL_NAMES
+from .terrain import SESSION_TOOLS
 
 
 def _tool_available(controller, tool, place):
@@ -69,6 +69,19 @@ def _tool_available(controller, tool, place):
     from ..features import TOOLS
     if tool == "Select":
         return True
+    if tool == "Cinematics":
+        return True
+    if tool == "Water":
+        return (doc is not None and getattr(doc, "kind", "unknown") == "land"
+                and getattr(doc, "settings_editable", False))
+    if tool == "Environment":
+        if doc is None:
+            return False
+        try:
+            from .. import fields
+            return bool(fields.list_fields(doc))
+        except Exception:
+            return False
     if tool in TOOLS:
         # Tool selection is read-only browsing; authoring stays evidence-gated.
         return doc is not None and getattr(doc, "kind", "unknown") == "land"
@@ -84,7 +97,7 @@ def _tool_available(controller, tool, place):
 def _tool_choices(controller):
     place = controller.hub.objects.can_place()
     return tuple(Choice(tool, tool, _tool_available(controller, tool, place), controller.tool_tooltip(tool) or "")
-                 for tool in TOOL_NAMES)
+                 for tool in SESSION_TOOLS)
 
 
 def _lighting(controller):
@@ -97,6 +110,15 @@ class SessionController(ToolController):
     id = "session"
     title = "Session"
     attribute = "session_controller"
+
+    def set(self, name, value, *, force=False):
+        if name == "tool" and value != self.get("tool"):
+            choice = next((c for c in self.choices("tool") if c.value == value), None)
+            if choice is None or not choice.enabled:
+                self.report("warning", choice.reason if choice and choice.reason else f"{value} is unavailable")
+                return False
+            self.hub.end_stroke()
+        return super().set(name, value, force=force)
 
     SETTINGS = (
         Setting("tool", str, "Select", "Tool", "Tools", 0, choices=_tool_choices),
@@ -112,7 +134,7 @@ class SessionController(ToolController):
     COMMANDS = (
         Command("file.new_land", "New &Land...", "new_land", shortcut=("Ctrl+L",), transaction_boundary="file",
                 legacy_alias="New Land"),
-        Command("file.new_space", "New &Space...", "new_space", shortcut=("Ctrl+P",), transaction_boundary="file",
+        Command("file.new_space", "New &Space...", "new_space", transaction_boundary="file",
                 legacy_alias="New Space"),
         Command("file.open", "&Open…", "open", shortcut=("std:Open",), transaction_boundary="file"),
         Command("file.save", "&Save", "save", shortcut=("Ctrl+S",), availability=_can_save,
@@ -159,7 +181,51 @@ class SessionController(ToolController):
                                                           "The 3D view is available"),
                 transaction_boundary="none", modern=True),
 
+        Command("palette.open", "Command palette", "open_palette", target_document="none", shortcut=("Ctrl+K",),
+                availability=lambda c: Applicability.when(False, "Command palette is not ready"), transaction_boundary="none"),
+        *(Command(f"tool.{name}", label, handler, target_document="none", shortcut=(key,), transaction_boundary="none")
+          for name, label, handler, key in (("texture", "Texture", "choose_texture", "Ctrl+F1"),
+              ("height", "Height", "choose_height", "Ctrl+F2"), ("environment", "Scene", "choose_environment", "Ctrl+F3"),
+              ("objects", "Objects", "choose_objects", "Ctrl+F4"))),
+        *(Command(f"rail.{key}", label, handler, target_document="none", shortcut=(key,), scope="viewport", transaction_boundary="none")
+          for key, label, handler in (("1", "Height", "choose_height"), ("2", "Texture", "choose_texture"),
+              ("3", "Passability", "choose_passability"), ("4", "Water", "choose_water"), ("5", "Objects", "choose_objects"),
+              ("6", "Decals", "choose_decals"), ("7", "Tracks", "choose_tracks"), ("8", "AI Zones", "choose_zones"),
+              ("9", "Cinematics", "choose_cinematics"), ("0", "Environment", "choose_environment"))),
     )
+
+    def open_palette(self):
+        return False
+
+    def choose_height(self):
+        return self.set("tool", self.hub.height.get("operation"))
+
+    def choose_texture(self):
+        return self.set("tool", "Paint texture")
+
+    def choose_passability(self):
+        return self.set("tool", "Paint passability")
+
+    def choose_water(self):
+        return self.set("tool", "Water")
+
+    def choose_objects(self):
+        return self.set("tool", "Place")
+
+    def choose_decals(self):
+        return self.set("tool", "Decals")
+
+    def choose_tracks(self):
+        return self.set("tool", "Tracks")
+
+    def choose_zones(self):
+        return self.set("tool", "AI Zones")
+
+    def choose_cinematics(self):
+        return self.set("tool", "Cinematics")
+
+    def choose_environment(self):
+        return self.set("tool", "Environment")
 
     # Dialog-backed commands: the host runs the dialog and calls back.
     def new_land(self):

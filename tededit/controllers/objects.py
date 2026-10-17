@@ -10,7 +10,7 @@ import numpy as np
 from .. import kernel
 from ..raster import grid_to_world
 from .base import ToolController
-from .schema import Applicability, Command, Setting, StateSource
+from .schema import Applicability, Choice, Command, Setting, StateSource
 
 OBJECT_COMMANDS = ("objects.delete", "objects.cut", "objects.copy", "objects.paste",
                    "objects.duplicate", "objects.rotate")
@@ -87,7 +87,7 @@ class ObjectsController(ToolController):
                 transaction_boundary="none"),
         Command("objects.paste", "Paste objects", "paste", availability=_paste, shortcut=("Ctrl+V",)),
         Command("objects.duplicate", "Duplicate objects", "duplicate", availability=_duplicate,
-                shortcut=("Ctrl+D",)),
+                shortcut=("Ctrl+J",)),
         Command("objects.rotate", "Rotate heading +15°", "rotate", availability=_rotate, shortcut=("R",)),
     )
 
@@ -100,7 +100,33 @@ class ObjectsController(ToolController):
     # State the commands read.
     @property
     def provider(self):
-        return getattr(self.host, "template_provider", None)
+        return getattr(self.host, "template_provider", None) or getattr(self, "_provider", None)
+
+    @provider.setter
+    def provider(self, value):
+        self._provider = value
+
+    def placement_choices(self):
+        from ..templates import IN_MAP_NOTICE
+        if self.provider is None:
+            return ()
+        query = self.get("type_search").strip().casefold()
+        return tuple(Choice(value, f"{value.name} ({value.source})", self.provider.enabled(value),
+                            "" if self.provider.enabled(value) else IN_MAP_NOTICE)
+                     for value in self.provider.choices() if query in value.name.casefold())
+
+    def cycle_placement(self, direction):
+        if not direction or self.hub.tool() != "Place" or not self.applicability("placement_type").enabled:
+            return False
+        candidates = [c.value for c in self.placement_choices() if c.enabled]
+        if not candidates:
+            return False
+        current = self.get("placement_type")
+        if current in candidates:
+            index = (candidates.index(current) + (1 if direction > 0 else -1)) % len(candidates)
+        else:
+            index = 0 if direction > 0 else -1
+        return self.set("placement_type", candidates[index]) if candidates[index] != current else False
 
     def capabilities(self):
         doc = self.session.map_document

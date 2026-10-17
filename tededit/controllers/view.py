@@ -88,6 +88,9 @@ class ViewController(ToolController):
         Command("view.fit", "&Fit", "fit", target_document="none", shortcut=("F",), transaction_boundary="view"),
         Command("view.map_camera", "Map camera", "map_camera", target_document="none",
                 transaction_boundary="view"),
+        *(Command(f"view.toggle_{layer}", f"View {layer.capitalize()}", f"toggle_{layer}", target_document="none",
+            shortcut=(key,), transaction_boundary="view", legacy_alias="View Passability" if layer == "passability" else None)
+          for layer, key in (("passability", "Ctrl+P"), ("wireframe", "Ctrl+W"), ("water", "Ctrl+I"), ("fog", "Ctrl+F"))),
     )
 
     def __init__(self, hub):
@@ -156,3 +159,15 @@ class ViewController(ToolController):
 
     def map_camera(self):
         self.host._reset_map_camera()
+
+    def toggle_passability(self):
+        return self.set("passability_visible", not self.get("passability_visible"))
+
+    def toggle_wireframe(self):
+        return self.set("wireframe_visible", not self.get("wireframe_visible"))
+
+    def toggle_water(self):
+        return self.set("water_visible", not self.get("water_visible"))
+
+    def toggle_fog(self):
+        return self.set("fog_visible", not self.get("fog_visible"))

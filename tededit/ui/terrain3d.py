@@ -1079,11 +1079,7 @@ class Terrain3DView(QOpenGLWidget):
         event.accept()
 
     def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key.Key_R:
-            self.reset_camera()
-            event.accept()
-        else:
-            super().keyPressEvent(event)
+        super().keyPressEvent(event)
 
 
 class _OffscreenTerrain:

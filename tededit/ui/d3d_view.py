@@ -372,11 +372,7 @@ class D3DView(QWidget):
         event.accept()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_R and hasattr(self, "reset_camera"):
-            self.reset_camera()
-            event.accept()
-        else:
-            super().keyPressEvent(event)
+        super().keyPressEvent(event)
 
 
 # Tools whose left click picks rather than orbits (a drag still orbits).

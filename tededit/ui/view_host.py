@@ -59,6 +59,35 @@ class ShellFrame(QWidget):
         region.hide()
 
 
+class ViewportPage(QWidget):
+    """Stable shortcut boundary containing only the current render child."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("viewportPage")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.render_widget = None
+
+    def set_render_widget(self, widget):
+        old = self.render_widget
+        if old is widget:
+            return old
+        if old is not None:
+            self.layout().removeWidget(old)
+            old.hide()
+            old.setParent(None)
+        self.render_widget = widget
+        if widget is not None:
+            self.layout().addWidget(widget)
+            widget.show()
+        return old
+
+    def text(self):
+        return self.render_widget.text() if hasattr(self.render_widget, "text") else ""
+
+
 class ViewHost(QObject):
     strategy = "stable-host"
 
@@ -68,6 +97,12 @@ class ViewHost(QObject):
         self.frame = ShellFrame(tabs)
         self._legacy_index = tabs.currentIndex()
         self._viewport_stack = tabs.widget(0).parentWidget()
+        self._page = ViewportPage()
+        initial = tabs.widget(1)
+        workspace = tabs.currentIndex()
+        _replace_tab(tabs, self._page)
+        self._page.set_render_widget(initial)
+        tabs.setCurrentIndex(workspace)
         self._held_layout = None
         window.setCentralWidget(self.frame)
 
@@ -114,14 +149,21 @@ class ViewHost(QObject):
         self.tabs.setCurrentIndex(index)
 
     def widget_3d(self):
-        return self.tabs.widget(1)
+        return self._page.render_widget
+
+    def shortcut_owner(self):
+        return self._page
 
     def set_3d_widget(self, widget):
         if self._held_layout is not None:
             suspend = getattr(widget, "suspend_rendering", None)
             if callable(suspend):
                 suspend()
-        return _replace_tab(self.tabs, widget)
+        old = self._page.set_render_widget(widget)
+        blocked = self.tabs.blockSignals(True)
+        self.tabs.setCurrentIndex(1)
+        self.tabs.blockSignals(blocked)
+        return old
 
     def view_widgets(self):
         return (self.tabs,)

@@ -1,21 +1,31 @@
 """Height, Texture, Passability and Water tools, and the brush stroke engine
-(the design notes recorded test results). One brush serves every terrain tool, as before;
-the per-tool brush memory of §3.1 is Phase 2."""
+(the design notes recorded test results). Independent brushes serve each terrain family;
+the per-tool brush memory of §3.1 survives tool changes."""
 
 from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 
-from .. import brushes, kernel
+from .. import brushes, fields, kernel
 from ..brushes import Brush
 from ..raster import grid_to_world
 from .base import ToolController
-from .schema import Applicability, Command, CommitPolicy, Parameter, Setting
+from .schema import Applicability, Command, CommitPolicy, Parameter, Setting, StateSource, ValueState, Visibility
 
 TOOL_NAMES = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise",
               "Paint texture", "Paint passability", "Decals", "Tracks", "AI Zones")
+LEGACY_BUTTON_TOOLS = TOOL_NAMES
+SESSION_TOOLS = (*LEGACY_BUTTON_TOOLS, "Water", "Environment", "Cinematics")
 BRUSH_SETTINGS = ("shape", "radius", "strength", "falloff", "target", "seed")
 HEIGHT_TOOLS = ("Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise")
+FAMILIES = {"height": HEIGHT_TOOLS, "texture": ("Paint texture",),
+            "passability": ("Paint passability",)}
+
+
+def family_of(tool):
+    return next((name for name, tools in FAMILIES.items() if tool in tools), None)
+
 # Brush operations by tool; looked up on the brushes module at call time.
 OPERATIONS = {"Raise": "raise_height", "Lower": "lower_height", "Smooth": "smooth", "Flatten": "flatten",
               "Set height": "set_height", "Noise": "noise", "Paint texture": "paint_texture_slot",
@@ -97,6 +107,15 @@ class TerrainController(ToolController):
         doc = self.map_document
         return doc is not None and doc.editable
 
+    def brush(self):
+        return Brush(self.get("shape"), self.get("radius"),
+                     self.get("strength") if "strength" in self._settings else 1,
+                     self.get("falloff") if "falloff" in self._settings else "constant")
+
+    def scale_radius(self, factor):
+        low, high = self.setting("radius").bounds(self)
+        return self.set("radius", min(high, max(low, round(self.get("radius") * factor, 2))))
+
 
 class HeightController(TerrainController):
     id = "height"
@@ -106,6 +125,8 @@ class HeightController(TerrainController):
     legacy_tools = HEIGHT_TOOLS
 
     SETTINGS = (
+        Setting("operation", str, "Raise", "Operation", "Brush", -1, choices=tuple((t, t) for t in HEIGHT_TOOLS),
+                editor_id="segmented", applicability=_brush_control, surface="bar"),
         Setting("shape", str, "circle", "Shape", "Brush", 0, choices=(("circle", "circle"), ("square", "square")),
                 applicability=_brush_control),
         Setting("radius", float, 100.0, "Radius", "Brush", 1, range=(1.0, 100000.0), decimals=2,
@@ -119,11 +140,13 @@ class HeightController(TerrainController):
                 applicability=_for_tool("Set height")),
         Setting("seed", int, 0, "Noise seed", "Brush", 5, range=(-2147483647, 2147483647),
                 applicability=_for_tool("Noise")),
+        Setting("build_up", bool, False, "Build up while held", "Brush", 6, applicability=_brush_control),
         Setting("height_min", float, 0.0, "Min", "Height Map", 6, range=_height_bounds, decimals=3,
                 applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("height_max", float, 0.0, "Max", "Height Map", 7, range=_height_bounds, decimals=3,
                 applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED),
     )
+    SETTINGS = tuple(replace(s, surface="bar") if s.name in BRUSH_SETTINGS else s for s in SETTINGS)
     COMMANDS = (
         Command("height.load_png", "Load...", "load_png", parameters=(Parameter("path", str, "PNG file"),),
                 availability=_height_map, legacy_alias="Load height map"),
@@ -132,9 +155,9 @@ class HeightController(TerrainController):
         Command("height.export_png", "Export PNG...", "export_png", parameters=(Parameter("path", str, "PNG file"),),
                 availability=_height_map, transaction_boundary="file", legacy_alias="Export height map"),
         Command("brush.smaller", "Smaller brush", "smaller", target_document="none", shortcut=("[",),
-                transaction_boundary="none"),
+                transaction_boundary="none", scope="viewport"),
         Command("brush.larger", "Larger brush", "larger", target_document="none", shortcut=("]",),
-                transaction_boundary="none"),
+                transaction_boundary="none", scope="viewport"),
     )
 
     def configure(self, document):
@@ -151,10 +174,22 @@ class HeightController(TerrainController):
         self.set("radius", min(high, max(low, round(self.get("radius") * factor, 2))))
 
     def smaller(self):
-        self.scale_radius(1 / 1.25)
+        controller = self.hub.by_id(family_of(self.hub.tool()) or "height")
+        return controller.scale_radius(1 / 1.25) if controller else False
 
     def larger(self):
-        self.scale_radius(1.25)
+        controller = self.hub.by_id(family_of(self.hub.tool()) or "height")
+        return controller.scale_radius(1.25) if controller else False
+
+    def _session_changed(self, name):
+        if name == "tool" and self.hub.tool() in HEIGHT_TOOLS:
+            super().set("operation", self.hub.tool())
+        super()._session_changed(name)
+
+    def set(self, name, value, *, force=False):
+        if name == "operation" and value in HEIGHT_TOOLS and self.hub.tool() != value:
+            return self.hub.session_controller.set("tool", value, force=force)
+        return super().set(name, value, force=force)
 
     def height_map_available(self):
         doc = self.map_document
@@ -180,6 +215,12 @@ class HeightController(TerrainController):
         doc = self.map_document
         try:
             red = read_height_png(path)
+            h, w = red.shape
+            if min(h, w) < 2:
+                raise kernel.WriteRefusal("invalid-image", "Height maps require at least 2 rows and columns")
+            if (w, h) != (doc.width, doc.height) and not self.prompts.confirm(
+                    "Resize map", f"The image is {w} × {h}; the map is {doc.width} × {doc.height}. Resize the map to the image?"):
+                return False
             changed, resized = doc.load_height_map(red, self.get("height_min"), self.get("height_max"))
         except Exception as exc:
             self.report("error", kernel.error_message(exc))
@@ -230,9 +271,66 @@ class TextureController(TerrainController):
     rail = "Texture"
     legacy_tools = ("Paint texture",)
     SETTINGS = (
+        Setting("mode", str, "Draw", "Mode", "Brush", -1, choices=tuple((v, v) for v in ("Draw", "Sample", "Fill")),
+                editor_id="segmented", applicability=_for_tool("Paint texture"), surface="bar"),
+        *(replace(s, surface="bar") for s in HeightController.SETTINGS if s.name in ("shape", "radius", "strength", "falloff")),
         Setting("slot", int, None, "Texture slot", "Brush", 6, editor_id="layer_swatches", choices=_slot_choices,
-                applicability=_for_tool("Paint texture")),
+                applicability=_for_tool("Paint texture"), surface="bar"),
+        Setting("layer_material", object, None, "Material settings", "Material Settings", 7,
+                state_source=StateSource.RECORDS, editor_id="layer_material", applicability=_for_tool("Paint texture")),
     )
+
+    def attached(self):
+        self.changed.connect(self._material_slot_changed)
+
+    def _material_slot_changed(self, name):
+        if name == "slot":
+            environment = self.hub.environment
+            targets = dict(environment.get("targets") or {})
+            targets["Layer materials"] = self.material_target()
+            environment.set("targets", targets)
+
+    def locked(self, slot):
+        if self.map_document is None or slot is None:
+            return False
+        return bool(fields.read_value(self.map_document, "terrain.layer_lock", {"slot": slot}))
+
+    def refuse_locked(self, slot):
+        if self.locked(slot):
+            self.report("warning", f"Layer {slot} is locked")
+            return True
+        return False
+
+    def sample(self, gx, gy):
+        doc = self.map_document
+        if doc is None or doc.layers is None or not (0 <= gx < doc.width and 0 <= gy < doc.height):
+            self.report("warning", "Choose a terrain cell")
+            return None
+        slot = int(doc.layers[int(gy), int(gx)])
+        self.set("slot", slot); self.set("mode", "Draw")
+        return slot
+
+    def fill(self, gx, gy):
+        if self.refuse_locked(self.get("slot")):
+            return 0
+        self.hub.end_stroke()
+        try:
+            return brushes.flood_fill_layer(self.map_document, (gx, gy), self.get("slot"))
+        except Exception as exc:
+            self.report("error", kernel.error_message(exc))
+            return 0
+
+    def material_fields(self):
+        return tuple(f for f in fields.list_fields(self.map_document) if f.group == "Layer materials") if self.map_document else ()
+
+    def material_target(self):
+        return {"slot": self.get("slot")} if self.get("slot") is not None else None
+
+    def commit_material(self, name, value):
+        return self.hub.environment.commit_field(name, self.material_target(), value)
+
+    def record_value(self, name):
+        return {f.name: fields.read_field(self.map_document, f.name, self.material_target()) for f in self.material_fields()}
 
     def configure(self, document):
         self.configured = document
@@ -245,8 +343,10 @@ class TextureController(TerrainController):
     def refresh(self):
         # Keep the chosen slot when it still exists (material-set load, undo).
         values = [choice.value for choice in self.choices("slot")]
-        if self._values["slot"] not in values:
-            self._values["slot"] = values[0] if values else None
+        fallback = values[0] if values else None
+        if self._values["slot"] not in values and self._values["slot"] != fallback:
+            self._values["slot"] = fallback
+            self.changed.emit("slot")
         super().refresh()
 
 
@@ -283,9 +383,10 @@ class PassabilityController(TerrainController):
     rail = "Passability"
     legacy_tools = ("Paint passability",)
     SETTINGS = (
+        *(replace(s, surface="bar") for s in HeightController.SETTINGS if s.name in ("shape", "radius")),
         Setting("code", int, None, "Passability code", "Brush", 7,
                 choices=lambda c: tuple((code, f"{name} (0x{code:X})") for code, name in c.codes.items()),
-                applicability=_for_tool("Paint passability")),
+                applicability=_for_tool("Paint passability"), surface="bar"),
     )
     COMMANDS = (
         Command("passability.reset", "Reset Passability", "reset", availability=_passability_edit),
@@ -304,17 +405,113 @@ class PassabilityController(TerrainController):
         return _map_command(self, "reset_passability", "Reset Passability", confirm=True)
 
 
+WATER_FIELDS = {
+    **{name: f"terrain.water_{name}" for name in (
+        "table_height", "render_mode", "opacity", "fallback_opacity", "edge_fade_depth", "edge_fade_opacity",
+        "reflection_distortion", "refraction_distortion", "color_1", "color_2", "bump_high", "bump_low", "texture_2")},
+    **{f"{bank}_scroll_{name}": f"terrain.{bank}_scroll_{name}"
+       for bank in ("bump", "water") for name in ("size", "tilt", "velocity", "direction")},
+}
+WATER_NAMES = tuple(WATER_FIELDS)
+
+
+def _water_bounds(controller, name):
+    registry = kernel.import_kernel_module("ted_fields").REGISTRY
+    return registry[WATER_FIELDS[name]].constraints.get("range")
+
+
+def _water_setting(name, order):
+    colour = name.startswith("color_")
+    text = name in ("render_mode", "bump_high", "bump_low", "texture_2")
+    return Setting(name, tuple if colour else str if text else float, None,
+        name.replace("_", " ").capitalize(), "Water Settings" if order < 8 else "Texture/Color" if order < 13 else "Behavior", order,
+        state_source=StateSource.RECORDS, commit_policy=CommitPolicy.EDITING_FINISHED,
+        editor_id="colour" if colour else "resource" if name in ("bump_high", "bump_low", "texture_2") else "",
+        choices=tuple((v, v) for v in ("None", "Water", "Lava", "Ice")) if name == "render_mode" else None,
+        range=lambda c, n=name: _water_bounds(c, n), value_state=lambda c, n=name: c.record_state(n),
+        applicability=lambda c, n=name: c.record_applicability(n),
+        surface="bar" if order < 3 else "details")
+
+
 class WaterController(TerrainController):
     id = "water"
     title = "Water"
     attribute = "water"
     rail = "Water"
+    session_tools = ("Water",)
+    SETTINGS = tuple(_water_setting(name, order) for order, name in enumerate(WATER_NAMES))
     COMMANDS = (
         Command("water.convert", "Convert Water", "convert", availability=_passability_edit),
     )
 
     def convert(self):
         return _map_command(self, "convert_water", "Convert Water")
+
+    def configure(self, document):
+        old = self.map_document if self._has_configuration else None
+        if old is not document and old is not None and self._document_changed in old.callbacks:
+            old.callbacks.remove(self._document_changed)
+        super().configure(document)
+        if document is not None and self._document_changed not in document.callbacks:
+            document.callbacks.append(self._document_changed)
+
+    def _document_changed(self, *_):
+        for name in WATER_NAMES:
+            self.changed.emit(name)
+        self.request_refresh()
+
+    def field_for(self, name):
+        return WATER_FIELDS[name]
+
+    def record_read(self, name):
+        return fields.read_field(self.map_document, self.field_for(name))
+
+    def record_value(self, name):
+        if self.map_document is None:
+            return None
+        try:
+            read = self.record_read(name)
+            return read.value if read.state in ("value", "unset") else None
+        except Exception:
+            return None
+
+    def record_state(self, name):
+        try:
+            return ValueState.UNSET if self.record_read(name).state == "unset" else ValueState.CONCRETE
+        except Exception:
+            return ValueState.CONCRETE
+
+    def record_applicability(self, name):
+        doc = self.map_document
+        if doc is None:
+            return Applicability.when(False, "Open a map with readable Water settings")
+        if doc.kind == "space":
+            return Applicability(Visibility.HIDDEN, "Water settings apply to land maps")
+        try:
+            read = self.record_read(name)
+            spec = next(f for f in fields.list_fields(doc) if f.name == self.field_for(name))
+            reason = read.state
+            if getattr(read, "ambiguous_kind", None):
+                reason += f": {read.ambiguous_kind}"
+            return Applicability.when(read.state in ("value", "unset") and doc.settings_editable
+                and spec.access == "read-write", reason if read.state not in ("value", "unset") else "Water setting is read-only")
+        except Exception as exc:
+            return Applicability.when(False, kernel.error_message(exc))
+
+    def commit_record(self, name, value):
+        state = self.record_applicability(name)
+        if not state.enabled:
+            self.report("warning", state.reason)
+            return False
+        try:
+            changed = self.map_document.set_field(self.field_for(name), None, value)
+        except Exception as exc:
+            self.report("error", kernel.error_message(exc))
+            return False
+        if not changed:
+            self.changed.emit(name)
+            self.request_refresh()
+        return True
 
 
 class StrokeEngine:
@@ -326,29 +523,63 @@ class StrokeEngine:
         self.settings = None
         self.position = None
         self.distance = 0.0
+        self.document = None
+        self.bounds = None
+        self.offsets = {}
+        self.original_positions = {}
+        self.mode = "primary"
+        self.base_tool = None
+        self.elapsed = 0.0
 
     @property
     def active(self):
         return self.settings is not None
 
-    def begin(self, gx, gy):
+    def begin(self, gx, gy, *, mode="primary"):
         hub = self.hub
         doc = hub.session.map_document
+        if self.active or (doc is not None and doc.history.stroke is not None):
+            hub.end_stroke()
         if doc is None or not doc.editable:
-            return
+            hub.height.report("warning", "Open an editable land map")
+            return False
         tool = hub.tool()
-        self.settings = (tool, hub.height.brush(), hub.height.get("target"), hub.height.get("seed"),
+        if tool not in OPERATIONS or mode not in ("primary", "invert", "smooth"):
+            return False
+        if tool == "Paint texture" and hub.texture.refuse_locked(hub.texture.get("slot")):
+            return False
+        self.mode, self.base_tool = mode, tool
+        effective = "Smooth" if mode == "smooth" and tool in HEIGHT_TOOLS else tool
+        if mode == "invert" and tool in ("Raise", "Lower"):
+            effective = "Lower" if tool == "Raise" else "Raise"
+        self.document = doc
+        self.bounds, self.offsets, self.original_positions = None, {}, {}
+        if tool in HEIGHT_TOOLS:
+            from ..terrain import sample_height
+            world = doc.to_model().heights
+            self.original_positions = {o.objectid: o.position for o in doc.objects}
+            self.offsets = {o.objectid: o.position[2] - sample_height(world, *o.position[:2]) for o in doc.objects}
+            try:
+                rows, cols, _ = brushes.weights(hub.height.brush(), grid_to_world(gx, gy), doc.width, doc.height)
+                doc.preflight_reseat(self.offsets, (rows.start, rows.stop, cols.start, cols.stop))
+            except Exception as exc:
+                self.document = None
+                hub.height.report("error", kernel.error_message(exc))
+                return False
+        self.settings = (effective, hub.brush_for(tool), hub.height.get("target"), hub.height.get("seed"),
                          hub.texture.get("slot"), hub.passability.get("code"))
-        doc.begin_stroke(tool)
+        doc.begin_stroke(effective)
         hub.notify_actions()
         self.position = np.array(grid_to_world(gx, gy), dtype=float)
         self.distance = 0
+        self.elapsed = 0.0
         self.step(self.position)
         hub.notify_actions()
+        return self.active
 
     def step(self, centre):
         hub = self.hub
-        doc = hub.session.map_document
+        doc = self.document
         tool, brush, target, seed, slot, code = self.settings
         plane = "layers" if tool == "Paint texture" else "passability" if tool == "Paint passability" else "heights"
         rows, columns, _ = brushes.weights(brush, centre, doc.width, doc.height)
@@ -356,9 +587,21 @@ class StrokeEngine:
                   "Paint texture": {"slot": slot}, "Paint passability": {"code": code}}.get(tool, {})
         hub.pending_window = ((rows, columns), plane)
         try:
+            before = doc.heights[rows, columns].copy() if plane == "heights" else None
+            if plane == "heights":
+                doc.preflight_reseat(self.offsets, (rows.start, rows.stop, columns.start, columns.stop))
             getattr(brushes, OPERATIONS[tool])(doc, brush, centre, **kwargs)
+            if before is not None:
+                ys, xs = np.nonzero(before != doc.heights[rows, columns])
+                if len(ys):
+                    bounds = (rows.start + int(ys.min()), rows.start + int(ys.max()) + 1,
+                              columns.start + int(xs.min()), columns.start + int(xs.max()) + 1)
+                    old = self.bounds
+                    self.bounds = bounds if old is None else (min(old[0], bounds[0]), max(old[1], bounds[1]),
+                                                             min(old[2], bounds[2]), max(old[3], bounds[3]))
         except Exception as exc:
             hub.end_stroke()
+            hub.height.report("error", kernel.error_message(exc))
             hub.prompts.error("Brush refused", kernel.error_message(exc))
         finally:
             hub.pending_window = None
@@ -380,5 +623,35 @@ class StrokeEngine:
         self.distance = (self.distance + length) % spacing
         self.position = end
 
+    def set_modifier(self, invert):
+        if self.active and self.mode != "smooth" and self.base_tool in ("Raise", "Lower"):
+            tool = ("Lower" if self.base_tool == "Raise" else "Raise") if invert else self.base_tool
+            self.settings = (tool, *self.settings[1:])
+
+    def hold(self, dt_ms):
+        if not self.active or self.base_tool not in HEIGHT_TOOLS or not (
+                self.mode == "smooth" or self.hub.height.get("build_up")):
+            self.elapsed = 0.0
+            return 0
+        self.elapsed += max(0.0, float(dt_ms))
+        count = 0
+        while self.active and self.elapsed >= 100:
+            self.elapsed -= 100
+            self.step(self.position)
+            count += 1
+        return count
+
+    def _prepare_finish(self):
+        if self.document is not None and self.bounds is not None:
+            self.document.reseat_objects(self.offsets, self.bounds)
+        self._clear()
+
+    def _clear(self):
+        self.settings = self.document = self.position = self.bounds = None
+        self.offsets, self.original_positions = {}, {}
+        self.elapsed = 0.0
+        self.distance = 0.0
+        self.base_tool = None
+
     def end(self):
-        self.settings = None
+        return self.hub.end_stroke()

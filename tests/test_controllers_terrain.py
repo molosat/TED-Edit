@@ -46,7 +46,8 @@ def test_tool_choices_gate_the_brush_settings(terrain_hub, monkeypatch):
     assert session.get("tool") == "Select" and session.get("recompute_lighting") is False
     assert hub.texture.choices("slot") == () and hub.texture.get("slot") is None
     assert hub.session.map_document is doc
-    assert all(not choice.enabled for choice in session.choices("tool") if choice.value != "Select")
+    assert all(not choice.enabled for choice in session.choices("tool") if choice.value not in ("Select", "Cinematics"))
+    assert next(c for c in session.choices("tool") if c.value == "Cinematics").enabled
     assert all(c.map_document is None for c in (hub.height, hub.texture, hub.passability, hub.water, session))
     hub.configure_tools(doc, kernel.known_passability_codes())
     assert hub.texture.choices("slot") and hub.height.map_document is doc

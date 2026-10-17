@@ -8,6 +8,7 @@ main window's document callback) and, from verification criteria, the brush stro
 
 from .base import Prompts, ToolController  # noqa: F401  (re-exported)
 from .schema import Registry
+from .. import kernel
 
 CONTROLLER_CLASSES = []
 
@@ -22,6 +23,7 @@ class Controllers:
         self.registry = Registry()
         self._items = []
         self.defer_refresh = False
+        self._ending_stroke = False
         for cls in CONTROLLER_CLASSES:
             controller = cls(self)
             setattr(self, cls.attribute, controller)
@@ -29,6 +31,8 @@ class Controllers:
             self.registry.add(controller)
         for controller in self._items:
             controller.attached()
+        from .gestures import register_gestures
+        register_gestures(self.registry)
 
     def all(self):
         return tuple(self._items)
@@ -38,7 +42,12 @@ class Controllers:
 
 
     def for_tool(self, tool):
-        return next((c for c in self._items if tool in c.legacy_tools), None)
+        return next((c for c in self._items if tool in (*c.legacy_tools, *c.session_tools)), None)
+
+    def brush_for(self, tool):
+        from .terrain import family_of
+        family = family_of(tool)
+        return self.by_id(family).brush() if family else None
 
     def notify_actions(self):
         update = getattr(self.host, "_request_actions", None)
@@ -48,12 +57,39 @@ class Controllers:
             update()
 
     def end_stroke(self):
-        """The host's full stroke end (views included), or the documents' alone headless."""
-        end = getattr(self.host, "_end_stroke", None)
-        if callable(end):
-            end()
-        else:
-            self.close_strokes()
+        """Prepare the captured document before its single commit, then clear gestures."""
+        if self._ending_stroke:
+            return False
+        self._ending_stroke = True
+        had_stroke = False
+        try:
+            document = self.strokes.document
+            had_stroke = document is not None or (self.session.map_document is not None
+                and self.session.map_document.history.stroke is not None)
+            if document is not None:
+                try:
+                    self.strokes._prepare_finish()
+                except Exception as exc:
+                    # Cancellation restores the whole stroke, not just the
+                    # current stamp. Its notification must refresh every view.
+                    self.pending_window = None
+                    document.history.cancel_stroke()
+                    self.height.report("error", kernel.error_message(exc))
+                    return False
+            else:
+                document = self.session.map_document
+            changed = bool(document is not None and document.history.stroke is not None
+                           and document.end_stroke())
+            return changed
+        finally:
+            self.strokes._clear()
+            self.objects.end_drag()
+            clear = getattr(self.host, "_clear_stroke_gestures", None)
+            if callable(clear):
+                clear()
+            if had_stroke:
+                self.notify_actions()
+            self._ending_stroke = False
 
 
     def close_transients(self):
@@ -72,14 +108,11 @@ class Controllers:
             controller.refresh()
 
     def close_strokes(self):
-        self.strokes.end()
-        document = self.session.map_document
-        if document is not None and getattr(document, "history", None) is not None \
-                and document.history.stroke is not None:
-            document.end_stroke()
+        return self.end_stroke()
 
     def configure_tools(self, document, codes):
         """What ToolsDock.configure(document, codes) configured before controllers."""
+        self.end_stroke()
         self.passability.set_codes(codes)
         for controller in (self.height, self.texture, self.passability, self.water, self.session_controller):
             controller.configure(document)
@@ -114,3 +147,6 @@ CONTROLLER_CLASSES.append(EnvironmentController)
 from .sequences import CinematicsController, EventsController  # noqa: E402
 
 CONTROLLER_CLASSES.extend([CinematicsController, EventsController])
+
+from .camera import CameraController  # noqa: E402
+CONTROLLER_CLASSES.append(CameraController)

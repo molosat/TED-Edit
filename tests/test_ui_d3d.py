@@ -62,7 +62,8 @@ def test_switch_replaces_existing_widget_and_preserves_tab(app, monkeypatch):
     window.renderer_actions["Direct3D9"].trigger()
     assert original.cleaned
     assert window.terrain_view is not original
-    assert window.tabs.widget(1) is window.terrain_view
+    assert window.tabs.widget(1) is window.view_host.shortcut_owner()
+    assert window.view_host.widget_3d() is window.terrain_view
     assert window.tabs.currentIndex() == 0
     assert window.settings.value("terrainRenderer") == "Direct3D9"
     window.close()

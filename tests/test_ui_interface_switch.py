@@ -18,7 +18,10 @@ from test_ui_shells import (DOCK_NAMES, FakeTerrainView, app, fake_3d, make_map,
 
 
 def switch(window, app, name, **options):
-    """Request a switch and spin until the transaction ends; returns (ok, message)."""
+    """Request a switch and spin until the transaction ends; returns (ok, message).
+
+    The first finished result is the requested transaction's: automatic
+    recovery may start and finish a follow-up switch inside the same wait."""
     results = []
     slot = lambda destination, ok, message: results.append((ok, message))  # noqa: E731
     window.interface_switcher.finished.connect(slot)
@@ -28,7 +31,7 @@ def switch(window, app, name, **options):
             run_until(app, lambda: window.interface_switcher.pending is None, timeout=5000)
     finally:
         window.interface_switcher.finished.disconnect(slot)
-    return (results[-1] if results else (started, ""))
+    return (results[0] if results else (started, ""))
 
 
 @pytest.mark.parametrize("typed, expected", [(None, 1.25), ("1.2", 1.2), ("8.4", 8.4)])

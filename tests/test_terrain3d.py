@@ -208,6 +208,7 @@ def cpu_view():
     pytest.importorskip("OpenGL", reason="PyOpenGL is unavailable")
     from PySide6.QtWidgets import QApplication
     from tededit.ui.terrain3d import Terrain3DView
+    from PySide6.QtCore import QCoreApplication, QEvent
     app = QApplication.instance() or QApplication([])
     view = Terrain3DView()
     view.resize(320, 240)
@@ -220,6 +221,7 @@ def cpu_view():
     finally:
         view.close()
         view.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
 
 
@@ -328,7 +330,10 @@ def test_camera_controls_and_overlay_validation(cpu_view):
                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
     QApplication.sendEvent(view, wheel)
     assert view._distance < initial_distance
+    before_r = view._yaw, view._distance
     QTest.keyClick(view, Qt.Key.Key_R)
+    assert (view._yaw, view._distance) == before_r
+    view.reset_camera()
     assert view._yaw == initial_yaw and view._distance == initial_distance
 
 

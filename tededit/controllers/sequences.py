@@ -218,6 +218,7 @@ class CinematicsController(SequenceController):
     title = "Cinematic"
     attribute = "cinematics"
     rail = "Cinematics"
+    session_tools = ("Cinematics",)
     kind = "cinematic"
     folder_key = "cinematicFolder"
     document_class = CinematicDocument

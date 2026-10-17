@@ -100,16 +100,14 @@ def test_parked_destination_rollback(map_window, app, fake_3d, destination, stag
         switcher.faults[stage] = "parked failure"
     # Observe rollback before asynchronous automatic recovery starts.
     seen = []
-    switcher.finished.connect(lambda _destination, ok, _message: seen.append(
-        (ok, window.shell, window.session.snapshot(), switcher.blocker.active)))
+    switcher.finished.connect(lambda _destination, ok, _message: seen.append((
+        (ok, window.shell, window.session.snapshot(), switcher.blocker.active),
+        (window.settings.value("interface"), window.updatesEnabled() and window.layout().isEnabled(),
+         window.view_host._held_layout, window.view_host._viewport_stack.layout().isEnabled(),
+         source._parked, bool(source.binder._links._items)))))
     ok, _ = switch(window, app, destination, workspace=1)
     assert not ok
-    assert seen[0] == (False, source, snapshot, False)
-    assert window.settings.value("interface") == preference
-    assert window.updatesEnabled() and window.layout().isEnabled()
-    assert window.view_host._held_layout is None
-    assert window.view_host._viewport_stack.layout().isEnabled()
-    assert not source._parked and source.binder._links._items
+    assert seen[0] == ((False, source, snapshot, False), (preference, True, None, True, False, True))
     if stage == "construction":
         assert switcher.parked[destination] is candidate
     if stage in ("rendering", "timeout", "initialization"):
@@ -785,6 +783,7 @@ def geometry_window(request, make_window, make_map, app, monkeypatch):
         finally:
             probe_view.close()
             probe_view.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             app.processEvents()
         factory = Terrain3DView
     monkeypatch.setattr(main_window, "create_terrain_view", factory)

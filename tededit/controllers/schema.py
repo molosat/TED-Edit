@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 import math
 from typing import Any, Callable
+from itertools import combinations
 
 
 class StateSource(str, Enum):
@@ -105,6 +106,7 @@ class Setting:
     key_hint: str | None = None
     legacy_alias: str | None = None
     modern: bool = False
+    surface: str = "details"
 
     @property
     def editor(self):
@@ -180,6 +182,7 @@ class Command:
     shortcut: tuple = ()
     legacy_alias: str | None = None
     modern: bool = False
+    scope: str = "global"
 
     def state(self, controller):
         return self.availability(controller) if self.availability is not None else ENABLED
@@ -189,6 +192,34 @@ class SchemaError(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class GestureEntry:
+    id: str
+    operation_id: str
+    command_id: str | None
+    tools: frozenset[str] | None
+    trigger: str
+    buttons: frozenset[str]
+    key: str | None
+    modifiers: frozenset[str]
+    ignored_modifiers: frozenset[str]
+    scope: str
+    priority: int
+    enabled: bool = True
+    reason: str = ""
+
+
+def _sequence(key):
+    return {"std:Open": "Ctrl+O", "std:Quit": "Ctrl+Q"}.get(key, key)
+
+
+def _modifier_overlap(a, b):
+    universe = tuple(a.modifiers | b.modifiers | a.ignored_modifiers | b.ignored_modifiers)
+    return any(frozenset(mods) - a.ignored_modifiers == a.modifiers
+               and frozenset(mods) - b.ignored_modifiers == b.modifiers
+               for size in range(len(universe) + 1) for mods in combinations(universe, size))
+
+
 class Registry:
     """Every controller's settings (keyed "<controller id>.<name>") and commands."""
 
@@ -196,6 +227,7 @@ class Registry:
         self._controllers = {}
         self._settings = {}
         self._commands = {}
+        self._gestures = {}
 
     def add(self, controller):
         if not controller.id or controller.id in self._controllers:
@@ -217,6 +249,13 @@ class Registry:
         self._controllers[controller.id] = controller
         self._settings.update(settings)
         self._commands.update(commands)
+        for command in controller.COMMANDS:
+            if command.scope not in ("global", "viewport"):
+                raise SchemaError(f"Invalid scope for {command.id}")
+            for key in command.shortcut:
+                pieces = _sequence(key).split("+")
+                self.add_gesture(GestureEntry(f"{command.id}:{key}", command.id, command.id, None,
+                    "shortcut", frozenset(), pieces[-1], frozenset(pieces[:-1]), frozenset(), command.scope, 0))
 
     def controllers(self):
         return tuple(self._controllers.values())
@@ -253,6 +292,50 @@ class Registry:
             controller.report("warning", state.reason or f"{command.label} is unavailable")
             return None
         return getattr(controller, command.handler)(**parameters)
+
+    def bindings(self):
+        result = {}
+        for cid, (_, command) in self._commands.items():
+            for key in command.shortcut:
+                result.setdefault(_sequence(key), []).append((cid, command.scope))
+        return result
+
+    def add_gesture(self, entry):
+        if not entry.id or entry.id in self._gestures:
+            raise SchemaError(f"Duplicate or empty gesture id: {entry.id}")
+        if entry.command_id is not None and entry.command_id not in self._commands:
+            raise SchemaError(f"{entry.id}: unknown command {entry.command_id}")
+        if entry.scope not in ("global", "viewport"):
+            raise SchemaError(f"{entry.id}: invalid scope")
+        self._gestures[entry.id] = entry
+
+    def gestures(self):
+        return tuple(self._gestures.values())
+
+    def lookup_gesture(self, *, tool, trigger, buttons, key, modifiers, scope):
+        matches = [g for g in self.gestures() if g.enabled and g.scope == scope and g.trigger == trigger
+                   and g.buttons == buttons and g.key == key and (g.tools is None or tool in g.tools)
+                   and modifiers - g.ignored_modifiers == g.modifiers]
+        if not matches:
+            return None
+        priority = max(g.priority for g in matches)
+        best = [g for g in matches if g.priority == priority]
+        if len(best) != 1:
+            raise SchemaError("Ambiguous gestures: " + ", ".join(g.id for g in best))
+        return best[0]
+
+    def gesture_conflicts(self):
+        conflicts = []
+        for a, b in combinations(self.gestures(), 2):
+            if (a.priority != b.priority or a.trigger != b.trigger or a.buttons != b.buttons or a.key != b.key
+                    or (a.tools is not None and b.tools is not None and not a.tools & b.tools)):
+                continue
+            if _modifier_overlap(a, b):
+                conflicts.append(f"Overlapping gestures: {a.id}, {b.id}")
+        return conflicts
+
+    def conflicts(self):
+        return self.gesture_conflicts()
 
     def find(self, text):
         """Keys and command ids whose label or legacy alias contains text (the palette's matcher)."""

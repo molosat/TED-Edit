@@ -7,6 +7,7 @@ every falloff, including constant, so adjacent windows do not double-paint.
 """
 
 from dataclasses import dataclass
+from collections import deque
 import math
 
 import numpy as np
@@ -187,3 +188,25 @@ def paint_passability(document, brush: Brush, centre_world, code: int):
     r, c, w = _window(document, brush, centre_world, "passability")
     new = np.where(w > 0.5, code, document.passability[r, c]).astype(np.uint16)
     return document._apply_plane("passability", r, c, new, label="Paint passability")
+
+
+def flood_fill_layer(document, cell, slot):
+    if document is None or not document.editable or document.layers is None:
+        raise BrushRefused("read-only-map", "Open an editable land map")
+    if (isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= layer_index_max()
+            or slot >= len(document.layer_names) or not document.layer_names[slot]):
+        raise BrushRefused("layer-slot-empty", "Choose a named texture slot")
+    x, y = map(int, cell)
+    if not (0 <= x < document.width and 0 <= y < document.height):
+        return 0
+    old = document.layers
+    source = int(old[y, x])
+    if source == slot:
+        return 0
+    new = old.copy(); queue = deque([(x, y)]); new[y, x] = slot
+    while queue:
+        x, y = queue.popleft()
+        for nx, ny in ((x-1, y), (x+1, y), (x, y-1), (x, y+1)):
+            if 0 <= nx < document.width and 0 <= ny < document.height and new[ny, nx] == source:
+                new[ny, nx] = slot; queue.append((nx, ny))
+    return document._apply_plane("layers", slice(0, document.height), slice(0, document.width), new, label="Fill texture")

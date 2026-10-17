@@ -1,6 +1,7 @@
 """Registry-generated settings widgets. All writes go through MapDocument."""
 
 import math
+from copy import deepcopy
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QIcon, QPixmap, QValidator
@@ -10,7 +11,9 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, 
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import fields, kernel
-from .bindings import Links, dock_context, document_edit, read_pending, display_matches, values_equal
+from .bindings import Links, dock_context, document_edit, read_pending, display_matches, values_equal, prepare_record_edit
+from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
+from .command_dispatch import CommandDispatcher
 
 
 class FloatSpin(QDoubleSpinBox):
@@ -36,6 +39,16 @@ class FloatSpin(QDoubleSpinBox):
         except ValueError:
             state = QValidator.State.Intermediate
         return state, text, pos
+
+
+def prepare_material_edit(widget, controller, name, value, *, document=None, target=None):
+    doc = controller.map_document if document is None else document
+    target = dict(controller.material_target() if target is None else target)
+    value = deepcopy(value)
+    def operation(document, _):
+        if not values_equal(value, fields.read_value(document, name, target)):
+            return document.set_field(name, target, value)
+    return document_edit(widget, "texture.layer_material", controller, doc, "map", operation)
 
 
 class FieldEditor(QWidget):
@@ -108,6 +121,9 @@ class FieldEditor(QWidget):
         self.setObjectName(spec.name)
 
     def load(self, read):
+        self.displayed_document = self.dock.document
+        target = self.dock.target(self.spec)
+        self.displayed_target = dict(target) if target is not None else None
         available = read.state in ("value", "unset")
         writable = (available and self.spec.access == "read-write"
                     and self.dock.document.settings_editable
@@ -133,7 +149,7 @@ class FieldEditor(QWidget):
             self.colour.setStyleSheet(f"background-color: {colour.name()}")
 
     def value(self, *, pending=False):
-        current = fields.read_value(self.dock.document, self.spec.name, self.dock.target(self.spec))
+        current = fields.read_value(self.displayed_document, self.spec.name, self.displayed_target)
         if self.spins:
             previous = current["value"] if self.scalar else current
             previous = previous if len(self.spins) == 3 else (previous,)
@@ -157,13 +173,58 @@ class FieldEditor(QWidget):
 
     def commit(self, *_):
         if self.isEnabled() and not self.dock._loading:
-            self.dock.commit(self.spec, self.value())
+            if getattr(self, "water_adapter", None) is not None:
+                self.water_adapter.commit()
+            else:
+                self.dock.commit(self.spec, self.value())
 
     def choose_colour(self):
-        current = fields.read_value(self.dock.document, self.spec.name, self.dock.target(self.spec))
+        current = fields.read_value(self.displayed_document, self.spec.name, self.displayed_target)
         colour = QColorDialog.getColor(QColor.fromRgbF(*current), self, self.spec.label)
         if colour.isValid():
             self.dock.commit(self.spec, (colour.redF(), colour.greenF(), colour.blueF()))
+
+
+class WaterFieldAdapter:
+    """Bind the existing FieldEditor to the Water record contract."""
+
+    def __init__(self, editor, controller, name, scope):
+        self.editor, self.controller, self.name, self.scope = editor, controller, name, scope
+        editor.water_adapter = self
+        scope.register_editor(f"water.{name}", editor, prepare=self.prepare_pending)
+        scope._links.connect(controller.changed, self._changed)
+
+    def _changed(self, name):
+        if name == self.name:
+            self.refresh()
+
+    def refresh(self):
+        if self.scope._binder._suspended or self.editor.dock._loading:
+            return
+        dock = self.editor.dock
+        dock._loading = True
+        try:
+            self.editor.load(fields.read_field(dock.document, self.controller.field_for(self.name)))
+        finally:
+            dock._loading = False
+
+    def commit(self):
+        accepted = self.controller.set(self.name, self.editor.value())
+        self.refresh()
+        return accepted
+
+    def prepare_pending(self):
+        editor = self.editor
+        if not editor.isEnabled():
+            return []
+        value = editor.value(pending=True)
+        if values_equal(value, self.controller.get(self.name)):
+            return []
+        focus = editor.spins[0] if editor.spins else editor.line or editor.combo or editor
+        return [prepare_record_edit(focus, f"water.{self.name}", self.controller, value)]
+
+    def release(self):
+        self.editor.water_adapter = None
 
 
 class SettingsDock(QDockWidget):
@@ -175,10 +236,14 @@ class SettingsDock(QDockWidget):
         self.controller = self.controllers.environment
         self._page_binder = None
         self.binder.register_editor("environment.fields", self, prepare=self.prepare_pending)
+        self.binder.register_editor("texture.layer_material", self, prepare=self.prepare_material_pending)
+        for name in WATER_NAMES:
+            self.binder.register_editor(f"water.{name}", self)
         self.binder.register_editor("environment.targets", self)
         self._links = Links()
         self._links.connect(self.controller.status, self._status)
         self._links.connect(self.controller.changed, self._controller_changed)
+        self._links.connect(self.controllers.texture.changed, self._texture_changed)
         self.document = None
         self.editors, self.selectors = {}, {}
         self.environment_buttons = {}
@@ -203,6 +268,9 @@ class SettingsDock(QDockWidget):
         if self.document is not None and self.refresh in self.document.callbacks:
             self.document.callbacks.remove(self.refresh)
         self.document = document
+        self.controllers.water.configure(document)
+        if not self.controllers.texture._has_configuration or self.controllers.texture.map_document is not document:
+            self.controllers.texture.configure(document)
         if self._page_binder is not None:
             self._page_binder.release()
             self._page_binder = None
@@ -267,11 +335,14 @@ class SettingsDock(QDockWidget):
                     self.material_set_buttons[action] = button
                     form.addRow(button)
                     self._page_binder.bind_command(button, f"materials.{action}", run=False)
-                    button.clicked.connect(lambda checked=False, action=action: self._material_set_action(action))
+                    self._page_binder._links.connect(button.clicked, lambda checked=False, action=action: self._material_set_action(action))
             for spec in specs:
                 target = spec.targets[0] if spec.targets else None
                 editor = FieldEditor(self, spec, fields.read_field(document, spec.name, target))
                 self.editors[spec.name] = editor
+                if spec.name in WATER_FIELDS.values():
+                    name = next(n for n, field in WATER_FIELDS.items() if field == spec.name)
+                    WaterFieldAdapter(editor, self.controllers.water, name, self._page_binder)
                 form.addRow(spec.label, editor)
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
@@ -298,7 +369,7 @@ class SettingsDock(QDockWidget):
             form.addRow("Environment Set" if key == "save" else "", button)
             if key in ("save", "load", "merge"):
                 self._page_binder.bind_command(button, f"environment.{key}", run=False)
-                button.clicked.connect(lambda checked=False, action=key: self._environment_action(action))
+                self._page_binder._links.connect(button.clicked, lambda checked=False, action=key: self._environment_action(action))
             else:
                 self._page_binder.bind_command(button, f"environment.{key}")
         self.tabs.addTab(page, "Environment")
@@ -363,11 +434,19 @@ class SettingsDock(QDockWidget):
         if name == "targets":
             self.refresh()
 
+    def _texture_changed(self, name):
+        selector = self.selectors.get("Layer materials")
+        if (name == "slot" and not self._loading and selector is not None
+                and selector.currentData() != self.controllers.texture.material_target()):
+            self.refresh()
+
     def _target_chosen(self, group, selector):
         if not self._loading:
             targets = dict(self.controller.get("targets") or {})
             targets[group] = selector.currentData()
             self.controller.set("targets", targets)
+            if group == "Layer materials" and selector.currentData() is not None:
+                self.controllers.texture.set("slot", selector.currentData()["slot"])
             self.refresh()
 
     def _status(self, level, text):
@@ -379,20 +458,18 @@ class SettingsDock(QDockWidget):
     def _material_set_action(self, action):
         if self._loading:
             return
-        dialog = QFileDialog.getSaveFileName if action == "save" else QFileDialog.getOpenFileName
-        filename, _ = dialog(self, f"{action.capitalize()} Material Set", "", "Material Files (*.tem)")
-        if filename:
-            self.controllers.registry.run(f"materials.{action}", path=filename)
+        dispatcher = getattr(self.controllers.host, "command_dispatcher", None) or CommandDispatcher(self)
+        result = dispatcher.dispatch(f"materials.{action}")
         self.refresh()
+        return result
 
     def _environment_action(self, action):
         if self._loading:
             return
-        dialog = QFileDialog.getSaveFileName if action == "save" else QFileDialog.getOpenFileName
-        filename, _ = dialog(self, f"{action.capitalize()} Environment Set", "", "Environment Sets (*.tee)")
-        if filename:
-            self.controllers.registry.run(f"environment.{action}", path=filename)
+        dispatcher = getattr(self.controllers.host, "command_dispatcher", None) or CommandDispatcher(self)
+        result = dispatcher.dispatch(f"environment.{action}")
         self.refresh()
+        return result
 
     def _refresh_environments(self, current):
         if self.environment_current is None:
@@ -402,9 +479,20 @@ class SettingsDock(QDockWidget):
         self.controller.reload()
 
     def commit(self, spec, value):
-        target = self.target(spec)
-        if not values_equal(value, fields.read_value(self.document, spec.name, target)):
-            self.controller.commit_field(spec.name, target, value)
+        editor = self.editors[spec.name]
+        doc, target = (editor.displayed_document, editor.displayed_target) if spec.group == "Layer materials" else (
+            self.document, self.target(spec))
+        if not values_equal(value, fields.read_value(doc, spec.name, target)):
+            if spec.name in WATER_FIELDS.values():
+                name = next(n for n, field in WATER_FIELDS.items() if field == spec.name)
+                self.controllers.water.set(name, value)
+            elif spec.group == "Layer materials":
+                if editor.displayed_document is not self.controllers.texture.map_document:
+                    self.controllers.texture.report("warning", "The material editor's document was replaced")
+                    return
+                self.controller.commit_field(spec.name, editor.displayed_target, value)
+            else:
+                self.controller.commit_field(spec.name, target, value)
             self.refresh()
 
     def prepare_pending(self):
@@ -412,6 +500,8 @@ class SettingsDock(QDockWidget):
         if doc is None:
             return edits
         for editor in self.editors.values():
+            if editor.spec.group == "Layer materials" or editor.spec.name in WATER_FIELDS.values():
+                continue
             if not editor.isEnabled():
                 continue
             if editor.line is not None and editor.line.isEnabled():
@@ -432,4 +522,18 @@ class SettingsDock(QDockWidget):
 
             edits.append(document_edit(focus, "environment.fields", self.controller, doc, "map",
                                        operation, refresh=self.refresh))
+        return edits
+
+    def prepare_material_pending(self):
+        edits = []
+        for editor in self.editors.values():
+            if editor.spec.group != "Layer materials" or not editor.isEnabled():
+                continue
+            value = editor.value(pending=True)
+            name = editor.spec.name
+            doc, target = editor.displayed_document, editor.displayed_target
+            if not values_equal(value, fields.read_value(doc, name, target)):
+                focus = editor.spins[0] if editor.spins else editor.line or editor.combo or editor
+                edits.append(prepare_material_edit(focus, self.controllers.texture, name, value,
+                                                  document=doc, target=target))
         return edits

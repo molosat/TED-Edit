@@ -20,6 +20,7 @@ class Stroke:
     flatten_height: float | None = None
     objects_before: object = None
     objects_after: object = None
+    redo_before: tuple = ()
 
 
 class History:
@@ -57,7 +58,7 @@ class History:
     def begin_stroke(self, label: str):
         if self.stroke is not None:
             raise RuntimeError("a stroke is already active")
-        self.stroke = Stroke(label)
+        self.stroke = Stroke(label, redo_before=tuple(self._redo))
         self._redo.clear()
         return self.stroke
 
@@ -87,6 +88,7 @@ class History:
         if self.stroke is None:
             raise RuntimeError("no stroke is active")
         entry, self.stroke = self.stroke, None
+        entry.redo_before = ()
         changes = {}
         for name, change in entry.planes.items():
             after = getattr(self.document, name)[change.rows, change.columns]
@@ -114,6 +116,19 @@ class History:
             self._undo.append(entry)
             del self._undo[:-self.max_entries]
         return bool(changes or object_changed)
+
+    def cancel_stroke(self):
+        """Restore an unfinished transaction without adding an undo entry."""
+        if self.stroke is None:
+            return False
+        entry, self.stroke = self.stroke, None
+        for name, change in entry.planes.items():
+            getattr(self.document, name)[change.rows, change.columns] = change.before
+        if entry.objects_before is not None:
+            self.document._restore_objects(entry.objects_before)
+        self._redo[:] = entry.redo_before
+        self.document._notify()
+        return True
 
     def _restore(self, source, destination, which):
         if self.stroke is not None:

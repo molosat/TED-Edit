@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("PySide6", reason="Offscreen UI tests require PySide6")
-from PySide6.QtCore import QPointF, QSettings, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPointF, QSettings, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
@@ -46,6 +46,7 @@ def window(app, monkeypatch, tmp_path):
     result._detach_document()
     result.close()
     result.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
 
 

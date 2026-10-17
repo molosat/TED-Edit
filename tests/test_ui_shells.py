@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("PySide6", reason="PySide6 is unavailable; offscreen UI tests require Qt")
-from PySide6.QtCore import QByteArray, QTimer, Signal
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QTimer, Signal
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QDockWidget, QDoubleSpinBox, QLineEdit, QMessageBox, QWidget
 
@@ -131,6 +131,7 @@ def make_window(app, monkeypatch, fake_3d):
         window._detach_document()
         window.autosave.close()
         window.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
 
 

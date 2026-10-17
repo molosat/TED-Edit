@@ -54,6 +54,7 @@ class ToolController(QObject):
     attribute = ""
     rail = None
     legacy_tools = ()
+    session_tools = ()
     SETTINGS = ()
     COMMANDS = ()
 

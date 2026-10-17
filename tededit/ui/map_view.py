@@ -63,6 +63,7 @@ class MapView(QGraphicsView):
     stroke_started = Signal(float, float)
     stroke_moved = Signal(float, float)
     stroke_finished = Signal()
+    brush_resize_requested = Signal(int)
     selection_changed = Signal(object)
     object_drag_started = Signal(float, float)
     object_drag_moved = Signal(float, float, bool)
@@ -192,6 +193,12 @@ class MapView(QGraphicsView):
         self._placement_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
     def keyPressEvent(self, event):
+        if (self.scene().focusItem() is None
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                and event.key() in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight)):
+            self.brush_resize_requested.emit(-1 if event.key() == Qt.Key.Key_BracketLeft else 1)
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Escape and self._placement_drag is not None:
             self._placement_drag = None
             self.clear_placement_preview()

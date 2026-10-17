@@ -28,6 +28,8 @@ from ..controllers.objects import OBJECT_COMMANDS
 from ..controllers.features import ZONE_MODE_STATUS
 from .shells import shell_class
 from .view_host import ViewHost
+from .bindings import Links
+from .command_dispatch import CommandDispatcher
 from .interface_switch import InterfaceSwitcher
 from .recovery import RendererRecovery
 from ..controllers.terrain import BRUSH_SETTINGS
@@ -170,6 +172,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.view, "2D Map")
         self.tabs.addTab(QLabel("Select this tab to load the 3D terrain view."), "3D View")
         self.view_host = ViewHost(self, self.tabs)
+        self.command_dispatcher = CommandDispatcher(self)
         self.tabs.currentChanged.connect(self._tab_changed)
         self.controllers.cinematics.updated.connect(self._update_cinematic)
         self.controllers.events.updated.connect(self._update_replay)
@@ -198,7 +201,8 @@ class MainWindow(QMainWindow):
         self._shell_refresh_timer.timeout.connect(self._drain_shell_refresh)
         session = self.controllers.session_controller
         session.changed.connect(self._session_setting_changed)
-        for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("slot",)), ("passability", ("code",))):
+        for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
+                           ("passability", ("shape", "radius", "code"))):
             getattr(self.controllers, name).changed.connect(
                 lambda key, keys=keys: self._sync_tool_views() if key in keys else None)
         self.controllers.zones.changed.connect(
@@ -211,6 +215,8 @@ class MainWindow(QMainWindow):
         self.view.stroke_started.connect(self._begin_stroke)
         self.view.stroke_moved.connect(self._move_stroke)
         self.view.stroke_finished.connect(self._end_stroke)
+        self.view.brush_resize_requested.connect(lambda direction: self.command_dispatcher.dispatch(
+            "brush.smaller" if direction < 0 else "brush.larger"))
         self.view.object_drag_started.connect(self._begin_object_drag)
         self.view.object_drag_moved.connect(self._move_object_drag)
         self.view.object_drag_finished.connect(self._end_stroke)
@@ -282,15 +288,24 @@ class MainWindow(QMainWindow):
         action = QAction(command.label, self)
         if command.shortcut:
             action.setShortcuts([self._key_sequence(key) for key in command.shortcut])
-        action.triggered.connect(lambda _checked=False, c=command_id: self.controllers.registry.run(c))
-        (menu if menu is not None else self).addAction(action)
+        action.triggered.connect(lambda _checked=False, c=command_id: self.command_dispatcher.dispatch(c))
+        if command.scope == "viewport":
+            action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            self.view_host.shortcut_owner().addAction(action)
+        else:
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            self.addAction(action)
+        if menu is not None:
+            menu.addAction(action)
         self.command_actions[command_id] = action
         return action
 
     def _sync_command(self, command_id):
         state = self.controllers.registry.state(command_id)
         action = self.command_actions[command_id]
-        action.setEnabled(state.enabled)
+        _, command = self.controllers.registry.command(command_id)
+        viewport_ready = self.view_host.three_d_active() and self.terrain_view is not None and not getattr(self.terrain_view, "rendering_suspended", False)
+        action.setEnabled(state.enabled and (command.scope != "viewport" or viewport_ready))
         if state.tooltip is not None:
             action.setToolTip(state.tooltip)
 
@@ -391,6 +406,9 @@ class MainWindow(QMainWindow):
         self.about_action = self._command_action(help_menu, "help.about")
         self._command_action(None, "brush.smaller")
         self._command_action(None, "brush.larger")
+        for command_id, (_, command) in self.controllers.registry.commands():
+            if command_id not in self.command_actions and (command.shortcut or command_id.startswith("camera.")):
+                self._command_action(None, command_id)
 
 
     def show_about(self):
@@ -480,6 +498,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _detach_document(self):
+        self.controllers.end_stroke()
         self._selection_order = []
         self._track_selection = (-1, -1)
         self.view.clear_track_placement()
@@ -491,6 +510,7 @@ class MainWindow(QMainWindow):
         self.session.set_document("map", None)
 
     def show_document(self, document):
+        self.controllers.end_stroke()
         self._detach_document()
         # The previous map was saved, unchanged or discarded on the way here.
         self._clear_autosave()
@@ -680,7 +700,7 @@ class MainWindow(QMainWindow):
         from ..features import TOOLS
 
         tool = self.controllers.tool()
-        self.view.set_brush(self.controllers.height.brush() if self.document is not None
+        self.view.set_brush(self.controllers.brush_for(tool) if self.document is not None
                             and self.document.editable and tool not in ("Select", "Place", *TOOLS) else None)
         self.view.object_tool = tool
         self._sync_terrain_tool()
@@ -692,21 +712,38 @@ class MainWindow(QMainWindow):
                 dock.raise_()
             if tool == "AI Zones":
                 self.view.select_feature("zones", self.controllers.zones.record, center=False)
+        self._route_session_tool(activate=activate)
         self._request_object_actions()
+
+    def _route_session_tool(self, *, activate=True):
+        if self.shell is None or self.shell.name != "legacy":
+            return
+        tool = self.controllers.tool()
+        dock = self.cinematics_dock if tool == "Cinematics" else self.settings_dock if tool in ("Water", "Environment") else None
+        if dock is None:
+            return
+        if tool in ("Water", "Environment"):
+            index = next((i for i in range(dock.tabs.count()) if dock.tabs.tabText(i) == tool), -1)
+            if index >= 0:
+                dock.tabs.setCurrentIndex(index)
+        dock.show()
+        if activate:
+            dock.raise_()
 
 
 
 
     def _end_stroke(self):
-        if self.document is not None and self.document.history.stroke is not None:
-            self.document.end_stroke()
-        self.controllers.strokes.end()
+        return self.controllers.end_stroke()
+
+    def _clear_stroke_gestures(self):
         self.view._drawing = False
         self.view._zone_drag = None
         self.view._object_drag = False
         self.controllers.objects.end_drag()
-        if hasattr(self, "undo_action"):
-            self._request_actions()
+        cancel = getattr(self.terrain_view, "cancel_gestures", None)
+        if callable(cancel):
+            cancel()
 
     def undo(self):
         self.controllers.session_controller.undo()
@@ -902,7 +939,7 @@ class MainWindow(QMainWindow):
             tool = None   # Phase 1 Modern is view-only (§2.5): navigation, no picking or brush
         editable = self.document is not None and self.document.editable
         view.set_tool(tool)
-        view.set_brush(self.controllers.height.brush() if editable and tool not in (None, "Select", "Place", *TOOLS) else None)
+        view.set_brush(self.controllers.brush_for(tool) if editable else None)
         view.set_selection(self._selection_order)
         view.set_track_selection(*self._track_selection)
         self._push_obstacles()
@@ -979,11 +1016,15 @@ class MainWindow(QMainWindow):
 
     def _connect_terrain_view(self, view):
         """Route the D3D view's editing input to the same handlers as the 2D view."""
+        if hasattr(self, "_terrain_edit_links"):
+            self._terrain_edit_links.release()
+        self._terrain_edit_links = Links()
         for signal, slot in (("stroke_started", self._begin_stroke), ("stroke_moved", self._move_stroke),
                              ("stroke_finished", self._end_stroke), ("objects_picked", self._terrain_objects_picked),
-                             ("feature_picked", self._terrain_feature_picked), ("cursor_moved", self.update_readout)):
+                             ("feature_picked", self._terrain_feature_picked), ("cursor_moved", self.update_readout),
+                             ("cycle_placement", self.controllers.objects.cycle_placement)):
             if hasattr(view, signal):
-                getattr(view, signal).connect(slot)
+                self._terrain_edit_links.connect(getattr(view, signal), slot)
 
 
 
@@ -1314,6 +1355,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Mod folder cleared")
 
     def set_terrain_renderer(self, choice):
+        self._retire_terrain_input()
         if self.renderer_recovery.retry_pending:
             self.renderer_recovery.cancel_retry()
         self.settings.setValue("terrainRenderer", choice)
@@ -1601,6 +1643,7 @@ class MainWindow(QMainWindow):
     def _tab_changed(self, index):
         if index == 1:
             self._activate_3d()
+        self._request_actions()
 
     def _activate_3d(self, *, retry=False):
         self._end_stroke()
@@ -1637,6 +1680,7 @@ class MainWindow(QMainWindow):
             self._terrain_failure_timer.start(0)
 
     def _terrain_failed(self, message):
+        self._retire_terrain_input()
         self._terrain_failure_timer.stop()
         if self.terrain_view is not None and hasattr(self.terrain_view, "cleanup"):
             self.terrain_view.cleanup()
@@ -1657,6 +1701,12 @@ class MainWindow(QMainWindow):
             old.deleteLater()
         self.statusBar().showMessage(f"3D view unavailable: {message}")
         self.renderer_recovery.renderer_failed(message)
+
+    def _retire_terrain_input(self):
+        """Finish edits and disconnect an adapter before any rendering cleanup."""
+        self.controllers.end_stroke()
+        if hasattr(self, "_terrain_edit_links"):
+            self._terrain_edit_links.release()
 
     def _check_terrain_context(self):
         view = self.terrain_view
@@ -2114,8 +2164,8 @@ class MainWindow(QMainWindow):
     def _pending_window(self, value):
         self.controllers.pending_window = value
 
-    def _begin_stroke(self, gx, gy):
-        self.controllers.strokes.begin(gx, gy)
+    def _begin_stroke(self, gx, gy, mode="primary"):
+        return self.controllers.strokes.begin(gx, gy, mode=mode)
 
     def _move_stroke(self, gx, gy):
         self.controllers.strokes.move(gx, gy)

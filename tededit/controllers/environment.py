@@ -41,6 +41,7 @@ class EnvironmentController(ToolController):
     title = "Environment"
     attribute = "environment"
     rail = "Environment"
+    session_tools = ("Environment",)
 
     SETTINGS = (
         Setting("environment", int, None, "Current environment", "Environment", 0,
@@ -61,9 +62,9 @@ class EnvironmentController(ToolController):
         Command("environment.merge", "Merge...", "merge", parameters=_path("Environment set"),
                 availability=_environments, legacy_alias="Environment Set Merge"),
         Command("materials.save", "Material Set Save...", "save_material_set", parameters=_path("Material set"),
-                availability=_materials, transaction_boundary="file"),
+                availability=_materials, transaction_boundary="file", legacy_alias="Save Material Set"),
         Command("materials.load", "Material Set Load...", "load_material_set", parameters=_path("Material set"),
-                availability=_materials),
+                availability=_materials, legacy_alias="Load Material Set"),
     )
 
     def configure(self, document):
@@ -177,4 +178,9 @@ class EnvironmentController(ToolController):
         return self._apply(lambda: path.write_bytes(self.map_document.export_material_set()))
 
     def load_material_set(self, path):
+        for spec in self.hub.texture.material_fields():
+            if spec.name == "terrain.layer_lock":
+                for target in spec.targets:
+                    if self.hub.texture.refuse_locked(target["slot"]):
+                        return False
         return self._apply(lambda: self.map_document.load_material_set(Path(path).read_bytes()))

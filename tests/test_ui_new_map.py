@@ -40,7 +40,7 @@ def test_dialog_defaults_dimensions_and_space_validation(app):
     assert space.result() == QDialog.DialogCode.Accepted
 
 
-@pytest.mark.parametrize("kind,shortcut", [("land", "Ctrl+L"), ("space", "Ctrl+P")])
+@pytest.mark.parametrize("kind,shortcut", [("land", "Ctrl+L"), ("space", "")])
 def test_menu_creates_untitled_document(window, monkeypatch, kind, shortcut):
     file_menu = window.menuBar().actions()[0].menu()
     assert file_menu.actions()[:2] == [window.new_land_action, window.new_space_action]

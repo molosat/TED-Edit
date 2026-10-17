@@ -8,6 +8,14 @@ from tededit.brushes import Brush
 from tededit.document import MapDocument
 from test_document_save import make_map, fx
 from test_map_transform import canvas_map
+from editing_helpers import app, flat_map, hub, png_65x65, prompts  # noqa: F401
+
+
+def test_png_of_other_size_asks_and_cancel_is_a_no_op(hub, flat_map, png_65x65, prompts):
+    prompts.answers.append("No")
+    assert hub.height.load_png(str(png_65x65)) is False
+    assert prompts.asked[-1] == ("ask", "Resize map", "The image is 65 × 65; the map is 33 × 33. Resize the map to the image?")
+    assert flat_map.history.labels == () and not flat_map.dirty
 
 
 @pytest.fixture

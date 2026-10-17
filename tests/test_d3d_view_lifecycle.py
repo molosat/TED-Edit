@@ -3,7 +3,7 @@ HWND replacement, with a fake renderer (no GPU, offscreen)."""
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt
 from PySide6.QtWidgets import QWidget
 
 from tededit.d3d import renderer as renderer_module
@@ -68,6 +68,7 @@ def view(app, fake):
     widget.cleanup()
     widget.close()
     widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
 
 

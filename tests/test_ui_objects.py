@@ -100,6 +100,43 @@ def test_select_drag_moves_one_stroke_and_alt(window, app, object_map, keep_z):
     assert doc.object(11) == obj
 
 
+@pytest.mark.parametrize("boundary", ["release", "tool-change", "switch", "save", "rollback"])
+@pytest.mark.parametrize("keep_z", [False, True])
+def test_legacy_object_drag_finalizes_on_every_boundary(window, app, object_map, tmp_path, boundary, keep_z):
+    from tededit.document import MapDocument
+    from test_ui_interface_switch import switch
+    doc = show_objects(window, app, object_map)
+    first = window.view.mapFromScene(window.view.grid_to_scene(1, 1))
+    end = window.view.mapFromScene(window.view.grid_to_scene(2, 3))
+    mods = Qt.AltModifier if keep_z else Qt.NoModifier
+    initial = doc.objects
+    QTest.mousePress(window.view.viewport(), Qt.LeftButton, mods, first)
+    app.sendEvent(window.view.viewport(), QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(end), QPointF(end),
+                  Qt.NoButton, Qt.LeftButton, mods))
+    h = window.controllers
+    assert doc.history.stroke is not None and not h.strokes.active
+    if boundary == "release":
+        QTest.mouseRelease(window.view.viewport(), Qt.LeftButton, mods, end)
+    elif boundary == "tool-change":
+        h.session_controller.set("tool", "Raise")
+    elif boundary in ("switch", "rollback"):
+        if boundary == "rollback":
+            window.interface_switcher.faults["initialization"] = "injected failure"
+        # Native 3D readiness is M2; offscreen rollback still finalizes first.
+        switch(window, app, "modern")
+    else:
+        assert window.save_map(path=tmp_path / "drag.ted")
+        assert MapDocument(tmp_path / "drag.ted").objects == doc.objects
+    assert doc.history.stroke is None and doc.history.labels == ("Move objects",)
+    moved = doc.objects
+    assert doc.object(11).position[:2] == pytest.approx((40, 60), abs=1.5)
+    assert not window.view._object_drag and h.objects._drag_origin is None
+    QTest.mouseRelease(window.view.viewport(), Qt.LeftButton, mods, end)
+    h.end_stroke(); assert doc.history.labels == ("Move objects",)
+    assert doc.undo() and doc.objects == initial
+    assert doc.redo() and doc.objects == moved
+
+
 def test_properties_rotation_shortcut_wheel_delete(window, app, object_map):
     doc = show_objects(window, app, object_map)
     click(window, 1, 1)
@@ -138,15 +175,15 @@ def test_flag_false_disables_duplicate_and_map_place(window, app, object_map, mo
     picker = window.placement_dock.types
     assert picker.count() == 2
     assert all(not picker.model().item(i).isEnabled() for i in range(picker.count()))
-    QTest.keyClick(window.view, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClick(window.view, Qt.Key.Key_J, Qt.KeyboardModifier.ControlModifier)
     assert not doc.dirty
 
 
-def test_ctrl_d_and_map_click_place(window, app, object_map, monkeypatch):
+def test_ctrl_j_and_map_click_place(window, app, object_map, monkeypatch):
     monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", True)
     doc = show_objects(window, app, object_map)
     click(window, 1, 1)
-    QTest.keyClick(window.view, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClick(window.view, Qt.Key.Key_J, Qt.KeyboardModifier.ControlModifier)
     assert doc.selection == {13} and doc.object(13).type_crc == doc.object(11).type_crc
     assert len(window.view.markers) == 3 and selected_rows(window) == {2}
     window.placement_dock.search.setText("PROP_A")
@@ -318,10 +355,10 @@ def test_space_drag_bounds_refusal_preserves_history(window, app, space_map):
     assert doc.selection == {11, 12}
 
 
-def test_space_ctrl_d_place_and_save_as(window, app, space_map, tmp_path):
+def test_space_ctrl_j_place_and_save_as(window, app, space_map, tmp_path):
     doc = show_objects(window, app, space_map)
     click(window, -50, 50)
-    QTest.keyClick(window.view, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClick(window.view, Qt.Key.Key_J, Qt.KeyboardModifier.ControlModifier)
     assert doc.selection == {13} and doc.object(13).position == doc.object(11).position
     window.placement_dock.search.setText("PROP_A")
     window.tools_dock.set_tool("Place")

@@ -1,0 +1,177 @@
+"""Real, synthetic documents shared by Phase 2 editing tests."""
+import numpy as np
+import pytest
+
+from tededit import kernel
+from tededit.controllers import Controllers
+from tededit.controllers.base import Prompts
+from tededit.document import MapDocument
+from tededit.session import Session
+from test_document_save import fx, make_map  # noqa: F401
+from test_ui_shells import app, fake_3d, make_window  # noqa: F401
+from test_settings import settings_map  # noqa: F401
+from test_materialsets import material_map, incoming_tem  # noqa: F401
+
+LOCKED = 2
+
+
+def make_editable_map(tmp_path, heights, *, layers=None, objects=()):
+    rows, cols = heights.shape
+    layers = np.zeros_like(heights) if layers is None else layers
+    cells = ((heights.astype(np.int64) & 0xffff) | (layers.astype(np.int64) << 16)).ravel().tolist()
+    raw = fx.land_map(*objects, grid=fx.height_grid(cols, rows, cells=cells,
+                      layers=fx.layer_list(fx.retail_like_names())),
+                      extra_terrain=fx.passability_chunk([1] * (rows * cols)))
+    return MapDocument.from_bytes(raw, tmp_path / "editing.ted")
+
+
+@pytest.fixture
+def flat_map(tmp_path):
+    return make_editable_map(tmp_path, np.zeros((33, 33), dtype=np.int16))
+
+
+@pytest.fixture
+def bumpy_map(tmp_path):
+    values = np.zeros((33, 33), dtype=np.int16)
+    values[16, 16:18] = (4096, 2048)
+    return make_editable_map(tmp_path, values)
+
+
+def selected_document(request):
+    names = ("seated_map", "map_with_locked_slot", "land_map", "read_only_map", "big_map",
+             "split_map", "two_layer_map", "bumpy_map", "flat_map")
+    docs = [request.getfixturevalue(name) for name in names if name in request.fixturenames]
+    if not docs:
+        return request.getfixturevalue("flat_map")
+    assert all(doc is docs[0] for doc in docs), "Multiple distinct editing documents requested"
+    return docs[0]
+
+
+@pytest.fixture
+def hub(request, app):
+    doc = selected_document(request)
+    result = Controllers(Session(), prompts=Prompts())
+    result.session.set_document("map", doc)
+    result.configure_tools(doc, kernel.known_passability_codes())
+    return result
+
+
+@pytest.fixture
+def legacy_window(request, make_window, app):
+    window = make_window()
+    window.show_document(selected_document(request))
+    app.processEvents()
+    return window
+
+
+def heights(doc):
+    return doc.heights
+
+
+def roughness(doc):
+    values = heights(doc).astype(np.float64)
+    return sum(float(np.sum(np.diff(values, axis=axis) ** 2)) for axis in (0, 1))
+
+
+@pytest.fixture
+def read_only_map(make_map):
+    doc, _ = make_map(33, 33, kind=2)
+    assert doc.heights is not None and not doc.editable
+    return doc
+
+
+@pytest.fixture
+def seated_map(tmp_path):
+    return make_editable_map(tmp_path, np.zeros((33, 33), dtype=np.int16), objects=(
+        fx.modern_object_record(11, 123, (320, 320, 0), (0, 0, 0)),
+        fx.modern_object_record(12, 123, (330, 320, 75), (0, 0, 0)),
+        fx.modern_object_record(13, 123, (20, 20, 100), (0, 0, 0))))
+
+
+def object_offsets(doc):
+    from tededit.terrain import sample_height
+    world = doc.to_model().heights
+    return tuple(o.position[2] - sample_height(world, *o.position[:2])
+                 for o in sorted(doc.objects, key=lambda o: o.objectid))
+
+
+def passability_at(doc, gx, gy):
+    return int(doc.passability[gy, gx])
+
+
+@pytest.fixture
+def two_layer_map(tmp_path):
+    layers = np.zeros((33, 33), dtype=np.uint8); layers[4:7, 4:7] = 2
+    return make_editable_map(tmp_path, np.zeros((33, 33), dtype=np.int16), layers=layers)
+
+
+@pytest.fixture
+def split_map(tmp_path):
+    layers = np.zeros((33, 33), dtype=np.uint8); layers[:, 16:] = 1
+    return make_editable_map(tmp_path, np.zeros((33, 33), dtype=np.int16), layers=layers)
+
+
+@pytest.fixture
+def big_map(tmp_path):
+    return make_editable_map(tmp_path, np.zeros((201, 201), dtype=np.int16))
+
+
+@pytest.fixture
+def map_with_locked_slot(material_map, tmp_path):
+    doc, _ = material_map
+    doc.set_field("terrain.layer_lock", {"slot": LOCKED}, 1)
+    path = tmp_path / "locked.ted"; doc.save(path)
+    return MapDocument(path)
+
+
+@pytest.fixture
+def tem_file(material_map, tmp_path):
+    path = tmp_path / "incoming.tem"; path.write_bytes(incoming_tem(material_map[1]))
+    return path
+
+
+@pytest.fixture
+def reports(hub):
+    entries = []
+    for controller in hub.all():
+        controller.status.connect(lambda level, text: entries.append((level, text)))
+    return entries
+
+
+def layer_at(doc, gx, gy):
+    return int(doc.layers[gy, gx])
+
+
+def layers_right_half(doc):
+    return doc.layers[:, 16:]
+
+
+@pytest.fixture
+def land_map(settings_map):
+    return settings_map[0]
+
+
+@pytest.fixture
+def prompts(hub):
+    return hub.prompts
+
+
+@pytest.fixture
+def png_65x65(tmp_path):
+    from PySide6.QtGui import QColor, QImage
+    image = QImage(65, 65, QImage.Format_RGB888)
+    for y in range(65):
+        for x in range(65):
+            image.setPixelColor(x, y, QColor(x * 255 // 64, 0, 0))
+    path = tmp_path / "ramp.png"; assert image.save(str(path), "PNG")
+    return path
+
+
+def changed_cells(doc, before, plane="layers"):
+    return set(zip(*np.where(getattr(doc, plane) != before)))
+
+
+def cells_within(gx, gy, radius, shape="circle"):
+    return {(y, x) for y in range(max(0, int(gy-radius/20)), int(gy+radius/20)+1)
+            for x in range(max(0, int(gx-radius/20)), int(gx+radius/20)+1)
+            if (max(abs(x-gx), abs(y-gy)) if shape == "square" else np.hypot(x-gx, y-gy)) * 20 < radius}

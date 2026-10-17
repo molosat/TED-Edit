@@ -5,7 +5,7 @@ setting key so coverage checks can find them. A shell owns one Binder and
 releases it when the shell is retired, so no signal reaches a retired widget.
 """
 
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from math import isfinite, isnan
 from numbers import Real
@@ -120,6 +120,20 @@ def pending_value(widget, key, current, *, choices=False):
     """Validate first, preserving the exact model value for unchanged text."""
     value = read_pending(widget, key)
     return current if display_matches(widget, current, choices=choices) else value
+
+
+def prepare_record_edit(widget, key, controller, value):
+    name = key.split(".", 1)[1]
+    field = controller.field_for(name)
+    document = controller.map_document
+    value = deepcopy(value)
+    def operation(doc, _):
+        if not values_equal(value, fields_read(doc, field)):
+            return doc.set_field(field, None, value)
+    def fields_read(doc, name):
+        from .. import fields
+        return fields.read_value(doc, name)
+    return document_edit(widget, key, controller, document, "map", operation)
 
 
 def document_edit(widget, key, controller, document, kind, operation, *, row=None, slot=None, record_key=None,

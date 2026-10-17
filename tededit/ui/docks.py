@@ -203,8 +203,10 @@ class ToolsDock(QDockWidget):
             self.buttons[tool] = button
             layout.addWidget(button)
         self.binder.register_editor("session.tool", self)
+        self.binder.register_editor("height.operation", self)
         self.group.buttonClicked.connect(lambda button: self.controller.set("tool", button.text(), force=True))
         form = QFormLayout()
+        self._brush_form = form
         self.shape, self.falloff = QComboBox(), QComboBox()
         self.radius, self.strength, self.target = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
         self.radius.setSuffix(" world units")
@@ -212,6 +214,9 @@ class ToolsDock(QDockWidget):
         self.target.setDecimals(3)
         self.seed = QSpinBox()
         self.texture, self.passability = QComboBox(), QComboBox()
+        self.texture_mode = QComboBox()
+        form.addRow("Mode", self.texture_mode)
+        self.binder.bind(self.texture_mode, "texture.mode")
         for label, control, key in (("Shape", self.shape, "height.shape"), ("Radius", self.radius, "height.radius"),
                                     ("Strength", self.strength, "height.strength"),
                                     ("Falloff", self.falloff, "height.falloff"),
@@ -220,8 +225,20 @@ class ToolsDock(QDockWidget):
                                     ("Texture slot", self.texture, "texture.slot"),
                                     ("Passability code", self.passability, "passability.code")):
             form.addRow(label, control)
-            self.binder.bind(control, key)
+            if key not in ("height.shape", "height.radius", "height.strength", "height.falloff"):
+                self.binder.bind(control, key)
+        self._brush_scope = None
+        self._brush_family = None
+        self._bind_brush()
+        for family, names in (("height", ("shape", "radius", "strength", "falloff")),
+                              ("texture", ("shape", "radius", "strength", "falloff")),
+                              ("passability", ("shape", "radius"))):
+            for name in names:
+                self.binder.register_editor(f"{family}.{name}", getattr(self, name))
         layout.addLayout(form)
+        self.build_up = QCheckBox("Build up while held")
+        self.binder.bind(self.build_up, "height.build_up")
+        layout.addWidget(self.build_up)
         self.height_map = HeightMapPanel(self, self.controllers, self.binder)
         layout.addWidget(self.height_map)
         self.recompute_lighting = QCheckBox("Recompute lighting on save")
@@ -235,13 +252,14 @@ class ToolsDock(QDockWidget):
         self._links.connect(self.controller.changed, self._session_changed)
         self._links.connect(self.controller.availability_changed, self._sync_buttons)
         # The old dock announced every tool-option change (the window re-reads the brush).
-        for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("slot",)), ("passability", ("code",))):
+        for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
+                           ("passability", ("shape", "radius", "code"))):
             self._links.connect(getattr(self.controllers, name).changed,
                                 lambda key, keys=keys: self.changed.emit() if key in keys else None)
         self.sync()
 
     def release(self):
-        for name in ("_links", "height_map", "binder"):
+        for name in ("_links", "height_map", "_brush_scope", "binder"):
             resource = getattr(self, name, None)
             if resource is not None:
                 resource.release()
@@ -256,7 +274,22 @@ class ToolsDock(QDockWidget):
         self.controller.set("tool", tool, force=True)
 
     def brush(self):
-        return self.controllers.height.brush()
+        return self.controllers.brush_for(self.tool)
+
+    def _bind_brush(self):
+        from ..controllers.terrain import family_of
+        family = family_of(self.tool) or "height"
+        if family == self._brush_family:
+            return
+        if self._brush_scope is not None:
+            self._brush_scope.release()
+        self._brush_scope = self.binder.scope(self)
+        self._brush_family = family
+        for name in ("shape", "radius", "strength", "falloff"):
+            if name in getattr(self.controllers, family)._settings:
+                self._brush_scope.bind(getattr(self, name), f"{family}.{name}")
+            else:
+                getattr(self, name).setEnabled(False)
 
     def sync(self):
         """Show the controllers' current state without reconfiguring them (a
@@ -276,13 +309,19 @@ class ToolsDock(QDockWidget):
             self.changed.emit()
 
     def _sync_buttons(self):
-        for choice in self.controller.choices("tool"):
-            button = self.buttons[choice.value]
-            button.setEnabled(choice.enabled)
-            tooltip = self.controller.tool_tooltip(choice.value)
+        self._bind_brush()
+        self.texture_mode.setVisible(self.tool == "Paint texture")
+        self._brush_form.labelForField(self.texture_mode).setVisible(self.tool == "Paint texture")
+        choices = {c.value: c for c in self.controller.choices("tool")}
+        self.group.setExclusive(False)
+        for name, button in self.buttons.items():
+            choice = choices.get(name)
+            button.setEnabled(choice is not None and choice.enabled)
+            button.setChecked(name == self.tool)
+            tooltip = self.controller.tool_tooltip(name)
             if tooltip is not None:
                 button.setToolTip(tooltip)
-        self.buttons[self.tool].setChecked(True)
+        self.group.setExclusive(True)
 
 
 class PropertiesDock(QDockWidget):
@@ -453,19 +492,17 @@ class PlacementDock(QDockWidget):
         from ..templates import IN_MAP_NOTICE
         if self.provider is None:
             return  # construction has no catalogue yet; keep controller state
+        self.controller.provider = self.provider
         previous = self.controller.get("placement_type")
         self.types.blockSignals(True)
         self.types.clear()
-        query = self.controller.get("type_search").strip().casefold()
         if self.provider is not None:
-            for choice in self.provider.choices():
-                if query not in choice.name.casefold():
-                    continue
-                self.types.addItem(f"{choice.name} ({choice.source})", choice)
+            for choice in self.controller.placement_choices():
+                self.types.addItem(choice.label, choice.value)
                 item = self.types.model().item(self.types.count()-1)
-                if not self.provider.enabled(choice):
+                if not choice.enabled:
                     item.setEnabled(False)
-                    item.setToolTip(IN_MAP_NOTICE)
+                    item.setToolTip(choice.reason)
             enabled = [i for i in range(self.types.count()) if self.types.model().item(i).isEnabled()]
             selected = next((i for i in enabled if self.types.itemData(i) == previous), enabled[0] if enabled else -1)
             self.types.setCurrentIndex(selected)

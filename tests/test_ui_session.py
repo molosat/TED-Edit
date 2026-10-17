@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("PySide6", reason="PySide6 is unavailable; offscreen UI tests require Qt")
-from PySide6.QtCore import QEventLoop, QTimer, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from tededit import brushes
@@ -46,6 +46,7 @@ def make_window(app, monkeypatch):
         window._detach_document()
         window.autosave.close()
         window.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
 
 

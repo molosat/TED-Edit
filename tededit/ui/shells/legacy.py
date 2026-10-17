@@ -59,7 +59,7 @@ class LegacyShell(Shell):
             docks["tools"].sync()
         if self.needs_refresh("document.map", "selection", "records", "decals", "tracks", "zones"):
             docks["features"].sync()
-        if self.needs_refresh("document.map", "environment"):
+        if self.needs_refresh("document.map", "environment", "water", "texture"):
             docks["settings"].refresh()
         for name, kind in (("cinematics", "cinematic"), ("events", "replay")):
             if not self.needs_refresh("document." + kind, name, "records", "playback"):

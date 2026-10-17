@@ -1049,6 +1049,30 @@ class MapDocument:
     def begin_stroke(self, label):
         return self.history.begin_stroke(label)
 
+    def _reseat_candidates(self, offsets, bounds):
+        r0, r1, c0, c1 = bounds
+        return tuple(o for o in self.objects if o.objectid in offsets
+                     and c0 - 1 <= np.clip(o.position[0] / 20, 0, self.width - 1) <= c1
+                     and r0 - 1 <= np.clip(o.position[1] / 20, 0, self.height - 1) <= r1)
+
+    def preflight_reseat(self, offsets, bounds):
+        objects = self._reseat_candidates(offsets, bounds)
+        if objects:
+            if not self.objects_editable:
+                raise kernel.WriteRefusal("read-only-map", "Objects cannot be seated on this terrain")
+            kernel.stage_object_operations(self._object_preview_bytes,
+                [kernel.ObjectOperation("move", o.objectid, o.position) for o in objects])
+
+    def reseat_objects(self, offsets, bounds):
+        from .terrain import sample_height
+        objects = self._reseat_candidates(offsets, bounds)
+        if not objects:
+            return 0
+        world = self.heights.astype(np.float32) * self.height_scale
+        operations = [kernel.ObjectOperation("move", o.objectid,
+            (*o.position[:2], sample_height(world, *o.position[:2]) + offsets[o.objectid])) for o in objects]
+        return len(objects) if self._apply_objects(operations, "Seat objects") else 0
+
     def end_stroke(self):
         return self.history.end_stroke()
 
