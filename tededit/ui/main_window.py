@@ -1232,6 +1232,8 @@ class MainWindow(QMainWindow):
         self._closed = True
         pool = QThreadPool.globalInstance()
         for task in (*self._tasks.values(), *self._autosave_running):
+            if not isinstance(task, Task):
+                continue   # tests substitute _start_task and record bare operations
             # A finished task whose result is still queued was already
             # auto-deleted by the pool, possibly between the check and the
             # take; only its signals object remains. A taken task stays
