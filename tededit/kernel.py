@@ -5,6 +5,7 @@ import sys
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -36,10 +37,21 @@ def import_kernel_module(name):
     """Lazily import an eaw_formats module using the configured tools directory."""
     from importlib import import_module
 
-    tools = str(locate_kernel())
+    tools = _configured_tools()
     if tools not in sys.path:
         sys.path.insert(0, tools)
     return import_module(f"eaw_formats.{name}")
+
+
+@lru_cache(maxsize=8)
+def _import_tools(configured, frozen, bundle, locator):
+    """Resolve the tools directory once per kernel configuration, not per gate."""
+    return str(locator())
+
+
+def _configured_tools():
+    return _import_tools(os.environ.get("TEDEDIT_FORMAT_DIR"), getattr(sys, "frozen", False),
+                         getattr(sys, "_MEIPASS", None), locate_kernel)
 
 
 def error_message(exc: Exception) -> str:
@@ -112,7 +124,7 @@ def layer_index_max(terrain=None) -> int:
 
 
 def _modules(*, editing=True):
-    tools = str(locate_kernel())
+    tools = _configured_tools()
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from eaw_formats import ted_format, ted_objects, ted_paint, ted_passability, ted_terrain
@@ -473,11 +485,20 @@ def object_capabilities(kind="land"):
     The kernel registry's applicability is authoritative: a field still
     labelled land-only is refused on space maps until its verification round.
     """
-    edit = _modules().edit
+    tools = _configured_tools()
+    edit = import_kernel_module("ted_edit")
     fields = import_kernel_module("ted_fields").REGISTRY
-    writes = bool(edit.OBJECT_WRITES_VERIFIED) and all(
-        fields[name].applicability in ("both", kind) for name in ("object.position", "object.rotation"))
-    return writes, bool(edit.OBJECT_DELETE_VERIFIED)
+    # Evidence flags and registry entries can be replaced (notably by tests).
+    # Include their relevant values so a cached gate never masks a change.
+    return _object_capabilities(tools, kind, bool(edit.OBJECT_WRITES_VERIFIED),
+                                bool(edit.OBJECT_DELETE_VERIFIED),
+                                fields["object.position"].applicability,
+                                fields["object.rotation"].applicability)
+
+
+@lru_cache(maxsize=64)
+def _object_capabilities(tools, kind, writes, deletes, position, rotation):
+    return writes and all(value in ("both", kind) for value in (position, rotation)), deletes
 
 
 def _owner_health(ted_objects, ted):

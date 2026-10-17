@@ -164,6 +164,47 @@ def test_suspend_stops_frames_and_resume_restarts_them(view):
     assert calls == [1, 1]
 
 
+def test_suspended_resizes_reset_once_to_final_pixel_size_before_render(view):
+    calls = []
+    view.renderer.resize = lambda *size: calls.append(("resize", size))
+    view.before_render = lambda renderer: calls.append(("render",))
+    view.suspend_rendering()
+    for size in ((240, 180), (360, 240), (480, 320)):
+        view.resize(*size)
+    assert calls == []
+    view.resume_rendering()
+    assert calls == [("resize", view._pixel_size()), ("render",)]
+    view.resume_rendering()
+    assert calls[-1] == ("render",) and sum(call[0] == "resize" for call in calls) == 1
+    calls.clear()
+    view.resize(500, 350)
+    assert calls == [("resize", view._pixel_size())]
+
+
+def test_window_lost_during_deferred_resize_recovers_and_presents(view):
+    failures, presented, sizes, rebuilt = [], [], [], []
+    view.failed.connect(failures.append)
+    view.first_presented.connect(presented.append)
+    view.initialize_renderer = rebuilt.append
+    old = view.renderer
+
+    def lose_window(*size):
+        sizes.append(size)
+        view.winId = lambda: old.hwnd + 11
+        raise WindowLostError("Renderer window was destroyed", renderer_module.WINDOW_LOST)
+
+    old.resize = lose_window
+    view.suspend_rendering()
+    view.resize(240, 180)
+    view.resize(480, 320)
+    view.expect_first_present()
+    assert sizes == []
+    view.resume_rendering()
+    assert sizes == [view._pixel_size()] and failures == []
+    assert old.closed and view.renderer.hwnd == old.hwnd + 11
+    assert rebuilt == [view.renderer] and len(presented) == 1 and not view._failed
+
+
 def test_a_new_hwnd_releases_the_device_before_recreating_it(view, fake):
     initialised, replaced = [], []
     view.initialize_renderer = initialised.append

@@ -1,5 +1,6 @@
 ﻿"""Document editor, asynchronous game data, and two terrain views."""
 
+import html
 import math
 from dataclasses import replace
 from datetime import datetime
@@ -25,21 +26,20 @@ from ..session import Session
 from ..controllers import Controllers
 from ..controllers.objects import OBJECT_COMMANDS
 from ..controllers.features import ZONE_MODE_STATUS
-from .bindings import Binder
+from .shells import shell_class
+from .view_host import ViewHost
+from .interface_switch import InterfaceSwitcher
+from .recovery import RendererRecovery
+from ..controllers.terrain import BRUSH_SETTINGS
 from .prompts import QtPrompts
 from ..templates import TemplateProvider, IN_MAP_NOTICE
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
 from .background import (Task, index_install, load_slot_images, load_feature_textures,
                          build_object_templates, build_xml_catalogue)
-from .docks import LayersDock, ObjectsDock, ToolsDock, PropertiesDock, PlacementDock
-from .settings_dock import SettingsDock
-from .features_dock import FeaturesDock
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
 from .test_game import TestGameDialog
-from .cinematics import CinematicsDock
-from .events_dock import EventsDock
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
 from .new_map_dialog import NewMapDialog
 
@@ -93,6 +93,21 @@ def _create_opengl_terrain_view(parent):
 
 
 class MainWindow(QMainWindow):
+    def _dock(self, name):
+        shell = self.__dict__.get("shell")
+        return None if shell is None else shell.docks.get(name)
+
+    layers_dock = property(lambda self: self._dock("layers"))
+    objects_dock = property(lambda self: self._dock("objects"))
+    tools_dock = property(lambda self: self._dock("tools"))
+    properties_dock = property(lambda self: self._dock("properties"))
+    placement_dock = property(lambda self: self._dock("placement"))
+    cinematics_dock = property(lambda self: self._dock("cinematics"))
+    events_dock = property(lambda self: self._dock("events"))
+    settings_dock = property(lambda self: self._dock("settings"))
+    features_dock = property(lambda self: self._dock("features"))
+    binder = property(lambda self: self.shell.binder)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.resize(1100, 750)
@@ -101,7 +116,6 @@ class MainWindow(QMainWindow):
         self.session = Session(self)
         self.model = None
         self.controllers = Controllers(self.session, host=self, prompts=QtPrompts(self))
-        self.binder = Binder(self.controllers.registry, self)
         for controller in self.controllers.all():
             controller.status.connect(self._controller_status)
         self._rasters = {}
@@ -128,6 +142,7 @@ class MainWindow(QMainWindow):
         self._feature_composite = None
         self._terrain_dirty = True
         self.terrain_view = None
+        self.renderer_failure = ""
         self._terrain_failure_message = ""
         self._terrain_failure_timer = QTimer(self)
         self._terrain_failure_timer.setSingleShot(True)
@@ -137,49 +152,34 @@ class MainWindow(QMainWindow):
         self.view.pending_track = self.controllers.tracks.pending
         self.tabs.addTab(self.view, "2D Map")
         self.tabs.addTab(QLabel("Select this tab to load the 3D terrain view."), "3D View")
-        self.setCentralWidget(self.tabs)
+        self.view_host = ViewHost(self, self.tabs)
         self.tabs.currentChanged.connect(self._tab_changed)
-        self.layers_dock = LayersDock(self)
-        self.objects_dock = ObjectsDock(self)
-        self.tools_dock = ToolsDock(self)
-        self.tools_dock.height_map.message.connect(self.statusBar().showMessage)
-        self.properties_dock = PropertiesDock(self)
-        self.placement_dock = PlacementDock(self)
-        self.cinematics_dock = CinematicsDock(self, self.settings, session=self.session)
         self.controllers.cinematics.updated.connect(self._update_cinematic)
-        self.events_dock = EventsDock(self, self.settings, session=self.session)
         self.controllers.events.updated.connect(self._update_replay)
-        self.settings_dock = SettingsDock(self)
-        self.features_dock = FeaturesDock(self)
-        for area, dock in ((Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock),
-                           (Qt.DockWidgetArea.LeftDockWidgetArea, self.tools_dock),
-                           (Qt.DockWidgetArea.RightDockWidgetArea, self.objects_dock),
-                           (Qt.DockWidgetArea.RightDockWidgetArea, self.properties_dock),
-                           (Qt.DockWidgetArea.LeftDockWidgetArea, self.placement_dock),
-                           (Qt.DockWidgetArea.BottomDockWidgetArea, self.cinematics_dock),
-                           (Qt.DockWidgetArea.BottomDockWidgetArea, self.events_dock),
-                           (Qt.DockWidgetArea.RightDockWidgetArea, self.settings_dock),
-                           (Qt.DockWidgetArea.RightDockWidgetArea, self.features_dock)):
-            self.addDockWidget(area, dock)
-        self.tabifyDockWidget(self.cinematics_dock, self.events_dock)
         self.controllers.view.changed.connect(lambda _name: self.update_layers())
-        self.features_dock.selected.connect(self._feature_dock_selected)
-        self.view.feature_selected.connect(self.features_dock.select)
-        self.features_dock.requested.connect(self._feature_command)
+        self.view.feature_selected.connect(self._select_feature)
         self.view.decal_place_requested.connect(self._place_decal)
         self.view.decal_move_requested.connect(self._move_decal)
         self.cancel_track_shortcut = QShortcut(QKeySequence("Escape"), self)
         self.cancel_track_shortcut.setEnabled(False)
         self.cancel_track_shortcut.activated.connect(self.view.clear_track_placement)
         self.view.track_placement_changed.connect(self._track_placement_changed)
-        self.features_dock.zone_mode_changed.connect(self._zone_mode_changed)
         self.view.zone_cells_requested.connect(self._zone_cells)
         self.view.zone_connect_requested.connect(self._zone_connect)
         self.view.zone_centre_requested.connect(self._zone_centre)
         self.controllers.zones.changed.connect(
             lambda name: self._zone_brush_changed() if name in ("brush", "cell_radius") else None)
-        self.tools_dock.changed.connect(self._tool_changed)
-        self.objects_dock.selection_changed.connect(self._dock_selection)
+        self.shell = None
+        session = self.controllers.session_controller
+        session.changed.connect(self._session_setting_changed)
+        for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("slot",)), ("passability", ("code",))):
+            getattr(self.controllers, name).changed.connect(
+                lambda key, keys=keys: self._sync_tool_views() if key in keys else None)
+        self.controllers.zones.changed.connect(
+            lambda name: self._zone_mode_changed(self.controllers.zones.get("zone_mode"))
+            if name == "zone_mode" else None)
+        self.controllers.objects.changed.connect(
+            lambda name: self._update_object_actions() if name in ("placement_type", "spacing", "cell_snap") else None)
         self.view.selection_changed.connect(self._set_selection)
         self.view.cursor_moved.connect(self.update_readout)
         self.view.stroke_started.connect(self._begin_stroke)
@@ -192,9 +192,6 @@ class MainWindow(QMainWindow):
         self.view.placement_preview_requested.connect(self._preview_placement)
         self.view.placement_gesture_requested.connect(self._place_gesture)
         self.view.rotation_requested.connect(self.rotate_selected)
-        self.properties_dock.move_requested.connect(self._property_move)
-        self.properties_dock.heading_requested.connect(self._property_rotate)
-        self.placement_dock.changed.connect(self._update_object_actions)
         self.progress = QLabel()
         self.statusBar().addPermanentWidget(self.progress)
         self.autosave = AutosaveStore()
@@ -206,6 +203,9 @@ class MainWindow(QMainWindow):
         self.autosave_timer = QTimer(self)
         self.autosave_timer.timeout.connect(self.autosave_now)
         self._make_menus()
+        self._replace_shell("legacy")
+        self.interface_switcher = InterfaceSwitcher(self)
+        self.renderer_recovery = RendererRecovery(self)
         self._load_template_setting()
         self._restore_layout()
         self.statusBar().showMessage("Open a .ted map")
@@ -317,16 +317,21 @@ class MainWindow(QMainWindow):
         self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
         view_menu = self.menuBar().addMenu("&View")
+        self.view_menu = view_menu
         self._command_action(view_menu, "view.fit")
         self.map_camera_action = self._command_action(view_menu, "view.map_camera")
-        for dock in (self.layers_dock, self.objects_dock, self.tools_dock, self.properties_dock, self.placement_dock,
-                     self.cinematics_dock, self.events_dock, self.settings_dock, self.features_dock):
-            view_menu.addAction(dock.toggleViewAction())
+        interface_menu = view_menu.addMenu("Interface")
+        self._command_action(interface_menu, "interface.legacy")
+        self._command_action(interface_menu, "interface.modern")
+        interface_menu.addSeparator()
+        self._command_action(interface_menu, "interface.toggle")
+        view_menu.addSeparator()
         settings_menu = self.menuBar().addMenu("&Settings")
         self._command_action(settings_menu, "settings.game_folder")
         self.mod_folder_action = self._command_action(settings_menu, "settings.mod_folder")
         self.clear_mod_folder_action = self._command_action(settings_menu, "settings.clear_mod_folder")
         renderer_menu = settings_menu.addMenu("3D renderer")
+        self.renderer_menu = renderer_menu
         self.renderer_actions = {}
         self.renderer_group = QActionGroup(self)
         self.renderer_group.setExclusive(True)
@@ -339,6 +344,10 @@ class MainWindow(QMainWindow):
             self.renderer_group.addAction(action)
             action.setChecked(key == selected or key == "OpenGL" and selected not in ("OpenGL", "Direct3D9"))
             self.renderer_actions[key] = action
+        self._command_action(settings_menu, "renderer.retry_3d")
+        settings_interface = settings_menu.addMenu("Interface")
+        settings_interface.addAction(self.command_actions["interface.legacy"])
+        settings_interface.addAction(self.command_actions["interface.modern"])
         self.controllers.session_controller.set("renderer", selected if selected in ("OpenGL", "Direct3D9") else "OpenGL")
         self._command_action(settings_menu, "settings.template_index")
         autosave_menu = settings_menu.addMenu("Autosave")
@@ -448,9 +457,9 @@ class MainWindow(QMainWindow):
         self._selection_order = []
         self._track_selection = (-1, -1)
         self.view.clear_track_placement()
-        self.settings_dock.configure(None)
-        self.features_dock.configure(None)
-        self.features_dock.clear_zone_mode()
+        self._configure_settings_panel(None)
+        self._configure_features(None, False)
+        self.controllers.zones.set("zone_mode", "")
         if self.document is not None and self._document_changed in self.document.callbacks:
             self.document.callbacks.remove(self._document_changed)
         self.session.set_document("map", None)
@@ -460,12 +469,12 @@ class MainWindow(QMainWindow):
         # The previous map was saved, unchanged or discarded on the way here.
         self._clear_autosave()
         self.session.set_document("map", document)
-        self.settings_dock.configure(document)
+        self._configure_settings_panel(document)
         document.callbacks.append(self._document_changed)
         self._show_snapshot(document.to_model())
         self._height_stale = document.lighting_stale
         self.controllers.session_controller.set("recompute_lighting", document.lighting_stale)
-        self.tools_dock.configure(document, kernel.known_passability_codes())
+        self._configure_tools(document, kernel.known_passability_codes())
         self.template_provider.document = document
         document.texture_catalog = self.texture_catalog
         document.obstacle_footprint = self._obstacle_footprint
@@ -474,14 +483,15 @@ class MainWindow(QMainWindow):
         self._refresh_templates()
         if not document.editable and document.heights is not None:
             self.controllers.view.notice = "This is not a land map; editing is read-only."
-            self.layers_dock.notice.setText(self.controllers.view.notice)
+            if self.layers_dock is not None:
+                self.layers_dock.notice.setText(self.controllers.view.notice)
         self._update_actions()
 
     def show_model(self, model: MapModel):
         """Keep the viewer snapshot entry point for read-only callers and tests."""
         self._detach_document()
         self._show_snapshot(model)
-        self.tools_dock.configure(None, {})
+        self._configure_tools(None, {})
         self.template_provider.document = None
         self._refresh_templates()
         self._update_actions()
@@ -498,12 +508,13 @@ class MainWindow(QMainWindow):
         self._clear_terrain_features()
         self.view.set_feature_textures(None, {})
         self.view.show_model(model)
-        self.features_dock.configure(model, editable_land=self.document is not None and self.document.editable)
+        self._configure_features(model, self.document is not None and self.document.editable)
         self._refresh_track_textures()
-        self.features_dock.clear_zone_mode()
+        self.controllers.zones.set("zone_mode", "")
         self.view.set_type_names(self.type_names)
-        self.layers_dock.configure(model)
-        self.objects_dock.configure(model)
+        self._configure_layers(model)
+        if self.objects_dock is not None:
+            self.objects_dock.configure(model)
         self._terrain_dirty = True
         if self.terrain_view is not None:
             self.terrain_view.set_textures({})
@@ -584,15 +595,14 @@ class MainWindow(QMainWindow):
         for family in self.view.feature_items:
             self.view.set_features_visible(family, *self._layer_state(family))
         self._rebuild_terrain_features()
-        if self.tabs.currentIndex() == 1:
+        if self.view_host.three_d_active():
             self._sync_terrain()
 
     def _document_changed(self, document):
         if document is not self.document:
             return
         self._autosave_revision += 1
-        self.controllers.height.refresh_range()
-        self.tools_dock.height_map.refresh()
+        self._refresh_height_map()
         if (self.model.width, self.model.height) != (document.width, document.height):
             # Recreate dimension-dependent rasters, scene bounds, feature grids
             # and the 3D mesh rather than updating the old sample windows.
@@ -609,18 +619,19 @@ class MainWindow(QMainWindow):
         if previous_features != (self.model.decals, self.model.tracks, self.model.zones):
             self.view.sync_features(self.model)
             self._request_feature_textures()
-            self.features_dock.configure(self.model, editable_land=document.editable)
-            if self.tools_dock.tool == "AI Zones":
+            self._configure_features(self.model, document.editable)
+            if self.controllers.tool() == "AI Zones":
                 self.view.select_feature("zones", self.controllers.zones.record, center=False)
         if previous_objects != self.model.objects:
             self.view.sync_objects(self.model, document.selection)
             self.view.set_type_names(self.type_names)
-            self.objects_dock.configure(self.model)
+            if self.objects_dock is not None:
+                self.objects_dock.configure(self.model)
             self._set_selection(document.selection)
             self._refresh_templates()
         window, plane = self._pending_window or (None, None)
         if plane in (None, "layers"):
-            self.layers_dock.configure(self.model)
+            self._configure_layers(self.model)
         affected = self._render_rasters(window, plane)
         self._terrain_dirty = True
         self.update_layers(affected)
@@ -632,21 +643,28 @@ class MainWindow(QMainWindow):
     def _tool_changed(self):
         self.view._placement_drag = None
         self.view.clear_placement_preview()
-        from ..features import TOOLS
-        self.view.set_brush(self.tools_dock.brush() if self.document is not None
-                            and self.document.editable and self.tools_dock.tool not in ("Select", "Place", *TOOLS) else None)
         self.view.clear_track_placement()
-        self.view.object_tool = self.tools_dock.tool
         self.view.decal_placement = False
-        self._sync_terrain_tool()
-        if self.tools_dock.tool != "AI Zones":
-            self.features_dock.clear_zone_mode()
+        if self.controllers.tool() != "AI Zones":
+            self.controllers.zones.set("zone_mode", "")
             self.view._zone_drag = None
-        if self.tools_dock.tool in TOOLS:
-            self.features_dock.tabs.setCurrentIndex(tuple(TOOLS).index(self.tools_dock.tool))
-            self.features_dock.show()
-            self.features_dock.raise_()
-            if self.tools_dock.tool == "AI Zones":
+        self._sync_tool_views(activate=True)
+
+    def _sync_tool_views(self, *, activate=False):
+        from ..features import TOOLS
+
+        tool = self.controllers.tool()
+        self.view.set_brush(self.controllers.height.brush() if self.document is not None
+                            and self.document.editable and tool not in ("Select", "Place", *TOOLS) else None)
+        self.view.object_tool = tool
+        self._sync_terrain_tool()
+        dock = self.features_dock
+        if tool in TOOLS and dock is not None:
+            dock.tabs.setCurrentIndex(tuple(TOOLS).index(tool))
+            if activate:
+                dock.show()
+                dock.raise_()
+            if tool == "AI Zones":
                 self.view.select_feature("zones", self.controllers.zones.record, center=False)
         self._update_object_actions()
 
@@ -672,7 +690,8 @@ class MainWindow(QMainWindow):
 
     def _update_actions(self):
         doc = self.document
-        self.tools_dock.height_map.set_available()
+        if self.tools_dock is not None:
+            self.tools_dock.height_map.set_available()
         dirty = doc is not None and doc.dirty
         path = doc.path if doc is not None else self.model.path if self.model else None
         name = path.name if path else "Untitled" if doc is not None else None
@@ -726,7 +745,8 @@ class MainWindow(QMainWindow):
             self.document.selection = ids
         rows = [i for i, obj in enumerate(self.model.objects) if obj.objectid in ids]
         self.view.select_objects(rows)
-        self.objects_dock.select_rows(rows)
+        if self.objects_dock is not None:
+            self.objects_dock.select_rows(rows)
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_selection"):
             self.terrain_view.set_selection(self._selection_order)
         self._update_object_actions()
@@ -741,8 +761,8 @@ class MainWindow(QMainWindow):
         from ..features import TOOLS
         self._set_selection(())
         tool = next(name for name, value in TOOLS.items() if value == family)
-        if self.tools_dock.buttons[tool].isEnabled() and self.tools_dock.tool != tool:
-            self.tools_dock.set_tool(tool)
+        if self._tool_enabled(tool) and self.controllers.tool() != tool:
+            self.controllers.session_controller.set("tool", tool, force=True)
         self.view.select_feature(family, index, point)
         self.view.decal_placement = False
         if family == "tracks":
@@ -756,10 +776,12 @@ class MainWindow(QMainWindow):
         if view is None or not hasattr(view, "set_tool"):
             return
         from ..features import TOOLS
-        tool = self.tools_dock.tool
+        tool = self.controllers.tool()
+        if self.shell is not None and self.shell.name == "modern":
+            tool = None   # Phase 1 Modern is view-only (§2.5): navigation, no picking or brush
         editable = self.document is not None and self.document.editable
         view.set_tool(tool)
-        view.set_brush(self.tools_dock.brush() if editable and tool not in ("Select", "Place", *TOOLS) else None)
+        view.set_brush(self.controllers.height.brush() if editable and tool not in (None, "Select", "Place", *TOOLS) else None)
         view.set_selection(self._selection_order)
         view.set_track_selection(*self._track_selection)
         self._push_obstacles()
@@ -772,7 +794,7 @@ class MainWindow(QMainWindow):
         if view is None or not hasattr(view, "set_obstacles"):
             return
         document = self.document
-        if document is None or document.kind != "land" or not view.terrain_overlay_active:
+        if document is None or document.kind != "land" or not getattr(view, "terrain_overlay_active", False):
             view.set_obstacles(())
             return
         missing = self._uncached_footprints({obj.type_crc for obj in document.objects})
@@ -831,7 +853,7 @@ class MainWindow(QMainWindow):
         self._set_selection(ids)
 
     def _terrain_feature_picked(self, family, index, point):
-        self.features_dock.select(family, index, point)
+        self._select_feature(family, index, point)
         self._feature_dock_selected(family, index, point)
 
     def _connect_terrain_view(self, view):
@@ -852,7 +874,7 @@ class MainWindow(QMainWindow):
 
     def _track_placement_changed(self, active, count):
         self.cancel_track_shortcut.setEnabled(active)
-        self.features_dock.set_track_placement(active, count)
+        self.controllers.tracks.refresh()
         self.statusBar().showMessage(
             f"New track: {count} points placed; at least three needed. Click to add, Finish track to create, Escape to cancel."
             if active else "Track placement cleared")
@@ -869,7 +891,7 @@ class MainWindow(QMainWindow):
                 name = Path(path).name
                 if name.casefold().startswith("w_"):
                     names.append(Path(name).stem + ".tga")
-        self.features_dock.set_track_textures(names)
+        self.controllers.tracks.set_textures(names)
 
 
     def _update_object_actions(self, *_):
@@ -879,7 +901,7 @@ class MainWindow(QMainWindow):
         doc = self.document
         feature_capability = getattr(doc, "feature_capability", None)
         decal_gate = feature_capability("decals", "delete") if callable(feature_capability) else None
-        self.delete_decal_action.setEnabled(bool(doc is not None and self.tools_dock.tool == "Decals"
+        self.delete_decal_action.setEnabled(bool(doc is not None and self.controllers.tool() == "Decals"
             and doc.history.stroke is None and self.controllers.decals.record >= 0
             and decal_gate is not None and decal_gate.enabled))
         self.delete_decal_action.setToolTip(decal_gate.reason if decal_gate else "Open a map")
@@ -894,12 +916,13 @@ class MainWindow(QMainWindow):
             self._sync_command(command_id)
         can_place = objects.can_place()
         self.view.objects_editable = bool(editable and writes)
-        if self.tools_dock.tool == "Place":
+        if self.controllers.tool() == "Place":
             self.view.objects_editable = bool(can_place)
         ids = objects.selected_ids()
         obj = next((obj for obj in self.model.objects if obj.objectid in ids), None) if self.model and len(ids) == 1 else None
-        self.properties_dock.configure(obj, self.type_names, bool(editable and not objects.active()),
-                                       move_enabled=writes, space=objects.space())
+        if self.properties_dock is not None:
+            self.properties_dock.configure(obj, self.type_names, bool(editable and not objects.active()),
+                                           move_enabled=writes, space=objects.space())
         self.controllers.refresh()
         self._update_cinematic()
         self._update_replay()
@@ -919,7 +942,7 @@ class MainWindow(QMainWindow):
         self.controllers.objects.move_drag(gx, gy, keep_z)
 
     def delete_selected(self, *_):
-        if self.document is not None and self.tools_dock.tool == "Decals":
+        if self.document is not None and self.controllers.tool() == "Decals":
             self._feature_command("decals", "delete")
             return
         if self.document is not None and self.controllers.registry.state("objects.delete").enabled:
@@ -953,10 +976,12 @@ class MainWindow(QMainWindow):
             self.controllers.objects.duplicate()
 
     def _property_move(self, oid, x, y, z=None):
-        self.controllers.objects.move_object(oid, x, y, z)
+        if self.controllers.objects.move_object(oid, x, y, z) is not None:
+            self.properties_dock.refresh_values()
 
     def _property_rotate(self, oid, heading):
-        self.controllers.objects.rotate_object(oid, heading)
+        if self.controllers.objects.rotate_object(oid, heading) is not None:
+            self.properties_dock.refresh_values()
 
     def _occupancy(self, type_crc):
         """A type's runtime occupancy (placement_tools.occupancy) once the
@@ -1026,8 +1051,10 @@ class MainWindow(QMainWindow):
         self._place_gesture(gx, gy, gx, gy, False)
 
     def _refresh_templates(self):
-        self.placement_dock.provider = self.template_provider
-        self.placement_dock.refresh()
+        if self.placement_dock is not None:
+            self.placement_dock.provider = self.template_provider
+            self.placement_dock.refresh()
+        self.controllers.objects.refresh()
 
     def choose_template_index(self):
         path, _ = QFileDialog.getOpenFileName(self, "Template index", "", "Template indexes (*.json)")
@@ -1093,6 +1120,10 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
+        self.renderer_recovery.cancel_retry()
+        if self.interface_switcher.pending is not None:
+            self.interface_switcher.abort("The window is closing")
+
         if not self.controllers.events.confirm_unsaved():
             event.ignore()
             return
@@ -1101,6 +1132,7 @@ class MainWindow(QMainWindow):
             return
         self._end_stroke()
         if self._confirm_unsaved():
+            self.renderer_recovery.cancel_recovery()
             self._save_layout()
             self.autosave_timer.stop()
             self._detach_tasks()
@@ -1114,10 +1146,7 @@ class MainWindow(QMainWindow):
             if self.terrain_view is not None and hasattr(self.terrain_view, "cleanup"):
                 self.terrain_view.cleanup()
             self._detach_document()
-            for dock in (self.layers_dock, self.tools_dock, self.properties_dock,
-                         self.placement_dock, self.cinematics_dock, self.events_dock,
-                         self.settings_dock, self.features_dock):
-                dock.release()
+            self.shell.unbind()
             self.binder.release()
             event.accept()
         else:
@@ -1155,26 +1184,28 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Mod folder cleared")
 
     def set_terrain_renderer(self, choice):
+        if self.renderer_recovery.retry_pending:
+            self.renderer_recovery.cancel_retry()
         self.settings.setValue("terrainRenderer", choice)
         self.renderer_actions[choice].setChecked(True)
         self.controllers.session_controller.set("renderer", choice)
-        if self.terrain_view is None:
-            return
-        selected = self.tabs.currentIndex()
+        failed = bool(self.renderer_failure)
+        selected = self.view_host.current_workspace()
         self._terrain_failure_timer.stop()
         old = self.terrain_view
-        if hasattr(old, "cleanup"):
+        if old is not None and hasattr(old, "cleanup"):
             old.cleanup()
         self.terrain_view = None
-        self._textures_requested = None
-        self._object_assets_requested = None
-        self._particle_assets_requested = None
+        self._textures_requested = self._object_assets_requested = self._particle_assets_requested = None
         self._terrain_dirty = True
-        self._tab_changed(1)
-        self.tabs.setCurrentIndex(selected)
+        if failed:
+            return self.renderer_recovery.retry()
+        if old is not None:
+            self._activate_3d()
+            self.view_host.show_workspace(selected)
 
     def _reset_map_camera(self):
-        self.tabs.setCurrentIndex(1)
+        self.view_host.show_workspace(1)
         view = self.terrain_view
         if view is not None and hasattr(view, "reset_map_camera"):
             view.reset_map_camera()
@@ -1430,16 +1461,21 @@ class MainWindow(QMainWindow):
             resolved.update({crc(name): name for name in self.template_provider.index.templates})
         resolved.update(names)
         self.type_names = resolved
-        self.objects_dock.set_type_names(resolved)
+        if self.objects_dock is not None:
+            self.objects_dock.set_type_names(resolved)
         self.view.set_type_names(resolved)
         self.template_provider.names = dict(resolved)
         self._refresh_templates()
         self._update_cinematic()
 
     def _tab_changed(self, index):
-        if index != 1:
-            return
+        if index == 1:
+            self._activate_3d()
+
+    def _activate_3d(self, *, retry=False):
         self._end_stroke()
+        if self.terrain_view is None and self.renderer_failure and not retry:
+            return  # Retry 3D, or choosing a 3D renderer, starts it again (§2.5)
         if self.terrain_view is None:
             try:
                 view = create_terrain_view(self)
@@ -1450,14 +1486,10 @@ class MainWindow(QMainWindow):
                 if hasattr(view, "failed"):
                     view.failed.connect(self._defer_terrain_failure)
                 self._connect_terrain_view(view)
-                old = self.tabs.widget(1)
-                self.tabs.blockSignals(True)
-                self.tabs.removeTab(1)
                 self.terrain_view = view
-                self.tabs.addTab(view, "3D View")
-                self.tabs.setCurrentIndex(1)
-                self.tabs.blockSignals(False)
-                old.deleteLater()
+                old = self.view_host.set_3d_widget(view)
+                if old is not None:
+                    old.deleteLater()
                 self._terrain_dirty = True
                 QTimer.singleShot(100, self._check_terrain_context)
             except Exception as exc:
@@ -1483,17 +1515,18 @@ class MainWindow(QMainWindow):
         self._object_assets_requested = None
         self._particle_assets_requested = None
         self._terrain_dirty = True
-        old = self.tabs.widget(1)
-        label = QLabel(f"3D view unavailable.\n{message}\nThe 2D map remains available.")
+        label = QLabel()
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setText(f"3D view unavailable.<br>{html.escape(message)}<br>The 2D map remains available.<br><br>"
+                      '<a href="retry">Retry 3D</a> &nbsp;·&nbsp; <a href="renderer">3D renderer settings</a>')
         label.setWordWrap(True)
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.tabs.blockSignals(True)
-        self.tabs.removeTab(1)
-        self.tabs.addTab(label, "3D View")
-        self.tabs.setCurrentIndex(1)
-        self.tabs.blockSignals(False)
-        old.deleteLater()
+        label.linkActivated.connect(self._failure_link)
+        old = self.view_host.set_3d_widget(label)
+        if old is not None:
+            old.deleteLater()
         self.statusBar().showMessage(f"3D view unavailable: {message}")
+        self.renderer_recovery.renderer_failed(message)
 
     def _check_terrain_context(self):
         view = self.terrain_view
@@ -1632,7 +1665,7 @@ class MainWindow(QMainWindow):
         self._start_task(key, lambda: load_feature_textures(root, names, **options))
 
     def _request_textures(self):
-        if self.game_data is None or self.model is None or self.terrain_view is None or self.tabs.currentIndex() != 1:
+        if self.game_data is None or self.model is None or self.terrain_view is None or not self.view_host.three_d_active():
             return
         raw_slots = getattr(self.terrain_view, "raw_texture_slots", None)
         used = (tuple(raw_slots) if raw_slots is not None else
@@ -1674,7 +1707,7 @@ class MainWindow(QMainWindow):
         (pass44); only a new set of types starts a load, and the shared cache
         parses each model and texture once per installation."""
         view = self.terrain_view
-        if (self.game_data is None or self.model is None or view is None or self.tabs.currentIndex() != 1
+        if (self.game_data is None or self.model is None or view is None or not self.view_host.three_d_active()
                 or not hasattr(view, "object_request")):
             return
         request = view.object_request(self.model, self.document)
@@ -1702,7 +1735,7 @@ class MainWindow(QMainWindow):
         sky assets they come from have arrived; the shared cache parses each
         system and texture once per installation."""
         view = self.terrain_view
-        if (self.game_data is None or self.model is None or view is None or self.tabs.currentIndex() != 1
+        if (self.game_data is None or self.model is None or view is None or not self.view_host.three_d_active()
                 or not hasattr(view, "particle_request")):
             return
         request = view.particle_request()
@@ -1793,7 +1826,8 @@ class MainWindow(QMainWindow):
 
     def _save_layout(self):
         self.settings.setValue("windowGeometry", self.saveGeometry())
-        self.settings.setValue("windowState", self.saveState(WINDOW_STATE_VERSION))
+        if self.shell is not None:
+            self.settings.setValue(self.shell.LAYOUT_KEY, self.shell.save_layout())
 
     def autosave_minutes(self):
         try:
@@ -1972,7 +2006,7 @@ class MainWindow(QMainWindow):
         self.view.clear_track_placement()
 
     def select_feature_record(self, family, index, in_view=False):
-        self.features_dock.select(family, index)
+        self._select_feature(family, index)
         if in_view:
             self.view.select_feature(family, index, center=False)
 
@@ -2036,3 +2070,124 @@ class MainWindow(QMainWindow):
             if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
                 self.terrain_view.set_cinematic_camera(None)
             cinematics.report("notice", f"Camera preview unavailable: {exc}")
+
+    def _session_setting_changed(self, name):
+        session = self.controllers.session_controller
+        if name == "tool":
+            self._tool_changed()
+        elif name == "renderer" and session.get("renderer") != self.settings.value("terrainRenderer", "OpenGL"):
+            self.set_terrain_renderer(session.get("renderer"))   # chosen in the Modern Settings entry
+
+    def _replace_shell(self, name, workspace=None):
+        """Replace the shell without a transaction (startup and tests). The
+        InterfaceSwitcher (verification criteria) runs the same steps with rollback."""
+        shell = shell_class(name)(self)
+        try:
+            shell.build()
+            shell.bind()
+        except Exception:
+            shell.retire()
+            raise
+        old = self.shell
+        if old is not None:
+            old.unmount()
+            self.view_host.unmount(old)
+        self.view_host.mount(shell, workspace)
+        shell.mount()
+        self.shell = shell
+        if old is not None:
+            old.retire()
+        self._sync_shell_panels()
+        return shell
+
+    def _sync_shell_panels(self):
+        """Fill a newly mounted shell's unbound panels from the live session;
+        no controller is reconfigured."""
+        objects = self.objects_dock
+        if objects is not None:
+            objects.set_type_names(self.type_names)
+            if self.model is not None:
+                objects.configure(self.model)
+        layers = self.layers_dock
+        if layers is not None and self.model is not None:
+            notice = self.controllers.view.notice   # show_document may have set a read-only notice
+            layers.configure(self.model)            # the legend; the controller keeps its model
+            self.controllers.view.notice = notice
+            layers.notice.setText(notice)
+        self._refresh_templates()
+        if self.model is not None:
+            self._set_selection(self.session.selection)
+        self._sync_tool_views()
+        self._update_actions()
+
+    def views(self):
+        return tuple(view for view in (self.view, self.terrain_view) if view is not None)
+
+    def _select_feature(self, family, index, point=-1):
+        dock = self.features_dock
+        if dock is not None:
+            dock.select(family, index, point)
+            return
+        self.controllers.by_id(family).select_record(index)
+        if family == "tracks" and point >= 0:
+            self.controllers.tracks.select_point(point)
+
+    def _configure_tools(self, document, codes):
+        dock = self.tools_dock
+        if dock is not None:
+            dock.configure(document, codes)
+        else:
+            self.controllers.configure_tools(document, codes)
+        self._tool_changed()  # the old dock's changed signal did this after every configure
+
+    def _configure_features(self, model, editable_land):
+        dock = self.features_dock
+        if dock is not None:
+            dock.configure(model, editable_land=editable_land)
+        else:
+            for family in ("decals", "tracks", "zones"):
+                self.controllers.by_id(family).configure_model(model, editable_land)
+
+    def _configure_layers(self, model):
+        dock = self.layers_dock
+        if dock is not None:
+            dock.configure(model)
+        else:
+            self.controllers.view.configure_model(model)
+
+    def _configure_settings_panel(self, document):
+        dock = self.settings_dock
+        if dock is not None:
+            dock.configure(document)
+        else:
+            self.controllers.environment.configure(document)
+
+    def _refresh_height_map(self):
+        # Called only by _document_changed; shell sync uses panel.refresh().
+        self.controllers.height.refresh_range()
+        dock = self.tools_dock
+        if dock is not None:
+            dock.height_map.refresh()
+
+    def _tool_enabled(self, tool):
+        return any(choice.value == tool and choice.enabled
+                   for choice in self.controllers.session_controller.choices("tool"))
+
+    def request_interface(self, name):
+        return self.interface_switcher.request(name)
+
+    def apply_saved_interface(self):
+        """Startup: Legacy is built first; enter the saved interface without
+        rewriting the saved choice. Unknown values keep Legacy (§2.4, §2.5)."""
+        if self.settings.value("interface", "legacy") == "modern":
+            return self.interface_switcher.request("modern", persist=False)
+        return True
+
+    def retry_3d(self):
+        return self.renderer_recovery.retry()
+
+    def _failure_link(self, link):
+        if link == "retry":
+            self.controllers.registry.run("renderer.retry_3d")
+        elif link == "renderer":
+            self.renderer_menu.popup(self.mapToGlobal(self.rect().center()))

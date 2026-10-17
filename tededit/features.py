@@ -1,6 +1,7 @@
 """UI-free feature snapshots and adapters to gated kernel operations."""
 
 from dataclasses import dataclass, fields
+from functools import lru_cache
 import math
 
 from . import kernel
@@ -50,7 +51,7 @@ GATES = {
 
 
 def capability(family, kind="land", command=None):
-    """Read operation availability and evidence flags on every query."""
+    """Memoize gates by kernel evidence and map kind; retain live flag checks."""
     if family == "tracks" and command == "apply_river_passability":
         if kind != "land":
             return Capability(False, "River passability requires editable land")
@@ -61,23 +62,33 @@ def capability(family, kind="land", command=None):
         return Capability(callable(getattr(river, "river_cells_for_track", None)),
                           "River tracks only; marks cells under the river as Water")
     if command is None:
-        gates = [capability(family, kind, name) for name in GATES[family]]
-        reason = "; ".join(dict.fromkeys(g.reason for g in gates if not g.enabled))
-        if kind != "land":
-            reason = "Land-only features; no space-map kernel evidence. " + reason
-        return Capability(any(g.enabled for g in gates), reason)
+        return _family_capability(tuple(capability(family, kind, name) for name in GATES[family]), kind)
     operation, flag = GATES[family].get(command, (command, None))
     try:
         edit = kernel.import_kernel_module("ted_edit")
     except (kernel.KernelNotFound, ImportError):
         return Capability(False, f"Kernel lacks the operation {operation} (kernel module unavailable)")
-    if not callable(getattr(edit, operation, None)) or flag is None:
+    return _operation_capability(operation, flag, callable(getattr(edit, operation, None)),
+                                 getattr(edit, flag, None) is True if flag else False, kind)
+
+
+@lru_cache(maxsize=256)
+def _operation_capability(operation, flag, available, verified, kind):
+    if not available or flag is None:
         return Capability(False, f"Kernel lacks the operation {operation}")
-    if getattr(edit, flag, None) is not True:
+    if not verified:
         return Capability(False, f"{flag} is False (or unavailable in the kernel)")
     if kind != "land":
         return Capability(False, "Land-only operation; no space-map kernel evidence")
     return Capability(True, "")
+
+
+@lru_cache(maxsize=32)
+def _family_capability(gates, kind):
+    reason = "; ".join(dict.fromkeys(g.reason for g in gates if not g.enabled))
+    if kind != "land":
+        reason = "Land-only features; no space-map kernel evidence. " + reason
+    return Capability(any(g.enabled for g in gates), reason)
 
 
 @dataclass(frozen=True)

@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     # A recovered map takes the window; a path given as well is left unopened.
     if not window.offer_recovery() and args.path:
         window.open_map(args.path)
+    window.apply_saved_interface()
     return app.exec()
 
 

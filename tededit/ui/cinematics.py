@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
 
 from ..cinematic import TRACK_NAMES, codec
 from ..controllers import Controllers
-from .bindings import Links, dock_context
+from .bindings import Links, dock_context, document_edit, read_pending, pending_value, display_matches, values_equal, PendingEdit
 from .prompts import QtPrompts
 
 
@@ -33,7 +33,6 @@ class CinematicsDock(QDockWidget):
         self._attached = None
         self._refreshing = self._editing_field = False
         self._syncing_playback = False
-        self._frame_display_text = None
         body = QWidget()
         layout = QVBoxLayout(body)
         file_row = QHBoxLayout()
@@ -97,14 +96,14 @@ class CinematicsDock(QDockWidget):
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
         self.setWidget(body)
-        for key, widget in (("cinematics.slot", self.tracks), ("cinematics.frame", self.current_frame),
-                            ("cinematics.keys", self.table)):
-            self.binder.register_editor(key, widget)
+        self.binder.register_editor("cinematics.slot", self.tracks)
+        self.binder.register_editor("cinematics.frame", self.current_frame, prepare=self.prepare_frame_pending)
+        self.binder.register_editor("cinematics.keys", self.table, prepare=self.prepare_pending)
         self._links.connect(self.controller.status, self._status)
         self._links.connect(self.controller.notes_changed, self._show_notes)
         self._links.connect(self.session.record_changed, self._record_changed)
-        self.session.document_replaced.connect(self._on_replaced)
-        self.session.playback_changed.connect(self._playback_changed)
+        self._links.connect(self.session.document_replaced, self._on_replaced)
+        self._links.connect(self.session.playback_changed, self._playback_changed)
         self.tracks.currentIndexChanged.connect(self._slot_selected)
         self._attach(self.session.cinematic_document, keep_position=True)
 
@@ -131,8 +130,9 @@ class CinematicsDock(QDockWidget):
         return self.session.cinematic_document
 
     def _frame_has_pending_text(self):
-        return (self._frame_display_text is not None
-                and self.current_frame.lineEdit().text() != self._frame_display_text)
+        return ((self.current_frame.lineEdit().isModified()
+                 or not display_matches(self.current_frame, self.current_frame.value()))
+                and not display_matches(self.current_frame, self.session.playback["cinematic"]))
 
     def _display_playback(self, frame):
         self._syncing_playback = True
@@ -142,31 +142,25 @@ class CinematicsDock(QDockWidget):
             self.current_frame.setValue(frame)
             self.timeline.setRange(min(self.timeline.minimum(), frame), max(self.timeline.maximum(), frame))
             self.timeline.setValue(frame)
-            self._frame_display_text = self.current_frame.lineEdit().text()
         finally:
             self.timeline.blockSignals(timeline_blocked)
             self.current_frame.blockSignals(blocked)
             self._syncing_playback = False
 
     def _playback_changed(self, kind, frame):
-        if kind == "cinematic" and not self._frame_has_pending_text():
+        if kind == "cinematic" and not self.current_frame.lineEdit().isModified() \
+                and display_matches(self.current_frame, self.current_frame.value()):
             self._display_playback(frame)
 
     def release(self):
         """Disconnect from the session and the document before this dock is retired."""
-        try:
-            self.session.document_replaced.disconnect(self._on_replaced)
-        except (RuntimeError, TypeError):
-            pass
-        try:
-            self.session.playback_changed.disconnect(self._playback_changed)
-        except (RuntimeError, TypeError):
-            pass
-        if self._attached is not None and self._document_changed in self._attached.callbacks:
+        if getattr(self, "_attached", None) is not None and self._document_changed in self._attached.callbacks:
             self._attached.callbacks.remove(self._document_changed)
         self._attached = None
-        self._links.release()
-        self.binder.release()
+        for name in ("_links", "binder"):
+            resource = getattr(self, name, None)
+            if resource is not None:
+                resource.release()
 
     def set_document(self, document):
         self.session.set_document("cinematic", document)
@@ -277,12 +271,15 @@ class CinematicsDock(QDockWidget):
         if name == "transition":
             widget = QComboBox()
             widget.addItems(["Spline", "Linear", "Cut", "Rotate"])
+            for index in range(4):
+                widget.setItemData(index, index)
             if value not in range(4):
-                widget.addItem(f"Unknown ({value})")
+                widget.addItem(f"Unknown ({value})", value)
                 widget.setCurrentIndex(4)
             else:
                 widget.setCurrentIndex(value)
-            widget.currentIndexChanged.connect(lambda v, r=row, n=name: self.edit_field(r, n, v))
+            widget.currentIndexChanged.connect(lambda _, w=widget, r=row, n=name:
+                                               self._finish_field_edit(w, r, n, None))
         else:
             widget = QSpinBox() if isinstance(value, int) else QDoubleSpinBox()
             if isinstance(widget, QDoubleSpinBox):
@@ -292,7 +289,7 @@ class CinematicsDock(QDockWidget):
                 widget.setRange(0, 255) if name == "flag" else widget.setRange(-2147483648, 2147483647)
             widget.setKeyboardTracking(False)
             widget.setValue(value)
-            widget.editingFinished.connect(lambda w=widget, r=row, n=name, a=axis: self.edit_field(r, n, w.value(), a))
+            widget.editingFinished.connect(lambda w=widget, r=row, n=name, a=axis: self._finish_field_edit(w, r, n, a))
         widget.setAccessibleName(name + (f".{axis}" if axis is not None else ""))
         if name == "vector2":
             widget.setToolTip("Stored tangent; preview derives tangents from tension")
@@ -300,13 +297,42 @@ class CinematicsDock(QDockWidget):
             widget.setToolTip("Stored but inert in the engine")
         return widget
 
+    def _finish_field_edit(self, widget, row, name, axis):
+        if self._refreshing or self._editing_field:
+            return
+        current = getattr(self.document.key(self.slot_id, row), name)
+        current = current[axis] if axis is not None else current
+        value = pending_value(widget, "cinematics.keys", current, choices=isinstance(widget, QComboBox))
+        if not values_equal(value, current):
+            self.edit_field(row, name, value, axis)
+
+    def refresh_values(self):
+        """Reload existing cells from the currently displayed document and slot."""
+        if self.document is None:
+            return
+        for row in range(self.table.rowCount()):
+            for column, (name, axis) in enumerate(self.columns):
+                widget = self.table.cellWidget(row, column)
+                if widget is None:
+                    continue
+                value = getattr(self.document.key(self.slot_id, row), name)
+                value = value[axis] if axis is not None else value
+                blocked = widget.blockSignals(True)
+                try:
+                    if isinstance(widget, QComboBox):
+                        widget.setCurrentIndex(widget.findData(value))
+                    else:
+                        widget.setValue(value)
+                finally:
+                    widget.blockSignals(blocked)
+
 
     def edit_field(self, row, field, value, axis=None):
         if self._refreshing or self._editing_field:
             return
         self._editing_field = True
         try:
-            self._edit_field(row, field, value, axis)
+            return self._edit_field(row, field, value, axis)
         finally:
             self._editing_field = False
 
@@ -406,9 +432,56 @@ class CinematicsDock(QDockWidget):
             self.table.selectRow(value)
 
     def _edit_field(self, row, field, value, axis=None):
-        self.controller.edit_field(row, field, value, axis)
+        return self.controller.edit_field(row, field, value, axis)
 
     def update_buttons(self):
         if not self._refreshing:
             self.session.set_record("cinematic.row", self.table.currentRow())
         self.controller.refresh()
+
+    def _commit_prepared_frame(self, document, frame):
+        if self.document is not document:
+            raise ValueError("The pending playback document was replaced")
+        self.session.set_playback("cinematic", frame)
+        self._display_playback(frame)
+
+    def prepare_frame_pending(self):
+        widget = self.current_frame
+        if not widget.isEnabled():
+            return []
+        frame = read_pending(widget, "cinematics.frame")
+        if not self._frame_has_pending_text():
+            return []
+        doc = self.document
+        return [PendingEdit(widget, "cinematics.frame", lambda: None,
+                            lambda: self._commit_prepared_frame(doc, frame))]
+
+    def prepare_pending(self):
+        doc, slot, edits = self.document, self.slot_id, []
+        if doc is None:
+            return edits
+        for row in range(self.table.rowCount()):
+            for column, (name, axis) in enumerate(self.columns):
+                widget = self.table.cellWidget(row, column)
+                if widget is None or not widget.isEnabled():
+                    continue
+                current = getattr(doc.key(slot, row), name)
+                value = pending_value(widget, "cinematics.keys", current[axis] if axis is not None else current,
+                                      choices=isinstance(widget, QComboBox))
+                if values_equal(value, current[axis] if axis is not None else current):
+                    continue
+
+                def operation(d, index, n=name, a=axis, v=value, s=slot):
+                    new = v
+                    if a is not None:
+                        vector = list(getattr(d.key(s, index), n))
+                        vector[a] = v
+                        new = tuple(vector)
+                    if values_equal(new, getattr(d.key(s, index), n)):
+                        return index
+                    return d.set_key_field(s, index, n, new)
+
+                edits.append(document_edit(widget, "cinematics.keys", self.controller, doc, "cinematic",
+                                           operation, row=row, slot=slot, record_key="cinematic.row",
+                                           refresh=self.refresh_values))
+        return edits

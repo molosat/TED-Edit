@@ -81,6 +81,7 @@ class D3DView(QWidget):
         self.native_window_generation = 0
         self._hwnd = None
         self._suspended = False
+        self._pending_resize = None
         self._awaiting_present = False
         self._surface_watch = _SurfaceWatch(self)
         self._watched_handle = None
@@ -150,6 +151,7 @@ class D3DView(QWidget):
             if self.renderer is None:
                 replaced = self._hwnd is not None and hwnd != self._hwnd
                 self.renderer = Renderer(hwnd, *self._pixel_size())
+                self._pending_resize = None  # the new device already has the final size
                 self._hwnd = hwnd
                 self._watch_surface()
                 if self.initialize_renderer is not None:
@@ -169,9 +171,17 @@ class D3DView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        size = self._pixel_size()
+        if self._suspended:
+            self._pending_resize = size
+            return
+        self._pending_resize = None
+        self._resize_renderer(size)
+
+    def _resize_renderer(self, size):
         if self.renderer is not None:
             try:
-                self.renderer.resize(*self._pixel_size())
+                self.renderer.resize(*size)
             except WindowLostError:
                 self._replace_native_window()
             except Exception as exc:
@@ -183,6 +193,11 @@ class D3DView(QWidget):
         if int(self.winId()) != self._hwnd:
             self._replace_native_window()
             return
+        if self._pending_resize is not None:
+            size, self._pending_resize = self._pending_resize, None
+            self._resize_renderer(size)
+            if self.renderer is None or self._failed:
+                return
         try:
             if self.before_render is not None:
                 self.before_render(self.renderer)
@@ -252,9 +267,16 @@ class D3DView(QWidget):
         self._timer.stop()
 
     def resume_rendering(self):
+        if self._suspended:
+            # Resolve queued chrome/layout changes while resize events still
+            # coalesce, before resetting the device and presenting readiness.
+            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
         self._suspended = False
         if self.isVisible() and not self._failed:
             self._start_renderer()   # restarts the frame timer; recreates on a new HWND
+            if self._pending_resize is not None:
+                size, self._pending_resize = self._pending_resize, None
+                self._resize_renderer(size)
             self.render()            # present without waiting for the frame timer's phase
 
     def cancel_gestures(self):
@@ -283,7 +305,7 @@ class D3DView(QWidget):
             self.cleanup()
         elif kind == QEvent.Type.WinIdChange and getattr(self, "_hwnd", None) is not None:
             # Let Qt finish creating the new window before the device is rebuilt.
-            QTimer.singleShot(0, self._check_native_window)
+            QTimer.singleShot(0, self, self._check_native_window)
         return super().event(event)
 
     def mousePressEvent(self, event):

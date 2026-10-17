@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, 
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import fields, kernel
-from .bindings import Binder, dock_context
+from .bindings import Links, dock_context, document_edit, read_pending, display_matches, values_equal
 
 
 class FloatSpin(QDoubleSpinBox):
@@ -44,8 +44,6 @@ class FieldEditor(QWidget):
         self.dock, self.spec = dock, spec
         self.spins = []
         self.line = self.combo = self.unset = self.colour = None
-        self.original = None
-        self.displayed = None
         self.scalar = isinstance(read.value, dict) and read.value.get("form") == "scalar"
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -110,7 +108,6 @@ class FieldEditor(QWidget):
         self.setObjectName(spec.name)
 
     def load(self, read):
-        self.original = read.value
         available = read.state in ("value", "unset")
         writable = (available and self.spec.access == "read-write"
                     and self.dock.document.settings_editable
@@ -131,21 +128,22 @@ class FieldEditor(QWidget):
             values = value if len(self.spins) == 3 else (value,)
             for spin, number in zip(self.spins, values):
                 spin.setValue(number * 255 if self.spec.codec_name == "vec3_rgb255" else number)
-        self.displayed = tuple(spin.value() for spin in self.spins)
         if self.colour and read.state == "value":
             colour = QColor.fromRgbF(*read.value)
             self.colour.setStyleSheet(f"background-color: {colour.name()}")
 
-    def value(self):
+    def value(self, *, pending=False):
+        current = fields.read_value(self.dock.document, self.spec.name, self.dock.target(self.spec))
         if self.spins:
-            current = tuple(spin.value() for spin in self.spins)
-            if current == self.displayed:
-                return self.original  # retain exact f32 and non-integer RGB
-            previous = self.original["value"] if self.scalar else self.original
+            previous = current["value"] if self.scalar else current
             previous = previous if len(self.spins) == 3 else (previous,)
-            values = tuple(old if new == shown else (
-                new / 255 if self.spec.codec_name == "vec3_rgb255" else new)
-                for new, shown, old in zip(current, self.displayed, previous))
+            rgb = self.spec.codec_name == "vec3_rgb255"
+            values = []
+            for spin, old in zip(self.spins, previous):
+                shown = old * 255 if rgb else old
+                new = read_pending(spin, "environment.fields")
+                values.append(old if display_matches(spin, shown) else new / (255 if rgb else 1))
+            values = tuple(values)
             if self.scalar:
                 return {"form": "scalar", "value": values[0]}
             if self.spec.codec_name in ("u8", "u32"):
@@ -162,7 +160,8 @@ class FieldEditor(QWidget):
             self.dock.commit(self.spec, self.value())
 
     def choose_colour(self):
-        colour = QColorDialog.getColor(QColor.fromRgbF(*self.original), self, self.spec.label)
+        current = fields.read_value(self.dock.document, self.spec.name, self.dock.target(self.spec))
+        colour = QColorDialog.getColor(QColor.fromRgbF(*current), self, self.spec.label)
         if colour.isValid():
             self.dock.commit(self.spec, (colour.redF(), colour.greenF(), colour.blueF()))
 
@@ -175,10 +174,11 @@ class SettingsDock(QDockWidget):
         self.binder = self.binder.scope(self)
         self.controller = self.controllers.environment
         self._page_binder = None
-        self.binder.register_editor("environment.fields", self)
+        self.binder.register_editor("environment.fields", self, prepare=self.prepare_pending)
         self.binder.register_editor("environment.targets", self)
-        self.controller.status.connect(self._status)
-        self.controller.changed.connect(self._controller_changed)
+        self._links = Links()
+        self._links.connect(self.controller.status, self._status)
+        self._links.connect(self.controller.changed, self._controller_changed)
         self.document = None
         self.editors, self.selectors = {}, {}
         self.environment_buttons = {}
@@ -188,12 +188,23 @@ class SettingsDock(QDockWidget):
         self.configure(self.controller.map_document)
 
     def configure(self, document):
+        # Replacing the page moves focus off the old editors, whose
+        # editingFinished would otherwise commit against the new document.
+        was_loading = self._loading
+        self._loading = True
+        try:
+            built = self._configure(document)
+        finally:
+            self._loading = was_loading
+        if built:
+            self.refresh()
+
+    def _configure(self, document):
         if self.document is not None and self.refresh in self.document.callbacks:
             self.document.callbacks.remove(self.refresh)
         self.document = document
         if self._page_binder is not None:
             self._page_binder.release()
-            self._page_binder.deleteLater()
             self._page_binder = None
         old = self.widget()
         body = QWidget()
@@ -210,15 +221,23 @@ class SettingsDock(QDockWidget):
         self.environment_buttons = {}
         self.material_set_buttons = {}
         self.environment_current = self.environment_available = None
-        was_loading = self._loading
-        self._loading = True  # controller notifications must not refresh the previous page against a new document
-        try:
-            if not self.controller._has_configuration or document is not self.controller.map_document:
-                self.controller.configure(document)
-        finally:
-            self._loading = was_loading
-        self._page_binder = Binder(self.controllers.registry, self)
+        if not self.controller._has_configuration or document is not self.controller.map_document:
+            self.controller.configure(document)
+        self._page_binder = self.binder.scope(body)
         if document is None:
+            self._build_environments()
+            # Keep real registrations for coverage without changing Legacy's
+            # empty panel or its initial layout/viewport size.
+            while self.tabs.count():
+                page = self.tabs.widget(0)
+                self.tabs.removeTab(0)
+                page.hide()
+            for action in ("save", "load"):
+                button = QPushButton(f"Material Set {action.capitalize()}...")
+                self.material_set_buttons[action] = button
+                layout.addWidget(button)
+                button.hide()
+                self._page_binder.bind_command(button, f"materials.{action}", run=False)
             body.setEnabled(False)
             return
         groups = {}
@@ -230,9 +249,9 @@ class SettingsDock(QDockWidget):
             self.notice.setText(f"Settings unavailable: {kernel.error_message(exc)}")
             body.setEnabled(False)
             return
+        self._build_environments()
         for spec in specs:
             groups.setdefault(spec.group, []).append(spec)
-        self._build_environments()
         for group, specs in groups.items():
             page = QWidget()
             form = QFormLayout(page)
@@ -259,7 +278,7 @@ class SettingsDock(QDockWidget):
             scroll.setWidget(page)
             self.tabs.addTab(scroll, group.replace("/", " · "))
         document.callbacks.append(self.refresh)
-        self.refresh()
+        return True
 
     def _build_environments(self):
         page = QWidget()
@@ -330,20 +349,15 @@ class SettingsDock(QDockWidget):
             self._loading = False
 
     def release(self):
-        self.binder.release()
-        if self.document is not None and self.refresh in self.document.callbacks:
+        if getattr(self, "binder", None) is not None:
+            self.binder.release()
+        if getattr(self, "document", None) is not None and self.refresh in self.document.callbacks:
             self.document.callbacks.remove(self.refresh)
-        if self._page_binder is not None:
+        if getattr(self, "_page_binder", None) is not None:
             self._page_binder.release()
             self._page_binder = None
-        try:
-            self.controller.status.disconnect(self._status)
-        except (RuntimeError, TypeError):
-            pass
-        try:
-            self.controller.changed.disconnect(self._controller_changed)
-        except (RuntimeError, TypeError):
-            pass
+        if getattr(self, "_links", None) is not None:
+            self._links.release()
 
     def _controller_changed(self, name):
         if name == "targets":
@@ -388,5 +402,34 @@ class SettingsDock(QDockWidget):
         self.controller.reload()
 
     def commit(self, spec, value):
-        self.controller.commit_field(spec.name, self.target(spec), value)
-        self.refresh()
+        target = self.target(spec)
+        if not values_equal(value, fields.read_value(self.document, spec.name, target)):
+            self.controller.commit_field(spec.name, target, value)
+            self.refresh()
+
+    def prepare_pending(self):
+        doc, edits = self.document, []
+        if doc is None:
+            return edits
+        for editor in self.editors.values():
+            if not editor.isEnabled():
+                continue
+            if editor.line is not None and editor.line.isEnabled():
+                read_pending(editor.line, "environment.fields")
+            value = editor.value(pending=True)
+            name = editor.spec.name
+            selected = self.target(editor.spec)
+            target = dict(selected) if selected is not None else None
+            if values_equal(value, fields.read_value(doc, name, target)):
+                continue
+            focus = editor.spins[0] if editor.spins else editor.line or editor.combo or editor
+
+            def operation(d, _, n=name, t=target, v=value):
+                # A previous pending commit can refresh the model. Do not
+                # stage an equal value (which could repair unrelated mirrors).
+                if not values_equal(v, fields.read_value(d, n, t)):
+                    return d.set_field(n, t, v)
+
+            edits.append(document_edit(focus, "environment.fields", self.controller, doc, "map",
+                                       operation, refresh=self.refresh))
+        return edits

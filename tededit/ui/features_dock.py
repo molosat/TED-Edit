@@ -130,7 +130,7 @@ class FeaturesDock(QDockWidget):
             controller = self._controller(family)
             self._links.connect(controller.record_loaded, lambda f=family: self._sync_record(f))
             self._links.connect(controller.changed, lambda name, f=family: self._controller_changed(f, name))
-        self.configure(None)
+        self.sync()
 
     def _control(self, form, family, key, label, control):
         control.setObjectName(f"{family}.{key}")
@@ -157,14 +157,17 @@ class FeaturesDock(QDockWidget):
             if family == "zones" and command in self.ZONE_MODES:
                 button.setCheckable(True)
                 self.binder.bind_command(button, f"{family}.{command}", run=False)
+                self.binder.register_editor("zones.zone_mode", button)
                 button.toggled.connect(lambda checked, c=command: self._zone_mode_toggled(c, checked))
             else:
                 self.binder.bind_command(button, f"{family}.{command}")
             layout.addWidget(button)
 
     def release(self):
-        self._links.release()
-        self.binder.release()
+        for name in ("_links", "binder"):
+            resource = getattr(self, name, None)
+            if resource is not None:
+                resource.release()
 
     def _controller(self, family):
         return self.controllers.by_id(family)
@@ -229,9 +232,15 @@ class FeaturesDock(QDockWidget):
         combo.blockSignals(blocked)
 
     def configure(self, model, *, editable_land=False):
+        for family in self.selectors:
+            self._controller(family).configure_model(model, editable_land)
+        self.sync()
+
+    def sync(self):
+        """Selectors, notices and record panels from the controllers' current
+        records; no controller is reconfigured, so pending field values stay."""
         for family, selector in self.selectors.items():
             controller = self._controller(family)
-            controller.configure_model(model, editable_land)
             labels = controller.labels()
             blocked = selector.blockSignals(True)
             selector.clear()
@@ -241,6 +250,8 @@ class FeaturesDock(QDockWidget):
             selector.blockSignals(blocked)
             self.notices[family].setText(controller.notice())
             selector.setToolTip(controller.error())
+            self._sync_record(family)
+        self._sync_zone_buttons()
         self._refresh_track_textures()
 
     def _sync_record(self, family):

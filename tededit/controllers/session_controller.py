@@ -143,6 +143,22 @@ class SessionController(ToolController):
         Command("settings.template_index", "Template index…", "choose_template_index", target_document="none",
                 transaction_boundary="none"),
         Command("help.about", "&About", "about", target_document="none", transaction_boundary="none"),
+        Command("interface.toggle", "Switch interface", "toggle_interface", target_document="none",
+                shortcut=("Ctrl+Shift+L",), transaction_boundary="none", modern=True,
+                legacy_alias="Toggle interface"),
+        Command("interface.legacy", "Legacy", "use_legacy", target_document="none",
+                availability=lambda c: Applicability.when(c.interface() != "legacy", "Already in Legacy"),
+                transaction_boundary="none", modern=True),
+        Command("interface.modern", "Modern", "use_modern", target_document="none",
+                availability=lambda c: Applicability.when(c.interface() != "modern", "Already in Modern"),
+                transaction_boundary="none", modern=True),
+        Command("renderer.retry_3d", "Retry 3D", "retry_3d", target_document="none",
+                availability=lambda c: Applicability.when(bool(getattr(c.host, "renderer_failure", ""))
+                                                          and not getattr(getattr(c.host, "renderer_recovery", None), "retry_pending", False)
+                                                          and not getattr(getattr(c.host, "renderer_recovery", None), "recovery_pending", False),
+                                                          "The 3D view is available"),
+                transaction_boundary="none", modern=True),
+
     )
 
     # Dialog-backed commands: the host runs the dialog and calls back.
@@ -263,3 +279,26 @@ class SessionController(ToolController):
         # Configure judges Place by editability (the selected type is checked later), as before.
         if not _tool_available(self, self.get("tool"), editable):
             self.set("tool", "Select", force=True)
+
+    def interface(self):
+        shell = getattr(self.host, "shell", None)
+        return getattr(shell, "name", "legacy")
+
+    def _host_call(self, name, *args):
+        call = getattr(self.host, name, None)
+        if call is None:
+            self.report("error", "Interface switching is not available here")
+            return False
+        return call(*args)
+
+    def toggle_interface(self):
+        return self._host_call("request_interface", "modern" if self.interface() == "legacy" else "legacy")
+
+    def use_legacy(self):
+        return self._host_call("request_interface", "legacy")
+
+    def use_modern(self):
+        return self._host_call("request_interface", "modern")
+
+    def retry_3d(self):
+        return self._host_call("retry_3d")

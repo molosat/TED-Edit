@@ -151,6 +151,28 @@ def test_callbacks_detach_when_switching_documents(dock, settings_map):
     assert not dock.editors["camera.pitch"].isEnabled()
 
 
+@pytest.mark.parametrize("replacement", ["none", "other"])
+def test_reconfigure_ignores_focus_out_from_retiring_editors(dock, settings_map, monkeypatch, replacement):
+    # Revert (Ctrl+R) with a Settings field focused: replacing the page moves
+    # focus off the old editor, and its editingFinished must not commit
+    # against the document being swapped in (or against no document).
+    doc, raw = settings_map
+    retiring = dock.editors["map.name"]
+    original = dock.setWidget
+
+    def set_widget(body):
+        retiring.commit()   # the editingFinished slot; called directly so a failure raises here
+        original(body)
+
+    monkeypatch.setattr(dock, "setWidget", set_widget)
+    other = MapDocument.from_bytes(raw, "other.ted") if replacement == "other" else None
+    dock.configure(other)
+    assert not doc.history.labels and not doc.dirty
+    if other is not None:
+        assert not other.history.labels and not other.dirty
+        assert dock.editors["map.name"].line.text() == "Fixture"
+
+
 def test_space_settings_controls_and_environment_selector(dock, settings_map, space_settings_map):
     land, _ = settings_map
     land_only = next(spec for spec in fields.list_fields(land) if spec.name == "env.weather")

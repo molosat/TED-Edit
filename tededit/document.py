@@ -103,6 +103,8 @@ class MapDocument:
         self.pending_field_ops = []
         self.pending_operations = []
         self._object_base_bytes = self._object_preview_bytes = self.original_bytes
+        self._read_cache_preview = self.preview_bytes
+        self._derived_reads = {}
         self._saved_objects = self.objects
         self._saved_features = (self.decals, self.tracks, self.zones)
         self.selection = set()
@@ -268,8 +270,8 @@ class MapDocument:
                           for node in current.ted.find_all(path))
         return fields.signature(source), materials
 
-    def set_field(self, name, target, value):
-        """Validate a SetField before touching history, pending ops or preview."""
+    def _field_operation(self, name, target, value):
+        """Build the same field intent for validation and committing."""
         if not self.settings_editable:
             raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
         from copy import deepcopy
@@ -278,7 +280,12 @@ class MapDocument:
         if name == "terrain.layer_color" and self.texture_catalog is not None:
             # The editor's picker derives the bump from the texture catalog.
             options["texture_catalog"] = self.texture_catalog
-        op = edit.SetField(name, None if target is None else dict(target), deepcopy(value), **options)
+        return edit.SetField(name, None if target is None else dict(target), deepcopy(value), **options)
+
+    def set_field(self, name, target, value):
+        """Validate a SetField before touching history, pending ops or preview."""
+        op = self._field_operation(name, target, value)
+        edit = kernel.import_kernel_module("ted_edit")
         try:
             staged = kernel.stage_operations(self.preview_bytes, [op])
         except edit.TedEditError as exc:
@@ -356,10 +363,28 @@ class MapDocument:
         return kernel.export_tem(self.preview_bytes)
 
     def environment_count(self):
-        return kernel.env_count(self.preview_bytes)
+        return self._cached_read("environment_count", kernel.env_count)
 
     def current_environment(self):
-        return kernel.current_env(self.preview_bytes)
+        return self._cached_read("current_environment", kernel.current_env)
+
+    def _cached_read(self, name, read):
+        # preview_bytes already owns immutable staged bytes; never serialize
+        # the tree to answer a read. Identity also catches changes during undo
+        # restoration, before _notify announces the completed revision.
+        preview = self.preview_bytes
+        if self._read_cache_preview is not preview:
+            self._derived_reads.clear()
+            self._read_cache_preview = preview
+        if name not in self._derived_reads:
+            try:
+                self._derived_reads[name] = (read(preview), None)
+            except Exception as exc:
+                self._derived_reads[name] = (None, exc)
+        value, error = self._derived_reads[name]
+        if error is not None:
+            raise error.with_traceback(None)
+        return value
 
     def move_objects(self, positions, *, keep_z=False, cell_snap=False):
         """Move x/y pairs; space maps also accept explicit x/y/z triples."""
@@ -1006,6 +1031,8 @@ class MapDocument:
                                              or not np.array_equal(self.heights, self._lit_heights))
 
     def _notify(self):
+        self._derived_reads.clear()
+        self._field_view_cache = None
         for callback in tuple(self.callbacks):
             callback(self)
 

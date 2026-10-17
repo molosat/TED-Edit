@@ -1,0 +1,564 @@
+"""Shells, the view host and their bindings (offscreen; substitute 3D view)."""
+
+import os
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+from time import perf_counter
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("PySide6", reason="PySide6 is unavailable; offscreen UI tests require Qt")
+from PySide6.QtCore import QByteArray, QTimer, Signal
+from PySide6.QtGui import QIntValidator
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QDockWidget, QDoubleSpinBox, QLineEdit, QMessageBox, QWidget
+
+from tededit import brushes
+from tededit import controllers as hub_module
+from tededit.brushes import Brush
+from tededit.controllers import Controllers
+from tededit.controllers.base import Prompts, ToolController
+from tededit.controllers.schema import CommitPolicy, Setting
+from tededit.session import Session
+from tededit.ui import main_window
+from tededit.ui.bindings import Binder
+from tededit.ui.main_window import MainWindow
+from tededit.ui.shells import DEFERRED_REASON
+from tededit.ui.shells.legacy import LegacyShell
+from tededit.ui.shells.modern import ModernShell
+from tededit.ui.theme import unthemed_widgets
+from tededit.ui.theme.tokens import CONTEXT_BAR_HEIGHT, RAIL_WIDTH
+
+from test_document_save import make_map  # noqa: F401  (fixture)
+from test_objects import object_map  # noqa: F401
+from test_settings import settings_map  # noqa: F401
+from test_ui_session import run_until  # noqa: F401
+
+DOCK_NAMES = ("layers", "objects", "tools", "properties", "placement", "cinematics", "events", "settings",
+              "features")
+
+
+class FakeTerrainView(QWidget):
+    """A substitute 3D view with the lifecycle contract (verification criteria). Class knobs:
+    present_after_ms (None = never presents), fail_on_present (a message)."""
+
+    failed = Signal(str)
+    first_presented = Signal(float)
+    native_window_replaced = Signal(int)
+    present_after_ms = 0
+    fail_on_present = None
+    instances = []
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.native_window_generation = 0
+        self.suspended = False
+        self.cancelled = 0
+        self.armed = 0
+        self.tool = self.brush = None
+        self.camera = SimpleNamespace(yaw_deg=12.0, distance=345.0)
+        self.model = None
+        FakeTerrainView.instances.append(self)
+
+    def __getattr__(self, name):
+        if name.startswith("set_"):
+            return lambda *args, **kwargs: None
+        raise AttributeError(name)
+
+    def set_model(self, model):
+        self.model = model
+
+    def set_tool(self, tool):
+        self.tool = tool
+
+    def set_brush(self, brush):
+        self.brush = brush
+
+    def expect_first_present(self):
+        self.armed += 1
+        cls = type(self)
+        if cls.fail_on_present is not None:
+            QTimer.singleShot(0, lambda: self.failed.emit(cls.fail_on_present))
+        elif cls.present_after_ms is not None:
+            QTimer.singleShot(cls.present_after_ms, lambda: self.first_presented.emit(perf_counter()))
+
+    @property
+    def rendering_suspended(self):
+        return self.suspended
+
+    def suspend_rendering(self):
+        self.suspended = True
+
+    def resume_rendering(self):
+        self.suspended = False
+
+    def cancel_gestures(self):
+        self.cancelled += 1
+
+    def cleanup(self):
+        pass
+
+
+@pytest.fixture
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def fake_3d(monkeypatch):
+    FakeTerrainView.present_after_ms, FakeTerrainView.fail_on_present = 0, None
+    FakeTerrainView.instances = []
+    monkeypatch.setattr(main_window, "create_terrain_view", FakeTerrainView)
+    return FakeTerrainView
+
+
+@pytest.fixture
+def make_window(app, monkeypatch, fake_3d):
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(f"Unexpected dialog: {args[2]}"))
+    windows = []
+
+    def make():
+        window = MainWindow()
+        window.resize(1280, 800)
+        window.show()
+        app.processEvents()
+        windows.append(window)
+        return window
+    yield make
+    for window in windows:
+        window._detach_document()
+        window.autosave.close()
+        window.deleteLater()
+    app.processEvents()
+
+
+@pytest.fixture
+def map_window(make_window, make_map):
+    window = make_window()
+    doc, _ = make_map(14, 14, lighting=True)
+    assert window.open_map(doc.path)
+    return window
+
+
+def test_window_starts_in_legacy_with_every_dock(make_window):
+    window = make_window()
+    assert window.shell.name == "legacy" and isinstance(window.shell, LegacyShell)
+    docks = {name: getattr(window, f"{name}_dock") for name in DOCK_NAMES}
+    assert all(isinstance(dock, QDockWidget) for dock in docks.values())
+    assert set(window.findChildren(QDockWidget)) >= set(docks.values())
+    toggles = {action.text() for action in window.view_menu.actions()}
+    assert all(dock.toggleViewAction().text() in toggles for dock in docks.values())
+    assert window.view_host.strategy == "stable-host"
+    assert window.tabs.count() == 2 and not window.view_host.three_d_active()
+
+
+def test_modern_is_bare_themed_view_only_and_has_no_docks(map_window, fake_3d):
+    window = map_window
+    window.controllers.session_controller.set("tool", "Raise", force=True)
+    window._replace_shell("modern")
+    shell = window.shell
+    assert isinstance(shell, ModernShell)
+    assert all(getattr(window, f"{name}_dock") is None for name in DOCK_NAMES)
+    assert not [d for d in window.findChildren(QDockWidget) if d.isVisible()]
+    assert shell.context_bar.height() == CONTEXT_BAR_HEIGHT and shell.rail.width() == RAIL_WIDTH
+    assert list(shell.rail_buttons) == [*ModernShell.RAIL, "Settings"]
+    assert all(shell.rail_buttons[name].deferred for name in ModernShell.RAIL)
+    assert window.minimumWidth() >= 1024 and window.minimumHeight() >= 768
+    assert not window.statusBar().isVisible()
+    window.statusBar().showMessage("hello")
+    assert shell.status.segment("message") == "hello"
+    view = window.terrain_view
+    assert isinstance(view, fake_3d) and window.view_host.three_d_active()
+    assert view.tool is None and view.brush is None              # view-only: nothing edits
+    assert window.controllers.tool() == "Raise"                    # the tool itself is kept
+    exempt = window.view_host.view_widgets()
+    assert [w for root in shell.theme_roots() for w in unthemed_widgets(root, exempt)] == []
+
+
+def test_rail_entries_are_deferred_with_switch_to_legacy(map_window):
+    window = map_window
+    window._replace_shell("modern")
+    shell = window.shell
+    before = window.controllers.tool()
+    shell.rail_buttons["Height"].click()
+    assert "not in the Modern interface yet" in shell.context_message.text()
+    assert shell.legacy_button.isVisibleTo(shell.context_bar)
+    assert shell.legacy_button in shell.binder.triggers["interface.legacy"]
+    assert window.controllers.tool() == before
+    shell.rail_buttons["Settings"].click()
+    assert shell.renderer_combo.isVisibleTo(shell.context_bar)
+    assert shell.retry_button in shell.binder.triggers["renderer.retry_3d"]
+
+
+def test_schema_coverage_in_both_shells(make_window):
+    window = make_window()
+    registry = window.controllers.registry
+    keys = {key for key, _ in registry.settings()} | {key for key, _ in registry.commands()}
+    missing = keys - window.shell.reachable()
+    assert not missing, f"not reachable in Legacy: {sorted(missing)}"
+    window._replace_shell("modern")
+    shell = window.shell
+    modern = ({key for key, (_, s) in registry.settings() if s.modern}
+              | {key for key, (_, c) in registry.commands() if c.modern})
+    assert modern >= {"session.renderer", "interface.toggle", "interface.legacy", "interface.modern",
+                      "renderer.retry_3d"}
+    assert modern <= shell.reachable()
+    deferred = shell.deferred()
+    assert set(deferred) == keys - shell.reachable() and set(deferred.values()) == {DEFERRED_REASON}
+    assert {"height.radius", "objects.properties", "cinematics.keys", "zones.zone_mode"} <= set(deferred)
+
+
+def test_legacy_rebuilt_after_modern_keeps_controller_state(map_window):
+    window = map_window
+    hub = window.controllers
+    hub.session_controller.set("tool", "Raise", force=True)
+    hub.height.set("radius", 321.0)
+    hub.view.set("passability_visible", True)
+    hub.decals.set("intensity", 0.25)
+    window._replace_shell("modern")
+    window._replace_shell("legacy")
+    assert (hub.tool(), hub.height.get("radius"), hub.view.get("passability_visible"),
+            hub.decals.get("intensity")) == ("Raise", 321.0, True, 0.25)
+    assert window.tools_dock.radius.value() == 321.0 and window.tools_dock.buttons["Raise"].isChecked()
+    assert window.layers_dock.checkboxes["passability"].isChecked()
+    assert window.features_dock.controls["decals"]["intensity"].value() == 0.25
+
+
+def set_nondefault_panel_state(window):
+    height, dock = window.controllers.height, window.settings_dock
+    assert height.set("height_min", -123.0) and height.set("height_max", 456.0)
+    dock.selectors["Environment/Lighting"].setCurrentIndex(1)
+    dock.selectors["Layer materials"].setCurrentIndex(7)
+    return {"height": (height.get("height_min"), height.get("height_max")),
+            "targets": dict(window.controllers.environment.get("targets"))}
+
+
+def panel_state(window):
+    return {"height": (window.controllers.height.get("height_min"), window.controllers.height.get("height_max")),
+            "targets": dict(window.controllers.environment.get("targets"))}
+
+
+def test_nondefault_panel_state_survives_shell_reconstruction(make_window, settings_map):
+    window = make_window()
+    window.show_document(settings_map[0])
+    expected = set_nondefault_panel_state(window)
+    window._replace_shell("modern")
+    window._replace_shell("legacy")
+    assert panel_state(window) == expected
+    assert (window.tools_dock.height_map.minimum.value(), window.tools_dock.height_map.maximum.value()) == expected["height"]
+    assert {g: s.currentData() for g, s in window.settings_dock.selectors.items()} == expected["targets"]
+
+
+def test_nonfirst_placement_type_survives_a_round_trip(make_window, object_map, monkeypatch):
+    from tededit import templates
+    from test_objects import NAMES
+    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", True)
+    window = make_window()
+    window.show_document(object_map[0])
+    window.set_type_names(NAMES)
+    picker = window.placement_dock.types
+    assert picker.count() >= 2 and picker.model().item(1).isEnabled()
+    picker.setCurrentIndex(1)
+    expected = window.controllers.objects.get("placement_type")
+    window._replace_shell("modern")
+    window._replace_shell("legacy")
+    assert window.controllers.objects.get("placement_type") == expected
+    assert window.placement_dock.choice == expected and window.placement_dock.types.currentIndex() == 1
+    window.controllers.objects.set("placement_type", window.placement_dock.types.itemData(0))
+    assert window.placement_dock.types.currentIndex() == 0
+
+
+def test_stable_host_mount_creates_no_visible_top_level_widget(map_window, app):
+    window = map_window
+    if window.view_host.strategy != "stable-host":
+        pytest.skip("Variant S ownership assertion")
+    before = {id(w) for w in QApplication.topLevelWidgets() if w.isVisible()}
+    window._replace_shell("modern")
+    app.processEvents()
+    assert {id(w) for w in QApplication.topLevelWidgets() if w.isVisible()} == before
+    assert window.shell.root.parentWidget() is window and not window.shell.root.isVisible()
+    assert all(w.isVisibleTo(window) for w in window.shell.chrome().values())
+    assert window.view_host.frame.centre is window.tabs
+
+
+def test_window_paths_run_without_docks(map_window):
+    window = map_window
+    window._replace_shell("modern")
+    hub = window.controllers
+    hub.session_controller.set("tool", "Select", force=True)
+    ids = [obj.objectid for obj in window.model.objects][:1]
+    window._set_selection(ids)
+    window.set_type_names({})
+    window._refresh_templates()
+    window._select_feature("decals", -1)
+    window._update_actions()
+    brushes.raise_height(window.document, Brush(radius=55, strength=25), (60, 40))
+    window._document_changed(window.document)
+    hub.registry.run("view.fit")
+    assert window.document.dirty and tuple(window.session.selection) == tuple(ids)
+
+
+def test_retired_shells_release_their_bindings(map_window):
+    window = map_window
+    first = window.shell
+    window._replace_shell("modern")
+    modern = window.shell
+    window._replace_shell("legacy")
+    assert not modern.binder._bindings and not first.binder._bindings
+    for key, (controller, setting) in window.controllers.registry.settings():
+        controller.changed.emit(setting.name)      # no deleted-widget errors, no stale receivers
+    window.controllers.refresh()
+
+
+def test_shell_sync_preserves_track_preview_but_tool_changes_cancel(map_window):
+    from PySide6.QtCore import QPointF
+
+    window = map_window
+    window.controllers.session_controller.set("tool", "Tracks", force=True)
+    window.view.start_track_placement()
+    window.view._add_track_point(QPointF(2, 3))
+    window.view._add_track_point(QPointF(3, 4))
+    pending, preview = window.controllers.tracks.pending, window.view._pending_track_item
+    points = tuple(pending.points)
+    window._sync_shell_panels()
+    assert pending.active and tuple(pending.points) == points
+    assert window.view._pending_track_item is preview
+    assert window.view.object_tool == "Tracks"
+    window.controllers.session_controller.set("tool", "Select", force=True)
+    assert not pending.active and pending.points == []
+    assert window.view._pending_track_item is None
+
+
+def test_layouts_are_saved_per_shell(make_window):
+    window = make_window()
+    window._save_layout()
+    legacy_state = window.settings.value("windowState")
+    assert isinstance(legacy_state, (QByteArray, bytes)) and len(legacy_state)
+    window._replace_shell("modern")
+    window.shell.show_entry("Tracks")
+    window._save_layout()
+    assert window.settings.value("windowState") == legacy_state
+    assert b'"Tracks"' in bytes(window.settings.value("modernLayout"))
+    window._replace_shell("legacy")
+    assert window.shell.restore_layout(legacy_state)
+
+
+def test_generated_deferred_spinboxes_declare_editing_finished(map_window):
+    deferred = set()
+    for binding in map_window.shell.binder._bindings:
+        widget = binding.widget
+        if isinstance(widget, QAbstractSpinBox) and not widget.keyboardTracking():
+            deferred.add(binding.key)
+            assert binding.setting.commit_policy is CommitPolicy.EDITING_FINISHED, binding.key
+    assert {"events.total_frames", "height.height_min", "height.height_max",
+            "decals.scale_x", "tracks.segment_width", "zones.value"} <= deferred
+
+
+class Fielded(ToolController):
+    id = "fielded"
+    attribute = "fielded"
+    SETTINGS = (Setting("width", float, 1.0, "Width", "Brush", 0, range=(0.0, 100.0), decimals=2,
+                        commit_policy=CommitPolicy.EDITING_FINISHED),
+                Setting("code", str, "1", "Code", "Brush", 1))
+    COMMANDS = ()
+
+
+def test_binder_commits_typed_input_and_reports_invalid_input(app, monkeypatch):
+    monkeypatch.setattr(hub_module, "CONTROLLER_CLASSES", [Fielded])
+    hub = Controllers(Session(), host=None, prompts=Prompts())
+    binder = Binder(hub.registry)
+    spin, line = QDoubleSpinBox(), QLineEdit()
+    binder.bind(spin, "fielded.width")
+    line.setValidator(QIntValidator(0, 10))
+    binder.bind(line, "fielded.code")
+    spin.lineEdit().setText("12.5")                  # typed, editing not finished
+    assert hub.fielded.get("width") == 1.0 and binder.pending_invalid() is None
+    assert binder.commit_pending() == ["fielded.width"] and hub.fielded.get("width") == 12.5
+    line.setText("99")                               # unacceptable input is never committed
+    assert hub.fielded.get("code") == "1"
+    widget, key, reason = binder.pending_invalid()
+    assert (widget, key) == (line, "fielded.code") and "Code" in reason
+    binder.release()
+
+
+def legacy_editor_case(window, kind, app, object_map, settings_map):
+    """Real Legacy fields; return (widget, document, typed value, readback)."""
+    if kind == "properties":
+        window.show_document(object_map[0])
+        window.controllers.session_controller.set("tool", "Select", force=True)
+        window._set_selection([11])
+        dock = window.properties_dock
+        result = dock.x, window.document, "35", lambda: window.document.object(11).position[0]
+    elif kind == "settings":
+        window.show_document(settings_map[0])
+        dock = window.settings_dock
+        from tededit import fields
+        result = dock.editors["camera.pitch"].spins[0], window.document, "75", lambda: fields.read_value(window.document, "camera.pitch")
+    elif kind == "cinematic":
+        controller = window.controllers.cinematics
+        controller.new()
+        controller.set("slot", 0)
+        controller.add_key()
+        dock = window.cinematics_dock
+        column = dock.columns.index(("position", 0))
+        doc = controller.document
+        result = dock.table.cellWidget(0, column), doc, "23.5", lambda: doc.key(0, 0).position[0]
+    else:
+        controller = window.controllers.events
+        controller.new()
+        controller.add_event()
+        dock, doc = window.events_dock, controller.document
+        if kind == "replay":
+            result = dock.current_frame, doc, "44", lambda: doc.entry(0).frame
+        else:
+            dock.show()
+            dock.raise_()
+            dock.table.editItem(dock.table.item(0, 1))
+            app.processEvents()
+            assert dock.pending_delegate.active is not None
+            result = dock.pending_delegate.active[0], doc, "3", lambda: doc.entry(0).player
+    dock.show()
+    dock.raise_()
+    return result
+
+
+def document_bytes(doc):
+    return doc.preview_bytes if hasattr(doc, "preview_bytes") else doc.tec.to_bytes() if hasattr(doc, "tec") else doc.to_bytes()
+
+
+def type_pending(widget, text):
+    (widget.lineEdit() if isinstance(widget, QDoubleSpinBox) or hasattr(widget, "lineEdit") else widget).setText(text)
+
+
+@pytest.mark.parametrize("kind", ["properties", "settings", "cinematic", "replay", "delegate"])
+def test_actual_legacy_editors_validate_and_commit(map_window, app, object_map, settings_map, kind):
+    window = map_window
+    widget, doc, text, read = legacy_editor_case(window, kind, app, object_map, settings_map)
+    before = document_bytes(doc)
+    type_pending(widget, "99" if kind == "delegate" else "")
+    invalid = window.shell.validate_pending()
+    assert invalid is not None and invalid[0] is widget
+    assert document_bytes(doc) == before
+    type_pending(widget, text)
+    assert window.shell.validate_pending() is None and document_bytes(doc) == before
+    assert window.shell.commit_pending()
+    assert read() == float(text) and document_bytes(doc) != before
+    assert doc.undo() and document_bytes(doc) == before
+
+
+def test_sequence_frame_preparation_ignores_controller_updates_and_stale_displays(map_window):
+    window = map_window
+    for controller, dock, key in ((window.controllers.cinematics, window.cinematics_dock, "cinematics.frame"),
+                                  (window.controllers.events, window.events_dock, "events.frame")):
+        controller.new()
+        controller.set("frame", 7)
+        assert dock.current_frame.value() == 7 and dock.prepare_frame_pending() == []
+        # Even if a display update is delayed, an unchanged displayed value is not user input.
+        blocked = window.session.blockSignals(True)
+        try:
+            controller.set("frame", 11)
+        finally:
+            window.session.blockSignals(blocked)
+        assert dock.current_frame.value() == 7 and dock.prepare_frame_pending() == []
+        assert window.shell.validate_pending() is None
+        assert key not in window.shell.commit_pending() and controller.get("frame") == 11
+        dock._playback_changed(controller.kind, 11)
+        assert dock.current_frame.value() == 11
+        type_pending(dock.current_frame, "19")
+        assert window.shell.validate_pending() is None
+        assert key in window.shell.commit_pending() and controller.get("frame") == 19
+
+
+@pytest.mark.parametrize("text, valid", [("23", True), ("", False), ("999999999", False)])
+def test_empty_replay_frame_has_independent_real_widget_validation(map_window, text, valid):
+    window = map_window
+    controller = window.controllers.events
+    controller.new()
+    dock, doc = window.events_dock, controller.document
+    assert dock.current_frame.isEnabled() and dock.selected_entry() is None and dock.table.currentRow() == -1
+    before = doc.to_bytes(), len(doc._undo), window.session.playback["replay"]
+    type_pending(dock.current_frame, text)  # real QSpinBox validator; keyboard tracking is disabled
+    invalid = window.shell.validate_pending()
+    assert (doc.to_bytes(), len(doc._undo), window.session.playback["replay"]) == before
+    if valid:
+        assert invalid is None and "events.frame" in window.shell.commit_pending()
+        assert window.session.playback["replay"] == 23 and dock.current_frame.value() == 23
+        assert (doc.to_bytes(), len(doc._undo)) == before[:2] and not doc.entries
+    else:
+        assert invalid is not None and invalid[0] is dock.current_frame and invalid[1]
+        assert window.session.playback["replay"] == before[2]
+
+
+def test_prepared_properties_commit_keeps_its_object_target(map_window, app, object_map, settings_map):
+    window = map_window
+    widget, doc, text, read = legacy_editor_case(window, "properties", app, object_map, settings_map)
+    second = doc.object(12).position
+    type_pending(widget, text)
+    assert window.shell.validate_pending() is None
+    window._set_selection([12])
+    window.shell.commit_pending()
+    assert doc.object(11).position[0] == 35 and doc.object(12).position == second
+
+
+def test_prepared_cinematic_fields_follow_record_after_frame_sort(map_window):
+    window = map_window
+    c = window.controllers.cinematics
+    c.new()
+    c.set("slot", 0)
+    c.set("frame", 0)
+    c.add_key()
+    c.set("frame", 10)
+    c.add_key()
+    dock, doc = window.cinematics_dock, c.document
+    record = doc.key(0, 0)
+    type_pending(dock.table.cellWidget(0, dock.columns.index(("frame", None))), "20")
+    type_pending(dock.table.cellWidget(0, dock.columns.index(("position", 0))), "23.5")
+    assert window.shell.validate_pending() is None
+    window.shell.commit_pending()
+    assert doc.key(0, 1) is record and record.frame == 20 and record.position[0] == 23.5
+
+
+@pytest.mark.parametrize("commit_route", ["delegate", "pending"])
+def test_replay_delegate_frame_sort_keeps_edited_event_selected(map_window, app, commit_route):
+    window = map_window
+    controller = window.controllers.events
+    controller.new()
+    doc = controller.document
+    doc.add_entry("Attack", 10, 0, [11])
+    doc.add_entry("Move", 20, 0, [12])
+    edited, other = doc.entry(0), doc.entry(1)
+    dock = window.events_dock
+    dock.show()
+    dock.raise_()
+    window.session.set_record("replay.row", 0)
+    controller.set("frame", 7)  # restored row selection must not seek to the edited frame
+    app.processEvents()
+    dock.table.editItem(dock.table.item(0, 0))
+    app.processEvents()
+    delegate = dock.pending_delegate
+    assert delegate.active is not None
+    editor = delegate.active[0]
+    assert isinstance(editor, QLineEdit)
+    before = doc.to_bytes(), len(doc._undo)
+    writes = []
+    window.session.playback_changed.connect(lambda kind, frame: writes.append((kind, frame)))
+    type_pending(editor, "30")
+    assert doc.entry(0) is edited and edited.frame == 10
+    if commit_route == "delegate":
+        delegate.commitData.emit(editor)  # QTableWidget invokes the real delegate's setModelData
+    else:
+        assert window.shell.validate_pending() is None
+        assert (doc.to_bytes(), len(doc._undo)) == before
+        assert window.session.record("replay.row") == 0
+        assert "events.entries" in window.shell.commit_pending()
+    assert doc.entry(0) is other and doc.entry(1) is edited and edited.frame == 30
+    assert window.session.record("replay.row") == dock.table.currentRow() == 1
+    assert controller.selected_entry() is edited and dock.selected_entry() is edited
+    expected_frame = 30 if commit_route == "delegate" else 7
+    assert window.session.playback["replay"] == dock.current_frame.value() == expected_frame
+    assert writes[-1:] == [("replay", 30)] if commit_route == "delegate" else writes == []
+    assert len(doc._undo) == before[1] + 1
+    controller.edit_field(controller.selected_row(), "player", 3)
+    assert edited.player == 3 and other.player == 0

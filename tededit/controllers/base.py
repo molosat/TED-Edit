@@ -165,3 +165,16 @@ class ToolController(QObject):
 
     def values(self):
         return dict(self._values)
+
+    def apply_pending(self, document, kind, operation):
+        expected = self.map_document if kind == "map" else self.session.document(kind)
+        if expected is not document:
+            raise ValueError("The pending edit's document was replaced")
+        self.session.set_target(kind)
+        try:
+            result = operation(document)
+        except Exception as exc:
+            self.report("error", kernel.error_message(exc))
+            raise
+        self.refresh()
+        return result

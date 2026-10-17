@@ -193,3 +193,41 @@ def test_choice_refresh_disables_reasons_and_reenables(app):
     assert combo.model().item(1).toolTip() == "Available again"
     assert combo.currentData() == "a" and controller.calls == []
     binder.release()
+
+
+@pytest.mark.parametrize("options", [
+    (Choice("a", "Same"), Choice("b", "Same")),
+    (Choice("a", "Renamed"), Choice("b", "Renamed")),
+    (Choice("b", "Same"), Choice("a", "Same")),
+], ids=["duplicate-labels", "renamed", "reordered"])
+def test_choice_edits_compare_item_identity(app, options):
+    combo = QComboBox()
+    controller, binder = bound(Setting("value", str, "a", "Value", "Test", 0,
+                                      choices=lambda c: c.options), combo)
+    binder.bind(combo, "sample.value")
+    try:
+        controller.options = options
+        controller.refresh()
+        assert combo.currentData() == "a" and controller.calls == []
+        combo.setCurrentIndex(combo.findData("b"))
+        assert controller.get("value") == "b" and controller.calls == [("set", "b")]
+        controller.refresh()
+        assert combo.currentData() == "b" and controller.calls == [("set", "b")]
+    finally:
+        binder.release()
+
+
+def test_editable_choice_edits_compare_text(app):
+    combo = QComboBox()
+    combo.setEditable(True)
+    combo.addItem("a", "unrelated-data")
+    controller, binder = bound(Setting("value", str, "a", "Value", "Test", 0,
+                                      choices=lambda c: c.options), combo)
+    binder.bind(combo, "sample.value")
+    try:
+        combo.setEditText("a")
+        assert controller.calls == []
+        combo.setEditText("edited")
+        assert controller.get("value") == "edited" and controller.calls == [("set", "edited")]
+    finally:
+        binder.release()

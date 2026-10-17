@@ -5,9 +5,14 @@ setting key so coverage checks can find them. A shell owns one Binder and
 releases it when the shell is retired, so no signal reaches a retired widget.
 """
 
+from copy import copy
+from dataclasses import dataclass
+from math import isfinite, isnan
+from numbers import Real
+
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
-from PySide6.QtWidgets import QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QLineEdit
+from PySide6.QtWidgets import QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox
 
 from ..controllers.schema import CommitPolicy, ValueState
 
@@ -28,6 +33,166 @@ def _write_text(editor, value):
     # Controller notifications also reach the editor that produced the value.
     if editor.text() != text:
         editor.setText(text)
+
+
+class PendingInputError(ValueError):
+    def __init__(self, widget, key, reason):
+        super().__init__(reason)
+        self.widget, self.key = widget, key
+
+
+@dataclass
+class PendingEdit:
+    widget: object
+    key: str
+    validate: object  # () -> None; must not change any live document
+    commit: object    # () -> object; fixed document/record/value, never reread widgets
+    document: object = None
+    stage: object = None  # map: collect operations without opening a document
+    validate_shared: object = None  # sidecars: share one scratch per document
+
+
+def read_pending(widget, key):
+    if isinstance(widget, (QLineEdit, QAbstractSpinBox)) and not widget.hasAcceptableInput():
+        raise PendingInputError(widget, key, f"{key}: invalid pending input")
+    if isinstance(widget, QAbstractSpinBox):
+        value = widget.valueFromText(widget.cleanText())
+        return int(value) if isinstance(widget, QSpinBox) or widget.decimals() == 0 else value
+    return widget.text() if isinstance(widget, QLineEdit) else widget.currentData()
+
+
+def values_equal(left, right):
+    """Compare editor values, including independently decoded NaN components."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(values_equal(left[key], right[key]) for key in left)
+    if isinstance(left, (tuple, list)) and isinstance(right, (tuple, list)):
+        return len(left) == len(right) and all(values_equal(a, b) for a, b in zip(left, right))
+    return left == right or (isinstance(left, Real) and isinstance(right, Real)
+                             and isnan(left) and isnan(right))
+
+
+def model_text(widget, value, *, choices=False):
+    """Format a live model value exactly as populating this editor would.
+
+    Use Qt's rounding before custom textFromValue overrides as setValue does;
+    Python round has different tie behaviour. Never mutate the live editor.
+    """
+    if isinstance(widget, QAbstractSpinBox):
+        value = 0 if value is None else value
+        if isinstance(widget, QDoubleSpinBox) and (
+                not isfinite(value) or not widget.minimum() <= value <= widget.maximum()):
+            # Let Qt apply its own exceptional-value clamping (NaN displays at
+            # the maximum). Query only the numeric value, then use the live
+            # editor's formatter, including any textFromValue override.
+            scratch = QDoubleSpinBox()
+            scratch.setLocale(widget.locale())
+            scratch.setDecimals(widget.decimals())
+            scratch.setRange(widget.minimum(), widget.maximum())
+            scratch.setValue(value)
+            value = scratch.value()
+        else:
+            value = min(widget.maximum(), max(widget.minimum(), value))
+        if isinstance(widget, QDoubleSpinBox):
+            value = widget.locale().toDouble(QDoubleSpinBox.textFromValue(widget, value))[0]
+        if value == widget.minimum() and widget.specialValueText():
+            return widget.specialValueText()
+        return widget.prefix() + widget.textFromValue(value) + widget.suffix()
+    text = "" if value is None else str(value)
+    if isinstance(widget, QComboBox) and not widget.isEditable():
+        index = widget.findData(value) if choices else widget.findText(text)
+        return widget.itemText(index) if index >= 0 else ""
+    return text
+
+
+def display_matches(widget, value, *, choices=False):
+    if isinstance(widget, (QLineEdit, QAbstractSpinBox)):
+        text = widget.text()
+    elif isinstance(widget, QComboBox):
+        if choices and not widget.isEditable():
+            return values_equal(widget.currentData(), value)
+        text = widget.currentText()
+    else:
+        return values_equal(widget.isChecked() if isinstance(widget, QAbstractButton) else widget.value(), value)
+    return text == model_text(widget, value, choices=choices)
+
+
+def pending_value(widget, key, current, *, choices=False):
+    """Validate first, preserving the exact model value for unchanged text."""
+    value = read_pending(widget, key)
+    return current if display_matches(widget, current, choices=choices) else value
+
+
+def document_edit(widget, key, controller, document, kind, operation, *, row=None, slot=None, record_key=None,
+                  refresh=None):
+    # Freeze the record identity before any frame edit can reorder the table.
+    record = (document.key(slot, row) if kind == "cinematic" else document.entry(row)) if row is not None else None
+
+    def apply(target):
+        index = row
+        if target is document and record is not None:
+            records = target.slot(slot).records if kind == "cinematic" else target.entries
+            index = next(i for i, candidate in enumerate(records) if candidate is record)
+        return operation(target, index)
+
+    def stage():
+        # These adapters only call set_field/move_object/rotate_object. Reuse
+        # their operation construction, stopping before history or staging.
+        target, operations = copy(document), []
+        target.set_field = lambda name, selector, value: operations.append(
+            document._field_operation(name, selector, value))
+
+        def capture_objects(ops, label):
+            if not document.objects_editable:
+                from .. import kernel
+                raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
+            operations.extend(ops)
+
+        target._apply_objects = capture_objects
+        apply(target)
+        return operations
+
+    def validate_shared(context):
+        if document not in context:
+            if kind == "cinematic":
+                scratch = type(document).from_bytes(document.tec.to_bytes())
+                pairs = [(a, b) for original, cloned in zip(document.tec.slots, scratch.tec.slots)
+                         for a, b in zip(original.records, cloned.records)]
+            else:
+                scratch = type(document).from_bytes(document.to_bytes(), is_space=document.is_space)
+                pairs = zip(document.entries, scratch.entries)
+            context[document] = scratch, {id(a): b for a, b in pairs}
+        scratch, records = context[document]
+        index = row
+        if record is not None:
+            candidates = scratch.slot(slot).records if kind == "cinematic" else scratch.entries
+            index = next(i for i, candidate in enumerate(candidates) if candidate is records[id(record)])
+        operation(scratch, index)
+
+    def validate():
+        if kind == "map":
+            from .. import kernel
+            kernel.stage_operations(document.preview_bytes, stage())
+        else:
+            validate_shared({})
+
+    def commit():
+        selected = controller.session.record(record_key, -1) if record_key is not None else -1
+        if kind == "cinematic" and controller.session.record("cinematic.slot") != slot:
+            selected = -1
+        records = document.slot(slot).records if kind == "cinematic" else getattr(document, "entries", ())
+        selected_record = records[selected] if 0 <= selected < len(records) else None
+        result = controller.apply_pending(document, kind, apply)
+        if record_key is not None and selected_record is not None:
+            # Sorting may move either the edited record or a later selection.
+            controller.session.set_record(record_key, next(
+                i for i, candidate in enumerate(records) if candidate is selected_record))
+        if refresh is not None:
+            refresh()  # reload the current target, never install captured display values
+        return result
+
+    return PendingEdit(widget, key, validate, commit, document,
+                       stage if kind == "map" else None,
+                       validate_shared if kind != "map" else None)
 
 
 class Links:
@@ -347,11 +512,12 @@ class Binder(QObject):
         # value. Steps do not emit textEdited, so also finish a changed concrete
         # number. Untouched mixed/unset displays must keep their hidden values.
         changed = (binding.value_state is ValueState.CONCRETE
-                   and binding.read() != binding.controller.get(binding.setting.name))
+                   and not display_matches(binding.widget, binding.controller.get(binding.setting.name),
+                                           choices=binding.setting.choices is not None))
         if (binding.edited or changed) and binding.widget.hasAcceptableInput():
             self._from_widget(binding)
 
-    def commit_pending(self, key=None):
+    def _commit_drafts(self, key=None):
         """Apply explicit drafts or finish previews, optionally for one setting."""
         for binding in self._bindings:
             if not binding.pending or key is not None and binding.key != key:
@@ -381,6 +547,8 @@ class Binder(QObject):
         if self._writing:
             return
         widget, setting, controller = binding.widget, binding.setting, binding.controller
+        if isinstance(widget, (QLineEdit, QAbstractSpinBox)) and not widget.hasAcceptableInput():
+            return
         if binding.value_state is not ValueState.CONCRETE:
             if isinstance(widget, QCheckBox) and widget.checkState() is Qt.CheckState.PartiallyChecked:
                 return
@@ -392,10 +560,11 @@ class Binder(QObject):
             if isinstance(widget, QComboBox) and not widget.isEditable() and widget.currentIndex() < 0:
                 return
         value = binding.read()
-        if isinstance(widget, QAbstractSpinBox) and not binding.edited \
+        if binding.value_state is ValueState.CONCRETE \
                 and setting.commit_policy is not CommitPolicy.EXPLICIT \
-                and binding.value_state is ValueState.CONCRETE and value == controller.get(setting.name):
-            return  # Qt may repeat valueChanged on Return after delivering the value
+                and display_matches(widget, controller.get(setting.name), choices=setting.choices is not None):
+            binding.edited = False
+            return
         binding.edited = False
         if setting.commit_policy is CommitPolicy.EXPLICIT:
             binding.pending, binding.pending_value = True, value
@@ -510,6 +679,110 @@ class Binder(QObject):
         trigger.setEnabled(state.enabled)
         if state.tooltip is not None:
             trigger.setToolTip(state.tooltip)
+
+
+    def pending_invalid(self):
+        """The first bound field holding input that cannot be committed, as
+        (widget, key, reason), or None (§2.4 step 2)."""
+        self._prepared = None
+        for binding in self._bindings:
+            widget = binding.widget
+            if binding.value_state is not ValueState.CONCRETE and not binding.edited:
+                continue
+            if isinstance(widget, (QLineEdit, QAbstractSpinBox)) and widget.isEnabled() \
+                    and not widget.hasAcceptableInput():
+                text = widget.text() if isinstance(widget, QLineEdit) else widget.lineEdit().text()
+                return widget, binding.key, f"{binding.setting.label}: {text!r} is not a valid value"
+        prepared = []
+        # Capture and check generated fields before any commit can refresh a
+        # neighbouring editor. An edited flag alone is not a concrete change.
+        for binding in tuple(self._bindings):
+            widget, setting, controller = binding.widget, binding.setting, binding.controller
+            if not widget.isEnabled():
+                continue
+            value = None
+            if binding.pending:
+                value = binding.pending_value if setting.commit_policy is CommitPolicy.EXPLICIT else binding.read()
+            elif setting.commit_policy is CommitPolicy.EDITING_FINISHED \
+                    and isinstance(widget, (QAbstractSpinBox, QLineEdit)) \
+                    and (binding.value_state is ValueState.CONCRETE or binding.edited):
+                value = read_pending(widget, binding.key)
+                if binding.value_state is ValueState.CONCRETE:
+                    current = controller.get(setting.name)
+                    if values_equal(value, current) or display_matches(widget, current, choices=setting.choices is not None):
+                        continue
+            else:
+                continue
+            error = setting.check(controller, value)
+            if error:
+                return widget, binding.key, f"{setting.label}: {error}"
+            if not binding.pending:
+                def commit(b=binding, v=value):
+                    if not b.controller.set(b.setting.name, v):
+                        raise ValueError(f"{b.setting.label}: edit refused")
+                    self._to_widget(b)
+                prepared.append(PendingEdit(widget, binding.key, lambda: None, commit))
+        for key, root, prepare in tuple(self._editor_preparers):
+            try:
+                prepared.extend(prepare())  # read every editor before any live edit refreshes/deletes widgets
+            except PendingInputError as exc:
+                return exc.widget, exc.key, str(exc)
+            except Exception as exc:
+                return root, key, f"{key}: {exc}"
+        context, maps = {}, {}
+        for edit in prepared:
+            try:
+                if edit.stage is not None:
+                    operations = edit.stage()
+                    if operations:
+                        maps.setdefault(edit.document, []).append((edit, operations))
+                elif edit.validate_shared is not None:
+                    edit.validate_shared(context)
+                else:
+                    edit.validate()
+            except Exception as exc:
+                return edit.widget, edit.key, f"{edit.key}: {exc}"
+        from .. import kernel
+        for document, edits in maps.items():
+            active = edits[0][0]
+
+            def operations():
+                nonlocal active
+                for active, ops in edits:
+                    yield from ops
+
+            try:
+                # One sequential scratch staging per map. The lazy stream
+                # identifies the offending editor if a kernel gate refuses.
+                kernel.stage_operations(document.preview_bytes, operations())
+            except Exception as exc:
+                return active.widget, active.key, f"{active.key}: {exc}"
+        self._prepared = prepared
+        return None
+
+
+    def commit_pending(self, key=None):
+        """Commit captured unfinished input, retaining explicit Apply/preview support."""
+        if key is not None:
+            return self._commit_drafts(key)
+        if self._prepared is None:
+            invalid = self.pending_invalid()
+            if invalid is not None:
+                raise PendingInputError(*invalid)
+        prepared, self._prepared = self._prepared, None
+        committed = []
+        drafts = [b for b in self._bindings if b.pending]
+        if not self._commit_drafts():
+            binding = next(b for b in drafts if b.pending)
+            raise PendingInputError(binding.widget, binding.key, f"{binding.setting.label}: edit refused")
+        committed.extend(b.key for b in drafts)
+        for edit in prepared:
+            try:
+                edit.commit()
+            except Exception as exc:
+                raise PendingInputError(edit.widget, edit.key, f"{edit.key}: {exc}") from exc
+            committed.append(edit.key)
+        return committed
 
 
 def dock_context(parent, controllers=None, binder=None):

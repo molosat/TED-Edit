@@ -15,7 +15,7 @@ from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slo
 from .height_map import HeightMapPanel
 
 from ..controllers.view import D3D_LAYER_NOTES, DEFAULT_OPACITY, LAYER_LABELS, TOGGLE_ONLY_LAYERS  # noqa: F401
-from .bindings import Links, dock_context
+from .bindings import Links, dock_context, document_edit, pending_value, values_equal
 
 
 class LayersDock(QDockWidget):
@@ -64,8 +64,10 @@ class LayersDock(QDockWidget):
         self._links.connect(self.controller.changed, lambda _name: self.changed.emit())
 
     def release(self):
-        self._links.release()
-        self.binder.release()
+        for name in ("_links", "binder"):
+            resource = getattr(self, name, None)
+            if resource is not None:
+                resource.release()
 
     def configure(self, model: MapModel) -> None:
         self.controller.configure_model(model)
@@ -234,12 +236,13 @@ class ToolsDock(QDockWidget):
         for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("slot",)), ("passability", ("code",))):
             self._links.connect(getattr(self.controllers, name).changed,
                                 lambda key, keys=keys: self.changed.emit() if key in keys else None)
-        self.configure(None, {})
+        self.sync()
 
     def release(self):
-        self._links.release()
-        self.height_map.release()
-        self.binder.release()
+        for name in ("_links", "height_map", "binder"):
+            resource = getattr(self, name, None)
+            if resource is not None:
+                resource.release()
 
     @property
     def tool(self):
@@ -252,6 +255,12 @@ class ToolsDock(QDockWidget):
 
     def brush(self):
         return self.controllers.height.brush()
+
+    def sync(self):
+        """Show the controllers' current state without reconfiguring them (a
+        Legacy shell built mid-session must not reset the tool)."""
+        self.height_map.refresh()
+        self._sync_buttons()
 
     def configure(self, document, codes):
         self.controllers.configure_tools(document, codes)
@@ -283,7 +292,7 @@ class PropertiesDock(QDockWidget):
         self.setObjectName("propertiesDock")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
         self.binder = self.binder.scope(self)
-        self.binder.register_editor("objects.properties", self)
+        self.binder.register_editor("objects.properties", self, prepare=self.prepare_pending)
         self.objectid = None
         body = QWidget()
         form = QFormLayout(body)
@@ -305,7 +314,8 @@ class PropertiesDock(QDockWidget):
         self.configure(None, {}, False)
 
     def release(self):
-        self.binder.release()
+        if getattr(self, "binder", None) is not None:
+            self.binder.release()
 
     def configure(self, obj, names, editable, *, move_enabled=True, space=False):
         self.objectid = obj.objectid if obj else None
@@ -324,14 +334,65 @@ class PropertiesDock(QDockWidget):
             field.setEnabled(obj is not None and editable and move_enabled and (field is not self.z or space))
             field.blockSignals(False)
 
+    def refresh_values(self):
+        doc = self.controllers.objects.session.map_document
+        if doc is None or self.objectid is None:
+            return
+        obj = doc.object(self.objectid)
+        for widget, value in zip((self.x, self.y, self.z, self.heading), (*obj.position, obj.rotation[2])):
+            blocked = widget.blockSignals(True)
+            try:
+                widget.setValue(value)
+            finally:
+                widget.blockSignals(blocked)
+
+    def prepare_pending(self):
+        doc, oid = self.controllers.objects.session.map_document, self.objectid
+        if doc is None or oid is None:
+            return []
+        widgets = (self.x, self.y, self.z, self.heading)
+        edits = []
+        obj = doc.object(oid)
+        values = tuple(pending_value(w, "objects.properties", old) if w.isEnabled() else old
+                       for w, old in zip(widgets, (*obj.position, obj.rotation[2])))
+        axes = 3 if self.z.isEnabled() and not self.z.isReadOnly() else 2
+        position = values[:axes]
+        if not values_equal(position, obj.position[:axes]):
+            x, y = position[:2]
+            z = position[2] if axes == 3 else None
+
+            def move(d, _):
+                if not values_equal((x, y, z)[:axes], d.object(oid).position[:axes]):
+                    return d.move_object(oid, x, y, z=z)
+
+            edits.append(document_edit(self.x, "objects.properties", self.controllers.objects, doc, "map",
+                                       move, refresh=self.refresh_values))
+        if not values_equal(values[3], obj.rotation[2]):
+            heading = values[3]
+
+            def rotate(d, _):
+                if not values_equal(heading, d.object(oid).rotation[2]):
+                    return d.rotate_object(oid, heading)
+
+            edits.append(document_edit(self.heading, "objects.properties", self.controllers.objects, doc, "map",
+                                       rotate, refresh=self.refresh_values))
+        return edits
+
     def _move(self):
         if self.objectid is not None and self.x.isEnabled():
-            self.move_requested.emit(self.objectid, self.x.value(), self.y.value(),
-                                     self.z.value() if not self.z.isReadOnly() else None)
+            obj = self.controllers.objects.session.map_document.object(self.objectid)
+            axes = 2 if self.z.isReadOnly() else 3
+            position = tuple(pending_value(widget, "objects.properties", old)
+                             for widget, old in zip((self.x, self.y, self.z)[:axes], obj.position))
+            if not values_equal(position, obj.position[:axes]):
+                self.move_requested.emit(self.objectid, *position[:2], position[2] if axes == 3 else None)
 
     def _rotate(self):
         if self.objectid is not None and self.heading.isEnabled():
-            self.heading_requested.emit(self.objectid, self.heading.value())
+            current = self.controllers.objects.session.map_document.object(self.objectid).rotation[2]
+            value = pending_value(self.heading, "objects.properties", current)
+            if not values_equal(value, current):
+                self.heading_requested.emit(self.objectid, value)
 
 
 class PlacementDock(QDockWidget):
@@ -370,8 +431,10 @@ class PlacementDock(QDockWidget):
         self._availability()
 
     def release(self):
-        self._links.release()
-        self.binder.release()
+        for name in ("_links", "binder"):
+            resource = getattr(self, name, None)
+            if resource is not None:
+                resource.release()
 
     def _controller_changed(self, name):
         if name in ("type_search", "placement_type"):
