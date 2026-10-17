@@ -346,7 +346,7 @@ class InterfaceSwitcher(QObject):
 
     # Outcomes.
     def _presented(self, moment, p):
-        if self._active(p):
+        if self._active(p) and p.view is self.window.terrain_view:
             self._commit(moment, p=p)
 
     def _view_failed(self, message, p):
@@ -361,6 +361,11 @@ class InterfaceSwitcher(QObject):
         p, window = self.pending if p is None else p, self.window
         if not self._active(p):
             return False
+        if p.view is not None:
+            reason = window.renderer_recovery.check_editing(p.view)
+            if reason:
+                self._rollback(SwitchError("rendering", reason), p)
+                return False
         p.stage = "commit"
         try:
             window.shell = p.shell

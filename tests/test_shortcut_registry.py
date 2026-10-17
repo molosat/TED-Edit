@@ -69,8 +69,10 @@ def test_explicit_priority_override_is_unambiguous(registry):
     assert lookup(registry, "Raise", ("LMB",)).id == "override" and registry.conflicts() == []
 
 
-def test_camera_and_palette_are_unavailable_m1_stubs(hub, reports=None):
-    for cid in ("camera.overhead", "camera.home", "camera.perspective", "camera.game", "palette.open"):
+def test_camera_commands_are_live_and_palette_remains_deferred(hub, reports=None):
+    for cid in ("camera.overhead", "camera.home", "camera.perspective", "camera.game"):
+        assert hub.registry.state(cid).enabled
+    for cid in ("palette.open",):
         state = hub.registry.state(cid)
         assert not state.enabled and state.reason
         assert not hub.registry.run(cid)

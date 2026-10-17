@@ -527,7 +527,7 @@ def _owner_health(ted_objects, ted):
 
 def object_roster(data):
     m = _modules(editing=False)
-    tree = m.format.parse(data)
+    tree = parse_readonly(data)
     states = _owner_health(m.objects, tree)
     return tuple(ObjectInfo(obj.objectid, obj.type_crc, tuple(obj.position),
                             tuple(obj.rotation), obj.has_team_entry,
@@ -568,9 +568,34 @@ def object_position(tree, heights, x, y, z, *, keep_z=False):
     return float(x), float(y), float(z)
 
 
+def preflight_object_moves(view, objectids):
+    """Use the writer's nonmutating structural, codec and permission checks.
+
+    Absolute land moves have no spatial gate in apply_edits. Their position
+    field has no concomitants; resolve_write checks the exact writable payload
+    that MoveObject normalizes to. New finite z values are validated at finish.
+    No write or whole-file encode/readback is needed before a terrain stamp.
+    """
+    edit = import_kernel_module("ted_edit")
+    for objectid in objectids:
+        edit.resolve_write(view, edit.SetField("object.position", {"objectid": objectid}, None), view.kind)
+
+
 def stage_object_operations(before, operations):
-    """Re-read each prior stage; never install until all operation gates pass."""
+    """Batch independent moves; keep dependent operations ordered and guarded."""
     m = _modules()
+    operations = list(operations)
+    if (operations and all(op.kind == "move" for op in operations)
+            and len({op.objectid for op in operations}) == len(operations)):
+        # Independent absolute moves share one writer plan and its complete
+        # identity/readback gates. Repeated targets and mixed operations keep
+        # their existing sequential semantics below.
+        kind = m.populate.header_kind(parse_readonly(before))
+        if kind == "space":
+            for op in operations:
+                object_position(parse_readonly(before), None, *op.value)
+        return m.edit.apply_edits(before,
+            [m.edit.MoveObject(op.objectid, to=op.value) for op in operations], kind=kind)[0]
     for op in operations:
         tree = m.format.parse(before)
         kind = m.populate.header_kind(tree)

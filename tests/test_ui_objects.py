@@ -4,6 +4,7 @@ import os
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+import numpy as np
 import pytest
 
 pytest.importorskip("PySide6", reason="Offscreen UI tests require PySide6")
@@ -82,6 +83,7 @@ def test_select_drag_moves_one_stroke_and_alt(window, app, object_map, keep_z):
     end = window.view.mapFromScene(window.view.grid_to_scene(2, 3))
     modifiers = Qt.KeyboardModifier.AltModifier if keep_z else Qt.KeyboardModifier.NoModifier
     initial = doc.objects
+    camera_before = window.controllers.camera.current()
     QTest.mousePress(window.view.viewport(), Qt.MouseButton.LeftButton, modifiers, first)
     event = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(end), QPointF(end),
                         Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, modifiers)
@@ -98,6 +100,31 @@ def test_select_drag_moves_one_stroke_and_alt(window, app, object_map, keep_z):
     assert doc.objects == initial
     QTest.keyClick(window.view, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
     assert doc.object(11) == obj
+    from tededit.camera_math import same_pose
+    assert same_pose(window.controllers.camera.current(), camera_before)
+
+
+@pytest.mark.parametrize("tool", ["Raise", "Place", "Select"])
+def test_legacy_alt_click_centres_3d(window, app, object_map, tool):
+    from tededit.camera_math import same_pose
+    from tededit.terrain import sample_height
+    doc = show_objects(window, app, object_map)
+    window.controllers.session_controller.set("tool", tool)
+    window.view.fit()
+    first = window.view.mapFromScene(window.view.grid_to_scene(6, 6))
+    end = first+QPoint(5, 5)
+    world = window.view._event_grid(QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+        QPointF(first), QPointF(first), Qt.LeftButton, Qt.LeftButton, Qt.AltModifier))
+    x, y = world.x()*20, world.y()*20
+    initial = (doc.preview_bytes, doc.heights.copy(), doc.layers.copy(), doc.objects, doc.dirty, doc.history.labels)
+    QTest.mousePress(window.view.viewport(), Qt.LeftButton, Qt.AltModifier, first)
+    app.sendEvent(window.view.viewport(), QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(end), QPointF(end),
+        Qt.NoButton, Qt.LeftButton, Qt.AltModifier))
+    QTest.mouseRelease(window.view.viewport(), Qt.LeftButton, Qt.AltModifier, end)
+    assert window.controllers.camera.current().target == pytest.approx((x, y, sample_height(doc.to_model().heights, x, y)))
+    assert doc.preview_bytes == initial[0] and np.array_equal(doc.heights, initial[1])
+    assert np.array_equal(doc.layers, initial[2]) and doc.objects == initial[3]
+    assert (doc.dirty, doc.history.labels) == initial[4:]
 
 
 @pytest.mark.parametrize("boundary", ["release", "tool-change", "switch", "save", "rollback"])

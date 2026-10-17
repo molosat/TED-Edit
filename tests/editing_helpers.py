@@ -175,3 +175,23 @@ def cells_within(gx, gy, radius, shape="circle"):
     return {(y, x) for y in range(max(0, int(gy-radius/20)), int(gy+radius/20)+1)
             for x in range(max(0, int(gx-radius/20)), int(gx+radius/20)+1)
             if (max(abs(x-gx), abs(y-gy)) if shape == "square" else np.hypot(x-gx, y-gy)) * 20 < radius}
+
+
+from tededit.ui.d3d_view import D3DTerrainView
+
+
+class TerrainPickingD3DView(D3DTerrainView):
+    """Keep real state/picking/input; substitute only GPU scene work."""
+    def _initialize_scene(self, renderer): pass
+    def _sync_frame(self, renderer): pass
+    def _scene_draws(self): return []
+
+
+def event_pixel(view, world):
+    from PySide6.QtCore import QPoint
+    camera = view.effective_camera
+    _, matrix, projection = camera.matrices(*view.view_size())
+    clip = np.array((*world, 1.)) @ matrix @ projection
+    ndc = clip[:3]/clip[3]
+    width, height = view.view_size()
+    return QPoint(round((ndc[0]+1)*width/2), round((1-ndc[1])*height/2))

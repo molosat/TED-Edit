@@ -27,6 +27,7 @@ from ..d3d.sky import SKY_ASSETS_KEY, sky_settings
 from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..terrain import build_mesh
+from .viewport_input import CameraSurface, ViewportInput
 
 
 DEFAULT_CLEAR = (0.12, 0.16, 0.20)
@@ -46,10 +47,12 @@ class _SurfaceWatch(QObject):
         return False
 
 
-class D3DView(QWidget):
-    """Orbit with a left or right drag, pan with a middle or Shift + left
-    drag, zoom with the wheel. All native calls stay in Qt."""
+class D3DView(CameraSurface, QWidget):
+    """Native presentation with shared viewport navigation. All calls stay in Qt."""
 
+    orbit_changed = Signal(object)
+    camera_changed = Signal(object)
+    cycle_placement = Signal(int)
     failed = Signal(str)
     frame_rate = Signal(float)
     frame_status = Signal(str)
@@ -64,9 +67,13 @@ class D3DView(QWidget):
         self.draw_list = []
         self.initialize_renderer = None
         self.before_render = None
-        self.camera = EditorCamera((0, 0, 0), 55, -90, 500)
+        self._camera = EditorCamera((0, 0, 0), 55, -90, 500)
         # A cinematic look-through camera that overrides the orbit view.
         self.look_through = None
+        from ..controllers import Controllers
+        from ..session import Session
+        self._input_controllers = Controllers(Session())
+        self.input = ViewportInput(self, self._input_controllers)
         # TED-Edit's background until a map supplies its own (pass43 section 6).
         self.clear_colour = DEFAULT_CLEAR
         self._radius = 100.0
@@ -113,32 +120,15 @@ class D3DView(QWidget):
         ratio = self.devicePixelRatioF()
         return max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
 
-    def frame_bounds(self, bounds):
-        bounds = np.asarray(bounds, dtype=np.float32)
-        self.target = bounds.mean(axis=0)
-        self._radius = max(float(np.linalg.norm(bounds[1] - bounds[0])) / 2, 20.0)
-        self.distance = self._radius / math.sin(math.radians(55) / 2) * 1.2
-
-    @property
-    def view_camera(self):
-        """The camera the frame is drawn and picked with."""
-        return self.look_through if self.look_through is not None else self.camera
-
     def camera_matrices(self):
-        camera = self.view_camera
+        camera = self.effective_camera
         _, view, projection = camera.matrices(*self._pixel_size())
         return camera.eye, view, projection
 
-    # Radian aliases retain the standalone spike's interface. Orbit and capture
-    # both use the same degree-based EditorCamera internally.
-    target = property(lambda self: self.camera.target,
-                      lambda self, value: setattr(self.camera, "target", np.asarray(value, dtype=float)))
-    yaw = property(lambda self: math.radians(self.camera.yaw_deg),
-                   lambda self, value: setattr(self.camera, "yaw_deg", math.degrees(value)))
-    pitch = property(lambda self: math.radians(self.camera.pitch_deg),
-                     lambda self, value: setattr(self.camera, "pitch_deg", math.degrees(value)))
-    distance = property(lambda self: self.camera.distance,
-                        lambda self, value: setattr(self.camera, "distance", value))
+    def pick_terrain(self, position): return None
+    def pick_object(self, position, additive): pass
+    def pick_track(self, position): return False
+    def set_hover(self, point): pass
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -288,6 +278,7 @@ class D3DView(QWidget):
         return self._suspended
 
     def suspend_rendering(self):
+        self.cancel_gestures()
         self._suspended = True
         self._timer.stop()
 
@@ -305,6 +296,7 @@ class D3DView(QWidget):
             self.render()            # present without waiting for the frame timer's phase
 
     def cancel_gestures(self):
+        self.input.focus_out()
         self._mouse = None
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()
@@ -315,6 +307,7 @@ class D3DView(QWidget):
         self.failed.emit(str(exc))
 
     def cleanup(self):
+        self.cancel_gestures()
         self._timer.stop()
         if self.renderer is not None:
             self.renderer.close()
@@ -335,46 +328,6 @@ class D3DView(QWidget):
             QTimer.singleShot(0, self, self._display_changed)
         return super().event(event)
 
-    def mousePressEvent(self, event):
-        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
-            self._mouse = event.position()
-            self.setFocus()
-            event.accept()
-        else:
-            super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self._mouse is not None:
-            delta = event.position() - self._mouse
-            self._mouse = event.position()
-            buttons = event.buttons()
-            pan = bool(buttons & Qt.MouseButton.MiddleButton or
-                       buttons & Qt.MouseButton.LeftButton and
-                       event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-            if pan:
-                _, view, projection = self.camera.matrices(*self._pixel_size())
-                scale = 2 * self.distance / projection[1, 1] / max(self.height(), 1)
-                self.target += (-delta.x() * view[:3, 0] + delta.y() * view[:3, 1]) * scale
-            elif buttons & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton):
-                self.yaw -= delta.x() * 0.008
-                self.pitch = float(np.clip(self.pitch + delta.y() * 0.008,
-                                           math.radians(5), math.radians(89)))
-            event.accept()
-
-    def mouseReleaseEvent(self, event):
-        if not event.buttons():
-            self._mouse = None
-        event.accept()
-
-    def wheelEvent(self, event):
-        self.distance = float(np.clip(self.distance * math.exp(-event.angleDelta().y() / 120 * 0.15),
-                                      self._radius * 0.05, self._radius * 100))
-        event.accept()
-
-    def keyPressEvent(self, event):
-        super().keyPressEvent(event)
-
-
 # Tools whose left click picks rather than orbits (a drag still orbits).
 PICK_TOOLS = ("Select", "Tracks")
 CLICK_SLOP = 4  # pixels a click may move and still pick
@@ -385,16 +338,12 @@ TRACK_PICK_PIXELS = 12
 class D3DTerrainView(D3DView):
     """Land terrain using the game's TerrainRenderBump FXO and editor passes.
 
-    The editing interface (pass48): with a brush tool a left drag paints
-    (stroke_* signals in grid units, as the 2D map view's) and the brush blob
-    follows the cursor; with the Select tool a left click picks the object
-    under the cursor (Ctrl toggles it in the selection; Shift + left pans);
-    with the Tracks tool it picks the nearest control point. A right drag
-    always orbits.
+    Stroke signals use grid units. The shared router owns navigation and
+    tool gesture precedence; the scene consumes a draped brush outline.
     """
 
     message = Signal(str)
-    stroke_started = Signal(float, float)
+    stroke_started = Signal(float, float, str)
     stroke_moved = Signal(float, float)
     stroke_finished = Signal()
     objects_picked = Signal(object, bool)
@@ -511,8 +460,13 @@ class D3DTerrainView(D3DView):
             self.reset_camera()
 
     def set_model(self, model):
+        self._heightfield_cache = None
         first = self._model is None
         self._model = model
+        if model is None:
+            self._model = None
+            self._push_brush()
+            return
         mesh = build_mesh(model)
         self._radius = max(float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0])) / 2, 20.0)
         if self._scene is not None:
@@ -531,11 +485,16 @@ class D3DTerrainView(D3DView):
             self._particles.set_model(model)
         if first and self._map_camera is None:
             self.reset_camera()
+        self._push_brush()
 
     def reset_camera(self):
-        self.camera = for_document(EditorCamera((0, 0, 0), 55, -90, 500), self._document)
+        pose = for_document(EditorCamera((0, 0, 0), 55, -90, 500), self._document)
         if self._model is not None:
-            self.frame_bounds(build_mesh(self._model).bounds)
+            bounds = build_mesh(self._model).bounds
+            self._radius = max(float(np.linalg.norm(bounds[1]-bounds[0]))/2, 20.)
+            pose = replace(pose, target=bounds.mean(axis=0),
+                distance=self._radius/math.sin(math.radians(55)/2)*1.2)
+        self.camera = pose
 
     def set_texture_bytes(self, textures):
         self._raw_textures = dict(textures)
@@ -630,6 +589,8 @@ class D3DTerrainView(D3DView):
 
     def set_brush(self, brush):
         """The active terrain brush (or None): the blob follows the cursor."""
+        if self._brush == brush:
+            return
         self._brush = brush
         self._push_brush()
 
@@ -637,6 +598,7 @@ class D3DTerrainView(D3DView):
         """The active tool: brush strokes, picking, the Tracks display and the
         boundary (hidden in the Tracks tool, DECOMPILED FUN_140074b00)."""
         self._tool = tool
+        self.input.set_effective_tool(tool)
         self._push_tracks()
         self._push_terrain_overlay()
         if self._overlays is not None:
@@ -655,12 +617,35 @@ class D3DTerrainView(D3DView):
             self._prims.set_track_tool(self._tool == "Tracks", *self._track_selection)
 
     def _push_brush(self):
-        if self._overlays is None:
+        self._outline = self._brush_paths(self._hover)
+        if self._overlays is not None:
+            self._overlays.set_brush_outline(self._outline)
+
+    def editing_capabilities(self):
+        return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "pick_tracks"}) if self.renderer is not None else frozenset()
+
+    def pick_terrain(self, position):
+        point = self._terrain_point(position)
+        return None if point is None else (float(point[0]/20), float(point[1]/20))
+
+    def pick_object(self, position, additive):
+        self._pick_object(position, additive)
+
+    def pick_track(self, position):
+        return bool(self._pick_track(position))
+
+    def set_hover(self, point):
+        previous = None if self._hover is None else self._hover[:2]
+        current = None if point is None else (point[0]*20, point[1]*20)
+        if previous == current:
             return
-        if self._brush is not None and self._hover is not None:
-            self._overlays.set_brush(self._hover[:2], self._brush.radius)
+        if point is None or self._model is None or self._model.heights is None:
+            self._hover = None
         else:
-            self._overlays.set_brush(None)
+            from ..terrain import sample_height
+            x, y = point[0]*20, point[1]*20
+            self._hover = (x, y, sample_height(self._model.heights, x, y))
+        self._push_brush()
 
     def _selection_boxes(self, ids=None, select=False):
         """(centre, extents) per object: the model box placed in the world
@@ -690,63 +675,14 @@ class D3DTerrainView(D3DView):
         if self._model is None or self._model.heights is None:
             return None
         ray = self._ray(position)
-        return None if ray is None else pick_terrain(self._model.heights, *ray)
+        return None if ray is None else pick_terrain(self._heightfield_geometry(), *ray)
 
     def _brush_active(self):
         return self._brush is not None and self._model is not None and self._model.heights is not None
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            if self._brush_active():
-                point = self._terrain_point(event.position())
-                self.setFocus()
-                if point is not None:
-                    self._painting = True
-                    self._hover = point
-                    self._push_brush()
-                    self.stroke_started.emit(point[0] / 20.0, point[1] / 20.0)
-                event.accept()
-                return
-            if self._tool in PICK_TOOLS:
-                self._click = event.position()
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self._brush_active() or self._painting:
-            point = self._terrain_point(event.position())
-            if point is not None:
-                self._hover = point
-                self.cursor_moved.emit(point[0] / 20.0, point[1] / 20.0)
-                if self._painting:
-                    self.stroke_moved.emit(point[0] / 20.0, point[1] / 20.0)
-            elif not self._painting:
-                self._hover = None
-            self._push_brush()
-        if self._painting:
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._painting:
-            self._painting = False
-            self.stroke_finished.emit()
-            event.accept()
-            return
-        click, self._click = self._click, None
-        if (event.button() == Qt.MouseButton.LeftButton and click is not None
-                and (event.position() - click).manhattanLength() <= CLICK_SLOP):
-            additive = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
-            if self._tool == "Tracks":
-                self._pick_track(event.position())
-            else:
-                self._pick_object(event.position(), additive)
-        super().mouseReleaseEvent(event)
-
     def leaveEvent(self, event):
-        if not self._painting:
-            self._hover = None
-            self._push_brush()
+        if not self.input.active():
+            self.set_hover(None)
         super().leaveEvent(event)
 
     def cancel_gestures(self):
@@ -797,6 +733,8 @@ class D3DTerrainView(D3DView):
                 best = (distance[point], index, point)
         if best is not None:
             self.feature_picked.emit("tracks", best[1], best[2])
+            return True
+        return False
 
     def set_show_objects(self, show):
         """The Layers dock's Objects toggle (the editor's Hide Objects, which
@@ -892,19 +830,6 @@ class D3DTerrainView(D3DView):
     def set_show_light(self, show):
         # Baked bytes are ignored by the game's terrain vertex shader (pass40).
         pass
-
-    def set_cinematic_camera(self, sample=None):
-        """The Cinematics dock's look-through (a TED-Edit aid, as in the
-        OpenGL view): draw from the sample's camera until it is cleared."""
-        camera = None
-        if sample is not None and sample.camera is not None and sample.target is not None:
-            try:
-                camera = for_document(LookThroughCamera(sample.camera, sample.target, sample.fov, sample.roll),
-                                      self._document)
-            except (TypeError, ValueError):
-                camera = None  # a degenerate sample (eye on the target) keeps the orbit view
-        self.look_through = camera
-        self.update()
 
     def _initialize_scene(self, renderer):
         if self._effects is None:

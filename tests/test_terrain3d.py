@@ -299,42 +299,44 @@ def test_offscreen_render_overlay_model_change_and_cleanup(gl_view, monkeypatch)
     app.processEvents()
 
 
-def test_camera_controls_and_overlay_validation(cpu_view):
+def test_camera_controls_and_overlay_validation(cpu_view, monkeypatch):
     from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtGui import QMouseEvent, QWheelEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
     view, _ = cpu_view
+    # This CPU-only widget stays hidden to avoid initializing OpenGL.
+    monkeypatch.setattr(view, "hasFocus", lambda: True)
     with pytest.raises(ValueError, match="match"):
         view.set_overlay(np.zeros((2, 2, 4), np.uint8))
     with pytest.raises(ValueError, match="opacity"):
         view.set_overlay(None, opacity=2)
-    initial_distance, initial_yaw = view._distance, view._yaw
+    initial_distance, initial_yaw = view.camera.distance, view.camera.yaw_deg
     point = QPoint(100, 100)
-    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=point)
+    QTest.mousePress(view, Qt.MouseButton.MiddleButton, pos=point)
     event = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(120, 110), QPointF(120, 110),
-                        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+                        Qt.MouseButton.NoButton, Qt.MouseButton.MiddleButton, Qt.KeyboardModifier.NoModifier)
     QApplication.sendEvent(view, event)
-    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(120, 110))
-    assert view._yaw != initial_yaw
-    for button, modifiers in [(Qt.MouseButton.MiddleButton, Qt.KeyboardModifier.NoModifier),
-                               (Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier)]:
-        target = view._target.copy()
+    QTest.mouseRelease(view, Qt.MouseButton.MiddleButton, pos=QPoint(120, 110))
+    assert view.camera.yaw_deg != initial_yaw
+    for button, modifiers in [(Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier),
+                               (Qt.MouseButton.RightButton, Qt.KeyboardModifier.ShiftModifier)]:
+        target = view.camera.target.copy()
         QTest.mousePress(view, button, modifiers, point)
         move = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(130, 120), QPointF(130, 120),
                            Qt.MouseButton.NoButton, button, modifiers)
         QApplication.sendEvent(view, move)
         QTest.mouseRelease(view, button, modifiers, QPoint(130, 120))
-        assert np.any(target != view._target)
+        assert np.any(target != view.camera.target)
     wheel = QWheelEvent(QPointF(point), QPointF(point), QPoint(), QPoint(0, 120),
                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
     QApplication.sendEvent(view, wheel)
-    assert view._distance < initial_distance
-    before_r = view._yaw, view._distance
+    assert view.camera.distance < initial_distance
+    before_r = view.camera.yaw_deg, view.camera.distance
     QTest.keyClick(view, Qt.Key.Key_R)
-    assert (view._yaw, view._distance) == before_r
+    assert (view.camera.yaw_deg, view.camera.distance) == before_r
     view.reset_camera()
-    assert view._yaw == initial_yaw and view._distance == initial_distance
+    assert view.camera.yaw_deg == initial_yaw and view.camera.distance == initial_distance
 
 
 def test_camera_frames_whole_map_in_portrait_and_landscape(cpu_view):
@@ -478,9 +480,11 @@ def test_features_and_cinematic_fog_render_and_cleanup(gl_view):
     np.testing.assert_array_equal(framebuffer(view), before)
     # Keep the orbit projection identical, so the only changed pixels are fog.
     direction, _, _ = view._camera_basis()
-    eye = tuple(view._target + view._distance * direction)
+    eye = tuple(view.camera.target + view.camera.distance * direction)
     fog = FogSample(0., 1., (1., 1., 1.))
-    view.set_cinematic_camera(CinematicSample(eye, tuple(view._target), 45., 0., fog))
+    import math
+    vertical = math.degrees(2*math.atan(math.tan(math.radians(view.camera.fov_deg)/2)/(view.width()/view.height())))
+    view.set_cinematic_camera(CinematicSample(eye, tuple(view.camera.target), vertical, 0., fog))
     fogged = framebuffer(view)
     assert np.any(fogged != before)
     assert np.any(np.all(fogged[..., :3] == 255, axis=-1))

@@ -13,6 +13,31 @@ TEXTURE_REPEAT_CELLS = 8.0
 TEXTURE_SIZE = 256
 
 
+class HeightfieldGeometry:
+    """Validation and ray bounds for one view's heightfield snapshot.
+
+    Recreate when the model is refreshed, including after in-place edits.
+    Keep the source dtype for brush sampling; cache a float64 picking snapshot.
+    """
+    def __init__(self, heights):
+        self.heights = np.asarray(heights)
+        self.valid = (self.heights.ndim == 2 and min(self.heights.shape) >= 2
+                      and bool(np.isfinite(self.heights).all()))
+        self.bounds = None
+        if self.valid:
+            rows, cols = self.heights.shape
+            self.bounds = np.array(((0., 0., float(self.heights.min())-1.),
+                ((cols-1)*CELL_SIZE, (rows-1)*CELL_SIZE, float(self.heights.max())+1.)))
+            # Ray traversal uses only crossed cells. Build these once per snapshot,
+            # alongside validation/bounds, never on each hover.
+            self.pick_heights = self.heights.astype(np.float64)
+            z = self.pick_heights
+            self.cell_max = np.maximum(np.maximum(z[:-1, :-1], z[:-1, 1:]),
+                                       np.maximum(z[1:, :-1], z[1:, 1:]))
+            self.grid_x = np.arange(1, cols-1)*CELL_SIZE
+            self.grid_y = np.arange(1, rows-1)*CELL_SIZE
+
+
 @dataclass(frozen=True)
 class TerrainMesh:
     # Interleaved position xyz, normal xyz, baked light, compact array layer.
@@ -113,6 +138,22 @@ def sample_height(heights: np.ndarray | None, x: float, y: float) -> float:
     tx, ty = gx - ix, gy - iy
     return float((1 - ty) * ((1 - tx) * heights[iy, ix] + tx * heights[iy, jx])
                  + ty * ((1 - tx) * heights[jy, ix] + tx * heights[jy, jx]))
+
+
+def sample_heights(heights: np.ndarray | None, x, y) -> np.ndarray:
+    """Broadcast bilinear samples, with the same arithmetic/edges as sample_height."""
+    x, y = np.broadcast_arrays(np.asarray(x), np.asarray(y))
+    if heights is None:
+        return np.zeros(x.shape, dtype=np.float64)
+    h, w = heights.shape
+    gx, gy = np.clip(x / CELL_SIZE, 0, w - 1), np.clip(y / CELL_SIZE, 0, h - 1)
+    ix, iy = gx.astype(np.intp), gy.astype(np.intp)
+    jx, jy = np.minimum(ix + 1, w - 1), np.minimum(iy + 1, h - 1)
+    # Scalar NumPy coordinates subtract Python integer indices without dtype
+    # promotion; array integer indices would otherwise promote float32 to float64.
+    tx, ty = gx - ix.astype(gx.dtype), gy - iy.astype(gy.dtype)
+    return ((1 - ty) * ((1 - tx) * heights[iy, ix] + tx * heights[iy, jx])
+            + ty * ((1 - tx) * heights[jy, ix] + tx * heights[jy, jx]))
 
 
 def object_markers(model: MapModel) -> np.ndarray:

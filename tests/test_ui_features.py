@@ -71,6 +71,21 @@ def test_oriented_rectangles_track_points_and_centres_use_y_up(window, feature_m
     assert zone.pos().x() == .0625 and zone.pos().y() == .125
 
 
+def test_alt_feature_hit_keeps_existing_selection_without_camera_move(window, app, feature_map):
+    from tededit.camera_math import same_pose
+    doc, _ = feature_map
+    window.show_document(doc)
+    window.layers_dock.checkboxes["tracks"].setChecked(True)
+    window.tools_dock.set_tool("Tracks")
+    scene = window.view.grid_to_scene(5, 10)
+    window.view.centerOn(scene); app.processEvents()
+    before = window.controllers.camera.current()
+    picked = QSignalSpy(window.view.feature_selected)
+    QTest.mouseClick(window.view.viewport(), Qt.LeftButton, Qt.AltModifier, window.view.mapFromScene(scene))
+    assert picked.count() == 1 and picked.at(0)[:2] == ["tracks", 0]
+    assert same_pose(window.controllers.camera.current(), before)
+
+
 def test_dock_reads_all_properties_and_current_point(window, feature_map):
     doc, _ = feature_map
     window.show_document(doc)

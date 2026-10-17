@@ -267,7 +267,10 @@ def test_a_new_hwnd_releases_the_device_before_recreating_it(view, fake):
     initialised, replaced = [], []
     view.initialize_renderer = initialised.append
     view.native_window_replaced.connect(replaced.append)
-    view.camera.yaw_deg, view.camera.distance = 33.0, 777.0
+    pose = view.camera
+    pose.yaw_deg, pose.distance = 33.0, 777.0
+    view.camera = pose
+    assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
     old = view.renderer
     old_hwnd = old.hwnd
     view.winId = lambda: old_hwnd + 1000   # Qt replaced the native window
@@ -346,7 +349,10 @@ def test_window_lost_from_auxiliary_render_recreates_and_presents(view, fake, op
     view.native_window_replaced.connect(replaced.append)
     view.first_presented.connect(presented.append)
     view.initialize_renderer = rebuilt.append
-    view.camera.yaw_deg, view.camera.distance = 37.0, 812.0
+    pose = view.camera
+    pose.yaw_deg, pose.distance = 37.0, 812.0
+    view.camera = pose
+    assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
     old = view.renderer
     old.raise_next = WindowLostError("Renderer window was destroyed", renderer_module.WINDOW_LOST)
 
@@ -387,7 +393,10 @@ def test_terrain_target_window_loss_propagates_to_view_recovery(app, fake, scene
         failures, presented, suspended, draws = [], [], [], []
         widget.failed.connect(failures.append)
         widget.first_presented.connect(presented.append)
-        widget.camera.yaw_deg = 53.0
+        pose = widget.camera
+        pose.yaw_deg = 53.0
+        widget.camera = pose
+        assert widget.camera.distance == pose.distance and widget.camera.yaw_deg == pose.yaw_deg
         widget._scene = SimpleNamespace(lighting=None)
         widget._shadows_drawn = lambda: False
         old.raise_next = WindowLostError("Renderer window was destroyed", renderer_module.WINDOW_LOST)

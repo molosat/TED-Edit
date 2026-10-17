@@ -228,13 +228,15 @@ def test_camera_only_look_through_reaches_terrain_view(window, app, object_map, 
     dock, _ = load(window, object_map)
     dock.set_document(CinematicDocument(codec().new_tec(
         camera=[codec().PositionKey(position=camera)])))
-    view = SimpleNamespace(_cinematic_camera=None, update=lambda: None)
-    view.set_cinematic_camera = lambda sample: Terrain3DView.set_cinematic_camera(view, sample)
+    view = Terrain3DView()
     window.terrain_view = view
     assert dock.look_through.isEnabled()
     dock.look_through.setChecked(True)
-    assert view._cinematic_camera.camera == camera
-    assert view._cinematic_camera.target == (0., 0., 0.)
+    if camera == (0., 0., 0.):
+        assert view._cinematic_camera is None  # degenerate look-through keeps the orbit
+    else:
+        assert view._cinematic_camera.camera == camera
+        assert view._cinematic_camera.target == (0., 0., 0.)
     dock.look_through.setChecked(False)
     assert view._cinematic_camera is None
     window.terrain_view = None
@@ -246,15 +248,15 @@ def test_projection_uses_position_target_fov_roll_without_gl():
     from tededit.ui.terrain3d import Terrain3DView
     from tededit.cinematic_eval import CinematicSample
     sample = CinematicSample((0., -10., 0.), (0., 0., 0.), 90., 0.)
-    view = SimpleNamespace(_cinematic_camera=sample, _target=np.zeros(3), _radius=20.,
-                           _distance=100., width=lambda: 100, height=lambda: 100,
-                           _camera_basis=lambda: (np.array([0., -1., 0.]), np.array([1., 0., 0.]), np.array([0., 0., 1.])))
+    from tededit.d3d.camera import LookThroughCamera
+    view = SimpleNamespace(effective_camera=LookThroughCamera(sample.camera, sample.target, sample.fov, sample.roll),
+                           view_size=lambda: (100, 100))
     mvp = Terrain3DView._mvp(view).T
     center = mvp @ np.array([0., 0., 0., 1.])
     assert center[0] == 0 and center[1] == 0 and center[3] == 10.
     right = mvp @ np.array([10., 0., 0., 1.])
     assert right[0]/right[3] == pytest.approx(1.)  # 90-degree FOV.
-    view._cinematic_camera = CinematicSample(sample.camera, sample.target, 90., 90.)
+    view.effective_camera = LookThroughCamera(sample.camera, sample.target, 90., 90.)
     rolled = Terrain3DView._mvp(view).T @ np.array([10., 0., 0., 1.])
     assert rolled[0] == pytest.approx(0., abs=1e-6)
     assert rolled[1]/rolled[3] == pytest.approx(-1.)

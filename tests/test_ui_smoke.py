@@ -180,13 +180,15 @@ def test_cursor_zoom_and_drag_pan(app):
 
 
 def test_open_recent_files_partial_errors_and_drop(app, monkeypatch, tmp_path):
+    from editing_helpers import make_editable_map
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     monkeypatch.setattr(main_window, "QSettings", lambda *args: settings)
     calls = []
     model = synthetic_model()
     model.errors["passability"] = "structure-ambiguous: synthetic failure"
-    document = SimpleNamespace(to_model=lambda: model, callbacks=[], lighting_stale=False,
+    document = SimpleNamespace(to_model=lambda: model, callbacks=[], lighting_stale=False, settings_editable=False,
                                editable=False, heights=model.heights, layer_names=model.layer_names,
+                               preview_bytes=make_editable_map(tmp_path, np.zeros((12, 16), np.int16)).preview_bytes,
                                path=model.path, dirty=False, can_undo=False, can_redo=False,
                                history=SimpleNamespace(stroke=None, undo_label=None, redo_label=None))
     monkeypatch.setattr(main_window.MapDocument, "open", lambda path: calls.append(Path(path)) or document)

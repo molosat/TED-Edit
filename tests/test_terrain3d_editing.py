@@ -1,0 +1,92 @@
+"""OpenGL CPU adapter contract; GPU qualification runs on a real display."""
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from PySide6.QtCore import QPointF
+
+from editing_helpers import app, flat_map, hub, make_editable_map, fx, event_pixel
+from tededit.d3d.camera import EditorCamera
+from tededit.d3d.overlays import view_ray
+from tededit.ui.terrain3d import Terrain3DView
+from test_terrain_view_camera import (test_camera_aliases_frame_reset_and_notifications,
+    test_both_adapters_cinematic_effective_camera_and_restore, test_fallback_reset_notifies_once,
+    test_fog_only_sample_requests_frame_without_camera_signals,
+    test_hover_geometry_cached_until_heightfield_refresh)
+
+
+@pytest.fixture
+def adapter(app, hub, flat_map):
+    view = Terrain3DView()
+    view.resize(800, 600)
+    view.set_model(flat_map.to_model()); view.set_document(flat_map)
+    view.input.bind_controllers(hub); hub.camera.attach_surface(view)
+    view.camera = EditorCamera((320, 320, 0), 80, 0, 900)
+    yield view
+    hub.camera.attach_surface(None)
+    view.cleanup(); view.deleteLater(); app.processEvents()
+
+
+@pytest.mark.parametrize("size", [(800, 600), (1200, 600)])
+def test_gl_unproject_and_picking_match_d3d(adapter, flat_map, size):
+    from tededit.d3d.overlays import pick_terrain
+    view = adapter; view.resize(*size)
+    width, height = size
+    for pos in ((width/2, height/2), (width*.4, height*.4), (width*.6, height*.4),
+                (width*.4, height*.6), (width*.6, height*.6)):
+        ray = view.unproject(QPointF(*pos))
+        expected = view_ray(view.camera, width, height, *pos)
+        assert np.asarray(ray) == pytest.approx(np.asarray(expected), abs=1e-4)
+        point = pick_terrain(flat_map.to_model().heights, *expected)
+        assert view.pick_terrain(QPointF(*pos)) == pytest.approx(np.asarray(point[:2])/20, abs=1e-4)
+
+
+def test_gl_document_refresh_preserves_pose_and_track_selection(adapter, flat_map):
+    view = adapter
+    pose = replace(view.camera, yaw_deg=63, distance=777)
+    view.camera = pose
+    view.set_model(flat_map.to_model()); view.set_document(flat_map)
+    assert view.camera.distance == 777 and view.camera.yaw_deg == 63
+    view.set_track_selection(2, 4)
+    assert view._track_selection == (2, 4)
+    assert not view.pick_track(QPointF(400, 300))
+
+
+def test_gl_picks_visible_marker_of_elevated_object(adapter, tmp_path):
+    doc = make_editable_map(tmp_path, np.full((33, 33), 2048, np.int16), objects=(
+        fx.modern_object_record(11, 123, (320, 320, 900), (0, 0, 0)),))
+    view = adapter
+    view.set_model(doc.to_model()); view.set_document(doc)
+    view.camera = EditorCamera((320, 320, 100), 40, 0, 900)
+    picked = []
+    view.objects_picked.connect(lambda ids, additive: picked.append((ids, additive)))
+    midpoint = view._markers[:, :3].mean(axis=0)
+    assert midpoint == pytest.approx((320, 320, 111))
+    assert doc.objects[0].position[2] == 900
+    view.pick_object(QPointF(event_pixel(view, midpoint)), False)
+    view.pick_object(QPointF(event_pixel(view, midpoint)), True)
+    assert picked == [([11], False), ([11], True)]
+    view.set_show_objects(False)
+    view.pick_object(QPointF(event_pixel(view, midpoint)), False)
+    assert len(picked) == 2
+
+
+def test_gl_outline_uploads_reference_arrays(adapter, monkeypatch):
+    from tededit.brushes import Brush
+    from tededit.brush_outline import brush_outline
+    from tededit.ui.terrain3d import GL
+    view = adapter
+    view.set_brush(Brush(radius=100, shape="square")); view.set_hover((16, 16))
+    reference = brush_outline(view._model.heights, (320, 320), view._brush)
+    uploads = []
+    for name in ("glBindVertexArray", "glBindBuffer", "glUseProgram", "glUniformMatrix4fv", "glDrawArrays"):
+        monkeypatch.setattr(GL, name, lambda *args: None)
+    monkeypatch.setattr(GL, "glGenVertexArrays", lambda n: 1)
+    monkeypatch.setattr(GL, "glGenBuffers", lambda n: 2)
+    monkeypatch.setattr(GL, "glGetUniformLocation", lambda *args: 0)
+    monkeypatch.setattr(GL, "glBufferData", lambda target, size, data, usage: uploads.append(data.copy()))
+    monkeypatch.setattr(view, "_attributes", lambda sizes: None)
+    view._draw_brush(view._mvp())
+    expected = np.concatenate([np.stack((p[:-1], p[1:]), axis=1).reshape(-1, 3) for p in reference])
+    assert uploads[0][:, :3] == pytest.approx(expected)
+    view._brush_vao = view._brush_vbo = 0

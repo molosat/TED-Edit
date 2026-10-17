@@ -217,6 +217,9 @@ def test_d3d_shell_switch_resizes_renderer_at_most_once_per_direction(make_windo
     from test_d3d_view_lifecycle import FakeRenderer
 
     class ShellD3DView(d3d_view.D3DView):
+        def editing_capabilities(self):
+            return frozenset({"pick_terrain", "stroke", "brush_ring"})
+
         def __getattr__(self, name):
             if name.startswith("set_"):
                 return lambda *args, **kwargs: None

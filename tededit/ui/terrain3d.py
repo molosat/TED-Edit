@@ -273,9 +273,24 @@ void main() {
 """
 
 
-class Terrain3DView(QOpenGLWidget):
-    """Orbit: left drag; pan: middle/shift-left; zoom: wheel; reset: R."""
+from dataclasses import replace
+from ..d3d.camera import EditorCamera, map_camera, for_document, editor_view_basis
+from ..d3d.overlays import pick_terrain as terrain_hit, pick_boxes
+from .viewport_input import CameraSurface, ViewportInput
 
+
+class Terrain3DView(CameraSurface, QOpenGLWidget):
+    """OpenGL terrain presentation and the shared viewport editing adapter."""
+
+    orbit_changed = Signal(object)
+    camera_changed = Signal(object)
+    stroke_started = Signal(float, float, str)
+    stroke_moved = Signal(float, float)
+    stroke_finished = Signal()
+    objects_picked = Signal(object, bool)
+    feature_picked = Signal(str, int, int)
+    cursor_moved = Signal(float, float)
+    cycle_placement = Signal(int)
     failed = Signal(str)
     first_presented = Signal(float)
     native_window_replaced = Signal(int)  # Never emitted: no device is bound to an HWND here.
@@ -307,11 +322,21 @@ class Terrain3DView(QOpenGLWidget):
         self._cleanup_surface = None
         self._context_destroyed_callback = None
         self._last_mouse = None
-        self._target = np.zeros(3, dtype=np.float32)
+        self._camera = EditorCamera((0, 0, 0), 55, -90, 500)
+        self.look_through = None
+        self._document = None
+        self._tool = self._brush = self._hover = None
+        self._selection = ()
+        self._track_selection = (-1, -1)
+        self._outline = ()
+        self._brush_vao = self._brush_vbo = 0
+        self._brush_dirty = True
+        self._overlay_requested = (None, .5)
+        from ..controllers import Controllers
+        from ..session import Session
+        self._input_controllers = Controllers(Session())
+        self.input = ViewportInput(self, self._input_controllers)
         self._radius = 100.0
-        self._distance = 300.0
-        self._yaw = -math.pi / 2
-        self._elevation = math.radians(55)
         self._framed = True
         self._failure = None
         self._cinematic_camera = None
@@ -338,6 +363,7 @@ class Terrain3DView(QOpenGLWidget):
         self.setFormat(fmt)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.frameSwapped.connect(self._frame_swapped)
+        self.setMouseTracking(True)
 
     def _sync_track_timer(self):
         running = (self._failure is None and not self._suspended and track_animation_needed(
@@ -380,6 +406,7 @@ class Terrain3DView(QOpenGLWidget):
 
     def suspend_rendering(self):
         self._suspended = True
+        self.cancel_gestures()
         self._resume_needs_frame = True
         self._track_timer.stop()
         self.setUpdatesEnabled(False)
@@ -411,13 +438,16 @@ class Terrain3DView(QOpenGLWidget):
         self._framebuffer_geometry = geometry
 
     def cancel_gestures(self):
+        self.input.focus_out()
+        self.set_hover(None)
         self._last_mouse = None
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()
 
-    def set_tracks(self, tracks, textures, visible=True, opacity=1.):
+    def set_tracks(self, tracks, textures=None, visible=True, opacity=1.):
         if not math.isfinite(opacity) or not 0 <= opacity <= 1:
             raise ValueError("Track opacity must be in 0..1")
+        textures = textures or {}
         tracks = tuple(tracks or ())
         signature = (tracks, tuple((name, id(image)) for name, image in sorted(textures.items())))
         if signature != self._track_signature:
@@ -439,14 +469,116 @@ class Terrain3DView(QOpenGLWidget):
         self._sync_track_timer()
         self.update()
 
-    def set_cinematic_camera(self, sample=None):
-        """A temporary camera override; disabling restores the orbit view."""
-        if sample is not None and (sample.camera is None or sample.target is None):
-            sample = None
-        self._cinematic_camera = sample
+    def set_document(self, document):
+        if document is self._document:
+            return
+        self._document = document
+        self.reset_map_camera()
+
+    def reset_map_camera(self):
+        pose = map_camera(self._document)
+        if pose is not None:
+            self.camera = pose
+        else:
+            self.reset_camera()
+
+    def set_tool(self, tool):
+        self._tool = tool
+        self.input.set_effective_tool(tool)
+        self._apply_overlay()
+
+    def set_brush(self, brush):
+        if self._brush == brush:
+            return
+        self._brush = brush
+        self._push_brush()
+
+    def set_selection(self, ids):
+        self._selection = tuple(ids or ())
+
+    def set_track_selection(self, index=-1, point=-1):
+        self._track_selection = (int(index), int(point))
+
+    def pick_track(self, pos):
+        return False
+
+    def editing_capabilities(self):
+        context = self.context()
+        return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects"}) if (
+            context is not None and context.isValid() and self._failure is None) else frozenset()
+
+    def camera_matrices(self):
+        camera = self.effective_camera
+        _, view, projection = camera.matrices(*self.view_size())
+        return camera.eye, view, projection
+
+    def unproject(self, pos):
+        width, height = self.view_size()
+        inverse = np.linalg.inv(self._mvp().astype(np.float64))
+        x, y = 2*pos.x()/width-1, 1-2*pos.y()/height
+        near = np.array((x, y, -1., 1.)) @ inverse
+        far = np.array((x, y, 1., 1.)) @ inverse
+        near, far = near[:3]/near[3], far[:3]/far[3]
+        direction = far-near
+        length = np.linalg.norm(direction)
+        return (near, direction/length) if np.isfinite(length) and length > 0 else None
+
+    def pick_terrain(self, pos):
+        if self._model is None or self._model.heights is None:
+            return None
+        ray = self.unproject(pos)
+        point = terrain_hit(self._heightfield_geometry(), *ray) if ray is not None else None
+        return None if point is None else (float(point[0]/20), float(point[1]/20))
+
+    def pick_object(self, pos, additive):
+        if self._model is None or not self._show_objects:
+            return
+        ray = self.unproject(pos)
+        if ray is None:
+            return
+        objects = self._model.objects or ()
+        markers = self._markers[:, :3].reshape(-1, 2, 3)
+        boxes = [(line.mean(axis=0), np.maximum((line.max(axis=0)-line.min(axis=0))/2, 10.))
+                 for line in markers]
+        hit = pick_boxes(*ray, boxes) if objects else None
+        self.objects_picked.emit([objects[hit].objectid] if hit is not None else [], additive)
+
+    def set_hover(self, point):
+        hover = None if point is None else (point[0]*20, point[1]*20)
+        if self._hover == hover:
+            return
+        self._hover = hover
+        self._push_brush()
+
+    def _push_brush(self):
+        outline = self._brush_paths(self._hover)
+        if outline is getattr(self, "_outline", None):
+            return
+        self._outline = outline
+        self._brush_dirty = True
+        if not self._suspended:
+            self.update()
+
+    @property
+    def terrain_overlay_active(self):
+        return self._tool == "Paint passability" or self._overlay_requested[0] is not None
+
+    def _apply_overlay(self):
+        rgba, opacity = self._overlay_requested
+        if self._tool == "Paint passability" and self._model is not None and self._model.passability is not None:
+            from ..raster import passability_rgba
+            rgba, opacity = passability_rgba(self._model.passability), 1.
+        self._overlay, self._overlay_opacity = rgba, opacity
+        self._overlay_dirty = True
         self.update()
 
     def set_model(self, model: MapModel) -> None:
+        self._heightfield_cache = None
+        if model is None:
+            self._model = self._mesh = None
+            self._push_brush()
+            return
+        first = self._model is None
         mesh = build_mesh(model)
         markers = object_markers(model)
         # Delete old per-model resources immediately if the context is available;
@@ -475,7 +607,10 @@ class Terrain3DView(QOpenGLWidget):
         self._features_opacity = 1.0
         self._features_dirty = True
         self._overlay_dirty = True
-        self.reset_camera()
+        if first and map_camera(self._document) is None:
+            self.reset_camera()
+        self._push_brush()
+        self._apply_overlay()
         self.update()
 
     def set_textures(self, slot_images: dict[int, np.ndarray]) -> None:
@@ -532,9 +667,8 @@ class Terrain3DView(QOpenGLWidget):
             if self._model is not None and self._model.heights is not None and rgba.shape[:2] != self._model.heights.shape:
                 raise ValueError("Overlay must match the heightfield shape")
             rgba = np.array(rgba, copy=True, order="C")
-        self._overlay, self._overlay_opacity = rgba, float(opacity)
-        self._overlay_dirty = True
-        self.update()
+        self._overlay_requested = (rgba, float(opacity))
+        self._apply_overlay()
 
     def set_show_objects(self, show: bool) -> None:
         self._show_objects = bool(show)
@@ -544,20 +678,19 @@ class Terrain3DView(QOpenGLWidget):
         self._show_light = bool(show)
         self.update()
 
-    def reset_camera(self) -> None:
+    def reset_camera(self):
+        pose = for_document(EditorCamera((0, 0, 0), 55, -90, 500), self._document)
         if self._mesh is not None:
             bounds = self._mesh.bounds.copy()
             if len(self._markers):
                 bounds[0] = np.minimum(bounds[0], self._markers[:, :3].min(axis=0))
                 bounds[1] = np.maximum(bounds[1], self._markers[:, :3].max(axis=0))
-            self._target = bounds.mean(axis=0).astype(np.float32)
-            self._radius = max(float(np.linalg.norm(bounds[1] - bounds[0])) / 2, CELL_SIZE)
-        self._yaw, self._elevation = -math.pi / 2, math.radians(55)
-        aspect = max(self.width(), 1) / max(self.height(), 1)
-        half_fov = min(math.pi / 8, math.atan(math.tan(math.pi / 8) * aspect))
-        self._distance = 1.15 * self._radius / math.sin(half_fov)
-        self._framed = True
-        self.update()
+            self._radius = max(float(np.linalg.norm(bounds[1]-bounds[0]))/2, CELL_SIZE)
+            half_fov = min(math.radians(55)/2,
+                math.atan(math.tan(math.radians(55)/2)/(max(1, self.width())/max(1, self.height()))))
+            pose = replace(pose, target=bounds.mean(axis=0),
+                distance=self._radius/math.sin(half_fov)*1.2)
+        self.camera = pose
 
     def initializeGL(self) -> None:
         try:
@@ -661,14 +794,16 @@ class Terrain3DView(QOpenGLWidget):
                 GL.glDeleteShader(shader)
 
     def _delete_mesh(self) -> None:
-        buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo) if n]
-        arrays = [n for n in (self._vao, self._marker_vao) if n]
+        buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo, getattr(self, '_brush_vbo', 0)) if n]
+        arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
             GL.glDeleteVertexArrays(len(arrays), arrays)
         if self._corners_tex:
             GL.glDeleteTextures([self._corners_tex])
+        self._brush_vao = self._brush_vbo = 0
+        self._brush_dirty = True
         self._vao = self._vbo = self._ebo = self._marker_vao = self._marker_vbo = self._corners_tex = 0
 
     def _release_resources(self) -> None:
@@ -690,6 +825,7 @@ class Terrain3DView(QOpenGLWidget):
 
     def cleanup(self) -> None:
         """Release resources while current; safe to call repeatedly."""
+        self.cancel_gestures()
         self._cleanup_context(self._gl_context, self._cleanup_surface)
 
     def event(self, event) -> bool:
@@ -873,7 +1009,7 @@ class Terrain3DView(QOpenGLWidget):
             self._track_program = self._compile(_TRACK_VERTEX, _TRACK_FRAGMENT)
         GL.glUseProgram(self._track_program)
         uniform = lambda name: GL.glGetUniformLocation(self._track_program, name)
-        GL.glUniformMatrix4fv(uniform("mvp"), 1, False, mvp)
+        GL.glUniformMatrix4fv(uniform("mvp"), 1, False, np.ascontiguousarray(mvp, dtype=np.float32))
         GL.glUniform1i(uniform("track_texture"), 0)
         GL.glUniform1i(uniform("surface"), 1)
         GL.glActiveTexture(GL.GL_TEXTURE1)
@@ -882,9 +1018,7 @@ class Terrain3DView(QOpenGLWidget):
         GL.glUniform1f(uniform("family_opacity"), self._tracks_opacity)
         h, w = self._model.heights.shape
         GL.glUniform2f(uniform("grid_extent"), w-1, h-1)
-        direction, _, _ = self._camera_basis()
-        eye = (self._target + self._distance * direction if self._cinematic_camera is None
-               else self._cinematic_camera.camera)
+        eye = self.effective_camera.eye
         GL.glUniform3f(uniform("eye"), *eye)
         GL.glUniform1i(uniform("has_fog"), fog is not None)
         if fog is not None:
@@ -920,40 +1054,34 @@ class Terrain3DView(QOpenGLWidget):
             GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
 
     def _camera_basis(self):
-        direction = np.array([math.cos(self._elevation) * math.cos(self._yaw),
-                              math.cos(self._elevation) * math.sin(self._yaw),
-                              math.sin(self._elevation)], dtype=np.float32)
-        right = np.cross([0, 0, 1], direction)
-        right /= np.linalg.norm(right)
-        up = np.cross(direction, right)
-        return direction, right, up
+        right, up, back = editor_view_basis(self.camera.pitch_deg, self.camera.yaw_deg)
+        return back, right, up
 
-    def _mvp(self) -> np.ndarray:
-        direction, right, up = self._camera_basis()
-        eye = self._target + self._distance * direction
-        sample = self._cinematic_camera
-        if sample is not None:
-            from ..cinematic_eval import camera_basis
-            forward, right, up = camera_basis(sample.camera, sample.target, sample.roll)
-            direction = -np.asarray(forward, dtype=np.float32)
-            eye = np.asarray(sample.camera, dtype=np.float32)
-        view = np.eye(4, dtype=np.float32)
-        view[:3, :3] = np.stack((right, up, direction))
-        view[:3, 3] = -view[:3, :3] @ eye
-        near = max(0.1, self._distance - self._radius * 1.5)
-        far = max(near + 1, self._distance + self._radius * 3)
-        f = 1 / math.tan(math.pi / 8)
-        if sample is not None:
-            near = .1
-            far = max(10000., self._distance + self._radius * 3,
-                      float(np.linalg.norm(eye-self._target)) + self._radius * 3)
-            f = 1 / math.tan(math.radians(float(np.clip(sample.fov, .01, 179.))) / 2)
-        aspect = max(self.width(), 1) / max(self.height(), 1)
-        projection = np.zeros((4, 4), dtype=np.float32)
-        projection[0, 0], projection[1, 1] = f / aspect, f
-        projection[2, 2], projection[2, 3] = (far + near) / (near - far), 2 * far * near / (near - far)
-        projection[3, 2] = -1
-        return np.ascontiguousarray((projection @ view).T)
+    def _mvp(self):
+        _, view, projection = self.effective_camera.matrices(*self.view_size())
+        depth = np.eye(4, dtype=np.float64)
+        depth[2, 2], depth[3, 2] = 2., -1.
+        return np.ascontiguousarray(view.astype(np.float64) @ projection.astype(np.float64) @ depth, dtype=np.float32)
+
+    def _draw_brush(self, mvp):
+        if not self._outline:
+            return
+        if not self._brush_vao:
+            self._brush_vao = GL.glGenVertexArrays(1)
+            self._brush_vbo = GL.glGenBuffers(1)
+        GL.glBindVertexArray(self._brush_vao)
+        if self._brush_dirty:
+            points = np.concatenate([np.stack((p[:-1], p[1:]), axis=1).reshape(-1, 3) for p in self._outline])
+            vertices = np.ascontiguousarray(np.c_[points, np.tile((1., 1., 0.), (len(points), 1))], dtype=np.float32)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._brush_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, vertices.nbytes, vertices, GL.GL_DYNAMIC_DRAW)
+            self._attributes((3, 3))
+            self._brush_count = len(vertices)
+            self._brush_dirty = False
+        GL.glUseProgram(self._marker_program)
+        GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False,
+                             np.ascontiguousarray(mvp, dtype=np.float32))
+        GL.glDrawArrays(GL.GL_LINES, 0, self._brush_count)
 
     def paintGL(self) -> None:
         if self._failure is not None or self._suspended:
@@ -995,7 +1123,7 @@ class Terrain3DView(QOpenGLWidget):
         GL.glDisable(GL.GL_BLEND)
         GL.glUseProgram(self._program)
         uniform = lambda name: GL.glGetUniformLocation(self._program, name)
-        GL.glUniformMatrix4fv(uniform("mvp"), 1, False, mvp)
+        GL.glUniformMatrix4fv(uniform("mvp"), 1, False, np.ascontiguousarray(mvp, dtype=np.float32))
         for unit, target, texture, name in ((0, GL.GL_TEXTURE_2D_ARRAY, self._terrain_tex, "terrain"),
                                           (1, GL.GL_TEXTURE_2D, self._corners_tex, "corners"),
                                           (2, GL.GL_TEXTURE_2D, self._overlay_tex, "overlay"),
@@ -1028,58 +1156,22 @@ class Terrain3DView(QOpenGLWidget):
             self._draw_tracks(mvp, fog)
         if not preview and self._show_objects and len(self._markers):
             GL.glUseProgram(self._marker_program)
-            GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, mvp)
+            GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, np.ascontiguousarray(mvp, dtype=np.float32))
             GL.glBindVertexArray(self._marker_vao)
             GL.glDrawArrays(GL.GL_LINES, 0, len(self._markers))
+        if not preview:
+            self._draw_brush(mvp)
         GL.glBindVertexArray(0)
         GL.glUseProgram(0)
         GL.glActiveTexture(GL.GL_TEXTURE0)
 
-    def resizeGL(self, w: int, h: int) -> None:
-        if self._framed:
-            self.reset_camera()
+    def resizeGL(self, w, h):
+        pass
 
-    def mousePressEvent(self, event) -> None:
-        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
-            self._last_mouse = event.position()
-            self.setFocus()
-            event.accept()
-        else:
-            super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._last_mouse is None:
-            return
-        delta = event.position() - self._last_mouse
-        self._last_mouse = event.position()
-        buttons = event.buttons()
-        pan = bool(buttons & Qt.MouseButton.MiddleButton or
-                   buttons & Qt.MouseButton.LeftButton and event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        if pan:
-            _, right, up = self._camera_basis()
-            scale = 2 * self._distance * math.tan(math.pi / 8) / max(self.height(), 1)
-            self._target += (-delta.x() * right + delta.y() * up) * scale
-        elif buttons & Qt.MouseButton.LeftButton:
-            self._yaw -= delta.x() * 0.008
-            self._elevation = float(np.clip(self._elevation + delta.y() * 0.008,
-                                            math.radians(5), math.radians(89)))
-        self._framed = False
-        self.update()
-        event.accept()
-
-    def mouseReleaseEvent(self, event) -> None:
-        self._last_mouse = None
-        event.accept()
-
-    def wheelEvent(self, event) -> None:
-        self._distance = float(np.clip(self._distance * math.exp(-event.angleDelta().y() / 120 * 0.15),
-                                       self._radius * 0.05, self._radius * 100))
-        self._framed = False
-        self.update()
-        event.accept()
-
-    def keyPressEvent(self, event) -> None:
-        super().keyPressEvent(event)
+    def leaveEvent(self, event):
+        if not self.input.active():
+            self.set_hover(None)
+        super().leaveEvent(event)
 
 
 class _OffscreenTerrain:

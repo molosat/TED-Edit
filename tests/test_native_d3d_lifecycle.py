@@ -279,7 +279,10 @@ def test_pending_reset_auxiliary_window_loss_recovers_and_presents(app, native_w
         view._timer.stop()
         old = view.renderer
         target = old.create_target(8, 6)
-        view.camera.yaw_deg, view.camera.distance = 41.0, 777.0
+        pose = view.camera
+        pose.yaw_deg, pose.distance = 41.0, 777.0
+        view.camera = pose
+        assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
 
         def before_render(renderer):
             nonlocal replacement
@@ -324,7 +327,10 @@ def test_forced_hwnd_replacement_recreates_and_presents(app):
     window.show()
     try:
         assert hotswap_spike.wait_for(lambda: view.renderer is not None)
-        view.camera.yaw_deg = 41.0
+        pose = view.camera
+        pose.yaw_deg = 41.0
+        view.camera = pose
+        assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
         replaced, presented, failures = [], [], []
         view.native_window_replaced.connect(replaced.append)
         view.first_presented.connect(presented.append)

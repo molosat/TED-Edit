@@ -100,10 +100,9 @@ def test_legacy_build_up_checkbox(legacy_window, flat_map):
 
 def test_unwritable_affected_object_refuses_before_terrain_stamp(hub, seated_map, monkeypatch):
     from tededit import kernel
-    original = kernel.stage_object_operations
-    def refuse(raw, operations):
+    def refuse(view, objectids):
         raise kernel.WriteRefusal("object-refused", "Affected object cannot be moved")
-    monkeypatch.setattr(kernel, "stage_object_operations", refuse)
+    monkeypatch.setattr(kernel, "preflight_object_moves", refuse)
     before = seated_map.heights.copy(), seated_map.preview_bytes, seated_map.history.labels
     reports = []; hub.height.status.connect(lambda level, text: reports.append((level, text)))
     hub.session_controller.set("tool", "Raise")
@@ -111,6 +110,57 @@ def test_unwritable_affected_object_refuses_before_terrain_stamp(hub, seated_map
     np.testing.assert_array_equal(seated_map.heights, before[0])
     assert (seated_map.preview_bytes, seated_map.history.labels) == before[1:]
     assert reports[-1][0] == "error" and seated_map.history.stroke is None
+
+
+def test_new_unwritable_object_cancels_later_stamp(hub, seated_map, monkeypatch):
+    from tededit import brushes, kernel
+
+    doc = seated_map
+    hub.session_controller.set("tool", "Raise")
+    hub.height.set("radius", 20)
+    before = (doc.heights.tobytes(), doc.preview_bytes, doc.objects,
+              tuple(doc.pending_operations), doc.history.labels, doc.dirty)
+    preflight, stamp = kernel.preflight_object_moves, brushes.raise_height
+    checked, stamped = [], []
+    refused = False
+
+    def check(view, objectids):
+        nonlocal refused
+        ids = tuple(objectids)
+        checked.extend(ids)
+        if 13 in ids:
+            # The new object's first terrain stamp has not run yet.
+            assert doc.heights[1, 1] == 0
+            refused = True
+            raise kernel.WriteRefusal("object-refused", "New affected object cannot be moved")
+        return preflight(view, ids)
+
+    def apply_stamp(*args, **kwargs):
+        assert not refused
+        stamped.append(args[2])
+        return stamp(*args, **kwargs)
+
+    monkeypatch.setattr(kernel, "preflight_object_moves", check)
+    monkeypatch.setattr(brushes, "raise_height", apply_stamp)
+    reports = []
+    hub.height.status.connect(lambda level, text: reports.append((level, text)))
+    assert hub.strokes.begin(16, 16)
+    assert set(checked) == {11, 12} and len(stamped) == 1
+    assert doc.heights.tobytes() != before[0]
+    hub.strokes.move(1, 1)
+    assert refused and checked.count(13) == 1
+    assert checked.count(11) == checked.count(12) == 1
+    assert not hub.strokes.active and not hub.strokes.preflighted_objects
+    assert doc.history.stroke is None and hub.pending_window is None
+    assert (doc.heights.tobytes(), doc.preview_bytes, doc.objects,
+            tuple(doc.pending_operations), doc.history.labels, doc.dirty) == before
+    assert reports[-1][0] == "error"
+    assert not hub.end_stroke()
+    # Cancellation must also discard the successful objects' cached checks.
+    refused = False
+    assert hub.strokes.begin(16, 16)
+    assert checked.count(11) == checked.count(12) == 2
+    hub.end_stroke()
 
 
 @pytest.mark.parametrize("three_d_active", [False, True])
@@ -148,14 +198,15 @@ def test_movement_reseating_refusal_restores_both_views(
     raster_windows.clear()
     def refuse(*_):
         raise kernel.WriteRefusal("movement-reseat-refused", "Movement reseating refused")
-    monkeypatch.setattr(kernel, "stage_object_operations", refuse)
-    h.strokes.move(18, 16)
+    monkeypatch.setattr(kernel, "preflight_object_moves", refuse)
+    # Reach object 13, which has not been checked by earlier stamps.
+    h.strokes.move(1, 1)
     np.testing.assert_array_equal(doc.heights, before[0])
     assert (doc.preview_bytes, doc.objects, doc.dirty) == before[1:]
     assert doc.history.labels == () and doc.history.stroke is None
     assert not h.strokes.active and h.pending_window is None
     assert w.view._raster.pixmap().toImage() == image
-    assert raster_windows == [None]
+    assert raster_windows[-1] is None and raster_windows.count(None) == 1
     for key, expected in rasters.items():
         np.testing.assert_array_equal(w._rasters[key], expected)
     if not three_d_active:

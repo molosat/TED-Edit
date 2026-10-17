@@ -1,34 +1,203 @@
-"""Camera command metadata. Surface attachment and pose behavior land in M2."""
+"""Editable orbit state and transient camera modes shared by both shells."""
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from PySide6.QtCore import Signal
+
+from ..camera_math import game_pose, game_table, overhead, same_pose
+from ..d3d.camera import EditorCamera, LookThroughCamera, map_camera, for_document
+from ..terrain import sample_height
 from .base import ToolController
-from .schema import Applicability, Command
+from .schema import Applicability, Command, Parameter, Setting, StateSource
+
+if TYPE_CHECKING:
+    from ..ui.viewport_input import ViewportSurface
 
 
-def _not_ready(_):
-    return Applicability.when(False, "Camera adapter is not ready")
+def _ready(controller):
+    return Applicability.when(controller.map_document is not None, "Open a map")
 
 
 class CameraController(ToolController):
     id = attribute = "camera"
     title = "Camera"
+    pose_requested = Signal(object)
+    SETTINGS = (Setting("mode", str, "Perspective", "Camera", "Camera", 0,
+        state_source=StateSource.VIEW,
+        choices=tuple((name, name) for name in ("Perspective", "Overhead", "Game camera"))),)
     COMMANDS = (
         Command("camera.overhead", "Overhead", "overhead", target_document="none", shortcut=("Ctrl+D",),
-                availability=_not_ready, transaction_boundary="view"),
+                availability=_ready, transaction_boundary="view"),
         Command("camera.home", "Home", "home", target_document="none", shortcut=("Home",), scope="viewport",
-                availability=_not_ready, transaction_boundary="view", legacy_alias="Reset Camera"),
-        Command("camera.perspective", "Perspective", "perspective", target_document="none", availability=_not_ready,
-                transaction_boundary="view"),
-        Command("camera.game", "Game camera", "game", target_document="none", availability=_not_ready,
-                transaction_boundary="view"),
+                availability=_ready, transaction_boundary="view", legacy_alias="Reset Camera"),
+        Command("camera.perspective", "Perspective", "perspective", target_document="none",
+                availability=_ready, transaction_boundary="view"),
+        Command("camera.game", "Game camera", "game", target_document="none",
+                availability=_ready, transaction_boundary="view"),
+        Command("camera.centre_on", "Centre camera", "centre_on", target_document="none",
+                parameters=(Parameter("x", float, "X"), Parameter("y", float, "Y")),
+                availability=_ready, transaction_boundary="view"),
     )
 
+    def __init__(self, hub):
+        super().__init__(hub)
+        self._pose = EditorCamera((0, 0, 0), 55, -90, 500)
+        self._surface = None
+        self._perspective_pose = None
+        self._saved = None
+        self._held = False
+        self._prior_mode = "Perspective"
+
+    def attached(self):
+        settings = getattr(self.host, "settings", None)
+        mode = settings.value("view/camera_mode", "Perspective") if settings else "Perspective"
+        if mode in ("Perspective", "Overhead"):
+            self._values["mode"] = mode
+
+    def current(self):
+        return replace(self._pose)
+
+    def configure(self, document):
+        self.leaving()
+        super().configure(document)
+        self._perspective_pose = None
+        if document is not None:
+            pose = map_camera(document)
+            if pose is None:
+                from ..terrain import build_mesh
+                import math
+                import numpy as np
+                bounds = build_mesh(document.to_model()).bounds
+                radius = max(float(np.linalg.norm(bounds[1]-bounds[0]))/2, 20.)
+                pose = for_document(EditorCamera(bounds.mean(axis=0), 55, -90,
+                    radius/math.sin(math.radians(55)/2)*1.2), document)
+            # A reloaded map starts with its own saved/default Perspective pose,
+            # even when the persisted mode initially displays it from overhead.
+            self._perspective_pose = replace(pose)
+            self.set_pose(overhead(document) if self.get("mode") == "Overhead" else pose)
+
+    def set_pose(self, pose):
+        if not isinstance(pose, EditorCamera):
+            raise TypeError("Editable camera must be an EditorCamera")
+        if not same_pose(self._pose, pose):
+            self._pose = replace(pose)
+            self.pose_requested.emit(self.current())
+
+    def _adopt(self, pose):
+        self._pose = replace(pose)
+
+    def attach_surface(self, surface: "ViewportSurface | None"):
+        old = self._surface
+        if old is surface:
+            return
+        if old is not None:
+            old.orbit_changed.disconnect(self._adopt)
+            self.pose_requested.disconnect(self._apply)
+        self._surface = surface
+        if surface is not None:
+            surface.camera = self.current()
+            surface.orbit_changed.connect(self._adopt)
+            self.pose_requested.connect(self._apply)
+
+    def _apply(self, pose):
+        if self._surface is not None:
+            self._surface.camera = pose
+            self._surface.request_frame()
+
+    def navigable(self):
+        if self._surface is not None and isinstance(self._surface.effective_camera, LookThroughCamera):
+            self.report("warning", "Leave cinematic look-through to move the camera")
+            return False
+        return True
+
+    def _mode(self, mode):
+        ToolController.set(self, "mode", mode)
+        settings = getattr(self.host, "settings", None)
+        if settings is not None:
+            settings.setValue("view/camera_mode", mode)
+
+    def set(self, name, value, *, force=False):
+        if name == "mode":
+            method = {"Perspective": self.perspective, "Overhead": self.overhead, "Game camera": self.game}.get(value)
+            return bool(method and method())
+        return super().set(name, value, force=force)
+
     def overhead(self):
-        return False
+        if self.map_document is None or not self.navigable():
+            return False
+        self.leaving()
+        if self.get("mode") == "Perspective":
+            self._perspective_pose = self.current()
+        self.set_pose(overhead(self.map_document))
+        self._mode("Overhead")
+        return True
 
     def home(self):
-        return False
+        if not self.navigable():
+            return False
+        self.leaving()
+        if self.host is not None:
+            self.host._reset_map_camera()
+        self._mode("Perspective")
+        return True
 
     def perspective(self):
-        return False
+        if not self.navigable():
+            return False
+        self.leaving()
+        if self.get("mode") == "Overhead" and self._perspective_pose is not None:
+            self.set_pose(self._perspective_pose)
+        self._mode("Perspective")
+        return True
+
+    def _enter_game(self):
+        self._saved = self.current()
+        self._prior_mode = self.get("mode")
+        table = game_table(getattr(self.host, "game_data", None),
+                           getattr(self.map_document, "kind", None) == "space")
+        self.set_pose(game_pose(self.current(), table))
 
     def game(self):
-        return False
+        if not self.navigable():
+            return False
+        if self._saved is None:
+            self._enter_game()
+        # Latched game camera is transient too; never persist its mode.
+        ToolController.set(self, "mode", "Game camera")
+        return True
+
+    def hold_game(self, pressed):
+        if pressed:
+            # Space is inert while latched; its release must not consume the
+            # latch's saved pose or change the user's selected mode.
+            if self.get("mode") == "Game camera":
+                return
+            if not self._held and self.navigable():
+                self._held = True
+                if self._saved is None:
+                    self._enter_game()
+        elif self._held:
+            self.leaving()
+
+    def leaving(self):
+        self._held = False
+        if self._saved is not None:
+            saved, self._saved = self._saved, None
+            self.set_pose(saved)
+            ToolController.set(self, "mode", self._prior_mode)
+
+    def close_transients(self):
+        self.leaving()
+        super().close_transients()
+
+    def centre_on(self, x, y):
+        doc = self.map_document
+        if doc is None or not self.navigable():
+            return False
+        model = doc.to_model()
+        if model.heights is None:
+            return False
+        rows, cols = model.heights.shape
+        if not (0 <= x <= (cols-1)*20 and 0 <= y <= (rows-1)*20):
+            return False
+        self.set_pose(replace(self.current(), target=(x, y, sample_height(model.heights, x, y))))
+        return True

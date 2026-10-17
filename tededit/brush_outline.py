@@ -1,0 +1,56 @@
+"""Shape-aware brush support boundary, clipped and draped on the terrain."""
+import math
+import numpy as np
+from .terrain import HeightfieldGeometry, sample_heights
+
+
+_CORNERS = np.array(((-1, -1), (1, -1), (1, 1), (-1, 1), (-1, -1)), dtype=float)
+_SQUARE = np.concatenate([a+(b-a)*np.arange(64)[:, None]/64
+                          for a, b in zip(_CORNERS, _CORNERS[1:])])
+_ANGLES = np.arange(128)*2*math.pi/128
+_CIRCLE = np.c_[np.cos(_ANGLES), np.sin(_ANGLES)]
+
+
+def brush_outline(heights, centre_world, brush):
+    if heights is None or brush is None:
+        return ()
+    geometry = heights if isinstance(heights, HeightfieldGeometry) else HeightfieldGeometry(heights)
+    heights = geometry.heights
+    centre = np.asarray(centre_world, dtype=float)
+    if (not geometry.valid
+            or centre.shape != (2,) or not np.isfinite(centre).all()
+            or not math.isfinite(brush.radius) or brush.radius <= 0):
+        return ()
+    radius = brush.radius
+    points = _SQUARE if brush.shape == "square" else _CIRCLE
+    points = centre + radius*points
+    points = np.vstack((points, points[0]))
+    xmax, ymax = (heights.shape[1]-1)*20., (heights.shape[0]-1)*20.
+
+    # Liang-Barsky for every segment and all four boundaries at once.
+    a, delta = points[:-1], np.diff(points, axis=0)
+    p = np.column_stack((-delta[:, 0], delta[:, 0], -delta[:, 1], delta[:, 1]))
+    q = np.column_stack((a[:, 0], xmax-a[:, 0], a[:, 1], ymax-a[:, 1]))
+    parallel = abs(p) < 1e-12
+    ratios = np.divide(q, p, out=np.zeros_like(q), where=~parallel)
+    lo = np.maximum(0., np.max(np.where((p < 0) & ~parallel, ratios, -np.inf), axis=1))
+    hi = np.minimum(1., np.min(np.where((p > 0) & ~parallel, ratios, np.inf), axis=1))
+    valid = (lo < hi) & ~np.any(parallel & (q < 0), axis=1)
+    if not valid.any():
+        return ()
+    starts = np.clip((a+lo[:, None]*delta)[valid], (0, 0), (xmax, ymax))
+    ends = np.clip((a+hi[:, None]*delta)[valid], (0, 0), (xmax, ymax))
+    # Compare consecutive surviving segments, as the scalar algorithm does,
+    # including across rejected segments and the closing seam.
+    breaks = np.r_[True, np.any(abs(ends[:-1]-starts[1:]) > 1e-7, axis=1)]
+    first = np.flatnonzero(breaks)
+    last = np.r_[first[1:], len(ends)]
+    paths = [np.vstack((starts[i], ends[i:j])) for i, j in zip(first, last)]
+    if len(paths) > 1 and np.all(abs(paths[-1][-1]-paths[0][0]) <= 1e-7):
+        paths[0] = np.vstack((paths[-1], paths[0][1:]))
+        paths.pop()
+    xy = np.concatenate(paths)
+    vertices = np.empty((len(xy), 3), dtype=np.float32)
+    vertices[:, :2] = xy
+    vertices[:, 2] = sample_heights(heights, xy[:, 0], xy[:, 1])+.1
+    return tuple(np.split(vertices, np.cumsum([len(path) for path in paths[:-1]])))

@@ -66,6 +66,9 @@ class FakeTerrainView(QWidget):
             return lambda *args, **kwargs: None
         raise AttributeError(name)
 
+    def editing_capabilities(self):
+        return frozenset({"pick_terrain", "stroke", "brush_ring"})
+
     def set_model(self, model):
         self.model = model
 
@@ -172,7 +175,7 @@ def test_modern_is_bare_themed_view_only_and_has_no_docks(map_window, fake_3d):
     assert shell.status.segment("message") == "hello"
     view = window.terrain_view
     assert isinstance(view, fake_3d) and window.view_host.three_d_active()
-    assert view.tool is None and view.brush is None              # view-only: nothing edits
+    assert view.tool == "Raise" and view.brush is not None       # M2 core editing
     assert window.controllers.tool() == "Raise"                    # the tool itself is kept
     exempt = window.view_host.view_widgets()
     assert [w for root in shell.theme_roots() for w in unthemed_widgets(root, exempt)] == []

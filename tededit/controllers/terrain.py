@@ -527,6 +527,7 @@ class StrokeEngine:
         self.bounds = None
         self.offsets = {}
         self.original_positions = {}
+        self.preflighted_objects = set()
         self.mode = "primary"
         self.base_tool = None
         self.elapsed = 0.0
@@ -554,6 +555,7 @@ class StrokeEngine:
             effective = "Lower" if tool == "Raise" else "Raise"
         self.document = doc
         self.bounds, self.offsets, self.original_positions = None, {}, {}
+        self.preflighted_objects.clear()
         if tool in HEIGHT_TOOLS:
             from ..terrain import sample_height
             world = doc.to_model().heights
@@ -561,9 +563,11 @@ class StrokeEngine:
             self.offsets = {o.objectid: o.position[2] - sample_height(world, *o.position[:2]) for o in doc.objects}
             try:
                 rows, cols, _ = brushes.weights(hub.height.brush(), grid_to_world(gx, gy), doc.width, doc.height)
-                doc.preflight_reseat(self.offsets, (rows.start, rows.stop, cols.start, cols.stop))
+                self.preflighted_objects.update(doc.preflight_reseat(
+                    self.offsets, (rows.start, rows.stop, cols.start, cols.stop),
+                    checked=self.preflighted_objects))
             except Exception as exc:
-                self.document = None
+                self._clear()
                 hub.height.report("error", kernel.error_message(exc))
                 return False
         self.settings = (effective, hub.brush_for(tool), hub.height.get("target"), hub.height.get("seed"),
@@ -589,7 +593,9 @@ class StrokeEngine:
         try:
             before = doc.heights[rows, columns].copy() if plane == "heights" else None
             if plane == "heights":
-                doc.preflight_reseat(self.offsets, (rows.start, rows.stop, columns.start, columns.stop))
+                self.preflighted_objects.update(doc.preflight_reseat(
+                    self.offsets, (rows.start, rows.stop, columns.start, columns.stop),
+                    checked=self.preflighted_objects))
             getattr(brushes, OPERATIONS[tool])(doc, brush, centre, **kwargs)
             if before is not None:
                 ys, xs = np.nonzero(before != doc.heights[rows, columns])
@@ -600,6 +606,12 @@ class StrokeEngine:
                     self.bounds = bounds if old is None else (min(old[0], bounds[0]), max(old[1], bounds[1]),
                                                              min(old[2], bounds[2]), max(old[3], bounds[3]))
         except Exception as exc:
+            # A preflight failure on a later stamp must cancel the transaction
+            # explicitly. Finishing it could successfully reseat earlier stamps
+            # and silently commit a partial stroke after this stamp was refused.
+            hub.pending_window = None
+            self.bounds = None
+            doc.history.cancel_stroke()
             hub.end_stroke()
             hub.height.report("error", kernel.error_message(exc))
             hub.prompts.error("Brush refused", kernel.error_message(exc))
@@ -649,6 +661,7 @@ class StrokeEngine:
     def _clear(self):
         self.settings = self.document = self.position = self.bounds = None
         self.offsets, self.original_positions = {}, {}
+        self.preflighted_objects.clear()
         self.elapsed = 0.0
         self.distance = 0.0
         self.base_tool = None

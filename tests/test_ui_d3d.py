@@ -106,8 +106,14 @@ def test_native_map_camera_resets_and_keeps_orbit_pose_during_edits(app, monkeyp
     view.set_model(synthetic_model())
     view.set_document(object())
     assert view.camera.pitch_deg == 34 and view.camera.yaw_deg == 70
-    view.camera.pitch_deg = 60
-    view.camera.target[0] = 999
+    pose = view.camera
+    pose.pitch_deg = 60
+    view.camera = pose
+    assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
+    pose = view.camera
+    pose.target[0] = 999
+    view.camera = pose
+    assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
     view.set_model(synthetic_model())
     assert view.camera.pitch_deg == 60
     view.reset_map_camera()
@@ -452,7 +458,8 @@ def test_native_view_looks_through_the_cinematic_camera(app):
     sample = CinematicSample(camera=(100., 0., 50.), target=(100., 200., 50.), fov=40., roll=0.)
     view.set_cinematic_camera(sample)
     camera = view.view_camera
-    assert camera is not orbit and view.camera is orbit
+    from tededit.camera_math import same_pose
+    assert camera is not orbit and same_pose(view.camera, orbit)
     eye, matrix, projection = view.camera_matrices()
     np.testing.assert_allclose(eye, (100, 0, 50))
     np.testing.assert_allclose(matrix, look_at_rh((100, 0, 50), (100, 200, 50)), atol=1e-6)
@@ -467,10 +474,10 @@ def test_native_view_looks_through_the_cinematic_camera(app):
     np.testing.assert_allclose(np.abs(up), (1, 0, 0), atol=1e-6)
     # A degenerate sample or clearing it restores the orbit view.
     view.set_cinematic_camera(CinematicSample((1., 1., 1.), (1., 1., 1.), 40., 0.))
-    assert view.view_camera is orbit
+    assert same_pose(view.view_camera, orbit)
     view.set_cinematic_camera(sample)
     view.set_cinematic_camera(None)
-    assert view.view_camera is orbit
+    assert same_pose(view.view_camera, orbit)
     view.close()
 
 

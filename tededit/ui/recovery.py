@@ -9,6 +9,7 @@ from .bindings import Links
 
 RENDERER_STAGES = ("initialization", "rendering", "timeout")
 RETRY_TIMEOUT_MS = 5000
+DELIVERED_EDITING = frozenset({"pick_terrain", "stroke", "brush_ring"})
 
 
 class RendererRecovery(QObject):
@@ -26,6 +27,16 @@ class RendererRecovery(QObject):
         self._recovery_timer.setSingleShot(True)
         self._recovery_timer.timeout.connect(self._resume_recovery)
         window.interface_switcher.finished.connect(self._switch_finished)
+
+    @staticmethod
+    def check_editing(view):
+        capabilities = getattr(view, "editing_capabilities", None)
+        try:
+            supported = frozenset(capabilities()) if callable(capabilities) else frozenset()
+        except Exception as exc:
+            return f"The 3D view cannot edit: {exc}"
+        missing = DELIVERED_EDITING-supported
+        return "The 3D view cannot edit: missing " + ", ".join(sorted(missing)) if missing else None
 
     def renderer_failed(self, message):
         """The window's failure path: the 3D view could not start or stopped."""
@@ -192,6 +203,10 @@ class RendererRecovery(QObject):
 
     def _retry_presented(self, attempt, view, _moment):
         if not self._matches(attempt, view) or self.window._terrain_failure_timer.isActive():
+            return
+        reason = self.check_editing(view)
+        if reason:
+            self._retry_failed(attempt, view, reason)
             return
         self._release_retry()
         self.window.renderer_failure = ""

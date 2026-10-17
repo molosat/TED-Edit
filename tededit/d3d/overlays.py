@@ -464,31 +464,68 @@ def _slab(origin, direction, low, high):
 
 def pick_terrain(heights, origin, direction, step=5.0):
     """First intersection of the ray with the bilinear heightfield, or None."""
-    heights = np.asarray(heights, dtype=np.float64)
-    if heights.ndim != 2 or min(heights.shape) < 2:
+    from ..terrain import HeightfieldGeometry
+    geometry = heights if isinstance(heights, HeightfieldGeometry) else HeightfieldGeometry(heights)
+    if not geometry.valid:
         return None
-    rows, columns = heights.shape
+    heights = geometry.pick_heights
     origin, direction = np.asarray(origin, dtype=np.float64), np.asarray(direction, dtype=np.float64)
-    low = np.array((0.0, 0.0, float(heights.min()) - 1.0))
-    high = np.array(((columns - 1) * CELL, (rows - 1) * CELL, float(heights.max()) + 1.0))
+    low, high = geometry.bounds
     near, far = _slab(origin, direction, low, high)
     near = max(float(near), 0.0)
     if not far >= near:
         return None
-    t = np.append(np.arange(near, far, step), far)
+    # Traverse only cells crossed by this ray. A bilinear patch cannot exceed
+    # its highest corner, so cells wholly below the ray need no samples.
+    crossings = [np.array([near, far])]
+    for axis, grid in enumerate((geometry.grid_x, geometry.grid_y)):
+        if direction[axis] != 0:
+            times = (grid-origin[axis])/direction[axis]
+            crossings.append(times[(times > near) & (times < far)])
+    edges = np.unique(np.concatenate(crossings))
+    mid = (edges[:-1]+edges[1:])*.5
+    rows, cols = heights.shape
+    ix = np.clip(((origin[0]+mid*direction[0])/CELL).astype(np.intp), 0, cols-2)
+    iy = np.clip(((origin[1]+mid*direction[1])/CELL).astype(np.intp), 0, rows-2)
+    z = origin[2]+edges*direction[2]
+    maximum = geometry.cell_max[iy, ix]
+    possible = np.minimum(z[:-1], z[1:]) <= maximum+1e-9*(1+abs(maximum))
+    # Keep the original step lattice (including np.arange's rounded stride)
+    # and far endpoint: narrow crossings it used to miss must stay misses.
+    count = int(np.ceil((far-near)/step))
+    stride = (near+step)-near
+    if count and possible.any():
+        left = np.maximum(0, np.floor((edges[:-1][possible]-near)/stride).astype(np.intp)-1)
+        right = np.minimum(count-1, np.ceil((edges[1:][possible]-near)/stride).astype(np.intp)+1)
+        lengths = np.maximum(0, right-left+1)
+        offsets = np.cumsum(lengths)-lengths
+        indices = np.unique(np.repeat(left, lengths)+np.arange(lengths.sum())-np.repeat(offsets, lengths))
+        t = np.append(near+indices*stride, far)
+    else:
+        t = np.array([far])
     points = origin + t[:, None] * direction
     above = points[:, 2] - _bilinear(heights, points[:, 0], points[:, 1])
     hits = np.flatnonzero(above <= 0)
     if not len(hits):
         return None
     i = int(hits[0])
-    if i == 0:
+    if t[i] == near:
         return points[0]
-    a, b = t[i - 1], t[i]
+    b = t[i]
+    # Pruned samples were above the terrain. Refine the immediately preceding
+    # lattice interval, rather than the potentially much larger pruned gap.
+    a = near+(count-1)*stride if i == len(t)-1 else b-stride
+    a = max(near, a)
     for _ in range(30):
         mid = (a + b) / 2
-        p = origin + mid * direction
-        if p[2] - _bilinear(heights, np.array([p[0]]), np.array([p[1]]))[0] <= 0:
+        x, y, z = origin + mid * direction
+        fx, fy = min(max(x/CELL, 0.), cols-1), min(max(y/CELL, 0.), rows-1)
+        ix, iy = min(int(fx), cols-2), min(int(fy), rows-2)
+        tx, ty = fx-ix, fy-iy
+        h00, h10 = float(heights[iy, ix]), float(heights[iy, ix+1])
+        h01, h11 = float(heights[iy+1, ix]), float(heights[iy+1, ix+1])
+        height = (h00*(1-tx)+h10*tx)*(1-ty)+(h01*(1-tx)+h11*tx)*ty
+        if z-height <= 0:
             b = mid
         else:
             a = mid

@@ -45,7 +45,10 @@ def three_document_session(window):
     window.tabs.setCurrentIndex(1)                    # create the 3D view
     window.tabs.setCurrentIndex(0)
     view = window.terrain_view
-    view.camera.yaw_deg, view.camera.distance = 77.0, 640.0
+    pose = view.camera
+    pose.yaw_deg, pose.distance = 77.0, 640.0
+    view.camera = pose
+    assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
 
 
 def state(window):

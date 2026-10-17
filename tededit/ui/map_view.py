@@ -58,6 +58,7 @@ class ObjectMarker(QGraphicsPathItem):
 
 
 class MapView(QGraphicsView):
+    centre_camera_requested = Signal(float, float)
     cursor_moved = Signal(float, float)
     object_selected = Signal(int)
     stroke_started = Signal(float, float)
@@ -94,6 +95,7 @@ class MapView(QGraphicsView):
         self._raster = None
         self._outline = None
         self._brush = None
+        self._centring = False
         self._drawing = False
         self._cursor_point = None
         self.object_tool = "Select"
@@ -211,6 +213,7 @@ class MapView(QGraphicsView):
         super().keyPressEvent(event)
 
     def cancel_gestures(self):
+        self._centring = False
         """Drop uncommitted pointer gestures and their previews (§2.4 step 2).
         A running document stroke is closed by the controllers, not here."""
         self._placement_drag = None
@@ -751,6 +754,19 @@ class MapView(QGraphicsView):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self._cursor_point = self.mapToScene(event.position().toPoint())
+        alt_hit = False
+        if event.button() == Qt.LeftButton and event.modifiers() & Qt.AltModifier:
+            point = self._event_grid(event)
+            model = self._feature_model
+            alt_hit = self._nearest_marker(event.position()) is not None or any(
+                self._pick_feature(family, event.position()) is not None for family in self.feature_items)
+            if (not alt_hit and model is not None and model.heights is not None
+                    and 0 <= point.x() <= model.heights.shape[1]-1
+                    and 0 <= point.y() <= model.heights.shape[0]-1):
+                self._centring = True
+                self.centre_camera_requested.emit(point.x()*20, point.y()*20)
+                event.accept()
+                return
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self._placement_drag = None
             self.clear_placement_preview()
@@ -764,7 +780,7 @@ class MapView(QGraphicsView):
             self._pan_position = event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
-        elif event.button() == Qt.MouseButton.LeftButton and self._brush is not None:
+        elif event.button() == Qt.MouseButton.LeftButton and self._brush is not None and not alt_hit:
             self.setFocus()
             self._drawing = True
             point = self._event_grid(event)
@@ -823,6 +839,9 @@ class MapView(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._centring:
+            event.accept()
+            return
         if self._pan_position is not None:
             delta = event.position() - self._pan_position
             self._pan_position = event.position()
@@ -854,6 +873,11 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._centring:
+            if event.button() == Qt.LeftButton:
+                self._centring = False
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._placement_drag is not None:
             x, y, line = self._placement_drag
             point = self._event_grid(event)

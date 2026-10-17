@@ -168,6 +168,7 @@ class MainWindow(QMainWindow):
         self._terrain_failure_timer.timeout.connect(lambda: self._terrain_failed(self._terrain_failure_message))
         self.tabs = QTabWidget(self)
         self.view = MapView(self)
+        self.view.centre_camera_requested.connect(self.controllers.camera.centre_on)
         self.view.pending_track = self.controllers.tracks.pending
         self.tabs.addTab(self.view, "2D Map")
         self.tabs.addTab(QLabel("Select this tab to load the 3D terrain view."), "3D View")
@@ -361,6 +362,23 @@ class MainWindow(QMainWindow):
         self.view_menu = view_menu
         self._command_action(view_menu, "view.fit")
         self.map_camera_action = self._command_action(view_menu, "view.map_camera")
+        camera_menu = view_menu.addMenu("Camera")
+        self.camera_mode_actions = {}
+        self.camera_mode_group = QActionGroup(self)
+        self.camera_mode_group.setExclusive(True)
+        for mode, command in (("Perspective", "camera.perspective"), ("Overhead", "camera.overhead"),
+                              ("Game camera", "camera.game")):
+            action = self._command_action(camera_menu, command)
+            action.setCheckable(True)
+            self.camera_mode_group.addAction(action)
+            self.camera_mode_actions[mode] = action
+        self._command_action(camera_menu, "camera.home")
+        def sync_camera_mode(name):
+            if name == "mode":
+                for mode, action in self.camera_mode_actions.items():
+                    action.setChecked(self.controllers.camera.get("mode") == mode)
+        self.controllers.camera.changed.connect(sync_camera_mode)
+        sync_camera_mode("mode")
         interface_menu = view_menu.addMenu("Interface")
         self._command_action(interface_menu, "interface.legacy")
         self._command_action(interface_menu, "interface.modern")
@@ -498,6 +516,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _detach_document(self):
+        self.controllers.camera.leaving()
         self.controllers.end_stroke()
         self._selection_order = []
         self._track_selection = (-1, -1)
@@ -515,6 +534,8 @@ class MainWindow(QMainWindow):
         # The previous map was saved, unchanged or discarded on the way here.
         self._clear_autosave()
         self.session.set_document("map", document)
+        self.controllers.camera.configure(document)
+        self._camera_document = document
         self._configure_settings_panel(document)
         document.callbacks.append(self._document_changed)
         self._show_snapshot(document.to_model())
@@ -936,7 +957,9 @@ class MainWindow(QMainWindow):
         from ..features import TOOLS
         tool = self.controllers.tool()
         if self.shell is not None and self.shell.name == "modern":
-            tool = None   # Phase 1 Modern is view-only (§2.5): navigation, no picking or brush
+            from ..controllers.terrain import HEIGHT_TOOLS
+            if tool not in (*HEIGHT_TOOLS, "Paint texture", "Paint passability", "Water"):
+                tool = None
         editable = self.document is not None and self.document.editable
         view.set_tool(tool)
         view.set_brush(self.controllers.brush_for(tool) if editable else None)
@@ -1019,6 +1042,11 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_terrain_edit_links"):
             self._terrain_edit_links.release()
         self._terrain_edit_links = Links()
+        from .viewport_input import ViewportInput
+        if isinstance(getattr(view, "input", None), ViewportInput):
+            view.input.bind_controllers(self.controllers)
+            self.controllers.camera.attach_surface(view)
+            self._sync_terrain_tool()
         for signal, slot in (("stroke_started", self._begin_stroke), ("stroke_moved", self._move_stroke),
                              ("stroke_finished", self._end_stroke), ("objects_picked", self._terrain_objects_picked),
                              ("feature_picked", self._terrain_feature_picked), ("cursor_moved", self.update_readout),
@@ -1246,6 +1274,7 @@ class MainWindow(QMainWindow):
         return True
 
     def save_map(self, _checked=False, *, path=None):
+        self.controllers.camera.leaving()
         self._end_stroke()
         if self.document is None or not (self.document.editable or self.document.objects_editable):
             return False
@@ -1382,7 +1411,7 @@ class MainWindow(QMainWindow):
         if view is not None and hasattr(view, "reset_map_camera"):
             view.reset_map_camera()
         else:
-            self.statusBar().showMessage("Map camera requires the Direct3D 9 renderer")
+            self.statusBar().showMessage("The map camera is unavailable")
 
     def test_in_game(self, _checked=False):
         self._end_stroke()
@@ -1660,15 +1689,29 @@ class MainWindow(QMainWindow):
                     view.failed.connect(self._defer_terrain_failure)
                 self._connect_terrain_view(view)
                 self.terrain_view = view
+                self._sync_terrain_tool()
                 old = self.view_host.set_3d_widget(view)
                 if old is not None:
                     old.deleteLater()
                 self._terrain_dirty = True
-                QTimer.singleShot(100, self._check_terrain_context)
+                QTimer.singleShot(100, self, lambda candidate=view:
+                    self._check_terrain_context() if candidate is self.terrain_view else None)
             except Exception as exc:
                 self._terrain_failed(str(exc))
                 return
         self._sync_terrain()
+        self._update_cinematic()
+        if (self.terrain_view is not None and hasattr(self.terrain_view, 'expect_first_present')
+                and self.interface_switcher.pending is None and not self.renderer_recovery.retry_pending):
+            candidate = self.terrain_view
+            if hasattr(self, "_terrain_ready_links"):
+                self._terrain_ready_links.release()
+            links = self._terrain_ready_links = Links()
+            def ready(moment):
+                links.release()
+                self._terrain_editing_ready(candidate)
+            links.connect(candidate.first_presented, ready)
+            candidate.expect_first_present()
         reason = getattr(self.terrain_view, "renderer_fallback_reason", "")
         if reason:
             self.statusBar().showMessage(reason)
@@ -1705,8 +1748,22 @@ class MainWindow(QMainWindow):
     def _retire_terrain_input(self):
         """Finish edits and disconnect an adapter before any rendering cleanup."""
         self.controllers.end_stroke()
+        self.controllers.camera.leaving()
+        self.controllers.camera.attach_surface(None)
+        if hasattr(self, "_terrain_ready_links"):
+            self._terrain_ready_links.release()
         if hasattr(self, "_terrain_edit_links"):
             self._terrain_edit_links.release()
+
+    def _terrain_editing_ready(self, view):
+        if view is not self.terrain_view:
+            return
+        if self.interface_switcher.pending is not None or self.renderer_recovery.retry_pending:
+            return  # those transactions check their matching candidate at readiness
+        reason = self.renderer_recovery.check_editing(view)
+        if reason:
+            self._terrain_failure_message = reason
+            self._terrain_failure_timer.start(0)
 
     def _check_terrain_context(self):
         view = self.terrain_view
@@ -1720,16 +1777,21 @@ class MainWindow(QMainWindow):
             return
         try:
             if self._terrain_dirty:
+                retained = self.controllers.camera.current()
+                retain = getattr(self, "_camera_document", None) is self.document
                 self.terrain_view.set_model(self.model)
                 if hasattr(self.terrain_view, "set_document"):
                     self.terrain_view.set_document(self.document)
+                self._camera_document = self.document
+                if retain:
+                    self.controllers.camera.set_pose(retained)
                 self._terrain_dirty = False
                 self._apply_terrain_features()
             visible, opacity = self._layer_state("passability")
             self.terrain_view.set_overlay(self._rasters.get("passability") if visible else None, opacity)
             if hasattr(self.terrain_view, "set_wireframe"):
                 self.terrain_view.set_wireframe(self._layer_state("wireframe")[0])
-                self._sync_terrain_tool()
+            self._sync_terrain_tool()
             self.terrain_view.set_show_objects(self._layer_state("objects")[0])
             if hasattr(self.terrain_view, "set_show_light"):
                 self.terrain_view.set_show_light(self._layer_state("light")[0])
@@ -2165,6 +2227,13 @@ class MainWindow(QMainWindow):
         self.controllers.pending_window = value
 
     def _begin_stroke(self, gx, gy, mode="primary"):
+        if self.controllers.tool() == "Paint texture":
+            texture = self.controllers.texture
+            if texture.get("mode") == "Sample":
+                texture.sample(gx, gy)
+                return False
+            if texture.get("mode") == "Fill":
+                return bool(texture.fill(gx, gy))
         return self.controllers.strokes.begin(gx, gy, mode=mode)
 
     def _move_stroke(self, gx, gy):

@@ -436,12 +436,15 @@ def test_qt_lifecycle_and_orbit_without_dll(monkeypatch):
         app.processEvents()
         assert any(call[0] == "resize" for call in created[0].calls)
         original_yaw, original_distance = view.yaw, view.distance
-        view._mouse = QPointF(10, 10)
+        press = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(10, 10), QPointF(10, 10),
+                            Qt.MouseButton.RightButton, Qt.MouseButton.RightButton,
+                            Qt.KeyboardModifier.ControlModifier)
+        view.mousePressEvent(press)
         move = QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(30, 20), QPointF(30, 20),
-                           Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
-                           Qt.KeyboardModifier.NoModifier)
+                           Qt.MouseButton.NoButton, Qt.MouseButton.RightButton,
+                           Qt.KeyboardModifier.ControlModifier)
         view.mouseMoveEvent(move)
-        assert view.yaw < original_yaw
+        assert view.yaw > original_yaw
         wheel = QWheelEvent(QPointF(30, 20), QPointF(30, 20),
                             QPoint(), QPoint(0, 120),
                             Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,

@@ -157,6 +157,10 @@ class OverlayScene:
         """The blob at the cursor's terrain point, or None to hide it."""
         self._brush = None if centre is None or not radius else (float(centre[0]), float(centre[1]), float(radius))
 
+    def set_brush_outline(self, paths):
+        self._outline = tuple(paths)
+        self._brush = ("outline", tuple(path.tobytes() for path in paths)) if paths else None
+
     def set_selection(self, boxes):
         """(centre, extents[, select box]) per selected object, in selection
         order; the select box is the type's Scale_Factor x Select_Box_Scale
@@ -356,7 +360,19 @@ class OverlayScene:
         # The key is recorded only once the blob is settled, so a pending
         # device reset retries the upload on the next sync.
         self._blob, self._blob_key, self._blob_failures = None, None, []
-        if key is not None:
+        if key is not None and key[0] == "outline":
+            points = np.concatenate([np.stack((path[:-1], path[1:]), axis=1).reshape(-1, 3)
+                                     for path in self._outline])
+            vertices = np.zeros((len(points), 6), np.float32)
+            vertices[:, :3] = points
+            vertices[:, 3] = np.array([0xFFFFFF00], np.uint32).view(np.float32)[0]
+            try:
+                self._blob = (self.renderer.set_prim_mesh(vertices, FVF_LINE), len(points)//2)
+            except Exception as exc:
+                if not _recoverable(exc):
+                    raise
+                self._blob_failures = [f"Brush outline not drawn: {exc}"]
+        elif key is not None:
             vertices, indices = overlays.brush_blob(model.heights, key[:2], key[2])
             if len(indices):
                 try:
@@ -446,7 +462,7 @@ class OverlayScene:
         needed = []
         if self._chunks and self._terrain_on():
             needed += [(overlays.PASSABILITY_EFFECT, 0), (overlays.PASSABILITY_EFFECT, 1)]
-        if self._boundary or self._rings is not None:
+        if self._boundary or self._rings is not None or (self._brush and self._brush[0] == "outline"):
             needed.append((OPAQUE_EFFECT, -1))
         if self._blob is not None or self._selection_mesh is not None:
             needed.append((ALPHA_EFFECT, -1))
@@ -481,6 +497,12 @@ class OverlayScene:
 
     @property
     def brush_draws(self):
+        if self._brush is not None and self._brush[0] == "outline":
+            effect = self._effects.get((OPAQUE_EFFECT, -1)) if self._blob is not None else None
+            if effect is None:
+                return []
+            mesh, count = self._blob
+            return [(effect, mesh, 0, count, -1, PRESET_BOUNDARY, PRESET_BOUNDARY_AFTER, -1, TOPOLOGY_LINES, -1)]
         effect = self._effects.get((ALPHA_EFFECT, -1)) if self._blob is not None else None
         texture = self._textures.get(BRUSH_TEXTURE_KEY)
         if effect is None or texture is None:

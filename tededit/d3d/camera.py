@@ -110,11 +110,25 @@ def editor_camera_eye(target, pitch_deg, yaw_deg, distance) -> np.ndarray:
     the editor's clamps. Pitch is elevation; yaw 0 looks north from the south.
     """
     pitch = math.radians(min(max(pitch_deg, EDITOR_PITCH_RANGE[0]), EDITOR_PITCH_RANGE[1]))
-    yaw = math.radians(min(max(yaw_deg, EDITOR_YAW_RANGE[0]), EDITOR_YAW_RANGE[1]))
+    yaw = math.radians(normalize_yaw(yaw_deg))
     distance = min(max(distance, EDITOR_DISTANCE_RANGE[0]), EDITOR_DISTANCE_RANGE[1])
     direction = np.array((-math.sin(yaw) * math.cos(pitch), -math.cos(yaw) * math.cos(pitch),
                           math.sin(pitch)))
     return np.asarray(target, dtype=float) + distance * direction
+
+
+def normalize_yaw(yaw_deg: float) -> float:
+    value = math.fmod(yaw_deg, 360.0)
+    return value if value else 0.0
+
+
+def editor_view_basis(pitch_deg, yaw_deg):
+    pitch, yaw = math.radians(pitch_deg), math.radians(normalize_yaw(yaw_deg))
+    back = np.array((-math.sin(yaw)*math.cos(pitch), -math.cos(yaw)*math.cos(pitch), math.sin(pitch)))
+    up = (0, 1, 0) if abs(math.cos(pitch)) < 1e-6 else (0, 0, 1)
+    right = np.cross(up, back)
+    right /= np.linalg.norm(right)
+    return right, np.cross(back, right), back
 
 
 @dataclass
@@ -141,6 +155,11 @@ class EditorCamera:
 
     def __post_init__(self):
         self.target = _xyz(self.target, "target").copy()
+        if not all(math.isfinite(v) for v in (self.pitch_deg, self.yaw_deg, self.distance)):
+            raise ValueError("Camera pose must be finite")
+        self.pitch_deg = float(np.clip(self.pitch_deg, *EDITOR_PITCH_RANGE))
+        self.yaw_deg = normalize_yaw(self.yaw_deg)
+        self.distance = float(np.clip(self.distance, *EDITOR_DISTANCE_RANGE))
         self.matrices(1, 1)  # Validate the pose and projection before native use.
 
     @property
@@ -155,9 +174,11 @@ class EditorCamera:
     def matrices(self, width, height):
         if not all(math.isfinite(v) and v > 0 for v in (width, height)):
             raise ValueError("Camera dimensions must be finite and positive")
-        # At a pole +Z is parallel to the sight line; use a stable alternate up.
-        up = (0, 1, 0) if abs(math.cos(math.radians(self.pitch_deg))) < 1e-6 else (0, 0, 1)
-        return (np.eye(4, dtype=np.float32), look_at_rh(self.eye, self.target, up),
+        basis = editor_view_basis(self.pitch_deg, self.yaw_deg)
+        view = np.eye(4, dtype=np.float64)
+        view[:3, :3] = np.column_stack(basis)
+        view[3, :3] = -self.eye @ view[:3, :3]
+        return (np.eye(4, dtype=np.float32), np.ascontiguousarray(view, dtype=np.float32),
                 self.projection(width, height))
 
 

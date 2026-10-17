@@ -295,7 +295,10 @@ def test_hwnd_replacement_rebuilds_the_scene_in_modern(make_window, make_map):
     old_renderer, old_scene = view.renderer, scene_resources(view)
     document, model = old_scene._document, old_scene._model
     textures = dict(view._raw_textures)
-    view.camera.yaw_deg = 63.0
+    pose = view.camera
+    pose.yaw_deg = 63.0
+    view.camera = pose
+    assert view.camera.distance == pose.distance and view.camera.yaw_deg == pose.yaw_deg
     generation = view.native_window_generation
     method = hotswap_spike.force_new_native_window(view)
     assert method is not None

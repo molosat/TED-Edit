@@ -103,7 +103,7 @@ class MapDocument:
         self.pending_field_ops = []
         self.pending_operations = []
         self._object_base_bytes = self._object_preview_bytes = self.original_bytes
-        self._read_cache_preview = self.preview_bytes
+        self._read_cache_revision = None
         self._derived_reads = {}
         self._saved_objects = self.objects
         self._saved_features = (self.decals, self.tracks, self.zones)
@@ -369,13 +369,17 @@ class MapDocument:
         return self._cached_read("current_environment", kernel.current_env)
 
     def _cached_read(self, name, read):
-        # preview_bytes already owns immutable staged bytes; never serialize
-        # the tree to answer a read. Identity also catches changes during undo
-        # restoration, before _notify announces the completed revision.
+        # ted_envsets reads the header kind, environment list and current marker
+        # (c:1/c:0x100), independently of object transforms and brush planes.
+        # Settings/transform snapshots change for every settings writer and are
+        # restored by Undo/Redo. The source identity also refreshes after Save.
+        # Keep kernel refusals cached on the same revision as successful reads.
         preview = self.preview_bytes
-        if self._read_cache_preview is not preview:
+        revision = (self._settings_signature, self.original_bytes)
+        if (self._read_cache_revision is None
+                or any(a is not b for a, b in zip(self._read_cache_revision, revision))):
             self._derived_reads.clear()
-            self._read_cache_preview = preview
+            self._read_cache_revision = revision
         if name not in self._derived_reads:
             try:
                 self._derived_reads[name] = (read(preview), None)
@@ -1031,7 +1035,6 @@ class MapDocument:
                                              or not np.array_equal(self.heights, self._lit_heights))
 
     def _notify(self):
-        self._derived_reads.clear()
         self._field_view_cache = None
         for callback in tuple(self.callbacks):
             callback(self)
@@ -1052,16 +1055,18 @@ class MapDocument:
     def _reseat_candidates(self, offsets, bounds):
         r0, r1, c0, c1 = bounds
         return tuple(o for o in self.objects if o.objectid in offsets
-                     and c0 - 1 <= np.clip(o.position[0] / 20, 0, self.width - 1) <= c1
-                     and r0 - 1 <= np.clip(o.position[1] / 20, 0, self.height - 1) <= r1)
+                     and c0 - 1 <= min(max(o.position[0] / 20, 0), self.width - 1) <= c1
+                     and r0 - 1 <= min(max(o.position[1] / 20, 0), self.height - 1) <= r1)
 
-    def preflight_reseat(self, offsets, bounds):
-        objects = self._reseat_candidates(offsets, bounds)
+    def preflight_reseat(self, offsets, bounds, *, checked=()):
+        """Check new candidates before a stamp and return their approved ids."""
+        from . import fields
+        objects = tuple(o for o in self._reseat_candidates(offsets, bounds) if o.objectid not in checked)
         if objects:
             if not self.objects_editable:
                 raise kernel.WriteRefusal("read-only-map", "Objects cannot be seated on this terrain")
-            kernel.stage_object_operations(self._object_preview_bytes,
-                [kernel.ObjectOperation("move", o.objectid, o.position) for o in objects])
+            kernel.preflight_object_moves(fields.view(self), (o.objectid for o in objects))
+        return {o.objectid for o in objects}
 
     def reseat_objects(self, offsets, bounds):
         from .terrain import sample_height
@@ -1069,9 +1074,16 @@ class MapDocument:
         if not objects:
             return 0
         world = self.heights.astype(np.float32) * self.height_scale
-        operations = [kernel.ObjectOperation("move", o.objectid,
-            (*o.position[:2], sample_height(world, *o.position[:2]) + offsets[o.objectid])) for o in objects]
-        return len(objects) if self._apply_objects(operations, "Seat objects") else 0
+        operations = []
+        for obj in objects:
+            z = sample_height(world, *obj.position[:2]) + offsets[obj.objectid]
+            # Compare the actual binary32 payload, with a small absolute
+            # tolerance for interpolation noise. Do not stage unchanged objects
+            # in the brush's rectangular bounds or gaps between stamps.
+            z = float(np.float32(z))
+            if abs(z - obj.position[2]) > 1e-5:
+                operations.append(kernel.ObjectOperation("move", obj.objectid, (*obj.position[:2], z)))
+        return len(operations) if operations and self._apply_objects(operations, "Seat objects") else 0
 
     def end_stroke(self):
         return self.history.end_stroke()

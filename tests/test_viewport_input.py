@@ -1,0 +1,186 @@
+"""Router tests connect the edit signals exactly once to real controllers."""
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from PySide6.QtCore import QObject, QPointF, Qt, Signal
+from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtTest import QTest
+
+from editing_helpers import app, hub, flat_map, bumpy_map, roughness
+from tededit.d3d.camera import EditorCamera
+from tededit.ui.viewport_input import ViewportInput
+
+
+class FakeSurface(QObject):
+    stroke_started = Signal(float, float, str)
+    stroke_moved = Signal(float, float)
+    stroke_finished = Signal()
+    cursor_moved = Signal(float, float)
+    cycle_placement = Signal(int)
+    orbit_changed = Signal(object)
+    camera_changed = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.camera = EditorCamera((0, 0, 0), 40, 0, 900)
+        self.pick = (10., 10.)
+        self.hover = None
+        self.picks = []
+
+    effective_camera = property(lambda self: self.camera)
+    def view_size(self): return (800, 600)
+    def pick_terrain(self, pos): return self.pick
+    def pick_object(self, pos, additive): self.picks.append(additive)
+    def pick_track(self, pos): return False
+    def set_hover(self, point): self.hover = point
+    def request_frame(self): pass
+
+
+def mouse(button, mods=Qt.NoModifier, x=0, y=0, kind=QMouseEvent.Type.MouseButtonPress):
+    return QMouseEvent(kind, QPointF(x, y), QPointF(x, y), button,
+        Qt.NoButton if kind == QMouseEvent.Type.MouseButtonRelease else button, mods)
+
+
+def mouse_move(x, y, buttons=Qt.LeftButton, mods=Qt.NoModifier):
+    return QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(x, y), QPointF(x, y), Qt.NoButton, buttons, mods)
+
+
+def wheel(delta, mods=Qt.NoModifier):
+    from PySide6.QtCore import QPoint
+    return QWheelEvent(QPointF(0, 0), QPointF(0, 0), QPoint(), QPoint(0, delta),
+                       Qt.NoButton, mods, Qt.NoScrollPhase, False)
+
+
+def drag(router, button, x, y, mods=Qt.NoModifier):
+    router.press(mouse(button, mods))
+    router.move(mouse_move(x, y, button, mods))
+    router.release(mouse(button, mods, x, y, QMouseEvent.Type.MouseButtonRelease))
+
+
+@pytest.fixture
+def surface():
+    return FakeSurface()
+
+
+@pytest.fixture
+def router(surface, hub):
+    result = ViewportInput(surface, hub)
+    surface.stroke_started.connect(lambda x, y, mode: hub.strokes.begin(x, y, mode=mode))
+    surface.stroke_moved.connect(hub.strokes.move)
+    surface.stroke_finished.connect(hub.end_stroke)
+    yield result
+    result.focus_out()
+
+
+def select(router, hub, tool):
+    hub.session_controller.set("tool", tool)
+    router.set_effective_tool(tool)
+
+
+def test_lmb_strokes_and_ctrl_inverts(router, hub, surface, flat_map):
+    started = []; surface.stroke_started.connect(lambda *args: started.append(args))
+    select(router, hub, "Raise")
+    router.press(mouse(Qt.LeftButton, Qt.ControlModifier)); router.release(mouse(Qt.LeftButton))
+    assert started == [(10., 10., "invert")]
+    assert flat_map.heights[10, 10] < 0 and len(flat_map.history.labels) == 1
+
+
+def test_lmb_never_orbits(router, hub, surface):
+    select(router, hub, "Select"); before = replace(surface.camera)
+    drag(router, Qt.LeftButton, 50, 0)
+    assert surface.camera.yaw_deg == before.yaw_deg
+    assert np.array_equal(surface.camera.target, before.target)
+    assert surface.picks == []
+
+
+def test_rmb_pans_ctrl_rmb_orbits_and_ctrl_switches_mid_drag(router, surface):
+    before = replace(surface.camera); drag(router, Qt.RightButton, 100, 0)
+    assert not np.array_equal(surface.camera.target, before.target)
+    assert surface.camera.yaw_deg == before.yaw_deg
+    before = replace(surface.camera); drag(router, Qt.RightButton, 100, 0, Qt.ControlModifier)
+    assert np.array_equal(surface.camera.target, before.target)
+    assert surface.camera.yaw_deg == pytest.approx(before.yaw_deg+13.2)
+    before = replace(surface.camera)
+    router.press(mouse(Qt.RightButton))
+    router.move(mouse_move(50, 0, Qt.RightButton))
+    router.move(mouse_move(100, 0, Qt.RightButton, Qt.ControlModifier))
+    router.release(mouse(Qt.RightButton))
+    assert not np.array_equal(surface.camera.target, before.target)
+    assert surface.camera.yaw_deg == pytest.approx(before.yaw_deg+6.6)
+
+
+def test_mmb_smooths_in_height_and_orbits_in_select(router, hub, surface, bumpy_map):
+    surface.pick = (16., 16.); started = []
+    surface.stroke_started.connect(lambda *args: started.append(args))
+    select(router, hub, "Raise"); drag(router, Qt.MiddleButton, 0, 0)
+    assert started[-1][2] == "smooth"
+    select(router, hub, "Select"); before = surface.camera.yaw_deg
+    drag(router, Qt.MiddleButton, 40, 0)
+    assert surface.camera.yaw_deg != before and len(started) == 1
+
+
+def test_shift_wheel_cycles_placement_only_in_place(router, hub, surface):
+    cycled = []; surface.cycle_placement.connect(cycled.append)
+    select(router, hub, "Place"); before = surface.camera.distance
+    router.wheel(wheel(120, Qt.ShiftModifier))
+    assert cycled == [1] and surface.camera.distance == before
+    select(router, hub, "Raise"); router.wheel(wheel(120, Qt.ShiftModifier))
+    assert cycled == [1] and surface.camera.distance == before-50
+
+
+def test_focus_loss_ends_stroke_as_one_entry(router, hub, surface, bumpy_map):
+    surface.pick = (16., 16.); select(router, hub, "Raise")
+    router.press(mouse(Qt.MiddleButton)); router.focus_out()
+    assert len(bumpy_map.history.labels) == 1
+    assert not router.active() and not router.held_keys() and not hub.strokes.active
+
+
+def test_tool_switch_mid_stroke_closes_it(router, hub, flat_map):
+    select(router, hub, "Raise"); router.press(mouse(Qt.LeftButton))
+    hub.session_controller.set("tool", "Paint texture")
+    router.set_effective_tool("Paint texture"); router.move(mouse_move(20, 20))
+    assert len(flat_map.history.labels) == 1 and not hub.strokes.active
+
+
+def test_stationary_smooth_hold_repeats_and_stops(router, hub, surface, bumpy_map, monkeypatch):
+    surface.pick = (16., 16.); select(router, hub, "Raise")
+    calls = []; original = hub.strokes.hold
+    monkeypatch.setattr(hub.strokes, "hold", lambda dt: (calls.append(dt), original(dt)))
+    router.press(mouse(Qt.MiddleButton)); first = roughness(bumpy_map)
+    QTest.qWait(350)
+    router.release(mouse(Qt.MiddleButton))
+    assert len(calls) == 3 and roughness(bumpy_map) < first
+    assert len(bumpy_map.history.labels) == 1
+    router.focus_out(); QTest.qWait(120)
+    assert len(calls) == 3 and not router.hold_timer.isActive()
+
+
+def test_effective_tool_gate_refuses_stale_session_tool(router, hub, surface, flat_map):
+    select(router, hub, "Raise"); router.set_effective_tool(None)
+    before = flat_map.preview_bytes
+    drag(router, Qt.LeftButton, 50, 0)
+    assert not flat_map.history.labels and flat_map.preview_bytes == before
+
+
+def test_hover_picking_skips_inactive_tools_and_navigation(router, hub, surface, monkeypatch):
+    picks = []
+    monkeypatch.setattr(surface, "pick_terrain", lambda pos: picks.append(pos) or surface.pick)
+    for i in range(50):
+        router.move(mouse_move(i, 0, Qt.NoButton))
+    assert not picks and surface.hover is None
+    select(router, hub, "Raise")
+    router.move(mouse_move(0, 0, Qt.NoButton))
+    assert len(picks) == 1 and surface.hover == surface.pick
+    for button, mods in ((Qt.RightButton, Qt.NoModifier), (Qt.RightButton, Qt.ControlModifier)):
+        router.press(mouse(button, mods))
+        for i in range(50):
+            router.move(mouse_move(i, 0, button, mods))
+        router.release(mouse(button, mods, 49, 0, QMouseEvent.Type.MouseButtonRelease))
+    assert len(picks) == 1 and surface.hover is None
+    router._keys.add(Qt.Key_Left)
+    router.move(mouse_move(20, 0, Qt.NoButton))
+    assert len(picks) == 1
+    router.focus_out()
+    router.move(mouse_move(20, 0, Qt.NoButton))
+    assert len(picks) == 2 and surface.hover == surface.pick

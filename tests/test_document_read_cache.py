@@ -72,7 +72,33 @@ def test_cached_kernel_refusal_keeps_category_and_message(environment_map, monke
     assert len(calls) == 1
     monkeypatch.setattr(kernel, name, original)
     brushes.raise_height(doc, Brush(radius=55, strength=25), (20, 20))
-    assert getattr(doc, read)() == (2 if read == "environment_count" else 0)
+    # Terrain cannot change the environment verdict, including a refusal.
+    with pytest.raises(kernel.WriteRefusal):
+        getattr(doc, read)()
+    assert doc.select_environment(1)
+    assert getattr(doc, read)() == (2 if read == "environment_count" else 1)
+
+
+def test_environment_cache_survives_object_and_height_notifications(environment_map, monkeypatch):
+    doc, _ = environment_map
+    assert (doc.environment_count(), doc.current_environment()) == (2, 0)
+    count, current = kernel.env_count, kernel.current_env
+
+    def unexpected_read(*_):
+        pytest.fail("Object/height revisions cannot invalidate environment reads")
+
+    monkeypatch.setattr(kernel, "env_count", unexpected_read)
+    monkeypatch.setattr(kernel, "current_env", unexpected_read)
+
+    def refresh(document):
+        assert (document.environment_count(), document.current_environment()) == (2, 0)
+
+    doc.callbacks.append(refresh)
+    assert doc.move_object(11, 30, 30)
+    assert doc.undo() and doc.redo()
+    assert brushes.raise_height(doc, Brush(radius=55, strength=25), (20, 20))
+    assert doc.undo() and doc.redo()
+    assert (count(doc.preview_bytes), current(doc.preview_bytes)) == (2, 0)
 
 
 def test_capability_cache_reuses_results_but_observes_live_kernel_evidence(monkeypatch):
