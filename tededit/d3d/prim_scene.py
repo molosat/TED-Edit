@@ -147,13 +147,16 @@ class PrimScene:
         self._sampler, self._cache, self._track_cache = None, {}, {}
 
     def set_model(self, model):
+        """The prims read only the heights (decals and tracks come from
+        set_decals and set_tracks), so an object edit rebuilds nothing,
+        unless the last build reported a failure, which it then retries."""
         heights = None if model is None else model.heights
         key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
         if key != self._heights_key:
             self._heights_key = key
             self._drop_geometry()
             self._dirty = True
-        elif model is not self._model:
+        elif model is not self._model and self.failures:
             self._dirty = True
         self._model = model
 

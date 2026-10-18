@@ -170,6 +170,14 @@ class MapDocument:
         return self._object_preview_bytes
 
     @property
+    def settings_revision(self):
+        """Objects whose identities change whenever a settings read can:
+        every settings writer and transform replaces the signature (Undo and
+        Redo restore it), and Save the opened bytes. Brush strokes, object
+        and feature edits change neither."""
+        return (self._settings_signature, self.original_bytes)
+
+    @property
     def objects_editable(self):
         if "objects" in self.errors:
             return False
@@ -374,7 +382,7 @@ class MapDocument:
         # Settings/transform snapshots change for every settings writer and are
         # restored by Undo/Redo. The source identity also refreshes after Save.
         # Keep kernel refusals cached on the same revision as successful reads.
-        revision = (self._settings_signature, self.original_bytes)
+        revision = self.settings_revision
         if (self._read_cache_revision is None
                 or any(a is not b for a, b in zip(self._read_cache_revision, revision))):
             self._derived_reads.clear()

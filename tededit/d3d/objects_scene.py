@@ -317,6 +317,7 @@ class ObjectScene:
         lighting = self._external_lighting
         if lighting is None:
             lighting = terrain_lighting(self._document)
+        previous = self.lighting, self._wind_vector
         self.lighting = lighting
         env = {"env": lighting.env}
         wind = float(_read(self._document, "env.wind_heading", env, 0.) or 0.)
@@ -339,7 +340,10 @@ class ObjectScene:
             # Sun-facing billboards follow the sun.
             self._light = light
             self._place(force={oid for oid, draws in self._draws.items() if any(d.sun for d in draws)})
-        self._frame_key = None
+        # The recorded blocks bind the lighting and the wind: an unchanged pair
+        # (a brush stroke or object edit) keeps them.
+        if lighting is not previous[0] or not np.array_equal(self._wind_vector, previous[1]):
+            self._frame_key = None
 
     def _place(self, force=False):
         """Re-place changed objects only: ``force`` True re-places all of them

@@ -60,23 +60,57 @@ def stencil_normals(z, cell=20.0):
     return n
 
 
-_NORMALS_CACHE = []   # [(key, normals)], most recent last
+_NORMALS_CACHE = []   # [(key, heights, normals)], most recent last
 _NORMALS_CACHE_SIZE = 2
+NORMALS_STATS = {"full": 0, "partial": 0}   # computations, for the call-count tests
+
+
+def changed_box(changed):
+    """(r0, r1, c0, c1), inclusive, around the True cells, or None."""
+    rows, cols = np.flatnonzero(changed.any(axis=1)), np.flatnonzero(changed.any(axis=0))
+    return None if not rows.size else (int(rows[0]), int(rows[-1]), int(cols[0]), int(cols[-1]))
+
+
+def _updated_normals(z, base_z, base_normals, cell):
+    """``base_normals`` with the vertices whose 3x3 stencil reads a changed
+    height recomputed. The stencil and the quantization are per vertex, so
+    the result is the whole map's computation, bit for bit."""
+    box = changed_box(z != base_z)
+    if box is None:
+        return base_normals
+    rows, cols = z.shape
+    # The vertices whose stencil reads a changed height, and the heights those
+    # stencils read; at the map's edge the window's edge padding is the map's.
+    r0, r1, c0, c1 = max(box[0] - 1, 0), min(box[1] + 1, rows - 1), max(box[2] - 1, 0), min(box[3] + 1, cols - 1)
+    w0, w1, v0, v1 = max(r0 - 1, 0), min(r1 + 1, rows - 1), max(c0 - 1, 0), min(c1 + 1, cols - 1)
+    window = stencil_normals(z[w0:w1 + 1, v0:v1 + 1], cell)[r0 - w0:r1 - w0 + 1, c0 - v0:c1 - v0 + 1]
+    normals = base_normals.copy()
+    normals[r0:r1 + 1, c0:c1 + 1] = quantize_normals(window)
+    return normals
 
 
 def editor_normals(z, cell=20.0):
     """The editor's quantized vertex normals. The terrain, the prims and the
     overlays ask for the same heights in one sync, and the quantization costs
-    seconds on a large map, so the last results are kept (read-only)."""
+    seconds on a large map, so the last results are kept (read-only). An
+    edited heightfield recomputes only the edit's neighbourhood from the
+    latest result of the same size."""
     z = np.ascontiguousarray(z, dtype=np.float32)
     key = (z.shape, float(cell), hash(z.tobytes()))
-    for i, (cached, normals) in enumerate(_NORMALS_CACHE):
+    for i, (cached, _, normals) in enumerate(_NORMALS_CACHE):
         if cached == key:
             _NORMALS_CACHE.append(_NORMALS_CACHE.pop(i))
             return normals
-    normals = quantize_normals(stencil_normals(z, cell))
+    base = next((entry for entry in reversed(_NORMALS_CACHE) if entry[0][:2] == key[:2]), None)
+    if base is not None and np.isfinite(z).all():
+        normals = _updated_normals(z, base[1], base[2], cell)
+        NORMALS_STATS["partial"] += 1
+    else:
+        normals = quantize_normals(stencil_normals(z, cell))
+        NORMALS_STATS["full"] += 1
     normals.flags.writeable = False
-    _NORMALS_CACHE.append((key, normals))
+    # A copy: the caller may later change its array in place.
+    _NORMALS_CACHE.append((key, z.copy(), normals))
     del _NORMALS_CACHE[:-_NORMALS_CACHE_SIZE]
     return normals
 
@@ -138,25 +172,66 @@ def terrain_passes(slots, hidden_slots=(), hard_slots=()):
     if slots.ndim != 2 or min(slots.shape) < 2 or not np.issubdtype(slots.dtype, np.integer):
         raise ValueError("Expected a slot grid with at least two rows and columns")
     hidden, hard = set(hidden_slots), set(hard_slots)
-    for cy in range((slots.shape[0] - 2) // 31 + 1):
-        for cx in range((slots.shape[1] - 2) // 31 + 1):
-            grid = chunk_grid(slots, cx, cy)
-            corners = np.stack((grid[:-1, :-1], grid[:-1, 1:], grid[1:, :-1], grid[1:, 1:]), axis=-1)
-            minimum = corners.min(axis=-1)
-            for slot in map(int, np.unique(grid)):
-                if slot in hidden:
-                    continue
-                touches = np.any(corners == slot, axis=-1)
-                alpha = grid == slot
-                fill = touches & ((minimum == slot) | (slot in hard))
-                alpha[:-1, :-1] |= fill
-                alpha[:-1, 1:] |= fill
-                alpha[1:, :-1] |= fill
-                alpha[1:, 1:] |= fill
-                r, c = np.nonzero(touches)
-                a = r * 32 + c
-                b = a + 32
-                indices = np.stack((a, a+1, b+1, a, b+1, b), axis=-1).ravel().astype(np.uint32)
-                yield TerrainPass(cx, cy, slot, alpha.astype(np.uint8)*255, indices,
-                                  np.array((1/640, 1/640, 0, 0), dtype=np.float32),
-                                  np.array((-(20*31*cx-10)/640, -(20*31*cy-10)/640, 0, 0), dtype=np.float32))
+    ny, nx = chunk_counts(slots.shape)
+    for cy in range(ny):
+        for cx in range(nx):
+            yield from chunk_passes(slots, cx, cy, hidden, hard)
+
+
+def present_slots(slots):
+    """The slots on the grid, ascending (np.unique's answer, by counting)."""
+    slots = np.asarray(slots)
+    if slots.dtype == np.uint8:
+        return np.flatnonzero(np.bincount(slots.ravel(), minlength=256)).astype(np.uint8)
+    return np.unique(slots)
+
+
+def chunk_counts(shape):
+    """(rows, columns) of 31-cell chunks over a vertex grid of ``shape``."""
+    return (shape[0] - 2) // 31 + 1, (shape[1] - 2) // 31 + 1
+
+
+def chunk_passes(slots, cx, cy, hidden_slots=(), hard_slots=()):
+    """One chunk's passes in terrain_passes' order (ascending slots); they
+    read only the chunk's own 32x32 slot grid."""
+    hidden, hard = set(hidden_slots), set(hard_slots)
+    grid = chunk_grid(slots, cx, cy)
+    corners = np.stack((grid[:-1, :-1], grid[:-1, 1:], grid[1:, :-1], grid[1:, 1:]), axis=-1)
+    minimum = corners.min(axis=-1)
+    for slot in map(int, np.unique(grid)):
+        if slot in hidden:
+            continue
+        touches = np.any(corners == slot, axis=-1)
+        alpha = grid == slot
+        fill = touches & ((minimum == slot) | (slot in hard))
+        alpha[:-1, :-1] |= fill
+        alpha[:-1, 1:] |= fill
+        alpha[1:, :-1] |= fill
+        alpha[1:, 1:] |= fill
+        r, c = np.nonzero(touches)
+        a = r * 32 + c
+        b = a + 32
+        indices = np.stack((a, a+1, b+1, a, b+1, b), axis=-1).ravel().astype(np.uint32)
+        yield TerrainPass(cx, cy, slot, alpha.astype(np.uint8)*255, indices,
+                          np.array((1/640, 1/640, 0, 0), dtype=np.float32),
+                          np.array((-(20*31*cx-10)/640, -(20*31*cy-10)/640, 0, 0), dtype=np.float32))
+
+
+def chunks_touching(changed):
+    """Row-major (cx, cy) of the chunks whose 32x32 vertex grid (chunk_grid)
+    holds a True vertex of the ``changed`` grid. Edge rows and columns
+    belong to both neighbouring chunks."""
+    changed = np.asarray(changed, dtype=bool)
+    box = changed_box(changed)
+    if box is None:
+        return []
+    rows, cols = changed.shape
+    ny, nx = chunk_counts(changed.shape)
+    out = []
+    for cy in range(max((box[0] - 1) // 31, 0), min(box[1] // 31, ny - 1) + 1):
+        r0, r1 = 31 * cy, min(31 * cy + 31, rows - 1)
+        for cx in range(max((box[2] - 1) // 31, 0), min(box[3] // 31, nx - 1) + 1):
+            c0, c1 = 31 * cx, min(31 * cx + 31, cols - 1)
+            if changed[r0:r1 + 1, c0:c1 + 1].any():
+                out.append((cx, cy))
+    return out

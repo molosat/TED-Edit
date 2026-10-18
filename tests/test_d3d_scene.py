@@ -144,6 +144,11 @@ def test_scene_binds_camera_and_replaces_resources():
     old = scene.mesh
     scene.set_model(synthetic_model())
     scene.sync(camera, 640, 480)
+    assert scene.mesh == old and not renderer.released  # an equal model rebuilds nothing
+    model = synthetic_model()
+    model.heights[3, 4] += 5
+    scene.set_model(model)
+    scene.sync(camera, 640, 480)
     assert ("mesh", old) in renderer.released
     assert scene.mesh != old
     old_texture = scene.texture

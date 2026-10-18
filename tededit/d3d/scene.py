@@ -1,14 +1,15 @@
 """Phase 1 land terrain shared by the native viewport and offscreen capture."""
 
 import struct
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from ..gamedata import texture_path
 from .renderer import UnknownParameterError
-from .terrain_lighting import cloud_planes, terrain_lighting
-from .terrain_passes import baked_chunk_indices, chunk_geometry, editor_normals, terrain_passes
+from .terrain_lighting import cloud_planes, same_lighting, settings_revision, terrain_lighting
+from .terrain_passes import (baked_chunk_indices, changed_box, chunk_counts, chunk_geometry, chunk_passes,
+                             chunks_touching, editor_normals, present_slots)
 
 TERRAIN_EFFECT = "TerrainRenderBump.fx"
 TERRAIN_PRESET = 0
@@ -58,6 +59,20 @@ def solid_texture(r, g, b, a=255):
     return struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, 1, 1, 32, 0x28) + bytes((b, g, r, a))
 
 
+@dataclass
+class _Chunk:
+    """A chunk's device resources: its mesh, its passes' blend textures,
+    inputs, parameter blocks and draws, and its whole-chunk triangle list
+    (first index, triangle count)."""
+    mesh: int
+    blends: list
+    inputs: list
+    whole: tuple
+    serial: int
+    blocks: list = field(default_factory=list)
+    draws: list = field(default_factory=list)
+
+
 class TerrainScene:
     def __init__(self, renderer, effects):
         self.renderer, self.effects = renderer, effects
@@ -70,12 +85,26 @@ class TerrainScene:
         self._missing = set()
         self._meshes, self._textures, self._blocks, self._draws = [], [], [], []
         self._pass_inputs = []
+        # Per chunk, row-major, and the cloud and per-slot textures they share.
+        self._chunks, self._shared, self._per_slot, self._cloud = {}, [], {}, None
+        # The heights, slots and normals the chunks were built from; _full
+        # marks an input every chunk reads (the document, the textures).
+        self._built = None
+        self._full = True
+        self._lighting_key = None
+        self._serial = 0
         # (cx, cy) -> (mesh, first index of the whole-chunk triangle list,
         # its triangle count), which the water bake and reflections draw
         # (pass42 section 6; hole cells left out, pass49).
         self.chunk_meshes = {}
-        # Bumped whenever meshes, textures, blocks or the effect change.
+        # (cx, cy) -> a serial that changes whenever the chunk is rebuilt.
+        self.chunk_serials = {}
+        # The chunks the last update rebuilt, row-major.
+        self.rebuilt_chunks = ()
+        # Bumped whenever meshes, textures, blocks or the effect change;
+        # effect_generation whenever the effect does (native ids are reused).
         self.generation = 0
+        self.effect_generation = 0
         self.lighting = self._environment_lighting = terrain_lighting(None)
         self._fog_off = False
         self.failures = []
@@ -104,10 +133,14 @@ class TerrainScene:
         return replace(lighting, fog_enabled=False) if self._fog_off and lighting.fog_enabled else lighting
 
     def set_model(self, model):
+        """The next sync rebuilds only the chunks whose heights, normals or
+        slots changed: none for an object edit."""
         self._model = model
         self._dirty = True
 
     def set_document(self, document):
+        if document is not self._document:
+            self._full = True
         self._document = document
         self._dirty = True
 
@@ -115,7 +148,7 @@ class TerrainScene:
         textures = dict(textures)
         if textures != self._texture_bytes:
             self._texture_bytes = textures
-            self._dirty = True
+            self._dirty = self._full = True
 
     def _bind(self, effect, method, key, value):
         if (effect, key) in self._missing:
@@ -150,6 +183,11 @@ class TerrainScene:
     def pass_inputs(self):
         return list(self._pass_inputs)
 
+    def chunk_pass_inputs(self, key):
+        """Chunk ``key``'s (cx, cy) pass inputs, in draw order."""
+        chunk = self._chunks.get(key)
+        return [] if chunk is None else list(chunk.inputs)
+
     def _make_blocks(self, effect, inputs):
         blocks, draws = [], []
         try:
@@ -179,19 +217,29 @@ class TerrainScene:
             raise
         return blocks, draws
 
+    def _chunk_blocks(self, effect, chunks):
+        """[(blocks, draws)] per chunk; a failure deletes them all."""
+        made = []
+        try:
+            for chunk in chunks:
+                made.append(self._make_blocks(effect, chunk.inputs))
+        except Exception:
+            for blocks, _ in made:
+                for block in blocks:
+                    self.renderer.delete_param_block(block)
+            raise
+        return made
+
     def reload_effect(self, name=TERRAIN_EFFECT):
         """Load and rebuild every pass block before committing a replacement."""
         candidate = None
-        blocks = []
         try:
             candidate = self.renderer.load_effect(self.effects.resolve(name).data)
             self._missing = {entry for entry in self._missing if entry[0] != candidate}
             self.renderer.set_technique(candidate, "bump")
             self._bind_globals(candidate)
-            blocks, draws = self._make_blocks(candidate, self._pass_inputs)
+            made = self._chunk_blocks(candidate, self._chunks.values())
         except Exception:
-            for block in blocks:
-                self.renderer.delete_param_block(block)
             if candidate is not None:
                 self.renderer.release_effect(candidate)
             if self.effect is not None:
@@ -200,8 +248,12 @@ class TerrainScene:
         old = self.effect
         for block in self._blocks:
             self.renderer.delete_param_block(block)
-        self.effect, self._blocks, self._draws = candidate, blocks, draws
+        for chunk, (blocks, draws) in zip(self._chunks.values(), made):
+            chunk.blocks, chunk.draws = blocks, draws
+        self.effect = candidate
+        self._assemble()
         self.generation += 1
+        self.effect_generation += 1
         if old is not None:
             self.renderer.release_effect(old)
             self._missing = {entry for entry in self._missing if entry[0] != old}
@@ -214,73 +266,178 @@ class TerrainScene:
         for texture in textures:
             self.renderer.release_texture(texture)
 
-    def _rebuild(self):
-        meshes, textures, blocks, inputs, failures = [], [], [], [], []
+    def _release_chunks(self, chunks):
+        for chunk in chunks:
+            self._release_resources(chunk.blocks, [chunk.mesh], chunk.blends)
+
+    def _assemble(self):
+        """The scene's lists from the chunks, in row-major chunk order."""
+        self._chunks = dict(sorted(self._chunks.items(), key=lambda item: item[0][::-1]))
+        chunks = list(self._chunks.values())
+        self._meshes = [chunk.mesh for chunk in chunks]
+        self._textures = self._shared + [blend for chunk in chunks for blend in chunk.blends]
+        self._blocks = [block for chunk in chunks for block in chunk.blocks]
+        self._pass_inputs = [entry for chunk in chunks for entry in chunk.inputs]
+        self._draws = [draw for chunk in chunks for draw in chunk.draws]
+        self.chunk_meshes = {key: (chunk.mesh, *chunk.whole) for key, chunk in self._chunks.items()}
+        self.chunk_serials = {key: chunk.serial for key, chunk in self._chunks.items()}
+
+    def _slots(self):
         model = self._model
-        slots = (np.zeros_like(model.heights, dtype=np.uint8) if model.layers is None else model.layers)
-        lighting = terrain_lighting(self._document, np.unique(slots), model.layer_names)
-        normals = editor_normals(model.heights)
+        return np.zeros_like(model.heights, dtype=np.uint8) if model.layers is None else model.layers
+
+    def _current_lighting(self, slots):
+        """(lighting, key). The current object while the document's settings
+        revision, the slots present and the layer names are unchanged (a
+        brush stroke), or when a new read equals it: the other scenes take
+        this object and skip their own work while it stays."""
+        model, document = self._model, self._document
+        present = present_slots(slots)
+        key = (document, settings_revision(document), present.tobytes(), tuple(model.layer_names))
+        old = self._lighting_key
+        if (old is not None and old[0] is document and len(old[1]) == len(key[1])
+                and all(a is b for a, b in zip(old[1], key[1])) and old[2:] == key[2:]):
+            return self._environment_lighting, key
+        lighting = terrain_lighting(document, present, model.layer_names)
+        if same_lighting(lighting, self._environment_lighting):
+            lighting = self._environment_lighting
+        return lighting, key
+
+    def _build_chunks(self, keys, heights, normals, slots, lighting, per_slot, cloud, created):
+        """{key: new chunk, or None where every slot is a hole} for the
+        chunks ``keys``; the resources are also added to ``created``
+        (blocks, meshes, textures)."""
         hidden = [s for s, l in lighting.layers.items() if l.hidden]
-        passes = list(terrain_passes(slots, hidden, (s for s, l in lighting.layers.items() if l.hard)))
+        hard = [s for s, l in lighting.layers.items() if l.hard]
+        chunks = {}
+        for cx, cy in keys:
+            passes = list(chunk_passes(slots, cx, cy, hidden, hard))
+            if not passes:
+                chunks[cx, cy] = None
+                continue
+            positions, n = chunk_geometry(heights, normals, cx, cy)
+            whole = baked_chunk_indices(slots, cx, cy, hidden) if hidden else WHOLE_CHUNK
+            indices = np.concatenate([p.indices for p in passes] + [whole])
+            mesh = self.renderer.set_mesh(positions, n, np.full(1024, 0xFFFFFFFF, dtype=np.uint32), indices)
+            created[1].append(mesh)
+            self._serial += 1
+            chunk = chunks[cx, cy] = _Chunk(mesh, [], [], (indices.size - whole.size, whole.size // 3),
+                                            self._serial)
+            start = 0
+            for p in passes:
+                blend = self.renderer.create_alpha_texture(p.alpha)
+                created[2].append(blend)
+                chunk.blends.append(blend)
+                colour, normal = per_slot[p.slot]
+                chunk.inputs.append((mesh, start, p, lighting.layers[p.slot], colour, normal, blend, cloud))
+                start += p.indices.size
+        if self.effect is not None:
+            built = [chunk for chunk in chunks.values() if chunk is not None]
+            for chunk, (blocks, draws) in zip(built, self._chunk_blocks(self.effect, built)):
+                chunk.blocks, chunk.draws = blocks, draws
+                created[0].extend(blocks)
+        return chunks
+
+    def _rebuild(self, lighting, key):
+        """Rebuild every chunk and the textures they share."""
+        model = self._model
+        slots = self._slots()
+        normals = editor_normals(model.heights)
+        created, failures = ([], [], []), []
         try:
             def texture(key, fallback):
                 data = self._texture_bytes.get(key)
                 if data is None and isinstance(key, int):
                     failures.append(f"Missing colour texture for slot {key}: {lighting.layers[key].colour}; using grey")
                 resource = self.renderer.load_texture(data if data is not None else fallback)
-                textures.append(resource)
+                created[2].append(resource)
                 return resource
             cloud = texture("cloud", solid_texture(255, 255, 255))
+            hidden = {s for s, l in lighting.layers.items() if l.hidden}
             per_slot = {}
-            for slot in sorted({p.slot for p in passes}):
+            # Every slot present has a pass in each chunk holding it, unless a hole.
+            for slot in sorted(int(s) for s in present_slots(slots) if int(s) not in hidden):
                 per_slot[slot] = (texture(slot, solid_texture(128, 128, 128)),
                                   texture((slot, "normal"), solid_texture(128, 128, 255)))
-            chunks = {}
-            for p in passes:
-                chunks.setdefault((p.cx, p.cy), []).append(p)
-            chunk_meshes = {}
-            for (cx, cy), chunk_passes in chunks.items():
-                positions, n = chunk_geometry(model.heights, normals, cx, cy)
-                whole = baked_chunk_indices(slots, cx, cy, hidden) if hidden else WHOLE_CHUNK
-                indices = np.concatenate([p.indices for p in chunk_passes] + [whole])
-                mesh = self.renderer.set_mesh(positions, n, np.full(1024, 0xFFFFFFFF, dtype=np.uint32), indices)
-                meshes.append(mesh)
-                chunk_meshes[cx, cy] = (mesh, indices.size - whole.size, whole.size // 3)
-                start = 0
-                for p in chunk_passes:
-                    blend = self.renderer.create_alpha_texture(p.alpha)
-                    textures.append(blend)
-                    colour, normal = per_slot[p.slot]
-                    inputs.append((mesh, start, p, lighting.layers[p.slot], colour, normal, blend, cloud))
-                    start += p.indices.size
-            if self.effect is not None:
-                blocks, draws = self._make_blocks(self.effect, inputs)
-            else:
-                draws = []
+            shared = list(created[2])
+            ny, nx = chunk_counts(model.heights.shape)
+            keys = [(cx, cy) for cy in range(ny) for cx in range(nx)]
+            chunks = self._build_chunks(keys, model.heights, normals, slots, lighting, per_slot, cloud, created)
         except Exception:
-            self._release_resources(blocks, meshes, textures)
+            self._release_resources(*created)
             raise
-        self._release_resources(self._blocks, self._meshes, self._textures)
-        self._meshes, self._textures, self._blocks = meshes, textures, blocks
-        self._pass_inputs, self._draws, self.failures = inputs, draws, failures
-        self._environment_lighting, self.lighting = lighting, self._frame_lighting(lighting)
-        self.chunk_meshes = chunk_meshes
-        self.generation += 1
+        self._release_chunks(self._chunks.values())
+        self._release_resources((), (), self._shared)
+        self._chunks = {k: chunk for k, chunk in chunks.items() if chunk is not None}
+        self._shared, self._per_slot, self._cloud = shared, per_slot, cloud
+        self.failures = failures
+        self._commit(lighting, key, slots, normals, keys)
+        self._full = False
+
+    def _rebuild_changed(self, lighting, key):
+        """Rebuild only the chunks whose heights, normals or slots changed."""
+        heights, slots = self._model.heights, self._slots()
+        built_heights, built_slots, built_normals = self._built
+        changed = slots != built_slots
+        box = changed_box(heights != built_heights)
+        normals = built_normals
+        if box is not None:
+            normals = editor_normals(heights)
+            rows, cols = heights.shape
+            # A normal reads its 3x3 neighbourhood: it changes within a vertex of a height.
+            window = (slice(max(box[0] - 1, 0), min(box[1] + 1, rows - 1) + 1),
+                      slice(max(box[2] - 1, 0), min(box[3] + 1, cols - 1) + 1))
+            changed[window] |= ((heights[window] != built_heights[window])
+                                | (normals[window] != built_normals[window]).any(axis=-1))
+        keys = chunks_touching(changed)
+        created = ([], [], [])
+        try:
+            chunks = self._build_chunks(keys, heights, normals, slots, lighting, self._per_slot, self._cloud,
+                                        created)
+        except Exception:
+            self._release_resources(*created)
+            raise
+        self._release_chunks([self._chunks.pop(k) for k in keys if k in self._chunks])
+        self._chunks.update((k, chunk) for k, chunk in chunks.items() if chunk is not None)
+        self._commit(lighting, key, slots, normals, keys)
+
+    def _commit(self, lighting, key, slots, normals, keys):
+        if keys:
+            self._assemble()
+            self.generation += 1
+        self.rebuilt_chunks = tuple(keys)
+        # Copies: a caller may change its arrays in place before the next set_model.
+        self._built = (np.array(self._model.heights, copy=True), np.array(slots, copy=True), normals)
+        if lighting is not self._environment_lighting:
+            self._environment_lighting, self.lighting = lighting, self._frame_lighting(lighting)
+        self._lighting_key = key
+        # Cleared only after a complete rebuild, so a pending reset (-4) retries it.
         self._dirty = False
+
+    def _release_all(self):
+        self._release_chunks(self._chunks.values())
+        self._release_resources((), (), self._shared)
+        self._chunks, self._shared, self._per_slot, self._cloud = {}, [], {}, None
+        self._built, self._full, self.rebuilt_chunks = None, True, ()
+        self._assemble()
 
     def sync(self, camera, width, height, seconds=0.):
         """``seconds`` is the scene clock since the map opened (cloud scroll)."""
         self._camera_args, self._seconds = (camera, width, height), float(seconds)
         if self._model is None or self._model.heights is None or min(self._model.heights.shape) < 2:
             if self._dirty:
-                self._release_resources(self._blocks, self._meshes, self._textures)
-                self._blocks, self._meshes, self._textures, self._pass_inputs, self._draws = [], [], [], [], []
-                self.chunk_meshes = {}
+                self._release_all()
                 self.generation += 1
                 self._dirty = False
             return
         if self._dirty:
-            self._rebuild()
+            slots = self._slots()
+            lighting, key = self._current_lighting(slots)
+            if (self._full or self._built is None or lighting is not self._environment_lighting
+                    or self._built[0].shape != self._model.heights.shape or self._built[1].shape != slots.shape):
+                self._rebuild(lighting, key)
+            else:
+                self._rebuild_changed(lighting, key)
         if not self._pass_inputs:
             return
         if self.effect is None:

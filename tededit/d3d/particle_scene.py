@@ -510,11 +510,19 @@ class ParticleSystems:
         return self
 
     def set_ground(self, collider):
-        """The ground the systems' emitters collide with (particles.ground_collider)."""
-        self.flush()
-        self._ground = collider
-        for group in self.groups:
-            group.batch.ground = collider
+        """The ground the systems' emitters collide with (particles.ground_collider).
+        A system with queued work takes it after that work, which belongs
+        to the old ground, so the frame waits for none of it (a flush)."""
+        with self._lock:
+            self._ground = collider
+            for group in self.groups:
+                batch = group.batch
+                if batch.queued:
+                    batch.queued += 1
+                    self._queue.append((self._frame, batch, "ground", collider))
+                else:
+                    batch.ground = collider
+            self._lock.notify_all()
 
     def set_wind(self, wind):
         """The scene wind (wind_speed x (cos, sin)(heading), as the objects'),
@@ -695,6 +703,9 @@ class ParticleSystems:
     def _run_op(self, batch, kind, value):
         """Run one piece of queued work; whether it changed what the frame
         shows (a snapshot) or would (a step or spawn factor)."""
+        if kind == "ground":
+            batch.ground = value
+            return False
         began = perf_counter()
         changed = False
         if kind == "intensity":
@@ -799,6 +810,12 @@ class ParticleScene:
         self._visible = True
         self._objects_visible = True
         self._dirty = True
+        # A new model's changes ("model", "heights", "objects") since the last
+        # sync, and the wind and water table the systems last took.
+        self._changes = set()
+        self._wind = self._table = None
+        # Every source's placement and the heights the systems last took.
+        self._signature = self._heights = None
         self._effects = {}            # effect name -> id
         self._failed_effects = {}
         self._missing = set()
@@ -818,9 +835,23 @@ class ParticleScene:
     # --- inputs -----------------------------------------------------------
 
     def set_model(self, model):
-        if model is not self._model:
-            self._model = model
+        """A new model of the same map re-places the sources only when its
+        objects or heights changed, and moves the ground only with the
+        heights, so its systems wait for no step (flush) otherwise."""
+        if model is None and self._model is None:
+            return
+        old, self._model = self._model, model
+        if old is None or model is None or self._dirty:
             self._dirty = True
+            return
+        # Against the heights the systems took (a copy: arrays may change in place).
+        heights = (self._heights, model.heights)
+        if (heights[0] is None) != (heights[1] is None) or (
+                heights[0] is not None and (heights[0].shape != heights[1].shape or not np.array_equal(*heights))):
+            self._changes.add("heights")
+        if old.objects != model.objects:
+            self._changes.add("objects")
+        self._changes.add("model")
 
     def set_document(self, document):
         if document is not self._document:
@@ -1069,17 +1100,53 @@ class ParticleScene:
             self.failures = []
             return
         if self._dirty:
-            self.sim.set_sources(self.sources(), self._assets)
-            self.sim.set_wind(self.wind())
+            self._set_sources(force=True)
+            self._wind, self._table = self.wind(), water_table(self._document)
+            self.sim.set_wind(self._wind)
             self.sim.set_ground(self.ground())
             scenario = self._assets.scenario if self._assets is not None else None
             if scenario is not self.sim.scenario:
                 self.sim.set_timeline(scenario)
             self._dirty = False
+            self._changes.clear()
+            self._keep_heights()
+        elif self._changes:
+            self._update_model()
+            self._keep_heights()
         self.sim.check()
         self.seconds += min(max(float(dt), 0.), MAX_FRAME_DT)
         self.sim.advance(dt, self.step_budget)
         self.draw_frame(camera, width, height, failures)
+
+    def _keep_heights(self):
+        heights = getattr(self._model, "heights", None)
+        self._heights = None if heights is None else np.array(heights, copy=True)
+
+    def _update_model(self):
+        """A new model of the same map: the sources follow its objects and
+        heights (the sky domes stand on the terrain), the ground its
+        heights, and the wind and water table its settings."""
+        changes, self._changes = self._changes, set()
+        if changes & {"heights", "objects"}:
+            self._set_sources()
+        wind = self.wind()
+        if self._wind is None or not np.array_equal(wind, self._wind):
+            self._wind = wind
+            self.sim.set_wind(wind)
+        table = water_table(self._document)
+        if "heights" in changes or table != self._table:
+            self._table = table
+            self.sim.set_ground(self.ground())
+
+    def _set_sources(self, force=False):
+        """Give the systems the current sources. Unless ``force``, systems
+        that already have them wait for no step (set_sources flushes)."""
+        sources = self.sources()
+        signature = [(s.key, s.file, np.asarray(s.world).tobytes(), s.phase, s.intensity, s.weather)
+                     for s in sources]
+        if force or signature != self._signature:
+            self.sim.set_sources(sources, self._assets)
+            self._signature = signature
 
     def warm(self, camera, width, height, seconds, frame=1. / 60.):
         """Capture: run ``seconds`` of frames from a fresh start (the editor's
@@ -1087,9 +1154,13 @@ class ParticleScene:
         systems step at once, worker or not."""
         self._replace_sim(ParticleSystems().set_sources(self.sources(), self._assets) if self._visible
                           else ParticleSystems(), worker=False)
-        self.sim.set_wind(self.wind())
+        self._wind, self._table = self.wind(), water_table(self._document)
+        self.sim.set_wind(self._wind)
         self.sim.set_ground(self.ground())
         self._dirty = False
+        self._changes.clear()
+        self._signature = None
+        self._keep_heights()
         self.seconds = 0.
         if not self._visible:
             self._lists = ([], [], [], [], [])

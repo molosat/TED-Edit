@@ -195,6 +195,9 @@ def test_unchanged_inputs_and_layer_changes_reuse_geometry(monkeypatch):
     scene.set_model(model)
     scene.sync(camera, 640, 480)
     assert len(renderer.prim_meshes) == meshes  # nothing rebuilt at all
+    scene.set_model(replace(model, objects=(), heights=model.heights.copy()))
+    scene.sync(camera, 640, 480)
+    assert len(renderer.prim_meshes) == meshes  # an object edit rebuilds no prim
     scene.set_model(replace(model, heights=model.heights.copy()))
     scene.set_tracks(model.tracks, True, .5)
     scene.set_decals(model.decals, True, .25)
@@ -286,3 +289,19 @@ def test_water_tracks_draw_after_the_water_with_the_plain_projection(monkeypatch
     assert (prims.STATE_RENDER, 0, prims.RS["COLORWRITEENABLE"], 7) in terrain_ribbon
     vertices = renderer.prim_meshes[ribbon[1]][0]
     np.testing.assert_allclose(vertices["position"][:, 2], -4.)  # the water level + 1
+
+
+def test_a_failed_prim_upload_is_retried_by_an_object_edit(monkeypatch):
+    from tededit.d3d.renderer import RendererError
+    scene, renderer, _, model = scene_with([decal(60, 60, 2)])
+    draws = len(scene.draws)
+    real = renderer.set_prim_mesh
+    monkeypatch.setattr(renderer, "set_prim_mesh", lambda *args: (_ for _ in ()).throw(RendererError("busy")))
+    scene.set_decals(model.decals, True, .5)
+    camera = EditorCamera((100, 100, 0), 34, 70, 460)
+    scene.sync(camera, 640, 480)
+    assert len(scene.draws) < draws and scene.failures
+    monkeypatch.setattr(renderer, "set_prim_mesh", real)
+    scene.set_model(replace(model, objects=(), heights=model.heights.copy()))
+    scene.sync(camera, 640, 480)
+    assert len(scene.draws) == draws and not scene.failures

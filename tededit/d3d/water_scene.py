@@ -16,8 +16,9 @@ from .terrain_lighting import terrain_lighting
 from . import water as water_module
 from .water import (BAKE_CLEAR, BAKE_SIZE, BAKED_EFFECT, BAKED_TECHNIQUE, CUBE_SIZE, FVF_WATER,
                     MODE_WATER, REFLECTION_SIZE, WATER_TECHNIQUE, bake_camera, bake_lighting, baked_texgen,
-                    d3dcolor, hole_vertices, reflection_camera, refraction_camera, water_chunks, water_constants,
-                    water_settings, water_texture_parameters)
+                    chunk_counts, d3dcolor, hole_vertices, reflection_camera, refraction_camera, water_chunk,
+                    water_constants, water_settings, water_texture_parameters)
+from .terrain_passes import chunks_touching
 
 # Render state presets beside the prims' 1..5 (tracks start at 32): env fog
 # and the editor's cull mode, CW for the main and refraction passes and CCW
@@ -62,17 +63,26 @@ class WaterScene:
         self._sky = None
         self._visible = True
         self._texture_bytes = {}
-        self._heights_key = None
+        # _dirty rebuilds everything; _geometry_dirty only the water chunks
+        # whose heights or hole vertices changed since _built (heights, holes).
         self._dirty = True
+        self._geometry_dirty = False
+        self._built = None
+        self._suspended_key = None
         self._settings_stale = False
         self._suspended = False
         self._effect = self._effect_name = self._baked = None
         self._missing = set()
         self._meshes, self._textures, self._draws = [], [], []
+        self._chunks = {}             # (cx, cy) -> (mesh, triangle count), row-major
+        self._chunk_failures = {}     # (cx, cy) -> why the chunk is not drawn
+        self._texture_failures, self._target_failures = [], []
         self._role_textures = {}
         self._targets = {}
-        # Bake: (terrain generation, baked effect) -> per-chunk textures/blocks.
+        # Bake: (terrain effect, baked effect, white) -> per-chunk textures and
+        # blocks, each kept until the terrain rebuilds its chunk.
         self._bake_key = None
+        self._bake_chunks = {}        # (cx, cy) -> (terrain chunk serial, texture, block, draw)
         self._baked_textures, self._baked_blocks, self._baked_draws = [], [], []
         self._bake_target = None
         self.failures = []
@@ -83,21 +93,38 @@ class WaterScene:
         self._dirty = True
         self._suspended = False
 
-    def _model_key(self, model):
+    def set_model(self, model):
+        """The next sync rebuilds the water chunks whose heights or hole
+        vertices changed. Hole layers cut the terrain and show the water
+        (pass49); only the hole mask matters, so painting other layers does
+        not rebuild the water."""
+        self._model = model
+        self._geometry_dirty = True  # the arrays may have changed in place
+        if self._suspended and self._input_key() != self._suspended_key:
+            self._mark_dirty()
+
+    def _input_key(self):
+        """The heights and hole mask, hashed: a suspended scene resumes when they change."""
+        model = self._model
         heights = None if model is None else model.heights
         key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
-        layers = None if model is None else model.layers
-        # Hole layers cut the terrain and show the water (pass49). Only the hole
-        # mask matters, so painting other layers does not rebuild the water.
-        holes = hole_vertices(layers, self.lighting)
+        holes = None if model is None else hole_vertices(model.layers, self.lighting)
         return key, None if holes is None else hash(np.packbits(holes).tobytes())
 
-    def set_model(self, model):
-        key = self._model_key(model)
-        if key != self._heights_key:
-            self._heights_key = key
-            self._mark_dirty()
-        self._model = model
+    def _changed_vertices(self):
+        """The vertices whose height or hole flag changed since the water
+        chunks were built (None: none; True: the grid itself changed)."""
+        model, built = self._model, self._built
+        heights = None if model is None else model.heights
+        if built is None or heights is None or heights.shape != built[0].shape:
+            return True
+        holes = hole_vertices(model.layers, self.lighting)
+        if (holes is None) != (built[1] is None) or (holes is not None and holes.shape != built[1].shape):
+            return True
+        changed = heights != built[0]
+        if holes is not None:
+            changed |= holes != built[1]
+        return changed if changed.any() else None
 
     def set_document(self, document):
         """Settings are read at the next sync, with the lighting's environment."""
@@ -109,8 +136,6 @@ class WaterScene:
         if lighting is not self.lighting:
             if _holes(lighting) != _holes(self.lighting):
                 self._mark_dirty()
-                self.lighting = lighting
-                self._heights_key = self._model_key(self._model)
             self.lighting = lighting
             self._settings_stale = True
 
@@ -159,6 +184,7 @@ class WaterScene:
         """Draw nothing after a failure until an input changes."""
         self._draws = []
         self._suspended = True
+        self._suspended_key = self._input_key()
 
     def reload_effect(self, name):
         """Replace a water effect; a failed load raises and keeps the previous one."""
@@ -212,6 +238,7 @@ class WaterScene:
     def _release_bake(self):
         self._release(blocks=self._baked_blocks)
         self._release(textures=self._baked_textures)
+        self._bake_chunks = {}
         self._baked_textures, self._baked_blocks, self._baked_draws = [], [], []
         self._bake_key = None
 
@@ -235,6 +262,7 @@ class WaterScene:
             if effect is not None:
                 self.renderer.release_effect(effect)
         self._meshes, self._textures, self._draws, self._role_textures = [], [], [], {}
+        self._chunks, self._chunk_failures, self._built = {}, {}, None
         self._targets, self._bake_target = {}, None
         self._effect = self._effect_name = self._baked = None
         self._dirty = True
@@ -242,14 +270,16 @@ class WaterScene:
     # --- building ---------------------------------------------------------
 
     def _rebuild(self):
+        # Until it completes: a failure (a pending reset) retries all of it.
+        self._dirty = True
         settings, model = self.settings, self._model
-        failures, meshes, textures, draws = [], [], [], []
         if settings is None or model is None or model.heights is None or min(model.heights.shape) < 2:
             self._release_bake()
             self._release(self._meshes, self._textures + list(self._targets.values()))
             self._meshes, self._textures, self._draws, self._role_textures, self._targets = [], [], [], {}, {}
-            self.failures = []
-            self._dirty = False
+            self._chunks, self._chunk_failures, self._built = {}, {}, None
+            self._texture_failures, self._target_failures, self.failures = [], [], []
+            self._dirty = self._geometry_dirty = False
             return
         name = settings.effect
         if name != self._effect_name:
@@ -259,6 +289,7 @@ class WaterScene:
                 self._draws = []  # they referenced the released effect
             self._effect = self._load_effect(name, WATER_TECHNIQUE)
             self._effect_name = name
+        failures, textures, meshes = [], [], []
         try:
             roles = {}
             white = self.renderer.load_texture(solid_texture(255, 255, 255))
@@ -280,25 +311,81 @@ class WaterScene:
                     failures.append(f"Water texture {texture_name} failed to load ({exc}); using white")
                     roles[role] = white
             holes = hole_vertices(model.layers, self.lighting)
-            for cx, cy, vertices, indices in water_chunks(model.heights, settings, holes):
-                try:
-                    mesh = self.renderer.set_prim_mesh(vertices, FVF_WATER, indices)
-                except Exception as exc:
-                    if not _recoverable(exc):
-                        raise
-                    failures.append(f"Water chunk ({cx}, {cy}) skipped: {exc}")
-                    continue
-                meshes.append(mesh)
-                draws.append((self._effect, mesh, 0, len(indices) // 3, -1, WATER_PRESET, -1, -1, 0, -1))
+            ny, nx = chunk_counts(model.heights.shape)
+            keys = [(cx, cy) for cy in range(ny) for cx in range(nx)]
+            chunks, chunk_failures = self._build_chunks(keys, holes, meshes)
         except Exception:
             self._release(meshes, textures)
             raise
         self._release(self._meshes, self._textures)
-        self._meshes, self._textures, self._draws, self._role_textures = meshes, textures, draws, roles
-        self.failures = failures
+        self._textures, self._role_textures = textures, roles
+        self._chunks, self._chunk_failures = chunks, chunk_failures
+        self._texture_failures = failures
+        self._built = (model.heights.copy(), None if holes is None else holes.copy())
+        self._assemble()
         self._ensure_targets(settings)
         # Cleared only after a complete rebuild, so a pending reset (-4) retries it.
-        self._dirty = False
+        self._dirty = self._geometry_dirty = False
+
+    def _build_chunks(self, keys, holes, meshes):
+        """({key: (mesh, triangle count)}, {key: failure}) for the chunks
+        ``keys`` that have water; their meshes are added to ``meshes``."""
+        settings, heights = self.settings, self._model.heights
+        chunks, failures = {}, {}
+        for cx, cy in keys:
+            mesh = water_chunk(heights, settings.level, cx, cy, settings.edge_fade_depth,
+                               settings.edge_fade_opacity, holes)
+            if mesh is None:
+                continue
+            vertices, indices = mesh
+            try:
+                resource = self.renderer.set_prim_mesh(vertices, FVF_WATER, indices)
+            except Exception as exc:
+                if not _recoverable(exc):
+                    raise
+                failures[cx, cy] = f"Water chunk ({cx}, {cy}) skipped: {exc}"
+                continue
+            meshes.append(resource)
+            chunks[cx, cy] = (resource, len(indices) // 3)
+        return chunks, failures
+
+    def _update_geometry(self):
+        """Rebuild only the water chunks whose heights or hole vertices
+        changed, and those whose upload failed. While a texture or effect
+        has failed, every change rebuilds it all, which retries them."""
+        changed = self._changed_vertices()
+        if changed is True or self._texture_failures or self._target_failures:
+            self._rebuild()
+            return
+        keys = set() if changed is None else set(chunks_touching(changed))
+        keys = sorted(keys | set(self._chunk_failures), key=lambda key: key[::-1])
+        if keys:
+            model = self._model
+            holes = hole_vertices(model.layers, self.lighting)
+            meshes = []
+            try:
+                chunks, failures = self._build_chunks(keys, holes, meshes)
+            except Exception:
+                self._release(meshes)
+                raise
+            self._release([self._chunks.pop(k)[0] for k in keys if k in self._chunks])
+            for key in keys:
+                self._chunk_failures.pop(key, None)
+            self._chunks.update(chunks)
+            self._chunk_failures.update(failures)
+            self._built = (model.heights.copy(), None if holes is None else holes.copy())
+            self._assemble()
+        self._geometry_dirty = False
+
+    def _assemble(self):
+        """The meshes, draws and failures from the chunks, row-major."""
+        row_major = lambda item: item[0][::-1]
+        self._chunks = dict(sorted(self._chunks.items(), key=row_major))
+        self._meshes = [mesh for mesh, _ in self._chunks.values()]
+        self._draws = [(self._effect, mesh, 0, count, -1, WATER_PRESET, -1, -1, 0, -1)
+                       for mesh, count in self._chunks.values()]
+        self.failures = (self._texture_failures + [f for _, f in sorted(self._chunk_failures.items(), key=row_major)]
+                         + self._target_failures)
 
     def _ensure_targets(self, settings):
         wanted = {"sky_cube": (CUBE_SIZE, True)} if settings.mode == MODE_WATER else {}
@@ -312,6 +399,7 @@ class WaterScene:
         for role, (size, cube) in wanted.items():
             if role not in self._targets:
                 self._targets[role] = self.renderer.create_target(size, size, cube)
+        self._target_failures = []
         if settings.needs_reflection or settings.needs_refraction:
             if self._baked is None:
                 try:
@@ -319,24 +407,33 @@ class WaterScene:
                 except Exception as exc:
                     if not _recoverable(exc):
                         raise
-                    self.failures.append(f"Water reflections not drawn: {BAKED_EFFECT} unavailable ({exc})")
+                    self._target_failures = [f"Water reflections not drawn: {BAKED_EFFECT} unavailable ({exc})"]
+        self._assemble()
 
     def _bake(self):
-        """Render each terrain chunk top-down into 256x256, as FUN_14012ebc0."""
+        """Render each terrain chunk top-down into 256x256, as FUN_14012ebc0.
+        A chunk bakes again only when the terrain rebuilds it."""
         terrain = self._terrain
-        key = (terrain.generation, terrain.effect, self._baked)
-        if key == self._bake_key:
+        key = (terrain.effect, terrain.effect_generation, self._baked, self._role_textures.get("fow"))
+        serials = terrain.chunk_serials
+        if key != self._bake_key:
+            self._release_bake()
+        elif {chunk: entry[0] for chunk, entry in self._bake_chunks.items()} == serials:
             return
-        self._release_bake()
         effect = terrain.effect
         if effect is None or self._baked is None or not terrain.chunk_meshes:
+            self._release_bake()
             return
         if self._bake_target is None:
             self._bake_target = self.renderer.create_target(BAKE_SIZE, BAKE_SIZE)
         white = self._role_textures["fow"]
-        inputs = [(*entry[:7], white) for entry in terrain.pass_inputs]  # W_Generic_White clouds
+        row_major = lambda chunk: chunk[::-1]
+        stale = [chunk for chunk in sorted(terrain.chunk_meshes, key=row_major)
+                 if chunk not in self._bake_chunks or self._bake_chunks[chunk][0] != serials[chunk]]
+        inputs = [(*entry[:7], white)  # W_Generic_White clouds
+                  for chunk in stale for entry in terrain.chunk_pass_inputs(chunk)]
         bake_blocks, bake_draws = terrain._make_blocks(effect, inputs)
-        baked, blocks, draws = [], [], []
+        baked = {}
         try:
             for key_name, value in bake_lighting().items():
                 self._bind_value(effect, key_name, value)
@@ -344,11 +441,12 @@ class WaterScene:
             for entry, draw in zip(inputs, bake_draws):
                 by_chunk.setdefault((entry[2].cx, entry[2].cy), []).append(draw)
             clear = d3dcolor(BAKE_CLEAR)
-            for (cx, cy), (mesh, start, count) in sorted(terrain.chunk_meshes.items(), key=lambda item: item[0][::-1]):
+            for cx, cy in stale:
+                mesh, start, count = terrain.chunk_meshes[cx, cy]
                 self._bind_camera(effect, bake_camera(self._model.heights, cx, cy), BAKE_SIZE, BAKE_SIZE)
                 self.renderer.render_target(self._bake_target, by_chunk.get((cx, cy), []), clear)
                 texture = self.renderer.bake_texture(self._bake_target)
-                baked.append(texture)
+                baked[cx, cy] = (serials[cx, cy], texture, None, None)
                 self.renderer.begin_param_block(self._baked)
                 try:
                     u, v = baked_texgen(cx, cy)
@@ -357,16 +455,24 @@ class WaterScene:
                     self._bind(self._baked, "set_texture", "diffuseTexture", texture)
                 finally:
                     block = self.renderer.end_param_block(self._baked)
-                blocks.append(block)
-                draws.append((self._baked, mesh, start, count, block, WATER_PRESET, -1, -1, 0, -1))
+                    baked[cx, cy] = (serials[cx, cy], texture, block,
+                                     (self._baked, mesh, start, count, block, WATER_PRESET, -1, -1, 0, -1))
         except Exception:
-            self._release(blocks=blocks)
-            self._release(textures=baked)
+            self._release(blocks=[entry[2] for entry in baked.values() if entry[2] is not None])
+            self._release(textures=[entry[1] for entry in baked.values()])
             raise
         finally:
             self._release(blocks=bake_blocks)
             terrain._bind_globals(effect)
-        self._baked_textures, self._baked_blocks, self._baked_draws = baked, blocks, draws
+        gone = [chunk for chunk in self._bake_chunks if chunk not in terrain.chunk_meshes or chunk in baked]
+        self._release(blocks=[self._bake_chunks[chunk][2] for chunk in gone])
+        self._release(textures=[self._bake_chunks[chunk][1] for chunk in gone])
+        entries = {chunk: entry for chunk, entry in self._bake_chunks.items() if chunk not in gone}
+        entries.update(baked)
+        self._bake_chunks = dict(sorted(entries.items(), key=lambda item: row_major(item[0])))
+        self._baked_textures = [entry[1] for entry in self._bake_chunks.values()]
+        self._baked_blocks = [entry[2] for entry in self._bake_chunks.values()]
+        self._baked_draws = [entry[3] for entry in self._bake_chunks.values()]
         self._bake_key = key
 
     # --- per frame --------------------------------------------------------
@@ -377,6 +483,8 @@ class WaterScene:
             return
         if self._dirty:
             self._rebuild()
+        elif self._geometry_dirty:
+            self._update_geometry()
         settings = self.settings
         if not self._visible or settings is None or not self._draws:
             return

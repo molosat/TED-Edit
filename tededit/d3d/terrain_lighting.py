@@ -1,6 +1,6 @@
 """Pure terrain constants from kernel field values, following pass40 section 3."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
 import math
 
 import numpy as np
@@ -65,6 +65,35 @@ def _env_marker(document):
     if payload is None or children is None:
         return None
     return bytes(payload), len(children)
+
+
+def settings_revision(document):
+    """Objects whose identities change whenever terrain_lighting's reads can:
+    a MapDocument's settings revision, else the preview bytes."""
+    if document is None:
+        return ()
+    revision = getattr(document, "settings_revision", None)
+    if revision is not None:
+        return tuple(revision)
+    return (getattr(document, "preview_bytes", None),)
+
+
+def same_lighting(a, b):
+    """Whether two lightings (or any of their values) are equal, arrays by
+    dtype, shape and content."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, np.ndarray):
+        return a.dtype == b.dtype and a.shape == b.shape and np.array_equal(a, b)
+    if is_dataclass(a):
+        return all(same_lighting(getattr(a, f.name), getattr(b, f.name)) for f in dataclass_fields(a))
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(same_lighting(a[k], b[k]) for k in a)
+    if isinstance(a, (tuple, list)):
+        return len(a) == len(b) and all(map(same_lighting, a, b))
+    return bool(a == b)
 
 
 def current_environment(document):
