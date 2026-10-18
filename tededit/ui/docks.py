@@ -15,7 +15,7 @@ from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slo
 from .height_map import HeightMapPanel
 
 from ..controllers.view import D3D_LAYER_NOTES, DEFAULT_OPACITY, LAYER_LABELS, TOGGLE_ONLY_LAYERS  # noqa: F401
-from .bindings import Links, dock_context, document_edit, pending_value, values_equal
+from .bindings import Links, PendingIdentity, dock_context, document_edit, pending_value, values_equal
 
 
 class LayersDock(QDockWidget):
@@ -407,7 +407,8 @@ class PropertiesDock(QDockWidget):
                     return d.move_object(oid, x, y, z=z)
 
             edits.append(document_edit(self.x, "objects.properties", self.controllers.objects, doc, "map",
-                                       move, refresh=self.refresh_values))
+                                       move, identity=PendingIdentity(doc, "object.position", (("objectid", oid),)),
+                                       value=position, refresh=self.refresh_values))
         if not values_equal(values[3], obj.rotation[2]):
             heading = values[3]
 
@@ -416,7 +417,8 @@ class PropertiesDock(QDockWidget):
                     return d.rotate_object(oid, heading)
 
             edits.append(document_edit(self.heading, "objects.properties", self.controllers.objects, doc, "map",
-                                       rotate, refresh=self.refresh_values))
+                                       rotate, identity=PendingIdentity(doc, "object.heading", (("objectid", oid),)),
+                                       value=heading, refresh=self.refresh_values))
         return edits
 
     def _move(self):

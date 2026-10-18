@@ -1,0 +1,102 @@
+"""Veteran hint quotas persist, reset, and never run document work."""
+from PySide6.QtCore import QSettings
+from PySide6.QtTest import QTest
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QFrame
+
+from tededit.ui.hints import HINTS, HintBook, HintBubble
+from editing_helpers import app, fake_3d, make_window, flat_map, legacy_window  # noqa: F401
+from test_ui_session import run_until
+
+
+def test_hint_first_three_activations_then_hidden(app, tmp_path):
+    settings = QSettings(str(tmp_path / "hints.ini"), QSettings.IniFormat)
+    book = HintBook(settings); parent = QFrame(); parent.resize(900, 44); parent.show()
+    bubble = HintBubble(book, parent)
+    for _ in range(3):
+        assert bubble.activate("Height") and bubble.isVisible()
+        QTest.mouseClick(bubble.got_it, Qt.LeftButton)
+        assert not bubble.isVisible()
+    assert not bubble.activate("Height") and not bubble.isVisible()
+    assert HintBook(settings).should_show("Height") is False
+    assert settings.value("hints/Height/count", type=int) == 3
+    parent.close()
+
+
+def test_dont_show_again_suppresses_immediately_and_reset_restores(app, tmp_path):
+    settings = QSettings(str(tmp_path / "hints.ini"), QSettings.IniFormat)
+    book = HintBook(settings); parent = QFrame(); parent.show(); bubble = HintBubble(book, parent)
+    assert bubble.activate("Texture")
+    QTest.mouseClick(bubble.dont_show_again, Qt.LeftButton)
+    assert not bubble.activate("Texture")
+    assert settings.value("hints/Texture/dismissed", type=bool)
+    book.reset()
+    assert bubble.activate("Texture") and settings.value("hints/Texture/count", type=int) == 1
+    parent.close()
+
+
+def test_hints_cover_delivered_tools_and_theme(app, tmp_path):
+    from tededit.ui.theme import unthemed_widgets
+    assert set(HINTS) == {"Height", "Texture", "Passability", "Water"}
+    assert HINTS["Height"] == ("Looking for the Height pane? Brush settings are in this bar; "
+        "Height Map (Min, Max, Recompute, PNG) is in Tool Details (More ▾). "
+        "Search any command with Ctrl+K.")
+    parent = QFrame(); bubble = HintBubble(HintBook(QSettings(str(tmp_path / "hints.ini"), QSettings.IniFormat)), parent)
+    assert not unthemed_widgets(bubble)
+    assert not bubble.activate("Objects")
+
+
+def test_hints_reset_command_and_legacy_never_shows(legacy_window, app):
+    window = legacy_window
+    book = HintBook(window.settings); book.dismiss("Height")
+    window.controllers.session_controller.choose_height(); app.processEvents()
+    assert not window.findChildren(HintBubble)
+    assert window.controllers.registry.run("hints.reset")
+    assert book.should_show("Height")
+
+
+def test_hint_activation_does_not_touch_kernel_or_document(app, tmp_path, flat_map, monkeypatch):
+    from tededit import kernel
+    from tededit.document import MapDocument
+    calls = []
+    def forbidden(*args, **kwargs):
+        calls.append(True); raise AssertionError("hint touched map")
+    monkeypatch.setattr(kernel, "parse_readonly", forbidden)
+    monkeypatch.setattr(kernel.import_kernel_module("ted_format"), "parse", forbidden)
+    monkeypatch.setattr(type(flat_map.tree), "to_bytes", forbidden)
+    monkeypatch.setattr(kernel, "stage_document", forbidden)
+    monkeypatch.setattr(kernel, "stage_object_operations", forbidden)
+    monkeypatch.setattr(kernel, "env_count", forbidden)
+    monkeypatch.setattr(kernel, "current_env", forbidden)
+    monkeypatch.setattr(MapDocument, "preview_bytes", property(forbidden))
+    parent = QFrame(); bubble = HintBubble(HintBook(QSettings(str(tmp_path / "hints.ini"), QSettings.IniFormat)), parent)
+    for tool in HINTS:
+        bubble.activate(tool); bubble.close_hint()
+    assert calls == []
+
+
+def test_modern_rail_hint_quota_dismiss_reset_and_legacy_parking(legacy_window, app):
+    window = legacy_window
+    assert window.request_interface("modern")
+    run_until(app, lambda: window.interface_switcher.pending is None)
+    shell = window.shell
+    window.controllers.registry.run("hints.reset")
+    for _ in range(3):
+        QTest.mouseClick(shell.rail_buttons["Height"], Qt.LeftButton)
+        assert shell.hint.isVisible()
+        QTest.mouseClick(shell.hint.got_it, Qt.LeftButton)
+    QTest.mouseClick(shell.rail_buttons["Height"], Qt.LeftButton)
+    assert not shell.hint.isVisible()
+    assert window.controllers.registry.run("hints.reset")
+    QTest.mouseClick(shell.rail_buttons["Height"], Qt.LeftButton)
+    assert shell.hint.isVisible()
+    QTest.mouseClick(shell.hint.dont_show_again, Qt.LeftButton)
+    QTest.mouseClick(shell.rail_buttons["Height"], Qt.LeftButton)
+    assert not shell.hint.isVisible()
+    QTest.mouseClick(shell.rail_buttons["Texture"], Qt.LeftButton)
+    assert shell.hint.isVisible()
+    assert window.request_interface("legacy")
+    run_until(app, lambda: window.interface_switcher.pending is None)
+    assert not shell.hint.isVisible()
+    window.controllers.session_controller.choose_height()
+    assert not shell.hint.isVisible()

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QDoubleSpinBox
 
 from tededit import fields, kernel
 from tededit.controllers.schema import CommitPolicy, Setting, ValueState
-from tededit.ui.bindings import document_edit
+from tededit.ui.bindings import PendingIdentity, document_edit
 from tededit.ui.shells import Shell
 from test_ui_bindings import bound, type_text
 from test_ui_document_read_cost import large_map, environment_map, settings_map, fx  # noqa: F401
@@ -313,9 +313,11 @@ def test_sidecar_edits_share_one_scratch_and_keep_record_identity(map_window, mo
     before, undo = doc.to_bytes(), len(doc._undo)
     widget = map_window.events_dock.current_frame
     edits = [document_edit(widget, "events.entries", controller, doc, "replay",
-                           lambda d, i: d.set_entry_field(i, "frame", 30), row=0),
+                           lambda d, i: d.set_entry_field(i, "frame", 30),
+                           identity=PendingIdentity(doc, "frame", (("record", id(doc.entry(0))),)), value=30, row=0),
              document_edit(widget, "events.entries", controller, doc, "replay",
-                           lambda d, i: d.set_entry_field(i, "player", 3), row=0)]
+                           lambda d, i: d.set_entry_field(i, "player", 3),
+                           identity=PendingIdentity(doc, "player", (("record", id(doc.entry(0))),)), value=3, row=0)]
     opened = []
     original = type(doc).from_bytes
 

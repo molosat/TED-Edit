@@ -39,6 +39,16 @@ def import_kernel_module(name):
                           getattr(sys, "_MEIPASS", None), locate_kernel)
 
 
+def prepare_editor_modules():
+    """Resolve chrome's optional kernel gates before any interface transaction."""
+    for name in ("ted_edit", "ted_fields", "ted_views", "ted_envsets", "ted_river_passability"):
+        try:
+            import_kernel_module(name)
+        except (KernelNotFound, ImportError):
+            # Availability still reports the missing capability in the UI.
+            pass
+
+
 @lru_cache(maxsize=256)
 def _import_module(name, configured, frozen, bundle, locator):
     """Retain module objects, not just discovery, within a configuration."""

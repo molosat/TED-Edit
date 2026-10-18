@@ -162,6 +162,9 @@ class InterfaceSwitcher(QObject):
         # A refusal belongs to the caller, never to the active transaction.
         if self.pending is not None:
             return self._refuse(destination, "another switch is in progress")
+        # Workers yield at game-data I/O boundaries; they must not contend for
+        # the interpreter while native chrome is waiting for its first frame.
+        self.window._background_ready.clear()
         self.last_failure_stage = None
         refresh = _RefreshScope(self.window)
         failure, refusal, result = None, None, False
@@ -177,6 +180,8 @@ class InterfaceSwitcher(QObject):
         finally:
             cleanup_errors = []
             refresh.close(cleanup_errors)
+            if self.pending is None:
+                self.window._background_ready.set()
         p = refresh.transaction
         if failure is not None:
             if self._active(p):
@@ -252,7 +257,7 @@ class InterfaceSwitcher(QObject):
                 self._park(shell)
             else:
                 shell.retire()
-            widget.setFocus()
+            source.focus_pending(widget)
             raise _Refused(reason)
         try:
             source.commit_pending()
@@ -262,7 +267,7 @@ class InterfaceSwitcher(QObject):
             else:
                 shell.retire()
             if shiboken6.isValid(exc.widget):
-                exc.widget.setFocus()
+                source.focus_pending(exc.widget)
             raise _Refused(str(exc))
         window.controllers.end_stroke()           # one undo operation; stays undoable on rollback
         window.controllers.close_transients()     # previews; pending tracks stay in the controller
@@ -557,3 +562,4 @@ class InterfaceSwitcher(QObject):
         if self.pending is p:
             p.state = "ended"
             self.pending = None
+            window._background_ready.set()

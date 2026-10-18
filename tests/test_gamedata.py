@@ -45,6 +45,24 @@ def pack(root, meg, filename, files):
     return loose(root, "Data/" + filename, meg.build(files))
 
 
+def test_install_worker_publishes_catalogs_without_ui_indexing(tmp_path, meg, monkeypatch):
+    from tededit.ui.background import index_install
+    root = install(tmp_path)
+    pack(root, meg, "Textures.meg", [("DATA/ART/TEXTURES/W_GRASS.DDS", b"texture")])
+    data, _names = index_install(root)
+    assert data.texture_catalog == frozenset({"w_grass"})
+    assert data.track_textures == ("W_GRASS.tga",)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Cached availability touched the archive/install")
+
+    monkeypatch.setattr(data, "_archive_index", unexpected)
+    monkeypatch.setattr(data, "_source", unexpected)
+    monkeypatch.setattr(Path, "rglob", unexpected)
+    assert data.cached_exists("data/art/textures/w_grass.dds")
+    assert not data.cached_exists("DATA/XML/MISSING.XML")
+
+
 def test_mod_loose_overrides_base_and_last_mod_wins(tmp_path):
     root = install(tmp_path)
     first, last = tmp_path / "first-mod", tmp_path / "last-mod"

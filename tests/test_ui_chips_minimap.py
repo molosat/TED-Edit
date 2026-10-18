@@ -1,0 +1,503 @@
+"""Bounded Modern overlays, camera feedback and minimap work scheduling."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from PySide6.QtCore import QObject, Signal, Qt, QPoint, QEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QWidget, QTabWidget, QMainWindow
+
+from editing_helpers import app, hub, flat_map, bumpy_map, big_map, make_map, fake_3d, make_window, fx  # noqa: F401
+from tededit.d3d.camera import EditorCamera, LookThroughCamera
+from tededit.ui.minimap import Minimap, capture_minimap, render_minimap, frustum_polygon
+from tededit.ui.shells.chips import CameraChips, LayerChips, KeyHintStrip
+from tededit.ui.toasts import ToastHost
+from tededit.ui.view_host import ViewHost, ViewportOverlays, native_overlays_available
+
+
+class Host(QObject):
+    camera_changed = Signal(object)
+    viewport_changed = Signal()
+
+    def widget_3d(self):
+        return None
+
+
+class Queue:
+    def __init__(self):
+        self.jobs = []
+
+    def start(self, job):
+        self.jobs.append(job)
+
+    def finish(self, app):
+        self.jobs.pop(0).run()
+        app.processEvents()
+
+
+def test_chips_camera_layers_hints_and_theme(hub, app):
+    hub.view.configure_model(hub.session.map_document.to_model())
+    camera, layers, hints = CameraChips(hub), LayerChips(hub), KeyHintStrip(hub)
+    for group in (camera, layers, hints):
+        group.set_active(True)
+        group.refresh()
+        assert group.property("tedTheme")
+    assert list(layers.buttons) == ["objects", "passability", "wireframe", "particles", "shadows", "fog",
+                                    "water", "decals", "tracks", "heat", "ranges", "zones"]
+    camera.buttons["Overhead"].click()
+    camera.refresh()
+    assert hub.camera.get("mode") == "Overhead"
+    assert camera.buttons["Overhead"].isChecked()
+    layers.buttons["objects"].click()
+    assert not hub.view.get("objects_visible")
+    assert not layers.buttons["zones"].isEnabled()
+    assert "Phase 4" in layers.buttons["zones"].toolTip()
+    hub.view.set("key_hints", False)
+    hints.refresh()
+    assert hints.isHidden()
+
+
+def test_toasts_only_warnings_errors_and_no_replay(app):
+    toast = ToastHost()
+    toast.set_active(True)
+    toast.show_status("info", "ignored")
+    assert not toast.messages
+    for index in range(4):
+        toast.show_status("warning", str(index))
+    assert toast.messages == ("1", "2", "3")
+    assert toast.expiry.isActive()
+    toast.set_active(False)
+    assert not toast.expiry.isActive() and not toast.messages
+    toast.show_status("error", "parked")
+    toast.set_active(True)
+    assert not toast.messages and toast.isHidden()
+
+
+def test_bounded_snapshot_and_zero_kernel_work(hub, big_map, monkeypatch, app):
+    from tededit import kernel, preview
+    def forbidden(*args, **kwargs):
+        pytest.fail("Minimap/chip path performed kernel, preview or full-model work")
+    monkeypatch.setattr(big_map, "to_model", forbidden)
+    monkeypatch.setattr(preview, "render_preview", forbidden)
+    for name in ("stage_operations", "open_document", "preview_bytes"):
+        if hasattr(kernel, name):
+            monkeypatch.setattr(kernel, name, forbidden)
+    snap = capture_minimap(big_map, 1)
+    assert snap.heights.shape == (201, 201)
+    assert not snap.heights.flags.writeable
+    rgba = render_minimap(snap, lambda: False)
+    assert rgba.shape == (256, 256, 4) and rgba.dtype == np.uint8
+    assert render_minimap(snap, lambda: True) is None
+    for cls in (CameraChips, LayerChips, KeyHintStrip):
+        widget = cls(hub)
+        for _ in range(10):
+            widget.refresh()
+    large = SimpleNamespace(heights=np.zeros((900, 1100), np.int16), layers=None, light=None,
+                            height_scale=1., kind="land", space_extent=None, width=1100, height=900)
+    assert capture_minimap(large, 0).heights.shape == (257, 257)
+
+
+def test_frustum_overhead_symmetric_and_degenerate():
+    camera = EditorCamera((2000, 2000, 0), 80, 0, 1500)
+    polygon = frustum_polygon(camera, 800, 600, None, (0, 0, 4000, 4000))
+    assert len(polygon) == 4
+    xs = sorted(x for x, _ in polygon)
+    assert xs[0]+xs[-1] == pytest.approx(4000, abs=1e-4)
+    assert xs[1]+xs[-2] == pytest.approx(4000, abs=1e-4)
+    assert min(x for x, y in polygon) < 2000 < max(x for x, y in polygon)
+    assert min(y for x, y in polygon) < 2000 < max(y for x, y in polygon)
+    assert frustum_polygon(camera, 800, 600, None, None) == []
+    away = LookThroughCamera((2000, 2000, 300), (2000, 2000, 600))
+    assert frustum_polygon(away, 800, 600, None, (0, 0, 4000, 4000)) == []
+
+
+def test_minimap_frustum_reused_until_camera_size_or_snapshot_changes(hub, flat_map, app, monkeypatch):
+    from copy import deepcopy
+    from tededit.ui import minimap
+    widget = Minimap(hub, Host(), worker_pool=Queue())
+    widget.snapshot = capture_minimap(flat_map, 1)
+    widget.camera = EditorCamera((50, 50, 0), 80, 0, 100)
+    size = [800, 600]
+    monkeypatch.setattr(widget, "_pane_size", lambda: tuple(size))
+    calls = []
+    original = minimap.frustum_polygon
+
+    def counted(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(minimap, "frustum_polygon", counted)
+    first = widget._camera_polygon()
+    widget.camera = deepcopy(widget.camera)
+    assert widget._camera_polygon() is first
+    assert len(calls) == 1
+    widget.camera.target[0] += 10
+    widget._camera_polygon()
+    size[0] += 100
+    widget._camera_polygon()
+    widget.snapshot = capture_minimap(flat_map, 2)
+    widget._camera_polygon()
+    assert len(calls) == 4
+    widget.deleteLater()
+
+
+def test_minimap_cache_cancel_and_park(hub, flat_map, app):
+    queue, host = Queue(), Host()
+    widget = Minimap(hub, host, worker_pool=queue)
+    widget.bind()
+    widget.set_active(True)
+    widget._dispatch()
+    assert len(queue.jobs) == 1
+    queue.finish(app)
+    assert widget.image is not None
+    for index in range(10):
+        host.camera_changed.emit(EditorCamera((index, 200, 0), 80, 0, 100))
+    assert not queue.jobs and not widget.debounce.isActive()
+    flat_map.heights[10, 10] = 100
+    hub.session.document_edited.emit("map", flat_map)
+    widget._dispatch()
+    assert len(queue.jobs) == 1
+    widget.set_active(False)
+    queue.finish(app)
+    assert not widget.debounce.isActive()
+    widget.set_active(True)
+    widget._dispatch()
+    assert len(queue.jobs) == 1
+    queue.finish(app)
+    widget.set_active(False)
+    widget.set_active(True)
+    assert not queue.jobs and not widget.debounce.isActive()
+    widget.set_active(False)
+    flat_map.heights[10, 10] = 200
+    hub.session.document_edited.emit("map", flat_map)
+    assert not queue.jobs
+    widget.set_active(True)
+    widget._dispatch()
+    assert len(queue.jobs) == 1
+    queue.finish(app)
+    widget.unbind()
+
+
+def test_minimap_session_states_and_replacement(hub, flat_map, make_map, app):
+    read_only_map, _ = make_map(33, 33, kind=2)
+    queue, host = Queue(), Host()
+    widget = Minimap(hub, host, worker_pool=queue)
+    widget.bind(); widget.set_active(True)
+    widget._dispatch()
+    hub.session.set_document("map", None)
+    queue.finish(app)
+    assert widget.image is None and widget.placeholder == "No map"
+    assert widget.snapshot.bounds is None
+    hub.session.set_document("map", read_only_map)
+    widget._dispatch(); queue.finish(app)
+    assert widget.image is not None
+    for shape in ((0, 3), (1, 3), (3, 1)):
+        doc = SimpleNamespace(heights=np.zeros(shape), layers=None, light=None, height_scale=1.,
+                              kind="land", space_extent=None, width=3, height=3)
+        assert render_minimap(capture_minimap(doc, 0), lambda: False).shape == (256, 256, 4)
+    hub.session.set_document("map", flat_map)
+    widget._dispatch(); queue.finish(app)
+    widget.show()
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(85, 85))
+    assert hub.camera.current().target[:2] == pytest.approx((320, 320))
+    widget.unbind()
+
+
+@pytest.mark.parametrize("roll,fov", [(0, 60), (0, 90), (45, 60)])
+def test_minimap_effective_camera_roll_fov_and_restore(roll, fov):
+    camera = LookThroughCamera((2000, 1980, 300), (2000, 2000, 0), fov, roll)
+    actual = frustum_polygon(camera, 800, 600, np.zeros((201, 201)), (0, 0, 4000, 4000))
+    _, view, projection = camera.matrices(800, 600)
+    inverse = np.linalg.inv(view.astype(np.float64) @ projection.astype(np.float64))
+    expected = []
+    for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1)):
+        point = np.array((x, y, 0, 1)) @ inverse
+        ray = point[:3]/point[3] - camera.eye
+        hit = camera.eye + ray * (-camera.eye[2]/ray[2])
+        expected.append(tuple(hit[:2]))
+    assert np.asarray(actual) == pytest.approx(np.asarray(expected), abs=1e-4)
+
+
+def test_host_camera_forwarding_and_overlay_native_parent(app):
+    class Surface(QWidget):
+        camera_changed = Signal(object)
+        effective_camera = EditorCamera((50, 50, 0), 80, 0, 100)
+    window, tabs = QMainWindow(), QTabWidget()
+    tabs.addTab(QWidget(), "2D"); old = Surface(); tabs.addTab(old, "3D")
+    host = ViewHost(window, tabs)
+    events = []
+    host.camera_changed.connect(events.append)
+    new = Surface(); host.set_3d_widget(new)
+    assert len(events) == 1
+    old.camera_changed.emit(old.effective_camera)
+    assert len(events) == 1
+    new.camera_changed.emit(new.effective_camera)
+    assert len(events) == 2
+    overlays = ViewportOverlays(host)
+    group = QWidget(); group.setFixedSize(50, 20)
+    overlays.add(group, "top-left")
+    overlays.set_active(True)
+    assert group.parentWidget() is host._viewport_stack
+    assert group.testAttribute(Qt.WidgetAttribute.WA_NativeWindow) == native_overlays_available()
+    overlays.set_active(False)
+    assert group.isHidden() and not group.isEnabled()
+    overlays.release()
+    window.close()
+
+
+def test_all_overlay_groups_park_and_resume(make_window, flat_map, app):
+    from test_ui_interface_switch import switch
+    from tededit.ui.theme import unthemed_widgets
+    window = make_window()
+    window.show_document(flat_map)
+    assert switch(window, app, "modern") == (True, "")
+    shell = window.shell
+    groups = shell.overlay_groups
+    assert len(groups) == 5
+    assert all(widget in shell._allocations and widget in shell.theme_roots() for widget in groups)
+    assert all(not unthemed_widgets(widget) for widget in groups)
+    window.controllers.height.report("warning", "test refusal")
+    assert shell.toasts.messages == ("test refusal",)
+    assert switch(window, app, "legacy") == (True, "")
+    for group in groups:
+        assert group.isHidden() and not group.isEnabled()
+        group.show()
+        app.processEvents()
+        assert group.isHidden()
+    assert not shell.toasts.expiry.isActive() and not shell.minimap.debounce.isActive()
+    window.controllers.height.report("warning", "while parked")
+    assert switch(window, app, "modern") == (True, "")
+    assert window.shell is shell
+    assert all(group.isEnabled() for group in groups)
+    assert not shell.toasts.messages
+    window.controllers.height.report("warning", "one new message")
+    assert shell.toasts.messages == ("one new message",)
+
+
+def test_minimap_settled_edit_undo_and_unrelated_revision(hub, flat_map, app):
+    queue, host = Queue(), Host()
+    widget = Minimap(hub, host, worker_pool=queue)
+    widget.bind(); widget.set_active(True); widget._dispatch(); queue.finish(app)
+    hub.session_controller.set("tool", "Raise")
+    assert hub.strokes.begin(16, 16)
+    widget._dispatch()
+    assert not queue.jobs  # a held stroke must settle first
+    hub.end_stroke(); widget._dispatch()
+    assert len(queue.jobs) == 1
+    queue.finish(app)
+    assert flat_map.undo()
+    widget._dispatch(); assert len(queue.jobs) == 1
+    queue.finish(app)
+    hub.session.document_edited.emit("map", flat_map)
+    widget._dispatch()
+    assert not queue.jobs  # a nonvisual edit leaves the cached image intact
+    widget.unbind()
+
+
+def test_minimap_space_partial_and_orientation(hub, app):
+    from tededit.document import MapDocument
+    queue, host = Queue(), Host()
+    widget = Minimap(hub, host, worker_pool=queue)
+    widget.bind(); widget.set_active(True)
+    space = MapDocument.from_bytes(fx.space_map())
+    hub.session.set_document("map", space)
+    hub.camera.configure(space)
+    widget._dispatch(); queue.finish(app)
+    assert widget.snapshot.bounds == (0, 0, *space.space_extent)
+    assert widget.image is not None
+    before = space.history.labels
+    widget.show()
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(85, 85))
+    assert hub.camera.current().target == pytest.approx((*np.asarray(space.space_extent)/2, 0))
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(85, 0))
+    assert hub.camera.current().target[1] == pytest.approx(space.space_extent[1])
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=QPoint(85, 169))
+    assert hub.camera.current().target[1] < space.space_extent[1]/50
+    assert space.history.labels == before
+    unknown = SimpleNamespace(heights=None, layers=None, light=None, kind="land", width=0, height=0)
+    hub.session.set_document("map", unknown)
+    assert widget.placeholder == "Minimap unavailable" and widget.snapshot.bounds is None
+    widget.unbind()
+
+
+def test_chips_minimap_refresh_camera_zero_parse_encode(hub, flat_map, monkeypatch, app):
+    from tededit import kernel
+    modules = kernel._modules()
+    counts = dict(parse=0, encode=0, stage=0, capture=0)
+    def spy(name):
+        def call(*args, **kwargs):
+            counts[name] += 1
+            pytest.fail("Unexpected expensive work: " + name)
+        return call
+    monkeypatch.setattr(modules.format, "parse", spy("parse"))
+    monkeypatch.setattr(type(flat_map.tree), "to_bytes", spy("encode"))
+    monkeypatch.setattr(kernel, "stage_operations", spy("stage"))
+    queue, host = Queue(), Host()
+    widget = Minimap(hub, host, worker_pool=queue)
+    widget.bind(); widget.set_active(True); widget._dispatch(); queue.finish(app)
+    import tededit.ui.minimap as module
+    monkeypatch.setattr(module, "capture_minimap", spy("capture"))
+    chips = (CameraChips(hub), LayerChips(hub), KeyHintStrip(hub))
+    for index in range(10):
+        widget.refresh()
+        host.camera_changed.emit(EditorCamera((index, 200, 0), 80, 0, 100))
+        for chip in chips:
+            chip.refresh()
+    assert counts == dict(parse=0, encode=0, stage=0, capture=0)
+    assert not queue.jobs and not widget.debounce.isActive()
+    widget.unbind()
+
+
+def test_right_panel_has_native_stable_resizable_splitter(make_window, flat_map, app):
+    from test_ui_interface_switch import switch
+    window = make_window()
+    window.show_document(flat_map)
+    assert switch(window, app, "modern") == (True, "")
+    splitter = window.view_host.frame.panel_splitter
+    assert splitter.count() == 2
+    assert splitter.widget(0) is window.tabs
+    before_parent = window.view_host.shortcut_owner().parentWidget()
+    splitter.setSizes([600, 350])
+    app.processEvents()
+    assert splitter.sizes()[1] >= 200
+    assert window.view_host.shortcut_owner().parentWidget() is before_parent
+
+
+@pytest.mark.parametrize("renderer", ["D3D", "GL"])
+def test_minimap_effective_adapter_roll_fov_and_restore(renderer, hub, big_map, app):
+    from editing_helpers import TerrainPickingD3DView
+    from tededit.ui.terrain3d import Terrain3DView
+    view = TerrainPickingD3DView() if renderer == "D3D" else Terrain3DView()
+    view.resize(800, 600)
+    view.set_model(big_map.to_model())
+    view.set_document(big_map)
+    hub.camera.attach_surface(view)
+    orbit = EditorCamera((2000, 2000, 0), 80, 0, 1500)
+    view.camera = orbit
+    window, tabs = QMainWindow(), QTabWidget()
+    tabs.addTab(QWidget(), "2D"); tabs.addTab(view, "3D")
+    host, queue = ViewHost(window, tabs), Queue()
+    widget = Minimap(hub, host, worker_pool=queue)
+    widget.bind(); widget.set_active(True); widget._dispatch(); queue.finish(app)
+    before = frustum_polygon(widget.camera, 800, 600, widget.snapshot.heights, widget.snapshot.bounds)
+    history = big_map.history.labels
+    polygons = []
+    events = []
+    host.camera_changed.connect(events.append)
+    for fov, roll in ((60, 0), (90, 0), (60, 45)):
+        sample = SimpleNamespace(camera=(2000, 1980, 300), target=(2000, 2000, 0), fov=fov, roll=roll)
+        view.set_cinematic_camera(sample)
+        assert isinstance(widget.camera, LookThroughCamera)
+        polygon = frustum_polygon(widget.camera, 800, 600, widget.snapshot.heights, widget.snapshot.bounds)
+        expected = frustum_polygon(LookThroughCamera(sample.camera, sample.target, fov, roll),
+                                   800, 600, None, widget.snapshot.bounds)
+        assert np.asarray(polygon) == pytest.approx(np.asarray(expected), abs=1e-4)
+        polygons.append(polygon)
+        assert hub.camera.current().target == pytest.approx(orbit.target)
+        assert not hub.camera.centre_on(1000, 1000)
+        assert not queue.jobs and not widget.debounce.isActive()
+    assert not np.allclose(polygons[0], polygons[1])
+    assert not np.allclose(polygons[0], polygons[2])
+    assert len(events) == 3
+    view.set_cinematic_camera(None)
+    restored = frustum_polygon(widget.camera, 800, 600, widget.snapshot.heights, widget.snapshot.bounds)
+    assert np.asarray(restored) == pytest.approx(np.asarray(before), abs=1e-4)
+    assert big_map.history.labels == history
+    widget.unbind(); host.cleanup(); hub.camera.attach_surface(None)
+    view.cleanup(); window.close()
+
+
+def test_key_hints_persist_in_controller_restart(hub, tmp_path):
+    from PySide6.QtCore import QSettings
+    from tededit.controllers import Controllers
+    from tededit.session import Session
+    settings = QSettings(str(tmp_path / "view.ini"), QSettings.Format.IniFormat)
+    first = Controllers(Session(), host=SimpleNamespace(settings=settings))
+    assert first.view.get("key_hints") is True
+    first.view.set("key_hints", False)
+    settings.sync()
+    second = Controllers(Session(), host=SimpleNamespace(settings=settings))
+    assert second.view.get("key_hints") is False
+
+
+def test_read_only_stroke_reports_toast(hub, make_map, app):
+    from tededit import kernel
+    document, _ = make_map(33, 33, kind=2)
+    hub.session.set_document("map", document)
+    hub.configure_tools(document, kernel.known_passability_codes())
+    toast = ToastHost()
+    toast.set_active(True)
+    for controller in hub.all():
+        controller.status.connect(toast.show_status)
+    assert not hub.strokes.begin(16, 16)
+    assert toast.messages and document.history.labels == ()
+
+
+def test_each_layer_chip_updates_setting_and_view_setter(make_window, flat_map, monkeypatch, app):
+    from test_ui_interface_switch import switch
+    window = make_window()
+    window.show_document(flat_map)
+    assert switch(window, app, "modern") == (True, "")
+    # Exercise all renderer-supported chips through their real window bindings.
+    window.controllers.session_controller._values["renderer"] = "Direct3D9"
+    window.shell.layer_chips.refresh()
+    view = window.terrain_view
+    calls = {}
+    for method in ("set_show_objects", "set_overlay", "set_wireframe", "set_show_particles", "set_show_shadows",
+                   "set_show_fog", "set_show_water", "set_post", "set_show_ranges", "set_decals", "set_tracks"):
+        monkeypatch.setattr(view, method, lambda *args, name=method: calls.__setitem__(name, args))
+    setters = dict(objects="set_show_objects", passability="set_overlay", wireframe="set_wireframe",
+                   particles="set_show_particles", shadows="set_show_shadows", fog="set_show_fog",
+                   water="set_show_water", heat="set_post", ranges="set_show_ranges",
+                   decals="set_decals", tracks="set_tracks")
+    for key, button in window.shell.layer_chips.buttons.items():
+        if key == "zones":
+            continue
+        before = window.controllers.view.get(key + "_visible")
+        if not button.isEnabled():
+            assert button.toolTip(), key
+            continue
+        calls.clear()
+        button.click()
+        assert window.controllers.view.get(key + "_visible") is not before
+        assert setters[key] in calls, key
+
+
+def test_minimap_deferred_delete_cancels_worker_before_late_delivery(hub, app):
+    queue, host = Queue(), Host()
+    widget = Minimap(hub, host, worker_pool=queue)
+    widget.bind(); widget.set_active(True); widget._dispatch()
+    cancelled = queue.jobs[0].cancelled
+    widget.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert cancelled.is_set()
+    queue.finish(app)  # a retired receiver must never install a late image
+
+
+def test_minimap_unknown_bounds_can_become_available_without_replacement(hub, app):
+    queue, host = Queue(), Host()
+    widget = Minimap(hub, host, worker_pool=queue)
+    document = SimpleNamespace(heights=None, layers=None, light=None, width=0, height=0, kind="land")
+    hub.session.set_document("map", document)
+    widget.bind(); widget.set_active(True)
+    assert widget.snapshot.bounds is None
+    document.width = document.height = 3
+    hub.session.document_edited.emit("map", document)
+    widget._dispatch()
+    assert widget.snapshot.bounds == (0, 0, 40, 40)
+    assert len(queue.jobs) == 1
+    queue.finish(app)
+    widget.unbind()
+
+
+def test_overlay_groups_keep_chip_and_minimap_input_rects_separate(make_window, flat_map, app):
+    from test_ui_interface_switch import switch
+    window = make_window()
+    window.show_document(flat_map)
+    assert switch(window, app, "modern") == (True, "")
+    window.resize(1024, 768)
+    app.processEvents()
+    shell = window.shell
+    shell.overlays.layout()
+    assert not shell.camera_chips.geometry().intersects(shell.layer_chips.geometry())
+    assert not shell.key_hint_strip.geometry().intersects(shell.minimap.geometry())

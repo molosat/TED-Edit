@@ -659,7 +659,12 @@ class MapView(QGraphicsView):
             self.scene().blockSignals(False)
 
     def selected_ids(self):
-        return {marker.data(1).objectid for marker in self.markers if marker.isSelected()}
+        selected = set()
+        for item in self.scene().selectedItems():
+            row = item.data(0)
+            if isinstance(row, int) and 0 <= row < len(self.markers) and self.markers[row] is item:
+                selected.add(item.data(1).objectid)
+        return selected
 
     def select_objects(self, rows):
         self.scene().blockSignals(True)

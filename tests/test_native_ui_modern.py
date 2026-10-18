@@ -378,5 +378,6 @@ def test_opengl_swaps_with_a_real_context(make_window, make_map):
         assert switch(window, "modern") == (True, "")
         assert switch(window, "legacy") == (True, "")
     summary = summarize(window.interface_switcher.timings)
+    RESULTS["opengl_swap_timings"] = list(window.interface_switcher.timings)
     RESULTS["opengl_round_trips"] = summary
     assert summary["p95_ms"] < TARGET_MS, summary

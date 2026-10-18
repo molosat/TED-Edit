@@ -1,0 +1,85 @@
+"""Persistent veteran hints: only tool activation and settings enter this path."""
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+
+from .theme import apply_theme
+
+
+HINTS = {
+    "Height": "Looking for the Height pane? Brush settings are in this bar; Height Map (Min, Max, Recompute, PNG) is in Tool Details (More ▾). Search any command with Ctrl+K.",
+    "Texture": "Looking for the Texture pane? Draw, Sample, Fill and brush settings are in this bar; material fields and Material Set Load/Save are in Tool Details (More ▾). Search any command with Ctrl+K.",
+    "Passability": "Looking for the Passability pane? The passability class and brush settings are in this bar; more settings are in Tool Details (More ▾). Search any command with Ctrl+K.",
+    "Water": "Looking for the Water pane? Water settings are in this bar and Tool Details (More ▾). Search any command with Ctrl+K.",
+}
+
+
+class HintBook:
+    def __init__(self, settings):
+        self.settings = settings
+
+    def should_show(self, tool: str) -> bool:
+        return (self.settings.value(f"hints/{tool}/count", 0, type=int) < 3
+                and not self.settings.value(f"hints/{tool}/dismissed", False, type=bool))
+
+    def shown(self, tool):
+        key = f"hints/{tool}/count"
+        self.settings.setValue(key, self.settings.value(key, 0, type=int) + 1)
+
+    def dismiss(self, tool):
+        self.settings.setValue(f"hints/{tool}/dismissed", True)
+
+    def reset(self):
+        self.settings.remove("hints")
+
+
+class HintBubble(QFrame):
+    def __init__(self, book, parent=None):
+        super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.NoDropShadowWindowHint)
+        self.book = book
+        self.tool = ""
+        self.setObjectName("veteranHint")
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMaximumWidth(520)
+        layout = QVBoxLayout(self)
+        self.message = QLabel(self)
+        self.message.setWordWrap(True)
+        layout.addWidget(self.message)
+        buttons = QHBoxLayout()
+        self.got_it = QPushButton("Got it", self)
+        self.got_it.setObjectName("hintGotIt")
+        self.dont_show_again = QPushButton("Don't show again", self)
+        self.dont_show_again.setObjectName("hintDismiss")
+        buttons.addWidget(self.got_it)
+        buttons.addWidget(self.dont_show_again)
+        layout.addLayout(buttons)
+        self.got_it.clicked.connect(self.close_hint)
+        self.dont_show_again.clicked.connect(self._dismiss)
+        apply_theme(self)
+        self.hide()
+
+    def activate(self, tool):
+        self.close_hint()
+        if tool not in HINTS or not self.book.should_show(tool):
+            return False
+        self.tool = tool
+        self.message.setText(HINTS[tool])
+        self.book.shown(tool)
+        self.adjustSize()
+        anchor = self.parentWidget()
+        if anchor is not None:
+            self.move(anchor.mapToGlobal(QPoint(12, anchor.height() + 4)))
+        self.show()
+        self.raise_()
+        return True
+
+    def close_hint(self):
+        self.hide()
+
+    def _dismiss(self):
+        if self.tool:
+            self.book.dismiss(self.tool)
+        self.close_hint()
+
+    def reset(self):
+        self.book.reset()
+        self.close_hint()

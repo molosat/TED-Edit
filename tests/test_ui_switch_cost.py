@@ -9,7 +9,7 @@ import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSize, Qt
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QDockWidget
+from PySide6.QtWidgets import QDockWidget, QWidget
 
 from tededit.ui.bindings import Binder
 from tededit.ui.shells import legacy
@@ -75,6 +75,86 @@ def test_round_trip_work_budgets(make_window, make_map, app, monkeypatch):
         assert sample.get("binder_refresh", 0) <= 1
     assert samples[1].get("binding_apply", 0) <= len(window.interface_switcher.parked["legacy"].binder._bindings)
     assert samples[2].get("module_import", 0) == 0
+
+
+def test_unchanged_modern_chrome_switch_work(map_window, app, monkeypatch):
+    window = map_window
+    window.controllers.session_controller.set("tool", "Raise")
+    assert switch(window, app, "modern") == (True, "")
+    shell = window.shell
+    groups = set(shell.overlay_groups)
+    raises, enabled, pages_hidden = Counter(), Counter(), Counter()
+    raise_widget, enable_widget, hide_widget = QWidget.raise_, QWidget.setEnabled, QWidget.hide
+    pages = {page for page, *_ in shell.context_bar.pages.values()}
+    pages.update(page for page, *_ in shell.right_panel.pages.values())
+
+    def raised(widget):
+        if widget in groups:
+            raises[widget] += 1
+        return raise_widget(widget)
+
+    def changed_enabled(widget, value):
+        enabled[widget] += 1
+        return enable_widget(widget, value)
+
+    def hidden(widget):
+        if widget in pages:
+            pages_hidden[widget] += 1
+        return hide_widget(widget)
+
+    monkeypatch.setattr(QWidget, "raise_", raised)
+    monkeypatch.setattr(QWidget, "setEnabled", changed_enabled)
+    monkeypatch.setattr(QWidget, "hide", hidden)
+    assert switch(window, app, "legacy", workspace=1) == (True, "")
+    enabled.clear()
+    assert switch(window, app, "modern") == (True, "")
+    assert window.shell is shell
+    assert max(raises.values(), default=0) <= 2
+    assert sum(enabled.values()) < 50
+    assert not pages_hidden
+    raises.clear()
+    for _ in range(5):
+        shell.overlays.layout()
+        window.view_host.viewport_presented.emit()
+    assert not raises
+    # Showing a native page can change its stack; the next present repairs it once.
+    shell.overlays.eventFilter(window.view_host.shortcut_owner(), QEvent(QEvent.Type.ZOrderChange))
+    window.view_host.viewport_presented.emit()
+    assert raises and max(raises.values()) == 1
+
+
+def test_selected_ids_reads_only_the_scene_selection(make_window, object_map, monkeypatch):
+    window = make_window()
+    document, _ = object_map
+    window.show_document(document)
+    view = window.view
+    view.select_objects([0])
+    expected = {document.objects[0].objectid}
+
+    def unexpected_scan(*_):
+        pytest.fail("selected_ids scanned marker selection flags")
+
+    for marker in view.markers:
+        monkeypatch.setattr(marker, "isSelected", unexpected_scan)
+    assert view.selected_ids() == expected
+
+
+def test_frame_waits_for_the_switch_outer_layout(map_window, app, monkeypatch):
+    window = map_window
+    frame = window.view_host.frame
+    layout = frame.layout()
+    activated = []
+    original = layout.activate
+
+    def activate():
+        activated.append(window.layout().isEnabled())
+        return original()
+
+    monkeypatch.setattr(layout, "activate", activate)
+    assert switch(window, app, "modern") == (True, "")
+    assert not activated  # the transaction activates the final outer geometry
+    frame.place(window.shell.chrome())
+    assert activated == [True]  # standalone placement still lays out immediately
 
 
 @pytest.mark.parametrize("stage", ["construction", "binding", "layout", "initialization", "rendering", "timeout"])

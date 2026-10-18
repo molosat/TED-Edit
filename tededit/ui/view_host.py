@@ -2,10 +2,26 @@
 window's tabs, with both views) never changes parent. Shells only place chrome
 in the frame's top, left, right and bottom regions."""
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from copy import deepcopy
+import shiboken6
+
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt, Signal
+from PySide6.QtWidgets import QApplication, QGridLayout, QHBoxLayout, QSplitter, QVBoxLayout, QWidget
 
 REGIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
+
+
+def native_overlays_available():
+    # Qt's headless plugins cannot host HWND siblings. In particular, marking
+    # their fake children native corrupts teardown of floating QDockWidgets.
+    # Real display platforms retain the native stack/page/group relationship.
+    app = QApplication.instance()
+    return app is not None and QApplication.platformName() not in ("offscreen", "minimal")
+
+
+def _native_overlay(widget):
+    if native_overlays_available():
+        widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
 
 
 def _replace_tab(tabs, widget):
@@ -33,30 +49,62 @@ class ShellFrame(QWidget):
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(0)
             region.hide()
-            grid.addWidget(region, *position)
+            if name != "right":
+                grid.addWidget(region, *position)
             self.regions[name] = region
-        grid.addWidget(centre, 1, 1)
+        self.panel_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.panel_splitter.setObjectName("workspacePanelSplitter")
+        self.panel_splitter.setChildrenCollapsible(False)
+        self.panel_splitter.addWidget(centre)
+        self.panel_splitter.addWidget(self.regions["right"])
+        self.panel_splitter.setStretchFactor(0, 1)
+        self.panel_splitter.setStretchFactor(1, 0)
+        self.panel_splitter.setSizes([1000, 296])
+        self._panel_width = 296
+        self.panel_splitter.splitterMoved.connect(self._panel_resized)
+        grid.addWidget(self.panel_splitter, 1, 1, 1, 2)
         grid.setRowStretch(1, 1)
         grid.setColumnStretch(1, 1)
         self.centre = centre
+
+    def _panel_resized(self, *_):
+        if self.regions["right"].isVisible():
+            self._panel_width = self.panel_splitter.sizes()[1]
 
     def place(self, chrome):
         grid = self.layout()
         grid.setEnabled(False)
         try:
             for name, widget in chrome.items():
-                self.regions[name].layout().addWidget(widget)
+                layout = self.regions[name].layout()
+                if layout.indexOf(widget) < 0:
+                    layout.addWidget(widget)
             for name, widget in chrome.items():
                 widget.show()
                 self.regions[name].show()
+            if "right" in chrome:
+                from .theme import apply_theme
+                handle = self.panel_splitter.handle(1)
+                if handle.property("tedTheme") != "modern":
+                    apply_theme(handle)
+                width = self.panel_splitter.width()
+                self.panel_splitter.setSizes([max(1, width-self._panel_width), self._panel_width])
         finally:
             grid.setEnabled(True)
-            grid.activate()
+            # The switch owns the final outer activation. An intermediate
+            # centre size can allocate another native GL framebuffer here.
+            if self.window().layout().isEnabled():
+                grid.activate()
 
     def take(self, name, widget):
         region = self.regions[name]
         # Keep parked chrome in its region: no reparent/polish on a round trip.
         region.hide()
+        if name == "right":
+            # Qt otherwise retains the visible pane's cached constraints until
+            # LayoutRequest. Rollback restores Legacy dock widths before that
+            # event, so invalidate them now rather than clamp its saved state.
+            self.panel_splitter.refresh()
 
 
 class ViewportPage(QWidget):
@@ -65,6 +113,7 @@ class ViewportPage(QWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("viewportPage")
+        _native_overlay(self)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -90,6 +139,9 @@ class ViewportPage(QWidget):
 
 class ViewHost(QObject):
     strategy = "stable-host"
+    camera_changed = Signal(object)
+    viewport_changed = Signal()
+    viewport_presented = Signal()
 
     def __init__(self, window, tabs):
         super().__init__(window)
@@ -97,11 +149,16 @@ class ViewHost(QObject):
         self.frame = ShellFrame(tabs)
         self._legacy_index = tabs.currentIndex()
         self._viewport_stack = tabs.widget(0).parentWidget()
+        _native_overlay(self._viewport_stack)
+        self._camera_source = None
         self._page = ViewportPage()
+        self._page.installEventFilter(self)
         initial = tabs.widget(1)
         workspace = tabs.currentIndex()
         _replace_tab(tabs, self._page)
         self._page.set_render_widget(initial)
+        self._connect_camera(initial)
+        tabs.currentChanged.connect(lambda *_: self.viewport_changed.emit())
         tabs.setCurrentIndex(workspace)
         self._held_layout = None
         window.setCentralWidget(self.frame)
@@ -160,10 +217,53 @@ class ViewHost(QObject):
             if callable(suspend):
                 suspend()
         old = self._page.set_render_widget(widget)
+        self._connect_camera(widget)
         blocked = self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(1)
         self.tabs.blockSignals(blocked)
+        self.viewport_changed.emit()
         return old
+
+    def _forward_camera(self, camera):
+        self.camera_changed.emit(deepcopy(camera))
+
+    def _presented(self, *_):
+        self.viewport_presented.emit()
+
+    def eventFilter(self, watched, event):
+        if watched is self._page and event.type() == QEvent.Type.Resize:
+            self.viewport_changed.emit()
+        return False
+
+    def _connect_camera(self, widget):
+        if self._camera_source is not None:
+            signal = getattr(self._camera_source, "camera_changed", None)
+            if signal is not None:
+                try:
+                    signal.disconnect(self._forward_camera)
+                except (RuntimeError, TypeError):
+                    pass
+            for name in ("frame_status", "frameSwapped"):
+                signal = getattr(self._camera_source, name, None)
+                if signal is not None:
+                    try:
+                        signal.disconnect(self._presented)
+                    except (RuntimeError, TypeError):
+                        pass
+        self._camera_source = widget
+        signal = getattr(widget, "camera_changed", None)
+        if signal is not None:
+            signal.connect(self._forward_camera)
+        for name in ("frame_status", "frameSwapped"):
+            signal = getattr(widget, name, None)
+            if signal is not None:
+                signal.connect(self._presented)
+        effective = getattr(widget, "effective_camera", None)
+        if effective is not None:
+            self._forward_camera(effective)
+
+    def cleanup(self):
+        self._connect_camera(None)
 
     def view_widgets(self):
         return (self.tabs,)
@@ -188,7 +288,148 @@ class ViewHost(QObject):
             return
         for name, widget in shell.chrome().items():
             self.frame.take(name, widget)
+        pending = getattr(getattr(self.window, "interface_switcher", None), "pending", None)
+        if pending is not None and pending.state == "rollback":
+            # A failed mount may precede the transaction's final activation.
+            # Settle the stripped frame's constraints before restoring docks.
+            self.frame.layout().activate()
         self.tabs.tabBar().show()
         blocked = self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(self._legacy_index)
         self.tabs.blockSignals(blocked)
+
+
+class ViewportOverlays(QObject):
+    """Anchor small native siblings above the native viewport page subtree.
+
+    The shell owns these groups and their lifetime. This object owns only the
+    stable parent/geometry relationship; no full-viewport input surface exists.
+    """
+
+    ANCHORS = ("top-left", "top-right", "top-center", "bottom-left", "bottom-right")
+
+    def __init__(self, host, parent=None):
+        super().__init__(parent)
+        self.host = host
+        self.groups = []
+        self.active = False
+        self._laying_out = False
+        self._closing = False
+        self._stack_dirty = True
+        host.window.destroyed.connect(self._shutdown)
+        host._viewport_stack.installEventFilter(self)
+        host.shortcut_owner().installEventFilter(self)
+        host.viewport_changed.connect(self.layout)
+        host.viewport_presented.connect(self._raise_groups)
+
+    def add(self, widget, anchor):
+        if anchor not in self.ANCHORS:
+            raise ValueError("Unknown viewport anchor: " + anchor)
+        widget.setParent(self.host._viewport_stack)
+        _native_overlay(widget)
+        widget.hide()
+        self.groups.append((widget, anchor))
+        widget.installEventFilter(self)
+        if self.active:
+            self.layout()
+
+    def layout(self, *_):
+        if self._closing or not self.active or self._laying_out or not shiboken6.isValid(self.host):
+            return
+        self._laying_out = True
+        try:
+            page, stack = self.host.shortcut_owner(), self.host._viewport_stack
+            if not shiboken6.isValid(page) or not shiboken6.isValid(stack):
+                return
+            rect = QRect(page.mapTo(stack, QPoint(0, 0)), page.size()).adjusted(8, 8, -8, -8)
+            top_rects = []
+            right_width = max((w.minimumWidth() for w, a in self.groups
+                               if a == "bottom-right" and shiboken6.isValid(w)), default=0)
+            for widget, anchor in self.groups:
+                if not shiboken6.isValid(widget):
+                    continue
+                size = widget.sizeHint().expandedTo(widget.minimumSize()).boundedTo(widget.maximumSize())
+                width, height = min(size.width(), max(1, rect.width())), min(size.height(), max(1, rect.height()))
+                if anchor == "bottom-left" and right_width:
+                    width = min(width, max(1, rect.width()-right_width-8))
+                if widget.hasHeightForWidth():
+                    height = min(max(height, widget.heightForWidth(width)), max(1, rect.height()))
+                x = (rect.right() - width + 1 if anchor.endswith("right") else
+                     rect.center().x() - width // 2 if anchor.endswith("center") else rect.left())
+                y = rect.bottom() - height + 1 if anchor.startswith("bottom") else rect.top()
+                if anchor.startswith("top"):
+                    # At narrow widths the full layer vocabulary and camera
+                    # labels cannot share a row. Keep every button clickable.
+                    candidate = QRect(x, y, width, height)
+                    for occupied in top_rects:
+                        if candidate.intersects(occupied.adjusted(-4, -4, 4, 4)):
+                            candidate.moveTop(occupied.bottom()+5)
+                    y = candidate.y()
+                    if not widget.isHidden():
+                        top_rects.append(candidate)
+                geometry = QRect(x, y, width, height)
+                if widget.geometry() != geometry:
+                    widget.setGeometry(geometry)
+        finally:
+            self._laying_out = False
+
+    def set_active(self, active):
+        if self.active == active:
+            return
+        self.active = active
+        self._laying_out = True
+        try:
+            for widget, _ in self.groups:
+                producer = getattr(widget, "set_active", None)
+                if producer is not None:
+                    producer(active)
+                else:
+                    widget.setVisible(active)
+                    widget.setEnabled(active)
+        finally:
+            self._laying_out = False
+        self._stack_dirty = True
+        self.layout()
+        self._raise_groups()
+
+    def _raise_groups(self):
+        if (self._stack_dirty and not self._closing and self.active and
+                shiboken6.isValid(self.host) and self.host.three_d_active()):
+            self._stack_dirty = False
+            for widget, _ in self.groups:
+                if shiboken6.isValid(widget) and widget.isVisible():
+                    widget.raise_()
+
+    def _shutdown(self, *_):
+        # QWidget native destruction sends geometry/native-id events while its
+        # ancestors are already being torn down. Never map/raise during that.
+        self._closing = True
+        self.active = False
+
+    def eventFilter(self, watched, event):
+        if self._closing:
+            return False
+        kind = event.type()
+        if kind in (QEvent.Type.Show, QEvent.Type.WinIdChange) or (
+                watched is self.host.shortcut_owner() and kind == QEvent.Type.ZOrderChange):
+            self._stack_dirty = True
+        if kind == QEvent.Type.Show and not self.active and any(watched is w for w, _ in self.groups):
+            watched.hide()
+            return True
+        if kind in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show, QEvent.Type.LayoutRequest,
+                    QEvent.Type.ScreenChangeInternal, QEvent.Type.WinIdChange):
+            self.layout()
+        return False
+
+    def release(self):
+        if getattr(self, "_released", False):
+            return
+        self._released = True
+        self.set_active(False)
+        self.host.viewport_changed.disconnect(self.layout)
+        self.host.viewport_presented.disconnect(self._raise_groups)
+        self.host._viewport_stack.removeEventFilter(self)
+        self.host.shortcut_owner().removeEventFilter(self)
+        for widget, _ in self.groups:
+            widget.removeEventFilter(self)
+        self.groups.clear()

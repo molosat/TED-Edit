@@ -110,8 +110,9 @@ def test_restore_state_show_and_tab_activation_cannot_expose_parked_docks(map_wi
     settle(window, app)
     assert all(dock.isHidden() and not dock.isEnabled() for dock in shell.docks.values())
     # No orphan tab strip for parked tabified docks remains clickable.
+    active_tabs = (window.tabs.tabBar(), window.shell.right_panel.tabs.tabBar())
     assert not [bar for bar in window.findChildren(QTabBar)
-                if bar is not window.tabs.tabBar() and bar.isVisible()]
+                if bar not in active_tabs and bar.isVisible()]
     assert switch(window, app, "legacy", workspace=0) == (True, "")
     assert floating.isFloating() and floating.isVisible() and floating.isEnabled()
 

@@ -158,7 +158,7 @@ def test_window_starts_in_legacy_with_every_dock(make_window):
     assert window.tabs.count() == 2 and not window.view_host.three_d_active()
 
 
-def test_modern_is_bare_themed_view_only_and_has_no_docks(map_window, fake_3d):
+def test_modern_is_themed_editing_shell_and_has_no_docks(map_window, fake_3d):
     window = map_window
     window.controllers.session_controller.set("tool", "Raise", force=True)
     window._replace_shell("modern")
@@ -168,7 +168,7 @@ def test_modern_is_bare_themed_view_only_and_has_no_docks(map_window, fake_3d):
     assert not [d for d in window.findChildren(QDockWidget) if d.isVisible()]
     assert shell.context_bar.height() == CONTEXT_BAR_HEIGHT and shell.rail.width() == RAIL_WIDTH
     assert list(shell.rail_buttons) == [*ModernShell.RAIL, "Settings"]
-    assert all(shell.rail_buttons[name].deferred for name in ModernShell.RAIL)
+    assert all(shell.rail_buttons[name].deferred == (name not in shell.RAIL_TOOLS) for name in ModernShell.RAIL)
     assert window.minimumWidth() >= 1024 and window.minimumHeight() >= 768
     assert not window.statusBar().isVisible()
     window.statusBar().showMessage("hello")
@@ -186,7 +186,7 @@ def test_rail_entries_are_deferred_with_switch_to_legacy(map_window):
     window._replace_shell("modern")
     shell = window.shell
     before = window.controllers.tool()
-    shell.rail_buttons["Height"].click()
+    shell.rail_buttons["Decals"].click()
     assert "not in the Modern interface yet" in shell.context_message.text()
     assert shell.legacy_button.isVisibleTo(shell.context_bar)
     assert shell.legacy_button in shell.binder.triggers["interface.legacy"]
@@ -211,7 +211,7 @@ def test_schema_coverage_in_both_shells(make_window):
     assert modern <= shell.reachable()
     deferred = shell.deferred()
     assert set(deferred) == keys - shell.reachable() and set(deferred.values()) == {DEFERRED_REASON}
-    assert {"height.radius", "objects.properties", "cinematics.keys", "zones.zone_mode"} <= set(deferred)
+    assert {"objects.properties", "cinematics.keys", "zones.zone_mode"} <= set(deferred)
 
 
 def test_legacy_rebuilt_after_modern_keeps_controller_state(map_window):

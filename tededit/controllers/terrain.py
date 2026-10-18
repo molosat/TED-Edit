@@ -451,20 +451,52 @@ class WaterController(TerrainController):
         old = self.map_document if self._has_configuration else None
         if old is not document and old is not None and self._document_changed in old.callbacks:
             old.callbacks.remove(self._document_changed)
-        super().configure(document)
+        self.configured = document
+        self._has_configuration = True
+        self._capture_records()
+        self.request_refresh()
         if document is not None and self._document_changed not in document.callbacks:
             document.callbacks.append(self._document_changed)
 
     def _document_changed(self, *_):
+        self._capture_records()
         for name in WATER_NAMES:
             self.changed.emit(name)
         self.request_refresh()
+
+    def _capture_records(self):
+        """Decode once when record bytes change, before notifying UI consumers."""
+        doc = self.map_document
+        signature = (doc, getattr(doc, "_object_preview_bytes", None))
+        previous = getattr(self, "_record_signature", None)
+        if previous is not None and previous[0] is doc and previous[1] is signature[1]:
+            return
+        self._record_signature = signature
+        self._record_reads, self._record_states = {}, {}
+        specs = {spec.name: spec for spec in fields.list_fields(doc)} if doc is not None else {}
+        for name in WATER_NAMES:
+            try:
+                read = fields.read_field(doc, self.field_for(name)) if doc is not None else None
+                self._record_reads[name] = read
+                spec = specs.get(self.field_for(name))
+                reason = getattr(read, "state", "Open a map with readable Water settings")
+                if getattr(read, "ambiguous_kind", None):
+                    reason += f": {read.ambiguous_kind}"
+                if doc is not None and doc.kind == "space":
+                    state = Applicability(Visibility.HIDDEN, "Water settings apply to land maps")
+                else:
+                    state = Applicability.when(doc is not None and doc.settings_editable and spec is not None
+                        and spec.access == "read-write" and read.state in ("value", "unset"), reason)
+                self._record_states[name] = state
+            except Exception as exc:
+                self._record_reads[name] = None
+                self._record_states[name] = Applicability.when(False, kernel.error_message(exc))
 
     def field_for(self, name):
         return WATER_FIELDS[name]
 
     def record_read(self, name):
-        return fields.read_field(self.map_document, self.field_for(name))
+        return getattr(self, "_record_reads", {}).get(name)
 
     def record_value(self, name):
         if self.map_document is None:
@@ -482,21 +514,8 @@ class WaterController(TerrainController):
             return ValueState.CONCRETE
 
     def record_applicability(self, name):
-        doc = self.map_document
-        if doc is None:
-            return Applicability.when(False, "Open a map with readable Water settings")
-        if doc.kind == "space":
-            return Applicability(Visibility.HIDDEN, "Water settings apply to land maps")
-        try:
-            read = self.record_read(name)
-            spec = next(f for f in fields.list_fields(doc) if f.name == self.field_for(name))
-            reason = read.state
-            if getattr(read, "ambiguous_kind", None):
-                reason += f": {read.ambiguous_kind}"
-            return Applicability.when(read.state in ("value", "unset") and doc.settings_editable
-                and spec.access == "read-write", reason if read.state not in ("value", "unset") else "Water setting is read-only")
-        except Exception as exc:
-            return Applicability.when(False, kernel.error_message(exc))
+        return getattr(self, "_record_states", {}).get(name,
+            Applicability.when(False, "Open a map with readable Water settings"))
 
     def commit_record(self, name, value):
         state = self.record_applicability(name)

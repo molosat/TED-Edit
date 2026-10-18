@@ -5,6 +5,7 @@ import math
 from dataclasses import replace
 from datetime import datetime
 import sys
+from threading import Event
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWind
 from .. import brushes, kernel
 from ..autosave import AutosaveStore
 from ..document import MapDocument, SaveRefused
-from ..gamedata import find_game_roots, texture_stems
+from ..gamedata import find_game_roots
 from ..kernel import error_message
 from ..feature_preview import composite_features, decal_image
 from ..model import MapModel
@@ -132,6 +133,7 @@ class MainWindow(QMainWindow):
         self.resize(1100, 750)
         self.setAcceptDrops(True)
         self.settings = QSettings("tededit", "tededit")
+        kernel.prepare_editor_modules()
         self.session = Session(self)
         self.model = None
         self.controllers = Controllers(self.session, host=self, prompts=QtPrompts(self))
@@ -148,6 +150,17 @@ class MainWindow(QMainWindow):
         self.texture_catalog = None
         self._game_generation = self._map_generation = 0
         self._tasks = {}
+        self._background_ready = Event()
+        self._background_ready.set()
+        self.destroyed.connect(lambda *_args, gate=self._background_ready: gate.set())
+        self._queued_tasks = []
+        self._task_start_timer = QTimer(self)
+        self._task_start_timer.setSingleShot(True)
+        self._task_start_timer.timeout.connect(self._start_queued_tasks)
+        self._deferred_task_results = []
+        self._task_delivery_timer = QTimer(self)
+        self._task_delivery_timer.setSingleShot(True)
+        self._task_delivery_timer.timeout.connect(self._deliver_task_results)
         # Set once the window accepts its close: no worker starts or reports after it.
         self._closed = False
         self._textures_requested = None
@@ -238,6 +251,8 @@ class MainWindow(QMainWindow):
         self._make_menus()
         self._replace_shell("legacy")
         self.interface_switcher = InterfaceSwitcher(self)
+        self.interface_switcher.finished.connect(self._schedule_task_delivery)
+        self.interface_switcher.finished.connect(self._schedule_task_starts)
         self.renderer_recovery = RendererRecovery(self)
         self._load_template_setting()
         self._restore_layout()
@@ -360,6 +375,13 @@ class MainWindow(QMainWindow):
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
         view_menu = self.menuBar().addMenu("&View")
         self.view_menu = view_menu
+        self.key_hints_action = QAction("Key hints", self)
+        self.key_hints_action.setCheckable(True)
+        self.key_hints_action.setChecked(self.controllers.view.get("key_hints"))
+        self.key_hints_action.toggled.connect(lambda value: self.controllers.view.set("key_hints", value))
+        self.controllers.view.changed.connect(lambda name: self.key_hints_action.setChecked(
+            self.controllers.view.get("key_hints")) if name == "key_hints" else None)
+        view_menu.addAction(self.key_hints_action)
         self._command_action(view_menu, "view.fit")
         self.map_camera_action = self._command_action(view_menu, "view.map_camera")
         camera_menu = view_menu.addMenu("Camera")
@@ -386,6 +408,7 @@ class MainWindow(QMainWindow):
         self._command_action(interface_menu, "interface.toggle")
         view_menu.addSeparator()
         settings_menu = self.menuBar().addMenu("&Settings")
+        self._command_action(settings_menu, "hints.reset")
         self._command_action(settings_menu, "settings.game_folder")
         self.mod_folder_action = self._command_action(settings_menu, "settings.mod_folder")
         self.clear_mod_folder_action = self._command_action(settings_menu, "settings.clear_mod_folder")
@@ -1075,12 +1098,7 @@ class MainWindow(QMainWindow):
             self.document.texture_catalog = catalog
 
     def _refresh_track_textures(self):
-        names = []
-        if self.game_data is not None:
-            for path in self.game_data.list("DATA/ART/TEXTURES/*"):
-                name = Path(path).name
-                if name.casefold().startswith("w_"):
-                    names.append(Path(name).stem + ".tga")
+        names = getattr(self.game_data, "track_textures", ())
         self.controllers.tracks.set_textures(names)
 
 
@@ -1246,6 +1264,12 @@ class MainWindow(QMainWindow):
             self.placement_dock.refresh()
             self.placement_dock._template_inputs = self._template_inputs()
         self.controllers.request_refresh(self.controllers.objects)
+
+    def _request_catalog_actions(self):
+        """Coalesce availability changes from install/catalogue completions."""
+        self._actions_requested = self._object_actions_requested = True
+        if not self._shell_refresh_timer.isActive():
+            self._shell_refresh_timer.start(0)
 
     def _template_inputs(self):
         provider = self.template_provider
@@ -1462,6 +1486,7 @@ class MainWindow(QMainWindow):
         chain a further load (templates -> xml) after the window closed.
         """
         self._closed = True
+        self._background_ready.set()  # let in-flight jobs finish and drop their results
         pool = QThreadPool.globalInstance()
         for task in (*self._tasks.values(), *self._autosave_running):
             if not isinstance(task, Task):
@@ -1477,17 +1502,42 @@ class MainWindow(QMainWindow):
                     pass
             task.signals.finished.disconnect()
         self._tasks.clear()
+        self._task_start_timer.stop()
+        self._queued_tasks.clear()
+        self._task_delivery_timer.stop()
+        self._deferred_task_results.clear()
         self._autosave_running.clear()
         self._autosave_task = None
 
     def _start_task(self, key, operation):
         if self._closed:
             return
-        task = Task(key, operation)
+        task = Task(key, operation, self._background_ready)
         self._tasks[key] = task
         task.signals.finished.connect(self._task_finished)
         self._update_progress()
-        QThreadPool.globalInstance().start(task)
+        self._queued_tasks.append(task)
+        # Begin the quiet period on an event-loop turn, after startup/show work.
+        QTimer.singleShot(0, self._schedule_task_starts)
+
+    def _schedule_task_starts(self, *_):
+        if not self._closed and self._queued_tasks and not self._task_start_timer.isActive():
+            self._task_start_timer.start(100)
+
+    @Slot()
+    def _start_queued_tasks(self):
+        if self._closed:
+            return
+        if not self._background_ready.is_set() or self._shell_refresh_depth:
+            # Switch completion schedules another quiet turn. A standalone
+            # refresh scope has no finished signal, so retry it at idle.
+            if self.interface_switcher.pending is None:
+                self._task_start_timer.start(25)
+            return
+        tasks, self._queued_tasks = self._queued_tasks, []
+        pool = QThreadPool.globalInstance()
+        for task in tasks:
+            pool.start(task)
 
     def _update_progress(self):
         active = [key[0] for key in self._tasks if key[1] == self._game_generation
@@ -1511,6 +1561,7 @@ class MainWindow(QMainWindow):
         self._mods = (Path(mod),) if mod else ()
         self.template_provider.game = {}
         self.template_provider.xml = None
+        self._request_catalog_actions()
         self._set_texture_catalog(None)
         self._refresh_track_textures()
         self.set_type_names({})
@@ -1539,9 +1590,50 @@ class MainWindow(QMainWindow):
         if self._closed:
             return
         self._tasks.pop(key, None)
+        # Qt can deliver finished jobs while waiting for the first native frame.
+        # Install/asset completion may rebuild panels or chain more jobs; keep
+        # that work outside the entire switch, including rollback and recovery.
+        if self.interface_switcher.pending is not None or self._shell_refresh_depth:
+            self._deferred_task_results.append((key, result))
+            self._schedule_task_delivery()
+            return
+        self._apply_task_result(key, result)
+
+    def _schedule_task_delivery(self, *_):
+        if not self._closed and self._deferred_task_results and not self._task_delivery_timer.isActive():
+            # Leave a quiet turn after native presentation. A rapid next switch
+            # keeps the batch parked, instead of rebuilding the just-parked UI.
+            self._task_delivery_timer.start(100)
+
+    @Slot()
+    def _deliver_task_results(self):
+        if self._closed:
+            return
+        if self.interface_switcher.pending is not None or self._shell_refresh_depth:
+            # No repeated polling during a switch: finished schedules delivery.
+            if self.interface_switcher.pending is None:
+                self._task_delivery_timer.start(25)
+            return
+        token = self._begin_shell_refresh()
+        try:
+            while self._deferred_task_results and not self._closed:
+                if self.interface_switcher.pending is not None:
+                    self._schedule_task_delivery()
+                    break
+                key, result = self._deferred_task_results.pop(0)
+                try:
+                    self._apply_task_result(key, result)
+                except Exception as exc:
+                    self.statusBar().showMessage(f"Background {key[0]} installation failed. {error_message(exc)}")
+        finally:
+            self._end_shell_refresh(token)
+
+    def _apply_task_result(self, key, result):
         self._update_progress()
         if key[1] != self._game_generation:
             return
+        if key[0] in ("names", "templates", "xml"):
+            self._request_catalog_actions()
         if key[0] == "names":
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Game data unavailable; showing CRCs. {result}")
@@ -1551,7 +1643,7 @@ class MainWindow(QMainWindow):
             options = {"mods": self._mods} if self._mods else {}
             self._start_task(("templates", self._game_generation),
                              lambda: build_object_templates(root, names, **options))
-            self._set_texture_catalog(texture_stems(self.game_data))
+            self._set_texture_catalog(getattr(self.game_data, "texture_catalog", None))
             self._refresh_track_textures()
             self.settings.setValue("gameFolder", str(self.game_data.root))
             self.set_type_names(names)
@@ -2357,6 +2449,8 @@ class MainWindow(QMainWindow):
         no controller is reconfigured."""
         if self.shell.name == "legacy":
             self.shell.sync()
+        elif self.shell.entry != "Settings":
+            self.shell.sync_tool_presentation()
         objects = self.objects_dock
         if objects is not None:
             names_changed = objects.names != self.type_names
@@ -2434,6 +2528,20 @@ class MainWindow(QMainWindow):
 
     def request_interface(self, name):
         return self.interface_switcher.request(name)
+
+    def open_palette(self):
+        from .palette import CommandPalette
+        if getattr(self, "command_palette", None) is None:
+            self.command_palette = CommandPalette(self)
+        return self.command_palette.open()
+
+    def reset_hints(self):
+        from .hints import HintBook
+        HintBook(self.settings).reset()
+        hint = getattr(self.shell, "hint", None)
+        if hint is not None:
+            hint.close_hint()
+        return True
 
     def apply_saved_interface(self):
         """Startup: Legacy is built first; enter the saved interface without

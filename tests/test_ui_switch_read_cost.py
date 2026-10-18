@@ -3,14 +3,14 @@
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, QTimer
 
 from tededit import gamedata, kernel
 from tededit.ui.d3d_view import D3DTerrainView
 from tededit.ui import background, main_window
 from test_cinematic_actors import FakeGameData
 from test_ui_interface_switch import switch
-from test_ui_shells import FakeTerrainView, app, fake_3d, make_map, make_window, settings_map  # noqa: F401
+from test_ui_shells import FakeTerrainView, app, fake_3d, make_map, make_window, settings_map, run_until  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +37,7 @@ def test_loaded_game_round_trip_does_no_xml_work(make_window, settings_map, app,
     })
     data.root = Path("synthetic-game")
     data._cache_key = lambda: "synthetic"
+    data.cache_ui_catalogs = lambda: None
     monkeypatch.setattr(gamedata, "_cache_dir", lambda: tmp_path / "cache")
     monkeypatch.setattr(background, "GameData", lambda *args, **kwargs: data)
     monkeypatch.setattr(gamedata, "GameData", lambda *args, **kwargs: data)
@@ -81,3 +82,173 @@ def test_loaded_game_round_trip_does_no_xml_work(make_window, settings_map, app,
     print(f"SWITCH_READS: {counts}")
     assert counts["xml"] == 0, counts
     assert counts["locate"] <= 1, counts
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_discovered_install_switch_and_availability_do_no_game_io(
+        make_window, make_map, app, monkeypatch, tmp_path, indexed):
+    root = tmp_path / "game"
+    (root / "Data").mkdir(parents=True)
+    meg = kernel.import_kernel_module("meg_format")
+    (root / "Data/Textures.meg").write_bytes(meg.build([
+        ("DATA/ART/TEXTURES/W_FIXTURE.DDS", b"texture"),
+    ]))
+    jobs = {}
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [root])
+    monkeypatch.setattr(main_window.MainWindow, "_start_task",
+                        lambda self, key, operation: jobs.update({key: operation}))
+    window = make_window()
+    assert window._game_root == root
+    key = ("names", window._game_generation)
+    result = jobs.pop(key)() if indexed else (gamedata.GameData(root), {})
+    window._task_finished(key, result)
+    doc, _ = make_map(14, 14, lighting=True)
+    window.show_document(doc)
+    window.controllers.session_controller.set("tool", "Raise")
+    calls = dict(index=0, meg=0, definitions=0, walk=0, read=0)
+
+    def forbidden(name):
+        def call(*args, **kwargs):
+            calls[name] += 1
+            raise AssertionError(f"Switch/availability performed game-data {name}")
+        return call
+
+    monkeypatch.setattr(gamedata.GameData, "_archive_index", forbidden("index"))
+    monkeypatch.setattr(gamedata.GameData, "read", forbidden("read"))
+    monkeypatch.setattr(Path, "rglob", forbidden("walk"))
+    monkeypatch.setattr(meg, "parse", forbidden("meg"))
+    monkeypatch.setattr(kernel.import_kernel_module("ted_object_synth"), "load_definitions", forbidden("definitions"))
+    imports = kernel._import_module.cache_info().misses
+    for destination in ("modern", "legacy", "modern"):
+        assert switch(window, app, destination) == (True, "")
+        window._update_actions()
+        window._update_object_actions()
+        window.controllers.refresh()
+        window.binder.refresh()
+        for command_id, _ in window.controllers.registry.commands():
+            window.controllers.registry.state(command_id)
+        assert window.controllers.session_controller.choices("tool")
+    assert calls == dict.fromkeys(calls, 0)
+    assert kernel._import_module.cache_info().misses == imports
+    assert window.texture_catalog == (frozenset({"w_fixture"}) if indexed else None)
+
+
+@pytest.mark.parametrize("outcome", ["commit", "rollback"])
+def test_background_delivery_waits_for_switch_outcome(
+        make_window, make_map, app, fake_3d, monkeypatch, outcome):
+    window = make_window()
+    doc, _ = make_map(14, 14, lighting=True)
+    window.show_document(doc)
+    fake_3d.present_after_ms = 30
+    if outcome == "rollback":
+        fake_3d.fail_on_present = "injected presentation failure"
+    delivered = []
+    original = window._apply_task_result
+
+    def apply(key, result):
+        assert window.interface_switcher.pending is None
+        delivered.append(key)
+        original(key, result)
+
+    monkeypatch.setattr(window, "_apply_task_result", apply)
+    monkeypatch.setattr(window, "_start_task", lambda *args: None)
+    keys = [("templates", window._game_generation), ("xml", window._game_generation)]
+
+    def complete_jobs():
+        assert window.interface_switcher.pending is not None
+        assert not window._background_ready.is_set()
+        window._task_finished(keys[0], {})
+        window._task_finished(keys[1], RuntimeError("catalogue unavailable"))
+        assert not delivered
+
+    QTimer.singleShot(0, complete_jobs)
+    ok, _message = switch(window, app, "modern")
+    assert ok == (outcome == "commit")
+    assert window._background_ready.is_set()
+    assert not delivered
+    run_until(app, lambda: len(delivered) == 2)
+    assert delivered == keys
+    assert not window._deferred_task_results
+
+
+def test_deferred_game_results_drop_stale_generations_and_close(make_window, monkeypatch):
+    window = make_window()
+    monkeypatch.setattr(window, "_start_task", lambda *args: None)
+    token = window._begin_shell_refresh()
+    key = ("xml", window._game_generation)
+    window._task_finished(key, object())
+    window._end_shell_refresh(token)
+    window.set_game_folder(None)
+    window._deliver_task_results()
+    assert window.template_provider.xml is None
+    token = window._begin_shell_refresh()
+    window._task_finished(("xml", window._game_generation), object())
+    window._end_shell_refresh(token)
+    window._detach_tasks()
+    assert not window._deferred_task_results and not window._task_delivery_timer.isActive()
+    window._task_finished(key, object())
+    assert not window._deferred_task_results
+
+
+def test_failed_deferred_install_does_not_lose_or_replay_catalogue(make_window, make_map, monkeypatch):
+    from collections import Counter
+    from tededit.templates import XmlCatalogue
+
+    window = make_window()
+    doc, _ = make_map(14, 14, lighting=True)
+    window.show_document(doc)
+    window.tabs.setCurrentIndex(1)
+    texture_key = ("textures", window._game_generation, window._map_generation)
+    catalog_key = ("xml", window._game_generation)
+    window._textures_requested = texture_key
+    catalogue = XmlCatalogue({}, [], (), {"land": (), "space": ()})
+    attempts, reports = Counter(), []
+    original = window._apply_task_result
+
+    def apply(key, result):
+        attempts[key] += 1
+        original(key, result)
+
+    def fail_install(_images):
+        raise RuntimeError("injected texture installation failure")
+
+    monkeypatch.setattr(window, "_apply_task_result", apply)
+    monkeypatch.setattr(window.terrain_view, "set_textures", fail_install)
+    window.statusBar().messageChanged.connect(reports.append)
+    token = window._begin_shell_refresh()
+    for key, result in ((texture_key, ({}, [])), (catalog_key, catalogue)):
+        window._tasks[key] = object()
+        window._task_finished(key, result)
+        assert key not in window._tasks
+    window._end_shell_refresh(token)
+    window._deliver_task_results()
+    assert window.template_provider.xml is catalogue
+    assert attempts == {texture_key: 1, catalog_key: 1}
+    assert any("injected texture installation failure" in report for report in reports)
+    assert not window._deferred_task_results and window._shell_refresh_depth == 0
+    window._deliver_task_results()
+    assert attempts == {texture_key: 1, catalog_key: 1}
+
+
+@pytest.mark.parametrize("busy", ["switch", "refresh"])
+def test_queued_game_work_waits_for_switch_completion(make_window, make_map, app, fake_3d, busy):
+    window = make_window()
+    doc, _ = make_map(14, 14, lighting=True)
+    window.show_document(doc)
+    fake_3d.present_after_ms = 30
+    ran = []
+    key = ("probe", window._game_generation, window._map_generation)
+    window._start_task(key, lambda: ran.append("probe"))
+    if busy == "switch":
+        assert window.interface_switcher.request("modern")
+        assert window.interface_switcher.pending is not None
+    else:
+        token = window._begin_shell_refresh()
+    window._start_queued_tasks()
+    assert not ran and len(window._queued_tasks) == 1
+    if busy == "switch":
+        run_until(app, lambda: window.interface_switcher.pending is None)
+    else:
+        window._end_shell_refresh(token)
+    run_until(app, lambda: not window._tasks)
+    assert ran == ["probe"] and not window._queued_tasks

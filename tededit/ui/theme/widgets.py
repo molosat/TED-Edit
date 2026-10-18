@@ -1,10 +1,12 @@
-"""Custom-painted Modern widgets used by the Phase 1 shell."""
+"""Token-painted controls used by the Modern editing shell."""
 
-from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import QAbstractButton, QWidget
+from PySide6.QtWidgets import (QAbstractButton, QComboBox, QColorDialog, QHBoxLayout,
+                              QLineEdit, QPushButton, QSlider, QWidget)
 
 from . import tokens as tk
+from . import apply_theme
 
 
 def _tokens(widget):
@@ -97,3 +99,392 @@ class StatusStrip(QWidget):
             painter.drawText(x, 0, width, self.height(), Qt.AlignmentFlag.AlignVCenter, text)
             x += width + t.spacing[6]
         painter.end()
+
+
+class BoundControl(QWidget):
+    """Composite value editor. Draft capture never asks Qt to finish editing."""
+    edited = Signal()
+    committed = Signal()
+    cancelled = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._draft = False
+        self._value = None
+        from ...controllers.schema import ValueState
+        self._state = ValueState.CONCRETE
+        self.edited.connect(self._mark_draft)
+
+    def _mark_draft(self):
+        self._draft = True
+
+    def clear_draft(self):
+        self._draft = False
+
+    def draft_focus_widget(self):
+        return self
+
+    def capture_draft(self, key):
+        from ..bindings import ControlDraft, freeze_value
+        if not self._draft:
+            return None
+        try:
+            return ControlDraft(freeze_value(self.binding_value()), self._state, None)
+        except (ValueError, TypeError) as exc:
+            return ControlDraft(None, self._state, str(exc))
+
+    def set_value_state(self, state):
+        self._state = state
+        self.setProperty("valueState", state.value)
+        self.update()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.cancelled.emit()
+            return True
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(_tokens(self).palette.window))
+
+
+class _SegmentButton(QAbstractButton):
+    """Token-painted segment/swatch with Qt's keyboard and accessibility behavior."""
+    def __init__(self, text="", parent=None):
+        super().__init__(parent)
+        self.setText(text)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def sizeHint(self):
+        return QSize(max(28, self.fontMetrics().horizontalAdvance(self.text())+20), 28)
+
+    def paintEvent(self, event):
+        t = _tokens(self)
+        p = t.palette
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(p.focus if self.hasFocus() else p.accent if self.isChecked() else p.border)))
+        painter.setBrush(QColor(p.rail_active if self.isChecked() or self.underMouse() else p.surface))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), t.radii["small"], t.radii["small"])
+        if not self.icon().isNull():
+            self.icon().paint(painter, self.rect().adjusted(5, 5, -5, -5))
+        else:
+            painter.setPen(QColor(p.text if self.isEnabled() else p.text_muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+
+
+class ValueSlider(BoundControl):
+    def __init__(self, minimum, maximum, decimals=2, parent=None):
+        super().__init__(parent)
+        self.minimum, self.maximum, self.decimals = minimum, maximum, decimals
+        self.inner = QLineEdit(self)
+        self.inner.setMinimumWidth(48)
+        self.inner.setMaximumWidth(92)
+        self.slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.slider.setRange(0, 1000)
+        self.slider.setMinimumWidth(32)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(self.inner)
+        layout.addWidget(self.slider)
+        self.setMinimumWidth(112)
+        self.setMaximumWidth(172)
+        self.inner.installEventFilter(self)
+        self.inner.textEdited.connect(self.edited)
+        self.inner.editingFinished.connect(self.finish)
+        self.slider.valueChanged.connect(self._slide)
+        self.slider.installEventFilter(self)
+        self.slider.sliderReleased.connect(self.finish)
+
+    def _slide(self, position):
+        value = self.minimum + (self.maximum - self.minimum) * position / 1000
+        self.inner.setText(f"{value:.{self.decimals}f}")
+        self.edited.emit()
+        if not self.slider.isSliderDown():
+            self.finish()
+
+    def text(self):
+        return self.inner.text()
+
+    def set_text(self, text):
+        self.inner.setText(text)
+        self.edited.emit()
+
+    def finish(self):
+        if self._draft:
+            self.committed.emit()
+
+    def binding_value(self):
+        import math
+        value = float(self.text())
+        if not math.isfinite(value):
+            raise ValueError("Expected a finite number")
+        return int(value) if self.decimals == 0 else value
+
+    def set_binding_value(self, value):
+        self._value = value
+        self.inner.setText("" if value is None else f"{value:.{self.decimals}f}")
+        self._sync_slider(value)
+
+    def set_binding_range(self, minimum, maximum):
+        self.minimum, self.maximum = minimum, maximum
+        try:
+            value = self.binding_value()
+        except ValueError:
+            value = self._value
+        self._sync_slider(value)
+
+    def _sync_slider(self, value):
+        if value is not None and self.maximum > self.minimum:
+            blocked = self.slider.blockSignals(True)
+            self.slider.setValue(round((value-self.minimum)/(self.maximum-self.minimum)*1000))
+            self.slider.blockSignals(blocked)
+
+    def set_value_state(self, state):
+        super().set_value_state(state)
+        if state.value != "concrete":
+            self.inner.clear()
+            self.inner.setPlaceholderText(state.value.title())
+
+    def draft_focus_widget(self):
+        return self.inner
+
+
+class ToggleSwitch(BoundControl):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.installEventFilter(self)
+        self.setFixedSize(42, 24)
+
+    def binding_value(self):
+        return bool(self._value)
+
+    def set_binding_value(self, value):
+        self._value = value
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self._toggle()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return):
+            self._toggle()
+        else:
+            super().keyPressEvent(event)
+
+    def _toggle(self):
+        self._value = not self._value
+        self.edited.emit()
+        self.committed.emit()
+        self.update()
+
+    def paintEvent(self, event):
+        p = _tokens(self).palette
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(p.focus if self.hasFocus() else p.border)))
+        painter.setBrush(QColor(p.accent if self._value else p.surface))
+        painter.drawRoundedRect(QRectF(1, 3, 39, 18), 9, 9)
+        painter.setBrush(QColor(p.text))
+        if self._state.value == "mixed":
+            painter.drawRoundedRect(QRectF(14, 10, 14, 4), 2, 2)
+        else:
+            painter.drawEllipse(QRectF(23 if self._value else 4, 6, 12, 12))
+
+
+class SearchableChoice(BoundControl):
+    def __init__(self, choices=(), parent=None):
+        super().__init__(parent)
+        self.combo = QComboBox(self)
+        self.combo.setEditable(True)
+        self.combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.combo.setMinimumContentsLength(6)
+        self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.combo)
+        self._choices = ()
+        self.replace_choices(tuple(choices), None)
+        self.combo.activated.connect(self._activate)
+        self.combo.lineEdit().textEdited.connect(self.edited)
+        self.combo.lineEdit().editingFinished.connect(self.committed)
+        self.combo.lineEdit().installEventFilter(self)
+
+    def _activate(self, index):
+        if 0 <= index < len(self._choices) and self._choices[index].enabled:
+            self.set_binding_value(self._choices[index].value)
+            self.edited.emit()
+            self.committed.emit()
+        else:
+            self.set_binding_value(self._value)
+
+    def choice_items(self):
+        return self._choices
+
+    def replace_choices(self, choices, current):
+        text = self.combo.currentText() if self._draft else None
+        blocked = self.combo.blockSignals(True)
+        self._choices = tuple(choices)
+        self.combo.clear()
+        for choice in self._choices:
+            self.combo.addItem(choice.label, choice.value)
+            item = self.combo.model().item(self.combo.count()-1)
+            item.setEnabled(choice.enabled)
+            item.setToolTip(choice.reason)
+        self.set_binding_value(current)
+        if text is not None:
+            self.combo.setEditText(text)
+        self.combo.blockSignals(blocked)
+
+    def binding_value(self):
+        text = self.combo.currentText()
+        match = next((c for c in self._choices if c.label == text), None)
+        if match is None:
+            raise ValueError("Choose an available value")
+        if not match.enabled and self._draft:
+            raise ValueError(match.reason or "This choice is unavailable")
+        return match.value
+
+    def set_binding_value(self, value):
+        self._value = value
+        self.combo.setCurrentIndex(next((i for i, c in enumerate(self._choices) if c.value == value), -1))
+        if self.combo.currentIndex() < 0:
+            self.combo.setEditText("")
+
+    def draft_focus_widget(self):
+        return self.combo.lineEdit()
+
+    def set_value_state(self, state):
+        super().set_value_state(state)
+        if state.value != "concrete":
+            self.combo.setCurrentIndex(-1)
+            self.combo.setEditText("")
+            self.combo.lineEdit().setPlaceholderText(state.value.title())
+
+
+class SegmentedControl(SearchableChoice):
+    """Visible segments share stable-value choice semantics with searchable choices."""
+    def __init__(self, choices=(), parent=None):
+        self.buttons = []
+        super().__init__(choices, parent)
+        self.combo.hide()
+
+    def replace_choices(self, choices, current):
+        super().replace_choices(choices, current)
+        for button in self.buttons:
+            self.layout().removeWidget(button)
+            button.deleteLater()
+        self.buttons = []
+        for index, choice in enumerate(self._choices):
+            button = _SegmentButton(choice.label, self)
+            button.setCheckable(True)
+            button.setChecked(choice.value == current)
+            button.setEnabled(choice.enabled)
+            button.setToolTip(choice.reason)
+            button.clicked.connect(lambda _checked=False, i=index: self._activate(i))
+            self.layout().addWidget(button)
+            self.buttons.append(button)
+            apply_theme(button)
+
+    def set_binding_value(self, value):
+        super().set_binding_value(value)
+        for button, choice in zip(self.buttons, self._choices):
+            button.setChecked(choice.value == value)
+
+    def _activate(self, index):
+        if 0 <= index < len(self._choices) and self._choices[index].enabled:
+            self.set_binding_value(self._choices[index].value)
+            self.edited.emit()
+            self.committed.emit()
+
+    def draft_focus_widget(self):
+        return next((b for b in self.buttons if b.isChecked()), self)
+
+    def set_value_state(self, state):
+        super().set_value_state(state)
+        if state.value != "concrete":
+            for button in self.buttons:
+                button.setChecked(False)
+
+
+class SwatchStrip(SearchableChoice):
+    """A bounded row of swatches with all named slots in the searchable picker."""
+    def __init__(self, choices=(), parent=None):
+        self.buttons = []
+        super().__init__(choices, parent)
+        self.setMinimumWidth(150)
+        self.setMaximumWidth(260)
+
+    def replace_choices(self, choices, current):
+        super().replace_choices(choices, current)
+        from ..bindings import _swatch
+        for button in self.buttons:
+            self.layout().removeWidget(button)
+            button.deleteLater()
+        self.buttons = []
+        for index, choice in enumerate(self._choices[:3]):
+            button = _SegmentButton(parent=self)
+            button.setFixedSize(26, 26)
+            button.setIcon(_swatch(choice.value))
+            button.setToolTip(choice.reason or choice.label)
+            button.setEnabled(choice.enabled)
+            button.setCheckable(True)
+            button.setChecked(choice.value == current)
+            button.clicked.connect(lambda _checked=False, i=index: self._activate(i))
+            self.layout().insertWidget(index, button)
+            self.buttons.append(button)
+            apply_theme(button)
+        for index, choice in enumerate(self._choices):
+            self.combo.setItemIcon(index, _swatch(choice.value))
+
+    def set_binding_value(self, value):
+        super().set_binding_value(value)
+        for button, choice in zip(self.buttons, self._choices):
+            button.setChecked(choice.value == value)
+
+
+class ColourSwatch(BoundControl):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.button = QPushButton("Colour…", self)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.button)
+        self.button.clicked.connect(self.choose_colour)
+        self.button.installEventFilter(self)
+
+    def binding_value(self):
+        return self._value
+
+    def set_binding_value(self, value):
+        self._value = tuple(value) if value is not None else None
+        if value is not None:
+            self.button.setIcon(self._icon(QColor.fromRgbF(*value)))
+        else:
+            from PySide6.QtGui import QIcon
+            self.button.setIcon(QIcon())
+
+    def set_value_state(self, state):
+        super().set_value_state(state)
+        self.button.setText("Colour…" if state.value == "concrete" else state.value.title())
+
+    @staticmethod
+    def _icon(colour):
+        from PySide6.QtGui import QIcon, QPixmap
+        pixmap = QPixmap(18, 18)
+        pixmap.fill(colour)
+        return QIcon(pixmap)
+
+    def choose_colour(self):
+        colour = QColorDialog.getColor(QColor.fromRgbF(*(self._value or (0, 0, 0))), self)
+        if colour.isValid():
+            self._value = (colour.redF(), colour.greenF(), colour.blueF())
+            self.edited.emit()
+            self.committed.emit()
+
+    def draft_focus_widget(self):
+        return self.button

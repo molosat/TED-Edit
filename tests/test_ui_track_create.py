@@ -76,10 +76,10 @@ def test_texture_combo_applies_and_refuses(window, feature_map):
 def test_texture_list_loaded_game_and_map(window, feature_map):
     doc, _ = feature_map
     class Data:
+        track_textures = ("W_ZEBRA.tga", "w_alpha.tga", "W_ZEBRA.tga")
+
         def list(self, pattern):
-            assert pattern == "DATA/ART/TEXTURES/*"
-            return ["DATA/ART/TEXTURES/W_ZEBRA.DDS", "DATA/ART/TEXTURES/w_alpha.tga",
-                    "DATA/ART/TEXTURES/W_ZEBRA.TGA", "DATA/ART/TEXTURES/other.dds"]
+            pytest.fail("Track choices must use the install worker's cached list")
     window.game_data = Data()
     window.show_document(doc)
     combo = window.features_dock.controls["tracks"]["texture"]

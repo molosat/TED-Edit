@@ -1,0 +1,126 @@
+"""Small controller-bound viewport groups; refresh only reads cached state."""
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QGridLayout
+
+from ..theme import apply_theme
+from ...controllers.view import LAYER_LABELS
+
+LAYERS = ("objects", "passability", "wireframe", "particles", "shadows", "fog", "water", "decals",
+          "tracks", "heat", "ranges", "zones")
+LAYER_SUPPORT = {"wireframe": "set_wireframe", "particles": "set_show_particles",
+                 "shadows": "set_show_shadows", "fog": "set_show_fog",
+                 "water": "set_show_water", "heat": "set_post", "ranges": "set_show_ranges"}
+
+
+class _Group(QFrame):
+    def __init__(self, hub, parent=None):
+        super().__init__(parent)
+        self.hub = hub
+        self.active = False
+        self.setProperty("role", "overlay")
+
+    def set_active(self, active):
+        if self.active == active:
+            return
+        self.active = active
+        self.setEnabled(active)
+        self.setVisible(active)
+        if active:
+            self.refresh()
+
+
+class CameraChips(_Group):
+    def __init__(self, hub, parent=None):
+        super().__init__(hub, parent)
+        self.setObjectName("cameraChips")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 4, 4, 4)
+        row.setSpacing(2)
+        self.buttons = {}
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        for mode in ("Perspective", "Overhead", "Game camera"):
+            button = QPushButton(mode, self)
+            button.setObjectName("camera.mode." + mode)
+            button.setCheckable(True)
+            self.group.addButton(button)
+            button.clicked.connect(lambda _checked=False, mode=mode: self.choose(mode))
+            row.addWidget(button)
+            self.buttons[mode] = button
+        apply_theme(self)
+        self.refresh()
+
+    def choose(self, mode):
+        self.hub.camera.set("mode", mode)
+        self.refresh()
+
+    def refresh(self, *_):
+        for mode, button in self.buttons.items():
+            button.setChecked(self.hub.camera.get("mode") == mode)
+            enabled = self.hub.session.map_document is not None
+            if button.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == enabled:
+                button.setEnabled(enabled)
+
+
+class LayerChips(_Group):
+    def __init__(self, hub, parent=None, *, renderer=None):
+        super().__init__(hub, parent)
+        self.renderer = renderer or (lambda: None)
+        self.setObjectName("layerChips")
+        # Two compact rows keep the full ordered set clear of camera chips.
+        layout = QGridLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(2)
+        self.buttons = {}
+        for index, key in enumerate(LAYERS):
+            button = QPushButton("Ranges" if key == "ranges" else LAYER_LABELS[key], self)
+            button.setObjectName("view." + key + "_visible")
+            button.setCheckable(True)
+            button.clicked.connect(lambda checked=False, key=key: self.hub.view.set(key + "_visible", checked))
+            layout.addWidget(button, index // 4, index % 4)
+            self.buttons[key] = button
+        apply_theme(self)
+        self.refresh()
+
+    def refresh(self, *_):
+        controller = self.hub.view
+        renderer = self.renderer()
+        for key, button in self.buttons.items():
+            applicability = controller.layer_applicability(key, slider=False)
+            reason = ("Drawn in Phase 4" if key == "zones" else
+                      "Unavailable in the installed renderer" if key in LAYER_SUPPORT
+                      and not callable(getattr(renderer, LAYER_SUPPORT[key], None)) else
+                      applicability.reason)
+            button.setChecked(controller.get(key + "_visible"))
+            enabled = bool(applicability.enabled and not reason)
+            if button.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == enabled:
+                button.setEnabled(enabled)
+            button.setToolTip(reason or applicability.tooltip or "")
+
+
+class KeyHintStrip(_Group):
+    def __init__(self, hub, parent=None):
+        super().__init__(hub, parent)
+        self.setObjectName("keyHintStrip")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 4, 8, 4)
+        self.label = QLabel(self)
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        self.label.setWordWrap(True)
+        row.addWidget(self.label)
+        apply_theme(self)
+        self.refresh()
+
+    def refresh(self, *_):
+        tool = self.hub.session_controller.get("tool")
+        labels = {"height.primary": "LMB sculpt", "height.invert": "Ctrl invert",
+                  "height.smooth": "MMB smooth", "passability.paint_middle": "MMB paint class",
+                  "terrain.primary": "LMB draw / sample / fill" if tool == "Paint texture" else "LMB paint"}
+        specific = []
+        for gesture in self.hub.registry.gestures():
+            label = labels.get(gesture.operation_id)
+            if (gesture.enabled and gesture.tools is not None and tool in gesture.tools
+                    and label and label not in specific):
+                specific.append(label)
+        self.label.setText("  ".join((*specific, "RMB pan", "Ctrl+RMB orbit", "Home map camera")))
+        self.setVisible(self.active and self.hub.view.get("key_hints"))

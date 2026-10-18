@@ -8,6 +8,7 @@ a fallback beneath all of the selected install's files.
 from __future__ import annotations
 
 import fnmatch
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -24,6 +25,13 @@ DEFAULT_STEAM_ROOT = Path("C:/Program Files (x86)/Steam")
 _GAME_FOLDER = Path("steamapps/common/Star Wars Empire at War")
 _LOG = logging.getLogger(__name__)
 _PATCH_MEGS = ("patch.meg", "patch2.meg", "64patch.meg")
+background_ready = ContextVar("game_data_background_ready", default=None)
+
+
+def _wait_for_background():
+    gate = background_ready.get()
+    if gate is not None:
+        gate.wait()
 
 
 def _child(folder: Path, name: str) -> Path | None:
@@ -81,6 +89,7 @@ class GameData:
     """
 
     def __init__(self, root: str | Path, *, patches: bool = True, mods=None):
+        _wait_for_background()
         self.root = Path(root).expanduser().resolve()
         self.mods = tuple(Path(mod).expanduser().resolve() for mod in (mods or ()))
         self._patches = patches
@@ -91,6 +100,10 @@ class GameData:
         self._archives = {}
         self._packed = {}
         self._layers = []
+        # Published by the install worker, never populated by a UI refresh.
+        self.cached_paths = frozenset()
+        self.texture_catalog = None
+        self.track_textures = ()
         fallback = _child(self.root.parent, "GameData")
         roots = [self.root]
         if self.root.name.casefold() == "corruption" and fallback is not None and fallback.resolve() != self.root:
@@ -104,8 +117,15 @@ class GameData:
             data = _child(layer, "Data")
             if data is None or not data.is_dir():
                 raise FileNotFoundError(f"No Data directory in {layer}")
-            loose = {_path("Data/" + p.relative_to(data).as_posix()): p
-                     for p in sorted(data.rglob("*")) if p.is_file()}
+            paths = []
+            for path in data.rglob("*"):
+                _wait_for_background()
+                paths.append(path)
+            loose = {}
+            for path in sorted(paths):
+                _wait_for_background()
+                if path.is_file():
+                    loose[_path("Data/" + path.relative_to(data).as_posix())] = path
             manifest = loose.get("DATA/MEGAFILES.XML")
             if manifest is not None:
                 tree = ET.fromstring(manifest.read_bytes())
@@ -135,11 +155,18 @@ class GameData:
         return self._patches
 
     def _archive_index(self, path: Path):
+        _wait_for_background()
         if path not in self._archives:
             meg = import_kernel_module("meg_format")
-            archive = meg.parse(path.read_bytes())
+            raw = path.read_bytes()
+            _wait_for_background()
+            archive = meg.parse(raw)
             self._archives[path] = archive
-            self._packed[path] = {_path(entry.name): entry for entry in archive.entries}
+            packed = {}
+            for entry in archive.entries:
+                _wait_for_background()
+                packed[_path(entry.name)] = entry
+            self._packed[path] = packed
         return self._packed[path]
 
     def _source(self, key: str):
@@ -155,7 +182,21 @@ class GameData:
     def exists(self, path: str) -> bool:
         return self._source(_path(path)) is not None
 
+    def cached_exists(self, path: str) -> bool:
+        """Availability-only lookup; an unindexed install has no known files."""
+        return _path(path) in self.cached_paths
+
+    def cache_ui_catalogs(self):
+        """Build immutable UI snapshots on the install worker before delivery."""
+        self.cached_paths = frozenset(self.list())
+        textures = tuple(path for path in self.cached_paths if path.startswith("DATA/ART/TEXTURES/"))
+        self.texture_catalog = frozenset(Path(path).stem.casefold() for path in textures
+                                        if Path(path).suffix.casefold() in (".dds", ".tga"))
+        self.track_textures = tuple(sorted({Path(path).stem + ".tga" for path in textures
+                                           if Path(path).name.casefold().startswith("w_")}))
+
     def read(self, path: str) -> bytes:
+        _wait_for_background()
         source = self._source(_path(path))
         if source is None:
             raise FileNotFoundError(path)
@@ -169,6 +210,7 @@ class GameData:
 
     def list(self, glob: str = "DATA/*") -> list[str]:
         """List unique matching virtual paths (wildcards also match subfolders)."""
+        _wait_for_background()
         pattern = _path(glob)
         names = set()
         for loose, megs in self._layers:
@@ -186,8 +228,12 @@ class GameData:
                      if (name.startswith("DATA/XML/") and name.endswith(".XML"))
                      or name == "DATA/MEGAFILES.XML"}
             paths.update(megs)
-            sources.append([(str(p), p.stat().st_size, p.stat().st_mtime_ns)
-                            for p in sorted(paths)])
+            metadata = []
+            for path in sorted(paths):
+                _wait_for_background()
+                stat = path.stat()
+                metadata.append((str(path), stat.st_size, stat.st_mtime_ns))
+            sources.append(metadata)
         identity = [1, str(self.root), self.patches, sources]
         return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
 
@@ -198,6 +244,7 @@ def type_crc(name: str) -> int:
 
 def _xml_names(data: bytes) -> list[str]:
     """Return names on direct root children, using the kernel's dialect reader."""
+    _wait_for_background()
     try:
         parser = import_kernel_module("xml_tolerant")
     except (KernelNotFound, ModuleNotFoundError):

@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget,
 
 from ..replay import EVENT_TYPES, OpaqueEntry, hard_point_crc
 from ..controllers import Controllers
-from .bindings import Links, dock_context, document_edit, read_pending, pending_value, display_matches, values_equal, PendingEdit, PendingInputError
+from .bindings import (Links, PendingIdentity, dock_context, document_edit, read_pending,
+                       pending_value, display_matches, values_equal, PendingEdit, PendingInputError)
 from .prompts import QtPrompts
 
 
@@ -75,13 +76,13 @@ class PendingReplayDelegate(QStyledItemDelegate):
             return []
 
         def operation(d, index):
-            new = read_value(d.entry(index))
-            if values_equal(new, getattr(d.entry(index), field)):
+            if values_equal(value, getattr(d.entry(index), field)):
                 return index
-            return d.set_entry_field(index, field, new)
+            return d.set_entry_field(index, field, value)
 
         edit = document_edit(
             editor, "events.entries", self.dock.controller, doc, "replay", operation,
+            identity=PendingIdentity(doc, field, (("record", id(record)),)), value=value,
             row=row, record_key="replay.row", refresh=lambda: self.dock._selection_changed(restore=True))
         return [self.dock._pending_edit(edit) if preserve_playback else edit]
 
@@ -549,10 +550,12 @@ class EventsDock(QDockWidget):
             return []
         doc, row, entry = self.document, self.table.currentRow(), self.selected_entry()
         edits = [PendingEdit(widget, "events.frame", lambda: None,
-                             lambda: self._commit_prepared_frame(doc, frame))]
+                             lambda: self._commit_prepared_frame(doc, frame),
+                             identity=PendingIdentity(None, "events.frame"), value=frame)]
         if entry is not None and frame != entry.frame:
             edits.append(document_edit(widget, "events.frame", self.controller, doc, "replay",
-                                       lambda d, i: d.set_entry_field(i, "frame", frame), row=row,
+                                       lambda d, i: d.set_entry_field(i, "frame", frame),
+                                       identity=PendingIdentity(doc, "frame", (("record", id(entry)),)), value=frame, row=row,
                                        record_key="replay.row"))
         return [self._pending_edit(edit) for edit in edits]
 
@@ -567,13 +570,15 @@ class EventsDock(QDockWidget):
                 value = pending_value(widget, "events.entries", getattr(entry, field))
                 if not values_equal(value, getattr(entry, field)):
                     edits.append(document_edit(widget, "events.entries", self.controller, doc, "replay",
-                                               lambda d, i, f=field, v=value: d.set_entry_field(i, f, v), row=row))
+                                               lambda d, i, f=field, v=value: d.set_entry_field(i, f, v),
+                                               identity=PendingIdentity(doc, field, (("record", id(entry)),)), value=value, row=row))
         if all(spin.isEnabled() for spin in self.position_spins):
             position = tuple(pending_value(spin, "events.entries", old)
                              for spin, old in zip(self.position_spins, entry.position))
             if not values_equal(position, entry.position):
                 edits.append(document_edit(self.x, "events.entries", self.controller, doc, "replay",
-                                           lambda d, i: d.set_entry_field(i, "position", position), row=row,
+                                           lambda d, i: d.set_entry_field(i, "position", position),
+                                           identity=PendingIdentity(doc, "position", (("record", id(entry)),)), value=position, row=row,
                                            refresh=lambda: self._selection_changed(restore=True)))
         if self.hard_point_name.isEnabled() and self.hard_point_name.text():
             try:
@@ -582,7 +587,8 @@ class EventsDock(QDockWidget):
                 raise PendingInputError(self.hard_point_name, "events.entries", str(exc)) from exc
             if value != entry.hard_point:
                 edits.append(document_edit(self.hard_point_name, "events.entries", self.controller, doc, "replay",
-                                           lambda d, i, v=value: d.set_entry_field(i, "hard_point", v), row=row))
+                                           lambda d, i, v=value: d.set_entry_field(i, "hard_point", v),
+                                           identity=PendingIdentity(doc, "hard_point", (("record", id(entry)),)), value=value, row=row))
         return [self._pending_edit(edit) for edit in edits]
 
     def _pending_edit(self, edit):

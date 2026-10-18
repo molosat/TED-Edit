@@ -195,7 +195,8 @@ def test_texture_catalog_reaches_open_document(app, settings, monkeypatch, tmp_p
     window = MainWindow()
     window.document = SimpleNamespace(texture_catalog=None)
     window.set_game_folder(tmp_path / "game")
-    listing = SimpleNamespace(root=tmp_path / "game", list=lambda pattern: ["DATA/ART/TEXTURES/W_A_B.DDS"])
+    listing = SimpleNamespace(root=tmp_path / "game", texture_catalog=frozenset({"w_a_b"}),
+                              track_textures=("W_A_B.tga",))
     window._task_finished(jobs[-1], (listing, {}))
     assert window.texture_catalog == frozenset({"w_a_b"})
     assert window.document.texture_catalog == window.texture_catalog

@@ -50,7 +50,9 @@ def _group(name):
 
 
 def view(document):
-    data = document.preview_bytes
+    # Record previews are already held by MapDocument; reading controls must
+    # not invoke the preview/serialization path, even for cache validation.
+    data = document._object_preview_bytes if hasattr(document, "_object_preview_bytes") else document.preview_bytes
     cached = getattr(document, "_field_view_cache", None)
     if cached is not None and cached[0] is data:
         return cached[1]

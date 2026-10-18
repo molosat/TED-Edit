@@ -9,12 +9,14 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from math import isfinite, isnan
 from numbers import Real
+from types import MappingProxyType
+from typing import Protocol, runtime_checkable
 
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox
 
-from ..controllers.schema import CommitPolicy, ValueState
+from ..controllers.schema import CommitPolicy, StateSource, ValueState
 
 
 def _swatch(slot):
@@ -41,12 +43,61 @@ class PendingInputError(ValueError):
         self.widget, self.key = widget, key
 
 
+def freeze_value(value):
+    """Detach values from widgets and mutable controller containers."""
+    from collections.abc import Mapping
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: freeze_value(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(freeze_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(freeze_value(item) for item in value)
+    return deepcopy(value)
+
+
+@dataclass(frozen=True)
+class ControlDraft:
+    value: object
+    state: ValueState
+    error: str | None
+
+
+@runtime_checkable
+class BoundControl(Protocol):
+    """Value and draft contract for composites, independent of their Qt base."""
+    edited: object
+    committed: object
+    cancelled: object
+
+    def binding_value(self) -> object: ...
+    def set_binding_value(self, value: object) -> None: ...
+    def set_value_state(self, state: ValueState) -> None: ...
+    def capture_draft(self, key: str) -> ControlDraft | None: ...
+    def clear_draft(self) -> None: ...
+    def draft_focus_widget(self): ...
+
+
+@runtime_checkable
+class ChoiceControl(Protocol):
+    def replace_choices(self, choices: tuple, current: object) -> None: ...
+    def choice_items(self) -> tuple: ...
+
+
+@dataclass(frozen=True)
+class PendingIdentity:
+    document: object | None
+    field: str
+    target: tuple[tuple[str, object], ...] = ()
+
+
 @dataclass
 class PendingEdit:
     widget: object
     key: str
     validate: object  # () -> None; must not change any live document
     commit: object    # () -> object; fixed document/record/value, never reread widgets
+    identity: PendingIdentity
+    value: object
     document: object = None
     stage: object = None  # map: collect operations without opening a document
     validate_shared: object = None  # sidecars: share one scratch per document
@@ -63,7 +114,8 @@ def read_pending(widget, key):
 
 def values_equal(left, right):
     """Compare editor values, including independently decoded NaN components."""
-    if isinstance(left, dict) and isinstance(right, dict):
+    from collections.abc import Mapping
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
         return left.keys() == right.keys() and all(values_equal(left[key], right[key]) for key in left)
     if isinstance(left, (tuple, list)) and isinstance(right, (tuple, list)):
         return len(left) == len(right) and all(values_equal(a, b) for a, b in zip(left, right))
@@ -133,10 +185,11 @@ def prepare_record_edit(widget, key, controller, value):
     def fields_read(doc, name):
         from .. import fields
         return fields.read_value(doc, name)
-    return document_edit(widget, key, controller, document, "map", operation)
+    return document_edit(widget, key, controller, document, "map", operation,
+                         identity=PendingIdentity(document, field), value=freeze_value(value))
 
 
-def document_edit(widget, key, controller, document, kind, operation, *, row=None, slot=None, record_key=None,
+def document_edit(widget, key, controller, document, kind, operation, *, identity, value, row=None, slot=None, record_key=None,
                   refresh=None):
     # Freeze the record identity before any frame edit can reorder the table.
     record = (document.key(slot, row) if kind == "cinematic" else document.entry(row)) if row is not None else None
@@ -204,7 +257,7 @@ def document_edit(widget, key, controller, document, kind, operation, *, row=Non
             refresh()  # reload the current target, never install captured display values
         return result
 
-    return PendingEdit(widget, key, validate, commit, document,
+    return PendingEdit(widget, key, validate, commit, identity, freeze_value(value), document,
                        stage if kind == "map" else None,
                        validate_shared if kind != "map" else None)
 
@@ -322,6 +375,8 @@ def _record_spin_display(binding):
 
 
 def _reader(widget, setting):
+    if hasattr(widget, "binding_value"):
+        return widget.binding_value
     if isinstance(widget, QComboBox):
         if widget.isEditable():
             return widget.currentText
@@ -336,6 +391,8 @@ def _reader(widget, setting):
 
 
 def _writer(widget, setting):
+    if hasattr(widget, "set_binding_value"):
+        return widget.set_binding_value
     if isinstance(widget, QComboBox):
         if widget.isEditable():
             return lambda value: _write_text(widget.lineEdit(), value)
@@ -352,6 +409,8 @@ def _writer(widget, setting):
 
 
 def _signal(widget, setting):
+    if hasattr(widget, "capture_draft"):
+        return widget.edited if setting.commit_policy is CommitPolicy.PREVIEW else widget.committed
     if isinstance(widget, QComboBox):
         return widget.currentTextChanged if widget.isEditable() else widget.currentIndexChanged
     if isinstance(widget, QCheckBox):
@@ -434,7 +493,12 @@ class Binder(QObject):
         self.widgets.setdefault(key, []).append(widget)
         links = Links()
         focus_filter = None
-        if isinstance(widget, QLineEdit):
+        if hasattr(widget, "capture_draft"):
+            links.connect(widget.edited, lambda *_, b=binding: self._mark_edited(b))
+            links.connect(widget.cancelled, lambda *_, k=key: self.cancel_pending(k))
+            if setting.commit_policy is CommitPolicy.PREVIEW:
+                links.connect(widget.committed, lambda *_, b=binding: self._finish_bound_preview(b))
+        elif isinstance(widget, QLineEdit):
             links.connect(widget.textEdited, lambda *_, b=binding: self._mark_edited(b))
         elif isinstance(widget, QAbstractSpinBox):
             links.connect(widget.lineEdit().textEdited,
@@ -462,7 +526,9 @@ class Binder(QObject):
                     widget.lineEdit().removeEventFilter(focus_filter)
                 except RuntimeError:
                     pass  # the widget may be in its destroyed signal
-                focus_filter.deleteLater()
+                import shiboken6
+                if shiboken6.isValid(focus_filter):
+                    focus_filter.deleteLater()
             if binding.pending and setting.commit_policy is CommitPolicy.PREVIEW:
                 binding.pending = False
                 controller.cancel_preview(setting.name)
@@ -535,6 +601,7 @@ class Binder(QObject):
             if not all_bindings and binding.controller not in dirty:
                 continue
             choices_changed = self._sync_choices(binding)
+            self._sync_composite_range(binding)
             if resync or choices_changed or binding.value_state is not binding.setting.state_of(binding.controller):
                 self._to_widget(binding)
             self._apply(binding, states)
@@ -572,6 +639,18 @@ class Binder(QObject):
         if not self._writing:
             binding.edited = True
 
+    def _finish_bound_preview(self, binding):
+        if self._writing or self._suspended or not binding.pending:
+            return
+        draft = binding.widget.capture_draft(binding.key)
+        if draft is not None and draft.error:
+            return
+        if binding.controller.commit_preview(binding.setting.name) is False:
+            return
+        binding.pending = binding.edited = False
+        binding.widget.clear_draft()
+        self._to_widget(binding)
+
     def _finish_spin(self, binding):
         _record_spin_display(binding)
         # valueChanged does not fire when the user enters the hidden previous
@@ -602,9 +681,14 @@ class Binder(QObject):
     def cancel_pending(self, key=None):
         """Discard explicit drafts and restore the value before a preview."""
         for binding in self._bindings:
-            if not binding.pending or key is not None and binding.key != key:
+            if key is not None and binding.key != key:
+                continue
+            if not binding.pending and not binding.edited and not hasattr(binding.widget, "capture_draft"):
                 continue
             binding.pending = False
+            binding.edited = False
+            if hasattr(binding.widget, "clear_draft"):
+                binding.widget.clear_draft()
             if binding.setting.commit_policy is CommitPolicy.PREVIEW:
                 binding.controller.cancel_preview(binding.setting.name)
             self._to_widget(binding)
@@ -625,13 +709,21 @@ class Binder(QObject):
                 return
             if isinstance(widget, QComboBox) and not widget.isEditable() and widget.currentIndex() < 0:
                 return
-        value = binding.read()
+        try:
+            value = binding.read()
+        except (ValueError, TypeError):
+            return
         if binding.value_state is ValueState.CONCRETE \
                 and setting.commit_policy is not CommitPolicy.EXPLICIT \
-                and display_matches(widget, controller.get(setting.name), choices=setting.choices is not None):
+                and (values_equal(value, controller.get(setting.name)) if hasattr(widget, "capture_draft") else
+                     display_matches(widget, controller.get(setting.name), choices=setting.choices is not None)):
             binding.edited = False
+            if hasattr(widget, "clear_draft"):
+                widget.clear_draft()
             return
         binding.edited = False
+        if hasattr(widget, "clear_draft") and setting.commit_policy is not CommitPolicy.PREVIEW:
+            widget.clear_draft()
         if setting.commit_policy is CommitPolicy.EXPLICIT:
             binding.pending, binding.pending_value = True, value
         elif setting.commit_policy is CommitPolicy.PREVIEW:
@@ -649,9 +741,27 @@ class Binder(QObject):
             # An explicit edit can resolve mixed/unset to the same stored
             # number, in which case the controller need not emit changed.
             self._to_widget(binding)
+        if hasattr(widget, "set_value_state") and not binding.pending:
+            widget.set_value_state(setting.state_of(controller))
+
+    @staticmethod
+    def _sync_composite_range(binding):
+        widget = binding.widget
+        # Composite bounds can change while its editor holds unfinished text.
+        # Range synchronization must neither replace nor commit that draft.
+        if hasattr(widget, "set_binding_range"):
+            bounds = binding.setting.bounds(binding.controller)
+            if bounds is not None:
+                widget.set_binding_range(*bounds)
 
     def _to_widget(self, binding):
         widget = binding.widget
+        self._sync_composite_range(binding)
+        if hasattr(widget, "capture_draft") and widget.capture_draft(binding.key) is not None:
+            return
+        if (binding.edited and isinstance(widget, (QAbstractSpinBox, QLineEdit))
+                and binding.setting.commit_policy is CommitPolicy.EDITING_FINISHED):
+            return
         self._writing += 1
         blocked = widget.blockSignals(True)
         try:
@@ -667,6 +777,10 @@ class Binder(QObject):
             # with the controller's old value or a selection placeholder.
             if binding.pending and binding.setting.commit_policy is CommitPolicy.EXPLICIT:
                 binding.write(binding.pending_value)
+                return
+            if hasattr(widget, "set_value_state"):
+                binding.write(binding.controller.get(binding.setting.name))
+                widget.set_value_state(state)
                 return
             placeholder = binding.placeholder if state is ValueState.CONCRETE else state.value.title()
             if isinstance(widget, QCheckBox):
@@ -697,6 +811,12 @@ class Binder(QObject):
     def _sync_choices(self, binding):
         """Rebuild a choice combo whose items differ from the setting's choices."""
         widget, setting = binding.widget, binding.setting
+        if hasattr(widget, "replace_choices") and setting.choices is not None:
+            choices = setting.choice_list(binding.controller)
+            if widget.choice_items() == choices:
+                return False
+            widget.replace_choices(choices, binding.controller.get(setting.name))
+            return True
         if not isinstance(widget, QComboBox) or widget.isEditable() or setting.choices is None:
             return False
         choices = setting.choice_list(binding.controller)
@@ -739,16 +859,20 @@ class Binder(QObject):
         elif binding.hidden_by_binder:
             binding.hidden_by_binder = False
             widget.show()
-        widget.setEnabled(state.enabled)
+        if widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == state.enabled:
+            widget.setEnabled(state.enabled)
         if isinstance(widget, QLineEdit):
             widget.setReadOnly(not state.enabled)
         if state.tooltip is not None:
             widget.setToolTip(state.tooltip)
+        elif not state.enabled:
+            widget.setToolTip(state.reason)
 
     @staticmethod
     def _apply_command(trigger, controller, command):
         state = command.state(controller)
-        trigger.setEnabled(state.enabled)
+        if trigger.isEnabled() != state.enabled:
+            trigger.setEnabled(state.enabled)
         if state.tooltip is not None:
             trigger.setToolTip(state.tooltip)
 
@@ -773,7 +897,17 @@ class Binder(QObject):
             if not widget.isEnabled():
                 continue
             value = None
-            if binding.pending:
+            focus = widget
+            if hasattr(widget, "capture_draft"):
+                draft = widget.capture_draft(binding.key)
+                if draft is None and not binding.pending:
+                    continue
+                focus = widget.draft_focus_widget()
+                if draft is not None and draft.error:
+                    return focus, binding.key, f"{setting.label}: {draft.error}"
+                value = (draft.value if draft is not None else binding.pending_value
+                         if setting.commit_policy is CommitPolicy.EXPLICIT else freeze_value(binding.read()))
+            elif binding.pending:
                 value = binding.pending_value if setting.commit_policy is CommitPolicy.EXPLICIT else binding.read()
             elif setting.commit_policy is CommitPolicy.EDITING_FINISHED \
                     and isinstance(widget, (QAbstractSpinBox, QLineEdit)) \
@@ -787,13 +921,30 @@ class Binder(QObject):
                 continue
             error = setting.check(controller, value)
             if error:
-                return widget, binding.key, f"{setting.label}: {error}"
-            if not binding.pending:
+                return focus, binding.key, f"{setting.label}: {error}"
+            if setting.choices is not None:
+                choice = next((c for c in setting.choice_list(controller) if values_equal(c.value, value)), None)
+                if choice is None or not choice.enabled:
+                    return focus, binding.key, (choice.reason if choice else "This choice is no longer available")
+            value = freeze_value(value)
+            if setting.state_source is StateSource.RECORDS and hasattr(controller, "field_for"):
+                prepared.append(prepare_record_edit(focus, binding.key, controller, value))
+            else:
                 def commit(b=binding, v=value):
-                    if not b.controller.set(b.setting.name, v):
+                    # Captured previews commit the captured value, never a sibling-refreshed widget.
+                    if b.pending and b.setting.commit_policy is CommitPolicy.PREVIEW:
+                        accepted = b.controller.preview(b.setting.name, v) is not False
+                        accepted = accepted and b.controller.commit_preview(b.setting.name)
+                    else:
+                        accepted = b.controller.set(b.setting.name, v)
+                    if not accepted:
                         raise ValueError(f"{b.setting.label}: edit refused")
+                    b.pending = b.edited = False
+                    if hasattr(b.widget, "clear_draft"):
+                        b.widget.clear_draft()
                     self._to_widget(b)
-                prepared.append(PendingEdit(widget, binding.key, lambda: None, commit))
+                prepared.append(PendingEdit(focus, binding.key, lambda: None, commit,
+                                           PendingIdentity(None, binding.key), value))
         for key, root, prepare in tuple(self._editor_preparers):
             try:
                 prepared.extend(prepare())  # read every editor before any live edit refreshes/deletes widgets
@@ -801,6 +952,15 @@ class Binder(QObject):
                 return exc.widget, exc.key, str(exc)
             except Exception as exc:
                 return root, key, f"{key}: {exc}"
+        unique = {}
+        for edit in prepared:
+            previous = unique.get(edit.identity)
+            if previous is not None:
+                if not values_equal(previous.value, edit.value):
+                    return edit.widget, edit.key, f"{edit.key}: Conflicting pending values"
+            else:
+                unique[edit.identity] = edit
+        prepared = list(unique.values())
         context, maps = {}, {}
         for edit in prepared:
             try:
@@ -835,25 +995,26 @@ class Binder(QObject):
 
     def commit_pending(self, key=None):
         """Commit captured unfinished input, retaining explicit Apply/preview support."""
-        if key is not None:
-            return self._commit_drafts(key)
         if self._prepared is None:
             invalid = self.pending_invalid()
             if invalid is not None:
                 raise PendingInputError(*invalid)
         prepared, self._prepared = self._prepared, None
         committed = []
-        drafts = [b for b in self._bindings if b.pending]
-        if not self._commit_drafts():
-            binding = next(b for b in drafts if b.pending)
-            raise PendingInputError(binding.widget, binding.key, f"{binding.setting.label}: edit refused")
-        committed.extend(b.key for b in drafts)
         for edit in prepared:
+            if key is not None and edit.key != key:
+                continue
             try:
                 edit.commit()
             except Exception as exc:
                 raise PendingInputError(edit.widget, edit.key, f"{edit.key}: {exc}") from exc
             committed.append(edit.key)
+        for binding in self._bindings:
+            if binding.key in committed:
+                binding.pending = binding.edited = False
+                if hasattr(binding.widget, "clear_draft"):
+                    binding.widget.clear_draft()
+                self._to_widget(binding)
         return committed
 
 

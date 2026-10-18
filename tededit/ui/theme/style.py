@@ -6,31 +6,32 @@ from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleFactory
 from .tokens import tokens as make_tokens
 
 _STYLES = {}
+_PM = QStyle.PixelMetric
+_ANIMATION_DURATION = QStyle.StyleHint.SH_Widget_Animation_Duration
 
 
 class ModernStyle(QProxyStyle):
     def __init__(self, tokens):
         super().__init__(QStyleFactory.create("Fusion"))
         self.tokens = tokens
+        self._metrics = {
+            _PM.PM_DefaultFrameWidth: 1,
+            _PM.PM_ButtonMargin: tokens.spacing[3],
+            _PM.PM_LayoutHorizontalSpacing: tokens.spacing[3],
+            _PM.PM_LayoutVerticalSpacing: tokens.spacing[3],
+            _PM.PM_ToolBarIconSize: 20,
+            _PM.PM_SmallIconSize: 16,
+            _PM.PM_FocusFrameHMargin: tokens.radii["small"],
+        }
 
     def pixelMetric(self, metric, option=None, widget=None):
-        s, r = self.tokens.spacing, self.tokens.radii
-        overrides = {
-            QStyle.PixelMetric.PM_DefaultFrameWidth: 1,
-            QStyle.PixelMetric.PM_ButtonMargin: s[3],
-            QStyle.PixelMetric.PM_LayoutHorizontalSpacing: s[3],
-            QStyle.PixelMetric.PM_LayoutVerticalSpacing: s[3],
-            QStyle.PixelMetric.PM_ToolBarIconSize: 20,
-            QStyle.PixelMetric.PM_SmallIconSize: 16,
-            QStyle.PixelMetric.PM_FocusFrameHMargin: r["small"],
-        }
-        if metric in overrides:
-            return overrides[metric]
+        if metric in self._metrics:
+            return self._metrics[metric]
         return super().pixelMetric(metric, option, widget)
 
     def styleHint(self, hint, option=None, widget=None, data=None):
         # No animated effects beyond the shell's own property animations (§5).
-        if hint in (QStyle.StyleHint.SH_Widget_Animation_Duration,):
+        if hint == _ANIMATION_DURATION:
             return 0
         return super().styleHint(hint, option, widget, data)
 

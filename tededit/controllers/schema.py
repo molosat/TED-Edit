@@ -82,7 +82,7 @@ def _provided(provider, controller):
     return provider(controller) if callable(provider) else provider
 
 
-_GENERATED = {bool: "bool", int: "int", float: "float", str: "text"}
+_GENERATED = {bool: "bool", int: "int", float: "float", str: "text", "segmented": "segmented"}
 
 
 @dataclass(frozen=True)
@@ -342,6 +342,9 @@ class Registry:
         needle = text.casefold()
         found = [key for key, (_, setting) in self._settings.items()
                  if needle in setting.label.casefold() or needle in (setting.legacy_alias or "").casefold()]
-        found += [cid for cid, (_, command) in self._commands.items()
-                  if needle in command.label.casefold() or needle in (command.legacy_alias or "").casefold()]
+        found += [entry.id for entry in self.search(text) if entry.kind == "command"]
         return tuple(found)
+
+    def search(self, text, limit=50):
+        from .search import search_registry
+        return search_registry(self, text, limit)

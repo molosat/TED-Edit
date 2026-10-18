@@ -4,7 +4,7 @@ import shiboken6
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
 from ..dds import decode_dds, decode_tga
-from ..gamedata import GameData, texture_path, type_names
+from ..gamedata import GameData, background_ready, texture_path, type_names
 
 
 class TaskSignals(QObject):
@@ -12,17 +12,23 @@ class TaskSignals(QObject):
 
 
 class Task(QRunnable):
-    def __init__(self, key, operation):
+    def __init__(self, key, operation, ready=None):
         super().__init__()
         self.key, self.operation = key, operation
+        self.ready = ready
         self.signals = TaskSignals()
 
     @Slot()
     def run(self):
+        token = background_ready.set(self.ready)
         try:
+            if self.ready is not None:
+                self.ready.wait()
             result = self.operation()
         except Exception as exc:
             result = exc
+        finally:
+            background_ready.reset(token)
         # The receiver can be gone by now: PySide deletes this parentless
         # signals object while tearing the application down at exit, and the
         # global pool still waits for running workers. Nobody is left to take
@@ -45,7 +51,9 @@ def _mod_options(mods):
 
 def index_install(root, mods=()):
     data = GameData(root, **_mod_options(mods))
-    return data, type_names(data)
+    names = type_names(data)
+    data.cache_ui_catalogs()
+    return data, names
 
 
 def build_object_templates(root, names, mods=()):

@@ -22,4 +22,14 @@ def stylesheet(tokens):
         f'QPushButton{SCOPE}:disabled {{ color: {p.text_muted}; }}',
         f'QPushButton{SCOPE}[role="primary"] {{ background-color: {p.accent}; color: {p.accent_text}; '
         f'border-color: {p.accent}; }}',
+        f'QLineEdit{SCOPE}, QAbstractSpinBox{SCOPE}, QComboBox{SCOPE} {{ background-color: {p.surface}; '
+        f'border: 1px solid {p.border}; border-radius: {r["small"]}px; padding: 3px; selection-background-color: {p.accent}; }}',
+        f'QLineEdit{SCOPE}:focus, QAbstractSpinBox{SCOPE}:focus, QComboBox{SCOPE}:focus {{ border-color: {p.focus}; }}',
+        f'QToolButton{SCOPE} {{ background-color: {p.surface_raised}; border: 1px solid {p.border}; '
+        f'border-radius: {r["small"]}px; padding: 4px; }}',
+        f'QTabWidget{SCOPE}::pane, QGroupBox{SCOPE} {{ border: 1px solid {p.border}; border-radius: {r["small"]}px; }}',
+        f'QTabBar{SCOPE}::tab {{ background-color: {p.surface}; padding: 6px; }}',
+        f'QTabBar{SCOPE}::tab:selected {{ color: {p.accent}; }}',
+        f'QSlider{SCOPE}::groove:horizontal {{ height: 4px; background: {p.border}; }}',
+        f'QSlider{SCOPE}::handle:horizontal {{ width: 10px; margin: -4px 0; background: {p.accent}; border-radius: 4px; }}',
     ))

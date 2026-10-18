@@ -1188,7 +1188,7 @@ def test_modern_to_legacy_2d_commits_without_waiting_for_3d(map_window, app, fak
     assert window.view_host.current_workspace() == 0 and window.view.isVisible()
 
 
-def test_background_result_during_pending_switch_is_applied(map_window, app, fake_3d):
+def test_background_result_during_pending_switch_is_deferred_then_applied(map_window, app, fake_3d):
     window = map_window
     window.tabs.setCurrentIndex(1)                 # create the 3D view first
     view = window.terrain_view
@@ -1200,7 +1200,9 @@ def test_background_result_during_pending_switch_is_applied(map_window, app, fak
     view.set_textures = seen.append
     assert window.interface_switcher.request("modern")
     window._task_finished(key, (images, []))       # a worker result arrives mid-transaction
+    assert not seen
     run_until(app, lambda: window.interface_switcher.pending is None)
+    run_until(app, lambda: bool(seen))            # delivery runs outside the transaction
     assert seen == [images] and window.shell.name == "modern" and window.terrain_view is view
 
 

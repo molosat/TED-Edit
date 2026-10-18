@@ -374,7 +374,6 @@ class MapDocument:
         # Settings/transform snapshots change for every settings writer and are
         # restored by Undo/Redo. The source identity also refreshes after Save.
         # Keep kernel refusals cached on the same revision as successful reads.
-        preview = self.preview_bytes
         revision = (self._settings_signature, self.original_bytes)
         if (self._read_cache_revision is None
                 or any(a is not b for a, b in zip(self._read_cache_revision, revision))):
@@ -382,7 +381,7 @@ class MapDocument:
             self._read_cache_revision = revision
         if name not in self._derived_reads:
             try:
-                self._derived_reads[name] = (read(preview), None)
+                self._derived_reads[name] = (read(self.preview_bytes), None)
             except Exception as exc:
                 self._derived_reads[name] = (None, exc)
         value, error = self._derived_reads[name]

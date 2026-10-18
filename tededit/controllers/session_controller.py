@@ -164,6 +164,8 @@ class SessionController(ToolController):
                 transaction_boundary="none"),
         Command("settings.template_index", "Template index…", "choose_template_index", target_document="none",
                 transaction_boundary="none"),
+        Command("hints.reset", "Reset hints", "reset_hints", target_document="none",
+                transaction_boundary="none", modern=True),
         Command("help.about", "&About", "about", target_document="none", transaction_boundary="none"),
         Command("interface.toggle", "Switch interface", "toggle_interface", target_document="none",
                 shortcut=("Ctrl+Shift+L",), transaction_boundary="none", modern=True,
@@ -182,7 +184,7 @@ class SessionController(ToolController):
                 transaction_boundary="none", modern=True),
 
         Command("palette.open", "Command palette", "open_palette", target_document="none", shortcut=("Ctrl+K",),
-                availability=lambda c: Applicability.when(False, "Command palette is not ready"), transaction_boundary="none"),
+                transaction_boundary="none"),
         *(Command(f"tool.{name}", label, handler, target_document="none", shortcut=(key,), transaction_boundary="none")
           for name, label, handler, key in (("texture", "Texture", "choose_texture", "Ctrl+F1"),
               ("height", "Height", "choose_height", "Ctrl+F2"), ("environment", "Scene", "choose_environment", "Ctrl+F3"),
@@ -195,7 +197,10 @@ class SessionController(ToolController):
     )
 
     def open_palette(self):
-        return False
+        return self._host_call("open_palette")
+
+    def reset_hints(self):
+        return self._host_call("reset_hints")
 
     def choose_height(self):
         return self.set("tool", self.hub.height.get("operation"))

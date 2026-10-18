@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
 
 from ..cinematic import TRACK_NAMES, codec
 from ..controllers import Controllers
-from .bindings import Links, dock_context, document_edit, read_pending, pending_value, display_matches, values_equal, PendingEdit
+from .bindings import (Links, PendingIdentity, dock_context, document_edit, read_pending,
+                       pending_value, display_matches, values_equal, PendingEdit)
 from .prompts import QtPrompts
 
 
@@ -454,34 +455,39 @@ class CinematicsDock(QDockWidget):
             return []
         doc = self.document
         return [PendingEdit(widget, "cinematics.frame", lambda: None,
-                            lambda: self._commit_prepared_frame(doc, frame))]
+                            lambda: self._commit_prepared_frame(doc, frame),
+                            identity=PendingIdentity(None, "cinematics.frame"), value=frame)]
 
     def prepare_pending(self):
         doc, slot, edits = self.document, self.slot_id, []
         if doc is None:
             return edits
         for row in range(self.table.rowCount()):
+            record = doc.key(slot, row)
+            pending = {}
             for column, (name, axis) in enumerate(self.columns):
                 widget = self.table.cellWidget(row, column)
                 if widget is None or not widget.isEnabled():
                     continue
-                current = getattr(doc.key(slot, row), name)
+                current = getattr(record, name)
                 value = pending_value(widget, "cinematics.keys", current[axis] if axis is not None else current,
                                       choices=isinstance(widget, QComboBox))
                 if values_equal(value, current[axis] if axis is not None else current):
                     continue
+                if axis is not None:
+                    vector = list(pending[name][1] if name in pending else current)
+                    vector[axis] = value
+                    value = tuple(vector)
+                pending[name] = (pending[name][0] if name in pending else widget, value)
 
-                def operation(d, index, n=name, a=axis, v=value, s=slot):
-                    new = v
-                    if a is not None:
-                        vector = list(getattr(d.key(s, index), n))
-                        vector[a] = v
-                        new = tuple(vector)
-                    if values_equal(new, getattr(d.key(s, index), n)):
+            for name, (widget, value) in pending.items():
+                def operation(d, index, n=name, v=value, s=slot):
+                    if values_equal(v, getattr(d.key(s, index), n)):
                         return index
-                    return d.set_key_field(s, index, n, new)
+                    return d.set_key_field(s, index, n, v)
 
                 edits.append(document_edit(widget, "cinematics.keys", self.controller, doc, "cinematic",
-                                           operation, row=row, slot=slot, record_key="cinematic.row",
+                                           operation, identity=PendingIdentity(doc, name, (("record", id(record)), ("slot", slot))),
+                                           value=value, row=row, slot=slot, record_key="cinematic.row",
                                            refresh=self.refresh_values))
         return edits

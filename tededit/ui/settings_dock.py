@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, 
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import fields, kernel
-from .bindings import Links, dock_context, document_edit, read_pending, display_matches, values_equal, prepare_record_edit
+from .bindings import (Links, PendingIdentity, dock_context, document_edit, read_pending,
+                       display_matches, values_equal, prepare_record_edit)
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
 from .command_dispatch import CommandDispatcher
 
@@ -48,7 +49,8 @@ def prepare_material_edit(widget, controller, name, value, *, document=None, tar
     def operation(document, _):
         if not values_equal(value, fields.read_value(document, name, target)):
             return document.set_field(name, target, value)
-    return document_edit(widget, "texture.layer_material", controller, doc, "map", operation)
+    return document_edit(widget, "texture.layer_material", controller, doc, "map", operation,
+                         identity=PendingIdentity(doc, name, tuple(sorted(target.items()))), value=value)
 
 
 class FieldEditor(QWidget):
@@ -521,7 +523,8 @@ class SettingsDock(QDockWidget):
                     return d.set_field(n, t, v)
 
             edits.append(document_edit(focus, "environment.fields", self.controller, doc, "map",
-                                       operation, refresh=self.refresh))
+                                       operation, identity=PendingIdentity(doc, name, tuple(sorted((target or {}).items()))),
+                                       value=value, refresh=self.refresh))
         return edits
 
     def prepare_material_pending(self):

@@ -69,10 +69,42 @@ class EnvironmentController(ToolController):
 
     def configure(self, document):
         changed_document = not self._has_configuration or document is not self.map_document
-        super().configure(document)
+        old = self.map_document if self._has_configuration else None
+        if old is not document and old is not None and self._document_changed in old.callbacks:
+            old.callbacks.remove(self._document_changed)
+        self.configured = document
+        self._has_configuration = True
+        self._capture_environment()
+        if document is not None and self._document_changed not in document.callbacks:
+            document.callbacks.append(self._document_changed)
+        self.request_refresh()
         if changed_document:
             super().load({"targets": {}})  # state loading; self.load(path) imports a file
             self.normalize_targets()
+
+    def _capture_environment(self):
+        doc = self.map_document
+        signature = (doc, getattr(doc, "_settings_signature", None), getattr(doc, "original_bytes", None))
+        previous = getattr(self, "_environment_signature", None)
+        if previous is not None and all(a is b for a, b in zip(previous, signature)):
+            return False
+        self._environment_signature = signature
+        self._environment_count, self._environment_error = 0, ""
+        self._environment_choices, self._current_environment = (), None
+        if doc is None:
+            return True
+        try:
+            self._environment_count = doc.environment_count()
+            self._current_environment = doc.current_environment()
+            current = fields.view(doc)
+            self._environment_choices = tuple((target, current.get("env.name", {"env": target}).value
+                or f"Environment {target + 1}") for target in range(self._environment_count))
+        except Exception as exc:
+            self._environment_error = kernel.error_message(exc)
+        return True
+
+    def _document_changed(self, *_):
+        self.reload()
 
     def normalize_targets(self):
         """Only document changes may remove a target; retain every valid choice."""
@@ -91,23 +123,13 @@ class EnvironmentController(ToolController):
             self.set("targets", normalized)
 
     def environment_count(self):
-        doc = self.map_document
-        if doc is None:
-            return 0, ""
-        try:
-            count = doc.environment_count()
-            doc.current_environment()
-        except Exception as exc:
-            return 0, kernel.error_message(exc)
-        return count, ""
+        return getattr(self, "_environment_count", 0), getattr(self, "_environment_error", "")
 
     def environment_choices(self):
         count, error = self.environment_count()
         if error or not count:
             return ()
-        current = fields.view(self.map_document)
-        return tuple((target, current.get("env.name", {"env": target}).value or f"Environment {target + 1}")
-                     for target in range(count))
+        return self._environment_choices
 
     def environment_applicability(self):
         doc = self.map_document
@@ -121,7 +143,7 @@ class EnvironmentController(ToolController):
         if doc is None:
             return None
         try:
-            return doc.current_environment() if name == "environment" else fields.view(doc)
+            return self._current_environment if name == "environment" else fields.view(doc)
         except Exception:
             return None
 
@@ -137,8 +159,9 @@ class EnvironmentController(ToolController):
 
     def reload(self):
         """The document changed under the panel: re-announce the current environment."""
-        self.normalize_targets()
-        self.changed.emit("environment")
+        if self._capture_environment():
+            self.normalize_targets()
+            self.changed.emit("environment")
         self.request_refresh()
 
     def _apply(self, operation):
@@ -147,6 +170,7 @@ class EnvironmentController(ToolController):
         except Exception as exc:
             self.report("notice", kernel.error_message(exc))
             return False
+        self._capture_environment()
         self.report("ok", "")
         return True
 

@@ -1,6 +1,7 @@
 """Modern theme: tokens, QSS, QStyle, custom widgets and the theme-leak check (§5, §8.6)."""
 
 import re
+from collections import Counter
 from dataclasses import fields
 
 import pytest
@@ -92,6 +93,55 @@ def test_exempt_subtrees_are_not_reported(app):
         child.setProperty(theme.THEME_PROPERTY, None)
     assert set(theme.unthemed_widgets(root)) == {view, *view.findChildren(QWidget)}
     assert theme.unthemed_widgets(root, exempt=(view,)) == []
+    root.deleteLater()
+
+
+def test_theme_batch_styles_each_widget_once_and_only_the_ownership_root(app, monkeypatch):
+    styled, sheets = Counter(), Counter()
+    set_style, set_sheet = QWidget.setStyle, QWidget.setStyleSheet
+
+    def style(widget, value):
+        styled[widget] += 1
+        assert value is modern_style()
+        return set_style(widget, value)
+
+    def sheet(widget, value):
+        sheets[widget] += 1
+        return set_sheet(widget, value)
+
+    monkeypatch.setattr(QWidget, "setStyle", style)
+    monkeypatch.setattr(QWidget, "setStyleSheet", sheet)
+    root = QFrame()
+    with theme.theme_batch():
+        child = QFrame(root)
+        theme.apply_theme(child)
+        with theme.theme_batch():
+            grandchild = QPushButton("late in construction", child)
+            theme.apply_theme(grandchild)
+            theme.apply_theme(child)
+        theme.apply_theme(root)
+    assert theme.unthemed_widgets(root) == []
+    assert styled == {root: 1}
+    assert sheets == {root: 1}
+    theme.apply_theme(root)
+    theme.apply_theme(child)
+    assert sum(styled.values()) == 1 and sheets == {root: 1}
+    late = QLabel("new subtree", child)
+    theme.apply_theme(late)
+    assert styled[late] == 0 and sheets == {root: 1}
+    assert theme.unthemed_widgets(root) == []
+    root.deleteLater()
+
+
+def test_failed_theme_batch_does_not_hold_widgets_or_defer_the_next_tree(app):
+    root = QFrame()
+    with pytest.raises(RuntimeError, match="construction"):
+        with theme.theme_batch():
+            theme.apply_theme(root)
+            raise RuntimeError("construction")
+    assert root.property(theme.THEME_PROPERTY) is None
+    theme.apply_theme(root)
+    assert theme.unthemed_widgets(root) == []
     root.deleteLater()
 
 

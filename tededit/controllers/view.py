@@ -64,6 +64,8 @@ def _layer_settings():
                                 applicability=lambda c, k=key: c.layer_applicability(k, slider=True)))
     settings.append(Setting("elevation", bool, False, "Elevation colours", "Layers", 2 * len(LAYER_LABELS),
                             state_source=StateSource.VIEW, applicability=lambda c: c.elevation_applicability()))
+    settings.append(Setting("key_hints", bool, True, "Key hints", "View", 2 * len(LAYER_LABELS) + 1,
+                            state_source=StateSource.VIEW))
     return tuple(settings)
 
 

@@ -2,6 +2,7 @@
 
 import os
 import threading
+from time import monotonic
 from types import SimpleNamespace
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 from tededit.ui import main_window
 from tededit.ui.background import Task
+from tededit.gamedata import background_ready, _wait_for_background
 from tededit.ui.main_window import MainWindow
 from test_ui_smoke import synthetic_model
 
@@ -75,15 +77,58 @@ def test_task_errors_still_reach_a_live_receiver(app):
     assert received[0][0] == ("xml", 1) and isinstance(received[0][1], ZeroDivisionError)
 
 
+def test_running_game_worker_yields_at_io_boundary_and_resets_context(app):
+    ready, entered, at_io, finished = (threading.Event() for _ in range(4))
+    ready.set()
+    received = []
+
+    def operation():
+        entered.set()
+        assert at_io.wait(5)
+        _wait_for_background()
+        finished.set()
+        return 42
+
+    task = Task(("names", 1), operation, ready)
+    task.signals.finished.connect(lambda key, value: received.append(value))
+    thread = threading.Thread(target=task.run)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        ready.clear()
+        at_io.set()
+        assert not finished.wait(.05)
+        # The worker's ContextVar must never make a GUI-thread read wait.
+        assert background_ready.get() is None
+        _wait_for_background()
+    finally:
+        ready.set()
+        thread.join(5)
+    assert not thread.is_alive() and finished.is_set()
+    QTest.qWait(10)
+    assert received == [42]
+
+
+def test_destroyed_window_releases_paused_workers(app, settings, monkeypatch):
+    monkeypatch.setattr(MainWindow, "_start_task", lambda *args: None)
+    window = MainWindow()
+    gate = window._background_ready
+    gate.clear()
+    window.autosave.close()
+    delete_owner(window)
+    assert gate.is_set()
+
+
 def test_close_detaches_running_and_queued_workers(app, settings, monkeypatch, capfd):
     pool = QThreadPool.globalInstance()
     # Earlier tests may leave workers on the global pool; this one needs it idle.
     assert pool.waitForDone(30000)
     previous = pool.maxThreadCount()
     pool.setMaxThreadCount(1)
-    release, ran = threading.Event(), []
+    release, started, ran = threading.Event(), threading.Event(), []
 
     def index(root, **options):
+        started.set()
         release.wait(60)
         ran.append("names")
         return SimpleNamespace(root=root, list=lambda pattern: []), {0xABCD: "Stormtrooper"}
@@ -93,6 +138,10 @@ def test_close_detaches_running_and_queued_workers(app, settings, monkeypatch, c
     try:
         window = MainWindow()
         window.show_model(synthetic_model())
+        deadline = monotonic() + 5
+        while not started.is_set() and monotonic() < deadline:
+            QTest.qWait(10)
+        assert started.is_set()
         # The single pool thread is busy indexing, so this one waits in the queue.
         window._start_task(("probe", window._game_generation, window._map_generation), lambda: ran.append("probe"))
         window.close()

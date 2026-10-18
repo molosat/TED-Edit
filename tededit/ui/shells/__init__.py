@@ -10,7 +10,7 @@ from ..bindings import Binder, Links
 
 DEFERRED_REASON = "Not in the Modern interface yet. Switch to Legacy to use it."
 # Settings the shared window menus show (both shells keep the menu bar).
-MENU_SETTINGS = ("session.renderer", "session.autosave_minutes", "session.recompute_lighting", "camera.mode")
+MENU_SETTINGS = ("session.renderer", "session.autosave_minutes", "session.recompute_lighting", "camera.mode", "view.key_hints")
 
 
 class Shell(QObject):
@@ -134,12 +134,23 @@ class Shell(QObject):
         objects.update(action for obj in tuple(objects) if isinstance(obj, QWidget) for action in obj.actions())
         for obj in objects:
             self._parked_ui.append((obj, obj.blockSignals(True)))
-        self._parked_enabled = [(widget, widget.isEnabled()) for widget in self._owned_widgets()]
+        owned = set(self._owned_widgets())
+        roots = []
+        for widget in self._owned_widgets():
+            parent = widget.parentWidget()
+            while parent is not None and parent not in owned:
+                parent = parent.parentWidget()
+            if parent is None or widget.isWindow():
+                roots.append(widget)
+        self._parked_enabled = [(widget, not widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled))
+                                for widget in roots]
         self._parked_actions = [(obj, obj.isEnabled()) for obj in objects if isinstance(obj, (QAction, QShortcut))]
-        for obj, _enabled in self._parked_actions:
-            obj.setEnabled(False)
-        for widget, _enabled in self._parked_enabled:
-            widget.setEnabled(False)
+        for obj, enabled in self._parked_actions:
+            if enabled:
+                obj.setEnabled(False)
+        for widget, enabled in self._parked_enabled:
+            if enabled:
+                widget.setEnabled(False)
         for dock in self.docks.values():
             dock.toggleViewAction().setVisible(False)
         for widget in self._owned_widgets():
@@ -177,12 +188,13 @@ class Shell(QObject):
             if shiboken6.isValid(obj):
                 obj.blockSignals(blocked)
         for obj, enabled in self._parked_actions:
-            if shiboken6.isValid(obj):
+            if shiboken6.isValid(obj) and obj.isEnabled() != enabled:
                 obj.setEnabled(enabled)
         # Parents before children, so inherited disabled states do not become
         # explicit on Modern chrome which lives under another ownership root.
         for widget, enabled in self._parked_enabled:
-            widget.setEnabled(enabled)
+            if widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled) == enabled:
+                widget.setEnabled(enabled)
         for dock in self.docks.values():
             dock.toggleViewAction().setVisible(True)
         self._parked_ui.clear()
@@ -249,6 +261,9 @@ class Shell(QObject):
 
     def commit_pending(self):
         return self.binder.commit_pending()
+
+    def focus_pending(self, widget):
+        widget.setFocus()
 
     # Coverage (§8.2).
     def reachable(self):

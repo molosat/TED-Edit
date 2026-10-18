@@ -193,11 +193,31 @@ class CameraController(ToolController):
         doc = self.map_document
         if doc is None or not self.navigable():
             return False
-        model = doc.to_model()
-        if model.heights is None:
+        import math
+        import numpy as np
+        if not (math.isfinite(x) and math.isfinite(y)):
             return False
-        rows, cols = model.heights.shape
-        if not (0 <= x <= (cols-1)*20 and 0 <= y <= (rows-1)*20):
+        heights = doc.heights
+        z = 0.0
+        if heights is not None and heights.ndim == 2 and all(heights.shape):
+            rows, cols = heights.shape
+            x, y = min(max(x, 0), (cols-1)*20), min(max(y, 0), (rows-1)*20)
+            # Four bounded samples suffice; never copy/encode the map for navigation.
+            gx, gy = x/20, y/20
+            ix, iy = int(gx), int(gy)
+            right, top = min(ix+1, cols-1), min(iy+1, rows-1)
+            samples = np.array([[heights[iy, ix], heights[iy, right]],
+                                [heights[top, ix], heights[top, right]]], dtype=float)*doc.height_scale
+            if np.isfinite(samples).all():
+                u, v = gx-ix, gy-iy
+                z = float((1-v)*((1-u)*samples[0, 0]+u*samples[0, 1])+
+                          v*((1-u)*samples[1, 0]+u*samples[1, 1]))
+        elif doc.kind == "space" and doc.space_extent is not None:
+            extent = doc.space_extent
+            x, y = min(max(x, 0), extent[0]), min(max(y, 0), extent[1])
+        elif doc.width and doc.height:
+            x, y = min(max(x, 0), (doc.width-1)*20), min(max(y, 0), (doc.height-1)*20)
+        else:
             return False
-        self.set_pose(replace(self.current(), target=(x, y, sample_height(model.heights, x, y))))
+        self.set_pose(replace(self.current(), target=(x, y, z)))
         return True
