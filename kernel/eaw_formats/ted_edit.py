@@ -9,6 +9,7 @@ replacement.
 """
 from __future__ import annotations
 
+import functools
 import math
 import os
 import struct
@@ -25,6 +26,7 @@ from .ted_format import (
     MiniBody,
     MiniNode,
     RawBody,
+    TedFile,
     TedParseError,
     parse,
 )
@@ -563,6 +565,71 @@ def resolve_write(
     return ResolvedWrite(placement, occurrence)
 
 
+class _CopyOnWrite:
+    """A mutable view of a parsed tree that leaves the original untouched.
+
+    Script derivation and family planning mutate nodes in place, while
+    planning and readback keep reading the pristine parse. Instead of a
+    fresh parse per mutating consumer, ``tree`` starts out sharing every
+    node with the original; ``own`` and ``own_all`` replace the chunks on a
+    path, root down, with private copies before anything mutates them.
+    Payload bytes, ids and spans are immutable and stay shared.
+    """
+
+    def __init__(self, ted):
+        self.tree = TedFile(list(ted.roots), ted.tail, list(ted.degradations))
+        # Copies by id; holding them keeps every id unique while in use.
+        self._owned = {}
+
+    def _copy(self, node):
+        if id(node) in self._owned:
+            return node
+        body = node.body
+        if isinstance(body, ChunkBody):
+            body = ChunkBody(list(body.children))
+        elif isinstance(body, MiniBody):
+            body = MiniBody([MiniNode(m.mini_id, m.payload, m.src_span)
+                             for m in body.minis])
+        else:
+            body = RawBody(body.payload)
+        copy = ChunkNode(node.type_id, node.raw_size_word, body, node.src_span)
+        self._owned[id(copy)] = copy
+        return copy
+
+    def own(self, occurrence_path):
+        """Privatise the chunks ``_locate_occurrence`` walks for this path.
+
+        Minis are copied with their owning chunk. A stale path stops the
+        walk; ``_locate_occurrence`` then refuses it as before.
+        """
+        nodes = self.tree.roots
+        for (kind, ident), occurrence in occurrence_path:
+            if kind != "c":
+                return
+            indices = [i for i, node in enumerate(nodes) if node.type_id == ident]
+            if not 0 <= occurrence < len(indices):
+                return
+            index = indices[occurrence]
+            node = nodes[index] = self._copy(nodes[index])
+            if not isinstance(node.body, ChunkBody):
+                return
+            nodes = node.body.children
+
+    def own_all(self, path):
+        """Privatise every chunk ``find_all`` visits for a tagged path."""
+        def walk(nodes, depth):
+            if depth == len(path) or path[depth][0] != "c":
+                return
+            for index, node in enumerate(nodes):
+                if node.type_id != path[depth][1]:
+                    continue
+                node = nodes[index] = self._copy(node)
+                if isinstance(node.body, ChunkBody):
+                    walk(node.body.children, depth + 1)
+
+        walk(self.tree.roots, 0)
+
+
 def _locate_occurrence(ted, occurrence_path):
     """Locate one occurrence-bearing path and its chunk ancestors.
 
@@ -950,7 +1017,7 @@ def _delete_span(ted, planned):
     return node.src_span.offset, node.src_span.offset + node.src_span.length
 
 
-def _normalize_object_op(before, op, kind):
+def _normalize_object_op(before, op, kind, before_tree=None):
     # Spatial bounds are a caller responsibility, including on space maps
     # (s-move wave, 2026-10-11). This payload editor has no map-wide
     # preflight; callers with a validated space header/list root can use
@@ -964,7 +1031,8 @@ def _normalize_object_op(before, op, kind):
     if op.to is not None:
         final = tuple(float(x) for x in op.to)
     else:
-        view = MapView(parse(before), kind=kind)
+        ted = parse(before) if before_tree is None else before_tree()
+        view = MapView(ted, kind=kind)
         cur = _resolve_object_edit(view.get, field_name, target=target)
         if cur.state != "value":
             raise FieldAbsent(
@@ -973,14 +1041,19 @@ def _normalize_object_op(before, op, kind):
     return SetField(field_name, target, final)
 
 
-def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[object]]:
+def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
+             ) -> tuple[list[PlannedOp], list[object]]:
     """Validate operations, reject conflicts, and split remaining/satisfied.
 
     Satisfaction is deliberately byte-based: every payload owned by a
-    ``SetField`` must already equal the codec's target encoding.
+    ``SetField`` must already equal the codec's target encoding. ``ted`` is
+    an already-parsed tree of ``before``; planning only reads it.
     """
-    ops = [_normalize_object_op(before, op, kind) for op in ops]
-    ted = parse(before)
+    if ted is None:
+        ops = [_normalize_object_op(before, op, kind) for op in ops]
+        ted = parse(before)
+    else:
+        ops = [_normalize_object_op(before, op, kind, lambda: ted) for op in ops]
     view = MapView(ted, kind=kind)
     planned = []
     generators = [op for op in ops if isinstance(op, GenerateZones)]
@@ -990,7 +1063,15 @@ def plan_ops(before: bytes, ops, kind: str) -> tuple[list[PlannedOp], list[objec
             raise ConflictingOps("GenerateZones cannot share a batch with another zone operation")
         planned.append(_plan_generate_zones(ted, generators[0], kind))
     family_ops = [op for op in ops if isinstance(op, FAMILY_OPS)]
-    family_plans, family_satisfied = plan_families(parse(before), family_ops, kind)
+    family_tree = ted
+    if family_ops:
+        # The family writers plan by rewriting their leaf in place.
+        from .ted_family_edit import PATHS
+        private = _CopyOnWrite(ted)
+        for path in PATHS.values():
+            private.own_all(path)
+        family_tree = private.tree
+    family_plans, family_satisfied = plan_families(family_tree, family_ops, kind)
     planned.extend(family_plans)
 
     for op in ops:
@@ -1132,11 +1213,18 @@ def _body_length(body) -> int:
 
 
 def _derive_script_and_after(
-        before: bytes, remaining_ops) -> tuple[list[Replace | Delete], bytes]:
-    """Derive a script and encode the exact tree mutated to produce it."""
+        before: bytes, remaining_ops, *, ted: TedFile | None = None,
+) -> tuple[list[Replace | Delete], bytes]:
+    """Derive a script and encode the exact tree mutated to produce it.
+
+    ``ted`` is an already-parsed tree of ``before``. It is never mutated:
+    the derivation edits a copy-on-write view of it.
+    """
     if not remaining_ops:
         return [], before
-    ted = parse(before)
+    original = parse(before) if ted is None else ted
+    private = _CopyOnWrite(original)
+    ted = private.tree
     located = []
     for planned in remaining_ops:
         if isinstance(planned.op, DeleteObject):
@@ -1145,6 +1233,7 @@ def _derive_script_and_after(
             paths.extend(
                 write.resolved.occurrence["path"] for write in planned.writes)
             for path in paths:
+                private.own(path)
                 node, ancestors, owning_list = _locate_occurrence(ted, path)
                 if not isinstance(node, ChunkNode):
                     raise ScriptConflict(
@@ -1155,6 +1244,7 @@ def _derive_script_and_after(
 
         payload_targets = []
         for write in planned.writes:
+            private.own(write.resolved.occurrence["path"])
             node, ancestors, _ = _locate_occurrence(
                 ted, write.resolved.occurrence["path"])
             if "raw_leaf" in write.resolved.occurrence:
@@ -1239,9 +1329,8 @@ def _derive_script_and_after(
            (isinstance(p.op, SetField) and p.op.field_name in
             ("object.position", "object.rotation")) for p in remaining_ops):
         from . import ted_base_positions, ted_objects
-        from .ted_format import TedFile
-        original = parse(before)
         # OBSERVED 2026-10-13: FUN_140071a40 clears the empty list's bit 31.
+        private.own_all(ted_objects.OBJECT_LIST_PATH)
         for node in ted.find_all(ted_objects.OBJECT_LIST_PATH):
             if isinstance(node.body, ChunkBody) and not node.body.children:
                 node.raw_size_word = 0
@@ -1252,6 +1341,8 @@ def _derive_script_and_after(
         ted.roots[:] = [root for root in ted.roots
                         if not (root.type_id == 2 and isinstance(root.body, ChunkBody)
                                 and not root.body.children)]
+        private.own_all((("c", 0),))
+        private.own_all((("c", 3),))
         ted_base_positions.apply(ted)
         # Bookkeeping roots own their complete spans, including any team
         # entry deletions already planned inside the now-removed root.
@@ -1289,7 +1380,7 @@ def _derive_script_and_after(
 
 
 def derive_script(before: bytes, remaining_ops) -> list[Replace | Delete]:
-    """Mutate a fresh parse and derive a canonical disjoint edit script."""
+    """Derive a canonical disjoint edit script from a fresh parse."""
     script, _ = _derive_script_and_after(before, remaining_ops)
     return script
 
@@ -1366,10 +1457,16 @@ def _matching_child_count(ted, occurrence_path) -> int:
     return sum(node.type_id == record_type for node in parent.body.children)
 
 
-def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
-    """Re-parse encoded bytes and verify every planned semantic postcondition."""
+def verify_readback(before: bytes, after: bytes, remaining_ops, script, *,
+                    before_ted: TedFile | None = None) -> TedFile:
+    """Re-parse encoded bytes and verify every planned semantic postcondition.
+
+    ``before_ted`` is an already-parsed, unmodified tree of ``before``.
+    Returns the re-parsed after tree.
+    """
     try:
-        before_ted = parse(before)
+        if before_ted is None:
+            before_ted = parse(before)
         after_ted = parse(after)
 
         for planned in remaining_ops:
@@ -1478,6 +1575,7 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script) -> None:
     except Exception as exc:
         raise PostconditionFailed(
             f"could not verify the re-parsed edit postconditions: {exc}") from exc
+    return after_ted
 
 
 def _op_result(op, status) -> OpResult:
@@ -1507,17 +1605,26 @@ def _op_result(op, status) -> OpResult:
 def apply_edits(
         before: bytes, ops, kind: str = "Unknown",
 ) -> tuple[bytes, list[OpResult]]:
-    """Plan, derive, encode, and verify edits without touching the filesystem."""
+    """Plan, derive, encode, and verify edits without touching the filesystem.
+
+    The before image is parsed once, on first use, and shared read-only by
+    normalization, planning, derivation and readback; the encoded after
+    image is parsed once, by readback.
+    """
     ops = list(ops)
-    requested_ops = [_normalize_object_op(before, op, kind) for op in ops]
-    remaining, satisfied = plan_ops(before, requested_ops, kind)
-    script, after = _derive_script_and_after(before, remaining)
+    before_tree = functools.cache(lambda: parse(before))
+    requested_ops = [_normalize_object_op(before, op, kind, before_tree)
+                     for op in ops]
+    before_ted = before_tree()
+    remaining, satisfied = plan_ops(before, requested_ops, kind, ted=before_ted)
+    script, after = _derive_script_and_after(before, remaining, ted=before_ted)
     verify_identity(before, after, script)
-    verify_readback(before, after, remaining, script)
+    after_ted = verify_readback(before, after, remaining, script,
+                                before_ted=before_ted)
     if any(isinstance(op, FAMILY_OPS + (GenerateZones,)) for op in requested_ops):
         from .ted_populate import kernel_gate, PopulateRefusal
         try:
-            kernel_gate(before, after)
+            kernel_gate(before_ted, after_ted)
         except PopulateRefusal as exc:
             raise PostconditionFailed(f"family structural kernel gate: {exc}") from exc
 

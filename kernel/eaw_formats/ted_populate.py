@@ -1397,10 +1397,13 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
 def kernel_gate(original_bytes, staged_bytes) -> None:
     """Gate 1: staged output re-parses; degradation count
     unchanged (the forced re-encode already guarantees size-word
-    integrity by construction)."""
-    before = parse(original_bytes)
+    integrity by construction). Either argument may instead be a tree
+    already parsed from those bytes (apply_edits passes its own parses)."""
+    before = (original_bytes if isinstance(original_bytes, TedFile)
+              else parse(original_bytes))
     try:
-        after = parse(staged_bytes)
+        after = (staged_bytes if isinstance(staged_bytes, TedFile)
+                 else parse(staged_bytes))
     except TedParseError as exc:
         raise PopulateRefusal(
             "kernel-gate", f"staged bytes do not re-parse: {exc}")
