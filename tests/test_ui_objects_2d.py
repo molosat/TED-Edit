@@ -356,6 +356,59 @@ def test_drag_preview_matches_commit(rig, monkeypatch, space_object_fields, kind
     assert not view._drag_preview and doc.history.labels[-1] == "Move objects"
 
 
+def test_2d_multi_move_drag_stages_kernel_once(rig, monkeypatch):
+    from tededit import kernel
+    window, doc, hub, view = rig
+    hub.objects.select((11, 12))
+    stage, calls = kernel.stage_object_operations, []
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return stage(*args, **kwargs)
+    monkeypatch.setattr(kernel, "stage_object_operations", counted)
+    before = doc.preview_bytes
+    event(rig, QMouseEvent.Type.MouseButtonPress, 60, 60)
+    for step in range(1, 9):
+        event(rig, QMouseEvent.Type.MouseMove, 60 + 10*step, 60 + 6*step)
+        assert not calls and doc.preview_bytes == before
+    preview = dict(view._drag_preview)
+    assert set(preview) == {11, 12}
+    event(rig, QMouseEvent.Type.MouseButtonRelease, 140, 108)
+    assert len(calls) == 1
+    assert {oid: doc.object(oid).position for oid in preview} == preview
+    assert doc.history.labels == ("Move objects",)
+
+
+@pytest.mark.parametrize("cancel", ["escape", "focus"])
+def test_2d_drag_cancel_keeps_bytes_and_undo(rig, monkeypatch, cancel):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QFocusEvent
+    from PySide6.QtWidgets import QApplication
+    from tededit import kernel
+    window, doc, hub, view = rig
+    # An undo and a redo entry must both survive the cancelled drag.
+    hub.objects.select((11, 12)); hub.objects.set_field("angle_z", 90.)
+    hub.objects.set_field("angle_z", 180.); doc.undo()
+    state = (doc.preview_bytes, doc.history.entries(), tuple(doc.pending_operations))
+    markers = [marker.pos() for marker in view.markers]
+    stage, calls = kernel.stage_object_operations, []
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return stage(*args, **kwargs)
+    monkeypatch.setattr(kernel, "stage_object_operations", counted)
+    event(rig, QMouseEvent.Type.MouseButtonPress, 60, 60)
+    for step in range(1, 5):
+        event(rig, QMouseEvent.Type.MouseMove, 60 + 10*step, 60 + 6*step)
+    assert view._drag_preview
+    if cancel == "escape": key(rig, Qt.Key_Escape)
+    else: QApplication.sendEvent(view, QFocusEvent(QEvent.Type.FocusOut))
+    assert not view._drag_preview and [marker.pos() for marker in view.markers] == markers
+    event(rig, QMouseEvent.Type.MouseButtonRelease, 100, 84)
+    assert not calls
+    assert (doc.preview_bytes, doc.history.entries(), tuple(doc.pending_operations)) == state
+    assert doc.history.stroke is None and hub.objects._drag_origin is None
+    assert doc.redo()
+
+
 def test_2d_ground_sampler_follows_height_edits(make_window, app, feature_map):
     from tededit import brushes
     from tededit.brushes import Brush
