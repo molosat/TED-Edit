@@ -103,36 +103,56 @@ def wait_for(condition, timeout_ms=TIMEOUT_MS):
     loop.exec()
     poll.stop()
     deadline.stop()
+    # PySide keeps a connected lambda after its timer is gone; this one
+    # captures the caller's condition, and with it whole windows.
+    poll.timeout.disconnect()
+    deadline.timeout.disconnect()
     return condition()
+
+
+_FILTER_TYPE = None
+
+
+def _surface_filter_type():
+    """One filter class for every probe. Shiboken keeps each QObject subclass
+    it sees for the life of the process, so a class defined per probe, closing
+    over its view, kept every probed window (and its game data) alive."""
+    global _FILTER_TYPE
+    if _FILTER_TYPE is None:
+        from PySide6.QtCore import QEvent, QObject
+        from PySide6.QtGui import QPlatformSurfaceEvent
+
+        class SurfaceFilter(QObject):
+            def __init__(self, probe):
+                super().__init__()
+                self.probe = probe
+
+            def eventFilter(self, obj, event):
+                kind, events = event.type(), self.probe.events
+                if obj is self.probe.view and kind in (QEvent.Type.Hide, QEvent.Type.Show):
+                    events.append("Hide" if kind == QEvent.Type.Hide else "Show")
+                elif kind == QEvent.Type.WinIdChange:
+                    events.append("WinIdChange")
+                elif kind == QEvent.Type.PlatformSurface:
+                    created = (event.surfaceEventType()
+                               == QPlatformSurfaceEvent.SurfaceEventType.SurfaceCreated)
+                    events.append("SurfaceCreated" if created else "SurfaceAboutToBeDestroyed")
+                return False
+
+        _FILTER_TYPE = SurfaceFilter
+    return _FILTER_TYPE
 
 
 class Probe:
     """One D3D view plus the surface events and presents it reports."""
 
     def __init__(self, view):
-        from PySide6.QtCore import QEvent, QObject
-        from PySide6.QtGui import QPlatformSurfaceEvent
         self.view = view
         self.events = []
         self.presents = []
         self.skips = []
         view.frame_status.connect(self._status)
-        probe = self
-
-        class Filter(QObject):
-            def eventFilter(self, obj, event):
-                kind = event.type()
-                if obj is view and kind in (QEvent.Type.Hide, QEvent.Type.Show):
-                    probe.events.append("Hide" if kind == QEvent.Type.Hide else "Show")
-                elif kind == QEvent.Type.WinIdChange:
-                    probe.events.append("WinIdChange")
-                elif kind == QEvent.Type.PlatformSurface:
-                    created = (event.surfaceEventType()
-                               == QPlatformSurfaceEvent.SurfaceEventType.SurfaceCreated)
-                    probe.events.append("SurfaceCreated" if created else "SurfaceAboutToBeDestroyed")
-                return False
-
-        self._filter = Filter()
+        self._filter = _surface_filter_type()(self)
         view.installEventFilter(self._filter)
         self._handle = None
         self.watch_handle()

@@ -1,4 +1,5 @@
 """Capability readiness is checked at presentation, including Legacy retries."""
+import numpy as np
 import pytest
 
 from tededit.ui import main_window
@@ -24,6 +25,10 @@ def test_missing_editing_preserves_session_and_preference(map_window, app, monke
     from tededit.replay import ReplayDocument
     from test_ui_recovery import edited
     window = map_window
+    document = window.document
+    # Brush edits are deferred in preview_bytes; stage through the real save
+    # gates without saving or changing history.
+    pre_edit_bytes = document.autosave_job()()
     edited(window)
     cinematic = CinematicDocument.new(); cinematic.add_key(0, 10)
     replay = ReplayDocument.new(str(window.document.path)); replay.add_entry("Move", 5, 0, [])
@@ -33,6 +38,13 @@ def test_missing_editing_preserves_session_and_preference(map_window, app, monke
     before = tuple((window.session.document(kind),
         getattr(window.session.document(kind), "history", None),
         getattr(window.session.document(kind), "path", None)) for kind in ("map", "cinematic", "replay"))
+    map_bytes = document.autosave_job()()
+    planes = {name: None if (plane := getattr(document, name)) is None else plane.copy()
+              for name in ("heights", "layers", "passability")}
+    labels = tuple(document.history.labels)
+    state = tuple((doc.dirty, doc.can_undo, doc.can_redo) for doc, _, _ in before)
+    cinematic_bytes, replay_bytes = cinematic.tec.to_bytes(), replay.to_bytes()
+    assert map_bytes != pre_edit_bytes and labels and document.dirty
     if stage == "replacement":
         assert switch(window, app, "modern") == (True, "")
     monkeypatch.setattr(main_window, "create_terrain_view", LimitedView)
@@ -50,9 +62,26 @@ def test_missing_editing_preserves_session_and_preference(map_window, app, monke
     assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
     assert "brush_ring" in window.renderer_failure and "stroke" in window.renderer_failure
     assert window.settings.value("interface") == "modern"
-    assert tuple((window.session.document(kind), getattr(window.session.document(kind), "history", None),
-        getattr(window.session.document(kind), "path", None)) for kind in ("map", "cinematic", "replay")) == before
+    for kind, (doc, history, path) in zip(("map", "cinematic", "replay"), before):
+        current = window.session.document(kind)
+        assert current is doc
+        assert getattr(current, "history", None) is history
+        assert getattr(current, "path", None) == path
+    assert document.autosave_job()() == map_bytes
+    for name, plane in planes.items():
+        if plane is None:
+            assert getattr(document, name) is None
+        else:
+            np.testing.assert_array_equal(getattr(document, name), plane, err_msg=name)
+    assert tuple(document.history.labels) == labels
+    assert tuple((doc.dirty, doc.can_undo, doc.can_redo) for doc, _, _ in before) == state
+    assert cinematic.tec.to_bytes() == cinematic_bytes
+    assert replay.to_bytes() == replay_bytes
     assert "3D view restored" not in window.statusBar().currentMessage()
+    assert document.undo()
+    assert document.autosave_job()() == pre_edit_bytes
+    assert document.redo()
+    assert document.autosave_job()() == map_bytes
 
 
 def test_retry_capabilities_become_ready_after_initialization(map_window, app, monkeypatch):

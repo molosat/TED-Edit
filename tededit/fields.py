@@ -56,7 +56,13 @@ def view(document):
     cached = getattr(document, "_field_view_cache", None)
     if cached is not None and cached[0] is data:
         return cached[1]
-    tree = kernel.parse_readonly(data)
+    tree = getattr(document, "tree", None)
+    # MapDocument's opening tree already owns these exact immutable bytes.
+    # After an edit it may describe an older preview, so check source identity.
+    if tree is None or getattr(tree, "_source", None) is not data:
+        tree = kernel.parse_readonly(data)
+    else:
+        kernel._remember_readonly(data, tree)
     current = kernel.import_kernel_module("ted_views").MapView(tree, kernel.document_kind(tree))
     document._field_view_cache = (data, current)
     return current

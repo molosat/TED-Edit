@@ -28,6 +28,9 @@ def stylesheet(tokens):
         f'QToolButton{SCOPE} {{ background-color: {p.surface_raised}; border: 1px solid {p.border}; '
         f'border-radius: {r["small"]}px; padding: 4px; }}',
         f'QTabWidget{SCOPE}::pane, QGroupBox{SCOPE} {{ border: 1px solid {p.border}; border-radius: {r["small"]}px; }}',
+        f'QGroupBox{SCOPE} {{ margin-top: 22px; }}',
+        f'QGroupBox{SCOPE}::title {{ subcontrol-origin: margin; subcontrol-position: top left; '
+        f'left: 8px; top: 0px; padding: 0 3px; }}',
         f'QTabBar{SCOPE}::tab {{ background-color: {p.surface}; padding: 6px; }}',
         f'QTabBar{SCOPE}::tab:selected {{ color: {p.accent}; }}',
         f'QSlider{SCOPE}::groove:horizontal {{ height: 4px; background: {p.border}; }}',

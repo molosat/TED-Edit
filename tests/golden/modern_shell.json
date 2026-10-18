@@ -1,0 +1,72 @@
+{
+  "height": {
+    "sha256": "29e0abaff895aebff168a97700022ee62022e35a42a4ab916ed898f2a81153e3",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "texture": {
+    "sha256": "53e41decabedce7f9483118eb03f91036e59c1f0d5e6ea1c9ac0b87d4f3c53fb",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "passability": {
+    "sha256": "a9e18b0e6a76abda3fdb4051a4ab5e9592b0dfb812cb23c89794e7f6bc9d06d4",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "water": {
+    "sha256": "e71216906ad613c630e37bd2179e9d699ffeda69d3f25dc5333a3ffd4710d6b9",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "height_details_unpinned": {
+    "sha256": "29e0abaff895aebff168a97700022ee62022e35a42a4ab916ed898f2a81153e3",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "height_details_pinned": {
+    "sha256": "19f673ed917247db11faea441c03c2f393bc811ecb575b560772e61cd793ab36",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "palette_over": {
+    "sha256": "1ecbc0bc3cf160c5ef9007ef0fd50b040e6ed9690e1eaf84e65bf241f341a38b",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "chips_minimap": {
+    "sha256": "29e0abaff895aebff168a97700022ee62022e35a42a4ab916ed898f2a81153e3",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "hint": {
+    "sha256": "fbfc929c1b21925513444e4dd9f9dd9ea769a83dd94ed3a1050f7945fbd4f629",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "minimum_overflow": {
+    "sha256": "8f4d1670120c627d3b76d70a7dd226eacebb9c4f1470762a06e190a0b767f020",
+    "size": [
+      1024,
+      768
+    ]
+  }
+}

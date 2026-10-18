@@ -70,8 +70,8 @@ def _env_marker(document):
 def current_environment(document):
     """The map's current environment index.
 
-    The kernel reads it by parsing the whole map again (0.2-0.4 s on Naboo),
-    and every scene asks on each document change. The answer is kept on the
+    Every scene asks on each document change. The document shares the read
+    with its environment controls. The answer is also kept on the
     document with the marker record's bytes and the list's length, read from
     the field view's parse that the lighting reads share: a change that leaves
     both alone (an object edit, a field edit) costs no kernel lookup.
@@ -88,7 +88,8 @@ def current_environment(document):
             try:
                 # Kernel exposes the observed c:1/c:100/c:8 mini 0x25 marker
                 # through ted_envsets, although it is not a registry field.
-                env = kernel.current_env(data)
+                read = getattr(document, "current_environment", None)
+                env = read() if callable(read) else kernel.current_env(data)
             except (kernel.KernelNotFound, kernel.WriteRefusal, ImportError, ValueError):
                 env = None
         if env is not None:

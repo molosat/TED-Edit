@@ -33,6 +33,7 @@ from .bindings import Links
 from .command_dispatch import CommandDispatcher
 from .interface_switch import InterfaceSwitcher
 from .recovery import RendererRecovery
+from .timers import call_later
 from ..controllers.terrain import BRUSH_SETTINGS
 from .prompts import QtPrompts
 from ..templates import TemplateProvider, IN_MAP_NOTICE
@@ -1786,8 +1787,7 @@ class MainWindow(QMainWindow):
                 if old is not None:
                     old.deleteLater()
                 self._terrain_dirty = True
-                QTimer.singleShot(100, self, lambda candidate=view:
-                    self._check_terrain_context() if candidate is self.terrain_view else None)
+                call_later(100, self, self._check_new_terrain_context, view)
             except Exception as exc:
                 self._terrain_failed(str(exc))
                 return
@@ -1856,6 +1856,10 @@ class MainWindow(QMainWindow):
         if reason:
             self._terrain_failure_message = reason
             self._terrain_failure_timer.start(0)
+
+    def _check_new_terrain_context(self, candidate):
+        if candidate is self.terrain_view:
+            self._check_terrain_context()
 
     def _check_terrain_context(self):
         view = self.terrain_view
@@ -2205,7 +2209,7 @@ class MainWindow(QMainWindow):
         if self._autosaved_revision == self._autosave_revision and self.autosave.exists():
             return False
         if doc.history.stroke is not None:
-            QTimer.singleShot(2000, self, self.autosave_now)
+            call_later(2000, self, self.autosave_now)
             return False
         try:
             job = doc.autosave_job()
@@ -2511,7 +2515,7 @@ class MainWindow(QMainWindow):
     def _configure_settings_panel(self, document):
         dock = self.settings_dock
         if dock is not None:
-            dock.configure(document)
+            dock.configure(document, defer=dock.isHidden())
         else:
             self.controllers.environment.configure(document)
 

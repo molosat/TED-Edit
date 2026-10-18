@@ -252,10 +252,22 @@ class SettingsDock(QDockWidget):
         self.material_set_buttons = {}
         self.environment_current = self.environment_available = None
         self._loading = False
+        self._deferred = False
         self.setWidget(DockScroll())
         self.configure(self.controller.map_document)
 
-    def configure(self, document):
+    def configure(self, document, *, defer=False):
+        if defer and document is not None:
+            # Retire the previous document's editors and pending bindings now.
+            # Build the replacement page only when its hidden dock is exposed.
+            self.configure(None)
+            self.document = document
+            self._deferred = True
+            self.controllers.water.configure(document)
+            self.controllers.texture.configure(document)
+            self.controller.configure(document)
+            return
+        self._deferred = False
         # Replacing the page moves focus off the old editors, whose
         # editingFinished would otherwise commit against the new document.
         was_loading = self._loading
@@ -266,6 +278,11 @@ class SettingsDock(QDockWidget):
             self._loading = was_loading
         if built:
             self.refresh()
+
+    def showEvent(self, event):
+        if self._deferred:
+            self.configure(self.document)
+        super().showEvent(event)
 
     def _configure(self, document):
         if self.document is not None and self.refresh in self.document.callbacks:
@@ -390,7 +407,7 @@ class SettingsDock(QDockWidget):
         return selector.currentData() if selector is not None else None
 
     def refresh(self, *_):
-        if self._loading or self.document is None:
+        if self._loading or self._deferred or self.document is None:
             return
         self._loading = True
         try:

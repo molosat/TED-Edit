@@ -157,6 +157,7 @@ class ViewHost(QObject):
         workspace = tabs.currentIndex()
         _replace_tab(tabs, self._page)
         self._page.set_render_widget(initial)
+        self._watch_size(initial)
         self._connect_camera(initial)
         tabs.currentChanged.connect(lambda *_: self.viewport_changed.emit())
         tabs.setCurrentIndex(workspace)
@@ -217,6 +218,7 @@ class ViewHost(QObject):
             if callable(suspend):
                 suspend()
         old = self._page.set_render_widget(widget)
+        self._watch_size(widget)
         self._connect_camera(widget)
         blocked = self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(1)
@@ -230,8 +232,15 @@ class ViewHost(QObject):
     def _presented(self, *_):
         self.viewport_presented.emit()
 
+    def _watch_size(self, widget):
+        # A replacement view can settle its size after it is installed without
+        # the page resizing (Retry 3D at 150%); overlays sized from the view,
+        # such as the minimap frustum, must hear about that too.
+        if widget is not None:
+            widget.installEventFilter(self)
+
     def eventFilter(self, watched, event):
-        if watched is self._page and event.type() == QEvent.Type.Resize:
+        if event.type() == QEvent.Type.Resize and (watched is self._page or watched is self._page.render_widget):
             self.viewport_changed.emit()
         return False
 

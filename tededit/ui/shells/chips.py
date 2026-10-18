@@ -1,5 +1,5 @@
 """Small controller-bound viewport groups; refresh only reads cached state."""
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QGridLayout
 
 from ..theme import apply_theme
@@ -110,6 +110,12 @@ class KeyHintStrip(_Group):
         row.addWidget(self.label)
         apply_theme(self)
         self.refresh()
+
+    def sizeHint(self):
+        # QLabel's wrapped size hint favors a narrow, tall box. Ask the overlay
+        # host for one line first; its height-for-width pass wraps only as needed.
+        metrics = self.label.fontMetrics()
+        return QSize(metrics.horizontalAdvance(self.label.text()) + 16, metrics.height() + 8)
 
     def refresh(self, *_):
         tool = self.hub.session_controller.get("tool")

@@ -1,9 +1,10 @@
 """Token-painted controls used by the Modern editing shell."""
 
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractButton, QComboBox, QColorDialog, QHBoxLayout,
-                              QLineEdit, QPushButton, QSlider, QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QComboBox, QColorDialog,
+                              QHBoxLayout, QLayout, QLineEdit, QPushButton, QSizePolicy,
+                              QSlider, QStyle, QStyleOptionFrame, QWidget)
 
 from . import tokens as tk
 from . import apply_theme
@@ -179,8 +180,8 @@ class ValueSlider(BoundControl):
         super().__init__(parent)
         self.minimum, self.maximum, self.decimals = minimum, maximum, decimals
         self.inner = QLineEdit(self)
-        self.inner.setMinimumWidth(48)
-        self.inner.setMaximumWidth(92)
+        self.inner.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self._wrap_slider = False
         self.slider = QSlider(Qt.Orientation.Horizontal, self)
         self.slider.setRange(0, 1000)
         self.slider.setMinimumWidth(32)
@@ -189,14 +190,52 @@ class ValueSlider(BoundControl):
         layout.setSpacing(4)
         layout.addWidget(self.inner)
         layout.addWidget(self.slider)
-        self.setMinimumWidth(112)
-        self.setMaximumWidth(172)
         self.inner.installEventFilter(self)
         self.inner.textEdited.connect(self.edited)
         self.inner.editingFinished.connect(self.finish)
         self.slider.valueChanged.connect(self._slide)
         self.slider.installEventFilter(self)
         self.slider.sliderReleased.connect(self.finish)
+        self._size_value_field()
+
+    def sizeHint(self):
+        # Overflow budgeting must let the track shrink before moving the whole
+        # setting into More. The numeric field remains at its measured width.
+        return QSize(self.minimumSizeHint().width(), super().sizeHint().height())
+
+    def _size_value_field(self):
+        field = self.inner
+        option = QStyleOptionFrame()
+        field.initStyleOption(option)
+        margins = field.textMargins()
+        samples = (f"{v:.{self.decimals}f}" for v in (self.minimum, self.maximum))
+        width = max(field.fontMetrics().horizontalAdvance(text) for text in samples)
+        size = field.style().sizeFromContents(QStyle.CT_LineEdit, option,
+            QSize(width + margins.left() + margins.right() + 4, field.fontMetrics().height()), field)
+        field.setFixedWidth(size.width())
+        self.setMinimumWidth(size.width())
+        self.setMaximumWidth(max(172, size.width() + 36))
+        self._arrange_slider()
+
+    def set_wrapping(self, enabled):
+        self._wrap_slider = enabled
+        self._arrange_slider()
+
+    def _arrange_slider(self):
+        tight = self.width() < self.inner.width() + self.layout().spacing() + self.slider.sizeHint().width()
+        direction = (QBoxLayout.Direction.TopToBottom if self._wrap_slider and tight
+                     else QBoxLayout.Direction.LeftToRight)
+        self.layout().setDirection(direction)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._arrange_slider()
+
+    def eventFilter(self, watched, event):
+        if watched is self.inner and event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange,
+                                                     QEvent.Type.Polish, QEvent.Type.ContentsRectChange):
+            self._size_value_field()
+        return super().eventFilter(watched, event)
 
     def _slide(self, position):
         value = self.minimum + (self.maximum - self.minimum) * position / 1000
@@ -230,6 +269,7 @@ class ValueSlider(BoundControl):
 
     def set_binding_range(self, minimum, maximum):
         self.minimum, self.maximum = minimum, maximum
+        self._size_value_field()
         try:
             value = self.binding_value()
         except ValueError:
@@ -366,12 +406,109 @@ class SearchableChoice(BoundControl):
             self.combo.lineEdit().setPlaceholderText(state.value.title())
 
 
+class _SegmentGrid(QLayout):
+    """Height-for-width grid: one natural row, then compact wrapped columns."""
+    def __init__(self):
+        super().__init__()
+        self.items = []
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(4)
+
+    def addItem(self, item):
+        self.items.append(item)
+        self.invalidate()
+
+    def count(self):
+        return len(self.items)
+
+    def itemAt(self, index):
+        return self.items[index] if 0 <= index < len(self.items) else None
+
+    def takeAt(self, index):
+        item = self.items.pop(index) if 0 <= index < len(self.items) else None
+        self.invalidate()
+        return item
+
+    def _sizes(self):
+        return [item.sizeHint() for item in self.items if not item.isEmpty()]
+
+    def sizeHint(self):
+        sizes = self._sizes()
+        return QSize(sum(s.width() for s in sizes) + max(0, len(sizes)-1)*self.spacing(),
+                     max((s.height() for s in sizes), default=0))
+
+    def minimumSize(self):
+        sizes = self._sizes()
+        return QSize(max((s.width() for s in sizes), default=0),
+                     max((s.height() for s in sizes), default=0))
+
+    def hasHeightForWidth(self):
+        return True
+
+    def _columns(self, width):
+        sizes = self._sizes()
+        if not sizes or self.sizeHint().width() <= width:
+            return max(1, len(sizes))
+        for columns in range((len(sizes)+1)//2, 1, -1):
+            if sum(self._column_widths(columns)) + (columns-1)*self.spacing() <= width:
+                return columns
+        return 1
+
+    def _column_widths(self, columns):
+        widths = [0]*columns
+        for index, size in enumerate(self._sizes()):
+            column = index % columns
+            widths[column] = max(widths[column], size.width())
+        return widths
+
+    def heightForWidth(self, width):
+        count = len(self._sizes())
+        rows = (count+self._columns(width)-1) // self._columns(width)
+        return rows*self.minimumSize().height() + max(0, rows-1)*self.spacing()
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        items = [item for item in self.items if not item.isEmpty()]
+        columns = self._columns(rect.width())
+        natural = self.sizeHint().width() <= rect.width()
+        widths = self._column_widths(columns)
+        if not natural:
+            extra = max(0, rect.width()-sum(widths)-(columns-1)*self.spacing())
+            widths = [width + extra//columns + (column < extra % columns)
+                      for column, width in enumerate(widths)]
+        height = self.minimumSize().height()
+        for index, item in enumerate(items):
+            row, column = divmod(index, columns)
+            x = rect.x()+sum(widths[:column])+column*self.spacing()
+            item.setGeometry(QRect(x, rect.y()+row*(height+self.spacing()), widths[column], height))
+
+
 class SegmentedControl(SearchableChoice):
     """Visible segments share stable-value choice semantics with searchable choices."""
     def __init__(self, choices=(), parent=None):
         self.buttons = []
         super().__init__(choices, parent)
         self.combo.hide()
+
+    def set_wrapping(self):
+        old = self.layout()
+        items = [old.takeAt(0) for _ in range(old.count())]
+        # Moving the old layout to a temporary owner releases this widget's
+        # layout without deleting the bound controls or their signal links.
+        owner = QWidget()
+        owner.setLayout(old)
+        layout = _SegmentGrid()
+        self.setLayout(layout)
+        for item in items:
+            layout.addItem(item)
+        owner.deleteLater()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if isinstance(self.layout(), _SegmentGrid):
+            # QFormLayout can retain the previous row height while its scroll
+            # viewport changes width. Publish the new grid height as a minimum.
+            self.setMinimumHeight(self.layout().heightForWidth(self.width()))
 
     def replace_choices(self, choices, current):
         super().replace_choices(choices, current)

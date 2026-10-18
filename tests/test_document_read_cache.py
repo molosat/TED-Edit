@@ -8,6 +8,76 @@ from tededit.document import MapDocument
 from test_environments import environment_map, settings_map, fx  # noqa: F401
 
 
+@pytest.mark.parametrize("damage", [None, "missing-list", "empty-list", "bad-marker",
+                                    "out-of-range", "duplicate-marker", "space", "unsupported-kind"])
+def test_readonly_environment_matches_kernel_validation(environment_map, monkeypatch, damage):
+    import struct
+    _, raw = environment_map
+    fmt = kernel.import_kernel_module("ted_format")
+    env = kernel.import_kernel_module("ted_envsets")
+    tree = fmt.parse(raw)
+    parent = tree.find_all(env._ENV)[0]
+    listing = tree.find_all(env._LIST)[0]
+    marker = tree.find_all(env._MARKER)[0]
+    if damage == "missing-list":
+        parent.body.children.remove(listing)
+    elif damage == "empty-list":
+        listing.body.children.clear()
+    elif damage == "bad-marker":
+        marker.body.payload = b"bad"
+    elif damage == "out-of-range":
+        marker.body.payload = fx.mini(0x25, struct.pack("<I", 99))
+    elif damage == "duplicate-marker":
+        parent.body.children.append(marker)
+    elif damage in ("space", "unsupported-kind"):
+        header = tree.find_all((("c", 0),))[0]
+        next(m for m in header.body.minis if m.mini_id == 1).payload = struct.pack(
+            "<I", 2 if damage == "space" else 99)
+    raw = tree.to_bytes()
+    expected = []
+    for read in (env.env_count, env.current_env):
+        try:
+            expected.append((read(raw), None))
+        except env.EnvSetRefusal as exc:
+            expected.append((None, kernel.error_message(exc)))
+
+    def unexpected_encode(*args, **kwargs):
+        pytest.fail("Environment display reads must never serialize a map")
+
+    monkeypatch.setattr(fmt.TedFile, "to_bytes", unexpected_encode)
+    doc = MapDocument.from_bytes(raw)
+    for read, (value, error) in zip((doc.environment_count, doc.current_environment), expected):
+        if error is None:
+            assert read() == value
+        else:
+            with pytest.raises(kernel.WriteRefusal) as refusal:
+                read()
+            assert refusal.value.error_class == "environment-refused"
+            assert str(refusal.value) == error
+
+
+def test_open_shares_grid_and_environment_reads(environment_map, monkeypatch):
+    _, raw = environment_map
+    modules = kernel._modules(editing=False)
+    env = kernel.import_kernel_module("ted_envsets")
+    counts = dict(height=0, passability=0, environment=0)
+
+    def counted(key, read):
+        def call(*args, **kwargs):
+            counts[key] += 1
+            return read(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(modules.terrain, "read_height_grid", counted("height", modules.terrain.read_height_grid))
+    monkeypatch.setattr(modules.passability, "read_passability_grid",
+                        counted("passability", modules.passability.read_passability_grid))
+    monkeypatch.setattr(env, "_records", counted("environment", env._records))
+    doc = MapDocument.from_bytes(raw)
+    assert (doc.environment_count(), doc.current_environment()) == (2, 0)
+    assert fields.view(doc).ted is doc.tree
+    assert counts == dict(height=1, passability=1, environment=1)
+
+
 def test_environment_reads_refresh_on_edit_undo_redo_environment_save_and_reload(environment_map, monkeypatch):
     doc, raw = environment_map
     counts = {"count": 0, "current": 0}

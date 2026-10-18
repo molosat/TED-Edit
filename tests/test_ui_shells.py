@@ -185,7 +185,11 @@ def test_modern_is_themed_editing_shell_and_has_no_docks(map_window, fake_3d):
     assert shell.context_bar.height() == CONTEXT_BAR_HEIGHT and shell.rail.width() == RAIL_WIDTH
     assert list(shell.rail_buttons) == [*ModernShell.RAIL, "Settings"]
     assert all(shell.rail_buttons[name].deferred == (name not in shell.RAIL_TOOLS) for name in ModernShell.RAIL)
-    assert window.minimumWidth() >= 1024 and window.minimumHeight() >= 768
+    # 1024 x 768, clamped to the available screen (offscreen Qt's is 800 x 800).
+    available = window.screen().availableGeometry().size()
+    frame = window.frameGeometry().size() - window.size()
+    assert (window.minimumWidth(), window.minimumHeight()) == (
+        min(1024, available.width()-frame.width()), min(768, available.height()-frame.height()))
     assert not window.statusBar().isVisible()
     window.statusBar().showMessage("hello")
     assert shell.status.segment("message") == "hello"
@@ -225,9 +229,20 @@ def test_schema_coverage_in_both_shells(make_window):
     assert modern >= {"session.renderer", "interface.toggle", "interface.legacy", "interface.modern",
                       "renderer.retry_3d"}
     assert modern <= shell.reachable()
+    prefixes = ("height.", "texture.", "passability.", "water.", "camera.",
+                "view.", "palette.", "hints.", "rail.")
+    # Elevation colours belongs to the preserved Legacy 2D view, not M1-M3.
+    delivered = {key for key in keys if key.startswith(prefixes) and key != "view.elevation"} | {"materials.load", "materials.save"}
+    assert delivered <= shell.reachable(), sorted(delivered - shell.reachable())
     deferred = shell.deferred()
     assert set(deferred) == keys - shell.reachable() and set(deferred.values()) == {DEFERRED_REASON}
     assert {"objects.properties", "cinematics.keys", "zones.zone_mode"} <= set(deferred)
+    other_tools = {"objects", "decals", "tracks", "zones", "cinematics", "environment", "events"}
+    assert {key for key, (controller, _) in registry.settings() if controller.id in other_tools} <= set(deferred)
+    assert shell.legacy_button in shell.binder.triggers["interface.legacy"]
+    for entry in ("Objects", "Decals", "Tracks", "AI Zones", "Cinematics", "Environment"):
+        shell.rail_buttons[entry].click()
+        assert shell.message_text() and shell.legacy_button.isVisibleTo(shell.context_bar)
 
 
 def test_legacy_rebuilt_after_modern_keeps_controller_state(map_window):

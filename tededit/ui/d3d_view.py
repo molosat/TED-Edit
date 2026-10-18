@@ -27,6 +27,7 @@ from ..d3d.sky import SKY_ASSETS_KEY, sky_settings
 from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..terrain import build_mesh
+from .timers import call_later
 from .viewport_input import CameraSurface, ViewportInput
 
 
@@ -323,9 +324,9 @@ class D3DView(CameraSurface, QWidget):
             self.cleanup()
         elif kind == QEvent.Type.WinIdChange and getattr(self, "_hwnd", None) is not None:
             # Let Qt finish creating the new window before the device is rebuilt.
-            QTimer.singleShot(0, self, self._check_native_window)
+            call_later(0, self, self._check_native_window)
         elif kind == QEvent.Type.DevicePixelRatioChange and getattr(self, "_timer", None) is not None:
-            QTimer.singleShot(0, self, self._display_changed)
+            call_later(0, self, self._display_changed)
         return super().event(event)
 
 # Tools whose left click picks rather than orbits (a drag still orbits).

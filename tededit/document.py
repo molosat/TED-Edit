@@ -381,7 +381,8 @@ class MapDocument:
             self._read_cache_revision = revision
         if name not in self._derived_reads:
             try:
-                self._derived_reads[name] = (read(self.preview_bytes), None)
+                from . import fields
+                self._derived_reads[name] = (read(fields.view(self).ted), None)
             except Exception as exc:
                 self._derived_reads[name] = (None, exc)
         value, error = self._derived_reads[name]

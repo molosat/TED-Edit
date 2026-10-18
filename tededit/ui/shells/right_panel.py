@@ -1,9 +1,10 @@
 """Pinnable schema details and view layers, retained while the shell is parked."""
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QFormLayout, QGroupBox, QHBoxLayout, QPushButton,
+from PySide6.QtWidgets import (QFormLayout, QGroupBox, QPushButton,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..controls import build_control
 from ..theme import apply_theme, theme_batch
+from ..theme.widgets import SegmentedControl, ValueSlider
 
 TOOL_COMMANDS = {"height": ("height.recompute", "height.load_png", "height.export_png"),
                  "texture": ("materials.load", "materials.save"), "water": ("water.convert",)}
@@ -67,6 +68,7 @@ class RightPanel(QWidget):
     def pin(self, on):
         self.pinned = bool(on)
         self.pin_button.setChecked(self.pinned)
+        self.pin_button.setText("Unpin Tool Details" if self.pinned else "Pin Tool Details")
 
     @theme_batch()
     def show_controller(self, controller_id, *, force=False):
@@ -89,8 +91,14 @@ class RightPanel(QWidget):
                 if setting.group not in groups:
                     box = QGroupBox(setting.group, page)
                     groups[setting.group] = QFormLayout(box)
+                    groups[setting.group].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+                    groups[setting.group].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
                     layout.addWidget(box)
                 control = build_control(self.scope, key, setting, page)
+                if isinstance(control, SegmentedControl):
+                    control.set_wrapping()
+                elif isinstance(control, ValueSlider):
+                    control.set_wrapping(True)
                 groups[setting.group].addRow(setting.label, control)
                 controls[key] = control
             for cid in TOOL_COMMANDS.get(controller_id, ()):
@@ -100,7 +108,11 @@ class RightPanel(QWidget):
                 self.scope.bind_command(button, cid, run=False)
                 self.scope._links.connect(button.clicked, lambda _checked=False, c=cid:
                     self.window.command_dispatcher.dispatch(c, parent=self))
-                layout.addWidget(button)
+                # Commands stack at the same width as their setting group.
+                if controller_id == "height":
+                    groups["Height Map"].addRow(button)
+                else:
+                    layout.addWidget(button)
             layout.addStretch(1)
             self.stack_layout.addWidget(page)
             self.pages[controller_id] = page, controls

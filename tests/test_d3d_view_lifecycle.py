@@ -526,3 +526,33 @@ def test_opengl_view_reports_first_present_and_suspends(app):
     assert view._last_mouse is None and view.native_window_generation == 0
     view.close()
     view.deleteLater()
+
+
+def test_call_later_runs_while_the_context_lives_and_never_retains_it(app):
+    import gc
+    import weakref
+    from PySide6.QtCore import QObject
+    from tededit.ui.timers import call_later
+
+    class Context(QObject):
+        calls = []
+
+        def tick(self, *targets):
+            Context.calls.append(targets)
+
+    live, target = Context(), Context()
+    call_later(0, live, live.tick, target)
+    QCoreApplication.processEvents()
+    assert Context.calls == [(target,)]
+    # A context destroyed before the timer fires must not keep its Python
+    # state, or a target passed to it, alive through the scheduled functor.
+    doomed, passenger = Context(), Context()
+    refs = weakref.ref(doomed), weakref.ref(passenger)
+    call_later(0, doomed, doomed.tick, passenger)
+    doomed.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    del doomed, passenger
+    gc.collect()
+    QCoreApplication.processEvents()
+    assert all(ref() is None for ref in refs) and len(Context.calls) == 1
+    live.deleteLater(); target.deleteLater()

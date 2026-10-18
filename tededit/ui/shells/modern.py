@@ -2,9 +2,9 @@
 
 import json
 
-from PySide6.QtCore import QByteArray, QSize
+from PySide6.QtCore import QByteArray, QSize, Qt
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                               QVBoxLayout)
+                               QVBoxLayout, QWidget)
 
 from ..theme import apply_theme, theme_batch
 from ..theme.tokens import CONTEXT_BAR_HEIGHT, MIN_MODERN_SIZE, RAIL_WIDTH
@@ -22,6 +22,21 @@ RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Track
         "Environment")
 CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
 WELCOME = "Choose Height, Texture, Passability or Water to edit. Search commands with Ctrl+K."
+
+
+def modern_minimum(window):
+    """MIN_MODERN_SIZE, clamped to the screen's available area less the frame.
+
+    The Modern layout works at 1024 x 768 logical pixels, but a smaller
+    logical screen (1920 x 1080 at 150% or 2560 x 1440 at 200% is 1280 x 720)
+    cannot hold that minimum, and Qt would push the window off screen."""
+    width, height = MIN_MODERN_SIZE
+    screen = window.screen()
+    if screen is None:
+        return QSize(width, height)
+    available = screen.availableGeometry().size()
+    frame = window.frameGeometry().size() - window.size()
+    return QSize(min(width, available.width() - frame.width()), min(height, available.height() - frame.height()))
 
 
 class ModernShell(Shell):
@@ -77,11 +92,14 @@ class ModernShell(Shell):
         column.setSpacing(2)
         self.rail_group = QButtonGroup(self.rail)
         self.rail_buttons = {}
+        rail_keys = {command.label: command.shortcut[0]
+                     for cid, (_controller, command) in self.window.controllers.registry.commands()
+                     if cid.startswith("rail.")}
         for name in (*RAIL, None, "Settings"):
             if name is None:
                 column.addStretch(1)
                 continue
-            button = RailButton(name, "", self.rail)
+            button = RailButton(name, rail_keys.get(name, ""), self.rail)
             button.deferred = name not in (*self.RAIL_TOOLS, "Settings")
             self.rail_group.addButton(button)
             self.rail_buttons[name] = button
@@ -155,6 +173,31 @@ class ModernShell(Shell):
         button = self.rail_buttons.get(name)
         if button is not None:
             button.setChecked(True)
+        if delivered:
+            self._order_editing_focus()
+
+    def _order_editing_focus(self):
+        """Lazy details pages must not strand Tab before the context bar.
+
+        The pages are created after the permanent viewport and chrome. Qt's
+        creation order otherwise puts More before the viewport and can leave
+        forward traversal at the last button inside the details scroll area.
+        """
+        viewport = self.window.view_host.widget_3d()
+        identity = (viewport, self.context_bar.controller_id, self.right_panel.controller_id)
+        if viewport is None or identity == getattr(self, "_focus_order_identity", None):
+            return
+        self._focus_order_identity = identity
+        widgets = [viewport]
+        for controls in (self.context_bar.controls, self.right_panel.controls):
+            if controls is self.right_panel.controls:
+                widgets.extend((self.context_bar.more, self.right_panel.pin_button))
+            for control in controls.values():
+                widgets.extend(w for w in (control, *control.findChildren(QWidget))
+                               if w.focusPolicy() & Qt.FocusPolicy.TabFocus and w.focusProxy() is None
+                               and w.window() is self.window)
+        for previous, following in zip(widgets, widgets[1:]):
+            QWidget.setTabOrder(previous, following)
 
     def message_text(self):
         return self.context_message.text()
@@ -199,6 +242,7 @@ class ModernShell(Shell):
         self.overlays.set_active(False)
 
     def _refresh_overlays(self, *_):
+        self._order_editing_focus()
         for widget in (self.camera_chips, self.layer_chips, self.key_hint_strip):
             widget.refresh()
         self.overlays.layout()
@@ -246,7 +290,7 @@ class ModernShell(Shell):
         if not hasattr(self, "_previous_minimum"):
             self._previous_minimum = window.minimumSize()
             self._previous_status_hidden = window.statusBar().isHidden()
-        window.setMinimumSize(QSize(*MIN_MODERN_SIZE))
+        window.setMinimumSize(modern_minimum(window))
         window.statusBar().hide()
         self.overlays.set_active(True)
         if window.view_host.strategy == "reparenting":

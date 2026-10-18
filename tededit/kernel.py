@@ -104,6 +104,12 @@ def parse_readonly(raw: bytes):
             _readonly_parse_cache.move_to_end(key)
             return cached[1]
     tree = import_kernel_module("ted_format").parse(raw)
+    return _remember_readonly(raw, tree)
+
+
+def _remember_readonly(raw, tree):
+    """Publish an existing immutable source parse to the bounded read cache."""
+    key = id(raw)
     with _readonly_parse_lock:
         _readonly_parse_cache[key] = (raw, tree)
         _readonly_parse_cache.move_to_end(key)
@@ -163,7 +169,7 @@ def load_map(path: str | Path) -> MapModel:
     return _model_from_tree(path, modules.format.parse(path.read_bytes()), modules)
 
 
-def _model_from_tree(path, ted, modules):
+def _model_from_tree(path, ted, modules, *, planes=None):
     ted_objects, ted_paint = modules.objects, modules.paint
     ted_passability, ted_terrain = modules.passability, modules.terrain
 
@@ -182,6 +188,8 @@ def _model_from_tree(path, ted, modules):
         layers = ((cells >> 16) & 0xFF).astype(np.uint8)
         light = (cells >> 24).astype(np.uint8)
         grid = candidate
+        if planes is not None:
+            planes["grid"] = grid
         width, height = candidate.width, candidate.height
     except Exception as exc:
         heights = layers = light = None
@@ -198,6 +206,8 @@ def _model_from_tree(path, ted, modules):
         if grid is None:
             raise ValueError("Passability requires a readable heightfield")
         plane = ted_passability.read_passability_grid(ted, grid)
+        if planes is not None:
+            planes["passability"] = plane
         passability = np.asarray(plane.codes, dtype=np.uint16).reshape(width, height).T.copy()
     except Exception as exc:
         errors["passability"] = error_message(exc)
@@ -251,14 +261,15 @@ def open_document(path: str | Path | None, data: bytes | None = None) -> Editabl
     path = Path(path) if path is not None else Path("Untitled.ted")
     original = path.read_bytes() if data is None else bytes(data)
     tree = modules.format.parse(original)
-    model = _model_from_tree(path, tree, modules)
+    planes = {}
+    model = _model_from_tree(path, tree, modules, planes=planes)
     heights = None
     if model.heights is not None:
-        grid = modules.terrain.read_height_grid(tree)
+        grid = planes["grid"]
         heights = np.asarray(grid.s16_values, dtype=np.int16).reshape(model.height, model.width)
         # A u32 source must never silently truncate to the editor's u16 plane.
         if model.passability is not None:
-            plane = modules.passability.read_passability_grid(tree, grid)
+            plane = planes["passability"]
             if any(code > 0xFFFF for code in plane.codes):
                 model = MapModel(
                     model.path, model.width, model.height, model.heights, model.layers,
@@ -783,12 +794,57 @@ def stage_environment_operation(before, op):
 
 def env_count(raw):
     """Read the available environment record count through the kernel."""
-    return _environment_call("env_count", raw)
+    return _environment_readonly(raw)[0]
 
 
 def current_env(raw):
     """Read the map's current environment index through the kernel."""
-    return _environment_call("current_env", raw)
+    return _environment_readonly(raw)[1]
+
+
+def _environment_readonly(raw):
+    """Read both values from one immutable parse, using kernel validators.
+
+    ted_envsets._open is a writer gate: it parses and forces a whole-map
+    round-trip before validating these same records. Our parsed source is
+    unmodified, so display reads only need its structural checks. Writers
+    continue to use the kernel's full round-trip and fresh-parse gates.
+    """
+    module = import_kernel_module("ted_envsets")
+    try:
+        if not isinstance(raw, (bytes, module.TedFile)):
+            raise module.EnvSetRefusal("invalid-arguments", "map must be bytes")
+        tree = parse_readonly(raw) if isinstance(raw, bytes) else raw
+        cached = getattr(tree, "_tededit_environment", None)
+        if cached is not None:
+            return cached
+        kind = module.ted_populate.header_kind(tree)
+        if kind not in ("land", "space"):
+            raise module.EnvSetRefusal("unsupported-kind", "Environment Set requires land or space")
+        if kind == "space":
+            for path, body in ((module._LIST, module.ChunkBody), (module._MARKER, module.RawBody),
+                               (module._ENV + (("c", 2),), module.RawBody), (module._TPROPS, module.MiniBody)):
+                try:
+                    module._one(tree, path, body)
+                except module.EnvSetRefusal as exc:
+                    raise module.EnvSetRefusal(
+                        "unsupported-kind", "space map lacks the supported environment paths") from exc
+        records = module._records(module._one(tree, module._LIST, module.ChunkBody))
+        marker = module._one(tree, module._MARKER, module.RawBody)
+        offset = module._marker_cell(marker)
+        index = module.struct.unpack_from("<I", marker.body.payload, offset)[0]
+        if index >= len(records):
+            raise module.EnvSetRefusal("structure-ambiguous", "current environment index is out of range")
+        tree._tededit_environment = len(records), index
+        return tree._tededit_environment
+    except module.ted_populate.PopulateRefusal as exc:
+        refusal = module.EnvSetRefusal(exc.error_class, str(exc))
+        raise WriteRefusal("environment-refused", error_message(refusal)) from exc
+    except module.TedParseError as exc:
+        refusal = module.EnvSetRefusal("parse-error", str(exc))
+        raise WriteRefusal("environment-refused", error_message(refusal)) from exc
+    except module.EnvSetRefusal as exc:
+        raise WriteRefusal("environment-refused", error_message(exc)) from exc
 
 
 def export_tee(raw):

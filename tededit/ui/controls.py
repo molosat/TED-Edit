@@ -1,6 +1,6 @@
 """Modern setting editors, generated from the shared controller schema."""
 import math
-from PySide6.QtWidgets import QFormLayout, QLineEdit, QWidget
+from PySide6.QtWidgets import QBoxLayout, QComboBox, QFormLayout, QLabel, QLineEdit, QWidget
 
 from .theme import apply_theme, theme_batch
 from .theme.widgets import (ColourSwatch, SearchableChoice, SegmentedControl,
@@ -22,6 +22,9 @@ class MaterialBundle(QWidget):
         self._dirty_fields = set()
         self._signature = None
         self.form = QFormLayout(self)
+        self.form.setContentsMargins(0, 0, 0, 0)
+        self.form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        self.form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         scope.register_editor(key, self, prepare=self.prepare_pending)
         scope._links.connect(self.controller.changed, self.refresh)
         scope._links.connect(self.controller.availability_changed, self.refresh)
@@ -75,7 +78,15 @@ class MaterialBundle(QWidget):
                 editor = self.editors.get(spec.name)
                 if editor is None:
                     editor = self.editors[spec.name] = FieldEditor(self, spec, read)
+                    editor.layout().setDirection(QBoxLayout.Direction.TopToBottom)
+                    for label in editor.findChildren(QLabel):
+                        label.setWordWrap(True)
+                    if editor.combo is not None:
+                        editor.combo.setMinimumContentsLength(6)
+                        editor.combo.setSizeAdjustPolicy(
+                            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
                     self.form.addRow(spec.label, editor)
+                    self.form.labelForField(editor).setWordWrap(True)
                     apply_theme(editor)
                     apply_theme(self.form.labelForField(editor))
                     def edited(*_, name=spec.name):

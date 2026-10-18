@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QObject, Signal, Qt, QPoint, QEvent
+from PySide6.QtCore import QObject, Signal, Qt, QPoint, QEvent, QSize
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget, QTabWidget, QMainWindow
 
@@ -242,6 +243,22 @@ def test_host_camera_forwarding_and_overlay_native_parent(app):
     overlays.set_active(False)
     assert group.isHidden() and not group.isEnabled()
     overlays.release()
+    window.close()
+
+
+def test_view_resize_without_page_resize_refreshes_overlays(app):
+    # Retry 3D can install a view whose size settles after installation while
+    # the page keeps its size; the minimap frustum is computed from the view.
+    window, tabs = QMainWindow(), QTabWidget()
+    tabs.addTab(QWidget(), "2D"); old = QWidget(); tabs.addTab(old, "3D")
+    host = ViewHost(window, tabs)
+    new = QWidget(); host.set_3d_widget(new)
+    seen = []
+    host.viewport_changed.connect(lambda: seen.append(new.size()))
+    app.sendEvent(new, QResizeEvent(QSize(320, 200), new.size()))
+    assert len(seen) == 1
+    app.sendEvent(old, QResizeEvent(QSize(320, 200), old.size()))
+    assert len(seen) == 1
     window.close()
 
 
