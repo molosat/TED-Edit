@@ -195,6 +195,11 @@ class MapView(QGraphicsView):
         self._placement_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
     def keyPressEvent(self, event):
+        if (self.scene().focusItem() is None and event.modifiers() == Qt.NoModifier
+                and event.key() in (Qt.Key_Q, Qt.Key_E) and hasattr(self, "objects_controller")):
+            self.objects_controller.hub.registry.run("objects.rotate_left" if event.key() == Qt.Key_Q else "objects.rotate_right")
+            event.accept()
+            return
         if (self.scene().focusItem() is None
                 and event.modifiers() == Qt.KeyboardModifier.NoModifier
                 and event.key() in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight)):
@@ -658,6 +663,14 @@ class MapView(QGraphicsView):
         finally:
             self.scene().blockSignals(False)
 
+    @property
+    def hidden_objects(self):
+        return getattr(self, "_hidden_objects", frozenset())
+
+    def set_hidden_objects(self, ids: frozenset[int]):
+        self._hidden_objects = frozenset(ids)
+        self.viewport().update()
+
     def selected_ids(self):
         selected = set()
         for item in self.scene().selectedItems():
@@ -742,8 +755,11 @@ class MapView(QGraphicsView):
         self._set_navigation_bounds()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        if self.object_tool == "Select" and self.objects_editable and self.selected_ids() and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            self.rotation_requested.emit(5. * event.angleDelta().y() / 120)
+        controller = getattr(self, "objects_controller", None)
+        if self.object_tool in ("Select", "Place") and event.modifiers() & Qt.ShiftModifier:
+            if (self.object_tool == "Place" and controller and controller.get("mode") == "Place"
+                    and controller.get("placement_type") is not None):
+                controller.cycle_placement(1 if event.angleDelta().y() > 0 else -1)
             event.accept()
             return
         before = self.mapToScene(event.position().toPoint())
@@ -828,14 +844,18 @@ class MapView(QGraphicsView):
                 self.placement_preview_requested.emit(point.x(), point.y(), point.x(), point.y(), line)
             else:
                 marker = self._nearest_marker(event.position())
-                additive = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-                self.scene().blockSignals(True)
-                if not additive and (marker is None or not marker.isSelected()):
+                controller = getattr(self, "objects_controller", None)
+                if controller is not None:
+                    mode = ("toggle" if event.modifiers() & Qt.KeyboardModifier.ControlModifier else
+                            "add" if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else "primary")
+                    controller.select([marker.data(1).objectid] if marker else [], mode=mode)
+                else:
+                    self.scene().blockSignals(True)
                     self.scene().clearSelection()
-                if marker is not None:
-                    marker.setSelected(True)
-                self.scene().blockSignals(False)
-                self._selection_changed()
+                    if marker is not None:
+                        marker.setSelected(True)
+                    self.scene().blockSignals(False)
+                    self._selection_changed()
                 if marker is not None and self.objects_editable:
                     self._object_drag = True
                     self.object_drag_started.emit(point.x(), point.y())

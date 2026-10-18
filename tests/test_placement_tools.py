@@ -114,8 +114,8 @@ from tededit.templates import TemplateProvider, TemplateChoice
 
 
 def provider_for(doc):
-    from test_objects import NAMES
-    return TemplateProvider(doc, NAMES), TemplateChoice('PROP_A', 'map', 11)
+    from test_objects import NAMES, crc
+    return TemplateProvider(doc, NAMES), TemplateChoice('PROP_A', 'map', crc('PROP_A'))
 
 
 def test_document_line_one_undo_and_terrain(object_map):

@@ -221,7 +221,7 @@ def test_xml_refusal_preserves_other_sources(catalogue, object_map, failure):
     with pytest.raises(kernel.WriteRefusal) as refusal:
         provider.resolve(TemplateChoice(name, "xml"))
     assert refusal.value.error_class == "no-template"
-    assert provider.resolve(TemplateChoice("PROP_A", "map", 11))[1].type_name == "PROP_A"
+    assert provider.resolve(TemplateChoice("PROP_A", "map", crc("PROP_A")))[1].type_name == "PROP_A"
     assert not doc.dirty
 
 

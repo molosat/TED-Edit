@@ -654,10 +654,10 @@ def test_selection_changed_while_parked_updates_legacy_panels(make_window, objec
     window = make_window()
     doc, _ = object_map
     assert window.open_map(doc.path)
-    window.controllers.objects.select([11], ordered=True)
+    window.controllers.objects.select([11])
     assert window.properties_dock.objectid == 11
     assert switch(window, app, "modern") == (True, "")
-    window.controllers.objects.select([12], ordered=True)
+    window.controllers.objects.select([12])
     assert switch(window, app, "legacy", workspace=0) == (True, "")
     assert window.properties_dock.objectid == 12
     assert [index.row() for index in window.objects_dock.table.selectionModel().selectedRows()] == [1]

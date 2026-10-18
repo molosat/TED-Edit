@@ -1,5 +1,8 @@
 """Modern setting editors, generated from the shared controller schema."""
 import math
+from PySide6.QtCore import Signal
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QCheckBox, QMenu, QVBoxLayout
 from PySide6.QtWidgets import QBoxLayout, QComboBox, QFormLayout, QLabel, QLineEdit, QWidget
 
 from .theme import apply_theme, theme_batch
@@ -89,13 +92,12 @@ class MaterialBundle(QWidget):
                     self.form.labelForField(editor).setWordWrap(True)
                     apply_theme(editor)
                     apply_theme(self.form.labelForField(editor))
-                    def edited(*_, name=spec.name):
-                        if not self._loading:
-                            self._dirty_fields.add(name)
                     for spin in editor.spins:
-                        self.scope._links.connect(spin.lineEdit().textEdited, edited)
+                        spin.lineEdit().setProperty("materialField", spec.name)
+                        self.scope._links.connect(spin.lineEdit().textEdited, self._field_edited)
                     if editor.line is not None:
-                        self.scope._links.connect(editor.line.textEdited, edited)
+                        editor.line.setProperty("materialField", spec.name)
+                        self.scope._links.connect(editor.line.textEdited, self._field_edited)
                 # Preserve unfinished text and its frozen displayed document/slot.
                 if spec.name in self._dirty_fields and hasattr(editor, "displayed_document") and editor.isEnabled():
                     current = fields.read_value(editor.displayed_document, spec.name, editor.displayed_target)
@@ -108,6 +110,10 @@ class MaterialBundle(QWidget):
                 editor.load(read)
         finally:
             self._loading = False
+
+    def _field_edited(self, *_):
+        if not self._loading:
+            self._dirty_fields.add(self.sender().property("materialField"))
 
     def prepare_pending(self):
         prepared = []
@@ -129,7 +135,100 @@ def _resource(scope, key, setting, parent):
     return control
 
 
-BESPOKE = {"layer_material": MaterialBundle, "resource": _resource}
+class FactionControl:
+    """Immediate, binder-backed view state shared by menu and checklist."""
+    def initialize(self, scope, key):
+        self.scope, self.key = scope, key
+        self.controller = scope._binder.registry.setting(key)[0]
+        self._value = frozenset()
+        self._signature = None
+        self.checks = {}
+        scope.bind(self, key)
+        scope._links.connect(self.controller.availability_changed, self.refresh)
+        scope._links.connect(self.controller.session.document_replaced, self.refresh)
+        self.refresh()
+
+    def refresh(self, *_):
+        entries = self.controller.owner_choices()
+        if entries != self._signature:
+            self._signature = entries
+            self.rebuild(entries)
+        self.set_binding_value(self.controller.get("faction_filter"))
+
+    def activate_owner(self):
+        item = self.sender()
+        owner = item.property("ownerIndex")
+        current = set(self._value)
+        if owner is None:
+            current.clear()
+        elif item.isChecked():
+            current.add(owner)
+        else:
+            current.discard(owner)
+        self._value = frozenset(current)
+        self.committed.emit()
+
+    def binding_value(self): return self._value
+    def set_binding_value(self, value):
+        self._value = frozenset(value)
+        for owner, item in self.checks.items():
+            blocked = item.blockSignals(True)
+            item.setChecked(not value if owner is None else owner in value)
+            item.blockSignals(blocked)
+    def capture_draft(self, key): return None
+    def clear_draft(self): pass
+    def draft_focus_widget(self): return self
+    def set_value_state(self, state): pass
+
+
+class FactionFilter(FactionControl, QWidget):
+    edited = Signal()
+    committed = Signal()
+    cancelled = Signal()
+    def __init__(self, scope, key, setting, parent):
+        super().__init__(parent)
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(0, 0, 0, 0)
+        self.initialize(scope, key)
+
+    def rebuild(self, entries):
+        for check in self.checks.values():
+            check.clicked.disconnect(self.activate_owner)
+            self.box.removeWidget(check)
+            check.deleteLater()
+        self.checks = {}
+        for owner, label in entries:
+            check = QCheckBox(label, self)
+            check.setProperty("ownerIndex", owner)
+            check.clicked.connect(self.activate_owner)
+            self.box.addWidget(check)
+            self.checks[owner] = check
+        apply_theme(self)
+
+
+class FactionMenu(FactionControl, QMenu):
+    edited = Signal()
+    committed = Signal()
+    cancelled = Signal()
+    def __init__(self, scope, parent):
+        super().__init__("View By Faction", parent)
+        self.initialize(scope, "view.faction_filter")
+
+    def rebuild(self, entries):
+        for action in self.actions():
+            action.triggered.disconnect(self.activate_owner)
+        self.clear()
+        self.checks = {}
+        for owner, label in entries:
+            action = self.addAction(label)
+            action.setCheckable(True)
+            action.setData(owner)
+            action.setProperty("ownerIndex", owner)
+            action.triggered.connect(self.activate_owner)
+            self.checks[owner] = action
+
+
+BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter}
 
 
 @theme_batch()

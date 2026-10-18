@@ -178,7 +178,7 @@ def test_in_map_synthesis_new_id_type_position_undo_redo(object_map, monkeypatch
         oid, = doc.duplicate_objects(provider, [11])
         expected = doc.object(11).position
     else:
-        oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", 11), 30, 50)
+        oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", crc("PROP_A")), 30, 50)
         expected = (30, 50, 162.5)
     assert oid == 13 and doc.object(oid).type_crc == crc("PROP_A")
     assert doc.object(oid).position == pytest.approx(expected)
@@ -312,7 +312,7 @@ def test_space_commands_undo_redo_save_readback(space_object_fields, space_map, 
         assert doc.object(oid).position == doc.object(12).position
         assert doc.object(oid).rotation == doc.object(12).rotation
     else:
-        oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", 11), -500, 2000, heading=70)
+        oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", crc("PROP_A")), -500, 2000, heading=70)
         assert oid == 13 and doc.object(oid).position == (-500, 2000, 0)
         assert doc.object(oid).rotation == (0, 0, 70)
     expected = doc.objects
@@ -340,14 +340,14 @@ def test_space_position_preserves_z_and_accepts_numeric_z(space_object_fields, s
     doc.move_object(11, 100, 200)
     assert doc.object(11).position == (100, 200, -42)
     provider = TemplateProvider(doc, NAMES)
-    oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", 11), 0, 0, z=123)
+    oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", crc("PROP_A")), 0, 0, z=123)
     assert doc.object(oid).position == (0, 0, 123)
 
 
 @pytest.mark.parametrize("command", [
     lambda doc, provider: doc.move_object(11, 4001, 0),
     lambda doc, provider: doc.move_objects({11: (0, 0), 12: (0, -3001)}),
-    lambda doc, provider: doc.place_object(provider, TemplateChoice("PROP_A", "map", 11), 0, 3001),
+    lambda doc, provider: doc.place_object(provider, TemplateChoice("PROP_A", "map", crc("PROP_A")), 0, 3001),
 ])
 def test_space_bounds_refusal_has_no_state_change(space_map, command):
     doc, raw = space_map

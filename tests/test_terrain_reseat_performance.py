@@ -202,10 +202,11 @@ def test_cancelled_height_delta_does_not_stage_objects(populated_land, app, monk
 
 @pytest.mark.parametrize("case, calls", [("independent", 1), ("same_target", 2), ("mixed", 2)])
 def test_move_batch_preserves_sequential_results(seated_map, monkeypatch, case, calls):
-    operations = [kernel.ObjectOperation("move", 11, (320, 320, 25))]
+    operations = [kernel.ObjectOperation("move", 11, (320, 320, 25), batch=1)]
     operations.append(kernel.ObjectOperation(
         "rotate" if case == "mixed" else "move", 11 if case == "same_target" else 12,
-        (0, 0, 45) if case == "mixed" else (330, 320, 100)))
+        (0, 0, 45) if case == "mixed" else (330, 320, 100),
+        batch=1 if case == "independent" else 2))
     raw = seated_map.preview_bytes
     expected = raw
     for op in operations:

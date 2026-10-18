@@ -10,6 +10,8 @@ from editing_helpers import app, fake_3d, make_window, flat_map, hub, legacy_win
 
 @pytest.fixture
 def registry(hub):
+    from tededit.templates import TemplateChoice
+    hub.objects.set("placement_type",TemplateChoice("TYPE","index"))
     return hub.registry
 
 
@@ -25,7 +27,7 @@ def test_section_3_1_bindings_and_no_conflicts(registry):
 
 def lookup(registry, tool, buttons=(), mods=(), trigger="pointer", key=None, scope="viewport"):
     return registry.lookup_gesture(tool=tool, trigger=trigger, buttons=frozenset(buttons), key=key,
-                                   modifiers=frozenset(mods), scope=scope)
+                                   modifiers=frozenset(mods), scope=scope, mode="Place" if tool == "Place" else "Select")
 
 
 @pytest.mark.parametrize("mods", [(), ("Ctrl",), ("Ctrl", "Shift", "Alt")])
@@ -203,3 +205,58 @@ def test_placement_choices_filter_disabled_wrap_and_do_not_edit(hub, flat_map):
     assert not h.cycle_placement(1)
     h.set("type_search", "missing"); assert not h.cycle_placement(-1)
     assert (flat_map.preview_bytes, flat_map.history.labels, flat_map.dirty) == before
+
+
+def test_mode_aware_gesture_schema(hub):
+    row = lookup(hub.registry,"Raise",("LMB",))
+    hub.registry.add_gesture(replace(row,id="mode-specific",modes=frozenset({"Ruler"}),priority=100))
+    for mode, expected in (("Ruler","mode-specific"),("Place",row.id)):
+        assert hub.registry.lookup_gesture(tool="Raise",trigger="pointer",buttons=frozenset({"LMB"}),key=None,
+            modifiers=frozenset(),scope="viewport",mode=mode).id == expected
+
+
+@pytest.mark.parametrize("has_type",[False,True])
+def test_object_gesture_rows_never_overlap(hub,has_type):
+    from tededit.templates import TemplateChoice
+    if has_type: hub.objects.set("placement_type",TemplateChoice("TYPE","index"))
+    from itertools import product
+    rows = [r for r in hub.registry.gestures() if r.id.startswith("objects.") and (r.command_id is None or r.operation_id in ("objects.rotate_left", "objects.rotate_right"))]
+    assert {"objects.pick","objects.drag","objects.marquee","objects.select_type","objects.place",
+            "objects.place_line","objects.eyedropper","objects.scatter","objects.ruler",
+            "objects.cycle_placement"} <= {r.operation_id for r in rows}
+    assert all(r.modes is not None for r in rows)
+    for tool,mode,trigger,buttons,mods in product(("Select","Place"), ("Select","Place","Eyedropper","Scatter","Ruler"),
+            {r.trigger for r in rows}, {r.buttons for r in rows},
+            [frozenset(m for m,on in zip(("Ctrl","Shift","Alt"),bits) if on) for bits in product((False,True),repeat=3)]):
+        hub.registry.lookup_gesture(tool=tool,mode=mode,trigger=trigger,buttons=buttons,key=None,modifiers=mods,scope="viewport")
+    assert not hub.registry.gesture_conflicts()
+
+
+def test_rotation_and_add_list_registry_conflict(hub):
+    from tededit.templates import TemplateChoice
+    hub.objects.set("placement_type",TemplateChoice("TYPE","index"))
+    for key,cid in (("Q","objects.rotate_left"),("E","objects.rotate_right")):
+        assert (cid,"viewport") in hub.registry.bindings()[key]
+    for tool,mode in (("Place","Place"),("Select","Select")):
+        row = hub.registry.lookup_gesture(tool=tool,mode=mode,trigger="wheel",buttons=frozenset(),key=None,
+             modifiers=frozenset({"Shift"}),scope="viewport")
+        assert row.operation_id == "objects.cycle_placement"
+    assert not hub.registry.gesture_conflicts()
+
+
+def test_object_keys_preserve_text_editing(legacy_window,app):
+    from editing_helpers import object_map
+    w=legacy_window;doc=object_map();w.show_document(doc);w.controllers.objects.select([11])
+    field=w.placement_dock.search;field.setText("word");field.setFocus();field.selectAll();app.processEvents()
+    raw=doc.preview_bytes
+    QTest.keyClick(field,Qt.Key_Delete,Qt.ShiftModifier)
+    assert field.text() == "" and doc.preview_bytes == raw and not doc.history.labels
+    QTest.keyClicks(field,"qe")
+    assert field.text() == "qe" and doc.preview_bytes == raw and not doc.history.labels
+
+
+def test_cycle_gesture_needs_placement_type(hub):
+    for tool, mode in (("Select","Select"),("Place","Place")):
+        entry=hub.registry.lookup_gesture(tool=tool,mode=mode,trigger="wheel",buttons=frozenset(),
+            key=None,modifiers=frozenset({"Shift"}),scope="viewport")
+        assert entry.operation_id == "camera.zoom"

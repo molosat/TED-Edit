@@ -95,7 +95,9 @@ def build_xml_catalogue(root, mods=()):
                 # A broken definition chain only excludes this type.
                 continue
         offered[kind] = tuple(kind_names)
-    return XmlCatalogue(definitions, factions, tuple(names), offered)
+    from ..object_categories import editor_category
+    return XmlCatalogue(definitions, factions, tuple(names), offered,
+                        {name: editor_category(definitions, name) for name in names})
 
 
 def load_slot_images(root, names, mods=()):

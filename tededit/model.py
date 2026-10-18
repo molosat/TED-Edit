@@ -25,6 +25,9 @@ class ObjectInfo:
     # damage alternates (pass44).
     owner: int | None = None
     health: float | None = None
+    # Decoded registry values plus object.transform_minis (id, raw payload)
+    # occurrences for cheap structural field preflight, including duplicates.
+    fields: tuple[tuple[str, object], ...] = ()
 
 
 @dataclass(frozen=True)

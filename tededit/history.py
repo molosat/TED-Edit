@@ -55,6 +55,9 @@ class History:
     def labels(self):
         return tuple(entry.label for entry in self._undo)
 
+    def entries(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return tuple(e.label for e in self._undo), tuple(e.label for e in reversed(self._redo))
+
     def begin_stroke(self, label: str):
         if self.stroke is not None:
             raise RuntimeError("a stroke is already active")

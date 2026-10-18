@@ -96,6 +96,8 @@ class Session(QObject):
             # First, so controllers see an edit before the views and docks do.
             callbacks.insert(0, listener)
             self._listeners[kind] = listener
+        if kind == "map" and old is not document:
+            self.set_selection(())
         self.document_replaced.emit(kind, document)
 
     def path(self, kind):
@@ -122,11 +124,39 @@ class Session(QObject):
     def redo(self, kind):
         return bool(self.can_redo(kind) and self.documents[kind].redo())
 
+    def history_entries(self, kind) -> tuple[list[str], int]:
+        document = self.document(kind)
+        if document is None: return [], 0
+        if kind == "map":
+            undo, redo = document.history.entries()
+            return list(undo + redo), len(undo)
+        cursor = len(document._undo)
+        return [f"Edit {i+1}" for i in range(cursor+len(document._redo))], cursor
+
+    def jump(self, kind, index) -> bool:
+        if any(getattr(getattr(doc, "history", None), "stroke", None) is not None for doc in self.documents.values()):
+            return False
+        labels, cursor = self.history_entries(kind)
+        if not 0 <= index <= len(labels) or self.document(kind) is None: return False
+        while cursor > index:
+            if not self.undo(kind): return False
+            cursor -= 1
+        while cursor < index:
+            if not self.redo(kind): return False
+            cursor += 1
+        return True
+
     def set_selection(self, ids):
         ids = tuple(dict.fromkeys(ids))
+        if self.map_document is not None:
+            self.map_document.selection = set(ids)
         if ids != self.selection:
             self.selection = ids
             self.selection_changed.emit(ids)
+
+    def reconcile_selection(self, valid_ids):
+        valid = set(valid_ids)
+        self.set_selection(oid for oid in self.selection if oid in valid)
 
     def record(self, key, default=None):
         return self.records.get(key, default)

@@ -164,7 +164,8 @@ def test_legacy_object_drag_finalizes_on_every_boundary(window, app, object_map,
     assert doc.redo() and doc.objects == moved
 
 
-def test_properties_rotation_shortcut_wheel_delete(window, app, object_map):
+def test_properties_rotation_shortcut_wheel_delete(window, app, object_map, monkeypatch):
+    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", True)
     doc = show_objects(window, app, object_map)
     click(window, 1, 1)
     properties = window.properties_dock
@@ -182,13 +183,44 @@ def test_properties_rotation_shortcut_wheel_delete(window, app, object_map):
                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
                         Qt.ScrollPhase.NoScrollPhase, False)
     app.sendEvent(window.view.viewport(), event)
-    assert doc.object(11).rotation == (3, 4, 100)
     assert window.view.transform().m11() == scale
+    assert doc.object(11).rotation == (3, 4, 95)  # Shift+wheel no longer rotates (O1).
+    window.tools_dock.set_tool("Place")
+    picker = window.placement_dock.types
+    picker.setCurrentIndex(0)
+    before = picker.currentData()
+    assert before is not None and picker.count() > 1
+    app.sendEvent(window.view.viewport(), event)
+    assert picker.currentData() != before
+    assert doc.object(11).rotation == (3, 4, 95)
+    assert window.view.transform().m11() == scale
+    window.tools_dock.set_tool("Select")
+    QTest.keyClick(window.view, Qt.Key.Key_E)
+    assert doc.object(11).rotation == (3, 4, 100)
     QTest.keyClick(window.view, Qt.Key.Key_Delete)
     assert [obj.objectid for obj in doc.objects] == [12]
     assert len(window.view.markers) == window.objects_dock.table.rowCount() == 1
     QTest.keyClick(window.view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
     assert len(doc.objects) == len(window.view.markers) == window.objects_dock.table.rowCount() == 2
+
+
+def test_objects_dock_row_maps_to_objectid_after_undo(window, app, object_map):
+    doc = show_objects(window, app, object_map)
+    click(window, 1, 1)
+    QTest.keyClick(window.view, Qt.Key.Key_Delete)
+    window.undo()
+    table = window.objects_dock.table
+    row = next(r for r in range(table.rowCount()) if table.item(r, 0).text() == "12")
+    QTest.mouseClick(table.viewport(), Qt.LeftButton,
+                    pos=table.visualRect(table.model().index(row, 0)).center())
+    assert doc.selection == window.view.selected_ids() == {12}
+    assert table.item(row, 0).data(Qt.UserRole) == 12
+    assert selected_rows(window) == {row}
+    QTest.keyClick(window.view, Qt.Key.Key_Delete)
+    assert [obj.objectid for obj in doc.objects] == [11]
+    window.undo()
+    window.controllers.objects.select([12])
+    assert {table.item(r, 0).data(Qt.UserRole) for r in selected_rows(window)} == {12}
 
 
 def test_flag_false_disables_duplicate_and_map_place(window, app, object_map, monkeypatch):
@@ -361,6 +393,8 @@ def test_space_drag_move_rotation_delete_undo_redo(space_object_fields, window, 
                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
                         Qt.ScrollPhase.NoScrollPhase, False)
     app.sendEvent(view.viewport(), event)
+    assert doc.object(11).rotation == (3, 4, 95)
+    QTest.keyClick(view, Qt.Key.Key_E)
     assert doc.object(11).rotation == (3, 4, 100)
     QTest.keyClick(view, Qt.Key.Key_Delete)
     assert [obj.objectid for obj in doc.objects] == [12]
@@ -401,3 +435,264 @@ def test_space_ctrl_j_place_and_save_as(window, app, space_map, tmp_path):
     assert window.save_map(path=tmp_path / "space-copy.ted")
     assert source.read_bytes() == space_map[1]
     assert kernel.object_roster(doc.path.read_bytes()) == doc.objects
+
+
+@pytest.fixture
+def m1_window(window, app):
+    from editing_helpers import object_map
+    doc = object_map(); window.show_document(doc); app.processEvents()
+    window.controllers.objects.select([11,12])
+    return window, doc
+
+
+def draft(editor, text):
+    editor.lineEdit().setText(str(text))
+    editor.lineEdit().textEdited.emit(str(text))
+
+
+@pytest.mark.parametrize("draft_state", ["clean", "draft", "prepared"])
+def test_properties_dock_ambiguous_primary_disables_and_drops_stale_target(window, app, tmp_path, monkeypatch, draft_state):
+    import struct
+    import sys
+    from editing_helpers import object_map
+    from tededit.document import MapDocument
+
+    initial = object_map(count=3)
+    tree = kernel._modules().format.parse(initial.preview_bytes)
+    record = kernel._modules().objects._object_records(tree)[2]
+    objectid = next(m for m in kernel._modules().objects._transform_minis(record) if m.mini_id == 0)
+    objectid.payload = struct.pack("<I", 12)
+    raw = tree.to_bytes()
+    path = tmp_path / "duplicate-ids.ted"
+    path.write_bytes(raw)
+    doc = MapDocument(path)
+    assert len(doc.object_occurrences()[12]) == 2
+    exceptions = []
+    monkeypatch.setattr(sys, "excepthook", lambda *args: exceptions.append(args))
+    window.show_document(doc)
+    objects = window.controllers.objects
+    objects.select([11])
+    app.processEvents()
+    dock = window.properties_dock
+    health = dock.editors["health"]
+    assert dock.objectid == 11 and health.isEnabled()
+    before = (doc.object(11), doc.preview_bytes, doc._object_snapshot(), doc.history.labels, doc.dirty)
+    prepared = []
+    if draft_state != "clean":
+        draft(health, 15)
+        assert dock._drafts
+        if draft_state == "prepared":
+            prepared = dock.prepare_pending()
+            assert prepared
+
+    objects.select([12])
+    app.processEvents()
+    reason = "Object 12 is ambiguous: 2 records share this id"
+    assert window.session.selection == (12,)
+    assert dock.objectid is None and not dock._displayed_target.objectids
+    assert reason in dock.identity.text()
+    for editor in dock._field_contexts.values():
+        assert not editor.isEnabled()
+        assert reason in editor.toolTip()
+    assert not dock._drafts and not dock._pending
+    assert objects.record_value("properties") is None
+    QTest.keyClicks(health.lineEdit(), "25")
+    draft(health, 25)  # Programmatic signals must also be harmless while disabled.
+    health.editingFinished.emit()
+    assert dock.prepare_pending() == []
+    assert all(edit.commit() is False for edit in prepared)
+    for edit in prepared:
+        with pytest.raises(ValueError, match="unmounted"):
+            edit.stage()
+    assert not exceptions
+    assert (doc.object(11), doc.preview_bytes, doc._object_snapshot(), doc.history.labels, doc.dirty) == before
+    assert path.read_bytes() == raw and not doc.pending_operations
+
+    objects.select([11])
+    app.processEvents()
+    assert dock.objectid == 11 and health.isEnabled()
+    assert reason not in health.toolTip()
+    draft(health, 25)
+    health.editingFinished.emit()
+    assert doc.object(11).health == pytest.approx(.25)
+    assert doc.dirty and doc.history.labels == ("Edit Initial Health",)
+    assert not exceptions
+
+
+def test_properties_dock_missing_primary_disables_and_drops_stale_target(m1_window, app):
+    window, doc = m1_window
+    window.controllers.objects.select([11])
+    dock = window.properties_dock
+    health = dock.editors["health"]
+    before = (doc.preview_bytes, doc._object_snapshot(), doc.history.labels, doc.dirty)
+    draft(health, 15)
+    prepared = dock.prepare_pending()
+    assert prepared
+    # A stale id can reach the session before selection reconciliation.
+    window.session.set_selection([99])
+    app.processEvents()
+    assert dock.objectid is None and not dock._displayed_target.objectids
+    assert "Object 99 is missing" in dock.identity.text()
+    for editor in dock._field_contexts.values():
+        assert not editor.isEnabled()
+        assert "Object 99 is missing" in editor.toolTip()
+    draft(health, 25)
+    health.editingFinished.emit()
+    assert dock.prepare_pending() == []
+    assert all(edit.commit() is False for edit in prepared)
+    assert (doc.preview_bytes, doc._object_snapshot(), doc.history.labels, doc.dirty) == before
+
+
+@pytest.mark.parametrize("key", ["ai_usable", "reflection"])
+def test_mixed_checkbox_click_applies_to_selection(window, app, key):
+    from editing_helpers import object_map
+    from tededit.document import MapDocument
+    from tededit.object_fields import MIXED
+    initial = object_map()
+    initial.set_object_fields([11], key, True)
+    initial.set_object_fields([12], key, False)
+    doc = MapDocument.from_bytes(initial.preview_bytes, initial.path)
+    window.show_document(doc)
+    window.controllers.objects.select([11, 12])
+    app.processEvents()
+    editor = window.properties_dock.editors[key]
+    assert doc.field_values([11, 12], key) is MIXED
+    assert editor.isEnabled() and editor.checkState() == Qt.PartiallyChecked
+    original = doc.objects
+    QTest.mouseClick(editor, Qt.LeftButton, pos=QPoint(5, editor.height() // 2))
+    assert editor.checkState() == Qt.Checked
+    assert doc.field_values([11, 12], key) is editor.isChecked()
+    assert doc.dirty and len(doc.history.labels) == 1
+    assert doc.undo() and doc.objects == original and not doc.dirty
+    assert editor.checkState() == Qt.PartiallyChecked
+
+
+def test_properties_dock_connects_no_closures(m1_window):
+    import gc
+    import inspect
+    w, doc = m1_window
+    dock = w.properties_dock
+    editors = {"x": dock.x, "y": dock.y, "z": dock.z, **dock.editors}
+    links = tuple(dock._links._items)
+    assert links
+    for signal, receiver in links:
+        assert inspect.ismethod(receiver) and receiver.__self__ is dock
+    assert not any(inspect.isfunction(value) for value in vars(dock).values())
+    contexts = dict(dock._field_contexts)
+    assert contexts == editors
+    gc.collect()
+    before = sum(isinstance(obj, type(dock)) for obj in gc.get_objects())
+    for _ in range(50):
+        dock.configure(doc.object(12), {}, True)
+    gc.collect()
+    assert dock._field_contexts == contexts
+    assert tuple(dock._links._items) == links
+    assert sum(isinstance(obj, type(dock)) for obj in gc.get_objects()) <= before
+
+
+def test_legacy_docks_reach_new_settings(m1_window):
+    from tededit.object_fields import FIELDS
+    w,doc=m1_window
+    for key in ("mode","random_angle","scatter_rate","scatter_radius"):
+        assert "objects."+key in w.binder.widgets or "objects."+key in w.binder.editors
+    for cid in ("objects.clear_add_list","objects.place_at_centre"):
+        assert cid in w.shell.reachable()
+    assert {f.key for f in FIELDS} <= w.properties_dock.editors.keys()
+    for field in FIELDS:
+        enabled,reason,_=w.controllers.objects.field_state(field.key)
+        if not enabled: assert reason in w.properties_dock.editors[field.key].toolTip()
+
+
+@pytest.mark.parametrize("key,value", [("health",10),("angle_z",90),("x",90)])
+def test_draft_target_captured_at_first_edit(m1_window,key,value):
+    w,doc=m1_window; dock=w.properties_dock; objects=w.controllers.objects
+    objects.select([13]); objects.select([11,12])
+    widget=getattr(dock,key) if key == "x" else dock.editors[key]
+    old=doc.objects; draft(widget,value)
+    captured=dock._drafts[key]
+    objects.select([13]); prepared=dock.prepare_pending()
+    assert prepared and captured.objectids == (11,12) and captured.document_id == id(doc)
+    assert all(e.commit() is not False for e in prepared)
+    assert doc.object(13) == old[2] and len(doc.history.labels) == 1
+    if key == "x": assert [doc.object(i).position[0] for i in (11,12)] == [70,90]
+    else: assert doc.field_values([11,12],key) == pytest.approx(value)
+    assert w.session.selection == (13,)
+
+
+@pytest.mark.parametrize("key,value", [("health",10),("angle_x",90),("y",90)])
+def test_selection_change_between_prepare_and_commit_keeps_target(m1_window,key,value):
+    w,doc=m1_window;dock=w.properties_dock
+    widget=getattr(dock,key) if key == "y" else dock.editors[key]
+    draft(widget,value);prepared=dock.prepare_pending();old=doc.object(13)
+    w.controllers.objects.select([13]);assert all(e.commit() is not False for e in prepared)
+    assert doc.object(13) == old and len(doc.history.labels) == 1
+    if key == "y": assert [doc.object(i).position[1] for i in (11,12)] == [90,90]
+    else: assert doc.field_values([11,12],key) == pytest.approx(value)
+
+
+@pytest.mark.parametrize("change", ["hide","remove","replace","shell"])
+def test_pending_draft_refused_after_hide_or_replace(m1_window,change):
+    from editing_helpers import object_map
+    w,doc=m1_window;dock=w.properties_dock;draft(dock.editors["health"],10)
+    prepared=dock.prepare_pending()
+    if change == "hide": w.controllers.view.set("faction_filter",frozenset({0}))
+    elif change == "remove": doc.delete_object(12)
+    elif change == "replace": w.show_document(object_map())
+    else: w._replace_shell("modern")
+    current=w.document;before=(current.preview_bytes,current.history.labels)
+    assert all(e.commit() is False for e in prepared)
+    assert (current.preview_bytes,current.history.labels) == before
+    assert w.statusBar().currentMessage()
+
+
+@pytest.mark.parametrize("selection_change", ["before_prepare","after_prepare","hide","remove","replace"])
+def test_space_z_prepared_target(space_object_fields,window,app,tmp_path,selection_change):
+    from editing_helpers import object_map
+    from tededit.document import MapDocument
+    doc=object_map("space");window.show_document(doc);window.controllers.objects.select([11,12]);app.processEvents()
+    dock=window.properties_dock;old=doc.objects;draft(dock.z,-42)
+    if selection_change == "before_prepare": window.controllers.objects.select([13])
+    pending=dock.prepare_pending()
+    if selection_change == "after_prepare": window.controllers.objects.select([13])
+    if selection_change in ("hide","remove","replace"):
+        if selection_change == "hide": window.controllers.view.set("faction_filter",frozenset({0}))
+        elif selection_change == "remove": doc.delete_object(12)
+        else: window.show_document(object_map("space"))
+        current=window.document; before=(current.preview_bytes,current.history.labels)
+        assert all(e.commit() is False for e in pending)
+        assert not window.save_map(path=tmp_path / "refused.ted")
+        assert (current.preview_bytes,current.history.labels) == before
+        assert not (tmp_path / "refused.ted").exists()
+        return
+    assert all(e.commit() is not False for e in pending)
+    assert [doc.object(i).position[2] for i in (11,12)] == [-42,-42] and doc.object(13) == old[2]
+    assert doc.history.labels == ("Move objects",)
+    doc.save(tmp_path / "z.ted");assert [MapDocument(doc.path).object(i).position[2] for i in (11,12)] == [-42,-42]
+    assert doc.undo() and doc.objects == old
+
+
+def test_space_z_multi_selection_absolute(space_object_fields,window,app):
+    from editing_helpers import object_map
+    doc=object_map("space");window.show_document(doc);window.controllers.objects.select([11,12]);app.processEvents()
+    old=doc.objects;dock=window.properties_dock;draft(dock.z,-42)
+    assert all(e.commit() is not False for e in dock.prepare_pending())
+    assert [doc.object(i).position[2] for i in (11,12)] == [-42,-42]
+    assert [doc.object(i).position[:2] for i in (11,12)] == [o.position[:2] for o in old[:2]]
+    assert doc.history.labels == ("Move objects",) and doc.undo() and doc.objects == old
+
+
+def test_pending_draft_save_refused_after_hide(m1_window,tmp_path):
+    w,doc=m1_window;draft(w.properties_dock.editors["health"],10)
+    w.controllers.view.set("faction_filter",frozenset({0}))
+    before=(doc.preview_bytes,doc.history.labels)
+    assert not w.save_map(path=tmp_path / "refused.ted")
+    assert (doc.preview_bytes,doc.history.labels) == before and not (tmp_path / "refused.ted").exists()
+
+
+def test_noop_draft_does_not_survive_unmount(m1_window):
+    w,doc=m1_window;dock=w.properties_dock;raw=doc.preview_bytes
+    draft(dock.x,dock.x.value())
+    assert dock.prepare_pending() == []
+    dock.invalidate_drafts()
+    assert dock.prepare_pending() == []
+    assert doc.preview_bytes == raw and not doc.history.labels and w.session.selection == (11,12)

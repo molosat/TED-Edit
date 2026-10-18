@@ -23,6 +23,18 @@ from ..terrain import (CELL_SIZE, TEXTURE_REPEAT_CELLS, TEXTURE_SIZE,
                        build_mesh, object_markers, texture_array)
 
 
+@dataclass
+class _ContextCleanup:
+    """A Python receiver that remains callable during QObject destruction."""
+
+    view: object
+    context: object
+    surface: object
+
+    def run(self):
+        self.view._cleanup_context(self.context, self.surface)
+
+
 def track_scroll_offset(u_scroll, v_scroll, seconds):
     """FUN_1400d62f0: frac(scroll * elapsed), including negative scroll."""
     return tuple(value - math.floor(value) for value in
@@ -493,6 +505,14 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._brush = brush
         self._push_brush()
 
+    @property
+    def hidden_objects(self):
+        return getattr(self, "_hidden_objects", frozenset())
+
+    def set_hidden_objects(self, ids: frozenset[int]):
+        self._hidden_objects = frozenset(ids)
+        self.request_frame()
+
     def set_selection(self, ids):
         self._selection = tuple(ids or ())
 
@@ -718,7 +738,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def _connect_context_cleanup(self, context) -> None:
         self._disconnect_context_cleanup()
         self._gl_context = context
-        # A plain Python callback survives QObject receiver disconnection during
+        # A plain Python receiver survives QObject receiver disconnection during
         # widget destruction. Its surface allows cleanup even after Qt has
         # destroyed the widget's native surface (also when a parent deletes it).
         surface = QOffscreenSurface()
@@ -726,11 +746,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         surface.create()
         self._cleanup_surface = surface
 
-        def context_destroyed():
-            self._cleanup_context(context, surface)
-
-        self._context_destroyed_callback = context_destroyed
-        context.aboutToBeDestroyed.connect(context_destroyed)
+        self._context_destroyed_callback = _ContextCleanup(self, context, surface).run
+        context.aboutToBeDestroyed.connect(self._context_destroyed_callback)
 
     def _cleanup_context(self, context, surface) -> None:
         """Qt can delete either wrapper before the Python shutdown callback runs."""

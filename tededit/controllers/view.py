@@ -2,6 +2,7 @@
 visibility and opacity and elevation colours. Persisted in settings; it
 edits no document."""
 
+from PySide6.QtCore import Signal
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -66,6 +67,8 @@ def _layer_settings():
                             state_source=StateSource.VIEW, applicability=lambda c: c.elevation_applicability()))
     settings.append(Setting("key_hints", bool, True, "Key hints", "View", 2 * len(LAYER_LABELS) + 1,
                             state_source=StateSource.VIEW))
+    settings.append(Setting("faction_filter", object, frozenset(), "View By Faction", "Layers",
+                            100, state_source=StateSource.VIEW, editor_id="faction_filter"))
     return tuple(settings)
 
 
@@ -82,6 +85,7 @@ def layer_data(model):
 
 
 class ViewController(ToolController):
+    visibility_changed = Signal()
     id = "view"
     title = "View"
     attribute = "view"
@@ -92,7 +96,7 @@ class ViewController(ToolController):
                 transaction_boundary="view"),
         *(Command(f"view.toggle_{layer}", f"View {layer.capitalize()}", f"toggle_{layer}", target_document="none",
             shortcut=(key,), transaction_boundary="view", legacy_alias="View Passability" if layer == "passability" else None)
-          for layer, key in (("passability", "Ctrl+P"), ("wireframe", "Ctrl+W"), ("water", "Ctrl+I"), ("fog", "Ctrl+F"))),
+          for layer, key in (("objects", "Ctrl+H"), ("passability", "Ctrl+P"), ("wireframe", "Ctrl+W"), ("water", "Ctrl+I"), ("fog", "Ctrl+F"))),
     )
 
     def __init__(self, hub):
@@ -107,6 +111,8 @@ class ViewController(ToolController):
                 stored = settings.value(SETTINGS_GROUP + setting.name)
                 if stored is None:
                     continue
+                if setting.type is object:
+                    continue
                 try:
                     value = (stored in (True, "true", "1", 1)) if setting.type is bool else int(stored)
                 except (TypeError, ValueError):
@@ -115,9 +121,38 @@ class ViewController(ToolController):
                     self._values[setting.name] = value
         self.changed.connect(self._persist)
 
+    def set(self, name, value, *, force=False):
+        if name == "faction_filter":
+            value = frozenset(value)
+        old = self.get(name)
+        accepted = super().set(name, value, force=force)
+        if accepted and old != self.get(name) and name in ("objects_visible", "faction_filter"):
+            self.visibility_changed.emit()
+        return accepted
+
+    def owner_choices(self):
+        doc = self.session.map_document
+        owners = sorted({o.owner for o in doc.objects if o.owner is not None}) if doc else []
+        catalogue = getattr(self.hub.objects.provider, "xml", None)
+        factions = catalogue.factions if catalogue else []
+        return [(None, "All")] + [(o, factions[o] if o < len(factions) else f"Owner {o}") for o in owners]
+
+    def toggle_owner(self, owner, checked):
+        current = set(self.get("faction_filter"))
+        if owner is None:
+            current.clear()
+        elif checked:
+            current.add(owner)
+        else:
+            current.discard(owner)
+        return self.set("faction_filter", frozenset(current))
+
+    def toggle_objects(self):
+        return self.set("objects_visible", not self.get("objects_visible"))
+
     def _persist(self, name):
         settings = getattr(self.host, "settings", None)
-        if settings is not None:
+        if settings is not None and name != "faction_filter":
             settings.setValue(SETTINGS_GROUP + name, self._values[name])
 
     def configure_model(self, model):

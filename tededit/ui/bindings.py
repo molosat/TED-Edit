@@ -1006,7 +1006,11 @@ class Binder(QObject):
             if key is not None and edit.key != key:
                 continue
             try:
-                edit.commit()
+                result = edit.commit()
+                # Object drafts distinguish a refused frozen target from a no-op.
+                # Other record adapters may return False for equal encoded values.
+                if result is False and edit.key == "objects.properties":
+                    raise ValueError("Pending edit refused")
             except Exception as exc:
                 raise PendingInputError(edit.widget, edit.key, f"{edit.key}: {exc}") from exc
             committed.append(edit.key)

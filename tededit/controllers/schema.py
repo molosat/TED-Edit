@@ -126,7 +126,7 @@ class Setting:
     def choice_list(self, controller):
         if self.choices is None:
             return ()
-        return tuple(item if isinstance(item, Choice) else Choice(*item)
+        return tuple(item if isinstance(item, Choice) else Choice(item, item) if isinstance(item, str) else Choice(*item)
                      for item in _provided(self.choices, controller))
 
     def bounds(self, controller):
@@ -207,6 +207,7 @@ class GestureEntry:
     priority: int
     enabled: bool = True
     reason: str = ""
+    modes: frozenset[str] | None = None
 
 
 def _sequence(key):
@@ -312,9 +313,15 @@ class Registry:
     def gestures(self):
         return tuple(self._gestures.values())
 
-    def lookup_gesture(self, *, tool, trigger, buttons, key, modifiers, scope):
+    def _gesture_available(self, entry):
+        controller = self._controllers.get(entry.operation_id.partition(".")[0])
+        predicate = getattr(controller,"gesture_available",None)
+        return predicate(entry) if predicate is not None else True
+
+    def lookup_gesture(self, *, tool, trigger, buttons, key, modifiers, scope, mode: str | None = None):
         matches = [g for g in self.gestures() if g.enabled and g.scope == scope and g.trigger == trigger
                    and g.buttons == buttons and g.key == key and (g.tools is None or tool in g.tools)
+                   and (g.modes is None or mode in g.modes) and self._gesture_available(g)
                    and modifiers - g.ignored_modifiers == g.modifiers]
         if not matches:
             return None
@@ -328,7 +335,8 @@ class Registry:
         conflicts = []
         for a, b in combinations(self.gestures(), 2):
             if (a.priority != b.priority or a.trigger != b.trigger or a.buttons != b.buttons or a.key != b.key
-                    or (a.tools is not None and b.tools is not None and not a.tools & b.tools)):
+                    or (a.tools is not None and b.tools is not None and not a.tools & b.tools)
+                    or (a.modes is not None and b.modes is not None and not a.modes & b.modes)):
                 continue
             if _modifier_overlap(a, b):
                 conflicts.append(f"Overlapping gestures: {a.id}, {b.id}")

@@ -181,7 +181,7 @@ def test_legacy_from_map_copy_duplicate_and_place():
     assert unresolved[0].record_bytes == resolved[0].template.record_bytes
     ids = doc.duplicate_objects(provider, [11])
     assert len(ids) == 1
-    oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", 11), 30, 30)
+    oid = doc.place_object(provider, TemplateChoice("PROP_A", "map", crc("PROP_A")), 30, 30)
     assert len(doc.objects) == 3 and doc.object(oid).type_crc == crc("PROP_A")
 
 

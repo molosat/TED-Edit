@@ -215,12 +215,13 @@ def _model_from_tree(path, ted, modules, *, planes=None):
         roster = ted_objects.objects_roster(ted)
         states = _owner_health(ted_objects, ted)
         converted = []
+        decoded = _decoded_object_fields(ted_objects, ted)
         for obj in roster:
             if obj.objectid is None or obj.type_crc is None or obj.position is None or obj.rotation is None:
                 raise ValueError("Object record has an incomplete identity or transform")
             converted.append(ObjectInfo(
                 obj.objectid, obj.type_crc, tuple(obj.position), tuple(obj.rotation), obj.has_team_entry,
-                *states.get(obj.occurrence_index, (None, None))
+                *states.get(obj.occurrence_index, (None, None)), decoded[obj.occurrence_index]
             ))
         objects = tuple(converted)
     except Exception as exc:
@@ -505,6 +506,7 @@ class ObjectOperation:
     index: object = None
     template: object = None
     in_map: bool = False
+    batch: int | None = None
 
 
 def object_capabilities(kind="land"):
@@ -546,13 +548,43 @@ def _owner_health(ted_objects, ted):
     return out
 
 
+def _decoded_object_fields(objects, tree):
+    registry = import_kernel_module("ted_fields").REGISTRY
+    records = objects._object_records(tree)
+    decoded = []
+    for record in records:
+        minis = objects._transform_minis(record) or ()
+        # Keep occurrence counts and exact payloads from this one roster read.
+        # Selection-time field gates must never reparse or plan kernel writes.
+        values = [("object.transform_minis", tuple((mini.mini_id, bytes(mini.payload))
+                                                   for mini in minis))]
+        for name, row in registry.items():
+            if not name.startswith("object.") or row.mini_id is None: continue
+            hits = [mini for mini in minis if mini.mini_id == row.mini_id]
+            if len(hits) == 1:
+                try: values.append((name, row.codec.decode(bytes(hits[0].payload))))
+                except Exception: pass
+        # A same-value rotation can repair only its display mirror. Retain that
+        # decoded metadata so dirty/history comparisons observe the real edit.
+        mirrors = [mini for mini in minis if mini.mini_id == 0x12]
+        if len(mirrors) == 1:
+            try:
+                values.append(("object.rotation_display_mirror",
+                               registry["object.rotation"].codec.decode(bytes(mirrors[0].payload))))
+            except Exception:
+                pass
+        decoded.append(tuple(values))
+    return decoded
+
+
 def object_roster(data):
     m = _modules(editing=False)
     tree = parse_readonly(data)
     states = _owner_health(m.objects, tree)
+    decoded = _decoded_object_fields(m.objects, tree)
     return tuple(ObjectInfo(obj.objectid, obj.type_crc, tuple(obj.position),
                             tuple(obj.rotation), obj.has_team_entry,
-                            *states.get(obj.occurrence_index, (None, None)))
+                            *states.get(obj.occurrence_index, (None, None)), decoded[obj.occurrence_index])
                  for obj in m.objects.objects_roster(tree))
 
 
@@ -602,34 +634,54 @@ def preflight_object_moves(view, objectids):
         edit.resolve_write(view, edit.SetField("object.position", {"objectid": objectid}, None), view.kind)
 
 
+def object_edit(op):
+    edit = import_kernel_module("ted_edit")
+    if op.kind == "field": return edit.SetField(op.value[0], {"objectid": op.objectid}, op.value[1])
+    if op.kind == "delete": return edit.DeleteObject(op.objectid)
+    return {"move": edit.MoveObject, "rotate": edit.RotateObject}[op.kind](op.objectid, to=op.value)
+
+
+def _object_groups(operations):
+    iterator = iter(operations)
+    pending = None
+    while True:
+        op = pending if pending is not None else next(iterator, None)
+        pending = None
+        if op is None: return
+        group = [op]
+        if isinstance(op, ObjectOperation) and op.kind in ("field", "move", "rotate", "delete") and op.batch is not None:
+            for other in iterator:
+                if not isinstance(other, ObjectOperation) or other.kind not in ("field", "move", "rotate", "delete") or other.batch != op.batch:
+                    pending = other
+                    break
+                group.append(other)
+        yield group
+
+
 def stage_object_operations(before, operations):
-    """Batch independent moves; keep dependent operations ordered and guarded."""
+    """Apply independent per-call edits together; synthesis stays ordered."""
     m = _modules()
-    operations = list(operations)
-    if (operations and all(op.kind == "move" for op in operations)
-            and len({op.objectid for op in operations}) == len(operations)):
-        # Independent absolute moves share one writer plan and its complete
-        # identity/readback gates. Repeated targets and mixed operations keep
-        # their existing sequential semantics below.
-        kind = m.populate.header_kind(parse_readonly(before))
-        if kind == "space":
-            for op in operations:
-                object_position(parse_readonly(before), None, *op.value)
-        return m.edit.apply_edits(before,
-            [m.edit.MoveObject(op.objectid, to=op.value) for op in operations], kind=kind)[0]
-    for op in operations:
-        tree = m.format.parse(before)
+    for group in _object_groups(operations):
+        op = group[0]
+        tree = parse_readonly(before)
         kind = m.populate.header_kind(tree)
-        if op.kind in ("move", "rotate", "delete"):
-            m.objects.resolve_objectid(tree, op.objectid)
-            if kind == "space" and op.kind == "move":
-                # Recheck the true frame at save/replay, as well as preview.
-                object_position(tree, None, *op.value)
-            edit = {"move": m.edit.MoveObject, "rotate": m.edit.RotateObject,
-                    "delete": m.edit.DeleteObject}[op.kind]
-            args = {} if op.kind == "delete" else {"to": op.value}
-            before, _ = m.edit.apply_edits(before, [edit(op.objectid, **args)], kind=kind)
-        elif op.kind in ("duplicate", "place"):
+        if op.kind in ("field", "move", "rotate", "delete"):
+            if kind == "space":
+                for item in group:
+                    if item.kind == "move": object_position(tree, None, *item.value)
+            before = m.edit.apply_edits(before, [object_edit(item) for item in group], kind=kind)[0]
+            continue
+        # Place/duplicate validate their own template and allocate in order.
+        for op in group:
+            before = _synthesize_object(before, op)
+    return before
+
+
+def _synthesize_object(before, op):
+    m = _modules()
+    for op in [op]:
+        kind = m.populate.header_kind(parse_readonly(before))
+        if op.kind in ("duplicate", "place"):
             if op.in_map:
                 from .templates import IN_MAP_DUPLICATE_VERIFIED, IN_MAP_NOTICE
                 if not IN_MAP_DUPLICATE_VERIFIED:
@@ -869,8 +921,11 @@ def stage_operations(before, operations, *, feature_results=None):
     """
     edit = import_kernel_module("ted_edit")
     from .features import FeatureOperation, stage
-    for op in operations:
-        if isinstance(op, MaterialSetOperation):
+    for group in _object_groups(operations):
+        op = group[0]
+        if isinstance(op, ObjectOperation):
+            before = stage_object_operations(before, group)
+        elif isinstance(op, MaterialSetOperation):
             before = _material_set_call("load_tem", before, op.tem)
         elif isinstance(op, EnvironmentOperation):
             before = stage_environment_operation(before, op)

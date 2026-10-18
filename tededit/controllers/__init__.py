@@ -33,6 +33,18 @@ class Controllers:
             controller.attached()
         from .gestures import register_gestures
         register_gestures(self.registry)
+        session.document_edited.connect(self._document_edited)
+        session.document_replaced.connect(self._document_replaced)
+        if hasattr(self, "objects") and hasattr(self, "view"):
+            self.view.visibility_changed.connect(self.objects.reconcile_visibility)
+
+    def _document_replaced(self, kind, document):
+        if kind == "map" and hasattr(self, "objects"):
+            self.objects.document_changed(replaced=True)
+
+    def _document_edited(self, kind, document):
+        if kind == "map" and hasattr(self, "objects"):
+            self.objects.document_changed()
 
     def all(self):
         return tuple(self._items)
@@ -63,6 +75,7 @@ class Controllers:
         self._ending_stroke = True
         had_stroke = False
         try:
+            self.objects.cancel_transients(cancel_drag=False)
             document = self.strokes.document
             had_stroke = document is not None or (self.session.map_document is not None
                 and self.session.map_document.history.stroke is not None)

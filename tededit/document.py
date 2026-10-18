@@ -216,21 +216,34 @@ class MapDocument:
             self.errors = dict(errors)
             self._transform_state = transform_state
         self._refresh_layer_names()
-        self.selection.intersection_update(obj.objectid for obj in self.objects)
+
+    def object_occurrences(self):
+        """Index the already parsed roster once per object snapshot."""
+        if getattr(self, "_indexed_objects", None) is not self.objects:
+            index = {}
+            for obj in self.objects:
+                index.setdefault(obj.objectid, []).append(obj)
+            self._indexed_objects, self._object_index = self.objects, index
+        return self._object_index
 
     def object(self, objectid):
-        matches = [obj for obj in self.objects if obj.objectid == objectid]
+        matches = self.object_occurrences().get(objectid, ())
         if len(matches) != 1:
-            raise kernel.WriteRefusal("object-resolution", f"Expected one object with id {objectid}")
+            reason = (f"Object {objectid} is ambiguous: {len(matches)} records share this id"
+                      if matches else f"Object {objectid} is missing")
+            raise kernel.WriteRefusal("object-resolution", reason)
         return matches[0]
 
     def _apply_objects(self, operations, label):
         if not self.objects_editable:
             raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
+        from dataclasses import replace
+        self._object_batch = getattr(self, "_object_batch", 0) + 1
+        operations = [replace(op, batch=self._object_batch) for op in operations]
         # Validate every member before changing display, history or pending ops.
         staged = kernel.stage_object_operations(self._object_preview_bytes, operations)
         objects = kernel.object_roster(staged)
-        if objects == self.objects:
+        if staged == self._object_preview_bytes:
             return False
         automatic = self.history.stroke is None
         if automatic:
@@ -239,7 +252,6 @@ class MapDocument:
         self.pending_object_ops.extend(operations)
         self.pending_operations.extend(operations)
         self._object_preview_bytes, self.objects = staged, objects
-        self.selection.intersection_update(obj.objectid for obj in objects)
         if automatic:
             self.end_stroke()
         self._notify()
@@ -398,6 +410,17 @@ class MapDocument:
             raise error.with_traceback(None)
         return value
 
+    def field_values(self, objectids, key):
+        from .object_fields import MIXED, display_value, field_for
+        field = field_for(key)
+        values = [display_value(self.object(oid), field) for oid in objectids]
+        return values[0] if values and all(value == values[0] for value in values) else MIXED
+
+    def set_object_fields(self, objectids, key, value) -> None:
+        from .object_fields import field_for, field_operations
+        ids = tuple(objectids); field = field_for(key)
+        self._apply_objects(field_operations(field, self, ids, value), f"Edit {field.label}")
+
     def move_objects(self, positions, *, keep_z=False, cell_snap=False):
         """Move x/y pairs; space maps also accept explicit x/y/z triples."""
         operations = []
@@ -547,7 +570,6 @@ class MapDocument:
             lit[:rows, :columns] = self._lit_heights[:rows, :columns]
             self._lit_heights = lit
         self._transform_state = self._transform_snapshot()
-        self.selection.intersection_update(obj.objectid for obj in self.objects)
         self.end_stroke()
         self._notify()
         return True, deleted
@@ -917,8 +939,7 @@ class MapDocument:
         ids = populate.allocate_ids([obj.objectid for obj in self.objects], len(objectids))
         for oid, new_id in zip(objectids, ids):
             obj = self.object(oid)
-            choice = TemplateChoice(provider.type_name(obj), "map", oid)
-            index, template = provider.resolve(choice)
+            index, template = provider.from_map(oid)
             operations.append(kernel.ObjectOperation("duplicate", new_id,
                 (*obj.position, *obj.rotation), index, template, True))
         self._apply_objects(operations, "Duplicate objects")
@@ -953,8 +974,7 @@ class MapDocument:
             index = template = None
             record_bytes = b""
             if provider is not None:
-                choice = TemplateChoice(provider.type_name(obj), "map", obj.objectid)
-                index, template = provider.resolve(choice)
+                index, template = provider.from_map(obj.objectid)
                 # Own the index mapping as well as the immutable record bytes.
                 index = type(index)(index.editor_build, {template.type_name: template})
             else:
@@ -1022,7 +1042,6 @@ class MapDocument:
         if operations:
             self._apply_objects(operations, "Paste objects")
         self.paste_clone_count = sum(in_map for _, _, _, _, in_map in surviving)
-        self.selection = set(ids)
         self._notify()
         return ids
 

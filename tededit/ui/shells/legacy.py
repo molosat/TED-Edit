@@ -83,6 +83,10 @@ class LegacyShell(Shell):
             window.tabifyDockWidget(self.docks["cinematics"], self.docks["events"])
         self._docks_installed = True
         self._layout_restored = False
+        from ..controls import FactionMenu
+        if not hasattr(self, "faction_menu"):
+            self.faction_menu = self.create_widget(FactionMenu, self.binder.scope(self.window), self.window)
+        window.view_menu.addMenu(self.faction_menu)
         for name, _area in DOCKS:
             window.view_menu.addAction(self.docks[name].toggleViewAction())
 
@@ -93,12 +97,14 @@ class LegacyShell(Shell):
 
     def unmount(self):
         window = self.window
+        self.docks["properties"].invalidate_drafts()
         # Capture before hiding any dock or changing the central chrome. Dock
         # sizes alone cannot describe splitters, tab groups or floating docks.
         self._unmounted_layout = self.save_layout()
         self._floating_geometries = {name: dock.geometry() for name, dock in self.docks.items()
                                      if dock.isFloating()}
         self._dock_visibility = {name: not self.docks[name].isHidden() for name, _ in DOCKS}
+        window.view_menu.removeAction(self.faction_menu.menuAction())
         for name, _area in DOCKS:
             dock = self.docks[name]
             window.view_menu.removeAction(dock.toggleViewAction())

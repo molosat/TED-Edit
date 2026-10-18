@@ -222,6 +222,7 @@ def test_schema_coverage_in_both_shells(make_window):
     keys = {key for key, _ in registry.settings()} | {key for key, _ in registry.commands()}
     missing = keys - window.shell.reachable()
     assert not missing, f"not reachable in Legacy: {sorted(missing)}"
+    assert "view.faction_filter" in window.shell.reachable()
     window._replace_shell("modern")
     shell = window.shell
     modern = ({key for key, (_, s) in registry.settings() if s.modern}
@@ -229,6 +230,7 @@ def test_schema_coverage_in_both_shells(make_window):
     assert modern >= {"session.renderer", "interface.toggle", "interface.legacy", "interface.modern",
                       "renderer.retry_3d"}
     assert modern <= shell.reachable()
+    assert "view.faction_filter" in shell.reachable()
     prefixes = ("height.", "texture.", "passability.", "water.", "camera.",
                 "view.", "palette.", "hints.", "rail.")
     # Elevation colours belongs to the preserved Legacy 2D view, not M1-M3.
@@ -597,3 +599,66 @@ def test_replay_delegate_frame_sort_keeps_edited_event_selected(map_window, app,
     assert len(doc._undo) == before[1] + 1
     controller.edit_field(controller.selected_row(), "player", 3)
     assert edited.player == 3 and other.player == 0
+
+
+@pytest.mark.parametrize("shell_name", ["legacy", "modern"])
+def test_faction_filter_ui_both_shells(make_window, app, tmp_path, monkeypatch, shell_name):
+    from editing_helpers import object_map
+    from tededit.document import MapDocument
+    from tededit.templates import XmlCatalogue
+    window = make_window(); doc = object_map()
+    window.show_document(doc)
+    window.template_provider.xml = XmlCatalogue({}, ["Rebellion"], (), {"land": (), "space": ()})
+    window._replace_shell(shell_name)
+    window.controllers.view.refresh()
+    from tededit.ui.d3d_view import D3DTerrainView
+    from tededit.ui.terrain3d import Terrain3DView
+    concrete = [D3DTerrainView(window), Terrain3DView(window)]
+    for view in concrete:
+        monkeypatch.setattr(view,"request_frame",lambda: None)
+        window._bind_object_visibility(view)
+    if shell_name == "legacy":
+        control = window.shell.faction_menu
+        entries = {action.data(): action for action in control.actions()}
+        click = lambda owner: entries[owner].trigger()
+        labels = [a.text() for a in entries.values()]
+    else:
+        window.shell.right_panel.tabs.setCurrentIndex(1)
+        control = window.shell.right_panel.layer_controls["view.faction_filter"]
+        entries = control.checks
+        click = lambda owner: entries[owner].click()
+        labels = [a.text() for a in entries.values()]
+    assert {"All", "Rebellion", "Owner 1"} <= set(labels)
+    raw = doc.preview_bytes
+    before = (raw, list(doc.pending_operations), doc.history.labels, doc.dirty)
+    window.controllers.objects.select([11, 12])
+    click(0)
+    assert window.controllers.view.get("faction_filter") == frozenset({0})
+    assert window.session.selection == (11,)
+    assert all(v.hidden_objects == frozenset({12,14,16}) for v in [window.view,*concrete])
+    click(None)
+    assert all(not v.hidden_objects for v in [window.view,*concrete])
+    for view in concrete: view.cleanup()
+    assert (doc.preview_bytes, list(doc.pending_operations), doc.history.labels, doc.dirty) == before
+    window.controllers.objects.move_object(11, 80, 80); doc.save(tmp_path / "filter.ted")
+    control_doc = MapDocument.from_bytes(raw, tmp_path / "control.ted")
+    control_doc.move_object(11, 80, 80); control_doc.save()
+    assert doc.path.read_bytes() == control_doc.path.read_bytes()
+
+
+def test_hidden_mask_reaches_every_view(make_window, app, monkeypatch):
+    from editing_helpers import object_map
+    from tededit.ui.d3d_view import D3DTerrainView
+    from tededit.ui.terrain3d import Terrain3DView
+    window = make_window(); window.show_document(object_map())
+    window.controllers.view.set("faction_filter", frozenset({0}))
+    assert window.view.hidden_objects == frozenset({12, 14, 16})
+    for cls in (D3DTerrainView, Terrain3DView):
+        view = cls(window); frames = []
+        monkeypatch.setattr(view, "request_frame", lambda: frames.append(True))
+        window._bind_object_visibility(view)
+        assert view.hidden_objects == frozenset({12, 14, 16}) and frames
+        window.controllers.view.set("faction_filter", frozenset({1}))
+        assert view.hidden_objects == frozenset({11, 13, 15})
+        window.controllers.view.set("faction_filter", frozenset({0}))
+        view.cleanup(); view.deleteLater()

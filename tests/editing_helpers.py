@@ -15,6 +15,41 @@ from test_materialsets import material_map, incoming_tem  # noqa: F401
 LOCKED = 2
 
 
+def object_map(kind="land", count=6):
+    """Independent real records, including every verified Selected Object mini."""
+    import struct
+    from pathlib import Path
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    records = []
+    for i in range(count):
+        record = fx.modern_object_record(11+i, crc("PROP_A" if i < 3 else "PROP_B"),
+                                        (40+i*20, 60, i*5), (3, 4, 15))
+        tree, node = kernel.import_kernel_module("ted_templates").parse_record(record)
+        minis = kernel._modules().objects._transform_minis(node)
+        payload = b"".join(fx.mini(m.mini_id, bytes(m.payload)) for m in minis)
+        extra = (fx.mini(2, struct.pack("<I", i % 2)) + fx.mini(3, struct.pack("<f", 1.0))
+                 + fx.mini(0x0B, b"\0") + fx.mini(0x28, b"\1")
+                 + fx.mini(0x29, b"\0") + fx.mini(0x34, b"\0"))
+        records.append(fx.chunk(0x44C,
+            fx.chunk(0x454, fx.mini(0, b"\0"*8) + fx.mini(1, b"\0"*8))
+            + fx.chunk(0x459, fx.chunk(0x4B0, payload+extra), container_bit=True), container_bit=True))
+    raw = (fx.land_map(*records, grid=fx.height_grid(33, 33, cells=[0]*1089,
+           layers=fx.layer_list(fx.retail_like_names())), extra_terrain=fx.passability_chunk([1]*1089))
+           if kind == "land" else fx.space_map(*records))
+    return MapDocument.from_bytes(raw, Path("objects.ted"))
+
+
+def fake_provider(document):
+    from tededit.templates import TemplateProvider
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    module = kernel.import_kernel_module("ted_templates")
+    provider = TemplateProvider(document, {crc(n): n for n in ("PROP_A", "PROP_B")})
+    record = module.normalize_record(fx.modern_object_record(1, crc("INDEX_ONLY"), (0,0,0), (0,0,0)))
+    template = module.Template("INDEX_ONLY", document.kind, record, False)
+    provider.index = module.TemplateIndex(module.E2_PROVEN_EDITOR_BUILD, {"INDEX_ONLY": template})
+    return provider
+
+
 def make_editable_map(tmp_path, heights, *, layers=None, objects=()):
     rows, cols = heights.shape
     layers = np.zeros_like(heights) if layers is None else layers

@@ -605,6 +605,14 @@ class D3DTerrainView(D3DView):
         if self._overlays is not None:
             self._overlays.set_boundary_visible(tool != "Tracks")
 
+    @property
+    def hidden_objects(self):
+        return getattr(self, "_hidden_objects", frozenset())
+
+    def set_hidden_objects(self, ids: frozenset[int]):
+        self._hidden_objects = frozenset(ids)
+        self.request_frame()
+
     def set_selection(self, ids):
         """Selected object ids, highlighted in the editor's way (pass48)."""
         self._selection = tuple(ids or ())

@@ -1,13 +1,18 @@
 """Objects tool: Select and Place (the design notes recorded test results).
 
 Edits go through the map document and its undo history. The 2D view's marker
-selection is the selection authority (as before this refactor); without a view
-the session's selection is used.
+selection mirrors the ordered session selection; the session is authoritative.
 """
 
+import math
+import random
+from time import monotonic
+from PySide6.QtCore import Signal
+from .object_tools import PlacementState, ScatterStroke, RulerState
 import numpy as np
 
 from .. import kernel
+from ..object_fields import PreparedTarget
 from ..raster import grid_to_world
 from .base import ToolController
 from .schema import Applicability, Choice, Command, Setting, StateSource
@@ -64,6 +69,9 @@ def _placing(c):
 
 
 class ObjectsController(ToolController):
+    hidden_changed = Signal(object)
+    objects_changed = Signal(object)
+    types_changed = Signal()
     id = "objects"
     title = "Objects"
     attribute = "objects"
@@ -71,21 +79,31 @@ class ObjectsController(ToolController):
     legacy_tools = ("Select", "Place")
 
     SETTINGS = (
+        Setting("mode", str, "Select", "Mode", "Place", -1, choices=("Select", "Place", "Eyedropper", "Scatter", "Ruler"),
+                surface="bar", editor_id="segmented"),
+        Setting("random_angle", bool, False, "Random Angle", "Place", 5, surface="bar"),
+        Setting("add_list", object, (), "Add List", "Place", 6, state_source=StateSource.SESSION),
+        Setting("scatter_rate", float, 1.25, "Objects per second", "Scatter", 7, range=(0.5, 10.)),
+        Setting("scatter_radius", float, 100., "Radius", "Scatter", 8, range=(1., 200.)),
         Setting("type_search", str, "", "Search types", "Place", 0, applicability=_placing,
                 legacy_alias="Search available type names"),
-        Setting("placement_type", object, None, "Place type", "Place", 1, editor_id="type_picker",
+        Setting("placement_type", object, None, "Place type", "Place", 1, editor_id="type_picker", surface="bar",
                 applicability=_placing),
-        Setting("cell_snap", bool, False, "Cell Snap", "Place", 2),
-        Setting("spacing", float, 0.0, "Spacing", "Place", 3, range=(0.0, 100.0), decimals=2),
+        Setting("cell_snap", bool, False, "Cell Snap", "Place", 2, surface="bar"),
+        Setting("spacing", float, 0.0, "Spacing", "Place", 3, surface="bar", range=(0.0, 100.0), decimals=2),
         Setting("properties", object, None, "Properties", "Properties", 4, state_source=StateSource.RECORDS,
                 editor_id="object_properties"),
     )
     COMMANDS = (
+        Command("objects.place_at_centre", "Place at view centre", "place_at_centre", availability=lambda c: c.centre_availability()),
+        Command("objects.clear_add_list", "Clear Object List", "clear_add_list", target_document="none", transaction_boundary="none"),
+        Command("objects.rotate_left", "Rotate selection -5°", "rotate_left", availability=_rotate, shortcut=("Q",), scope="viewport"),
+        Command("objects.rotate_right", "Rotate selection +5°", "rotate_right", availability=_rotate, shortcut=("E",), scope="viewport"),
         Command("objects.delete", "Delete objects", "delete", availability=_delete, shortcut=("Delete",)),
-        Command("objects.cut", "Cut objects", "cut", availability=_cut, shortcut=("Ctrl+X",)),
-        Command("objects.copy", "Copy objects", "copy", availability=_copy, shortcut=("Ctrl+C",),
+        Command("objects.cut", "Cut objects", "cut", availability=_cut, shortcut=("Ctrl+X", "Shift+Del")),
+        Command("objects.copy", "Copy objects", "copy", availability=_copy, shortcut=("Ctrl+C", "Ctrl+Ins"),
                 transaction_boundary="none"),
-        Command("objects.paste", "Paste objects", "paste", availability=_paste, shortcut=("Ctrl+V",)),
+        Command("objects.paste", "Paste objects", "paste", availability=_paste, shortcut=("Ctrl+V", "Shift+Ins")),
         Command("objects.duplicate", "Duplicate objects", "duplicate", availability=_duplicate,
                 shortcut=("Ctrl+J",)),
         Command("objects.rotate", "Rotate heading +15°", "rotate", availability=_rotate, shortcut=("R",)),
@@ -94,8 +112,251 @@ class ObjectsController(ToolController):
     def __init__(self, hub):
         super().__init__(hub)
         self.clipboard = []
+        self.placement = PlacementState()
+        self.rng = random.Random()
+        self.scatter = None
+        self.ruler = RulerState()
+        self.types_changed.connect(self._reconcile_add_list)
         self._drag_origin = self._drag_positions = None
         self._extents = {}
+        self._hidden = frozenset()
+        self._roster = {}
+        self._map_types = frozenset()
+        self._field_states = {}
+        self._field_preview = None
+
+    def set(self, name, value, *, force=False):
+        if name == "mode":
+            if value == "Scatter" and self.get("placement_type") is None:
+                self.report("warning", "Choose a type to scatter")
+                return False
+            if value not in ("Select", "Place", "Eyedropper", "Scatter", "Ruler"):
+                return super().set(name, value, force=force)
+            if value != self.get("mode"):
+                self.cancel_transients()
+                self.hub.end_stroke()
+            accepted = super().set(name, value, force=force)
+            if accepted:
+                self._changing_mode = True
+                try:
+                    self.hub.session_controller.set("tool", "Place" if value in ("Place", "Scatter") else "Select")
+                finally:
+                    self._changing_mode = False
+            return accepted
+        return super().set(name, value, force=force)
+
+    def gesture_available(self, entry):
+        if entry.operation_id in ("objects.place","objects.place_line","objects.scatter","objects.cycle_placement"):
+            return self.get("placement_type") is not None
+        return True
+
+    def rotate_left(self): return self.rotate(-5.)
+    def rotate_right(self): return self.rotate(5.)
+
+    def _remember_choice(self):
+        choice = self.get("placement_type")
+        if choice is not None:
+            self.set("add_list", (choice,) + tuple(c for c in self.get("add_list") if c.name != choice.name)[:9])
+
+    def _reconcile_add_list(self):
+        if self.provider is None or not self.get("add_list"):
+            return
+        self.provider.document = self.session.map_document
+        choices = self.provider.choices()
+        def reconcile(old):
+            return next((c for source in ("map", "index", "game", "xml") for c in choices
+                         if c.name == old.name and c.source == source), old)
+        self.set("add_list", tuple(reconcile(c) for c in self.get("add_list")))
+        current = self.get("placement_type")
+        if current is not None: self.set("placement_type", reconcile(current))
+
+    def add_list_choices(self):
+        reason = "The map no longer has this type and no other source offers it"
+        result = []
+        for choice in self.get("add_list"):
+            enabled = bool(self.provider and self.provider.enabled(choice))
+            result.append(Choice(choice, choice.name, enabled, "" if enabled else reason))
+        return tuple(result)
+
+    def cycle_add_list(self, direction: int):
+        return self.cycle_placement(direction)
+
+    def clear_add_list(self):
+        return self.set("add_list", ())
+
+    def ghost_at(self, point):
+        self.placement.choice = self.get("placement_type")
+        self.placement.ghost = tuple(point) if point is not None and self.placement.choice is not None else None
+        return self.placement
+
+    def begin_place(self, point, *, line: bool) -> bool:
+        if not self.can_place():
+            self.report("warning", "Choose a type to place" if self.get("placement_type") is None else "This type cannot be placed")
+            return False
+        self.ghost_at(point)
+        self.placement.pressed = tuple(point)
+        self.placement.line = line
+        self.placement.points = (tuple(point[:2]),)
+        self.placement.heading = self.rng.uniform(0, 360) if self.get("random_angle") else 0.
+        return True
+
+    def drag_place(self, point):
+        state = self.placement
+        if state.pressed is None: return
+        points, heading, fallback = self.placement_geometry(state.pressed[0]/20, state.pressed[1]/20,
+                                                            point[0]/20, point[1]/20, state.line)
+        state.points = tuple(points)
+        if not self.get("random_angle"):
+            state.heading = 0. if abs((heading % 360)-360) < 1e-4 else heading % 360
+        state.ghost = tuple(point)
+
+    def end_place(self) -> bool:
+        state = self.placement
+        if state.pressed is None: return False
+        doc = self.session.map_document
+        if not self.can_place():
+            self.report("warning", "This type cannot be placed")
+            self.cancel_place()
+            return False
+        def commit():
+            doc.begin_stroke("Place line" if state.line else "Place object")
+            try:
+                ids = self.place(state.points, state.heading, False, state.line)
+                if not ids:
+                    doc.history.cancel_stroke()
+                    return False
+                doc.end_stroke()
+                return True
+            except Exception:
+                doc.history.cancel_stroke()
+                raise
+        try:
+            return bool(self._edit(commit))
+        finally:
+            self.cancel_place()
+
+    def cancel_place(self):
+        self.placement = PlacementState()
+
+    def eyedrop(self, objectid: int, *, keep: bool):
+        if not self.visible(objectid) or self.provider is None: return False
+        crc = self.session.map_document.object(objectid).type_crc
+        choice = next((c for c in self.provider.choices() if c.source == "map" and c.type_crc == crc), None)
+        if choice is None: return False
+        self.set("placement_type", choice)
+        self._remember_choice()
+        if not keep: self.set("mode", "Select")
+        return True
+
+    def centre_availability(self):
+        if self.get("placement_type") is None: return Applicability.when(False, "Choose a type to place")
+        if not self.can_place(): return Applicability.when(False, "This type cannot be placed")
+        try:
+            check = getattr(self.host, "view_centre_hit", None)
+            hit = check() if callable(check) else getattr(self.host, "view_centre_point", lambda: None)() is not None
+        except Exception:
+            hit = False
+        return Applicability.when(bool(hit), "The view centre is not over the map")
+
+    def place_at_centre(self) -> bool:
+        availability = self.centre_availability()
+        if not availability.enabled:
+            self.report("warning", availability.reason)
+            return False
+        point = self._edit(self.host.view_centre_point)
+        if point is None:
+            self.report("warning", "The view centre is not over the map")
+            return False
+        return bool(self.place([point[:2]], 0., False, False))
+
+    def begin_scatter(self, point):
+        if self.get("placement_type") is None:
+            self.report("warning", "Choose a type to scatter")
+            return False
+        if not self.can_place():
+            self.report("warning", "This type cannot be placed")
+            return False
+        self._scatter_document = self.session.map_document
+        self._scatter_choice = self.get("placement_type")
+        self._scatter_ids = []
+        self.scatter = ScatterStroke(tuple(point), self.get("scatter_radius"), self.get("scatter_rate"), self.rng)
+        self._scatter_document.begin_stroke("Scatter objects")
+        self.tick_scatter(monotonic())
+        return self.scatter is not None
+
+    def move_scatter(self, point):
+        if self.scatter is not None: self.scatter.centre = tuple(point)
+
+    def tick_scatter(self, now):
+        if self.scatter is None: return
+        doc = self._scatter_document
+        if doc is not self.session.map_document:
+            self.cancel_scatter()
+            self.report("warning", "The scatter document was replaced")
+            return
+        points = self.scatter.tick(now)
+        for point in points:
+            heading = self.rng.uniform(0, 360) if self.get("random_angle") else 0.
+            ids = self._edit(lambda: doc.place_objects(self.provider, self._scatter_choice, [point], heading=heading,
+                                                        cell_snap=self.get("cell_snap"), label="Scatter objects"))
+            if ids is None:
+                self.cancel_scatter()
+                return
+            self._scatter_ids.extend(ids)
+        self.select(self._scatter_ids)
+
+    def end_scatter(self):
+        if self.scatter is None: return False
+        doc = self._scatter_document
+        self.scatter = None
+        changed = doc.end_stroke()
+        if changed: self._remember_choice()
+        return changed
+
+    def cancel_scatter(self):
+        if self.scatter is not None:
+            self.scatter = None
+            self._scatter_document.history.cancel_stroke()
+
+    def ruler_click(self, point):
+        point = tuple(point)
+        if self.ruler.start is None or self.ruler.fixed:
+            self.ruler = RulerState(point, point, False)
+        else:
+            self.ruler.end, self.ruler.fixed = point, True
+
+    def ruler_hover(self, point):
+        if self.ruler.start is not None and not self.ruler.fixed and point is not None:
+            self.ruler.end = tuple(point)
+
+    def ruler_clear(self):
+        self.ruler = RulerState()
+
+    def ruler_text(self) -> str:
+        if self.ruler.start is None or self.ruler.end is None: return ""
+        distance = math.dist(self.ruler.start, self.ruler.end)
+        planar = math.dist(self.ruler.start[:2], self.ruler.end[:2])
+        return f"Ruler: {distance:.2f} (2D {planar:.2f}) \u00b7 {distance/20:.2f} cells"
+
+    def hover_text(self, objectid: int | None) -> str:
+        doc = self._selection_model()
+        if doc is None or objectid is None or not self.visible(objectid): return ""
+        obj = next(o for o in doc.objects if o.objectid == objectid)
+        ids = [o.objectid for o in doc.objects if o.type_crc == obj.type_crc]
+        name = self.provider.type_name(obj) if self.provider else f"0x{obj.type_crc:08X}"
+        return f"{name} \u00b7 {ids.index(objectid)+1} of {len(ids)}"
+
+    def count_text(self) -> str:
+        return f"{len(getattr(self._selection_model(), 'objects', ()))} Objects"
+
+    def cancel_transients(self, *, cancel_drag=True):
+        self.cancel_place()
+        if cancel_drag and self._drag_origin is not None:
+            doc = self._drag_document
+            if doc is not None and doc.history.stroke is not None: doc.history.cancel_stroke()
+            self.end_drag()
+        if hasattr(self, "cancel_scatter"): self.cancel_scatter()
+        if hasattr(self, "ruler_clear"): self.ruler_clear()
 
     # State the commands read.
     @property
@@ -116,9 +377,10 @@ class ObjectsController(ToolController):
                      for value in self.provider.choices() if query in value.name.casefold())
 
     def cycle_placement(self, direction):
-        if not direction or self.hub.tool() != "Place" or not self.applicability("placement_type").enabled:
+        if not direction or self.hub.tool() not in ("Select", "Place") or not self.applicability("placement_type").enabled:
             return False
-        candidates = [c.value for c in self.placement_choices() if c.enabled]
+        recent = [c.value for c in self.add_list_choices() if c.enabled]
+        candidates = recent if len(self.get("add_list")) >= 2 else [c.value for c in self.placement_choices() if c.enabled]
         if not candidates:
             return False
         current = self.get("placement_type")
@@ -146,26 +408,184 @@ class ObjectsController(ToolController):
     def space(self):
         return getattr(self.session.map_document, "kind", None) == "space"
 
-    def selected_ids(self):
-        view = getattr(self.host, "view", None)
-        if view is not None and hasattr(view, "selected_ids"):
-            return set(view.selected_ids())
-        return set(self.session.selection)
+    def selected_ids(self) -> tuple[int, ...]:
+        return tuple(oid for oid in self.session.selection if self.visible(oid))
 
-    def select(self, ids, *, ordered=False):
-        ids = list(ids)
-        if ordered:
-            self.session.set_selection(ids)
-        apply = getattr(self.host, "_set_selection", None)
-        if callable(apply):
-            apply(ids)
+    def primary(self) -> int | None:
+        ids = self.selected_ids()
+        return ids[-1] if ids else None
+
+    def select(self, ids, *, mode="replace"):
+        ids = list(dict.fromkeys(oid for oid in ids if self.visible(oid)))
+        current = list(self.selected_ids())
+        if mode == "replace":
+            result = ids
+        elif mode == "add":
+            result = current + [oid for oid in ids if oid not in current]
+        elif mode == "toggle":
+            result = current
+            for oid in ids:
+                result.remove(oid) if oid in result else result.append(oid)
+        elif mode == "primary":
+            result = [oid for oid in current if oid not in ids] + ids if ids and all(oid in current for oid in ids) else ids
+        else:
+            raise ValueError(f"Unknown selection mode: {mode}")
+        self.session.set_selection(result)
+
+    def select_in_rect(self, ids_inside, *, additive):
+        self.select(ids_inside, mode="add" if additive else "replace")
+
+    def select_type_of(self, objectid):
+        doc = self._selection_model()
+        if not self.visible(objectid):
             return
-        if not ordered:
-            order = [oid for oid in self.session.selection if oid in ids]
-            self.session.set_selection(order + [oid for oid in ids if oid not in order])
+        crc = next(o.type_crc for o in doc.objects if o.objectid == objectid)
+        self.select([o.objectid for o in doc.objects if o.type_crc == crc and o.objectid != objectid] + [objectid])
+
+    def _selection_model(self):
+        """Read-only viewer snapshots support selection, but never edits."""
+        return self.session.map_document or getattr(self.host, "model", None)
+
+    def _visible_object(self, obj):
+        owners = self.hub.view.get("faction_filter")
+        return bool(obj is not None and self.hub.view.get("objects_visible") and
+                    (not owners or obj.owner is None or obj.owner in owners))
+
+    def visible(self, objectid: int) -> bool:
+        doc = self._selection_model()
+        if getattr(self,"_roster_document",None) is doc:
+            obj = self._roster.get(objectid)
+        else:
+            obj = next((o for o in doc.objects if o.objectid == objectid), None) if doc else None
+        return self._visible_object(obj)
+
+    def hidden_ids(self) -> frozenset[int]:
+        doc = self._selection_model()
+        return frozenset(o.objectid for o in doc.objects if not self._visible_object(o)) if doc else frozenset()
+
+    def reconcile_visibility(self):
+        self._field_states.clear()
+        hidden = self.hidden_ids()
+        self.session.reconcile_selection(o.objectid for o in getattr(self._selection_model(), "objects", ())
+                                         if o.objectid not in hidden)
+        if hidden != self._hidden:
+            self._hidden = hidden
+            self.hidden_changed.emit(hidden)
+        self.request_refresh()
+
+    def document_changed(self, *, replaced=False):
+        self._field_states.clear()
+        if replaced:
+            self.cancel_transients()
+            if self.provider is not None:
+                self.provider.document = self.session.map_document
+        doc = self._selection_model()
+        roster = {o.objectid: o for o in getattr(doc, "objects", ())}
+        changed = frozenset(oid for oid in roster.keys() | self._roster.keys()
+                            if roster.get(oid) != self._roster.get(oid))
+        types = frozenset(o.type_crc for o in roster.values())
+        types_changed = replaced or types != self._map_types
+        self._changed_ids = changed
+        self._roster_document = doc
+        self._roster, self._map_types = roster, types
+        self.reconcile_visibility()
+        if types_changed:
+            self.types_changed.emit()
+        if changed or replaced:
+            self.objects_changed.emit(changed)
+        self.hub.view.request_refresh()
+
+    def _validate_ids(self, ids):
         doc = self.session.map_document
-        if doc is not None:
-            doc.selection = set(ids)
+        if doc is None:
+            self.report("warning", "Open a map")
+            return False
+        existing = {o.objectid for o in doc.objects}
+        if any(oid not in existing for oid in ids):
+            self.report("warning", "The target object no longer exists")
+            return False
+        if any(not self.visible(oid) for oid in ids):
+            self.report("warning", "Hidden objects cannot be edited")
+            return False
+        return True
+
+    def prepared_target(self):
+        from ..object_fields import PreparedTarget
+        return PreparedTarget(id(self.session.map_document), self.selected_ids())
+
+    def validate_target(self, target):
+        if target.document_id != id(self.session.map_document):
+            self.report("warning", "The pending edit's document was replaced")
+            return False
+        if not target.objectids:
+            self.report("warning", "Select objects")
+            return False
+        return self._validate_ids(target.objectids)
+
+    def field_state(self, key):
+        from ..object_fields import field_for, field_gate, MIXED
+        doc, ids = self.session.map_document, self.selected_ids()
+        preview = doc.preview_bytes if doc is not None else None
+        if self._field_preview is not preview:
+            self._field_states.clear()
+            self._field_preview = preview
+        cache_key = (id(doc), key, ids)
+        if cache_key not in self._field_states:
+            enabled, reason = field_gate(field_for(key), doc, ids, hidden_ids=self._hidden)
+            value = doc.field_values(ids, key) if enabled else MIXED
+            self._field_states[cache_key] = enabled, reason, value
+        return self._field_states[cache_key]
+
+    def set_field(self, key, value, *, target: PreparedTarget | None = None) -> bool:
+        target = self.prepared_target() if target is None else target
+        if not self.validate_target(target): return False
+        doc = self.session.map_document
+        def commit():
+            doc.set_object_fields(target.objectids, key, value)
+            return True
+        return bool(self._edit(commit, refusal_level="warning"))
+
+    def move_selection_by(self, dx: float, dy: float, *, target: PreparedTarget | None = None) -> bool:
+        target = self.prepared_target() if target is None else target
+        if not self.validate_target(target): return False
+        doc = self.session.map_document
+        positions = {oid: (doc.object(oid).position[0]+dx, doc.object(oid).position[1]+dy) for oid in target.objectids}
+        return bool(self._edit(lambda: doc.move_objects(positions)))
+
+    def set_selection_z(self, z: float, *, target: PreparedTarget | None = None) -> bool:
+        target = self.prepared_target() if target is None else target
+        if not self.validate_target(target): return False
+        doc = self.session.map_document
+        if doc.kind != "space":
+            self.report("warning", "Land object z follows terrain")
+            return False
+        positions = {oid: (*doc.object(oid).position[:2], z) for oid in target.objectids}
+        return bool(self._edit(lambda: doc.move_objects(positions)))
+
+    def property_operations(self, key, value, *, target):
+        """Validate and plan the same frozen-target operation used at commit."""
+        if not self.validate_target(target):
+            raise ValueError("The pending target is unavailable (replaced, missing or hidden)")
+        doc = self.session.map_document
+        if key not in ("xy", "z"):
+            from ..object_fields import field_for, field_gate, field_operations
+            field = field_for(key)
+            enabled, reason = field_gate(field, doc, target.objectids)
+            if not enabled:
+                self.report("warning", reason)
+                raise ValueError(reason)
+            return field_operations(field, doc, target.objectids, value)
+        if key == "z" and doc.kind != "space":
+            self.report("warning", "Land object z follows terrain")
+            raise ValueError("Land object z follows terrain")
+        from copy import copy
+        scratch, operations = copy(doc), []
+        scratch._apply_objects = lambda ops, label: operations.extend(ops)
+        positions = {oid: ((*doc.object(oid).position[:2], value) if key == "z" else
+                     (doc.object(oid).position[0]+value[0], doc.object(oid).position[1]+value[1]))
+                     for oid in target.objectids}
+        scratch.move_objects(positions)
+        return operations
 
     def can_place(self):
         editable, _, _ = self.capabilities()
@@ -178,37 +598,47 @@ class ObjectsController(ToolController):
         doc, ids = self.session.map_document, self.selected_ids()
         if doc is None or len(ids) != 1:
             return None
-        return next((obj for obj in doc.objects if obj.objectid in ids), None)
+        try:
+            return doc.object(ids[0])
+        except Exception:
+            return None
 
     def commit_record(self, name, value):
         if "heading" in value:
             return self.rotate_object(value["objectid"], value["heading"]) is not None
         return self.move_object(value["objectid"], value["x"], value["y"], value.get("z")) is not None
 
-    def _edit(self, operation):
+    def _edit(self, operation, *, refusal_level="error"):
         try:
             return operation()
         except Exception as exc:
-            self.report("error", f"Object edit refused: {kernel.error_message(exc)}")
+            self.report(refusal_level, f"Object edit refused: {kernel.error_message(exc)}")
             self.hub.notify_actions()
             return None
 
     # Commands.
-    def delete(self):
+    def delete(self, objectids=None):
         doc = self.session.map_document
-        return self._edit(lambda: doc.delete_objects(sorted(doc.selection)))
+        ids = tuple(self.session.selection if objectids is None else objectids)
+        if self._validate_ids(ids):
+            return self._edit(lambda: doc.delete_objects(ids))
 
-    def rotate(self, delta=15.0):
+    def rotate(self, delta=15.0, *, objectids=None):
         doc = self.session.map_document
-        headings = {oid: doc.object(oid).rotation[2] + delta for oid in doc.selection}
+        ids = tuple(self.session.selection if objectids is None else objectids)
+        if not self._validate_ids(ids):
+            return
+        headings = {oid: doc.object(oid).rotation[2] + delta for oid in ids}
         return self._edit(lambda: doc.rotate_objects(headings))
 
     def _ordered_selection(self):
         doc = self.session.map_document
-        return [oid for oid in self.session.selection if oid in doc.selection]
+        return list(self.session.selection)
 
     def copy(self):
         doc, ids = self.session.map_document, self._ordered_selection()
+        if not self._validate_ids(self.session.selection):
+            return None
         clipboard = self._edit(lambda: doc.copy_objects(ids, provider=self.provider))
         if clipboard is not None:
             self.clipboard = clipboard
@@ -218,11 +648,13 @@ class ObjectsController(ToolController):
     def cut(self):
         # Petroglyph's Cut runs its Copy snapshot, then its Delete; same here.
         doc, ids = self.session.map_document, self._ordered_selection()
+        if not self._validate_ids(self.session.selection):
+            return None
         clipboard = self._edit(lambda: doc.copy_objects(ids, provider=self.provider))
         if clipboard is None:
             return None
         self.clipboard = clipboard
-        self._edit(lambda: doc.delete_objects(sorted(doc.selection)))
+        self._edit(lambda: doc.delete_objects(sorted(self.session.selection)))
         self.hub.notify_actions()
         return clipboard
 
@@ -235,7 +667,7 @@ class ObjectsController(ToolController):
             return None
         # The document callback receives a set; keep clipboard order so a
         # following Copy keeps paste order.
-        self.select(ids, ordered=True)
+        self.select(ids)
         message = f"Pasted {len(ids)} objects; skipped {len(self.clipboard) - len(ids)}"
         if doc.paste_clone_count:
             message += (f"; cloned {doc.paste_clone_count} objects"
@@ -245,31 +677,41 @@ class ObjectsController(ToolController):
 
     def duplicate(self):
         doc = self.session.map_document
-        ids = self._edit(lambda: doc.duplicate_objects(self.provider, sorted(doc.selection)))
+        if not self._validate_ids(self.session.selection):
+            return None
+        ids = self._edit(lambda: doc.duplicate_objects(self.provider, sorted(self.session.selection)))
         if ids:
             self.select(ids)
         return ids
 
     def move_object(self, oid, x, y, z=None):
         doc = self.session.map_document
-        return self._edit(lambda: doc.move_object(oid, x, y, z=z))
+        if self._validate_ids([oid]):
+            return self._edit(lambda: doc.move_object(oid, x, y, z=z))
 
     def rotate_object(self, oid, heading):
         doc = self.session.map_document
-        return self._edit(lambda: doc.rotate_object(oid, heading))
+        if self._validate_ids([oid]):
+            return self._edit(lambda: doc.rotate_object(oid, heading))
 
     # Drag gesture (transient; dropped by close_transients).
     def begin_drag(self, gx, gy):
         doc = self.session.map_document
-        if doc is None or not doc.objects_editable:
+        if doc is None or not doc.objects_editable or not self._validate_ids(self.session.selection):
             return
+        self._drag_document = doc
         self._drag_origin = np.array(grid_to_world(gx, gy))
-        self._drag_positions = {oid: doc.object(oid).position[:2] for oid in doc.selection}
+        self._drag_positions = {oid: doc.object(oid).position[:2] for oid in self.session.selection}
 
     def move_drag(self, gx, gy, keep_z):
         if self._drag_origin is None:
             return
         doc = self.session.map_document
+        if doc is not self._drag_document:
+            self.report("warning", "The drag document was replaced")
+            return
+        if not self._validate_ids(tuple(self._drag_positions)):
+            return
         delta = np.array(grid_to_world(gx, gy)) - self._drag_origin
         if not np.any(delta):
             return
@@ -284,7 +726,7 @@ class ObjectsController(ToolController):
 
     def close_transients(self):
         super().close_transients()
-        self.end_drag()
+        self.cancel_transients()
 
     # Placement.
     def placement_geometry(self, gx, gy, endx, endy, line):
@@ -333,5 +775,6 @@ class ObjectsController(ToolController):
                                                    cell_snap=self.get("cell_snap")))
         if ids:
             self.select(ids)
+            self._remember_choice()
             self.report("info", f"Placed {len(ids)} objects" + (FALLBACK_NOTE if fallback else ""))
         return ids

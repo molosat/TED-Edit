@@ -113,7 +113,7 @@ def test_serialized_exceptional_numbers_survive_switch_and_real_edit(
         snapshot = lambda: doc.preview_bytes
         history = lambda: doc.history.labels
         read = lambda: doc.object(11).rotation[2]
-        method = "rotate_object"
+        method = "set_object_fields"
     assert math.isnan(read()) if math.isnan(stored) else read() == stored
     calls = []
     original = getattr(type(doc), method)
@@ -128,14 +128,16 @@ def test_serialized_exceptional_numbers_survive_switch_and_real_edit(
         assert switch(window, app, interface, workspace=0) == (True, "")
         assert snapshot() == raw and not history() and not doc.dirty and calls == []
     if kind == "map" and not math.isfinite(stored):
-        # The map kernel refuses edits whose old payload is non-finite. This
-        # UI fix must preserve that gate as well as the untouched bytes.
+        # The map kernel refuses edits whose old payload is non-finite. The
+        # Phase 3 field gate surfaces that refusal before editing: the heading
+        # editor is disabled with the kernel's reason, so no draft can exist.
+        assert not spin().isEnabled() and "non-finite" in spin().toolTip()
         type_pending(spin(), "25")
         ok, message = switch(window, app, "modern", workspace=0)
-        assert not ok and "non-finite" in message
+        assert ok and message == ""
         assert snapshot() == raw and not history() and not doc.dirty and calls == []
-        spin().setValue(spin().maximum() if stored > 0 or math.isnan(stored) else spin().minimum())
-        spin().clearFocus()
+        assert switch(window, app, "legacy", workspace=0) == (True, "")
+        assert snapshot() == raw and not history() and not doc.dirty and calls == []
         return
     type_pending(spin(), "25")
     if finish:

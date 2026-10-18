@@ -153,7 +153,7 @@ class MainWindow(QMainWindow):
         self._tasks = {}
         self._background_ready = Event()
         self._background_ready.set()
-        self.destroyed.connect(lambda *_args, gate=self._background_ready: gate.set())
+        self.destroyed.connect(self._background_ready.set)
         self._queued_tasks = []
         self._task_start_timer = QTimer(self)
         self._task_start_timer.setSingleShot(True)
@@ -179,9 +179,10 @@ class MainWindow(QMainWindow):
         self._terrain_failure_message = ""
         self._terrain_failure_timer = QTimer(self)
         self._terrain_failure_timer.setSingleShot(True)
-        self._terrain_failure_timer.timeout.connect(lambda: self._terrain_failed(self._terrain_failure_message))
+        self._terrain_failure_timer.timeout.connect(self._deliver_terrain_failure)
         self.tabs = QTabWidget(self)
         self.view = MapView(self)
+        self.view.objects_controller = self.controllers.objects
         self.view.centre_camera_requested.connect(self.controllers.camera.centre_on)
         self.view.pending_track = self.controllers.tracks.pending
         self.tabs.addTab(self.view, "2D Map")
@@ -191,7 +192,7 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._tab_changed)
         self.controllers.cinematics.updated.connect(self._update_cinematic)
         self.controllers.events.updated.connect(self._update_replay)
-        self.controllers.view.changed.connect(lambda _name: self.update_layers())
+        self.controllers.view.changed.connect(self._view_setting_changed)
         self.view.feature_selected.connect(self._select_feature)
         self.view.decal_place_requested.connect(self._place_decal)
         self.view.decal_move_requested.connect(self._move_decal)
@@ -202,8 +203,7 @@ class MainWindow(QMainWindow):
         self.view.zone_cells_requested.connect(self._zone_cells)
         self.view.zone_connect_requested.connect(self._zone_connect)
         self.view.zone_centre_requested.connect(self._zone_centre)
-        self.controllers.zones.changed.connect(
-            lambda name: self._zone_brush_changed() if name in ("brush", "cell_radius") else None)
+        self.controllers.zones.changed.connect(self._zone_setting_changed)
         self.shell = None
         self._shell_refresh_depth = 0
         self._shell_refresh_tokens = []
@@ -216,22 +216,22 @@ class MainWindow(QMainWindow):
         self._shell_refresh_timer.timeout.connect(self._drain_shell_refresh)
         session = self.controllers.session_controller
         session.changed.connect(self._session_setting_changed)
+        self._tool_view_keys = {}
         for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
                            ("passability", ("shape", "radius", "code"))):
-            getattr(self.controllers, name).changed.connect(
-                lambda key, keys=keys: self._sync_tool_views() if key in keys else None)
-        self.controllers.zones.changed.connect(
-            lambda name: self._zone_mode_changed(self.controllers.zones.get("zone_mode"))
-            if name == "zone_mode" else None)
-        self.controllers.objects.changed.connect(
-            lambda name: self._request_object_actions() if name in ("placement_type", "spacing", "cell_snap") else None)
-        self.view.selection_changed.connect(self._set_selection)
+            controller = getattr(self.controllers, name)
+            self._tool_view_keys[controller] = keys
+            controller.changed.connect(self._tool_view_setting_changed)
+        self.controllers.zones.changed.connect(self._zone_mode_setting_changed)
+        self.controllers.objects.changed.connect(self._object_setting_changed)
+        self.view.selection_changed.connect(self.controllers.objects.select)
+        self.session.selection_changed.connect(self._set_selection)
+        self._bind_object_visibility(self.view)
         self.view.cursor_moved.connect(self.update_readout)
         self.view.stroke_started.connect(self._begin_stroke)
         self.view.stroke_moved.connect(self._move_stroke)
         self.view.stroke_finished.connect(self._end_stroke)
-        self.view.brush_resize_requested.connect(lambda direction: self.command_dispatcher.dispatch(
-            "brush.smaller" if direction < 0 else "brush.larger"))
+        self.view.brush_resize_requested.connect(self._resize_brush)
         self.view.object_drag_started.connect(self._begin_object_drag)
         self.view.object_drag_moved.connect(self._move_object_drag)
         self.view.object_drag_finished.connect(self._end_stroke)
@@ -293,6 +293,59 @@ class MainWindow(QMainWindow):
         if text and level in ("info", "warning", "error"):
             self.statusBar().showMessage(text)
 
+    def _deliver_terrain_failure(self):
+        self._terrain_failed(self._terrain_failure_message)
+
+    def _view_setting_changed(self, _name):
+        self.update_layers()
+
+    def _zone_setting_changed(self, name):
+        if name in ("brush", "cell_radius"):
+            self._zone_brush_changed()
+
+    def _tool_view_setting_changed(self, key):
+        if key in self._tool_view_keys[self.sender()]:
+            self._sync_tool_views()
+
+    def _zone_mode_setting_changed(self, name):
+        if name == "zone_mode":
+            self._zone_mode_changed(self.controllers.zones.get("zone_mode"))
+
+    def _object_setting_changed(self, name):
+        if name in ("placement_type", "spacing", "cell_snap"):
+            self._request_object_actions()
+
+    def _resize_brush(self, direction):
+        self.command_dispatcher.dispatch("brush.smaller" if direction < 0 else "brush.larger")
+
+    def _set_recompute_lighting(self, checked):
+        self.controllers.session_controller.set("recompute_lighting", checked)
+
+    def _sync_recompute_lighting(self, name):
+        if name == "recompute_lighting":
+            self.lighting_action.setChecked(self.controllers.session_controller.get(name))
+
+    def _delete_decal(self, _checked=False):
+        self._feature_command("decals", "delete")
+
+    def _set_key_hints(self, checked):
+        self.controllers.view.set("key_hints", checked)
+
+    def _sync_key_hints(self, name):
+        if name == "key_hints":
+            self.key_hints_action.setChecked(self.controllers.view.get(name))
+
+    def _sync_camera_mode(self, name):
+        if name == "mode":
+            for mode, action in self.camera_mode_actions.items():
+                action.setChecked(self.controllers.camera.get("mode") == mode)
+
+    def _choose_terrain_renderer(self, _checked=False):
+        self.set_terrain_renderer(self.sender().data())
+
+    def _choose_autosave_minutes(self, _checked=False):
+        self.set_autosave_minutes(self.sender().data())
+
     @staticmethod
     def _key_sequence(key):
         """A "std:" key names a platform standard key (the old menus used them); others are literal."""
@@ -305,7 +358,8 @@ class MainWindow(QMainWindow):
         action = QAction(command.label, self)
         if command.shortcut:
             action.setShortcuts([self._key_sequence(key) for key in command.shortcut])
-        action.triggered.connect(lambda _checked=False, c=command_id: self.command_dispatcher.dispatch(c))
+        action.setData(command_id)
+        action.triggered.connect(self._dispatch_command_action)
         if command.scope == "viewport":
             action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             self.view_host.shortcut_owner().addAction(action)
@@ -316,6 +370,9 @@ class MainWindow(QMainWindow):
             menu.addAction(action)
         self.command_actions[command_id] = action
         return action
+
+    def _dispatch_command_action(self, _checked=False):
+        self.command_dispatcher.dispatch(self.sender().data())
 
     def _sync_command(self, command_id):
         state = self.controllers.registry.state(command_id)
@@ -352,9 +409,8 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.lighting_action)
         session = self.controllers.session_controller
         self.lighting_action.setChecked(session.get("recompute_lighting"))
-        self.lighting_action.toggled.connect(lambda checked: session.set("recompute_lighting", checked))
-        session.changed.connect(lambda name: self.lighting_action.setChecked(session.get(name))
-                                if name == "recompute_lighting" else None)
+        self.lighting_action.toggled.connect(self._set_recompute_lighting)
+        session.changed.connect(self._sync_recompute_lighting)
         file_menu.addSeparator()
         self._command_action(file_menu, "app.quit")
         edit_menu = self.menuBar().addMenu("&Edit")
@@ -362,7 +418,7 @@ class MainWindow(QMainWindow):
         self.redo_action = self._command_action(edit_menu, "edit.redo")
         self.delete_action = self._command_action(edit_menu, "objects.delete")
         self.delete_decal_action = self._action(edit_menu, "Delete decal",
-            lambda: self._feature_command("decals", "delete"), "Delete")
+            self._delete_decal, "Delete")
         self.cut_action = self._command_action(edit_menu, "objects.cut")
         self.copy_action = self._command_action(edit_menu, "objects.copy")
         self.paste_action = self._command_action(edit_menu, "objects.paste")
@@ -379,9 +435,8 @@ class MainWindow(QMainWindow):
         self.key_hints_action = QAction("Key hints", self)
         self.key_hints_action.setCheckable(True)
         self.key_hints_action.setChecked(self.controllers.view.get("key_hints"))
-        self.key_hints_action.toggled.connect(lambda value: self.controllers.view.set("key_hints", value))
-        self.controllers.view.changed.connect(lambda name: self.key_hints_action.setChecked(
-            self.controllers.view.get("key_hints")) if name == "key_hints" else None)
+        self.key_hints_action.toggled.connect(self._set_key_hints)
+        self.controllers.view.changed.connect(self._sync_key_hints)
         view_menu.addAction(self.key_hints_action)
         self._command_action(view_menu, "view.fit")
         self.map_camera_action = self._command_action(view_menu, "view.map_camera")
@@ -396,12 +451,8 @@ class MainWindow(QMainWindow):
             self.camera_mode_group.addAction(action)
             self.camera_mode_actions[mode] = action
         self._command_action(camera_menu, "camera.home")
-        def sync_camera_mode(name):
-            if name == "mode":
-                for mode, action in self.camera_mode_actions.items():
-                    action.setChecked(self.controllers.camera.get("mode") == mode)
-        self.controllers.camera.changed.connect(sync_camera_mode)
-        sync_camera_mode("mode")
+        self.controllers.camera.changed.connect(self._sync_camera_mode)
+        self._sync_camera_mode("mode")
         interface_menu = view_menu.addMenu("Interface")
         self._command_action(interface_menu, "interface.legacy")
         self._command_action(interface_menu, "interface.modern")
@@ -422,7 +473,8 @@ class MainWindow(QMainWindow):
         for key, text in (("OpenGL", "OpenGL (approximate)"),
                           ("Direct3D9", "Direct3D 9 (game shaders, experimental)")):
             action = self._action(renderer_menu, text,
-                                  lambda _checked=False, choice=key: self.set_terrain_renderer(choice))
+                                  self._choose_terrain_renderer)
+            action.setData(key)
             action.setCheckable(True)
             self.renderer_group.addAction(action)
             action.setChecked(key == selected or key == "OpenGL" and selected not in ("OpenGL", "Direct3D9"))
@@ -439,7 +491,8 @@ class MainWindow(QMainWindow):
         self.autosave_group.setExclusive(True)
         for minutes in AUTOSAVE_MINUTES:
             action = self._action(autosave_menu, f"Every {minutes} minutes" if minutes else "Off",
-                                  lambda _checked=False, m=minutes: self.set_autosave_minutes(m))
+                                  self._choose_autosave_minutes)
+            action.setData(minutes)
             action.setCheckable(True)
             self.autosave_group.addAction(action)
             self.autosave_actions[minutes] = action
@@ -698,7 +751,7 @@ class MainWindow(QMainWindow):
             # Recreate dimension-dependent rasters, scene bounds, feature grids
             # and the 3D mesh rather than updating the old sample windows.
             self._show_snapshot(document.to_model())
-            self._set_selection(document.selection)
+            self._set_selection(self.session.selection)
             if document.lighting_stale and not self._height_stale:
                 self.controllers.session_controller.set("recompute_lighting", True)
             self._height_stale = document.lighting_stale
@@ -714,12 +767,13 @@ class MainWindow(QMainWindow):
             if self.controllers.tool() == "AI Zones":
                 self.view.select_feature("zones", self.controllers.zones.record, center=False)
         if previous_objects != self.model.objects:
-            self.view.sync_objects(self.model, document.selection)
+            self.view.sync_objects(self.model, self.session.selection)
             self.view.set_type_names(self.type_names)
             if self.objects_dock is not None:
-                self.objects_dock.configure(self.model)
-            self._set_selection(document.selection)
-            self._refresh_templates()
+                self.objects_dock.sync_objects(self.model, self.controllers.objects._changed_ids)
+            self._set_selection(self.session.selection)
+            if {o.type_crc for o in previous_objects} != {o.type_crc for o in self.model.objects}:
+                self._refresh_templates()
         window, plane = self._pending_window or (None, None)
         if plane in (None, "layers"):
             self._configure_layers(self.model)
@@ -779,6 +833,7 @@ class MainWindow(QMainWindow):
 
 
     def _end_stroke(self):
+        self.controllers.objects.end_drag()
         return self.controllers.end_stroke()
 
     def _clear_stroke_gestures(self):
@@ -939,26 +994,24 @@ class MainWindow(QMainWindow):
     def _set_selection(self, ids):
         if self.model is None:
             return
-        incoming = list(ids)
-        ids = set(incoming) & {obj.objectid for obj in self.model.objects}
-        order = [oid for oid in self._selection_order if oid in ids]
-        order.extend(oid for oid in incoming if oid in ids and oid not in order)
-        self._selection_order = order
-        if self.document is not None:
-            self.document.selection = ids
+        if tuple(ids) != self.session.selection:
+            self.controllers.objects.select(ids)
+            return
+        ids = set(ids)
         rows = [i for i, obj in enumerate(self.model.objects) if obj.objectid in ids]
         self.view.select_objects(rows)
         if self.objects_dock is not None:
-            self.objects_dock.select_rows(rows)
+            self.objects_dock.select_objectids(ids)
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_selection"):
             self.terrain_view.set_selection(self._selection_order)
         self._request_object_actions()
 
-    def _dock_selection(self, rows):
+    def _dock_selection(self, objectids):
         if self.model is not None:
-            self._set_selection([self.model.objects[row].objectid for row in rows])
-            if len(rows) == 1:
-                self.view.centerOn(self.view.markers[rows[0]].pos())
+            self.controllers.objects.select(objectids)
+            if len(objectids) == 1:
+                row = next(i for i, obj in enumerate(self.model.objects) if obj.objectid == objectids[0])
+                self.view.centerOn(self.view.markers[row].pos())
 
     def _feature_dock_selected(self, family, index, point=-1):
         from ..features import TOOLS
@@ -1047,15 +1100,13 @@ class MainWindow(QMainWindow):
         """A click in the 3D view with the Select tool (Ctrl toggles)."""
         if self.model is None:
             return
-        if additive:
-            current = list(self._selection_order)
-            for oid in ids:
-                if oid in current:
-                    current.remove(oid)
-                else:
-                    current.append(oid)
-            ids = current
-        self._set_selection(ids)
+        self.controllers.objects.select(ids, mode="toggle" if additive else "primary")
+
+    def _bind_object_visibility(self, view):
+        setter = getattr(view, "set_hidden_objects", None)
+        if callable(setter):
+            setter(self.controllers.objects.hidden_ids())
+            self.controllers.objects.hidden_changed.connect(setter)
 
     def _terrain_feature_picked(self, family, index, point):
         self._select_feature(family, index, point)
@@ -1066,6 +1117,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_terrain_edit_links"):
             self._terrain_edit_links.release()
         self._terrain_edit_links = Links()
+        self._bind_object_visibility(view)
         from .viewport_input import ViewportInput
         if isinstance(getattr(view, "input", None), ViewportInput):
             view.input.bind_controllers(self.controllers)
@@ -1168,6 +1220,49 @@ class MainWindow(QMainWindow):
     def cut_selected(self, *_):
         if self.document is not None and self.controllers.registry.state("objects.cut").enabled:
             self.controllers.objects.cut()
+
+    def view_centre_hit(self):
+        """Cheap availability check: no kernel height lookup (refreshes call it often)."""
+        return self.view_centre_point(resolve_z=False) is not None
+
+    def view_centre_point(self, *, resolve_z=True):
+        doc = self.document
+        if doc is None: return None
+        if self.view_host.three_d_active() and self.terrain_view is not None:
+            from PySide6.QtCore import QPointF
+            surface = self.terrain_view
+            try:
+                if doc.kind == "space":
+                    from ..d3d.overlays import view_ray
+                    width,height = surface.width(),surface.height()
+                    ray = view_ray(surface.effective_camera,width,height,width/2,height/2)
+                    if ray is None or abs(ray[1][2]) < 1e-9: return None
+                    distance = -ray[0][2]/ray[1][2]
+                    if distance < 0: return None
+                    x,y,_ = ray[0]+distance*ray[1]
+                else:
+                    pick = getattr(surface,"pick_terrain",None)
+                    if not callable(pick): return None
+                    hit = pick(QPointF(surface.width()/2, surface.height()/2))
+                    if hit is None: return None
+                    x,y = grid_to_world(*hit)
+            except Exception:
+                return None
+        else:
+            centre = self.view.mapToScene(self.view.viewport().rect().center())
+            x, y = grid_to_world(centre.x(), -centre.y())
+        if doc.kind == "land" and not (0 <= x <= (doc.width-1)*20 and 0 <= y <= (doc.height-1)*20):
+            return None
+        try:
+            bounds = doc.playable_bounds() if doc.kind == "space" else None
+            if bounds is not None and not all(min(lo,hi) <= value <= max(lo,hi)
+                                               for value,lo,hi in zip((x,y),*bounds)):
+                return None
+            if not resolve_z:
+                return float(x), float(y), 0.
+            return kernel.object_position(doc.tree, doc.heights, x, y, 0.)
+        except Exception:
+            return None
 
     def _paste_point(self):
         point = self.view.cursor_world_position
@@ -1275,8 +1370,8 @@ class MainWindow(QMainWindow):
     def _template_inputs(self):
         provider = self.template_provider
         objects = self.controllers.objects
-        return (provider, getattr(self.document, "objects", ()), dict(provider.names), provider.index,
-                dict(provider.game), provider.xml, objects.get("type_search"), objects.get("placement_type"))
+        return (provider, frozenset(o.type_crc for o in getattr(self.document,"objects",())), dict(provider.names), provider.index,
+                dict(provider.game), provider.xml, objects.get("type_search"))
 
     def choose_template_index(self):
         path, _ = QFileDialog.getOpenFileName(self, "Template index", "", "Template indexes (*.json)")
@@ -1303,6 +1398,18 @@ class MainWindow(QMainWindow):
         self._end_stroke()
         if self.document is None or not (self.document.editable or self.document.objects_editable):
             return False
+        if self.shell is not None:
+            invalid = self.shell.validate_pending()
+            if invalid is not None:
+                widget, reason = invalid
+                self.controllers.objects.report("warning", reason)
+                self.shell.focus_pending(widget)
+                return False
+            try:
+                self.shell.commit_pending()
+            except Exception as exc:
+                self.controllers.objects.report("warning", error_message(exc))
+                return False
         if path is None and self.document.path is None:
             return self.save_as()
         try:
@@ -1519,7 +1626,7 @@ class MainWindow(QMainWindow):
         self._update_progress()
         self._queued_tasks.append(task)
         # Begin the quiet period on an event-loop turn, after startup/show work.
-        QTimer.singleShot(0, self._schedule_task_starts)
+        call_later(0, self, self._schedule_task_starts)
 
     def _schedule_task_starts(self, *_):
         if not self._closed and self._queued_tasks and not self._task_start_timer.isActive():
@@ -1799,14 +1906,16 @@ class MainWindow(QMainWindow):
             if hasattr(self, "_terrain_ready_links"):
                 self._terrain_ready_links.release()
             links = self._terrain_ready_links = Links()
-            def ready(moment):
-                links.release()
-                self._terrain_editing_ready(candidate)
-            links.connect(candidate.first_presented, ready)
+            links.connect(candidate.first_presented, self._terrain_first_presented)
             candidate.expect_first_present()
         reason = getattr(self.terrain_view, "renderer_fallback_reason", "")
         if reason:
             self.statusBar().showMessage(reason)
+
+    def _terrain_first_presented(self, _moment):
+        candidate = self.sender()
+        self._terrain_ready_links.release()
+        self._terrain_editing_ready(candidate)
 
     @Slot(str)
     def _defer_terrain_failure(self, message):
@@ -2135,7 +2244,11 @@ class MainWindow(QMainWindow):
         self.recent_menu.setEnabled(bool(paths))
         for path in paths:
             action = self.recent_menu.addAction(path)
-            action.triggered.connect(lambda _checked=False, p=path: self.open_map(p))
+            action.setData(path)
+            action.triggered.connect(self._open_recent)
+
+    def _open_recent(self, _checked=False):
+        self.open_map(self.sender().data())
 
     @staticmethod
     def _drop_paths(event: QDragEnterEvent | QDropEvent):

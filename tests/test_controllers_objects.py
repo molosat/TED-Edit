@@ -36,7 +36,7 @@ def test_commands_follow_selection_stroke_and_clipboard(objects_hub, monkeypatch
     objects.status.connect(lambda level, text: messages.append(text))
     assert hub.tool() == "Select"
     assert not registry.state("objects.copy").enabled and not registry.state("objects.paste").enabled
-    objects.select([12, 11], ordered=True)
+    objects.select([12, 11])
     assert hub.session.selection == (12, 11) and doc.selection == {11, 12}
     for command_id in ("objects.copy", "objects.cut", "objects.delete", "objects.rotate", "objects.duplicate"):
         assert registry.state(command_id).enabled, command_id

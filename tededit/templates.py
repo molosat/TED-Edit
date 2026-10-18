@@ -8,7 +8,7 @@ editor pairs matched (documented exclusions); all 240,488 known shipped records
 validated, and mixed legacy/upgraded maps survived editor and game checks.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import kernel
 
@@ -21,7 +21,7 @@ IN_MAP_NOTICE = "In-map duplication is disabled."
 class TemplateChoice:
     name: str
     source: str
-    objectid: int | None = None
+    type_crc: int | None = None
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,7 @@ class XmlCatalogue:
     factions: list[str]
     names: tuple[str, ...]
     offered: dict[str, tuple[str, ...]]
+    categories: dict[str, str] = field(default_factory=dict)
 
 
 class TemplateProvider:
@@ -68,7 +69,7 @@ class TemplateProvider:
             for obj in getattr(self.document, "objects", ()):
                 name = self.type_name(obj)
                 if name not in seen:
-                    choices.append(TemplateChoice(name, "map", obj.objectid))
+                    choices.append(TemplateChoice(name, "map", obj.type_crc))
                     seen.add(name)
         if self.index is not None:
             choices.extend(TemplateChoice(name, "index") for name in self.index.templates)
@@ -85,8 +86,19 @@ class TemplateProvider:
                            if name not in seen)
         return sorted(choices, key=lambda choice: (choice.name, choice.source))
 
+    def category(self, choice) -> str:
+        from .object_categories import editor_category
+        return editor_category(self.xml.definitions, choice.name) if self.xml else "Unknown"
+
+    def chip(self, choice) -> str:
+        from .object_categories import browser_chip
+        return browser_chip(self.category(choice), choice.name)
+
     def enabled(self, choice):
-        return choice.source in ("index", "game", "xml") or IN_MAP_DUPLICATE_VERIFIED
+        if choice.source == "map":
+            return bool(IN_MAP_DUPLICATE_VERIFIED and self.document is not None and
+                        any(o.type_crc == choice.type_crc for o in self.document.objects))
+        return choice.source in ("index", "game", "xml")
 
     def from_map(self, objectid):
         if not IN_MAP_DUPLICATE_VERIFIED:
@@ -114,7 +126,10 @@ class TemplateProvider:
 
     def resolve(self, choice):
         if choice.source == "map":
-            return self.from_map(choice.objectid)
+            matches = [o.objectid for o in self.document.objects if o.type_crc == choice.type_crc]
+            if not matches:
+                raise kernel.WriteRefusal("no-template", "The map no longer has this type and no other source offers it")
+            return self.from_map(min(matches))
         if choice.source == "xml":
             if self.xml is None or self.document is None:
                 raise kernel.WriteRefusal("no-template", "XML catalogue is unavailable")

@@ -121,6 +121,10 @@ def test_mmb_smooths_in_height_and_orbits_in_select(router, hub, surface, bumpy_
 
 
 def test_shift_wheel_cycles_placement_only_in_place(router, hub, surface):
+    from editing_helpers import object_map, fake_provider
+    hub.session.set_document("map", object_map())
+    hub.objects.provider = fake_provider(hub.session.map_document)
+    hub.objects.set("placement_type", hub.objects.provider.choices()[0])
     cycled = []; surface.cycle_placement.connect(cycled.append)
     select(router, hub, "Place"); before = surface.camera.distance
     router.wheel(wheel(120, Qt.ShiftModifier))

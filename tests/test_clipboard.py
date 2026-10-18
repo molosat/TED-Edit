@@ -13,6 +13,16 @@ from test_objects import NAMES, crc, fx, object_map, space_map
 from test_xml_templates import catalogue
 
 
+
+def paste_selection(doc, provider, clipboard, *point):
+    # Selection is session-owned; the controller publishes pasted ids.
+    from tededit.controllers import Controllers
+    from tededit.session import Session
+    hub = Controllers(Session()); hub.session.set_document("map",doc)
+    hub.objects.provider = provider; hub.objects.clipboard = clipboard
+    return hub.objects.paste(point)
+
+
 def test_centroid_binary32_selection_order():
     positions = [(20, 20, 16777216), (21, 21, 1), (22, 22, -16777216)]
     doc = MapDocument.from_bytes(fx.land_map(*[
@@ -40,7 +50,7 @@ def test_paste_land_sampler_rotation_undo_redo_save(object_map, resolve_on_copy)
     grid = kernel._modules().terrain.read_height_grid(doc.tree)
     grid = replace(grid, s16_values=tuple(int(v) for v in doc.heights.ravel()))
     sampler = kernel.import_kernel_module("ted_heightmap")._terrain_height
-    ids = doc.paste_objects(provider, clipboard, 60.12345, 65.98765, 500)
+    ids = paste_selection(doc, provider, clipboard, 60.12345, 65.98765, 500)
     assert len(ids) == 2 and doc.selection == set(ids)
     assert doc.history.labels == ("Paste objects",)
     for oid, entry in zip(ids, clipboard):
@@ -72,7 +82,7 @@ def test_partial_paste_keeps_order_and_selection(object_map):
     doc, _ = object_map
     provider = TemplateProvider(doc, NAMES)
     clipboard = doc.copy_objects([12, 11])
-    ids = doc.paste_objects(provider, clipboard, 110, 110)
+    ids = paste_selection(doc, provider, clipboard, 110, 110)
     assert len(ids) == 1
     assert doc.object(ids[0]).type_crc == doc.object(11).type_crc
     assert doc.object(ids[0]).rotation == doc.object(11).rotation

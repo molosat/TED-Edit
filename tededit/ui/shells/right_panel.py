@@ -11,7 +11,7 @@ TOOL_COMMANDS = {"height": ("height.recompute", "height.load_png", "height.expor
 
 
 def layer_setting(key):
-    return key.startswith("view.") and key.endswith(("_visible", "_opacity"))
+    return key.startswith("view.") and (key.endswith(("_visible", "_opacity")) or key == "view.faction_filter")
 
 
 class RightPanel(QWidget):
@@ -106,8 +106,7 @@ class RightPanel(QWidget):
                 button = QPushButton(command.label, page)
                 button.setObjectName(cid)
                 self.scope.bind_command(button, cid, run=False)
-                self.scope._links.connect(button.clicked, lambda _checked=False, c=cid:
-                    self.window.command_dispatcher.dispatch(c, parent=self))
+                self.scope._links.connect(button.clicked, self._dispatch_command)
                 # Commands stack at the same width as their setting group.
                 if controller_id == "height":
                     groups["Height Map"].addRow(button)
@@ -119,6 +118,9 @@ class RightPanel(QWidget):
             apply_theme(page)
         page, self.controls = self.pages[controller_id]
         page.show()
+
+    def _dispatch_command(self, _checked=False):
+        self.window.command_dispatcher.dispatch(self.sender().objectName(), parent=self)
 
     def focus_details(self, controller_id, key=""):
         self.pin(False)

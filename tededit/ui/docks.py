@@ -5,11 +5,11 @@ from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDockWidget, QHBoxLayout, QLabel,
     QScrollArea, QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
-    QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox, QFormLayout, QButtonGroup, QToolButton,
+    QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox, QFormLayout, QButtonGroup, QToolButton, QPushButton,
 )
 
 from ..model import MapModel
-from ..kernel import layer_index_max
+from ..kernel import layer_index_max, error_message
 from ..controllers.terrain import BRUSH_SETTINGS, TOOL_NAMES
 from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slot_palette
 from .height_map import HeightMapPanel
@@ -40,7 +40,7 @@ class LayersDock(QDockWidget):
             slider.setRange(0, 100)
             slider.setAccessibleName(f"{label} opacity")
             slider.setToolTip(f"Opacity: {self.controller.get(f'{key}_opacity')}%")
-            slider.valueChanged.connect(lambda value, s=slider: s.setToolTip(f"Opacity: {value}%"))
+            slider.valueChanged.connect(self._opacity_changed)
             self.checkboxes[key], self.sliders[key] = check, slider
             row.addWidget(check)
             row.addWidget(slider)
@@ -62,7 +62,13 @@ class LayersDock(QDockWidget):
         scroll.setWidgetResizable(True)
         scroll.setWidget(body)
         self.setWidget(scroll)
-        self._links.connect(self.controller.changed, lambda _name: self.changed.emit())
+        self._links.connect(self.controller.changed, self._controller_changed)
+
+    def _opacity_changed(self, value):
+        self.sender().setToolTip(f"Opacity: {value}%")
+
+    def _controller_changed(self, _name):
+        self.changed.emit()
 
     def release(self):
         for name in ("_links", "binder"):
@@ -138,6 +144,7 @@ class ObjectsDock(QDockWidget):
                       *(f"{p:.3f}" for p in obj.position), "Yes" if obj.has_team_entry else "No"]
             for column, value in enumerate(values):
                 self.table.setItem(row, column, QTableWidgetItem(value))
+            self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
             self.table.item(row, 1).setToolTip(f"0x{obj.type_crc:08X}")
         self.table.blockSignals(False)
         self.table.setEnabled("objects" not in model.errors)
@@ -145,13 +152,38 @@ class ObjectsDock(QDockWidget):
         self.table.resizeColumnsToContents()
         self._filter_rows()
 
+    def sync_objects(self, model, changed_ids):
+        self.model = model
+        objects = {o.objectid: o for o in model.objects}
+        self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()-1, -1, -1):
+                if self.table.item(row, 0).data(Qt.UserRole) not in objects:
+                    self.table.removeRow(row)
+            rows = {self.table.item(row, 0).data(Qt.UserRole): row for row in range(self.table.rowCount())}
+            for obj in model.objects:
+                if obj.objectid not in changed_ids:
+                    continue
+                row = rows.get(obj.objectid)
+                if row is None:
+                    row = self.table.rowCount()
+                    self.table.insertRow(row)
+                values = [str(obj.objectid), self.names.get(obj.type_crc, f"0x{obj.type_crc:08X}"),
+                          *(f"{p:.3f}" for p in obj.position), "Yes" if obj.has_team_entry else "No"]
+                for col, value in enumerate(values):
+                    self.table.setItem(row, col, QTableWidgetItem(value))
+                self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
+        finally:
+            self.table.blockSignals(False)
+        self._filter_rows()
+
     def set_type_names(self, names: dict[int, str]) -> None:
         self.names = dict(names)
         if self.model is not None:
-            selected = self.table.currentRow()
+            selected = [self.table.item(index.row(), 0).data(Qt.UserRole)
+                        for index in self.table.selectionModel().selectedRows()]
             self.configure(self.model)
-            if selected >= 0:
-                self.select_row(selected)
+            self.select_objectids(selected)
 
     def _filter_rows(self) -> None:
         query = self.filter.text().casefold().strip()
@@ -160,9 +192,15 @@ class ObjectsDock(QDockWidget):
 
     def _selection_changed(self) -> None:
         rows = self.table.selectionModel().selectedRows()
-        self.selection_changed.emit([row.row() for row in rows])
+        objectids = [self.table.item(row.row(), 0).data(Qt.UserRole) for row in rows]
+        self.selection_changed.emit(objectids)
         if rows:
-            self.selected.emit(rows[0].row())
+            self.selected.emit(objectids[0])
+
+    def select_objectids(self, objectids):
+        ids = set(objectids)
+        self.select_rows(row for row in range(self.table.rowCount())
+                         if self.table.item(row, 0).data(Qt.UserRole) in ids)
 
     def select_row(self, row: int) -> None:
         self.table.blockSignals(True)
@@ -205,7 +243,7 @@ class ToolsDock(QDockWidget):
             layout.addWidget(button)
         self.binder.register_editor("session.tool", self)
         self.binder.register_editor("height.operation", self)
-        self.group.buttonClicked.connect(lambda button: self.controller.set("tool", button.text(), force=True))
+        self.group.buttonClicked.connect(self._tool_clicked)
         form = QFormLayout()
         self._brush_form = form
         self.shape, self.falloff = QComboBox(), QComboBox()
@@ -253,11 +291,20 @@ class ToolsDock(QDockWidget):
         self._links.connect(self.controller.changed, self._session_changed)
         self._links.connect(self.controller.availability_changed, self._sync_buttons)
         # The old dock announced every tool-option change (the window re-reads the brush).
+        self._brush_setting_keys = {}
         for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
                            ("passability", ("shape", "radius", "code"))):
-            self._links.connect(getattr(self.controllers, name).changed,
-                                lambda key, keys=keys: self.changed.emit() if key in keys else None)
+            controller = getattr(self.controllers, name)
+            self._brush_setting_keys[controller] = keys
+            self._links.connect(controller.changed, self._brush_setting_changed)
         self.sync()
+
+    def _tool_clicked(self, button):
+        self.controller.set("tool", button.text(), force=True)
+
+    def _brush_setting_changed(self, key):
+        if key in self._brush_setting_keys[self.sender()]:
+            self.changed.emit()
 
     def release(self):
         for name in ("_links", "height_map", "_brush_scope", "binder"):
@@ -330,113 +377,262 @@ class PropertiesDock(QDockWidget):
     heading_requested = Signal(int, float)
 
     def __init__(self, parent=None, controllers=None, binder=None):
+        from ..object_fields import FIELDS
         super().__init__("Properties", parent)
         self.setObjectName("propertiesDock")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
         self.binder = self.binder.scope(self)
         self.binder.register_editor("objects.properties", self, prepare=self.prepare_pending)
+        self.controller = self.controllers.objects
+        self._links = Links()
+        self._loading = False
+        self._generation = 0
+        self._drafts, self._baselines, self._draft_generations = {}, {}, {}
+        self._pending, self._pending_meta = {}, {}
+        self._displayed_target = self.controller.prepared_target()
         self.objectid = None
-        body = QWidget()
-        form = QFormLayout(body)
+        body = QWidget(); form = QFormLayout(body)
         self.identity, self.type_name, self.team = QLabel(), QLabel(), QLabel()
-        self.z = QDoubleSpinBox()
-        self.x, self.y, self.heading = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
-        for field in (self.x, self.y, self.z, self.heading):
-            field.setDecimals(4)
-            field.setRange(-1e12, 1e12)
-            field.setKeyboardTracking(False)
+        form.addRow("objectid", self.identity); form.addRow("Type", self.type_name)
+        self.editors = {}
+        self._field_contexts = {}
+        for key in ("x", "y", "z"):
+            widget = self._spin(body)
+            setattr(self, key, widget)
+            form.addRow(key, widget)
+            self._connect_editor(key, widget)
+        for field in FIELDS:
+            if field.kind in ("bool", "bit"):
+                widget = QCheckBox(body)
+            elif field.kind == "owner":
+                widget = QComboBox(body)
+                widget.addItems([f"Owner {i}" for i in range(12)])
+            else:
+                widget = self._spin(body)
+            self.editors[field.key] = widget
+            widget.setObjectName("objects."+field.key)
+            form.addRow(field.label, widget)
+            self._connect_editor(field.key, widget)
+        self.heading = self.editors["angle_z"]
         self.heading.setSuffix(" deg")
-        for label, field in (("objectid", self.identity), ("Type", self.type_name), ("x", self.x),
-                             ("y", self.y), ("z", self.z), ("Heading", self.heading), ("Team entry", self.team)):
-            form.addRow(label, field)
-        for field in (self.x, self.y, self.z):
-            field.editingFinished.connect(self._move)
-        self.heading.editingFinished.connect(self._rotate)
+        form.addRow("Team entry", self.team)
         self.setWidget(DockScroll(body))
         self.configure(None, {}, False)
 
+    @staticmethod
+    def _spin(parent):
+        widget = QDoubleSpinBox(parent)
+        widget.setDecimals(4); widget.setRange(-1e8, 1e8); widget.setKeyboardTracking(False)
+        return widget
+
+    def _connect_editor(self, key, widget):
+        self._field_contexts[key] = widget
+        widget.setProperty("objectField", key)
+        if isinstance(widget, QDoubleSpinBox):
+            widget.lineEdit().setProperty("objectField", key)
+            self._links.connect(widget.lineEdit().textChanged, self._editor_changed)
+            self._links.connect(widget.valueChanged, self._editor_changed)
+            self._links.connect(widget.editingFinished, self._commit_editors)
+        else:
+            signal = widget.checkStateChanged if isinstance(widget, QCheckBox) else widget.currentIndexChanged
+            self._links.connect(signal, self._editor_changed)
+
+    def _editor_changed(self, *_):
+        key = self.sender().property("objectField")
+        widget = self._field_contexts[key]
+        if isinstance(widget, QCheckBox) and widget.checkState() == Qt.PartiallyChecked:
+            return
+        self._capture(key)
+        if not isinstance(widget, QDoubleSpinBox):
+            self._commit_editors()
+
+    def _capture(self, key):
+        if self._loading or key in self._drafts or not self._field_contexts[key].isEnabled(): return
+        target = self._displayed_target
+        if not target.objectids: return
+        doc = self.controller.session.map_document
+        if id(doc) != target.document_id: return
+        try:
+            obj = doc.object(target.objectids[-1])
+            baseline = obj.position if key in ("x", "y", "z") else doc.field_values(target.objectids, key)
+        except Exception as exc:
+            self._refuse_primary(error_message(exc))
+            return
+        for token, (names, frozen) in tuple(self._pending_meta.items()):
+            if key in names and frozen == target:
+                self._pending.pop(token,None); self._pending_meta.pop(token,None)
+        self._drafts[key] = target
+        self._draft_generations[key] = self._generation
+        self._baselines[key] = baseline
+
+    def _refuse_primary(self, reason):
+        from ..object_fields import PreparedTarget
+        self._displayed_target = PreparedTarget(id(self.controller.session.map_document), ())
+        self.invalidate_drafts()
+        self._drafts.clear(); self._baselines.clear(); self._draft_generations.clear()
+        self._pending.clear(); self._pending_meta.clear()
+        self.objectid = None
+        self.identity.setText(reason)
+        self.type_name.clear(); self.team.clear()
+        for widget in self._field_contexts.values():
+            widget.setEnabled(False)
+            widget.setToolTip(reason)
+
+    def invalidate_drafts(self):
+        self._generation = getattr(self,"_generation",0) + 1
+
     def release(self):
-        if getattr(self, "binder", None) is not None:
-            self.binder.release()
+        self.invalidate_drafts()
+        for name in ("_links","binder"):
+            resource = getattr(self,name,None)
+            if resource is not None: resource.release()
+
+    def _pending_for_display(self, key):
+        return any(key in names and target == self._displayed_target for names,target in self._pending_meta.values())
 
     def configure(self, obj, names, editable, *, move_enabled=True, space=False):
-        self.objectid = obj.objectid if obj else None
-        self.identity.setText(str(obj.objectid) if obj else "Select one object")
-        self.type_name.setText(names.get(obj.type_crc, f"0x{obj.type_crc:08X}") if obj else "")
-        self.z.setReadOnly(not space)
-        self.z.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.UpDownArrows if space
-                                else QDoubleSpinBox.ButtonSymbols.NoButtons)
-        self.team.setText(("Yes" if obj.has_team_entry else "No") if obj else "")
-        for field, value in ((self.x, obj.position[0] if obj else 0),
-                             (self.y, obj.position[1] if obj else 0),
-                             (self.z, obj.position[2] if obj else 0),
-                             (self.heading, obj.rotation[2] if obj else 0)):
-            field.blockSignals(True)
-            field.setValue(value)
-            field.setEnabled(obj is not None and editable and move_enabled and (field is not self.z or space))
-            field.blockSignals(False)
+        from ..object_fields import FIELDS, MIXED, PreparedTarget
+        ids = self.controller.selected_ids()
+        doc = self.controller.session.map_document
+        self._displayed_target = PreparedTarget(id(doc), ())
+        self.objectid = None
+        self.identity.clear(); self.type_name.clear(); self.team.clear()
+        try:
+            primary_id = ids[-1] if ids else None
+            selection = self.controller.session.selection
+            if doc is not None and selection and selection[-1] not in doc.object_occurrences():
+                primary_id = selection[-1]
+            primary = doc.object(primary_id) if doc is not None and primary_id is not None else obj
+        except Exception as exc:
+            self._refuse_primary(error_message(exc))
+            return
+        self.objectid = primary.objectid if primary is not None and len(ids) <= 1 else None
+        self.identity.setText(str(self.objectid) if self.objectid is not None else f"{len(ids)} objects" if ids else "Select one object")
+        self.type_name.setText(names.get(primary.type_crc, f"0x{primary.type_crc:08X}") if primary else "")
+        self.team.setText(("Yes" if primary.has_team_entry else "No") if primary else "")
+        self._displayed_target = self.controller.prepared_target()
+        self._loading = True
+        try:
+            for axis, widget in zip("xyz", (self.x,self.y,self.z)):
+                if axis in self._drafts or self._pending_for_display(axis): continue
+                index = "xyz".index(axis)
+                widget.setValue(primary.position[index] if primary else 0)
+                widget.setEnabled(primary is not None and editable and move_enabled and (axis != "z" or space))
+                widget.setToolTip("Land object z follows terrain" if axis == "z" and not space else "")
+            self.z.setReadOnly(not space)
+            self.z.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.UpDownArrows if space else QDoubleSpinBox.ButtonSymbols.NoButtons)
+            for field in FIELDS:
+                key, widget = field.key, self.editors[field.key]
+                if key in self._drafts or self._pending_for_display(key): continue
+                enabled, reason, value = self.controller.field_state(key)
+                widget.setEnabled(enabled and editable)
+                widget.setToolTip(reason)
+                if isinstance(widget, QDoubleSpinBox):
+                    widget.lineEdit().setPlaceholderText("Mixed" if value is MIXED else "")
+                    if value is MIXED or value is None: widget.clear()
+                    else: widget.setValue(float(value))
+                elif isinstance(widget, QCheckBox):
+                    widget.setTristate(value is MIXED)
+                    widget.setCheckState(Qt.PartiallyChecked if value is MIXED else Qt.Checked if value else Qt.Unchecked)
+                else:
+                    catalogue = getattr(self.controller.provider,"xml",None)
+                    factions = catalogue.factions if catalogue else []
+                    for i in range(12): widget.setItemText(i, factions[i] if i < len(factions) else f"Owner {i}")
+                    widget.setCurrentIndex(-1 if value is MIXED or value is None else int(value))
+        finally:
+            self._loading = False
 
     def refresh_values(self):
-        doc = self.controllers.objects.session.map_document
-        if doc is None or self.objectid is None:
-            return
-        obj = doc.object(self.objectid)
-        for widget, value in zip((self.x, self.y, self.z, self.heading), (*obj.position, obj.rotation[2])):
-            blocked = widget.blockSignals(True)
-            try:
-                widget.setValue(value)
-            finally:
-                widget.blockSignals(blocked)
+        host = self.controller.host
+        if host is not None and hasattr(host, "_request_object_actions"): host._request_object_actions()
 
     def prepare_pending(self):
-        doc, oid = self.controllers.objects.session.map_document, self.objectid
-        if doc is None or oid is None:
-            return []
-        widgets = (self.x, self.y, self.z, self.heading)
-        edits = []
-        obj = doc.object(oid)
-        values = tuple(pending_value(w, "objects.properties", old) if w.isEnabled() else old
-                       for w, old in zip(widgets, (*obj.position, obj.rotation[2])))
-        axes = 3 if self.z.isEnabled() and not self.z.isReadOnly() else 2
-        position = values[:axes]
-        if not values_equal(position, obj.position[:axes]):
-            x, y = position[:2]
-            z = position[2] if axes == 3 else None
-
-            def move(d, _):
-                if not values_equal((x, y, z)[:axes], d.object(oid).position[:axes]):
-                    return d.move_object(oid, x, y, z=z)
-
-            edits.append(document_edit(self.x, "objects.properties", self.controllers.objects, doc, "map",
-                                       move, identity=PendingIdentity(doc, "object.position", (("objectid", oid),)),
-                                       value=position, refresh=self.refresh_values))
-        if not values_equal(values[3], obj.rotation[2]):
-            heading = values[3]
-
-            def rotate(d, _):
-                if not values_equal(heading, d.object(oid).rotation[2]):
-                    return d.rotate_object(oid, heading)
-
-            edits.append(document_edit(self.heading, "objects.properties", self.controllers.objects, doc, "map",
-                                       rotate, identity=PendingIdentity(doc, "object.heading", (("objectid", oid),)),
-                                       value=heading, refresh=self.refresh_values))
+        from .bindings import PendingEdit, PendingInputError, read_pending
+        from ..object_fields import MIXED
+        existing = list(self._pending.values())
+        for edit in existing:
+            try: edit.stage()
+            except Exception as exc: raise PendingInputError(edit.widget,edit.key,error_message(exc)) from exc
+        specs, positions = [], {}
+        for key, target in tuple(self._drafts.items()):
+            widget = getattr(self,key) if key in ("x","y","z") else self.editors[key]
+            if self._draft_generations[key] != self._generation:
+                self.controller.report("warning", "The pending editor was unmounted")
+                raise PendingInputError(widget,"objects.properties","The pending editor was unmounted")
+            baseline = self._baselines[key]
+            previous = baseline["xyz".index(key)] if key in ("x","y","z") else baseline
+            if isinstance(widget, QDoubleSpinBox):
+                value = read_pending(widget,"objects.properties") if previous is MIXED else pending_value(widget,"objects.properties",previous)
+            elif isinstance(widget, QCheckBox): value = widget.isChecked()
+            else: value = widget.currentIndex()
+            if values_equal(value, previous):
+                self._drafts.pop(key,None); self._baselines.pop(key,None); self._draft_generations.pop(key,None)
+                continue
+            if key in ("x","y"):
+                if target not in positions:
+                    spec = dict(key="xy", target=target, widget=widget, names=[], baseline=baseline,
+                                value=list(baseline[:2]), argument=[0.,0.])
+                    positions[target] = spec; specs.append(spec)
+                spec = positions[target]; index = "xy".index(key)
+                spec["value"][index] = value; spec["argument"][index] = value-baseline[index]
+                spec["names"].append(key)
+            else:
+                specs.append(dict(key=key,target=target,widget=widget,names=[key],value=value,argument=value))
+        edits = existing
+        for spec in specs:
+            key, target, widget = spec["key"],spec["target"],spec["widget"]
+            value = tuple(spec["value"]) if key == "xy" else spec["value"]
+            argument = tuple(spec["argument"]) if key == "xy" else spec["argument"]
+            generation = self._generation
+            document = self.controller.session.map_document
+            def stage(k=key,v=argument,t=target,g=generation):
+                if g != self._generation:
+                    self.controller.report("warning", "The pending editor was unmounted")
+                    raise ValueError("The pending editor was unmounted")
+                return self.controller.property_operations(k,v,target=t)
+            try: stage()
+            except Exception as exc: raise PendingInputError(widget,"objects.properties",error_message(exc)) from exc
+            token = object()
+            def commit(k=key,v=argument,t=target,g=generation,token=token):
+                if g != self._generation:
+                    self.controller.report("warning", "The pending editor was unmounted")
+                    return False
+                if not self.controller.validate_target(t): return False
+                if k == "xy": accepted = self.controller.move_selection_by(*v,target=t)
+                elif k == "z": accepted = self.controller.set_selection_z(v,target=t)
+                else: accepted = self.controller.set_field(k,v,target=t)
+                if accepted:
+                    self._pending.pop(token,None); self._pending_meta.pop(token,None)
+                    self.refresh_values()
+                return accepted
+            field = "object.position" if key == "xy" else "object.heading" if key == "angle_z" else "object."+key
+            selector = (("objectid",target.objectids[0]),) if len(target.objectids) == 1 else (("objectids",target.objectids),)
+            identity = PendingIdentity(document, field, selector)
+            edit = PendingEdit(widget,"objects.properties",lambda: None,commit,identity,value,document,stage)
+            self._pending[token] = edit
+            self._pending_meta[token] = (tuple(spec["names"]),target)
+            for name in spec["names"]:
+                self._drafts.pop(name,None); self._baselines.pop(name,None); self._draft_generations.pop(name,None)
+            edits.append(edit)
         return edits
 
-    def _move(self):
-        if self.objectid is not None and self.x.isEnabled():
-            obj = self.controllers.objects.session.map_document.object(self.objectid)
-            axes = 2 if self.z.isReadOnly() else 3
-            position = tuple(pending_value(widget, "objects.properties", old)
-                             for widget, old in zip((self.x, self.y, self.z)[:axes], obj.position))
-            if not values_equal(position, obj.position[:axes]):
-                self.move_requested.emit(self.objectid, *position[:2], position[2] if axes == 3 else None)
+    def _commit_editors(self, *_):
+        if self._loading: return
+        try:
+            for edit in self.prepare_pending(): edit.commit()
+        except Exception as exc:
+            doc = self.controller.session.map_document
+            valid_ids = {o.objectid for o in getattr(doc, "objects", ())}
+            targets = [*self._drafts.values(),*(target for _,target in self._pending_meta.values())]
+            if all(t.document_id == id(doc) and all(oid in valid_ids and self.controller.visible(oid) for oid in t.objectids)
+                   for t in targets):
+                self._drafts.clear(); self._baselines.clear(); self._draft_generations.clear()
+                self._pending.clear(); self._pending_meta.clear()
+                self.refresh_values()
+            self.controller.report("warning", str(exc))
 
-    def _rotate(self):
-        if self.objectid is not None and self.heading.isEnabled():
-            current = self.controllers.objects.session.map_document.object(self.objectid).rotation[2]
-            value = pending_value(self.heading, "objects.properties", current)
-            if not values_equal(value, current):
-                self.heading_requested.emit(self.objectid, value)
+    def _move(self): self._commit_editors()
+    def _rotate(self): self._commit_editors()
 
 
 class PlacementDock(QDockWidget):
@@ -464,7 +660,22 @@ class PlacementDock(QDockWidget):
         layout = QVBoxLayout(body)
         for widget in (self.search, self.types, self.cell_snap, self.spacing, self.notice):
             layout.addWidget(widget)
-        self.setWidget(body)
+        for key, label, widget in (
+            ("mode", "Mode", QComboBox(body)),
+            ("random_angle", "Random Angle", QCheckBox("Random Angle",body)),
+            ("scatter_rate", "Objects per second", QDoubleSpinBox(body)),
+            ("scatter_radius", "Scatter radius", QDoubleSpinBox(body))):
+            widget.setObjectName("objects."+key)
+            if not isinstance(widget,QCheckBox): layout.addWidget(QLabel(label,body))
+            layout.addWidget(widget)
+            self.binder.bind(widget,"objects."+key)
+            setattr(self,key,widget)
+        self.binder.register_editor("objects.add_list", self.types)
+        for cid in ("objects.clear_add_list","objects.place_at_centre"):
+            button=QPushButton(self.controllers.registry.command(cid)[1].label,body)
+            button.setObjectName(cid);layout.addWidget(button)
+            self.binder.bind_command(button,cid)
+        self.setWidget(DockScroll(body))
         self.binder.bind(self.search, "objects.type_search")
         self.binder.bind(self.cell_snap, "objects.cell_snap")
         self.binder.bind(self.spacing, "objects.spacing")
@@ -481,8 +692,14 @@ class PlacementDock(QDockWidget):
                 resource.release()
 
     def _controller_changed(self, name):
-        if name in ("type_search", "placement_type"):
+        if name == "type_search":
             self.refresh()
+        elif name == "placement_type":
+            blocked = self.types.blockSignals(True)
+            current = self.controller.get(name)
+            self.types.setCurrentIndex(next((i for i in range(self.types.count()) if self.types.itemData(i) == current), -1))
+            self.types.blockSignals(blocked)
+            self.changed.emit()
 
     def _availability(self):
         self.types.setEnabled(self.controller.applicability("placement_type").enabled)

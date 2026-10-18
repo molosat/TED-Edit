@@ -118,6 +118,12 @@ class SessionController(ToolController):
                 self.report("warning", choice.reason if choice and choice.reason else f"{value} is unavailable")
                 return False
             self.hub.end_stroke()
+        if name == "tool" and value in ("Select", "Place") and hasattr(self.hub, "objects"):
+            objects = self.hub.objects
+            if not getattr(objects, "_changing_mode", False):
+                mapped = "Place" if objects.get("mode") in ("Place", "Scatter") else "Select"
+                if mapped != value:
+                    objects.set("mode", value)
         return super().set(name, value, force=force)
 
     SETTINGS = (
@@ -215,7 +221,7 @@ class SessionController(ToolController):
         return self.set("tool", "Water")
 
     def choose_objects(self):
-        return self.set("tool", "Place")
+        return self.hub.objects.set("mode", self.hub.objects.get("mode"), force=True)
 
     def choose_decals(self):
         return self.set("tool", "Decals")
