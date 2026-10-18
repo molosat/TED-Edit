@@ -12,9 +12,10 @@ loader (``ObjectAssets``); this module uploads them and binds constants.
 - Blocks are recorded many at a time in one native call, replaced in place,
   and only when the camera, the lighting or the object changes, or (trees
   only) when the scene clock moves.
-- The ready draws live in flat arrays rebuilt only when objects or materials
-  change, so a frame's culling, LOD choice (pass45), sorting and draw records
-  are vectorized rather than a Python loop over every placed sub-mesh.
+- The ready draws live in flat arrays, rebuilt when materials change and
+  patched when objects do (only the changed objects' rows are built), so a
+  frame's culling, LOD choice (pass45), sorting and draw records are
+  vectorized rather than a Python loop over every placed sub-mesh.
 - Materials are uploaded a few at a time within a per-frame budget, so a
   large map never stalls the GUI thread; objects appear as their materials
   become ready.
@@ -29,6 +30,7 @@ loader (``ObjectAssets``); this module uploads them and binds constants.
 """
 
 from dataclasses import dataclass
+from itertools import compress
 import math
 from pathlib import Path
 import time
@@ -170,9 +172,8 @@ class _Flat:
         # OBJECT_FF_LIMIT of them.
         self.fixed = np.array([m.fixed for _, _, m in entries], dtype=bool).reshape(n)
         self.fixed_slots = np.full(n, -1, dtype=np.int64)
-        fixed = np.flatnonzero(self.fixed)
-        self.fixed_slots[fixed[:OBJECT_FF_LIMIT]] = np.arange(min(len(fixed), OBJECT_FF_LIMIT))
-        self.fixed_dropped = max(0, len(fixed) - OBJECT_FF_LIMIT)
+        self._number_fixed()
+        self.fixed_done = np.zeros(n, dtype=bool)   # preset set at its slot under fixed_key
         self.fixed_key = None
         # The recorded state of each draw's block: id, frame serial and (trees)
         # clock, and the scene's record of it ([block, serial, material key, clock]).
@@ -183,6 +184,63 @@ class _Flat:
         self.selected_serial = None
         self.selected = np.zeros(n, dtype=bool)
         self.distance = np.zeros(n)
+
+    def _number_fixed(self):
+        self.fixed_slots = np.full(len(self.fixed), -1, dtype=np.int64)
+        fixed = np.flatnonzero(self.fixed)
+        self.fixed_slots[fixed[:OBJECT_FF_LIMIT]] = np.arange(min(len(fixed), OBJECT_FF_LIMIT))
+        self.fixed_dropped = max(0, len(fixed) - OBJECT_FF_LIMIT)
+
+    _DRAW_ARRAYS = ("centres", "radii", "worlds", "lods", "tree", "background", "transparent", "terrain_mesh",
+                    "shadow", "group", "extrusions", "sites", "rows", "effects", "fixed", "blocks", "serials",
+                    "times", "selected", "distance")
+    _DRAW_LISTS = ("entries", "keys", "overrides", "records")
+    _OBJECT_ARRAYS = ("boxes", "max_lods", "lod_biases", "object_ids", "last_factors", "last_lods")
+
+    def patched(self, changed, extra):
+        """These arrays without the draws of the ``changed`` objectids, then
+        ``extra`` (a _Flat of those objects' new draws): what a rebuild gives
+        when the changed objects were placed last, keeping the other draws'
+        recorded blocks, LOD state and fixed-function presets."""
+        flat = _Flat.__new__(_Flat)
+        kept_objects = ~np.isin(self.object_ids, np.fromiter(changed, dtype=np.int64, count=len(changed)))
+        keep = kept_objects[self.object_rows]
+        for name in self._DRAW_ARRAYS:
+            setattr(flat, name, np.concatenate((getattr(self, name)[keep], getattr(extra, name))))
+        kept_rows = keep.tolist()
+        for name in self._DRAW_LISTS:
+            setattr(flat, name, list(compress(getattr(self, name), kept_rows)) + getattr(extra, name))
+        for name in self._OBJECT_ARRAYS:
+            setattr(flat, name, np.concatenate((getattr(self, name)[kept_objects], getattr(extra, name))))
+        renumbered = np.cumsum(kept_objects) - 1
+        flat.object_rows = np.concatenate((renumbered[self.object_rows[keep]],
+                                           extra.object_rows + int(kept_objects.sum())))
+        # The new draws' layouts join this flat's (ids only group the block recording).
+        flat.layouts = list(self.layouts)
+        ids = {layout: i for i, layout in enumerate(flat.layouts)}
+        mapping = np.array([ids.setdefault(layout, len(ids)) for layout in extra.layouts], dtype=np.int64)
+        flat.layouts = list(ids)
+        flat.layout_rows = np.concatenate((self.layout_rows[keep], mapping[extra.layout_rows]))
+        # A slot only names a fixed-function draw's preset: a kept draw keeps
+        # its slot (and its preset), the others take the free ones. Over the
+        # limit, which draws go without depends on the order, so they are
+        # numbered as a rebuild numbers them.
+        kept = int(keep.sum())
+        flat.fixed_done = np.zeros(len(flat.fixed), dtype=bool)
+        if int(flat.fixed.sum()) > OBJECT_FF_LIMIT:
+            flat._number_fixed()
+            flat.fixed_done[:kept] = self.fixed_done[keep] & (self.fixed_slots[keep] == flat.fixed_slots[:kept])
+        else:
+            flat.fixed_slots = np.concatenate((self.fixed_slots[keep], np.full(len(extra.fixed), -1, dtype=np.int64)))
+            flat.fixed_done[:kept] = self.fixed_done[keep]
+            wanting = np.flatnonzero(flat.fixed & (flat.fixed_slots < 0))
+            free = np.ones(OBJECT_FF_LIMIT, dtype=bool)
+            free[flat.fixed_slots[flat.fixed_slots >= 0]] = False
+            flat.fixed_slots[wanting] = np.flatnonzero(free)[:len(wanting)]
+            flat.fixed_dropped = 0
+        flat.fixed_key = self.fixed_key
+        flat.selected_serial = None
+        return flat
 
 
 class ObjectScene:
@@ -230,6 +288,9 @@ class ObjectScene:
         self._frame_key = None
         self._serial = 0
         self._flat = None
+        # The flat arrays an object edit invalidated, and the objectids whose
+        # draws changed since: the next _flatten patches them.
+        self._patch_base, self._patch_oids = None, set()
         self.failures = []
         self._lists = ([], [], [], [], [])
         self._distances = ([], [], [], [], [])
@@ -253,6 +314,7 @@ class ObjectScene:
             # Another map: its objects start their LOD choice afresh, as the
             # engine's new instances do (pass50 §3).
             self._lod_state = {}
+            self._invalidate()
         self._document = document
         self._settings_stale = True
 
@@ -355,23 +417,27 @@ class ObjectScene:
                 self._drop_object(oid)
         for oid in [oid for oid in self._lod_state if oid not in objects]:
             del self._lod_state[oid]
+        placed = []
         for oid, obj in objects.items():
             forced = force is True or (bool(force) and oid in force)
-            if not forced and self._objects.get(oid) == obj and oid in self._draws:
+            previous = self._objects.get(oid)
+            if not forced and (previous is obj or previous == obj) and oid in self._draws:
                 continue
             self._drop_object(oid)
             draws, skipped = (object_draws(obj, assets, self._wind, shadows=True, light=self._light,
                                            lighting=self.lighting)
                               if assets is not None else ([], {}))
             self._objects[oid], self._draws[oid], self._skipped[oid] = obj, draws, skipped
-            self._flat = None
-        self._queue_missing()
+            self._invalidate(oid)
+            placed.append(oid)
+        self._queue_missing(placed)
 
     def _drop_object(self, oid):
-        for key in list(self._object_blocks.pop(oid, ())):
+        blocks = self._object_blocks.pop(oid, ())
+        for key in list(blocks):
             self._delete_block(key)
-        if oid in self._draws:
-            self._flat = None
+        if oid in self._draws or blocks:
+            self._invalidate(oid)
         self._objects.pop(oid, None)
         self._draws.pop(oid, None)
         self._skipped.pop(oid, None)
@@ -381,15 +447,17 @@ class ObjectScene:
         if entry is None:
             return
         self._object_blocks.get(key[0], set()).discard(key)
-        self._flat = None
+        # A dropped object's rows leave the flat arrays with it; other callers
+        # (a released material, everything) rebuild them.
         try:
             self.renderer.delete_param_block(entry[0])
         except RendererError:
             pass  # the block went with its effect
 
-    def _queue_missing(self):
+    def _queue_missing(self, oids=None):
+        """Queue the materials the draws (of ``oids``, or all) need."""
         queued = set(self._pending)
-        for draws in self._draws.values():
+        for draws in (self._draws.values() if oids is None else (self._draws[oid] for oid in oids)):
             for draw in draws:
                 key = (*draw.material, draw.background)
                 if key not in self._materials and key not in queued:
@@ -470,7 +538,7 @@ class ObjectScene:
     def _release_material(self, key):
         material = self._materials.pop(key, None)
         self._material_models.pop(key, None)
-        self._flat = None
+        self._invalidate()
         for block_key in [k for k, entry in self._blocks.items() if entry[2] == key]:
             self._delete_block(block_key)
         if material is None:
@@ -502,7 +570,7 @@ class ObjectScene:
         self._cloud_users = {}
         self._effect_frames = {}
         self._frame_key = None
-        self._flat = None
+        self._invalidate()
         self._lists = ([], [], [], [], [])
 
     # --- building ---------------------------------------------------------
@@ -546,7 +614,7 @@ class ObjectScene:
             if key in self._materials:
                 continue
             self._materials[key] = self._load_material(key)
-            self._flat = None
+            self._invalidate()
 
     def _load_material(self, key):
         model_key, mesh_index, sub_index, background = key
@@ -649,10 +717,32 @@ class ObjectScene:
 
     # --- per frame --------------------------------------------------------
 
+    def _invalidate(self, oid=None):
+        """Drop the flat arrays: all of them, or (an ``oid`` re-placed or
+        dropped) only that object's draws, which _flatten then patches."""
+        if oid is None:
+            self._flat = self._patch_base = None
+            self._patch_oids = set()
+            return
+        if self._flat is not None:
+            self._patch_base, self._patch_oids = self._flat, set()
+            self._flat = None
+        if self._patch_base is not None:
+            self._patch_oids.add(oid)
+
     def _flatten(self):
+        base, changed = self._patch_base, self._patch_oids
+        self._patch_base, self._patch_oids = None, set()
+        if base is None:
+            return self._flat_of(self._draws)
+        # A re-placed object went to the end of _draws: the patched arrays
+        # keep the others' order and take the changed ones after them.
+        return base.patched(changed, self._flat_of([oid for oid in self._draws if oid in changed]))
+
+    def _flat_of(self, oids):
         entries = []
-        for oid, draws in self._draws.items():
-            for index, draw in enumerate(draws):
+        for oid in oids:
+            for index, draw in enumerate(self._draws[oid]):
                 material = self._materials.get((*draw.material, draw.background))
                 if material is not None:
                     entries.append(((oid, index), draw, material))
@@ -904,7 +994,8 @@ class ObjectScene:
     def _fixed_presets(self, flat, view, projection):
         """Per frame: the frame's view, projection and lights for the
         fixed-function draws; their presets (world matrix, frame states) are
-        rebuilt only with the flat arrays or the lighting."""
+        set for new or renumbered draws, and for all of them when the lighting
+        or the device changes."""
         slots = np.flatnonzero(flat.fixed_slots >= 0)
         if not len(slots):
             return
@@ -912,7 +1003,10 @@ class ObjectScene:
         self.renderer.set_texture_transform(OBJECT_FF_MATRIX - 1, np.asarray(projection, dtype=np.float32))
         self.renderer.set_fixed_function(np.eye(4), view, projection, prim_lights(self.lighting), d3d_material())
         key = (id(self.lighting), getattr(self.renderer, "reset_generation", None))
-        if flat.fixed_key == key:
+        if flat.fixed_key != key:
+            flat.fixed_done[:] = False
+        slots = slots[~flat.fixed_done[slots]]
+        if not len(slots):
             return
         lighting = self.lighting
         common = [(STATE_RENDER, 0, RS["FOGSTART"], _float_bits(lighting.fog_start)),
@@ -930,6 +1024,7 @@ class ObjectScene:
             self.renderer.set_texture_transform(matrix, np.asarray(flat.worlds[i], dtype=np.float32))
             self.renderer.set_state_preset(OBJECT_FF_PRESET + 2 * slot + 2, states + common
                                            + [(STATE_TRANSFORM, 0, D3DTS_WORLD, matrix)])
+        flat.fixed_done[slots] = True
         flat.fixed_key = key
 
     def _render_cube(self):
