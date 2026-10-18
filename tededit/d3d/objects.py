@@ -155,6 +155,7 @@ class ObjectAssets:
     textures: dict           # texture name (lower case) -> bytes
     factions: tuple
     failures: tuple = ()
+    colour_override: tuple | None = None  # fixed RGBA for isolated asset captures
 
 
 def object_request(model, document=None):
@@ -701,7 +702,8 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
     model = assets.models.get(key) if key else None
     if model is None:
         return [], {}
-    colour = colorization(otype, getattr(obj, "owner", None), assets.factions)
+    colour = (np.asarray(assets.colour_override, dtype=np.float32) if assets.colour_override is not None
+              else colorization(otype, getattr(obj, "owner", None), assets.factions))
     if colour is None:
         return [], {"owner": 1}
     alt = damage_alt(getattr(obj, "health", None), otype.thresholds, otype.alternates)

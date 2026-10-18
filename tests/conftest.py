@@ -26,6 +26,7 @@ def isolated_session_state(monkeypatch, tmp_path_factory):
     themselves; that patch replaces this default.
     """
     root = tmp_path_factory.mktemp("session")
+    monkeypatch.setenv("LOCALAPPDATA", str(root / "user"))
     monkeypatch.setenv("TEDEDIT_AUTOSAVE_DIR", str(root / "autosave"))
     try:
         from PySide6.QtCore import QSettings

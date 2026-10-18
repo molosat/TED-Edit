@@ -8,6 +8,7 @@ import threading
 import numpy as np
 
 DLL_PATH = Path(__file__).resolve().parents[1] / "native" / "tedrender.dll"
+RENDERER_VERSION = '2'  # Bump when shader binding or the capture path changes.
 UNKNOWN_KEY = -2
 NOT_READY = -4
 WINDOW_LOST = -5

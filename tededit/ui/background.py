@@ -62,6 +62,12 @@ def build_object_templates(root, names, mods=()):
     return load_or_build(GameData(root, **_mod_options(mods)), names)
 
 
+def thumbnail_sources(root, mods=(), cache_root=None):
+    """Fresh live-renderer policies, constructed away from the GUI thread."""
+    options = dict(_mod_options(mods), cache_root=cache_root)
+    return GameData(root, **options), GameData(root, patches=False, **options)
+
+
 def build_xml_catalogue(root, mods=()):
     """Read the editor's Add Object list without constructing any templates."""
     from .. import kernel

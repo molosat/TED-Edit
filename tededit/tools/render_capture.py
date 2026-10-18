@@ -2,9 +2,12 @@
 editor's overlays on a hidden native Windows widget."""
 
 import argparse
+import math
 from dataclasses import replace
 from pathlib import Path
 import sys
+
+import numpy as np
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
@@ -27,6 +30,9 @@ from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..document import MapDocument
 from ..gamedata import GameData, find_game_roots
+
+
+THUMBNAIL_TEAM_COLOUR = (.5, .5, .5, 1.)
 
 
 def camera_argument(value):
@@ -87,6 +93,54 @@ def shield_cells(document, root, mods=()):
     """The document's base-shield ring cells {(x, y): bits} (pass52)."""
     from ..placement_tools import document_shield_cells
     return document_shield_cells(document, root, mods)
+
+
+def capture_object(renderer, effects, assets, type_name, size, yaw):
+    """Capture one fitted type through the same ObjectScene as map captures."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from ..alo import model_box
+    from ..gamedata import type_crc
+    from ..model import ObjectInfo
+    from ..d3d.camera import EditorCamera
+    from ..d3d.objects import model_key, object_matrix
+
+    crc = type_crc(type_name)
+    otype = assets.types[crc]
+    box = model_box(assets.models[model_key(otype)])
+    if box is None:
+        raise ValueError('Model has no finite bounds')
+    low, high = (np.asarray(v, dtype=float) for v in box)
+    corners = np.array([(x, y, z, 1.) for x in (low[0], high[0])
+                        for y in (low[1], high[1]) for z in (low[2], high[2])])
+    points = (corners @ object_matrix((0., 0., 0.), (0., 0., 0.), otype.scale))[:, :3]
+    target = (points.min(axis=0) + points.max(axis=0)) * .5
+    radius = max(float(np.linalg.norm(points - target, axis=1).max()), 1.)
+    # Narrow perspective approximates orthographic framing without changing the
+    # shared renderer's projection contract. Fit the entire bounding sphere.
+    distance = radius / math.sin(math.radians(20.) / 2.) * 1.12
+    camera = EditorCamera(target, 25., yaw, min(distance, 59000.), fov_deg=20.,
+                          near=max(.01, distance - radius * 2.), far=distance + radius * 3.)
+    obj = ObjectInfo(1, crc, (0., 0., 0.), (0., 0., 0.), False, health=1.)
+    model = SimpleNamespace(objects=(obj,), heights=None)
+    # Background types belong in the same fitted, foreground preview scene.
+    assets = replace(assets, types={crc: replace(otype, in_background=False)},
+                     factions=(), colour_override=THUMBNAIL_TEAM_COLOUR)
+    scene = ObjectScene(renderer, effects)
+    try:
+        scene.set_model(model)
+        scene.set_document(None)
+        scene.set_assets(assets)
+        scene.set_shadows(False)
+        scene.sync(camera, size, size, budget=None)
+        draws = scene.background_draws + scene.opaque_draws + scene.transparent_draws
+        if not draws:
+            raise ValueError('No drawable model materials: ' + '; '.join(scene.status))
+        rgba = renderer.capture(size, size, draws, clear=(.12, .16, .20))
+        rgba[..., 3] = 255
+        return rgba
+    finally:
+        scene.clear()
 
 
 def capture_scene(renderer, effects, model, document, textures, camera, width, height, prims=True,

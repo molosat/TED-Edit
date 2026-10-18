@@ -11,6 +11,25 @@ from test_d3d_scene import FakeRenderer
 from test_ui_smoke import app
 
 
+def test_capture_object_fits_model_and_releases_scene():
+    from types import SimpleNamespace
+    from test_d3d_objects import ObjectRenderer, assets_for
+    assets = assets_for(names=('HOUSE',))
+    class Capture(ObjectRenderer):
+        def capture(self, width, height, draws, clear):
+            assert width == height == 192 and draws
+            self.captured = True
+            return np.zeros((height, width, 4), dtype=np.uint8)
+    renderer = Capture()
+    effects = SimpleNamespace(resolve=lambda name: SimpleNamespace(data=name.encode()))
+    image = render_capture.capture_object(renderer, effects, assets, 'HOUSE', 192, 90)
+    assert image.shape == (192, 192, 4) and (image[..., 3] == 255).all()
+    assert renderer.captured
+    for kind, resources in (('effect', renderer.effects), ('mesh', renderer.meshes),
+                            ('texture', renderer.textures), ('block', renderer.blocks)):
+        assert set(resources) <= {resource for released_kind, resource in renderer.released if released_kind == kind}
+
+
 class StubPost:
     """PostScene's interface: the tail is a marker after the scene's draws."""
     calls = []

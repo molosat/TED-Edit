@@ -2,6 +2,7 @@
 
 import html
 import math
+import os
 from dataclasses import replace
 from datetime import datetime
 import sys
@@ -151,6 +152,13 @@ class MainWindow(QMainWindow):
         self.texture_catalog = None
         self._game_generation = self._map_generation = 0
         self._tasks = {}
+        from ..thumbnails.cache import ThumbnailCache
+        from ..thumbnails.manager import ThumbnailManager
+        self.thumbnail_manager = ThumbnailManager(
+            ThumbnailCache(), os.environ.get('TEDEDIT_THUMBNAIL_BACKEND', 'd3d'))
+        self.thumbnail_manager.setParent(self)
+        self.thumbnail_manager.status.connect(self._controller_status)
+        self.thumbnail_manager.task_starter = self._start_thumbnail_task
         self._background_ready = Event()
         self._background_ready.set()
         self.destroyed.connect(self._background_ready.set)
@@ -1464,6 +1472,8 @@ class MainWindow(QMainWindow):
         if self._confirm_unsaved():
             self.renderer_recovery.cancel_recovery()
             self._save_layout()
+            self.thumbnail_manager.stop()
+            self.thumbnail_manager.task_starter = None
             self.autosave_timer.stop()
             self._shell_refresh_timer.stop()
             self._detach_tasks()
@@ -1659,6 +1669,7 @@ class MainWindow(QMainWindow):
                               "Loading XML object catalogue…" if "xml" in active else "")
 
     def set_game_folder(self, root):
+        self.thumbnail_manager.stop()
         self._game_generation += 1
         self._game_root = Path(root) if root else None
         self.game_data = None
@@ -1740,6 +1751,22 @@ class MainWindow(QMainWindow):
         self._update_progress()
         if key[1] != self._game_generation:
             return
+        if key[0] == 'thumbnails':
+            self.thumbnail_manager.accept_fingerprints(key[2], result)
+            return
+        if key[0] == 'thumbnail_sources':
+            if key[2] != self.thumbnail_manager.generation:
+                return
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f'Thumbnails unavailable. {result}')
+            else:
+                assets, xml, choices = result
+                try:
+                    self.thumbnail_manager.start(assets, xml, choices)
+                except Exception as exc:  # thumbnails never break a game load (§6)
+                    self.thumbnail_manager.stop()
+                    self.statusBar().showMessage(f'Thumbnails unavailable. {exc}')
+            return
         if key[0] in ("names", "templates", "xml"):
             self._request_catalog_actions()
         if key[0] == "names":
@@ -1791,6 +1818,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
             else:
                 self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types{self._mod_status()}")
+                self._start_thumbnails(result)
         elif key[0] == "footprints":
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Obstacle footprints unavailable. {result}")
@@ -1854,6 +1882,24 @@ class MainWindow(QMainWindow):
 
     def _mod_status(self):
         return f"; active mod: {self._mods[-1]}" if self._mods else ""
+
+    def _start_thumbnail_task(self, generation, operation):
+        self._start_task(('thumbnails', self._game_generation, generation), operation)
+
+    def _start_thumbnails(self, catalogue):
+        from .background import thumbnail_sources
+        if self.game_data is None:
+            return
+        # Resolver construction and fingerprinting both stay on the task pool.
+        choices = [(name, kind) for kind in ('land', 'space') for name in catalogue.offered[kind]]
+        manager = self.thumbnail_manager
+        manager.stop()
+        data = self.game_data
+        root, mods, cache_root = data.root, tuple(getattr(data, 'mods', ()) or ()), getattr(data, 'cache_root', None)
+        def prepare():
+            assets, xml = thumbnail_sources(root, mods, cache_root)
+            return assets, xml, choices
+        self._start_task(('thumbnail_sources', self._game_generation, manager.generation), prepare)
 
     def set_type_names(self, names):
         resolved = {}

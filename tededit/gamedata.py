@@ -88,16 +88,18 @@ class GameData:
     ``collisions`` records (CRC, first name, other name) from type-name indexing.
     """
 
-    def __init__(self, root: str | Path, *, patches: bool = True, mods=None):
+    def __init__(self, root: str | Path, *, patches: bool = True, mods=None, cache_root=None):
         _wait_for_background()
         self.root = Path(root).expanduser().resolve()
         self.mods = tuple(Path(mod).expanduser().resolve() for mod in (mods or ()))
         self._patches = patches
+        self.cache_root = Path(cache_root) if cache_root is not None else _cache_dir()
         data = _child(self.root, "Data")
         if data is None or not data.is_dir():
             raise FileNotFoundError(f"No Data directory in {self.root}")
         self.collisions: list[tuple[int, str, str]] = []
         self._archives = {}
+        self._archive_stats = {}
         self._packed = {}
         self._layers = []
         # Published by the install worker, never populated by a UI refresh.
@@ -156,6 +158,11 @@ class GameData:
 
     def _archive_index(self, path: Path):
         _wait_for_background()
+        stat = path.stat()
+        freshness = (stat.st_size, stat.st_mtime_ns)
+        if self._archive_stats.get(path) != freshness:
+            self._archives.pop(path, None)
+            self._packed.pop(path, None)
         if path not in self._archives:
             meg = import_kernel_module("meg_format")
             raw = path.read_bytes()
@@ -167,7 +174,61 @@ class GameData:
                 _wait_for_background()
                 packed[_path(entry.name)] = entry
             self._packed[path] = packed
+            self._archive_stats[path] = freshness
         return self._packed[path]
+
+    def identity(self) -> tuple[str, tuple[str, ...]]:
+        return str(self.root), tuple(str(mod) for mod in self.mods)
+
+    def source_fingerprint(self, path) -> str | None:
+        source = self._source(_path(path))
+        if source is None:
+            return None
+        file, entry = source
+        if entry is None:
+            stat = file.stat()
+            record = ('loose', str(file), stat.st_size, stat.st_mtime_ns)
+        else:
+            record = ('meg', str(file), entry.offset, entry.size)
+        return json.dumps(record, separators=(',', ':'))
+
+    def content_hash(self, path) -> str | None:
+        """Hash winning bytes, validating the on-disk memo against current metadata."""
+        record = self.source_fingerprint(path)
+        if record is None:
+            return None
+        source, entry = self._source(_path(path))
+        stat = source.stat()
+        memo_key = hashlib.sha256(json.dumps(
+            (record, str(source), stat.st_size, stat.st_mtime_ns),
+            separators=(',', ':')).encode('utf-8')).hexdigest()
+        memo = self.cache_root / 'content-hashes.json'
+        try:
+            index = json.loads(memo.read_text(encoding='utf-8'))
+            if not isinstance(index, dict):
+                index = {}
+        except (OSError, ValueError):
+            index = {}
+        if memo_key in index:
+            return index[memo_key]
+        digest = hashlib.sha256(self.read(path)).hexdigest()
+        index[memo_key] = digest
+        # Bound the memo; losing a racing writer's entries only costs rehashing.
+        index = dict(list(index.items())[-4096:])
+        temporary = None
+        try:
+            memo.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=memo.parent,
+                                             suffix='.tmp', delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(index, stream)
+            temporary.replace(memo)
+        except OSError:
+            _LOG.debug('Cannot write content-hash memo', exc_info=True)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return digest
 
     def _source(self, key: str):
         for loose, megs in reversed(self._layers):
@@ -275,7 +336,8 @@ def type_names(gamedata: GameData) -> dict[int, str]:
     Only metadata and derived names are cached, never XML or texture payloads.
     An unavailable/unwritable cache does not prevent reading the install.
     """
-    cache = _cache_dir() / f"types-{gamedata._cache_key()}.json"
+    cache = getattr(gamedata, "cache_root", None) or _cache_dir()
+    cache = Path(cache) / f"types-{gamedata._cache_key()}.json"
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
         names = {int(crc): name for crc, name in saved["names"].items()}
