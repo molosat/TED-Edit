@@ -233,6 +233,9 @@ def test_d3d_shell_switch_resizes_renderer_at_most_once_per_direction(make_windo
     if start_in_3d:
         window.tabs.setCurrentIndex(1)
         app.processEvents()
+        # The new 3D view's minimum frees central width, and the Legacy dock
+        # columns regrow toward their size hints. Settle that before switching.
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
     view = None
     try:
         for name in ("modern", "legacy"):

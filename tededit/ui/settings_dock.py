@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, 
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import fields, kernel
-from .bindings import (Links, PendingIdentity, dock_context, document_edit, read_pending,
+from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, read_pending,
                        display_matches, values_equal, prepare_record_edit)
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
 from .command_dispatch import CommandDispatcher
@@ -252,6 +252,7 @@ class SettingsDock(QDockWidget):
         self.material_set_buttons = {}
         self.environment_current = self.environment_available = None
         self._loading = False
+        self.setWidget(DockScroll())
         self.configure(self.controller.map_document)
 
     def configure(self, document):
@@ -276,7 +277,7 @@ class SettingsDock(QDockWidget):
         if self._page_binder is not None:
             self._page_binder.release()
             self._page_binder = None
-        old = self.widget()
+        old = self.widget().takeWidget()
         body = QWidget()
         layout = QVBoxLayout(body)
         self.tabs = QTabWidget()
@@ -284,7 +285,7 @@ class SettingsDock(QDockWidget):
         self.notice.setWordWrap(True)
         layout.addWidget(self.tabs)
         layout.addWidget(self.notice)
-        self.setWidget(body)
+        self.widget().setWidget(body)
         if old is not None:
             old.deleteLater()
         self.editors, self.selectors = {}, {}

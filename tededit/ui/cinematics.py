@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
 
 from ..cinematic import TRACK_NAMES, codec
 from ..controllers import Controllers
-from .bindings import (Links, PendingIdentity, dock_context, document_edit, read_pending,
+from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, read_pending,
                        pending_value, display_matches, values_equal, PendingEdit)
 from .prompts import QtPrompts
 
@@ -96,7 +96,7 @@ class CinematicsDock(QDockWidget):
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
-        self.setWidget(body)
+        self.setWidget(DockScroll(body))
         self.binder.register_editor("cinematics.slot", self.tracks)
         self.binder.register_editor("cinematics.frame", self.current_frame, prepare=self.prepare_frame_pending)
         self.binder.register_editor("cinematics.keys", self.table, prepare=self.prepare_pending)

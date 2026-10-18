@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget,
 
 from ..replay import EVENT_TYPES, OpaqueEntry, hard_point_crc
 from ..controllers import Controllers
-from .bindings import (Links, PendingIdentity, dock_context, document_edit, read_pending,
+from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, read_pending,
                        pending_value, display_matches, values_equal, PendingEdit, PendingInputError)
 from .prompts import QtPrompts
 
@@ -215,7 +215,7 @@ class EventsDock(QDockWidget):
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
-        self.setWidget(body)
+        self.setWidget(DockScroll(body))
         self.binder.register_editor("events.frame", self.current_frame, prepare=self.prepare_frame_pending)
         self.binder.register_editor("events.entries", self.table, prepare=self.prepare_pending)
         self._links.connect(self.controller.status, self._status)

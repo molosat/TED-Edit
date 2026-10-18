@@ -15,7 +15,8 @@ from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slo
 from .height_map import HeightMapPanel
 
 from ..controllers.view import D3D_LAYER_NOTES, DEFAULT_OPACITY, LAYER_LABELS, TOGGLE_ONLY_LAYERS  # noqa: F401
-from .bindings import Links, PendingIdentity, dock_context, document_edit, pending_value, values_equal
+from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, pending_value,
+                       values_equal)
 
 
 class LayersDock(QDockWidget):
@@ -351,7 +352,7 @@ class PropertiesDock(QDockWidget):
         for field in (self.x, self.y, self.z):
             field.editingFinished.connect(self._move)
         self.heading.editingFinished.connect(self._rotate)
-        self.setWidget(body)
+        self.setWidget(DockScroll(body))
         self.configure(None, {}, False)
 
     def release(self):

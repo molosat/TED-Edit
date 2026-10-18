@@ -288,11 +288,9 @@ class ViewHost(QObject):
             return
         for name, widget in shell.chrome().items():
             self.frame.take(name, widget)
-        pending = getattr(getattr(self.window, "interface_switcher", None), "pending", None)
-        if pending is not None and pending.state == "rollback":
-            # A failed mount may precede the transaction's final activation.
-            # Settle the stripped frame's constraints before restoring docks.
-            self.frame.layout().activate()
+        # Settle the stripped frame's constraints before docks return. A stale
+        # Modern minimum would squeeze the dock areas at the final activation.
+        self.frame.layout().activate()
         self.tabs.tabBar().show()
         blocked = self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(self._legacy_index)

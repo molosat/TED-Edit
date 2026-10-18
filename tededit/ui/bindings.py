@@ -12,9 +12,10 @@ from numbers import Real
 from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, QSize, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
-from PySide6.QtWidgets import QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox
+from PySide6.QtWidgets import (QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox,
+                               QLineEdit, QScrollArea, QSpinBox)
 
 from ..controllers.schema import CommitPolicy, StateSource, ValueState
 
@@ -1038,3 +1039,29 @@ def dock_context(parent, controllers=None, binder=None):
         if parent is not None:
             parent.binder = binder
     return controllers, binder
+
+
+class DockScroll(QScrollArea):
+    """Scrolls a dock's body vertically. Stacked docks then add a small minimum
+    height to the Legacy window, not their forms' full heights; the body keeps
+    its minimum width, so dock columns size as they did unscrolled."""
+
+    def __init__(self, body=None):
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if body is not None:
+            self.setWidget(body)
+
+    def minimumSizeHint(self):
+        hint, body = super().minimumSizeHint(), self.widget()
+        if body is None:
+            return hint
+        width = body.minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width() + 2 * self.frameWidth()
+        return QSize(max(hint.width(), width), hint.height())
+
+    def event(self, event):
+        if event.type() == QEvent.Type.LayoutRequest:
+            self.updateGeometry()  # the body's minimum width changed
+        return super().event(event)
+

@@ -799,7 +799,9 @@ def test_switch_resizes_view_once_at_final_geometry(make_window, app, monkeypatc
             assert all(size == view.size() and suspended for size, suspended in resizes)
             assert resumes == [view.size()]
             if destination == "legacy":
-                assert len(restores) == int(rearranged)
+                # Settling the stripped frame first keeps Qt from redistributing
+                # docks, so even a rearranged layout usually needs no restore.
+                assert len(restores) <= int(rearranged)
                 assert window.shell.save_layout() == captured
                 assert window.settings.value("windowState") == captured
                 if rearranged:

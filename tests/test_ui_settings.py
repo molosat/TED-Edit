@@ -160,15 +160,19 @@ def test_reconfigure_ignores_focus_out_from_retiring_editors(dock, settings_map,
     # against the document being swapped in (or against no document).
     doc, raw = settings_map
     retiring = dock.editors["map.name"]
-    original = dock.setWidget
+    scroll = dock.widget()
+    original = scroll.takeWidget
+    detached = []
 
-    def set_widget(body):
+    def take_widget():
         retiring.commit()   # the editingFinished slot; called directly so a failure raises here
-        original(body)
+        detached.append(True)
+        return original()
 
-    monkeypatch.setattr(dock, "setWidget", set_widget)
+    monkeypatch.setattr(scroll, "takeWidget", take_widget)
     other = MapDocument.from_bytes(raw, "other.ted") if replacement == "other" else None
     dock.configure(other)
+    assert detached == [True]
     assert not doc.history.labels and not doc.dirty
     if other is not None:
         assert not other.history.labels and not other.dirty

@@ -50,7 +50,7 @@ def test_enabled_land_read_only_space_and_empty(dock, material_map, monkeypatch)
     dock.configure(MapDocument.from_bytes(fx.space_map()))
     assert all(not b.isEnabled() for b in dock.material_set_buttons.values())
     dock.configure(None)
-    assert not dock.widget().isEnabled()
+    assert not dock.widget().widget().isEnabled()
 
 
 def test_save_dialog_exports_preview_and_suffix(dock, material_map, monkeypatch, tmp_path):

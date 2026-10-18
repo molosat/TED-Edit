@@ -90,6 +90,14 @@ def make_window(app, monkeypatch, request):
         window.show()
         windows.append(window)
         assert wait_for(lambda: window.isVisible(), 2000)
+        # Keep the frame on screen (800 px is too tall at 150% on 1080p). The
+        # D3D back buffer starts monitor-sized, so an on-screen view fits it.
+        available = window.screen().availableGeometry()
+        frame = window.frameGeometry().size() - window.size()
+        window.resize(min(1280, available.width() - frame.width()), min(800, available.height() - frame.height()))
+        window.move(available.topLeft())
+        fits = lambda: available.contains(window.frameGeometry())  # noqa: E731
+        assert wait_for(fits, 2000), (window.frameGeometry(), available, window.minimumSizeHint())
         return window
     yield make
     for window in windows:
@@ -176,6 +184,11 @@ def qualify_d3d_scene(window):
 def open_map(window, make_map, size):
     doc, _ = make_map(*SIZES[size], lighting=True)
     assert window.open_map(doc.path)
+    # Dock minimums after a map opens must not push the window past the screen.
+    from PySide6.QtWidgets import QApplication
+    QApplication.processEvents()
+    available = window.screen().availableGeometry()
+    assert available.contains(window.frameGeometry()), (window.frameGeometry(), available, window.minimumSizeHint())
     if window.controllers.session_controller.get("renderer") == "Direct3D9":
         window.tabs.setCurrentIndex(1)
         qualify_d3d_scene(window)  # all asset work and populated-scene presentation precede timing
@@ -226,8 +239,8 @@ def test_d3d_round_trips_meet_the_targets(make_window, make_map, size):
             assert switch(window, name) == (True, "")
             samples.append(swap_record(probe, start, visible, size_before))
             pixel = view._pixel_size()
-            # The buffer starts monitor-sized and only grows; a view larger
-            # than every monitor (a window taller than the screen) grows it once.
+            # The buffer starts monitor-sized and only grows; the window fits
+            # the screen, so neither shell's view may outgrow it.
             growths += pixel[0] > buffer[0] or pixel[1] > buffer[1]
             scene_resources(view)
     timings = list(window.interface_switcher.timings)
@@ -237,10 +250,9 @@ def test_d3d_round_trips_meet_the_targets(make_window, make_map, size):
     RESULTS[f"d3d_round_trips_{size}"] = summary
     assert summary["swaps"] == 20 and summary["continuity_errors"] == [], summary
     # Both shells resize the viewport within the existing back buffer. Every
-    # swap counts toward latency; none may replace the device, and only a view
-    # that outgrows the buffer may reset it, at most once.
-    assert view.renderer is renderer and growths <= 1, summary
-    assert summary["device_resets"] == growths, summary
+    # swap counts toward latency; none may replace or reset the device.
+    assert view.renderer is renderer and growths == 0, summary
+    assert summary["device_resets"] == 0, summary
     assert summary["p95_ms"] < TARGET_MS, summary
     assert list(window.document.history.labels) == labels and window.document.dirty
 

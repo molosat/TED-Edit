@@ -126,7 +126,7 @@ def test_settings_notice_exists_before_controller_configuration(app, environment
         controller.report("ok", "")  # force the constructor's status callback too
 
     def status(dock, level, text):
-        assert dock.notice is not None and dock.notice.parent() is dock.widget()
+        assert dock.notice is not None and dock.notice.parent() is dock.widget().widget()
         calls.append((level, text))
         original_status(dock, level, text)
 

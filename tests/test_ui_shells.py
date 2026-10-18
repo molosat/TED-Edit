@@ -158,6 +158,22 @@ def test_window_starts_in_legacy_with_every_dock(make_window):
     assert window.tabs.count() == 2 and not window.view_host.three_d_active()
 
 
+# A 1920 x 1080 screen at 150% leaves about 690 logical pixels above the taskbar.
+LEGACY_MIN_HEIGHT_BUDGET = 700
+
+
+def test_default_legacy_window_fits_a_scaled_screen(make_window, settings_map, object_map, app):
+    window = make_window()
+    for doc, _raw in (settings_map, object_map):
+        assert window.open_map(doc.path)
+        app.processEvents()
+        docks = {name: getattr(window, f"{name}_dock").minimumSizeHint().height() for name in DOCK_NAMES}
+        # Stacked dock minimums add up; one taller than the screen makes Qt grow
+        # the window past it (1332 logical px on a 912 px screen before this).
+        assert window.minimumSizeHint().height() < LEGACY_MIN_HEIGHT_BUDGET, docks
+        assert window.height() <= 800, docks
+
+
 def test_modern_is_themed_editing_shell_and_has_no_docks(map_window, fake_3d):
     window = map_window
     window.controllers.session_controller.set("tool", "Raise", force=True)
