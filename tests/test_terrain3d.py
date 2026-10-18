@@ -63,7 +63,7 @@ def test_flat_canvas_covers_negative_and_positive_object_bounds():
     assert mesh.flat and not mesh.has_light
     np.testing.assert_array_equal(mesh.bounds, [[-420, -620, 0], [220, 820, 0]])
     markers = object_markers(snapshot)
-    np.testing.assert_array_equal(markers[:, 2], [1, 21, 1, 21])
+    np.testing.assert_array_equal(markers[:, 2], [1000, 1020, -998, -978])
     assert markers.shape == (4, 6)
     assert np.any(markers[0, 3:] != markers[2, 3:])
 
@@ -74,7 +74,7 @@ def test_empty_space_still_has_a_plane():
     assert np.all(mesh.bounds[1, :2] > mesh.bounds[0, :2])
 
 
-def test_bilinear_height_and_marker_base_ignore_object_z():
+def test_bilinear_height_and_marker_base_uses_object_z():
     heights = np.array([[0, 20], [40, 100]], np.float32)
     assert sample_height(heights, 10, 10) == 40
     assert sample_height(heights, 5, 10) == 30
@@ -82,7 +82,10 @@ def test_bilinear_height_and_marker_base_ignore_object_z():
     assert sample_height(heights, 20, 20) == 100
     obj = ObjectInfo(1, 1, (10, 10, 1000), (0, 0, 0), False)
     markers = object_markers(model(heights, objects=(obj,)))
-    np.testing.assert_array_equal(markers[:, :3], [[10, 10, 41], [10, 10, 61]])
+    np.testing.assert_array_equal(markers[:, :3], [[10, 10, 1001], [10, 10, 1021]])
+    without_z = ObjectInfo(2, 1, (10, 10), (0, 0, 0), False)
+    fallback = object_markers(model(heights, objects=(without_z,)))
+    np.testing.assert_array_equal(fallback[:, :3], [[10, 10, 41], [10, 10, 61]])
 
 
 def test_bilinear_texture_resize_identity_and_centre():

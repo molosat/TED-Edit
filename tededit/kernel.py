@@ -509,6 +509,16 @@ class ObjectOperation:
     batch: int | None = None
 
 
+def _local_object_operation(op):
+    """Known writers confined to objects, team/index data and base markers."""
+    return (isinstance(op, ObjectOperation)
+            and op.kind in ("move", "rotate", "field", "place", "duplicate", "delete")
+            and (op.kind != "field" or op.value[0] in (
+                "object.position", "object.rotation", "object.owner", "object.health",
+                "object.enable_level", "object.ai_usable", "object.spawns_garrisons",
+                "object.render_flags")))
+
+
 def object_capabilities(kind="land"):
     """(move/rotate, delete) as the kernel allows them for this map kind.
 
@@ -531,12 +541,14 @@ def _object_capabilities(tools, kind, writes, deletes, position, rotation):
     return writes and all(value in ("both", kind) for value in (position, rotation)), deletes
 
 
-def _owner_health(ted_objects, ted):
+def _owner_health(ted_objects, ted, *, records=None):
     """Record index -> (owner, health) from transform minis 0x02 (u32) and
     0x03 (f32); a mini that is absent or malformed reads as None."""
     import struct
     out = {}
-    for index, record in enumerate(ted_objects._object_records(ted)):
+    if records is None:
+        records = ted_objects._object_records(ted)
+    for index, record in enumerate(records):
         minis = ted_objects._transform_minis(record) or ()
         owner = health = None
         for mini in minis:
@@ -548,9 +560,10 @@ def _owner_health(ted_objects, ted):
     return out
 
 
-def _decoded_object_fields(objects, tree):
+def _decoded_object_fields(objects, tree, *, records=None):
     registry = import_kernel_module("ted_fields").REGISTRY
-    records = objects._object_records(tree)
+    if records is None:
+        records = objects._object_records(tree)
     decoded = []
     for record in records:
         minis = objects._transform_minis(record) or ()
@@ -586,6 +599,56 @@ def object_roster(data):
                             tuple(obj.rotation), obj.has_team_entry,
                             *states.get(obj.occurrence_index, (None, None)), decoded[obj.occurrence_index])
                  for obj in m.objects.objects_roster(tree))
+
+
+def incremental_object_roster(data, previous, operations):
+    """Decode touched records only; retain occurrence order and held entries.
+
+    The kernel still reads identities/transforms and team membership for every
+    record. Unexpected counts/order, ambiguous ids and unknown intents take
+    the full read path rather than guessing how a writer changed the layout.
+    """
+    expected = [obj.objectid for obj in previous]
+    touched = set()
+    if len(set(expected)) != len(expected):
+        return object_roster(data)
+    for op in operations:
+        if not _local_object_operation(op):
+            return object_roster(data)
+        touched.add(op.objectid)
+        if op.kind in ("place", "duplicate"):
+            if op.objectid in expected:
+                return object_roster(data)
+            expected.append(op.objectid)
+        elif op.kind == "delete":
+            if op.objectid not in expected:
+                return object_roster(data)
+            expected.remove(op.objectid)
+    m = _modules(editing=False)
+    tree = parse_readonly(data)
+    roster = m.objects.objects_roster(tree)
+    if [obj.objectid for obj in roster] != expected:
+        return object_roster(data)
+    records = m.objects._object_records(tree)
+    if len(records) != len(roster):
+        return object_roster(data)
+    entries = {obj.objectid: obj for obj in previous}
+    # Synthesis may regenerate team membership for existing owner types too.
+    # These records are collateral changes of the placement, not untouched.
+    for obj in roster:
+        held = entries.get(obj.objectid)
+        if held is not None and (held.type_crc, held.position, held.rotation, held.has_team_entry) != (
+                obj.type_crc, tuple(obj.position), tuple(obj.rotation), obj.has_team_entry):
+            touched.add(obj.objectid)
+    selected = [obj for obj in roster if obj.objectid in touched]
+    changed_records = [records[obj.occurrence_index] for obj in selected]
+    states = _owner_health(m.objects, tree, records=changed_records)
+    decoded = _decoded_object_fields(m.objects, tree, records=changed_records)
+    for index, obj in enumerate(selected):
+        entries[obj.objectid] = ObjectInfo(
+            obj.objectid, obj.type_crc, tuple(obj.position), tuple(obj.rotation),
+            obj.has_team_entry, *states[index], decoded[index])
+    return tuple(entries[obj.objectid] for obj in roster)
 
 
 def space_extent(tree):

@@ -134,7 +134,9 @@ def test_refused_object_save_preserves_source_and_target(object_map, monkeypatch
     doc.move_object(11, 30, 50)
     def refuse(*args, **kwargs):
         raise kernel.WriteRefusal("synthetic-object-gate", "no")
-    monkeypatch.setattr(kernel._modules().edit, "apply_edits", refuse)
+    # Object readback already gated the preview. Save validates the final
+    # terrain installation without replaying those verified object writes.
+    monkeypatch.setattr(kernel, "stage_document", refuse)
     target = tmp_path / "target.ted"
     target.write_bytes(b"existing")
     for path in (doc.path, target):
@@ -254,14 +256,14 @@ def test_index_wrong_build_refuses_without_replacing_loaded_index(object_map, te
     assert provider.index is original and not doc.dirty
 
 
-def test_population_gate_refusal_leaves_file_untouched(object_map, template_index_path, monkeypatch):
+def test_staged_placement_save_refusal_leaves_file_untouched(object_map, template_index_path, monkeypatch):
     doc, raw = object_map
     provider = TemplateProvider(doc)
     provider.load_index(template_index_path)
     doc.place_object(provider, TemplateChoice("PROP_A", "index"), 40, 40)
     def refuse(*args, **kwargs):
         raise kernel.WriteRefusal("synthetic-populate-gate", "no")
-    monkeypatch.setattr(kernel._modules().populate, "registry_gate", refuse)
+    monkeypatch.setattr(kernel, "stage_document", refuse)
     with pytest.raises(SaveRefused, match="synthetic-populate-gate"):
         doc.save()
     assert doc.path.read_bytes() == raw and doc.dirty

@@ -141,7 +141,8 @@ def test_legacy_object_drag_finalizes_on_every_boundary(window, app, object_map,
     app.sendEvent(window.view.viewport(), QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(end), QPointF(end),
                   Qt.NoButton, Qt.LeftButton, mods))
     h = window.controllers
-    assert doc.history.stroke is not None and not h.strokes.active
+    assert doc.history.stroke is None and not h.strokes.active
+    assert h.objects._drag_pending is not None
     if boundary == "release":
         QTest.mouseRelease(window.view.viewport(), Qt.LeftButton, mods, end)
     elif boundary == "tool-change":

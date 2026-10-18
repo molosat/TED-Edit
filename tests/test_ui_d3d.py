@@ -407,6 +407,7 @@ def test_native_view_places_the_overlays_and_follows_the_tool(app):
         effect_names = ("TerrainPassability",)
         failures = ["Overlay texture editor_select_overlay.tga missing; drawing white"]
         terrain_draws, brush_draws, selection_draws, boundary_draws = [("pass",)], [("blob",)], [("ring",)], [("line",)]
+        object_draws = []
         def __getattr__(self, name):
             return lambda *args, **kwargs: calls.append((name, args))
     view._scene, view._objects, view._prims, view._overlays = scene, Objects(), Prims(), Overlays()

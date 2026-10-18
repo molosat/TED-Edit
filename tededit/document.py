@@ -242,9 +242,9 @@ class MapDocument:
         operations = [replace(op, batch=self._object_batch) for op in operations]
         # Validate every member before changing display, history or pending ops.
         staged = kernel.stage_object_operations(self._object_preview_bytes, operations)
-        objects = kernel.object_roster(staged)
         if staged == self._object_preview_bytes:
             return False
+        objects = kernel.incremental_object_roster(staged, self.objects, operations)
         automatic = self.history.stroke is None
         if automatic:
             self.begin_stroke(label)
@@ -423,29 +423,35 @@ class MapDocument:
 
     def move_objects(self, positions, *, keep_z=False, cell_snap=False):
         """Move x/y pairs; space maps also accept explicit x/y/z triples."""
-        operations = []
-        blocked = self.obstacle_cells(exclude=positions) if cell_snap else set()
-        bounds = self.playable_bounds() if cell_snap and self.kind == "land" else None
-        for objectid, coordinates in positions.items():
+        import math
+        from functools import partial
+        from .placement_tools import resolve_move_positions
+        from .terrain import sample_height
+        objects = {oid: self.object(oid) for oid in positions}
+        for coordinates in positions.values():
             if len(coordinates) not in (2, 3):
                 raise kernel.WriteRefusal("invalid-position", "Position requires x/y or space x/y/z")
-            obj = self.object(objectid)
-            x, y = coordinates[:2]
-            if cell_snap and self.kind == "land" and not obj.has_team_entry:
-                from .placement_tools import snap_position
-                x, y = snap_position(x, y, self.passability, blocked, bounds)
-                object_keep_z = False
-            else:
-                object_keep_z = keep_z
-            z = obj.position[2]
-            if len(coordinates) == 3:
-                if kernel.document_kind(self.tree) != "space":
-                    raise kernel.WriteRefusal("terrain-z", "Land object z follows terrain")
-                z = coordinates[2]
-            position = kernel.object_position(self.tree, self.heights, x, y, z, keep_z=object_keep_z)
-            if cell_snap:
-                blocked.update(self._footprint_cells(obj.type_crc, position, obj.rotation[2]))
-            operations.append(kernel.ObjectOperation("move", objectid, position))
+            if not all(math.isfinite(float(v)) for v in coordinates):
+                raise kernel.WriteRefusal("invalid-position", "Position must be finite")
+            if len(coordinates) == 3 and self.kind != "space":
+                raise kernel.WriteRefusal("terrain-z", "Land object z follows terrain")
+        world = None if self.heights is None else self.heights.astype(np.float32) * self.height_scale
+        resolved = resolve_move_positions(objects, positions, kind=self.kind,
+            land_extent=((self.width-1)*20., (self.height-1)*20.),
+            height_at=partial(sample_height, world), keep_z=keep_z, cell_snap=cell_snap,
+            passability=self.passability,
+            blocked=self.obstacle_cells(exclude=positions) if cell_snap else (),
+            bounds=self.playable_bounds() if cell_snap and self.kind == "land" else None,
+            footprints={obj.type_crc: self.obstacle_footprint(obj.type_crc)
+                        for obj in objects.values()} if cell_snap else {})
+        return self._move_resolved_objects(resolved)
+
+    def _move_resolved_objects(self, resolved):
+        """Commit the shared resolver's positions, retaining per-move drag Z."""
+        # Keep the kernel's frame/permission/bounds validation at commit only.
+        operations = [kernel.ObjectOperation("move", oid,
+            kernel.object_position(self.tree, self.heights, *position, keep_z=True))
+            for oid, position in resolved.items()]
         return self._apply_objects(operations, "Move objects")
 
     def move_object(self, objectid, x, y, *, keep_z=False, z=None):
@@ -463,6 +469,38 @@ class MapDocument:
     def _replay_operations(self):
         return _replay(self._object_base_bytes, self.pending_operations, self.path,
                        self.light, self.preview_bytes)
+
+    def _save_base(self):
+        """Use verified previews when deferred planes commute with all intents.
+
+        Object writes touch records/index entries; brush windows replace only
+        terrain sample bits. Settings, features and transforms keep ordered
+        replay: they can change terrain dependencies or whole-map layout.
+        The original replay checkpoint and history snapshots stay intact.
+        """
+        if self.kind != "land":
+            # Space saves retain the established bounds revalidation path.
+            return self._replay_operations()
+        for op in self.pending_operations:
+            if isinstance(op, kernel.PlaneOperation):
+                continue
+            if kernel._local_object_operation(op):
+                edit = kernel.import_kernel_module("ted_edit")
+                if (op.kind == "delete" and not edit.OBJECT_DELETE_VERIFIED
+                        or op.kind in ("move", "rotate", "field") and not edit.OBJECT_WRITES_VERIFIED):
+                    return self._replay_operations()
+                if op.in_map:
+                    from .templates import IN_MAP_DUPLICATE_VERIFIED
+                    if not IN_MAP_DUPLICATE_VERIFIED:
+                        return self._replay_operations()
+                continue
+            return self._replay_operations()
+        opened = kernel.open_document(self.path, self.preview_bytes)
+        # Undo can restore a pre-bake preview while the replay checkpoint keeps
+        # saved lighting. Leave that reconciliation to the established path.
+        if not np.array_equal(self.light, opened.model.light):
+            return self._replay_operations()
+        return self.preview_bytes, opened
 
     def autosave_job(self):
         """Capture the current state and return a callable that stages it.
@@ -896,19 +934,17 @@ class MapDocument:
                     blocked.update(self._footprint_cells(obj.type_crc, obj.position, obj.rotation[2]))
         return blocked
 
-    def placement_positions(self, positions, *, cell_snap=False, type_crc=None, heading=0.):
-        from .placement_tools import snap_position
-        blocked = self.obstacle_cells() if cell_snap else set()
-        bounds = self.playable_bounds() if cell_snap and self.kind == "land" else None
-        result = []
-        for x, y in positions:
-            if cell_snap and self.kind == "land":
-                x, y = snap_position(x, y, self.passability, blocked, bounds)
-            position = kernel.object_position(self.tree, self.heights, x, y, 0.)
-            result.append(position)
-            if cell_snap and self.kind == "land":
-                blocked.update(self._footprint_cells(type_crc, position, heading))
-        return result
+    def placement_positions(self, positions, *, cell_snap=False, type_crc=None, heading=0., headings=None,
+                            cell_snaps=None):
+        from .placement_tools import resolve_placement_positions
+        snaps = cell_snap if cell_snaps is None else any(cell_snaps)
+        return resolve_placement_positions(
+            positions, position_at=lambda x, y: kernel.object_position(self.tree, self.heights, x, y, 0.),
+            kind=self.kind, passability=self.passability,
+            blocked=self.obstacle_cells() if snaps else set(),
+            bounds=self.playable_bounds() if snaps and self.kind == "land" else None,
+            footprint=self.obstacle_footprint(type_crc) if snaps and self.kind == "land" and type_crc is not None else None,
+            heading=heading, headings=headings, cell_snap=cell_snap, cell_snaps=cell_snaps)
 
     def place_object(self, provider, choice, x, y, *, heading=0., label="Place object", z=None,
                      cell_snap=False):
@@ -916,18 +952,30 @@ class MapDocument:
                                   z=z, cell_snap=cell_snap)[0]
 
     def place_objects(self, provider, choice, positions, *, heading=0., label="Place objects",
-                      z=None, cell_snap=False):
+                      z=None, cell_snap=False, headings=None, cell_snaps=None):
+        positions = tuple(positions)
+        individual = headings is not None or cell_snaps is not None
+        headings = (heading,) * len(positions) if headings is None else tuple(headings)
+        if len(headings) != len(positions):
+            raise ValueError("Each placement position needs a heading")
+        if cell_snaps is not None:
+            cell_snaps = tuple(cell_snaps)
+            if len(cell_snaps) != len(positions):
+                raise ValueError("Each placement position needs a snap setting")
         index, template = provider.resolve(choice)
         crc = kernel.import_kernel_module("crc").eaw_crc32(choice.name)
-        points = self.placement_positions(positions, cell_snap=cell_snap, type_crc=crc, heading=heading)
-        if z is not None and not (cell_snap and self.kind == "land"):
-            points = [kernel.object_position(self.tree, self.heights, x, y, z, keep_z=True)
-                      for x, y, _ in points]
+        points = self.placement_positions(positions, cell_snap=cell_snap, type_crc=crc, heading=heading,
+                                          headings=headings if individual else None,
+                                          cell_snaps=cell_snaps)
+        if z is not None:
+            points = [point if self.kind == "land" and (cell_snap if cell_snaps is None else cell_snaps[n])
+                      else kernel.object_position(self.tree, self.heights, *point[:2], z, keep_z=True)
+                      for n, point in enumerate(points)]
         populate = kernel.import_kernel_module("ted_populate")
         ids = populate.allocate_ids([obj.objectid for obj in self.objects], len(points))
         operations = [kernel.ObjectOperation("duplicate" if label == "Duplicate objects" else "place",
-            oid, (*position, 0., 0., heading), index, template, choice.source == "map")
-            for oid, position in zip(ids, points)]
+            oid, (*position, 0., 0., angle), index, template, choice.source == "map")
+            for oid, position, angle in zip(ids, points, headings)]
         if operations:
             self._apply_objects(operations, label)
         return ids
@@ -1165,12 +1213,12 @@ class MapDocument:
             if self.path is not None and target.resolve() == self.path.resolve() and target.exists():
                 if target.read_bytes() != self.original_bytes:
                     raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
-            # Keep the replay checkpoint for undo after save. Ordered brush
-            # windows allow settings (e.g. naming an empty layer slot) to
-            # precede dependent terrain edits. No field/record bytes are
-            # reconstructed by TED-Edit.
+            # Keep the replay checkpoint for undo after save. The safe preview
+            # path coalesces independent terrain samples; other intents keep
+            # ordered brush windows (e.g. naming a slot before painting it).
+            # No field/record bytes are reconstructed by TED-Edit.
             source = self._object_base_bytes
-            replayed, base = self._replay_operations()
+            replayed, base = self._save_base()
             baseline = {"heights": base.heights, "layers": base.model.layers,
                         "passability": base.model.passability}
             planes = {name: getattr(self, name) for name, values in baseline.items()

@@ -67,7 +67,8 @@ class FakeTerrainView(QWidget):
         raise AttributeError(name)
 
     def editing_capabilities(self):
-        return frozenset({"pick_terrain", "stroke", "brush_ring"})
+        from tededit.ui.recovery import DELIVERED_EDITING
+        return DELIVERED_EDITING
 
     def set_model(self, model):
         self.model = model
@@ -81,10 +82,18 @@ class FakeTerrainView(QWidget):
     def expect_first_present(self):
         self.armed += 1
         cls = type(self)
+        from tededit.ui.timers import call_later
         if cls.fail_on_present is not None:
-            QTimer.singleShot(0, lambda: self.failed.emit(cls.fail_on_present))
+            self._scheduled_failure = cls.fail_on_present
+            call_later(0, self, self._emit_failure)
         elif cls.present_after_ms is not None:
-            QTimer.singleShot(cls.present_after_ms, lambda: self.first_presented.emit(perf_counter()))
+            call_later(cls.present_after_ms, self, self._emit_presented)
+
+    def _emit_failure(self):
+        self.failed.emit(self._scheduled_failure)
+
+    def _emit_presented(self):
+        self.first_presented.emit(perf_counter())
 
     @property
     def rendering_suspended(self):

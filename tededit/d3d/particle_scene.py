@@ -136,13 +136,15 @@ def model_proxies(model, alt=0):
     return out
 
 
-def object_sources(model, assets):
+def object_sources(model, assets, hidden_objects=frozenset()):
     """The placed objects' proxies (sources, in object order)."""
     from .objects import colorization, damage_alt, model_key, object_matrix
     out = []
     if model is None or assets is None:
         return out
     for obj in model.objects or ():
+        if obj.objectid in hidden_objects:
+            continue
         otype = assets.types.get(int(obj.type_crc))
         key = model_key(otype)
         alo = assets.models.get(key) if key else None
@@ -934,6 +936,12 @@ class ParticleScene:
             self._objects_visible = visible
             self._dirty = True
 
+    def set_hidden_objects(self, ids):
+        ids = frozenset(ids)
+        if ids != getattr(self, "_hidden_objects", frozenset()):
+            self._hidden_objects = ids
+            self._dirty = True
+
     def wind(self):
         from .objects import wind_vector
         from .terrain_lighting import _read, current_environment
@@ -953,7 +961,7 @@ class ParticleScene:
         heights = getattr(self._model, "heights", None)
         out = []
         if self._objects_visible:
-            out += object_sources(self._model, self._objects)
+            out += object_sources(self._model, self._objects, getattr(self, "_hidden_objects", frozenset()))
         out += sky_sources(self._sky, self._sky_settings, heights)
         assets = self._assets
         if assets is not None and assets.scenario is not None and assets.scenario.file:

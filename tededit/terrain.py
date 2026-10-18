@@ -157,11 +157,11 @@ def sample_heights(heights: np.ndarray | None, x, y) -> np.ndarray:
 
 
 def object_markers(model: MapModel) -> np.ndarray:
-    """GL_LINES vertices, position xyz plus RGB; marker bases follow terrain."""
+    """GL_LINES vertices, position xyz plus RGB; bases follow object Z when present."""
     result = np.empty((len(model.objects) * 2, 6), dtype=np.float32)
     for i, obj in enumerate(model.objects):
         x, y = obj.position[:2]
-        z = sample_height(model.heights, x, y) + 1.0
+        z = (obj.position[2] if len(obj.position) > 2 else sample_height(model.heights, x, y)) + 1.0
         colour = (1.0, 0.85, 0.2) if obj.has_team_entry else (0.2, 1.0, 1.0)
         result[2 * i] = (x, y, z, *colour)
         result[2 * i + 1] = (x, y, z + CELL_SIZE, *colour)

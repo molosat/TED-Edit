@@ -69,6 +69,7 @@ def _placing(c):
 
 
 class ObjectsController(ToolController):
+    transients_cleared = Signal()
     hidden_changed = Signal(object)
     objects_changed = Signal(object)
     types_changed = Signal()
@@ -115,9 +116,11 @@ class ObjectsController(ToolController):
         self.placement = PlacementState()
         self.rng = random.Random()
         self.scatter = None
+        self.scatter_ghosts = ()
         self.ruler = RulerState()
         self.types_changed.connect(self._reconcile_add_list)
         self._drag_origin = self._drag_positions = None
+        self._drag_pending = None
         self._extents = {}
         self._hidden = frozenset()
         self._roster = {}
@@ -221,7 +224,11 @@ class ObjectsController(ToolController):
         def commit():
             doc.begin_stroke("Place line" if state.line else "Place object")
             try:
-                ids = self.place(state.points, state.heading, False, state.line)
+                fallback = False
+                if state.line:
+                    _, _, fallback = self.placement_geometry(state.pressed[0]/20, state.pressed[1]/20,
+                        state.ghost[0]/20, state.ghost[1]/20, True)
+                ids = self.place(state.points, state.heading, fallback, state.line)
                 if not ids:
                     doc.history.cancel_stroke()
                     return False
@@ -278,9 +285,25 @@ class ObjectsController(ToolController):
             return False
         self._scatter_document = self.session.map_document
         self._scatter_choice = self.get("placement_type")
-        self._scatter_ids = []
+        self._scatter_points = []
+        self._scatter_headings = []
+        self._scatter_snaps = []
+        # Resolve map metadata once at press. Timer ticks use retained data only.
+        doc = self._scatter_document
+        choice = self._scatter_choice
+        crc = choice.type_crc
+        if crc is None:
+            from zlib import crc32
+            crc = crc32(choice.name.upper().encode("ascii")) & 0xffffffff
+        self._scatter_crc = crc
+        self._scatter_world = (doc.heights.astype(np.float32) * doc.height_scale
+                               if doc.kind == "land" else None)
+        self._scatter_passability = None if doc.passability is None else doc.passability.copy()
+        self._scatter_blocked = doc.obstacle_cells()
+        self._scatter_bounds = doc.playable_bounds() if doc.kind == "land" else None
+        self._scatter_footprint = doc.obstacle_footprint(crc) if doc.kind == "land" else None
+        self.scatter_ghosts = ()
         self.scatter = ScatterStroke(tuple(point), self.get("scatter_radius"), self.get("scatter_rate"), self.rng)
-        self._scatter_document.begin_stroke("Scatter objects")
         self.tick_scatter(monotonic())
         return self.scatter is not None
 
@@ -295,28 +318,58 @@ class ObjectsController(ToolController):
             self.report("warning", "The scatter document was replaced")
             return
         points = self.scatter.tick(now)
+        from ..placement_tools import resolve_placement_positions
+        ghosts = []
         for point in points:
             heading = self.rng.uniform(0, 360) if self.get("random_angle") else 0.
-            ids = self._edit(lambda: doc.place_objects(self.provider, self._scatter_choice, [point], heading=heading,
-                                                        cell_snap=self.get("cell_snap"), label="Scatter objects"))
-            if ids is None:
-                self.cancel_scatter()
-                return
-            self._scatter_ids.extend(ids)
-        self.select(self._scatter_ids)
+            snap = self.get("cell_snap")
+            self._scatter_points.append(point)
+            self._scatter_headings.append(heading)
+            self._scatter_snaps.append(snap)
+            position, = resolve_placement_positions(
+                (point,), position_at=self._scatter_position_at, kind=doc.kind,
+                passability=self._scatter_passability, blocked=self._scatter_blocked,
+                bounds=self._scatter_bounds, footprint=self._scatter_footprint,
+                headings=(heading,), cell_snap=snap)
+            position = tuple(float(np.float32(v)) for v in position)
+            ghosts.append((self._scatter_crc, position, float(np.float32(heading))))
+        self.scatter_ghosts += tuple(ghosts)
+
+    def _scatter_position_at(self, x, y):
+        from ..terrain import sample_height
+        if self._scatter_world is None:
+            return x, y, 0.
+        h, w = self._scatter_world.shape
+        x, y = max(0., min(float(x), (w-1)*20.)), max(0., min(float(y), (h-1)*20.))
+        return x, y, sample_height(self._scatter_world, x, y)
 
     def end_scatter(self):
         if self.scatter is None: return False
         doc = self._scatter_document
-        self.scatter = None
-        changed = doc.end_stroke()
-        if changed: self._remember_choice()
-        return changed
+        try:
+            if doc is not self.session.map_document:
+                self.report("warning", "The scatter document was replaced")
+                return False
+            ids = self._edit(lambda: doc.place_objects(self.provider, self._scatter_choice,
+                self._scatter_points, headings=self._scatter_headings,
+                cell_snaps=self._scatter_snaps, label="Scatter objects"))
+            if not ids: return False
+            self.select(ids)
+            self._remember_choice()
+            return True
+        finally:
+            self.cancel_scatter()
 
     def cancel_scatter(self):
-        if self.scatter is not None:
-            self.scatter = None
-            self._scatter_document.history.cancel_stroke()
+        self._scatter_world = self._scatter_passability = None
+        self._scatter_blocked = set()
+        self._scatter_bounds = self._scatter_footprint = None
+        self.scatter = None
+        self.scatter_ghosts = ()
+        self._scatter_document = self._scatter_choice = None
+        self._scatter_points = []
+        self._scatter_headings = []
+        self._scatter_snaps = []
 
     def ruler_click(self, point):
         point = tuple(point)
@@ -357,6 +410,7 @@ class ObjectsController(ToolController):
             self.end_drag()
         if hasattr(self, "cancel_scatter"): self.cancel_scatter()
         if hasattr(self, "ruler_clear"): self.ruler_clear()
+        self.transients_cleared.emit()
 
     # State the commands read.
     @property
@@ -703,7 +757,7 @@ class ObjectsController(ToolController):
         self._drag_origin = np.array(grid_to_world(gx, gy))
         self._drag_positions = {oid: doc.object(oid).position[:2] for oid in self.session.selection}
 
-    def move_drag(self, gx, gy, keep_z):
+    def move_drag(self, gx, gy, keep_z, *, resolved=None):
         if self._drag_origin is None:
             return
         doc = self.session.map_document
@@ -715,14 +769,32 @@ class ObjectsController(ToolController):
         delta = np.array(grid_to_world(gx, gy)) - self._drag_origin
         if not np.any(delta):
             return
-        if doc.history.stroke is None:
+        automatic = doc.history.stroke is None
+        if automatic:
             doc.begin_stroke("Move objects")
             self.hub.notify_actions()
         positions = {oid: tuple(np.asarray(position) + delta) for oid, position in self._drag_positions.items()}
-        self._edit(lambda: doc.move_objects(positions, keep_z=keep_z, cell_snap=self.get("cell_snap")))
+        changed = self._edit(lambda: doc._move_resolved_objects(resolved) if resolved is not None
+                             else doc.move_objects(positions, keep_z=keep_z, cell_snap=self.get("cell_snap")))
+        # A refused or byte-identical commit must restore the redo branch.
+        # Successful writes stay open until the gesture's commit boundary, so
+        # direct move_drag callers retain mode-change cancellation as well.
+        if automatic and not changed:
+            doc.history.cancel_stroke()
 
     def end_drag(self):
         self._drag_origin = self._drag_positions = None
+        self._drag_pending = None
+
+    def preview_drag(self, gx, gy, keep_z, *, resolved=None):
+        """Retain input and running positions without kernel work on motion."""
+        if self._drag_origin is not None:
+            self._drag_pending = (gx, gy, keep_z, resolved)
+
+    def finish_drag(self):
+        pending, self._drag_pending = self._drag_pending, None
+        if pending is not None:
+            self.move_drag(*pending[:3], resolved=pending[3])
 
     def close_transients(self):
         super().close_transients()

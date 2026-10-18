@@ -288,7 +288,7 @@ void main() {
 from dataclasses import replace
 from ..d3d.camera import EditorCamera, map_camera, for_document, editor_view_basis
 from ..d3d.overlays import pick_terrain as terrain_hit, pick_boxes
-from .viewport_input import CameraSurface, ViewportInput
+from .viewport_input import CameraSurface, ViewportInput, ObjectOverlays
 
 
 class Terrain3DView(CameraSurface, QOpenGLWidget):
@@ -313,6 +313,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._model = None
         self._mesh = None
         self._markers = np.empty((0, 6), dtype=np.float32)
+        self._marker_ids = ()
+        self._markers_dirty = True
+        self._object_overlays = ObjectOverlays()
+        self._drag_preview = {}
+        self._object_vao = self._object_vbo = 0
         self._textures = None
         self._slot_images = {}
         self._overlay = None
@@ -482,6 +487,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self.update()
 
     def set_document(self, document):
+        self._cache_ground_bounds(document)
         if document is self._document:
             return
         self._document = document
@@ -511,10 +517,90 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def set_hidden_objects(self, ids: frozenset[int]):
         self._hidden_objects = frozenset(ids)
+        self._refresh_markers()
         self.request_frame()
 
     def set_selection(self, ids):
         self._selection = tuple(ids or ())
+        self.request_frame()
+
+    def set_object_overlays(self, overlays: ObjectOverlays):
+        if overlays != self._object_overlays:
+            self._object_overlays = overlays
+            self.request_frame()
+
+    def _refresh_markers(self):
+        model = self._model
+        visible = tuple(o for o in model.objects if o.objectid not in self.hidden_objects) if model else ()
+        self._marker_ids = tuple(o.objectid for o in visible)
+        self._marker_rows = {oid: i for i, oid in enumerate(self._marker_ids)}
+        self._markers = object_markers(replace(model, objects=visible)) if model else np.empty((0, 6), np.float32)
+        self._base_markers = self._markers.copy()
+        self._markers_dirty = True
+        strokes = self.input.controllers.strokes
+        if model is not None and strokes.active and strokes.document is self._document:
+            self._preview_height_markers(strokes)
+
+    def _preview_height_markers(self, strokes):
+        from ..terrain import sample_height
+        window, plane = self.input.controllers.pending_window or (None, None)
+        bounds = strokes.bounds
+        if plane == "heights" and window is not None:
+            rows, columns = window
+            bounds = (rows.start, rows.stop, columns.start, columns.stop)
+        if bounds is None:
+            return
+        # The same bilinear support/edge clamp as the release-time reseat.
+        for obj in strokes.document._reseat_candidates(strokes.offsets, bounds):
+            i = self._marker_rows.get(obj.objectid)
+            if i is None:
+                continue
+            z = float(np.float32(sample_height(self._model.heights, *obj.position[:2])
+                                 + strokes.offsets[obj.objectid]))
+            self._markers[2*i:2*i+2, 2] = (z+1, z+21)
+            self._base_markers[2*i:2*i+2, 2] = (z+1, z+21)
+            self._markers_dirty = True
+
+    def set_object_drag_preview(self, positions):
+        if positions != self._drag_preview:
+            changed = set(positions) | set(self._drag_preview)
+            self._drag_preview = dict(positions)
+            for oid in changed:
+                i = getattr(self, "_marker_rows", {}).get(oid)
+                if i is None: continue
+                self._markers[2*i:2*i+2] = self._base_markers[2*i:2*i+2]
+                if oid in positions:
+                    x, y, z = positions[oid]
+                    self._markers[2*i:2*i+2, :3] = ((x,y,z+1), (x,y,z+21))
+            self._markers_dirty = True
+            self.request_frame()
+
+    def object_pick_boxes(self):
+        return {oid: (line.mean(axis=0), np.maximum((line.max(axis=0)-line.min(axis=0))/2, 10.))
+                for oid, line in zip(self._marker_ids, self._markers[:, :3].reshape(-1, 2, 3))}
+
+    def object_overlay_vertices(self):
+        from ..d3d.overlays import object_overlay_lines
+        state = self._object_overlays
+        parts = []
+        if self._show_objects:
+            for oid, (centre, extents) in self.object_pick_boxes().items():
+                if oid not in self._selection: continue
+                corners = np.array([centre+extents*np.array((x, y, z)) for x, y, z in
+                    ((-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1))])
+                edges = (0,1,1,2,2,3,3,0,4,5,5,6,6,7,7,4,0,4,1,5,2,6,3,7)
+                points = corners[list(edges)]
+                parts.append(np.c_[points, np.tile((1., 0., 1.), (24, 1))])
+        lines = object_overlay_lines(state, self._heightfield_geometry() if self._model is not None
+                                      and self._model.heights is not None else None)
+        if len(lines): parts.append(np.c_[lines[:, :3], np.tile((1., 1., 0.), (len(lines), 1))])
+        ghosts = ((state.ghost,) if state.ghost is not None else ()) + state.scatter_ghosts
+        for _, (x, y, z), heading in ghosts:
+            angle = math.radians(heading)
+            points = ((x-8,y,z+2),(x+8,y,z+2),(x,y-8,z+2),(x,y+8,z+2),
+                      (x,y,z+2),(x,y,z+22),(x,y,z+2),(x-20*math.sin(angle),y+20*math.cos(angle),z+2))
+            parts.append(np.c_[points, np.tile((1., 1., 0.), (8, 1))])
+        return np.ascontiguousarray(np.concatenate(parts) if parts else np.empty((0, 6)), dtype=np.float32)
 
     def set_track_selection(self, index=-1, point=-1):
         self._track_selection = (int(index), int(point))
@@ -524,7 +610,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def editing_capabilities(self):
         context = self.context()
-        return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects"}) if (
+        return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "drag_objects",
+                          "place_objects", "marquee", "object_overlays"}) if (
             context is not None and context.isValid() and self._failure is None) else frozenset()
 
     def camera_matrices(self):
@@ -553,15 +640,19 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def pick_object(self, pos, additive):
         if self._model is None or not self._show_objects:
             return
+        hit = self.pick_object_at(pos)
+        self.objects_picked.emit([hit] if hit is not None else [], additive)
+
+    def pick_object_at(self, pos):
+        if self._model is None or not self._show_objects:
+            return None
         ray = self.unproject(pos)
         if ray is None:
             return
-        objects = self._model.objects or ()
-        markers = self._markers[:, :3].reshape(-1, 2, 3)
-        boxes = [(line.mean(axis=0), np.maximum((line.max(axis=0)-line.min(axis=0))/2, 10.))
-                 for line in markers]
-        hit = pick_boxes(*ray, boxes) if objects else None
-        self.objects_picked.emit([objects[hit].objectid] if hit is not None else [], additive)
+        boxes = self.object_pick_boxes()
+        ids = tuple(boxes)
+        hit = pick_boxes(*ray, list(boxes.values())) if boxes else None
+        return ids[hit] if hit is not None else None
 
     def set_hover(self, point):
         hover = None if point is None else (point[0]*20, point[1]*20)
@@ -600,7 +691,12 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             return
         first = self._model is None
         mesh = build_mesh(model)
-        markers = object_markers(model)
+        strokes = self.input.controllers.strokes
+        window, plane = self.input.controllers.pending_window or (None, None)
+        preview_heights = (plane == "heights" and window is not None
+                           and strokes.active and strokes.document is self._document
+                           and bool(strokes.offsets) and self._model is not None
+                           and self._model.objects == model.objects)
         # Delete old per-model resources immediately if the context is available;
         # otherwise the next upload deletes them while current.
         if self._track_gl or self._surface_tex:
@@ -615,7 +711,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._track_signature = None
         self._tracks_dirty = True
         self._track_timer.stop()
-        self._model, self._mesh, self._markers = model, mesh, markers
+        self._model, self._mesh = model, mesh
+        if preview_heights:
+            self._preview_height_markers(strokes)
+        else:
+            self._refresh_markers()
         self._mesh_dirty = True
         self._textures = texture_array(self._slot_images, slots=mesh.slot_remap)
         self._textures_dirty = True
@@ -811,8 +911,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                 GL.glDeleteShader(shader)
 
     def _delete_mesh(self) -> None:
-        buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo, getattr(self, '_brush_vbo', 0)) if n]
-        arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0)) if n]
+        buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo, getattr(self, '_brush_vbo', 0), getattr(self, '_object_vbo', 0)) if n]
+        arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
@@ -820,6 +920,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if self._corners_tex:
             GL.glDeleteTextures([self._corners_tex])
         self._brush_vao = self._brush_vbo = 0
+        self._object_vao = self._object_vbo = 0
         self._brush_dirty = True
         self._vao = self._vbo = self._ebo = self._marker_vao = self._marker_vbo = self._corners_tex = 0
 
@@ -1100,6 +1201,32 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                              np.ascontiguousarray(mvp, dtype=np.float32))
         GL.glDrawArrays(GL.GL_LINES, 0, self._brush_count)
 
+    def _draw_object_lines(self, vertices, mvp):
+        if not len(vertices): return
+        if not self._object_vao:
+            self._object_vao = GL.glGenVertexArrays(1)
+            self._object_vbo = GL.glGenBuffers(1)
+        GL.glBindVertexArray(self._object_vao)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._object_vbo)
+        GL.glBufferData(GL.GL_ARRAY_BUFFER, vertices.nbytes, vertices, GL.GL_DYNAMIC_DRAW)
+        self._attributes((3, 3))
+        GL.glUseProgram(self._marker_program)
+        GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False,
+                             np.ascontiguousarray(mvp, dtype=np.float32))
+        GL.glDrawArrays(GL.GL_LINES, 0, len(vertices))
+
+    def _draw_object_overlays(self, mvp):
+        self._draw_object_lines(self.object_overlay_vertices(), mvp)
+        rect = self._object_overlays.marquee
+        if rect is not None:
+            width, height = self.view_size()
+            x0,y0,x1,y1 = rect
+            points = np.array(((x0,y0),(x1,y0),(x1,y1),(x0,y1)))
+            points = np.c_[points[:, 0]*2/width-1, 1-points[:, 1]*2/height, np.full(4, -.999)]
+            points = points[[0,1,1,2,2,3,3,0]]
+            vertices = np.ascontiguousarray(np.c_[points, np.tile((1., 0., 1.), (8, 1))], dtype=np.float32)
+            self._draw_object_lines(vertices, np.eye(4, dtype=np.float32))
+
     def paintGL(self) -> None:
         if self._failure is not None or self._suspended:
             return
@@ -1172,12 +1299,17 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if not preview:
             self._draw_tracks(mvp, fog)
         if not preview and self._show_objects and len(self._markers):
+            if self._markers_dirty:
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._marker_vbo)
+                GL.glBufferData(GL.GL_ARRAY_BUFFER, self._markers.nbytes, self._markers, GL.GL_DYNAMIC_DRAW)
+                self._markers_dirty = False
             GL.glUseProgram(self._marker_program)
             GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, np.ascontiguousarray(mvp, dtype=np.float32))
             GL.glBindVertexArray(self._marker_vao)
             GL.glDrawArrays(GL.GL_LINES, 0, len(self._markers))
         if not preview:
             self._draw_brush(mvp)
+            self._draw_object_overlays(mvp)
         GL.glBindVertexArray(0)
         GL.glUseProgram(0)
         GL.glActiveTexture(GL.GL_TEXTURE0)
@@ -1186,6 +1318,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         pass
 
     def leaveEvent(self, event):
+        self.input.leave()
         if not self.input.active():
             self.set_hover(None)
         super().leaveEvent(event)

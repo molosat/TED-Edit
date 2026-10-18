@@ -91,6 +91,24 @@ def edits():
     yield placed(4)
 
 
+def test_position_preview_patches_only_changed_objects(assets, monkeypatch):
+    scene, renderer = scene_for(placed(), assets)
+    model = scene._model
+    scene.sync(camera(), 800, 600, budget=None)
+    original = scene._flat_of
+    built = []
+    def flat_of(ids):
+        ids = tuple(ids); built.append(ids)
+        return original(ids)
+    monkeypatch.setattr(scene, "_flat_of", flat_of)
+    for positions in ({2: (100., 300., 5.)}, {2: (120., 300., 5.)}, {}):
+        scene.set_position_preview(positions)
+        scene.sync(camera(), 800, 600, budget=None)
+        assert built[-1] == (2,)
+        assert scene._model is model and model.objects == tuple(placed())
+    assert len(built) == 3
+
+
 @pytest.mark.parametrize("limit", [None, 3])
 def test_patched_draws_match_a_full_rebuild(assets, limit, monkeypatch):
     if limit is not None:

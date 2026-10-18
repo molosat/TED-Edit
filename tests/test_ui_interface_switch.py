@@ -11,10 +11,22 @@ from tededit import brushes
 from tededit.brushes import Brush
 from tededit.ui import main_window
 from tededit.ui.main_window import MainWindow
+from tededit.ui.d3d_view import D3DView
 from tededit.ui.shells.legacy import LegacyShell
 from test_ui_shells import (DOCK_NAMES, FakeTerrainView, app, fake_3d, make_map, make_window,  # noqa: F401
                             map_window, run_until, object_map, settings_map, legacy_editor_case,
                             document_bytes, type_pending, set_nondefault_panel_state, panel_state)
+
+
+class ShellD3DView(D3DView):
+    def editing_capabilities(self):
+        from tededit.ui.recovery import DELIVERED_EDITING
+        return DELIVERED_EDITING
+
+    def __getattr__(self, name):
+        if name.startswith("set_"):
+            return lambda *args, **kwargs: None
+        raise AttributeError(name)
 
 
 def switch(window, app, name, **options):
@@ -215,15 +227,6 @@ def test_failed_modern_widget_constructor_deletes_partial_shell(make_window, app
 def test_d3d_shell_switch_resizes_renderer_at_most_once_per_direction(make_window, app, monkeypatch, start_in_3d):
     from tededit.ui import d3d_view
     from test_d3d_view_lifecycle import FakeRenderer
-
-    class ShellD3DView(d3d_view.D3DView):
-        def editing_capabilities(self):
-            return frozenset({"pick_terrain", "stroke", "brush_ring"})
-
-        def __getattr__(self, name):
-            if name.startswith("set_"):
-                return lambda *args, **kwargs: None
-            raise AttributeError(name)
 
     window = make_window()
     calls = []

@@ -14,9 +14,38 @@ class LimitedView(FakeTerrainView):
         return frozenset({"pick_terrain"})
 
 
+class MissingDragView(FakeTerrainView):
+    def editing_capabilities(self):
+        return DELIVERED_EDITING - {"drag_objects"}
+
+
+class InitializingView(FakeTerrainView):
+    ready = False
+    def editing_capabilities(self):
+        return DELIVERED_EDITING if self.ready else frozenset()
+    def expect_first_present(self):
+        self.ready = True
+        super().expect_first_present()
+
+
+def test_recovery_requires_object_capabilities(map_window, app, monkeypatch):
+    window = map_window
+    document = window.document
+    window.settings.setValue("interface", "modern")
+    before = (document.preview_bytes, document.dirty, tuple(document.history.labels))
+    monkeypatch.setattr(main_window, "create_terrain_view", MissingDragView)
+    assert "drag_objects" in RendererRecovery.check_editing(MissingDragView.__new__(MissingDragView))
+    window.apply_saved_interface()
+    settle(window, app)
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert window.session.map_document is document
+    assert window.settings.value("interface") == "modern"
+    assert before == (document.preview_bytes, document.dirty, tuple(document.history.labels))
+
+
 def test_check_editing_lists_missing_support():
     assert RendererRecovery.check_editing(LimitedView.__new__(LimitedView)) == (
-        "The 3D view cannot edit: missing brush_ring, stroke")
+        "The 3D view cannot edit: missing " + ", ".join(sorted(DELIVERED_EDITING - {"pick_terrain"})))
 
 
 @pytest.mark.parametrize("stage", ["startup", "swap", "replacement", "retry"])
@@ -85,13 +114,7 @@ def test_missing_editing_preserves_session_and_preference(map_window, app, monke
 
 
 def test_retry_capabilities_become_ready_after_initialization(map_window, app, monkeypatch):
-    class InitializingView(FakeTerrainView):
-        ready = False
-        def editing_capabilities(self):
-            return DELIVERED_EDITING if self.ready else frozenset()
-        def expect_first_present(self):
-            self.ready = True
-            super().expect_first_present()
+    InitializingView.ready = False
     window = map_window
     window.renderer_failure = "old reason"
     monkeypatch.setattr(main_window, "create_terrain_view", InitializingView)

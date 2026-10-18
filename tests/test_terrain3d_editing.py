@@ -57,11 +57,11 @@ def test_gl_picks_visible_marker_of_elevated_object(adapter, tmp_path):
         fx.modern_object_record(11, 123, (320, 320, 900), (0, 0, 0)),))
     view = adapter
     view.set_model(doc.to_model()); view.set_document(doc)
-    view.camera = EditorCamera((320, 320, 100), 40, 0, 900)
+    view.camera = EditorCamera((320, 320, 900), 40, 0, 900)
     picked = []
     view.objects_picked.connect(lambda ids, additive: picked.append((ids, additive)))
     midpoint = view._markers[:, :3].mean(axis=0)
-    assert midpoint == pytest.approx((320, 320, 111))
+    assert midpoint == pytest.approx((320, 320, 911))
     assert doc.objects[0].position[2] == 900
     view.pick_object(QPointF(event_pixel(view, midpoint)), False)
     view.pick_object(QPointF(event_pixel(view, midpoint)), True)
@@ -90,3 +90,74 @@ def test_gl_outline_uploads_reference_arrays(adapter, monkeypatch):
     expected = np.concatenate([np.stack((p[:-1], p[1:]), axis=1).reshape(-1, 3) for p in reference])
     assert uploads[0][:, :3] == pytest.approx(expected)
     view._brush_vao = view._brush_vbo = 0
+
+
+class HeightStrokeRefresh:
+    """Drive the real GL CPU refresh at each real document notification."""
+    def __init__(self, view):
+        self.view = view
+
+    def changed(self, doc):
+        self.view.set_model(doc.to_model())
+
+
+@pytest.mark.parametrize("offset", [0., 17.])
+@pytest.mark.parametrize("x", [320., 327.])
+def test_gl_markers_follow_active_height_stroke(adapter, hub, tmp_path, monkeypatch, offset, x):
+    from tededit.terrain import sample_height
+    doc = make_editable_map(tmp_path, np.zeros((33, 33), np.int16), objects=(
+        fx.modern_object_record(11, 123, (x, 320, offset), (0, 0, 0)),
+        fx.modern_object_record(12, 123, (40, 40, 31), (0, 0, 0))))
+    hub.session.set_document("map", doc); hub.configure_tools(doc, ())
+    view = adapter; view.set_model(doc.to_model()); view.set_document(doc)
+    refresh = HeightStrokeRefresh(view); doc.callbacks.append(refresh.changed)
+    hub.session_controller.set("tool", "Raise")
+    for name, value in (("radius", 50.), ("strength", 25.), ("falloff", "constant"), ("build_up", True)):
+        hub.height.set(name, value)
+    before = doc.preview_bytes
+    unchanged = view._markers[2:].copy()
+    markers = view._markers
+    with monkeypatch.context() as held:
+        def forbidden(*args, **kwargs):
+            raise AssertionError("height motion rebuilt all object markers")
+        held.setattr(view, "_refresh_markers", forbidden)
+        assert hub.strokes.begin(16, 16)
+        for expected in (25., 50., 75., 100.):
+            assert hub.strokes.active and doc.history.stroke is not None
+            assert sample_height(view._model.heights, x, 320) == pytest.approx(expected)
+            assert view._markers[0, 2] - 1 == pytest.approx(expected + offset)
+            assert view._markers[1, 2] - 21 == pytest.approx(expected + offset)
+            assert view._markers is markers
+            np.testing.assert_array_equal(view._markers[2:], unchanged)
+            assert doc.object(11).position[2] == offset
+            assert not doc.history.labels
+            if expected != 100.: assert hub.strokes.hold(100.) == 1
+    preview_z = float(view._markers[0, 2] - 1)
+    assert hub.end_stroke()
+    assert doc.history.labels == ("Raise",)
+    assert preview_z == doc.object(11).position[2] == pytest.approx(100. + offset)
+    assert view._markers[0, 2] - 1 == doc.object(11).position[2]
+    assert doc.undo() and doc.preview_bytes == before
+    assert view._markers[0, 2] - 1 == doc.object(11).position[2] == offset
+    np.testing.assert_array_equal(view._markers[2:], unchanged)
+
+
+def test_gl_height_marker_preview_restored_after_cancel(adapter, hub, tmp_path):
+    doc = make_editable_map(tmp_path, np.zeros((33, 33), np.int16), objects=(
+        fx.modern_object_record(11, 123, (320, 320, 17), (0, 0, 0)),))
+    hub.session.set_document("map", doc); hub.configure_tools(doc, ())
+    view = adapter; view.set_model(doc.to_model()); view.set_document(doc)
+    refresh = HeightStrokeRefresh(view); doc.callbacks.append(refresh.changed)
+    hub.session_controller.set("tool", "Raise")
+    hub.height.set("strength", 100.)
+    before = view._markers.copy(), doc.preview_bytes
+    assert hub.strokes.begin(16, 16)
+    assert view._markers[0, 2] == 118.
+    # A visibility refresh between stamps must retain the held preview.
+    view.set_hidden_objects(frozenset())
+    assert view._markers[0, 2] == 118.
+    # Mirrors cancellation after a refused later stamp, before engine cleanup.
+    hub.pending_window = None; hub.strokes.bounds = None
+    doc.history.cancel_stroke(); hub.end_stroke()
+    np.testing.assert_array_equal(view._markers, before[0])
+    assert doc.preview_bytes == before[1] and not doc.history.labels

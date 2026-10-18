@@ -28,7 +28,7 @@ from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..terrain import build_mesh
 from .timers import call_later
-from .viewport_input import CameraSurface, ViewportInput
+from .viewport_input import CameraSurface, ViewportInput, ObjectOverlays
 
 
 DEFAULT_CLEAR = (0.12, 0.16, 0.20)
@@ -366,9 +366,9 @@ class D3DTerrainView(D3DView):
         settings = sky_settings(document)
         return None if settings is None else settings.request
 
-    def object_request(self, model, document):
+    def object_request(self, model, document, extra_types=()):
         """The object types the background asset task resolves (pass44)."""
-        return object_request(model, document)
+        return object_request(model, document, extra_types=extra_types)
 
     def __init__(self, parent=None):
         # The base constructor can dispatch to this class's overrides.
@@ -376,6 +376,9 @@ class D3DTerrainView(D3DView):
         self._effects = self._scene = self._prims = self._water = self._sky = self._objects = None
         self._shadows = self._post = self._overlays = None
         self._particles = None
+        self._ghost_scene = None
+        self._object_overlays = ObjectOverlays()
+        self._drag_preview = {}
         self._show_particles = True
         self._particle_assets = None
         self._last_frame = None
@@ -426,6 +429,7 @@ class D3DTerrainView(D3DView):
             self._start_renderer()
 
     def set_document(self, document):
+        self._cache_ground_bounds(document)
         if self._scene is not None:
             self._scene.set_document(document)
         if self._prims is not None:
@@ -611,7 +615,41 @@ class D3DTerrainView(D3DView):
 
     def set_hidden_objects(self, ids: frozenset[int]):
         self._hidden_objects = frozenset(ids)
+        self._rings_for = None
+        if self._objects is not None:
+            self._objects.set_hidden_objects(ids)
+        if self._particles is not None:
+            self._particles.set_hidden_objects(ids)
         self.request_frame()
+
+    def set_object_overlays(self, overlays: ObjectOverlays):
+        if overlays != self._object_overlays:
+            self._object_overlays = overlays
+            self.request_frame()
+
+    def set_object_drag_preview(self, positions):
+        if positions != self._drag_preview:
+            self._drag_preview = dict(positions)
+            if self._objects is not None:
+                self._objects.set_position_preview(positions)
+            self.request_frame()
+
+    @property
+    def ghost_draws(self):
+        return self._ghost_scene.draws if self._ghost_scene is not None else []
+
+    def _sync_ghost(self, camera, width, height):
+        from ..d3d.objects_scene import GhostScene
+        state = self._object_overlays
+        ghosts = ((state.ghost,) if state.ghost is not None else ()) + state.scatter_ghosts
+        if self._ghost_scene is None and ghosts and self.renderer is not None:
+            self._ghost_scene = GhostScene(self.renderer, self._effects)
+        scene = self._ghost_scene
+        if scene is not None:
+            scene.set_assets(self._object_assets)
+            scene.set_lighting(self._objects.lighting if self._objects is not None else None)
+            scene.set_ghosts(ghosts)
+            scene.sync(camera, width, height)
 
     def set_selection(self, ids):
         """Selected object ids, highlighted in the editor's way (pass48)."""
@@ -631,7 +669,8 @@ class D3DTerrainView(D3DView):
             self._overlays.set_brush_outline(self._outline)
 
     def editing_capabilities(self):
-        return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "pick_tracks"}) if self.renderer is not None else frozenset()
+        return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "pick_tracks",
+            "drag_objects", "place_objects", "marquee", "object_overlays"}) if self.renderer is not None else frozenset()
 
     def pick_terrain(self, position):
         point = self._terrain_point(position)
@@ -667,10 +706,12 @@ class D3DTerrainView(D3DView):
         boxes = self._objects.object_boxes(wanted, select=select) if self._objects is not None else {}
         out = {}
         for obj in model.objects or ():
+            if obj.objectid in self.hidden_objects:
+                continue
             if wanted is not None and obj.objectid not in wanted:
                 continue
             box = boxes.get(obj.objectid)
-            out[obj.objectid] = box if box is not None else np.array((obj.position, (0., 0., 0.)), dtype=np.float64)
+            out[obj.objectid] = box if box is not None else np.array((self._drag_preview.get(obj.objectid, obj.position), (0., 0., 0.)), dtype=np.float64)
         return out
 
     # --- picking and tool input ---------------------------------------------
@@ -690,6 +731,7 @@ class D3DTerrainView(D3DView):
         return self._brush is not None and self._model is not None and self._model.heights is not None
 
     def leaveEvent(self, event):
+        self.input.leave()
         if not self.input.active():
             self.set_hover(None)
         super().leaveEvent(event)
@@ -702,6 +744,13 @@ class D3DTerrainView(D3DView):
         self._push_brush()
 
     def _pick_object(self, position, additive):
+        if self._model is None or not self._show_objects:
+            return
+        hit = self.pick_object_at(position)
+        if hit is not None or not additive:
+            self.objects_picked.emit([] if hit is None else [hit], additive)
+
+    def pick_object_at(self, position):
         ray = self._ray(position)
         if ray is None or self._model is None or not self._show_objects:
             return
@@ -709,11 +758,8 @@ class D3DTerrainView(D3DView):
         ids = list(boxes)
         hit = pick_boxes(*ray, [boxes[oid] for oid in ids])
         if hit is None:
-            # Like a click on empty ground: clears unless adding.
-            if not additive:
-                self.objects_picked.emit([], False)
-            return
-        self.objects_picked.emit([ids[hit]], additive)
+            return None
+        return ids[hit]
 
     def _pick_track(self, position):
         """The control point nearest the click on screen, within a few pixels."""
@@ -769,7 +815,7 @@ class D3DTerrainView(D3DView):
         if self._model is None or self._object_assets is None or not getattr(self, "_textures_delivered", False):
             return None
         sky = self._raw_textures.get(SKY_ASSETS_KEY)
-        sources = object_sources(self._model, self._object_assets) + sky_sources(
+        sources = object_sources(self._model, self._object_assets, self.hidden_objects) + sky_sources(
             sky, sky_settings(self._document) if sky is not None else None, self._model.heights)
         return particle_request(sources, weather_scenario_name(self._document))
 
@@ -820,7 +866,8 @@ class D3DTerrainView(D3DView):
         if not self._show_ranges or model is None:
             return ()
         if self._rings_for is None or self._rings_for[0] is not model or self._rings_for[1] is not self._object_assets:
-            self._rings_for, self._rings = (model, self._object_assets), object_rings(model.objects, self._types())
+            self._rings_for, self._rings = (model, self._object_assets), object_rings(
+                tuple(o for o in model.objects if o.objectid not in self.hidden_objects), self._types())
         return self._rings
 
     def _shadows_drawn(self):
@@ -873,6 +920,8 @@ class D3DTerrainView(D3DView):
         self._objects.set_sky(self._sky)
         self._objects.set_visible(self._show_objects)
         self._objects.set_assets(self._object_assets)
+        self._objects.set_hidden_objects(self.hidden_objects)
+        self._particles.set_hidden_objects(self.hidden_objects)
         for scene in (self._scene, self._prims, self._water, self._sky, self._objects, self._overlays,
                       self._particles):
             scene.set_document(self._document)
@@ -1020,6 +1069,9 @@ class D3DTerrainView(D3DView):
             self._overlays.set_selection([(*boxes[oid], select.get(oid, 0.))
                                           for oid in self._selection if oid in boxes])
             self._overlays.set_ranges(self._range_rings())
+            self._sync_ghost(self.view_camera, *self._pixel_size())
+            self._overlays.set_object_overlays(self._object_overlays, self.devicePixelRatioF(),
+                                               ghost_marker=not bool(self.ghost_draws))
             self._overlays.sync(self.view_camera, *self._pixel_size())
             return list(self._overlays.failures)
         except RendererError as exc:
@@ -1111,7 +1163,8 @@ class D3DTerrainView(D3DView):
                 + transparent[0]
                 + (overlays.selection_draws if overlays is not None else [])
                 + (self._post.draws(heat[0]) if self._post is not None else [])
-                + (overlays.boundary_draws if overlays is not None else []))
+                + self.ghost_draws
+                + (overlays.boundary_draws + overlays.object_draws if overlays is not None else []))
 
     def _reload_effect(self, name):
         prim_names = self._prims.effect_names if self._prims is not None else ()
@@ -1169,6 +1222,9 @@ class D3DTerrainView(D3DView):
             self.message.emit(f"Effect reload failed; keeping previous {name}: {exc}")
 
     def cleanup(self):
+        if self._ghost_scene is not None:
+            self._ghost_scene.clear()
+            self._ghost_scene = None
         super().cleanup()
         self._scene = self._prims = self._water = self._sky = self._objects = self._shadows = None
         self._post = self._overlays = None

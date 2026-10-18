@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QObject, QPointF, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, Qt, Signal, QEventLoop, QTimer
 from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 
@@ -50,6 +50,15 @@ def wheel(delta, mods=Qt.NoModifier):
     from PySide6.QtCore import QPoint
     return QWheelEvent(QPointF(0, 0), QPointF(0, 0), QPoint(), QPoint(0, delta),
                        Qt.NoButton, mods, Qt.NoScrollPhase, False)
+
+
+def event_delay(milliseconds):
+    loop, timer = QEventLoop(), QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+    timer.start(milliseconds)
+    loop.exec()
+    timer.stop()
 
 
 def drag(router, button, x, y, mods=Qt.NoModifier):
@@ -152,11 +161,11 @@ def test_stationary_smooth_hold_repeats_and_stops(router, hub, surface, bumpy_ma
     calls = []; original = hub.strokes.hold
     monkeypatch.setattr(hub.strokes, "hold", lambda dt: (calls.append(dt), original(dt)))
     router.press(mouse(Qt.MiddleButton)); first = roughness(bumpy_map)
-    QTest.qWait(350)
+    event_delay(350)
     router.release(mouse(Qt.MiddleButton))
     assert len(calls) == 3 and roughness(bumpy_map) < first
     assert len(bumpy_map.history.labels) == 1
-    router.focus_out(); QTest.qWait(120)
+    router.focus_out(); event_delay(120)
     assert len(calls) == 3 and not router.hold_timer.isActive()
 
 

@@ -35,6 +35,7 @@ Pure numpy, no Qt and no device, so the view and render_capture share one recipe
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections.abc import Iterable
 from functools import lru_cache
 import math
 from pathlib import Path
@@ -158,12 +159,13 @@ class ObjectAssets:
     colour_override: tuple | None = None  # fixed RGBA for isolated asset captures
 
 
-def object_request(model, document=None):
+def object_request(model, document=None, extra_types: Iterable[int] = ()):
     """The request for a map snapshot, or None without objects."""
-    if model is None or not getattr(model, "objects", None):
+    crcs = {int(o.type_crc) for o in getattr(model, "objects", ()) or ()} | set(map(int, extra_types))
+    if not crcs:
         return None
     kind = "space" if getattr(document, "kind", getattr(model, "kind", "land")) == "space" else "land"
-    return ObjectRequest(kind, tuple(sorted({int(o.type_crc) for o in model.objects})))
+    return ObjectRequest(kind, tuple(sorted(crcs)))
 
 
 def _numbers(text):

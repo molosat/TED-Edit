@@ -11,6 +11,7 @@ from ..model import MapModel
 from ..features import PendingTrack
 from ..feature_preview import decal_image, track_image
 from ..raster import RGBA, grid_to_world, world_to_grid
+from .viewport_input import ObjectOverlays, ViewportInput
 
 
 class FeaturePixmapItem(QGraphicsPixmapItem):
@@ -57,7 +58,12 @@ class ObjectMarker(QGraphicsPathItem):
         return super().itemChange(change, value)
 
 
+# Type checks keep the real class even where a factory replaces ObjectMarker.
+_MARKER_CLASS = ObjectMarker
+
+
 class MapView(QGraphicsView):
+    is_2d = True
     centre_camera_requested = Signal(float, float)
     cursor_moved = Signal(float, float)
     object_selected = Signal(int)
@@ -129,6 +135,134 @@ class MapView(QGraphicsView):
         self._feature_states = {}
         self._feature_selection = None
         self.scene().selectionChanged.connect(self._selection_changed)
+        self._object_overlays = ObjectOverlays()
+        self._drag_preview = {}
+        self.object_input = None
+
+    @property
+    def objects_controller(self):
+        return getattr(self, "_objects_controller", None)
+
+    @objects_controller.setter
+    def objects_controller(self, controller):
+        self._objects_controller = controller
+        if self.object_input is None:
+            self.object_input = ViewportInput(self, controller.hub)
+        else:
+            self.object_input.bind_controllers(controller.hub)
+        self.object_input.set_effective_tool(self.object_tool)
+
+    @property
+    def object_tool(self):
+        return getattr(self, "_object_tool", "Select")
+
+    @object_tool.setter
+    def object_tool(self, tool):
+        self._object_tool = tool
+        if getattr(self, "object_input", None) is not None:
+            self.object_input.set_effective_tool(tool)
+
+    def _objects_active(self):
+        return self.object_input is not None and self.object_tool in ("Select", "Place")
+
+    @property
+    def mouse_capture_target(self):
+        return self.viewport()
+
+    def view_size(self):
+        return self.viewport().width(), self.viewport().height()
+
+    def request_frame(self):
+        self.viewport().update()
+
+    def set_hover(self, point):
+        pass
+
+    def set_cursor_shape(self, shape):
+        self.viewport().setCursor(shape)
+
+    def pick_object_at(self, pos):
+        marker = self._nearest_marker(pos)
+        return marker.data(1).objectid if marker is not None else None
+
+    def project(self, points):
+        return np.array([(p.x(), p.y()) for p in (self.mapFromScene(QPointF(x/20, -y/20))
+                         for x, y, z in points)], dtype=float).reshape(-1, 2)
+
+    def pick_ground(self, pos):
+        from ..terrain import sample_height
+        point = self.mapToScene(pos.toPoint())
+        x, y = point.x()*20, -point.y()*20
+        model = self._feature_model
+        if model is None:
+            return None
+        if model.heights is not None:
+            if not (0 <= x <= (model.heights.shape[1]-1)*20 and 0 <= y <= (model.heights.shape[0]-1)*20):
+                return None
+        else:
+            bounds = getattr(self, "_ground_bounds", None)
+            if bounds is None or not (bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]):
+                return None
+        return x, y, sample_height(model.heights, x, y)
+
+    def set_object_overlays(self, overlays: ObjectOverlays):
+        self._object_overlays = overlays
+        if overlays.ghost is not None:
+            _, point, heading = overlays.ghost
+            self.preview_placement(overlays.line_preview or (point,), heading)
+        else:
+            self.clear_placement_preview()
+        self.viewport().update()
+
+    def ground_height_at(self, x, y):
+        from ..terrain import sample_height
+        return sample_height(self._feature_model.heights if self._feature_model else None, x, y)
+
+    def set_object_drag_preview(self, positions):
+        if positions != self._drag_preview:
+            self._drag_preview = dict(positions)
+            for marker in self.markers:
+                obj = marker.data(1)
+                point = positions.get(obj.objectid, obj.position)
+                marker.setPos(point[0]/20, -point[1]/20)
+            self.viewport().update()
+
+    def drawForeground(self, painter, rect):
+        super().drawForeground(painter, rect)
+        state = self._object_overlays
+        painter.save()
+        pen = QPen(QColor("#ffff00"), 2); pen.setCosmetic(True)
+        painter.setPen(pen)
+        if state.ruler:
+            a, b = state.ruler
+            painter.drawLine(QPointF(a[0]/20, -a[1]/20), QPointF(b[0]/20, -b[1]/20))
+        if state.scatter_ring:
+            (x,y,z), radius = state.scatter_ring
+            painter.drawEllipse(QPointF(x/20, -y/20), radius/20, radius/20)
+        for _, (x, y, z), heading in state.scatter_ghosts:
+            point = QPointF(x/20, -y/20)
+            angle = math.radians(heading)
+            painter.drawEllipse(point, .3, .3)
+            painter.drawLine(point, point + QPointF(.7 * math.cos(angle), -.7 * math.sin(angle)))
+        if state.marquee:
+            painter.resetTransform()
+            pen.setColor(QColor(255, 0, 255)); painter.setPen(pen)
+            painter.setBrush(QColor(255, 0, 255, 26))
+            x0,y0,x1,y1 = state.marquee
+            painter.drawRect(QRectF(x0,y0,x1-x0,y1-y0))
+        painter.restore()
+
+    def mouseDoubleClickEvent(self, event):
+        if self._objects_active():
+            self.setFocus()
+            self.object_input.double_click(event)
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def focusOutEvent(self, event):
+        if self.object_input is not None:
+            self.object_input.focus_out()
+        super().focusOutEvent(event)
 
     @property
     def cursor_world_position(self):
@@ -195,6 +329,10 @@ class MapView(QGraphicsView):
         self._placement_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and self._objects_active():
+            self.object_input.focus_out()
+            event.accept()
+            return
         if (self.scene().focusItem() is None and event.modifiers() == Qt.NoModifier
                 and event.key() in (Qt.Key_Q, Qt.Key_E) and hasattr(self, "objects_controller")):
             self.objects_controller.hub.registry.run("objects.rotate_left" if event.key() == Qt.Key_Q else "objects.rotate_right")
@@ -218,9 +356,11 @@ class MapView(QGraphicsView):
         super().keyPressEvent(event)
 
     def cancel_gestures(self):
-        self._centring = False
         """Drop uncommitted pointer gestures and their previews (§2.4 step 2).
         A running document stroke is closed by the controllers, not here."""
+        if self.object_input is not None:
+            self.object_input.cancel()
+        self._centring = False
         self._placement_drag = None
         self.clear_placement_preview()
         self._decal_drag = None
@@ -235,6 +375,9 @@ class MapView(QGraphicsView):
             grabber.releaseMouse()
 
     def show_model(self, model: MapModel) -> None:
+        from .viewport_input import CameraSurface
+        if self.objects_controller is not None:
+            CameraSurface._cache_ground_bounds(self, self.objects_controller.session.map_document)
         self.clear_track_placement()
         self._placement_drag = None
         self.clear_placement_preview()
@@ -325,6 +468,10 @@ class MapView(QGraphicsView):
         self._preview_cache = {}
         if self._feature_model is not None:
             self.sync_features(self._feature_model)
+
+    def set_feature_model(self, model):
+        """Refresh retained geometry without replacing unchanged feature items."""
+        self._feature_model = model
 
     def sync_features(self, model):
         """Display kernel coordinates using the existing world/20, -y frame."""
@@ -645,23 +792,43 @@ class MapView(QGraphicsView):
             label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
 
     def set_type_names(self, names) -> None:
+        self._type_names = names
         for marker in self.markers:
             obj = marker.data(1)
             marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
 
     def sync_objects(self, model, selected=()):
-        self.scene().blockSignals(True)
+        from collections import defaultdict, deque
+        held = defaultdict(deque)
+        for marker in self.markers:
+            held[marker.data(1).objectid].append(marker)
+        selected = set(selected)
+        names = getattr(self, "_type_names", {})
+        signals_blocked = self.scene().blockSignals(True)
         try:
-            for marker in self.markers:
-                self.scene().removeItem(marker)
-            self.markers = []
+            markers = []
             for row, obj in enumerate(model.objects):
-                marker = ObjectMarker(row, model)
-                self.scene().addItem(marker)
-                marker.setSelected(obj.objectid in selected)
-                self.markers.append(marker)
+                marker = held[obj.objectid].popleft() if held[obj.objectid] else None
+                if marker is not None and marker.data(1) != obj:
+                    self.scene().removeItem(marker)
+                    marker = None
+                if marker is None:
+                    marker = ObjectMarker(row, model)
+                    marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
+                    marker.setVisible(obj.objectid not in self.hidden_objects and getattr(self, "_objects_visible", True))
+                    marker.setOpacity(getattr(self, "_objects_opacity", 1.0))
+                    self.scene().addItem(marker)
+                elif marker.data(0) != row:
+                    marker.setData(0, row)
+                if marker.isSelected() != (obj.objectid in selected):
+                    marker.setSelected(obj.objectid in selected)
+                markers.append(marker)
+            for remaining in held.values():
+                for marker in remaining:
+                    self.scene().removeItem(marker)
+            self.markers = markers
         finally:
-            self.scene().blockSignals(False)
+            self.scene().blockSignals(signals_blocked)
 
     @property
     def hidden_objects(self):
@@ -669,6 +836,8 @@ class MapView(QGraphicsView):
 
     def set_hidden_objects(self, ids: frozenset[int]):
         self._hidden_objects = frozenset(ids)
+        for marker in self.markers:
+            marker.setVisible(marker.data(1).objectid not in ids and getattr(self, "_objects_visible", True))
         self.viewport().update()
 
     def selected_ids(self):
@@ -680,12 +849,17 @@ class MapView(QGraphicsView):
         return selected
 
     def select_objects(self, rows):
-        self.scene().blockSignals(True)
-        self.scene().clearSelection()
-        for row in rows:
-            if 0 <= row < len(self.markers):
-                self.markers[row].setSelected(True)
-        self.scene().blockSignals(False)
+        rows = set(rows)
+        signals_blocked = self.scene().blockSignals(True)
+        try:
+            for item in self.scene().selectedItems():
+                if not isinstance(item, _MARKER_CLASS) or item.data(0) not in rows:
+                    item.setSelected(False)
+            for row in rows:
+                if 0 <= row < len(self.markers) and not self.markers[row].isSelected():
+                    self.markers[row].setSelected(True)
+        finally:
+            self.scene().blockSignals(signals_blocked)
 
     def _nearest_marker(self, position):
         candidates = [(math.hypot((p := self.mapFromScene(marker.pos())).x()-position.x(),
@@ -730,8 +904,10 @@ class MapView(QGraphicsView):
         return QPointF(point.x(), -point.y())
 
     def set_objects_visible(self, visible: bool, opacity: float) -> None:
+        self._objects_visible = visible
+        self._objects_opacity = opacity
         for marker in self.markers:
-            marker.setVisible(visible)
+            marker.setVisible(visible and marker.data(1).objectid not in self.hidden_objects)
             marker.setOpacity(opacity)
 
     def select_object(self, row: int) -> None:
@@ -746,7 +922,7 @@ class MapView(QGraphicsView):
     def _selection_changed(self) -> None:
         self.selection_changed.emit(self.selected_ids())
         for item in self.scene().selectedItems():
-            if isinstance(item, ObjectMarker):
+            if isinstance(item, _MARKER_CLASS):
                 self.object_selected.emit(item.data(0))
                 break
 
@@ -784,11 +960,20 @@ class MapView(QGraphicsView):
             if (not alt_hit and model is not None and model.heights is not None
                     and 0 <= point.x() <= model.heights.shape[1]-1
                     and 0 <= point.y() <= model.heights.shape[0]-1):
+                # Navigation cancels only a gesture in progress; a finished ruler stays.
+                if self.object_input is not None and self.object_input.active():
+                    self.object_input.cancel()
                 self._centring = True
                 self.centre_camera_requested.emit(point.x()*20, point.y()*20)
                 event.accept()
                 return
+        if event.button() == Qt.LeftButton and self._objects_active() and self._brush is None:
+            self.setFocus()
+            self.object_input.press(event)
+            return
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+            if self.object_input is not None and self.object_input.active():
+                self.object_input.cancel()
             self._placement_drag = None
             self.clear_placement_preview()
             self._zone_drag = None
@@ -864,6 +1049,12 @@ class MapView(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._objects_active() and not self._centring and self._pan_position is None and self._brush is None:
+            self._cursor_point = self.mapToScene(event.position().toPoint())
+            point = self._event_grid(event)
+            self.cursor_moved.emit(point.x(), point.y())
+            self.object_input.move(event)
+            return
         if self._centring:
             event.accept()
             return
@@ -898,6 +1089,9 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton and self._objects_active() and not self._centring and self._brush is None:
+            self.object_input.release(event)
+            return
         if self._centring:
             if event.button() == Qt.LeftButton:
                 self._centring = False
@@ -943,6 +1137,8 @@ class MapView(QGraphicsView):
             super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event):
+        if self.object_input is not None:
+            self.object_input.leave()
         self._cursor_point = None
         if self._outline is not None:
             self._outline.hide()

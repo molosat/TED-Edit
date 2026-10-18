@@ -16,6 +16,21 @@ from editing_helpers import (flat_map, bumpy_map, seated_map, two_layer_map, lan
                              TerrainPickingD3DView, roughness)
 from test_ui_shells import fake_3d, make_window
 from test_ui_interface_switch import switch
+from tededit.ui.terrain3d import Terrain3DView
+
+
+class CpuGL(Terrain3DView):
+    def initializeGL(self): pass
+    def paintGL(self): pass
+    def editing_capabilities(self):
+        from tededit.ui.recovery import DELIVERED_EDITING
+        return DELIVERED_EDITING
+    def expect_first_present(self):
+        from tededit.ui.timers import call_later
+        call_later(0, self, self._presented)
+    def _presented(self):
+        from time import perf_counter
+        self.first_presented.emit(perf_counter())
 
 
 @pytest.fixture(params=("d3d", "gl"))
@@ -28,14 +43,6 @@ def editing_window(request, make_window, monkeypatch, flat_map, app):
     from tededit.ui.terrain3d import Terrain3DView
     from test_d3d_view_lifecycle import FakeRenderer
     from tededit.d3d.camera import EditorCamera
-
-    class CpuGL(Terrain3DView):
-        def initializeGL(self): pass
-        def paintGL(self): pass
-        def editing_capabilities(self):
-            return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects"})
-        def expect_first_present(self):
-            QTimer.singleShot(0, self, lambda: self.first_presented.emit(perf_counter()))
 
     monkeypatch.setattr(d3d_view, "Renderer", FakeRenderer)
     monkeypatch.setattr(main_window, "create_terrain_view", TerrainPickingD3DView if request.param == "d3d" else CpuGL)
@@ -86,7 +93,7 @@ def test_gl_mainwindow_full_editing_contract(editing_window, flat_map, app):
     assert view.input.effective_tool == "Water"
 
 
-@pytest.mark.parametrize("tool", ["Select", "Place", "Tracks", "AI Zones", "Decals", "Environment", "Cinematics"])
+@pytest.mark.parametrize("tool", ["Tracks", "AI Zones", "Decals", "Environment", "Cinematics"])
 def test_modern_deferred_tools_inert_on_real_events(editing_window, seated_map, app, tool):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
@@ -150,6 +157,7 @@ def test_restored_overhead_survives_reopen_and_another_map(editing_window, flat_
     window.controllers.camera.attached()
     for doc in (MapDocument(path), MapDocument.new("space", extent="12000x8000")):
         window.show_document(doc); app.processEvents()
+        assert window.terrain_view is not None, window.renderer_failure
         assert window.controllers.camera.get("mode") == "Overhead"
         assert same_pose(window.controllers.camera.current(), overhead(doc))
         assert same_pose(window.terrain_view.camera, overhead(doc))

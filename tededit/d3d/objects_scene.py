@@ -29,7 +29,7 @@ loader (``ObjectAssets``); this module uploads them and binds constants.
   (shadows.py) adds the darken pass after them.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import compress
 import math
 from pathlib import Path
@@ -257,6 +257,9 @@ class ObjectScene:
         self._fow = None
         self._settings_stale = True
         self._visible = True
+        self._hidden_objects = frozenset()
+        self._position_preview = {}
+        self._ff_preset_base, self._ff_matrix_base = OBJECT_FF_PRESET, OBJECT_FF_MATRIX
         self._shadows = True
         self._heat_debug = False
         self._sky = None
@@ -330,6 +333,18 @@ class ObjectScene:
 
     def set_visible(self, visible):
         self._visible = bool(visible)
+
+    def set_hidden_objects(self, ids):
+        ids = frozenset(ids)
+        if ids != self._hidden_objects:
+            self._hidden_objects = ids
+            if self._flat is not None:
+                self._flat.selected_serial = None
+
+    def set_position_preview(self, positions):
+        if positions != self._position_preview:
+            self._position_preview = dict(positions)
+            self._place()
 
     def set_heat_debug(self, on):
         """View > Heat Distortions > Heat Debug (off): heat-phase items draw
@@ -411,6 +426,9 @@ class ObjectScene:
         """Re-place changed objects only: ``force`` True re-places all of them
         (new assets or wind), a set those objects too (the sun moved)."""
         objects = {} if self._model is None else {o.objectid: o for o in self._model.objects}
+        for oid, position in self._position_preview.items():
+            if oid in objects:
+                objects[oid] = replace(objects[oid], position=position)
         assets = self._assets
         for oid in list(self._draws):
             if oid not in objects:
@@ -806,7 +824,7 @@ class ObjectScene:
         rows = flat.rows[shown].copy()
         rows[:, 4] = np.where(flat.fixed[shown], -1, flat.blocks[shown])
         fixed_shown = flat.fixed[shown]
-        rows[fixed_shown, 5] = OBJECT_FF_PRESET + 2 * flat.fixed_slots[shown][fixed_shown] + 2
+        rows[fixed_shown, 5] = self._ff_preset_base + 2 * flat.fixed_slots[shown][fixed_shown] + 2
         group = flat.group[shown]
         if self._heat_debug:
             group = np.where(group == _HEAT, _TRANSPARENT, group)
@@ -845,6 +863,8 @@ class ObjectScene:
             centres[flat.shadow], radii[flat.shadow] = shadow_bounds(
                 flat.centres[flat.shadow], flat.radii[flat.shadow], flat.extrusions[flat.shadow], self.lighting)
         mask = visible(None, view, projection, centres=centres, radii=radii)
+        if self._hidden_objects:
+            mask &= ~np.isin(flat.object_ids[flat.object_rows], tuple(self._hidden_objects))
         if not self._shadows:
             mask &= ~flat.shadow
         # The engine's hysteresis (DECOMPILED FUN_1400c3a80): an object keeps
@@ -999,8 +1019,8 @@ class ObjectScene:
         slots = np.flatnonzero(flat.fixed_slots >= 0)
         if not len(slots):
             return
-        self.renderer.set_texture_transform(OBJECT_FF_MATRIX - 2, np.asarray(view, dtype=np.float32))
-        self.renderer.set_texture_transform(OBJECT_FF_MATRIX - 1, np.asarray(projection, dtype=np.float32))
+        self.renderer.set_texture_transform(self._ff_matrix_base - 2, np.asarray(view, dtype=np.float32))
+        self.renderer.set_texture_transform(self._ff_matrix_base - 1, np.asarray(projection, dtype=np.float32))
         self.renderer.set_fixed_function(np.eye(4), view, projection, prim_lights(self.lighting), d3d_material())
         key = (id(self.lighting), getattr(self.renderer, "reset_generation", None))
         if flat.fixed_key != key:
@@ -1013,16 +1033,16 @@ class ObjectScene:
                   (STATE_RENDER, 0, RS["FOGEND"], _float_bits(lighting.fog_end))]
         common += [(STATE_RENDER, 0, RS[name], value) for name, value in _FF_STATES]
         common += [(STATE_SAMPLER, 0, state, 2) for state in (5, 6, 7)]
-        common += [(STATE_TRANSFORM, 0, D3DTS_VIEW, OBJECT_FF_MATRIX - 2),
-                   (STATE_TRANSFORM, 0, D3DTS_PROJECTION, OBJECT_FF_MATRIX - 1)]
+        common += [(STATE_TRANSFORM, 0, D3DTS_VIEW, self._ff_matrix_base - 2),
+                   (STATE_TRANSFORM, 0, D3DTS_PROJECTION, self._ff_matrix_base - 1)]
         for i in slots.tolist():
             slot = int(flat.fixed_slots[i])
             # RGBA for transparent and heat phases, background or not (as _Flat's presets).
             writes = 15 if flat.transparent[i] or flat.group[i] == _HEAT else 7
             states = [(STATE_RENDER, 0, state, value) for state, value in self._preset_states(writes)]
-            matrix = OBJECT_FF_MATRIX + 2 * slot
+            matrix = self._ff_matrix_base + 2 * slot
             self.renderer.set_texture_transform(matrix, np.asarray(flat.worlds[i], dtype=np.float32))
-            self.renderer.set_state_preset(OBJECT_FF_PRESET + 2 * slot + 2, states + common
+            self.renderer.set_state_preset(self._ff_preset_base + 2 * slot + 2, states + common
                                            + [(STATE_TRANSFORM, 0, D3DTS_WORLD, matrix)])
         flat.fixed_done[slots] = True
         flat.fixed_key = key
@@ -1057,7 +1077,7 @@ class ObjectScene:
         wanted = self._draws if ids is None else {oid: self._draws[oid] for oid in ids if oid in self._draws}
         key = "select" if select else "box"
         return {oid: np.asarray(getattr(draws[0], key), dtype=np.float64) for oid, draws in wanted.items()
-                if draws and getattr(draws[0], key) is not None}
+                  if oid not in self._hidden_objects and draws and getattr(draws[0], key) is not None}
 
     @property
     def pending(self):
@@ -1116,3 +1136,48 @@ class ObjectScene:
         dropped = self._flat.fixed_dropped if self._flat is not None else 0
         extra = [f"{dropped} fixed-function object sub-meshes not drawn (over {OBJECT_FF_LIMIT})"] if dropped else []
         return assets + list(self._material_failures.values()) + skipped_summary(skipped) + extra
+
+
+class GhostScene(ObjectScene):
+    """An isolated transient draw list; never uses the map's keyed placement path.
+
+    Material uploads and parameter recording reuse ObjectScene, while the only
+    input is a synthetic ObjectInfo. Neither map boxes nor map draws see it.
+    """
+    def __init__(self, renderer, effects):
+        super().__init__(renderer, effects)
+        self._ghosts = ()
+        # Keep transient fixed-function world matrices/presets disjoint from
+        # all 16,000 retained map slots.
+        self._ff_preset_base, self._ff_matrix_base = 50000, 50002
+
+    def set_ghost(self, ghost):
+        self.set_ghosts((ghost,) if ghost is not None else ())
+
+    def set_ghosts(self, ghosts):
+        if ghosts != self._ghosts:
+            self._ghosts = tuple(ghosts)
+            self._place()
+
+    def _place(self, force=False):
+        from ..model import ObjectInfo
+        objects = {-(n+1): ObjectInfo(-(n+1), crc, tuple(point), (0., 0., heading), False)
+                   for n, (crc, point, heading) in enumerate(self._ghosts)}
+        for oid in tuple(self._draws):
+            if oid not in objects or self._assets is None:
+                self._drop_object(oid)
+        if self._assets is None: return
+        placed = []
+        for oid, obj in objects.items():
+            if not force and self._objects.get(oid) == obj and oid in self._draws:
+                continue
+            self._drop_object(oid)
+            draws, skipped = object_draws(obj, self._assets, self._wind, shadows=False,
+                light=self._light, lighting=self.lighting)
+            self._objects[oid], self._draws[oid], self._skipped[oid] = obj, draws, skipped
+            self._invalidate(oid)
+            placed.append(oid)
+        self._queue_missing(placed)
+
+    def object_boxes(self, ids=None, select=False):
+        return {}

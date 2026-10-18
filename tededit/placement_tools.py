@@ -403,6 +403,61 @@ def occupied_triangles(local, position, rotation):
     return world[:, :2].reshape(-1, 3, 2)
 
 
+def resolve_move_positions(objects, positions, *, kind, land_extent, height_at,
+                           keep_z=False, cell_snap=False, passability=None,
+                           blocked=frozenset(), bounds=None, footprints=None):
+    """Resolve a move from retained geometry, without document or kernel reads.
+
+    Iterate in the intent's order: each snapped member occupies cells before
+    resolving the next. Return the binary32 positions the object writer stores.
+    """
+    blocked = set(blocked)
+    footprints = footprints or {}
+    result = {}
+    for oid, coordinates in positions.items():
+        obj = objects[oid]
+        x, y = coordinates[:2]
+        z = coordinates[2] if len(coordinates) == 3 else obj.position[2]
+        snapped = cell_snap and kind == "land" and not obj.has_team_entry
+        if snapped:
+            x, y = snap_position(x, y, passability, blocked, bounds)
+        if kind == "land":
+            x = max(0., min(float(x), land_extent[0]))
+            y = max(0., min(float(y), land_extent[1]))
+            if snapped or not keep_z:
+                z = height_at(x, y)
+        position = tuple(float(np.float32(v)) for v in (x, y, z))
+        result[oid] = position
+        dims = footprints.get(obj.type_crc)
+        if cell_snap and dims:
+            blocked.update(footprint_cells(*position[:2], obj.rotation[2], *dims))
+    return result
+
+
+def resolve_placement_positions(positions, *, position_at, kind, passability=None,
+                                blocked=None, bounds=None, footprint=None,
+                                heading=0., headings=None, cell_snap=False, cell_snaps=None):
+    """Ordered placement geometry shared by commit and cached scatter previews.
+
+    Extend the caller's occupancy so later ticks see every earlier point,
+    including unsnapped points when snap is enabled partway through a hold.
+    position_at supplies either commit validation or a cached terrain sampler.
+    """
+    blocked = set() if blocked is None else blocked
+    result = []
+    for n, (x, y) in enumerate(positions):
+        snap = cell_snap if cell_snaps is None else cell_snaps[n]
+        if snap and kind == "land":
+            x, y = snap_position(x, y, passability, blocked, bounds)
+        position = position_at(x, y)
+        result.append(position)
+        if kind == "land" and footprint:
+            angle = heading if headings is None else float(np.float32(headings[n]))
+            occupied = position if headings is None else tuple(float(np.float32(v)) for v in position)
+            blocked.update(footprint_cells(*occupied[:2], angle, *footprint))
+    return result
+
+
 def snap_position(x, y, passability, blocked=frozenset(), bounds=None):
     if passability is None:
         return x, y

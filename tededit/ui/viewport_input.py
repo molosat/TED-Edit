@@ -1,6 +1,6 @@
 """Shared viewport contract, camera notifications and registry-driven input."""
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Protocol, TYPE_CHECKING, Sequence, Mapping
 
@@ -17,15 +17,33 @@ if TYPE_CHECKING:
     from ..cinematic_eval import CinematicSample
 
 
+@dataclass(frozen=True)
+class ObjectOverlays:
+    ghost: tuple[int, tuple[float, float, float], float] | None = None
+    line_preview: tuple = ()
+    marquee: tuple[int, int, int, int] | None = None
+    ruler: tuple | None = None
+    scatter_ring: tuple[tuple[float, float, float], float] | None = None
+    scatter_ghosts: tuple[tuple[int, tuple[float, float, float], float], ...] = ()
+
+
 class ViewportSurface(Protocol):
     camera: EditorCamera
     @property
     def effective_camera(self) -> EditorCamera | LookThroughCamera: ...
+    @property
+    def mouse_capture_target(self): ...
+    def ground_height_at(self, x: float, y: float) -> float: ...
     def view_size(self) -> tuple[int, int]: ...
     def pick_terrain(self, pos) -> tuple[float, float] | None: ...
     hidden_objects: frozenset[int]
     def set_hidden_objects(self, ids: frozenset[int]) -> None: ...
     def pick_object(self, pos, additive: bool) -> None: ...
+    def pick_object_at(self, pos) -> int | None: ...
+    def project(self, points: np.ndarray) -> np.ndarray: ...
+    def pick_ground(self, pos) -> tuple[float, float, float] | None: ...
+    def set_object_overlays(self, overlays: ObjectOverlays) -> None: ...
+    def set_cursor_shape(self, shape: Qt.CursorShape) -> None: ...
     def pick_track(self, pos) -> bool: ...
     def set_hover(self, point: tuple[float, float] | None) -> None: ...
     def request_frame(self) -> None: ...
@@ -80,6 +98,65 @@ class CameraSurface:
         if cached is None or cached.heights is not heights:
             cached = self._heightfield_cache = HeightfieldGeometry(heights)
         return cached
+
+    def _cache_ground_bounds(self, document):
+        self._ground_bounds = None
+        if getattr(document, "kind", None) == "space":
+            try:
+                bounds = document.playable_bounds()
+                if bounds is not None:
+                    self._ground_bounds = (*bounds[0], *bounds[1])
+            except Exception:
+                pass  # an unsupported bounds record refuses ground hits
+            if self._ground_bounds is None:
+                extent = getattr(document, "space_extent", None)
+                if extent is not None:
+                    width, height = extent
+                    self._ground_bounds = (-width/2, -height/2, width/2, height/2)
+
+    def project(self, points):
+        points = np.asarray(points, dtype=float).reshape(-1, 3)
+        width, height = self.view_size()
+        _, view, projection = self.effective_camera.matrices(width, height)
+        clip = np.c_[points, np.ones(len(points))] @ view @ projection
+        front = clip[:, 3] > 0
+        w = np.where(front, clip[:, 3], 1.)
+        screen = np.c_[(clip[:, 0]/w+1)*width/2, (1-clip[:, 1]/w)*height/2]
+        screen[~front] = np.nan
+        return screen
+
+    def set_cursor_shape(self, shape):
+        self.setCursor(shape)
+
+    @property
+    def mouse_capture_target(self):
+        return self
+
+    def ground_height_at(self, x, y):
+        from ..terrain import sample_height
+        return sample_height(self._model.heights if self._model is not None else None, x, y)
+
+    def pick_ground(self, pos):
+        if self._model is None:
+            return None
+        if self._model.heights is not None:
+            from ..d3d.overlays import pick_terrain
+            from ..d3d.overlays import view_ray
+            ray = view_ray(self.effective_camera, *self.view_size(), pos.x(), pos.y())
+            point = None if ray is None else pick_terrain(self._heightfield_geometry(), *ray)
+            return None if point is None else tuple(map(float, point))
+        from ..d3d.overlays import view_ray
+        ray = view_ray(self.effective_camera, *self.view_size(), pos.x(), pos.y())
+        if ray is None or abs(ray[1][2]) < 1e-10:
+            return None
+        t = -ray[0][2]/ray[1][2]
+        if t < 0:
+            return None
+        point = np.asarray(ray[0])+t*np.asarray(ray[1])
+        bounds = getattr(self, "_ground_bounds", None)
+        if bounds is None or not (bounds[0] <= point[0] <= bounds[2] and bounds[1] <= point[1] <= bounds[3]):
+            return None
+        return tuple(map(float, point))
 
     def _brush_paths(self, centre):
         from ..brush_outline import brush_outline
@@ -168,6 +245,9 @@ class CameraSurface:
     def mouseReleaseEvent(self, event):
         self.input.release(event)
 
+    def mouseDoubleClickEvent(self, event):
+        self.input.double_click(event)
+
     def wheelEvent(self, event):
         self.input.wheel(event)
 
@@ -194,6 +274,20 @@ class ViewportInput(QObject):
         self._stroke = False
         self._keys = set()
         self._ctrl = False
+        self._object_action = None
+        self._object_hit = self._ground_start = self._ground_last = None
+        self._pointer = None
+        self._captured = False
+        self._capture_target = None
+        self._drag_geometry = None
+        self._shift = False
+        self._drag_objects = ()
+        self._drag_running = {}
+        self._hover_hit = None
+        self.scatter_timer = QTimer(self)
+        self.scatter_timer.setTimerType(Qt.PreciseTimer)
+        self.scatter_timer.setInterval(20)
+        self.scatter_timer.timeout.connect(self._scatter_tick)
         self.hold_timer = QTimer(self)
         self.hold_timer.setTimerType(Qt.PreciseTimer)
         self.hold_timer.setInterval(100)
@@ -211,8 +305,12 @@ class ViewportInput(QObject):
         if self.controllers is not None:
             self.focus_out()
             self.controllers.session_controller.changed.disconnect(self._session_changed)
+            self.controllers.objects.changed.disconnect(self._objects_changed)
+            self.controllers.objects.transients_cleared.disconnect(self._clear_objects)
         self.controllers = controllers
         controllers.session_controller.changed.connect(self._session_changed)
+        controllers.objects.changed.connect(self._objects_changed)
+        controllers.objects.transients_cleared.connect(self._clear_objects)
 
     @property
     def effective_tool(self):
@@ -228,6 +326,150 @@ class ViewportInput(QObject):
     def _session_changed(self, name):
         if name == "tool":
             self.focus_out()
+
+    def _objects_changed(self, name):
+        if name == "mode":
+            self._clear_objects()
+        elif name == "placement_type" and self._object_action in ("place", "place_line", "scatter"):
+            self.controllers.objects.cancel_transients()
+
+    def _object_tools(self):
+        return self.effective_tool in ("Select", "Place") and callable(getattr(self.surface, "pick_object_at", None))
+
+    def _capture(self):
+        target = getattr(self.surface, "mouse_capture_target", self.surface)
+        if not self._captured and hasattr(target, "grabMouse"):
+            self._capture_target = target
+            target.grabMouse()
+            self._captured = True
+
+    def _clear_objects(self):
+        self.scatter_timer.stop()
+        if self._captured:
+            self._captured = False
+            target, self._capture_target = self._capture_target, None
+            target.releaseMouse()
+        if self._object_action is not None:
+            self._button = self._start = self._last = None
+        self._object_action = None
+        self._object_hit = self._ground_start = self._ground_last = None
+        self._drag_objects = ()
+        self._drag_running = {}
+        self._drag_geometry = None
+        preview = getattr(self.surface, "set_object_drag_preview", None)
+        if callable(preview): preview({})
+        if callable(getattr(self.surface, "set_object_overlays", None)):
+            self.surface.set_object_overlays(ObjectOverlays())
+
+    def _rect(self, pos):
+        width, height = self.surface.view_size()
+        x0, y0 = self._start.x(), self._start.y()
+        x1, y1 = pos.x(), pos.y()
+        return tuple(round(v) for v in (max(0, min(width, min(x0, x1))),
+            max(0, min(height, min(y0, y1))), max(0, min(width, max(x0, x1))),
+            max(0, min(height, max(y0, y1)))))
+
+    def _object_hover(self, pos, mods=Qt.NoModifier):
+        c = self.controllers.objects
+        mode = c.get("mode")
+        hit = self.surface.pick_object_at(pos)
+        self._hover_hit = hit
+        point = self.surface.pick_ground(pos)
+        self._pointer = pos
+        self._ground_last = point
+        self._shift = bool(mods & Qt.ShiftModifier)
+        ghosting = mode == "Place" or (mode == "Select" and self._shift and not getattr(self.surface, "is_2d", False))
+        # An outside release closes the gesture at its last valid ground hit.
+        # In particular, a line still needs that endpoint during commit.
+        state = (c.placement if point is None and c.placement.pressed is not None
+                 else c.ghost_at(point if ghosting else None))
+        if point is not None:
+            if self._object_action in ("place", "place_line"):
+                c.drag_place(point)
+            elif self._object_action == "scatter":
+                c.move_scatter(point)
+            if mode == "Ruler":
+                c.ruler_hover(point)
+                if c.ruler_text(): c.report("info", c.ruler_text())
+        ghost = None
+        if state.ghost is not None and state.choice is not None:
+            # CRC is cached by the type picker/press, never resolved by the kernel on hover.
+            crc = state.choice.type_crc
+            if crc is None:
+                from zlib import crc32
+                crc = crc32(state.choice.name.upper().encode("ascii")) & 0xffffffff
+            ghost = (crc, state.pressed if state.pressed is not None and not state.line else state.ghost, state.heading)
+        rectangle = self._rect(pos) if self._object_action == "marquee" else None
+        ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
+        ring = (point, c.get("scatter_radius")) if mode == "Scatter" and point is not None else None
+        line = tuple((x, y, state.pressed[2]) for x, y in state.points) if state.line and state.pressed else ()
+        self.surface.set_object_overlays(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts))
+        shape = (Qt.ClosedHandCursor if self._object_action == "drag" else Qt.CrossCursor
+            if mode in ("Place", "Scatter", "Ruler") or ghosting else Qt.PointingHandCursor
+            if hit is not None else Qt.ForbiddenCursor if mode == "Eyedropper" else Qt.ArrowCursor)
+        self.surface.set_cursor_shape(shape)
+        return hit, point
+
+    def _object_press(self, event, operation):
+        c = self.controllers.objects
+        hit, point = self._object_hover(event.position(), event.modifiers())
+        self._object_hit, self._ground_start = hit, point
+        self._additive = bool(event.modifiers() & Qt.ControlModifier)
+        self._selection_mode = ("toggle" if self._additive else "add" if getattr(self.surface, "is_2d", False)
+            and event.modifiers() & Qt.ShiftModifier else "primary")
+        mode = c.get("mode")
+        if getattr(self.surface, "is_2d", False):
+            if mode == "Select":
+                operation = "objects.pick"
+                if hit is not None and self._selection_mode == "primary":
+                    c.select((hit,), mode="primary")
+            elif mode == "Place" and self._additive: operation = "objects.place_line"
+        if operation in ("objects.place", "objects.place_line"):
+            line = operation.endswith("line")
+            if point is not None and c.begin_place(point, line=line):
+                if line: c.placement_geometry(point[0]/20, point[1]/20, point[0]/20, point[1]/20, True)
+                self._object_action = "place_line" if line else "place"
+        elif operation == "objects.scatter":
+            if point is not None and c.begin_scatter(point):
+                self._object_action = "scatter"
+                self.scatter_timer.start()
+        elif operation == "objects.eyedropper": self._object_action = "eyedropper"
+        elif operation == "objects.ruler": self._object_action = "ruler"
+        elif operation == "objects.pick":
+            self._object_action = "pending"
+            if hit in c.selected_ids() and point is not None and not self._additive:
+                c.begin_drag(point[0]/20, point[1]/20)
+                doc = c.session.map_document
+                self._drag_objects = tuple(doc.object(oid) for oid in c.selected_ids())
+                self._drag_running = {o.objectid: o.position for o in self._drag_objects}
+                # Cache once on press; motion must never ask the kernel for
+                # bounds, heights or object footprints.
+                self._drag_geometry = dict(kind=doc.kind,
+                    land_extent=((doc.width-1)*20., (doc.height-1)*20.),
+                    passability=doc.passability,
+                    blocked=doc.obstacle_cells(exclude=c.selected_ids()),
+                    bounds=doc.playable_bounds() if doc.kind == "land" else None,
+                    footprints={o.type_crc: doc.obstacle_footprint(o.type_crc)
+                                for o in self._drag_objects})
+        if self._object_action:
+            self._capture()
+            self._object_hover(event.position(), event.modifiers())
+
+    def _scatter_tick(self):
+        self.controllers.objects.tick_scatter(monotonic())
+        if self.controllers.objects.scatter is None:
+            self._clear_objects()
+        elif self._pointer is not None:
+            self._object_hover(self._pointer)
+
+    def double_click(self, event):
+        if self._focused() and self._object_tools() and event.button() == Qt.LeftButton:
+            entry = self._lookup(event, "double-click", button=Qt.LeftButton)
+            if entry and entry.operation_id == "objects.select_type":
+                hit = self.surface.pick_object_at(event.position())
+                if hit is not None: self.controllers.objects.select_type_of(hit)
+                self._clear_objects()
+                event.accept()
 
     def _lookup(self, event, trigger="pointer", button=None, key=None):
         mods = event.modifiers()
@@ -259,6 +501,8 @@ class ViewportInput(QObject):
             event.ignore()
             return
         if self._button is not None:
+            if self._object_action is not None:
+                self.controllers.objects.cancel_transients()
             self._finish()
         button = event.button()
         if button not in (Qt.LeftButton, Qt.MiddleButton, Qt.RightButton):
@@ -267,6 +511,10 @@ class ViewportInput(QObject):
         self._start = self._last = event.position()
         entry = self._lookup(event, button=button)
         operation = entry.operation_id if entry else ""
+        if button == Qt.LeftButton and self._object_tools():
+            self._object_press(event, operation)
+            event.accept()
+            return
         if operation.startswith("camera."):
             self.surface.set_hover(None)
         if operation.startswith(("height.", "terrain.", "passability.")):
@@ -283,7 +531,44 @@ class ViewportInput(QObject):
         self._cursor(operation == "camera.pan")
         event.accept()
 
+    def _preview_object_drag(self, keep_z):
+        from ..placement_tools import resolve_move_positions
+        dx, dy = np.subtract(self._ground_last[:2], self._ground_start[:2])
+        # XY remains relative to the press; Z follows each previous move, as
+        # it did when every mouse move committed through the kernel.
+        if dx != 0 or dy != 0:
+            self._drag_running = resolve_move_positions(
+                {o.objectid: o for o in self._drag_objects},
+                {o.objectid: (o.position[0]+dx, o.position[1]+dy,
+                              self._drag_running[o.objectid][2])
+                 for o in self._drag_objects},
+                height_at=self.surface.ground_height_at, keep_z=keep_z,
+                cell_snap=self.controllers.objects.get("cell_snap"),
+                **self._drag_geometry)
+        # Returning to the press remains a cancelled move, including its
+        # visual preview. Keep running Z for any later move in this gesture.
+        positions = (self._drag_running if dx != 0 or dy != 0
+                     else {o.objectid: o.position for o in self._drag_objects})
+        preview = getattr(self.surface, "set_object_drag_preview", None)
+        if callable(preview):
+            preview(positions)
+        self.controllers.objects.preview_drag(
+            self._ground_last[0]/20, self._ground_last[1]/20, keep_z,
+            resolved=positions)
+
     def move(self, event):
+        if self._object_tools() and (self._button in (None, Qt.LeftButton)) and not self._keys:
+            if self._object_action == "pending" and (event.position()-self._start).manhattanLength() > 4:
+                c = self.controllers.objects
+                if self._object_hit in c.selected_ids() and not self._additive and self._ground_start is not None:
+                    self._object_action = "drag"
+                elif self._object_hit is None: self._object_action = "marquee"
+            self._object_hover(event.position(), event.modifiers())
+            if self._object_action == "drag" and self._ground_last is not None:
+                self._preview_object_drag(bool(event.modifiers() & Qt.AltModifier))
+            self._last = event.position()
+            event.accept()
+            return
         entry = self._lookup(event, button=self._button) if self._button is not None else None
         operation = entry.operation_id if entry else ""
         navigating = not self._stroke and (operation.startswith("camera.") or bool(self._keys))
@@ -311,6 +596,44 @@ class ViewportInput(QObject):
 
     def release(self, event):
         if event.button() != self._button:
+            return
+        if self._object_action:
+            action = self._object_action
+            c = self.controllers.objects
+            self._object_hover(event.position(), event.modifiers())
+            point = self._ground_last
+            if action == "pending":
+                c.select((self._object_hit,) if self._object_hit is not None else (),
+                    mode=self._selection_mode if self._object_hit is not None else
+                        "add" if self._selection_mode in ("add", "toggle") else "replace")
+                c.end_drag()
+            elif action == "marquee":
+                rect = self._rect(event.position())
+                doc = c.session.map_document
+                objects = tuple(o for o in doc.objects if c.visible(o.objectid)) if doc else ()
+                xy = self.surface.project(np.array([o.position for o in objects]).reshape(-1, 3))
+                inside = [o.objectid for o, (x, y) in zip(objects, xy)
+                    if rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]]
+                c.select_in_rect(inside, additive=self._additive)
+            elif action == "drag":
+                if point is not None:
+                    self._preview_object_drag(bool(event.modifiers() & Qt.AltModifier))
+                c.finish_drag()
+                c.end_drag()
+                doc = c.session.map_document
+                if doc is not None and doc.history.stroke is not None: doc.end_stroke()
+                c.hub.notify_actions()
+            elif action in ("place", "place_line"): c.end_place()
+            elif action == "scatter": c.end_scatter()
+            elif action == "eyedropper" and self._object_hit is not None:
+                c.eyedrop(self._object_hit, keep=bool(event.modifiers() & Qt.ControlModifier))
+            elif action == "ruler" and point is not None:
+                c.ruler_click(point)
+                c.report("info", c.ruler_text())
+            self._clear_objects()
+            self._finish()
+            if action == "ruler": self._object_hover(event.position(), event.modifiers())
+            event.accept()
             return
         if not self._stroke and self._start is not None and (event.position()-self._start).manhattanLength() <= 4:
             entry = self._lookup(event, button=self._button)
@@ -354,6 +677,13 @@ class ViewportInput(QObject):
         if event.isAutoRepeat():
             return event.key() in self._keys
         key = event.key()
+        if key == Qt.Key_Escape and self._object_tools():
+            self.focus_out()
+            return True
+        if key == Qt.Key_Shift and self._object_tools():
+            self._shift = True
+            if self._pointer is not None: self._object_hover(self._pointer, event.modifiers() | Qt.ShiftModifier)
+            return True
         if key == Qt.Key_Control:
             self._ctrl = True
             self.controllers.strokes.set_modifier(True)
@@ -377,6 +707,10 @@ class ViewportInput(QObject):
         if event.isAutoRepeat():
             return event.key() in self._keys
         key = event.key()
+        if key == Qt.Key_Shift and self._object_tools():
+            self._shift = False
+            if self._pointer is not None: self._object_hover(self._pointer, event.modifiers() & ~Qt.ShiftModifier)
+            return True
         if key == Qt.Key_Control:
             self._ctrl = False
             self.controllers.strokes.set_modifier(False)
@@ -403,11 +737,28 @@ class ViewportInput(QObject):
         self._camera(pose)
 
     def _cursor(self, pan=False):
+        if self._object_tools() and not pan:
+            mode = self.controllers.objects.get("mode")
+            shape = (Qt.CrossCursor if mode in ("Place", "Scatter", "Ruler") else Qt.PointingHandCursor
+                if self._hover_hit is not None else Qt.ForbiddenCursor if mode == "Eyedropper" else Qt.ArrowCursor)
+            self.surface.set_cursor_shape(shape)
+            return
         if hasattr(self.surface, "setCursor"):
             from ..controllers.terrain import family_of
             self.surface.setCursor(Qt.SizeAllCursor if pan else Qt.CrossCursor if family_of(self.effective_tool) else Qt.ArrowCursor)
 
+    def leave(self):
+        if self._object_tools() and not self.active():
+            c = self.controllers.objects
+            c.ghost_at(None)
+            ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
+            self.surface.set_object_overlays(ObjectOverlays(ruler=ruler))
+            self._pointer = None
+
     def focus_out(self):
+        if self.controllers is not None and self._object_tools():
+            self.controllers.objects.cancel_transients()
+        self._clear_objects()
         self._finish()
         self._keys.clear()
         self._ctrl = False

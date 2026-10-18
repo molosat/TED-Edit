@@ -75,6 +75,7 @@ class Controllers:
         self._ending_stroke = True
         had_stroke = False
         try:
+            self.objects.finish_drag()
             self.objects.cancel_transients(cancel_drag=False)
             document = self.strokes.document
             had_stroke = document is not None or (self.session.map_document is not None

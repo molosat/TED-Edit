@@ -11,6 +11,47 @@ import math
 
 import numpy as np
 
+
+def marquee_quad(rect):
+    """Pixel-space magenta fill, with the shared fixed-function vertex layout."""
+    left, top, right, bottom = rect
+    vertices = np.zeros((4, 6), np.float32)
+    vertices[:, :2] = ((left, top), (right, top), (right, bottom), (left, bottom))
+    vertices[:, 3] = np.array([0x1AFF00FF], np.uint32).view(np.float32)[0]
+    return vertices, np.array((0, 1, 2, 0, 2, 3), np.uint32)
+
+
+def object_overlay_lines(state, geometry=None, *, ghost_marker=False):
+    """World-space ruler, line-placement points and scatter outline, CPU only."""
+    segments = []
+    if state.ruler is not None:
+        a, b = np.asarray(state.ruler, dtype=float)
+        segments.append((a+(0, 0, 10), b+(0, 0, 10)))
+    if state.line_preview:
+        for x, y, z in state.line_preview:
+            segments.extend((((x-5, y, z+2), (x+5, y, z+2)), ((x, y-5, z+2), (x, y+5, z+2))))
+    if state.scatter_ring is not None:
+        centre, radius = state.scatter_ring
+        if geometry is not None:
+            from ..brush_outline import brush_outline
+            from ..brushes import Brush
+            paths = brush_outline(geometry, centre[:2], Brush(radius=radius, shape="circle"))
+            for points in paths: segments.extend(zip(points[:-1], points[1:]))
+        else:
+            theta = np.linspace(0., 2*np.pi, 65)
+            points = np.c_[centre[0]+radius*np.cos(theta), centre[1]+radius*np.sin(theta), np.full(65, centre[2]+2)]
+            segments.extend(zip(points[:-1], points[1:]))
+    ghosts = ((state.ghost,) if state.ghost is not None else ()) + state.scatter_ghosts
+    for _, (x,y,z), _ in ghosts if ghost_marker else ():
+        corners = [(x+dx, y+dy, z+dz) for dx, dy, dz in
+            ((-10,-10,0),(10,-10,0),(10,10,0),(-10,10,0),(-10,-10,20),(10,-10,20),(10,10,20),(-10,10,20))]
+        segments.extend((corners[a], corners[b]) for a,b in
+            ((0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)))
+    vertices = np.zeros((len(segments)*2, 6), np.float32)
+    if segments: vertices[:, :3] = np.asarray(segments).reshape(-1, 3)
+    vertices[:, 3] = np.array([0xFFFFFF00], np.uint32).view(np.float32)[0]
+    return vertices
+
 from .prims import LINE_VERTEX, PRIM_VERTEX, RS, STATE_RENDER, STATE_SAMPLER, STATE_STAGE, prim_render_states
 from .terrain_passes import chunk_geometry, chunk_grid
 

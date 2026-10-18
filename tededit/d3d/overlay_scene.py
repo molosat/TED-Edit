@@ -110,11 +110,72 @@ class OverlayScene:
         self._texture_dirty = True
         self._presets_for = None
         self._needed = []
+        self._object_state = None
+        self._object_ratio = 1.
+        self._object_meshes = []
+        self._object_key = None
+        self._object_failures = []
+        self._object_white = None
+        self._object_geometry = None
+        self._ghost_marker = False
 
     # --- inputs -------------------------------------------------------------
 
+    def set_object_overlays(self, state, ratio=1., *, ghost_marker=False):
+        self._object_state, self._object_ratio = state, ratio
+        self._ghost_marker = ghost_marker
+
+    def _sync_object_overlays(self, camera, width, height):
+        state = self._object_state
+        _, view, projection = camera.matrices(width, height)
+        key = (state, self._object_ratio, self._ghost_marker, id(self._object_geometry), width, height,
+               view.tobytes(), projection.tobytes())
+        if key == self._object_key:
+            return
+        for mesh, _, _ in self._object_meshes: self.renderer.release_mesh(mesh)
+        self._object_meshes = []
+        self._object_failures = []
+        if state is not None:
+            arrays = []
+            lines = overlays.object_overlay_lines(state, self._object_geometry, ghost_marker=self._ghost_marker)
+            if len(lines): arrays.append((lines, None, TOPOLOGY_LINES))
+            if state.marquee is not None:
+                quad, indices = overlays.marquee_quad(tuple(v*self._object_ratio for v in state.marquee))
+                # Convert near-plane pixels back to world positions. This uses
+                # the same camera transforms as the frame, including DPI.
+                clip = np.c_[quad[:, 0]*2/width-1, 1-quad[:, 1]*2/height, np.full(4, .001), np.ones(4)]
+                world = clip @ np.linalg.inv(view @ projection)
+                quad[:, :3] = world[:, :3]/world[:, 3, None]
+                arrays.append((quad, indices, TOPOLOGY_TRIANGLES))
+                border = quad[[0, 1, 1, 2, 2, 3, 3, 0]].copy()
+                border[:, 3] = np.array([0xFFFF00FF], np.uint32).view(np.float32)[0]
+                arrays.append((border, None, TOPOLOGY_LINES))
+            try:
+                for vertices, indices, topology in arrays:
+                    mesh = self.renderer.set_prim_mesh(vertices, FVF_LINE, indices)
+                    count = (len(indices) if indices is not None else len(vertices))//(3 if topology == TOPOLOGY_TRIANGLES else 2)
+                    self._object_meshes.append((mesh, count, topology))
+            except Exception as exc:
+                if not _recoverable(exc): raise
+                self._object_failures = [f"Object overlays not drawn: {exc}"]
+        self._object_key = key
+
+    @property
+    def object_draws(self):
+        effect = self._effects.get((ALPHA_EFFECT, -1))
+        texture = self._object_white
+        if effect is None or texture is None:
+            return []
+        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, texture, topology, -1)
+                for mesh, count, topology in self._object_meshes]
+
     def set_model(self, model):
         heights = None if model is None else model.heights
+        if heights is None:
+            self._object_geometry = None
+        elif self._object_geometry is None or self._object_geometry.heights is not heights:
+            from ..terrain import HeightfieldGeometry
+            self._object_geometry = HeightfieldGeometry(heights)
         key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
         if key != self._heights_key:
             # Chunks stay: the next build re-uploads only those whose vertices changed.
@@ -201,7 +262,7 @@ class OverlayScene:
             out += self._selection_failures
             if self._selection_mesh is not None and HIGHLIGHT_TEXTURE_KEY in self._texture_failures:
                 out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
-        return out + self._effect_failures(self._needed)
+        return out + self._object_failures + self._effect_failures(self._needed)
 
     # --- effects ------------------------------------------------------------
 
@@ -332,7 +393,7 @@ class OverlayScene:
         self._textures, self._texture_failures = {}, {}
 
     def _sync_texture(self):
-        if not self._texture_dirty or (self._brush is None and not self._selection):
+        if not self._texture_dirty or (self._brush is None and not self._selection and not self._object_meshes):
             return
         self._release_textures()
         for key, name in _TEXTURES.items():
@@ -458,18 +519,21 @@ class OverlayScene:
         self._sync_rings()
         self._sync_blob()
         self._sync_selection()
+        self._sync_object_overlays(camera, width, height)
+        if self._object_meshes and self._object_white is None:
+            self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._sync_texture()
         needed = []
         if self._chunks and self._terrain_on():
             needed += [(overlays.PASSABILITY_EFFECT, 0), (overlays.PASSABILITY_EFFECT, 1)]
         if self._boundary or self._rings is not None or (self._brush and self._brush[0] == "outline"):
             needed.append((OPAQUE_EFFECT, -1))
-        if self._blob is not None or self._selection_mesh is not None:
+        if self._blob is not None or self._selection_mesh is not None or self._object_meshes:
             needed.append((ALPHA_EFFECT, -1))
         for key in needed:
             self._effect(key)
         self._needed = needed
-        if self._chunks or self._boundary or self._rings or self._blob or self._selection_mesh:
+        if self._chunks or self._boundary or self._rings or self._blob or self._selection_mesh or self._object_meshes:
             world, view, projection = camera.matrices(width, height)
             # The same per-frame inputs PrimScene sets (pass41 D4).
             self.renderer.set_fixed_function(world, view, projection, prim_lights(self.lighting), d3d_material())
@@ -536,6 +600,11 @@ class OverlayScene:
                 for mesh, count in meshes]
 
     def clear(self):
+        if self._object_white is not None:
+            self.renderer.release_texture(self._object_white)
+            self._object_white = None
+        for mesh, _, _ in self._object_meshes: self.renderer.release_mesh(mesh)
+        self._object_meshes, self._object_key = [], None
         self._release_chunks()
         for mesh, _ in self._boundary:
             self.renderer.release_mesh(mesh)

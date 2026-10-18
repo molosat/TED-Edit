@@ -262,6 +262,7 @@ class MainWindow(QMainWindow):
         self.interface_switcher = InterfaceSwitcher(self)
         self.interface_switcher.finished.connect(self._schedule_task_delivery)
         self.interface_switcher.finished.connect(self._schedule_task_starts)
+        self.interface_switcher.finished.connect(self._refresh_viewport_commands)
         self.renderer_recovery = RendererRecovery(self)
         self._load_template_setting()
         self._restore_layout()
@@ -322,6 +323,8 @@ class MainWindow(QMainWindow):
     def _object_setting_changed(self, name):
         if name in ("placement_type", "spacing", "cell_snap"):
             self._request_object_actions()
+        if name == "placement_type":
+            self._request_object_assets()
 
     def _resize_brush(self, direction):
         self.command_dispatcher.dispatch("brush.smaller" if direction < 0 else "brush.larger")
@@ -390,6 +393,14 @@ class MainWindow(QMainWindow):
         action.setEnabled(state.enabled and (command.scope != "viewport" or viewport_ready))
         if state.tooltip is not None:
             action.setToolTip(state.tooltip)
+
+    def _refresh_viewport_commands(self, *_):
+        # Shell binding can run while the renderer is suspended. Restore the
+        # viewport shortcuts only after the transaction resumes the live view.
+        for command_id in self.command_actions:
+            _, command = self.controllers.registry.command(command_id)
+            if command.scope == "viewport":
+                self._sync_command(command_id)
 
     def _action(self, menu, text, slot, shortcuts=None):
         action = QAction(text, self)
@@ -650,6 +661,7 @@ class MainWindow(QMainWindow):
 
     def _show_snapshot(self, model):
         self.model = model
+        self._model_settings_revision = getattr(self.document, 'settings_revision', None)
         self._map_generation += 1
         self._textures_requested = None
         self._object_assets_requested = None
@@ -754,8 +766,8 @@ class MainWindow(QMainWindow):
         if document is not self.document:
             return
         self._autosave_revision += 1
-        self._refresh_height_map()
         if (self.model.width, self.model.height) != (document.width, document.height):
+            self._refresh_height_map()
             # Recreate dimension-dependent rasters, scene bounds, feature grids
             # and the 3D mesh rather than updating the old sample windows.
             self._show_snapshot(document.to_model())
@@ -767,7 +779,20 @@ class MainWindow(QMainWindow):
             return
         previous_objects = self.model.objects
         previous_features = (self.model.decals, self.model.tracks, self.model.zones)
+        previous_model = self.model
         self.model = document.to_model()
+        self.view.set_feature_model(self.model)
+        settings_revision = getattr(document, 'settings_revision', None)
+        object_only = (previous_objects != self.model.objects
+                       and self._model_settings_revision is not None and settings_revision is not None
+                       and all(a is b for a, b in zip(self._model_settings_revision, settings_revision))
+                       and previous_features == (self.model.decals, self.model.tracks, self.model.zones)
+                       and previous_model.layer_names == self.model.layer_names
+                       and all(np.array_equal(getattr(previous_model, name), getattr(self.model, name))
+                               for name in ("heights", "layers", "passability", "light")))
+        self._model_settings_revision = settings_revision
+        if not object_only:
+            self._refresh_height_map()
         if previous_features != (self.model.decals, self.model.tracks, self.model.zones):
             self.view.sync_features(self.model)
             self._request_feature_textures()
@@ -776,12 +801,18 @@ class MainWindow(QMainWindow):
                 self.view.select_feature("zones", self.controllers.zones.record, center=False)
         if previous_objects != self.model.objects:
             self.view.sync_objects(self.model, self.session.selection)
-            self.view.set_type_names(self.type_names)
             if self.objects_dock is not None:
                 self.objects_dock.sync_objects(self.model, self.controllers.objects._changed_ids)
             self._set_selection(self.session.selection)
             if {o.type_crc for o in previous_objects} != {o.type_crc for o in self.model.objects}:
                 self._refresh_templates()
+        if object_only:
+            self._terrain_dirty = True
+            self._rebuild_terrain_features()
+            if self.view_host.three_d_active():
+                self._sync_terrain()
+            self._request_actions()
+            return
         window, plane = self._pending_window or (None, None)
         if plane in (None, "layers"):
             self._configure_layers(self.model)
@@ -841,7 +872,6 @@ class MainWindow(QMainWindow):
 
 
     def _end_stroke(self):
-        self.controllers.objects.end_drag()
         return self.controllers.end_stroke()
 
     def _clear_stroke_gestures(self):
@@ -1043,7 +1073,7 @@ class MainWindow(QMainWindow):
         tool = self.controllers.tool()
         if self.shell is not None and self.shell.name == "modern":
             from ..controllers.terrain import HEIGHT_TOOLS
-            if tool not in (*HEIGHT_TOOLS, "Paint texture", "Paint passability", "Water"):
+            if tool not in (*HEIGHT_TOOLS, "Paint texture", "Paint passability", "Water", "Select", "Place"):
                 tool = None
         editable = self.document is not None and self.document.editable
         view.set_tool(tool)
@@ -2203,7 +2233,12 @@ class MainWindow(QMainWindow):
         if (self.game_data is None or self.model is None or view is None or not self.view_host.three_d_active()
                 or not hasattr(view, "object_request")):
             return
-        request = view.object_request(self.model, self.document)
+        choice = self.controllers.objects.get("placement_type")
+        extra = ()
+        if choice is not None:
+            from zlib import crc32
+            extra = (choice.type_crc if choice.type_crc is not None else crc32(choice.name.upper().encode("ascii")) & 0xffffffff,)
+        request = view.object_request(self.model, self.document, extra_types=extra)
         key = ("object_assets", self._game_generation, self._map_generation, request)
         if self._object_assets_requested == key:
             return
