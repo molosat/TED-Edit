@@ -122,8 +122,10 @@ def test_single_field_parse_budget(settings_map, monkeypatch):
     monkeypatch.setattr(fmt, "parse", spy)
     monkeypatch.setattr(edit, "parse", spy)
     assert doc.set_field("map.name", None, "Measured settings")
-    assert len(calls) == 6  # All five deliberate gates remain; one new read tree.
+    # The kernel's apply_edits parses its input and its output once each
+    # (an earlier kernel change; five parses before it); one new read tree.
+    assert len(calls) == 3
     kernel._readonly_parse_cache.clear()
     calls.clear()
     assert doc.set_field("map.name", None, "Cold settings")
-    assert len(calls) == 7  # A cold cache also needs the pre-edit read tree.
+    assert len(calls) == 4  # A cold cache also needs the pre-edit read tree.
