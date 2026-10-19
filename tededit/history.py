@@ -34,6 +34,11 @@ class History:
         self._undo: list[Stroke] = []
         self._redo: list[Stroke] = []
         self.stroke: Stroke | None = None
+        self.callbacks = []
+
+    def _notify(self):
+        for callback in tuple(self.callbacks):
+            callback(self.document)
 
     @property
     def can_undo(self):
@@ -118,6 +123,7 @@ class History:
         if (changes or object_changed) and self.max_entries:
             self._undo.append(entry)
             del self._undo[:-self.max_entries]
+        self._notify()
         return bool(changes or object_changed)
 
     def cancel_stroke(self):
@@ -131,6 +137,7 @@ class History:
             self.document._restore_objects(entry.objects_before)
         self._redo[:] = entry.redo_before
         self.document._notify()
+        self._notify()
         return True
 
     def _restore(self, source, destination, which):
@@ -146,6 +153,7 @@ class History:
             self.document._restore_objects(state)
         destination.append(entry)
         self.document._notify()
+        self._notify()
         return True
 
     def undo(self):

@@ -3,11 +3,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QFormLayout, QGroupBox, QPushButton,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..controls import build_control
+from .selection_tab import SelectionTab
+from .outliner_tab import OutlinerTab
+from .history_tab import HistoryTab
 from ..theme import apply_theme, theme_batch
 from ..theme.widgets import SegmentedControl, ValueSlider
 
 TOOL_COMMANDS = {"height": ("height.recompute", "height.load_png", "height.export_png"),
-                 "texture": ("materials.load", "materials.save"), "water": ("water.convert",)}
+                 "texture": ("materials.load", "materials.save"), "water": ("water.convert",),
+                 "objects": ("objects.place_at_centre", "objects.clear_add_list", "objects.duplicate", "objects.delete")}
 
 
 def layer_setting(key):
@@ -44,16 +48,22 @@ class RightPanel(QWidget):
         self.stack_layout.setContentsMargins(0, 0, 0, 0)
         self.scroll.setWidget(self.stack)
         details_layout.addWidget(self.scroll)
-        self.tabs.addTab(self.details, "Tool Details")
         self.layers = QScrollArea(self.tabs)
         self.layers.setWidgetResizable(True)
         self.layer_controls = {}
+        self.selection = SelectionTab(window, binder, self.tabs)
+        self.outliner = OutlinerTab(window, binder, self.tabs)
+        self.history = HistoryTab(window, binder, self.tabs)
+        self.tabs.addTab(self.selection, "Selection")
+        self.tabs.addTab(self.outliner, "Outliner")
         self.tabs.addTab(self.layers, "Layers")
+        self.tabs.addTab(self.history, "History")
+        self.tabs.addTab(self.details, "Tool Details")
         self.tabs.currentChanged.connect(self._show_layers)
 
     @theme_batch()
     def _show_layers(self, index):
-        if index != 1 or self.layers.widget() is not None:
+        if self.tabs.widget(index) is not self.layers or self.layers.widget() is not None:
             return
         layer_root = QWidget(self.layers)
         form = QFormLayout(layer_root)
@@ -143,6 +153,9 @@ class RightPanel(QWidget):
                 self.stack_layout.activate()
                 self.scroll.ensureWidgetVisible(widget)
                 return True
+        if self.selection.isAncestorOf(widget):
+            self.tabs.setCurrentWidget(self.selection)
+            return True
         if self.layers.isAncestorOf(widget):
             self.tabs.setCurrentWidget(self.layers)
             self.layers.ensureWidgetVisible(widget)

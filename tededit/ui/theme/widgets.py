@@ -69,6 +69,10 @@ class StatusStrip(QWidget):
         self.setObjectName("modernStatus")
 
     def set_segment(self, key, text):
+        # Readouts repeat on every controller notification; an unchanged
+        # segment must not schedule another paint of the window.
+        if key in self.segments and self.segments[key] == text:
+            return
         self.segments[key] = text
         self.update()
 
@@ -268,8 +272,12 @@ class ValueSlider(BoundControl):
         self._sync_slider(value)
 
     def set_binding_range(self, minimum, maximum):
+        # Bindings resynchronise every range on each mount; measuring the
+        # field is only needed when the bounds actually change.
+        changed = (minimum, maximum) != (self.minimum, self.maximum)
         self.minimum, self.maximum = minimum, maximum
-        self._size_value_field()
+        if changed:
+            self._size_value_field()
         try:
             value = self.binding_value()
         except ValueError:
@@ -368,13 +376,16 @@ class SearchableChoice(BoundControl):
     def replace_choices(self, choices, current):
         text = self.combo.currentText() if self._draft else None
         blocked = self.combo.blockSignals(True)
-        self._choices = tuple(choices)
-        self.combo.clear()
-        for choice in self._choices:
-            self.combo.addItem(choice.label, choice.value)
-            item = self.combo.model().item(self.combo.count()-1)
-            item.setEnabled(choice.enabled)
-            item.setToolTip(choice.reason)
+        choices = tuple(choices)
+        # Thousands of object types: refill the combo only when they changed.
+        if choices != self._choices or self.combo.count() != len(choices):
+            self._choices = choices
+            self.combo.clear()
+            for choice in self._choices:
+                self.combo.addItem(choice.label, choice.value)
+                item = self.combo.model().item(self.combo.count()-1)
+                item.setEnabled(choice.enabled)
+                item.setToolTip(choice.reason)
         self.set_binding_value(current)
         if text is not None:
             self.combo.setEditText(text)

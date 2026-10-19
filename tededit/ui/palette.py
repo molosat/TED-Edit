@@ -26,7 +26,7 @@ class CommandPalette(QFrame):
         self.query.textChanged.connect(self.refresh)
         self.query.installEventFilter(self)
         self.results.installEventFilter(self)
-        self.results.itemActivated.connect(lambda item: self.run_entry(item.data(Qt.ItemDataRole.UserRole)))
+        self.results.itemActivated.connect(self._item_activated)
         apply_theme(self)
         self.hide()
 
@@ -47,12 +47,31 @@ class CommandPalette(QFrame):
     def refresh(self, *_):
         self.results.clear()
         self.reason.clear()
-        for entry in self.host.controllers.registry.search(self.query.text()):
+        entries = self.host.controllers.registry.search(self.query.text())
+        browser = getattr(self.host.shell, "browser", None)
+        if browser is not None:
+            from ..controllers.search import SearchEntry, fuzzy_score
+            browser.sync_catalogue()
+            for card in browser.model.cards:
+                if card.choice is None:
+                    continue
+                score = fuzzy_score(self.query.text(), card.name)
+                if score is not None:
+                    entries.append(SearchEntry("object", card.name, card.name, card.category, score))
+            entries.sort(key=lambda e: (-e.score, e.label))
+        for entry in entries[:50]:
             text = entry.label + (f"\n{entry.alias}" if entry.alias and entry.alias != entry.label else "")
             item = QListWidgetItem(text, self.results)
             item.setData(Qt.ItemDataRole.UserRole, entry)
         if self.results.count():
             self.results.setCurrentRow(0)
+
+    def _item_activated(self, item):
+        self.run_entry(item.data(Qt.UserRole))
+
+    def _capture_status(self, level, text):
+        if level in ("warning", "error", "notice") and text:
+            self._reports.append(text)
 
     def reason_text(self):
         return self.reason.text()
@@ -60,15 +79,17 @@ class CommandPalette(QFrame):
     def run_entry(self, entry):
         self.reason.clear()
         hub = self.host.controllers
-        reports = []
-        def capture(level, text):
-            if level in ("warning", "error", "notice") and text:
-                reports.append(text)
+        self._reports = reports = []
         controllers = tuple(hub.all())
         for controller in controllers:
-            controller.status.connect(capture)
+            controller.status.connect(self._capture_status)
         try:
-            if entry.kind == "texture":
+            if entry.kind == "object":
+                browser = getattr(self.host.shell, "browser", None)
+                success = bool(browser and browser.focus_card(entry.id))
+                if not success:
+                    self.reason.setText("This object type is no longer available")
+            elif entry.kind == "texture":
                 slot = next((choice for choice in hub.texture.choices("slot")
                              if str(choice.value) == entry.id), None)
                 if slot is None or not slot.enabled:
@@ -89,7 +110,7 @@ class CommandPalette(QFrame):
             return False
         finally:
             for controller in controllers:
-                controller.status.disconnect(capture)
+                controller.status.disconnect(self._capture_status)
         if success is False or reports:
             self.reason.setText(reports[-1] if reports else "Command cancelled or unchanged")
             # A native file dialog can hide a Qt.Popup when it takes focus.
@@ -100,6 +121,9 @@ class CommandPalette(QFrame):
             self.query.setFocus()
             return False
         self.hide()
+        if entry.kind == "object":
+            from .timers import call_later
+            call_later(0, browser, browser.focus_current)
         return True
 
     def eventFilter(self, watched, event):

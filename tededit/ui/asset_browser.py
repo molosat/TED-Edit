@@ -1,0 +1,642 @@
+"""Virtual asset catalogue. Only painted cards request images."""
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPointF, QRunnable, QSize,
+                            QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
+from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
+                               QMenu, QPushButton, QStyledItemDelegate, QVBoxLayout, QWidget)
+
+from .bindings import Links
+from .theme import apply_theme
+from .timers import call_later
+
+
+@dataclass(eq=False)
+class AssetCard:
+    name: str
+    kind: str
+    choice: object = None
+    category: str = "Unknown"
+    source: str = ""
+    chip: str = "Props"
+    path: str = ""
+    failure: str = ""
+
+
+class _ImageSignals(QObject):
+    ready = Signal(object, object, str)
+
+
+class _TextureSources:
+    """Borrow the install worker's immutable indexes; scrolling never parses MEGs."""
+    def __init__(self, game):
+        self.layers = tuple((loose, tuple((game._packed[path], game._archives[path]._data)
+                            for path in megs if path in game._packed and path in game._archives))
+                            for loose, megs in getattr(game, "_layers", ()))
+
+    def read(self, name):
+        basename = name.replace("\\", "/").rsplit("/", 1)[-1]
+        stem = Path(basename).stem
+        for candidate in (f"DATA/ART/TEXTURES/{stem}.DDS", f"DATA/ART/TEXTURES/{stem}.TGA",
+                          f"DATA/ART/TEXTURES/{basename}", name):
+            key = candidate.replace("\\", "/").upper()
+            for loose, archives in reversed(self.layers):
+                if key in loose:
+                    return key, loose[key].read_bytes()
+                for entries, raw in reversed(archives):
+                    entry = entries.get(key)
+                    if entry is not None:
+                        return key, raw[entry.offset:entry.offset + entry.size]
+        raise ValueError("Texture is unavailable; reindex the game folder")
+
+
+class _TextureJob(QRunnable):
+    def __init__(self, card, sources):
+        super().__init__()
+        self.card, self.sources = card, sources
+        self.signals = _ImageSignals()
+
+    def run(self):
+        try:
+            from ..dds import decode_dds, decode_tga
+            path, raw = self.sources.read(self.card.name)
+            pixels = (decode_dds if path.lower().endswith(".dds") else decode_tga)(raw)
+            pixels = pixels.copy(order="C")
+            image = QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0],
+                           QImage.Format_RGBA8888).copy().scaled(192, 192, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.signals.ready.emit(self.card, image, "")
+        except Exception as exc:
+            self.signals.ready.emit(self.card, QImage(), str(exc))
+
+
+class AssetModel(QAbstractListModel):
+    def __init__(self, browser):
+        super().__init__(browser)
+        self.browser = browser
+        self.cards = []
+        self.rows = {}
+        self.images = OrderedDict()
+        self.loading = set()
+        self.generic = QPixmap(96, 96)
+        self.generic.fill(QColor("#333c48"))
+        painter = QPainter(self.generic)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor("#9aa8ba"))
+        # A drawn diamond, not the "◇" glyph: the glyph's font fallback costs
+        # 120-230 ms natively the first time, inside the first Modern swap.
+        painter.drawPolygon(QPolygonF([QPointF(48, 42), QPointF(54, 48), QPointF(48, 54), QPointF(42, 48)]))
+        painter.end()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.cards)
+
+    def replace(self, cards):
+        self.beginResetModel()
+        self.cards = cards
+        self.rows = {(c.name, c.kind): i for i, c in enumerate(cards)}
+        self.images.clear()
+        self.loading.clear()
+        self.endResetModel()
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or not 0 <= index.row() < len(self.cards):
+            return None
+        card = self.cards[index.row()]
+        if role == Qt.DisplayRole:
+            return card.name
+        if role == Qt.UserRole:
+            return card
+        if role == Qt.ToolTipRole:
+            return "\n".join(filter(None, (card.name, card.category, card.source, card.failure)))
+        if role == Qt.DecorationRole:
+            return self.load_image(card)
+        return None
+
+    def load_image(self, card):
+        key = (id(card), card.path)
+        if key in self.images:
+            self.images.move_to_end(key)
+            return self.images[key]
+        image = QPixmap(card.path) if card.path else QPixmap()
+        if image.isNull() and card.chip == "Textures" and not card.failure and card not in self.loading:
+            sources = self.browser.texture_sources
+            if sources is not None:
+                self.loading.add(card)
+                job = _TextureJob(card, sources)
+                job.signals.ready.connect(self.texture_ready)
+                QThreadPool.globalInstance().start(job)
+        if image.isNull():
+            return self.generic
+        return self._remember(key, image)
+
+    def _remember(self, key, image):
+        self.images[key] = image
+        if len(self.images) > 256:
+            self.images.popitem(last=False)
+        return image
+
+    def texture_ready(self, card, image, reason):
+        self.loading.discard(card)
+        row = self.rows.get((card.name, card.kind))
+        if row is None or self.cards[row] is not card:
+            return
+        card.failure = reason
+        if not image.isNull():
+            self._remember((id(card), card.path), QPixmap.fromImage(image))
+        self.dataChanged.emit(self.index(row), self.index(row), [Qt.DecorationRole, Qt.ToolTipRole])
+
+    def update_card(self, name, kind, *, path="", reason=""):
+        """Update one card in place and return its row; the caller repaints it."""
+        row = self.rows.get((name, kind))
+        if row is None:
+            return None
+        card = self.cards[row]
+        # Images are keyed by card and path, so only this card's entries go.
+        self.images.pop((id(card), card.path), None)
+        card.path, card.failure = path, reason
+        self.images.pop((id(card), card.path), None)
+        return row
+
+    def notify_rows(self, rows):
+        """Emit one dataChanged per run of adjacent changed rows."""
+        roles = [Qt.DecorationRole, Qt.ToolTipRole]
+        start = previous = None
+        for row in sorted(row for row in rows if 0 <= row < len(self.cards)):
+            if start is not None and row == previous + 1:
+                previous = row
+                continue
+            if start is not None:
+                self.dataChanged.emit(self.index(start), self.index(previous), roles)
+            start = previous = row
+        if start is not None:
+            self.dataChanged.emit(self.index(start), self.index(previous), roles)
+
+
+class _AssetFilter(QSortFilterProxyModel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.query, self.chip = "", "Props"
+
+    def filterAcceptsRow(self, row, parent):
+        card = self.sourceModel().cards[row]
+        return card.chip == self.chip and self.query in card.name.casefold()
+
+    def refilter(self, query, chip):
+        self.beginFilterChange()
+        self.query, self.chip = query.casefold().strip(), chip
+        self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+
+
+class _AssetDelegate(QStyledItemDelegate):
+    def __init__(self, browser):
+        super().__init__(browser.view)
+        self.browser = browser
+
+    def sizeHint(self, option, index):
+        return QSize(340, 30) if self.browser.list_mode else QSize(112, 122)
+
+    def paint(self, painter, option, index):
+        card = index.data(Qt.UserRole)
+        image = self.browser.model.load_image(card)
+        painter.save()
+        from PySide6.QtWidgets import QStyle
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, QColor("#42546c"))
+        r = option.rect.adjusted(8, 4, -8, -4)
+        painter.setPen(option.palette.text().color())
+        if self.browser.list_mode:
+            painter.drawPixmap(r.x(), r.y(), 24, 24, image)
+            text = f"{card.name}   ·   {card.category}   ·   {card.source}"
+            r.adjust(32, 0, 0, 0)
+        else:
+            painter.drawPixmap(r.x(), r.y(), 96, 96, image)
+            r.adjust(0, 98, 0, 0)
+            text = card.name
+        painter.drawText(r, Qt.AlignVCenter, painter.fontMetrics().elidedText(text, Qt.ElideRight, r.width()))
+        painter.restore()
+
+
+class AssetPreview(QDialog):
+    def __init__(self, browser):
+        super().__init__(browser)
+        self.browser = browser
+        self.setWindowTitle("Asset preview")
+        self.setModal(False)
+        self.card = None
+        self.yaw = 0
+        self.timer = QTimer(self)
+        self.timer.setInterval(600)
+        self.timer.timeout.connect(self.advance)
+        layout = QVBoxLayout(self)
+        self.image = QLabel(self)
+        self.image.setFixedSize(256, 256)
+        self.description = QLabel(self)
+        self.description.setWordWrap(True)
+        self.layer_picker = QComboBox(self)
+        self.assign = QPushButton("Assign to layer", self)
+        self.assign.clicked.connect(self.assign_texture)
+        for widget in (self.image, self.description, self.layer_picker, self.assign):
+            layout.addWidget(widget)
+        apply_theme(self)
+
+    def present(self, card):
+        self.card, self.yaw = card, 0
+        self.description.setText(f"{card.name}\n{card.category} · {card.source}")
+        texture = card.chip == "Textures"
+        self.layer_picker.setVisible(texture)
+        self.assign.setVisible(texture)
+        self.layer_picker.clear()
+        for slot in self.browser.window.controllers.texture.choices("slot"):
+            self.layer_picker.addItem(slot.label, slot.value)
+        self.draw_still()
+        self.show()
+        self.raise_()
+
+    def draw_still(self):
+        if self.card is None:
+            return
+        path = Path(self.card.path) if self.card.path else None
+        still = path.with_name(f"{path.stem}-{self.yaw}.png") if path else None
+        image = QPixmap(str(still)) if still and still.is_file() else self.browser.model.load_image(self.card)
+        self.image.setPixmap(image.scaled(256, 256, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def advance(self):
+        self.yaw = (self.yaw + 90) % 360
+        self.draw_still()
+
+    def assign_texture(self):
+        if self.card and self.card.chip == "Textures":
+            controller = self.browser.window.controllers.texture
+            slot = self.layer_picker.currentData()
+            if self.browser.window.controllers.session_controller.choose_texture() is not False and controller.set("slot", slot):
+                environment = controller.hub.environment
+                self._assignment_reason = ""
+                environment.status.connect(self._assignment_status)
+                try:
+                    accepted = controller.commit_material("terrain.layer_color", self.card.name)
+                finally:
+                    environment.status.disconnect(self._assignment_status)
+                if not accepted:
+                    controller.report("warning", f"Texture assignment refused: {self._assignment_reason or 'The layer cannot be edited'}")
+                return accepted
+        return False
+
+    def _assignment_status(self, level, text):
+        if level in ("notice", "warning", "error") and text:
+            self._assignment_reason = text
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        super().closeEvent(event)
+
+
+class AssetBrowser(QWidget):
+    def __init__(self, window, parent=None):
+        super().__init__(parent)
+        self.window = window
+        self.controller = window.controllers.objects
+        self.links = Links()
+        self.collapsed = False
+        self.list_mode = False
+        self.setObjectName("thumbnailBrowser")
+        self.layout_root = QVBoxLayout(self)
+        self.layout_root.setContentsMargins(4, 0, 4, 0)
+        self.layout_root.setSpacing(2)
+        header = QHBoxLayout()
+        self.collapse = QPushButton("Assets ▾", self)
+        self.collapse.clicked.connect(self.toggle_collapsed)
+        self.search = QLineEdit(self)
+        self.search.setPlaceholderText("Search assets…")
+        self.search.textChanged.connect(self.refilter)
+        self.toggle = QPushButton("List", self)
+        self.toggle.clicked.connect(self.toggle_mode)
+        for widget in (self.collapse, self.search, self.toggle):
+            header.addWidget(widget)
+        self.layout_root.addLayout(header)
+        self.body = QWidget(self)
+        body = QVBoxLayout(self.body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        chips = QHBoxLayout()
+        chips.setSpacing(2)
+        self.chips = {}
+        for chip in ("Props", "Units", "Structures", "Markers", "Vegetation", "Textures", "Decals", "Tracks"):
+            button = QPushButton(chip, self.body)
+            button.setCheckable(True)
+            button.setProperty("assetChip", chip)
+            button.clicked.connect(self.chip_clicked)
+            if chip in ("Decals", "Tracks"):
+                button.setEnabled(False)
+                button.setToolTip("Decal and track browsing arrives with the Decals and Tracks tools (Phase 4)")
+            self.chips[chip] = button
+            chips.addWidget(button)
+        body.addLayout(chips)
+        self.view = QListView(self.body)
+        self.view.setObjectName("thumbnailCards")
+        self.view.setUniformItemSizes(True)
+        self.view.setResizeMode(QListView.Adjust)
+        self.view.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.model = AssetModel(self)
+        self.proxy = _AssetFilter(self)
+        self.proxy.setSourceModel(self.model)
+        self.view.setModel(self.proxy)
+        self.view.setItemDelegate(_AssetDelegate(self))
+        self.view.clicked.connect(self.select_card)
+        self.view.activated.connect(self.select_card)
+        self.view.doubleClicked.connect(self.open_preview)
+        self.view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self.context_menu)
+        self.view.installEventFilter(self)
+        body.addWidget(self.view)
+        self.layout_root.addWidget(self.body)
+        self.preview = AssetPreview(self)
+        self.links.connect(self.controller.types_changed, self.catalogue_stale)
+        self.links.connect(window.session.document_replaced, self.document_replaced)
+        self.links.connect(self.controller.availability_changed, self.catalogue_changed)
+        self.links.connect(window.thumbnail_manager.card_ready, self.card_ready)
+        self.links.connect(window.thumbnail_manager.card_failed, self.card_failed)
+        self.links.connect(window.thumbnail_manager.progress, self.progress_changed)
+        self._catalogue_signature = None
+        self.texture_sources = None
+        self._selected_key = None
+        self._preview_key = None
+        # A hidden or collapsed browser only records what changed. The cards
+        # refresh once when the view is shown, and at most once per event-loop
+        # turn while it is visible.
+        self._catalogue_dirty = True
+        self._paths_dirty = False
+        self._dirty_rows = set()
+        self._flush_scheduled = False
+        self._arrange_mode()
+        self.set_collapsed(False)
+        apply_theme(self)
+
+    def _provider_signature(self):
+        provider = self.controller.provider
+        return (id(provider), id(getattr(provider, "xml", None)), id(getattr(provider, "index", None)),
+                id(getattr(provider, "game", None)), id(getattr(provider, "names", None)))
+
+    def catalogue_changed(self, *_):
+        signature = self._provider_signature()
+        if signature != self._catalogue_signature:
+            self._catalogue_signature = signature
+            self.catalogue_stale()
+
+    def document_replaced(self, kind, _document=None):
+        if kind == "map":
+            self.catalogue_stale()
+
+    def catalogue_stale(self, *_):
+        self._catalogue_dirty = True
+        self._schedule_flush()
+
+    def eventFilter(self, watched, event):
+        if watched is self.view and event.type() == QEvent.Type.Show:
+            # Catch up after the shell's first frame, not inside the swap.
+            self._schedule_flush()
+        return super().eventFilter(watched, event)
+
+    def _shows_cards(self):
+        # An open preview shows a card even while the browser is collapsed.
+        return self.view.isVisible() or (self.preview is not None and self.preview.isVisible())
+
+    def _schedule_flush(self):
+        if not self._flush_scheduled and self._shows_cards():
+            self._flush_scheduled = True
+            call_later(0, self, self._scheduled_flush)
+
+    def _scheduled_flush(self):
+        self._flush_scheduled = False
+        if self._shows_cards():
+            self.flush()
+
+    def flush(self):
+        """Apply the recorded catalogue, path and card changes to the view."""
+        self.sync_catalogue()
+        rows, self._dirty_rows = self._dirty_rows, set()
+        if rows:
+            self.model.notify_rows(rows)
+
+    def sync_catalogue(self):
+        """Bring the cards up to date now, for readers such as the palette."""
+        if self._catalogue_dirty:
+            self.refresh_catalogue()
+        elif self._paths_dirty:
+            self._refresh_paths()
+
+    def refresh_catalogue(self, *_):
+        self._catalogue_dirty = self._paths_dirty = False
+        self._dirty_rows.clear()
+        self._catalogue_signature = self._provider_signature()
+        doc, provider = self.window.session.map_document, self.controller.provider
+        selected = self.view.currentIndex().data(Qt.UserRole)
+        if selected is not None:
+            self._selected_key = selected.name, selected.kind
+        if self.preview and self.preview.card is not None:
+            self._preview_key = self.preview.card.name, self.preview.card.kind
+        if doc is None or provider is None:
+            self.model.replace([])
+            self._restore_cards()
+            return
+        manager = self.window.thumbnail_manager
+        failures = manager.cache.failures()
+        # Metadata only. No type resolution, synthesis, asset read or image decode.
+        choices = {}
+        for choice in sorted(provider.choices(), key=lambda c: ("map", "index", "game", "xml").index(c.source)):
+            choices.setdefault(choice.name, choice)
+        cards = [AssetCard(c.name, doc.kind, c, provider.category(c), c.source, provider.chip(c),
+                           str(manager.path(c.name, doc.kind) or ""), failures.get((c.name, doc.kind), ""))
+                 for c in choices.values()]
+        textures = set(filter(None, doc.layer_names))
+        game = self.window.game_data
+        self.texture_sources = _TextureSources(game) if game is not None else None
+        textures.update(getattr(game, "texture_catalog", ()) or ())
+        cards.extend(AssetCard(name, "texture", category="Texture", source="Material / game", chip="Textures")
+                     for name in sorted(textures))
+        self.model.replace(cards)
+        self._restore_cards()
+
+    def _restore_cards(self):
+        if self._selected_key:
+            row = self.model.rows.get(self._selected_key)
+            if row is not None:
+                index = self.proxy.mapFromSource(self.model.index(row))
+                self.view.setCurrentIndex(index)
+                if index.isValid():
+                    self.view.scrollTo(index)
+        if self.preview and self._preview_key:
+            row = self.model.rows.get(self._preview_key)
+            self.preview.card = self.model.cards[row] if row is not None else None
+            if self.preview.card is None:
+                self.preview.image.clear()
+                self.preview.description.setText("Asset is unavailable while the catalogue refreshes")
+            elif self.preview.isVisible():
+                self.preview.description.setText(
+                    f"{self.preview.card.name}\n{self.preview.card.category} · {self.preview.card.source}")
+                self.preview.draw_still()
+
+    def refilter(self, *_):
+        self.proxy.refilter(self.search.text(), self.proxy.chip)
+
+    def chip_clicked(self):
+        self.set_chip(self.sender().property("assetChip"))
+
+    def set_chip(self, chip):
+        if chip not in self.chips or not self.chips[chip].isEnabled():
+            return
+        self.proxy.refilter(self.search.text(), chip)
+        for name, button in self.chips.items():
+            button.setChecked(name == chip)
+
+    def select_card(self, index):
+        card = index.data(Qt.UserRole)
+        if card is None:
+            return False
+        self._selected_key = card.name, card.kind
+        if card.chip == "Textures":
+            self.open_preview(index)
+            return True
+        if self.controller.set("placement_type", card.choice):
+            self.window.shell.activate_entry("Objects")
+            return True
+        return False
+
+    def open_preview(self, index):
+        card = index.data(Qt.UserRole)
+        if card:
+            self.restore_preview()
+            self._preview_key = card.name, card.kind
+            self.preview.present(card)
+
+    def place_at_centre(self, index):
+        return self._place_card(index.data(Qt.UserRole))
+
+    def _place_card(self, card):
+        if card is None or card.choice is None:
+            self.controller.report("warning", "This asset cannot be placed at view centre")
+            return False
+        self.controller.set("placement_type", card.choice)
+        return self.window.command_dispatcher.dispatch("objects.place_at_centre", parent=self)
+
+    def context_menu(self, pos):
+        index = self.view.indexAt(pos)
+        if not index.isValid():
+            return
+        card = index.data(Qt.UserRole)
+        # The catalogue can refresh while the menu runs; keep the card's
+        # identity, not the index.
+        self._menu_key = card.name, card.kind
+        menu = QMenu(self)
+        action = menu.addAction("Place at view centre")
+        action.setEnabled(card.choice is not None)
+        action.triggered.connect(self._menu_place)
+        apply_theme(menu)
+        menu.exec(self.view.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _menu_place(self):
+        row = self.model.rows.get(self._menu_key)
+        self._place_card(self.model.cards[row] if row is not None else None)
+
+    def focus_card(self, name, kind=None, *, select=True):
+        kind = kind or getattr(self.window.session.map_document, "kind", "land")
+        self.sync_catalogue()
+        row = self.model.rows.get((name, kind))
+        if row is None:
+            return False
+        self.set_collapsed(False)
+        self.search.clear()
+        card = self.model.cards[row]
+        self.set_chip(card.chip)
+        index = self.proxy.mapFromSource(self.model.index(row))
+        self.view.setCurrentIndex(index)
+        self.view.scrollTo(index)
+        self.view.setFocus()
+        return self.select_card(index) if select else True
+
+    def _card_changed(self, row):
+        # A hidden view paints every card afresh when shown. A visible view
+        # repaints the changed rows once per event-loop turn.
+        if row is not None and self.view.isVisible():
+            self._dirty_rows.add(row)
+            self._schedule_flush()
+
+    def card_ready(self, name, kind, path):
+        self._card_changed(self.model.update_card(name, kind, path=path))
+        if self.preview and self.preview.isVisible() and self.preview.card and (self.preview.card.name, self.preview.card.kind) == (name, kind):
+            self.preview.draw_still()
+
+    def card_failed(self, name, kind, reason):
+        self._card_changed(self.model.update_card(name, kind, reason=reason))
+        if self.preview and self.preview.isVisible() and self.preview.card and (self.preview.card.name, self.preview.card.kind) == (name, kind):
+            self.preview.draw_still()
+
+    def progress_changed(self, done, total):
+        if done != 0:
+            return
+        # Invalidate paths in place on reindex/rebuild; never decode here.
+        self._paths_dirty = True
+        if self._shows_cards():
+            self.sync_catalogue()
+            if self.preview is not None and self.preview.isVisible() and self.preview.card is not None:
+                self.preview.draw_still()
+
+    def _refresh_paths(self):
+        self._paths_dirty = False
+        manager = self.window.thumbnail_manager
+        for card in self.model.cards:
+            if card.choice is not None:
+                path = str(manager.path(card.name, card.kind) or "")
+                if path != card.path:
+                    self._card_changed(self.model.update_card(card.name, card.kind, path=path))
+
+    def focus_current(self):
+        self.view.setFocus(Qt.ShortcutFocusReason)
+
+    def toggle_mode(self):
+        self.list_mode = not self.list_mode
+        self._arrange_mode()
+
+    def _arrange_mode(self):
+        self.view.setViewMode(QListView.ListMode if self.list_mode else QListView.IconMode)
+        self.view.setFlow(QListView.TopToBottom if self.list_mode else QListView.LeftToRight)
+        self.view.setWrapping(not self.list_mode)
+        self.view.setGridSize(QSize() if self.list_mode else QSize(112, 122))
+        self.toggle.setText("Grid" if self.list_mode else "List")
+
+    def toggle_collapsed(self):
+        self.set_collapsed(not self.collapsed)
+
+    def set_collapsed(self, collapsed):
+        self.collapsed = collapsed
+        self.body.setVisible(not collapsed)
+        self.search.setVisible(not collapsed)
+        self.toggle.setVisible(not collapsed)
+        self.collapse.setText("Assets ▸" if collapsed else "Assets ▾")
+        self.setFixedHeight(30 if collapsed else 196)
+
+    def delete_preview(self):
+        if self.preview is not None:
+            self.preview.close()
+            self.preview.deleteLater()
+            self.preview = None
+
+    def restore_preview(self):
+        if self.preview is None:
+            self.preview = AssetPreview(self)
+
+    def release(self):
+        self.delete_preview()
+        self.links.release()

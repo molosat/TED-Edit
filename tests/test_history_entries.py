@@ -35,3 +35,29 @@ def test_cinematic_edit_labels(app):
     assert hub.session.history_entries("cinematic") == (["Edit 1","Edit 2"],2)
     assert hub.session.history_entries("replay") == (["Edit 1"],1)
     assert hub.session.jump("cinematic",1)
+
+
+def test_history_notifications_commit_undo_redo_cancel_and_detach(app):
+    session = Session()
+    doc = object_map()
+    session.set_document("map", doc)
+    notifications = []
+    session.history_changed.connect(lambda kind, changed: notifications.append((kind, changed.history.entries())))
+    doc.begin_stroke("Explicit")
+    doc.rotate_object(11, 30)
+    assert not notifications
+    doc.end_stroke()
+    assert notifications[-1] == ("map", (("Explicit",), ()))
+    assert doc.undo()
+    assert notifications[-1] == ("map", ((), ("Explicit",)))
+    assert doc.redo()
+    assert notifications[-1] == ("map", (("Explicit",), ()))
+    doc.begin_stroke("Cancelled")
+    doc.rotate_object(11, 60)
+    doc.history.cancel_stroke()
+    assert len(notifications) == 4
+    assert notifications[-1] == ("map", (("Explicit",), ()))
+    session.set_document("map", object_map())
+    assert not doc.history.callbacks
+    doc.rotate_object(11, 90)
+    assert len(notifications) == 4

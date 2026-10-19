@@ -240,6 +240,11 @@ def test_schema_coverage_in_both_shells(make_window):
                       "renderer.retry_3d"}
     assert modern <= shell.reachable()
     assert "view.faction_filter" in shell.reachable()
+    assert {"settings.thumbnails", "thumbnails.rebuild", "thumbnails.retry_failed"} <= shell.reachable()
+    assert shell.browser.view.model() is shell.browser.proxy
+    assert shell.browser.preview.parentWidget() is shell.browser
+    assert [shell.right_panel.tabs.tabText(i) for i in range(5)] == ["Selection", "Outliner", "Layers", "History", "Tool Details"]
+    assert "objects.place_at_centre" in shell.reachable()
     prefixes = ("height.", "texture.", "passability.", "water.", "camera.",
                 "view.", "palette.", "hints.", "rail.")
     # Elevation colours belongs to the preserved Legacy 2D view, not M1-M3.
@@ -247,11 +252,12 @@ def test_schema_coverage_in_both_shells(make_window):
     assert delivered <= shell.reachable(), sorted(delivered - shell.reachable())
     deferred = shell.deferred()
     assert set(deferred) == keys - shell.reachable() and set(deferred.values()) == {DEFERRED_REASON}
-    assert {"objects.properties", "cinematics.keys", "zones.zone_mode"} <= set(deferred)
-    other_tools = {"objects", "decals", "tracks", "zones", "cinematics", "environment", "events"}
+    assert {"cinematics.keys", "zones.zone_mode"} <= set(deferred)
+    assert {key for key, (c, _) in registry.settings() if c.id == "objects"} <= shell.reachable()
+    other_tools = { "decals", "tracks", "zones", "cinematics", "environment", "events"}
     assert {key for key, (controller, _) in registry.settings() if controller.id in other_tools} <= set(deferred)
     assert shell.legacy_button in shell.binder.triggers["interface.legacy"]
-    for entry in ("Objects", "Decals", "Tracks", "AI Zones", "Cinematics", "Environment"):
+    for entry in ("Decals", "Tracks", "AI Zones", "Cinematics", "Environment"):
         shell.rail_buttons[entry].click()
         assert shell.message_text() and shell.legacy_button.isVisibleTo(shell.context_bar)
 
@@ -632,7 +638,7 @@ def test_faction_filter_ui_both_shells(make_window, app, tmp_path, monkeypatch, 
         click = lambda owner: entries[owner].trigger()
         labels = [a.text() for a in entries.values()]
     else:
-        window.shell.right_panel.tabs.setCurrentIndex(1)
+        window.shell.right_panel.tabs.setCurrentWidget(window.shell.right_panel.layers)
         control = window.shell.right_panel.layer_controls["view.faction_filter"]
         entries = control.checks
         click = lambda owner: entries[owner].click()

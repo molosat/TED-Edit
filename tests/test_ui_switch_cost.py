@@ -1006,6 +1006,10 @@ def test_rollback_applies_container_geometry(geometry_window, app, monkeypatch,
     assert not ok and "geometry rollback" in message
     assert window.shell is source
     assert assert_view_geometry(window) == expected
+    if source.name == "modern":
+        assert source.browser.isVisible() and source.status.isVisible()
+    else:
+        assert not window.view_host.frame.regions["bottom"].isVisible()
     assert resumed and resumed[-1] == expected
     window.renderer_recovery.cancel_recovery()
     for index in (1 - workspace, workspace):

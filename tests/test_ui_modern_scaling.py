@@ -145,12 +145,12 @@ def test_deferred_masks_and_thumbnails(make_window, land_map, app):
     QTest.mouseClick(swatches.buttons[2], Qt.LeftButton)
     assert window.controllers.texture.get("slot") == 2
     assert (land_map.preview_bytes, land_map.history.labels) == before
-    assert not any("thumbnail" in w.objectName().lower() for w in shell.root.findChildren(QWidget))
-    assert shell.deferred()["objects.properties"]
+    assert shell.browser.view.objectName() == "thumbnailCards"
+    assert shell.browser.height() == 196
+    assert "objects.properties" in shell.reachable()
     shell.activate_entry("Objects")
-    assert shell.legacy_button.isVisibleTo(shell.context_bar) and "Legacy" in shell.message_text()
-    shell.legacy_button.click(); app.processEvents()
-    assert window.shell.name == "legacy"
+    assert shell.context_bar.controller_id == "objects"
+    assert not shell.legacy_button.isVisibleTo(shell.context_bar)
 
 
 @pytest.mark.parametrize("scale", SCALES)

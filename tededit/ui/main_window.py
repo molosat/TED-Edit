@@ -157,6 +157,8 @@ class MainWindow(QMainWindow):
         self.thumbnail_manager = ThumbnailManager(
             ThumbnailCache(), os.environ.get('TEDEDIT_THUMBNAIL_BACKEND', 'd3d'))
         self.thumbnail_manager.setParent(self)
+        self.thumbnail_progress = (0, 0)
+        self.thumbnail_manager.progress.connect(self._thumbnail_progress_changed)
         self.thumbnail_manager.status.connect(self._controller_status)
         self.thumbnail_manager.task_starter = self._start_thumbnail_task
         self._background_ready = Event()
@@ -249,6 +251,13 @@ class MainWindow(QMainWindow):
         self.view.rotation_requested.connect(self.rotate_selected)
         self.progress = QLabel()
         self.statusBar().addPermanentWidget(self.progress)
+        self.object_status = QLabel(self)
+        self.object_status.setObjectName("objectStatus")
+        self.statusBar().addPermanentWidget(self.object_status)
+        self.controllers.objects.readout_changed.connect(self._update_object_status)
+        self.controllers.objects.hidden_changed.connect(self._update_object_status)
+        self.session.selection_changed.connect(self._update_object_status)
+        self._update_object_status()
         self.autosave = AutosaveStore()
         self._autosave_revision = 0
         self._autosaved_revision = None
@@ -269,6 +278,16 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Open a .ted map")
         self._request_actions()
         self._find_game()
+        call_later(0, self, self._warm_chrome_glyphs)
+
+    def _warm_chrome_glyphs(self):
+        """Resolve the Modern chrome's symbol glyphs once, while idle.
+
+        The UI font lacks the arrows and diamond the Modern chrome draws, and
+        the first text layout using one loads a fallback font: 120-230 ms
+        natively. Paid here, it stays out of the first switch to Modern."""
+        from PySide6.QtGui import QFontMetrics
+        QFontMetrics(self.font()).horizontalAdvance("▾▸◇")
 
     @property
     def document(self):
@@ -296,6 +315,42 @@ class MainWindow(QMainWindow):
     @object_clipboard.setter
     def object_clipboard(self, entries):
         self.controllers.objects.clipboard = entries
+
+    def _thumbnail_progress_changed(self, done, total):
+        self.thumbnail_progress = done, total
+
+    def _update_object_status(self, *_):
+        c = self.controllers.objects
+        ruler = c.ruler_text()
+        previous = getattr(self, "_last_ruler_text", "")
+        if previous and previous != ruler and self.statusBar().currentMessage() == previous:
+            self.statusBar().clearMessage()
+        self._last_ruler_text = ruler
+        self.object_status.setText(" | ".join(filter(None, (c.hover_text(c.hovered_id), c.count_text(), ruler))))
+
+    def open_thumbnail_settings(self):
+        from PySide6.QtWidgets import QVBoxLayout
+        from .settings_thumbnails import ThumbnailSettingsPage
+        if not hasattr(self, "thumbnail_settings_dialog"):
+            self.thumbnail_settings_dialog = QDialog(self)
+            self.thumbnail_settings_dialog.setWindowTitle("Settings > Thumbnails")
+            self.thumbnail_settings_page = ThumbnailSettingsPage(self, self.thumbnail_settings_dialog)
+            layout = QVBoxLayout(self.thumbnail_settings_dialog)
+            layout.addWidget(self.thumbnail_settings_page)
+            self.thumbnail_settings_dialog.resize(640, 360)
+            from .theme import apply_theme
+            apply_theme(self.thumbnail_settings_dialog)
+        self.thumbnail_settings_page.refresh()
+        self.thumbnail_settings_dialog.show()
+        self.thumbnail_settings_dialog.raise_()
+        return True
+
+    def rebuild_thumbnails(self):
+        if QMessageBox.question(self, "Rebuild Thumbnails",
+                "Regenerate every thumbnail, including successful and failed cards?") != QMessageBox.Yes:
+            return False
+        self.thumbnail_manager.rebuild()
+        return True
 
     def _controller_status(self, level, text):
         # "notice" failures stay in the owning panel, as Legacy shows them today.
@@ -480,6 +535,9 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
         settings_menu = self.menuBar().addMenu("&Settings")
         self._command_action(settings_menu, "hints.reset")
+        self._command_action(settings_menu, "settings.thumbnails")
+        self._command_action(settings_menu, "thumbnails.retry_failed")
+        self._command_action(settings_menu, "thumbnails.rebuild")
         self._command_action(settings_menu, "settings.game_folder")
         self.mod_folder_action = self._command_action(settings_menu, "settings.mod_folder")
         self.clear_mod_folder_action = self._command_action(settings_menu, "settings.clear_mod_folder")
@@ -1944,6 +2002,8 @@ class MainWindow(QMainWindow):
         self.template_provider.names = dict(resolved)
         self._refresh_templates()
         self._update_cinematic()
+        # Hover and selection readouts name types; refresh them for the new names.
+        self.controllers.objects.readout_changed.emit()
 
     def _tab_changed(self, index):
         if index == 1:

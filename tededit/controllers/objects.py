@@ -73,6 +73,7 @@ class ObjectsController(ToolController):
     hidden_changed = Signal(object)
     objects_changed = Signal(object)
     types_changed = Signal()
+    readout_changed = Signal()
     id = "objects"
     title = "Objects"
     attribute = "objects"
@@ -83,9 +84,10 @@ class ObjectsController(ToolController):
         Setting("mode", str, "Select", "Mode", "Place", -1, choices=("Select", "Place", "Eyedropper", "Scatter", "Ruler"),
                 surface="bar", editor_id="segmented"),
         Setting("random_angle", bool, False, "Random Angle", "Place", 5, surface="bar"),
-        Setting("add_list", object, (), "Add List", "Place", 6, state_source=StateSource.SESSION),
-        Setting("scatter_rate", float, 1.25, "Objects per second", "Scatter", 7, range=(0.5, 10.)),
-        Setting("scatter_radius", float, 100., "Radius", "Scatter", 8, range=(1., 200.)),
+        Setting("add_list", object, (), "Add List", "Place", 6, state_source=StateSource.SESSION,
+                editor_id="add_list"),
+        Setting("scatter_rate", float, 1.25, "Objects per second", "Scatter", 7, range=(0.5, 10.), surface="bar"),
+        Setting("scatter_radius", float, 100., "Radius", "Scatter", 8, range=(1., 200.), surface="bar"),
         Setting("type_search", str, "", "Search types", "Place", 0, applicability=_placing,
                 legacy_alias="Search available type names"),
         Setting("placement_type", object, None, "Place type", "Place", 1, editor_id="type_picker", surface="bar",
@@ -127,8 +129,18 @@ class ObjectsController(ToolController):
         self._map_types = frozenset()
         self._field_states = {}
         self._field_preview = None
+        self.hovered_id = None
+        self._hover_ordinals = {}
 
     def set(self, name, value, *, force=False):
+        from ..templates import TemplateChoice
+        if name == "add_list" and (not isinstance(value, tuple)
+                                   or not all(isinstance(c, TemplateChoice) for c in value)):
+            self.report("warning", "Add List must be a tuple of template choices")
+            return False
+        if name == "placement_type" and value is not None and not isinstance(value, TemplateChoice):
+            self.report("warning", "Place type must be a template choice or None")
+            return False
         if name == "mode":
             if value == "Scatter" and self.get("placement_type") is None:
                 self.report("warning", "Choose a type to scatter")
@@ -377,13 +389,21 @@ class ObjectsController(ToolController):
             self.ruler = RulerState(point, point, False)
         else:
             self.ruler.end, self.ruler.fixed = point, True
+        self.readout_changed.emit()
 
     def ruler_hover(self, point):
         if self.ruler.start is not None and not self.ruler.fixed and point is not None:
             self.ruler.end = tuple(point)
+            self.readout_changed.emit()
 
     def ruler_clear(self):
         self.ruler = RulerState()
+        self.readout_changed.emit()
+
+    def set_hovered(self, objectid):
+        if objectid != self.hovered_id:
+            self.hovered_id = objectid
+            self.readout_changed.emit()
 
     def ruler_text(self) -> str:
         if self.ruler.start is None or self.ruler.end is None: return ""
@@ -394,10 +414,13 @@ class ObjectsController(ToolController):
     def hover_text(self, objectid: int | None) -> str:
         doc = self._selection_model()
         if doc is None or objectid is None or not self.visible(objectid): return ""
-        obj = next(o for o in doc.objects if o.objectid == objectid)
-        ids = [o.objectid for o in doc.objects if o.type_crc == obj.type_crc]
-        name = self.provider.type_name(obj) if self.provider else f"0x{obj.type_crc:08X}"
-        return f"{name} \u00b7 {ids.index(objectid)+1} of {len(ids)}"
+        obj = self._roster.get(objectid)
+        if obj is None:
+            return ""
+        names = getattr(self.provider, "names", {})
+        name = names.get(obj.type_crc, f"0x{obj.type_crc:08X}")
+        number, total = self._hover_ordinals.get(objectid, (1, 1))
+        return f"{name} \u00b7 {number} of {total}"
 
     def count_text(self) -> str:
         return f"{len(getattr(self._selection_model(), 'objects', ()))} Objects"
@@ -542,11 +565,19 @@ class ObjectsController(ToolController):
         self._changed_ids = changed
         self._roster_document = doc
         self._roster, self._map_types = roster, types
+        by_type = {}
+        for obj in roster.values():
+            by_type.setdefault(obj.type_crc, []).append(obj.objectid)
+        self._hover_ordinals = {oid: (number, len(ids)) for ids in by_type.values()
+                                for number, oid in enumerate(ids, 1)}
+        if replaced:
+            self.hovered_id = None
         self.reconcile_visibility()
         if types_changed:
             self.types_changed.emit()
         if changed or replaced:
             self.objects_changed.emit(changed)
+        self.readout_changed.emit()
         self.hub.view.request_refresh()
 
     def _validate_ids(self, ids):

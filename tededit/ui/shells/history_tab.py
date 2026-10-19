@@ -1,0 +1,101 @@
+"""Document-targeted undo cursor. All jumps pass through Session."""
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QComboBox, QListWidget, QListWidgetItem, QVBoxLayout, QWidget
+
+
+class HistoryTab(QWidget):
+    def __init__(self, window, binder, parent=None):
+        super().__init__(parent)
+        self.window, self.session = window, window.session
+        self.scope = binder.scope(self)
+        self.kind = self.session.target
+        self._signature = None
+        self._stale = False
+        layout = QVBoxLayout(self)
+        self.document_selector = QComboBox(self)
+        self.entries = QListWidget(self)
+        self.document_selector.currentIndexChanged.connect(self.select_document)
+        self.entries.itemClicked.connect(self.click_entry)
+        self.entries.itemActivated.connect(self.click_entry)
+        layout.addWidget(self.document_selector)
+        layout.addWidget(self.entries)
+        self.scope._links.connect(self.session.document_replaced, self.refresh_documents)
+        self.scope._links.connect(self.session.document_edited, self.document_edited)
+        self.scope._links.connect(self.session.history_changed, self.history_changed)
+        self.scope._links.connect(self.session.target_changed, self.target_changed)
+        self.refresh_documents()
+
+    def refresh_documents(self, *_):
+        blocked = self.document_selector.blockSignals(True)
+        self.document_selector.clear()
+        for kind, label in (("map", "Map"), ("cinematic", "Cinematic"), ("replay", "Replay")):
+            if self.session.document(kind) is not None:
+                self.document_selector.addItem(label, kind)
+        index = self.document_selector.findData(self.kind)
+        self.document_selector.setCurrentIndex(index if index >= 0 else 0)
+        self.kind = self.document_selector.currentData() or "map"
+        self.document_selector.blockSignals(blocked)
+        self.refresh()
+
+    def target_changed(self, kind):
+        index = self.document_selector.findData(kind)
+        if index >= 0:
+            self.document_selector.setCurrentIndex(index)
+
+    def select_document(self, *_):
+        self.kind = self.document_selector.currentData() or "map"
+        self.session.set_target(self.kind)
+        self.refresh()
+
+    def document_edited(self, kind, document):
+        # Map samples notify before commit; only sequence documents need this.
+        if kind in ("cinematic", "replay") and kind == self.kind:
+            self.refresh()
+
+    def history_changed(self, kind, document):
+        if kind == self.kind:
+            self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._stale:
+            self.refresh()
+
+    def refresh(self, *_):
+        # An inactive tab or a parked shell reads the history once, when shown.
+        if not self.isVisible():
+            self._stale = True
+            return
+        self._stale = False
+        document = self.session.document(self.kind)
+        history = getattr(document, "history", document)
+        undo = getattr(history, "_undo", ())
+        redo = getattr(history, "_redo", ())
+        # Stack tips catch new commits at the history cap without reading labels.
+        signature = (self.kind, id(document), len(undo), len(redo),
+                     id(undo[-1]) if undo else None, id(redo[-1]) if redo else None)
+        if signature == self._signature:
+            return
+        labels, cursor = self.session.history_entries(self.kind)
+        self._signature = signature
+        self.entries.clear()
+        for number in range(len(labels), 0, -1):
+            applied = number <= cursor
+            item = QListWidgetItem(("● " if number == cursor else "") + labels[number-1], self.entries)
+            item.setData(Qt.UserRole, number)
+            if not applied:
+                item.setForeground(QColor("#697381"))
+        initial = QListWidgetItem("Initial state", self.entries)
+        initial.setData(Qt.UserRole, 0)
+
+    def click_entry(self, item):
+        self.jump_to(item.data(Qt.UserRole))
+
+    def jump_to(self, index):
+        if not self.session.jump(self.kind, index):
+            self.window.controllers.session_controller.report("warning", "History jump refused while a stroke is open")
+            return False
+        self.session.set_target(self.kind)
+        self.refresh()
+        return True

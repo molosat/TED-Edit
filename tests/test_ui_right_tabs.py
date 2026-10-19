@@ -1,0 +1,498 @@
+"""Selection drafts, incremental Outliner and explicit History targets."""
+import pytest
+from PySide6.QtCore import QItemSelectionModel, Qt
+
+from test_ui_modern_objects import modern_objects, app, fake_3d, make_window
+from editing_helpers import object_map, fake_provider
+from test_ui_objects import draft
+from tededit.document import MapDocument
+from tededit.ui.shells.selection_tab import SelectionTab
+from tededit.ui.shells.outliner_tab import OutlinerTab
+from tededit.ui.shells.history_tab import HistoryTab
+
+
+def editor(window):
+    return window.shell.right_panel.selection.editor
+
+
+def outliner(window):
+    """The Outliner, shown. Hidden tabs catch up when shown."""
+    panel = window.shell.right_panel
+    panel.tabs.setCurrentWidget(panel.outliner)
+    return panel.outliner
+
+
+def history(window):
+    panel = window.shell.right_panel
+    panel.tabs.setCurrentWidget(panel.history)
+    return panel.history
+
+
+def test_selection_tab_multi_edit(modern_objects):
+    window = modern_objects
+    window.controllers.objects.select([11, 12, 13])
+    form = editor(window)
+    draft(form.editors["angle_z"], 90)
+    for edit in form.prepare_pending():
+        assert edit.commit()
+    assert window.document.field_values([11, 12, 13], "angle_z") == 90
+    assert window.document.history.labels == ("Edit Z Angle",)
+    assert "3" in window.shell.right_panel.selection.count.text()
+
+
+def test_selection_tab_mixed_and_disabled_reasons(modern_objects):
+    window = modern_objects
+    window.controllers.objects.select([11])
+    window.controllers.objects.set_field("health", 10)
+    window.controllers.objects.select([11, 12])
+    form = editor(window)
+    assert form.editors["health"].lineEdit().placeholderText() == "Mixed"
+    assert not form.editors["vertical_offset"].isEnabled()
+    assert "No verified kernel writer" in form.editors["vertical_offset"].toolTip()
+    assert not form.z.isEnabled() and "terrain" in form.z.toolTip()
+
+
+@pytest.mark.parametrize("key,value", [("health", 10), ("angle_x", 90), ("x", 90)])
+@pytest.mark.parametrize("when", ["before_prepare", "after_prepare"])
+def test_frozen_target_fields_and_positions(modern_objects, key, value, when):
+    window = modern_objects
+    window.controllers.objects.select([11, 12])
+    form = editor(window)
+    control = form.x if key == "x" else form.editors[key]
+    old = window.document.object(13)
+    draft(control, value)
+    assert form._drafts[key].objectids == (11, 12)
+    if when == "before_prepare":
+        window.controllers.objects.select([13])
+    edits = form.prepare_pending()
+    if when == "after_prepare":
+        window.controllers.objects.select([13])
+    assert all(e.commit() for e in edits)
+    assert window.document.object(13) == old
+    assert len(window.document.history.labels) == 1
+    if key == "x":
+        assert [window.document.object(i).position[0] for i in (11, 12)] == [70, 90]
+    else:
+        assert window.document.field_values([11, 12], key) == pytest.approx(value)
+
+
+@pytest.mark.parametrize("when", ["before_prepare", "after_prepare", "hide", "remove", "replace"])
+def test_space_z_prepared_target(modern_objects, space_object_fields, tmp_path, when):
+    window = modern_objects
+    doc = object_map("space")
+    window.show_document(doc)
+    window.controllers.objects.select([11, 12])
+    old = doc.objects
+    form = editor(window)
+    draft(form.z, -42)
+    if when == "before_prepare":
+        window.controllers.objects.select([13])
+    edits = form.prepare_pending()
+    if when == "after_prepare":
+        window.controllers.objects.select([13])
+    if when in ("hide", "remove", "replace"):
+        if when == "hide": window.controllers.view.set("faction_filter", frozenset({0}))
+        elif when == "remove": doc.delete_object(12)
+        else: window.show_document(object_map("space"))
+        current = window.document
+        before = current.preview_bytes, current.history.labels
+        assert all(e.commit() is False for e in edits)
+        assert not window.save_map(path=tmp_path / "refused.ted")
+        assert (current.preview_bytes, current.history.labels) == before
+        return
+    assert all(e.commit() for e in edits)
+    assert [doc.object(i).position[2] for i in (11, 12)] == [-42, -42]
+    assert doc.object(13) == old[2] and doc.history.labels == ("Move objects",)
+    doc.save(tmp_path / "z.ted")
+    assert [MapDocument(doc.path).object(i).position[2] for i in (11, 12)] == [-42, -42]
+    assert doc.undo() and doc.objects == old
+
+
+def test_space_z_multi_selection_absolute(modern_objects, space_object_fields):
+    window = modern_objects
+    doc = object_map("space")
+    window.show_document(doc)
+    window.controllers.objects.select([11, 12])
+    old = doc.objects
+    form = editor(window)
+    draft(form.z, -42)
+    assert all(e.commit() for e in form.prepare_pending())
+    assert [doc.object(i).position[2] for i in (11, 12)] == [-42, -42]
+    assert [doc.object(i).position[:2] for i in (11, 12)] == [o.position[:2] for o in old[:2]]
+    assert doc.history.labels == ("Move objects",) and doc.undo() and doc.objects == old
+
+
+@pytest.mark.parametrize("change", ["hide", "remove", "replace", "shell"])
+def test_pending_draft_refused_after_hide_or_replace(modern_objects, tmp_path, change):
+    window = modern_objects
+    window.controllers.objects.select([11, 12])
+    form = editor(window)
+    draft(form.editors["health"], 10)
+    edits = form.prepare_pending()
+    if change == "hide": window.controllers.view.set("faction_filter", frozenset({0}))
+    elif change == "remove": window.document.delete_object(12)
+    elif change == "replace": window.show_document(object_map())
+    else: window._replace_shell("legacy")
+    doc = window.document
+    before = doc.preview_bytes, doc.history.labels
+    assert all(e.commit() is False for e in edits)
+    if change != "shell":
+        assert not window.save_map(path=tmp_path / "refused.ted")
+    assert (doc.preview_bytes, doc.history.labels) == before
+    assert window.statusBar().currentMessage()
+
+
+def test_outliner_groups_and_select(modern_objects, monkeypatch):
+    window = modern_objects
+    tab = outliner(window)
+    item = tab.rows[11]
+    assert item.parent().text().startswith("PROP_A")
+    assert item.parent().parent().text().startswith("Unknown")
+    assert item.parent().parent().parent().text().startswith("Owner 0")
+    index = tab.proxy.mapFromSource(item.index())
+    tab.tree.selectionModel().select(index, QItemSelectionModel.ClearAndSelect)
+    assert window.session.selection == (11,)
+    centres = []
+    monkeypatch.setattr(window.controllers.camera, "centre_on", lambda x, y: centres.append((x, y)))
+    tab.centre_object(index)
+    assert centres == [window.document.object(11).position[:2]]
+    tab.search.setText("PROP_B")
+    assert not tab.proxy.mapFromSource(item.index()).isValid()
+
+
+def test_outliner_hidden_not_selectable(modern_objects):
+    window = modern_objects
+    tab = outliner(window)
+    window.controllers.view.set("faction_filter", frozenset({0}))
+    assert not tab.rows[12].flags() & Qt.ItemIsSelectable
+    assert not tab.rows[12].flags() & Qt.ItemIsEnabled
+    assert tab.rows[11].flags() & Qt.ItemIsSelectable
+
+
+def test_outliner_fresh_after_new_open_revert(modern_objects):
+    window = modern_objects
+    tab = outliner(window)
+    window.show_document(object_map(count=2))
+    assert set(tab.rows) == {11, 12}
+    window.document.delete_object(11)
+    assert set(tab.rows) == {12}
+    window.document.undo()
+    assert set(tab.rows) == {11, 12}
+    window.show_document(object_map(count=1))
+    assert set(tab.rows) == {11}
+
+
+def test_outliner_incremental_changed_ids(modern_objects, monkeypatch, app):
+    window = modern_objects
+    doc = object_map(count=2000)
+    window.show_document(doc)
+    tab = outliner(window)
+    rows = dict(tab.rows)
+    changed = []
+    update = tab.update_object
+    monkeypatch.setattr(tab, "update_object", lambda oid: (changed.append(oid), update(oid)))
+    monkeypatch.setattr(tab, "rebuild", lambda *_: pytest.fail("Full Outliner rebuild"))
+    monkeypatch.setattr(window.template_provider, "choices", lambda: pytest.fail("Choices refreshed"))
+    window.controllers.objects.move_object(11, 140, 140)
+    assert changed == [11] and tab.rows[12] is rows[12]
+    changed.clear()
+    window.controllers.objects.select(range(11, 61))
+    assert window.controllers.objects.set_field("health", 10)
+    assert set(changed) == set(range(11, 61)) and len(changed) == 50
+    assert tab.rows[61] is rows[61]
+
+
+def test_history_jump_and_selector(modern_objects):
+    from tededit.cinematic import CinematicDocument
+    window = modern_objects
+    tab = history(window)
+    doc = window.document
+    window.controllers.objects.select([11])
+    window.controllers.objects.set_field("health", 10)
+    window.controllers.objects.set_field("health", 20)
+    cinematic = CinematicDocument.new()
+    cinematic.add_key(0, 10)
+    cinematic.add_key(0, 20)
+    window.session.set_document("cinematic", cinematic)
+    assert {tab.document_selector.itemData(i) for i in range(tab.document_selector.count())} == {"map", "cinematic"}
+    assert tab.jump_to(1) and doc.field_values([11], "health") == pytest.approx(10)
+    assert tab.jump_to(2) and doc.field_values([11], "health") == pytest.approx(20)
+    tab.document_selector.setCurrentIndex(tab.document_selector.findData("cinematic"))
+    assert tab.kind == "cinematic" and window.session.target == "cinematic"
+    assert tab.jump_to(1) and window.session.history_entries("cinematic")[1] == 1
+
+
+def test_history_jump_refused_mid_stroke_toast(modern_objects):
+    window = modern_objects
+    doc = window.document
+    window.controllers.objects.select([11])
+    window.controllers.objects.set_field("health", 10)
+    doc.history.begin_stroke("Hold")
+    try:
+        assert not window.shell.right_panel.history.jump_to(0)
+        assert window.shell.toasts.messages
+        assert doc.field_values([11], "health") == pytest.approx(10)
+    finally:
+        doc.history.cancel_stroke()
+
+
+@pytest.mark.parametrize("gesture,label", [
+    ("place", "Place object"), ("drag", "Move objects"),
+    ("scatter", "Scatter objects"), ("terrain", "Raise"),
+])
+def test_history_follows_completed_viewport_strokes(modern_objects, monkeypatch, gesture, label):
+    from test_viewport_objects import ObjectSurface
+    from test_viewport_input import mouse, mouse_move
+    from PySide6.QtGui import QMouseEvent
+    from tededit.ui.viewport_input import ViewportInput
+    window = modern_objects
+    doc, hub = window.document, window.controllers
+    tab = history(window)
+    surface = ObjectSurface()
+    router = ViewportInput(surface, hub)
+    surface.stroke_started.connect(window._begin_stroke)
+    surface.stroke_moved.connect(window._move_stroke)
+    surface.stroke_finished.connect(window._end_stroke)
+    hub.objects.set("placement_type", hub.objects.provider.choices()[0])
+    clock = [0.]
+    monkeypatch.setattr("tededit.controllers.objects.monotonic", lambda: clock[0])
+    monkeypatch.setattr("tededit.ui.viewport_input.monotonic", lambda: clock[0])
+
+    def check(cursor):
+        labels, actual_cursor = window.session.history_entries("map")
+        undo, redo = doc.history.entries()
+        assert labels == list(undo + redo) and actual_cursor == cursor
+        assert tab.entries.count() == len(labels) + 1
+        assert [tab.entries.item(i).text().removeprefix("● ")
+                for i in range(len(labels))] == list(reversed(labels))
+        assert [tab.entries.item(i).data(Qt.UserRole) for i in range(tab.entries.count())
+                if tab.entries.item(i).text().startswith("● ")] == ([cursor] if cursor else [])
+
+    try:
+        x, y = 200, 200
+        if gesture == "terrain":
+            hub.session_controller.set("tool", "Raise")
+        else:
+            hub.objects.set("mode", {"place": "Place", "drag": "Select", "scatter": "Scatter"}[gesture])
+        if gesture == "drag":
+            hub.objects.select([11])
+            surface.hit = 11
+            x, y = 40, 60
+        router.set_effective_tool(hub.tool())
+        router.press(mouse(Qt.LeftButton, x=x, y=y))
+        if gesture == "drag":
+            router.move(mouse_move(x + 40, y + 20, mods=Qt.AltModifier))
+        elif gesture == "scatter":
+            clock[0] = 1.6
+            router._scatter_tick()
+        router.release(mouse(Qt.LeftButton, Qt.AltModifier if gesture == "drag" else Qt.NoModifier,
+                             x + 40 if gesture == "drag" else x,
+                             y + 20 if gesture == "drag" else y, QMouseEvent.Type.MouseButtonRelease))
+        assert doc.history.labels == (label,)
+        check(1)
+        assert window.session.undo("map")
+        check(0)
+        assert window.session.redo("map")
+        check(1)
+        doc.begin_stroke("Cancelled")
+        doc.rotate_object(11, 75)
+        assert doc.history.cancel_stroke()
+        check(1)
+    finally:
+        router.focus_out()
+
+
+def test_outliner_reindexes_categories_in_place(modern_objects):
+    from tededit.templates import XmlCatalogue
+    from xml.etree.ElementTree import fromstring
+    window = modern_objects
+    tab = outliner(window)
+    assert tab.rows[11].parent().parent().text().startswith("Unknown")
+    window.template_provider.xml = XmlCatalogue({"PROP_A": fromstring('<Prop Name="PROP_A"/>')}, [],
+                                               ("PROP_A",), {"land": ("PROP_A",), "space": ()})
+    window.controllers.objects.availability_changed.emit()
+    assert tab.rows[11].parent().parent().text().startswith("Prop")
+    assert len(tab.rows) == 6
+
+
+def test_legacy_incremental_changed_ids(make_window, monkeypatch, app):
+    window = make_window()
+    window.show_document(object_map(count=2000))
+    app.processEvents()
+    table = window.objects_dock.table
+    retained = table.item(100, 2)
+    cells = []
+    original = table.setItem
+    monkeypatch.setattr(table, "setItem", lambda row, col, item: (cells.append((row, col)), original(row, col, item)))
+    monkeypatch.setattr(window, "_refresh_templates", lambda: pytest.fail("Types unchanged"))
+    window.controllers.objects.move_object(11, 140, 140)
+    app.processEvents()
+    assert len(cells) == 6
+    cells.clear()
+    window.controllers.objects.select(range(11, 61))
+    assert window.controllers.objects.set_field("health", 10)
+    app.processEvents()
+    assert len(cells) == 300 and table.item(100, 2) is retained
+
+
+def test_outliner_filter_preserves_selection_without_kernel(modern_objects, monkeypatch):
+    from tededit import kernel
+    window = modern_objects
+    tab = outliner(window)
+    window.controllers.objects.select([11, 12])
+    monkeypatch.setattr(kernel, "_modules", lambda: pytest.fail("Filter called the kernel"))
+    tab.search.setText("PROP_B")
+    assert window.session.selection == (11, 12)
+    tab.search.clear()
+    assert window.session.selection == (11, 12)
+    assert {i.data(Qt.UserRole) for i in tab.tree.selectionModel().selectedRows()} == {11, 12}
+
+
+def test_history_tab_reads_once_per_commit(modern_objects, monkeypatch):
+    from tededit import brushes
+    from tededit.brushes import Brush
+
+    window = modern_objects
+    doc = window.document
+    tab = history(window)
+    reads = []
+    entries = doc.history.entries
+
+    def read_entries():
+        reads.append(True)
+        return entries()
+
+    monkeypatch.setattr(doc.history, "entries", read_entries)
+
+    def check_rows():
+        undo, redo = entries()
+        labels = undo + redo
+        assert tab.entries.count() == len(labels) + 1
+        assert [tab.entries.item(i).text().removeprefix("● ")
+                for i in range(len(labels))] == list(reversed(labels))
+        assert tab.entries.item(len(labels)).text() == "Initial state"
+        tab.refresh()
+
+    doc.begin_stroke("Raise")
+    try:
+        for _ in range(10):
+            brushes.raise_height(doc, Brush(radius=55, strength=25), (60, 40))
+            assert reads == []
+        assert doc.end_stroke()
+    finally:
+        if doc.history.stroke is not None:
+            doc.history.cancel_stroke()
+    check_rows()
+    assert len(reads) == 1
+    assert doc.history.labels == ("Raise",)
+    assert window.session.undo("map")
+    check_rows()
+    assert len(reads) == 2
+    assert window.session.redo("map")
+    check_rows()
+    assert len(reads) == 3
+
+
+@pytest.mark.parametrize("kind", ["cinematic", "replay"])
+def test_history_tab_filters_sequence_document_edits(modern_objects, monkeypatch, kind):
+    from tededit.cinematic import CinematicDocument
+    from tededit.replay import ReplayDocument
+
+    window = modern_objects
+    tab = history(window)
+    cinematic = CinematicDocument.new()
+    replay = ReplayDocument.new("map.ted")
+    window.session.set_document("cinematic", cinematic)
+    window.session.set_document("replay", replay)
+    tab.document_selector.setCurrentIndex(tab.document_selector.findData(kind))
+    reads = []
+    history_entries = window.session.history_entries
+
+    def read_entries(target):
+        reads.append(target)
+        return history_entries(target)
+
+    monkeypatch.setattr(window.session, "history_entries", read_entries)
+    window.document.rotate_object(11, 30)
+    if kind == "cinematic":
+        replay.add_entry("Move", 5, 0, [])
+    else:
+        cinematic.add_key(0, 10)
+    assert reads == []
+    assert tab.entries.count() == 1
+
+    if kind == "cinematic":
+        cinematic.add_key(0, 10)
+    else:
+        replay.add_entry("Move", 5, 0, [])
+    assert reads == [kind]
+    assert tab.entries.item(0).text() == "● Edit 1"
+    assert window.session.undo(kind)
+    assert reads == [kind] * 2
+    assert tab.entries.item(0).text() == "Edit 1"
+    assert window.session.redo(kind)
+    tab.refresh()
+    assert reads == [kind] * 3
+    assert tab.entries.item(0).text() == "● Edit 1"
+
+
+def test_history_tab_refreshes_at_cap_and_on_document_replacement(modern_objects):
+    window = modern_objects
+    doc = window.document
+    tab = history(window)
+    doc.history.max_entries = 1
+    doc.set_object_fields([11], "health", 10)
+    assert tab.entries.item(0).text() == "● Edit Initial Health"
+    doc.rotate_object(11, 30)
+    assert tab.entries.count() == 2
+    assert tab.entries.item(0).text() == "● Rotate objects"
+
+    replacement = object_map()
+    replacement.begin_stroke("Replacement")
+    replacement.rotate_object(11, 60)
+    replacement.end_stroke()
+    window.show_document(replacement)
+    assert tab.entries.count() == 2
+    assert tab.entries.item(0).text() == "● Replacement"
+
+
+def test_hidden_chrome_does_no_work_on_edits(modern_objects, app, monkeypatch):
+    from test_ui_interface_switch import switch
+    from test_ui_modern_objects import count_calls
+    from tededit.ui.object_editors import ObjectPropertiesEditor, TypePicker
+    window = modern_objects
+    shell = window.shell
+    panel, browser = shell.right_panel, shell.browser
+    panel.focus_details("objects")
+    for tab in (panel.outliner, panel.history, panel.selection):
+        panel.tabs.setCurrentWidget(tab)
+    app.processEvents()
+    assert switch(window, app, "legacy")[0]
+    calls = []
+    count_calls(monkeypatch, browser, "refresh_catalogue", calls)
+    count_calls(monkeypatch, browser.model, "replace", calls)
+    count_calls(monkeypatch, browser.model, "notify_rows", calls)
+    count_calls(monkeypatch, panel.outliner, "rebuild", calls)
+    count_calls(monkeypatch, panel.outliner, "update_object", calls)
+    count_calls(monkeypatch, panel.outliner, "_set_visibility", calls)
+    count_calls(monkeypatch, panel.selection.count, "setText", calls)
+    count_calls(monkeypatch, window.session, "history_entries", calls)
+    count_calls(monkeypatch, panel.history.entries, "clear", calls)
+    editors = shell.root.window().findChildren(ObjectPropertiesEditor)
+    pickers = shell.root.window().findChildren(TypePicker)
+    assert len(editors) >= 2 and pickers
+    for editor in editors:
+        count_calls(monkeypatch, editor, "configure", calls)
+    for picker in pickers:
+        count_calls(monkeypatch, picker.choice, "replace_choices", calls)
+    controller = window.controllers.objects
+    for value in range(10):
+        controller.select([11 + value % 3])
+        assert controller.set_field("health", 10 + value)
+    app.processEvents()
+    assert calls == []
+    assert switch(window, app, "modern")[0]
+    app.processEvents()
+    assert panel.selection.count.text() == "1 selected"
+    assert window.document.field_values([11], "health") == pytest.approx(19)
+    assert panel.selection.editor.editors["health"].value() == pytest.approx(19)

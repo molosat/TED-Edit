@@ -73,7 +73,7 @@ def test_lazy_texture_page_and_popups_render_like_eager_page(make_window, flat_m
         window.controllers.session_controller.set("tool", initial, force=True)
         assert switch(window, app, "modern") == (True, "")
         if initial == "Select":
-            assert not window.shell.right_panel.pages
+            assert set(window.shell.right_panel.pages) == {"objects"}
             click_rail(window, "Texture")
         panel = window.shell.right_panel
         app.processEvents()
@@ -106,7 +106,7 @@ def test_lazy_texture_page_and_popups_render_like_eager_page(make_window, flat_m
 
 
 @pytest.mark.parametrize("tool,controller_id", [("Raise", "height"), ("Paint texture", "texture"),
-                                                ("Water", "water"), ("Select", "")])
+                                                ("Water", "water"), ("Select", "objects")])
 def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
         make_window, flat_map, monkeypatch, tool, controller_id):
     from tededit.ui.shells import context_bar, right_panel
@@ -156,7 +156,7 @@ def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
         assert overflows == [] and not candidate.context_bar._overflow_timer.isActive()
         assert styled and set(styled.values()) == {1}
         assert set(sheets.values()) == {1} and set(sheets) <= set(candidate.theme_roots())
-        assert sum(sheets.values()) <= 11
+        assert sum(sheets.values()) <= 12
         assert not [widget for root in candidate.theme_roots() for widget in unthemed_widgets(root)]
     finally:
         candidate.retire()
@@ -216,15 +216,15 @@ def test_layers_build_once_when_selected_and_bind_normally(modern_window, monkey
 
     monkeypatch.setattr(right_panel, "build_control", control)
     assert not panel.layer_controls
-    panel.tabs.setCurrentIndex(1)
+    panel.tabs.setCurrentWidget(panel.layers)
     app.processEvents()
     expected = {key for key, _ in modern_window.controllers.registry.settings() if right_panel.layer_setting(key)}
     assert built == Counter({key: 1 for key in expected})
     assert set(panel.layer_controls) == expected and unthemed_widgets(panel) == []
     bindings = len(modern_window.shell.binder._bindings)
     for _ in range(3):
-        panel.tabs.setCurrentIndex(0)
-        panel.tabs.setCurrentIndex(1)
+        panel.tabs.setCurrentWidget(panel.details)
+        panel.tabs.setCurrentWidget(panel.layers)
     assert built == Counter({key: 1 for key in expected})
     assert len(modern_window.shell.binder._bindings) == bindings
     before = modern_window.controllers.view.get("passability_visible")
@@ -300,7 +300,7 @@ def test_new_modern_restores_pin_tab_and_current_tool_without_activation(modern_
     window = modern_window
     click_rail(window, "Water")
     window.shell.right_panel.pin(True)
-    window.shell.right_panel.tabs.setCurrentIndex(1)
+    window.shell.right_panel.tabs.setCurrentWidget(window.shell.right_panel.layers)
     window.controllers.session_controller.set("tool", "Paint texture")
     layout = window.shell.save_layout()
     changes = []

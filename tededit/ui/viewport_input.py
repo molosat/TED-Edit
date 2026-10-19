@@ -383,6 +383,7 @@ class ViewportInput(QObject):
         mode = c.get("mode")
         hit = self.surface.pick_object_at(pos)
         self._hover_hit = hit
+        c.set_hovered(hit)
         picker = (getattr(self.surface, "pick_ground_for_drag", self.surface.pick_ground)
                   if self._object_action == "drag" else self.surface.pick_ground)
         point = picker(pos)
@@ -766,6 +767,8 @@ class ViewportInput(QObject):
             self.surface.setCursor(Qt.SizeAllCursor if pan else Qt.CrossCursor if family_of(self.effective_tool) else Qt.ArrowCursor)
 
     def leave(self):
+        if self.controllers is not None:
+            self.controllers.objects.set_hovered(None)
         if self._object_tools() and not self.active():
             c = self.controllers.objects
             c.ghost_at(None)

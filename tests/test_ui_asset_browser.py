@@ -1,0 +1,486 @@
+"""Virtual browser, asynchronous cards and nonmutating preview workflows."""
+from time import perf_counter
+import gc
+
+import pytest
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtWidgets import QListView, QMenu
+
+from test_ui_modern_objects import modern_objects, app, fake_3d, make_window
+from test_thumbnail_worker import wait_until
+from test_thumbnail_identity import Install
+from test_ui_interface_switch import switch
+from test_settings import settings_map
+from tededit.templates import TemplateChoice
+from tededit.ui.asset_browser import AssetCard, AssetPreview
+
+
+def first(browser, texture=False):
+    browser.set_chip("Textures" if texture else "Props")
+    return browser.proxy.index(0, 0)
+
+
+def test_cards_fill_while_usable(modern_objects, tmp_path):
+    window = modern_objects
+    browser = window.shell.browser
+    install = Install(tmp_path / "game")
+    provider = window.controllers.objects.provider
+    provider.choices = lambda: [TemplateChoice(n, "xml") for n in ("A", "B")]
+    browser.refresh_catalogue()
+    cards = tuple(browser.model.cards)
+    window.thumbnail_manager.start(*install.sources(), [("A", "land"), ("B", "land")])
+    browser.search.setText("A")
+    wait_until(lambda: window.thumbnail_manager.path("B", "land") is not None)
+    assert browser.search.text() == "A"
+    assert tuple(browser.model.cards) == cards
+    assert browser.model.cards[0].path
+    assert browser.proxy.rowCount() == 1
+
+
+def test_chip_and_search_filter(modern_objects, monkeypatch, record_property):
+    browser = modern_objects.shell.browser
+    provider = modern_objects.controllers.objects.provider
+    provider.choices = lambda: [TemplateChoice(f"TYPE_{i:04}", "xml") for i in range(3000)]
+    provider.chip = lambda choice: "Markers" if choice.name.endswith("0") else "Props"
+    provider.category = lambda choice: "Marker" if choice.name.endswith("0") else "Prop"
+    browser.refresh_catalogue()
+    monkeypatch.setattr(browser.model, "load_image", lambda card: pytest.fail("Filtering loaded a card"))
+    start = perf_counter()
+    browser.search.setText("TYPE_1")
+    assert browser.proxy.rowCount() == 900
+    browser.set_chip("Markers")
+    assert browser.proxy.rowCount() == 100
+    elapsed = perf_counter() - start
+    record_property("filter_ms", elapsed * 1000)
+    assert elapsed < .05
+    assert isinstance(browser.view, QListView)
+    assert len(browser.findChildren(AssetPreview)) == 1
+    assert not browser.chips["Decals"].isEnabled() and browser.chips["Decals"].toolTip()
+
+
+def test_click_selects_without_document_change(modern_objects):
+    window = modern_objects
+    browser = window.shell.browser
+    before = window.document.preview_bytes, window.document.history.labels
+    index = first(browser)
+    browser.select_card(index)
+    assert window.controllers.objects.get("placement_type") == index.data(Qt.UserRole).choice
+    assert window.shell.context_bar.controller_id == "objects"
+    assert (window.document.preview_bytes, window.document.history.labels) == before
+
+
+@pytest.mark.parametrize("texture", (False, True))
+def test_double_click_never_edits(modern_objects, texture):
+    browser = modern_objects.shell.browser
+    before = modern_objects.document.preview_bytes, modern_objects.document.history.labels
+    browser.open_preview(first(browser, texture))
+    assert browser.preview.isVisible()
+    assert (modern_objects.document.preview_bytes, modern_objects.document.history.labels) == before
+
+
+@pytest.mark.parametrize("hit", ((120., 120., 0.), None))
+def test_place_at_centre_from_card(modern_objects, monkeypatch, hit):
+    browser = modern_objects.shell.browser
+    monkeypatch.setattr(modern_objects, "view_centre_point", lambda: hit)
+    monkeypatch.setattr(modern_objects, "view_centre_hit", lambda: hit is not None)
+    assert browser.place_at_centre(first(browser)) is (hit is not None), modern_objects.statusBar().currentMessage()
+    assert len(modern_objects.document.history.labels) == (1 if hit else 0)
+    if hit is None:
+        assert "centre" in modern_objects.statusBar().currentMessage()
+
+
+def test_assign_texture_one_entry(modern_objects, settings_map):
+    modern_objects.show_document(settings_map[0])
+    browser = modern_objects.shell.browser
+    index = first(browser, True)
+    browser.open_preview(index)
+    preview = browser.preview
+    before = modern_objects.document.preview_bytes
+    preview.layer_picker.setCurrentIndex(1)
+    assert preview.assign_texture(), (modern_objects.statusBar().currentMessage(), preview.card,
+        preview.layer_picker.count(), preview.layer_picker.currentData(), modern_objects.controllers.tool(),
+        modern_objects.controllers.texture.get("slot"), modern_objects.document.settings_editable)
+    doc = modern_objects.document
+    assert doc.layer_names[1] == index.data(Qt.UserRole).name
+    assert len(doc.history.labels) == 1 and doc.preview_bytes != before
+    assert doc.undo() and doc.preview_bytes == before
+
+
+def test_assign_texture_refusal_reports_reason(modern_objects):
+    browser = modern_objects.shell.browser
+    browser.open_preview(first(browser, True))
+    browser.preview.layer_picker.setCurrentIndex(1)
+    before = modern_objects.document.preview_bytes, modern_objects.document.history.labels
+    assert not browser.preview.assign_texture()
+    assert "Texture assignment refused" in modern_objects.statusBar().currentMessage()
+    assert (modern_objects.document.preview_bytes, modern_objects.document.history.labels) == before
+
+
+def test_failed_card_generic_icon_and_reason(modern_objects):
+    browser = modern_objects.shell.browser
+    card = browser.model.cards[0]
+    modern_objects.thumbnail_manager.card_failed.emit(card.name, card.kind, "crashed")
+    index = browser.model.index(0, 0)
+    assert "crashed" in index.data(Qt.ToolTipRole)
+    assert not index.data(Qt.DecorationRole).isNull()
+
+
+def test_palette_object_type_selects_card(modern_objects):
+    window = modern_objects
+    window.open_palette()
+    palette = window.command_palette
+    palette.query.setText("PROP_A")
+    entries = [palette.results.item(i).data(Qt.UserRole) for i in range(palette.results.count())]
+    entry = next(e for e in entries if e.kind == "object")
+    assert palette.run_entry(entry)
+    assert window.controllers.objects.get("placement_type").name == "PROP_A"
+    assert window.shell.browser.view.currentIndex().data(Qt.UserRole).name == "PROP_A"
+
+
+def test_browser_collapse_persists(modern_objects):
+    shell = modern_objects.shell
+    shell.browser.set_collapsed(True)
+    layout = shell.save_layout()
+    shell.browser.set_collapsed(False)
+    assert shell.restore_layout(layout) and shell.browser.collapsed
+
+
+def test_preview_open_close_and_shell_swap_bounded(modern_objects, app):
+    window = modern_objects
+    browser = window.shell.browser
+    preview = browser.preview
+    from tededit.gamedata import GameData
+    gc.collect()
+    window_refs = sum(isinstance(o, type(window)) for o in gc.get_objects())
+    game_refs = sum(isinstance(o, GameData) for o in gc.get_objects())
+    for _ in range(20):
+        browser.open_preview(first(browser))
+        assert preview.timer.isActive()
+        preview.hide()
+        assert not preview.timer.isActive()
+    for _ in range(3):
+        assert switch(window, app, "legacy")[0]
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        assert not shiboken6.isValid(preview)
+        assert switch(window, app, "modern")[0]
+        browser = window.shell.browser
+        # Mounting creates no dialog; the first preview does.
+        assert browser.preview is None and not browser.findChildren(AssetPreview)
+        browser.open_preview(first(browser))
+        preview = browser.preview
+        assert len(browser.findChildren(AssetPreview)) == 1
+        preview.hide()
+    gc.collect()
+    assert sum(isinstance(o, type(window)) for o in gc.get_objects()) <= window_refs
+    assert sum(isinstance(o, GameData) for o in gc.get_objects()) <= game_refs
+
+
+def test_settings_retry_and_rebuild(modern_objects, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from tededit.thumbnails.cache import ThumbnailCache
+    window = modern_objects
+    manager = window.thumbnail_manager
+    manager.cache = ThumbnailCache(tmp_path / "cards")
+    install = Install(tmp_path / "game")
+    monkeypatch.setenv("TEDEDIT_THUMBNAIL_FAULT", "crash:B")
+    manager.start(*install.sources(), [("A", "land"), ("B", "land")])
+    wait_until(lambda: manager.path("A", "land") and ("B", "land") in manager.cache.failures())
+    assert window.command_dispatcher.dispatch("settings.thumbnails")
+    page = window.thumbnail_settings_page
+    assert page.failures.count() == 1 and "crashed" in page.failures.item(0).text()
+    monkeypatch.delenv("TEDEDIT_THUMBNAIL_FAULT")
+    page.failures.setCurrentRow(0)
+    page.retry_selected()
+    wait_until(lambda: manager.path("B", "land") is not None)
+    assert page.failures.count() == 0
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    monkeypatch.setenv("TEDEDIT_THUMBNAIL_FAULT", "crash:B")
+    page.rebuild()
+    wait_until(lambda: manager.path("A", "land") and ("B", "land") in manager.cache.failures())
+    old = manager.path("A", "land").stat().st_mtime_ns
+    monkeypatch.delenv("TEDEDIT_THUMBNAIL_FAULT")
+    page.rebuild()
+    wait_until(lambda: manager.path("B", "land") and manager.path("A", "land")
+               and manager.path("A", "land").stat().st_mtime_ns != old)
+    assert not manager.cache.failures()
+    assert {"settings.thumbnails", "thumbnails.rebuild", "thumbnails.retry_failed"} <= window.shell.reachable()
+
+
+def test_rebuild_cancel_keeps_cache(modern_objects, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    window = modern_objects
+    calls = []
+    monkeypatch.setattr(window.thumbnail_manager, "rebuild", lambda: calls.append(True))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.No)
+    assert not window.command_dispatcher.dispatch("thumbnails.rebuild")
+    assert not calls
+
+
+def test_rebuild_keeps_filter_selection_and_card_identity(modern_objects, tmp_path):
+    browser = modern_objects.shell.browser
+    browser.search.setText("PROP_A")
+    browser.select_card(first(browser))
+    index = browser.proxy.index(0, 0)
+    browser.view.setCurrentIndex(index)
+    card = index.data(Qt.UserRole)
+    modern_objects.thumbnail_manager.card_ready.emit(card.name, card.kind, str(tmp_path / "old.png"))
+    modern_objects.thumbnail_manager.progress.emit(0, 100)
+    assert card.path == ""
+    assert browser.search.text() == "PROP_A" and browser.proxy.chip == "Props"
+    assert browser.view.currentIndex().data(Qt.UserRole) is card
+    modern_objects.thumbnail_manager.card_ready.emit(card.name, card.kind, str(tmp_path / "new.png"))
+    assert browser.view.currentIndex().data(Qt.UserRole) is card and card.path.endswith("new.png")
+
+
+def test_collapsed_browser_rebuild_clears_open_preview(modern_objects, tmp_path, app):
+    """A rebuild with Assets collapsed must not leave the preview on a stale image."""
+    from PySide6.QtGui import QColor, QPixmap
+    browser = modern_objects.shell.browser
+    browser.search.setText("PROP_A")
+    index = first(browser)
+    browser.view.setCurrentIndex(index)
+    card = index.data(Qt.UserRole)
+    image = QPixmap(8, 8)
+    image.fill(Qt.red)
+    old = tmp_path / "old.png"
+    assert image.save(str(old))
+    modern_objects.thumbnail_manager.card_ready.emit(card.name, card.kind, str(old))
+    browser.open_preview(index)
+    app.processEvents()
+    red = QColor(Qt.red).rgb()
+    assert browser.preview.image.pixmap().toImage().pixel(128, 128) == red
+    browser.set_collapsed(True)
+    app.processEvents()
+    assert browser.preview.isVisible() and not browser.view.isVisible()
+    modern_objects.thumbnail_manager.progress.emit(0, 100)
+    assert card.path == ""
+    assert browser.preview.image.pixmap().toImage().pixel(128, 128) != red
+
+
+class _RefreshingMenu(QMenu):
+    """Stands in for a modal menu: the catalogue changes while it is open."""
+    browser = None
+    search = ""
+
+    def exec(self, *args):
+        type(self).browser.search.setText(type(self).search)
+        self.actions()[0].trigger()
+
+
+def test_context_menu_places_its_card_after_refresh(modern_objects, monkeypatch):
+    """A catalogue refresh while the menu is open must not retarget Place at view centre."""
+    from tededit.ui import asset_browser
+    browser = modern_objects.shell.browser
+    browser.set_chip("Props")
+    assert browser.proxy.rowCount() >= 2
+    index = browser.proxy.index(0, 0)
+    card = index.data(Qt.UserRole)
+    other = browser.proxy.index(1, 0).data(Qt.UserRole)
+    dispatched = []
+    monkeypatch.setattr(modern_objects.command_dispatcher, "dispatch",
+                        lambda command, **kwargs: dispatched.append(command) or True)
+    monkeypatch.setattr(_RefreshingMenu, "browser", browser)
+    monkeypatch.setattr(_RefreshingMenu, "search", other.name)
+    monkeypatch.setattr(asset_browser, "QMenu", _RefreshingMenu)
+    browser.context_menu(browser.view.visualRect(index).center())
+    assert browser.proxy.index(0, 0).data(Qt.UserRole) is other
+    assert dispatched == ["objects.place_at_centre"]
+    assert modern_objects.controllers.objects.get("placement_type") == card.choice
+
+
+def test_catalogue_refresh_preserves_search_chip_and_selection(modern_objects):
+    browser = modern_objects.shell.browser
+    browser.search.setText("PROP_A")
+    index = first(browser)
+    browser.view.setCurrentIndex(index)
+    browser.select_card(index)
+    browser.refresh_catalogue()
+    assert browser.search.text() == "PROP_A" and browser.proxy.chip == "Props"
+    assert browser.view.currentIndex().data(Qt.UserRole).name == "PROP_A"
+
+
+def test_real_reindex_restores_xml_selection_and_preview(modern_objects, tmp_path, monkeypatch, app):
+    from tededit.ui import main_window
+    window = modern_objects
+    browser = window.shell.browser
+    install = Install(tmp_path / "game")
+    jobs = {}
+    monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.update({key: operation}))
+    # Keep A XML-only, so clearing the XML catalogue actually removes its card.
+    monkeypatch.setattr(main_window, "build_object_templates", lambda *args, **kwargs: {})
+    (install.root / "Data/XML/FactionFiles.xml").write_text("<Files/>\n", encoding="utf-8", newline="\n")
+
+    def deliver(stage):
+        key = (stage, window._game_generation)
+        window._task_finished(key, jobs.pop(key)())
+        app.processEvents()
+
+    window.set_game_folder(install.root)
+    for stage in ("names", "templates", "xml"):
+        deliver(stage)
+    assert browser.focus_card("A")
+    browser.search.setText("A")
+    index = browser.view.currentIndex()
+    old_card = index.data(Qt.UserRole)
+    assert old_card.choice.source == "xml"
+    browser.open_preview(index)
+    window.set_game_folder(install.root)
+    app.processEvents()
+    assert ("A", "land") not in browser.model.rows
+    assert not browser.view.currentIndex().isValid()
+    assert browser.preview.card is None and browser.preview.image.pixmap().isNull()
+    for stage in ("names", "templates"):
+        deliver(stage)
+        assert ("A", "land") not in browser.model.rows
+    deliver("xml")
+    new_card = browser.view.currentIndex().data(Qt.UserRole)
+    assert new_card is not old_card and new_card.name == "A"
+    assert browser.preview.card is new_card
+    assert browser.search.text() == "A" and browser.proxy.chip == "Props"
+    # Publish real worker output after the replacement catalogue has arrived.
+    manager = window.thumbnail_manager
+    manager.task_starter = None
+    manager.start(*install.sources(), [("A", "land")])
+    wait_until(lambda: manager.path("A", "land") is not None)
+    assert new_card.path == str(manager.path("A", "land"))
+    assert not old_card.path
+    assert browser.preview.card is new_card
+    from PySide6.QtGui import QImage
+    path = manager.path("A", "land")
+    still = path.with_name(f"{path.stem}-{browser.preview.yaw}.png")
+    expected = QImage(str(still)).scaled(256, 256, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    assert browser.preview.image.pixmap().toImage() == expected.convertToFormat(QImage.Format_RGB32)
+
+
+def test_only_painted_cards_load_images_and_list_mode(modern_objects, monkeypatch, app):
+    browser = modern_objects.shell.browser
+    provider = modern_objects.template_provider
+    monkeypatch.setattr(provider, "choices", lambda: [TemplateChoice(f"TYPE_{i:04}", "xml") for i in range(3000)])
+    browser.refresh_catalogue()
+    loaded = set()
+    load = browser.model.load_image
+    monkeypatch.setattr(browser.model, "load_image", lambda card: (loaded.add(card.name), load(card))[1])
+    app.processEvents()
+    browser.view.viewport().repaint()
+    assert 0 < len(loaded) < 50
+    assert browser.model.rowCount() == 3064
+    browser.toggle_mode()
+    assert browser.list_mode and browser.view.viewMode() == QListView.ListMode
+    assert browser.view.itemDelegate().sizeHint(None, browser.proxy.index(0, 0)).height() == 30
+
+
+def test_browser_uses_map_kind_and_ignores_other_kind_signals(modern_objects, app):
+    from editing_helpers import object_map
+    window = modern_objects
+    window.show_document(object_map("space"))
+    app.processEvents()  # the visible browser refreshes once per event-loop turn
+    browser = window.shell.browser
+    card = browser.proxy.index(0, 0).data(Qt.UserRole)
+    assert card.kind == "space"
+    window.thumbnail_manager.card_failed.emit(card.name, "land", "old land failure")
+    assert not card.failure
+    window.thumbnail_manager.card_failed.emit(card.name, "space", "space failure")
+    assert card.failure == "space failure"
+
+
+def test_texture_scroll_decodes_from_indexed_sources_without_kernel(modern_objects, tmp_path, monkeypatch):
+    from tededit import gamedata
+    from test_dds import dds, colour_block
+    install = Install(tmp_path / "game")
+    install.pack([("DATA/ART/TEXTURES/WARM_TEXTURE.DDS", dds(colour_block()))])
+    data = install.sources()[0]
+    data.cache_ui_catalogs()
+    window = modern_objects
+    window.game_data = data
+    browser = window.shell.browser
+    browser.refresh_catalogue()
+    calls = []
+    def refuse(*_):
+        calls.append(True)
+        raise RuntimeError("Scroll called the kernel")
+    monkeypatch.setattr(gamedata, "import_kernel_module", refuse)
+    browser.search.setText("WARM_TEXTURE")
+    browser.set_chip("Textures")
+    card = browser.proxy.index(0, 0).data(Qt.UserRole)
+    browser.model.load_image(card)
+    wait_until(lambda: card.failure or (id(card), "") in browser.model.images)
+    assert not calls and not card.failure
+    assert browser.model.images[(id(card), "")].size().width() == 192
+
+
+def test_card_flood_updates_rows_not_model(modern_objects, monkeypatch, app, tmp_path):
+    browser = modern_objects.shell.browser
+    provider = modern_objects.template_provider
+    monkeypatch.setattr(provider, "choices", lambda: [TemplateChoice(f"TYPE_{i:04}", "xml") for i in range(3000)])
+    browser.refresh_catalogue()
+    app.processEvents()
+    browser.view.viewport().repaint()
+    resets, changes, loaded = [], [], []
+    browser.model.modelAboutToBeReset.connect(lambda: resets.append(True))
+    browser.model.dataChanged.connect(lambda *args: changes.append(args))
+    load = browser.model.load_image
+    monkeypatch.setattr(browser.model, "load_image", lambda card: (loaded.append(card.name), load(card))[1])
+    manager = modern_objects.thumbnail_manager
+    kind = modern_objects.document.kind
+    for i in range(500):
+        manager.card_ready.emit(f"TYPE_{i:04}", kind, str(tmp_path / f"{i}.png"))
+    assert changes == []  # one repaint per event-loop turn, not one per card
+    app.processEvents()
+    browser.view.viewport().repaint()
+    rect = browser.view.viewport().rect()
+    shown = {browser.proxy.index(row, 0).data(Qt.UserRole).name for row in range(browser.proxy.rowCount())
+             if browser.view.visualRect(browser.proxy.index(row, 0)).intersects(rect)}
+    assert resets == []
+    assert len(changes) == 1  # the 500 cards are adjacent rows
+    assert loaded and set(loaded) <= shown and len(shown) < 50
+    assert all(browser.model.cards[i].path.endswith(f"{i}.png") for i in range(500))
+    # Collapsed, a flood repaints nothing; expanding paints the visible cards.
+    browser.set_collapsed(True)
+    changes.clear()
+    loaded.clear()
+    for i in range(500):
+        manager.card_failed.emit(f"TYPE_{i:04}", kind, "failed")
+    app.processEvents()
+    assert changes == [] and loaded == [] and resets == []
+    assert browser.model.cards[0].failure == "failed"
+    browser.set_collapsed(False)
+    app.processEvents()
+    browser.view.viewport().repaint()
+    assert loaded and set(loaded) <= shown and resets == []
+
+
+def test_collapsed_browser_still_reconciles_open_preview(modern_objects, tmp_path, monkeypatch, app):
+    """A preview stays open when Assets is collapsed; replacements must reach it."""
+    from tededit.ui import main_window
+    window = modern_objects
+    browser = window.shell.browser
+    install = Install(tmp_path / "game")
+    jobs = {}
+    monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.update({key: operation}))
+    monkeypatch.setattr(main_window, "build_object_templates", lambda *args, **kwargs: {})
+    (install.root / "Data/XML/FactionFiles.xml").write_text("<Files/>\n", encoding="utf-8", newline="\n")
+
+    def deliver(stage):
+        key = (stage, window._game_generation)
+        window._task_finished(key, jobs.pop(key)())
+        app.processEvents()
+
+    window.set_game_folder(install.root)
+    for stage in ("names", "templates", "xml"):
+        deliver(stage)
+    assert browser.focus_card("A")
+    index = browser.view.currentIndex()
+    old_card = index.data(Qt.UserRole)
+    browser.open_preview(index)
+    browser.set_collapsed(True)
+    app.processEvents()
+    assert browser.preview.isVisible() and not browser.view.isVisible()
+    window.set_game_folder(install.root)
+    app.processEvents()
+    assert browser.preview.card is None
+    for stage in ("names", "templates", "xml"):
+        deliver(stage)
+    assert browser.preview.card is not None and browser.preview.card is not old_card
+    assert browser.preview.card.name == "A"
+

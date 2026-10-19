@@ -24,11 +24,12 @@ class ContextBar(QFrame):
         self._overflow_timer = QTimer(self)
         self._overflow_timer.setSingleShot(True)
         self._overflow_timer.timeout.connect(self._overflow)
+        self.scope._links.connect(self.registry.setting("objects.mode")[0].changed, self._objects_changed)
         self.hints = QLabel(self)
         self.hints.setProperty("role", "muted")
         self.more = QToolButton(self)
         self.more.setText("More ▾")
-        self.more.clicked.connect(lambda: self.details_requested.emit(""))
+        self.more.clicked.connect(self._more_clicked)
         self.more_menu = QMenu(self.more)
         self.more.setMenu(self.more_menu)
         self.more.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -72,8 +73,18 @@ class ContextBar(QFrame):
         page, self.controls, _rows = self.pages[controller_id]
         page.show()
         self.hints.setText({"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fill",
-                            "passability": "LMB / MMB paint"}.get(controller_id, ""))
+                            "passability": "LMB / MMB paint", "objects": "Shift wheel type ? Q/E rotate"}.get(controller_id, ""))
         self._schedule_overflow()
+
+    def _more_clicked(self):
+        self.details_requested.emit("")
+
+    def _overflow_selected(self):
+        self.details_requested.emit(self.sender().objectName())
+
+    def _objects_changed(self, name):
+        if name == "mode" and self.controller_id == "objects":
+            self._schedule_overflow()
 
     def _schedule_overflow(self):
         if self.isVisible() and not self._overflow_timer.isActive():
@@ -111,6 +122,9 @@ class ContextBar(QFrame):
         used = sum(holder.sizeHint().width()+6 for key, holder in rows if key == self._revealed_key)
         suffix = False
         for key, holder in rows:
+            if key in ("objects.scatter_rate", "objects.scatter_radius") and self.registry.setting(key)[0].get("mode") != "Scatter":
+                holder.hide()
+                continue
             if key == self._revealed_key:
                 holder.show()
                 continue
@@ -123,7 +137,7 @@ class ContextBar(QFrame):
                 control = self.controls[key]
                 action.setEnabled(control.isEnabled())
                 action.setToolTip(control.toolTip())
-                action.triggered.connect(lambda _checked=False, k=key: self.details_requested.emit(k))
+                action.triggered.connect(self._overflow_selected)
             else:
                 used += width+6
         # The same menu also supports keyboard access through the More button.

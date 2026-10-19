@@ -228,7 +228,10 @@ class FactionMenu(FactionControl, QMenu):
             self.checks[owner] = action
 
 
-BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter}
+from .object_editors import AddList, TypePicker, ObjectPropertiesEditor
+
+BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter,
+           "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList}
 
 
 @theme_batch()

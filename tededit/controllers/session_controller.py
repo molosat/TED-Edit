@@ -170,6 +170,12 @@ class SessionController(ToolController):
                 transaction_boundary="none"),
         Command("settings.template_index", "Template index…", "choose_template_index", target_document="none",
                 transaction_boundary="none"),
+        Command("settings.thumbnails", "Thumbnails?", "open_thumbnail_settings", target_document="none",
+                transaction_boundary="none", modern=True),
+        Command("thumbnails.rebuild", "Rebuild Thumbnails", "rebuild_thumbnails", target_document="none",
+                transaction_boundary="none", modern=True),
+        Command("thumbnails.retry_failed", "Retry failed thumbnails", "retry_failed_thumbnails", target_document="none",
+                transaction_boundary="none", modern=True),
         Command("hints.reset", "Reset hints", "reset_hints", target_document="none",
                 transaction_boundary="none", modern=True),
         Command("help.about", "&About", "about", target_document="none", transaction_boundary="none"),
@@ -201,6 +207,19 @@ class SessionController(ToolController):
               ("6", "Decals", "choose_decals"), ("7", "Tracks", "choose_tracks"), ("8", "AI Zones", "choose_zones"),
               ("9", "Cinematics", "choose_cinematics"), ("0", "Environment", "choose_environment"))),
     )
+
+    def open_thumbnail_settings(self):
+        return self._host_call("open_thumbnail_settings")
+
+    def rebuild_thumbnails(self):
+        return self._host_call("rebuild_thumbnails")
+
+    def retry_failed_thumbnails(self):
+        manager = getattr(self.host, "thumbnail_manager", None)
+        if manager is None:
+            return False
+        manager.retry(list(manager.cache.failures()))
+        return True
 
     def open_palette(self):
         return self._host_call("open_palette")

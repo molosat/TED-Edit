@@ -17,11 +17,12 @@ from . import DEFERRED_REASON, Shell
 from .chips import CameraChips, LayerChips, KeyHintStrip
 from .context_bar import ContextBar
 from .right_panel import RightPanel, TOOL_COMMANDS, layer_setting
+from ..asset_browser import AssetBrowser
 
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
         "Environment")
 CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
-WELCOME = "Choose Height, Texture, Passability or Water to edit. Search commands with Ctrl+K."
+WELCOME = "Choose Height, Texture, Passability, Water or Objects to edit. Search commands with Ctrl+K."
 
 
 def modern_minimum(window):
@@ -44,7 +45,7 @@ class ModernShell(Shell):
     LAYOUT_KEY = "modernLayout"
     RAIL = RAIL
     RAIL_TOOLS = {"Height": lambda hub: hub.height.get("operation"), "Texture": "Paint texture",
-                  "Passability": "Paint passability", "Water": "Water"}
+                  "Passability": "Paint passability", "Water": "Water", "Objects": "Select"}
 
     @theme_batch()
     def build(self):
@@ -60,6 +61,11 @@ class ModernShell(Shell):
         regions = (self.window.view_host.frame.regions
                    if self.window.view_host.strategy == "stable-host" else {})
 
+        self.thumbnail_pill = self.create_widget(QLabel, self.root)
+        self.thumbnail_pill.setObjectName("thumbnailProgress")
+        self.thumbnail_pill.setProperty("role", "muted")
+        self.thumbnail_pill.hide()
+        self._thumbnail_progress = self.window.thumbnail_progress
         self.context_bar = self.create_widget(ContextBar, self.binder, regions.get("top", self.root))
         self.context_bar.setObjectName("modernContextBar")
         self.context_bar.setFixedHeight(CONTEXT_BAR_HEIGHT)
@@ -81,8 +87,7 @@ class ModernShell(Shell):
         self.reset_hints_button = QPushButton("Reset hints", self.context_bar)
         bar.addWidget(self.reset_hints_button)
         self.right_panel = self.create_widget(RightPanel, self.window, self.binder, regions.get("right", self.root))
-        self.context_bar.details_requested.connect(lambda key: self.right_panel.focus_details(
-            self.context_bar.controller_id, key))
+        self.context_bar.details_requested.connect(self._details_requested)
 
         self.rail = self.create_widget(QFrame, regions.get("left", self.root))
         self.rail.setObjectName("modernRail")
@@ -104,13 +109,22 @@ class ModernShell(Shell):
             self.rail_group.addButton(button)
             self.rail_buttons[name] = button
             column.addWidget(button)
-            button.clicked.connect(lambda _checked=False, n=name: self.activate_entry(n))
+            button.setProperty("railEntry", name)
+            button.clicked.connect(self._rail_clicked)
 
         self.viewport = self.create_widget(QFrame, self.root)
         self.viewport.setObjectName("modernViewport")
         holder = QVBoxLayout(self.viewport)
         holder.setContentsMargins(0, 0, 0, 0)
-        self.status = self.create_widget(StatusStrip, regions.get("bottom", self.root))
+        self.bottom = self.create_widget(QWidget, regions.get("bottom", self.root))
+        bottom_layout = QVBoxLayout(self.bottom)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_layout.setSpacing(0)
+        self.browser = self.create_widget(AssetBrowser, self.window, self.bottom)
+        self.status = self.create_widget(StatusStrip, self.bottom)
+        self.status.segments = dict.fromkeys(("renderer", "objects", "selection", "hover", "ruler", "message"), "")
+        bottom_layout.addWidget(self.browser)
+        bottom_layout.addWidget(self.status)
 
         if not regions:
             for name, widget in self.chrome().items():
@@ -125,11 +139,11 @@ class ModernShell(Shell):
         apply_theme(self.root)
         # Stable-host chrome leaves the storage root when mounted. Each region
         # keeps its sheet, without a second walk or a style per generated field.
-        for part in (*self.chrome().values(), self.hint):
+        for part in (*self.chrome().values(), self.hint, self.thumbnail_pill):
             apply_theme(part, independent=True)
 
     def chrome(self):
-        return {"top": self.context_bar, "left": self.rail, "right": self.right_panel, "bottom": self.status}
+        return {"top": self.context_bar, "left": self.rail, "right": self.right_panel, "bottom": self.bottom}
 
     def restore_chrome(self):
         grid = self.root.layout()
@@ -138,7 +152,7 @@ class ModernShell(Shell):
             grid.addWidget(widget, *CHROME_POSITIONS[name])
 
     def theme_roots(self):
-        return (self.root, self.context_bar, self.rail, self.right_panel, self.status,
+        return (self.root, self.context_bar, self.rail, self.right_panel, self.bottom, self.thumbnail_pill,
                 *getattr(self, "overlay_groups", ()), *([self.hint] if hasattr(self, "hint") else []))
 
     def show_entry(self, name):
@@ -205,6 +219,13 @@ class ModernShell(Shell):
     def activate_entry(self, name):
         target = self.RAIL_TOOLS.get(name)
         if target is not None:
+            if name == "Objects":
+                accepted = self.window.controllers.session_controller.choose_objects()
+                if accepted is False:
+                    return False
+                self.show_entry(name)
+                self.hint.activate(name)
+                return True
             target = target(self.window.controllers) if callable(target) else target
             self._activating_rail = True
             try:
@@ -223,7 +244,8 @@ class ModernShell(Shell):
         tool = self.window.controllers.tool()
         from ...controllers.terrain import HEIGHT_TOOLS
         name = ("Height" if tool in HEIGHT_TOOLS else "Texture" if tool == "Paint texture" else
-                "Passability" if tool == "Paint passability" else "Water" if tool == "Water" else "")
+                "Passability" if tool == "Paint passability" else "Water" if tool == "Water" else
+                "Objects" if tool in ("Select", "Place") else "")
         self.show_entry(name)
 
     def _build_overlays(self):
@@ -260,10 +282,9 @@ class ModernShell(Shell):
         binder.bind_command(self.legacy_button, "interface.legacy")
         binder.bind_command(self.retry_button, "renderer.retry_3d")
         binder.bind_command(self.reset_hints_button, "hints.reset")
-        links.connect(window.statusBar().messageChanged, lambda text: self.status.set_segment("message", text))
+        links.connect(window.statusBar().messageChanged, self._status_message)
         links.connect(window.controllers.session_controller.changed, self._session_changed)
-        links.connect(window.session.selection_changed,
-                      lambda ids: self.status.set_segment("selection", f"{len(ids)} selected"))
+        links.connect(window.session.selection_changed, self._selection_readout)
         for controller in window.controllers.all():
             links.connect(controller.status, self.toasts.show_status)
         for controller in (window.controllers.view, window.controllers.camera, window.controllers.session_controller):
@@ -271,11 +292,38 @@ class ModernShell(Shell):
             links.connect(controller.availability_changed, self._refresh_overlays)
         links.connect(window.view_host.viewport_changed, self._refresh_overlays)
         links.connect(self.toasts.changed, self.overlays.layout)
+        links.connect(window.controllers.objects.readout_changed, self._object_readout)
+        links.connect(window.controllers.objects.hidden_changed, self._object_readout)
+        links.connect(window.thumbnail_manager.progress, self._progress_changed)
+        self._object_readout()
         self.minimap.bind()
         self.sync_tool_presentation()
         self._refresh_overlays()
         self._session_changed("renderer")
         self.status.set_segment("selection", f"{len(window.session.selection)} selected")
+
+    def _details_requested(self, key):
+        self.right_panel.focus_details(self.context_bar.controller_id, key)
+
+    def _rail_clicked(self, _checked=False):
+        self.activate_entry(self.sender().property("railEntry"))
+
+    def _status_message(self, text):
+        self.status.set_segment("message", "" if text == self.window.controllers.objects.ruler_text() else text)
+
+    def _selection_readout(self, ids):
+        self.status.set_segment("selection", f"{len(ids)} selected")
+
+    def _object_readout(self, *_):
+        c = self.window.controllers.objects
+        self.status.set_segment("hover", c.hover_text(c.hovered_id))
+        self.status.set_segment("objects", c.count_text())
+        self.status.set_segment("ruler", c.ruler_text())
+
+    def _progress_changed(self, done, total):
+        self._thumbnail_progress = done, total
+        self.thumbnail_pill.setText(f"Thumbnails {done} / {total}")
+        self.thumbnail_pill.setVisible(total > 0 and done < total)
 
     def _session_changed(self, name):
         if name == "renderer":
@@ -286,12 +334,19 @@ class ModernShell(Shell):
                 self.hint.activate(self.entry)
 
     def mount(self):
+        # The preview dialog is created when a card is first previewed, not
+        # here. park() hides owned widgets individually, including these children of
+        # bottom. Showing only the chrome parent leaves 220 px missing on resume.
+        self.browser.show()
+        self.status.show()
         window = self.window
         if not hasattr(self, "_previous_minimum"):
             self._previous_minimum = window.minimumSize()
             self._previous_status_hidden = window.statusBar().isHidden()
         window.setMinimumSize(modern_minimum(window))
         window.statusBar().hide()
+        window.menuBar().setCornerWidget(self.thumbnail_pill, Qt.TopRightCorner)
+        self._progress_changed(*window.thumbnail_progress)
         self.overlays.set_active(True)
         if window.view_host.strategy == "reparenting":
             self.root.show()
@@ -299,6 +354,13 @@ class ModernShell(Shell):
             self.root.hide()  # S shows only chrome mounted in ShellFrame
 
     def unmount(self):
+        self.thumbnail_pill.hide()
+        self.window.menuBar().setCornerWidget(None, Qt.TopRightCorner)
+        self.thumbnail_pill.setParent(self.root)
+        self.browser.delete_preview()
+        from ..object_editors import ObjectPropertiesEditor
+        for editor in self.right_panel.findChildren(ObjectPropertiesEditor):
+            editor.invalidate_drafts()
         self.overlays.set_active(False)
         self.hint.close_hint()
         window = self.window
@@ -313,6 +375,8 @@ class ModernShell(Shell):
         super().park()
 
     def unbind(self):
+        if hasattr(self, "browser"):
+            self.browser.release()
         if hasattr(self, "minimap"):
             self.minimap.unbind()
             self.overlays.release()
@@ -321,7 +385,8 @@ class ModernShell(Shell):
     def save_layout(self):
         return QByteArray(json.dumps({"version": 1, "entry": self.entry,
             "details": self.right_panel.controller_id, "pinned": self.right_panel.pinned,
-            "tab": self.right_panel.tabs.currentIndex(), "panel_width": self.right_panel.width()}).encode("utf-8"))
+            "tab": self.right_panel.tabs.currentIndex(), "panel_width": self.right_panel.width(),
+            "browser_collapsed": self.browser.collapsed}).encode("utf-8"))
 
     def restore_layout(self, data):
         try:
@@ -337,9 +402,13 @@ class ModernShell(Shell):
         pinned = layout.get("pinned", False)
         tab = layout.get("tab", 0)
         width = layout.get("panel_width", 296)
-        if (details not in ("", "height", "texture", "passability", "water") or type(pinned) is not bool
-                or type(tab) is not int or tab not in (0, 1) or type(width) is not int or not 200 <= width <= 800):
+        if (details not in ("", "height", "texture", "passability", "water", "objects") or type(pinned) is not bool
+                or type(tab) is not int or tab not in range(5) or type(width) is not int or not 200 <= width <= 800):
             return False
+        collapsed = layout.get("browser_collapsed", False)
+        if type(collapsed) is not bool:
+            return False
+        self.browser.set_collapsed(collapsed)
         self.right_panel.pin(False)
         if details:
             self.right_panel.show_controller(details)

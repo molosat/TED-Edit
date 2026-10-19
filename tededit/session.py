@@ -51,6 +51,7 @@ class SessionSnapshot:
 class Session(QObject):
     document_replaced = Signal(str, object)
     document_edited = Signal(str, object)
+    history_changed = Signal(str, object)
     selection_changed = Signal(tuple)
     record_changed = Signal(str, object)
     playback_changed = Signal(str, int)
@@ -60,6 +61,7 @@ class Session(QObject):
         super().__init__(parent)
         self.documents = dict.fromkeys(KINDS)
         self._listeners = {}
+        self._history_listeners = {}
         self.selection = ()
         self.records = {}
         self.playback = {"cinematic": 0, "replay": 0}
@@ -88,6 +90,10 @@ class Session(QObject):
         callbacks = getattr(old, "callbacks", None)
         if listener is not None and callbacks is not None and listener in callbacks:
             callbacks.remove(listener)
+        listener = self._history_listeners.pop(kind, None)
+        callbacks = getattr(getattr(old, "history", None), "callbacks", None)
+        if listener is not None and callbacks is not None and listener in callbacks:
+            callbacks.remove(listener)
         self.documents[kind] = document
         callbacks = getattr(document, "callbacks", None)
         if callbacks is not None:
@@ -96,6 +102,12 @@ class Session(QObject):
             # First, so controllers see an edit before the views and docks do.
             callbacks.insert(0, listener)
             self._listeners[kind] = listener
+        callbacks = getattr(getattr(document, "history", None), "callbacks", None)
+        if callbacks is not None:
+            def history_listener(changed, kind=kind):
+                self.history_changed.emit(kind, changed)
+            callbacks.append(history_listener)
+            self._history_listeners[kind] = history_listener
         if kind == "map" and old is not document:
             self.set_selection(())
         self.document_replaced.emit(kind, document)

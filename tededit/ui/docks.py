@@ -372,14 +372,13 @@ class ToolsDock(QDockWidget):
         self.group.setExclusive(True)
 
 
-class PropertiesDock(QDockWidget):
+class ObjectPropertiesMixin:
+    """Shared field editor and frozen-draft contract for both shells."""
     move_requested = Signal(int, float, float, object)
     heading_requested = Signal(int, float)
 
     def __init__(self, parent=None, controllers=None, binder=None):
         from ..object_fields import FIELDS
-        super().__init__("Properties", parent)
-        self.setObjectName("propertiesDock")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
         self.binder = self.binder.scope(self)
         self.binder.register_editor("objects.properties", self, prepare=self.prepare_pending)
@@ -416,7 +415,7 @@ class PropertiesDock(QDockWidget):
         self.heading = self.editors["angle_z"]
         self.heading.setSuffix(" deg")
         form.addRow("Team entry", self.team)
-        self.setWidget(DockScroll(body))
+        self._set_properties_body(body)
         self.configure(None, {}, False)
 
     @staticmethod
@@ -633,6 +632,16 @@ class PropertiesDock(QDockWidget):
 
     def _move(self): self._commit_editors()
     def _rotate(self): self._commit_editors()
+
+
+class PropertiesDock(ObjectPropertiesMixin, QDockWidget):
+    def __init__(self, parent=None, controllers=None, binder=None):
+        QDockWidget.__init__(self, "Properties", parent)
+        self.setObjectName("propertiesDock")
+        ObjectPropertiesMixin.__init__(self, parent, controllers, binder)
+
+    def _set_properties_body(self, body):
+        self.setWidget(DockScroll(body))
 
 
 class PlacementDock(QDockWidget):
