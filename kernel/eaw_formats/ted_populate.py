@@ -12,13 +12,14 @@ from __future__ import annotations
 import math
 import random
 import struct
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 from . import ted_base_positions, ted_objects, ted_templates, ted_terrain
 from .crc import eaw_crc32
 from .ted_format import (
-    ChunkBody, ChunkNode, MiniBody, MiniNode, SrcSpan, TedFile, TedParseError, parse)
+    ChunkBody, ChunkNode, CopyOnWrite, MiniBody, MiniNode, SrcSpan, TedFile,
+    TedParseError, parse)
 
 # E2 evidence flag: the mixed-generation transplant oracle PASSED
 # 2026-09-02 (a normalized minted record kernel-inserted into a shipping-era
@@ -960,6 +961,34 @@ def _team_record_inputs(children):
     return out
 
 
+def table_classes_have_records(ted) -> bool:
+    """Whether every type CRC in the map's root c:2 table also types an
+    object record (vacuously true without a table).
+
+    A rebuild keeps exactly the owner classes that have records, so on such
+    a map no table class drops out of the section-3 owner set between
+    calls. N one-object synthesize calls then equal one N-job call,
+    provided each job's template comes from its own call's index and the
+    indexes agree on every type name they share (merged into one): a class
+    only a later call's index declares is declared by that call's own
+    template too, so owning it from the start changes nothing. An
+    entry whose class has no record is dropped by the first rebuild: a
+    later one-object call no longer counts that class as owned, while one
+    batched call still does. False also when the table or the records do
+    not decode; one-object calls then meet that refusal themselves."""
+    try:
+        table_crcs = _table_crcs(_team_table_shape(ted))
+        if not table_crcs:
+            return True
+        lists = ted.find_all(OBJECT_LIST_PATH)
+        if len(lists) != 1 or not isinstance(lists[0].body, ChunkBody):
+            return False
+        records = _team_record_inputs(lists[0].body.children)
+    except PopulateRefusal:
+        return False
+    return table_crcs <= {type_crc for _, type_crc, _, _ in records}
+
+
 def _check_space_bounds(position, extent):
     """Inclusive binary32 bounds: |f32(x)| <= w/2 and
     |f32(y)| <= h/2; w/2 and h/2 are exact halves of binary32 values."""
@@ -1208,6 +1237,9 @@ class StagedResult:
     team_entries: int | None = None
     # objectid -> serialized c:0B bytes (flag on; None flag off)
     expected_table: dict | None = None
+    # The gates' one fresh parse of staged_bytes. Callers may reuse it (for
+    # example as the next call's ``tree``) but must never mutate it.
+    staged_tree: TedFile | None = field(default=None, compare=False, repr=False)
 
 
 def _f32x3(vec) -> bytes:
@@ -1227,8 +1259,16 @@ def _record_objectid_payloads(children):
     return ids
 
 
+# What synthesis mutates: the object-list path (append, bit 31), the root
+# c:2 team table, the root c:0 header's m:0x12 and root c:3 (both via
+# ted_base_positions.apply). A supplied tree is privatised along these
+# before anything reads it, so preflight's identities are the view's own.
+_SYNTHESIS_OWNED_PATHS = (OBJECT_LIST_PATH, (("c", _TEAM_ROOT),),
+                          (("c", 0x00),), (("c", 0x03),))
+
+
 def synthesize(map_bytes, resolved, index, *, evidence=None,
-               kind_assert=None, dry_run=False) -> StagedResult:
+               kind_assert=None, dry_run=False, tree=None) -> StagedResult:
     """The pure synthesis/write transaction core: one
     in-memory tree, one forced re-encode, gates
     on the staged bytes. Raises PlanError (exit 2), PopulateRefusal or
@@ -1237,8 +1277,21 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
 
     ``dry_run`` exempts the FIRST_RECORD_VERIFIED write flag of design
     section 5.1, exactly as the terrain verbs exempt theirs; it changes
-    nothing else (no other flag on this path is a write flag)."""
-    ted = parse(map_bytes)
+    nothing else (no other flag on this path is a write flag).
+
+    ``tree`` is an optional ``parse(map_bytes)`` the caller already holds.
+    Synthesis then works on a copy-on-write view of it and leaves it exactly
+    as parsed, so the input is not parsed again. The staged bytes are always
+    parsed afresh, once, for both gates (kernel_gate's re-parse is the
+    deliberate validation that the output reads back); the result carries
+    that parse as ``staged_tree``."""
+    if tree is None:
+        source = ted = parse(map_bytes)
+    else:
+        source, view = tree, CopyOnWrite(tree)
+        for path in _SYNTHESIS_OWNED_PATHS:
+            view.own_all(path)
+        ted = view.tree
     pre = preflight(ted, kind_assert=kind_assert)
     obj_list, kind, list_root = pre.object_list, pre.kind, pre.list_root
     prior_count = len(obj_list.body.children)
@@ -1266,6 +1319,7 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
     owner_crcs = None
     team_entries = None
     expected = None
+    grid = None            # the heightfield, read at the first terrain job
     if regen:
         # Regeneration design section 5, steps 2 and 3: the shape check
         # before any placement (no record is placed on a map whose table
@@ -1298,7 +1352,11 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
                     "space maps carry no heightfield; z: terrain is "
                     "unavailable, use a numeric z")
             try:
-                z = ted_terrain.terrain_z(ted, placement_job.x, placement_job.y)
+                # ted_terrain.terrain_z, reading the unchanged grid once.
+                if grid is None:
+                    grid = ted_terrain.read_height_grid(ted)
+                z = ted_terrain.sample_height(grid, *ted_terrain.world_to_grid(
+                    grid, placement_job.x, placement_job.y))
             except ted_terrain.TerrainRefusal as exc:
                 raise PopulateRefusal(exc.error_class, str(exc))
         position = (placement_job.x, placement_job.y, float(z))
@@ -1371,12 +1429,14 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
     ted_base_positions.apply(ted)
     staged = ted.to_bytes(use_cache=False)
     try:
-        kernel_gate(map_bytes, staged)
+        # ``source`` is only read for its degradation count, recorded at
+        # parse time and untouched by synthesis.
+        staged_tree = kernel_gate(source, staged)
         if regen:
-            registry_gate(staged, tuple(placed), prior_count,
+            registry_gate(staged_tree, tuple(placed), prior_count,
                           owner_crcs=owner_crcs)
         else:
-            registry_gate(staged, tuple(placed), prior_count,
+            registry_gate(staged_tree, tuple(placed), prior_count,
                           prior_team_count=prior_team_count)
     except PopulateRefusal as exc:
         # The receipt contract reports per-placement outcomes even when a
@@ -1391,14 +1451,17 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
                         prior_team_count=prior_team_count,
                         table_created=table_created,
                         team_entries=team_entries,
-                        expected_table=expected)
+                        expected_table=expected,
+                        staged_tree=staged_tree)
 
 
-def kernel_gate(original_bytes, staged_bytes) -> None:
+def kernel_gate(original_bytes, staged_bytes) -> TedFile:
     """Gate 1: staged output re-parses; degradation count
     unchanged (the forced re-encode already guarantees size-word
     integrity by construction). Either argument may instead be a tree
-    already parsed from those bytes (apply_edits passes its own parses)."""
+    already parsed from those bytes (apply_edits passes its own parses).
+    Returns the staged tree, for later gates to read instead of parsing
+    the same bytes again."""
     before = (original_bytes if isinstance(original_bytes, TedFile)
               else parse(original_bytes))
     try:
@@ -1412,6 +1475,7 @@ def kernel_gate(original_bytes, staged_bytes) -> None:
             "kernel-gate",
             f"degradation count changed: {len(before.degradations)} -> "
             f"{len(after.degradations)}")
+    return after
 
 
 def registry_gate(staged_bytes, placed, prior_count,
@@ -1425,12 +1489,15 @@ def registry_gate(staged_bytes, placed, prior_count,
     exactly the team placements, appended in order with the proven
     payloads; with ``owner_crcs`` (TEAM_TABLE_REGENERATION_VERIFIED on) the
     whole table is recomputed from this gate's own roster and must match
-    entry by entry. Passing both is a programming error."""
+    entry by entry. Passing both is a programming error. ``staged_bytes``
+    may instead be the tree kernel_gate parsed from them; the gate only
+    reads it."""
     if prior_team_count is not None and owner_crcs is not None:
         raise ValueError(
             "registry_gate takes prior_team_count (flag off) or owner_crcs "
             "(flag on), never both")
-    ted = parse(staged_bytes)
+    ted = (staged_bytes if isinstance(staged_bytes, TedFile)
+           else parse(staged_bytes))
     try:
         roster = ted_objects.objects_roster(ted)
     except ted_objects.ObjectError as exc:

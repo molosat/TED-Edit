@@ -23,6 +23,7 @@ from . import ted_fields
 from .ted_format import (
     ChunkBody,
     ChunkNode,
+    CopyOnWrite as _CopyOnWrite,
     MiniBody,
     MiniNode,
     RawBody,
@@ -563,71 +564,6 @@ def resolve_write(
             f"codec {row.codec_name!r}: {exc}") from exc
 
     return ResolvedWrite(placement, occurrence)
-
-
-class _CopyOnWrite:
-    """A mutable view of a parsed tree that leaves the original untouched.
-
-    Script derivation and family planning mutate nodes in place, while
-    planning and readback keep reading the pristine parse. Instead of a
-    fresh parse per mutating consumer, ``tree`` starts out sharing every
-    node with the original; ``own`` and ``own_all`` replace the chunks on a
-    path, root down, with private copies before anything mutates them.
-    Payload bytes, ids and spans are immutable and stay shared.
-    """
-
-    def __init__(self, ted):
-        self.tree = TedFile(list(ted.roots), ted.tail, list(ted.degradations))
-        # Copies by id; holding them keeps every id unique while in use.
-        self._owned = {}
-
-    def _copy(self, node):
-        if id(node) in self._owned:
-            return node
-        body = node.body
-        if isinstance(body, ChunkBody):
-            body = ChunkBody(list(body.children))
-        elif isinstance(body, MiniBody):
-            body = MiniBody([MiniNode(m.mini_id, m.payload, m.src_span)
-                             for m in body.minis])
-        else:
-            body = RawBody(body.payload)
-        copy = ChunkNode(node.type_id, node.raw_size_word, body, node.src_span)
-        self._owned[id(copy)] = copy
-        return copy
-
-    def own(self, occurrence_path):
-        """Privatise the chunks ``_locate_occurrence`` walks for this path.
-
-        Minis are copied with their owning chunk. A stale path stops the
-        walk; ``_locate_occurrence`` then refuses it as before.
-        """
-        nodes = self.tree.roots
-        for (kind, ident), occurrence in occurrence_path:
-            if kind != "c":
-                return
-            indices = [i for i, node in enumerate(nodes) if node.type_id == ident]
-            if not 0 <= occurrence < len(indices):
-                return
-            index = indices[occurrence]
-            node = nodes[index] = self._copy(nodes[index])
-            if not isinstance(node.body, ChunkBody):
-                return
-            nodes = node.body.children
-
-    def own_all(self, path):
-        """Privatise every chunk ``find_all`` visits for a tagged path."""
-        def walk(nodes, depth):
-            if depth == len(path) or path[depth][0] != "c":
-                return
-            for index, node in enumerate(nodes):
-                if node.type_id != path[depth][1]:
-                    continue
-                node = nodes[index] = self._copy(node)
-                if isinstance(node.body, ChunkBody):
-                    walk(node.body.children, depth + 1)
-
-        walk(self.tree.roots, 0)
 
 
 def _locate_occurrence(ted, occurrence_path):

@@ -1,4 +1,6 @@
 """Model, grammar, and find_all tests for tools/eaw_formats/ted_format.py."""
+import struct
+
 import pytest
 
 from eaw_formats.ted_format import (
@@ -7,6 +9,7 @@ from eaw_formats.ted_format import (
     SrcSpan, TedFile, TedParseError, TedWriteError, parse,
 )
 import ted_fixtures as fx
+from eaw_formats import ted_format
 
 
 def test_model_construction_and_error_fields():
@@ -128,3 +131,29 @@ def test_object_map_round_trips_byte_identical():
         team_entries=(fx.team_entry(1001),),
     )
     assert parse(data).to_bytes(use_cache=False) == data
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("data", [fx.wrapped_map(), struct.pack("<II", 1, 64)])
+def test_parse_pauses_the_collector_and_restores_the_callers_state(enabled, data):
+    import gc
+    seen = []
+    original = ted_format._parse
+
+    def recording(raw, grammar):
+        seen.append(gc.isenabled())
+        return original(raw, grammar)
+
+    was = gc.isenabled()
+    (gc.enable if enabled else gc.disable)()
+    ted_format._parse = recording
+    try:
+        try:
+            parse(data)
+        except TedParseError:
+            pass
+        assert seen == [False]
+        assert gc.isenabled() is enabled
+    finally:
+        ted_format._parse = original
+        (gc.enable if was else gc.disable)()

@@ -6,6 +6,7 @@ decoded iff its records exactly tile it), and a raw-preserving writer.
 Structure only -- every byte whose meaning is unproven stays opaque.
 """
 from __future__ import annotations
+import gc
 import struct
 from dataclasses import dataclass, field
 from typing import Literal, Union
@@ -332,8 +333,21 @@ def _parse(data: bytes, grammar: Grammar) -> TedFile:
 
 def parse(data: bytes) -> TedFile:
     """Parse .ted bytes under the fixed v1 grammar. No tuning parameters,
-    by design."""
-    return _parse(data, V1_GRAMMAR)
+    by design.
+
+    The cyclic garbage collector is paused for the parse: a 6 MB land map
+    allocates about 100k nodes, and every collection that triggers walks
+    the other trees the process holds, which made one parse 3-6x slower
+    (0.3 s alone, 0.9-1.8 s beside three live trees, 2026-10-19). The tree
+    has no reference cycles, so nothing is collected later than it would
+    be. The caller's collector state is restored, even on TedParseError."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        return _parse(data, V1_GRAMMAR)
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def _encode_body(body: Body, path: Path) -> bytes:
@@ -359,3 +373,69 @@ def _encode_chunk(node: ChunkNode, path: Path) -> bytes:
     # length bits recomputed; bit 31 carried verbatim, never re-derived (s6.3)
     word = (node.raw_size_word & _BIT31) | len(body)
     return _CHUNK_HEADER.pack(node.type_id, word) + body
+
+
+class CopyOnWrite:
+    """A mutable view of a parsed tree that leaves the original untouched.
+
+    Mutating consumers (ted_edit script derivation and family planning,
+    ted_populate synthesis) edit nodes in place while other readers keep
+    the pristine parse. Instead of a fresh parse per mutating consumer,
+    ``tree`` starts out sharing every node with the original; ``own`` and
+    ``own_all`` replace the chunks on a path, root down, with private
+    copies before anything mutates them.
+    Payload bytes, ids and spans are immutable and stay shared.
+    """
+
+    def __init__(self, ted):
+        self.tree = TedFile(list(ted.roots), ted.tail, list(ted.degradations))
+        # Copies by id; holding them keeps every id unique while in use.
+        self._owned = {}
+
+    def _copy(self, node):
+        if id(node) in self._owned:
+            return node
+        body = node.body
+        if isinstance(body, ChunkBody):
+            body = ChunkBody(list(body.children))
+        elif isinstance(body, MiniBody):
+            body = MiniBody([MiniNode(m.mini_id, m.payload, m.src_span)
+                             for m in body.minis])
+        else:
+            body = RawBody(body.payload)
+        copy = ChunkNode(node.type_id, node.raw_size_word, body, node.src_span)
+        self._owned[id(copy)] = copy
+        return copy
+
+    def own(self, occurrence_path):
+        """Privatise the chunks ``_locate_occurrence`` walks for this path.
+
+        Minis are copied with their owning chunk. A stale path stops the
+        walk; ``_locate_occurrence`` then refuses it as before.
+        """
+        nodes = self.tree.roots
+        for (kind, ident), occurrence in occurrence_path:
+            if kind != "c":
+                return
+            indices = [i for i, node in enumerate(nodes) if node.type_id == ident]
+            if not 0 <= occurrence < len(indices):
+                return
+            index = indices[occurrence]
+            node = nodes[index] = self._copy(nodes[index])
+            if not isinstance(node.body, ChunkBody):
+                return
+            nodes = node.body.children
+
+    def own_all(self, path):
+        """Privatise every chunk ``find_all`` visits for a tagged path."""
+        def walk(nodes, depth):
+            if depth == len(path) or path[depth][0] != "c":
+                return
+            for index, node in enumerate(nodes):
+                if node.type_id != path[depth][1]:
+                    continue
+                node = nodes[index] = self._copy(node)
+                if isinstance(node.body, ChunkBody):
+                    walk(node.body.children, depth + 1)
+
+        walk(self.tree.roots, 0)
