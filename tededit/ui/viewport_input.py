@@ -42,6 +42,10 @@ class ViewportSurface(Protocol):
     def pick_object_at(self, pos) -> int | None: ...
     def project(self, points: np.ndarray) -> np.ndarray: ...
     def pick_ground(self, pos) -> tuple[float, float, float] | None: ...
+    # Optional drag hook: absent implementations fall back to pick_ground.
+    # 2D keeps raw coordinates outside the map for per-object resolution.
+    # A 3D surface may still return None for a ray that misses the ground.
+    def pick_ground_for_drag(self, pos) -> tuple[float, float, float] | None: ...
     def set_object_overlays(self, overlays: ObjectOverlays) -> None: ...
     def set_cursor_shape(self, shape: Qt.CursorShape) -> None: ...
     def pick_track(self, pos) -> bool: ...
@@ -89,6 +93,23 @@ class EditingView(ViewportSurface, Protocol):
     def expect_first_present(self) -> None: ...
 
 
+def _space_ground_bounds(document):
+    """Resolve space picking/move bounds once, outside pointer motion."""
+    if getattr(document, "kind", None) != "space":
+        return None
+    try:
+        bounds = document.playable_bounds()
+        if bounds is not None:
+            return (*bounds[0], *bounds[1])
+    except Exception:
+        pass  # an unsupported bounds record uses the verified space extent
+    extent = getattr(document, "space_extent", None)
+    if extent is not None:
+        width, height = extent
+        return (-width/2, -height/2, width/2, height/2)
+    return None
+
+
 class CameraSurface:
     """One orbit/effective camera implementation for the two widget adapters."""
     def _heightfield_geometry(self):
@@ -100,19 +121,7 @@ class CameraSurface:
         return cached
 
     def _cache_ground_bounds(self, document):
-        self._ground_bounds = None
-        if getattr(document, "kind", None) == "space":
-            try:
-                bounds = document.playable_bounds()
-                if bounds is not None:
-                    self._ground_bounds = (*bounds[0], *bounds[1])
-            except Exception:
-                pass  # an unsupported bounds record refuses ground hits
-            if self._ground_bounds is None:
-                extent = getattr(document, "space_extent", None)
-                if extent is not None:
-                    width, height = extent
-                    self._ground_bounds = (-width/2, -height/2, width/2, height/2)
+        self._ground_bounds = _space_ground_bounds(document)
 
     def project(self, points):
         points = np.asarray(points, dtype=float).reshape(-1, 3)
@@ -374,13 +383,14 @@ class ViewportInput(QObject):
         mode = c.get("mode")
         hit = self.surface.pick_object_at(pos)
         self._hover_hit = hit
-        point = self.surface.pick_ground(pos)
+        picker = (getattr(self.surface, "pick_ground_for_drag", self.surface.pick_ground)
+                  if self._object_action == "drag" else self.surface.pick_ground)
+        point = picker(pos)
         self._pointer = pos
         self._ground_last = point
         self._shift = bool(mods & Qt.ShiftModifier)
         ghosting = mode == "Place" or (mode == "Select" and self._shift and not getattr(self.surface, "is_2d", False))
-        # An outside release closes the gesture at its last valid ground hit.
-        # In particular, a line still needs that endpoint during commit.
+        # Placement keeps its last valid endpoint on an outside release.
         state = (c.placement if point is None and c.placement.pressed is not None
                  else c.ghost_at(point if ghosting else None))
         if point is not None:
@@ -437,6 +447,11 @@ class ViewportInput(QObject):
         elif operation == "objects.ruler": self._object_action = "ruler"
         elif operation == "objects.pick":
             self._object_action = "pending"
+            if hit is not None:
+                # Edge markers extend beyond valid ground. Only object picking
+                # accepts an outside press; Place clicks still require real ground.
+                point = getattr(self.surface, "pick_ground_for_drag", self.surface.pick_ground)(event.position())
+                self._ground_start = point
             if hit in c.selected_ids() and point is not None and not self._additive:
                 c.begin_drag(point[0]/20, point[1]/20)
                 doc = c.session.map_document
@@ -444,11 +459,14 @@ class ViewportInput(QObject):
                 self._drag_running = {o.objectid: o.position for o in self._drag_objects}
                 # Cache once on press; motion must never ask the kernel for
                 # bounds, heights or object footprints.
+                space_bounds = _space_ground_bounds(doc)
+                bounds = (doc.playable_bounds() if doc.kind == "land" else
+                          (space_bounds[:2], space_bounds[2:]) if space_bounds is not None else None)
                 self._drag_geometry = dict(kind=doc.kind,
                     land_extent=((doc.width-1)*20., (doc.height-1)*20.),
                     passability=doc.passability,
                     blocked=doc.obstacle_cells(exclude=c.selected_ids()),
-                    bounds=doc.playable_bounds() if doc.kind == "land" else None,
+                    bounds=bounds, clamp_space=getattr(self.surface, "is_2d", False),
                     footprints={o.type_crc: doc.obstacle_footprint(o.type_crc)
                                 for o in self._drag_objects})
         if self._object_action:

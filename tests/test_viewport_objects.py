@@ -472,3 +472,34 @@ def test_3d_navigation_cancels_object_gesture(rig, monkeypatch, button, gesture)
     assert not router.active() and not router.hold_timer.isActive()
     assert len(doc.objects) == 6 and doc.history.stroke is None
     assert (doc.preview_bytes, doc.history.entries(), tuple(doc.pending_operations)) == before
+
+
+@pytest.mark.parametrize("end_x", [590., 580.], ids=["straddle_bound", "touch_bound"])
+def test_3d_space_group_drag_preserves_m3_bounds(app, monkeypatch, space_object_fields, end_x):
+    doc, expected = object_map("space"), object_map("space")
+    for document in (doc, expected):
+        document.move_objects({11: (550., 60.), 12: (570., 60.)}, keep_z=True)
+        monkeypatch.setattr(document, "playable_bounds", lambda: ((-200., -160.), (600., 480.)))
+    old = Controllers(Session()); old.session.set_document("map", expected)
+    old.objects.select((11, 12)); old.objects.begin_drag(550/20, 60/20)
+    old.objects.move_drag(end_x/20, 60/20, False)
+    old.objects.end_drag(); expected.end_stroke()
+    wanted = {oid: expected.object(oid).position for oid in (11, 12)}
+    assert wanted == {11: (end_x, 60., 0.), 12: (end_x+20, 60., 5.)}
+
+    hub = Controllers(Session()); hub.session.set_document("map", doc)
+    hub.objects.select((11, 12))
+    surface = ObjectSurface(); surface.hit = 11
+    preview = {}
+    monkeypatch.setattr(surface, "set_object_drag_preview", lambda positions: preview.update(positions), raising=False)
+    router = ViewportInput(surface, hub); router.set_effective_tool("Select")
+    test_rig = doc, hub, surface, router
+    before = doc.preview_bytes
+    try:
+        press(test_rig, 550, 60); move(test_rig, end_x, 60)
+        assert preview == wanted and doc.preview_bytes == before
+        release(test_rig, end_x, 60)
+        assert {oid: doc.object(oid).position for oid in wanted} == wanted
+        assert doc.history.labels == ("Move objects", "Move objects")
+    finally:
+        router.focus_out()

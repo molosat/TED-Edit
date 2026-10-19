@@ -512,3 +512,133 @@ def test_2d_idle_navigation_keeps_finished_ruler(rig, navigation):
     QApplication.sendEvent(view.viewport(), QMouseEvent(QMouseEvent.Type.MouseButtonRelease, pos, pos, button, Qt.NoButton, mods))
     assert hub.objects.ruler_text() == text and hub.objects.get("mode") == "Ruler"
 
+
+
+@pytest.fixture
+def edge_rig(rig, request, monkeypatch, space_object_fields):
+    window, _, hub, view = rig
+    doc = object_map(request.param)
+    if doc.kind == "land":
+        yy, xx = np.indices(doc.heights.shape)
+        doc.heights[:] = xx*27 + yy*13
+        bounds = ((0., 0.), (640., 640.))
+    else:
+        # A playable rectangle narrower than the space map's outer extent.
+        bounds = ((-200., -160.), (600., 480.))
+        monkeypatch.setattr(doc, "playable_bounds", lambda: bounds)
+    window.show_document(doc)
+    window.template_provider = fake_provider(doc)
+    hub.objects.set("placement_type", hub.objects.provider.choices()[0])
+    view.fit()
+    # Use exact integer pixels and leave the playable edge in the viewport.
+    view.resetTransform(); view.scale(10, 10)
+    view.centerOn(view.grid_to_scene(15, 15))
+    return (window, doc, hub, view), bounds
+
+
+@pytest.mark.parametrize("edge_rig", ["land", "space"], indirect=True)
+@pytest.mark.parametrize("start, edge", [
+    ((44, 60), "east"), ((40, 60), "west"), ((44, 64), "corner"),
+], ids=["off_centre_east", "group_west", "group_corner"])
+@pytest.mark.parametrize("outside_move", [False, True], ids=["release_only", "move_and_release"])
+def test_2d_drag_release_outside_map_clamps_to_edge(edge_rig, monkeypatch, start, edge, outside_move):
+    import inspect
+    from tededit import kernel
+    rig, (lo, hi) = edge_rig
+    window, doc, hub, view = rig
+    hub.objects.select((11, 12))
+    before = doc.preview_bytes
+    stage, calls = kernel.stage_object_operations, []
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return stage(*args, **kwargs)
+    monkeypatch.setattr(kernel, "stage_object_operations", counted)
+    previews, show_preview = [], view.set_object_drag_preview
+    def record_preview(positions):
+        if positions: previews.append(dict(positions))
+        show_preview(positions)
+    monkeypatch.setattr(view, "set_object_drag_preview", record_preview)
+    event(rig, QMouseEvent.Type.MouseButtonPress, *start)
+    end = ((lo[0]-120, 200) if edge == "west" else
+           (hi[0]+120, hi[1]+100 if edge == "corner" else 200))
+    # Pre-M3 moved each original position by the raw pointer displacement,
+    # then the kernel clamped each member independently and sampled its Z.
+    expected = {}
+    for oid in (11, 12):
+        obj = doc.object(oid)
+        x = max(lo[0], min(obj.position[0]+end[0]-start[0], hi[0]))
+        y = max(lo[1], min(obj.position[1]+end[1]-start[1], hi[1]))
+        z = view.ground_height_at(x, y) if doc.kind == "land" else obj.position[2]
+        expected[oid] = tuple(float(np.float32(v)) for v in (x, y, z))
+    assert {p[0] for p in expected.values()} == {lo[0] if edge == "west" else hi[0]}
+    if edge == "corner": assert {p[1] for p in expected.values()} == {hi[1]}
+    def no_kernel(*args, **kwargs):
+        raise AssertionError("drag motion called the kernel or rebuilt objects")
+    with monkeypatch.context() as motion:
+        for name, value in vars(kernel).items():
+            if inspect.isfunction(value) and value.__module__ == kernel.__name__:
+                motion.setattr(kernel, name, no_kernel)
+        motion.setattr(view, "sync_objects", no_kernel)
+        event(rig, QMouseEvent.Type.MouseMove, 200, 160)
+        if outside_move:
+            event(rig, QMouseEvent.Type.MouseMove, *end)
+            assert view._drag_preview == expected
+    assert not calls and doc.preview_bytes == before
+    last_preview = dict(view._drag_preview)
+    event(rig, QMouseEvent.Type.MouseButtonRelease, *end)
+    committed = {oid: doc.object(oid).position for oid in (11, 12)}
+    assert committed == previews[-1] == expected
+    if outside_move: assert committed == last_preview
+    assert calls == [True] and doc.history.labels == ("Move objects",)
+    assert not view._drag_preview and not view.object_input.active()
+
+
+@pytest.mark.parametrize("edge_rig", ["land", "space"], indirect=True)
+def test_2d_drag_starts_on_edge_object(edge_rig):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+    rig, (lo, hi) = edge_rig
+    window, doc, hub, view = rig
+    doc.move_object(11, hi[0], 200, keep_z=True)
+    from tededit.document import MapDocument
+    doc = MapDocument.from_bytes(doc.preview_bytes, doc.path)
+    if doc.kind == "space": doc.playable_bounds = lambda: (lo, hi)
+    window.show_document(doc)
+    view.resetTransform(); view.scale(10, 10)
+    view.centerOn(view.grid_to_scene(15, 15))
+    rig = window, doc, hub, view
+    # The marker's outer pixels lie beyond the ground, within pick tolerance.
+    pos = QPointF(pixel(view, hi[0], 200) + QPoint(6, 0))
+    assert view.pick_object_at(pos) == 11 and view.pick_ground(pos) is None
+    QApplication.sendEvent(view.viewport(), QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+        pos, pos, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    assert hub.objects._drag_origin is not None
+    assert view.object_input._ground_start[:2] == (hi[0]+12, 200.)
+    event(rig, QMouseEvent.Type.MouseMove, hi[0]-160, 240)
+    preview = dict(view._drag_preview)
+    event(rig, QMouseEvent.Type.MouseButtonRelease, hi[0]-160, 240)
+    assert doc.object(11).position == preview[11]
+    assert doc.object(11).position[:2] == pytest.approx((hi[0]-172, 240))
+    assert doc.history.labels == ("Move objects",)
+
+
+@pytest.mark.parametrize("edge_rig", ["land", "space"], indirect=True)
+def test_2d_hover_outside_map_has_no_ground(edge_rig):
+    rig, (lo, hi) = edge_rig
+    window, doc, hub, view = rig
+    doc.move_object(11, hi[0], 200, keep_z=True)
+    before = (doc.preview_bytes, doc.history.entries(), tuple(doc.pending_operations))
+    points = ((hi[0]+8, 200), (hi[0]+80, 200), (hi[0]+80, hi[1]+80), (lo[0]-80, lo[1]-80))
+    assert view.pick_object_at(QPointF(pixel(view, *points[0]))) == 11
+    for point in points:
+        pos = QPointF(pixel(view, *point))
+        assert view.pick_ground(pos) is None
+        hub.objects.set("mode", "Select")
+        event(rig, QMouseEvent.Type.MouseMove, *point)
+        assert view.object_input._ground_last is None
+        hub.objects.set("mode", "Place")
+        event(rig, QMouseEvent.Type.MouseMove, *point)
+        assert view.object_input._ground_last is None and view._object_overlays.ghost is None
+        click(rig, *point)
+        assert len(doc.objects) == 6 and not view.object_input.active()
+    assert (doc.preview_bytes, doc.history.entries(), tuple(doc.pending_operations)) == before

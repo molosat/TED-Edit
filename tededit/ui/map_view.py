@@ -190,6 +190,13 @@ class MapView(QGraphicsView):
                          for x, y, z in points)], dtype=float).reshape(-1, 2)
 
     def pick_ground(self, pos):
+        return self._pick_ground(pos, allow_outside=False)
+
+    def pick_ground_for_drag(self, pos):
+        # Preserve raw displacement; resolve and clamp each object separately.
+        return self._pick_ground(pos, allow_outside=True)
+
+    def _pick_ground(self, pos, *, allow_outside):
         from ..terrain import sample_height
         point = self.mapToScene(pos.toPoint())
         x, y = point.x()*20, -point.y()*20
@@ -197,12 +204,13 @@ class MapView(QGraphicsView):
         if model is None:
             return None
         if model.heights is not None:
-            if not (0 <= x <= (model.heights.shape[1]-1)*20 and 0 <= y <= (model.heights.shape[0]-1)*20):
-                return None
+            bounds = (0., 0., (model.heights.shape[1]-1)*20., (model.heights.shape[0]-1)*20.)
         else:
             bounds = getattr(self, "_ground_bounds", None)
-            if bounds is None or not (bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]):
-                return None
+        if bounds is None:
+            return None
+        if not allow_outside and not (bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]):
+            return None
         return x, y, sample_height(model.heights, x, y)
 
     def set_object_overlays(self, overlays: ObjectOverlays):

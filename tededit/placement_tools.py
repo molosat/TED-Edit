@@ -405,7 +405,8 @@ def occupied_triangles(local, position, rotation):
 
 def resolve_move_positions(objects, positions, *, kind, land_extent, height_at,
                            keep_z=False, cell_snap=False, passability=None,
-                           blocked=frozenset(), bounds=None, footprints=None):
+                           blocked=frozenset(), bounds=None, footprints=None,
+                           clamp_space=False):
     """Resolve a move from retained geometry, without document or kernel reads.
 
     Iterate in the intent's order: each snapped member occupies cells before
@@ -426,6 +427,11 @@ def resolve_move_positions(objects, positions, *, kind, land_extent, height_at,
             y = max(0., min(float(y), land_extent[1]))
             if snapped or not keep_z:
                 z = height_at(x, y)
+        elif kind == "space" and clamp_space and bounds is not None:
+            # Only the 2D surface opts into per-member space edge clamping.
+            lo, hi = bounds
+            x = max(lo[0], min(float(x), hi[0]))
+            y = max(lo[1], min(float(y), hi[1]))
         position = tuple(float(np.float32(v)) for v in (x, y, z))
         result[oid] = position
         dims = footprints.get(obj.type_crc)
