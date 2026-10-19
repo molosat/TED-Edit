@@ -106,7 +106,8 @@ class TemplateProvider:
         doc = self.document
         m = kernel._modules()
         templates = kernel.import_kernel_module("ted_templates")
-        tree = m.format.parse(doc._object_preview_bytes)
+        # Read-only: preflight, resolution and spans into these exact bytes.
+        tree = kernel.parse_readonly(doc._object_preview_bytes)
         pre = m.populate.preflight(tree)
         row = m.objects.resolve_objectid(tree, objectid)
         obj = next(obj for obj in doc.objects if obj.objectid == objectid)

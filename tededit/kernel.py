@@ -92,6 +92,8 @@ def parse_readonly(raw: bytes):
 
     Callers must NEVER mutate the returned tree (including its nodes/bodies).
     Writers and deliberate fresh-parse validation gates must use parse instead.
+    Placement also derives its output from these trees (a kernel copy-on-write
+    view), so a mutation would corrupt staged maps, not just a reader.
     Each entry owns a strong reference to raw, preventing reuse of its id while
     cached. Equal bytes with distinct identities intentionally parse separately.
     """
@@ -704,7 +706,19 @@ def object_edit(op):
     return {"move": edit.MoveObject, "rotate": edit.RotateObject}[op.kind](op.objectid, to=op.value)
 
 
+_EDIT_KINDS = ("field", "move", "rotate", "delete")
+_SYNTHESIS_KINDS = ("place", "duplicate")
+
+
+def _object_family(op):
+    if isinstance(op, ObjectOperation):
+        if op.kind in _EDIT_KINDS: return _EDIT_KINDS
+        if op.kind in _SYNTHESIS_KINDS: return _SYNTHESIS_KINDS
+    return None
+
+
 def _object_groups(operations):
+    """Runs of one call's edits, or of one call's placements; else singles."""
     iterator = iter(operations)
     pending = None
     while True:
@@ -712,9 +726,10 @@ def _object_groups(operations):
         pending = None
         if op is None: return
         group = [op]
-        if isinstance(op, ObjectOperation) and op.kind in ("field", "move", "rotate", "delete") and op.batch is not None:
+        family = _object_family(op)
+        if family is not None and op.batch is not None:
             for other in iterator:
-                if not isinstance(other, ObjectOperation) or other.kind not in ("field", "move", "rotate", "delete") or other.batch != op.batch:
+                if _object_family(other) is not family or other.batch != op.batch:
                     pending = other
                     break
                 group.append(other)
@@ -728,43 +743,83 @@ def stage_object_operations(before, operations):
         op = group[0]
         tree = parse_readonly(before)
         kind = m.populate.header_kind(tree)
-        if op.kind in ("field", "move", "rotate", "delete"):
+        if op.kind in _EDIT_KINDS:
             if kind == "space":
                 for item in group:
                     if item.kind == "move": object_position(tree, None, *item.value)
             before = m.edit.apply_edits(before, [object_edit(item) for item in group], kind=kind)[0]
             continue
-        # Place/duplicate validate their own template and allocate in order.
-        for op in group:
-            before = _synthesize_object(before, op)
+        before = _synthesize_objects(before, tree, kind, group)
     return before
 
 
-def _synthesize_object(before, op):
+def _placement_job(op):
+    """Validate one place/duplicate op's template and resolve its kernel job."""
     m = _modules()
-    for op in [op]:
-        kind = m.populate.header_kind(parse_readonly(before))
-        if op.kind in ("duplicate", "place"):
-            if op.in_map:
-                from .templates import IN_MAP_DUPLICATE_VERIFIED, IN_MAP_NOTICE
-                if not IN_MAP_DUPLICATE_VERIFIED:
-                    raise WriteRefusal("in-map-duplicate-unverified", IN_MAP_NOTICE)
-            templates = import_kernel_module("ted_templates")
-            if op.index.editor_build != templates.E2_PROVEN_EDITOR_BUILD:
-                raise WriteRefusal("editor-build", "Template index differs from the E2-proven build")
-            parsed, record = templates.parse_record(op.template.record_bytes)
-            templates.validate_template(parsed, record, op.template.type_name, op.template.kind,
-                                        op.index.editor_build, templates.E2_PROVEN_EDITOR_BUILD)
-            plan = m.populate.validate_plan({"schema": m.populate.PLAN_SCHEMA_ID,
-                "placements": [{"type": op.template.type_name, "at": list(op.value[:2]),
-                                "z": op.value[2], "rotate": list(op.value[3:])}]})
-            jobs = m.populate.resolve_plan(plan)
-            staged = m.populate.synthesize(before, jobs, op.index, kind_assert=kind, dry_run=False)
-            if len(staged.placed) != 1 or staged.placed[0].objectid != op.objectid:
-                raise WriteRefusal("object-id-conflict", "Kernel allocation differs from the displayed id")
-            before = staged.staged_bytes
-        else:
-            raise WriteRefusal("unsupported-operation", f"Unknown object operation {op.kind}")
+    if op.kind not in _SYNTHESIS_KINDS:
+        raise WriteRefusal("unsupported-operation", f"Unknown object operation {op.kind}")
+    if op.in_map:
+        from .templates import IN_MAP_DUPLICATE_VERIFIED, IN_MAP_NOTICE
+        if not IN_MAP_DUPLICATE_VERIFIED:
+            raise WriteRefusal("in-map-duplicate-unverified", IN_MAP_NOTICE)
+    templates = import_kernel_module("ted_templates")
+    if op.index.editor_build != templates.E2_PROVEN_EDITOR_BUILD:
+        raise WriteRefusal("editor-build", "Template index differs from the E2-proven build")
+    parsed, record = templates.parse_record(op.template.record_bytes)
+    templates.validate_template(parsed, record, op.template.type_name, op.template.kind,
+                                op.index.editor_build, templates.E2_PROVEN_EDITOR_BUILD)
+    plan = m.populate.validate_plan({"schema": m.populate.PLAN_SCHEMA_ID,
+        "placements": [{"type": op.template.type_name, "at": list(op.value[:2]),
+                        "z": op.value[2], "rotate": list(op.value[3:])}]})
+    return m.populate.resolve_plan(plan)[0]
+
+
+def _synthesize_objects(before, tree, kind, ops):
+    """Place/duplicate in order, with one kernel call per run of agreeing ops.
+
+    One call places a run exactly as one call per op would when the map's
+    team classes all have records (the kernel's table_classes_have_records)
+    and the run's template indexes agree on every name they share; any
+    other op runs alone. Validation stays per op and in order: a refusal
+    surfaces only after the ops before it were staged, as before. Each
+    staged tree is the kernel gates' fresh parse, published read-only for
+    the next run and the incremental roster.
+    """
+    m = _modules()
+    batchable = m.populate.table_classes_have_records(tree)
+    run, merged = [], {}
+
+    def flush():
+        nonlocal before, tree
+        if not run: return
+        index = run[0][0].index
+        if any(op.index is not index for op, _ in run):
+            index = type(index)(index.editor_build, dict(merged))
+        staged = m.populate.synthesize(before, [job for _, job in run], index,
+                                       kind_assert=kind, dry_run=False, tree=tree)
+        if [placed.objectid for placed in staged.placed] != [op.objectid for op, _ in run]:
+            raise WriteRefusal("object-id-conflict", "Kernel allocation differs from the displayed id")
+        before, tree = staged.staged_bytes, _remember_readonly(staged.staged_bytes, staged.staged_tree)
+        run.clear()
+        merged.clear()
+
+    for op in ops:
+        try:
+            job = _placement_job(op)
+        except Exception:
+            flush()
+            raise
+        templates = op.index.templates
+        alone = not batchable or op.template.type_name not in templates
+        if alone or (run and op.index is not run[-1][0].index and any(
+                merged.get(name, template) != template for name, template in templates.items())):
+            flush()
+        if not run or op.index is not run[-1][0].index:
+            merged.update(templates)
+        run.append((op, job))
+        if alone:
+            flush()
+    flush()
     return before
 
 
