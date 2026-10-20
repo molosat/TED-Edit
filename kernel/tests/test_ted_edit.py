@@ -1031,6 +1031,81 @@ def test_verify_identity_zero_op_requires_exact_bytes():
         verify_identity(before, before + b"\x00", [])
 
 
+def _large_disjoint_script(entry_count):
+    """A sorted disjoint script of non-empty spans, and its encoded after."""
+    before = bytes(range(256)) * (entry_count // 8 + 1)
+    script = []
+    after = bytearray()
+    cursor = 0
+    for index in range(entry_count):
+        start = 8 * index + 2
+        end = start + 1 + index % 3
+        after += before[cursor:start]
+        if index % 4 == 3:
+            script.append(Delete(start, end))
+        else:
+            new_bytes = bytes((index & 0xFF,)) * (index % 5)
+            script.append(Replace(start, end, new_bytes))
+            after += new_bytes
+        cursor = end
+    after += before[cursor:]
+    return before, bytes(after), script
+
+
+def test_after_offset_map_matches_entrywise_sum_for_any_script():
+    import random
+
+    def entrywise(script, offset):
+        return offset + sum(ted_edit._script_delta(entry) for entry in script
+                            if entry.end <= offset)
+
+    rng = random.Random(313)
+    for _ in range(200):
+        script = []
+        for _ in range(rng.randrange(0, 12)):
+            start = rng.randrange(0, 60)
+            end = start + rng.randrange(0, 6)
+            if rng.random() < 0.3:
+                script.append(Delete(start, end))
+            else:
+                script.append(Replace(start, end,
+                                      b"x" * rng.randrange(0, 9)))
+        after_offset = ted_edit._after_offset_map(script)
+        for offset in range(0, 70):
+            assert after_offset(offset) == entrywise(script, offset)
+
+
+def test_verify_identity_computes_each_script_delta_once(monkeypatch):
+    before, after, script = _large_disjoint_script(2000)
+    calls = 0
+    script_delta = ted_edit._script_delta
+
+    def counting(entry):
+        nonlocal calls
+        calls += 1
+        return script_delta(entry)
+
+    monkeypatch.setattr(ted_edit, "_script_delta", counting)
+
+    verify_identity(before, after, script)
+
+    assert calls == len(script)
+
+
+def test_verify_identity_large_script_still_names_the_faulty_replacement():
+    before, after, script = _large_disjoint_script(2000)
+    index = 1001
+    entry = script[index]
+    assert isinstance(entry, Replace) and entry.new_bytes
+    faulty = list(script)
+    faulty[index] = replace(entry, new_bytes=b"\xEE" * len(entry.new_bytes))
+
+    with pytest.raises(UnexpectedBytes, match=(
+            rf"replacement at before interval \[{entry.start}, "
+            rf"{entry.end}\) differs from the planned bytes")):
+        verify_identity(before, after, faulty)
+
+
 def test_verify_readback_maps_downstream_degradation_offset_after_length_change():
     editable = wrapped_env_map(env_record_body(mini(0x19, b"SKY\x00")))
     degraded = chunk(0x01, chunk(0x101, chunk(0x00, b"\xff")))

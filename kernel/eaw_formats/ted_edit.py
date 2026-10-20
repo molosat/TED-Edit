@@ -9,7 +9,9 @@ replacement.
 """
 from __future__ import annotations
 
+import bisect
 import functools
+import itertools
 import math
 import os
 import struct
@@ -1357,12 +1359,28 @@ def _script_delta(entry: Replace | Delete) -> int:
     return -replaced_length
 
 
-def _after_offset(script, before_offset: int) -> int:
-    """Map one before-image offset through entries wholly before it."""
-    return before_offset + sum(
-        _script_delta(entry) for entry in script
-        if entry.end <= before_offset
-    )
+def _after_offset_map(script, deltas=None):
+    """Return a before-offset -> after-offset map for ``script``.
+
+    An offset moves by the summed delta of the entries wholly before it
+    (``entry.end <= offset``). Ordering the entries by end turns that sum
+    into a prefix, so each lookup is one bisect over a running total: the
+    map costs one ``_script_delta`` per entry, not one per entry per lookup.
+    Any script works, sorted or not. ``deltas`` reuses per-entry deltas the
+    caller already computed in script order.
+    """
+    if deltas is None:
+        deltas = [_script_delta(entry) for entry in script]
+    by_end = sorted(zip((entry.end for entry in script), deltas),
+                    key=lambda pair: pair[0])
+    ends = [end for end, _ in by_end]
+    shifts = list(itertools.accumulate((delta for _, delta in by_end),
+                                       initial=0))
+
+    def after_offset(before_offset: int) -> int:
+        return before_offset + shifts[bisect.bisect_right(ends, before_offset)]
+
+    return after_offset
 
 
 def verify_identity(before: bytes, after: bytes, script) -> None:
@@ -1373,36 +1391,38 @@ def verify_identity(before: bytes, after: bytes, script) -> None:
                 "zero-op structural re-encode differs from the before image")
         return
 
-    expected_length = len(before) + sum(_script_delta(entry) for entry in script)
+    deltas = [_script_delta(entry) for entry in script]
+    expected_length = len(before) + sum(deltas)
     if len(after) != expected_length:
         raise UnexpectedBytes(
             f"encoded length {len(after)} does not match planned length "
             f"{expected_length}")
 
+    after_offset = _after_offset_map(script, deltas)
     before_cursor = 0
     for entry in script:
-        gap_after_start = _after_offset(script, before_cursor)
-        gap_after_end = _after_offset(script, entry.start)
+        gap_after_start = after_offset(before_cursor)
+        gap_after_end = after_offset(entry.start)
         if (after[gap_after_start:gap_after_end]
                 != before[before_cursor:entry.start]):
             raise UnexpectedBytes(
                 f"untouched before interval [{before_cursor}, {entry.start}) "
                 "changed during encoding")
 
-        mapped_start = _after_offset(script, entry.start)
+        mapped_start = after_offset(entry.start)
         if isinstance(entry, Replace):
             mapped_end = mapped_start + len(entry.new_bytes)
             if after[mapped_start:mapped_end] != entry.new_bytes:
                 raise UnexpectedBytes(
                     f"replacement at before interval [{entry.start}, "
                     f"{entry.end}) differs from the planned bytes")
-        elif _after_offset(script, entry.end) != mapped_start:
+        elif after_offset(entry.end) != mapped_start:
             raise UnexpectedBytes(
                 f"deletion at before interval [{entry.start}, {entry.end}) "
                 "contributed bytes to the after image")
         before_cursor = entry.end
 
-    tail_after_start = _after_offset(script, before_cursor)
+    tail_after_start = after_offset(before_cursor)
     if after[tail_after_start:] != before[before_cursor:]:
         raise UnexpectedBytes(
             f"untouched trailing interval [{before_cursor}, {len(before)}) "
@@ -1524,8 +1544,10 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script, *,
                     raise PostconditionFailed(
                         f"deleted OBJECTID {planned.op.objectid} still keyed in team table")
 
+        if before_ted.degradations:
+            after_offset = _after_offset_map(script)
         expected_degradations = [
-            (degradation.path, _after_offset(script, degradation.offset))
+            (degradation.path, after_offset(degradation.offset))
             for degradation in before_ted.degradations
         ]
         actual_degradations = [
