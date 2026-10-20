@@ -518,3 +518,20 @@ def test_overlay_groups_keep_chip_and_minimap_input_rects_separate(make_window, 
     shell.overlays.layout()
     assert not shell.camera_chips.geometry().intersects(shell.layer_chips.geometry())
     assert not shell.key_hint_strip.geometry().intersects(shell.minimap.geometry())
+
+
+def test_overlay_geometry_snaps_to_whole_device_pixels():
+    """At 125% a 170 px minimap is 212.5 device px: its native window and its
+    own render disagree by a column. Sizes and top-level offsets snap to the
+    device step, growing within the maximum or shrinking within the minimum,
+    and offsets move inward."""
+    from tededit.ui.view_host import ViewportOverlays as overlays
+    assert [overlays._device_step(r) for r in (1, 1.25, 1.5, 1.75, 2, 1.1)] == [1, 4, 2, 4, 1, 1]
+    assert overlays._snap_length(170, 4, 0, 170) == 168        # at its maximum: shrink
+    assert overlays._snap_length(170, 4, 170, 170) == 170      # fixed size: unchanged
+    assert overlays._snap_length(41, 4, 0, 10000) == 44         # room to grow
+    assert overlays._snap_length(41, 4, 41, 42) == 41           # neither fits: unchanged
+    assert overlays._snap_length(41, 1, 0, 100) == 41
+    assert overlays._snap_offset(10, 3, 4, -1) == 9 and (3+9) % 4 == 0
+    assert overlays._snap_offset(10, 3, 4, 1) == 13 and (3+13) % 4 == 0
+    assert overlays._snap_offset(13, 3, 4, 1) == 13

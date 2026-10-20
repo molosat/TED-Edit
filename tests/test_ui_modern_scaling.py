@@ -15,6 +15,8 @@ from tededit.tools.ui_font import FontUnavailable, real_ui_font
 from tededit.ui.theme.widgets import SegmentedControl, ToggleSwitch, ValueSlider
 
 from editing_helpers import app, fake_3d, make_window, settings_map, land_map  # noqa: F401
+from editing_helpers import object_map, fake_provider
+from test_ui_shells import FakeTerrainView
 from test_ui_interface_switch import switch
 
 SCALES = ("1", "1.25", "1.5", "2")
@@ -155,14 +157,17 @@ def test_deferred_masks_and_thumbnails(make_window, land_map, app):
 
 @pytest.mark.parametrize("scale", SCALES)
 def test_minimum_window_at_every_scaling(scale, tmp_path):
-    env = dict(os.environ, QT_SCALE_FACTOR=scale, TEDEDIT_SCALING_CHILD="1", PYTHONIOENCODING="utf-8")
+    # QT_FONT_DPI pins the logical font DPI so each scale factor alone scales the chrome.
+    env = dict(os.environ, QT_SCALE_FACTOR=scale, QT_FONT_DPI="96", TEDEDIT_SCALING_CHILD="1",
+               PYTHONIOENCODING="utf-8")
     # Windows Python 3.12's mode 0700 removes inherited sandbox access. The
     # subprocess owns only temporary fixture data, so keep inherited ACLs.
     bootstrap = ("import os,pytest,sys; original=os.mkdir; "
                  "os.mkdir=lambda path,mode=511,**kw: original(path,511,**kw); "
                  "raise SystemExit(pytest.main(sys.argv[1:]))")
     result = subprocess.run([sys.executable, "-c", bootstrap, "-q", "-rs", "-p", "no:cacheprovider",
-        __file__+"::test_minimum_window_child", "--basetemp", str(tmp_path / "dpi")],
+        __file__+"::test_minimum_window_child", __file__+"::test_objects_minimum_window_child",
+        "--basetemp", str(tmp_path / "dpi")],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if result.returncode == 0 and "FONT_UNAVAILABLE:" in result.stdout:
         pytest.skip(result.stdout.strip())
@@ -209,8 +214,11 @@ def details_layout_errors(shell, tool):
                           f"text={metrics.horizontalAdvance(group.title())}x{metrics.height()}, "
                           f"frame top={frame.top()}")
     strip = shell.key_hint_strip
-    # At the minimum viewport width two readable lines are acceptable.
-    maximum_height = 2 * strip.label.fontMetrics().lineSpacing() + 8
+    # At the minimum viewport width two readable lines are acceptable. Native
+    # groups grow to whole device pixels (up to 3 logical px at 125%).
+    from tededit.ui.view_host import ViewportOverlays
+    snap = ViewportOverlays._device_step(strip.devicePixelRatioF()) - 1
+    maximum_height = 2 * strip.label.fontMetrics().lineSpacing() + 8 + snap
     if strip.height() > maximum_height:
         errors.append(f"{tool}: key hints height={strip.height()}, maximum={maximum_height}")
     return errors
@@ -331,3 +339,242 @@ def test_rail_tooltips_include_registered_keys(make_window, app):
         assert button.key == key
         assert button.toolTip() == f"{name} ({key})"
         assert window.controllers.registry.command(f"rail.{key}")[1].label == name
+
+
+# Phase 3 (verification criteria): Objects keyboard reachability, the palette and scaling.
+
+class FocusableTerrainView(FakeTerrainView):
+    """The real D3D9 and OpenGL views are StrongFocus when the shell orders the
+    Tab chain; the substitute must be too, or Qt drops it from setTabOrder."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+
+@pytest.fixture
+def modern_objects(make_window, app, monkeypatch):
+    """test_ui_modern_objects' fixture with a keyboard-focusable substitute view."""
+    from tededit.ui import main_window
+    monkeypatch.setattr(main_window, "create_terrain_view", FocusableTerrainView)
+    window = make_window()
+    document = object_map()
+    window.show_document(document)
+    window.template_provider = fake_provider(document)
+    window.type_names = window.template_provider.names
+    window.controllers.objects.provider = window.template_provider
+    assert switch(window, app, "modern")[0]
+    window.shell.activate_entry("Objects")
+    app.processEvents()
+    return window
+
+
+EDITOR_TYPES = (QAbstractButton, QLineEdit, QAbstractSpinBox, QComboBox, QSlider,
+                ValueSlider, SegmentedControl, ToggleSwitch)
+
+
+def tab_targets(window, app, targets, *, backward=False):
+    """Tab from the viewport; return the targets reached and the focus trail."""
+    viewport = window.terrain_view
+    viewport.setFocusPolicy(Qt.StrongFocus)
+    window.activateWindow(); viewport.setFocus(); app.processEvents()
+    assert QApplication.focusWidget() is viewport
+    reached, trail, visited = set(), [], set()
+    for _ in range(2 * len(window.findChildren(QWidget))):
+        focus = QApplication.focusWidget()
+        trail.append(editor_name(focus) if focus else "None")
+        if focus in targets:
+            reached.add(focus)
+        if targets <= reached or focus in visited:
+            break
+        visited.add(focus)
+        QTest.keyClick(focus or viewport, Qt.Key_Tab, Qt.ShiftModifier if backward else Qt.NoModifier)
+        app.processEvents()
+    return reached, " > ".join(trail)
+
+
+def first_control(page):
+    """The first keyboard-reachable editor of a right-panel tab, in focus-chain order."""
+    widget = page.nextInFocusChain()
+    for _ in range(len(QWidget.window(page).findChildren(QWidget))):
+        if (page.isAncestorOf(widget) and widget.isVisible() and widget.isEnabled()
+                and widget.focusPolicy() & Qt.TabFocus):
+            return widget
+        widget = widget.nextInFocusChain()
+    raise AssertionError(f"{page.objectName() or type(page).__name__} has no keyboard-reachable control")
+
+
+@pytest.mark.parametrize("mode", ("Select", "Place", "Scatter"))
+@pytest.mark.parametrize("backward", (False, True), ids=("Tab", "ShiftTab"))
+def test_keyboard_reaches_objects_chrome_from_viewport(modern_objects, app, mode, backward):
+    window = modern_objects
+    shell = window.shell
+    controller = window.controllers.objects
+    controller.set("placement_type", controller.placement_choices()[0].value)
+    assert controller.set("mode", mode)
+    shell.hint.close_hint(); app.processEvents()
+    bar, browser, panel = shell.context_bar, shell.browser, shell.right_panel
+    bar._overflow(); browser.flush(); app.processEvents()
+    editors = {w for w in (bar, *bar.findChildren(QWidget))
+               if isinstance(w, EDITOR_TYPES) and w.isVisibleTo(bar) and w.isEnabled()
+               and w.window() is bar.window()}
+    assert bar.more in editors
+    if mode == "Scatter":
+        assert {"objects.scatter_rate", "objects.scatter_radius"} <= set(bar.controls)
+    chips = {button for button in browser.chips.values() if button.isEnabled()}
+    assert {b.text() for b in chips} == {"Props", "Units", "Structures", "Markers", "Vegetation", "Textures"}
+    assert browser.proxy.rowCount()
+    targets = keyboard_targets(editors) | keyboard_targets({browser.search, *chips}) | {browser.view}
+    reached, trail = tab_targets(window, app, targets, backward=backward)
+    assert targets <= reached, ([editor_name(w) for w in targets - reached], trail)
+    for index in range(panel.tabs.count()):
+        panel.tabs.setCurrentIndex(index); app.processEvents()
+        target = first_control(panel.tabs.widget(index))
+        reached, trail = tab_targets(window, app, {target}, backward=backward)
+        assert target in reached, (panel.tabs.tabText(index), editor_name(target), trail)
+
+
+def test_context_bar_key_hints_are_readable(modern_objects, app):
+    """Regression: the Objects key hint carried a "?" where its separator was lost."""
+    shell = modern_objects.shell
+    texts = {}
+    for tool in ("Height", "Texture", "Passability", "Objects"):
+        shell.activate_entry(tool); app.processEvents()
+        texts[tool] = shell.context_bar.hints.text()
+    assert texts["Objects"] == "Shift wheel type \u00b7 Q/E rotate"
+    assert not [text for text in texts.values() if "?" in text or "\ufffd" in text], texts
+
+
+def test_tab_never_sticks_on_the_hidden_view_tab_bar(modern_objects, app):
+    """Regression: Modern hides the Legacy 2D/3D tab bar, but the tab widget kept
+    it as a TabFocus proxy, so Tab from More with Selection showing went nowhere."""
+    window = modern_objects
+    shell = window.shell
+    shell.hint.close_hint()
+    shell.right_panel.tabs.setCurrentWidget(shell.right_panel.selection); app.processEvents()
+    window.activateWindow(); shell.context_bar.more.setFocus(); app.processEvents()
+    QTest.keyClick(shell.context_bar.more, Qt.Key_Tab); app.processEvents()
+    focus = QApplication.focusWidget()
+    assert focus is not shell.context_bar.more and focus.isVisible(), editor_name(focus)
+    bar = window.tabs.tabBar()
+    assert not bar.focusPolicy() & Qt.TabFocus
+    assert switch(window, app, "legacy")[0]
+    assert window.tabs.tabBar().focusPolicy() & Qt.TabFocus
+
+
+def test_enter_on_focused_card_selects_it(modern_objects, app):
+    window = modern_objects
+    browser = window.shell.browser
+    window.shell.hint.close_hint(); browser.flush(); app.processEvents()
+    before = window.document.preview_bytes, window.document.history.labels
+    reached, trail = tab_targets(window, app, {browser.view})
+    assert browser.view in reached, trail
+    index = browser.view.currentIndex()
+    assert index.isValid() and index.row() == 0, "Tab focus lands on the first card"
+    card = index.data(Qt.UserRole)
+    assert window.controllers.objects.get("placement_type") != card.choice
+    QTest.keyClick(browser.view, Qt.Key_Return); app.processEvents()
+    assert window.controllers.objects.get("placement_type") == card.choice
+    assert window.shell.context_bar.controller_id == "objects"
+    assert (window.document.preview_bytes, window.document.history.labels) == before
+
+
+PHASE3_COMMAND_PREFIXES = ("objects.", "thumbnails.", "settings.thumbnails", "view.toggle_objects")
+
+
+@pytest.mark.parametrize("shell_name", ("legacy", "modern"))
+def test_palette_reaches_every_phase3_command(modern_objects, app, shell_name):
+    window = modern_objects
+    if shell_name == "legacy":
+        assert switch(window, app, "legacy")[0]
+    registry = window.controllers.registry
+    commands = [(cid, command) for cid, (_c, command) in registry.commands()
+                if cid.startswith(PHASE3_COMMAND_PREFIXES)]
+    assert {cid for cid, _ in commands} >= {"objects.place_at_centre", "thumbnails.rebuild",
+                                            "thumbnails.retry_failed", "settings.thumbnails",
+                                            "view.toggle_objects"}
+    registry.run("palette.open")
+    palette = window.command_palette
+    for cid, command in commands:
+        palette.query.setText(command.label.replace("&", ""))
+        entries = [palette.results.item(i).data(Qt.UserRole) for i in range(palette.results.count())]
+        row = next((i for i, entry in enumerate(entries) if entry.id == cid), None)
+        assert row is not None, (cid, command.label, [e.id for e in entries])
+        for _ in range(row):
+            QTest.keyClick(palette.query, Qt.Key_Down)
+        assert palette.results.currentItem().data(Qt.UserRole).id == cid
+    palette.close()
+
+
+def browser_layout_errors(window, browser):
+    """The expanded browser and its header, chips and first card row never clip."""
+    errors = []
+    origin = browser.mapTo(window, QPoint())
+    if not window.rect().contains(browser.geometry().translated(origin - browser.pos())):
+        errors.append(f"browser {browser.geometry().getRect()} escapes the window at {origin}")
+    if browser.collapsed or browser.height() != 196:
+        errors.append(f"browser collapsed={browser.collapsed} height={browser.height()}")
+    for widget in (browser.collapse, browser.search, browser.toggle, *browser.chips.values()):
+        if not widget.isVisible():
+            errors.append(f"{editor_name(widget)} hidden")
+            continue
+        left = widget.mapTo(browser, QPoint()).x()
+        if left < 0 or left + widget.width() > browser.width():
+            errors.append(f"{editor_name(widget)} x={left}..{left + widget.width()} of {browser.width()}")
+        text = getattr(widget, "text", lambda: "")()
+        if isinstance(widget, QAbstractButton) and widget.width() < widget.fontMetrics().horizontalAdvance(text) + 8:
+            errors.append(f"{editor_name(widget)} clipped: width={widget.width()}")
+    viewport = browser.view.viewport()
+    first = browser.view.visualRect(browser.proxy.index(0, 0))
+    if browser.proxy.rowCount() == 0 or not viewport.rect().contains(first):
+        errors.append(f"first card {first.getRect()} outside cards viewport {viewport.rect().getRect()}")
+    return errors
+
+
+@pytest.mark.skipif(os.environ.get("TEDEDIT_SCALING_CHILD") != "1", reason="run by fresh DPI subprocess")
+@pytest.mark.parametrize("size", ((1024, 768), (1280, 800), (1280, 684)))
+def test_objects_minimum_window_child(layout_font, modern_objects, app, size):
+    window = modern_objects
+    if size[1] < 768:
+        window.setMinimumSize(*size)
+    window.resize(*size); app.processEvents()
+    assert (window.width(), window.height()) == size
+    assert window.devicePixelRatioF() == pytest.approx(float(os.environ["QT_SCALE_FACTOR"]))
+    shell = window.shell
+    browser, bar, panel = shell.browser, shell.context_bar, shell.right_panel
+    browser.set_collapsed(False); shell.hint.close_hint()
+    controller = window.controllers.objects
+    controller.set("placement_type", controller.placement_choices()[0].value)
+    errors = []
+    for list_mode in (False, True):
+        if browser.list_mode != list_mode:
+            browser.toggle_mode()
+        for mode in ("Select", "Place", "Scatter"):
+            assert controller.set("mode", mode)
+            app.processEvents(); bar._overflow(); browser.flush(); app.processEvents()
+            assert bar.controller_id == "objects"
+            assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()]
+            for widget in bar.findChildren(QWidget):
+                if widget.isVisibleTo(bar) and not widget.isWindow():
+                    if widget.mapTo(bar, QPoint(widget.width(), 0)).x() > bar.width():
+                        errors.append(f"{mode}: {editor_name(widget)} clipped by the context bar")
+            scatter = {"objects.scatter_rate", "objects.scatter_radius"}
+            hidden = {key for key, holder in bar.pages["objects"][2] if holder.isHidden()}
+            if mode != "Scatter":
+                assert scatter <= hidden
+                hidden -= scatter
+            assert {a.objectName() for a in bar.more_menu.actions()} == hidden
+            assert bar.controls["objects.mode"].isVisibleTo(bar)
+            errors.extend(f"{mode}: {e}" for e in readable_control_errors(bar))
+            errors.extend(f"{mode} list={list_mode}: {e}" for e in browser_layout_errors(window, browser))
+    tabs = panel.tabs
+    for index in range(tabs.count()):
+        tabs.setCurrentIndex(index); app.processEvents()
+        rect = tabs.tabBar().tabRect(index)
+        if not tabs.tabBar().rect().contains(rect):
+            errors.append(f"tab {tabs.tabText(index)!r} {rect.getRect()} outside its bar {tabs.tabBar().rect().getRect()}")
+        page = tabs.widget(index)
+        target = first_control(page)
+        if not target.visibleRegion().boundingRect().width():
+            errors.append(f"tab {tabs.tabText(index)!r}: first control {editor_name(target)} not on screen")
+    assert not errors, "\n".join(errors)

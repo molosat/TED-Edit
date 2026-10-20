@@ -148,6 +148,7 @@ class ViewHost(QObject):
         self.window, self.tabs = window, tabs
         self.frame = ShellFrame(tabs)
         self._legacy_index = tabs.currentIndex()
+        self._tab_bar_focus = tabs.tabBar().focusPolicy()
         self._viewport_stack = tabs.widget(0).parentWidget()
         _native_overlay(self._viewport_stack)
         self._camera_source = None
@@ -286,7 +287,12 @@ class ViewHost(QObject):
         shell.root.setParent(self.window)
         shell.root.hide()  # storage only in S; the visible frame owns mounted chrome
         self.frame.place(shell.chrome())
-        self.tabs.tabBar().hide()
+        # The hidden bar stays the tab widget's focus proxy; as a TabFocus
+        # candidate it would swallow Tab (focus cannot enter a hidden widget).
+        bar = self.tabs.tabBar()
+        self._tab_bar_focus = bar.focusPolicy()
+        bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        bar.hide()
         if self.tabs.currentIndex() != 1:
             self.tabs.setCurrentIndex(1)       # _tab_changed(1) creates the 3D view
         elif self.window.terrain_view is None:
@@ -300,7 +306,9 @@ class ViewHost(QObject):
         # Settle the stripped frame's constraints before docks return. A stale
         # Modern minimum would squeeze the dock areas at the final activation.
         self.frame.layout().activate()
-        self.tabs.tabBar().show()
+        bar = self.tabs.tabBar()
+        bar.setFocusPolicy(self._tab_bar_focus)
+        bar.show()
         blocked = self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(self._legacy_index)
         self.tabs.blockSignals(blocked)
@@ -329,6 +337,33 @@ class ViewportOverlays(QObject):
         host.viewport_changed.connect(self.layout)
         host.viewport_presented.connect(self._raise_groups)
 
+    @staticmethod
+    def _device_step(dpr):
+        """The smallest logical step that lands on whole device pixels: 1 at
+        100% and 200%, 2 at 150%, 4 at 125%; 1 when no step up to 4 does."""
+        for step in (1, 2, 3, 4):
+            if abs(step*dpr - round(step*dpr)) < 1e-6:
+                return step
+        return 1
+
+    @staticmethod
+    def _snap_length(length, step, low, high):
+        # Grow to the next device step when the widget allows it, else shrink.
+        if step == 1 or length % step == 0:
+            return length
+        up = length + (-length) % step
+        if up <= high:
+            return up
+        down = length - length % step
+        return down if down >= max(low, 1) else length
+
+    @staticmethod
+    def _snap_offset(position, origin, step, inward):
+        remainder = (origin + position) % step
+        if not remainder:
+            return position
+        return position + step - remainder if inward > 0 else position - remainder
+
     def add(self, widget, anchor):
         if anchor not in self.ANCHORS:
             raise ValueError("Unknown viewport anchor: " + anchor)
@@ -349,6 +384,12 @@ class ViewportOverlays(QObject):
             if not shiboken6.isValid(page) or not shiboken6.isValid(stack):
                 return
             rect = QRect(page.mapTo(stack, QPoint(0, 0)), page.size()).adjusted(8, 8, -8, -8)
+            # Native groups are painted at their top-level offset times the
+            # device ratio. At 125% or 150% a fractional offset or size leaves
+            # the on-screen window a device pixel off its own render (and a
+            # strip of the 3D view showing): keep both on whole device pixels.
+            step = self._device_step(stack.devicePixelRatioF())
+            origin = stack.mapTo(stack.window(), QPoint(0, 0))
             top_rects = []
             right_width = max((w.minimumWidth() for w, a in self.groups
                                if a == "bottom-right" and shiboken6.isValid(w)), default=0)
@@ -356,21 +397,27 @@ class ViewportOverlays(QObject):
                 if not shiboken6.isValid(widget):
                     continue
                 size = widget.sizeHint().expandedTo(widget.minimumSize()).boundedTo(widget.maximumSize())
-                width, height = min(size.width(), max(1, rect.width())), min(size.height(), max(1, rect.height()))
+                room = max(1, rect.width())
                 if anchor == "bottom-left" and right_width:
-                    width = min(width, max(1, rect.width()-right_width-8))
+                    room = max(1, rect.width()-right_width-8)
+                width, height = min(size.width(), room), min(size.height(), max(1, rect.height()))
+                width = self._snap_length(width, step, widget.minimumWidth(), min(widget.maximumWidth(), room))
                 if widget.hasHeightForWidth():
                     height = min(max(height, widget.heightForWidth(width)), max(1, rect.height()))
+                height = self._snap_length(height, step, widget.minimumHeight(),
+                                           min(widget.maximumHeight(), max(1, rect.height())))
                 x = (rect.right() - width + 1 if anchor.endswith("right") else
                      rect.center().x() - width // 2 if anchor.endswith("center") else rect.left())
                 y = rect.bottom() - height + 1 if anchor.startswith("bottom") else rect.top()
+                x = self._snap_offset(x, origin.x(), step, -1 if anchor.endswith(("right", "center")) else 1)
+                y = self._snap_offset(y, origin.y(), step, -1 if anchor.startswith("bottom") else 1)
                 if anchor.startswith("top"):
                     # At narrow widths the full layer vocabulary and camera
                     # labels cannot share a row. Keep every button clickable.
                     candidate = QRect(x, y, width, height)
                     for occupied in top_rects:
                         if candidate.intersects(occupied.adjusted(-4, -4, 4, 4)):
-                            candidate.moveTop(occupied.bottom()+5)
+                            candidate.moveTop(self._snap_offset(occupied.bottom()+5, origin.y(), step, 1))
                     y = candidate.y()
                     if not widget.isHidden():
                         top_rects.append(candidate)

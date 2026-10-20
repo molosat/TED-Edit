@@ -677,3 +677,97 @@ def test_hidden_mask_reaches_every_view(make_window, app, monkeypatch):
         assert view.hidden_objects == frozenset({11, 13, 15})
         window.controllers.view.set("faction_filter", frozenset({0}))
         view.cleanup(); view.deleteLater()
+
+
+# Phase 3 cumulative coverage (verification criteria). The exact key sets fail loudly when a
+# Phase 3 key is added or removed without a coverage decision.
+PHASE3_SETTINGS = {"objects.mode", "objects.random_angle", "objects.add_list", "objects.scatter_rate",
+                   "objects.scatter_radius", "objects.type_search", "objects.placement_type",
+                   "objects.cell_snap", "objects.spacing", "objects.properties", "view.faction_filter"}
+PHASE3_COMMANDS = {"objects.place_at_centre", "objects.clear_add_list", "objects.rotate_left",
+                   "objects.rotate_right", "objects.delete", "objects.cut", "objects.copy", "objects.paste",
+                   "objects.duplicate", "objects.rotate", "thumbnails.rebuild", "thumbnails.retry_failed",
+                   "settings.thumbnails", "view.toggle_objects"}
+DEFERRED_G16 = ("vertical_offset", "marker_hint", "starting_object")
+G16_REASON = "No verified kernel writer for this field"
+CHIP_REASON = "Decal and track browsing arrives with the Decals and Tracks tools (Phase 4)"
+
+
+def phase3_keys(registry):
+    prefixed = ("objects.", "thumbnails.")
+    named = {"view.toggle_objects", "view.faction_filter", "settings.thumbnails"}
+    settings = {k for k, _ in registry.settings() if k.startswith(prefixed) or k in named}
+    commands = {k for k, _ in registry.commands() if k.startswith(prefixed) or k in named}
+    return settings, commands
+
+
+def objects_window(make_window, app):
+    from editing_helpers import object_map, fake_provider
+    window = make_window(); document = object_map()
+    window.show_document(document)
+    window.template_provider = fake_provider(document)
+    window.type_names = window.template_provider.names
+    window.controllers.objects.provider = window.template_provider
+    app.processEvents()
+    return window
+
+
+@pytest.mark.parametrize("shell_name", ["legacy", "modern"])
+def test_phase3_keys_reachable_in_both_shells(make_window, app, shell_name):
+    window = objects_window(make_window, app)
+    registry = window.controllers.registry
+    settings, commands = phase3_keys(registry)
+    assert (settings, commands) == (PHASE3_SETTINGS, PHASE3_COMMANDS)
+    window._replace_shell(shell_name)
+    shell = window.shell
+    if shell_name == "modern":
+        assert shell.activate_entry("Objects")
+        shell.right_panel.focus_details("objects")
+        shell.right_panel.tabs.setCurrentWidget(shell.right_panel.layers)
+        app.processEvents()
+        assert not (settings | commands) & set(shell.deferred())
+    assert settings | commands <= shell.reachable(), sorted((settings | commands) - shell.reachable())
+    # Concrete widgets, not only schema reachability: each setting is bound to a
+    # live editor and each command to a trigger, menu action or Tool Details button.
+    binder = shell.binder
+    built = (set(shell.right_panel.controls) | set(shell.context_bar.controls)
+             | set(shell.right_panel.layer_controls)) if shell_name == "modern" else set()
+    # objects.add_list is a read-only display; the rest are bound editors.
+    unbound = {k for k in settings if not (binder.widgets.get(k) or binder.editors.get(k) or k in built)}
+    assert not unbound, sorted(unbound)
+    from PySide6.QtWidgets import QWidget as Widget
+    untriggered = {c for c in commands if not (binder.triggers.get(c) or c in window.command_actions
+                                               or window.findChild(Widget, c))}
+    assert not untriggered, sorted(untriggered)
+
+
+@pytest.mark.parametrize("shell_name", ["legacy", "modern"])
+def test_phase3_deferred_rows_show_their_reasons(make_window, app, shell_name):
+    window = objects_window(make_window, app)
+    window._replace_shell(shell_name)
+    window.controllers.objects.select([11, 12])
+    app.processEvents()
+    if shell_name == "legacy":
+        forms = [window.properties_dock]
+    else:
+        panel = window.shell.right_panel
+        panel.focus_details("objects")
+        forms = [panel.selection.editor, panel.controls["objects.properties"]]
+    for form in forms:
+        for key in DEFERRED_G16:
+            editor = form.editors[key]
+            assert not editor.isEnabled(), (type(form).__name__, key)
+            assert G16_REASON in editor.toolTip(), (type(form).__name__, key, editor.toolTip())
+    for key in DEFERRED_G16:
+        assert window.controllers.objects.field_state(key)[:2] == (False, G16_REASON)
+    # G19: selection stays keyed by objectid; the roster carries no team membership.
+    from dataclasses import fields
+    from tededit.model import ObjectInfo
+    assert not {"team_id", "team_members"} & {f.name for f in fields(ObjectInfo)}
+    if shell_name == "modern":
+        chips = window.shell.browser.chips
+        for chip in ("Decals", "Tracks"):
+            assert not chips[chip].isEnabled() and chips[chip].toolTip() == CHIP_REASON
+        for chip in ("Decals", "Tracks"):
+            window.shell.browser.set_chip(chip)
+            assert window.shell.browser.proxy.chip != chip and not chips[chip].isChecked()

@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QFontDatabase, QFontMetrics, QImage, QPainter
 from tededit.tools import golden
 from tededit.tools import ui_font
 from test_ui_shells import app  # noqa: F401
+from test_ui_modern_scaling import readable_control_errors
 
 
 @pytest.mark.parametrize("name", golden.SCENES)
@@ -21,9 +22,43 @@ def test_modern_golden(name, app):
     try:
         with golden.scene(name) as window:
             ok, fraction = golden.compare(golden.capture(window), reference)
-    except golden.FontUnavailable as exc:
+    except (golden.FontUnavailable, golden.SceneUnavailable) as exc:
         pytest.skip(str(exc))
     assert ok, f"{name}: {fraction:.3%} changed; use --diff {name}"
+
+
+TABS = {"selection_mixed": "Selection", "outliner": "Outliner", "history": "History"}
+
+
+@pytest.mark.parametrize("name", golden.SCENES)
+def test_every_scene_builds_its_modern_state(name, app):
+    """Without local references the comparison above skips, so build each scene
+    here: a refused Modern swap or a missing Phase 3 surface fails, never skips."""
+    try:
+        with golden.scene(name) as window:
+            shell = window.shell
+            assert shell.name == "modern" and window.size().toTuple() in ((1280, 800), (1024, 768))
+            assert not readable_control_errors(shell.context_bar), name
+            if name not in golden.OBJECT_SCENES:
+                return
+            objects = window.controllers.objects
+            assert shell.entry == "Objects" and shell.context_bar.controller_id == "objects"
+            assert objects.get("mode") == {"objects_place": "Place", "objects_scatter": "Scatter"}.get(name, "Select")
+            browser = shell.browser
+            assert not browser.collapsed and browser.isVisible() and browser.proxy.rowCount() >= 6
+            assert all(card.path for card in browser.model.cards if card.choice is not None)
+            assert browser.list_mode == (name == "browser_list")
+            assert browser.preview.isVisible() == (name == "asset_preview")
+            panel = shell.right_panel
+            assert panel.current_tab() == TABS.get(name, "Selection")
+            if name == "selection_mixed":
+                assert window.session.selection == (11, 12, 14)
+                assert panel.selection.editor.editors["health"].lineEdit().placeholderText() == "Mixed"
+            assert window.document.history.labels == (
+                ("Edit Initial Health", "Edit Z Angle") if name == "history"
+                else ("Edit Initial Health",) if name == "selection_mixed" else ())
+    except (golden.FontUnavailable, golden.SceneUnavailable) as exc:
+        pytest.skip(str(exc))
 
 
 def test_compare_pixel_fraction_channel_threshold_and_size():

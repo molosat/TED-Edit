@@ -11,20 +11,30 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
+import sys
 import tempfile
 from unittest.mock import patch
+import zlib
 
 import numpy as np
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QFrame, QWidget
 
 from .ui_font import FontUnavailable, real_ui_font
 
 MANIFEST = Path(__file__).resolve().parents[2] / "tests" / "golden" / "modern_shell.json"
+OBJECT_SCENES = ("objects_select", "objects_place", "objects_scatter", "browser_grid", "browser_list",
+                 "selection_mixed", "outliner", "history", "asset_preview")
 SCENES = ("height", "texture", "passability", "water", "height_details_unpinned",
-          "height_details_pinned", "palette_over", "chips_minimap", "hint", "minimum_overflow")
+          "height_details_pinned", "palette_over", "chips_minimap", "hint", "minimum_overflow",
+          *OBJECT_SCENES)
 UPDATE_MESSAGE = "run tededit.tools.golden --update"
+
+
+class SceneUnavailable(RuntimeError):
+    """A scene's synthetic inputs (the kernel's fixture builders) are missing."""
 
 
 def reference_dir() -> Path:
@@ -163,10 +173,16 @@ class _Viewport(QFrame):
         raise AttributeError(name)
 
     def editing_capabilities(self):
-        return frozenset(("pick_terrain", "stroke", "brush_ring"))
+        # Recovery refuses Modern unless the view offers every delivered capability.
+        from ..ui.recovery import DELIVERED_EDITING
+        return DELIVERED_EDITING
 
     def expect_first_present(self):
-        QTimer.singleShot(0, lambda: self.first_presented.emit(0.))
+        from ..ui.timers import call_later
+        call_later(0, self, self._present)
+
+    def _present(self):
+        self.first_presented.emit(0.)
 
     def suspend_rendering(self):
         self.rendering_suspended = True
@@ -181,11 +197,151 @@ class _Viewport(QFrame):
         pass
 
 
+def _fixtures():
+    from .. import kernel
+    try:
+        tools = kernel.locate_kernel()
+    except kernel.KernelNotFound as exc:
+        raise SceneUnavailable(f"KERNEL_UNAVAILABLE: {exc}") from exc
+    location = str(tools / "tests")
+    if location not in sys.path:
+        sys.path.insert(0, location)
+    try:
+        import ted_fixtures
+    except ImportError as exc:
+        raise SceneUnavailable(f"KERNEL_UNAVAILABLE: no ted_fixtures under {location}") from exc
+    return kernel, ted_fixtures
+
+
+def object_document():
+    """Six synthetic props of two types on a 33 x 33 land map (kernel fixture
+    bytes, like tests/editing_helpers.object_map); no game or map data."""
+    from ..document import MapDocument
+    kernel, fx = _fixtures()
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    records = []
+    for i in range(6):
+        record = fx.modern_object_record(11+i, crc("PROP_A" if i < 3 else "PROP_B"),
+                                         (40+i*20, 60, i*5), (3, 4, 15))
+        _tree, node = kernel.import_kernel_module("ted_templates").parse_record(record)
+        minis = kernel._modules().objects._transform_minis(node)
+        payload = b"".join(fx.mini(m.mini_id, bytes(m.payload)) for m in minis)
+        extra = (fx.mini(2, struct.pack("<I", i % 2)) + fx.mini(3, struct.pack("<f", 1.0))
+                 + fx.mini(0x0B, b"\0") + fx.mini(0x28, b"\1") + fx.mini(0x29, b"\0") + fx.mini(0x34, b"\0"))
+        records.append(fx.chunk(0x44C, fx.chunk(0x454, fx.mini(0, b"\0"*8) + fx.mini(1, b"\0"*8))
+                                + fx.chunk(0x459, fx.chunk(0x4B0, payload+extra), container_bit=True),
+                                container_bit=True))
+    raw = fx.land_map(*records, grid=fx.height_grid(33, 33, cells=[0]*1089,
+                      layers=fx.layer_list(fx.retail_like_names())), extra_terrain=fx.passability_chunk([1]*1089))
+    return MapDocument.from_bytes(raw, Path("objects.ted"))
+
+
+def object_provider(document):
+    """Map types plus index-only types, so the browser has cards absent from the map."""
+    from ..templates import TemplateProvider
+    kernel, fx = _fixtures()
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    module = kernel.import_kernel_module("ted_templates")
+    provider = TemplateProvider(document, {crc(n): n for n in ("PROP_A", "PROP_B")})
+    index = {}
+    for number, name in enumerate(("INDEX_ONLY", "INDEX_BARREL", "INDEX_CRATE", "INDEX_TOWER"), 1):
+        record = module.normalize_record(fx.modern_object_record(number, crc(name), (0, 0, 0), (0, 0, 0)))
+        index[name] = module.Template(name, document.kind, record, False)
+    provider.index = module.TemplateIndex(module.E2_PROVEN_EDITOR_BUILD, index)
+    return provider
+
+
+def fake_thumbnail(name: str, path: Path) -> Path:
+    """A deterministic 96 px card image derived from the type name."""
+    seed = zlib.crc32(name.encode("utf-8"))
+    image = QImage(96, 96, QImage.Format.Format_RGBA8888)
+    image.fill(QColor(30 + seed % 40, 36 + (seed >> 8) % 40, 44 + (seed >> 16) % 40))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(90 + seed % 150, 90 + (seed >> 5) % 150, 90 + (seed >> 11) % 150))
+    painter.drawRoundedRect(18, 30 + seed % 12, 60, 44, 8, 8)
+    painter.setBrush(QColor(200, 210, 220))
+    painter.drawEllipse(36 + (seed >> 3) % 16, 16, 22, 22)
+    painter.end()
+    if not image.save(str(path), "PNG"):
+        raise OSError(f"Unable to save fake thumbnail {path}")
+    return path
+
+
+def _fake_paths(directory: Path):
+    """manager.path for the scene: a fake image for every object card."""
+    directory.mkdir(parents=True, exist_ok=True)
+    def path(type_name, kind):
+        target = directory / f"{type_name}-{kind}.png"
+        return target if target.is_file() else fake_thumbnail(type_name, target)
+    return path
+
+
+def _object_scene(name, window, shell, temporary):
+    document = object_document()
+    window.show_document(document)
+    provider = object_provider(document)
+    window.template_provider = provider
+    window.type_names = provider.names
+    window.controllers.objects.provider = provider
+    # Instance override, not a signal: the browser reads cached thumbnail paths through it.
+    window.thumbnail_manager.path = _fake_paths(Path(temporary) / "thumbnails")
+    objects = window.controllers.objects
+    if not shell.activate_entry("Objects"):
+        raise RuntimeError(f"{name}: the Objects tool did not activate")
+    choices = objects.placement_choices()
+    objects.set("placement_type", choices[0].value)
+    objects.set("mode", {"objects_place": "Place", "objects_scatter": "Scatter"}.get(name, "Select"))
+    browser, panel = shell.browser, shell.right_panel
+    browser.set_collapsed(False)
+    browser.set_chip("Props")
+    if name == "browser_list":
+        browser.toggle_mode()
+    if name in ("selection_mixed", "history"):
+        objects.select([11])
+        objects.set_field("health", 10)
+    if name == "history":
+        objects.select([12])
+        objects.set_field("angle_z", 90)
+        panel.tabs.setCurrentWidget(panel.history)
+    if name == "selection_mixed":
+        objects.select([11, 12, 14])
+        panel.tabs.setCurrentWidget(panel.selection)
+    if name == "outliner":
+        objects.select([12])
+        panel.tabs.setCurrentWidget(panel.outliner)
+    browser.flush()
+
+
+def _settle_object_scene(name, window, shell):
+    browser = shell.browser
+    browser.flush()
+    if name == "asset_preview":
+        browser.open_preview(browser.proxy.index(0, 0))
+        preview = browser.preview
+        preview.timer.stop()  # the first still, not a turntable frame
+        QApplication.processEvents()
+        preview.move(window.mapToGlobal(window.rect().center()) - preview.rect().center())
+        assert preview.isVisible() and preview.card is not None
+    if name.startswith("browser_"):
+        assert browser.list_mode == (name == "browser_list") and browser.proxy.rowCount()
+    panel = shell.right_panel
+    if name == "outliner":
+        QApplication.processEvents()  # a shown Outliner builds its rows on the next turn
+        panel.outliner.tree.expandAll()
+        assert panel.outliner.model.rowCount()
+    if name == "history":
+        assert panel.history.entries.count() == 3
+    QApplication.processEvents()
+
+
 @contextmanager
 def scene(name: str):
     """Build each scene from fresh settings; no dependence on prior captures.
 
     Empty-document chrome is intentional: it needs no local game or map data.
+    Object scenes use synthetic kernel fixture bytes and fake thumbnails.
     The minimap uses a fixed swatch in place of its asynchronous worker result.
     """
     if name not in SCENES:
@@ -209,10 +365,16 @@ def scene(name: str):
                 window.show()
                 window._replace_shell("modern")
                 shell = window.shell
-                tool = name if name in ("height", "texture", "passability", "water") else "height"
-                shell.show_entry(tool.title())
+                if shell.name != "modern":
+                    raise RuntimeError(f"{name}: Modern was refused: {window.statusBar().currentMessage()}")
+                if name in OBJECT_SCENES:
+                    _object_scene(name, window, shell, temporary)
+                else:
+                    tool = name if name in ("height", "texture", "passability", "water") else "height"
+                    shell.show_entry(tool.title())
                 shell.hint.close_hint()
                 shell.minimap.debounce.stop()
+                shell.minimap._cancel()
                 shell.minimap.image = QImage(256, 256, QImage.Format.Format_RGBA8888)
                 shell.minimap.image.fill(QColor("#57664f"))
                 if name.startswith("height_details"):
@@ -248,7 +410,13 @@ def scene(name: str):
                     assert palette.isVisible() and palette.query.text() == "over"
                 if name == "hint":
                     assert shell.hint.isVisible()
-                shell.context_bar._overflow()
+                if name in OBJECT_SCENES:
+                    _settle_object_scene(name, window, shell)
+                # Overflow hides holders; let the bar's layout settle on the
+                # final widths before capture, or segments render squeezed.
+                for _ in range(2):
+                    shell.context_bar._overflow()
+                    app.processEvents()
                 yield window
             finally:
                 window._detach_tasks()
@@ -301,7 +469,7 @@ def _main(argv=None) -> int:
 def main(argv=None) -> int:
     try:
         return _main(argv)
-    except FontUnavailable as exc:
+    except (FontUnavailable, SceneUnavailable) as exc:
         print(f"Skipped golden capture: {exc}")
         return 0
 

@@ -23,7 +23,7 @@ import numpy as np
 from . import overlays
 from .camera import prim_projection
 from .prim_scene import PRIM_PROJECTION, PRIM_PROJECTION_STATE
-from .prims import FVF_LINE, FVF_PRIM, MODE_EFFECTS, d3d_material, prim_lights
+from .prims import FVF_LINE, FVF_PRIM, LINE_VERTEX, MODE_EFFECTS, d3d_material, prim_lights
 from .renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError
 from .scene import WHOLE_CHUNK, solid_texture
 from .terrain_lighting import terrain_lighting
@@ -152,6 +152,9 @@ class OverlayScene:
                 arrays.append((border, None, TOPOLOGY_LINES))
             try:
                 for vertices, indices, topology in arrays:
+                    # The geometry helpers build float rows shared with the
+                    # OpenGL view; the device takes the same bytes as LINE_VERTEX.
+                    vertices = np.ascontiguousarray(vertices, np.float32).view(LINE_VERTEX).reshape(-1)
                     mesh = self.renderer.set_prim_mesh(vertices, FVF_LINE, indices)
                     count = (len(indices) if indices is not None else len(vertices))//(3 if topology == TOPOLOGY_TRIANGLES else 2)
                     self._object_meshes.append((mesh, count, topology))
@@ -424,9 +427,9 @@ class OverlayScene:
         if key is not None and key[0] == "outline":
             points = np.concatenate([np.stack((path[:-1], path[1:]), axis=1).reshape(-1, 3)
                                      for path in self._outline])
-            vertices = np.zeros((len(points), 6), np.float32)
-            vertices[:, :3] = points
-            vertices[:, 3] = np.array([0xFFFFFF00], np.uint32).view(np.float32)[0]
+            vertices = np.zeros(len(points), LINE_VERTEX)
+            vertices["position"] = points
+            vertices["colour"] = 0xFFFFFF00
             try:
                 self._blob = (self.renderer.set_prim_mesh(vertices, FVF_LINE), len(points)//2)
             except Exception as exc:

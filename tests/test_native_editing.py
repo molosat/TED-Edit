@@ -326,7 +326,10 @@ def assert_overlay_placement(window, shell):
     for group in shell.overlay_groups:
         anchor, g = OVERLAY_ANCHORS[group.objectName()], rect(group)
         dpr = group.devicePixelRatioF()
-        inset, slack = 8*dpr, 2+dpr
+        # Groups snap inward to whole device pixels by up to step-1 logical
+        # pixels (3 at 125%, 1 at 150%); the slack allows that move.
+        from tededit.ui.view_host import ViewportOverlays
+        inset, slack = 8*dpr, 2+dpr*ViewportOverlays._device_step(dpr)
         where = (group.objectName(), anchor, (g.left, g.top, g.right, g.bottom),
                  (page.left, page.top, page.right, page.bottom))
         assert g.right > g.left and g.bottom > g.top, where
@@ -507,7 +510,11 @@ def test_real_map_minimap_metrics(make_window, renderer, monkeypatch):
         qualify_d3d_scene(window)
     elif window.terrain_view is None or not hasattr(window.terrain_view, "context"):
         pytest.skip("OpenGL unavailable for real-map minimap acceptance")
-    assert wait_for(lambda: not window._tasks, 60000)
+    # Phase 2 measured the minimap without thumbnail work, which on a cold
+    # cache keeps its tasks open for minutes (Phase 3 measures it separately).
+    window.thumbnail_manager.stop()
+    assert wait_for(lambda: not [k for k in window._tasks if k[0] not in ("thumbnails", "thumbnail_sources")],
+                    60000)
     start = perf_counter(); assert switch(window, "modern") == (True, "")
     mini = window.shell.minimap
     original_install, original_dispatch = mini._install, mini._dispatch

@@ -134,7 +134,11 @@ def test_overlay_scene_uploads_and_releases(monkeypatch):
                            ghost=(123, (100,100,0), 0))
     scene.set_object_overlays(state, ghost_marker=True)
     scene.sync(CAMERA, 800, 600)
-    assert len(scene.object_draws) == 3
+    assert len(scene.object_draws) == 3 and not scene._object_failures
+    uploaded = [renderer.prim_meshes[row[1]][0] for row in scene.object_draws]
+    # The device's vertex layout, with the marquee's 10 percent magenta intact.
+    assert all(v.dtype.names == ("position", "colour", "uv") for v in uploaded)
+    assert 0x1AFF00FF in {int(c) for v in uploaded for c in v["colour"]}
     meshes = {row[1] for row in scene.object_draws}
     scene.set_object_overlays(ObjectOverlays())
     scene.sync(CAMERA, 800, 600)

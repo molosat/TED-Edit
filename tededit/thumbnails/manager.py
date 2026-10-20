@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import signal
 import sys
+import threading
 import time
 from uuid import uuid4
 
@@ -62,8 +63,13 @@ class ThumbnailManager(QObject):
         self.task_starter = None
         self._tasks = {}
         self._fingerprint_requests = {}
+        self._fingerprint_cancels = []
         self._choices, self._queue = [], []
         self._keys = {}
+        # Published card paths by choice, with the key they were published
+        # for: path() answers the browser without touching the disk.
+        self._ready = {}
+        self._failures_dirty = False
         self._pending_fingerprints = []
         self._current = None
         self._buffer = b''
@@ -96,8 +102,10 @@ class ThumbnailManager(QObject):
     def _fingerprint(self, choices):
         generation, choices = self.generation, tuple(choices)
         self._fingerprint_requests[generation] = choices
+        cancel = threading.Event()
+        self._fingerprint_cancels.append(cancel)
         operation = partial(fingerprint_choices, self.asset_policy, self.xml_policy,
-                            choices, renderer_version(self.backend), self._hash_root)
+                            choices, renderer_version(self.backend), self._hash_root, cancel.is_set)
         self._done, self._total = 0, len(choices)
         self.progress.emit(0, self._total)
         if self._stopped or generation != self.generation:
@@ -131,7 +139,9 @@ class ThumbnailManager(QObject):
         if self._stopped:
             return
         generation = self.generation
-        deadline = time.perf_counter() + .01
+        # Short slices: each runs on the GUI thread, often contending for the
+        # GIL with background indexing.
+        deadline = time.perf_counter() + .004
         while self._pending_fingerprints and time.perf_counter() < deadline:
             name, kind, key, reason = self._pending_fingerprints.pop()
             if key is None:
@@ -142,6 +152,7 @@ class ThumbnailManager(QObject):
             self._keys[(name, kind)] = key
             cached = self.cache.get(key)
             if cached is not None:
+                self._ready[(name, kind)] = (key, cached)
                 self.card_ready.emit(name, kind, str(cached))
                 if generation != self.generation or self._stopped:
                     return
@@ -167,15 +178,16 @@ class ThumbnailManager(QObject):
         self._cancel()
         self._stopped = False
         for name, kind in choices:
-            self.cache.forget_failure(name, kind)
+            self.cache.forget_failure(name, kind, defer=True)
             if (name, kind) not in self._choices:
                 self._choices.append((name, kind))
+        self.cache.save_failures()
         self._fingerprint(list(dict.fromkeys(choices + pending)))
 
     def rebuild(self):
         self._cancel()
         self.cache.clear()
-        self._keys = {}
+        self._keys, self._ready = {}, {}
         if self.asset_policy is not None:
             self._stopped = False
             self._fingerprint(self._choices)
@@ -188,6 +200,10 @@ class ThumbnailManager(QObject):
         self._cancel()
 
     def _cancel(self):
+        self.save_failures()
+        for cancel in self._fingerprint_cancels:
+            cancel.set()
+        self._fingerprint_cancels.clear()
         self.generation += 1
         self._fingerprint_requests.clear()
         self._queue.clear()
@@ -395,6 +411,7 @@ class ThumbnailManager(QObject):
             except (OSError, ValueError) as exc:
                 self._failure(key, str(exc))
             else:
+                self._ready[(key.type_name, key.kind)] = (key, path)
                 self.card_ready.emit(key.type_name, key.kind, str(path))
                 if generation != self.generation or self._stopped:
                     return
@@ -447,7 +464,12 @@ class ThumbnailManager(QObject):
 
     def _failure(self, key, reason):
         generation = self.generation
-        self.cache.fail(key, reason)
+        self._ready.pop((key.type_name, key.kind), None)
+        # Hundreds of types fail on a real game: save the record once per burst.
+        self.cache.fail(key, reason, defer=True)
+        if not self._failures_dirty:
+            self._failures_dirty = True
+            call_later(250, self, self._save_failures_later)
         self.card_failed.emit(key.type_name, key.kind, reason)
         if generation == self.generation and not self._stopped:
             self._advance()
@@ -456,6 +478,15 @@ class ThumbnailManager(QObject):
         self._done += 1
         self.progress.emit(self._done, self._total)
 
+    def save_failures(self):
+        self._failures_dirty = False
+        self.cache.save_failures()
+
+    def _save_failures_later(self):
+        self._failures_dirty = False
+        self.cache.save_failures(background=True)
+
     def path(self, type_name, kind) -> Path | None:
         key = self._keys.get((type_name, kind))
-        return self.cache.get(key) if key is not None else None
+        ready = self._ready.get((type_name, kind))
+        return ready[1] if key is not None and ready is not None and ready[0] == key else None

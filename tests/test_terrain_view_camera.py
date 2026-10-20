@@ -215,6 +215,7 @@ def test_d3d_outline_uploads_reference_arrays(adapter, monkeypatch):
     draw, = scene.brush_draws
     vertices, fvf, indices = renderer.prim_meshes[draw[1]]
     expected = np.concatenate([np.stack((p[:-1], p[1:]), axis=1).reshape(-1, 3) for p in reference])
-    assert vertices[:, :3] == pytest.approx(expected)
+    assert vertices.dtype.names == ("position", "colour", "uv")
+    assert vertices["position"] == pytest.approx(expected)
     assert draw[8] == TOPOLOGY_LINES and draw[3] == len(expected)//2
     adapter._overlays = None

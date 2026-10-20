@@ -113,6 +113,50 @@ def test_bilinear_current_terrain_alt_and_clamp(object_map):
     assert reread(doc)[0].position == doc.object(11).position
 
 
+def test_group_move_decodes_height_grid_once(object_map, monkeypatch):
+    """A batch of moves validates against one decoded grid per terrain payload."""
+    doc, raw = object_map
+    terrain = kernel._modules().terrain
+    original, reads = terrain.read_height_grid, []
+    def counting(tree):
+        reads.append(tree)
+        return original(tree)
+    monkeypatch.setattr(terrain, "read_height_grid", counting)
+    kernel.object_position(doc.tree, doc.heights, 30, 50, 0.)
+    reads.clear()
+    doc.move_objects({11: (30, 50), 12: (60, 70)})
+    assert doc.object(11).position == pytest.approx((30, 50, 162.5))
+    assert len(reads) == 0
+    # Different terrain bytes are a different payload: decoded afresh.
+    cells = [(x+2*y)*256 for y in range(8) for x in range(8)]
+    other = kernel._modules().format.parse(fx.land_map(grid=fx.height_grid(8, 8, cells=cells,
+        layers=fx.layer_list(fx.retail_like_names())), extra_terrain=fx.passability_chunk([1]*64)))
+    kernel.object_position(other, None, 30, 50, 0., keep_z=True)
+    assert len(reads) == 1
+
+
+
+def test_field_edit_kernel_calls_do_not_grow_with_the_selection(object_map, monkeypatch):
+    """The native timing gates count kernel time apart from GUI time, so a
+    redundant kernel call per edit or per object would hide there. Pin the
+    kernel entry calls a field edit makes: one stage, one roster update and
+    two cached parse lookups, the same for one object as for two."""
+    import collections
+    doc, _ = object_map
+    calls = collections.Counter()
+    for name in ("stage_operations", "stage_object_operations", "object_roster", "incremental_object_roster",
+                 "parse_readonly", "preflight_object_moves", "object_position"):
+        original = getattr(kernel, name)
+        def counting(*args, __original=original, __name=name, **kwargs):
+            calls[__name] += 1
+            return __original(*args, **kwargs)
+        monkeypatch.setattr(kernel, name, counting)
+    expected = {"stage_object_operations": 1, "incremental_object_roster": 1, "parse_readonly": 2}
+    for ids, value in (([11], 45.), ([11, 12], 90.)):
+        calls.clear()
+        doc.set_object_fields(ids, "angle_z", value)
+        assert dict(calls) == expected, (ids, dict(calls))
+
 def test_drag_is_one_history_entry(object_map):
     doc, _ = object_map
     initial = doc.objects

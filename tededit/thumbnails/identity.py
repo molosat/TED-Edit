@@ -86,13 +86,25 @@ def _fingerprint(gamedata, xml_gamedata, type_name, *, kind, renderer_version,
     return ThumbnailKey(type_name, kind, digest)
 
 
-def fingerprint_choices(asset_policy, xml_policy, choices, renderer_version, cache_root):
-    """One task owns both resolvers and parses the XML catalogue once."""
-    data, xml = from_policy(asset_policy, cache_root=cache_root), from_policy(xml_policy, cache_root=cache_root)
+def fingerprint_choices(asset_policy, xml_policy, choices, renderer_version, cache_root, cancelled=None):
+    """One task owns both resolvers and parses the XML catalogue once.
+
+    ``cancelled`` is polled between types: a stopped manager drops the
+    result anyway, and the resolvers hold the game's archives in memory.
+    """
+    cancelled = cancelled or (lambda: False)
+    data = from_policy(asset_policy, cache_root=cache_root)
+    if cancelled():
+        return []
+    xml = from_policy(xml_policy, cache_root=cache_root)
+    if cancelled():
+        return []
     synth = import_kernel_module('ted_object_synth')
     definitions = synth.load_definitions(xml.read, lambda: xml.list('DATA/XML/*.XML'))
     results = []
     for name, kind in choices:
+        if cancelled():
+            return []
         try:
             key = _fingerprint(data, xml, name, kind=kind, renderer_version=renderer_version,
                                definitions=definitions)

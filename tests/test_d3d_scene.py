@@ -92,6 +92,15 @@ class FakeRenderer:
         self.state_presets[preset] = [tuple(map(int, q)) for q in quads]
 
     def set_prim_mesh(self, vertices, fvf, indices=None):
+        # The real renderer's contract (Renderer.set_prim_mesh), so a caller
+        # passing plain float rows fails here as it does on the device.
+        vertices = np.ascontiguousarray(vertices)
+        if vertices.ndim != 1 or not len(vertices) or vertices.dtype.names is None:
+            raise ValueError("Prim vertices must be a nonempty structured array")
+        if indices is not None and len(indices):
+            indices = np.asarray(indices)
+            if indices.dtype not in (np.uint16, np.uint32) or indices.ndim != 1 or indices.size % 3:
+                raise ValueError("Prim indices must be a flat uint16/uint32 triangle list")
         resource = self._id()
         self.prim_meshes = getattr(self, "prim_meshes", {})
         self.prim_meshes[resource] = (vertices.copy(), fvf, None if indices is None else indices.copy())

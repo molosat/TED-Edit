@@ -73,7 +73,7 @@ class ContextBar(QFrame):
         page, self.controls, _rows = self.pages[controller_id]
         page.show()
         self.hints.setText({"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fill",
-                            "passability": "LMB / MMB paint", "objects": "Shift wheel type ? Q/E rotate"}.get(controller_id, ""))
+                            "passability": "LMB / MMB paint", "objects": "Shift wheel type · Q/E rotate"}.get(controller_id, ""))
         self._schedule_overflow()
 
     def _more_clicked(self):

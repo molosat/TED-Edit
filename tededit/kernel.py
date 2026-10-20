@@ -660,6 +660,30 @@ def space_extent(tree):
     return populate.space_extent(tree, pre.list_root)
 
 
+_HEIGHT_GRID = (None, None)
+
+
+def _height_grid(tree):
+    """The kernel's decoded height grid, memoised on the heightfield payload.
+
+    The decode walks every cell in Python, and a group move or line placement
+    validates each object against it. The payload is an immutable bytes
+    object that every terrain change replaces, so its identity keys the memo.
+    """
+    global _HEIGHT_GRID
+    terrain = _modules().terrain
+    path = getattr(terrain, "_CELLS_PATH", None)
+    cells = tree.find_all(path) if path is not None else ()
+    payload = getattr(cells[0].body, "payload", None) if len(cells) == 1 else None
+    cached, grid = _HEIGHT_GRID
+    if payload is not None and cached is payload:
+        return grid
+    grid = terrain.read_height_grid(tree)
+    if payload is not None:
+        _HEIGHT_GRID = (payload, grid)
+    return grid
+
+
 def object_position(tree, heights, x, y, z, *, keep_z=False):
     """Kernel coordinates and bilinear model over the current terrain plane."""
     from dataclasses import replace
@@ -669,7 +693,7 @@ def object_position(tree, heights, x, y, z, *, keep_z=False):
         raise WriteRefusal("invalid-position", "Position must be finite")
     kind = m.populate.header_kind(tree)
     if kind == "land":
-        grid = m.terrain.read_height_grid(tree)
+        grid = _height_grid(tree)
         # Consult E1 even with Alt: an unverified frame cannot authorize a move.
         m.terrain.world_to_grid(grid, x, y)
         units = m.terrain.CELL_WORLD_UNITS

@@ -386,10 +386,14 @@ def test_opengl_swaps_with_a_real_context(make_window, make_map):
         pytest.skip(f"OpenGL 3.3 unavailable: {window.renderer_failure}")
     assert presents_again(view)
     window.interface_switcher.timings.clear()
-    for _ in range(5):
+    # Twenty swaps, as the D3D round trips take: the first swap to Modern
+    # builds the shell (once per session, recorded below), so with ten
+    # swaps the nearest-rank p95 would be that one build.
+    for _ in range(10):
         assert switch(window, "modern") == (True, "")
         assert switch(window, "legacy") == (True, "")
     summary = summarize(window.interface_switcher.timings)
+    summary["first_modern_ms"] = window.interface_switcher.timings[0]["ms"]
     RESULTS["opengl_swap_timings"] = list(window.interface_switcher.timings)
     RESULTS["opengl_round_trips"] = summary
     assert summary["p95_ms"] < TARGET_MS, summary
