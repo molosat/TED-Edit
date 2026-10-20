@@ -49,14 +49,23 @@ def _land_transform(controller):
                               "Open an editable land map")
 
 
+def _target(controller):
+    """The document Undo and Redo act on: the last edited one (Session.target)."""
+    kind = controller.session.target
+    return kind, (_doc(controller) if kind == "map" else controller.session.document(kind))
+
+
 def _undo(controller):
-    doc = _doc(controller)
+    _kind, doc = _target(controller)
     return Applicability.when(doc is not None and doc.can_undo, "Nothing to undo")
 
 
 def _redo(controller):
-    doc = _doc(controller)
+    _kind, doc = _target(controller)
     return Applicability.when(doc is not None and doc.can_redo, "Nothing to redo")
+
+
+SEQUENCE_EDITS = {"cinematic": "cinematic edit", "replay": "replay edit"}
 
 
 from .schema import Choice
@@ -201,7 +210,11 @@ class SessionController(ToolController):
           for name, label, handler, key in (("texture", "Texture", "choose_texture", "Ctrl+F1"),
               ("height", "Height", "choose_height", "Ctrl+F2"), ("environment", "Scene", "choose_environment", "Ctrl+F3"),
               ("objects", "Objects", "choose_objects", "Ctrl+F4"))),
-        *(Command(f"rail.{key}", label, handler, target_document="none", shortcut=(key,), scope="viewport", transaction_boundary="none")
+        # Events has no rail entry: it is the Cinematics tool's replay page (Decision 10).
+        Command("tool.events", "Replay Events", "show_events", target_document="none", legacy_alias="Events",
+                transaction_boundary="none"),
+        *(Command(f"rail.{key}", label, handler, target_document="none", shortcut=(key,), scope="viewport",
+                  transaction_boundary="none", legacy_alias="AI Data" if key == "8" else None)
           for key, label, handler in (("1", "Height", "choose_height"), ("2", "Texture", "choose_texture"),
               ("3", "Passability", "choose_passability"), ("4", "Water", "choose_water"), ("5", "Objects", "choose_objects"),
               ("6", "Decals", "choose_decals"), ("7", "Tracks", "choose_tracks"), ("8", "AI Zones", "choose_zones"),
@@ -254,6 +267,12 @@ class SessionController(ToolController):
     def choose_cinematics(self):
         return self.set("tool", "Cinematics")
 
+    def show_events(self):
+        """The Cinematics tool with the replay events page shown."""
+        if self.get("tool") != "Cinematics" and not self.set("tool", "Cinematics"):
+            return False
+        return self._host_call("show_tool_page", "events")
+
     def choose_environment(self):
         return self.set("tool", "Environment")
 
@@ -303,24 +322,30 @@ class SessionController(ToolController):
     # Edits that run here.
     def undo(self):
         self.hub.end_stroke()
-        doc = _doc(self)
-        return bool(doc is not None and doc.undo())
+        _kind, doc = _target(self)
+        return bool(doc is not None and doc.can_undo and doc.undo())
 
     def redo(self):
         self.hub.end_stroke()
-        doc = _doc(self)
-        return bool(doc is not None and doc.redo())
+        _kind, doc = _target(self)
+        return bool(doc is not None and doc.can_redo and doc.redo())
 
     def _history_text(self, verb, label):
         return f"{verb} {label}" if label else verb
 
+    def _label(self, side):
+        kind, doc = _target(self)
+        if doc is None:
+            return None
+        if kind == "map":
+            return getattr(doc.history, f"{side}_label")
+        return SEQUENCE_EDITS[kind] if getattr(doc, f"can_{side}") else None
+
     def undo_text(self):
-        doc = _doc(self)
-        return self._history_text("Undo", doc.history.undo_label if doc is not None else None)
+        return self._history_text("Undo", self._label("undo"))
 
     def redo_text(self):
-        doc = _doc(self)
-        return self._history_text("Redo", doc.history.redo_label if doc is not None else None)
+        return self._history_text("Redo", self._label("redo"))
 
     def shift_map(self, **parameters):
         return self.shift(**parameters) if parameters else self.host.shift_map()

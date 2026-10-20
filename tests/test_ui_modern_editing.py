@@ -119,9 +119,9 @@ def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
     built, styled, sheets, overflows = Counter(), Counter(), Counter(), []
     factory = context_bar.build_control
 
-    def control(scope, key, setting, parent):
+    def control(scope, key, setting, parent, **kwargs):
         built[key] += 1
-        return factory(scope, key, setting, parent)
+        return factory(scope, key, setting, parent, **kwargs)
 
     set_style, set_sheet = QWidget.setStyle, QWidget.setStyleSheet
 
@@ -176,9 +176,9 @@ def test_missing_tool_pages_build_once_and_pin_defers_details(make_window, flat_
     built = Counter()
     factory = context_bar.build_control
 
-    def control(scope, key, setting, parent):
+    def control(scope, key, setting, parent, **kwargs):
         built[key] += 1
-        return factory(scope, key, setting, parent)
+        return factory(scope, key, setting, parent, **kwargs)
 
     monkeypatch.setattr(context_bar, "build_control", control)
     monkeypatch.setattr(right_panel, "build_control", control)
@@ -213,9 +213,9 @@ def test_layers_build_once_when_selected_and_bind_normally(modern_window, monkey
     built = Counter()
     factory = right_panel.build_control
 
-    def control(scope, key, setting, parent):
+    def control(scope, key, setting, parent, **kwargs):
         built[key] += 1
-        return factory(scope, key, setting, parent)
+        return factory(scope, key, setting, parent, **kwargs)
 
     monkeypatch.setattr(right_panel, "build_control", control)
     assert not panel.layer_controls

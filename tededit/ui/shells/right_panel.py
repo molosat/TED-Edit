@@ -1,6 +1,6 @@
 """Pinnable schema details and view layers, retained while the shell is parked."""
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QFormLayout, QGroupBox, QPushButton,
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QFormLayout, QGroupBox, QLabel, QPushButton,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..controls import build_control
 from .selection_tab import SelectionTab
@@ -8,10 +8,51 @@ from .outliner_tab import OutlinerTab
 from .history_tab import HistoryTab
 from ..theme import apply_theme, theme_batch
 from ..theme.widgets import SegmentedControl, ValueSlider
+from ..timers import call_later
 
-TOOL_COMMANDS = {"height": ("height.recompute", "height.load_png", "height.export_png"),
-                 "texture": ("materials.load", "materials.save"), "water": ("water.convert",),
-                 "objects": ("objects.place_at_centre", "objects.clear_add_list", "objects.duplicate", "objects.delete")}
+from ...controllers.features import ZONE_MODES
+
+# Decision 10: a Tool Details page shows its controller's commands, less those
+# reached another way, plus the ones another controller owns for the tool.
+HIDDEN_COMMANDS = frozenset({
+    "brush.smaller", "brush.larger",                         # keyboard brush steps
+    "objects.rotate_left", "objects.rotate_right", "objects.rotate",
+    "objects.cut", "objects.copy", "objects.paste",          # shortcuts and the Edit menu
+    *(f"zones.{mode}" for mode in ZONE_MODES)})              # the bar's zone mode control
+EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save"), "cinematics": ("tool.events",)}
+# A shared page editor shows every setting and command with these prefixes
+# itself (its file commands, slots, timeline and toggles), so the page holds
+# the editor alone plus the commands it lacks.
+PAGE_OWNS = {"cinematic_keys": ("cinematics.", "cinematic."), "replay_events": ("events.", "replay."),
+             "map_fields": ("environment.", "materials.")}
+# The document a tool's edits target, named in the Tool Details header.
+PAGE_TARGETS = {"cinematics": ("cinematic", "Cinematic"), "events": ("replay", "Replay")}
+# Commands a setting's control runs, so the setting reaches them.
+SETTING_COMMANDS = {"zones.zone_mode": tuple(f"zones.{mode}" for mode in ZONE_MODES)}
+# Commands placed inside a setting group rather than below the page.
+COMMAND_GROUPS = {
+    **dict.fromkeys(("height.recompute", "height.load_png", "height.export_png"), "Height Map"),
+    **dict.fromkeys(("tracks.add_point", "tracks.move_point", "tracks.delete_point", "tracks.set_point",
+                     "tracks.set_width"), "Current Control Point"),
+    **dict.fromkeys(("zones.add_hint", "zones.remove_hint", "zones.replace_hint", "zones.set_hint_value"), "Hints"),
+    **dict.fromkeys(("zones.reset_connections", "zones.auto_connect"), "Zone"),
+    "zones.generate": "Generation",
+}
+
+
+def tool_commands(registry, controller_id):
+    """The command ids a controller's Tool Details page shows, in schema order."""
+    own = tuple(cid for cid, (controller, _command) in registry.commands()
+                if controller.id == controller_id and cid not in HIDDEN_COMMANDS)
+    return own + EXTRA_COMMANDS.get(controller_id, ())
+
+
+# Page editors built at idle once a map is open: the Environment page's first
+# build (90 fields) is 250-300 ms natively, over the 150 ms first-open budget.
+# The first slice waits out the turns after an open or switch, whose first
+# frames and deferred refreshes it would otherwise compete with.
+PREBUILT = ("environment", "cinematics", "events")
+PREBUILD_DELAY_MS = 500
 
 
 def layer_setting(key):
@@ -41,6 +82,21 @@ class RightPanel(QWidget):
         self.pin_button.setCheckable(True)
         self.pin_button.clicked.connect(self.pin)
         details_layout.addWidget(self.pin_button)
+        self.target_label = QLabel(self.details)
+        self.target_label.setObjectName("toolDetailsTarget")
+        self.target_label.setProperty("role", "muted")
+        details_layout.addWidget(self.target_label)
+        session = window.controllers.session
+        for signal in (session.document_replaced, session.document_edited, session.history_changed):
+            self.scope._links.connect(signal, self._target_changed)
+        # One restartable timer: the prebuild starts PREBUILD_DELAY_MS after
+        # the latest open or switch, not after an earlier one.
+        self._prebuild_timer = QTimer(self)
+        self._prebuild_timer.setSingleShot(True)
+        self._prebuild_timer.setInterval(PREBUILD_DELAY_MS)
+        self._prebuild_timer.timeout.connect(self.prebuild)
+        for signal in (session.document_replaced, window.interface_switcher.finished):
+            self.scope._links.connect(signal, self._schedule_prebuild)
         self.scroll = QScrollArea(self.details)
         self.scroll.setWidgetResizable(True)
         self.stack = QWidget()
@@ -91,45 +147,101 @@ class RightPanel(QWidget):
         for page, _controls in self.pages.values():
             page.hide()
         if controller_id not in self.pages:
-            page = QWidget(self.stack)
-            layout = QVBoxLayout(page)
-            layout.setContentsMargins(0, 0, 0, 0)
-            controls, groups = {}, {}
-            entries = [(key, setting) for key, (controller, setting) in self.registry.settings()
-                       if controller.id == controller_id]
-            for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
-                if setting.group not in groups:
-                    box = QGroupBox(setting.group, page)
-                    groups[setting.group] = QFormLayout(box)
-                    groups[setting.group].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-                    groups[setting.group].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-                    layout.addWidget(box)
-                control = build_control(self.scope, key, setting, page)
-                if control is None:   # shown by its page editor
-                    continue
-                if isinstance(control, SegmentedControl):
-                    control.set_wrapping()
-                elif isinstance(control, ValueSlider):
-                    control.set_wrapping(True)
-                groups[setting.group].addRow(setting.label, control)
-                controls[key] = control
-            for cid in TOOL_COMMANDS.get(controller_id, ()):
-                _controller, command = self.registry.command(cid)
-                button = QPushButton(command.label, page)
-                button.setObjectName(cid)
-                self.scope.bind_command(button, cid, run=False)
-                self.scope._links.connect(button.clicked, self._dispatch_command)
-                # Commands stack at the same width as their setting group.
-                if controller_id == "height":
-                    groups["Height Map"].addRow(button)
-                else:
-                    layout.addWidget(button)
-            layout.addStretch(1)
-            self.stack_layout.addWidget(page)
-            self.pages[controller_id] = page, controls
-            apply_theme(page)
+            self._build_page(controller_id)
         page, self.controls = self.pages[controller_id]
         page.show()
+        self._target_changed()
+
+    def _schedule_prebuild(self, *_):
+        self._prebuild_timer.start()
+
+    def prebuild(self):
+        """Build one PREBUILT page, or realize one deferred page editor, per
+        idle turn while this panel's shell is current, no switch is pending
+        (its finish schedules the prebuild again) and a map is open."""
+        window = self.window
+        switcher = getattr(window, "interface_switcher", None)
+        if getattr(window, "_closed", False) or getattr(getattr(window, "shell", None), "right_panel", None) is not self \
+                or window.document is None or (switcher is not None and switcher.pending is not None):
+            return
+        for controller_id in PREBUILT:
+            if controller_id not in self.pages:
+                self._build_page(controller_id).hide()   # shown pages are always built
+                break
+            deferred = next((c for c in self.pages[controller_id][1].values() if getattr(c, "_deferred", False)),
+                            None)
+            if deferred is not None:
+                deferred.realize()
+                break
+        else:
+            return
+        call_later(0, self, self.prebuild)
+
+    @theme_batch()
+    def _build_page(self, controller_id):
+        page = QWidget(self.stack)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        controls, groups = {}, {}
+        entries = [(key, setting) for key, (controller, setting) in self.registry.settings()
+                   if controller.id == controller_id]
+        owned = next((PAGE_OWNS[s.editor_id] for _, s in entries if s.editor_id in PAGE_OWNS), ())
+        for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
+            if owned and setting.editor_id not in PAGE_OWNS and key.startswith(owned):
+                continue   # the page editor shows it
+            control = build_control(self.scope, key, setting, page)
+            if control is None:   # shown by its page editor
+                continue
+            controls[key] = control
+            if setting.editor_id in PAGE_OWNS:
+                layout.addWidget(control)
+                continue
+            if isinstance(control, SegmentedControl):
+                control.set_wrapping()
+            elif isinstance(control, ValueSlider):
+                control.set_wrapping(True)
+            if setting.group not in groups:
+                box = QGroupBox(setting.group, page)
+                groups[setting.group] = QFormLayout(box)
+                groups[setting.group].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+                groups[setting.group].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+                layout.addWidget(box)
+            groups[setting.group].addRow(setting.label, control)
+        for cid in tool_commands(self.registry, controller_id):
+            if owned and cid.startswith(owned):
+                continue
+            _controller, command = self.registry.command(cid)
+            button = QPushButton(command.label, page)
+            button.setObjectName(cid)
+            self.scope.bind_command(button, cid, run=False)
+            self.scope._links.connect(button.clicked, self._dispatch_command)
+            # Commands stack at the same width as their setting group.
+            group = groups.get(COMMAND_GROUPS.get(cid))
+            if group is not None:
+                group.addRow(button)
+            else:
+                layout.addWidget(button)
+        layout.addStretch(1)
+        self.stack_layout.addWidget(page)
+        self.pages[controller_id] = page, controls
+        apply_theme(page)
+        return page
+
+    def target_text(self, controller_id=None):
+        """The document the shown page edits: "Cinematic: name.tec",
+        "Replay: name.rec (unsaved)" or "Map"."""
+        kind, title = PAGE_TARGETS.get(controller_id or self.controller_id, ("map", "Map"))
+        if kind == "map":
+            return "Map"
+        document = self.window.controllers.session.document(kind)
+        if document is None:
+            return f"{title}: none open"
+        name = document.path.name if getattr(document, "path", None) is not None else "untitled"
+        return f"{title}: {name}" + (" (unsaved)" if getattr(document, "dirty", False) else "")
+
+    def _target_changed(self, *_):
+        if self.controller_id:
+            self.target_label.setText(self.target_text())
 
     def _dispatch_command(self, _checked=False):
         self.window.command_dispatcher.dispatch(self.sender().objectName(), parent=self)

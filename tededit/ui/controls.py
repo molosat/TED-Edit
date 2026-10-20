@@ -229,10 +229,10 @@ class FactionMenu(FactionControl, QMenu):
 
 
 from .object_editors import AddList, TypePicker, ObjectPropertiesEditor
-from .feature_editors import decal_picker
+from .feature_editors import decal_cell, decal_picker, feature_record, track_points, zone_hints
 
 
-def _page_editor(module, name):
+def _page_editor(module, name, **options):
     """A BESPOKE builder for a shared page editor (CinematicsEditor,
     EventsEditor, EnvironmentEditor). The editor releases its session and
     document hooks when its host scope is released or the widget dies."""
@@ -240,7 +240,7 @@ def _page_editor(module, name):
         from importlib import import_module
         cls = getattr(import_module(module, __package__), name)
         controller = scope._binder.registry.setting(key)[0]
-        editor = cls(parent, controllers=controller.hub, binder=scope._binder)
+        editor = cls(parent, controllers=controller.hub, binder=scope._binder, **options)
 
         def release(*_, destroyed=False):
             if release in scope._releases:
@@ -258,20 +258,28 @@ PAGE_PARTS = frozenset({"track_slots", "timeline", "field_targets"})
 
 BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter,
            "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList,
-           "decal_picker": decal_picker,
+           "decal_picker": decal_picker, "feature_record": feature_record, "track_points": track_points,
+           "zone_hints": zone_hints,
            "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor"),
            "replay_events": _page_editor(".events_dock", "EventsEditor"),
-           "map_fields": _page_editor(".settings_dock", "EnvironmentEditor")}
+           "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True)}
+
+
+# The context bar's compact form of an editor whose Tool Details form is large.
+BAR_BESPOKE = {"decal_picker": decal_cell}
 
 
 @theme_batch()
-def build_control(scope, key, setting, parent):
+def build_control(scope, key, setting, parent, *, surface="details"):
     controller = scope._binder.registry.setting(key)[0]
     bespoke = False
-    if setting.editor_id in PAGE_PARTS:
+    if setting.editor_id in PAGE_PARTS and surface != "bar":
         return None
-    if setting.editor_id:
-        if setting.editor_id == "segmented":
+    if setting.editor_id and not (surface == "bar" and setting.editor_id in PAGE_PARTS):
+        if surface == "bar" and setting.editor_id in BAR_BESPOKE:
+            control = BAR_BESPOKE[setting.editor_id](scope, key, setting, parent)
+            bespoke = True
+        elif setting.editor_id == "segmented":
             control = SegmentedControl(setting.choice_list(controller), parent)
         elif setting.editor_id == "layer_swatches":
             control = SwatchStrip(setting.choice_list(controller), parent)
@@ -296,7 +304,8 @@ def build_control(scope, key, setting, parent):
         control = QLineEdit(parent)
     control.setObjectName(key)
     control.setAccessibleName(setting.label)
-    control.setToolTip(setting.label)
+    if not (bespoke and control.toolTip()):   # a bespoke editor's own tooltip carries its reason
+        control.setToolTip(setting.label)
     if not bespoke:
         scope.bind(control, key)
     apply_theme(control)

@@ -35,15 +35,22 @@ def test_dont_show_again_suppresses_immediately_and_reset_restores(app, tmp_path
     parent.close()
 
 
+TOOLS = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
+         "Environment")
+
+
 def test_hints_cover_delivered_tools_and_theme(app, tmp_path):
     from tededit.ui.theme import unthemed_widgets
-    assert set(HINTS) == {"Height", "Texture", "Passability", "Water"}
+    assert set(HINTS) == set(TOOLS)   # every rail entry since Phase 4 M3
+    assert HINTS["AI Zones"] == ("Looking for the AI Data pane? Brush and mode are in the bar; zones, hints and "
+        "generation are in Tool Details. Shift+drag paints, Shift+middle-drag erases, Ctrl+click creates or moves a centre.")
     assert HINTS["Height"] == ("Looking for the Height pane? Brush settings are in this bar; "
         "Height Map (Min, Max, Recompute, PNG) is in Tool Details (More ▾). "
         "Search any command with Ctrl+K.")
     parent = QFrame(); bubble = HintBubble(HintBook(QSettings(str(tmp_path / "hints.ini"), QSettings.IniFormat)), parent)
     assert not unthemed_widgets(bubble)
-    assert not bubble.activate("Objects")
+    assert bubble.activate("Objects") and bubble.message.text().startswith("Looking for the Object pane?")
+    assert not bubble.activate("Settings")   # Settings has no veteran pane to point at
 
 
 def test_hints_reset_command_and_legacy_never_shows(legacy_window, app):
@@ -101,3 +108,45 @@ def test_modern_rail_hint_quota_dismiss_reset_and_legacy_parking(legacy_window, 
     assert not shell.hint.isVisible()
     window.controllers.session_controller.choose_height()
     assert not shell.hint.isVisible()
+
+
+def test_hint_shows_three_times_per_tool(app, tmp_path):
+    settings = QSettings(str(tmp_path / "hints.ini"), QSettings.IniFormat)
+    parent = QFrame(); parent.show(); bubble = HintBubble(HintBook(settings), parent)
+    for tool in TOOLS:
+        for _ in range(3):
+            assert bubble.activate(tool) and bubble.message.text() == HINTS[tool]
+            bubble.close_hint()
+        assert not bubble.activate(tool), tool
+    parent.close()
+
+
+def test_dont_show_again_and_reset(app, tmp_path):
+    settings = QSettings(str(tmp_path / "hints.ini"), QSettings.IniFormat)
+    book = HintBook(settings); parent = QFrame(); parent.show(); bubble = HintBubble(book, parent)
+    for tool in ("Decals", "Tracks", "AI Zones", "Cinematics", "Environment", "Objects"):
+        assert bubble.activate(tool)
+        QTest.mouseClick(bubble.dont_show_again, Qt.LeftButton)
+        assert not bubble.activate(tool) and settings.value(f"hints/{tool}/dismissed", type=bool)
+    book.reset()
+    assert all(book.should_show(tool) for tool in TOOLS)
+    parent.close()
+
+
+def test_key_hint_strip_names_feature_gestures(app):
+    from tededit.controllers import Controllers
+    from tededit.session import Session
+    from tededit.ui.shells.chips import KeyHintStrip
+    hub = Controllers(Session())
+    strip = KeyHintStrip(hub)
+    expected = {"AI Zones": ("Shift+drag Paint", "Shift+MMB Erase", "Ctrl+click Create/centre"),
+                "Tracks": ("Ctrl+Shift+click New track", "Shift+click Add point"),
+                "Decals": ("Shift+click Place decal",)}
+    for tool, labels in expected.items():
+        hub.session_controller._values["tool"] = tool   # no map: the strip only reads the tool
+        strip.refresh()
+        text = strip.label.text()
+        assert all(label in text for label in labels), (tool, text)
+        others = {label for other, group in expected.items() if other != tool for label in group}
+        assert not [label for label in others if label in text], (tool, text)
+    strip.deleteLater()

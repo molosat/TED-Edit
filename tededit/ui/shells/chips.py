@@ -121,7 +121,10 @@ class KeyHintStrip(_Group):
         tool = self.hub.session_controller.get("tool")
         labels = {"height.primary": "LMB sculpt", "height.invert": "Ctrl invert",
                   "height.smooth": "MMB smooth", "passability.paint_middle": "MMB paint class",
-                  "terrain.primary": "LMB draw / sample / fill" if tool == "Paint texture" else "LMB paint"}
+                  "terrain.primary": "LMB draw / sample / fill" if tool == "Paint texture" else "LMB paint",
+                  "zones.paint": "Shift+drag Paint", "zones.erase": "Shift+MMB Erase",
+                  "zones.ctrl_click": "Ctrl+click Create/centre", "tracks.start": "Ctrl+Shift+click New track",
+                  "tracks.extend": "Shift+click Add point", "decals.place": "Shift+click Place decal"}
         specific = []
         for gesture in self.hub.registry.gestures():
             label = labels.get(gesture.operation_id)

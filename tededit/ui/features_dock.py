@@ -38,6 +38,7 @@ class FeaturesDock(QDockWidget):
             selector = QComboBox()
             selector.setAccessibleName(title + " list")
             self.selectors[family] = selector
+            self.binder.register_editor(f"{family}.record", selector)
             layout.addWidget(selector)
             form = QFormLayout()
             layout.addLayout(form)
@@ -54,6 +55,7 @@ class FeaturesDock(QDockWidget):
                         ("intensity", "Intensity", .1, 1)):
                     self._spin(form, family, key, label, low, high)
                 self.decal_picker = DecalPicker(self.controllers.decals)
+                self.binder.register_editor("decals.picker", self.decal_picker)
                 form.addRow("Decal", self.decal_picker)
                 for key, label in (("column", "Picker column"), ("row", "Picker row")):
                     spin = QSpinBox()
@@ -83,6 +85,7 @@ class FeaturesDock(QDockWidget):
                 point_form = QFormLayout(group)
                 self.point_selector = QComboBox()
                 self.point_selector.setAccessibleName("Current control point")
+                self.binder.register_editor("tracks.point", self.point_selector)
                 point_form.addRow("Point", self.point_selector)
                 self._line(point_form, family, "point_position", "Position x, y, z")
                 self._spin(point_form, family, "point_width", "Width", -2e40, 2e40)
@@ -111,6 +114,7 @@ class FeaturesDock(QDockWidget):
                 self.hints.setHorizontalHeaderLabels(["Hint Token", "Hint Value"])
                 self.hints.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
                 self.hints.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+                self.binder.register_editor("zones.hints", self.hints)
                 layout.addWidget(self.hints)
                 token = QComboBox()
                 token.addItems(HINT_TOKENS)

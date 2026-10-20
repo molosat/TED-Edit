@@ -341,3 +341,109 @@ def test_phase4_viewport_edits(make_window, renderer, game_root, tmp_path, monke
     gates["zone_move_cpu"] = results["zone_move_cpu_ms_max"] <= ZONE_MOVE_CPU_MS
     print(f"PHASE4 viewport {renderer} {results}", flush=True)
     assert all(gates.values()), results
+
+
+DETAILS_FIRST_MS, DETAILS_LATER_MS = 150, 30
+
+
+def test_phase4_m3_details_swaps_and_smoke(make_window, renderer, game_root, tmp_path):
+    """M3 exit: the Tool Details open budget for Cinematics, Events and
+    Environment, the swap p95 with the Cinematics page pinned, and the
+    real-map smoke (open, a zone stroke through the Modern rail, hover)."""
+    from tededit.ui import main_window
+    from test_native_objects import real_window, send as send_view
+    from test_native_ui_modern import TARGET_MS, summarize
+    main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
+    window, view, opened = real_window(make_window, renderer, tmp_path)
+    window.thumbnail_manager.stop()
+    window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"
+    doc, hub, shell = window.document, window.controllers, window.shell
+    results = RESULTS.setdefault(f"m3_{renderer}", {"open_ms": round(opened)})
+
+    def settle():
+        assert wait_for(lambda: not [k for k in window._tasks if k[0] not in ("thumbnails", "thumbnail_sources")],
+                        60000)
+        QApplication.processEvents()
+
+    # Tool Details pages: first open and a later open after another page.
+    # Timed: the swap, its layout and the panel's paint. A free-running
+    # processEvents also runs the viewport's particle frames (D3D9: 20-30 ms)
+    # whenever their timer is due, which the page swap does not cause.
+    panel = shell.right_panel
+    from tededit.ui.shells.right_panel import PREBUILT
+    settle()   # the idle prebuild finishes here, as it does after a real open
+    assert wait_for(lambda: all(cid in panel.pages and not any(getattr(c, "_deferred", False)
+                                                                for c in panel.pages[cid][1].values())
+                                for cid in PREBUILT), 10000)
+
+    def open_details(page):
+        started = perf_counter()
+        panel.focus_details(page)
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        panel.repaint()
+        elapsed = (perf_counter()-started)*1000
+        QApplication.processEvents()
+        return round(elapsed)
+    details = {}
+    for page in ("cinematics", "events", "environment"):
+        first = open_details(page)
+        open_details("objects")
+        details[page] = (first, open_details(page))
+    results["details_open_ms"] = details
+
+    # Swaps with the Cinematics page pinned while another tool is active.
+    assert shell.activate_entry("Cinematics")
+    panel.focus_details("cinematics")
+    panel.pin(True)
+    assert shell.activate_entry("Objects")
+    shell.hint.close_hint()
+    window.interface_switcher.timings.clear()
+    for _ in range(10):
+        assert switch(window, "legacy") == (True, "")
+        assert switch(window, "modern") == (True, "")
+    swaps = summarize(window.interface_switcher.timings)
+    results["pinned_swaps"] = {k: swaps[k] for k in ("swaps", "median_ms", "p95_ms", "max_ms")}
+    shell = window.shell
+    assert shell.right_panel.pinned and shell.right_panel.controller_id == "cinematics"
+    shell.right_panel.pin(False)
+
+    # Real-map smoke: a zone stroke from the Modern rail, then hover.
+    assert shell.activate_entry("AI Zones")
+    shell.hint.close_hint()
+    hub.zones.select_record(0)
+    hub.zones.set("brush", "Square"); hub.zones.set("cell_radius", 0)
+    owned = {(int(c[0]), int(c[1])) for zone in doc.zones for c in (zone.cells or ())}
+    model = doc.to_model()
+    gx, gy = next((x, y) for y in range(model.height//2, model.height-2) for x in range(2, model.width-22)
+                  if all((c, y) not in owned for c in range(x-2, x+22)))
+    assert hub.camera.centre_on((gx+10)*20, gy*20)
+    QApplication.processEvents()
+
+    def pixel(x, y):
+        px, py = view.project(np.array([(x, y, view.ground_height_at(x, y))], dtype=float))[0]
+        return QPointF(float(px), float(py))
+    points = [pixel((gx+step+.5)*20, (gy+.5)*20) for step in range(20)]
+    S = Qt.ShiftModifier
+    before = len(doc.history.labels)
+    send_view(view, QEvent.MouseButtonPress, points[0], L, L, S)
+    for point in points[1:]:
+        send_view(view, QEvent.MouseMove, point, N, L, S)
+    started = perf_counter()
+    send_view(view, QEvent.MouseButtonRelease, points[-1], L, N, S)
+    QApplication.processEvents()
+    results["zone_stroke_release_ms"] = round((perf_counter()-started)*1000)
+    assert len(doc.history.labels) == before+1
+    settle()
+    hovers = []
+    for point in points[::2]:
+        started = perf_counter()
+        send_view(view, QEvent.MouseMove, point, N, N)
+        QApplication.processEvents()
+        hovers.append((perf_counter()-started)*1000)
+    results["hover_ms"] = summary(hovers)
+    assert doc.undo()
+    settle()
+
+    assert all(first <= DETAILS_FIRST_MS and later <= DETAILS_LATER_MS for first, later in details.values()), details
+    assert swaps["p95_ms"] < TARGET_MS, swaps
+    assert results["zone_stroke_release_ms"] <= 3530, results

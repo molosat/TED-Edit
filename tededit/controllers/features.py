@@ -33,6 +33,7 @@ BUTTONS = {
               "Reset connections": "reset_connections", "Auto connect": "auto_connect", "Generate zones": "generate"},
 }
 ZONE_MODES = ("paint_cells", "erase_cells", "connect", "set_centre")
+ZONE_MODE_LABELS = {"paint_cells": "Paint", "erase_cells": "Erase", "connect": "Connect", "set_centre": "Set centre"}
 ZONE_SETTINGS = ("brush", "cell_radius", "connection_type", "preserve")
 ZONE_MODE_STATUS = {"paint_cells": "Drag to paint unowned cells into the selected zone",
                     "erase_cells": "Drag to erase cells from the selected zone",
@@ -70,8 +71,9 @@ def _connection_choices(controller):
         return ()  # A missing kernel still permits opening the editor.
 
 
-def _field(name, type, default, label, order, *, range=None, choices=None, tool=False):
-    return Setting(name, type, default, label, "Record", order,
+def _field(name, type, default, label, order, *, range=None, choices=None, tool=False, group="Record",
+           surface="details"):
+    return Setting(name, type, default, label, group, order, surface=surface,
                    state_source=StateSource.TOOL if tool else StateSource.RECORDS,
                    # These values are controller drafts. The Apply commands
                    # commit them to the document; the binder must deliver edits
@@ -80,8 +82,24 @@ def _field(name, type, default, label, order, *, range=None, choices=None, tool=
                    range=range, choices=choices, applicability=lambda c, k=name: c.field_gate(k))
 
 
+def _view(name, label, group, order, editor_id, *, surface="details"):
+    """A setting whose bespoke editor reads and sets controller state (the record
+    list, the picker, the point list, the hint table) rather than a draft value."""
+    return Setting(name, object, None, label, group, order, editor_id=editor_id, surface=surface)
+
+
+def _zone_mode_choices(controller):
+    return (("", "None"), *((mode, label, controller.gate(mode).enabled, controller.gate(mode).reason)
+                            for mode, label in ZONE_MODE_LABELS.items()))
+
+
+# The editor's names for commands TED-Edit labels differently (palette aliases).
+COMMAND_ALIASES = {"zones.generate": "Automatically Generate AI Hint Zones"}
+
+
 def _commands(family):
     return tuple(Command(f"{family}.{command}", label, f"cmd_{command}",
+                         legacy_alias=COMMAND_ALIASES.get(f"{family}.{command}"),
                          availability=lambda c, command=command: c.gate(command),
                          transaction_boundary="none" if (family, command) in NOT_EDITS else "undo-entry")
                  for label, command in BUTTONS[family].items())
@@ -141,6 +159,25 @@ class FeatureController(ToolController):
     def select_record(self, index):
         self.record = index if 0 <= index < len(self.records()) else -1
         self.load_record()
+
+    # The record list (editor feature_record) reads and sets the selection.
+    def get(self, name):
+        if name == "record":
+            return self.record
+        return super().get(name)
+
+    def set(self, name, value, *, force=False):
+        if name == "record":
+            return self.choose(value)
+        return super().set(name, value, force=force)
+
+    def choose(self, index, point=-1):
+        """Select a record from a record list, as the Legacy dock's list does:
+        the tool follows and every view selects it."""
+        self.select_record(index if type(index) is int else -1)
+        if self.record >= 0:
+            self._host("feature_chosen", self.family, self.record, point)
+        return self.record >= 0
 
     def record_values(self, record):
         return {}
@@ -267,15 +304,19 @@ class DecalsController(FeatureController):
     family = "decals"
     legacy_tools = ("Decals",)
     SETTINGS = (
-        _field("position", str, "", "Position x, y, z", 0),
-        _field("render_mode", int, None, "Render Mode", 1, choices=tuple(enumerate(DECAL_RENDER_MODES))),
-        _field("scale_lock", bool, False, "Scale X and Y Simultaneously", 2, tool=True),
-        _field("scale_x", float, 10.0, "Scale X", 2, range=(1, 100)),
-        _field("scale_y", float, 10.0, "Scale Y", 3, range=(1, 100)),
-        _field("angle", float, 0.0, "Angle (degrees)", 4, range=(-1e12, 1e12)),
-        _field("intensity", float, 1.0, "Intensity", 5, range=(.1, 1)),
-        _field("column", int, 0, "Picker column", 6, range=(0, 3)),  # pass14 §1, audited 16-slot atlas
-        _field("row", int, 0, "Picker row", 7, range=(0, 3)),
+        _view("record", "Decal", "Decal", -1, "feature_record"),
+        _field("position", str, "", "Position x, y, z", 0, group="Decal"),
+        _field("render_mode", int, None, "Render Mode", 1, choices=tuple(enumerate(DECAL_RENDER_MODES)),
+               group="Decal", surface="bar"),
+        _field("scale_lock", bool, False, "Scale X and Y Simultaneously", 2, tool=True, group="Decal", surface="bar"),
+        _field("scale_x", float, 10.0, "Scale X", 2, range=(1, 100), group="Decal", surface="bar"),
+        _field("scale_y", float, 10.0, "Scale Y", 3, range=(1, 100), group="Decal", surface="bar"),
+        _field("angle", float, 0.0, "Angle (degrees)", 4, range=(-1e12, 1e12), group="Decal", surface="bar"),
+        _field("intensity", float, 1.0, "Intensity", 5, range=(.1, 1), group="Decal", surface="bar"),
+        # The bar shows the chosen cell; Tool Details shows the whole atlas.
+        _view("picker", "Decal texture", "Texture", 6, "decal_picker", surface="bar"),
+        _field("column", int, 0, "Picker column", 7, range=(0, 3), group="Texture"),  # pass14 §1, audited 16-slot atlas
+        _field("row", int, 0, "Picker row", 8, range=(0, 3), group="Texture"),
     )
     COMMANDS = _commands("decals")
     selection_changed = Signal(tuple)
@@ -572,17 +613,22 @@ class TracksController(FeatureController):
     family = "tracks"
     legacy_tools = ("Tracks",)
     SETTINGS = (
-        _field("texture", str, "", "Texture", 0),
-        _field("track_type", int, None, "Type", 1, choices=((0, "Shoreline"), (1, "Road"), (2, "River"))),
-        _field("segment_width", float, 1.0, "Segment Width", 2, range=(1, 100)),
-        *(_field(key, float, float(min(max(0, low), high)), key.replace("_", " ").title(), 3 + i, range=(low, high))
+        _view("record", "Track", "Track", -1, "feature_record"),
+        _field("texture", str, "", "Texture", 0, group="Track", surface="bar"),
+        _field("track_type", int, None, "Type", 1, choices=((0, "Shoreline"), (1, "Road"), (2, "River")),
+               group="Track", surface="bar"),
+        _field("segment_width", float, 1.0, "Segment Width", 2, range=(1, 100), group="Track", surface="bar"),
+        *(_field(key, float, float(min(max(0, low), high)), key.replace("_", " ").title(), 3 + i, range=(low, high),
+                 group="Track")
           for i, (key, (low, high)) in enumerate(TRACK_RANGES.items())),
-        _field("clamp_u", int, None, "Clamp U", 12, choices=((0, "Off"), (1, "On"))),
-        _field("clamp_v", int, None, "Clamp V", 13, choices=((0, "Off"), (1, "On"))),
-        _field("counts", str, "", "Points / Display flags / Spacing", 14),
-        _field("point_position", str, "", "Position x, y, z", 15),
-        _field("point_width", float, 0.0, "Width", 16, range=(-2e40, 2e40)),
-        _field("track_width", float, 0.0, "Track Width (delta to all points)", 17, range=(-2e40, 2e40)),
+        _field("clamp_u", int, None, "Clamp U", 12, choices=((0, "Off"), (1, "On")), group="Track"),
+        _field("clamp_v", int, None, "Clamp V", 13, choices=((0, "Off"), (1, "On")), group="Track"),
+        _field("counts", str, "", "Points / Display flags / Spacing", 14, group="Track"),
+        _view("point", "Point", "Current Control Point", 15, "track_points"),
+        _field("point_position", str, "", "Position x, y, z", 16, group="Current Control Point"),
+        _field("point_width", float, 0.0, "Width", 17, range=(-2e40, 2e40), group="Current Control Point"),
+        _field("track_width", float, 0.0, "Track Width (delta to all points)", 18, range=(-2e40, 2e40),
+               group="Current Control Point", surface="bar"),
     )
     COMMANDS = _commands("tracks")
     pending_changed = Signal()
@@ -592,6 +638,7 @@ class TracksController(FeatureController):
         self.pending = PendingTrack()
         self.point = -1
         self.textures = ()
+        self.texture_images = {}   # lower-case name -> RGBA, as loaded for the map's tracks
         self.point_drag = None
 
     # Gestures (H8). Points are world (x, y); z follows the terrain.
@@ -706,6 +753,10 @@ class TracksController(FeatureController):
         self.textures = tuple(names)
         self.changed.emit("texture_names")
 
+    def set_texture_images(self, images):
+        self.texture_images = dict(images or {})
+        self.changed.emit("texture_images")
+
     def texture_names(self):
         unique = {}
         for name in list(self.textures) + [t.texture for t in getattr(self.model, "tracks", None) or ()]:
@@ -738,6 +789,24 @@ class TracksController(FeatureController):
         self.load({name: self._fit(name, value) for name, value in self.point_values(record).items()})
         self.request_refresh()
         return record is not None and 0 <= point < len(record.points)
+
+    # The point list (editor track_points) reads and sets the current point.
+    def get(self, name):
+        if name == "point":
+            return self.point
+        return super().get(name)
+
+    def set(self, name, value, *, force=False):
+        if name == "point":
+            return self.choose_point(value)
+        return super().set(name, value, force=force)
+
+    def choose_point(self, point):
+        """Select a control point from the point list; every view follows."""
+        if type(point) is not int or not self.select_point(point):
+            return False
+        self._host("feature_chosen", "tracks", self.record, self.point)
+        return True
 
     def command_selected(self, command, selected, records, kind):
         if command in ("new_track", "finish_track", "cancel_track"):
@@ -844,18 +913,24 @@ class ZonesController(FeatureController):
     family = "zones"
     legacy_tools = ("AI Zones",)
     SETTINGS = (
-        _field("preserve", bool, True, "Preserve existing zones", 0, tool=True),
-        _field("brush", str, "Circle", "Brush", 1, choices=(("Circle", "Circle"), ("Square", "Square")), tool=True),
-        _field("cell_radius", int, 0, "Cell radius", 2, range=(0, 10), tool=True),
-        _field("connection_type", str, None, "Connection type", 3, choices=_connection_choices, tool=True),
-        _field("name", str, "", "Current Zone Name", 4),
-        _field("centre", str, "", "Current Zone Center Point", 5),
-        _field("identity", str, "", "Zone ID", 6),
-        _field("connections", str, "", "Current Zone Connections", 7),
-        _field("counts", str, "", "Cells / Hint count", 8),
-        _field("token", str, None, "Hint Token", 9, choices=tuple((token, token) for token in HINT_TOKENS)),
-        _field("value", float, 0.0, "Hint Value", 10, range=(-2e40, 2e40)),
-        Setting("zone_mode", str, "", "Zone mode", "Zones", 11),
+        _view("record", "Zone", "Zone", -1, "feature_record"),
+        _field("name", str, "", "Current Zone Name", 0, group="Zone"),
+        _field("centre", str, "", "Current Zone Center Point", 1, group="Zone"),
+        _field("identity", str, "", "Zone ID", 2, group="Zone"),
+        _field("connections", str, "", "Current Zone Connections", 3, group="Zone"),
+        _field("counts", str, "", "Cells / Hint count", 4, group="Zone"),
+        _field("brush", str, "Circle", "Brush", 5, choices=(("Circle", "Circle"), ("Square", "Square")), tool=True,
+               group="Brush", surface="bar"),
+        _field("cell_radius", int, 0, "Cell radius", 6, range=(0, 10), tool=True, group="Brush", surface="bar"),
+        Setting("zone_mode", str, "", "Zone mode", "Brush", 7, editor_id="segmented", choices=_zone_mode_choices,
+                surface="bar"),
+        _field("connection_type", str, None, "Connection type", 8, choices=_connection_choices, tool=True,
+               group="Brush", surface="bar"),
+        _view("hints", "Hints", "Hints", 9, "zone_hints"),
+        _field("token", str, None, "Hint Token", 10, choices=tuple((token, token) for token in HINT_TOKENS),
+               group="Hints"),
+        _field("value", float, 0.0, "Hint Value", 11, range=(-2e40, 2e40), group="Hints"),
+        _field("preserve", bool, True, "Preserve existing zones", 12, tool=True, group="Generation"),
     )
     COMMANDS = _commands("zones")
 
@@ -1017,6 +1092,21 @@ class ZonesController(FeatureController):
         self.hint = row
         self.load({name: self._fit(name, value) for name, value in self.hint_values(self.current()).items()})
         self.request_refresh()
+
+    # The hint table (editor zone_hints) reads and sets the current hint row.
+    def get(self, name):
+        if name == "hints":
+            return self.hint
+        return super().get(name)
+
+    def set(self, name, value, *, force=False):
+        if name == "hints":
+            record = self.current()
+            if type(value) is not int or record is None or not 0 <= value < len(record.hints):
+                return False
+            self.select_hint(value)
+            return True
+        return super().set(name, value, force=force)
 
     def refresh(self):
         # A zone mode whose command closed is switched off (the old checkable buttons did this).

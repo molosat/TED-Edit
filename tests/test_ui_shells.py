@@ -210,17 +210,18 @@ def test_modern_is_themed_editing_shell_and_has_no_docks(map_window, fake_3d):
     assert [w for root in shell.theme_roots() for w in unthemed_widgets(root, exempt)] == []
 
 
-def test_rail_entries_are_deferred_with_switch_to_legacy(map_window):
+def test_every_rail_entry_is_live_and_settings_switches(map_window):
+    # Phase 4 M3 delivered the last deferred entries (Decals through Environment).
     window = map_window
     window._replace_shell("modern")
     shell = window.shell
-    before = window.controllers.tool()
-    shell.rail_buttons["Decals"].click()
-    assert "not in the Modern interface yet" in shell.context_message.text()
-    assert shell.legacy_button.isVisibleTo(shell.context_bar)
+    assert not [name for name, button in shell.rail_buttons.items() if button.deferred]
+    shell.rail_buttons["Cinematics"].click()
+    assert window.controllers.tool() == "Cinematics" and shell.entry == "Cinematics"
+    assert not shell.context_message.isVisibleTo(shell.context_bar)
     assert shell.legacy_button in shell.binder.triggers["interface.legacy"]
-    assert window.controllers.tool() == before
     shell.rail_buttons["Settings"].click()
+    assert shell.legacy_button.isVisibleTo(shell.context_bar)
     assert shell.renderer_combo.isVisibleTo(shell.context_bar)
     assert shell.retry_button in shell.binder.triggers["renderer.retry_3d"]
 
@@ -252,14 +253,13 @@ def test_schema_coverage_in_both_shells(make_window):
     assert delivered <= shell.reachable(), sorted(delivered - shell.reachable())
     deferred = shell.deferred()
     assert set(deferred) == keys - shell.reachable() and set(deferred.values()) == {DEFERRED_REASON}
-    assert {"cinematics.keys", "zones.zone_mode"} <= set(deferred)
+    assert set(deferred) == {"view.elevation"}   # the preserved Legacy 2D view's colouring
     assert {key for key, (c, _) in registry.settings() if c.id == "objects"} <= shell.reachable()
-    other_tools = { "decals", "tracks", "zones", "cinematics", "environment", "events"}
-    assert {key for key, (controller, _) in registry.settings() if controller.id in other_tools} <= set(deferred)
+    tools = ("decals", "tracks", "zones", "cinematics", "environment", "events")
+    every = {key for key, (c, _) in registry.settings() if c.id in tools}
+    every |= {key for key, (c, _) in registry.commands() if c.id in tools}
+    assert every <= shell.reachable(), sorted(every - shell.reachable())
     assert shell.legacy_button in shell.binder.triggers["interface.legacy"]
-    for entry in ("Decals", "Tracks", "AI Zones", "Cinematics", "Environment"):
-        shell.rail_buttons[entry].click()
-        assert shell.message_text() and shell.legacy_button.isVisibleTo(shell.context_bar)
 
 
 def test_legacy_rebuilt_after_modern_keeps_controller_state(map_window):
@@ -690,7 +690,6 @@ PHASE3_COMMANDS = {"objects.place_at_centre", "objects.clear_add_list", "objects
                    "settings.thumbnails", "view.toggle_objects"}
 DEFERRED_G16 = ("vertical_offset", "marker_hint", "starting_object")
 G16_REASON = "No verified kernel writer for this field"
-CHIP_REASON = "Decal and track browsing arrives with the Decals and Tracks tools (Phase 4)"
 
 
 def phase3_keys(registry):
@@ -765,9 +764,7 @@ def test_phase3_deferred_rows_show_their_reasons(make_window, app, shell_name):
     from tededit.model import ObjectInfo
     assert not {"team_id", "team_members"} & {f.name for f in fields(ObjectInfo)}
     if shell_name == "modern":
-        chips = window.shell.browser.chips
-        for chip in ("Decals", "Tracks"):
-            assert not chips[chip].isEnabled() and chips[chip].toolTip() == CHIP_REASON
+        chips = window.shell.browser.chips   # decal and track browsing arrived in Phase 4 M3
         for chip in ("Decals", "Tracks"):
             window.shell.browser.set_chip(chip)
-            assert window.shell.browser.proxy.chip != chip and not chips[chip].isChecked()
+            assert window.shell.browser.proxy.chip == chip and chips[chip].isChecked()

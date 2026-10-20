@@ -24,6 +24,17 @@ class AssetCard:
     chip: str = "Props"
     path: str = ""
     failure: str = ""
+    feature: object = None   # a decal card's (column, row) or a track card's texture name
+
+
+def _pixmap(pixels):
+    """An RGBA array (a decal atlas cell or a track texture) as a pixmap."""
+    import numpy as np
+    pixels = np.ascontiguousarray(pixels, dtype=np.uint8)
+    if pixels.ndim != 3 or pixels.shape[2] != 4 or not pixels.size:
+        return QPixmap()
+    image = QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0], QImage.Format.Format_RGBA8888)
+    return QPixmap.fromImage(image.copy())
 
 
 class _ImageSignals(QObject):
@@ -120,6 +131,9 @@ class AssetModel(QAbstractListModel):
         if key in self.images:
             self.images.move_to_end(key)
             return self.images[key]
+        if card.feature is not None:
+            image = self._feature_image(card)
+            return self._remember(key, image) if not image.isNull() else self.generic
         image = QPixmap(card.path) if card.path else QPixmap()
         if image.isNull() and card.chip == "Textures" and not card.failure and card not in self.loading:
             sources = self.browser.texture_sources
@@ -131,6 +145,14 @@ class AssetModel(QAbstractListModel):
         if image.isNull():
             return self.generic
         return self._remember(key, image)
+
+    def _feature_image(self, card):
+        hub = self.browser.window.controllers
+        if card.kind == "decal":
+            cell = hub.decals.atlas_cell(*card.feature)
+            return _pixmap(cell) if cell is not None else QPixmap()
+        image = hub.tracks.texture_images.get(str(card.feature).lower())
+        return _pixmap(image) if image is not None else QPixmap()
 
     def _remember(self, key, image):
         self.images[key] = image
@@ -338,9 +360,6 @@ class AssetBrowser(QWidget):
             button.setCheckable(True)
             button.setProperty("assetChip", chip)
             button.clicked.connect(self.chip_clicked)
-            if chip in ("Decals", "Tracks"):
-                button.setEnabled(False)
-                button.setToolTip("Decal and track browsing arrives with the Decals and Tracks tools (Phase 4)")
             self.chips[chip] = button
             chips.addWidget(button)
         body.addLayout(chips)
@@ -368,6 +387,8 @@ class AssetBrowser(QWidget):
         self.links.connect(self.controller.types_changed, self.catalogue_stale)
         self.links.connect(window.session.document_replaced, self.document_replaced)
         self.links.connect(self.controller.availability_changed, self.catalogue_changed)
+        self.links.connect(window.controllers.decals.changed, self._feature_changed)
+        self.links.connect(window.controllers.tracks.changed, self._feature_changed)
         self.links.connect(window.thumbnail_manager.card_ready, self.card_ready)
         self.links.connect(window.thumbnail_manager.card_failed, self.card_failed)
         self.links.connect(window.thumbnail_manager.progress, self.progress_changed)
@@ -396,6 +417,10 @@ class AssetBrowser(QWidget):
         signature = self._provider_signature()
         if signature != self._catalogue_signature:
             self._catalogue_signature = signature
+            self.catalogue_stale()
+
+    def _feature_changed(self, name):
+        if name in ("atlas", "texture_names", "texture_images"):
             self.catalogue_stale()
 
     def document_replaced(self, kind, _document=None):
@@ -450,19 +475,23 @@ class AssetBrowser(QWidget):
             self._selected_key = selected.name, selected.kind
         if self.preview and self.preview.card is not None:
             self._preview_key = self.preview.card.name, self.preview.card.kind
-        if doc is None or provider is None:
+        if doc is None:
             self.model.replace([])
             self._restore_cards()
             return
-        manager = self.window.thumbnail_manager
-        failures = manager.cache.failures()
-        # Metadata only. No type resolution, synthesis, asset read or image decode.
-        choices = {}
-        for choice in sorted(provider.choices(), key=lambda c: ("map", "index", "game", "xml").index(c.source)):
-            choices.setdefault(choice.name, choice)
-        cards = [AssetCard(c.name, doc.kind, c, provider.category(c), c.source, provider.chip(c),
-                           str(manager.path(c.name, doc.kind) or ""), failures.get((c.name, doc.kind), ""))
-                 for c in choices.values()]
+        cards = []
+        if provider is not None:
+            manager = self.window.thumbnail_manager
+            failures = manager.cache.failures()
+            # Metadata only. No type resolution, synthesis, asset read or image decode.
+            choices = {}
+            for choice in sorted(provider.choices(), key=lambda c: ("map", "index", "game", "xml").index(c.source)):
+                choices.setdefault(choice.name, choice)
+            cards = [AssetCard(c.name, doc.kind, c, provider.category(c), c.source, provider.chip(c),
+                               str(manager.path(c.name, doc.kind) or ""), failures.get((c.name, doc.kind), ""))
+                     for c in choices.values()]
+        if doc.kind == "land":
+            cards.extend(self._feature_cards())
         textures = set(filter(None, doc.layer_names))
         game = self.window.game_data
         self.texture_sources = _TextureSources(game) if game is not None else None
@@ -488,6 +517,19 @@ class AssetBrowser(QWidget):
         first = next((row for row, card in enumerate(shown) if card is top), 0)
         order = shown[first:] + shown[:first] + cards
         self.window.thumbnail_manager.prioritize([(card.name, card.kind) for card in order])
+
+    def _feature_cards(self):
+        """Sixteen decal atlas cells and one card per track texture (§3.2)."""
+        from ..controllers.features import ATLAS_CELLS, ATLAS_MISSING
+        hub = self.window.controllers
+        missing = "" if hub.decals.atlas() is not None else ATLAS_MISSING
+        cards = [AssetCard(f"Decal {column},{row}", "decal", category="Decal", source="D_MASTER_DECAL",
+                           chip="Decals", failure=missing, feature=(column, row))
+                 for row in range(ATLAS_CELLS) for column in range(ATLAS_CELLS)]
+        cards.extend(AssetCard(name, "track_texture", category="Track texture", source="Game textures",
+                               chip="Tracks", feature=name)
+                     for name in hub.tracks.texture_names())
+        return cards
 
     def _restore_cards(self):
         if self._selected_key:
@@ -531,10 +573,30 @@ class AssetBrowser(QWidget):
         if card.chip == "Textures":
             self.open_preview(index)
             return True
+        if card.feature is not None:
+            return self.choose_feature(card)
         if self.controller.set("placement_type", card.choice):
             self.window.shell.activate_entry("Objects")
             return True
         return False
+
+    def choose_feature(self, card):
+        """A decal cell or track texture becomes the tool's pending choice and
+        its settings show; the document is never edited (§3.2)."""
+        hub = self.window.controllers
+        if card.kind == "decal":
+            column, row = card.feature
+            chosen = hub.decals.set("column", column) and hub.decals.set("row", row)
+            entry = "Decals"
+        else:
+            chosen = hub.tracks.set("texture", card.feature)
+            entry = "Tracks"
+        if not chosen:
+            return False
+        activate = getattr(self.window.shell, "activate_entry", None)
+        if callable(activate):
+            activate(entry)
+        return True
 
     def open_preview(self, index):
         card = index.data(Qt.UserRole)
@@ -547,6 +609,12 @@ class AssetBrowser(QWidget):
         return self._place_card(index.data(Qt.UserRole))
 
     def _place_card(self, card):
+        if card is not None and card.kind == "decal":
+            column, row = card.feature
+            controller = self.window.controllers.decals
+            if not (controller.set("column", column) and controller.set("row", row)):
+                return False
+            return self.window.command_dispatcher.dispatch("decals.place_centre", parent=self)
         if card is None or card.choice is None:
             self.controller.report("warning", "This asset cannot be placed at view centre")
             return False
@@ -563,7 +631,7 @@ class AssetBrowser(QWidget):
         self._menu_key = card.name, card.kind
         menu = QMenu(self)
         action = menu.addAction("Place at view centre")
-        action.setEnabled(card.choice is not None)
+        action.setEnabled(card.choice is not None or card.kind == "decal")
         action.triggered.connect(self._menu_place)
         apply_theme(menu)
         menu.exec(self.view.viewport().mapToGlobal(pos))

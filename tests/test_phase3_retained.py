@@ -180,8 +180,7 @@ DEFERRED = {
  "G16-fields": "No verified kernel writer for this field",
  "G19": "The roster has no team-membership mapping; selection is keyed by objectid",
  "G20": "Hide/lock layers and the Object Overview dialog stay in parity Phase 6",
- "chips-decals-tracks": "Decal and track browsing arrives with the Decals and Tracks tools (Phase 4)",
- "planet-filter": "Optional; deferred to Phase 4 with the environment editors",
+ "planet-filter": "Optional; outside Phase 4's delivered set",
  "A14-artwork": "Distinct eyedropper artwork is Phase 5; Phase 3 uses stock Qt cursor shapes",
 }
 
@@ -202,10 +201,6 @@ def test_phase3_deferred_row_reason(app, row):
         assert not {"team_id", "team_members"} & {f.name for f in fields(ObjectInfo)}, reason
     elif row == "G20":
         assert not [k for k in keys if k.startswith(("objects.layer", "objects.lock", "objects.overview"))], reason
-    elif row == "chips-decals-tracks":
-        from tededit.ui import asset_browser
-        assert reason in Path(asset_browser.__file__).read_text(encoding="utf-8")
-        assert _defined("test_ui_shells.py", "test_phase3_deferred_rows_show_their_reasons")
     elif row == "planet-filter":
         assert not [k for k in keys if "planet" in k], reason
     else:

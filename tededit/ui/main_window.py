@@ -278,6 +278,11 @@ class MainWindow(QMainWindow):
         self.interface_switcher = InterfaceSwitcher(self)
         self.interface_switcher.finished.connect(self._schedule_task_delivery)
         self.interface_switcher.finished.connect(self._schedule_task_starts)
+        # Undo and Redo act on the last edited document (Session.target); the
+        # map's own edits already refresh the actions through _document_changed.
+        self.session.target_changed.connect(self._undo_target_changed)
+        self.session.history_changed.connect(self._sequence_history_changed)
+        self.session.document_edited.connect(self._sequence_history_changed)
         self.interface_switcher.finished.connect(self._refresh_viewport_commands)
         self.renderer_recovery = RendererRecovery(self)
         self._load_template_setting()
@@ -540,6 +545,7 @@ class MainWindow(QMainWindow):
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
         self.resize_map_action = self._command_action(tools_menu, "map.resize")
+        self._command_action(tools_menu, "tool.events")
         self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
         view_menu = self.menuBar().addMenu("&View")
@@ -769,6 +775,7 @@ class MainWindow(QMainWindow):
         self._clear_terrain_features()
         self.view.set_feature_textures(None, {})
         self.controllers.decals.set_atlas(None)
+        self.controllers.tracks.set_texture_images({})
         self.view.show_model(model)
         self._configure_features(model, self.document is not None and self.document.editable)
         self._refresh_track_textures()
@@ -986,6 +993,24 @@ class MainWindow(QMainWindow):
 
     def redo(self):
         self.controllers.session_controller.redo()
+
+    def _undo_target_changed(self, *_):
+        # Only Undo and Redo change: a full _update_actions refreshes the hub
+        # (about 6 ms per cinematic key edit on a real map).
+        if self._closed:
+            return
+        session = self.controllers.session_controller
+        session.request_refresh()   # binder-bound Undo/Redo triggers
+        for command_id in ("edit.undo", "edit.redo"):
+            self._sync_command(command_id)
+        self.undo_action.setText(session.undo_text())
+        self.redo_action.setText(session.redo_text())
+
+    def _sequence_history_changed(self, kind, _document):
+        # Cinematic and replay edits and undos; the map's refresh through
+        # _document_changed.
+        if kind != "map":
+            self._undo_target_changed()
 
     def _request_actions(self):
         if self._shell_refresh_depth or self._shell_refresh_notifications:
@@ -1263,6 +1288,23 @@ class MainWindow(QMainWindow):
 
     def _terrain_feature_picked(self, family, index, point):
         self._select_feature(family, index, point)
+        self._feature_dock_selected(family, index, point)
+
+    def show_tool_page(self, page):
+        """Host hook: show a tool page with no rail entry of its own (the replay
+        events): Modern's Tool Details page, or Legacy's dock."""
+        show = getattr(self.shell, "show_tool_page", None)
+        if callable(show):
+            return show(page)
+        dock = getattr(self, f"{page}_dock", None)
+        if dock is None:
+            return False
+        dock.show()
+        dock.raise_()
+        return True
+
+    def feature_chosen(self, family, index, point=-1):
+        """Host hook: a record or point list chose a record (Modern Tool Details)."""
         self._feature_dock_selected(family, index, point)
 
     def _connect_terrain_view(self, view):
@@ -1837,6 +1879,7 @@ class MainWindow(QMainWindow):
         self._feature_textures_requested = None
         self.view.set_feature_textures(None, {})
         self.controllers.decals.set_atlas(None)
+        self.controllers.tracks.set_texture_images({})
         self._clear_terrain_features()
         if self.terrain_view is not None:
             self.terrain_view.set_textures({})
@@ -1997,6 +2040,7 @@ class MainWindow(QMainWindow):
             atlas, images, failures = result
             self.view.set_feature_textures(atlas, images)
             self.controllers.decals.set_atlas(atlas)
+            self.controllers.tracks.set_texture_images(images)
             self._rebuild_terrain_features()
             if failures:
                 self.statusBar().showMessage("Feature texture fallbacks: " + "; ".join(failures))

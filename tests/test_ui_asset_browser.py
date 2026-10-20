@@ -56,7 +56,7 @@ def test_chip_and_search_filter(modern_objects, monkeypatch, record_property):
     assert elapsed < .05
     assert isinstance(browser.view, QListView)
     assert len(browser.findChildren(AssetPreview)) == 1
-    assert not browser.chips["Decals"].isEnabled() and browser.chips["Decals"].toolTip()
+    assert browser.chips["Decals"].isEnabled() and browser.chips["Tracks"].isEnabled()   # live since Phase 4 M3
 
 
 def test_click_selects_without_document_change(modern_objects):
@@ -364,7 +364,7 @@ def test_only_painted_cards_load_images_and_list_mode(modern_objects, monkeypatc
     app.processEvents()
     browser.view.viewport().repaint()
     assert 0 < len(loaded) < 50
-    assert browser.model.rowCount() == 3064
+    assert browser.model.rowCount() == 3064 + 16   # + the 16 decal atlas cells (Phase 4 M3)
     browser.toggle_mode()
     assert browser.list_mode and browser.view.viewMode() == QListView.ListMode
     assert browser.view.itemDelegate().sizeHint(None, browser.proxy.index(0, 0)).height() == 30
@@ -510,3 +510,84 @@ def test_cards_in_view_are_thumbnailed_first(modern_objects, monkeypatch):
     browser.set_chip("Markers")
     wait_until(lambda: len(sent) == 3)
     assert sent[-1][0][0].endswith("0")
+
+
+# Phase 4 verification criteria: decal and track cards (§3.2).
+from test_ui_modern_tools import modern_features  # noqa: E402,F401
+from test_features import feature_map  # noqa: E402,F401
+
+
+def feature_cards(browser, chip):
+    browser.flush()
+    browser.set_chip(chip)
+    return [browser.proxy.index(row, 0) for row in range(browser.proxy.rowCount())]
+
+
+def test_decal_and_track_chips_set_pending_only(modern_features, app):
+    window = modern_features
+    browser, hub, doc = window.shell.browser, window.controllers, window.document
+    before = (doc.preview_bytes, doc.history.labels)
+    decals = feature_cards(browser, "Decals")
+    assert [index.data() for index in decals][:5] == ["Decal 0,0", "Decal 1,0", "Decal 2,0", "Decal 3,0", "Decal 0,1"]
+    assert len(decals) == 16 and browser.chips["Decals"].isChecked()
+    browser.view.clicked.emit(decals[6])                      # column 2, row 1
+    assert (hub.decals.get("column"), hub.decals.get("row")) == (2, 1)
+    assert hub.tool() == "Decals" and window.shell.right_panel.controller_id == "decals"
+    tracks = feature_cards(browser, "Tracks")
+    assert [index.data() for index in tracks] == hub.tracks.texture_names() and tracks
+    browser.view.clicked.emit(tracks[0])
+    assert hub.tracks.get("texture") == hub.tracks.texture_names()[0] and hub.tool() == "Tracks"
+    assert (doc.preview_bytes, doc.history.labels) == before   # choosing never edits
+
+
+def test_browser_cards_without_atlas_or_textures(modern_features, app):
+    import numpy as np
+    from tededit.controllers.features import ATLAS_MISSING
+    window = modern_features
+    browser, hub = window.shell.browser, window.controllers
+    assert hub.decals.atlas() is None and not hub.tracks.texture_images
+    decals = feature_cards(browser, "Decals")
+    generic = browser.model.generic.cacheKey()
+    assert all(browser.model.load_image(index.data(Qt.UserRole)).cacheKey() == generic for index in decals)
+    assert ATLAS_MISSING in decals[0].data(Qt.ToolTipRole)
+    browser.view.clicked.emit(decals[15])                     # the choice still works without an atlas
+    assert (hub.decals.get("column"), hub.decals.get("row")) == (3, 3)
+    tracks = feature_cards(browser, "Tracks")
+    assert browser.model.load_image(tracks[0].data(Qt.UserRole)).cacheKey() == generic
+    atlas = np.zeros((64, 64, 4), np.uint8)
+    atlas[:16, :16] = (255, 0, 0, 255)
+    hub.decals.set_atlas(atlas)
+    name = hub.tracks.texture_names()[0]
+    hub.tracks.set_texture_images({name.lower(): np.full((8, 8, 4), 200, np.uint8)})
+    decals = feature_cards(browser, "Decals")
+    image = browser.model.load_image(decals[0].data(Qt.UserRole)).toImage()
+    assert image.pixelColor(0, 0).red() == 255 and not decals[0].data(Qt.UserRole).failure
+    tracks = feature_cards(browser, "Tracks")
+    assert browser.model.load_image(tracks[0].data(Qt.UserRole)).cacheKey() != generic
+
+
+def test_double_click_never_edits(modern_features, app):
+    window = modern_features
+    browser, doc = window.shell.browser, window.document
+    before = (doc.preview_bytes, doc.history.labels, tuple(doc.pending_operations))
+    for chip in ("Decals", "Tracks"):
+        index = feature_cards(browser, chip)[0]
+        browser.view.clicked.emit(index)
+        browser.view.doubleClicked.emit(index)
+        app.processEvents()
+        assert browser.preview.isVisible() and browser.preview.card is index.data(Qt.UserRole)
+        assert not browser.preview.assign.isVisible()
+        browser.preview.hide()
+    assert (doc.preview_bytes, doc.history.labels, tuple(doc.pending_operations)) == before
+
+
+def test_decal_card_places_at_view_centre(modern_features, app, monkeypatch):
+    window = modern_features
+    browser = window.shell.browser
+    calls = []
+    monkeypatch.setattr(window.command_dispatcher, "dispatch", lambda cid, **kw: calls.append(cid) or True)
+    card = feature_cards(browser, "Decals")[5].data(Qt.UserRole)
+    assert browser._place_card(card) and calls == ["decals.place_centre"]
+    assert (window.controllers.decals.get("column"), window.controllers.decals.get("row")) == (1, 1)
+    track = feature_cards(browser, "Tracks")[0].data(Qt.UserRole)
+    assert not browser._place_card(track) and calls == ["decals.place_centre"]

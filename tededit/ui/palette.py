@@ -53,11 +53,13 @@ class CommandPalette(QFrame):
             from ..controllers.search import SearchEntry, fuzzy_score
             browser.sync_catalogue()
             for card in browser.model.cards:
-                if card.choice is None:
+                kind = ("object" if card.choice is not None else
+                        card.kind if card.kind in ("decal", "track_texture") else None)
+                if kind is None:
                     continue
                 score = fuzzy_score(self.query.text(), card.name)
                 if score is not None:
-                    entries.append(SearchEntry("object", card.name, card.name, card.category, score))
+                    entries.append(SearchEntry(kind, card.name, card.name, card.category, score))
             entries.sort(key=lambda e: (-e.score, e.label))
         for entry in entries[:50]:
             text = entry.label + (f"\n{entry.alias}" if entry.alias and entry.alias != entry.label else "")
@@ -84,11 +86,12 @@ class CommandPalette(QFrame):
         for controller in controllers:
             controller.status.connect(self._capture_status)
         try:
-            if entry.kind == "object":
+            if entry.kind in ("object", "decal", "track_texture"):
                 browser = getattr(self.host.shell, "browser", None)
-                success = bool(browser and browser.focus_card(entry.id))
+                kind = None if entry.kind == "object" else entry.kind
+                success = bool(browser and browser.focus_card(entry.id, kind))
                 if not success:
-                    self.reason.setText("This object type is no longer available")
+                    self.reason.setText(f"This {entry.alias.lower() if entry.alias else 'asset'} is no longer available")
             elif entry.kind == "texture":
                 slot = next((choice for choice in hub.texture.choices("slot")
                              if str(choice.value) == entry.id), None)
@@ -121,7 +124,7 @@ class CommandPalette(QFrame):
             self.query.setFocus()
             return False
         self.hide()
-        if entry.kind == "object":
+        if entry.kind in ("object", "decal", "track_texture"):
             from .timers import call_later
             call_later(0, browser, browser.focus_current)
         return True

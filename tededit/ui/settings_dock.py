@@ -14,6 +14,7 @@ from .. import fields, kernel
 from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending,
                        display_matches, values_equal, prepare_record_edit)
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
+from .timers import call_later
 from .command_dispatch import CommandDispatcher
 
 
@@ -242,7 +243,7 @@ class EnvironmentEditor(QWidget):
     shared by the Legacy Settings dock and Modern Tool Details. The page is
     rebuilt per document inside this widget (self.body)."""
 
-    def __init__(self, parent=None, controllers=None, binder=None):
+    def __init__(self, parent=None, controllers=None, binder=None, *, follow_map=False):
         super().__init__(parent)
         self.setObjectName("environmentEditor")
         self._layout = QVBoxLayout(self)
@@ -261,6 +262,10 @@ class EnvironmentEditor(QWidget):
         self._links.connect(self.controller.status, self._status)
         self._links.connect(self.controller.changed, self._controller_changed)
         self._links.connect(self.controllers.texture.changed, self._texture_changed)
+        self._follow_map, self._stale = follow_map, False
+        if follow_map:
+            # Modern's Tool Details page has no dock configure to follow maps.
+            self._links.connect(self.controllers.session.document_replaced, self._map_replaced)
         self.document = None
         self.editors, self.selectors = {}, {}
         self.environment_buttons = {}
@@ -271,6 +276,7 @@ class EnvironmentEditor(QWidget):
         self.configure(self.controller.map_document)
 
     def configure(self, document, *, defer=False):
+        self._stale = False   # a deferred page refreshes when it is built
         if defer and document is not None:
             # Retire the previous document's editors and pending bindings now.
             # Build the replacement page only when its hidden dock is exposed.
@@ -291,12 +297,28 @@ class EnvironmentEditor(QWidget):
         finally:
             self._loading = was_loading
         if built:
-            self.refresh()
+            self.refresh(force=True)   # new editors hold no values until loaded
 
     def showEvent(self, event):
+        self.realize()
+        if self._stale:
+            self._stale = False
+            self.refresh(force=True)
+        super().showEvent(event)
+
+    def realize(self):
+        """Build a page deferred while hidden (at its show, or the Tool Details
+        idle prebuild)."""
         if self._deferred:
             self.configure(self.document)
-        super().showEvent(event)
+
+    def _refresh_stale(self):
+        if self._stale and self._page_binder is not None:   # not after release()
+            self.refresh(force=True)
+
+    def _map_replaced(self, kind, document):
+        if kind == "map" and document is not self.document:
+            self.configure(document, defer=not self.isVisible())
 
     def _configure(self, document):
         if self.document is not None and self.refresh in self.document.callbacks:
@@ -423,9 +445,16 @@ class EnvironmentEditor(QWidget):
         selector = self.selectors.get(spec.group)
         return selector.currentData() if selector is not None else None
 
-    def refresh(self, *_):
+    def refresh(self, *_, force=False):
         if self._loading or self._deferred or self.document is None:
             return
+        if self._follow_map and not force and not self.isVisible():
+            # Modern's hidden page: one refresh at idle after a burst of edits.
+            if not self._stale:
+                self._stale = True
+                call_later(250, self, self._refresh_stale)
+            return
+        self._stale = False
         self._loading = True
         try:
             current = fields.view(self.document)
@@ -457,6 +486,7 @@ class EnvironmentEditor(QWidget):
             self._loading = False
 
     def release(self):
+        self._stale = False
         if getattr(self, "binder", None) is not None:
             self.binder.release()
         if getattr(self, "document", None) is not None and self.refresh in self.document.callbacks:
@@ -533,6 +563,8 @@ class EnvironmentEditor(QWidget):
             self.refresh()
 
     def prepare_pending(self):
+        # A stale hidden page would report its old values as pending edits.
+        self._refresh_stale()
         doc, edits = self.document, []
         if doc is None:
             return edits
@@ -563,6 +595,7 @@ class EnvironmentEditor(QWidget):
         return edits
 
     def prepare_material_pending(self):
+        self._refresh_stale()
         edits = []
         for editor in self.editors.values():
             if editor.spec.group != "Layer materials" or not editor.isEnabled():

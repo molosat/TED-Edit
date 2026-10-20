@@ -260,3 +260,34 @@ def test_projection_uses_position_target_fov_roll_without_gl():
     rolled = Terrain3DView._mvp(view).T @ np.array([10., 0., 0., 1.])
     assert rolled[0] == pytest.approx(0., abs=1e-6)
     assert rolled[1]/rolled[3] == pytest.approx(-1.)
+
+
+def test_legacy_edit_undo_follows_the_last_edited_document(window, app, object_map):
+    """Named change (Phase 4 Decision 11): Edit > Undo and Ctrl+Z act on the
+    last edited document, so a cinematic dock edit is undone before the map;
+    the dock's own Undo keeps its meaning."""
+    dock, doc = load(window, object_map)
+    session = window.controllers.session
+    window.controllers.session_controller.set("tool", "Raise")
+    assert window.controllers.strokes.begin(4, 4)
+    window.controllers.end_stroke()
+    labels = doc.history.labels
+    assert labels and session.target == "map"
+    dock.add_key()
+    field = dock.table.cellWidget(0, dock.columns.index(("position", 0)))
+    field.setValue(40.)
+    field.editingFinished.emit()
+    app.processEvents()
+    assert session.target == "cinematic" and window.undo_action.isEnabled()
+    window.undo_action.trigger()
+    assert dock.document.key(0, 0).position[0] != 40. and doc.history.labels == labels
+    window.undo_action.trigger()                                    # then the key itself
+    assert not dock.document.slot(0).records and doc.history.labels == labels
+
+
+def test_legacy_replay_events_command_shows_the_events_dock(window, app, object_map):
+    doc, _ = object_map
+    window.show_document(doc)
+    window.events_dock.hide()
+    assert window.command_dispatcher.dispatch("tool.events")
+    assert window.controllers.tool() == "Cinematics" and window.events_dock.isVisible()

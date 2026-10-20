@@ -414,12 +414,16 @@ def test_history_tab_filters_sequence_document_edits(modern_objects, monkeypatch
 
     monkeypatch.setattr(window.session, "history_entries", read_entries)
     window.document.rotate_object(11, 30)
+    other = "replay" if kind == "cinematic" else "cinematic"
     if kind == "cinematic":
         replay.add_entry("Move", 5, 0, [])
     else:
         cinematic.add_key(0, 10)
-    assert reads == []
-    assert tab.entries.count() == 1
+    # Phase 4 M3: the last edited document is the target, and the tab follows
+    # it, reading only the document it shows.
+    assert reads == ["map", other]
+    assert tab.document_selector.currentData() == other
+    reads.clear()
 
     if kind == "cinematic":
         cinematic.add_key(0, 10)

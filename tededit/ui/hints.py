@@ -10,6 +10,12 @@ HINTS = {
     "Texture": "Looking for the Texture pane? Draw, Sample, Fill and brush settings are in this bar; material fields and Material Set Load/Save are in Tool Details (More ▾). Search any command with Ctrl+K.",
     "Passability": "Looking for the Passability pane? The passability class and brush settings are in this bar; more settings are in Tool Details (More ▾). Search any command with Ctrl+K.",
     "Water": "Looking for the Water pane? Water settings are in this bar and Tool Details (More ▾). Search any command with Ctrl+K.",
+    "Objects": "Looking for the Object pane? Types are in the browser below; fields are in Selection; Shift+click places.",
+    "Decals": "Looking for the Decal pane? Shift+click places, the picker is in Tool Details, and Delete removes the selection.",
+    "Tracks": "Looking for the Tracks pane? Ctrl+Shift+click starts a track and Shift+click adds points; Finish and Cancel are in the bar.",
+    "AI Zones": "Looking for the AI Data pane? Brush and mode are in the bar; zones, hints and generation are in Tool Details. Shift+drag paints, Shift+middle-drag erases, Ctrl+click creates or moves a centre.",
+    "Cinematics": "Looking for the Cinematic pane? Tracks, keys and the timeline are in Tool Details; replay events are under Replay Events.",
+    "Environment": "Looking for the Scene pane? Environments are in the bar; every field group is in Tool Details.",
 }
 
 

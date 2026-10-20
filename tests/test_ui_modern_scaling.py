@@ -422,7 +422,7 @@ def test_keyboard_reaches_objects_chrome_from_viewport(modern_objects, app, mode
     if mode == "Scatter":
         assert {"objects.scatter_rate", "objects.scatter_radius"} <= set(bar.controls)
     chips = {button for button in browser.chips.values() if button.isEnabled()}
-    assert {b.text() for b in chips} == {"Props", "Units", "Structures", "Markers", "Vegetation", "Textures"}
+    assert {b.text() for b in chips} == {"Props", "Units", "Structures", "Markers", "Vegetation", "Textures", "Decals", "Tracks"}
     assert browser.proxy.rowCount()
     targets = keyboard_targets(editors) | keyboard_targets({browser.search, *chips}) | {browser.view}
     reached, trail = tab_targets(window, app, targets, backward=backward)

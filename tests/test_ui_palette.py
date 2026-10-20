@@ -13,6 +13,7 @@ from editing_helpers import (app, fake_3d, make_window, flat_map, two_layer_map,
     legacy_window, settings_map, material_map, map_with_locked_slot, tem_file,
     LOCKED, land_map, make_map)  # noqa: F401
 from test_height_map import height_map  # noqa: F401
+from test_features import feature_map  # noqa: F401
 from test_ui_height_map import png
 
 
@@ -204,3 +205,28 @@ def test_palette_filter_never_parses_encodes_reads_environment_or_stages(legacy_
     for text in ("ovh", "L02", "generate", "height", ""):
         palette.query.setText(text)
     assert counts == dict.fromkeys(counts, 0)
+
+
+def test_palette_ai_data_alias_and_assets(make_window, app, feature_map):
+    from test_ui_interface_switch import switch
+    window = make_window()
+    window.show_document(feature_map[0])
+    registry = window.controllers.registry
+    assert registry.search("AI Data")[0].id == "rail.8"
+    assert registry.search("Events")[0].id == "tool.events"
+    assert registry.search("Automatically Generate AI Hint Zones")[0].id == "zones.generate"
+    assert switch(window, app, "modern")[0]
+    palette = open_palette(window)
+    QTest.keyClicks(palette.query, "Decal 2,3")
+    entry = palette.results.item(0).data(Qt.ItemDataRole.UserRole)
+    assert (entry.kind, entry.id) == ("decal", "Decal 2,3")
+    QTest.keyClick(palette.query, Qt.Key_Return)
+    hub = window.controllers
+    assert (hub.decals.get("column"), hub.decals.get("row")) == (2, 3) and hub.tool() == "Decals"
+    assert not palette.isVisible()
+    name = hub.tracks.texture_names()[0]
+    palette = open_palette(window)
+    QTest.keyClicks(palette.query, name)
+    entries = [palette.results.item(i).data(Qt.ItemDataRole.UserRole) for i in range(palette.results.count())]
+    track = next(e for e in entries if e.kind == "track_texture")
+    assert palette.run_entry(track) and hub.tracks.get("texture") == name and hub.tool() == "Tracks"

@@ -1117,6 +1117,15 @@ class MapDocument:
         for callback in tuple(self.callbacks):
             callback(self)
 
+    def _notify_saved(self):
+        """A save changes the path and dirty state, not the content: listeners
+        see ``saving`` set (the session keeps Undo's target)."""
+        self.saving = True
+        try:
+            self._notify()
+        finally:
+            self.saving = False
+
     def to_model(self) -> MapModel:
         return MapModel(
             self.path if self.path is not None else Path("Untitled.ted"), self.width, self.height,
@@ -1274,7 +1283,7 @@ class MapDocument:
             self._lit_heights = self.heights.copy()
             self.recovered_lighting_stale = False
         self.clamps = 0
-        self._notify()
+        self._notify_saved()
         return result
 
     def save_copy(self, path, *, backup=True, recompute_lighting=False) -> SaveResult:
@@ -1308,5 +1317,5 @@ class MapDocument:
         result = SaveResult(target, True, (), {}, self.clamps, recompute_lighting,
                             self.lighting_stale, backup_path)
         self.clamps = 0
-        self._notify()
+        self._notify_saved()
         return result

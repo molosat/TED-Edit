@@ -44,7 +44,7 @@ class EnvironmentController(ToolController):
     session_tools = ("Environment",)
 
     SETTINGS = (
-        Setting("environment", int, None, "Current environment", "Environment", 0,
+        Setting("environment", int, None, "Current environment", "Environment", 0, surface="bar",
                 state_source=StateSource.RECORDS, choices=lambda c: c.environment_choices(),
                 applicability=lambda c: c.environment_applicability()),
         Setting("fields", object, None, "Map settings", "Settings", 1, state_source=StateSource.RECORDS,

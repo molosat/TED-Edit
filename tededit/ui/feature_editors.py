@@ -1,9 +1,10 @@
 """Bespoke editors for Decals, Tracks and AI Zones, shared by both shells."""
 
 import numpy as np
-from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QLabel, QSizePolicy, QTableWidget, QTableWidgetItem,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from ..controllers.features import ATLAS_CELLS, ATLAS_MISSING
 from .bindings import Links
@@ -48,9 +49,7 @@ class DecalPicker(QWidget):
         atlas = self.controller.atlas()
         self._image = None
         if atlas is not None:
-            pixels = np.ascontiguousarray(atlas, dtype=np.uint8)
-            self._image = QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0],
-                                 QImage.Format.Format_RGBA8888).copy()
+            self._image = _rgba_image(atlas)
         self.setToolTip("Click a cell to choose the decal texture" if self._image is not None else ATLAS_MISSING)
         self.update()
 
@@ -99,14 +98,197 @@ class DecalPicker(QWidget):
         painter.end()
 
 
-def decal_picker(scope, key, setting, parent):
-    """The BESPOKE entry for editor id decal_picker; released with its host scope."""
-    picker = DecalPicker(scope._binder.registry.setting(key)[0], parent)
+def _rgba_image(pixels):
+    pixels = np.ascontiguousarray(pixels, dtype=np.uint8)
+    return QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0],
+                  QImage.Format.Format_RGBA8888).copy()
 
-    def release(*_, destroyed=False):
-        if release in scope._releases:
-            scope._releases.discard(release)
-            picker.release()
-    scope._releases.add(release)
-    picker.destroyed.connect(lambda *_: release(destroyed=True))
-    return picker
+
+def _labels(combo):
+    return [combo.itemText(i) for i in range(combo.count())]
+
+
+class FeatureRecordList(QWidget):
+    """The family's records with the controller's notice below (H1, H10, H18).
+    Choosing one selects it in every view, as the Legacy dock's list does."""
+
+    def __init__(self, controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self._links = Links()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.combo = QComboBox(self)
+        self.combo.setAccessibleName(f"{controller.title} list")
+        self.notice = QLabel(self)
+        self.notice.setWordWrap(True)
+        self.notice.setProperty("role", "muted")
+        layout.addWidget(self.combo)
+        layout.addWidget(self.notice)
+        self.setFocusProxy(self.combo)
+        self.combo.activated.connect(self._activated)
+        self._links.connect(controller.record_loaded, self.sync)
+        self._links.connect(controller.availability_changed, self.sync)
+        self.sync()
+
+    def release(self):
+        self._links.release()
+
+    def sync(self):
+        labels = self.controller.labels()
+        blocked = self.combo.blockSignals(True)
+        if _labels(self.combo) != labels:
+            self.combo.clear()
+            self.combo.addItems(labels)
+        self.combo.setCurrentIndex(self.controller.record)
+        self.combo.setEnabled(bool(labels))
+        self.combo.setToolTip(self.controller.error())
+        self.combo.blockSignals(blocked)
+        notice = self.controller.notice().strip()
+        self.notice.setText(notice)
+        self.notice.setVisible(bool(notice))
+
+    def _activated(self, index):
+        self.controller.choose(index)
+
+
+class TrackPoints(QWidget):
+    """The current track's control points; choosing one selects it in every view."""
+
+    def __init__(self, controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self._links = Links()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.combo = QComboBox(self)
+        self.combo.setAccessibleName("Current control point")
+        layout.addWidget(self.combo)
+        self.setFocusProxy(self.combo)
+        self.combo.activated.connect(self._activated)
+        self._links.connect(controller.record_loaded, self.sync)
+        self._links.connect(controller.availability_changed, self.sync)
+        self.sync()
+
+    def release(self):
+        self._links.release()
+
+    def sync(self):
+        record = self.controller.current()
+        labels = [str(i) for i in range(len(record.points))] if record else []
+        blocked = self.combo.blockSignals(True)
+        if _labels(self.combo) != labels:
+            self.combo.clear()
+            self.combo.addItems(labels)
+        self.combo.setCurrentIndex(self.controller.point)
+        self.combo.setEnabled(bool(labels))
+        self.combo.blockSignals(blocked)
+
+    def _activated(self, index):
+        self.controller.choose_point(index)
+
+
+class ZoneHints(QTableWidget):
+    """The selected zone's hints; choosing a row loads its token and value."""
+
+    def __init__(self, controller, parent=None):
+        super().__init__(0, 2, parent)
+        self.controller = controller
+        self._links = Links()
+        self.setAccessibleName("Zone hints")
+        self.setHorizontalHeaderLabels(["Hint Token", "Hint Value"])
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.horizontalHeader().setStretchLastSection(True)
+        self.setMinimumHeight(120)
+        self.currentCellChanged.connect(self._row_changed)
+        self._links.connect(controller.record_loaded, self.sync)
+        self._links.connect(controller.availability_changed, self.sync)
+        self.sync()
+
+    def release(self):
+        self._links.release()
+
+    def sync(self):
+        record = self.controller.current()
+        hints = tuple(record.hints) if record is not None else ()
+        blocked = self.blockSignals(True)
+        if self.rowCount() != len(hints) or any(
+                self.item(row, 0) is None or self.item(row, 0).text() != str(token)
+                or self.item(row, 1).text() != str(value) for row, (token, value) in enumerate(hints)):
+            self.setRowCount(len(hints))
+            for row, hint in enumerate(hints):
+                for column, value in enumerate(hint):
+                    self.setItem(row, column, QTableWidgetItem(str(value)))
+        if 0 <= self.controller.hint < len(hints):
+            self.setCurrentCell(self.controller.hint, 0)
+        else:
+            self.clearSelection()
+        self.blockSignals(blocked)
+
+    def _row_changed(self, row, *_):
+        if row >= 0:
+            self.controller.set("hints", row)
+
+
+class DecalCell(QToolButton):
+    """The context bar's view of the chosen atlas cell; a click opens the
+    picker in Tool Details."""
+    details_requested = Signal(str)
+
+    def __init__(self, controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self._links = Links()
+        self.setObjectName("decals.picker")
+        self.setAccessibleName("Decal texture")
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.setIconSize(QSize(24, 24))
+        self.clicked.connect(self._request_details)
+        self._links.connect(controller.changed, self._changed)
+        self.sync()
+
+    def _request_details(self, _checked=False):
+        self.details_requested.emit("decals.picker")
+
+    def release(self):
+        self._links.release()
+
+    def _changed(self, name):
+        if name in ("column", "row", "atlas"):
+            self.sync()
+
+    def sync(self):
+        column, row = self.controller.get("column") or 0, self.controller.get("row") or 0
+        cell = self.controller.atlas_cell(column, row)
+        self.setText(f"Decal {column},{row}")
+        if cell is None:
+            self.setIcon(QIcon())
+            self.setToolTip(ATLAS_MISSING)
+        else:
+            self.setIcon(QIcon(QPixmap.fromImage(_rgba_image(cell))))
+            self.setToolTip("Choose the decal texture in Tool Details")
+
+
+def _scoped(cls):
+    """A BESPOKE builder for an editor bound to its controller: it is
+    registered for its key and released with its host scope or when it dies."""
+    def build(scope, key, setting, parent):
+        editor = cls(scope._binder.registry.setting(key)[0], parent)
+        scope.register_editor(key, editor)
+
+        def release(*_, destroyed=False):
+            if release in scope._releases:
+                scope._releases.discard(release)
+                editor.release()
+        scope._releases.add(release)
+        editor.destroyed.connect(lambda *_: release(destroyed=True))
+        return editor
+    return build
+
+
+decal_picker = _scoped(DecalPicker)
+decal_cell = _scoped(DecalCell)
+feature_record = _scoped(FeatureRecordList)
+track_points = _scoped(TrackPoints)
+zone_hints = _scoped(ZoneHints)

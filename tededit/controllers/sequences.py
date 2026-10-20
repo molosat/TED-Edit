@@ -228,8 +228,9 @@ class CinematicsController(SequenceController):
 
     SETTINGS = (
         Setting("slot", int, None, "Track", "Cinematic", 0, state_source=StateSource.SESSION,
-                editor_id="track_slots"),
-        Setting("frame", int, 0, "Frame", "Cinematic", 1, state_source=StateSource.SESSION, editor_id="timeline"),
+                editor_id="track_slots", choices=tuple(TRACK_NAMES.items()), surface="bar"),
+        Setting("frame", int, 0, "Frame", "Cinematic", 1, state_source=StateSource.SESSION, editor_id="timeline",
+                surface="bar"),
         Setting("keys", object, None, "Keys", "Cinematic", 2, state_source=StateSource.RECORDS,
                 editor_id="cinematic_keys", applicability=_open),
         Setting("look_through", bool, False, "Look Through Camera (3D)", "Cinematic", 3, applicability=_open),

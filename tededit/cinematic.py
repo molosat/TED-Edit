@@ -84,6 +84,15 @@ class CinematicDocument:
         for callback in tuple(self.callbacks):
             callback(self)
 
+    def _notify_saved(self):
+        """A save changes the path and dirty state, not the content: listeners
+        see ``saving`` set (the session keeps Undo's target)."""
+        self.saving = True
+        try:
+            self._notify()
+        finally:
+            self.saving = False
+
     def slot(self, slot):
         matches = [track for track in self.tec.slots if track.slot_id == slot]
         if len(matches) != 1:
@@ -237,5 +246,5 @@ class CinematicDocument:
             _atomic_write(path.with_suffix(path.suffix + ".bak"), path.read_bytes())
         _atomic_write(path, data)
         self.path, self._saved = path, data
-        self._notify()
+        self._notify_saved()
         return path

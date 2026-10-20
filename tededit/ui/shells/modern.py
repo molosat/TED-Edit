@@ -17,13 +17,21 @@ from ..view_host import ViewportOverlays
 from . import DEFERRED_REASON, Shell
 from .chips import CameraChips, LayerChips, KeyHintStrip
 from .context_bar import ContextBar
-from .right_panel import RightPanel, TOOL_COMMANDS, layer_setting
+from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
 
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
         "Environment")
 CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
-WELCOME = "Choose Height, Texture, Passability, Water or Objects to edit. Search commands with Ctrl+K."
+WELCOME = "Choose a tool in the rail to edit. Search commands with Ctrl+K."
+# Rail entries and the controllers whose bar and Tool Details they show (Decision 10).
+ENTRY_CONTROLLERS = {"Height": "height", "Texture": "texture", "Passability": "passability", "Water": "water",
+                     "Objects": "objects", "Decals": "decals", "Tracks": "tracks", "AI Zones": "zones",
+                     "Cinematics": "cinematics", "Environment": "environment"}
+CONTROLLER_ENTRIES = {controller: entry for entry, controller in ENTRY_CONTROLLERS.items()}
+# Tool Details pages without a rail entry, and the entry the rail highlights for them.
+DETAIL_PAGES = {"events": "Cinematics"}
+FEATURE_ENTRIES = ("Decals", "Tracks", "AI Zones")
 
 
 def modern_minimum(window):
@@ -46,7 +54,9 @@ class ModernShell(Shell):
     LAYOUT_KEY = "modernLayout"
     RAIL = RAIL
     RAIL_TOOLS = {"Height": lambda hub: hub.height.get("operation"), "Texture": "Paint texture",
-                  "Passability": "Paint passability", "Water": "Water", "Objects": "Select"}
+                  "Passability": "Paint passability", "Water": "Water", "Objects": "Select",
+                  "Decals": "Decals", "Tracks": "Tracks", "AI Zones": "AI Zones",
+                  "Cinematics": "Cinematics", "Environment": "Environment"}
 
     @theme_batch()
     def build(self):
@@ -190,7 +200,7 @@ class ModernShell(Shell):
             for page, _controls, _rows in self.context_bar.pages.values():
                 page.hide()
         if delivered:
-            controller_id = name.lower()
+            controller_id = ENTRY_CONTROLLERS[name]
             self.context_bar.show_controller(controller_id)
             self.right_panel.show_controller(controller_id)
         if not name:
@@ -252,6 +262,8 @@ class ModernShell(Shell):
             finally:
                 self._activating_rail = False
             if not accepted:
+                if name in FEATURE_ENTRIES:
+                    self._show_unavailable(name, target)
                 return False
             self.show_entry(name)
             self.hint.activate(name)
@@ -259,12 +271,42 @@ class ModernShell(Shell):
             self.show_entry(name)
         return True
 
+    def show_tool_page(self, page):
+        """Show a Tool Details page with no rail entry (the replay events)."""
+        if page not in DETAIL_PAGES:
+            return False
+        self.right_panel.focus_details(page)
+        return True
+
+    def _show_unavailable(self, name, tool):
+        """A refused feature entry says why in the bar (land maps only, or the
+        tool's reason) instead of leaving the previous tool's bar up."""
+        from ...controllers.features import LAND_ONLY
+        session = self.window.controllers.session_controller
+        doc = session.map_document
+        if doc is None:
+            reason = "Open a map"
+        elif getattr(doc, "kind", "unknown") != "land":
+            reason = LAND_ONLY
+        else:
+            choice = next((c for c in session.choices("tool") if c.value == tool), None)
+            reason = choice.reason if choice is not None and choice.reason else f"{name} is unavailable"
+        self.show_entry("")
+        self.entry = name
+        self.context_title.setText(name)
+        self.context_message.setText(reason)
+        self.legacy_button.hide()
+        button = self.rail_buttons.get(name)
+        if button is not None:
+            button.setChecked(True)
+
     def sync_tool_presentation(self):
         tool = self.window.controllers.tool()
         from ...controllers.terrain import HEIGHT_TOOLS
         name = ("Height" if tool in HEIGHT_TOOLS else "Texture" if tool == "Paint texture" else
                 "Passability" if tool == "Paint passability" else "Water" if tool == "Water" else
-                "Objects" if tool in ("Select", "Place") else "")
+                "Objects" if tool in ("Select", "Place") else
+                tool if tool in (*FEATURE_ENTRIES, "Cinematics", "Environment") else "")
         self.show_entry(name)
 
     def _build_overlays(self):
@@ -421,7 +463,7 @@ class ModernShell(Shell):
         pinned = layout.get("pinned", False)
         tab = layout.get("tab", 0)
         width = layout.get("panel_width", 296)
-        if (details not in ("", "height", "texture", "passability", "water", "objects") or type(pinned) is not bool
+        if (details not in ("", *CONTROLLER_ENTRIES, *DETAIL_PAGES) or type(pinned) is not bool
                 or type(tab) is not int or tab not in range(5) or type(width) is not int or not 200 <= width <= 800):
             return False
         collapsed = layout.get("browser_collapsed", False)
@@ -449,7 +491,7 @@ class ModernShell(Shell):
         if self.context_bar.isAncestorOf(widget):
             for controller_id, (page, _controls, _rows) in self.context_bar.pages.items():
                 if page.isAncestorOf(widget):
-                    self.show_entry(controller_id.title())
+                    self.show_entry(CONTROLLER_ENTRIES[controller_id])
                     self.context_bar.reveal_editor(widget)
                     break
         else:
@@ -458,11 +500,14 @@ class ModernShell(Shell):
 
     def reachable(self):
         # Lazy pages expose their schema entries before allocating the editors.
-        tools = {name.lower() for name in self.RAIL_TOOLS}
-        settings = {key for key, (controller, _setting) in self.window.controllers.registry.settings()
+        registry = self.window.controllers.registry
+        tools = {ENTRY_CONTROLLERS[name] for name in self.RAIL_TOOLS} | set(DETAIL_PAGES)
+        settings = {key for key, (controller, _setting) in registry.settings()
                     if controller.id in tools or layer_setting(key)}
-        commands = {key for tool in tools for key in TOOL_COMMANDS.get(tool, ())}
-        return super().reachable() | settings | commands
+        commands = {key for tool in tools for key in tool_commands(registry, tool)}
+        commands |= {key for setting in settings for key in SETTING_COMMANDS.get(setting, ())}
+        # The rail is Modern's tool selector.
+        return super().reachable() | settings | commands | {"session.tool"}
 
     def deferred(self):
         """Every schema entry this shell does not expose, with its reason (§8.2);

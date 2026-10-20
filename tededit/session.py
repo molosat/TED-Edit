@@ -98,6 +98,11 @@ class Session(QObject):
         callbacks = getattr(document, "callbacks", None)
         if callbacks is not None:
             def listener(changed, kind=kind):
+                # The last edited document is the one Undo and Redo act on, so a
+                # pinned cinematic edit is undone before the map's last stroke.
+                # A save is not an edit.
+                if not getattr(changed, "saving", False):
+                    self.set_target(kind)
                 self.document_edited.emit(kind, changed)
             # First, so controllers see an edit before the views and docks do.
             callbacks.insert(0, listener)
@@ -110,6 +115,8 @@ class Session(QObject):
             self._history_listeners[kind] = history_listener
         if kind == "map" and old is not document:
             self.set_selection(())
+        if document is None and self.target == kind:
+            self.set_target("map")
         self.document_replaced.emit(kind, document)
 
     def path(self, kind):

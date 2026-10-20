@@ -339,7 +339,7 @@ def test_open_map_refreshes_chrome_once(modern_objects, app, monkeypatch, tmp_pa
     names = [name for name, _ in calls]
     assert names.count("replace") == 1 and names.count("rebuild") == 1
     assert set(panel.outliner.rows) == {o.objectid for o in window.document.objects}
-    assert browser.model.cards and all(c.kind in (window.document.kind, "texture") for c in browser.model.cards)
+    assert browser.model.cards and all(c.kind in (window.document.kind, "texture", "decal", "track_texture") for c in browser.model.cards)
 
 
 def test_hover_readout_follows_type_name_changes(modern_objects, app):

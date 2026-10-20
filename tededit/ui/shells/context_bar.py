@@ -1,8 +1,17 @@
 """A single non-scrolling prefix of a controller's common settings."""
 from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QToolButton, QWidget
-from ..controls import PAGE_PARTS, build_control
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QWidget
+from ..controls import build_control
 from ..theme import apply_theme, theme_batch
+
+HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fill",
+         "passability": "LMB / MMB paint", "objects": "Shift wheel type · Q/E rotate",
+         "decals": "Shift place · Ctrl toggle · Del delete", "tracks": "Ctrl+Shift new · Shift add point",
+         "zones": "Shift paint · Shift+MMB erase · Ctrl create"}
+# Commands the bar shows after a controller's settings, and when they show.
+BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
+                "cinematics": (("cinematic.add_key", "cinematic.delete_key"), lambda c: True),
+                "environment": (("environment.add", "environment.remove", "environment.mirror_sun"), lambda c: True)}
 
 
 class ContextBar(QFrame):
@@ -19,6 +28,7 @@ class ContextBar(QFrame):
         self.row.setSpacing(6)
         self.pages = {}
         self.controls = {}
+        self.command_rows = {}   # controller id -> (holder, controller, shown)
         self.controller_id = ""
         self._revealed_key = ""
         self._overflow_timer = QTimer(self)
@@ -56,27 +66,55 @@ class ContextBar(QFrame):
             entries = [(key, setting) for key, (controller, setting) in self.registry.settings()
                        if controller.id == controller_id and setting.surface == "bar"]
             for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
-                if setting.editor_id in PAGE_PARTS:   # shown by its page editor
-                    continue
                 holder = QWidget(page)
                 row = QHBoxLayout(holder)
                 row.setContentsMargins(0, 0, 0, 0)
                 row.setSpacing(4)
                 label = QLabel(setting.label, holder)
-                control = build_control(self.scope, key, setting, holder)
+                control = build_control(self.scope, key, setting, holder, surface="bar")
+                if hasattr(control, "details_requested"):   # a compact editor opens its full form
+                    self.scope._links.connect(control.details_requested, self.details_requested)
                 row.addWidget(label)
                 row.addWidget(control)
                 layout.addWidget(holder)
                 controls[key] = control
                 rows.append((key, holder))
+            if controller_id in BAR_COMMANDS:
+                self._build_commands(controller_id, page, layout)
             self.row.insertWidget(0, page)
             self.pages[controller_id] = page, controls, rows
             apply_theme(page)
         page, self.controls, _rows = self.pages[controller_id]
         page.show()
-        self.hints.setText({"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fill",
-                            "passability": "LMB / MMB paint", "objects": "Shift wheel type · Q/E rotate"}.get(controller_id, ""))
+        self.hints.setText(HINTS.get(controller_id, ""))
         self._schedule_overflow()
+
+    def _build_commands(self, controller_id, page, layout):
+        ids, shown = BAR_COMMANDS[controller_id]
+        holder = QWidget(page)
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        controller = None
+        for cid in ids:
+            controller, command = self.registry.command(cid)
+            button = QPushButton(command.label, holder)
+            button.setObjectName(cid)
+            self.scope.bind_command(button, cid)
+            row.addWidget(button)
+        layout.addWidget(holder)
+        self.command_rows[controller_id] = holder, controller, shown
+        for signal in (getattr(controller, "pending_changed", None), controller.availability_changed):
+            if signal is not None:
+                self.scope._links.connect(signal, self._sync_commands)
+        self._sync_commands()
+
+    def _sync_commands(self, *_):
+        for holder, controller, shown in self.command_rows.values():
+            visible = bool(shown(controller))
+            if visible != (not holder.isHidden()):
+                holder.setVisible(visible)
+                self._schedule_overflow()
 
     def _more_clicked(self):
         self.details_requested.emit("")
@@ -120,6 +158,9 @@ class ContextBar(QFrame):
             return
         self.more_menu.clear()
         available = max(0, self.width()-self.more.sizeHint().width()-self.hints.sizeHint().width()-44)
+        commands = self.command_rows.get(self.controller_id)
+        if commands is not None and not commands[0].isHidden():
+            available = max(0, available - commands[0].sizeHint().width() - 6)
         rows = self.pages[self.controller_id][2]
         used = sum(holder.sizeHint().width()+6 for key, holder in rows if key == self._revealed_key)
         suffix = False
