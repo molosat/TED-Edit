@@ -21,6 +21,8 @@ class Stroke:
     objects_before: object = None
     objects_after: object = None
     redo_before: tuple = ()
+    # Controller-owned selections around the edit, {name: (before, after)}.
+    selections: dict = field(default_factory=dict)
 
 
 class History:
@@ -35,6 +37,9 @@ class History:
         self._redo: list[Stroke] = []
         self.stroke: Stroke | None = None
         self.callbacks = []
+        # (entry, "before" | "after", serial) of the latest undo or redo.
+        self.last_restored = None
+        self._restores = 0
 
     def _notify(self):
         for callback in tuple(self.callbacks):
@@ -146,6 +151,8 @@ class History:
         if not source:
             return False
         entry = source.pop()
+        self._restores += 1
+        self.last_restored = (entry, which, self._restores)
         for name, change in entry.planes.items():
             getattr(self.document, name)[change.rows, change.columns] = getattr(change, which)
         state = getattr(entry, f"objects_{which}")

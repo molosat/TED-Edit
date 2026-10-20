@@ -160,16 +160,16 @@ def test_reconfigure_ignores_focus_out_from_retiring_editors(dock, settings_map,
     # against the document being swapped in (or against no document).
     doc, raw = settings_map
     retiring = dock.editors["map.name"]
-    scroll = dock.widget()
-    original = scroll.takeWidget
+    layout = dock.editor._layout   # the shared editor swaps its page in this layout
+    original = layout.removeWidget
     detached = []
 
-    def take_widget():
+    def remove_widget(widget):
         retiring.commit()   # the editingFinished slot; called directly so a failure raises here
         detached.append(True)
-        return original()
+        return original(widget)
 
-    monkeypatch.setattr(scroll, "takeWidget", take_widget)
+    monkeypatch.setattr(layout, "removeWidget", remove_widget)
     other = MapDocument.from_bytes(raw, "other.ted") if replacement == "other" else None
     dock.configure(other)
     assert detached == [True]

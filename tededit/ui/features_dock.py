@@ -9,8 +9,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
 
 from ..features import HINT_TOKENS, TOOLS, capability, connection_types
 from .settings_dock import FloatSpin
-from ..controllers.features import BUTTONS, ZONE_MODES, ZONE_SETTINGS
+from ..controllers.features import BUTTONS, DECAL_RENDER_MODES, ZONE_MODES, ZONE_SETTINGS
 from .bindings import Links, dock_context
+from .feature_editors import DecalPicker
 
 
 class FeaturesDock(QDockWidget):
@@ -45,17 +46,21 @@ class FeaturesDock(QDockWidget):
             if family == "decals":
                 self._line(form, family, "position", "Position x, y, z")
                 mode = QComboBox()
-                mode.addItems([str(i) for i in range(14)])
+                mode.addItems(list(DECAL_RENDER_MODES))
                 self._control(form, family, "render_mode", "Render Mode", mode)
+                self._control(form, family, "scale_lock", "", QCheckBox("Scale X and Y Simultaneously"))
                 for key, label, low, high in (("scale_x", "Scale X", 1, 100),
                         ("scale_y", "Scale Y", 1, 100), ("angle", "Angle (degrees)", -1e12, 1e12),
                         ("intensity", "Intensity", .1, 1)):
                     self._spin(form, family, key, label, low, high)
+                self.decal_picker = DecalPicker(self.controllers.decals)
+                form.addRow("Decal", self.decal_picker)
                 for key, label in (("column", "Picker column"), ("row", "Picker row")):
                     spin = QSpinBox()
                     spin.setRange(0, 3)  # pass14 §1, audited 16-slot atlas
                     self._control(form, family, key, label, spin)
-                self._buttons(layout, family, ("Place decal", "Move", "Rotate", "Scale", "Apply fields", "Delete decal"))
+                self._buttons(layout, family, ("Place decal", "Place decal at view centre", "Move", "Rotate",
+                                               "Scale", "Apply fields", "Delete decal"))
             elif family == "tracks":
                 texture = QComboBox()
                 texture.setEditable(True)
@@ -164,6 +169,9 @@ class FeaturesDock(QDockWidget):
             layout.addWidget(button)
 
     def release(self):
+        picker = getattr(self, "decal_picker", None)   # absent when construction failed early
+        if picker is not None:
+            picker.release()
         for name in ("_links", "binder"):
             resource = getattr(self, name, None)
             if resource is not None:

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget,
 
 from ..replay import EVENT_TYPES, OpaqueEntry, hard_point_crc
 from ..controllers import Controllers
-from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, read_pending,
+from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending,
                        pending_value, display_matches, values_equal, PendingEdit, PendingInputError)
 from .prompts import QtPrompts
 
@@ -98,15 +98,30 @@ class PendingReplayDelegate(QStyledItemDelegate):
             self.dock.notice.setText(str(exc))
 
 
-class EventsDock(QDockWidget):
-    changed = Signal()
-    frame_changed = Signal(int)
-
+class EventsDock(ForwardingDock):
     def __init__(self, parent=None, settings=None, session=None, controllers=None, binder=None):
         super().__init__("Events", parent)
         self.setObjectName("eventsDock")
         if controllers is None and session is not None and getattr(parent, "controllers", None) is None:
             controllers = Controllers(session, prompts=QtPrompts(parent))
+        controllers, binder = dock_context(parent, controllers, binder)
+        self._mount(EventsEditor, None, settings=settings, controllers=controllers, binder=binder)
+
+    # The position spins shadow QWidget.x/y on the dock, as they did before the
+    # editor was shared; __getattr__ never sees names the class already has.
+    x = property(lambda self: self.editor.x)
+    y = property(lambda self: self.editor.y)
+
+
+class EventsEditor(QWidget):
+    """Replay file commands, event table and editors for the session's replay;
+    shared by the Legacy dock and Modern Tool Details."""
+    changed = Signal()
+    frame_changed = Signal(int)
+
+    def __init__(self, parent=None, settings=None, controllers=None, binder=None):
+        super().__init__(parent)
+        self.setObjectName("eventsEditor")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
         self.binder = self.binder.scope(self)
         self.controller = self.controllers.events
@@ -119,8 +134,7 @@ class EventsDock(QDockWidget):
         self._syncing_playback = False
         self._frame_edit_target = None
         self._refreshing = False
-        body = QWidget()
-        layout = QVBoxLayout(body)
+        layout = QVBoxLayout(self)
         file_row = QHBoxLayout()
         for label, command_id in (("New", "replay.new"), ("Open", "replay.open"),
                                    ("Save", "replay.save"), ("Save As", "replay.save_as")):
@@ -215,7 +229,6 @@ class EventsDock(QDockWidget):
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
-        self.setWidget(DockScroll(body))
         self.binder.register_editor("events.frame", self.current_frame, prepare=self.prepare_frame_pending)
         self.binder.register_editor("events.entries", self.table, prepare=self.prepare_pending)
         self._links.connect(self.controller.status, self._status)

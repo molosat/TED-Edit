@@ -195,6 +195,7 @@ class MainWindow(QMainWindow):
         self.view.objects_controller = self.controllers.objects
         self.view.centre_camera_requested.connect(self.controllers.camera.centre_on)
         self.view.pending_track = self.controllers.tracks.pending
+        self.view.pending_track_edited = self.controllers.tracks.pending_edited
         self.tabs.addTab(self.view, "2D Map")
         self.tabs.addTab(QLabel("Select this tab to load the 3D terrain view."), "3D View")
         self.view_host = ViewHost(self, self.tabs)
@@ -206,13 +207,18 @@ class MainWindow(QMainWindow):
         self.view.feature_selected.connect(self._select_feature)
         self.view.decal_place_requested.connect(self._place_decal)
         self.view.decal_move_requested.connect(self._move_decal)
+        self.view.decal_select_requested.connect(self._select_decal)
+        self.controllers.decals.selection_changed.connect(self.view.set_decal_selection)
         self.cancel_track_shortcut = QShortcut(QKeySequence("Escape"), self)
         self.cancel_track_shortcut.setEnabled(False)
-        self.cancel_track_shortcut.activated.connect(self.view.clear_track_placement)
+        self.cancel_track_shortcut.activated.connect(self._cancel_track)
+        self.controllers.tracks.pending_changed.connect(self.view.sync_pending_track)
+        self.view.track_point_requested.connect(self._track_point)
         self.view.track_placement_changed.connect(self._track_placement_changed)
         self.view.zone_cells_requested.connect(self._zone_cells)
         self.view.zone_connect_requested.connect(self._zone_connect)
         self.view.zone_centre_requested.connect(self._zone_centre)
+        self.view.zone_ctrl_requested.connect(self._zone_ctrl)
         self.controllers.zones.changed.connect(self._zone_setting_changed)
         self.shell = None
         self._shell_refresh_depth = 0
@@ -761,6 +767,7 @@ class MainWindow(QMainWindow):
         self._render_rasters()
         self._clear_terrain_features()
         self.view.set_feature_textures(None, {})
+        self.controllers.decals.set_atlas(None)
         self.view.show_model(model)
         self._configure_features(model, self.document is not None and self.document.editable)
         self._refresh_track_textures()
@@ -1163,7 +1170,8 @@ class MainWindow(QMainWindow):
         tool = self.controllers.tool()
         if self.shell is not None and self.shell.name == "modern":
             from ..controllers.terrain import HEIGHT_TOOLS
-            if tool not in (*HEIGHT_TOOLS, "Paint texture", "Paint passability", "Water", "Select", "Place"):
+            if tool not in (*HEIGHT_TOOLS, "Paint texture", "Paint passability", "Water", "Select", "Place",
+                            "Decals", "Tracks", "AI Zones"):
                 tool = None
         editable = self.document is not None and self.document.editable
         view.set_tool(tool)
@@ -1809,6 +1817,7 @@ class MainWindow(QMainWindow):
         self._particle_assets_requested = None
         self._feature_textures_requested = None
         self.view.set_feature_textures(None, {})
+        self.controllers.decals.set_atlas(None)
         self._clear_terrain_features()
         if self.terrain_view is not None:
             self.terrain_view.set_textures({})
@@ -1968,6 +1977,7 @@ class MainWindow(QMainWindow):
                 return
             atlas, images, failures = result
             self.view.set_feature_textures(atlas, images)
+            self.controllers.decals.set_atlas(atlas)
             self._rebuild_terrain_features()
             if failures:
                 self.statusBar().showMessage("Feature texture fallbacks: " + "; ".join(failures))
@@ -2642,8 +2652,33 @@ class MainWindow(QMainWindow):
             self.view.select_feature(family, index, center=False)
 
     def view_centre_world(self):
+        hit = self._terrain_centre_hit()
+        if hit is not None:
+            return hit
         centre = self.view.mapToScene(self.view.viewport().rect().center())
         return grid_to_world(centre.x(), -centre.y())
+
+    def _terrain_centre_hit(self):
+        """The ground under the 3D view centre when the 3D workspace is shown (Decision 9)."""
+        view = self.terrain_view
+        if view is None or not view.isVisible() or not hasattr(view, "pick_ground"):
+            return None
+        from PySide6.QtCore import QPointF
+        width, height = view.view_size()
+        hit = view.pick_ground(QPointF(width / 2, height / 2))
+        return None if hit is None else (float(hit[0]), float(hit[1]))
+
+    def view_centre_ground(self):
+        """The ground point under the view centre, or None off the map."""
+        doc = self.document
+        if doc is None:
+            return None
+        if self.terrain_view is not None and self.terrain_view.isVisible():
+            return self._terrain_centre_hit()
+        x, y = self.view_centre_world()
+        if not (0 <= x <= doc.width * 20 and 0 <= y <= doc.height * 20):
+            return None
+        return x, y
 
     def _run_feature(self, command):
         return self.controllers.decals._run(command)
@@ -2653,6 +2688,16 @@ class MainWindow(QMainWindow):
 
     def _move_decal(self, index, dx, dy):
         self.controllers.decals.move_by(index, dx, dy)
+
+    def _cancel_track(self):
+        self.controllers.registry.run("tracks.cancel_track")
+
+    def _track_point(self, x, y, start):
+        tracks = self.controllers.tracks
+        tracks.start_at(x, y) if start else tracks.extend_at(x, y)
+
+    def _select_decal(self, index, toggle):
+        self.controllers.decals.select_decal(None if index < 0 else index, toggle=toggle)
 
     def _zone_brush_changed(self, *_):
         zones = self.controllers.zones
@@ -2679,6 +2724,10 @@ class MainWindow(QMainWindow):
     def _zone_connect(self, index, other):
         if self.document is not None:
             self.controllers.zones.connect(index, other)
+
+    def _zone_ctrl(self, x, y):
+        if self.document is not None:
+            self.controllers.zones.ctrl_click(x, y)
 
     def _zone_centre(self, index, gx, gy):
         if self.document is not None:

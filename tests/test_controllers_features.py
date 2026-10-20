@@ -79,7 +79,8 @@ def test_pending_track_gates_finish_and_cancel(feature_hub):
     assert hub.registry.state("tracks.finish_track").enabled == \
         features.capability("tracks", doc.kind, "new_track").enabled
     hub.registry.run("tracks.cancel_track")
-    assert tracks.pending.active  # without a host nothing clears the view's placement
+    # Phase 4 (§3.2): Cancel discards the controller's pending points; views redraw from it.
+    assert not tracks.pending.active and not tracks.pending.points
 
 
 def test_zone_mode_clears_when_its_gate_closes(feature_hub):

@@ -11,13 +11,15 @@ import math
 from PySide6.QtCore import Signal
 
 from .. import kernel
-from ..features import HINT_TOKENS, PendingTrack, capability, connection_code, connection_types
-from ..raster import grid_to_world
+from ..features import (HINT_TOKENS, PendingTrack, capability, connection_code, connection_types,
+                        zone_brush_cells)
+from ..raster import grid_to_world, world_to_grid
 from .base import ToolController
+from .feature_tools import DecalDrag, PointDrag, ZoneStroke
 from .schema import Applicability, Command, CommitPolicy, Setting, StateSource
 
 BUTTONS = {
-    "decals": {"Place decal": "add", "Move": "move", "Rotate": "rotate", "Scale": "scale",
+    "decals": {"Place decal": "add", "Place decal at view centre": "place_centre", "Move": "move", "Rotate": "rotate", "Scale": "scale",
                "Apply fields": "set", "Delete decal": "delete"},
     "tracks": {"New track": "new_track", "Finish track": "finish_track",
                "Cancel track": "cancel_track", "Set texture": "set_texture", "Add track": "add", "Add point": "add_point", "Move point": "move_point",
@@ -41,6 +43,18 @@ DECAL_PLACEMENT = ("render_mode", "angle", "scale_x", "scale_y", "intensity", "c
 TRACK_RANGES = {"u_scroll": (-1, 1), "v_scroll": (-1, 1), "opacity": (0, 1), "start_opacity": (0, 1),
                 "end_opacity": (0, 1), "edge1_opacity": (0, 1), "edge2_opacity": (0, 1),
                 "u_stretch": (0, 1000), "z_adjust": (0, 1000)}
+# Inventory §13: the editor's thirteen names; the kernel also accepts 13, which
+# draws nothing (d3d/prims.py SKIPPED_MODES).
+DECAL_RENDER_MODES = ("Opaque", "Add", "Alpha", "Modulate", "Depth Sprite Add", "Depth Sprite Alpha",
+                      "Depth Sprite Modulate", "Diffuse Alpha", "Stencil Darken", "Stencil Darken Blur",
+                      "Heat", "Particle_Bump_Alpha", "Decal_Bump_Alpha", "13 (no effect)")
+LAND_ONLY = "Decals, tracks and AI zones exist on land maps only"
+ATLAS_MISSING = "The decal atlas D_MASTER_DECAL was not found in the game data"
+NO_TERRAIN = "Point at the terrain to place a decal"
+PENDING_OPEN = "Finish or cancel the pending track first"
+NO_TRACK = "Select a track or start one with Ctrl+Shift+click"
+NO_ZONE = "Select a zone"
+ATLAS_CELLS = 4
 NOT_EDITS = {("decals", "add"), ("tracks", "new_track"), ("tracks", "cancel_track"),
              *(("zones", mode) for mode in ZONE_MODES)}
 
@@ -175,9 +189,11 @@ class FeatureController(ToolController):
     def command_selected(self, command, selected, records, kind):
         return selected
 
+    GATE_ALIASES = {"finish_track": "new_track", "cancel_track": "new_track", "place_centre": "add"}
+
     def gate(self, command):
         kind, records = self.kind(), getattr(self.model, self.family, None)
-        gate = capability(self.family, kind, "new_track" if command in ("finish_track", "cancel_track") else command)
+        gate = capability(self.family, kind, self.GATE_ALIASES.get(command, command))
         selected = self.command_selected(command, self.record >= 0 or (self.family == "decals" and command == "add"),
                                          records, kind)
         enabled = self._available() and selected and (gate.enabled or command == "cancel_track")
@@ -217,7 +233,7 @@ class FeatureController(ToolController):
             return None
 
         def run():
-            gate = doc.feature_capability(self.family, "new_track" if command == "finish_track" else command)
+            gate = doc.feature_capability(self.family, self.GATE_ALIASES.get(command, command))
             if not gate.enabled:
                 raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
             return self.perform(doc, command)
@@ -225,6 +241,22 @@ class FeatureController(ToolController):
 
     def perform(self, doc, command):
         raise NotImplementedError
+
+    # Viewport gestures share one gate: a map, land, and the kernel capability.
+    def _gesture_gate(self, command):
+        doc = self.session.map_document
+        if doc is None:
+            return Applicability.when(False, "Open a map", "Open a map")
+        if doc.kind != "land":
+            return Applicability.when(False, LAND_ONLY, LAND_ONLY)
+        gate = doc.feature_capability(self.family, command)
+        return Applicability.when(gate.enabled, gate.reason or "Unavailable", gate.reason)
+
+    def _refused(self, command):
+        state = self._gesture_gate(command)
+        if not state.enabled:
+            self.report("warning", state.reason)
+        return not state.enabled
 
 
 class DecalsController(FeatureController):
@@ -236,7 +268,8 @@ class DecalsController(FeatureController):
     legacy_tools = ("Decals",)
     SETTINGS = (
         _field("position", str, "", "Position x, y, z", 0),
-        _field("render_mode", int, None, "Render Mode", 1, choices=tuple((i, str(i)) for i in range(14))),
+        _field("render_mode", int, None, "Render Mode", 1, choices=tuple(enumerate(DECAL_RENDER_MODES))),
+        _field("scale_lock", bool, False, "Scale X and Y Simultaneously", 2, tool=True),
         _field("scale_x", float, 10.0, "Scale X", 2, range=(1, 100)),
         _field("scale_y", float, 10.0, "Scale Y", 3, range=(1, 100)),
         _field("angle", float, 0.0, "Angle (degrees)", 4, range=(-1e12, 1e12)),
@@ -245,10 +278,219 @@ class DecalsController(FeatureController):
         _field("row", int, 0, "Picker row", 7, range=(0, 3)),
     )
     COMMANDS = _commands("decals")
+    selection_changed = Signal(tuple)
+
+    def __init__(self, hub):
+        super().__init__(hub)
+        self.selection = ()      # ordered; the last index is the primary, mirrored by record
+        self.drag = None
+        self._atlas = None
+        self._restores_seen = 0
+        self._fresh = True       # the next configured model is a newly opened map
+        self._decals_seen = ()   # the decal records the selection was last reconciled against
+
+    # Selection (H5): indices into the map's decals.
+    def _decals(self):
+        doc = self.session.map_document
+        return (doc.decals or ()) if doc is not None else ()
+
+    def _set_selection(self, selection, *, notify=True):
+        count = len(self._decals())
+        selection = tuple(dict.fromkeys(i for i in selection if 0 <= i < count))
+        changed = selection != self.selection
+        self.selection = selection
+        FeatureController.select_record(self, selection[-1] if selection else -1)
+        if changed:
+            self.selection_changed.emit(selection)
+            self.hub.notify_actions()   # Delete decal follows the selection
+        if notify:
+            self._host("select_feature_record", "decals", self.record, False)
+
+    def select_record(self, index):
+        """The record selector picks one decal; a selected decal becomes the primary."""
+        if index in self.selection:
+            selection = tuple(i for i in self.selection if i != index) + (index,)
+        else:
+            selection = (index,) if index >= 0 else ()
+        self._set_selection(selection, notify=False)
+
+    def select_decal(self, index, *, toggle=False):
+        """None clears (a plain click on empty ground); toggle is Ctrl."""
+        if index is None:
+            selection = self.selection if toggle else ()
+        elif toggle and index in self.selection:
+            selection = tuple(i for i in self.selection if i != index)
+        elif toggle:
+            selection = self.selection + (index,)
+        else:
+            selection = (index,)
+        self._set_selection(selection)
+
+    def document_changed(self, document=None, *, replaced=False):
+        """Reconcile the selection after an edit, an undo or redo, or a replacement."""
+        history = getattr(document, "history", None)
+        decals, seen = self._decals(), self._decals_seen
+        self._decals_seen = decals
+        if replaced:
+            self.drag = None
+            self._fresh = True
+            self._restores_seen = getattr(history, "_restores", 0)
+            self._set_selection((), notify=False)
+            return
+        restored = getattr(history, "last_restored", None)
+        if restored is not None and restored[2] != self._restores_seen:
+            self._restores_seen = restored[2]
+            entry, which, _ = restored
+            saved = entry.selections.get("decals")
+            if saved is not None:
+                self._set_selection(saved[0] if which == "before" else saved[1], notify=False)
+                return
+        # Edits that leave the decals alone (an object move, a height stamp) keep
+        # the selection and the unapplied placement drafts as they are.
+        if decals is seen or decals == seen:
+            return
+        self._set_selection(self.selection, notify=False)
+
+    def _edit(self, label, operation, after):
+        """Run decal edits as one entry and record the selection around them."""
+        doc = self.session.map_document
+        if doc is None:
+            return False
+        before = self.selection
+
+        def run():
+            with doc.grouped(label) as stroke:
+                result = operation(doc)
+                stroke.selections["decals"] = (before, after(doc) if callable(after) else tuple(after))
+            return stroke if result else None
+        stroke = self._run(run)
+        if stroke is None:
+            return False
+        self._set_selection(stroke.selections["decals"][1])
+        return True
+
+    def decal_at(self, x, y):
+        """The topmost decal whose footprint contains the world point (x, y)."""
+        decals = self._decals()
+        for index in range(len(decals) - 1, -1, -1):
+            decal = decals[index]
+            try:
+                cx, cy = (float(v) for v in decal.position[:2])
+                angle = float(decal.angle or 0.)
+                hx, hy = (abs(float(v)) / 2 for v in decal.scale)
+            except (TypeError, ValueError):
+                continue
+            c, s = math.cos(-angle), math.sin(-angle)
+            lx, ly = (x - cx) * c - (y - cy) * s, (x - cx) * s + (y - cy) * c
+            if abs(lx) <= hx and abs(ly) <= hy:
+                return index
+        return None
+
+    def footprint(self, x, y):
+        """The four world corners of a decal placed at (x, y) with the current settings."""
+        angle = math.radians(self.get("angle") or 0.)
+        hx, hy = abs(self.get("scale_x") or 0.) / 2, abs(self.get("scale_y") or 0.) / 2
+        c, s = math.cos(angle), math.sin(angle)
+        return [(x + px * c - py * s, y + px * s + py * c)
+                for px, py in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))]
+
+    # Placement (H4, §3.2).
+    def place_world(self, x, y):
+        if self._refused("add"):
+            return False
+        settings = self.decal_settings()
+        return self._edit("Add decals", lambda doc: doc.add_decal(x, y, **settings),
+                          lambda doc: (len(doc.decals) - 1,))
+
+    def place_centre(self):
+        hit = self._host("view_centre_ground")
+        if hit is None:
+            self.report("warning", NO_TERRAIN)
+            return False
+        return self.place_world(*hit[:2])
+
+    def delete_selection(self):
+        selection = self.selection
+        if not selection or self._refused("delete"):
+            return False
+
+        def delete(doc):
+            return all([doc.delete_decal(i) for i in sorted(selection, reverse=True)])
+        return self._edit("Delete decals", delete, ())
+
+    # Dragging the selection (H5).
+    def begin_drag(self, x, y):
+        decals = self._decals()
+        origins = {i: tuple(decals[i].position[:2]) for i in self.selection
+                   if decals[i].position is not None}
+        if not origins or self._refused("move"):
+            return False
+        self.drag = DecalDrag((x, y), origins)
+        return True
+
+    def drag_to(self, x, y):
+        if self.drag is not None:
+            self.drag.delta = (x - self.drag.start[0], y - self.drag.start[1])
+
+    def cancel_drag(self):
+        self.drag = None
+
+    def end_drag(self):
+        drag, self.drag = self.drag, None
+        if drag is None or drag.delta == (0.0, 0.0) or self._refused("move"):
+            return False
+        positions, selection = drag.positions(), self.selection
+
+        def move(doc):
+            return all([doc.move_decal(i, x, y) for i, (x, y) in positions.items()])
+        return self._edit("Move decals", move, selection)
+
+    def close_transients(self):
+        super().close_transients()
+        self.drag = None
+
+    # Picker (H1) and scale lock (H6).
+    def set_atlas(self, rgba):
+        self._atlas = rgba
+        self.changed.emit("atlas")
+
+    def atlas(self):
+        return self._atlas
+
+    def atlas_cell(self, column, row):
+        atlas = self._atlas
+        if atlas is None or not (0 <= column < ATLAS_CELLS and 0 <= row < ATLAS_CELLS):
+            return None
+        h, w = atlas.shape[:2]
+        return atlas[row*h//ATLAS_CELLS:(row+1)*h//ATLAS_CELLS,
+                     column*w//ATLAS_CELLS:(column+1)*w//ATLAS_CELLS]
+
+    def set(self, name, value, *, force=False):
+        result = super().set(name, value, force=force)
+        if result and name in ("scale_x", "scale_y") and self._values.get("scale_lock"):
+            other = "scale_y" if name == "scale_x" else "scale_x"
+            if self._values.get(other) != self._values.get(name):
+                super().set(other, self._values.get(name), force=force)
+        return result
+
+    def configure_model(self, model, editable_land=False):
+        # A newly opened map selects its first decal, as before; afterwards a
+        # cleared selection stays clear across edits.
+        self.model, self.editable_land = model, editable_land
+        selection = self.selection
+        if self._fresh and not selection and self.records():
+            selection = (0,)
+        self._fresh = model is None
+        self._set_selection(selection, notify=False)
 
     def record_values(self, record):
         if record is None:
-            return {"render_mode": 0, "scale_x": 10, "scale_y": 10, "intensity": 1}
+            # Clearing the selection keeps the placement settings, as the editor's
+            # placement globals do (inventory §13).
+            values = {key: self._values.get(key) for key in DECAL_PLACEMENT}
+            if values["render_mode"] is None:
+                values["render_mode"] = 0
+            return values
         values = {"position": _text(record.position), "render_mode": record.render_mode,
                   "angle": None if record.angle is None else math.degrees(record.angle),
                   "intensity": record.intensity}
@@ -275,7 +517,14 @@ class DecalsController(FeatureController):
                     scale=(self.get("scale_x"), self.get("scale_y")), intensity=self.get("intensity"),
                     picker=(self.get("column"), self.get("row")))
 
+    def command_selected(self, command, selected, records, kind):
+        return True if command == "place_centre" else selected
+
     def perform(self, doc, command):
+        if command == "place_centre":
+            return self.place_centre()
+        if command == "delete":
+            return self.delete_selection()
         if command == "add":
             self.hub.session_controller.set("tool", "Decals", force=True)
             self.hub.view.show_layer("decals")
@@ -297,20 +546,19 @@ class DecalsController(FeatureController):
         doc = self.session.map_document
         if doc is None:
             return None
-        x, y = grid_to_world(gx, gy)
-        settings = self.decal_settings()
-        result = self._run(lambda: doc.add_decal(x, y, **settings))
-        if result:
-            self._host("select_feature_record", "decals", len(doc.decals) - 1, False)
-        return result
+        return self.place_world(*grid_to_world(gx, gy))
 
     def move_by(self, index, dx, dy):
+        """The 2D drag: move the selection (selecting index first) by a grid delta."""
         doc = self.session.map_document
         if doc is None or not 0 <= index < len(doc.decals or ()):
             return None
-        x, y = doc.decals[index].position[:2]
-        wx, wy = grid_to_world(dx, dy)
-        return self._run(lambda: doc.move_decal(index, x + wx, y + wy))
+        if index not in self.selection:
+            self.select_decal(index)
+        if not self.begin_drag(0., 0.):
+            return None
+        self.drag_to(*grid_to_world(dx, dy))
+        return self.end_drag()
 
 
 TRACK_PROPERTY_KEYS = ("track_type", "segment_width", *TRACK_RANGES, "clamp_u", "clamp_v")
@@ -337,12 +585,119 @@ class TracksController(FeatureController):
         _field("track_width", float, 0.0, "Track Width (delta to all points)", 17, range=(-2e40, 2e40)),
     )
     COMMANDS = _commands("tracks")
+    pending_changed = Signal()
 
     def __init__(self, hub):
         super().__init__(hub)
         self.pending = PendingTrack()
         self.point = -1
         self.textures = ()
+        self.point_drag = None
+
+    # Gestures (H8). Points are world (x, y); z follows the terrain.
+    def _ground(self, doc, x, y):
+        from ..terrain import sample_height
+        if doc.heights is None:
+            return 0.
+        return float(sample_height(doc.heights, x, y) * doc.height_scale)
+
+    def _pending_changed(self):
+        self.pending_changed.emit()
+        self.request_refresh()
+
+    def pending_edited(self):
+        """A view edited the shared PendingTrack; every view redraws it."""
+        self._pending_changed()
+
+    def clear_pending(self):
+        self.pending.active = False
+        self.pending.points.clear()
+        self._pending_changed()
+
+    def arm_pending(self):
+        """The New track command: an empty pending track that clicks extend."""
+        self.pending.active = True
+        self.pending.points.clear()
+        self._pending_changed()
+
+    def start_at(self, x, y):
+        if self._refused("new_track"):
+            return False
+        if self.pending.active and self.pending.points:
+            self.report("warning", PENDING_OPEN)
+            return False
+        self.pending.active = True
+        self.pending.points[:] = [(float(x), float(y))]
+        self._pending_changed()
+        return True
+
+    def extend_at(self, x, y):
+        if self.pending.active:
+            self.pending.points.append((float(x), float(y)))
+            self._pending_changed()
+            return True
+        doc, record = self.session.map_document, self.current()
+        if doc is None or record is None:
+            self.report("warning", NO_TRACK)
+            return False
+        if self._refused("add_point"):
+            return False
+        index = self.record
+        width = record.widths[-1] if record.widths else 10.
+
+        def add():
+            with doc.grouped("Add track point"):
+                return doc.add_control_point(index, x, y, self._ground(doc, x, y), width=width)
+        return bool(self._run(add))
+
+    def point_at(self, x, y, radius):
+        """The nearest control point within radius world units, as (track, point)."""
+        best = None
+        for track, record in enumerate(self.records()):
+            for point, position in enumerate(record.points):
+                try:
+                    distance = math.hypot(float(position[0]) - x, float(position[1]) - y)
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if distance <= radius and (best is None or distance < best[0]):
+                    best = (distance, track, point)
+        return None if best is None else best[1:]
+
+    def begin_point_drag(self, track, point):
+        records = self.records()
+        if not (0 <= track < len(records) and 0 <= point < len(records[track].points)):
+            return False
+        if self._refused("move_point"):
+            return False
+        if track != self.record:
+            self.select_record(track)
+        self.select_point(point)
+        origin = tuple(float(v) for v in records[track].points[point])
+        self.point_drag = PointDrag(track, point, origin, origin)
+        return True
+
+    def drag_point_to(self, x, y):
+        doc = self.session.map_document
+        if self.point_drag is not None and doc is not None:
+            self.point_drag.position = (float(x), float(y), self._ground(doc, x, y))
+
+    def cancel_point_drag(self):
+        self.point_drag = None
+
+    def end_point_drag(self):
+        drag, self.point_drag = self.point_drag, None
+        doc = self.session.map_document
+        if drag is None or doc is None or drag.position[:2] == drag.origin[:2] or self._refused("move_point"):
+            return False
+
+        def move():
+            with doc.grouped("Move track point"):
+                return doc.move_control_point(drag.track, drag.point, *drag.position)
+        return bool(self._run(move))
+
+    def close_transients(self):
+        super().close_transients()
+        self.point_drag = None
 
     def record_label(self, record):
         return record.texture
@@ -423,7 +778,7 @@ class TracksController(FeatureController):
 
     def execute(self, command):
         if command == "cancel_track":
-            self._host("clear_track_placement")
+            self.clear_pending()
             return None
         return super().execute(command)
 
@@ -440,14 +795,14 @@ class TracksController(FeatureController):
         if command == "new_track":
             self.hub.session_controller.set("tool", "Tracks", force=True)
             self.hub.view.show_layer("tracks")
-            self._host("start_track_placement")
+            self.arm_pending()
             return None
         if command == "finish_track":
             if not self.pending.active:
                 return None
             result = doc.new_track(tuple(self.pending.points))
             if result:
-                self._host("clear_track_placement")
+                self.clear_pending()
                 self._host("select_feature_record", "tracks", len(doc.tracks) - 1, True)
             return result
         if command == "set_texture":
@@ -509,6 +864,134 @@ class ZonesController(FeatureController):
         self.hint = -1
         choices = self.choices("connection_type")
         self._values["connection_type"] = choices[0].value if choices else None
+        self.stroke = None
+        self._owner_cache = None
+
+    def select_record(self, index):
+        super().select_record(index)
+        # Selecting a zone by any route leaves connect mode (inventory §15), and
+        # no mode outlives the selection, so no toggle can stick.
+        mode = self.get("zone_mode")
+        if mode == "connect" or (mode and self.record < 0):
+            self.set("zone_mode", "")
+
+    def _select_zone(self, index):
+        self.select_record(index)
+        self._host("select_feature_record", "zones", self.record, True)
+
+    # Cells (H15-H17). Grid coordinates are world / 20; a cell is its floor.
+    def _owners(self):
+        zones = self.records()
+        if self._owner_cache is None or self._owner_cache[0] is not zones:
+            owners = {}
+            for index, zone in enumerate(zones):
+                for cell in zone.cells or ():
+                    owners.setdefault((int(cell[0]), int(cell[1])), index)
+            self._owner_cache = (zones, owners)
+        return self._owner_cache[1]
+
+    def zone_at(self, gx, gy):
+        """The zone owning the cell under (gx, gy); a shared cell belongs to the lower index."""
+        return self._owners().get((math.floor(gx), math.floor(gy)))
+
+    def click_cell(self, gx, gy):
+        """Plain LMB: select the zone there, or act by the Connect / Set centre mode."""
+        mode, owner = self.get("zone_mode"), self.zone_at(gx, gy)
+        if mode in ("connect", "set_centre"):
+            if self.record < 0:
+                self.report("warning", NO_ZONE)
+                return False
+            if mode == "set_centre":
+                return bool(self.set_centre(self.record, gx, gy))
+            if owner is None or owner == self.record:
+                return False
+            return bool(self.connect(self.record, owner))
+        if owner is None:
+            return False
+        self._select_zone(owner)
+        return True
+
+    def ctrl_click(self, x, y):
+        """Ctrl+LMB: create on an unowned cell, move the selected zone centre, or
+        select another zone (H14, H16). It never paints."""
+        doc = self.session.map_document
+        owner = self.zone_at(*world_to_grid(x, y))
+        if doc is None:
+            return False
+        if owner is not None and owner != self.record:
+            self._select_zone(owner)
+            return True
+        command = "add" if owner is None else "set_centre"
+        if self._refused(command):
+            return False
+        index = self.record
+
+        def run():
+            position = kernel.object_position(doc.tree, doc.heights, x, y, 0.)
+            if owner is None:
+                return doc.add_zone(None, position)
+            return doc.set_zone_centre(index, position)
+        result = bool(self._run(run))
+        if result and owner is None:
+            self._select_zone(len(doc.zones) - 1)
+        return result
+
+    def footprint(self, gx, gy, *, shift=False):
+        """The brush cells to outline, or None when no ring shows (no zone, or
+        neither Shift nor a paint or erase mode)."""
+        mode = self.get("zone_mode")
+        if self.record < 0 or not (shift or mode in ("paint_cells", "erase_cells")) or self.model is None:
+            return None
+        return frozenset(zone_brush_cells(gx, gy, self.get("brush"), self.get("cell_radius"),
+                                          self.model.width, self.model.height))
+
+    def begin_stroke(self, mode):
+        command = "paint_cells" if mode == "paint" else "erase_cells"
+        if self.record < 0:
+            self.report("warning", NO_ZONE)
+            return False
+        if self._refused(command):
+            return False
+        own = {(int(c[0]), int(c[1])) for c in self.records()[self.record].cells or ()}
+        self.stroke = ZoneStroke(mode, self.record, own=frozenset(own))
+        return True
+
+    def stroke_to(self, gx, gy):
+        """Add the brush cells along the move to the stroke; nothing is written yet."""
+        stroke = self.stroke
+        if stroke is None or self.model is None:
+            return frozenset()
+        owners, size = self._owners(), (self.model.width, self.model.height)
+        start = stroke.last or (gx, gy)
+        steps = max(1, math.ceil(max(abs(gx - start[0]), abs(gy - start[1])) * 2))
+        for step in range(steps + 1):
+            x = start[0] + (gx - start[0]) * step / steps
+            y = start[1] + (gy - start[1]) * step / steps
+            for cell in zone_brush_cells(x, y, self.get("brush"), self.get("cell_radius"), *size):
+                if (owners.get(cell) is None) if stroke.mode == "paint" else (cell in stroke.own):
+                    stroke.cells.add(cell)
+        stroke.last = (gx, gy)
+        return frozenset(stroke.cells)
+
+    def cancel_stroke(self):
+        self.stroke = None
+
+    def end_stroke(self):
+        stroke, self.stroke = self.stroke, None
+        doc = self.session.map_document
+        if stroke is None or doc is None or not stroke.cells:
+            return False
+        label = "Paint zone cells" if stroke.mode == "paint" else "Erase zone cells"
+
+        def run():
+            with doc.grouped(label):
+                method = doc.paint_zone_cells if stroke.mode == "paint" else doc.erase_zone_cells
+                return method(stroke.zone, tuple(sorted(stroke.cells)))
+        return bool(self._run(run))
+
+    def close_transients(self):
+        super().close_transients()
+        self.stroke = None
 
     def record_label(self, record):
         return record.name
@@ -598,6 +1081,7 @@ class ZonesController(FeatureController):
         if command == "remove_hint":
             return doc.remove_hint(index, hint)
         if command == "delete":
+            self.set("zone_mode", "")
             return doc.delete_zone(index)
         # Pass 29: the editor names a new zone New Zone N and centres it on the
         # ground point under the viewport centre; rename it with Apply parameters.

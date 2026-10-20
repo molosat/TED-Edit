@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, 
                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import fields, kernel
-from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, read_pending,
+from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending,
                        display_matches, values_equal, prepare_record_edit)
 from ..controllers.terrain import WATER_FIELDS, WATER_NAMES
 from .command_dispatch import CommandDispatcher
@@ -229,10 +229,25 @@ class WaterFieldAdapter:
         self.editor.water_adapter = None
 
 
-class SettingsDock(QDockWidget):
+class SettingsDock(ForwardingDock):
     def __init__(self, parent=None, controllers=None, binder=None):
         super().__init__("Settings", parent)
         self.setObjectName("settingsDock")
+        controllers, binder = dock_context(parent, controllers, binder)
+        self._mount(EnvironmentEditor, None, controllers=controllers, binder=binder)
+
+
+class EnvironmentEditor(QWidget):
+    """Environments, map field groups with their targets, and Material Sets;
+    shared by the Legacy Settings dock and Modern Tool Details. The page is
+    rebuilt per document inside this widget (self.body)."""
+
+    def __init__(self, parent=None, controllers=None, binder=None):
+        super().__init__(parent)
+        self.setObjectName("environmentEditor")
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self.body = None
         self.controllers, self.binder = dock_context(parent, controllers, binder)
         self.binder = self.binder.scope(self)
         self.controller = self.controllers.environment
@@ -253,7 +268,6 @@ class SettingsDock(QDockWidget):
         self.environment_current = self.environment_available = None
         self._loading = False
         self._deferred = False
-        self.setWidget(DockScroll())
         self.configure(self.controller.map_document)
 
     def configure(self, document, *, defer=False):
@@ -294,7 +308,9 @@ class SettingsDock(QDockWidget):
         if self._page_binder is not None:
             self._page_binder.release()
             self._page_binder = None
-        old = self.widget().takeWidget()
+        old = self.body
+        if old is not None:
+            self._layout.removeWidget(old)
         body = QWidget()
         layout = QVBoxLayout(body)
         self.tabs = QTabWidget()
@@ -302,7 +318,8 @@ class SettingsDock(QDockWidget):
         self.notice.setWordWrap(True)
         layout.addWidget(self.tabs)
         layout.addWidget(self.notice)
-        self.widget().setWidget(body)
+        self.body = body
+        self._layout.addWidget(body)
         if old is not None:
             old.deleteLater()
         self.editors, self.selectors = {}, {}

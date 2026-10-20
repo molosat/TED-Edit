@@ -188,6 +188,7 @@ def test_open_recent_files_partial_errors_and_drop(app, monkeypatch, tmp_path):
     model.errors["passability"] = "structure-ambiguous: synthetic failure"
     document = SimpleNamespace(to_model=lambda: model, callbacks=[], lighting_stale=False, settings_editable=False,
                                editable=False, heights=model.heights, layer_names=model.layer_names,
+                               decals=model.decals, tracks=model.tracks, zones=model.zones,
                                preview_bytes=make_editable_map(tmp_path, np.zeros((12, 16), np.int16)).preview_bytes,
                                path=model.path, dirty=False, can_undo=False, can_redo=False,
                                history=SimpleNamespace(stroke=None, undo_label=None, redo_label=None))

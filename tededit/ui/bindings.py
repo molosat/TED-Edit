@@ -14,7 +14,7 @@ from typing import Protocol, runtime_checkable
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
-from PySide6.QtWidgets import (QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox,
+from PySide6.QtWidgets import (QDockWidget, QAbstractButton, QAbstractSlider, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox,
                                QLineEdit, QScrollArea, QSpinBox)
 
 from ..controllers.schema import CommitPolicy, StateSource, ValueState
@@ -290,11 +290,12 @@ class Links:
         self._paused = False
 
     def release(self, *, destroyed=False):
-        # Qt has already disconnected a destroyed sender's signals.
+        # Qt has already disconnected a destroyed sender's signals. A slot on a
+        # receiver Qt already deleted raises SystemError; its link is gone too.
         for signal, slot in (() if destroyed or self._paused else self._items):
             try:
                 signal.disconnect(slot)
-            except (RuntimeError, TypeError):
+            except (RuntimeError, TypeError, SystemError):
                 pass
         self._items.clear()
         self._paused = False
@@ -1069,3 +1070,27 @@ class DockScroll(QScrollArea):
             self.updateGeometry()  # the body's minimum width changed
         return super().event(event)
 
+
+class ForwardingDock(QDockWidget):
+    """A Legacy dock around a shared editor widget (the recorded test results): the
+    editor owns the state and logic both shells use; attribute access that the
+    dock lacks goes to the editor, so callers keep the dock's old interface."""
+
+    def _mount(self, editor_class, *args, **kwargs):
+        # Hold the editor before its __init__ runs, so release() reaches an
+        # editor whose construction raised after connecting callbacks.
+        editor = editor_class.__new__(editor_class)
+        self.__dict__["editor"] = editor
+        editor_class.__init__(editor, *args, **kwargs)
+        self.setWidget(DockScroll(editor))
+
+    def __getattr__(self, name):
+        editor = self.__dict__.get("editor")
+        if editor is None or name == "editor":
+            raise AttributeError(name)
+        return getattr(editor, name)
+
+    def release(self):
+        editor = self.__dict__.get("editor")
+        if editor is not None:
+            editor.release()

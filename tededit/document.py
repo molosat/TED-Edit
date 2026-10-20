@@ -1,6 +1,7 @@
 """UI-free terrain, object, field and feature edits with guarded save."""
 
 import hashlib
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1126,6 +1127,21 @@ class MapDocument:
 
     def begin_stroke(self, label):
         return self.history.begin_stroke(label)
+
+    @contextmanager
+    def grouped(self, label):
+        """One undo entry for several edits; joins a stroke that is already open.
+        A failure cancels the whole group, so no partial edit stays."""
+        if self.history.stroke is not None:
+            yield self.history.stroke
+            return
+        stroke = self.begin_stroke(label)
+        try:
+            yield stroke
+        except BaseException:
+            self.history.cancel_stroke()
+            raise
+        self.end_stroke()
 
     def _reseat_candidates(self, offsets, bounds):
         r0, r1, c0, c1 = bounds

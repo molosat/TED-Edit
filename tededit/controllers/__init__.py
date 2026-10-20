@@ -41,10 +41,25 @@ class Controllers:
     def _document_replaced(self, kind, document):
         if kind == "map" and hasattr(self, "objects"):
             self.objects.document_changed(replaced=True)
+        if kind == "map" and hasattr(self, "decals"):
+            self.decals.document_changed(document, replaced=True)
 
     def _document_edited(self, kind, document):
         if kind == "map" and hasattr(self, "objects"):
             self.objects.document_changed()
+        if kind == "map" and hasattr(self, "decals"):
+            self._sync_feature_records(document)
+            self.decals.document_changed(document)
+
+    def _sync_feature_records(self, document):
+        """Feature controllers read the edited records at once; the window's full
+        reconfigure follows with the rebuilt model."""
+        from dataclasses import replace
+        for controller in (getattr(self, name, None) for name in ("decals", "tracks", "zones")):
+            model = getattr(controller, "model", None)
+            if model is not None and document is not None:
+                controller.model = replace(model, decals=document.decals, tracks=document.tracks,
+                                           zones=document.zones)
 
     def all(self):
         return tuple(self._items)

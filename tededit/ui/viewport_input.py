@@ -27,6 +27,22 @@ class ObjectOverlays:
     scatter_ghosts: tuple[tuple[int, tuple[float, float, float], float], ...] = ()
 
 
+@dataclass(frozen=True)
+class FeatureOverlays:
+    """Decal, track and AI zone gesture overlays; view state, never document state."""
+    decal_footprint: tuple = ()          # world (x, y) corners of the Shift placement outline
+    decal_selection: tuple = ()          # one corner tuple per selected decal, moved while dragging
+    zone_footprint: frozenset = frozenset()   # brush cells under the cursor
+    zone_preview: frozenset = frozenset()     # cells gathered by the open stroke
+    zone_preview_mode: str = ""
+    pending_track: tuple = ()            # world (x, y, z) points of the pending track
+    track_drag: tuple | None = None      # world (x, y, z) of the dragged control point
+
+
+FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
+TRACK_PICK_PIXELS = 12
+
+
 class ViewportSurface(Protocol):
     camera: EditorCamera
     @property
@@ -47,6 +63,7 @@ class ViewportSurface(Protocol):
     # A 3D surface may still return None for a ray that misses the ground.
     def pick_ground_for_drag(self, pos) -> tuple[float, float, float] | None: ...
     def set_object_overlays(self, overlays: ObjectOverlays) -> None: ...
+    def set_feature_overlays(self, overlays: FeatureOverlays) -> None: ...
     def set_cursor_shape(self, shape: Qt.CursorShape) -> None: ...
     def pick_track(self, pos) -> bool: ...
     def set_hover(self, point: tuple[float, float] | None) -> None: ...
@@ -293,6 +310,9 @@ class ViewportInput(QObject):
         self._drag_objects = ()
         self._drag_running = {}
         self._hover_hit = None
+        self._feature_action = None
+        self._feature_hover_cell = None
+        self._feature_overlays = FeatureOverlays()
         self.scatter_timer = QTimer(self)
         self.scatter_timer.setTimerType(Qt.PreciseTimer)
         self.scatter_timer.setInterval(20)
@@ -316,10 +336,14 @@ class ViewportInput(QObject):
             self.controllers.session_controller.changed.disconnect(self._session_changed)
             self.controllers.objects.changed.disconnect(self._objects_changed)
             self.controllers.objects.transients_cleared.disconnect(self._clear_objects)
+            self.controllers.zones.changed.disconnect(self._zones_changed)
+            self.controllers.tracks.pending_changed.disconnect(self._push_pending_track)
         self.controllers = controllers
         controllers.session_controller.changed.connect(self._session_changed)
         controllers.objects.changed.connect(self._objects_changed)
         controllers.objects.transients_cleared.connect(self._clear_objects)
+        controllers.zones.changed.connect(self._zones_changed)
+        controllers.tracks.pending_changed.connect(self._push_pending_track)
 
     @property
     def effective_tool(self):
@@ -341,6 +365,199 @@ class ViewportInput(QObject):
             self._clear_objects()
         elif name == "placement_type" and self._object_action in ("place", "place_line", "scatter"):
             self.controllers.objects.cancel_transients()
+
+    def _zones_changed(self, name):
+        if name == "zone_mode":
+            self.cancel_feature_gestures()
+
+    # Feature gestures (Decals, Tracks, AI Zones; the recorded test results).
+    def _feature_tools(self):
+        return self.effective_tool in FEATURE_TOOLS
+
+    def _push_features(self, **changes):
+        self._feature_overlays = replace(self._feature_overlays, **changes)
+        setter = getattr(self.surface, "set_feature_overlays", None)
+        if callable(setter):
+            setter(self._feature_overlays)
+
+    def _push_pending_track(self):
+        pending = self.controllers.tracks.pending
+        points = tuple((x, y, self.surface.ground_height_at(x, y)) for x, y in pending.points) \
+            if pending.active else ()
+        self._push_features(pending_track=points)
+
+    def _ground_xy(self, pos):
+        hit = self.surface.pick_ground(pos)
+        return None if hit is None else (float(hit[0]), float(hit[1]))
+
+    def _decal_corners(self, positions=None):
+        decals = self.controllers.decals
+        doc = decals.session.map_document
+        corners = []
+        for index in decals.selection:
+            try:
+                decal = doc.decals[index]
+                x, y = (positions or {}).get(index, decal.position[:2])
+                angle = float(decal.angle or 0.)
+                hx, hy = (abs(float(v)) / 2 for v in decal.scale)
+            except (AttributeError, IndexError, TypeError, ValueError):
+                continue
+            c, s = math.cos(angle), math.sin(angle)
+            corners.append(tuple((x + px*c - py*s, y + px*s + py*c)
+                                 for px, py in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))))
+        return tuple(corners)
+
+    def _pick_track_point(self, pos):
+        """The control point nearest the cursor on screen, within TRACK_PICK_PIXELS."""
+        best = None
+        for track, record in enumerate(self.controllers.tracks.records()):
+            points = np.array([(tuple(p[:3]) + (0., 0., 0.))[:3] for p in record.points], dtype=float).reshape(-1, 3)
+            if not len(points):
+                continue
+            screen = self.surface.project(points)
+            for point, (x, y) in enumerate(screen):
+                distance = math.hypot(x - pos.x(), y - pos.y())
+                if distance <= TRACK_PICK_PIXELS and (best is None or distance < best[0]):
+                    best = (distance, track, point)
+        return None if best is None else best[1:]
+
+    def _feature_press(self, event, operation):
+        """Run one feature gesture's press; return True when it handled the event."""
+        family = operation.split(".")[0]
+        pos = event.position()
+        world = self._ground_xy(pos)
+        decals, tracks, zones = (self.controllers.decals, self.controllers.tracks, self.controllers.zones)
+        if world is None and operation not in ("tracks.pick",):
+            if family == "decals" and operation == "decals.place":
+                decals.report("warning", "Point at the terrain to place a decal")
+            return True
+        if operation == "decals.place":
+            decals.place_world(*world)
+        elif operation == "decals.pick":
+            toggle = bool(event.modifiers() & Qt.ControlModifier)
+            index = decals.decal_at(*world)
+            if index is None or toggle:
+                decals.select_decal(index, toggle=toggle)
+            else:
+                if index not in decals.selection:
+                    decals.select_decal(index)
+                if decals.begin_drag(*world):
+                    self._feature_action = "decal_pending"
+                    self._capture()
+            self._push_features(decal_selection=self._decal_corners())
+        elif operation in ("tracks.start", "tracks.extend"):
+            (tracks.start_at if operation == "tracks.start" else tracks.extend_at)(*world)
+        elif operation == "tracks.pick":
+            hit = self._pick_track_point(pos)
+            if hit is not None:
+                signal = getattr(self.surface, "feature_picked", None)
+                if signal is not None:
+                    signal.emit("tracks", *hit)
+                if tracks.begin_point_drag(*hit):
+                    self._feature_action = "point_pending"
+                    self._capture()
+        elif operation == "zones.click":
+            zones.click_cell(world[0] / 20, world[1] / 20)
+        elif operation == "zones.ctrl_click":
+            zones.ctrl_click(*world)
+        elif operation in ("zones.paint", "zones.erase"):
+            if zones.begin_stroke("paint" if operation == "zones.paint" else "erase"):
+                self._feature_action = "zone_stroke"
+                self._capture()
+                cells = zones.stroke_to(world[0] / 20, world[1] / 20)
+                self._push_features(zone_preview=cells, zone_preview_mode=zones.stroke.mode)
+        else:
+            return False
+        return True
+
+    def _feature_move(self, event):
+        pos, action = event.position(), self._feature_action
+        self._pointer = pos
+        world = self._ground_xy(pos)
+        if action in ("decal_pending", "point_pending") and (pos - self._start).manhattanLength() > 4:
+            action = self._feature_action = action.replace("pending", "drag")
+        if world is None:
+            return
+        if action == "zone_stroke":
+            zones = self.controllers.zones
+            self._push_features(zone_preview=zones.stroke_to(world[0] / 20, world[1] / 20))
+        elif action == "decal_drag":
+            decals = self.controllers.decals
+            decals.drag_to(*world)
+            self._push_features(decal_selection=self._decal_corners(decals.drag.positions()))
+        elif action == "point_drag":
+            tracks = self.controllers.tracks
+            tracks.drag_point_to(*world)
+            self._push_features(track_drag=tracks.point_drag.position if tracks.point_drag else None)
+        elif action is None:
+            self._feature_hover(world, event.modifiers())
+
+    def _feature_hover(self, world, mods):
+        shift = bool(mods & Qt.ShiftModifier) or self._shift
+        tool = self.effective_tool
+        if world is None:
+            self._feature_hover_cell = None
+            if self._feature_overlays.decal_footprint or self._feature_overlays.zone_footprint:
+                self._push_features(decal_footprint=(), zone_footprint=frozenset())
+        elif tool == "Decals":
+            corners = tuple(self.controllers.decals.footprint(*world)) if shift else ()
+            if corners != self._feature_overlays.decal_footprint:
+                self._push_features(decal_footprint=corners)
+        elif tool == "AI Zones":
+            cell = (math.floor(world[0] / 20), math.floor(world[1] / 20), shift)
+            if cell != self._feature_hover_cell:   # recompute only when the hovered cell changes
+                self._feature_hover_cell = cell
+                cells = self.controllers.zones.footprint(world[0] / 20, world[1] / 20, shift=shift)
+                self._push_features(zone_footprint=cells or frozenset())
+
+    def _feature_release(self, event):
+        action, self._feature_action = self._feature_action, None
+        decals, tracks, zones = (self.controllers.decals, self.controllers.tracks, self.controllers.zones)
+        if action == "zone_stroke":
+            world = self._ground_xy(event.position())
+            if world is not None:
+                zones.stroke_to(world[0] / 20, world[1] / 20)
+            zones.end_stroke()
+        elif action == "decal_drag":
+            world = self._ground_xy(event.position())
+            if world is not None:
+                decals.drag_to(*world)
+            decals.end_drag()
+        elif action == "decal_pending":
+            decals.cancel_drag()
+        elif action == "point_drag":
+            world = self._ground_xy(event.position())
+            if world is not None:
+                tracks.drag_point_to(*world)
+            tracks.end_point_drag()
+        elif action == "point_pending":
+            tracks.cancel_point_drag()
+        self._release_capture()
+        self._push_features(zone_preview=frozenset(), zone_preview_mode="", track_drag=None,
+                            decal_selection=self._decal_corners())
+
+    def _release_capture(self):
+        if self._captured:
+            self._captured = False
+            target, self._capture_target = self._capture_target, None
+            target.releaseMouse()
+
+    def cancel_feature_gestures(self):
+        """Cancel an open zone stroke, decal drag or point drag without writing;
+        a pending track is not a gesture and keeps its points (§2.4)."""
+        if self.controllers is None:
+            return
+        self.controllers.zones.cancel_stroke()
+        self.controllers.decals.cancel_drag()
+        self.controllers.tracks.cancel_point_drag()
+        if self._feature_action is not None:
+            self._button = self._start = self._last = None
+        self._feature_action = None
+        self._feature_hover_cell = None
+        self._release_capture()
+        if self._feature_overlays != FeatureOverlays(pending_track=self._feature_overlays.pending_track):
+            self._push_features(decal_footprint=(), decal_selection=(), zone_footprint=frozenset(),
+                                zone_preview=frozenset(), zone_preview_mode="", track_drag=None)
 
     def _object_tools(self):
         return self.effective_tool in ("Select", "Place") and callable(getattr(self.surface, "pick_object_at", None))
@@ -498,7 +715,8 @@ class ViewportInput(QObject):
         buttons = frozenset(({Qt.LeftButton: "LMB", Qt.MiddleButton: "MMB", Qt.RightButton: "RMB"}[button],)) if button else frozenset()
         return self.controllers.registry.lookup_gesture(tool=self.effective_tool, trigger=trigger,
             buttons=buttons, key=key, modifiers=modifiers, scope="viewport",
-            mode=self.controllers.objects.get("mode") if self.effective_tool in ("Select", "Place") else None)
+            mode=self.controllers.objects.get("mode") if self.effective_tool in ("Select", "Place")
+            else (self.controllers.zones.get("zone_mode") or "") if self.effective_tool == "AI Zones" else None)
 
     def _camera_allowed(self):
         if isinstance(self.surface.effective_camera, LookThroughCamera):
@@ -522,6 +740,8 @@ class ViewportInput(QObject):
         if self._button is not None:
             if self._object_action is not None:
                 self.controllers.objects.cancel_transients()
+            if self._feature_action is not None:
+                self.cancel_feature_gestures()
             self._finish()
         button = event.button()
         if button not in (Qt.LeftButton, Qt.MiddleButton, Qt.RightButton):
@@ -534,6 +754,10 @@ class ViewportInput(QObject):
             self._object_press(event, operation)
             event.accept()
             return
+        if self._feature_tools() and operation.startswith(("decals.", "tracks.", "zones.")):
+            if self._feature_press(event, operation):
+                event.accept()
+                return
         if operation.startswith("camera."):
             self.surface.set_hover(None)
         if operation.startswith(("height.", "terrain.", "passability.")):
@@ -588,6 +812,12 @@ class ViewportInput(QObject):
             self._last = event.position()
             event.accept()
             return
+        if self._feature_tools() and (self._feature_action is not None or self._button is None) and not self._keys:
+            self._feature_move(event)
+            if self._feature_action is not None:
+                self._last = event.position()
+                event.accept()
+                return
         entry = self._lookup(event, button=self._button) if self._button is not None else None
         operation = entry.operation_id if entry else ""
         navigating = not self._stroke and (operation.startswith("camera.") or bool(self._keys))
@@ -654,12 +884,15 @@ class ViewportInput(QObject):
             if action == "ruler": self._object_hover(event.position(), event.modifiers())
             event.accept()
             return
+        if self._feature_action is not None:
+            self._feature_release(event)
+            self._finish()
+            event.accept()
+            return
         if not self._stroke and self._start is not None and (event.position()-self._start).manhattanLength() <= 4:
             entry = self._lookup(event, button=self._button)
             if entry and entry.operation_id == "objects.pick":
                 self.surface.pick_object(event.position(), bool(event.modifiers() & Qt.ControlModifier))
-            elif entry and entry.operation_id == "tracks.pick":
-                self.surface.pick_track(event.position())
         self._finish()
         event.accept()
 
@@ -703,6 +936,12 @@ class ViewportInput(QObject):
             self._shift = True
             if self._pointer is not None: self._object_hover(self._pointer, event.modifiers() | Qt.ShiftModifier)
             return True
+        if key == Qt.Key_Shift and self._feature_tools():
+            self._shift = True
+            if self._pointer is not None:
+                self._feature_hover_cell = None
+                self._feature_hover(self._ground_xy(self._pointer), event.modifiers() | Qt.ShiftModifier)
+            return True
         if key == Qt.Key_Control:
             self._ctrl = True
             self.controllers.strokes.set_modifier(True)
@@ -729,6 +968,12 @@ class ViewportInput(QObject):
         if key == Qt.Key_Shift and self._object_tools():
             self._shift = False
             if self._pointer is not None: self._object_hover(self._pointer, event.modifiers() & ~Qt.ShiftModifier)
+            return True
+        if key == Qt.Key_Shift and self._feature_tools():
+            self._shift = False
+            if self._pointer is not None:
+                self._feature_hover_cell = None
+                self._feature_hover(self._ground_xy(self._pointer), event.modifiers() & ~Qt.ShiftModifier)
             return True
         if key == Qt.Key_Control:
             self._ctrl = False
@@ -779,10 +1024,12 @@ class ViewportInput(QObject):
     def focus_out(self):
         if self.controllers is not None and self._object_tools():
             self.controllers.objects.cancel_transients()
+        self.cancel_feature_gestures()
         self._clear_objects()
         self._finish()
         self._keys.clear()
         self._ctrl = False
+        self._shift = False
         self.arrow_timer.stop()
         self.controllers.strokes.set_modifier(False)
         self.controllers.camera.hold_game(False)

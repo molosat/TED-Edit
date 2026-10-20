@@ -229,15 +229,47 @@ class FactionMenu(FactionControl, QMenu):
 
 
 from .object_editors import AddList, TypePicker, ObjectPropertiesEditor
+from .feature_editors import decal_picker
+
+
+def _page_editor(module, name):
+    """A BESPOKE builder for a shared page editor (CinematicsEditor,
+    EventsEditor, EnvironmentEditor). The editor releases its session and
+    document hooks when its host scope is released or the widget dies."""
+    def build(scope, key, setting, parent):
+        from importlib import import_module
+        cls = getattr(import_module(module, __package__), name)
+        controller = scope._binder.registry.setting(key)[0]
+        editor = cls(parent, controllers=controller.hub, binder=scope._binder)
+
+        def release(*_, destroyed=False):
+            if release in scope._releases:
+                scope._releases.discard(release)
+                editor.release()
+        scope._releases.add(release)
+        editor.destroyed.connect(lambda *_: release(destroyed=True))
+        return editor
+    return build
+
+
+# Settings whose control is part of a page editor: the page editor built for
+# its primary setting already shows them, so build_control returns None.
+PAGE_PARTS = frozenset({"track_slots", "timeline", "field_targets"})
 
 BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter,
-           "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList}
+           "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList,
+           "decal_picker": decal_picker,
+           "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor"),
+           "replay_events": _page_editor(".events_dock", "EventsEditor"),
+           "map_fields": _page_editor(".settings_dock", "EnvironmentEditor")}
 
 
 @theme_batch()
 def build_control(scope, key, setting, parent):
     controller = scope._binder.registry.setting(key)[0]
     bespoke = False
+    if setting.editor_id in PAGE_PARTS:
+        return None
     if setting.editor_id:
         if setting.editor_id == "segmented":
             control = SegmentedControl(setting.choice_list(controller), parent)

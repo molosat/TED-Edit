@@ -20,6 +20,7 @@ class Capability:
 
 GATES = {
     "decals": {"add": ("AddDecal", "DECAL_ADD_VERIFIED"),
+        "place_centre": ("AddDecal", "DECAL_ADD_VERIFIED"),
         "move": ("SetDecal", "DECAL_POSITION_WRITES_VERIFIED"),
         "rotate": ("SetDecal", "DECAL_WRITES_VERIFIED"),
         "scale": ("SetDecal", "DECAL_WRITES_VERIFIED"),

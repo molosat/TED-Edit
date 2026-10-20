@@ -181,7 +181,7 @@ def test_current_enabled_commands(window, feature_map):
                for label, button in commands.items() if button.isEnabled()}
     # Pass 30 tools follow the zone geometry wave (an earlier kernel change).
     geometry = {("zones", label) for label in ("Paint cells", "Erase cells", "Connect", "Set centre")}
-    assert enabled == geometry | {("decals", label) for label in ("Place decal", "Move", "Delete decal", "Rotate", "Scale",
+    assert enabled == geometry | {("decals", label) for label in ("Place decal", "Place decal at view centre", "Move", "Delete decal", "Rotate", "Scale",
                                                        "Apply fields")} | {
         ("tracks", label) for label in ("New track", "Set texture", "Add track", "Delete track", "Add point", "Move point", "Delete point",
                                         "Apply properties", "Apply point width", "Apply track width",

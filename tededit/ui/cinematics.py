@@ -9,20 +9,30 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
 
 from ..cinematic import TRACK_NAMES, codec
 from ..controllers import Controllers
-from .bindings import (Links, PendingIdentity, dock_context, DockScroll, document_edit, read_pending,
+from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending,
                        pending_value, display_matches, values_equal, PendingEdit)
 from .prompts import QtPrompts
 
 
-class CinematicsDock(QDockWidget):
-    changed = Signal()
-    frame_changed = Signal(int)
-
+class CinematicsDock(ForwardingDock):
     def __init__(self, parent=None, settings=None, session=None, controllers=None, binder=None):
         super().__init__("Cinematics", parent)
         self.setObjectName("cinematicsDock")
         if controllers is None and session is not None and getattr(parent, "controllers", None) is None:
             controllers = Controllers(session, prompts=QtPrompts(parent))
+        controllers, binder = dock_context(parent, controllers, binder)
+        self._mount(CinematicsEditor, None, settings=settings, controllers=controllers, binder=binder)
+
+
+class CinematicsEditor(QWidget):
+    """Track slots, key table, timeline and key commands for the session's
+    cinematic; shared by the Legacy dock and Modern Tool Details."""
+    changed = Signal()
+    frame_changed = Signal(int)
+
+    def __init__(self, parent=None, settings=None, controllers=None, binder=None):
+        super().__init__(parent)
+        self.setObjectName("cinematicsEditor")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
         self.binder = self.binder.scope(self)
         self.controller = self.controllers.cinematics
@@ -34,8 +44,7 @@ class CinematicsDock(QDockWidget):
         self._attached = None
         self._refreshing = self._editing_field = False
         self._syncing_playback = False
-        body = QWidget()
-        layout = QVBoxLayout(body)
+        layout = QVBoxLayout(self)
         file_row = QHBoxLayout()
         for label, command_id in (("New", "cinematic.new"), ("Open", "cinematic.open"),
                                    ("Save", "cinematic.save"), ("Save As", "cinematic.save_as")):
@@ -96,7 +105,6 @@ class CinematicsDock(QDockWidget):
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
-        self.setWidget(DockScroll(body))
         self.binder.register_editor("cinematics.slot", self.tracks)
         self.binder.register_editor("cinematics.frame", self.current_frame, prepare=self.prepare_frame_pending)
         self.binder.register_editor("cinematics.keys", self.table, prepare=self.prepare_pending)
@@ -154,7 +162,7 @@ class CinematicsDock(QDockWidget):
             self._display_playback(frame)
 
     def release(self):
-        """Disconnect from the session and the document before this dock is retired."""
+        """Disconnect from the session and the document before this editor is retired."""
         if getattr(self, "_attached", None) is not None and self._document_changed in self._attached.callbacks:
             self._attached.callbacks.remove(self._document_changed)
         self._attached = None

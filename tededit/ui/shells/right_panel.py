@@ -105,6 +105,8 @@ class RightPanel(QWidget):
                     groups[setting.group].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
                     layout.addWidget(box)
                 control = build_control(self.scope, key, setting, page)
+                if control is None:   # shown by its page editor
+                    continue
                 if isinstance(control, SegmentedControl):
                     control.set_wrapping()
                 elif isinstance(control, ValueSlider):

@@ -13,7 +13,7 @@ from tededit import kernel
 from tededit.controllers import Controllers
 from tededit.controllers.base import Prompts
 from tededit.session import Session
-from tededit.ui.settings_dock import SettingsDock
+from tededit.ui.settings_dock import EnvironmentEditor, SettingsDock
 from tededit.controllers.environment import EnvironmentController
 from test_environments import environment_map, settings_map  # noqa: F401
 from test_materialsets import material_map  # noqa: F401
@@ -118,7 +118,7 @@ def test_configuration_resets_state_without_importing_files(app, environment_map
 def test_settings_notice_exists_before_controller_configuration(app, environment_map, monkeypatch):
     doc, _ = environment_map
     original_configure = EnvironmentController.configure
-    original_status = SettingsDock._status
+    original_status = EnvironmentEditor._status  # the shared editor owns the page
     calls = []
 
     def configure(controller, document):
@@ -126,12 +126,12 @@ def test_settings_notice_exists_before_controller_configuration(app, environment
         controller.report("ok", "")  # force the constructor's status callback too
 
     def status(dock, level, text):
-        assert dock.notice is not None and dock.notice.parent() is dock.widget().widget()
+        assert dock.notice is not None and dock.notice.parent() is dock.body  # the shared editor page
         calls.append((level, text))
         original_status(dock, level, text)
 
     monkeypatch.setattr(EnvironmentController, "configure", configure)
-    monkeypatch.setattr(SettingsDock, "_status", status)
+    monkeypatch.setattr(EnvironmentEditor, "_status", status)
     dock = SettingsDock()
     try:
         assert calls == [("ok", "")] and dock.notice.text() == ""

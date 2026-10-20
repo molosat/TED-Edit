@@ -82,10 +82,13 @@ class MapView(QGraphicsView):
     feature_selected = Signal(str, int, int)
     decal_place_requested = Signal(float, float)
     decal_move_requested = Signal(int, float, float)
+    decal_select_requested = Signal(int, bool)   # index (-1 clears), Ctrl toggle
     track_placement_changed = Signal(bool, int)
+    track_point_requested = Signal(float, float, bool)   # world x, y; True starts a track
     zone_cells_requested = Signal(int, str, object)
     zone_connect_requested = Signal(int, int)
     zone_centre_requested = Signal(int, float, float)
+    zone_ctrl_requested = Signal(float, float)   # world x, y: create, move centre or select (H14, H16)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -107,6 +110,7 @@ class MapView(QGraphicsView):
         self.object_tool = "Select"
         self.objects_editable = False
         self.decal_placement = False
+        self.decal_selection = ()
         self.pending_track = PendingTrack()
         self._pending_track_item = None
         self._decal_drag = None
@@ -279,21 +283,37 @@ class MapView(QGraphicsView):
             return None
         return (*grid_to_world(self._cursor_point.x(), -self._cursor_point.y()), 0.)
 
+    def _pending_track_edited(self):
+        # The Tracks controller tells every view (the 3D overlays too); its
+        # pending_changed redraws this one through sync_pending_track.
+        notify = getattr(self, "pending_track_edited", None)
+        if notify is not None:
+            notify()
+        else:
+            self.sync_pending_track()
+
     def clear_track_placement(self):
         self.track_placement = False
         self.pending_track_points.clear()
-        if self._pending_track_item is not None:
-            self.scene().removeItem(self._pending_track_item)
-            self._pending_track_item = None
-        self.track_placement_changed.emit(False, 0)
+        self._pending_track_edited()
 
     def start_track_placement(self):
         self.clear_track_placement()
         self.track_placement = True
-        self.track_placement_changed.emit(True, 0)
+        self._pending_track_edited()
 
     def _add_track_point(self, point):
         self.pending_track_points.append(grid_to_world(point.x(), point.y()))
+        self._pending_track_edited()
+
+    def sync_pending_track(self):
+        """Draw the Tracks controller's pending track (shared PendingTrack)."""
+        if not self.track_placement or not self.pending_track_points:
+            if self._pending_track_item is not None:
+                self.scene().removeItem(self._pending_track_item)
+                self._pending_track_item = None
+            self.track_placement_changed.emit(self.track_placement, len(self.pending_track_points))
+            return
         path = QPainterPath()
         for i, (x, y) in enumerate(self.pending_track_points):
             gx, gy = world_to_grid(x, y)
@@ -614,6 +634,7 @@ class MapView(QGraphicsView):
             self.set_features_visible(family, visible, opacity)
         if self._feature_selection is not None:
             self.select_feature(*self._feature_selection, center=False)
+        self.set_decal_selection(self.decal_selection)
 
     def set_features_visible(self, family, visible, opacity):
         self._feature_states[family] = (visible, opacity)
@@ -645,6 +666,34 @@ class MapView(QGraphicsView):
         if selected is not None and center:
             self.centerOn(selected.mapToScene(selected.boundingRect().center()))
 
+    def _decal_press(self, event, point, selected):
+        # H4/H5: Shift (or the armed Place decal command) places; Ctrl toggles;
+        # a click selects and starts a drag of the selection; empty ground clears.
+        modifiers = event.modifiers()
+        if self.decal_placement or modifiers & Qt.KeyboardModifier.ShiftModifier:
+            self.decal_place_requested.emit(point.x(), point.y())
+            return
+        toggle = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+        index = selected[1] if selected is not None else -1
+        if index < 0 or toggle or index not in self.decal_selection:
+            # A plain click on a selected decal keeps the selection, so it drags them all.
+            self.decal_select_requested.emit(index, toggle)
+        if index >= 0 and index in self.decal_selection:
+            self.select_feature(*selected, center=False)
+            self.set_decal_selection(self.decal_selection)
+            self.feature_selected.emit(*selected)
+            # Commit once at release; the kernel validates before history.
+            self._decal_drag = (index, point.x(), point.y())
+
+    def set_decal_selection(self, selection):
+        self.decal_selection = tuple(selection)
+        for item in self.feature_items["decals"]:
+            if item.data(3) is not None:
+                continue
+            pen = item.pen()
+            pen.setWidthF(3 if item.data(2)[1] in self.decal_selection else 1.5)
+            item.setPen(pen)
+
     def _pick_feature(self, family, position):
         if family == "zones":
             point = self.mapToScene(position.toPoint())
@@ -662,6 +711,21 @@ class MapView(QGraphicsView):
         return next((item.data(2) for item in candidates
                      if item in self.feature_items[family] and item.isVisible()
                      and item.data(3) != "preview"), None)
+
+    def _shift_zone_stroke(self, event, mode):
+        # H15: Shift+LMB paints and Shift+MMB erases the selected zone without a
+        # mode toggle; one command at release, as the toggled strokes do.
+        if (self.object_tool != "AI Zones" or self.zone_index < 0
+                or not event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                or event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            return False
+        self.setFocus()
+        point = self._event_grid(event)
+        self._zone_drag = dict(index=self.zone_index, mode=mode, shape=self.zone_brush,
+                               radius=self.zone_radius, cells=set(), last=point, button=event.button())
+        self._accumulate_zone_cells(point)
+        event.accept()
+        return True
 
     def set_zone_mode(self, mode):
         self.zone_mode = mode
@@ -979,6 +1043,9 @@ class MapView(QGraphicsView):
             self.setFocus()
             self.object_input.press(event)
             return
+        if (event.button() == Qt.MouseButton.MiddleButton and self._zone_drag is None
+                and self._shift_zone_stroke(event, "erase_cells")):
+            return
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             if self.object_input is not None and self.object_input.active():
                 self.object_input.cancel()
@@ -1005,14 +1072,29 @@ class MapView(QGraphicsView):
             point = self._event_grid(event)
             from ..features import TOOLS
             if self.object_tool in TOOLS:
+                shift = event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                if self.object_tool == "Tracks" and shift:
+                    # H8: Ctrl+Shift starts a track, Shift extends it (Tracks controller).
+                    start = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                    self.track_point_requested.emit(*grid_to_world(point.x(), point.y()), start)
+                    event.accept()
+                    return
                 if self.object_tool == "Tracks" and self.track_placement:
                     self._add_track_point(point)
+                    event.accept()
+                    return
+                if self.object_tool == "AI Zones" and self._shift_zone_stroke(event, "paint_cells"):
+                    return
+                if (self.object_tool == "AI Zones" and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                        and not shift):
+                    self.zone_ctrl_requested.emit(*grid_to_world(point.x(), point.y()))
                     event.accept()
                     return
                 if self.object_tool == "AI Zones" and self.zone_mode and self.zone_index >= 0:
                     if self.zone_mode in ("paint_cells", "erase_cells"):
                         self._zone_drag = dict(index=self.zone_index, mode=self.zone_mode,
-                            shape=self.zone_brush, radius=self.zone_radius, cells=set(), last=point)
+                            shape=self.zone_brush, radius=self.zone_radius, cells=set(), last=point,
+                            button=Qt.MouseButton.LeftButton)
                         self._accumulate_zone_cells(point)
                     elif self.zone_mode == "connect":
                         target = self._pick_feature("zones", event.position())
@@ -1023,8 +1105,8 @@ class MapView(QGraphicsView):
                     event.accept()
                     return
                 selected = self._pick_feature(TOOLS[self.object_tool], event.position())
-                if self.object_tool == "Decals" and (self.decal_placement or selected is None):
-                    self.decal_place_requested.emit(point.x(), point.y())
+                if self.object_tool == "Decals":
+                    self._decal_press(event, point, selected)
                 elif selected is not None:
                     self.select_feature(*selected, center=False)
                     self.feature_selected.emit(*selected)
@@ -1112,7 +1194,7 @@ class MapView(QGraphicsView):
             self.clear_placement_preview()
             self.placement_gesture_requested.emit(x, y, point.x(), point.y(), line)
             event.accept()
-        elif event.button() == Qt.MouseButton.LeftButton and self._zone_drag is not None:
+        elif self._zone_drag is not None and event.button() == self._zone_drag["button"]:
             self._accumulate_zone_cells(self._event_grid(event))
             drag = self._zone_drag
             self._zone_drag = None

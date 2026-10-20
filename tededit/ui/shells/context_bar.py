@@ -1,7 +1,7 @@
 """A single non-scrolling prefix of a controller's common settings."""
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QToolButton, QWidget
-from ..controls import build_control
+from ..controls import PAGE_PARTS, build_control
 from ..theme import apply_theme, theme_batch
 
 
@@ -56,6 +56,8 @@ class ContextBar(QFrame):
             entries = [(key, setting) for key, (controller, setting) in self.registry.settings()
                        if controller.id == controller_id and setting.surface == "bar"]
             for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
+                if setting.editor_id in PAGE_PARTS:   # shown by its page editor
+                    continue
                 holder = QWidget(page)
                 row = QHBoxLayout(holder)
                 row.setContentsMargins(0, 0, 0, 0)

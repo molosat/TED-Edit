@@ -93,7 +93,8 @@ def test_gl_mainwindow_full_editing_contract(editing_window, flat_map, app):
     assert view.input.effective_tool == "Water"
 
 
-@pytest.mark.parametrize("tool", ["Tracks", "AI Zones", "Decals", "Environment", "Cinematics"])
+# Phase 4 makes Decals, Tracks and AI Zones live in the 3D view (test_viewport_features.py).
+@pytest.mark.parametrize("tool", ["Environment", "Cinematics"])
 def test_modern_deferred_tools_inert_on_real_events(editing_window, seated_map, app, tool):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
@@ -129,6 +130,21 @@ def test_modern_deferred_tools_inert_on_real_events(editing_window, seated_map, 
     window.interface_switcher.faults.clear()
     assert switch(window, app, "legacy") == (True, "")
     assert window.terrain_view.input.effective_tool == tool
+
+
+def test_view_centre_uses_active_workspace(editing_window, seated_map, app):
+    from PySide6.QtCore import QPointF
+    window = editing_window
+    window.show_document(seated_map)
+    assert window.controllers.session_controller.set("tool", "AI Zones")
+    assert switch(window, app, "modern") == (True, "")
+    view = window.terrain_view
+    assert view.input.effective_tool == "AI Zones"
+    width, height = view.view_size()
+    hit = view.pick_ground(QPointF(width / 2, height / 2))
+    assert hit is not None
+    assert window.view_centre_world() == pytest.approx(hit[:2])
+    assert window.view_centre_ground() == pytest.approx(hit[:2])
 
 
 def test_home_restores_saved_camera(editing_window, land_map, app):

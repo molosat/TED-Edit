@@ -157,7 +157,10 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
             raise RuntimeError("constructor failure")
 
     method = {"early": "setObjectName", "attachment": "_attach"}.get(phase, "setWidget")
-    original_method = getattr(cls, method)
+    owner = cls
+    if phase == "attachment":   # the shared editor attaches the document (Phase 4 verification criteria)
+        owner = cls.__init__.__globals__[cls.__name__.replace("Dock", "Editor")]
+    original_method = getattr(owner, method)
 
     def fail_inside(dock, *args, **kwargs):
         original_method(dock, *args, **kwargs)
@@ -172,7 +175,7 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
         if phase == "factory":
             patch.setattr(legacy, cls.__name__, fail_factory)
         elif phase != "complete":
-            patch.setattr(cls, method, fail_inside)
+            patch.setattr(owner, method, fail_inside)
         ok, message = switch(window, app, "legacy", workspace=0)
         assert not ok and "constructor failure" in message
         assert window.shell.name == "modern" and window.session.playback["replay"] == 7

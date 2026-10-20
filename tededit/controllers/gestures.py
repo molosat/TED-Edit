@@ -42,16 +42,21 @@ def register_gestures(registry):
         row(f"camera.arrow_orbit_{key.lower()}", trigger="key-hold", key=key, mods=("Ctrl",), ignored=("Shift", "Alt"),
             priority=0, operation="camera.arrow")
     row("camera.hold_game", trigger="key-hold", key="Space", ignored=(), priority=0)
-    reason = "3D gesture delivered in Phase 4"
-    for id, tools, button, mods in (
-        ("zones.paint", ("AI Zones",), "LMB", ("Shift",)),
-        ("zones.erase", ("AI Zones",), "MMB", ("Shift",)),
-        ("zones.paint_active", ("AI Zones",), "LMB", ()),
-        ("zones.erase_active", ("AI Zones",), "MMB", ()),
-        ("zones.create_or_move", ("AI Zones",), "LMB", ("Ctrl",)),
-        ("tracks.start", ("Tracks",), "LMB", ("Ctrl", "Shift")),
-        ("tracks.extend", ("Tracks",), "LMB", ("Shift",))):
-        row(id, tools, (button,), mods, ("Alt",), enabled=False, reason=reason)
+    # Phase 4 feature gestures (the recorded test results). AI Zones rows match the
+    # zones.zone_mode value ("" when no mode is active).
+    zones, any_mode = ("AI Zones",), ("", "paint_cells", "erase_cells", "connect", "set_centre")
+    row("decals.pick", ("Decals",), ("LMB",), ignored=("Ctrl", "Alt"))
+    row("decals.place", ("Decals",), ("LMB",), ("Shift",), ("Alt",))
+    row("tracks.start", ("Tracks",), ("LMB",), ("Ctrl", "Shift"), ("Alt",))
+    row("tracks.extend", ("Tracks",), ("LMB",), ("Shift",), ("Alt",))
+    row("zones.click", zones, ("LMB",), ignored=("Alt",), modes=("", "connect", "set_centre"))
+    row("zones.paint", zones, ("LMB",), ("Shift",), ("Alt",), modes=("", "paint_cells", "erase_cells", "set_centre"))
+    row("zones.erase", zones, ("MMB",), ("Shift",), ("Alt",), modes=any_mode)
+    row("zones.paint_active", zones, ("LMB",), ignored=("Alt",), modes=("paint_cells",), operation="zones.paint")
+    row("zones.erase_active", zones, ("LMB",), ignored=("Alt",), modes=("erase_cells",), operation="zones.erase")
+    row("zones.erase_middle", zones, ("MMB",), ignored=("Alt",), modes=("paint_cells", "erase_cells"),
+        operation="zones.erase")
+    row("zones.create_or_move", zones, ("LMB",), ("Ctrl",), ("Alt",), modes=any_mode, operation="zones.ctrl_click")
 
     from dataclasses import replace
     for entry in registry.gestures():
