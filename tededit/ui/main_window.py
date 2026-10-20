@@ -279,7 +279,15 @@ class MainWindow(QMainWindow):
         self._request_actions()
         self._find_game()
         call_later(0, self, self._warm_chrome_glyphs)
-        call_later(0, self, self._prebuild_modern)
+        call_later(0, self, self._prepare_first_switch)
+
+    def _prepare_first_switch(self):
+        """Idle work that keeps first-switch costs out of the transaction: the
+        parked Modern shell, and the wrappers the current shell's park walks."""
+        if self._closed or self.shell is None or self.interface_switcher.pending is not None:
+            return
+        self._prebuild_modern()
+        self.shell.prepare_park()
 
     def _prebuild_modern(self):
         """Build the Modern shell parked, while idle.
@@ -296,8 +304,7 @@ class MainWindow(QMainWindow):
             shell = shell_class("modern")(self)
             shell.binder.deferred = True
             shell.build()
-            for root in shell.theme_roots():
-                root.ensurePolished()   # style sheets resolve here, not in the first layout
+            shell.prewarm()
             switcher._park(shell)
         except Exception:
             # The first switch builds it again and reports the failure itself.
@@ -731,6 +738,7 @@ class MainWindow(QMainWindow):
             if self.layers_dock is not None:
                 self.layers_dock.notice.setText(self.controllers.view.notice)
         self._request_actions()
+        call_later(0, self, self._prepare_first_switch)   # the docks gained children for this map
 
     def show_model(self, model: MapModel):
         """Keep the viewer snapshot entry point for read-only callers and tests."""

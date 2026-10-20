@@ -3,6 +3,7 @@
 import json
 
 from PySide6.QtCore import QByteArray, QSize, Qt
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
@@ -144,6 +145,24 @@ class ModernShell(Shell):
 
     def chrome(self):
         return {"top": self.context_bar, "left": self.rail, "right": self.right_panel, "bottom": self.bottom}
+
+    def prewarm(self):
+        """Pay a never-shown shell's first-show costs while idle (the idle
+        prebuild): style sheets, a first paint into a throwaway image (glyph and
+        style caches, PySide's lazily created enums), the overlay groups' native
+        windows and placement in the stable host's regions. The chrome stays
+        hidden."""
+        for root in self.theme_roots():
+            root.ensurePolished()
+        for widget in (*self.chrome().values(), *self.overlay_groups):
+            size = widget.sizeHint().expandedTo(widget.minimumSize())
+            if not size.isEmpty():
+                widget.render(QImage(size, QImage.Format.Format_ARGB32_Premultiplied))
+        for widget in self.overlay_groups:
+            if widget.testAttribute(Qt.WidgetAttribute.WA_NativeWindow):
+                widget.winId()   # Qt creates a native window, hidden, at its first show otherwise
+        if self.window.view_host.strategy == "stable-host":
+            self.window.view_host.frame.stage(self.chrome())
 
     def restore_chrome(self):
         grid = self.root.layout()

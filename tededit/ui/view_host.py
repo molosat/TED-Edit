@@ -71,22 +71,28 @@ class ShellFrame(QWidget):
         if self.regions["right"].isVisible():
             self._panel_width = self.panel_splitter.sizes()[1]
 
+    def stage(self, chrome):
+        """Add hidden chrome to its regions and theme the panel handle: the
+        first placement's one-time work, which the idle prebuild does early."""
+        for name, widget in chrome.items():
+            layout = self.regions[name].layout()
+            if layout.indexOf(widget) < 0:
+                layout.addWidget(widget)
+        if "right" in chrome:
+            handle = self.panel_splitter.handle(1)
+            if handle.property("tedTheme") != "modern":
+                from .theme import apply_theme
+                apply_theme(handle)
+
     def place(self, chrome):
         grid = self.layout()
         grid.setEnabled(False)
         try:
-            for name, widget in chrome.items():
-                layout = self.regions[name].layout()
-                if layout.indexOf(widget) < 0:
-                    layout.addWidget(widget)
+            self.stage(chrome)
             for name, widget in chrome.items():
                 widget.show()
                 self.regions[name].show()
             if "right" in chrome:
-                from .theme import apply_theme
-                handle = self.panel_splitter.handle(1)
-                if handle.property("tedTheme") != "modern":
-                    apply_theme(handle)
                 width = self.panel_splitter.width()
                 self.panel_splitter.setSizes([max(1, width-self._panel_width), self._panel_width])
         finally:

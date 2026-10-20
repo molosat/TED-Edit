@@ -1153,3 +1153,59 @@ def test_failed_idle_parking_retires_the_prebuilt_shell(make_window, app, monkey
     assert not shiboken6.isValid(parked[0])
     assert not window.findChildren(QWidget, "modernContextBar")
     assert switch(window, app, "modern") == (True, "")
+
+
+def test_idle_prebuild_stages_hidden_chrome_without_disturbing_legacy(make_window, app, monkeypatch):
+    rendered = []
+    original = QWidget.render
+    monkeypatch.setattr(QWidget, "render", lambda widget, *args, **kwargs: (rendered.append(widget),
+                                                                             original(widget, *args, **kwargs)))
+    window = make_window()
+    prebuilt = window.interface_switcher.parked["modern"]
+    frame = window.view_host.frame
+    assert set(rendered) >= {*prebuilt.chrome().values(), *prebuilt.overlay_groups}
+    for name, widget in prebuilt.chrome().items():
+        region = frame.regions[name]
+        assert region.layout().indexOf(widget) >= 0
+        assert region.isHidden() and not widget.isVisible()
+    assert frame.panel_splitter.handle(1).property("tedTheme") == "modern"
+    assert window.shell.name == "legacy" and window.tabs.tabBar().isVisible()
+    assert switch(window, app, "modern") == (True, "")
+    assert all(widget.isVisible() for widget in prebuilt.chrome().values())
+
+
+def test_first_switch_preparation_runs_at_startup_and_after_a_map_opens(make_window, make_map, app, monkeypatch):
+    from tededit.ui.shells import Shell
+    prepared = []
+    original = Shell.prepare_park
+    monkeypatch.setattr(Shell, "prepare_park", lambda shell: (prepared.append(shell.name), original(shell)))
+    window = make_window()
+    assert prepared == ["legacy"]
+    doc, _ = make_map(14, 14, lighting=True)
+    assert window.open_map(doc.path)
+    app.processEvents()
+    assert prepared == ["legacy", "legacy"]
+    assert switch(window, app, "modern") == (True, "")
+    window.show_document(window.document)
+    app.processEvents()
+    assert prepared[-1] == "modern" and "modern" not in window.interface_switcher.parked
+
+
+def test_idle_preparation_leaves_the_legacy_layout_unchanged(make_window, app, monkeypatch):
+    from tededit.ui import main_window
+    with monkeypatch.context() as patch:
+        patch.setattr(main_window.MainWindow, "_prepare_first_switch", lambda window: None)
+        window = make_window()
+
+    def layout():
+        frame = window.view_host.frame
+        return (window.size(), window.minimumSize(), window.minimumSizeHint(), bytes(window.saveState()),
+                frame.panel_splitter.sizes(), [region.isHidden() for region in frame.regions.values()],
+                {name: (dock.geometry(), dock.isVisible()) for name, dock in window.shell.docks.items()},
+                window.view_host.tabs.currentIndex(), window.view_host.tabs.tabBar().isVisible())
+    app.processEvents()
+    before = layout()
+    window._prepare_first_switch()
+    app.processEvents()
+    assert "modern" in window.interface_switcher.parked
+    assert layout() == before

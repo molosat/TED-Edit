@@ -164,6 +164,14 @@ class Shell(QObject):
             self._parked_tabs = set()
             self._hide_dock_tabs()
 
+    def prepare_park(self):
+        """Create the Python wrappers park() walks, while idle. PySide wraps
+        each C++ child the first time findChildren returns it (about 20 ms for
+        Legacy's docks); later walks reuse the wrappers."""
+        for root in self._owned_widgets():
+            if shiboken6.isValid(root):
+                root.findChildren(QObject)
+
     def _hide_dock_tabs(self):
         for bar in self.window.findChildren(QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly):
             bar.installEventFilter(self)
