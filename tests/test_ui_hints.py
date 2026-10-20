@@ -50,7 +50,8 @@ def test_hints_reset_command_and_legacy_never_shows(legacy_window, app):
     window = legacy_window
     book = HintBook(window.settings); book.dismiss("Height")
     window.controllers.session_controller.choose_height(); app.processEvents()
-    assert not window.findChildren(HintBubble)
+    # Only the idle-prebuilt Modern shell's bubble exists, and it stays parked.
+    assert not [bubble for bubble in window.findChildren(HintBubble) if bubble.isVisible()]
     assert window.controllers.registry.run("hints.reset")
     assert book.should_show("Height")
 

@@ -67,6 +67,8 @@ def test_partial_lifecycle_failure_restores_entire_legacy_window(map_window, app
             raise RuntimeError("partial " + operation)
         return failing
 
+    if operation in ("build_early", "build"):
+        window.interface_switcher.release_parked()   # build inside the switch, not the idle prebuild
     with monkeypatch.context() as patch:
         if operation == "build_early":
             # Real root allocation precedes failure, with no context_bar yet.
@@ -113,6 +115,8 @@ def test_failure_between_real_lifecycle_side_effects(map_window, app, monkeypatc
             return result
         return failing
 
+    if operation == "build":
+        window.interface_switcher.release_parked()   # build inside the switch, not the idle prebuild
     with monkeypatch.context() as patch:
         if operation == "build":
             # Fail as the context bar is allocated, after root construction.

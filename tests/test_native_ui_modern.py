@@ -387,8 +387,8 @@ def test_opengl_swaps_with_a_real_context(make_window, make_map):
     assert presents_again(view)
     window.interface_switcher.timings.clear()
     # Twenty swaps, as the D3D round trips take: the first swap to Modern
-    # builds the shell (once per session, recorded below), so with ten
-    # swaps the nearest-rank p95 would be that one build.
+    # binds the idle-prebuilt shell for the first time (once per session,
+    # recorded below), so with ten swaps the nearest-rank p95 would be that one.
     for _ in range(10):
         assert switch(window, "modern") == (True, "")
         assert switch(window, "legacy") == (True, "")

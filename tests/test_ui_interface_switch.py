@@ -204,6 +204,7 @@ def test_failed_modern_widget_constructor_deletes_partial_shell(make_window, app
     from tededit.ui.shells.modern import StatusStrip
 
     window = make_window()
+    window.interface_switcher.release_parked()   # build inside the switch, not the idle prebuild
     cls = StatusStrip if part == "status" else QFrame
     nth = 0 if part == "status" else ["root", "context", "rail", "viewport"].index(part)
     original, allocated = cls.__init__, []

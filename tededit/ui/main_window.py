@@ -279,6 +279,30 @@ class MainWindow(QMainWindow):
         self._request_actions()
         self._find_game()
         call_later(0, self, self._warm_chrome_glyphs)
+        call_later(0, self, self._prebuild_modern)
+
+    def _prebuild_modern(self):
+        """Build the Modern shell parked, while idle.
+
+        Constructing Modern's chrome is most of what the first switch costs
+        over later ones. Built here and parked unbound, the switcher takes it
+        like a shell an earlier switch parked, then binds it fully."""
+        switcher = self.interface_switcher
+        if (self._closed or self.shell is None or self.shell.name != "legacy" or switcher.pending is not None
+                or "modern" in switcher.parked):
+            return
+        shell = None
+        try:
+            shell = shell_class("modern")(self)
+            shell.binder.deferred = True
+            shell.build()
+            for root in shell.theme_roots():
+                root.ensurePolished()   # style sheets resolve here, not in the first layout
+            switcher._park(shell)
+        except Exception:
+            # The first switch builds it again and reports the failure itself.
+            if shell is not None and switcher.parked.get("modern") is not shell:
+                shell.retire()
 
     def _warm_chrome_glyphs(self):
         """Resolve the Modern chrome's symbol glyphs once, while idle.

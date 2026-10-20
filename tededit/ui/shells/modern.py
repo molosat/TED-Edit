@@ -270,13 +270,13 @@ class ModernShell(Shell):
         self.overlays.layout()
 
     def bind(self):
-        if self._parked:
-            self.resume()
+        if self.resume_parked():
             self.sync_tool_presentation()
             self._session_changed("renderer")
             self.status.set_segment("selection", f"{len(self.window.session.selection)} selected")
             self.status.set_segment("message", self.window.statusBar().currentMessage())
             return
+        self.ever_bound = True
         window, binder, links = self.window, self.binder, self.links
         binder.bind(self.renderer_combo, "session.renderer")
         binder.bind_command(self.legacy_button, "interface.legacy")

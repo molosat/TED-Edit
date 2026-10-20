@@ -39,9 +39,15 @@ class HistoryTab(QWidget):
         self.refresh()
 
     def target_changed(self, kind):
+        # A parked shell blocks the selector's signals but keeps this link,
+        # so follow the target here rather than through currentIndexChanged.
         index = self.document_selector.findData(kind)
         if index >= 0:
+            blocked = self.document_selector.blockSignals(True)
             self.document_selector.setCurrentIndex(index)
+            self.document_selector.blockSignals(blocked)
+            self.kind = kind
+            self.refresh()
 
     def select_document(self, *_):
         self.kind = self.document_selector.currentData() or "map"

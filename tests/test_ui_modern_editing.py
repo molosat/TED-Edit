@@ -170,6 +170,9 @@ def test_missing_tool_pages_build_once_and_pin_defers_details(make_window, flat_
     window.controllers.session_controller.set("tool", "Raise", force=True)
     assert switch(window, app, "modern") == (True, "")
     shell = window.shell
+    # Height's page, plus the startup tool's if the idle prebuild built it.
+    details = set(shell.right_panel.pages)
+    assert "height" in details and "texture" not in details
     built = Counter()
     factory = context_bar.build_control
 
@@ -184,7 +187,7 @@ def test_missing_tool_pages_build_once_and_pin_defers_details(make_window, flat_
     settings = {key: setting for key, (controller, setting) in window.controllers.registry.settings()
                 if controller.id == "texture"}
     assert built == Counter({key: 1 for key, setting in settings.items() if setting.surface == "bar"})
-    assert set(shell.right_panel.pages) == {"height"}
+    assert set(shell.right_panel.pages) == details
     shell.context_bar.more.click()
     assert built == Counter({key: 1 + (setting.surface == "bar") for key, setting in settings.items()})
     pages = shell.context_bar.pages["texture"][0], shell.right_panel.pages["texture"][0]

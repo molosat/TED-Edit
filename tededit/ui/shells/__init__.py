@@ -25,6 +25,9 @@ class Shell(QObject):
         self.docks = {}
         self._allocations = []
         self._parked = False
+        # A shell can be built and parked before its first bind (the idle
+        # Modern prebuild). Until bound it holds no document state to go stale.
+        self.ever_bound = False
         self._parked_links = []
         self._document_callbacks = []
         # These cheap counters stay connected while widget producers are paused.
@@ -179,6 +182,17 @@ class Shell(QObject):
             return True
         return False
 
+    def resume_parked(self):
+        """Resume a parked shell for bind(). True when it was bound before and
+        only needs the short path; a prebuilt shell resumes, then binds fully."""
+        if not self._parked:
+            return False
+        bound = self.ever_bound
+        self.resume()
+        if not bound:
+            self._parked_generations = None  # as stale as a new shell
+        return bound
+
     def resume(self):
         if not self._parked:
             return
@@ -224,7 +238,7 @@ class Shell(QObject):
         return (tuple(window.session.documents.values()), window._game_generation, window.game_data)
 
     def reusable(self):
-        return (self._parked and self._parked_configuration == self.configuration()
+        return (self._parked and (not self.ever_bound or self._parked_configuration == self.configuration())
                 and all(shiboken6.isValid(widget) for widget in self._owned_widgets()))
 
     def retire(self):

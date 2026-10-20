@@ -40,9 +40,9 @@ class LegacyShell(Shell):
             self.docks[name] = dock
 
     def bind(self):
-        if self._parked:
-            self.resume()
+        if self.resume_parked():
             return
+        self.ever_bound = True
         window, docks, links = self.window, self.docks, self.links
         links.connect(docks["tools"].height_map.message, window.statusBar().showMessage)
         links.connect(docks["features"].selected, window._feature_dock_selected)

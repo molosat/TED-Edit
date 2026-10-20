@@ -51,6 +51,7 @@ def test_round_trip_work_budgets(make_window, make_map, app, monkeypatch):
     count(Binder, "_apply", "binding_apply", static=True)
     count(importlib, "import_module", "module_import")
     window = make_window()
+    assert calls["modern_build"] == 1   # the idle prebuild, outside every switch
     doc, _ = make_map(14, 14, lighting=True)
     assert window.open_map(doc.path)
     for controller in window.controllers.all():
@@ -66,8 +67,7 @@ def test_round_trip_work_budgets(make_window, make_map, app, monkeypatch):
         samples.append(dict(calls))
     print("SWITCH_WORK", samples, "DOCK_CONSTRUCTIONS", dict(constructions))
     assert set(constructions.values()) == {1}
-    assert samples[0].get("modern_build") == 1
-    assert not samples[2].get("modern_build")
+    assert not samples[0].get("modern_build") and not samples[2].get("modern_build")
     for sample in samples:
         assert sample.get("actions", 0) <= 1
         assert sample.get("object_actions", 0) <= 1
@@ -1036,3 +1036,120 @@ def test_recovery_applies_container_geometry_and_retry_fits(geometry_window, app
     run_until(app, lambda: not window.renderer_recovery.retry_pending)
     assert not window.renderer_failure
     assert assert_view_geometry(window) == legacy_size
+
+
+def test_first_modern_switch_binds_the_idle_prebuilt_shell(make_window, make_map, app, monkeypatch):
+    builds = []
+    original = ModernShell.build
+
+    def build(self):
+        builds.append(self)
+        return original(self)
+
+    monkeypatch.setattr(ModernShell, "build", build)
+    window = make_window()
+    switcher = window.interface_switcher
+    prebuilt = switcher.parked["modern"]
+    assert builds == [prebuilt] and prebuilt._parked and not prebuilt.ever_bound
+    assert window.shell.name == "legacy" and not any(w.isVisible() for w in prebuilt._owned_widgets())
+    assert all(root.testAttribute(Qt.WidgetAttribute.WA_WState_Polished) for root in prebuilt.theme_roots())
+    # A map and a game-folder change alter the configuration; an unbound shell holds none of it.
+    window.set_game_folder(None)
+    doc, _ = make_map(14, 14, lighting=True)
+    assert window.open_map(doc.path)
+    assert switch(window, app, "modern") == (True, "")
+    assert window.shell is prebuilt and builds == [prebuilt]
+    assert prebuilt.ever_bound and not prebuilt._parked and prebuilt.minimap._bound
+    assert "interface.legacy" in prebuilt.binder.triggers and prebuilt.overlays.active
+    assert prebuilt.status.segments["objects"] == window.controllers.objects.count_text()
+    window.statusBar().showMessage("prebuilt links are live")
+    assert prebuilt.status.segments["message"] == "prebuilt links are live"
+    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    assert switch(window, app, "modern") == (True, "")
+    assert window.shell is prebuilt and builds == [prebuilt]
+
+
+@pytest.mark.parametrize("stage", ["construction", "binding", "layout"])
+def test_prebuilt_shell_rollback(map_window, app, stage):
+    window = map_window
+    switcher = window.interface_switcher
+    prebuilt = switcher.parked["modern"]
+    source = window.shell
+    switcher.faults[stage] = "prebuilt failure"
+    ok, message = switch(window, app, "modern")
+    assert not ok and "prebuilt failure" in message
+    assert window.shell is source and not source._parked and switcher.pending is None
+    if stage == "construction":   # refused before the parked shell was taken
+        assert switcher.parked["modern"] is prebuilt
+    else:
+        assert "modern" not in switcher.parked
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not shiboken6.isValid(prebuilt)
+    assert switch(window, app, "modern") == (True, "")
+    assert window.shell.ever_bound and window.shell.minimap._bound
+
+
+def test_close_retires_the_prebuilt_shell(make_window, app):
+    window = make_window()
+    prebuilt = window.interface_switcher.parked["modern"]
+    assert window.close()
+    assert not window.interface_switcher.parked
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not shiboken6.isValid(prebuilt)
+
+
+def test_prebuild_only_from_an_idle_legacy_shell(make_window, app, fake_3d):
+    window = make_window()
+    switcher = window.interface_switcher
+    prebuilt = switcher.parked["modern"]
+    window._prebuild_modern()
+    assert switcher.parked == {"modern": prebuilt}
+    assert switch(window, app, "modern") == (True, "")
+    window._prebuild_modern()
+    assert set(switcher.parked) == {"legacy"}
+    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    window._prebuild_modern()   # the bound shell parked by the switch stays
+    assert switcher.parked["modern"] is prebuilt
+    switcher.release_parked()
+    fake_3d.present_after_ms = None
+    assert switcher.request("modern") and switcher.pending is not None
+    window._prebuild_modern()
+    assert "modern" not in switcher.parked
+    switcher.abort("test")
+    run_until(app, lambda: not window.renderer_recovery.recovery_pending and window.shell.name == "legacy")
+    assert "modern" not in switcher.parked
+
+
+def test_parked_history_follows_a_target_change(make_window, make_map, app):
+    window = make_window()
+    prebuilt = window.interface_switcher.parked["modern"]
+    doc, _ = make_map(14, 14, lighting=True)
+    assert window.open_map(doc.path)
+    window.controllers.events.new()
+    window.session.set_target("replay")   # while Modern is parked: its selector's signals are blocked
+    assert switch(window, app, "modern") == (True, "")
+    history = prebuilt.right_panel.history
+    assert history.kind == "replay" and history.document_selector.currentData() == "replay"
+    assert switch(window, app, "legacy", workspace=0) == (True, "")
+    window.session.set_target("map")
+    assert switch(window, app, "modern") == (True, "")
+    assert window.shell is prebuilt
+    assert history.kind == "map" and history.document_selector.currentData() == "map"
+
+
+def test_failed_idle_parking_retires_the_prebuilt_shell(make_window, app, monkeypatch):
+    original, parked = ModernShell.park, []
+
+    def park(self):
+        parked.append(self)
+        original(self)
+        raise RuntimeError("idle park failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ModernShell, "park", park)
+        window = make_window()
+    assert parked and "modern" not in window.interface_switcher.parked
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not shiboken6.isValid(parked[0])
+    assert not window.findChildren(QWidget, "modernContextBar")
+    assert switch(window, app, "modern") == (True, "")
