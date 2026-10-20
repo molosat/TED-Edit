@@ -120,19 +120,45 @@ def objects_roster(ted):
     return out
 
 
+class ObjectIndex:
+    """One scan of the object list, answering any number of OBJECTID lookups.
+
+    An unreadable list or record makes every lookup refuse, whatever the
+    OBJECTID: resolution has always checked the whole list, not only the
+    records before a hit. The tree must not change after construction.
+    """
+
+    def __init__(self, ted):
+        self._unreadable = None
+        self._hits = {}
+        try:
+            records = _object_records(ted)
+        except ObjectListUnreadable as exc:
+            self._unreadable = exc.message
+            return
+        for idx, rec in enumerate(records):
+            minis = _transform_minis(rec)
+            if minis is None:
+                self._unreadable = f"object record {idx} has no 0x4B0 transform"
+                return
+            self._hits.setdefault(_u32(minis, _OBJECTID), []).append(idx)
+
+    def resolve(self, objectid):
+        if self._unreadable is not None:
+            raise ObjectListUnreadable(self._unreadable)
+        try:
+            hits = self._hits.get(objectid, ())
+        except TypeError:  # unhashable: equal to no stored OBJECTID
+            hits = ()
+        if not hits:
+            raise ObjectNotFound(f"no object with OBJECTID {objectid}")
+        if len(hits) > 1:
+            raise ObjectAmbiguous(f"OBJECTID {objectid} matches {len(hits)} records")
+        return hits[0]
+
+
 def resolve_objectid(ted, objectid):
-    hits = []
-    for idx, rec in enumerate(_object_records(ted)):
-        minis = _transform_minis(rec)
-        if minis is None:
-            raise ObjectListUnreadable(f"object record {idx} has no 0x4B0 transform")
-        if _u32(minis, _OBJECTID) == objectid:
-            hits.append(idx)
-    if not hits:
-        raise ObjectNotFound(f"no object with OBJECTID {objectid}")
-    if len(hits) > 1:
-        raise ObjectAmbiguous(f"OBJECTID {objectid} matches {len(hits)} records")
-    return hits[0]
+    return ObjectIndex(ted).resolve(objectid)
 
 
 def team_entry_indices(ted, objectid):

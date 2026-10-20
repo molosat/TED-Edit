@@ -147,10 +147,26 @@ def _resolve_single(view, row, target):
 
 
 class MapView:
+    """Read view over one parsed tree.
+
+    Placement walks, degradation verdicts and OBJECTID lookups are memoized
+    per path, so resolving N targets costs one walk per distinct placement
+    rather than N. The view treats its tree as immutable; call
+    ``invalidate()`` after mutating ``self.ted`` in place.
+    """
+
     def __init__(self, ted, kind="Unknown"):
         self.ted = ted
         self.kind = kind
-        self._deg_paths = {d.path for d in ted.degradations}
+        self.invalidate()
+
+    def invalidate(self):
+        """Drop every memo derived from the tree."""
+        self._deg_paths = {d.path for d in self.ted.degradations}
+        self._walks = {}
+        self._degraded = {}
+        self._object_groups = {}
+        self._object_index = None
 
     @staticmethod
     def _matching_chunks(nodes, expected_id):
@@ -161,7 +177,21 @@ class MapView:
             if expected_id == ANY or node.type_id == expected_id:
                 yield node, occurrence
 
+    def resolve_objectid(self, objectid):
+        """``ted_objects.resolve_objectid`` over a once-built index."""
+        if self._object_index is None:
+            from . import ted_objects
+            self._object_index = ted_objects.ObjectIndex(self.ted)
+        return self._object_index.resolve(objectid)
+
     def _path_is_degraded(self, path):
+        key = tuple(path)
+        verdict = self._degraded.get(key)
+        if verdict is None:
+            verdict = self._degraded[key] = self._walk_degraded(key)
+        return verdict
+
+    def _walk_degraded(self, path):
         if not path:
             return False
 
@@ -194,11 +224,16 @@ class MapView:
     def _placement_is_degraded(self, placement):
         return self._path_is_degraded(placement.path)
 
-    def _placement_occurrences(self, placement, mini_id, target):
-        path = placement.path
-        if not path:
-            return []
+    def _walk(self, path):
+        """Memoized ``_walk_chunks``: the ``(node, occurrence_path)`` tuple."""
+        key = tuple(path)
+        candidates = self._walks.get(key)
+        if candidates is None:
+            candidates = self._walks[key] = tuple(self._walk_chunks(key))
+        return candidates
 
+    def _walk_chunks(self, path):
+        """Every chunk node at a bare placement path, in tree order."""
         candidates = []
         for node, occurrence in self._matching_chunks(
                 self.ted.roots, path[0][1]):
@@ -220,6 +255,27 @@ class MapView:
                         occurrence_path + ((("c", child.type_id), occurrence),),
                     ))
             candidates = next_candidates
+        return candidates
+
+    def _candidates_of_object(self, path, idx):
+        """The walk candidates under object record occurrence ``idx``."""
+        key = tuple(path)
+        groups = self._object_groups.get(key)
+        if groups is None:
+            groups = self._object_groups[key] = {}
+            for candidate in self._walk(key):
+                for occurrence in {occurrence
+                                   for element, occurrence in candidate[1]
+                                   if element == ("c", 0x44C)}:
+                    groups.setdefault(occurrence, []).append(candidate)
+        return groups.get(idx, [])
+
+    def _placement_occurrences(self, placement, mini_id, target):
+        path = placement.path
+        if not path:
+            return []
+
+        candidates = list(self._walk(path))
 
         if target is not None and "env" in target:
             env_candidates = [
@@ -240,15 +296,17 @@ class MapView:
             )
 
         if target is not None and "objectid" in target:
-            from . import ted_objects
-            idx = ted_objects.resolve_objectid(self.ted, target["objectid"])
-            candidates = [
-                candidate for candidate in candidates
-                if any(
-                    element == ("c", 0x44C) and occurrence == idx
-                    for element, occurrence in candidate[1]
-                )
-            ]
+            idx = self.resolve_objectid(target["objectid"])
+            if "env" in target or "slot" in target:
+                candidates = [
+                    candidate for candidate in candidates
+                    if any(
+                        element == ("c", 0x44C) and occurrence == idx
+                        for element, occurrence in candidate[1]
+                    )
+                ]
+            else:
+                candidates = self._candidates_of_object(path, idx)
 
         occurrences = []
         for node, occurrence_path in candidates:
@@ -272,31 +330,9 @@ class MapView:
         if not path:
             return []
 
-        candidates = []
-        for node, occurrence in self._matching_chunks(
-                self.ted.roots, path[0][1]):
-            candidates.append((
-                node,
-                ((("c", node.type_id), occurrence),),
-            ))
-
-        for depth in range(1, len(path)):
-            next_candidates = []
-            expected_id = path[depth][1]
-            for node, occurrence_path in candidates:
-                if not isinstance(node.body, ChunkBody):
-                    continue
-                for child, occurrence in self._matching_chunks(
-                        node.body.children, expected_id):
-                    next_candidates.append((
-                        child,
-                        occurrence_path + ((("c", child.type_id), occurrence),),
-                    ))
-            candidates = next_candidates
-
         return [
             {"path": occurrence_path, "node": node}
-            for node, occurrence_path in candidates
+            for node, occurrence_path in self._walk(path)
             if isinstance(node.body, RawBody)
         ]
 

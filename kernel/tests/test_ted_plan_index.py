@@ -1,0 +1,310 @@
+"""Batched object planning walks the tree once per placement (2026-10-19).
+
+``plan_ops`` used to resolve every object-targeted op with its own walk of
+the whole object tree, its own degradation walk and its own OBJECTID scan:
+about 37 ms per SetField on a 1,971-object land map. MapView now memoizes
+those per path and ``ted_objects.ObjectIndex`` answers OBJECTID lookups from
+one scan, so a batch of N ops costs one walk plus O(N).
+
+The goldens below were captured from the pre-change kernel (the reference revision): every
+scenario must keep its exact plan, apply output, or refusal type and message.
+Regenerate (only after an intended behaviour change) by running this file
+as a script with PYTHONPATH naming the kernel (see ``__main__``).
+"""
+import collections
+import hashlib
+import struct
+
+import pytest
+
+from eaw_formats import ted_edit, ted_objects
+from eaw_formats.ted_edit import (
+    DeleteObject, MoveObject, RotateObject, SetField, plan_ops,
+)
+from eaw_formats.ted_format import parse
+from eaw_formats.ted_views import MapView
+from ted_fixtures import chunk, land_map, mini, object_record, team_entry
+
+
+# --- map sources ------------------------------------------------------------
+
+def _panel(objectid, position, rotation=(0.0, 0.0, 0.0), **fields):
+    return object_record(objectid, 0xA0 + objectid % 16, position, rotation,
+                         panel_fields=fields)
+
+
+def _mixed_map(*extra):
+    """Six objects; 1005 has no Object-panel minis (absent fields)."""
+    return land_map(
+        _panel(1001, (10.0, 20.0, 0.0)),
+        _panel(1002, (30.0, 40.0, 5.0), (0.0, 0.0, 45.0), owner=2),
+        _panel(1003, (50.0, 60.0, 0.0)),
+        _panel(1004, (70.0, 80.0, 1.0), (0.0, 0.0, 90.0)),
+        object_record(1005, 0xEE, (90.0, 10.0, 0.0), (0.0, 0.0, 0.0)),
+        _panel(1006, (11.0, 12.0, 13.0)),
+        *extra,
+        team_entries=(team_entry(1001), team_entry(1006, key=2)))
+
+
+def _record_without_transform(objectid):
+    """A 0x44C record whose 0x459 lacks the 0x4B0 transform chunk."""
+    c454 = chunk(0x454, mini(0x00, b"\x00" * 8) + mini(0x01, b"\x00" * 8))
+    c459 = chunk(0x459, chunk(0x4B1, mini(0x00, struct.pack("<I", objectid))),
+                 container_bit=True)
+    return chunk(0x44C, c454 + c459, container_bit=True)
+
+
+def _record_with_degraded_transform():
+    """A 0x44C record whose mini-framed 0x4B0 holds a torn mini."""
+    c459 = chunk(0x459, chunk(0x4B0, b"\xff"), container_bit=True)
+    return chunk(0x44C, c459, container_bit=True)
+
+
+_FIELDS = [
+    SetField("object.health", {"objectid": 1001}, 0.5),
+    SetField("object.owner", {"objectid": 1002}, 4),
+    SetField("object.render_flags", {"objectid": 1003}, 1),
+]
+_TRANSFORMS = [
+    MoveObject(1003, to=(55.0, 66.0, 0.0)),
+    MoveObject(1004, by=(1.0, -2.0, 0.5)),
+    RotateObject(1001, to=(0.0, 0.0, 30.0)),
+    RotateObject(1002, by=(0.0, 0.0, 15.0)),
+    # Already satisfied: lands in ``satisfied``, not ``remaining``.
+    SetField("object.position", {"objectid": 1006}, (11.0, 12.0, 13.0)),
+]
+
+SCENARIOS = [
+    ("mixed_fields_moves_rotations", _mixed_map, _FIELDS + _TRANSFORMS),
+    ("mixed_with_delete", _mixed_map,
+     _FIELDS + _TRANSFORMS[:4] + [DeleteObject(1006)]),
+    ("duplicate_objectid_refused",
+     lambda: _mixed_map(_panel(2000, (1.0, 1.0, 1.0)),
+                        _panel(2000, (2.0, 2.0, 2.0))),
+     _FIELDS + [SetField("object.health", {"objectid": 2000}, 0.25)]),
+    ("duplicate_objectid_relative_move_refused",
+     lambda: _mixed_map(_panel(2000, (1.0, 1.0, 1.0)),
+                        _panel(2000, (2.0, 2.0, 2.0))),
+     _FIELDS + [MoveObject(2000, by=(1.0, 0.0, 0.0))]),
+    ("absent_field_refused", _mixed_map,
+     _FIELDS + _TRANSFORMS + [SetField("object.health", {"objectid": 1005}, 0.5)]),
+    ("missing_objectid_refused", _mixed_map,
+     _FIELDS + [MoveObject(9999, to=(1.0, 2.0, 3.0))]),
+    ("missing_objectid_delete_refused", _mixed_map,
+     _FIELDS + [DeleteObject(9999)]),
+    ("unreadable_record_after_target_refused",
+     lambda: _mixed_map(_record_without_transform(3000)),
+     [SetField("object.health", {"objectid": 1001}, 0.5)]),
+    ("degraded_object_list_refused",
+     lambda: _mixed_map(_record_with_degraded_transform()),
+     [SetField("object.health", {"objectid": 1001}, 0.5)]),
+    ("same_target_twice_refused", _mixed_map,
+     _FIELDS + [SetField("object.health", {"objectid": 1001}, 0.75)]),
+]
+
+
+def _outcome(data, ops, kind="land"):
+    """Plan and apply text: exact plans and output, or the refusal."""
+    try:
+        remaining, satisfied = plan_ops(data, ops, kind)
+    except Exception as exc:  # noqa: BLE001 -- the refusal class is the result
+        return f"refused {type(exc).__name__}: {exc}"
+    after, results = ted_edit.apply_edits(data, ops, kind=kind)
+    return (f"plan {remaining!r} {satisfied!r}\n"
+            f"after {hashlib.sha256(after).hexdigest()} {results!r}")
+
+
+def _digest(text):
+    return hashlib.md5(text.encode()).hexdigest()
+
+
+GOLDENS = {
+    'mixed_fields_moves_rotations': '44f26b11a011e9df5b37c7e37385b0a9',  # applied
+    'mixed_with_delete': 'a720dc70655bc19c5bd9837a51272407',  # applied
+    'duplicate_objectid_refused': '3e959830a733bec9fd2ca5fa16ac102a',  # refused ObjectResolutionError
+    'duplicate_objectid_relative_move_refused': '3e959830a733bec9fd2ca5fa16ac102a',  # refused ObjectResolutionError
+    'absent_field_refused': 'be191d567bddf70b91b335ef7064c3a5',  # refused FieldAbsent
+    'missing_objectid_refused': 'e81dd146ca767b624bff170c57dda9bf',  # refused ObjectResolutionError
+    'missing_objectid_delete_refused': 'e81dd146ca767b624bff170c57dda9bf',  # refused ObjectResolutionError
+    'unreadable_record_after_target_refused': '6e94a2cc4af54e847b45c0d759428e40',  # refused TedParseError
+    'degraded_object_list_refused': '6c6ec1b6c2d7fd7ee452e9227c5eb9d0',  # refused DegradedRegion
+    'same_target_twice_refused': '6773cf94d6e853c8c21d48b63a7f9535',  # refused ConflictingOps
+}
+
+
+@pytest.fixture(autouse=True)
+def _delete_gate_open(monkeypatch):
+    monkeypatch.setattr(ted_edit, "OBJECT_DELETE_VERIFIED", True)
+
+
+@pytest.mark.parametrize("scenario,source,ops", SCENARIOS,
+                         ids=[s[0] for s in SCENARIOS])
+def test_outcome_matches_pre_index_golden(scenario, source, ops):
+    text = _outcome(source(), ops)
+    assert _digest(text) == GOLDENS[scenario], text
+
+
+class _ColdView(MapView):
+    """Re-derives every memo on each use: the pre-index cost model."""
+
+    def _walk(self, path):
+        self.invalidate()
+        return super()._walk(path)
+
+    def _path_is_degraded(self, path):
+        self.invalidate()
+        return super()._path_is_degraded(path)
+
+    def _candidates_of_object(self, path, idx):
+        self.invalidate()
+        return super()._candidates_of_object(path, idx)
+
+    def resolve_objectid(self, objectid):
+        self.invalidate()
+        return super().resolve_objectid(objectid)
+
+
+@pytest.mark.parametrize("scenario,source,ops", SCENARIOS,
+                         ids=[s[0] for s in SCENARIOS])
+def test_memoized_plan_equals_cold_plan(scenario, source, ops, monkeypatch):
+    data = source()
+    warm = _outcome(data, ops)
+    chunks_of_type = ted_edit._chunks_of_type
+    monkeypatch.setattr(ted_edit, "MapView", _ColdView)
+    monkeypatch.setattr(
+        ted_edit, "_chunks_of_type",
+        lambda nodes, ident, by_type: chunks_of_type(nodes, ident, None))
+    assert _outcome(data, ops) == warm
+
+
+def test_degraded_scenario_really_is_degraded():
+    """Guard the fixture: the torn transform must parse as a degradation."""
+    ted = parse(_mixed_map(_record_with_degraded_transform()))
+    assert ted.degradations
+
+
+# --- call counts ------------------------------------------------------------
+
+_OBJECTS = 200
+
+
+def _big_map():
+    return land_map(*(
+        _panel(5000 + i, (float(i), float(i % 7), 0.0), (0.0, 0.0, float(i)))
+        for i in range(_OBJECTS)))
+
+
+def _batch(n):
+    ops = []
+    for i in range(n):
+        objectid = 5000 + i
+        if i % 4 == 0:
+            ops.append(SetField("object.position", {"objectid": objectid},
+                                (float(i), 1.0, 2.0)))
+        elif i % 4 == 1:
+            ops.append(SetField("object.health", {"objectid": objectid}, 0.5))
+        elif i % 4 == 2:
+            ops.append(RotateObject(objectid, by=(0.0, 0.0, 10.0)))
+        else:
+            ops.append(MoveObject(objectid, by=(1.0, 1.0, 0.0)))
+    return ops
+
+
+def _count_walks(monkeypatch, run):
+    counts = collections.Counter()
+
+    def counting(name, fn):
+        def wrapper(*args, **kwargs):
+            counts[name] += 1
+            return fn(*args, **kwargs)
+        return wrapper
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MapView, "_walk_chunks",
+                      counting("walk", MapView._walk_chunks))
+        patch.setattr(MapView, "_walk_degraded",
+                      counting("degraded", MapView._walk_degraded))
+        patch.setattr(ted_objects, "_object_records",
+                      counting("records", ted_objects._object_records))
+        run()
+    return counts
+
+
+def test_planning_200_ops_walks_the_tree_a_bounded_number_of_times(
+        monkeypatch):
+    data = _big_map()
+    ted = parse(data)
+    small = _count_walks(monkeypatch,
+                         lambda: plan_ops(data, _batch(20), "land", ted=ted))
+    large = _count_walks(monkeypatch,
+                         lambda: plan_ops(data, _batch(_OBJECTS), "land", ted=ted))
+
+    # Walks do not grow with the batch: each distinct placement path is
+    # walked once (position, rotation + its 0x12 mirror, health share the
+    # same chunk path), and the object list is scanned once.
+    assert large == small
+    assert large["walk"] <= 2
+    assert large["degraded"] <= 2
+    assert large["records"] == 1
+
+
+def test_cold_view_really_rewalks_per_op(monkeypatch):
+    """Guard the counting harness: without memos the walks scale with N."""
+    data = _big_map()
+    ted = parse(data)
+    monkeypatch.setattr(ted_edit, "MapView", _ColdView)
+    counts = _count_walks(monkeypatch,
+                          lambda: plan_ops(data, _batch(20), "land", ted=ted))
+    assert counts["walk"] >= 20
+    assert counts["records"] >= 20
+
+
+# --- ObjectIndex keeps resolve_objectid's exact contract --------------------
+
+def test_index_refuses_every_lookup_when_any_record_is_unreadable():
+    ted = parse(_mixed_map(_record_without_transform(3000)))
+    index = ted_objects.ObjectIndex(ted)
+    for objectid in (1001, 3000, 9999):
+        with pytest.raises(ted_objects.ObjectListUnreadable,
+                           match="object record 6 has no 0x4B0 transform"):
+            index.resolve(objectid)
+
+
+def test_index_duplicate_and_missing_messages():
+    ted = parse(_mixed_map(_panel(2000, (1.0, 1.0, 1.0)),
+                           _panel(2000, (2.0, 2.0, 2.0))))
+    index = ted_objects.ObjectIndex(ted)
+    with pytest.raises(ted_objects.ObjectAmbiguous,
+                       match="OBJECTID 2000 matches 2 records"):
+        index.resolve(2000)
+    with pytest.raises(ted_objects.ObjectNotFound,
+                       match="no object with OBJECTID 9999"):
+        index.resolve(9999)
+    with pytest.raises(ted_objects.ObjectNotFound):
+        index.resolve([2000])  # unhashable equals no stored OBJECTID
+    assert index.resolve(1003) == ted_objects.resolve_objectid(ted, 1003) == 2
+
+
+def test_invalidate_rebuilds_memos_after_an_in_place_mutation():
+    ted = parse(_mixed_map())
+    view = MapView(ted, kind="land")
+    target = {"objectid": 1006}
+    assert view.get("object.position", target=target).state == "value"
+    object_list = ted.find_all(ted_objects.OBJECT_LIST_PATH)[0]
+    del object_list.body.children[-1]
+
+    view.invalidate()
+
+    with pytest.raises(ted_objects.ObjectNotFound):
+        view.get("object.position", target=target)
+    assert view.get("object.position",
+                    target={"objectid": 1005}).value == (90.0, 10.0, 0.0)
+
+
+if __name__ == "__main__":
+    # PYTHONPATH picks the kernel the goldens come from, e.g.
+    # Run the format tests from the TED-Edit checkout.
+    ted_edit.OBJECT_DELETE_VERIFIED = True
+    for scenario, source, ops in SCENARIOS:
+        text = _outcome(source(), ops)
+        print(f"    {scenario!r}: {_digest(text)!r},  # {text[:40]}")

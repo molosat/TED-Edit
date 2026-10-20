@@ -461,9 +461,7 @@ def resolve_write(
         view: MapView, op: SetField | DeleteObject, kind: str) -> ResolvedWrite:
     """Resolve and validate an existing writable occurrence without mutation."""
     if isinstance(op, DeleteObject):
-        from . import ted_objects
-        idx = _resolve_object_edit(
-            ted_objects.resolve_objectid, view.ted, op.objectid)
+        idx = _resolve_object_edit(view.resolve_objectid, op.objectid)
         if not OBJECT_DELETE_VERIFIED:
             raise ObjectWriteBlocked(
                 f"cannot delete OBJECTID {op.objectid}: object deletes are blocked "
@@ -566,12 +564,30 @@ def resolve_write(
     return ResolvedWrite(placement, occurrence)
 
 
-def _locate_occurrence(ted, occurrence_path):
+def _chunks_of_type(nodes, ident, by_type):
+    """Children of ``nodes`` with type ``ident``, in order.
+
+    ``by_type`` memoizes the grouping per sibling list for a tree that is
+    only read, so locating N records under one list scans it once.
+    """
+    if by_type is None:
+        return [candidate for candidate in nodes if candidate.type_id == ident]
+    entry = by_type.get(id(nodes))
+    if entry is None or entry[0] is not nodes:
+        groups = {}
+        for candidate in nodes:
+            groups.setdefault(candidate.type_id, []).append(candidate)
+        entry = by_type[id(nodes)] = (nodes, groups)
+    return entry[1].get(ident, [])
+
+
+def _locate_occurrence(ted, occurrence_path, by_type=None):
     """Locate one occurrence-bearing path and its chunk ancestors.
 
     Returns ``(node, ancestors, owning_list)``. ``ancestors`` excludes a
     chunk target itself (for deletion) and includes the owning chunk for a
     mini target. ``owning_list`` is the mutable list containing ``node``.
+    Pass one ``by_type`` dict across calls only while the tree is unchanged.
     """
     nodes = ted.roots
     ancestors = []
@@ -579,8 +595,7 @@ def _locate_occurrence(ted, occurrence_path):
     owning_list = nodes
     for index, ((kind, ident), occurrence) in enumerate(occurrence_path):
         if kind == "c":
-            matches = [candidate for candidate in nodes
-                       if candidate.type_id == ident]
+            matches = _chunks_of_type(nodes, ident, by_type)
             if occurrence < 0 or occurrence >= len(matches):
                 raise ScriptConflict(
                     f"resolved chunk occurrence no longer exists: "
@@ -925,35 +940,40 @@ def _concomitant_writes(view, row, op, primary):
     return writes
 
 
-def _owned_span(ted, planned_write):
+def _owned_span(ted, planned_write, by_type=None):
     occurrence = planned_write.resolved.occurrence
     if "raw_leaf" in occurrence:
-        node, _, _ = _locate_occurrence(ted, occurrence["path"])
+        node, _, _ = _locate_occurrence(ted, occurrence["path"], by_type)
         return node.src_span.offset + 4, node.src_span.offset + node.src_span.length
     if "raw_offset" in occurrence:
-        node, _, _ = _locate_occurrence(ted, occurrence["path"])
+        node, _, _ = _locate_occurrence(ted, occurrence["path"], by_type)
         if not isinstance(node, ChunkNode) or not isinstance(node.body, RawBody):
             raise ScriptConflict(
                 "planned raw-offset write does not resolve to a raw chunk")
         start = node.src_span.offset + 8 + occurrence["raw_offset"]
         return (start, start + occurrence["raw_length"])
     node, _, _ = _locate_occurrence(
-        ted, planned_write.resolved.occurrence["path"])
+        ted, planned_write.resolved.occurrence["path"], by_type)
     if not isinstance(node, MiniNode):
         raise ScriptConflict("planned payload write does not resolve to a mini")
     return (node.src_span.offset + 1,
             node.src_span.offset + node.src_span.length)
 
 
-def _delete_span(ted, planned):
+def _delete_span(ted, planned, by_type=None):
     node, _, _ = _locate_occurrence(
-        ted, planned.resolved.occurrence["path"])
+        ted, planned.resolved.occurrence["path"], by_type)
     if not isinstance(node, ChunkNode):
         raise ScriptConflict("planned deletion does not resolve to a framed chunk")
     return node.src_span.offset, node.src_span.offset + node.src_span.length
 
 
-def _normalize_object_op(before, op, kind, before_tree=None):
+def _normalize_object_op(before, op, kind, before_tree=None, before_view=None):
+    """Turn Move/RotateObject into a SetField; other ops pass through.
+
+    ``before_view`` (a callable returning one shared MapView) lets a batch
+    of relative ops reuse a single view's memoized walks.
+    """
     # Spatial bounds are a caller responsibility, including on space maps
     # (s-move wave, 2026-10-11). This payload editor has no map-wide
     # preflight; callers with a validated space header/list root can use
@@ -967,8 +987,11 @@ def _normalize_object_op(before, op, kind, before_tree=None):
     if op.to is not None:
         final = tuple(float(x) for x in op.to)
     else:
-        ted = parse(before) if before_tree is None else before_tree()
-        view = MapView(ted, kind=kind)
+        if before_view is not None:
+            view = before_view()
+        else:
+            ted = parse(before) if before_tree is None else before_tree()
+            view = MapView(ted, kind=kind)
         cur = _resolve_object_edit(view.get, field_name, target=target)
         if cur.state != "value":
             raise FieldAbsent(
@@ -985,12 +1008,17 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
     ``SetField`` must already equal the codec's target encoding. ``ted`` is
     an already-parsed tree of ``before``; planning only reads it.
     """
+    # One view serves normalization and every resolution below, so a batch
+    # of N object ops walks each placement once, not N times.
     if ted is None:
-        ops = [_normalize_object_op(before, op, kind) for op in ops]
-        ted = parse(before)
+        before_view = functools.cache(
+            lambda: MapView(parse(before), kind=kind))
     else:
-        ops = [_normalize_object_op(before, op, kind, lambda: ted) for op in ops]
-    view = MapView(ted, kind=kind)
+        before_view = functools.cache(lambda: MapView(ted, kind=kind))
+    ops = [_normalize_object_op(before, op, kind, before_view=before_view)
+           for op in ops]
+    view = before_view()
+    ted = view.ted
     planned = []
     generators = [op for op in ops if isinstance(op, GenerateZones)]
     if generators:
@@ -1017,7 +1045,7 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
             raise ConstraintViolation(f"unsupported edit operation: {op!r}")
         if isinstance(op, DeleteObject):
             from . import ted_objects
-            _resolve_object_edit(ted_objects.resolve_objectid, ted, op.objectid)
+            _resolve_object_edit(view.resolve_objectid, op.objectid)
             try:
                 entries = ted_objects.team_entry_indices(ted, op.objectid)
             except ted_objects.TeamEntryUndecodable as exc:
@@ -1073,12 +1101,13 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
 
     owned_by_op = []
     deletes = []
+    by_type = {}  # planning only reads ``ted``
     for index, item in enumerate(planned):
         if isinstance(item.op, DeleteObject):
-            spans = [_delete_span(ted, item)]
+            spans = [_delete_span(ted, item, by_type)]
             for write in item.writes:
                 node, _, _ = _locate_occurrence(
-                    ted, write.resolved.occurrence["path"])
+                    ted, write.resolved.occurrence["path"], by_type)
                 if not isinstance(node, ChunkNode):
                     raise ScriptConflict(
                         "planned concomitant deletion does not resolve to a "
@@ -1090,7 +1119,7 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
             deletes.extend((index, span) for span in spans)
             owned_by_op.append(tuple(spans))
         else:
-            owned_by_op.append(tuple(_owned_span(ted, write)
+            owned_by_op.append(tuple(_owned_span(ted, write, by_type)
                                      for write in item.writes))
 
     for delete_index, (delete_start, delete_end) in deletes:
@@ -1549,7 +1578,9 @@ def apply_edits(
     """
     ops = list(ops)
     before_tree = functools.cache(lambda: parse(before))
-    requested_ops = [_normalize_object_op(before, op, kind, before_tree)
+    before_view = functools.cache(lambda: MapView(before_tree(), kind=kind))
+    requested_ops = [_normalize_object_op(before, op, kind,
+                                          before_view=before_view)
                      for op in ops]
     before_ted = before_tree()
     remaining, satisfied = plan_ops(before, requested_ops, kind, ted=before_ted)
