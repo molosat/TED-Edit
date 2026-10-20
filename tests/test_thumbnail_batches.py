@@ -1,5 +1,6 @@
 """Fingerprints arrive in batches: cards render while the rest still index."""
 import pytest
+from PySide6.QtCore import QObject
 
 from tededit.thumbnails import identity
 from tededit.thumbnails.manager import ThumbnailManager
@@ -19,6 +20,19 @@ def batches(setup, monkeypatch):
     requests = []
     manager.task_starter = lambda batch_id, operation: requests.append((batch_id, operation))
     return install, manager, record, requests
+
+
+class _WorkerReplacedOnce(QObject):
+    """Bumps the worker generation from inside the first card_ready, as a
+    render worker replaced synchronously would."""
+    def __init__(self, manager):
+        super().__init__()
+        self.manager, self.bumped = manager, False
+
+    def card_ready(self, *_):
+        if not self.bumped:
+            self.bumped = True
+            self.manager.generation += 1
 
 
 def deliver(manager, requests):
@@ -193,3 +207,36 @@ def test_prioritize_reorders_the_render_queue(batches, monkeypatch):
     assert manager._current.type_name == 'B'
     wait_until(lambda: manager._done == manager._total == 3)
     assert [name for name, _, _ in record.ready] == ['B', 'C', 'A']
+
+
+def test_worker_generation_bump_during_acceptance_keeps_accepting(batches, monkeypatch):
+    """Only a new request stops acceptance: a replaced render worker must not
+    strand the rest of the last batch's rows."""
+    install, manager, record, requests = batches
+    monkeypatch.setattr(manager, 'BATCH_LIMIT', 3)
+    manager.start(*install.sources(), THREE)
+    deliver(manager, requests)
+    wait_until(lambda: manager._done == manager._total == 3)
+    bump = _WorkerReplacedOnce(manager)
+    manager.card_ready.connect(bump.card_ready)
+    manager.start(*install.sources(), THREE)  # every card is now cached
+    deliver(manager, requests)
+    assert not requests
+    wait_until(lambda: manager._done == manager._total == 3)
+    assert bump.bumped and not manager._pending_fingerprints
+
+
+def test_retry_puts_retried_choices_ahead_of_the_browser_order(batches):
+    install, manager, record, requests = batches
+    manager.prioritize([('B', 'land'), ('C', 'land'), ('A', 'land')])
+    manager.start(*install.sources(), THREE)
+    deliver(manager, requests)  # B; C is now in flight and A unsent
+    manager.retry([('A', 'land')])
+    sent = []
+    while requests:
+        batch_id, operation = requests[-1]
+        sent.append(batch_choices(operation)[0])
+        requests.clear()
+        manager.accept_fingerprints(batch_id, operation())
+    assert sent == [('A', 'land'), ('B', 'land'), ('C', 'land')]
+    wait_until(lambda: manager._done == manager._total == 3)

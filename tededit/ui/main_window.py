@@ -1803,8 +1803,10 @@ class MainWindow(QMainWindow):
             pool.start(task)
 
     def _update_progress(self):
+        # Thumbnail keys carry the manager's batch ids and generations, not a map generation.
         active = [key[0] for key in self._tasks if key[1] == self._game_generation
-                  and (key[0] in ("names", "templates", "xml") or key[2] == self._map_generation)]
+                  and (key[0] in ("names", "templates", "xml")
+                       or key[0] not in ("thumbnails", "thumbnail_sources") and key[2] == self._map_generation)]
         self.progress.setText("Indexing object names…" if "names" in active else
                               "Loading terrain textures…" if "textures" in active else
                               "Loading map objects…" if "object_assets" in active else
