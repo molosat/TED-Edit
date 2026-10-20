@@ -1,0 +1,213 @@
+"""Decal, track and AI zone overlays in the 3D views (Phase 4 verification criteria and 7)."""
+
+import os
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+pytest.importorskip("PySide6")
+
+from tededit.d3d import overlay_scene as scene_module
+from tededit.d3d import overlays as ov
+from tededit.d3d.prims import LINE_VERTEX
+from tededit.d3d.renderer import TOPOLOGY_LINES, TOPOLOGY_TRIANGLES
+from tededit.features import ZoneInfo
+from tededit.ui.viewport_input import FeatureOverlays
+from test_d3d_overlays import CAMERA, overlay_scene
+from test_features import feature_map, settings_map, zone_geometry_map  # noqa: F401
+from test_ui_d3d_wiring import editing_window, switch  # noqa: F401
+from test_ui_editor import app  # noqa: F401
+from editing_helpers import flat_map, seated_map  # noqa: F401
+from test_ui_shells import make_window, fake_3d  # noqa: F401
+
+
+def zone(cells, colour=None, centre=(30., 30., 0.)):
+    return ZoneInfo(1, "Zone", centre, (), (), tuple((x, y, 0) for x, y in cells), 0, 8, colour)
+
+
+def colours(rows):
+    return rows[:, 3].view(np.uint32)
+
+
+def test_zone_tint_mesh_cells_and_selected_colour():
+    heights = np.full((8, 8), 4.0, np.float32)
+    zones = (zone([(0, 0), (1, 0)], colour=(0., 1., 0., 1.)), zone([(3, 3)]))
+    vertices, indices = ov.zone_tint_mesh(zones, 0, heights)
+    assert vertices.shape == (12, 6) and len(indices) == 18          # one quad per owned cell
+    np.testing.assert_allclose(vertices[:, 2], 4.5)                  # draped at terrain + 0.5
+    tint = colours(vertices)
+    # The selected zone draws last, in magenta at 35% alpha; the other in its
+    # own colour (none here: the 2D view's default violet).
+    assert set(tint[:4]) == {ov.argb(ov.ZONE_DEFAULT_COLOUR, .35)}
+    assert set(tint[4:]) == {ov.argb((1., .5, 1.), .35)} and tint[4] >> 24 == 89
+    np.testing.assert_allclose(vertices[4:8, :2], [(0, 0), (20, 0), (20, 20), (0, 20)])
+    vertices, _ = ov.zone_tint_mesh(zones, None, heights)
+    assert set(colours(vertices)[:8]) == {ov.argb((0., 1., 0.), .35)}  # the record's colour
+    assert ov.zone_tint_mesh((), None, heights)[0].shape == (0, 6)
+
+
+def test_zone_overlay_scene_draws_tint_before_objects_and_rebuilds_on_change(monkeypatch):
+    scene, renderer, _ = overlay_scene(monkeypatch)
+    zones = (zone([(1, 1), (2, 1)]), zone([(5, 5)]))
+    scene.set_zones(zones, 1, True)
+    scene.sync(CAMERA, 640, 480)
+    [draw] = scene.zone_draws
+    assert draw[8] == TOPOLOGY_TRIANGLES and draw[3] == 6 and draw[5] == scene_module.PRESET_SELECTION
+    vertices, _, indices = renderer.prim_meshes[draw[1]]
+    assert vertices.dtype == LINE_VERTEX and len(indices) == 18
+    [lines] = scene.feature_draws                                    # two centre markers
+    assert lines[8] == TOPOLOGY_LINES and lines[3] == 6
+    meshes = len(renderer.prim_meshes)
+    scene.sync(CAMERA, 640, 480)
+    scene.sync(CAMERA.__class__((300, 300, 0), 30, 60, 400), 640, 480)
+    assert len(renderer.prim_meshes) == meshes                       # never rebuilt per frame
+    scene.set_zones(zones, 0, True)                                  # a selection change rebuilds
+    scene.sync(CAMERA, 640, 480)
+    assert scene.zone_draws[0][1] != draw[1]
+    scene.set_zones(zones, 0, False)
+    scene.sync(CAMERA, 640, 480)
+    assert scene.zone_draws == [] and scene.feature_draws == []
+    scene.clear()
+
+
+def test_feature_overlay_lines_colours():
+    state = FeatureOverlays(decal_footprint=((0., 0.), (10., 0.), (10., 10.), (0., 10.)),
+                            decal_selection=(((20., 20.), (30., 20.), (30., 30.), (20., 30.)),),
+                            zone_footprint=frozenset({(1, 1)}), zone_preview=frozenset({(2, 2), (3, 2)}),
+                            zone_preview_mode="erase", pending_track=((0., 0., 0.), (40., 0., 0.), (40., 40., 0.)),
+                            track_drag=(5., 5., 0.))
+    rows = ov.feature_overlay_lines(state, SimpleNamespace(heights=np.zeros((8, 8), np.float32)))
+    found = colours(rows)
+    assert {ov.MAGENTA, ov.WHITE, ov.RED, ov.GREEN, ov.YELLOW} <= set(found)
+    assert (found == ov.MAGENTA).sum() == 16                       # two closed four-sided loops
+    assert (found == ov.RED).sum() == 12                           # the two-cell preview's outline
+    assert (found == ov.YELLOW).sum() == 6                         # a cross and a flag
+    paint = ov.feature_overlay_lines(FeatureOverlays(zone_preview=frozenset({(2, 2)}), zone_preview_mode="paint"))
+    assert set(colours(paint)) == {ov.GREEN}
+    assert ov.feature_overlay_lines(FeatureOverlays()).shape == (0, 6)
+
+
+def test_zone_chip_toggles_tint(app, feature_map):
+    from tededit.controllers import Controllers
+    from tededit.controllers.base import Prompts
+    from tededit.session import Session
+    from tededit.ui.shells.chips import LayerChips
+    doc, _ = feature_map
+    hub = Controllers(Session(), prompts=Prompts())
+    hub.session.set_document("map", doc)
+    hub.view.configure_model(doc.to_model())
+    pushed = []
+    chips = LayerChips(hub, renderer=lambda: SimpleNamespace(set_zones=lambda *args: pushed.append(args)))
+    chips.set_active(True)
+    chips.refresh()
+    button = chips.buttons["zones"]
+    assert button.isEnabled() and "Phase 4" not in button.toolTip()
+    before = hub.view.get("zones_visible")
+    button.click()
+    assert hub.view.get("zones_visible") is not before
+    chips.deleteLater()
+
+
+@pytest.mark.parametrize("editing_window", ["d3d"], indirect=True)
+def test_modern_passes_feature_tools_and_zones_to_3d(editing_window, feature_map, app):
+    doc, _ = feature_map
+    window = editing_window
+    window.show_document(doc)
+    hub = window.controllers
+    hub.view.set("zones_visible", False)
+    assert switch(window, app, "modern") == (True, "")
+    view = window.terrain_view
+    for tool in ("Decals", "Tracks", "AI Zones"):
+        assert hub.session_controller.set("tool", tool)
+        app.processEvents()
+        assert view.input.effective_tool == tool
+    zones, selected, visible = view._zones
+    assert visible and len(zones) == len(doc.zones)          # the AI Zones tool shows the tint
+    hub.zones.select_record(0)
+    assert view._zones[1] == 0
+    assert hub.session_controller.set("tool", "Raise")
+    app.processEvents()
+    assert not view._zones[2]                                # hidden again with the layer off
+
+
+def test_feature_overlays_are_view_state(app, zone_geometry_map, monkeypatch, tmp_path):
+    from tededit.controllers import Controllers
+    from tededit.controllers.base import Prompts
+    from tededit.session import Session
+    doc, _ = zone_geometry_map
+    hub = Controllers(Session(), prompts=Prompts())
+    hub.session.set_document("map", doc)
+    for family in ("decals", "tracks", "zones"):
+        hub.by_id(family).configure_model(doc.to_model(), editable_land=doc.editable)
+    hub.zones.select_record(0)
+    hub.zones.set("brush", "Square")
+    hub.zones.set("cell_radius", 1)
+    assert hub.zones.begin_stroke("paint")
+    hub.zones.stroke_to(1.5, 2.5)
+    assert hub.zones.end_stroke()                            # a real edit
+    before = (doc.preview_bytes, tuple(doc.pending_operations), doc.history.labels)
+    scene, renderer, _ = overlay_scene(monkeypatch, model=doc.to_model())
+    scene.set_zones(doc.zones, 0, True)
+    scene.set_feature_overlays(FeatureOverlays(
+        decal_footprint=((0., 0.), (10., 0.), (10., 10.), (0., 10.)), zone_footprint=frozenset({(1, 1)}),
+        zone_preview=frozenset({(2, 2)}), pending_track=((0., 0., 0.), (40., 0., 0.)), track_drag=(5., 5., 0.)))
+    scene.sync(CAMERA, 640, 480)
+    assert scene.zone_draws and scene.feature_draws
+    assert (doc.preview_bytes, tuple(doc.pending_operations), doc.history.labels) == before
+    saved = doc.save(tmp_path / "saved.ted")
+    assert saved.written and (tmp_path / "saved.ted").read_bytes() == doc.original_bytes
+    assert doc.history.labels == before[2]
+    scene.clear()
+
+
+def test_gl_feature_vertices_match_d3d_rows(app, feature_map):
+    from tededit.ui.terrain3d import Terrain3DView, rgb_rows
+    doc, _ = feature_map
+    view = Terrain3DView()
+    view.set_model(doc.to_model()); view.set_document(doc)
+    rows = ov.feature_overlay_lines(FeatureOverlays(track_drag=(5., 5., 0.)))
+    converted = rgb_rows(rows)
+    assert converted.shape == (len(rows), 6) and np.allclose(converted[:, 3:], (1., 1., 0.))   # yellow
+    view.set_feature_overlays(FeatureOverlays(track_drag=(5., 5., 0.)))
+    assert len(view.feature_overlay_vertices()) == len(rows)
+    view._zone_dirty = False
+    view.set_zones(doc.zones, 0, True)
+    assert view._zone_dirty and len(view.feature_overlay_vertices()) == len(rows) + 6 * len(
+        [z for z in doc.zones if z.centre is not None])
+    view.set_zones(doc.zones, 0, True)                       # unchanged: no rebuild requested
+    view._zone_dirty = False
+    view.set_zones(doc.zones, 0, True)
+    assert not view._zone_dirty
+    view.cleanup(); view.deleteLater(); app.processEvents()
+
+
+
+def test_gl_feature_rows_rebuild_on_change_not_per_frame(app, feature_map, monkeypatch):
+    # The GL view keeps its feature rows across frames, as the Direct3D scene
+    # keeps its line mesh: the zone centres cost ~8 ms on a 96-zone map.
+    from tededit.ui import terrain3d
+    doc, _ = feature_map
+    view = terrain3d.Terrain3DView()
+    view.set_model(doc.to_model()); view.set_document(doc)
+    view.set_zones(doc.zones, 0, True)
+    builds = []
+    original = ov.zone_centre_lines
+    monkeypatch.setattr(ov, "zone_centre_lines", lambda *a, **k: builds.append(1) or original(*a, **k))
+    first = view.feature_overlay_vertices()
+    assert view.feature_overlay_vertices() is first and len(builds) == 1      # frames reuse the rows
+    view.set_feature_overlays(FeatureOverlays(track_drag=(5., 5., 0.)))
+    assert len(view.feature_overlay_vertices()) > len(first) and len(builds) == 2
+    view.set_zones(doc.zones, -1, True)               # the centres ignore the selection (the tint shows it)
+    view.feature_overlay_vertices()
+    assert len(builds) == 2
+    view.set_model(doc.to_model())                    # new heights re-drape the centres
+    view.feature_overlay_vertices()
+    assert len(builds) == 3
+    view.set_zones(doc.zones, -1, False)
+    assert len(view.feature_overlay_vertices()) == len(ov.feature_overlay_lines(
+        FeatureOverlays(track_drag=(5., 5., 0.)))) and len(builds) == 3
+    view.cleanup(); view.deleteLater(); app.processEvents()

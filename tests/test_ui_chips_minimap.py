@@ -51,8 +51,9 @@ def test_chips_camera_layers_hints_and_theme(hub, app):
     assert camera.buttons["Overhead"].isChecked()
     layers.buttons["objects"].click()
     assert not hub.view.get("objects_visible")
+    # Without a 3D view the zones tint, like the other renderer layers, is unavailable.
     assert not layers.buttons["zones"].isEnabled()
-    assert "Phase 4" in layers.buttons["zones"].toolTip()
+    assert layers.buttons["zones"].toolTip() == "Unavailable in the installed renderer"
     hub.view.set("key_hints", False)
     hints.refresh()
     assert hints.isHidden()
@@ -461,15 +462,14 @@ def test_each_layer_chip_updates_setting_and_view_setter(make_window, flat_map, 
     view = window.terrain_view
     calls = {}
     for method in ("set_show_objects", "set_overlay", "set_wireframe", "set_show_particles", "set_show_shadows",
-                   "set_show_fog", "set_show_water", "set_post", "set_show_ranges", "set_decals", "set_tracks"):
+                   "set_show_fog", "set_show_water", "set_post", "set_show_ranges", "set_decals", "set_tracks",
+                   "set_zones"):
         monkeypatch.setattr(view, method, lambda *args, name=method: calls.__setitem__(name, args))
     setters = dict(objects="set_show_objects", passability="set_overlay", wireframe="set_wireframe",
                    particles="set_show_particles", shadows="set_show_shadows", fog="set_show_fog",
                    water="set_show_water", heat="set_post", ranges="set_show_ranges",
-                   decals="set_decals", tracks="set_tracks")
+                   decals="set_decals", tracks="set_tracks", zones="set_zones")
     for key, button in window.shell.layer_chips.buttons.items():
-        if key == "zones":
-            continue
         before = window.controllers.view.get(key + "_visible")
         if not button.isEnabled():
             assert button.toolTip(), key

@@ -205,3 +205,29 @@ def test_erase_takes_own_cells_shared_with_an_earlier_zone(zone_hub, monkeypatch
     assert (int(shared[0]), int(shared[1])) in zones.stroke.cells
     zones.cancel_stroke()
 
+
+
+def test_stroke_decodes_zones_once(zone_hub, monkeypatch):
+    # The next stroke resolves its zone on the bytes the last one read back:
+    # TED-Edit decodes the zone leaf once per stroke (the readback), not twice.
+    import sys
+    hub, doc, _, _ = zone_hub
+    zones = hub.zones
+    zones.select_record(0)
+    zones.set("brush", "Square")
+    zones.set("cell_radius", 0)
+    target = kernel.import_kernel_module("ted_hint_zones")
+    original, calls = target.parse, []
+
+    def spy(*args, **kwargs):
+        if sys._getframe(1).f_globals.get("__name__") == "tededit.features":
+            calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(target, "parse", spy)
+    for x in (0.5, 2.5):
+        calls.clear()
+        assert zones.begin_stroke("paint")
+        zones.stroke_to(x, 3.5)
+        assert zones.end_stroke()
+    assert len(calls) == 1
+    assert (2, 3) in cells(doc.zones[0]) and doc.undo() and (2, 3) not in cells(doc.zones[0])

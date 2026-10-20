@@ -270,3 +270,24 @@ def test_drag_start_reports_refusal_and_skips_missing_positions(decal_hub, monke
     doc.decals = (replace(doc.decals[0], position=None),) + tuple(doc.decals[1:])
     assert not decals.begin_drag(0., 0.) and decals.drag is None   # nothing movable, no raise
 
+
+def test_decal_edit_rereads_only_decals(decal_hub, monkeypatch):
+    # A one-family edit re-reads its own leaf; the map's zones and tracks are
+    # not read again (the real map's 96 zones cost most of a decal move). The
+    # zone decode is memoized, so the zone reader itself is spied too.
+    from tededit import features, kernel
+    hub, doc, raw, _ = decal_hub
+    tracks, zones = doc.tracks, doc.zones
+    calls = []
+    original_zones = features._zone_infos
+    monkeypatch.setattr(features, "_zone_infos", lambda *a: calls.append("zones") or original_zones(*a))
+    for module, name in (("ted_hint_zones", "parse"), ("ted_tracks", "read_tracks")):
+        target = kernel.import_kernel_module(module)
+        original = getattr(target, name)
+        monkeypatch.setattr(target, name, lambda *a, __o=original, __n=name, **k: calls.append(__n) or __o(*a, **k))
+    hub.decals.select_decal(0)
+    x, y = doc.decals[0].position[:2]
+    assert doc.move_decal(0, x + 5, y)
+    assert not calls and doc.tracks is tracks and doc.zones is zones
+    assert tuple(doc.decals[0].position[:2]) == pytest.approx((x + 5, y))
+

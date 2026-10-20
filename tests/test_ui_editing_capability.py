@@ -43,6 +43,22 @@ def test_recovery_requires_object_capabilities(map_window, app, monkeypatch):
     assert before == (document.preview_bytes, document.dirty, tuple(document.history.labels))
 
 
+class MissingZoneView(FakeTerrainView):
+    def editing_capabilities(self):
+        return DELIVERED_EDITING - {"zone_overlays"}
+
+
+def test_recovery_refuses_view_missing_zone_overlays(map_window, app, monkeypatch):
+    window = map_window
+    window.settings.setValue("interface", "modern")
+    monkeypatch.setattr(main_window, "create_terrain_view", MissingZoneView)
+    assert RendererRecovery.check_editing(MissingZoneView.__new__(MissingZoneView)) == (
+        "The 3D view cannot edit: missing zone_overlays")
+    window.apply_saved_interface()
+    settle(window, app)
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+
+
 def test_check_editing_lists_missing_support():
     assert RendererRecovery.check_editing(LimitedView.__new__(LimitedView)) == (
         "The 3D view cannot edit: missing " + ", ".join(sorted(DELIVERED_EDITING - {"pick_terrain"})))

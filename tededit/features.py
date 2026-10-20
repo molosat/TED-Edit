@@ -108,7 +108,9 @@ def stage(before, operations, *, results=None):
     """Resolve identities on each preview and use the kernel's full edit gates."""
     edit = kernel.import_kernel_module("ted_edit")
     for op in operations:
-        tree = kernel.import_kernel_module("ted_format").parse(before)
+        # Only read here (the kernel edits the bytes), so the cached parse of
+        # the previous edit's readback serves the next stroke.
+        tree = kernel.parse_readonly(before)
         kind = kernel.document_kind(tree)
         if op.family not in COMMANDS or op.command not in COMMANDS[op.family]:
             raise kernel.WriteRefusal("unsupported-operation", "Unknown feature operation")
@@ -165,7 +167,7 @@ def stage(before, operations, *, results=None):
                 cls = edit.DeletePoint if op.command == "delete_point" else edit.DeleteTrack
                 planned = [cls(op.index, op.point)] if op.command == "delete_point" else [cls(op.index)]
         else:
-            decoded, errors = read(tree)
+            decoded, errors = read(tree, families=("zones",))
             if "zones" in errors:
                 raise kernel.WriteRefusal("zone-resolution", errors["zones"])
             legacy = not getattr(edit, "HINT_ZONE_LEGACY_IDS_VERIFIED", False)
@@ -223,6 +225,30 @@ def stage(before, operations, *, results=None):
         if results is not None:
             results.extend(op_results)
     return before
+
+
+# [payload bytes, ZoneInfo tuple]: the last decode. The autosave worker shares
+# it unlocked: the unpack and the slice assignment are each one step under the
+# GIL and always move the pair together, so a race costs a decode, never a
+# mismatched entry.
+_zone_cache = [None, ()]
+
+
+def _zone_infos(payload):
+    """Decode the hint-zone leaf, reusing the last decode of equal bytes: a
+    zone stroke resolves its zone on the bytes the previous stroke read back."""
+    cached, infos = _zone_cache
+    if type(payload) is bytes and payload == cached:
+        return infos
+    decoded = kernel.import_kernel_module("ted_hint_zones").parse(payload)
+    infos = tuple(ZoneInfo(z.zone_id, z.name, z.centre,
+        tuple((h.token, h.value) for h in z.hints),
+        tuple((c.target_id, c.code) for c in z.connections), tuple(z.cells), z.hint_count,
+        getattr(z, "zone_id_width", 8), z.colour)
+        for z in decoded.zones)
+    if type(payload) is bytes:
+        _zone_cache[:] = [payload, infos]
+    return infos
 
 
 def _record(records, index, family):
@@ -293,11 +319,13 @@ class ZoneInfo:
     colour: tuple | None = None
 
 
-def read(tree):
+def read(tree, families=FAMILIES):
     """Read independent leaves with kernel parsers; absent is distinct from bad.
 
     Return immutable display snapshots. No record object is shared with an
     editable kernel tree. Unknown bytes remain in the original map image.
+    ``families`` limits the read (a one-family edit re-reads only its leaf);
+    the others stay None.
     """
     result = dict.fromkeys(FAMILIES)
     errors = {}
@@ -311,6 +339,8 @@ def read(tree):
             tuple((f.name, getattr(properties, f.name)) for f in fields(properties)))
 
     for family, path in paths.items():
+        if family not in families:
+            continue
         try:
             nodes = tree.find_all(path)
             if not nodes:
@@ -328,12 +358,7 @@ def read(tree):
                 fmt = kernel.import_kernel_module("ted_format")
                 if not isinstance(nodes[0].body, fmt.RawBody):
                     raise ValueError("AI zones require a RawBody")
-                decoded = kernel.import_kernel_module("ted_hint_zones").parse(nodes[0].body.payload)
-                result[family] = tuple(ZoneInfo(z.zone_id, z.name, z.centre,
-                    tuple((h.token, h.value) for h in z.hints),
-                    tuple((c.target_id, c.code) for c in z.connections), tuple(z.cells), z.hint_count,
-                    getattr(z, "zone_id_width", 8), z.colour)
-                    for z in decoded.zones)
+                result[family] = _zone_infos(nodes[0].body.payload)
         except Exception as exc:
             errors[family] = kernel.error_message(exc)
     return result, errors

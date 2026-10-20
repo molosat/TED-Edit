@@ -118,12 +118,92 @@ class OverlayScene:
         self._object_white = None
         self._object_geometry = None
         self._ghost_marker = False
+        # Phase 4: AI zone tint and the decal, track and zone gesture lines.
+        self._feature_state = None
+        self._zones, self._zone_selected, self._zones_visible = (), None, False
+        self._feature_meshes, self._feature_key = [], None
+        self._zone_tint = self._zone_key = None    # (mesh, triangle count), build key
+        self._zone_failures, self._line_failures = [], []
 
     # --- inputs -------------------------------------------------------------
 
     def set_object_overlays(self, state, ratio=1., *, ghost_marker=False):
         self._object_state, self._object_ratio = state, ratio
         self._ghost_marker = ghost_marker
+
+    def set_feature_overlays(self, state):
+        self._feature_state = state
+
+    def set_zones(self, zones, selected=None, visible=False):
+        """The map's AI zones, the selected zone index and whether the tint,
+        centres and connections show (the zones layer or the AI Zones tool)."""
+        self._zones = tuple(zones or ())
+        self._zone_selected = selected if selected is not None and selected >= 0 else None
+        self._zones_visible = bool(visible)
+
+    def _heights(self):
+        return None if self._model is None else self._model.heights
+
+    def _sync_zone_tint(self):
+        # Rebuilt on zone edits, a selection change or new heights, never per frame.
+        key = (tuple(id(z) for z in self._zones), self._zone_selected, self._heights_key) if (
+            self._zones_visible and self._zones) else None
+        if key == self._zone_key:
+            return
+        if self._zone_tint is not None:
+            self.renderer.release_mesh(self._zone_tint[0])
+            self._zone_tint = None
+        self._zone_key, self._zone_failures = key, []
+        if key is None:
+            return
+        vertices, indices = overlays.zone_tint_mesh(self._zones, self._zone_selected, self._heights())
+        if not len(indices):
+            return
+        try:
+            vertices = np.ascontiguousarray(vertices, np.float32).view(LINE_VERTEX).reshape(-1)
+            self._zone_tint = (self.renderer.set_prim_mesh(vertices, FVF_LINE, indices), len(indices) // 3)
+        except Exception as exc:
+            if not _recoverable(exc): raise
+            self._zone_failures = [f"AI zones not drawn: {exc}"]
+
+    def _sync_feature_lines(self):
+        state = self._feature_state
+        zones = tuple(id(z) for z in self._zones) if self._zones_visible else ()
+        key = (state, zones, id(self._object_geometry))
+        if key == self._feature_key:
+            return
+        for mesh, _ in self._feature_meshes: self.renderer.release_mesh(mesh)
+        self._feature_meshes, self._feature_key, self._line_failures = [], key, []
+        parts = [overlays.feature_overlay_lines(state, self._object_geometry)] if state is not None else []
+        if zones:
+            parts.append(overlays.zone_centre_lines(self._zones, self._heights()))
+        lines = np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
+        if not len(lines):
+            return
+        try:
+            vertices = np.ascontiguousarray(lines, np.float32).view(LINE_VERTEX).reshape(-1)
+            self._feature_meshes.append((self.renderer.set_prim_mesh(vertices, FVF_LINE, None), len(vertices) // 2))
+        except Exception as exc:
+            if not _recoverable(exc): raise
+            self._line_failures = [f"Feature overlays not drawn: {exc}"]
+
+    @property
+    def zone_draws(self):
+        """The AI zone tint, after the terrain and prims and before the objects."""
+        effect = self._effects.get((ALPHA_EFFECT, -1))
+        if effect is None or self._object_white is None or self._zone_tint is None:
+            return []
+        mesh, count = self._zone_tint
+        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, self._object_white,
+                 TOPOLOGY_TRIANGLES, -1)]
+
+    @property
+    def feature_draws(self):
+        effect = self._effects.get((ALPHA_EFFECT, -1))
+        if effect is None or self._object_white is None:
+            return []
+        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, self._object_white,
+                 TOPOLOGY_LINES, -1) for mesh, count in self._feature_meshes]
 
     def _sync_object_overlays(self, camera, width, height):
         state = self._object_state
@@ -265,7 +345,8 @@ class OverlayScene:
             out += self._selection_failures
             if self._selection_mesh is not None and HIGHLIGHT_TEXTURE_KEY in self._texture_failures:
                 out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
-        return out + self._object_failures + self._effect_failures(self._needed)
+        return (out + self._object_failures + self._zone_failures + self._line_failures
+                + self._effect_failures(self._needed))
 
     # --- effects ------------------------------------------------------------
 
@@ -523,7 +604,10 @@ class OverlayScene:
         self._sync_blob()
         self._sync_selection()
         self._sync_object_overlays(camera, width, height)
-        if self._object_meshes and self._object_white is None:
+        self._sync_zone_tint()
+        self._sync_feature_lines()
+        features = bool(self._feature_meshes) or self._zone_tint is not None
+        if (self._object_meshes or features) and self._object_white is None:
             self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._sync_texture()
         needed = []
@@ -531,12 +615,13 @@ class OverlayScene:
             needed += [(overlays.PASSABILITY_EFFECT, 0), (overlays.PASSABILITY_EFFECT, 1)]
         if self._boundary or self._rings is not None or (self._brush and self._brush[0] == "outline"):
             needed.append((OPAQUE_EFFECT, -1))
-        if self._blob is not None or self._selection_mesh is not None or self._object_meshes:
+        if self._blob is not None or self._selection_mesh is not None or self._object_meshes or features:
             needed.append((ALPHA_EFFECT, -1))
         for key in needed:
             self._effect(key)
         self._needed = needed
-        if self._chunks or self._boundary or self._rings or self._blob or self._selection_mesh or self._object_meshes:
+        if (self._chunks or self._boundary or self._rings or self._blob or self._selection_mesh or self._object_meshes
+                or features):
             world, view, projection = camera.matrices(width, height)
             # The same per-frame inputs PrimScene sets (pass41 D4).
             self.renderer.set_fixed_function(world, view, projection, prim_lights(self.lighting), d3d_material())
@@ -608,6 +693,11 @@ class OverlayScene:
             self._object_white = None
         for mesh, _, _ in self._object_meshes: self.renderer.release_mesh(mesh)
         self._object_meshes, self._object_key = [], None
+        for mesh, _ in self._feature_meshes: self.renderer.release_mesh(mesh)
+        self._feature_meshes, self._feature_key = [], None
+        if self._zone_tint is not None:
+            self.renderer.release_mesh(self._zone_tint[0])
+        self._zone_tint = self._zone_key = None
         self._release_chunks()
         for mesh, _ in self._boundary:
             self.renderer.release_mesh(mesh)

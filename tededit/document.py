@@ -685,7 +685,9 @@ class MapDocument:
         operation = FeatureOperation(family, command, index, point, values)
         staged = kernel.stage_operations(self.preview_bytes, [operation], feature_results=results)
         from .features import read
-        decoded, errors = read(kernel.import_kernel_module("ted_format").parse(staged))
+        # Each feature operation changes only its own family's leaf.
+        # A read-only parse: later views of the staged bytes reuse it.
+        decoded, errors = read(kernel.parse_readonly(staged), families=(family,))
         if family in errors:
             raise kernel.WriteRefusal("feature-readback", errors[family])
         if staged == self.preview_bytes:
@@ -696,7 +698,7 @@ class MapDocument:
         self.history.capture_objects()
         self.pending_operations.append(operation)
         self._object_preview_bytes = staged
-        self.decals, self.tracks, self.zones = (decoded[name] for name in ("decals", "tracks", "zones"))
+        setattr(self, family, decoded[family])
         if automatic:
             self.end_stroke()
         self._notify()

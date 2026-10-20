@@ -68,6 +68,8 @@ def test_configured_game_open_work(make_window, app, dense_large_map, tmp_path,
         parse, encode, archive = fmt._build_node, fmt.TedFile.to_bytes, GameData._archive_index
         hints = kernel.import_kernel_module("ted_hint_zones")
         parse_hints = hints.parse
+        from tededit import features
+        monkeypatch.setattr(features, "_zone_cache", [None, ()])   # a cold open, whatever ran before
 
         def counted_parse(*args, **kwargs):
             if args[6] == (("c", 1),):

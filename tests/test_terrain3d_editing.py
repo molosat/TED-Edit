@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QPointF
 
-from editing_helpers import app, flat_map, hub, make_editable_map, fx, event_pixel
+from editing_helpers import app, flat_map, hub, make_editable_map, fx, event_pixel, settings_map  # noqa: F401
 from tededit.d3d.camera import EditorCamera
 from tededit.d3d.overlays import view_ray
 from tededit.ui.terrain3d import Terrain3DView
@@ -50,6 +50,47 @@ def test_gl_document_refresh_preserves_pose_and_track_selection(adapter, flat_ma
     view.set_track_selection(2, 4)
     assert view._track_selection == (2, 4)
     assert not view.pick_track(QPointF(400, 300))
+
+
+def test_gl_pick_track_nearest_point(adapter, tmp_path, settings_map):
+    from test_features import build_feature_map
+    doc, _ = build_feature_map(settings_map)
+    view = adapter
+    view.set_model(doc.to_model()); view.set_document(doc)
+    picked = []
+    view.feature_picked.connect(lambda *args: picked.append(args))
+    x, y = doc.tracks[0].points[1][:2]
+    view.camera = EditorCamera((x, y, 0), 80, 0, 900)
+    target = view.project(np.array([(x, y, view.ground_height_at(x, y))]))[0]
+    assert view.pick_track(QPointF(target[0] + 8, target[1]))          # within 12 px
+    assert picked == [("tracks", 0, 1)]
+    assert not view.pick_track(QPointF(target[0] + 40, target[1] + 40))
+    assert picked == [("tracks", 0, 1)]
+
+
+def test_gl_feature_edit_keeps_the_texture_array(adapter, flat_map, monkeypatch):
+    # An edit that keeps the layer slots (a feature or object edit) reuses the
+    # resized texture array instead of resizing every slot again.
+    from tededit.ui import terrain3d
+    view = adapter
+    calls = []
+    original = terrain3d.texture_array
+    monkeypatch.setattr(terrain3d, "texture_array", lambda *a, **k: calls.append(1) or original(*a, **k))
+    view.set_model(flat_map.to_model())
+    view.set_model(flat_map.to_model())
+    assert len(calls) <= 1 and view._textures is not None
+    view.set_textures({0: np.zeros((4, 4, 4), np.uint8)})
+    count = len(calls)
+    view.set_model(flat_map.to_model())
+    assert len(calls) == count
+
+
+def test_gl_capabilities_match_delivered(adapter, monkeypatch):
+    from types import SimpleNamespace
+    from tededit.ui.recovery import DELIVERED_EDITING
+    view = adapter
+    monkeypatch.setattr(view, "context", lambda: SimpleNamespace(isValid=lambda: True))
+    assert view.editing_capabilities() >= DELIVERED_EDITING
 
 
 def test_gl_picks_visible_marker_of_elevated_object(adapter, tmp_path):

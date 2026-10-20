@@ -10,7 +10,8 @@ from .bindings import Links
 RENDERER_STAGES = ("initialization", "rendering", "timeout")
 RETRY_TIMEOUT_MS = 5000
 DELIVERED_EDITING = frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "drag_objects",
-                               "place_objects", "marquee", "object_overlays"})
+                               "place_objects", "marquee", "object_overlays", "pick_tracks", "pick_decals",
+                               "decal_overlays", "track_overlays", "pick_zones", "zone_overlays"})
 
 
 class RendererRecovery(QObject):

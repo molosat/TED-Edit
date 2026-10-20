@@ -220,6 +220,7 @@ class MainWindow(QMainWindow):
         self.view.zone_centre_requested.connect(self._zone_centre)
         self.view.zone_ctrl_requested.connect(self._zone_ctrl)
         self.controllers.zones.changed.connect(self._zone_setting_changed)
+        self.controllers.zones.record_loaded.connect(self._push_zones)
         self.shell = None
         self._shell_refresh_depth = 0
         self._shell_refresh_tokens = []
@@ -1178,7 +1179,23 @@ class MainWindow(QMainWindow):
         view.set_brush(self.controllers.brush_for(tool) if editable else None)
         view.set_selection(self._selection_order)
         view.set_track_selection(*self._track_selection)
+        self._push_zones()
         self._push_obstacles()
+
+    def _push_zones(self, *_):
+        """The 3D view's AI zone tint: shown while the zones layer is on or the
+        AI Zones tool is active (the recorded test results), the selected zone
+        in magenta."""
+        view = self.terrain_view
+        if view is None or not hasattr(view, "set_zones"):
+            return
+        document = self.document
+        zones = getattr(document, "zones", None) if document is not None else None
+        if zones is None and self.model is not None:
+            zones = self.model.zones
+        shown, opacity = self._layer_state("zones") if self.model is not None else (False, 0)
+        visible = (shown and opacity > 0) or self.controllers.tool() == "AI Zones"
+        view.set_zones(zones or (), self.controllers.zones.record, visible)
 
     def _push_obstacles(self):
         """Occupied cells show as obstacles in the 3D overlay (pass48). Types
@@ -2212,6 +2229,8 @@ class MainWindow(QMainWindow):
             self.terrain_view.set_tracks((), {})
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_decals"):
             self.terrain_view.set_decals(())
+        if self.terrain_view is not None and hasattr(self.terrain_view, "set_zones"):
+            self.terrain_view.set_zones((), -1, False)
 
     def _apply_terrain_features(self):
         view = self.terrain_view
@@ -2234,6 +2253,7 @@ class MainWindow(QMainWindow):
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_decals"):
             # The D3D view draws decals as game prims rather than the baked raster.
             self.terrain_view.set_decals(model.decals, *states[0])
+        self._push_zones()
         shape = model.heights.shape if model.heights is not None else None
         signature = (self._game_generation, self._map_generation, shape,
                      model.decals, model.tracks, states, id(shared_cache),

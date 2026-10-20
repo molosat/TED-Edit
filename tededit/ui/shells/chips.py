@@ -9,7 +9,8 @@ LAYERS = ("objects", "passability", "wireframe", "particles", "shadows", "fog", 
           "tracks", "heat", "ranges", "zones")
 LAYER_SUPPORT = {"wireframe": "set_wireframe", "particles": "set_show_particles",
                  "shadows": "set_show_shadows", "fog": "set_show_fog",
-                 "water": "set_show_water", "heat": "set_post", "ranges": "set_show_ranges"}
+                 "water": "set_show_water", "heat": "set_post", "ranges": "set_show_ranges",
+                 "zones": "set_zones"}
 
 
 class _Group(QFrame):
@@ -87,8 +88,7 @@ class LayerChips(_Group):
         renderer = self.renderer()
         for key, button in self.buttons.items():
             applicability = controller.layer_applicability(key, slider=False)
-            reason = ("Drawn in Phase 4" if key == "zones" else
-                      "Unavailable in the installed renderer" if key in LAYER_SUPPORT
+            reason = ("Unavailable in the installed renderer" if key in LAYER_SUPPORT
                       and not callable(getattr(renderer, LAYER_SUPPORT[key], None)) else
                       applicability.reason)
             button.setChecked(controller.get(key + "_visible"))

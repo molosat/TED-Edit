@@ -28,7 +28,7 @@ from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..terrain import build_mesh
 from .timers import call_later
-from .viewport_input import CameraSurface, ViewportInput, ObjectOverlays
+from .viewport_input import CameraSurface, FeatureOverlays, ViewportInput, ObjectOverlays
 
 
 DEFAULT_CLEAR = (0.12, 0.16, 0.20)
@@ -470,6 +470,8 @@ class D3DTerrainView(D3DView):
         self._particles = None
         self._ghost_scene = None
         self._object_overlays = ObjectOverlays()
+        self._feature_overlays = FeatureOverlays()
+        self._zones = ((), -1, False)   # (zones, selected index, visible)
         self._drag_preview = {}
         self._show_particles = True
         self._particle_assets = None
@@ -719,6 +721,20 @@ class D3DTerrainView(D3DView):
             self._object_overlays = overlays
             self.request_frame()
 
+    def set_feature_overlays(self, overlays: FeatureOverlays):
+        """Decal, track and zone gesture overlays (view state, never document state)."""
+        if overlays != self._feature_overlays:
+            self._feature_overlays = overlays
+            self.request_frame()
+
+    def set_zones(self, zones, selected=-1, visible=False):
+        """AI zones drawn as a cell tint with centre markers; the selected zone
+        in magenta. Shown while the zones layer is on or AI Zones is active."""
+        state = (tuple(zones or ()), int(selected), bool(visible))
+        if state != self._zones:
+            self._zones = state
+            self.request_frame()
+
     def set_object_drag_preview(self, positions):
         if positions != self._drag_preview:
             self._drag_preview = dict(positions)
@@ -762,7 +778,8 @@ class D3DTerrainView(D3DView):
 
     def editing_capabilities(self):
         return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "pick_tracks",
-            "drag_objects", "place_objects", "marquee", "object_overlays"}) if self.renderer is not None else frozenset()
+            "drag_objects", "place_objects", "marquee", "object_overlays", "pick_decals", "decal_overlays",
+            "track_overlays", "pick_zones", "zone_overlays"}) if self.renderer is not None else frozenset()
 
     def pick_terrain(self, position):
         point = self._terrain_point(position)
@@ -1164,6 +1181,8 @@ class D3DTerrainView(D3DView):
             self._sync_ghost(self.view_camera, *self._pixel_size())
             self._overlays.set_object_overlays(self._object_overlays, self.devicePixelRatioF(),
                                                ghost_marker=not bool(self.ghost_draws))
+            self._overlays.set_feature_overlays(self._feature_overlays)
+            self._overlays.set_zones(*self._zones)
             self._overlays.sync(self.view_camera, *self._pixel_size())
             return list(self._overlays.failures)
         except RendererError as exc:
@@ -1246,6 +1265,7 @@ class D3DTerrainView(D3DView):
                 + (overlay_terrain or self._scene.draws)
                 + (self._prims.draws if self._prims is not None else [])
                 + (overlays.brush_draws if overlays is not None else [])
+                + (overlays.zone_draws if overlays is not None else [])
                 + (objects.opaque_draws if objects is not None else [])
                 + (sky.opaque_draws if sky is not None else [])
                 + volumes + (self._shadows.draws(volumes) if self._shadows is not None else [])
@@ -1256,7 +1276,8 @@ class D3DTerrainView(D3DView):
                 + (overlays.selection_draws if overlays is not None else [])
                 + (self._post.draws(heat[0]) if self._post is not None else [])
                 + self.ghost_draws
-                + (overlays.boundary_draws + overlays.object_draws if overlays is not None else []))
+                + (overlays.boundary_draws + overlays.object_draws + overlays.feature_draws
+                   if overlays is not None else []))
 
     def _reload_effect(self, name):
         prim_names = self._prims.effect_names if self._prims is not None else ()

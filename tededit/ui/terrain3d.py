@@ -203,9 +203,19 @@ void main() { gl_Position = mvp * vec4(position,1.0); marker_colour = rgb; }
 """
 _MARKER_FRAGMENT = """#version 330 core
 in vec3 marker_colour;
+uniform float opacity;  // 0 (never set) draws opaque; the zone tint sets 0.35
 out vec4 colour;
-void main() { colour = vec4(marker_colour,1.0); }
+void main() { colour = vec4(marker_colour, opacity > 0.0 ? opacity : 1.0); }
 """
+
+
+def rgb_rows(rows):
+    """The shared overlay rows (x, y, z, ARGB as float, u, v) as the marker
+    program's (x, y, z, r, g, b)."""
+    rows = np.asarray(rows, np.float32).reshape(-1, 6)
+    argb = rows[:, 3].copy().view(np.uint32)
+    rgb = np.c_[(argb >> 16) & 255, (argb >> 8) & 255, argb & 255].astype(np.float32) / 255
+    return np.ascontiguousarray(np.c_[rows[:, :3], rgb], dtype=np.float32)
 
 
 _TRACK_VERTEX = """#version 330 core
@@ -288,7 +298,7 @@ void main() {
 from dataclasses import replace
 from ..d3d.camera import EditorCamera, map_camera, for_document, editor_view_basis
 from ..d3d.overlays import pick_terrain as terrain_hit, pick_boxes
-from .viewport_input import CameraSurface, ViewportInput, ObjectOverlays
+from .viewport_input import CameraSurface, FeatureOverlays, ViewportInput, ObjectOverlays, TRACK_PICK_PIXELS
 
 
 class Terrain3DView(CameraSurface, QOpenGLWidget):
@@ -316,6 +326,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._marker_ids = ()
         self._markers_dirty = True
         self._object_overlays = ObjectOverlays()
+        self._feature_overlays = FeatureOverlays()
+        self._zones = ((), -1, False)          # (zones, selected index, visible)
+        self._zone_vao = self._zone_vbo = self._zone_ebo = 0
+        self._zone_count, self._zone_dirty = 0, True
+        self._feature_rows = None              # (key, held objects, rows)
         self._drag_preview = {}
         self._object_vao = self._object_vbo = 0
         self._textures = None
@@ -604,14 +619,90 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def set_track_selection(self, index=-1, point=-1):
         self._track_selection = (int(index), int(point))
+        self.request_frame()
+
+    def set_feature_overlays(self, overlays: FeatureOverlays):
+        if overlays != self._feature_overlays:
+            self._feature_overlays = overlays
+            self.request_frame()
+
+    def set_zones(self, zones, selected=-1, visible=False):
+        """AI zones as a 35% cell tint with centre markers, the selected zone in
+        magenta: the same geometry the Direct3D view draws."""
+        state = (tuple(zones or ()), int(selected), bool(visible))
+        if state != self._zones:
+            self._zones = state
+            self._zone_dirty = True
+            self.request_frame()
+
+    def _track_selection_rows(self):
+        """The current track's spline and control points in the Tracks tool,
+        the selected point in yellow."""
+        from ..d3d.overlays import GREEN, YELLOW, _cross, _rows
+        index, point = getattr(self, "_track_selection", (-1, -1))
+        model = self._model
+        if self.input.effective_tool != "Tracks" or model is None or not 0 <= index < len(model.tracks or ()):
+            return np.zeros((0, 6), np.float32)
+        points = np.asarray([(tuple(p[:3]) + (0., 0., 0.))[:3] for p in model.tracks[index].points], np.float64)
+        if not len(points):
+            return np.zeros((0, 6), np.float32)
+        points[:, 2] = [max(z, self.ground_height_at(x, y) + 1.) for x, y, z in points]
+        parts = [_cross(p, 6, YELLOW if i == point else GREEN, flag=12.) for i, p in enumerate(points)]
+        if len(points) > 1:
+            ends = np.stack([points[:-1], points[1:]], axis=1).reshape(-1, 3)
+            parts.append(_rows(ends, np.full(len(ends), GREEN, np.uint32)))
+        return np.concatenate(parts)
+
+    def feature_overlay_vertices(self):
+        """The feature lines as marker rows, rebuilt only when the gesture state,
+        the zones, the track selection or the terrain change, as the Direct3D
+        scene keys its line mesh: never per frame."""
+        from ..d3d import overlays
+        geometry = (self._heightfield_geometry() if self._model is not None
+                    and self._model.heights is not None else None)
+        zones, _, visible = self._zones
+        zones = zones if visible else ()
+        # The entry holds the objects whose ids it keys on, so no id is reused.
+        held = (zones, geometry, self._model)
+        key = (self._feature_overlays, tuple(map(id, held)), self.input.effective_tool,
+               getattr(self, "_track_selection", (-1, -1)))
+        cached = self._feature_rows
+        if cached is not None and cached[0] == key:
+            return cached[2]
+        parts = [overlays.feature_overlay_lines(self._feature_overlays, geometry), self._track_selection_rows()]
+        if zones:
+            parts.append(overlays.zone_centre_lines(zones, None if geometry is None else geometry.heights))
+        rows = rgb_rows(np.concatenate(parts))
+        self._feature_rows = (key, held, rows)
+        return rows
 
     def pick_track(self, pos):
-        return False
+        """The control point nearest the click on screen, within 12 px: emits
+        feature_picked("tracks", track, point) as the Direct3D view does."""
+        model = self._model
+        if model is None or not model.tracks:
+            return False
+        click, best = np.array((pos.x(), pos.y())), None
+        for index, track in enumerate(model.tracks):
+            if not track.points:
+                continue
+            points = np.asarray([(tuple(p[:3]) + (0., 0., 0.))[:3] for p in track.points], np.float64)
+            points[:, 2] = [self.ground_height_at(x, y) for x, y, _ in points]
+            distance = np.linalg.norm(self.project(points) - click, axis=1)
+            distance[np.isnan(distance)] = np.inf
+            point = int(np.argmin(distance))
+            if distance[point] <= TRACK_PICK_PIXELS and (best is None or distance[point] < best[0]):
+                best = (distance[point], index, point)
+        if best is None:
+            return False
+        self.feature_picked.emit("tracks", best[1], best[2])
+        return True
 
     def editing_capabilities(self):
         context = self.context()
         return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "drag_objects",
-                          "place_objects", "marquee", "object_overlays"}) if (
+                          "place_objects", "marquee", "object_overlays", "pick_tracks", "pick_decals",
+                          "decal_overlays", "track_overlays", "pick_zones", "zone_overlays"}) if (
             context is not None and context.isValid() and self._failure is None) else frozenset()
 
     def camera_matrices(self):
@@ -685,8 +776,9 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def set_model(self, model: MapModel) -> None:
         self._heightfield_cache = None
+        self._zone_dirty = True   # the tint drapes on the new heights
         if model is None:
-            self._model = self._mesh = None
+            self._model = self._mesh = self._feature_rows = None
             self._push_brush()
             return
         first = self._model is None
@@ -717,8 +809,12 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         else:
             self._refresh_markers()
         self._mesh_dirty = True
-        self._textures = texture_array(self._slot_images, slots=mesh.slot_remap)
-        self._textures_dirty = True
+        # Feature and object edits keep the layer slots: reuse the resized array.
+        texture_key = (id(self._slot_images), tuple(mesh.slot_remap.items()))
+        if texture_key != getattr(self, "_texture_key", None) or self._textures is None:
+            self._textures = texture_array(self._slot_images, slots=mesh.slot_remap)
+            self._texture_key = texture_key
+            self._textures_dirty = True
         # An overlay belongs to the previous model's grid.
         self._overlay = None
         self._features = None
@@ -737,6 +833,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         slots = self._mesh.slot_remap if self._mesh is not None else None
         self._textures = texture_array(slot_images, slots=slots)
         self._slot_images = dict(slot_images)
+        self._texture_key = (id(self._slot_images), tuple(slots.items()) if slots is not None else None)
         self._textures_dirty = True
         self.update()
 
@@ -911,8 +1008,10 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                 GL.glDeleteShader(shader)
 
     def _delete_mesh(self) -> None:
-        buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo, getattr(self, '_brush_vbo', 0), getattr(self, '_object_vbo', 0)) if n]
-        arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0)) if n]
+        buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo, getattr(self, '_brush_vbo', 0), getattr(self, '_object_vbo', 0),
+                               getattr(self, '_zone_vbo', 0), getattr(self, '_zone_ebo', 0)) if n]
+        arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0),
+                              getattr(self, '_zone_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
@@ -921,6 +1020,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glDeleteTextures([self._corners_tex])
         self._brush_vao = self._brush_vbo = 0
         self._object_vao = self._object_vbo = 0
+        self._zone_vao = self._zone_vbo = self._zone_ebo = 0
+        self._zone_dirty = True
         self._brush_dirty = True
         self._vao = self._vbo = self._ebo = self._marker_vao = self._marker_vbo = self._corners_tex = 0
 
@@ -1215,6 +1316,46 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                              np.ascontiguousarray(mvp, dtype=np.float32))
         GL.glDrawArrays(GL.GL_LINES, 0, len(vertices))
 
+    def _draw_zone_tint(self, mvp):
+        """One VBO of zone quads, rebuilt only when the zones, the selection or
+        the visibility change."""
+        zones, selected, visible = self._zones
+        if self._zone_dirty:
+            from ..d3d.overlays import zone_tint_mesh
+            vertices, indices = (zone_tint_mesh(zones, selected if selected >= 0 else None, self._model.heights)
+                                 if visible and zones and self._model is not None
+                                 else (np.zeros((0, 6), np.float32), np.zeros(0, np.uint32)))
+            if not self._zone_vao:
+                self._zone_vao = GL.glGenVertexArrays(1)
+                self._zone_vbo, self._zone_ebo = GL.glGenBuffers(2)
+            GL.glBindVertexArray(self._zone_vao)
+            rows = rgb_rows(vertices)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._zone_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows if len(rows) else None, GL.GL_STATIC_DRAW)
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, self._zone_ebo)
+            indices = np.ascontiguousarray(indices, np.uint32)
+            GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices if len(indices) else None,
+                            GL.GL_STATIC_DRAW)
+            self._attributes((3, 3))
+            self._zone_count, self._zone_dirty = len(indices), False
+        if not self._zone_count:
+            return
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glDepthMask(GL.GL_FALSE)
+        GL.glUseProgram(self._marker_program)
+        opacity = GL.glGetUniformLocation(self._marker_program, "opacity")
+        try:
+            GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False,
+                                 np.ascontiguousarray(mvp, dtype=np.float32))
+            GL.glUniform1f(opacity, 0.35)
+            GL.glBindVertexArray(self._zone_vao)
+            GL.glDrawElements(GL.GL_TRIANGLES, self._zone_count, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+        finally:
+            GL.glUniform1f(opacity, 0.0)
+            GL.glDepthMask(GL.GL_TRUE)
+            GL.glDisable(GL.GL_BLEND)
+
     def _draw_object_overlays(self, mvp):
         self._draw_object_lines(self.object_overlay_vertices(), mvp)
         rect = self._object_overlays.marquee
@@ -1298,6 +1439,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         GL.glDrawElements(GL.GL_TRIANGLES, self._mesh.indices.size, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
         if not preview:
             self._draw_tracks(mvp, fog)
+            self._draw_zone_tint(mvp)
         if not preview and self._show_objects and len(self._markers):
             if self._markers_dirty:
                 GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._marker_vbo)
@@ -1310,6 +1452,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if not preview:
             self._draw_brush(mvp)
             self._draw_object_overlays(mvp)
+            self._draw_object_lines(self.feature_overlay_vertices(), mvp)
         GL.glBindVertexArray(0)
         GL.glUseProgram(0)
         GL.glActiveTexture(GL.GL_TEXTURE0)

@@ -587,3 +587,144 @@ def pick_boxes(origin, direction, boxes):
         return None
     candidates = np.flatnonzero(hit)
     return int(candidates[np.argmin(near[candidates])])
+
+
+# --- AI zones and feature gestures (Phase 4, H4/H5/H8/H15/H21) ---------------
+#
+# No editor capture covers these: the editor draws AI zones as a wireframe
+# grid, which TED-Edit replaces with a cell tint (the recorded test results).
+# Both renderers draw the same float rows (x, y, z, ARGB as float, u, v).
+
+ZONE_TINT_ALPHA = 0.35
+ZONE_DEFAULT_COLOUR = (181 / 255, 149 / 255, 1.0)   # the 2D view's #b595ff
+ZONE_SELECTED_COLOUR = (1.0, 0.5, 1.0)
+ZONE_LIFT = 0.5
+FEATURE_LIFT = 1.0
+MAGENTA, GREEN, YELLOW, WHITE, RED = 0xFFFF00FF, 0xFF00FF00, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFF4040
+_QUAD_INDICES = np.array((0, 1, 2, 0, 2, 3), np.uint32)
+
+
+def argb(rgb, alpha=1.0):
+    """D3DCOLOR from (r, g, b) floats in 0..1."""
+    r, g, b = (int(round(max(0.0, min(1.0, float(v))) * 255)) for v in rgb[:3])
+    return (int(round(max(0.0, min(1.0, alpha)) * 255)) << 24) | (r << 16) | (g << 8) | b
+
+
+def zone_colour(zone):
+    colour = getattr(zone, "colour", None)
+    if colour is not None and len(colour) >= 3 and all(math.isfinite(v) for v in colour[:3]):
+        return tuple(float(v) for v in colour[:3])
+    return ZONE_DEFAULT_COLOUR
+
+
+def _ground(heights, xy, lift):
+    xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
+    if heights is None or not len(xy):
+        return np.full(len(xy), lift, np.float32)
+    return editor_height(heights, xy[:, 0], xy[:, 1]) + F(lift)
+
+
+def _rows(points, colours):
+    """Vertex rows for points (n, 3) and one ARGB per point."""
+    rows = np.zeros((len(points), 6), np.float32)
+    if len(points):
+        rows[:, :3] = points
+        rows[:, 3] = np.asarray(colours, np.uint32).view(np.float32)
+    return rows
+
+
+def zone_tint_mesh(zones, selected, heights, step=CELL):
+    """One quad per owned cell, draped at terrain height plus ZONE_LIFT, in
+    the zone colour at 35% alpha; the selected zone draws last, in magenta."""
+    order = [i for i, _ in enumerate(zones or ()) if i != selected]
+    if selected is not None and 0 <= selected < len(zones or ()):
+        order.append(selected)
+    cells, colours = [], []
+    for index in order:
+        own = zones[index].cells or ()
+        if not own:
+            continue
+        rgb = ZONE_SELECTED_COLOUR if index == selected else zone_colour(zones[index])
+        cells.append(np.array([(c[0], c[1]) for c in own], dtype=np.float64))
+        colours.append(np.full(len(own), argb(rgb, ZONE_TINT_ALPHA), np.uint32))
+    if not cells:
+        return np.zeros((0, 6), np.float32), np.zeros(0, np.uint32)
+    xy, colour = np.concatenate(cells), np.concatenate(colours)
+    corners = np.array(((0, 0), (1, 0), (1, 1), (0, 1)), dtype=np.float64)
+    points = ((xy[:, None, :] + corners[None]) * step).reshape(-1, 2)
+    vertices = _rows(np.c_[points, _ground(heights, points, ZONE_LIFT)], np.repeat(colour, 4))
+    indices = (np.arange(len(xy), dtype=np.uint32)[:, None] * 4 + _QUAD_INDICES).reshape(-1)
+    return vertices, indices
+
+
+def zone_centre_lines(zones, heights):
+    """A cross marker per zone centre plus a 40-unit vertical flag."""
+    segments, colours = [], []
+    for zone in zones or ():
+        centre = zone.centre
+        if centre is None or len(centre) < 2 or not all(math.isfinite(v) for v in centre[:2]):
+            continue
+        x, y = float(centre[0]), float(centre[1])
+        z = float(_ground(heights, (x, y), FEATURE_LIFT)[0])
+        segments += [((x - 10, y, z), (x + 10, y, z)), ((x, y - 10, z), (x, y + 10, z)),
+                     ((x, y, z), (x, y, z + 40))]
+        colours += [argb(zone_colour(zone))] * 6
+    return _rows(np.asarray(segments, dtype=np.float64).reshape(-1, 3), colours)
+
+
+def cell_outline_lines(cells, heights, colour, step=CELL):
+    """The outer edges of a set of grid cells, for the brush footprint and the
+    stroke preview."""
+    cells = {(int(c[0]), int(c[1])) for c in cells or ()}
+    ends = []
+    for x, y in cells:
+        if (x, y - 1) not in cells: ends.append(((x, y), (x + 1, y)))
+        if (x, y + 1) not in cells: ends.append(((x, y + 1), (x + 1, y + 1)))
+        if (x - 1, y) not in cells: ends.append(((x, y), (x, y + 1)))
+        if (x + 1, y) not in cells: ends.append(((x + 1, y), (x + 1, y + 1)))
+    points = np.asarray(ends, dtype=np.float64).reshape(-1, 2) * step
+    return _rows(np.c_[points, _ground(heights, points, FEATURE_LIFT)], np.full(len(points), colour, np.uint32))
+
+
+def _loop(corners, heights, colour):
+    corners = np.asarray(corners, dtype=np.float64).reshape(-1, 2)
+    if not len(corners):
+        return np.zeros((0, 6), np.float32)
+    ends = np.stack([corners, np.roll(corners, -1, axis=0)], axis=1).reshape(-1, 2)
+    return _rows(np.c_[ends, _ground(heights, ends, FEATURE_LIFT)], np.full(len(ends), colour, np.uint32))
+
+
+def _cross(point, size, colour, flag=0.0):
+    x, y, z = point
+    segments = [((x - size, y, z), (x + size, y, z)), ((x, y - size, z), (x, y + size, z))]
+    if flag:
+        segments.append(((x, y, z), (x, y, z + flag)))
+    return _rows(np.asarray(segments, dtype=np.float64).reshape(-1, 3), np.full(len(segments) * 2, colour, np.uint32))
+
+
+def feature_overlay_lines(state, geometry=None):
+    """Line rows for a FeatureOverlays: decal footprints and selection rings
+    in magenta, the zone brush footprint (white) and stroke preview (green to
+    paint, red to erase), the pending track polyline and markers in green and
+    the dragged control point in yellow."""
+    heights = getattr(geometry, "heights", None)
+    parts = []
+    if state.decal_footprint:
+        parts.append(_loop(state.decal_footprint, heights, MAGENTA))
+    for corners in state.decal_selection:
+        parts.append(_loop(corners, heights, MAGENTA))
+    if state.zone_footprint:
+        parts.append(cell_outline_lines(state.zone_footprint, heights, WHITE))
+    if state.zone_preview:
+        parts.append(cell_outline_lines(state.zone_preview, heights, RED if state.zone_preview_mode == "erase" else GREEN))
+    if state.pending_track:
+        points = np.asarray([tuple(p[:3]) + (0.0,) * (3 - len(p[:3])) for p in state.pending_track], np.float64)
+        points[:, 2] = np.maximum(points[:, 2], _ground(heights, points[:, :2], FEATURE_LIFT))
+        if len(points) > 1:
+            ends = np.stack([points[:-1], points[1:]], axis=1).reshape(-1, 3)
+            parts.append(_rows(ends, np.full(len(ends), GREEN, np.uint32)))
+        parts += [_cross(p, 5, GREEN) for p in points]
+    if state.track_drag is not None:
+        x, y, z = (tuple(state.track_drag[:3]) + (0.0,) * 3)[:3]
+        parts.append(_cross((x, y, max(z, float(_ground(heights, (x, y), FEATURE_LIFT)[0]))), 8, YELLOW, flag=20.0))
+    return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
