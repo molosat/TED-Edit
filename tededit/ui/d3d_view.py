@@ -33,6 +33,33 @@ from .viewport_input import CameraSurface, ViewportInput, ObjectOverlays
 
 DEFAULT_CLEAR = (0.12, 0.16, 0.20)
 
+# Frame pacing. The scene always animates (terrain clouds, water, sky and
+# particles follow the scene clock), so frames never stop while the view shows.
+# Input, camera moves and other frame requests keep the interactive rate for
+# INTERACTION_HOLD seconds: a frame every 16 ms, back to back when one costs
+# more. Otherwise the view caps at 30 fps and, after a frame, leaves the GUI
+# thread idle for half the frame's cost (at most MAX_IDLE_GAP), so background
+# Python threads (thumbnail indexing, the particle worker) get the GIL.
+INTERACTIVE_PERIOD = .016
+IDLE_PERIOD = 1. / 30.
+IDLE_COST_SHARE = .5
+MAX_IDLE_GAP = .033
+INTERACTION_HOLD = .5
+# The longest frame cost the particle worker's deadline assumes (seconds).
+MAX_FRAME_ESTIMATE = .1
+_INPUT_EVENTS = frozenset((QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                           QEvent.Type.MouseButtonDblClick, QEvent.Type.Wheel, QEvent.Type.KeyPress,
+                           QEvent.Type.KeyRelease, QEvent.Type.TabletMove, QEvent.Type.TabletPress,
+                           QEvent.Type.TabletRelease, QEvent.Type.Leave))
+
+
+def frame_gap(cost, interactive):
+    """Seconds between the end of a frame that took ``cost`` seconds and the
+    start of the next."""
+    if interactive:
+        return max(0., INTERACTIVE_PERIOD - cost)
+    return max(IDLE_PERIOD - cost, min(cost * IDLE_COST_SHARE, MAX_IDLE_GAP))
+
 
 class _SurfaceWatch(QObject):
     """Releases the device before Qt destroys the native window it presents to."""
@@ -82,10 +109,15 @@ class D3DView(CameraSurface, QWidget):
         self._failed = False
         self._frames = 0
         self._fps_start = monotonic()
+        # The frame timer: repeating at the interactive rate, else single-shot,
+        # re-armed after each frame (_schedule_frame).
         self._timer = QTimer(self)
-        self._timer.setInterval(16)
+        self._timer.setSingleShot(True)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self.render)
+        self._frame_start = self._frame_end = None   # perf_counter() of the last frame
+        self._frame_cost = 0.
+        self._interactive_until = 0.
         self.native_window_generation = 0
         self._hwnd = None
         self._suspended = False
@@ -156,7 +188,8 @@ class D3DView(CameraSurface, QWidget):
                     self.native_window_replaced.emit(hwnd)
             self._frames, self._fps_start = 0, monotonic()
             if not self._suspended:
-                self._timer.start()
+                self._timer.setSingleShot(True)
+                self._timer.start(0)
         except Exception as exc:
             self._fail(exc)
 
@@ -208,6 +241,62 @@ class D3DView(CameraSurface, QWidget):
         if int(self.winId()) != self._hwnd:
             self._replace_native_window()
             return
+        start = perf_counter()
+        if self.interactive and (self._timer.isSingleShot() or not self._timer.isActive()):
+            # Interactive frames repeat every 16 ms, phased from this frame's
+            # start as before pacing: when a frame costs more than the period,
+            # its next tick is already due as the frame ends. A single-shot
+            # re-armed after each frame fired 5-8 ms late on the real map
+            # while other GUI work was queued.
+            self._timer.setSingleShot(False)
+            self._timer.start(round(INTERACTIVE_PERIOD * 1000.))
+        self._present()
+        end = perf_counter()
+        self._frame_start, self._frame_end, self._frame_cost = start, end, end - start
+        self._schedule_frame()
+
+    @property
+    def interactive(self):
+        """Whether frames run at the interactive rate (input, camera moves,
+        frame requests in the last INTERACTION_HOLD seconds, or a gesture)."""
+        return perf_counter() < self._interactive_until or self.input.active()
+
+    def request_frame(self):
+        """Something on screen changed: present at the interactive rate
+        without waiting out an idle gap."""
+        self._interactive_until = perf_counter() + INTERACTION_HOLD
+        if self._timer.isActive() and self._timer.isSingleShot():
+            self._schedule_frame()
+
+    def next_frame_due(self, start=None):
+        """When the frame after the one that started at ``start`` (default:
+        the last) is expected to start, by the last frame's cost (perf_counter
+        seconds)."""
+        start = self._frame_start if start is None else start
+        if start is None:
+            return perf_counter()
+        # A frame that rebuilt the device (seconds) says nothing about the next.
+        cost = min(self._frame_cost, MAX_FRAME_ESTIMATE)
+        return start + cost + frame_gap(cost, self.interactive)
+
+    def _schedule_frame(self):
+        """Arm the next frame after this one; a repeating interactive timer
+        already has it (render() starts that timer)."""
+        if self.renderer is None or self._failed or self._suspended or not self.isVisible():
+            return
+        interactive = self.interactive
+        if interactive and self._timer.isActive() and not self._timer.isSingleShot():
+            return
+        # Idle, or the first interactive frame (which then starts the repeating timer).
+        self._timer.setSingleShot(True)
+        if self._frame_end is None:
+            self._timer.start(0)
+            return
+        due = self._frame_end + frame_gap(self._frame_cost, interactive)
+        # Whole milliseconds, rounded up past float noise (a microsecond).
+        self._timer.start(max(0, math.ceil((due - perf_counter()) * 1000. - .001)))
+
+    def _present(self):
         if self._pending_resize is not None:
             size, self._pending_resize = self._pending_resize, None
             self._resize_renderer(size)
@@ -320,7 +409,10 @@ class D3DView(CameraSurface, QWidget):
 
     def event(self, event):
         kind = event.type()
-        if kind == QEvent.Type.DeferredDelete and getattr(self, "_timer", None) is not None:
+        if kind in _INPUT_EVENTS and getattr(self, "_timer", None) is not None:
+            # Hover, the brush outline and tool feedback follow at the interactive rate.
+            self.request_frame()
+        elif kind == QEvent.Type.DeferredDelete and getattr(self, "_timer", None) is not None:
             self.cleanup()
         elif kind == QEvent.Type.WinIdChange and getattr(self, "_hwnd", None) is not None:
             # Let Qt finish creating the new window before the device is rebuilt.
@@ -945,7 +1037,7 @@ class D3DTerrainView(D3DView):
             self._sync_scene(renderer)
         finally:
             if particles is not None:
-                particles.frame_end(start + self._timer.interval() / 1000.)
+                particles.frame_end(self.next_frame_due(start))
 
     def _sync_scene(self, renderer):
         if self._scene is not None:

@@ -6,7 +6,7 @@ the renderer and its device survive, the native surface events Qt sends,
 and the time from the request to the first successful present. It also
 measures the stable-host alternative (the view never changes parent), a
 forced native-window replacement with the renderer recreated, and a device
-reset. Every swap renders once immediately (the 16 ms frame timer keeps
+reset. Every swap renders once immediately (the frame timer keeps
 running), so the first present does not wait for the timer's phase.
 
 Every scenario presents once before timing starts (warm-up), so no sample
