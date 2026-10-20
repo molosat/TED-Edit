@@ -3,7 +3,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPointF, QRunnable, QSize,
+from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPoint, QPointF, QRunnable, QSize,
                             QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
@@ -181,7 +181,9 @@ class _AssetFilter(QSortFilterProxyModel):
         self.query, self.chip = "", "Props"
 
     def filterAcceptsRow(self, row, parent):
-        card = self.sourceModel().cards[row]
+        return self.accepts(self.sourceModel().cards[row])
+
+    def accepts(self, card):
         return card.chip == self.chip and self.query in card.name.casefold()
 
     def refilter(self, query, chip):
@@ -359,6 +361,7 @@ class AssetBrowser(QWidget):
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self.context_menu)
         self.view.installEventFilter(self)
+        self.view.verticalScrollBar().valueChanged.connect(self._schedule_priority)
         body.addWidget(self.view)
         self.layout_root.addWidget(self.body)
         self.preview = AssetPreview(self)
@@ -379,6 +382,7 @@ class AssetBrowser(QWidget):
         self._paths_dirty = False
         self._dirty_rows = set()
         self._flush_scheduled = False
+        self._priority_scheduled = False
         self._arrange_mode()
         self.set_collapsed(False)
         apply_theme(self)
@@ -467,6 +471,23 @@ class AssetBrowser(QWidget):
                      for name in sorted(textures))
         self.model.replace(cards)
         self._restore_cards()
+        self._schedule_priority()
+
+    def _schedule_priority(self, *_):
+        # Scrolling and typing change what is in view many times a second.
+        if not self._priority_scheduled:
+            self._priority_scheduled = True
+            call_later(50, self, self._send_priority)
+
+    def _send_priority(self):
+        """Thumbnail the cards in view first, then the rest of the filter, then the others."""
+        self._priority_scheduled = False
+        cards = [card for card in self.model.cards if card.choice is not None]
+        shown = [card for card in cards if self.proxy.accepts(card)]
+        top = self.view.indexAt(QPoint(4, 4)).data(Qt.UserRole)
+        first = next((row for row, card in enumerate(shown) if card is top), 0)
+        order = shown[first:] + shown[:first] + cards
+        self.window.thumbnail_manager.prioritize([(card.name, card.kind) for card in order])
 
     def _restore_cards(self):
         if self._selected_key:
@@ -489,6 +510,7 @@ class AssetBrowser(QWidget):
 
     def refilter(self, *_):
         self.proxy.refilter(self.search.text(), self.proxy.chip)
+        self._schedule_priority()
 
     def chip_clicked(self):
         self.set_chip(self.sender().property("assetChip"))
@@ -499,6 +521,7 @@ class AssetBrowser(QWidget):
         self.proxy.refilter(self.search.text(), chip)
         for name, button in self.chips.items():
             button.setChecked(name == chip)
+        self._schedule_priority()
 
     def select_card(self, index):
         card = index.data(Qt.UserRole)

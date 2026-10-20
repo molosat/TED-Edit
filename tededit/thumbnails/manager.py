@@ -14,7 +14,7 @@ from PySide6.QtCore import QCoreApplication, QGenericArgument, QObject, QProcess
 
 from ..ui.background import Task
 from ..ui.timers import call_later
-from .identity import ThumbnailKey, fingerprint_choices, policy
+from .identity import FingerprintBatches, ThumbnailKey, policy
 from .worker import renderer_version
 
 
@@ -45,7 +45,20 @@ def _terminate_native_process(pid):
             pass
 
 
+def fingerprint_batch(batches, choices, budget_s):
+    """One pool-thread batch. The result carries the shared resolvers and the
+    parsed XML catalogue on to the request's next batch."""
+    return batches, batches.run(choices, budget_s)
+
+
 class ThumbnailManager(QObject):
+    # Types are fingerprinted in batches so cards render while indexing
+    # continues: at most BATCH_LIMIT types, ending once a batch has spent its
+    # time budget. Budgets grow, so the first cards come quickly and later
+    # batches pay less per-task overhead.
+    BATCH_LIMIT = 256
+    BATCH_BUDGETS_S = (.25, .5, 1., 2., 4.)
+
     card_ready = Signal(str, str, str)
     card_failed = Signal(str, str, str)
     progress = Signal(int, int)
@@ -62,8 +75,21 @@ class ThumbnailManager(QObject):
         self.asset_policy = self.xml_policy = None
         self.task_starter = None
         self._tasks = {}
+        # In-flight fingerprint batches by batch id; ids never repeat. A
+        # request is one start, retry or rebuild: its choices not yet sent in
+        # a batch wait in _unfingerprinted, in priority order.
         self._fingerprint_requests = {}
         self._fingerprint_cancels = []
+        self._batch_ids = 0
+        self._request = 0
+        self._batch_count = 0
+        self._unfingerprinted = []
+        self._known_failures = None
+        self._accept_scheduled = False
+        # The asset browser's display order (prioritize); unranked choices
+        # keep their offered order after the ranked ones.
+        self._rank = {}
+        self._queue_ranked = True
         self._choices, self._queue = [], []
         self._keys = {}
         # Published card paths by choice, with the key they were published
@@ -99,43 +125,86 @@ class ThumbnailManager(QObject):
         self._keys = {}
         self._fingerprint(self._choices)
 
+    def prioritize(self, choices):
+        """Fingerprint and render these choices first, in this order."""
+        self._rank = {choice: i for i, choice in enumerate(dict.fromkeys(choices))}
+        self._unfingerprinted.sort(key=self._rank_of)
+        self._queue_ranked = not self._rank
+
+    def _rank_of(self, choice):
+        return self._rank.get(choice, len(self._rank))
+
+    def _key_rank(self, key):
+        return self._rank_of((key.type_name, key.kind))
+
     def _fingerprint(self, choices):
-        generation, choices = self.generation, tuple(choices)
-        self._fingerprint_requests[generation] = choices
+        self._request += 1
+        request, choices = self._request, sorted(choices, key=self._rank_of)
         cancel = threading.Event()
         self._fingerprint_cancels.append(cancel)
-        operation = partial(fingerprint_choices, self.asset_policy, self.xml_policy,
-                            choices, renderer_version(self.backend), self._hash_root, cancel.is_set)
+        batches = FingerprintBatches(self.asset_policy, self.xml_policy, renderer_version(self.backend),
+                                     self._hash_root, cancel.is_set)
+        self._unfingerprinted, self._batch_count = choices, 0
+        self._known_failures = None
         self._done, self._total = 0, len(choices)
         self.progress.emit(0, self._total)
-        if self._stopped or generation != self.generation:
-            self._fingerprint_requests.pop(generation, None)
+        if self._stopped or request != self._request:
             return
+        self._next_batch(batches)
+
+    def _next_batch(self, batches):
+        batch = tuple(self._unfingerprinted[:self.BATCH_LIMIT])
+        if not batch:
+            return
+        del self._unfingerprinted[:len(batch)]
+        budget = self.BATCH_BUDGETS_S[min(self._batch_count, len(self.BATCH_BUDGETS_S) - 1)]
+        self._batch_count += 1
+        self._batch_ids += 1
+        batch_id = self._batch_ids
+        self._fingerprint_requests[batch_id] = batch
+        operation = partial(fingerprint_batch, batches, batch, budget)
         if self.task_starter is not None:
             # MainWindow routes this through its existing _start_task lifecycle.
-            self.task_starter(generation, operation)
+            self.task_starter(batch_id, operation)
         else:
-            task = Task(generation, operation)
-            self._tasks[generation] = task
+            task = Task(batch_id, operation)
+            self._tasks[batch_id] = task
             task.signals.finished.connect(self._fingerprints_finished)
             QThreadPool.globalInstance().start(task)
 
-    def _fingerprints_finished(self, generation, result):
-        self._tasks.pop(generation, None)
-        self.accept_fingerprints(generation, result)
+    def _fingerprints_finished(self, batch_id, result):
+        self._tasks.pop(batch_id, None)
+        self.accept_fingerprints(batch_id, result)
 
-    def accept_fingerprints(self, generation, result):
-        choices = self._fingerprint_requests.pop(generation, None)
-        if self._stopped or generation != self.generation or choices is None:
+    def accept_fingerprints(self, batch_id, result):
+        choices = self._fingerprint_requests.pop(batch_id, None)
+        if self._stopped or choices is None:
             return
         if isinstance(result, Exception):
-            result = [(name, kind, None, str(result)) for name, kind in choices]
-        requested = set(choices)
-        self._pending_fingerprints = [row for row in reversed(result) if row[:2] in requested]
-        self._known_failures = self.cache._failure_records()
-        call_later(0, self, self._accept_next)
+            # The resolvers failed: nothing left in this request can be fingerprinted.
+            rows = [(name, kind, None, str(result)) for name, kind in choices + tuple(self._unfingerprinted)]
+            self._unfingerprinted = []
+        else:
+            batches, rows = result
+            requested = set(choices)
+            rows = [row for row in rows if row[:2] in requested]
+            # Choices past the batch's time budget go back, ahead of unranked work.
+            finished = {row[:2] for row in rows}
+            self._unfingerprinted[:0] = [choice for choice in choices if choice not in finished]
+            if self._rank:
+                self._unfingerprinted.sort(key=self._rank_of)
+            # The pool fingerprints the next batch while this one is accepted.
+            self._next_batch(batches)
+        if self._known_failures is None:
+            self._known_failures = self.cache._failure_records()
+        # Popped from the end: earlier batches' rows are accepted first.
+        self._pending_fingerprints[:0] = reversed(rows)
+        if not self._accept_scheduled:
+            self._accept_scheduled = True
+            call_later(0, self, self._accept_next)
 
     def _accept_next(self):
+        self._accept_scheduled = False
         if self._stopped:
             return
         generation = self.generation
@@ -164,15 +233,19 @@ class ThumbnailManager(QObject):
                 self._advance()
             else:
                 self._queue.append(key)
+                self._queue_ranked = not self._rank
         call_later(0, self, self._next)
-        if self._pending_fingerprints:
+        if self._pending_fingerprints and not self._accept_scheduled:
+            self._accept_scheduled = True
             call_later(0, self, self._accept_next)
 
     def retry(self, choices):
         choices = list(dict.fromkeys(choices))
         pending = [(k.type_name, k.kind) for k in self._queue]
-        pending += [(n, k) for n, k, _, _ in self._pending_fingerprints]
-        pending += self._fingerprint_requests.get(self.generation, ())
+        pending += [(n, k) for n, k, _, _ in reversed(self._pending_fingerprints)]
+        for batch in self._fingerprint_requests.values():
+            pending += batch
+        pending += self._unfingerprinted
         if self._current is not None:
             pending.append((self._current.type_name, self._current.kind))
         self._cancel()
@@ -205,7 +278,9 @@ class ThumbnailManager(QObject):
             cancel.set()
         self._fingerprint_cancels.clear()
         self.generation += 1
+        self._request += 1
         self._fingerprint_requests.clear()
+        self._unfingerprinted = []
         self._queue.clear()
         self._pending_fingerprints.clear()
         self._current = None
@@ -329,6 +404,9 @@ class ThumbnailManager(QObject):
     def _next(self):
         if self._stopped or self._current is not None or not self._queue:
             return
+        if not self._queue_ranked:
+            self._queue.sort(key=self._key_rank)
+            self._queue_ranked = True
         self._current = self._queue.pop(0)
         self._timeout.start(max(1, int(self.timeout_s * 1000)))
         if self.process is None:

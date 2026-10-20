@@ -438,9 +438,10 @@ def real_window(make_window, renderer, tmp_path):
 THUMBNAIL_GUI_WORK = {
     "tededit.thumbnails.manager.ThumbnailManager": ("accept_fingerprints", "_accept_next", "_next", "_spawn",
         "_send_job", "_read_stdout", "_poll_output", "_consume", "_publish", "_read_stderr", "_finished",
-        "_process_error", "_timed_out", "_worker_failed", "_failure", "save_failures", "_save_failures_later"),
+        "_process_error", "_timed_out", "_worker_failed", "_failure", "save_failures", "_save_failures_later",
+        "prioritize"),
     "tededit.ui.asset_browser.AssetBrowser": ("card_ready", "card_failed", "progress_changed",
-        "_scheduled_flush", "flush"),
+        "_scheduled_flush", "flush", "_send_priority"),
     "tededit.ui.asset_browser.AssetModel": ("load_image", "update_card"),
 }
 

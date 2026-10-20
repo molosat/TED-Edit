@@ -2038,7 +2038,10 @@ class MainWindow(QMainWindow):
         if self.game_data is None:
             return
         # Resolver construction and fingerprinting both stay on the task pool.
-        choices = [(name, kind) for kind in ('land', 'space') for name in catalogue.offered[kind]]
+        # The asset browser shows the open map's kind: index those types first.
+        shown = getattr(self.session.map_document, 'kind', 'land')
+        kinds = sorted(('land', 'space'), key=lambda kind: kind != shown)
+        choices = [(name, kind) for kind in kinds for name in catalogue.offered[kind]]
         manager = self.thumbnail_manager
         manager.stop()
         data = self.game_data

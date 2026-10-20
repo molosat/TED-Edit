@@ -534,17 +534,17 @@ def test_reentrant_start_from_progress_never_queues_old_choices(setup, monkeypat
     install.set_xml(b'<Root><Prop Name="OLD"><Land_Model_Name>a.alo</Land_Model_Name></Prop>'
                     b'<Prop Name="NEW"><Land_Model_Name>b.alo</Land_Model_Name></Prop></Root>')
     fingerprinted, queued = [], []
-    original_fingerprint, original_next = module.fingerprint_choices, ThumbnailManager._next
+    original_fingerprint, original_next = module.fingerprint_batch, ThumbnailManager._next
 
-    def fingerprint(assets, xml, choices, *args):
+    def fingerprint(batches, choices, *args):
         fingerprinted.extend(choices)
-        return original_fingerprint(assets, xml, choices, *args)
+        return original_fingerprint(batches, choices, *args)
 
     def next_job(self):
         queued.extend((key.type_name, key.kind) for key in self._queue)
         original_next(self)
 
-    monkeypatch.setattr(module, 'fingerprint_choices', fingerprint)
+    monkeypatch.setattr(module, 'fingerprint_batch', fingerprint)
     monkeypatch.setattr(ThumbnailManager, '_next', next_job)
     restart = _StartFromProgress(manager, install.sources(), [('NEW', 'land')])
     manager.progress.connect(restart.progress)
@@ -565,12 +565,12 @@ def test_fingerprints_reject_choices_outside_request(setup, foreign_kind):
     manager.task_starter = lambda generation, operation: requests.append((generation, operation))
     manager.start(*install.sources(), [('A', 'land')])
     generation, operation = requests.pop()
-    result = operation()
+    batches, rows = operation()
     foreign_name = 'B' if foreign_kind == 'land' else 'A'
-    result.append((foreign_name, foreign_kind, None, 'foreign failure'))
-    manager.accept_fingerprints(generation, result)
+    rows.append((foreign_name, foreign_kind, None, 'foreign failure'))
+    manager.accept_fingerprints(generation, (batches, rows))
     # A second delivery for an already-consumed request is also discarded.
-    manager.accept_fingerprints(generation, [(foreign_name, foreign_kind, None, 'duplicate failure')])
+    manager.accept_fingerprints(generation, (batches, [(foreign_name, foreign_kind, None, 'duplicate failure')]))
     wait_until(lambda: manager._done == manager._total == 1)
     assert [name for name, _, _ in record.ready] == ['A']
     assert not record.failed and not manager.cache.failures()
@@ -580,17 +580,17 @@ def test_retry_during_fingerprinting_keeps_unfinished_cards(setup, monkeypatch):
     from tededit.thumbnails import manager as module
     install, manager, record = setup
     entered, release = Event(), Event()
-    original = module.fingerprint_choices
+    original = module.fingerprint_batch
     calls = []
 
-    def fingerprint(assets, xml, choices, *args):
+    def fingerprint(batches, choices, *args):
         calls.append(tuple(choices))
         if not entered.is_set():
             entered.set()
             assert release.wait(10), 'Fingerprint request was never released'
-        return original(assets, xml, choices, *args)
+        return original(batches, choices, *args)
 
-    monkeypatch.setattr(module, 'fingerprint_choices', fingerprint)
+    monkeypatch.setattr(module, 'fingerprint_batch', fingerprint)
     try:
         manager.start(*install.sources(), [('A', 'land'), ('B', 'land')])
         wait_until(entered.is_set)
@@ -773,12 +773,12 @@ def test_main_window_fingerprints_via_start_task_after_xml(setup, monkeypatch):
     from tededit.thumbnails import manager as manager_module
     install, _, record = setup
     monkeypatch.setattr(main_window, 'find_game_roots', lambda: [])
-    original = manager_module.fingerprint_choices
+    original = manager_module.fingerprint_batch
     threads = []
     def fingerprint(*args):
         threads.append(QThread.currentThread())
         return original(*args)
-    monkeypatch.setattr(manager_module, 'fingerprint_choices', fingerprint)
+    monkeypatch.setattr(manager_module, 'fingerprint_batch', fingerprint)
     window = main_window.MainWindow()
     window.game_data = install.sources()[0]
     window.thumbnail_manager.card_ready.connect(record.card_ready)

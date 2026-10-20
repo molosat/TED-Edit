@@ -484,3 +484,29 @@ def test_collapsed_browser_still_reconciles_open_preview(modern_objects, tmp_pat
     assert browser.preview.card is not None and browser.preview.card is not old_card
     assert browser.preview.card.name == "A"
 
+
+
+def test_cards_in_view_are_thumbnailed_first(modern_objects, monkeypatch):
+    from PySide6.QtCore import QPoint
+    browser = modern_objects.shell.browser
+    provider = modern_objects.controllers.objects.provider
+    provider.choices = lambda: [TemplateChoice(f"TYPE_{i:04}", "xml") for i in range(600)]
+    provider.chip = lambda choice: "Markers" if choice.name.endswith("0") else "Props"
+    sent = []
+    monkeypatch.setattr(modern_objects.thumbnail_manager, "prioritize", lambda choices: sent.append(list(choices)))
+    browser.refresh_catalogue()
+    wait_until(lambda: sent)
+    cards = [(c.name, c.kind) for c in browser.model.cards if c.choice is not None]
+    props = [(c.name, c.kind) for c in browser.model.cards if c.chip == "Props"]
+    # The shown chip first, in display order, then every other placeable card.
+    assert sent[-1][:len(props)] == props and sorted(set(sent[-1])) == sorted(cards)
+    scroll = browser.view.verticalScrollBar()
+    assert scroll.maximum() > 0
+    scroll.setValue(scroll.maximum() // 2)
+    top = browser.view.indexAt(QPoint(4, 4)).data(Qt.UserRole)
+    assert top.name != props[0][0]
+    wait_until(lambda: len(sent) == 2)
+    assert sent[-1][0] == (top.name, top.kind)
+    browser.set_chip("Markers")
+    wait_until(lambda: len(sent) == 3)
+    assert sent[-1][0][0].endswith("0")

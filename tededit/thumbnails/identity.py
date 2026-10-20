@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import time
 from typing import Literal
 
 from ..alo import parse_alo
@@ -86,29 +87,52 @@ def _fingerprint(gamedata, xml_gamedata, type_name, *, kind, renderer_version,
     return ThumbnailKey(type_name, kind, digest)
 
 
-def fingerprint_choices(asset_policy, xml_policy, choices, renderer_version, cache_root, cancelled=None):
-    """One task owns both resolvers and parses the XML catalogue once.
+class FingerprintBatches:
+    """One request's resolvers and parsed XML catalogue, shared by its batches.
 
-    ``cancelled`` is polled between types: a stopped manager drops the
-    result anyway, and the resolvers hold the game's archives in memory.
+    Built lazily by the first batch, on a pool thread. The manager runs one
+    batch at a time, so no two threads use it at once. ``cancelled`` is
+    polled between setup steps and types: a stopped manager drops the result
+    anyway, and the resolvers hold the game's archives in memory.
     """
-    cancelled = cancelled or (lambda: False)
-    data = from_policy(asset_policy, cache_root=cache_root)
-    if cancelled():
-        return []
-    xml = from_policy(xml_policy, cache_root=cache_root)
-    if cancelled():
-        return []
-    synth = import_kernel_module('ted_object_synth')
-    definitions = synth.load_definitions(xml.read, lambda: xml.list('DATA/XML/*.XML'))
-    results = []
-    for name, kind in choices:
-        if cancelled():
-            return []
-        try:
-            key = _fingerprint(data, xml, name, kind=kind, renderer_version=renderer_version,
-                               definitions=definitions)
-            results.append((name, kind, key, '' if key else 'No model for this type'))
-        except Exception as exc:
-            results.append((name, kind, None, str(exc)))
-    return results
+
+    def __init__(self, asset_policy, xml_policy, renderer_version, cache_root, cancelled=None):
+        self.asset_policy, self.xml_policy = asset_policy, xml_policy
+        self.renderer_version, self.cache_root = renderer_version, cache_root
+        self.cancelled = cancelled or (lambda: False)
+        self._resolvers = None
+
+    def run(self, choices, budget_s=None):
+        """Rows for a prefix of ``choices``: all of them, or as many as fit in
+        ``budget_s`` seconds of fingerprinting (at least one)."""
+        if self._resolvers is None:
+            data = from_policy(self.asset_policy, cache_root=self.cache_root)
+            if self.cancelled():
+                return []
+            xml = from_policy(self.xml_policy, cache_root=self.cache_root)
+            if self.cancelled():
+                return []
+            synth = import_kernel_module('ted_object_synth')
+            self._resolvers = data, xml, synth.load_definitions(xml.read, lambda: xml.list('DATA/XML/*.XML'))
+        data, xml, definitions = self._resolvers
+        deadline = None if budget_s is None else time.perf_counter() + budget_s
+        results = []
+        for name, kind in choices:
+            if self.cancelled():
+                return results
+            try:
+                key = _fingerprint(data, xml, name, kind=kind, renderer_version=self.renderer_version,
+                                   definitions=definitions)
+                results.append((name, kind, key, '' if key else 'No model for this type'))
+            except Exception as exc:
+                results.append((name, kind, None, str(exc)))
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+        return results
+
+
+def fingerprint_choices(asset_policy, xml_policy, choices, renderer_version, cache_root, cancelled=None):
+    """Every choice in one call; the XML catalogue is parsed once."""
+    batches = FingerprintBatches(asset_policy, xml_policy, renderer_version, cache_root, cancelled)
+    results = batches.run(choices)
+    return [] if batches.cancelled() else results
