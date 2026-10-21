@@ -337,3 +337,32 @@ def test_keys_table_keeps_its_widgets_across_edits_and_adds(make_window, app, fl
     assert c.set("slot", 2)                                               # a scalar track: other columns, a rebuild
     app.processEvents()
     assert editor.columns != after and table.cellWidget(0, 0) not in {w for row in after for w in row}
+
+
+def test_an_in_place_edit_never_needs_a_wider_column(make_window, app, flat_map):
+    """The kept-widget refresh resizes columns only when rows are added or
+    rebuilt, which is safe because a spin box's size hint comes from its
+    range, not its value: after edits to much wider values every column is
+    as wide as a full rebuild makes it and every field still fits."""
+    window = make_window()
+    window.show_document(flat_map)
+    assert switch(window, app, "modern") == (True, "")
+    hub = window.controllers
+    assert hub.session_controller.set("tool", "Cinematics")
+    hub.cinematics.new()
+    tec = hub.session.cinematic_document
+    assert hub.cinematics.seed_at(100., 100., 0.)
+    _panel, editor = cinematics_page(window)
+    app.processEvents()
+    table = editor.table
+    widgets = [table.cellWidget(0, col) for col in range(table.columnCount())]
+    tec.set_key_field(0, 0, "position", (1e15, -1e15, 123456789.123456))
+    tec.set_key_field(0, 0, "frame", 2000000000)
+    app.processEvents()
+    assert [table.cellWidget(0, col) for col in range(table.columnCount())] == widgets   # kept, not rebuilt
+    kept = [table.columnWidth(col) for col in range(table.columnCount())]
+    assert all(w.sizeHint().width() <= table.columnWidth(col) for col, w in enumerate(widgets))
+    editor.columns = []                                                   # force the full rebuild
+    editor._refresh_table()
+    app.processEvents()
+    assert [table.columnWidth(col) for col in range(table.columnCount())] == kept

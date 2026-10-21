@@ -401,7 +401,7 @@ class CinematicsEditor(QWidget):
             keys = [key for slot in self.document.tec.slots for key in slot.records if hasattr(key, "frame")]
             self.timeline.setRange(min([0, self.frame] + [key.frame for key in keys]),
                 min(2147483647, max([600, self.frame] + [key.frame+max(0, getattr(key, "duration", 0)) for key in keys])))
-            if not kept or built != len(records):
+            if not kept or built != len(records):   # a spin box sizes to its range, so an in-place value never widens a column
                 self.table.resizeColumnsToContents()
             if records:
                 self.table.selectRow(min(max(selected, 0), len(records)-1))
