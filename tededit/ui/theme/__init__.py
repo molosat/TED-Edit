@@ -11,6 +11,28 @@ from .tokens import tokens as make_tokens
 
 THEME_PROPERTY = "tedTheme"
 _pending = None
+# The variant a tree gets when its caller names none (Decision 14, D10): the
+# Modern shell sets it to the session's theme, so widgets built later (pages,
+# hints, toasts, the palette) match the shell without passing it everywhere.
+_default_variant = "dark"
+
+
+def default_variant():
+    return _default_variant
+
+
+def set_default_variant(variant):
+    global _default_variant
+    make_tokens(variant)   # validates the name
+    _default_variant = variant
+
+
+def _resolve(widget, variant):
+    if variant is not None:
+        return variant
+    parent = widget.parentWidget()
+    inherited = parent.property("tedThemeVariant") if parent is not None else None
+    return inherited or _default_variant
 
 
 @contextmanager
@@ -40,7 +62,8 @@ def theme_batch():
             apply_theme(root, variant, independent=True)
 
 
-def themed(widget, variant="dark"):
+def themed(widget, variant=None):
+    variant = _resolve(widget, variant)
     if widget.property(THEME_PROPERTY) == "modern" and widget.property("tedThemeVariant") == variant:
         return widget
     widget.setProperty(THEME_PROPERTY, "modern")
@@ -53,8 +76,11 @@ def themed(widget, variant="dark"):
     return widget
 
 
-def apply_theme(root, variant="dark", *, independent=False):
-    """Theme a new tree; independent roots retain QSS when reparented."""
+def apply_theme(root, variant=None, *, independent=False):
+    """Theme a new tree, or re-theme a themed one to another variant;
+    independent roots retain QSS when reparented. A variant of None follows
+    the parent's variant, else the default (set_default_variant)."""
+    variant = _resolve(root, variant)
     tokens = make_tokens(variant)
     if _pending is not None:
         previous = _pending.get(root, (None, False))

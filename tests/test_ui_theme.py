@@ -17,6 +17,15 @@ from test_ui_smoke import app  # noqa: F401  (offscreen)
 HEX = re.compile(r"^#[0-9a-f]{6}$")
 
 
+@pytest.fixture(autouse=True)
+def dark_default():
+    """apply_theme's default variant is the live session's (Decision 14); a
+    window or golden scene left in light elsewhere must not reach here."""
+    theme.set_default_variant("dark")
+    yield
+    theme.set_default_variant("dark")
+
+
 def test_dark_and_light_define_every_colour():
     for palette in (tk.DARK, tk.LIGHT):
         for field in fields(tk.Palette):

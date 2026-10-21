@@ -10,7 +10,8 @@ from ..bindings import Binder, Links
 
 DEFERRED_REASON = "Not in the Modern interface yet. Switch to Legacy to use it."
 # Settings the shared window menus show (both shells keep the menu bar).
-MENU_SETTINGS = ("session.renderer", "session.autosave_minutes", "session.recompute_lighting", "camera.mode", "view.key_hints")
+MENU_SETTINGS = ("session.renderer", "session.autosave_minutes", "session.recompute_lighting", "camera.mode", "view.key_hints",
+                 "session.theme")   # View > Theme (theme.dark / theme.light)
 
 
 class Shell(QObject):

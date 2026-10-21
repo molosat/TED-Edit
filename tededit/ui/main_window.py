@@ -646,6 +646,10 @@ class MainWindow(QMainWindow):
         self._command_action(interface_menu, "interface.modern")
         interface_menu.addSeparator()
         self._command_action(interface_menu, "interface.toggle")
+        theme_menu = view_menu.addMenu("Theme")           # Decision 14 (D10): a window action, never a swap
+        self.theme_menu = theme_menu
+        self._command_action(theme_menu, "theme.dark")
+        self._command_action(theme_menu, "theme.light")
         view_menu.addSeparator()
         settings_menu = self.menuBar().addMenu("&Settings")
         self._command_action(settings_menu, "hints.reset")
@@ -675,6 +679,8 @@ class MainWindow(QMainWindow):
         settings_interface.addAction(self.command_actions["interface.legacy"])
         settings_interface.addAction(self.command_actions["interface.modern"])
         self.controllers.session_controller.set("renderer", selected if selected in ("OpenGL", "Direct3D9") else "OpenGL")
+        variant = self.settings.value("themeVariant", "dark")
+        self.controllers.session_controller.set("theme", variant if variant in ("dark", "light") else "dark")
         self._command_action(settings_menu, "settings.template_index")
         autosave_menu = settings_menu.addMenu("Autosave")
         self.autosave_actions = {}
@@ -1743,6 +1749,7 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
+        from .theme import set_default_variant
         self.renderer_recovery.cancel_retry()
         if self.interface_switcher.pending is not None:
             self.interface_switcher.abort("The window is closing")
@@ -1755,6 +1762,7 @@ class MainWindow(QMainWindow):
             return
         self._end_stroke()
         if self._confirm_unsaved():
+            set_default_variant("dark")  # the theme default belongs to a live session; none after this window
             self.renderer_recovery.cancel_recovery()
             self._save_layout()
             self.thumbnail_manager.stop()
@@ -2938,6 +2946,14 @@ class MainWindow(QMainWindow):
             self._tool_changed()
         elif name == "renderer" and session.get("renderer") != self.settings.value("terrainRenderer", "OpenGL"):
             self.set_terrain_renderer(session.get("renderer"))   # chosen in the Modern Settings entry
+        elif name == "theme":
+            from .theme import set_default_variant
+            variant = session.get("theme")
+            self.settings.setValue("themeVariant", variant)
+            set_default_variant(variant)     # Modern-themed windows built from Legacy (the palette) follow it
+            apply = getattr(self.shell, "apply_variant", None)      # Legacy has none; a parked Modern re-themes on mount
+            if callable(apply):
+                apply(variant)
 
     def _replace_shell(self, name, workspace=None):
         """Replace the shell without a transaction (startup and tests). The
@@ -3057,10 +3073,15 @@ class MainWindow(QMainWindow):
 
     def reset_hints(self):
         from .hints import HintBook
+        from .shells.modern import BANNER_SEEN_KEY
         HintBook(self.settings).reset()
+        self.settings.remove(BANNER_SEEN_KEY)          # the first-run banner shows again (Decision 15)
         hint = getattr(self.shell, "hint", None)
         if hint is not None:
             hint.close_hint()
+        sync_banner = getattr(self.shell, "sync_banner", None)
+        if callable(sync_banner):
+            sync_banner()
         return True
 
     def apply_saved_interface(self):

@@ -29,31 +29,41 @@ def test_modern_golden(name, app):
 
 
 TABS = {"selection_mixed": "Selection", "outliner": "Outliner", "history": "History",
-        "objects_dock_categories": "Outliner"}
+        "objects_dock_categories": "Outliner", "objects_details": "Tool Details"}
 TOOL_STATES = {"decals_bar": ("Decals", "decals"), "tracks_pending": ("Tracks", "tracks"),
                "zones_details": ("AI Zones", "zones"), "cinematics_details_pinned": ("Height", "cinematics"),
                "cinematics_bar_options": ("Cinematics", "cinematics"),
                "cinematics_playback": ("Cinematics", "cinematics"),
                "cinematics_capture_details": ("Cinematics", "cinematics"),
                "events_details": ("Cinematics", "events"), "environment_details": ("Environment", "environment"),
-               "water_lava_labels": ("Water", "water"), "environment_map_group": ("Environment", "environment")}
+               "water_lava_labels": ("Water", "water"), "environment_map_group": ("Environment", "environment"),
+               "zones_bar": ("AI Zones", "zones"), "environment_bar": ("Environment", "environment"),
+               "texture_details": ("Texture", "texture"), "passability_details": ("Passability", "passability"),
+               "decals_details": ("Decals", "decals"), "tracks_details": ("Tracks", "tracks")}
+BAR_SCENES = ("decals_bar", "tracks_pending", "cinematics_bar_options", "cinematics_playback", "zones_bar",
+              "environment_bar")
 
 
 @pytest.mark.parametrize("name", golden.SCENES)
 def test_every_scene_builds_its_modern_state(name, app):
     """Without local references the comparison above skips, so build each scene
     here: a refused Modern swap or a missing Phase 3 surface fails, never skips."""
+    variant, name = golden.scene_variant(name), golden.base_name(name)
     try:
-        with golden.scene(name) as window:
+        with golden.scene(name if variant == "dark" else name + golden.LIGHT_SUFFIX) as window:
             shell = window.shell
             assert shell.name == "modern" and window.size().toTuple() in ((1280, 800), (1024, 768))
+            assert shell.variant == variant and shell.root.property("tedThemeVariant") == variant
+            assert shell.banner.isVisible() == (name == "banner")
             assert not readable_control_errors(shell.context_bar), name
+            if name == "toast":
+                assert shell.toasts.messages and shell.toasts.isVisible()
             if name in golden.TOOL_SCENES:
                 entry, page = TOOL_STATES[name]
                 panel = shell.right_panel
                 assert shell.entry == entry and panel.controller_id == page, (shell.entry, panel.controller_id)
                 assert panel.pinned == (name == "cinematics_details_pinned")
-                if name not in ("decals_bar", "tracks_pending", "cinematics_bar_options", "cinematics_playback"):
+                if name not in BAR_SCENES:
                     assert panel.current_tab() == "Tool Details"   # the others are bar scenes
                 if name == "cinematics_playback":
                     hub = window.controllers

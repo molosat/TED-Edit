@@ -147,7 +147,11 @@ class SessionController(ToolController):
                 mapped = "Place" if objects.get("mode") in ("Place", "Scatter") else "Select"
                 if mapped != value:
                     objects.set("mode", value)
-        return super().set(name, value, force=force)
+        changed = super().set(name, value, force=force)
+        if name == "theme" and changed:
+            self.request_refresh()        # theme.dark / theme.light availability follows the value
+            self.hub.notify_actions()     # the window's menu actions read it through _update_actions
+        return changed
 
     SETTINGS = (
         Setting("tool", str, "Select", "Tool", "Tools", 0, choices=_tool_choices),
@@ -163,6 +167,11 @@ class SessionController(ToolController):
         # shown by the status readouts.
         Setting("modifiers", str, "", "Held modifiers", "Status", 4, modern=True,
                 tooltip="Modifier keys held while the viewport has focus"),
+        # Decision 14 (D10): the Modern theme variant, persisted by the window
+        # as themeVariant and applied live to every Modern root; Legacy is never themed.
+        Setting("theme", str, "dark", "Theme", "Settings", 5, state_source=StateSource.SESSION,
+                choices=(("dark", "Dark"), ("light", "Light")), modern=True,
+                tooltip="Modern interface colours: dark (default) or light"),
     )
 
     COMMANDS = (
@@ -220,6 +229,14 @@ class SessionController(ToolController):
         Command("interface.modern", "Modern", "use_modern", target_document="none",
                 availability=lambda c: Applicability.when(c.interface() != "modern", "Already in Modern"),
                 transaction_boundary="none", modern=True),
+        Command("theme.dark", "Dark", "use_dark_theme", target_document="none",
+                availability=lambda c: Applicability.when(c.get("theme") != "dark", "Already dark"),
+                transaction_boundary="none", modern=True,
+                tooltip="Dark Modern colours (the default); Legacy is unchanged"),
+        Command("theme.light", "Light", "use_light_theme", target_document="none",
+                availability=lambda c: Applicability.when(c.get("theme") != "light", "Already light"),
+                transaction_boundary="none", modern=True,
+                tooltip="Light Modern colours; Legacy is unchanged"),
         Command("renderer.retry_3d", "Retry 3D", "retry_3d", target_document="none",
                 availability=lambda c: Applicability.when(bool(getattr(c.host, "renderer_failure", ""))
                                                           and not getattr(getattr(c.host, "renderer_recovery", None), "retry_pending", False)
@@ -458,6 +475,12 @@ class SessionController(ToolController):
 
     def use_modern(self):
         return self._host_call("request_interface", "modern")
+
+    def use_dark_theme(self):
+        return self.set("theme", "dark")
+
+    def use_light_theme(self):
+        return self.set("theme", "light")
 
     def retry_3d(self):
         return self._host_call("retry_3d")

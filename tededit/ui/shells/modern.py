@@ -2,12 +2,12 @@
 
 import json
 
-from PySide6.QtCore import QByteArray, QSize, Qt
+from PySide6.QtCore import QByteArray, QSize, Qt, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
-from ..theme import apply_theme, theme_batch
+from ..theme import apply_theme, set_default_variant, theme_batch
 from ..theme.tokens import CONTEXT_BAR_HEIGHT, MIN_MODERN_SIZE, RAIL_WIDTH
 from ..theme.widgets import RailButton, StatusStrip
 from ..hints import HintBook, HintBubble
@@ -24,6 +24,33 @@ RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Track
         "Environment")
 CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
 WELCOME = "Choose a tool in the rail to edit. Search commands with Ctrl+K."
+# Decision 15 (D9): the one-line first-run banner above the context bar.
+BANNER_TEXT = "New interface. Switch to Legacy any time with Ctrl+Shift+L"
+BANNER_SEEN_KEY = "modern/bannerSeen"
+BANNER_HEIGHT = 28
+
+
+class FirstRunBanner(QFrame):
+    """One line above the context bar on the first Modern launch, with one
+    Close button; 28 px, never scrolling the bar (Decision 15)."""
+    closed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("firstRunBanner")
+        self.setFixedHeight(BANNER_HEIGHT)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 0, 8, 0)
+        row.setSpacing(8)
+        self.message = QLabel(BANNER_TEXT, self)
+        self.message.setObjectName("firstRunBannerText")
+        self.close_button = QPushButton("Close", self)
+        self.close_button.setObjectName("firstRunBannerClose")
+        self.close_button.setToolTip("Hide this banner; Settings > Reset hints shows it again")
+        self.close_button.setFixedHeight(BANNER_HEIGHT - 6)
+        row.addWidget(self.message, 1)
+        row.addWidget(self.close_button)
+        self.close_button.clicked.connect(self.closed)
 # Rail entries and the controllers whose bar and Tool Details they show (Decision 10).
 ENTRY_CONTROLLERS = {"Height": "height", "Texture": "texture", "Passability": "passability", "Water": "water",
                      "Objects": "objects", "Decals": "decals", "Tracks": "tracks", "AI Zones": "zones",
@@ -61,6 +88,8 @@ class ModernShell(Shell):
     @theme_batch()
     def build(self):
         self.entry = ""
+        self.variant = self.session_variant()
+        set_default_variant(self.variant)
         self.root = self.create_widget(QFrame, self.window)
         self.root.hide()  # R shows this central widget; S keeps storage hidden
         self.root.setObjectName("modernShell")
@@ -77,7 +106,18 @@ class ModernShell(Shell):
         self.thumbnail_pill.setProperty("role", "muted")
         self.thumbnail_pill.hide()
         self._thumbnail_progress = self.window.thumbnail_progress
-        self.context_bar = self.create_widget(ContextBar, self.binder, regions.get("top", self.root))
+        # The top chrome: the first-run banner above the context bar (Decision 15).
+        self.top = self.create_widget(QWidget, regions.get("top", self.root))
+        self.top.setObjectName("modernTop")
+        top_layout = QVBoxLayout(self.top)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(0)
+        self.banner = self.create_widget(FirstRunBanner, self.top)
+        self.banner.closed.connect(self._banner_closed)
+        self.banner.hide()
+        top_layout.addWidget(self.banner)
+        self.context_bar = self.create_widget(ContextBar, self.binder, self.top)
+        top_layout.addWidget(self.context_bar)
         self.context_bar.setObjectName("modernContextBar")
         self.context_bar.setFixedHeight(CONTEXT_BAR_HEIGHT)
         bar = self.context_bar.row
@@ -148,14 +188,52 @@ class ModernShell(Shell):
         self.hint_book = HintBook(self.window.settings)
         self.hint = self.create_widget(HintBubble, self.hint_book, self.context_bar)
         self.sync_tool_presentation()
-        apply_theme(self.root)
+        apply_theme(self.root, self.variant)
         # Stable-host chrome leaves the storage root when mounted. Each region
         # keeps its sheet, without a second walk or a style per generated field.
         for part in (*self.chrome().values(), self.hint, self.thumbnail_pill):
-            apply_theme(part, independent=True)
+            apply_theme(part, self.variant, independent=True)
+
+    def session_variant(self):
+        variant = self.window.controllers.session_controller.get("theme")
+        return variant if variant in ("dark", "light") else "dark"
+
+    def apply_variant(self, variant):
+        """Re-theme every Modern root live (Decision 14): the shell's trees,
+        the independent chrome sheets, the overlay groups, the hint and the
+        palette; widgets built afterwards follow the default variant."""
+        if variant not in ("dark", "light"):
+            return False
+        set_default_variant(variant)
+        palette = getattr(self.window, "command_palette", None)
+        if variant == self.variant:
+            # Built while parked under another default (a theme change made
+            # from Legacy): the window is not a themed parent, so check it.
+            if palette is not None and palette.property("tedThemeVariant") != variant:
+                apply_theme(palette, variant, independent=True)
+            return True
+        self.variant = variant
+        with theme_batch():
+            for root in self.theme_roots():
+                apply_theme(root, variant)
+        for part in (*self.chrome().values(), self.hint, self.thumbnail_pill, *self.overlay_groups):
+            apply_theme(part, variant, independent=True)
+        if palette is not None:
+            apply_theme(palette, variant, independent=True)
+        for root in self.theme_roots():
+            root.update()
+        return True
 
     def chrome(self):
-        return {"top": self.context_bar, "left": self.rail, "right": self.right_panel, "bottom": self.bottom}
+        return {"top": self.top, "left": self.rail, "right": self.right_panel, "bottom": self.bottom}
+
+    def sync_banner(self):
+        """Shown until closed once (QSettings modern/bannerSeen); Reset hints clears it."""
+        self.banner.setVisible(not self.window.settings.contains(BANNER_SEEN_KEY))
+
+    def _banner_closed(self):
+        self.window.settings.setValue(BANNER_SEEN_KEY, True)
+        self.banner.hide()
 
     def prewarm(self):
         """Pay a never-shown shell's first-show costs while idle (the idle
@@ -182,7 +260,7 @@ class ModernShell(Shell):
             grid.addWidget(widget, *CHROME_POSITIONS[name])
 
     def theme_roots(self):
-        return (self.root, self.context_bar, self.rail, self.right_panel, self.bottom, self.thumbnail_pill,
+        return (self.root, self.top, self.context_bar, self.rail, self.right_panel, self.bottom, self.thumbnail_pill,
                 *getattr(self, "overlay_groups", ()), *([self.hint] if hasattr(self, "hint") else []))
 
     def show_entry(self, name):
@@ -422,6 +500,9 @@ class ModernShell(Shell):
                 self.hint.activate(self.entry)
 
     def mount(self):
+        self.apply_variant(self.session_variant())   # the theme may have changed while parked (Decision 14)
+        self.context_bar.show()      # a child of the top chrome now (the banner sits above it), shown like bottom's
+        self.sync_banner()
         # The preview dialog is created when a card is first previewed, not
         # here. park() hides owned widgets individually, including these children of
         # bottom. Showing only the chrome parent leaves 220 px missing on resume.
@@ -442,6 +523,9 @@ class ModernShell(Shell):
             self.root.hide()  # S shows only chrome mounted in ShellFrame
 
     def unmount(self):
+        # Trees built while this shell is parked (the palette opened from
+        # Legacy) take the session's variant, so they match when it returns.
+        set_default_variant(self.session_variant())
         self.thumbnail_pill.hide()
         self.window.menuBar().setCornerWidget(None, Qt.TopRightCorner)
         self.thumbnail_pill.setParent(self.root)

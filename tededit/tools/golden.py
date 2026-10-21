@@ -26,13 +26,35 @@ from .ui_font import FontUnavailable, real_ui_font
 
 MANIFEST = Path(__file__).resolve().parents[2] / "tests" / "golden" / "modern_shell.json"
 OBJECT_SCENES = ("objects_select", "objects_place", "objects_scatter", "browser_grid", "browser_list",
-                 "selection_mixed", "outliner", "history", "asset_preview", "objects_dock_categories")
+                 "selection_mixed", "outliner", "history", "asset_preview", "objects_dock_categories",
+                 "objects_details")
 TOOL_SCENES = ("decals_bar", "tracks_pending", "zones_details", "cinematics_details_pinned",
                "cinematics_bar_options", "cinematics_playback", "cinematics_capture_details",
-               "events_details", "environment_details", "water_lava_labels", "environment_map_group")
-SCENES = ("height", "texture", "passability", "water", "height_details_unpinned",
-          "height_details_pinned", "palette_over", "chips_minimap", "hint", "minimum_overflow",
-          *OBJECT_SCENES, *TOOL_SCENES)
+               "events_details", "environment_details", "water_lava_labels", "environment_map_group",
+               "zones_bar", "environment_bar", "texture_details", "passability_details", "decals_details",
+               "tracks_details")
+# The full set (the recorded test results, Phase 5 M4): every rail tool's bar
+# (height, texture, passability, water, objects_select, decals_bar,
+# tracks_pending, zones_bar, cinematics_bar_options, environment_bar), each
+# Tool Details page (height_details_*, texture_details, passability_details,
+# water_lava_labels, objects_details, decals_details, tracks_details,
+# zones_details, cinematics_details_pinned, environment_details) plus Events,
+# the palette, the browser grid and list, the hint, a toast, the banner, the
+# minimap and chips; each in both variants ("<scene>" dark, "<scene>@light").
+BASE_SCENES = ("height", "texture", "passability", "water", "height_details_unpinned",
+               "height_details_pinned", "palette_over", "chips_minimap", "hint", "toast", "banner",
+               "minimum_overflow", *OBJECT_SCENES, *TOOL_SCENES)
+LIGHT_SUFFIX = "@light"
+SCENES = (*BASE_SCENES, *(name + LIGHT_SUFFIX for name in BASE_SCENES))
+
+
+def base_name(name):
+    """The scene without its variant suffix."""
+    return name[:-len(LIGHT_SUFFIX)] if name.endswith(LIGHT_SUFFIX) else name
+
+
+def scene_variant(name):
+    return "light" if name.endswith(LIGHT_SUFFIX) else "dark"
 UPDATE_MESSAGE = "run tededit.tools.golden --update"
 
 
@@ -387,6 +409,18 @@ def _tool_scene(name, window, shell, temporary):
         panel.focus_details("environment", "environment.fields")
         if not panel.controls["environment.fields"].show_group("Map"):
             raise RuntimeError(f"{name}: no Map group")
+    elif name == "zones_bar":
+        shell.activate_entry("AI Zones")
+    elif name == "environment_bar":
+        shell.activate_entry("Environment")
+    elif name in ("texture_details", "passability_details", "tracks_details"):
+        entry = {"texture_details": "Texture", "passability_details": "Passability", "tracks_details": "Tracks"}[name]
+        shell.activate_entry(entry)
+        panel.focus_details(name[:-len("_details")])
+    elif name == "decals_details":
+        shell.activate_entry("Decals")
+        hub.decals.select_record(0)
+        panel.focus_details("decals")
     else:
         shell.activate_entry("Environment")
         panel.focus_details("environment")
@@ -458,6 +492,9 @@ def _object_scene(name, window, shell, temporary):
         # counterpart of the Legacy Objects dock's Category column and filter.
         panel.tabs.setCurrentWidget(panel.outliner)
         panel.outliner.search.setText("PROP")
+    if name == "objects_details":
+        objects.select([12])
+        panel.focus_details("objects")
     browser.flush()
 
 
@@ -495,6 +532,7 @@ def scene(name: str):
     """
     if name not in SCENES:
         raise ValueError(f"Unknown golden scene: {name}")
+    variant, name = scene_variant(name), base_name(name)
     from tededit.ui import main_window
     from tededit.ui.hints import HINTS
     app = QApplication.instance() or QApplication([])
@@ -512,6 +550,9 @@ def scene(name: str):
                 window.resize(1024 if name == "minimum_overflow" else 1280,
                               768 if name == "minimum_overflow" else 800)
                 window.show()
+                if name != "banner":   # fresh settings would show the first-run banner in every scene
+                    window.settings.setValue("modern/bannerSeen", True)
+                window.controllers.session_controller.set("theme", variant)   # Modern builds in this variant
                 window._replace_shell("modern")
                 shell = window.shell
                 if shell.name != "modern":
@@ -538,6 +579,17 @@ def scene(name: str):
                     shell.hint.book.reset()
                     shell.hint.activate("Height")
                     assert shell.hint.message.text() == HINTS["Height"]
+                if name == "toast":
+                    shell.toasts.show_status("warning", "Height: the stroke left the map")
+                    shell.toasts.expiry.stop()                # a still toast, not a timed one
+                    # The app raises a newly shown group at the next presented
+                    # frame (ViewportOverlays._raise_groups); the substitute
+                    # viewport never presents, so raise it here.
+                    shell.toasts.raise_()
+                    assert shell.toasts.messages
+                if name == "banner":
+                    assert shell.banner.isVisible()
+                assert shell.variant == variant
                 window.statusBar().clearMessage()
                 shell.status.set_segment("message", "Ready")
                 for _ in range(3):
@@ -584,6 +636,8 @@ def scene(name: str):
                 window.deleteLater()
                 QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
                 app.processEvents()
+                from tededit.ui.theme import set_default_variant
+                set_default_variant("dark")   # a light scene must not theme the next test's trees
 
 
 def _main(argv=None) -> int:
