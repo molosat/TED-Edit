@@ -32,6 +32,8 @@ TABS = {"selection_mixed": "Selection", "outliner": "Outliner", "history": "Hist
 TOOL_STATES = {"decals_bar": ("Decals", "decals"), "tracks_pending": ("Tracks", "tracks"),
                "zones_details": ("AI Zones", "zones"), "cinematics_details_pinned": ("Height", "cinematics"),
                "cinematics_bar_options": ("Cinematics", "cinematics"),
+               "cinematics_playback": ("Cinematics", "cinematics"),
+               "cinematics_capture_details": ("Cinematics", "cinematics"),
                "events_details": ("Cinematics", "events"), "environment_details": ("Environment", "environment")}
 
 
@@ -49,8 +51,15 @@ def test_every_scene_builds_its_modern_state(name, app):
                 panel = shell.right_panel
                 assert shell.entry == entry and panel.controller_id == page, (shell.entry, panel.controller_id)
                 assert panel.pinned == (name == "cinematics_details_pinned")
-                if name not in ("decals_bar", "tracks_pending", "cinematics_bar_options"):   # bar scenes
-                    assert panel.current_tab() == "Tool Details"
+                if name not in ("decals_bar", "tracks_pending", "cinematics_bar_options", "cinematics_playback"):
+                    assert panel.current_tab() == "Tool Details"   # the others are bar scenes
+                if name == "cinematics_playback":
+                    hub = window.controllers
+                    assert hub.cinematics.clock.state == "paused" and hub.cinematics.get("frame") == 40
+                    assert shell.context_bar.findChild(QPushButton, "cinematic.play").isVisible()
+                if name == "cinematics_capture_details":
+                    editor = shell.right_panel.controls["cinematics.keys"]
+                    assert editor.capture_folder.text().endswith("captures") and editor.capture_button.isVisible()
                 if name == "tracks_pending":
                     assert window.controllers.tracks.pending.active
                     assert shell.context_bar.findChild(QPushButton, "tracks.finish_track").isVisible()

@@ -33,6 +33,10 @@ class QtPrompts(Prompts):
         self.asked.append(("open", title, pattern))
         return QFileDialog.getOpenFileName(self.parent, title, directory, pattern)[0]
 
+    def choose_folder(self, title, directory):
+        self.asked.append(("folder", title, directory))
+        return QFileDialog.getExistingDirectory(self.parent, title, directory)
+
     def choose_save(self, title, directory, pattern):
         self.asked.append(("save", title, pattern))
         return QFileDialog.getSaveFileName(self.parent, title, directory, pattern)[0]

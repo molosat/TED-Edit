@@ -7,8 +7,9 @@ at the "notice" level: Legacy shows them in the dock's notice label, as before.
 """
 
 from pathlib import Path
+from time import perf_counter
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from ..cinematic import TRACK_NAMES, CinematicDocument, rotate_z
 from ..cinematic_actors import CinematicActors
@@ -27,6 +28,111 @@ def _when(condition, reason):
     return Applicability.when(condition, reason)
 
 
+FRAMES_PER_SECOND = 30.0
+TICK_MS = 33
+
+
+class PlaybackClock(QObject):
+    """Time-based playback of one sequence document (Decision 7: I4, I5).
+
+    ``play()`` from stopped starts at the controller's first frame, from
+    paused resumes; frames advance by elapsed seconds times 30 through the
+    session's playback position, so markers, actors and overlays follow; at
+    the last frame the clock pauses there; ``stop()`` rewinds to the first
+    frame. The clock reads the controller's frame range and nothing else:
+    it never touches the map (K19, K25, K26). ``tick`` is the testable half;
+    the 33 ms precise timer feeds it wall-clock time."""
+    state_changed = Signal(str)
+
+    def __init__(self, controller):
+        super().__init__(controller)
+        self.controller = controller
+        self.state = "stopped"
+        self._last = None
+        self._remainder = 0.0
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(TICK_MS)
+        self._timer.timeout.connect(self._timeout)
+
+    def first_frame(self):
+        return int(self.controller.first_frame())
+
+    def last_frame(self):
+        return int(self.controller.last_frame())
+
+    def _set_state(self, state):
+        if state != self.state:
+            self.state = state
+            self.state_changed.emit(state)
+            self.controller.request_refresh()   # Play/Pause/Stop availability
+
+    def play(self):
+        if self.state == "playing" or self.controller.document is None:
+            return False
+        if self.state == "stopped":
+            self.controller.set("frame", self.first_frame())
+        self._remainder = 0.0
+        self._last = perf_counter()
+        self._timer.start()
+        self._set_state("playing")
+        return True
+
+    def pause(self):
+        if self.state != "playing":
+            return False
+        self._timer.stop()
+        self._set_state("paused")
+        return True
+
+    def stop(self):
+        if self.state == "stopped":
+            return False
+        self._timer.stop()
+        self._set_state("stopped")
+        if self.controller.document is not None:
+            self.controller.set("frame", self.first_frame())
+        return True
+
+    def tick(self, elapsed_s):
+        """Advance by ``elapsed_s`` of playback; False once the clock is not
+        playing (it pauses itself at the last frame)."""
+        if self.state != "playing":
+            return False
+        advance = max(0.0, float(elapsed_s)) * FRAMES_PER_SECOND + self._remainder
+        whole = int(advance)
+        self._remainder = advance - whole
+        if whole <= 0:
+            return True
+        last = self.last_frame()
+        frame = self.controller.get("frame") + whole
+        if frame >= last:
+            self.controller.set("frame", last)
+            self._timer.stop()
+            self._set_state("paused")
+            return False
+        self.controller.set("frame", frame)
+        return True
+
+    def _timeout(self):
+        now = perf_counter()
+        elapsed, self._last = now - (self._last if self._last is not None else now), now
+        self.tick(elapsed)
+
+
+def _playable(c):
+    return _when(c.document is not None and c.clock.state != "playing",
+                 "Already playing" if c.document is not None else f"Open or create a {c.title.lower()} file")
+
+
+def _pausable(c):
+    return _when(c.clock.state == "playing", "Not playing")
+
+
+def _stoppable(c):
+    return _when(c.clock.state != "stopped", "Already stopped")
+
+
 class SequenceController(ToolController):
     updated = Signal()
 
@@ -41,6 +147,7 @@ class SequenceController(ToolController):
         self.sidecar = None
         self.store = None
         self._folder = None
+        self.clock = PlaybackClock(self)
 
     def attached(self):
         if self.store is None:
@@ -53,8 +160,25 @@ class SequenceController(ToolController):
     def document(self):
         return self.session.document(self.kind)
 
+    def first_frame(self):
+        return 0
+
+    def last_frame(self):
+        return 0
+
+    # Playback (Decision 7): the clock's own transitions, as commands.
+    def play(self):
+        return self.clock.play()
+
+    def pause(self):
+        return self.clock.pause()
+
+    def stop(self):
+        return self.clock.stop()
+
     def _replaced(self, kind, document):
         if kind == self.kind:
+            self.clock.stop()   # a replaced document starts over
             self.document_replaced(document)
             self.request_refresh()
             self.updated.emit()
@@ -219,6 +343,8 @@ def _position_key(c):
 class CinematicsController(SequenceController):
     notes_changed = Signal()
     gesture_cancelled = Signal()   # a marker drag was cancelled outside the router (frame, save, swap)
+    capture_progress = Signal(int, int)   # frames written, frames in the run; (0, 0) once idle
+    capture_finished = Signal(str)
 
     id = "cinematics"
     title = "Cinematic"
@@ -250,6 +376,15 @@ class CinematicsController(SequenceController):
                 commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("end_frame", int, 600, "End Frame", "Cinematic Frames", 9, range=(100, 3600),
                 commit_policy=CommitPolicy.EDITING_FINISHED),
+        # Phase 5 Decision 8 (I9): TGA capture of the look-through view from Start to End.
+        Setting("capture_width", int, 1024, "Capture Width", "Capture", 10, range=(320, 1600),
+                commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("capture_height", int, 768, "Capture Height", "Capture", 11, range=(200, 1200),
+                commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("capture_name", str, "Shot", "Capture Name", "Capture", 12, commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("capture_folder", str, "", "Capture Folder", "Capture", 13,
+                commit_policy=CommitPolicy.EDITING_FINISHED,
+                applicability=lambda c: _when(False, "Set through Choose Capture Folder")),   # display only
     )
     COMMANDS = (
         *_file_commands("cinematic", "Cinematic file"),
@@ -276,7 +411,121 @@ class CinematicsController(SequenceController):
                 availability=_open, transaction_boundary="none", shortcut=("C",), scope="viewport"),
         Command("cinematic.target_track", "Target track", "target_track", target_document="none",
                 availability=_open, transaction_boundary="none", shortcut=("T",), scope="viewport"),
+        # Phase 5 Decision 7 (I4): time-based playback and key stepping on the current track.
+        Command("cinematic.play", "Play", "play", target_document="none", availability=_playable,
+                transaction_boundary="none"),
+        Command("cinematic.pause", "Pause", "pause", target_document="none", availability=_pausable,
+                transaction_boundary="none"),
+        Command("cinematic.stop", "Stop", "stop", target_document="none", availability=_stoppable,
+                transaction_boundary="none"),
+        Command("cinematic.previous_key", "Previous Key", "previous_key", target_document="none",
+                availability=lambda c: _when(c.neighbour_key(-1) is not None, "No earlier key on this track"),
+                transaction_boundary="none"),
+        Command("cinematic.next_key", "Next Key", "next_key", target_document="none",
+                availability=lambda c: _when(c.neighbour_key(1) is not None, "No later key on this track"),
+                transaction_boundary="none"),
+        # Phase 5 Decision 8 (I9): capture through the view's offscreen path (K40, K41).
+        Command("cinematic.choose_capture_folder", "Choose Capture Folder", "choose_capture_folder",
+                target_document="none", availability=_open, transaction_boundary="none"),
+        Command("cinematic.capture", "Capture", "capture", target_document="none",
+                availability=lambda c: c.capture_availability(), transaction_boundary="none"),
     )
+
+    def first_frame(self):
+        return self.get("start_frame")
+
+    def last_frame(self):
+        return self.get("end_frame")
+
+    def neighbour_key(self, direction):
+        """The frame of the nearest typed key on the current track before
+        (direction -1) or after (+1) the current frame; None without one."""
+        document, slot = self.document, self.get("slot")
+        if document is None or slot not in TRACK_NAMES:
+            return None
+        frame = self.get("frame")
+        frames = [key.frame for key in track_keys(document, slot)]
+        candidates = [f for f in frames if (f < frame if direction < 0 else f > frame)]
+        return (max(candidates) if direction < 0 else min(candidates)) if candidates else None
+
+    def previous_key(self):
+        return self._step_key(-1)
+
+    def next_key(self):
+        return self._step_key(1)
+
+    def _step_key(self, direction):
+        frame = self.neighbour_key(direction)
+        if frame is None:
+            return False
+        self.set("frame", frame)
+        row = self.key_row_at(self.get("slot"), frame)
+        if row is not None:
+            self._select_row(row)
+        return True
+
+    # Capture (Decision 8). The job renders through the active 3D view's
+    # offscreen path, one frame per idle turn, from Start to End.
+    def capture_view(self):
+        view = getattr(self.host, "terrain_view", None)
+        return view if view is not None and callable(getattr(view, "capture_frame", None)) else None
+
+    def capture_availability(self):
+        if self.document is None:
+            return _when(False, f"Open or create a {self.title.lower()} file")
+        if self.capture_job is not None:
+            return _when(False, "A capture is running")
+        if not self.get("capture_folder"):
+            return _when(False, "Choose a capture folder")
+        return _when(self.capture_view() is not None, "Capture needs the 3D view")
+
+    def choose_capture_folder(self):
+        folder = self.prompts.choose_folder("Capture folder", self.get("capture_folder") or self.folder())
+        if not folder:
+            return False
+        return self.set("capture_folder", str(folder))
+
+    def capture(self):
+        state = self.capture_availability()
+        if not state.enabled:
+            self.report("notice", state.reason)
+            return False
+        from ..capture import CaptureJob   # the job uses the UI timer; keep the controller import light
+        self.clock.pause()
+        job = CaptureJob(self, self.capture_view(), self.get("capture_folder"), self.get("capture_name") or "Shot",
+                         self.get("capture_width"), self.get("capture_height"),
+                         self.get("start_frame"), self.get("end_frame"), parent=self)
+        job.progress.connect(self._capture_progress)
+        job.finished.connect(self._capture_finished)
+        self.capture_job = job
+        if not job.start():
+            return False
+        self.request_refresh()
+        self.capture_progress.emit(0, job.total)
+        return True
+
+    def cancel_capture(self):
+        job = self.capture_job
+        if job is None:
+            return False
+        job.cancel()
+        return True
+
+    def stop(self):
+        cancelled = self.cancel_capture()    # Decision 8: Stop cancels a running capture
+        return super().stop() or cancelled
+
+    def _capture_progress(self, done, total):
+        self.capture_progress.emit(done, total)
+
+    def _capture_finished(self, message):
+        job, self.capture_job = self.capture_job, None
+        if job is not None:
+            job.deleteLater()
+        self.report("notice" if message.startswith(("Cannot", "Wrote", "Capture cancelled")) else "info", message)
+        self.capture_finished.emit(message)
+        self.capture_progress.emit(0, 0)
+        self.request_refresh()
 
     def __init__(self, hub):
         super().__init__(hub)
@@ -288,6 +537,7 @@ class CinematicsController(SequenceController):
         self.drag = None
         self._paths = {}   # slot -> polylines: the sampled paths, keyed on the document
         self._markers = None   # (key, markers): the last markers() result, keyed on what moves them
+        self.capture_job = None   # the running CaptureJob (Decision 8)
 
     def attached(self):
         super().attached()
@@ -496,6 +746,7 @@ class CinematicsController(SequenceController):
     def begin_marker_drag(self, marker):
         if not self._marker_edits_allowed():
             return False
+        self.clock.pause()   # Decision 3: a press during playback pauses at this frame and drags; never refused
         self.cancel_marker_drag()
         document, slot = self.document, marker.slot
         if marker.kind == "key":
@@ -774,6 +1025,13 @@ class EventsController(SequenceController):
                 transaction_boundary="file"),
         Command("replay.save_as", "Save As", "save_as", target_document="replay",
                 parameters=(Parameter("path", str, "Replay"),), availability=_open, transaction_boundary="file"),
+        # Phase 5 Decision 7 (I5): replay playback to Total Frames; the map is never touched (K26).
+        Command("replay.play", "Play", "play", target_document="none", availability=_playable,
+                transaction_boundary="none"),
+        Command("replay.pause", "Pause", "pause", target_document="none", availability=_pausable,
+                transaction_boundary="none"),
+        Command("replay.stop", "Stop", "stop", target_document="none", availability=_stoppable,
+                transaction_boundary="none"),
         Command("replay.add_event", "Add Event", "add_event", target_document="replay", availability=_open),
         Command("replay.delete_event", "Delete Event", "delete_event", target_document="replay",
                 availability=lambda c: _when(_entry_selected(c), "Select an event")),
@@ -798,6 +1056,12 @@ class EventsController(SequenceController):
     def __init__(self, hub):
         super().__init__(hub)
         self.destination_drag = None
+
+    def first_frame(self):
+        return 0
+
+    def last_frame(self):
+        return self.get("total_frames")
 
     def record_value(self, name):
         document = self.document

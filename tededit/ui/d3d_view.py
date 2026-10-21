@@ -150,8 +150,34 @@ class D3DView(CameraSurface, QWidget):
         pass
 
     def _pixel_size(self):
+        capture = getattr(self, "_capture_size", None)
+        if capture is not None:
+            return capture   # a capture frame renders at the requested size (Decision 8)
         ratio = self.devicePixelRatioF()
         return max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
+
+    def capture_frame(self, width, height, sample):
+        """One frame of the look-through view at ``width`` x ``height`` as
+        top-down RGBA, through Renderer.capture: no Present and no device
+        reset (K41). Editing overlays, the brush and the cinematic lines are
+        left out; the next presented frame re-syncs the scene at the widget
+        size."""
+        if self.renderer is None or self._failed:
+            raise RuntimeError("The 3D view is not rendering")
+        if sample is None or sample.camera is None or sample.target is None:
+            raise ValueError("No camera and target at this frame")
+        pose = for_document(LookThroughCamera(sample.camera, sample.target, sample.fov, sample.roll), self._document)
+        saved = self.look_through, self._cinematic_camera
+        self.look_through, self._cinematic_camera = pose, sample
+        self._capture_size = (max(1, int(width)), max(1, int(height)))
+        try:
+            self._sync_scene(self.renderer)
+            rgba = self.renderer.capture(*self._capture_size, self._scene_draws(editing=False), self.clear_colour)
+        finally:
+            self._capture_size = None
+            self.look_through, self._cinematic_camera = saved
+        self.request_frame()
+        return rgba
 
     def camera_matrices(self):
         camera = self.effective_camera
@@ -1248,7 +1274,10 @@ class D3DTerrainView(D3DView):
         self._water.suspend()
         return [f"Water not drawn: {self._water_error}"]
 
-    def _scene_draws(self):
+    def _scene_draws(self, *, editing=True):
+        # ``editing`` False (a capture frame, Decision 8) leaves out the editing
+        # overlays: brush, zone tint, selection, ghosts, boundary, object,
+        # feature and cinematic lines; the presented game view remains.
         # Background sky and objects, then a depth-only clear (pass44), terrain,
         # the prims in the editor's order (pass41), opaque objects (pass44), the
         # opaque sky, shadow volumes and their darken pass (pass46), water
@@ -1257,7 +1286,8 @@ class D3DTerrainView(D3DView):
         # Overlays (pass48): View Passability or Wireframe replace the terrain
         # passes; the brush blob follows the prims, the selection highlight the
         # transparent objects, and the boundary lines close the frame.
-        sky, objects, overlays, particles = self._sky, self._objects, self._overlays, self._particles
+        sky, objects, particles = self._sky, self._objects, self._particles
+        overlays = self._overlays if editing else None
         background = ((objects.background_draws if objects is not None else [])
                       + (particles.background_draws if particles is not None else []))
         transparent = (objects.transparent_draws, objects.transparent_distances) if objects is not None else ([], [])
@@ -1284,7 +1314,7 @@ class D3DTerrainView(D3DView):
                 + transparent[0]
                 + (overlays.selection_draws if overlays is not None else [])
                 + (self._post.draws(heat[0]) if self._post is not None else [])
-                + self.ghost_draws
+                + (self.ghost_draws if editing else [])
                 + (overlays.boundary_draws + overlays.object_draws + overlays.feature_draws
                    if overlays is not None else []))
 

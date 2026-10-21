@@ -11,7 +11,8 @@ HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fil
          "cinematics": "LMB drag marker · Ctrl+click link · V look-through · C/T track"}
 # Commands the bar shows after a controller's settings, and when they show.
 BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
-                "cinematics": (("cinematic.add_key", "cinematic.delete_key"), lambda c: True),
+                "cinematics": (("cinematic.play", "cinematic.pause", "cinematic.stop",
+                                "cinematic.add_key", "cinematic.delete_key"), lambda c: True),
                 "environment": (("environment.add", "environment.remove", "environment.mirror_sun"), lambda c: True)}
 
 

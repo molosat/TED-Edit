@@ -134,6 +134,7 @@ class _Pending:
     view_released: bool = False
     state: str = "active"
     committed: bool = False  # the outcome once state leaves "active"
+    clocks: dict = None      # kind -> playback clock state before the swap (§2.4); resumed on finish
     outcome: object = None
     cleanup_errors: object = None
     presented_slot: object = None
@@ -275,10 +276,19 @@ class InterfaceSwitcher(QObject):
             cancel = getattr(view, "cancel_gestures", None)
             if callable(cancel):
                 cancel()
+        # Playback clocks pause for the transaction (§2.4); _finish resumes the
+        # ones that were playing, on success and on rollback (Decision 7).
+        clocks = {controller.kind: controller.clock.state for controller in self._sequence_controllers()}
+        for controller in self._sequence_controllers():
+            controller.clock.pause()
+            cancel_capture = getattr(controller, "cancel_capture", None)
+            if callable(cancel_capture):
+                cancel_capture()   # the swap suspends the view the run renders through (Decision 8)
         pending = self.pending = _Pending(
             destination, shell, source, persist, workspace, source.save_layout(), QApplication.focusWidget(),
             dict(window.session.playback), window.view_host.current_workspace(), start,
             window.minimumSize(), window.statusBar().isHidden(), refresh)
+        pending.clocks = clocks
         refresh.transaction = pending
         # 3. Suspend input and rendering; bind; move the views; lay out.
         try:
@@ -536,6 +546,11 @@ class InterfaceSwitcher(QObject):
         except Exception as exc:
             cleanup_errors.append(str(exc))
 
+    def _sequence_controllers(self):
+        hub = self.window.controllers
+        return tuple(controller for controller in (getattr(hub, "cinematics", None), getattr(hub, "events", None))
+                     if controller is not None and hasattr(controller, "clock"))
+
     def _finish(self, p, cleanup_errors):
         if self.pending is not p or p.state == "ended":
             return
@@ -556,6 +571,12 @@ class InterfaceSwitcher(QObject):
 
         for kind, frame in p.playback.items():
             restore(lambda k=kind, f=frame: playback(k, f))
+
+        def resume_clocks():
+            for controller in self._sequence_controllers():
+                if (p.clocks or {}).get(controller.kind) == "playing":
+                    controller.clock.play()   # from paused: resumes at the restored frame
+        restore(resume_clocks)
         restore(self._resume)
         restore(self.blocker.stop)
         restore(focus)

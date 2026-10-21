@@ -28,7 +28,8 @@ MANIFEST = Path(__file__).resolve().parents[2] / "tests" / "golden" / "modern_sh
 OBJECT_SCENES = ("objects_select", "objects_place", "objects_scatter", "browser_grid", "browser_list",
                  "selection_mixed", "outliner", "history", "asset_preview")
 TOOL_SCENES = ("decals_bar", "tracks_pending", "zones_details", "cinematics_details_pinned",
-               "cinematics_bar_options", "events_details", "environment_details")
+               "cinematics_bar_options", "cinematics_playback", "cinematics_capture_details",
+               "events_details", "environment_details")
 SCENES = ("height", "texture", "passability", "water", "height_details_unpinned",
           "height_details_pinned", "palette_over", "chips_minimap", "hint", "minimum_overflow",
           *OBJECT_SCENES, *TOOL_SCENES)
@@ -348,6 +349,26 @@ def _tool_scene(name, window, shell, temporary):
         if not hub.cinematics.seed_at(200., 200., 0.):
             raise RuntimeError(f"{name}: no seeded path")
         hub.cinematics.set("auto_key", True)
+    elif name == "cinematics_playback":
+        # Phase 5 M2: the bar's Play, Pause and Stop (I4) with a paused clock at frame 40.
+        shell.activate_entry("Cinematics")
+        hub.registry.run("cinematic.new")
+        if not hub.cinematics.seed_at(200., 200., 0.):
+            raise RuntimeError(f"{name}: no seeded path")
+        if not hub.cinematics.clock.play():
+            raise RuntimeError(f"{name}: playback refused")
+        hub.cinematics.clock._timer.stop()           # a still frame: the clock is driven, not timed
+        hub.cinematics.set("frame", 40)
+        hub.cinematics.clock.pause()
+    elif name == "cinematics_capture_details":
+        # Phase 5 M2: the Tool Details Capture group (I9) with a folder chosen.
+        shell.activate_entry("Cinematics")
+        hub.registry.run("cinematic.new")
+        hub.cinematics.set("capture_folder", "captures")   # a fixed name: the hash never sees a temp path
+        panel.focus_details("cinematics", "cinematics.keys")
+        editor = panel.controls["cinematics.keys"]
+        editor.capture_progress.setText("Capturing 0 / 601")   # the row below the buttons, so they show
+        panel.reveal_editor(editor.capture_progress)
     elif name == "events_details":
         shell.activate_entry("Cinematics")
         hub.registry.run("tool.events")
@@ -512,6 +533,11 @@ def scene(name: str):
                 app.processEvents()
                 assert (window.width(), window.height()) == size
                 assert window.shell is shell and window.shell.name == "modern"
+                if name == "cinematics_capture_details":
+                    # The font pass and the resize re-lay the page: scroll to the Capture group last.
+                    editor = shell.right_panel.controls["cinematics.keys"]
+                    shell.right_panel.reveal_editor(editor.capture_progress)
+                    app.processEvents()
                 if name == "palette_over":
                     palette = window.command_palette
                     palette.move(window.mapToGlobal(window.rect().center())-palette.rect().center())

@@ -1422,8 +1422,54 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._connect_context_cleanup(self.context())
         self._draw_gl(self._mvp())
 
-    def _draw_gl(self, mvp, *, preview=False) -> None:
-        """Shared terrain draw for the widget and orthographic offscreen export."""
+    def capture_frame(self, width, height, sample):
+        """One frame of the look-through view at ``width`` x ``height`` as
+        top-down RGBA, rendered into a framebuffer object of that size in the
+        widget's own context (Decision 8); editing overlays are left out and
+        the widget's framebuffer is untouched."""
+        from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
+        from ..d3d.camera import LookThroughCamera
+        if self._failure is not None or self._suspended or not self.isValid():
+            raise RuntimeError("The 3D view is not rendering")
+        if sample is None or sample.camera is None or sample.target is None:
+            raise ValueError("No camera and target at this frame")
+        width, height = max(1, int(width)), max(1, int(height))
+        pose = for_document(LookThroughCamera(sample.camera, sample.target, sample.fov, sample.roll), self._document)
+        _, view, projection = pose.matrices(width, height)
+        depth = np.eye(4, dtype=np.float64)
+        depth[2, 2], depth[3, 2] = 2., -1.
+        mvp = np.ascontiguousarray(view.astype(np.float64) @ projection.astype(np.float64) @ depth, dtype=np.float32)
+        saved_fog = self._cinematic_camera
+        self.makeCurrent()
+        fbo = None
+        try:
+            fbo_format = QOpenGLFramebufferObjectFormat()
+            fbo_format.setAttachment(QOpenGLFramebufferObject.Attachment.CombinedDepthStencil)
+            fbo = QOpenGLFramebufferObject(width, height, fbo_format)
+            if not fbo.isValid() or not fbo.bind():
+                raise RuntimeError("Cannot create the capture framebuffer")
+            self._cinematic_camera = sample   # the frame's fog
+            GL.glViewport(0, 0, width, height)
+            GL.glClearColor(0.09, 0.11, 0.14, 1.0)
+            GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+            if not self._program and self._context_destroyed_callback is None:
+                self._connect_context_cleanup(self.context())
+            self._draw_gl(mvp, capture=True)
+            GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+            pixels = GL.glReadPixels(0, 0, width, height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE)
+            rgba = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width, 4)[::-1].copy()
+        finally:
+            self._cinematic_camera = saved_fog
+            if fbo is not None:
+                fbo.release()
+            self.doneCurrent()
+        self.update()
+        return rgba
+
+    def _draw_gl(self, mvp, *, preview=False, capture=False) -> None:
+        """Shared terrain draw for the widget and orthographic offscreen export.
+        ``capture`` (Decision 8) keeps the game view (fog, features, tracks)
+        and leaves out the editing overlays, markers, brush and cinematic lines."""
         if not self._program:
             self._program = self._compile(_VERTEX, _FRAGMENT)
             self._marker_program = self._compile(_MARKER_VERTEX, _MARKER_FRAGMENT)
@@ -1464,7 +1510,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glUniform3f(uniform("fog_colour"), *colour)
         GL.glUniform1f(uniform("repeat_cells"), TEXTURE_REPEAT_CELLS)
         GL.glUniform1f(uniform("overlay_opacity"), self._overlay_opacity)
-        GL.glUniform1i(uniform("has_overlay"), not preview and self._overlay is not None)
+        GL.glUniform1i(uniform("has_overlay"), not preview and not capture and self._overlay is not None)
         GL.glUniform1i(uniform("has_light"), self._mesh.has_light and (preview or self._show_light))
         GL.glUniform1i(uniform("flat_plane"), self._mesh.flat)
         h, w = self._model.heights.shape if self._model.heights is not None else (2, 2)
@@ -1474,7 +1520,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if not preview:
             self._draw_tracks(mvp, fog)
             self._draw_zone_tint(mvp)
-        if not preview and self._show_objects and len(self._markers):
+        if not preview and not capture and self._show_objects and len(self._markers):
             if self._markers_dirty:
                 GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._marker_vbo)
                 GL.glBufferData(GL.GL_ARRAY_BUFFER, self._markers.nbytes, self._markers, GL.GL_DYNAMIC_DRAW)
@@ -1483,7 +1529,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, np.ascontiguousarray(mvp, dtype=np.float32))
             GL.glBindVertexArray(self._marker_vao)
             GL.glDrawArrays(GL.GL_LINES, 0, len(self._markers))
-        if not preview:
+        if not preview and not capture:
             self._draw_brush(mvp)
             self._draw_object_overlays(mvp)
             self._draw_object_lines(self.feature_overlay_vertices(), mvp)

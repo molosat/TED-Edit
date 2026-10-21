@@ -365,6 +365,7 @@ class ModernShell(Shell):
         links.connect(window.controllers.objects.readout_changed, self._object_readout)
         links.connect(window.controllers.objects.hidden_changed, self._object_readout)
         links.connect(window.thumbnail_manager.progress, self._progress_changed)
+        links.connect(window.controllers.cinematics.capture_progress, self._capture_progress)
         self._object_readout()
         self.minimap.bind()
         self.sync_tool_presentation()
@@ -392,8 +393,20 @@ class ModernShell(Shell):
 
     def _progress_changed(self, done, total):
         self._thumbnail_progress = done, total
+        if getattr(self, "_capture_running", False):
+            return   # the capture owns the pill until it finishes
         self.thumbnail_pill.setText(f"Thumbnails {done} / {total}")
         self.thumbnail_pill.setVisible(total > 0 and done < total)
+
+    def _capture_progress(self, done, total):
+        """The title-bar pill reads "Capturing n/N" while a capture runs
+        (Decision 8); the thumbnail readout returns once it finishes."""
+        self._capture_running = total > 0
+        if self._capture_running:
+            self.thumbnail_pill.setText(f"Capturing {done}/{total}")
+            self.thumbnail_pill.setVisible(True)
+        else:
+            self._progress_changed(*getattr(self, "_thumbnail_progress", (0, 0)))
 
     def _session_changed(self, name):
         if name == "renderer":

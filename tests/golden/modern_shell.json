@@ -154,21 +154,35 @@
     ]
   },
   "cinematics_details_pinned": {
-    "sha256": "dc1fccb0608954f69f7154e92b191cf70da7592dcec32abf3fb9d0667f737e10",
+    "sha256": "299e85b130939d72651fc2ac89315b599c8b40a8df08b567e07e20452c2902a5",
     "size": [
       1280,
       800
     ]
   },
   "cinematics_bar_options": {
-    "sha256": "9abb5aecaf3f79dd0c1f44a2361fffd5f53d6aba2f5e4a6613ba1a83eabc8dc7",
+    "sha256": "04ed7be2123bac1d3ca21a0c4ca1822727d5b68096d085702914a2203d2ce9b9",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "cinematics_playback": {
+    "sha256": "29504963c4e5beae2e10277e9f62f626ae576bf4f2bd8d8ce0817cc77ec8014b",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "cinematics_capture_details": {
+    "sha256": "0f822e085175292a885a3a9311463955d7a322b133b6b24499c64890990441ea",
     "size": [
       1280,
       800
     ]
   },
   "events_details": {
-    "sha256": "ee58c6c5d4de6bb0e942a32e846498393eb8a49c1854ca9e4dbd687be2680021",
+    "sha256": "aeb6025eea01de9a4fd6cc554d8442df1542b3f9a9747ce48c56f57c97c9a40e",
     "size": [
       1280,
       800

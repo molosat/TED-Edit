@@ -309,18 +309,15 @@ def test_environment_page_targets_and_files_in_modern(make_window, app, feature_
 
 
 # Phase 5 M1 delivered I2 (key-tick strip), I3 (marker drags), I6 and I7 (V, C
-# and T) and I17 (frames and options); test_phase5_retained.py now pins those rows.
+# and T) and I17 (frames and options); M2 delivered I4 and I5 (playback) and
+# I9 (capture). test_phase5_retained.py now pins those rows.
 DEFERRED = {
- "I4": "Cinematic playback is deferred to Phase 5; the timeline slider stands in",
- "I9": "Camera capture is deferred to Phase 5; Look Through stands in",
  "I11": "Live colour preview is deferred to Phase 5",
- "I5-playback": "Replay playback is deferred to Phase 5",
  "planet-filter": "The planet filter is optional and not scheduled",
 }
 # Words a delivered control for the row would carry in its key or label.
-DEFERRED_WORDS = {"I4": ("play",), "I9": ("capture",), "I11": ("colour_preview", "color_preview"),
-                  "I5-playback": ("play",), "planet-filter": ("planet",)}
-STAND_INS = {"I4": "timeline", "I9": "look_through"}
+DEFERRED_WORDS = {"I11": ("colour_preview", "color_preview"), "planet-filter": ("planet",)}
+STAND_INS = {}
 
 
 @pytest.mark.parametrize("row", DEFERRED, ids=DEFERRED)

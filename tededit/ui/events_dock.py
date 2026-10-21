@@ -161,6 +161,15 @@ class EventsEditor(QWidget):
         self.binder.bind(self.total_frames, "events.total_frames")
         header.addWidget(self.total_frames)
         layout.addLayout(header)
+        # Phase 5 (I5): replay playback to Total Frames (Decision 7); its own row keeps the page's width.
+        playback = []
+        for name, label, command_id in (("play", "Play", "replay.play"), ("pause", "Pause", "replay.pause"),
+                                        ("stop", "Stop", "replay.stop")):
+            button = QPushButton(label)
+            self.binder.bind_command(button, command_id)
+            setattr(self, f"{name}_button", button)
+            playback.append(button)
+        layout.addLayout(widget_row(playback, columns))
         self.table = QTableWidget(0, 9)
         self.pending_delegate = PendingReplayDelegate(self)
         self.table.setItemDelegate(self.pending_delegate)

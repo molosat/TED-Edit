@@ -58,6 +58,24 @@ DELIVERED = {
          ("test_ui_cinematic_editing.py", "test_frames_and_options_in_both_shells"),
          ("test_ui_cinematic_editing.py", "test_total_frames_survive_tool_entry_and_follow_a_replay_open"),
          ("test_ui_shells.py", "test_schema_coverage_in_both_shells")),
+ # M2 (verification criteria): playback and capture.
+ "I4": (("test_playback.py", "test_play_advances_on_a_time_base_and_pauses_at_end"),
+        ("test_playback.py", "test_previous_next_keys_on_every_track"),
+        ("test_playback.py", "test_swap_pauses_and_resumes_playback"),
+        ("test_playback.py", "test_playback_commands_in_both_shells")),
+ "I5-playback": (("test_playback.py", "test_replay_playback_to_total_frames"),
+                 ("test_playback.py", "test_playback_commands_in_both_shells")),
+ "I9": (("test_tga.py", "test_tga_round_trip_and_layout"),
+        ("test_capture.py", "test_capture_writes_numbered_frames_and_checks_the_first"),
+        ("test_capture.py", "test_capture_refuses_unwritable_folder_and_reports_partial_runs"),
+        ("test_capture.py", "test_capture_controls_in_both_shells")),
+ "K19": (("test_playback.py", "test_playback_never_reloads_or_edits_the_map"),
+         ("test_capture.py", "test_capture_leaves_every_document_unchanged")),
+ "K25": (("test_playback.py", "test_playback_never_reloads_or_edits_the_map"),),
+ "K26": (("test_playback.py", "test_playback_never_reloads_or_edits_the_map"),
+         ("test_playback.py", "test_replay_playback_to_total_frames")),
+ "K40": (("test_capture.py", "test_capture_refuses_unwritable_folder_and_reports_partial_runs"),),
+ "K41": (("test_capture.py", "test_capture_leaves_every_document_unchanged"),),
 }
 
 # Native halves on a real Direct3D9 and OpenGL view (verification criteria, lead-run).
@@ -65,6 +83,9 @@ NATIVE_GATES = {
  "I3": "Marker, path and selection-box pixels on both renderers; the Decision 3 drag budgets on the real map",
  "I2": "Strip repaint under 2 ms with 200 keys on a real window",
  "I6": "Look-through at frame 0 renders the terrain, never a white frame, on both renderers",
+ "I4": "300 playback frames on the real map with the tick budget (Decision 18) and the map identity asserted",
+ "I9": "A 10-frame 320 x 200 capture on both renderers: TGAs that are not one flat colour, no marker crosses, "
+       "the terrain present, no device reset, at least 2 frames per second at 1024 x 768 on D3D9",
 }
 
 

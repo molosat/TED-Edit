@@ -43,6 +43,10 @@ class Prompts:
         self.asked.append(("save", title, pattern))
         return self.paths.pop(0) if self.paths else ""
 
+    def choose_folder(self, title, directory):
+        self.asked.append(("folder", title, directory))
+        return self.paths.pop(0) if self.paths else ""
+
 
 class ToolController(QObject):
     changed = Signal(str)

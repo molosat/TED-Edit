@@ -4,7 +4,7 @@ from dataclasses import fields
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWidget,
-    QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton,
+    QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..cinematic import TRACK_NAMES, codec
@@ -106,6 +106,40 @@ class CinematicsEditor(QWidget):
         self.distance = QLabel("Camera to target: 0.00")
         self.distance.setToolTip("Distance between the camera and the target at the current frame")
         layout.addWidget(self.distance)
+        # Phase 5 (I4): time-based playback and key stepping on the current track (Decision 7).
+        playback = []
+        for name, label, command_id in (("play", "Play", "cinematic.play"), ("pause", "Pause", "cinematic.pause"),
+                                        ("stop", "Stop", "cinematic.stop"),
+                                        ("previous", "Previous Key", "cinematic.previous_key"),
+                                        ("next", "Next Key", "cinematic.next_key")):
+            button = QPushButton(label)
+            self.binder.bind_command(button, command_id)
+            setattr(self, f"{name}_button", button)
+            playback.append(button)
+        layout.addLayout(widget_row(playback, columns))
+        # Phase 5 (I9): the Capture group (Decision 8); the folder comes from the dialog command only.
+        self.capture_width, self.capture_height = QSpinBox(), QSpinBox()
+        self.capture_name, self.capture_folder = QLineEdit(), QLineEdit()
+        self.capture_folder.setPlaceholderText("Choose a capture folder")   # read-only through its applicability
+        capture = []
+        for label, widget, key in (("Width", self.capture_width, "cinematics.capture_width"),
+                                   ("Height", self.capture_height, "cinematics.capture_height"),
+                                   ("Name", self.capture_name, "cinematics.capture_name"),
+                                   ("Folder", self.capture_folder, "cinematics.capture_folder")):
+            if isinstance(widget, QSpinBox):
+                widget.setKeyboardTracking(False)
+            widget.setAccessibleName(f"Capture {label.lower()}")
+            self.binder.bind(widget, key)
+            capture += [QLabel(label), widget]
+        layout.addLayout(widget_row(capture, columns))
+        self.choose_folder_button, self.capture_button = QPushButton("Choose Folder"), QPushButton("Capture")
+        self.binder.bind_command(self.choose_folder_button, "cinematic.choose_capture_folder")
+        self.binder.bind_command(self.capture_button, "cinematic.capture")
+        layout.addLayout(widget_row((self.choose_folder_button, self.capture_button), columns))
+        self.capture_progress = QLabel("")
+        layout.addWidget(self.capture_progress)
+        self._links.connect(self.controller.capture_progress, self._show_capture_progress)
+        self._links.connect(self.controller.capture_finished, self.capture_progress.setText)
         self.add_button, self.delete_button = QPushButton("Add Key"), QPushButton("Delete Key")
         self.undo_button, self.redo_button = QPushButton("Undo"), QPushButton("Redo")
         layout.addLayout(widget_row((self.add_button, self.delete_button, self.undo_button, self.redo_button),
@@ -183,6 +217,10 @@ class CinematicsEditor(QWidget):
             self.timeline.blockSignals(timeline_blocked)
             self.current_frame.blockSignals(blocked)
             self._syncing_playback = False
+
+    def _show_capture_progress(self, done, total):
+        if total:
+            self.capture_progress.setText(f"Capturing {done} / {total}")
 
     def _show_distance(self):
         """Inventory §16 Information: the camera-to-target distance at the
