@@ -10,12 +10,17 @@ from pathlib import Path
 
 from PySide6.QtCore import Signal
 
-from ..cinematic import TRACK_NAMES, CinematicDocument
+from ..cinematic import TRACK_NAMES, CinematicDocument, rotate_z
 from ..cinematic_actors import CinematicActors
-from ..cinematic_eval import evaluate
+from ..cinematic_eval import evaluate, evaluate_position, path_polylines, resolve_position, track_keys
 from ..replay import ReplayDocument, ReplayEntry, hard_point_crc
 from .base import ToolController
+from .cinematic_tools import CinematicOverlays, DestinationDrag, Marker, MarkerDrag
 from .schema import Applicability, Command, CommitPolicy, Parameter, Setting, StateSource
+
+LOOK_THROUGH_EDIT = "Leave look-through to edit markers"
+PATH_EXISTS = "A path exists: drag its markers"
+FRAME_SPAN = 100   # Start and End frames keep at least this span (inventory §16.1)
 
 
 def _when(condition, reason):
@@ -213,6 +218,7 @@ def _position_key(c):
 
 class CinematicsController(SequenceController):
     notes_changed = Signal()
+    gesture_cancelled = Signal()   # a marker drag was cancelled outside the router (frame, save, swap)
 
     id = "cinematics"
     title = "Cinematic"
@@ -235,6 +241,15 @@ class CinematicsController(SequenceController):
                 editor_id="cinematic_keys", applicability=_open),
         Setting("look_through", bool, False, "Look Through Camera (3D)", "Cinematic", 3, applicability=_open),
         Setting("preview_actor_animations", bool, True, "Preview actor animations", "Cinematic", 4),
+        # Phase 5 (I17): the editor's Cinematic Options and Cinematic Frames groups.
+        Setting("auto_key", bool, False, "Auto Key Frame", "Cinematic Options", 5, surface="bar"),
+        Setting("preserve_z", bool, True, "Preserve Z", "Cinematic Options", 6, surface="bar"),
+        Setting("total_frames", int, 600, "Total Frames", "Cinematic Frames", 7, range=(100, 3600),
+                commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("start_frame", int, 0, "Start Frame", "Cinematic Frames", 8, range=(0, 3600),
+                commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("end_frame", int, 600, "End Frame", "Cinematic Frames", 9, range=(100, 3600),
+                commit_policy=CommitPolicy.EDITING_FINISHED),
     )
     COMMANDS = (
         *_file_commands("cinematic", "Cinematic file"),
@@ -252,6 +267,15 @@ class CinematicsController(SequenceController):
         Command("cinematic.unlink_key", "Unlink", "unlink_key", target_document="cinematic",
                 availability=_key_command(lambda c: _position_key(c) and c.current_key().index != -1,
                                           "Select a linked camera or target key")),
+        # Phase 5 Decision 6 (I6, I7): the editor's V, C and T as viewport commands,
+        # installed on the viewport shortcut owner so letters typed in a field never reach them.
+        Command("cinematic.toggle_look_through", "Look Through Camera", "toggle_look_through",
+                target_document="none", availability=_open, transaction_boundary="none",
+                shortcut=("V",), scope="viewport"),
+        Command("cinematic.camera_track", "Camera track", "camera_track", target_document="none",
+                availability=_open, transaction_boundary="none", shortcut=("C",), scope="viewport"),
+        Command("cinematic.target_track", "Target track", "target_track", target_document="none",
+                availability=_open, transaction_boundary="none", shortcut=("T",), scope="viewport"),
     )
 
     def __init__(self, hub):
@@ -261,20 +285,35 @@ class CinematicsController(SequenceController):
         self._actor_names = {}
         self._actor_results = {}
         self.actor_notes = []
+        self.drag = None
+        self._paths = {}   # slot -> polylines: the sampled paths, keyed on the document
+        self._markers = None   # (key, markers): the last markers() result, keyed on what moves them
 
     def attached(self):
         super().attached()
         self.session.record_changed.connect(self._record_changed)
         self.changed.connect(self._setting_changed)
+        # Any document edit or replacement can move a path: a map edit moves a
+        # linked object, a replay edit changes an actor attachment.
+        self.session.document_edited.connect(self._invalidate_paths)
+        self.session.document_replaced.connect(self._invalidate_paths)
+
+    def _invalidate_paths(self, *_):
+        self._paths = {}
+        self._markers = None   # the resolver's inputs (objects, actors, attachments) may have moved
 
     def _record_changed(self, key, value):
         if key == "cinematic.slot":
             self.changed.emit("slot")
         elif key == "cinematic.row":
             self.request_refresh()
+            self.updated.emit()   # the selected key's marker box follows the record
+        elif key == "replay.row":
+            self.updated.emit()   # the selected Move destination marker
 
     def _setting_changed(self, name):
         if name == "preview_actor_animations":
+            self._invalidate_paths()
             self.begin_actor_preview()
         if name in ("look_through", "preview_actor_animations"):
             self.updated.emit()
@@ -288,7 +327,37 @@ class CinematicsController(SequenceController):
         if name == "slot":
             self.session.set_record("cinematic.slot", value)
             return True
+        if name in ("total_frames", "start_frame", "end_frame"):
+            return self._set_frame_range(name, value, force=force)
         return super().set(name, value, force=force)
+
+    def _set_frame_range(self, name, value, *, force):
+        """Start, End and Total keep 0 <= Start <= End - 100 <= Total - 100 by
+        clamping the other two (inventory §16.1: a 100-frame minimum span)."""
+        setting = self._settings[name]
+        error = setting.check(self, value)
+        if error:
+            self.report("warning", f"{setting.label}: {error}")
+            return False
+        value = setting.coerce(value)
+        total, start, end = (self._values[key] for key in ("total_frames", "start_frame", "end_frame"))
+        if name == "total_frames":
+            total = value
+            end = min(end, total)
+            start = min(start, end - FRAME_SPAN)
+        elif name == "start_frame":
+            start = max(0, min(value, total - FRAME_SPAN))
+            end = max(end, start + FRAME_SPAN)
+        else:
+            end = min(max(value, start + FRAME_SPAN), total)
+            start = min(start, end - FRAME_SPAN)
+            if end != value:
+                self.report("info", "End frame keeps a 100-frame span")
+        for key, new in (("total_frames", total), ("start_frame", start), ("end_frame", end)):
+            if self._values[key] != new or (force and key == name):
+                self._values[key] = new
+                self.changed.emit(key)
+        return True
 
     def record_value(self, name):
         document, slot = self.document, self.get("slot")
@@ -298,6 +367,7 @@ class CinematicsController(SequenceController):
         return False  # key edits go through edit_field
 
     def document_replaced(self, document):
+        self.cancel_marker_drag()
         self.begin_actor_preview()
         if document is None:
             self.set("look_through", False)
@@ -306,10 +376,239 @@ class CinematicsController(SequenceController):
         self.begin_actor_preview()
 
     def frame_moved(self):
+        self.cancel_marker_drag()   # a frame change cancels a drag in progress (§2.4)
         self.begin_actor_preview()
+
+    def before_save(self):
+        self.cancel_marker_drag()
+
+    def close_transients(self):
+        super().close_transients()
+        self.cancel_marker_drag()
+
+    # Marker editing (Phase 5 M1: I3, I8, I17). Markers are world positions.
+    def key_row_at(self, slot, frame):
+        """The index of the typed key at ``frame`` on ``slot``, else None."""
+        document = self.document
+        if document is None or slot not in TRACK_NAMES:
+            return None
+        for row, key in enumerate(document.slot(slot).records):
+            if getattr(key, "frame", None) == frame:
+                try:
+                    document.key(slot, row)
+                except ValueError:
+                    return None
+                return row
+        return None
+
+    def has_path(self):
+        """Whether either position track holds a typed key (seeding needs none)."""
+        document = self.document
+        return document is not None and any(m.kind == "key" for m in self.markers())
+
+    def markers(self):
+        """Pickable markers at the current frame: the evaluated camera and
+        target, every typed Camera/Target key and the selected Move event's
+        destination."""
+        document = self.document
+        if document is None:
+            return ()
+        frame, resolver = self.get("frame"), self.resolver
+        events = getattr(self.hub, "events", None)
+        replay = events.document if events is not None else None
+        # Memoised (plan verification criteria): playback asks every tick; the key names what
+        # moves a marker. Resolver inputs invalidate through _invalidate_paths.
+        memo_key = (id(document), document.revision, frame, id(replay), getattr(replay, "revision", None),
+                    events.selected_row() if events is not None else None)
+        if self._markers is not None and self._markers[0] == memo_key:
+            return self._markers[1]
+        found = []
+        for slot, kind in ((0, "camera"), (1, "target")):
+            records = document.slot(slot).records
+            for row, key in enumerate(records):
+                try:
+                    key = document.key(slot, row)
+                except ValueError:
+                    continue
+                found.append(Marker("key", slot, row, tuple(map(float, resolve_position(key, resolver)))))
+            position = evaluate_position(document, slot, frame, resolver)
+            if position is not None:
+                found.append(Marker(kind, slot, None, tuple(map(float, position))))
+        entry = events.selected_entry() if events is not None else None
+        if entry is not None and entry.type == "Move":
+            found.append(Marker("event", -1, events.selected_row(), tuple(map(float, entry.position))))
+        self._markers = (memo_key, tuple(found))
+        return self._markers[1]
+
+    def paths(self):
+        """The sampled camera and target paths, rebuilt only when a document
+        changes (Decision 5), so playback never resamples them."""
+        document = self.document
+        if document is None:
+            return ((), ())
+        if not self._paths:
+            self._paths = {slot: path_polylines(document, slot, resolver=self.resolver) for slot in (0, 1)}
+        return self._paths[0], self._paths[1]
+
+    def overlay_state(self):
+        document = self.document
+        if document is None:
+            return CinematicOverlays()
+        markers = self.markers()
+        camera_path, target_path = self.paths()
+        current = {m.kind: m.position for m in markers if m.kind in ("camera", "target")}
+        key = self.current_key()
+        selected = (self.get("slot"), self.session.record("cinematic.row")) if key is not None and self.get("slot") in (0, 1) else None
+        events = getattr(self.hub, "events", None)
+        destination = getattr(events, "destination_drag", None)
+        drag = (self.drag.position if self.drag is not None else
+                destination.position if destination is not None else None)
+        return CinematicOverlays(current.get("camera"), current.get("target"), camera_path, target_path,
+                                 tuple((m.slot, m.row, m.position) for m in markers if m.kind == "key"),
+                                 selected, drag, next((m.position for m in markers if m.kind == "event"), None))
+
+    def _marker_edits_allowed(self):
+        if self.document is None:
+            self.report("notice", f"Open or create a {self.title.lower()} file")
+            return False
+        if self.get("look_through"):
+            self.report("notice", LOOK_THROUGH_EDIT)
+            return False
+        return True
+
+    def seed_at(self, x, y, z):
+        """The first plain click with no path: a camera key at the hit + (0, 0, 50)
+        and a target key at the hit + (0, 50, 0), both at the current frame
+        (Decision 2), as one entry; the Camera track and its key are selected."""
+        if not self._marker_edits_allowed():
+            return False
+        if self.has_path():
+            self.report("notice", PATH_EXISTS)
+            return False
+        document, frame = self.document, self.get("frame")
+        row = self._operate(lambda: document.seed_path(frame, (x, y, z + 50.), (x, y + 50., z)))
+        if row is None:
+            return False
+        self.set("slot", 0)
+        self._select_row(row)
+        return True
+
+    def begin_marker_drag(self, marker):
+        if not self._marker_edits_allowed():
+            return False
+        self.cancel_marker_drag()
+        document, slot = self.document, marker.slot
+        if marker.kind == "key":
+            try:
+                key = document.key(slot, marker.row)
+            except (IndexError, ValueError) as exc:
+                self.report("notice", str(exc))
+                return False
+            row = marker.row
+            self.set("slot", slot)
+            self.set("frame", key.frame)
+        else:
+            row = self.key_row_at(slot, self.get("frame"))
+            if row is None and not self.get("auto_key"):
+                self.report("notice", f"No key at frame {self.get('frame')}: add one or turn on Auto Key Frame")
+                return False
+            self.set("slot", slot)
+        if row is not None:
+            self._select_row(row)
+        linked = document.key(slot, row).index if row is not None else -1
+        origin = tuple(map(float, marker.position))
+        self.drag = MarkerDrag(slot, row, origin, origin, linked, origin[2])
+        self.report("ok", "")
+        return True
+
+    def drag_marker_to(self, x, y, ground_z, *, dz=None):
+        """Move the dragged marker: x, y from the ground hit with z kept at or
+        above the terrain; Preserve Z keeps the key's z (Decision 3: max(key z,
+        ground z), so a hill crossed on the way never ratchets z up); ``dz``
+        moves only z and carries the key's z with it."""
+        drag = self.drag
+        if drag is None:
+            return
+        px, py, pz = drag.position
+        if dz is not None:
+            drag.base_z += float(dz)
+            drag.position = (px, py, pz + float(dz))
+            return
+        if ground_z is None:          # off the terrain: x, y follow, z holds
+            drag.position = (float(x), float(y), pz)
+            return
+        ground = float(ground_z)
+        z = max(drag.base_z, ground) if self.get("preserve_z") else ground
+        drag.position = (float(x), float(y), z)
+
+    def cancel_marker_drag(self):
+        if self.drag is not None:
+            self.drag = None
+            self.gesture_cancelled.emit()
+
+    def end_marker_drag(self):
+        drag, self.drag = self.drag, None
+        document = self.document
+        if drag is None or document is None or drag.position == drag.origin:
+            return False
+        frame = self.get("frame")
+
+        def operation():
+            with document.transaction():
+                row = drag.row if drag.row is not None else document.add_key(drag.slot, frame)
+                key = document.key(drag.slot, row)
+                offset = self._linked_offset(key, drag.position)
+                if offset is not None:
+                    document.set_key_field(drag.slot, row, "vector3", offset)
+                else:
+                    document.set_key_field(drag.slot, row, "position", drag.position)
+                return row
+        row = self._operate(operation)
+        self._select_row(row)
+        return row is not None
+
+    def _linked_offset(self, key, drop):
+        """For a linked key, the vector3 whose resolved position is ``drop``
+        (the inverse of resolve_position); None for an unlinked key or when
+        the linked object cannot be resolved."""
+        if key.index == -1:
+            return None
+        try:
+            result = self.resolver(key.index)
+        except (KeyError, LookupError):
+            result = None
+        if result is None:
+            return None
+        position, heading = result[:2]
+        if len(result) >= 3 and result[2] is not None:
+            return tuple(a - b for a, b in zip(drop, result[2]))
+        return rotate_z(tuple(a - b for a, b in zip(drop, position)), -heading)
+
+    def link_object(self, objectid):
+        """Ctrl+LMB on an object (I8): link the selected Camera/Target key to it."""
+        if not self._marker_edits_allowed():
+            return False
+        if not _position_key(self) or self.sidecar is None:
+            self.report("notice", "Select a camera or target key and one object")
+            return False
+        try:
+            obj = self.sidecar.object(objectid)
+        except (KeyError, ValueError) as exc:
+            self.report("notice", str(exc))
+            return False
+        document, slot, row = self.document, self.get("slot"), self.session.record("cinematic.row", -1)
+
+        def operation():
+            with document.transaction():
+                if document.key(slot, row).index != -1:
+                    document.unlink_key(slot, row)
+                document.link_key(slot, row, obj.objectid, obj.position, obj.rotation[2])
+                return row
+        return self._operate(operation) is not None
 
     def set_sidecar(self, document):
         self.sidecar = document
+        self._invalidate_paths()
         self.begin_actor_preview()
         self.hub.request_refresh(self)
 
@@ -374,6 +673,10 @@ class CinematicsController(SequenceController):
         if game_data is not self._actor_game_data or actor_provider is not None:
             self._actor_game_data = game_data
             self.actor_provider = actor_provider or (CinematicActors(game_data) if game_data is not None else None)
+            self._invalidate_paths()
+        if replay_document is not self.replay_document or type_name != self._actor_type_name \
+                or (names or {}) != self._actor_names:
+            self._invalidate_paths()
         self.replay_document = replay_document
         self._actor_type_name = type_name
         self._actor_names = names or {}
@@ -429,6 +732,16 @@ class CinematicsController(SequenceController):
         self.begin_actor_preview()
         return evaluate(self.document, self.get("frame"), self.resolver) if self.document else None
 
+    # Decision 6: V, C and T. Plain setting writes; the registry gates them on an open cinematic.
+    def toggle_look_through(self):
+        return self.set("look_through", not self.get("look_through"))
+
+    def camera_track(self):
+        return self.set("slot", 0)
+
+    def target_track(self):
+        return self.set("slot", 1)
+
 
 def _entry_selected(c):
     return c.selected_entry() is not None
@@ -480,6 +793,12 @@ class EventsController(SequenceController):
                                              "Select a Move event and one object")),
     )
 
+    gesture_cancelled = Signal()
+
+    def __init__(self, hub):
+        super().__init__(hub)
+        self.destination_drag = None
+
     def record_value(self, name):
         document = self.document
         if name == "total_frames":
@@ -492,9 +811,58 @@ class EventsController(SequenceController):
         return self._operate(lambda: self.document.set_frame_count(value) or True) is not None
 
     def document_replaced(self, document):
+        self.cancel_destination_drag()
         if document is not None and self.sidecar is not None:
             document.set_is_space(self.sidecar.kind == "space")
+        if document is not None and document.frame_count:
+            # Inventory §16: Load Game Replay sets the cinematic Total Frames
+            # (and so End) to the replay's frame count (Decision 17).
+            cinematics = getattr(self.hub, "cinematics", None)
+            if cinematics is not None:
+                cinematics.set("total_frames", max(100, min(3600, int(document.frame_count))))
         self.changed.emit("total_frames")
+
+    def close_transients(self):
+        super().close_transients()
+        self.cancel_destination_drag()
+
+    # The selected Move event's destination marker drag (I5).
+    def begin_destination_drag(self, row):
+        self.cancel_destination_drag()
+        document = self.document
+        if document is None:
+            self.report("notice", "Open or create a replay file")
+            return False
+        try:
+            entry = document.entry(row)
+        except (IndexError, ValueError) as exc:
+            self.report("notice", str(exc))
+            return False
+        if entry.type != "Move":
+            self.report("notice", "Only Move events have a destination")
+            return False
+        self.session.set_record("replay.row", row)
+        origin = tuple(map(float, entry.position))
+        self.destination_drag = DestinationDrag(row, origin, origin)
+        self.report("ok", "")
+        return True
+
+    def drag_destination_to(self, x, y, z):
+        if self.destination_drag is not None:
+            self.destination_drag.position = (float(x), float(y), float(z))
+
+    def cancel_destination_drag(self):
+        if self.destination_drag is not None:
+            self.destination_drag = None
+            self.gesture_cancelled.emit()
+
+    def end_destination_drag(self):
+        drag, self.destination_drag = self.destination_drag, None
+        if drag is None or self.document is None or drag.position == drag.origin:
+            return False
+        index = self._operate(lambda: self.document.set_entry_field(drag.row, "position", drag.position))
+        self._select_row(index)
+        return index is not None
 
     def document_edited(self):
         self.changed.emit("total_frames")

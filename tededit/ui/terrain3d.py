@@ -307,7 +307,8 @@ void main() {
 from dataclasses import replace
 from ..d3d.camera import EditorCamera, map_camera, for_document, editor_view_basis
 from ..d3d.overlays import pick_terrain as terrain_hit, pick_boxes
-from .viewport_input import CameraSurface, FeatureOverlays, ViewportInput, ObjectOverlays, TRACK_PICK_PIXELS
+from .viewport_input import (CameraSurface, CinematicOverlays, FeatureOverlays, ViewportInput, ObjectOverlays,
+                             TRACK_PICK_PIXELS)
 
 
 class Terrain3DView(CameraSurface, QOpenGLWidget):
@@ -336,10 +337,12 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._markers_dirty = True
         self._object_overlays = ObjectOverlays()
         self._feature_overlays = FeatureOverlays()
+        self._cinematic_overlays = CinematicOverlays()
         self._zones = ((), -1, False)          # (zones, selected index, visible)
         self._zone_vao = self._zone_vbo = self._zone_ebo = 0
         self._zone_count, self._zone_dirty = 0, True
         self._feature_rows = None              # (key, held objects, rows)
+        self._cinematic_marker_rows = None     # (key, geometry, rows): the per-frame cinematic markers
         self._drag_preview = {}
         self._object_vao = self._object_vbo = 0
         self._textures = None
@@ -635,6 +638,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._feature_overlays = overlays
             self.request_frame()
 
+    def set_cinematic_overlays(self, overlays: CinematicOverlays):
+        if overlays != self._cinematic_overlays:
+            self._cinematic_overlays = overlays
+            self.request_frame()
+
     def set_zones(self, zones, selected=-1, visible=False):
         """AI zones as a 35% cell tint with centre markers, the selected zone in
         magenta: the same geometry the Direct3D view draws."""
@@ -673,16 +681,32 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         zones = zones if visible else ()
         # The entry holds the objects whose ids it keys on, so no id is reused.
         held = (zones, geometry, self._model)
-        key = (self._feature_overlays, tuple(map(id, held)), self.input.effective_tool,
-               getattr(self, "_track_selection", (-1, -1)))
+        key = (self._feature_overlays, overlays.cinematic_path_part(self._cinematic_overlays), tuple(map(id, held)),
+               self.input.effective_tool, getattr(self, "_track_selection", (-1, -1)))
         cached = self._feature_rows
         if cached is not None and cached[0] == key:
             return cached[2]
-        parts = [overlays.feature_overlay_lines(self._feature_overlays, geometry), self._track_selection_rows()]
+        parts = [overlays.feature_overlay_lines(self._feature_overlays, geometry), self._track_selection_rows(),
+                 overlays.cinematic_path_lines(self._cinematic_overlays, geometry)]
         if zones:
             parts.append(overlays.zone_centre_lines(zones, None if geometry is None else geometry.heights))
         rows = rgb_rows(np.concatenate(parts))
         self._feature_rows = (key, held, rows)
+        return rows
+
+    def cinematic_marker_vertices(self):
+        """The per-frame cinematic markers (current camera and target, the
+        dragged marker, the Move destination), keyed on the frame part alone so
+        playback never rebuilds the paths."""
+        from ..d3d import overlays
+        geometry = (self._heightfield_geometry() if self._model is not None
+                    and self._model.heights is not None else None)
+        key = (overlays.cinematic_marker_part(self._cinematic_overlays), id(geometry))
+        cached = self._cinematic_marker_rows
+        if cached is not None and cached[0] == key:
+            return cached[2]
+        rows = rgb_rows(overlays.cinematic_marker_lines(self._cinematic_overlays, geometry))
+        self._cinematic_marker_rows = (key, geometry, rows)
         return rows
 
     def pick_track(self, pos):
@@ -711,7 +735,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         context = self.context()
         return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "drag_objects",
                           "place_objects", "marquee", "object_overlays", "pick_tracks", "pick_decals",
-                          "decal_overlays", "track_overlays", "pick_zones", "zone_overlays"}) if (
+                          "decal_overlays", "track_overlays", "pick_zones", "zone_overlays", "pick_cinematics",
+                          "cinematic_overlays"}) if (
             context is not None and context.isValid() and self._failure is None) else frozenset()
 
     def camera_matrices(self):
@@ -787,7 +812,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._heightfield_cache = None
         self._zone_dirty = True   # the tint drapes on the new heights
         if model is None:
-            self._model = self._mesh = self._feature_rows = None
+            self._model = self._mesh = self._feature_rows = self._cinematic_marker_rows = None
             self._push_brush()
             return
         first = self._model is None
@@ -1462,6 +1487,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._draw_brush(mvp)
             self._draw_object_overlays(mvp)
             self._draw_object_lines(self.feature_overlay_vertices(), mvp)
+            self._draw_object_lines(self.cinematic_marker_vertices(), mvp)
         GL.glBindVertexArray(0)
         GL.glUseProgram(0)
         GL.glActiveTexture(GL.GL_TEXTURE0)

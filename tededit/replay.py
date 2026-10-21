@@ -99,6 +99,7 @@ class ReplayDocument:
         self.is_space = bool(is_space)
         self.max_entries = max_entries
         self.callbacks = []
+        self.revision = 0   # counts content changes (edits, undo, redo); caches key on it
         self._undo, self._redo = [], []
         self.entries = self._parse_entries()
         self._saved = self.rec.to_bytes()
@@ -214,6 +215,7 @@ class ReplayDocument:
         return entry
 
     def _notify(self):
+        self.revision += 1
         for callback in tuple(self.callbacks):
             callback(self)
 

@@ -8,6 +8,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer
 
 from .. import camera_math
+from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ class FeatureOverlays:
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
+CINEMATIC_TOOLS = ("Cinematics",)
 TRACK_PICK_PIXELS = 12
 
 
@@ -64,6 +66,7 @@ class ViewportSurface(Protocol):
     def pick_ground_for_drag(self, pos) -> tuple[float, float, float] | None: ...
     def set_object_overlays(self, overlays: ObjectOverlays) -> None: ...
     def set_feature_overlays(self, overlays: FeatureOverlays) -> None: ...
+    def set_cinematic_overlays(self, overlays: CinematicOverlays) -> None: ...
     def set_cursor_shape(self, shape: Qt.CursorShape) -> None: ...
     def pick_track(self, pos) -> bool: ...
     def set_hover(self, point: tuple[float, float] | None) -> None: ...
@@ -313,6 +316,9 @@ class ViewportInput(QObject):
         self._feature_action = None
         self._feature_hover_cell = None
         self._feature_overlays = FeatureOverlays()
+        self._cinematic_action = None
+        self._cinematic_base = None     # the overlay state at the press; the drag replaces ``drag``
+        self._cinematic_last = None
         self.scatter_timer = QTimer(self)
         self.scatter_timer.setTimerType(Qt.PreciseTimer)
         self.scatter_timer.setInterval(20)
@@ -340,7 +346,13 @@ class ViewportInput(QObject):
             self.controllers.tracks.pending_changed.disconnect(self._push_pending_track)
             self.controllers.decals.selection_changed.disconnect(self._push_decal_rings)
             self.controllers.decals.record_loaded.disconnect(self._push_decal_rings)
+            self.controllers.cinematics.gesture_cancelled.disconnect(self.cancel_cinematic_gestures)
+            self.controllers.events.gesture_cancelled.disconnect(self.cancel_cinematic_gestures)
         self.controllers = controllers
+        # A frame change, a save or a swap cancels a marker drag in the controller;
+        # the router then releases its capture and clears the drag overlay.
+        controllers.cinematics.gesture_cancelled.connect(self.cancel_cinematic_gestures)
+        controllers.events.gesture_cancelled.connect(self.cancel_cinematic_gestures)
         controllers.session_controller.changed.connect(self._session_changed)
         controllers.objects.changed.connect(self._objects_changed)
         controllers.objects.transients_cleared.connect(self._clear_objects)
@@ -579,6 +591,126 @@ class ViewportInput(QObject):
             self._push_features(decal_footprint=(), decal_selection=rest.decal_selection, zone_footprint=frozenset(),
                                 zone_preview=frozenset(), zone_preview_mode="", track_drag=None)
 
+    # Cinematic marker gestures (Phase 5 M1; inventory §16.1, Decision 4).
+    def _cinematic_tools(self):
+        return self.effective_tool in CINEMATIC_TOOLS
+
+    def _push_cinematic(self, drag=None):
+        setter = getattr(self.surface, "set_cinematic_overlays", None)
+        if not callable(setter):
+            return
+        base = self._cinematic_base if self._cinematic_base is not None else self.controllers.cinematics.overlay_state()
+        setter(replace(base, drag=drag))
+
+    def _pick_cinematic_marker(self, pos):
+        """The marker nearest the cursor within TRACK_PICK_PIXELS: key markers
+        first, then the current camera and target, the event destination last."""
+        markers = self.controllers.cinematics.markers()
+        if not markers:
+            return None
+        screen = self.surface.project(np.array([m.position for m in markers], dtype=float))
+        best = {}
+        for marker, (x, y) in zip(markers, screen):
+            distance = math.hypot(x - pos.x(), y - pos.y())
+            if not math.isfinite(distance) or distance > TRACK_PICK_PIXELS:
+                continue
+            rank = {"key": 0, "camera": 1, "target": 1, "event": 2}[marker.kind]
+            if rank not in best or distance < best[rank][0]:
+                best[rank] = (distance, marker)
+        return best[min(best)][1] if best else None
+
+    def _cinematic_press(self, event, operation):
+        cinematics, events = self.controllers.cinematics, self.controllers.events
+        pos = event.position()
+        if operation == "cinematics.link":
+            picker = getattr(self.surface, "pick_object_at", None)
+            hit = picker(pos) if callable(picker) else None
+            if hit is not None:
+                cinematics.link_object(hit)
+            return True
+        marker = self._pick_cinematic_marker(pos)
+        if marker is None:
+            if cinematics.document is not None and not cinematics.has_path():
+                ground = self.surface.pick_ground(pos)
+                if ground is not None:
+                    cinematics.seed_at(*ground)
+            return True
+        self._cinematic_base = cinematics.overlay_state()
+        if marker.kind == "event":
+            started = events.begin_destination_drag(marker.row)
+            action = "event_drag"
+        else:
+            started = cinematics.begin_marker_drag(marker)
+            action = "marker_drag"
+        if started:
+            self._cinematic_action = action
+            self._cinematic_last = pos
+            self._cinematic_base = cinematics.overlay_state()   # the press may have selected a key
+            self._capture()
+            self._push_cinematic(marker.position)
+        else:
+            self._cinematic_base = None
+        return True
+
+    def _world_per_pixel(self, position):
+        """World units of z per screen pixel at the marker's depth."""
+        x, y, z = position
+        screen = self.surface.project(np.array([(x, y, z), (x, y, z + 1.)], dtype=float))
+        delta = float(screen[0][1] - screen[1][1])
+        return 1. / delta if math.isfinite(delta) and abs(delta) > 1e-9 else 1.
+
+    def _cinematic_move(self, event):
+        pos, action = event.position(), self._cinematic_action
+        cinematics, events = self.controllers.cinematics, self.controllers.events
+        if action == "marker_drag":
+            drag = cinematics.drag
+            if drag is None:
+                return
+            if event.modifiers() & Qt.ShiftModifier or self._shift:
+                dz = (self._cinematic_last.y() - pos.y()) * self._world_per_pixel(drag.position)
+                cinematics.drag_marker_to(drag.position[0], drag.position[1], None, dz=dz)
+            else:
+                ground = self.surface.pick_ground(pos)
+                if ground is not None:
+                    cinematics.drag_marker_to(*ground)
+            self._push_cinematic(cinematics.drag.position)
+        elif action == "event_drag":
+            drag = events.destination_drag
+            if drag is None:
+                return
+            ground = self.surface.pick_ground(pos)
+            if ground is not None:
+                events.drag_destination_to(*ground)
+            self._push_cinematic(events.destination_drag.position)
+        self._cinematic_last = pos
+
+    def _cinematic_release(self, event):
+        action, self._cinematic_action = self._cinematic_action, None
+        cinematics, events = self.controllers.cinematics, self.controllers.events
+        self._release_capture()
+        if action == "marker_drag":
+            cinematics.end_marker_drag()
+        elif action == "event_drag":
+            events.end_destination_drag()
+        # A write refreshes every view through the window; a no-op leaves the
+        # base state, so clear the drag marker here either way.
+        self._cinematic_base = None
+        self._push_cinematic(None)
+
+    def cancel_cinematic_gestures(self):
+        """Cancel a marker or destination drag without writing (§2.4)."""
+        if self.controllers is None:
+            return
+        self.controllers.cinematics.cancel_marker_drag()
+        self.controllers.events.cancel_destination_drag()
+        if self._cinematic_action is not None:
+            self._button = self._start = self._last = None
+            self._cinematic_action = None
+            self._shift = False   # a frame-change or save cancel must not leave Shift latched (§3.1)
+            self._release_capture()
+            self._cinematic_base = None
+            self._push_cinematic(None)
+
     def _object_tools(self):
         return self.effective_tool in ("Select", "Place") and callable(getattr(self.surface, "pick_object_at", None))
 
@@ -762,6 +894,8 @@ class ViewportInput(QObject):
                 self.controllers.objects.cancel_transients()
             if self._feature_action is not None:
                 self.cancel_feature_gestures()
+            if self._cinematic_action is not None:
+                self.cancel_cinematic_gestures()
             self._finish()
         button = event.button()
         if button not in (Qt.LeftButton, Qt.MiddleButton, Qt.RightButton):
@@ -776,6 +910,10 @@ class ViewportInput(QObject):
             return
         if self._feature_tools() and operation.startswith(("decals.", "tracks.", "zones.")):
             if self._feature_press(event, operation):
+                event.accept()
+                return
+        if self._cinematic_tools() and operation.startswith("cinematics."):
+            if self._cinematic_press(event, operation):
                 event.accept()
                 return
         if operation.startswith("camera."):
@@ -838,6 +976,11 @@ class ViewportInput(QObject):
                 self._last = event.position()
                 event.accept()
                 return
+        if self._cinematic_action is not None:
+            self._cinematic_move(event)
+            self._last = event.position()
+            event.accept()
+            return
         entry = self._lookup(event, button=self._button) if self._button is not None else None
         operation = entry.operation_id if entry else ""
         navigating = not self._stroke and (operation.startswith("camera.") or bool(self._keys))
@@ -909,6 +1052,11 @@ class ViewportInput(QObject):
             self._finish()
             event.accept()
             return
+        if self._cinematic_action is not None:
+            self._cinematic_release(event)
+            self._finish()
+            event.accept()
+            return
         if not self._stroke and self._start is not None and (event.position()-self._start).manhattanLength() <= 4:
             entry = self._lookup(event, button=self._button)
             if entry and entry.operation_id == "objects.pick":
@@ -962,6 +1110,12 @@ class ViewportInput(QObject):
                 self._feature_hover_cell = None
                 self._feature_hover(self._ground_xy(self._pointer), event.modifiers() | Qt.ShiftModifier)
             return True
+        if key == Qt.Key_Shift and self._cinematic_tools():
+            self._shift = True
+            return True
+        if key == Qt.Key_Escape and self._cinematic_action is not None:
+            self.cancel_cinematic_gestures()
+            return True
         if key == Qt.Key_Control:
             self._ctrl = True
             self.controllers.strokes.set_modifier(True)
@@ -994,6 +1148,9 @@ class ViewportInput(QObject):
             if self._pointer is not None:
                 self._feature_hover_cell = None
                 self._feature_hover(self._ground_xy(self._pointer), event.modifiers() & ~Qt.ShiftModifier)
+            return True
+        if key == Qt.Key_Shift and self._cinematic_tools():
+            self._shift = False
             return True
         if key == Qt.Key_Control:
             self._ctrl = False
@@ -1045,6 +1202,7 @@ class ViewportInput(QObject):
         if self.controllers is not None and self._object_tools():
             self.controllers.objects.cancel_transients()
         self.cancel_feature_gestures()
+        self.cancel_cinematic_gestures()
         self._clear_objects()
         self._finish()
         self._keys.clear()

@@ -120,8 +120,10 @@ class OverlayScene:
         self._ghost_marker = False
         # Phase 4: AI zone tint and the decal, track and zone gesture lines.
         self._feature_state = None
+        self._cinematic_state = None   # Phase 5: the cinematic paths and markers
         self._zones, self._zone_selected, self._zones_visible = (), None, False
         self._feature_meshes, self._feature_key = [], None
+        self._marker_meshes, self._marker_key = [], None   # the per-frame cinematic markers
         self._zone_tint = self._zone_key = None    # (mesh, triangle count), build key
         self._zone_failures, self._line_failures = [], []
 
@@ -133,6 +135,9 @@ class OverlayScene:
 
     def set_feature_overlays(self, state):
         self._feature_state = state
+
+    def set_cinematic_overlays(self, state):
+        self._cinematic_state = state
 
     def set_zones(self, zones, selected=None, visible=False):
         """The map's AI zones, the selected zone index and whether the tint,
@@ -167,22 +172,35 @@ class OverlayScene:
             self._zone_failures = [f"AI zones not drawn: {exc}"]
 
     def _sync_feature_lines(self):
-        state = self._feature_state
+        state, cinematic = self._feature_state, self._cinematic_state
         zones = tuple(id(z) for z in self._zones) if self._zones_visible else ()
-        key = (state, zones, id(self._object_geometry))
-        if key == self._feature_key:
-            return
-        for mesh, _ in self._feature_meshes: self.renderer.release_mesh(mesh)
-        self._feature_meshes, self._feature_key, self._line_failures = [], key, []
-        parts = [overlays.feature_overlay_lines(state, self._object_geometry)] if state is not None else []
-        if zones:
-            parts.append(overlays.zone_centre_lines(self._zones, self._heights()))
-        lines = np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
+        # The cinematic paths and keys follow the document; the per-frame
+        # markers are a second mesh so playback never rebuilds the paths.
+        paths = overlays.cinematic_path_part(cinematic) if cinematic is not None else None
+        key = (state, paths, zones, id(self._object_geometry))
+        if key != self._feature_key:
+            for mesh, _ in self._feature_meshes: self.renderer.release_mesh(mesh)
+            self._feature_meshes, self._feature_key, self._line_failures = [], key, []
+            parts = [overlays.feature_overlay_lines(state, self._object_geometry)] if state is not None else []
+            if cinematic is not None:
+                parts.append(overlays.cinematic_path_lines(cinematic, self._object_geometry))
+            if zones:
+                parts.append(overlays.zone_centre_lines(self._zones, self._heights()))
+            self._add_line_mesh(np.concatenate(parts) if parts else np.zeros((0, 6), np.float32), self._feature_meshes)
+        markers = overlays.cinematic_marker_part(cinematic) if cinematic is not None else None
+        key = (markers, id(self._object_geometry))
+        if key != self._marker_key:
+            for mesh, _ in self._marker_meshes: self.renderer.release_mesh(mesh)
+            self._marker_meshes, self._marker_key = [], key
+            if cinematic is not None:
+                self._add_line_mesh(overlays.cinematic_marker_lines(cinematic, self._object_geometry), self._marker_meshes)
+
+    def _add_line_mesh(self, lines, meshes):
         if not len(lines):
             return
         try:
             vertices = np.ascontiguousarray(lines, np.float32).view(LINE_VERTEX).reshape(-1)
-            self._feature_meshes.append((self.renderer.set_prim_mesh(vertices, FVF_LINE, None), len(vertices) // 2))
+            meshes.append((self.renderer.set_prim_mesh(vertices, FVF_LINE, None), len(vertices) // 2))
         except Exception as exc:
             if not _recoverable(exc): raise
             self._line_failures = [f"Feature overlays not drawn: {exc}"]
@@ -203,7 +221,7 @@ class OverlayScene:
         if effect is None or self._object_white is None:
             return []
         return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, self._object_white,
-                 TOPOLOGY_LINES, -1) for mesh, count in self._feature_meshes]
+                 TOPOLOGY_LINES, -1) for mesh, count in (*self._feature_meshes, *self._marker_meshes)]
 
     def _sync_object_overlays(self, camera, width, height):
         state = self._object_state
@@ -606,7 +624,7 @@ class OverlayScene:
         self._sync_object_overlays(camera, width, height)
         self._sync_zone_tint()
         self._sync_feature_lines()
-        features = bool(self._feature_meshes) or self._zone_tint is not None
+        features = bool(self._feature_meshes or self._marker_meshes) or self._zone_tint is not None
         if (self._object_meshes or features) and self._object_white is None:
             self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._sync_texture()
@@ -693,8 +711,9 @@ class OverlayScene:
             self._object_white = None
         for mesh, _, _ in self._object_meshes: self.renderer.release_mesh(mesh)
         self._object_meshes, self._object_key = [], None
-        for mesh, _ in self._feature_meshes: self.renderer.release_mesh(mesh)
+        for mesh, _ in (*self._feature_meshes, *self._marker_meshes): self.renderer.release_mesh(mesh)
         self._feature_meshes, self._feature_key = [], None
+        self._marker_meshes, self._marker_key = [], None
         if self._zone_tint is not None:
             self.renderer.release_mesh(self._zone_tint[0])
         self._zone_tint = self._zone_key = None

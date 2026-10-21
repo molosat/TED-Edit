@@ -124,12 +124,22 @@ class KeyHintStrip(_Group):
                   "terrain.primary": "LMB draw / sample / fill" if tool == "Paint texture" else "LMB paint",
                   "zones.paint": "Shift+drag Paint", "zones.erase": "Shift+MMB Erase",
                   "zones.ctrl_click": "Ctrl+click Create/centre", "tracks.start": "Ctrl+Shift+click New track",
-                  "tracks.extend": "Shift+click Add point", "decals.place": "Shift+click Place decal"}
-        specific = []
+                  "tracks.extend": "Shift+click Add point", "decals.place": "Shift+click Place decal",
+                  "cinematics.pick": "LMB drag marker", "cinematics.link": "Ctrl+click Link object",
+                  "cinematic.toggle_look_through": "V look-through", "cinematic.camera_track": "C/T track",
+                  "cinematic.target_track": "C/T track"}
+        # Viewport shortcuts carry no tool set; these command prefixes belong to one tool's hints.
+        shortcut_tools = {"cinematic.": ("Cinematics",)}
+        pointer, keys = [], []   # pointer gestures first, then the tool's keys
         for gesture in self.hub.registry.gestures():
             label = labels.get(gesture.operation_id)
-            if (gesture.enabled and gesture.tools is not None and tool in gesture.tools
-                    and label and label not in specific):
-                specific.append(label)
+            tools = gesture.tools
+            if tools is None:
+                tools = next((owners for prefix, owners in shortcut_tools.items()
+                              if gesture.operation_id.startswith(prefix)), None)
+            group = keys if gesture.trigger == "shortcut" else pointer
+            if gesture.enabled and tools is not None and tool in tools and label and label not in pointer + keys:
+                group.append(label)
+        specific = pointer + keys
         self.label.setText("  ".join((*specific, "RMB pan", "Ctrl+RMB orbit", "Home map camera")))
         self.setVisible(self.active and self.hub.view.get("key_hints"))

@@ -228,3 +228,128 @@ def test_gl_feature_rows_rebuild_on_change_not_per_frame(app, feature_map, monke
     assert len(view.feature_overlay_vertices()) == len(ov.feature_overlay_lines(
         FeatureOverlays(track_drag=(5., 5., 0.)))) and len(builds) == 3
     view.cleanup(); view.deleteLater(); app.processEvents()
+
+
+# Phase 5 M1: the cinematic overlay (paths, markers, the selected and dragged marker).
+
+def _replace_state(state, **changes):
+    from dataclasses import replace
+    return replace(state, **changes)
+
+
+def test_cinematic_overlay_lines_colours_and_box():
+    from tededit.ui.viewport_input import CinematicOverlays
+    state = CinematicOverlays(camera=(10., 10., 50.), target=(40., 10., 0.),
+                              camera_path=(((10., 10., 50.), (20., 10., 50.), (30., 10., 50.)),),
+                              target_path=(((40., 10., 0.), (50., 10., 0.)), ((70., 10., 0.), (80., 10., 0.))),
+                              keys=((0, 0, (10., 10., 50.)), (0, 1, (30., 10., 50.)), (1, 0, (40., 10., 0.))),
+                              selected=(0, 1), drag=None, event=(60., 60., 0.))
+    rows = ov.cinematic_overlay_lines(state, SimpleNamespace(heights=np.zeros((8, 8), np.float32)))
+    found = colours(rows)
+    assert (found == ov.CAMERA_PATH).sum() == 4 + 2 * 4          # two segments plus two key crosses
+    assert (found == ov.TARGET_PATH).sum() == 2 + 2 + 4           # two broken runs plus one key cross
+    assert (found == ov.GREEN).sum() == 2 * 5                     # a drop line per key and per current marker
+    assert (found == ov.MAGENTA).sum() == 2                       # the camera-to-target line
+    assert (found == ov.YELLOW).sum() == 8                        # two current-marker crosses
+    assert (found == ov.ORANGE).sum() == 6                        # the Move destination cross and flag
+    assert (found == ov.WHITE).sum() == 24                        # one wire box: the selected key only
+    box = rows[found == ov.WHITE, :3]
+    assert box.min(axis=0) == pytest.approx((24., 4., 44.)) and box.max(axis=0) == pytest.approx((36., 16., 56.))
+    dragged = ov.cinematic_overlay_lines(_replace_state(state, selected=None, drag=(5., 5., 5.)))
+    assert (colours(dragged) == ov.WHITE).sum() == 24             # the dragged marker's box
+    assert ov.cinematic_overlay_lines(CinematicOverlays()).shape == (0, 6)
+
+
+def test_gl_cinematic_rows_rebuild_on_change_not_per_frame(app, feature_map, monkeypatch):
+    from tededit.ui import terrain3d
+    from tededit.ui.viewport_input import CinematicOverlays
+    doc, _ = feature_map
+    view = terrain3d.Terrain3DView()
+    view.set_model(doc.to_model()); view.set_document(doc)
+    builds = []
+    paths, markers = ov.cinematic_path_lines, ov.cinematic_marker_lines
+    monkeypatch.setattr(ov, "cinematic_path_lines", lambda *a, **k: builds.append("paths") or paths(*a, **k))
+    monkeypatch.setattr(ov, "cinematic_marker_lines", lambda *a, **k: builds.append("markers") or markers(*a, **k))
+    first = view.feature_overlay_vertices()
+    assert view.feature_overlay_vertices() is first and builds == ["paths"]
+    state = CinematicOverlays(camera=(10., 10., 50.), target=(40., 10., 0.), keys=((0, 0, (10., 10., 50.)),))
+    view.set_cinematic_overlays(state)
+    rows, marks = view.feature_overlay_vertices(), view.cinematic_marker_vertices()
+    assert len(rows) == len(first) + len(paths(state)) and len(marks) == len(markers(state))
+    assert builds == ["paths", "paths", "markers"]
+    view.set_cinematic_overlays(state)                           # unchanged: no rebuild
+    assert view.feature_overlay_vertices() is rows and view.cinematic_marker_vertices() is marks
+    # A frame change moves the markers and leaves the path rows alone (Decision 5).
+    view.set_cinematic_overlays(_replace_state(state, camera=(12., 10., 50.)))
+    assert view.feature_overlay_vertices() is rows and view.cinematic_marker_vertices() is not marks
+    assert builds == ["paths", "paths", "markers", "markers"]
+    view.cleanup(); view.deleteLater(); app.processEvents()
+
+
+def test_d3d_overlay_scene_draws_cinematic_lines(monkeypatch):
+    from tededit.ui.viewport_input import CinematicOverlays
+    scene, renderer, _ = overlay_scene(monkeypatch)
+    scene.set_feature_overlays(FeatureOverlays())
+    scene.set_cinematic_overlays(CinematicOverlays(camera=(10., 10., 50.), target=(40., 10., 0.)))
+    scene.sync(CAMERA, 640, 480)
+    [lines] = scene.feature_draws
+    assert lines[8] == TOPOLOGY_LINES and lines[3] == 1 + 1 + 2 + 2 + 1   # drops, crosses and the sight line
+    meshes = len(renderer.prim_meshes)
+    scene.sync(CAMERA, 640, 480)
+    assert len(renderer.prim_meshes) == meshes                              # never rebuilt per frame
+    scene.set_cinematic_overlays(CinematicOverlays(camera=(10., 10., 50.), target=(40., 10., 0.),
+                                                   keys=((0, 0, (10., 10., 50.)),)))
+    scene.sync(CAMERA, 640, 480)
+    paths, markers = scene.feature_draws
+    assert paths[3] == 1 + 2 and markers[3] == 7                            # a drop line and cross per key
+    scene.set_cinematic_overlays(CinematicOverlays(camera=(12., 10., 50.), target=(40., 10., 0.),
+                                                   keys=((0, 0, (10., 10., 50.)),)))
+    scene.sync(CAMERA, 640, 480)
+    assert scene.feature_draws[0][1] == paths[1] and scene.feature_draws[1][1] != markers[1]   # the frame moved
+    scene.set_cinematic_overlays(CinematicOverlays())
+    scene.sync(CAMERA, 640, 480)
+    assert scene.feature_draws == []
+    scene.clear()
+
+
+def test_legacy_2d_seed_and_drag(make_window, app):
+    """Decision 13: the Legacy 2D view seeds and drags cinematic markers with
+    the Cinematics tool through the shared router."""
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtTest import QTest
+    from editing_helpers import object_map
+    window = make_window()
+    doc = object_map()
+    window.show_document(doc)
+    hub = window.controllers
+    assert hub.session_controller.set("tool", "Cinematics")
+    hub.registry.run("cinematic.new")
+    tec = hub.session.cinematic_document
+    view = window.view
+    app.processEvents()
+
+    def at(gx, gy):
+        scene = view.grid_to_scene(gx, gy)
+        view.centerOn(scene)
+        app.processEvents()
+        return view.mapFromScene(scene)
+
+    map_before = (doc.preview_bytes, doc.history.labels, doc.dirty)
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=at(10, 10))
+    app.processEvents()
+    # The click lands on the nearest pixel, within a world unit of grid cell (10, 10).
+    assert tec.key(0, 0).position == pytest.approx((200., 200., 50.), abs=1.)
+    assert tec.key(1, 0).position == pytest.approx((200., 250., 0.), abs=1.)
+    assert len(view.cinematic_key_markers) == 2 and len(tec._undo) == 1
+    start = at(10, 10)
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+    moved = QPointF(start) + QPointF(10, 0)
+    view.object_input.move(QMouseEvent(QMouseEvent.Type.MouseMove, moved, moved, Qt.NoButton, Qt.LeftButton,
+                                       Qt.NoModifier))
+    assert hub.cinematics.drag is not None and view._cinematic_drag_item is not None
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=start + QPoint(10, 0))
+    app.processEvents()
+    assert len(tec._undo) == 2 and tec.key(0, 0).position[0] > 205.
+    assert view._cinematic_drag_item is None
+    assert (doc.preview_bytes, doc.history.labels, doc.dirty) == map_before

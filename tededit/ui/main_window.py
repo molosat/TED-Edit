@@ -27,6 +27,7 @@ from ..preview import export_preview, preview_path, render_preview
 from ..session import Session
 from ..controllers import Controllers
 from ..controllers.objects import OBJECT_COMMANDS
+from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
 from .shells import shell_class
 from .view_host import ViewHost
@@ -1197,7 +1198,7 @@ class MainWindow(QMainWindow):
         if self.shell is not None and self.shell.name == "modern":
             from ..controllers.terrain import HEIGHT_TOOLS
             if tool not in (*HEIGHT_TOOLS, "Paint texture", "Paint passability", "Water", "Select", "Place",
-                            "Decals", "Tracks", "AI Zones"):
+                            "Decals", "Tracks", "AI Zones", "Cinematics"):
                 tool = None
         editable = self.document is not None and self.document.editable
         view.set_tool(tool)
@@ -2811,14 +2812,24 @@ class MainWindow(QMainWindow):
                                      self.template_provider.type_name, self.type_names)
         try:
             self.view.set_cinematic(self.session.cinematic_document, self.session.playback["cinematic"],
-                                    cinematics.resolver)
+                                    cinematics.resolver, paths=cinematics.paths())
             if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
                 self.terrain_view.set_cinematic_camera(cinematics.sample() if cinematics.get("look_through") else None)
+            self._push_cinematic_overlays(cinematics.overlay_state())
         except Exception as exc:
             self.view.set_cinematic(None)
             if self.terrain_view is not None and hasattr(self.terrain_view, "set_cinematic_camera"):
                 self.terrain_view.set_cinematic_camera(None)
+            self._push_cinematic_overlays(CinematicOverlays())
             cinematics.report("notice", f"Camera preview unavailable: {exc}")
+
+    def _push_cinematic_overlays(self, state):
+        """Every view draws the cinematic from one state, so the markers follow
+        undo, redo, table edits, the selected key and the frame (Decision 5)."""
+        for view in self.views():
+            setter = getattr(view, "set_cinematic_overlays", None)
+            if callable(setter):
+                setter(state)
 
     def _session_setting_changed(self, name):
         session = self.controllers.session_controller

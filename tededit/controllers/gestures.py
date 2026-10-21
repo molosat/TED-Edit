@@ -57,6 +57,11 @@ def register_gestures(registry):
     row("zones.erase_middle", zones, ("MMB",), ignored=("Alt",), modes=("paint_cells", "erase_cells"),
         operation="zones.erase")
     row("zones.create_or_move", zones, ("LMB",), ("Ctrl",), ("Alt",), modes=any_mode, operation="zones.ctrl_click")
+    # Phase 5 cinematic marker gestures (inventory §16.1): LMB seeds, selects
+    # and drags markers (Shift during a drag moves only z); Ctrl+LMB links the
+    # hovered object to the selected Camera/Target key.
+    row("cinematics.pick", ("Cinematics",), ("LMB",), ignored=("Shift", "Alt"))
+    row("cinematics.link", ("Cinematics",), ("LMB",), ("Ctrl",), ("Shift", "Alt"))
 
     from dataclasses import replace
     for entry in registry.gestures():

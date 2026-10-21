@@ -601,6 +601,10 @@ ZONE_SELECTED_COLOUR = (1.0, 0.5, 1.0)
 ZONE_LIFT = 0.5
 FEATURE_LIFT = 1.0
 MAGENTA, GREEN, YELLOW, WHITE, RED = 0xFFFF00FF, 0xFF00FF00, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFF4040
+# Cinematic overlays (inventory §16 Overlays, §20 C9): dark-blue camera and
+# dark-red target paths, the orange Move destination.
+CAMERA_PATH, TARGET_PATH, ORANGE = 0xFF2040C0, 0xFFC02020, 0xFFFF963C
+MARKER_BOX = 6.0
 _QUAD_INDICES = np.array((0, 1, 2, 0, 2, 3), np.uint32)
 
 
@@ -728,3 +732,81 @@ def feature_overlay_lines(state, geometry=None):
         x, y, z = (tuple(state.track_drag[:3]) + (0.0,) * 3)[:3]
         parts.append(_cross((x, y, max(z, float(_ground(heights, (x, y), FEATURE_LIFT)[0]))), 8, YELLOW, flag=20.0))
     return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
+
+
+def _polyline(points, colour):
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if len(points) < 2:
+        return np.zeros((0, 6), np.float32)
+    ends = np.stack([points[:-1], points[1:]], axis=1).reshape(-1, 3)
+    return _rows(ends, np.full(len(ends), colour, np.uint32))
+
+
+def _drop_line(point, heights, colour):
+    x, y, z = point
+    ground = float(_ground(heights, (x, y), 0.0)[0])
+    return _rows(np.asarray(((x, y, z), (x, y, ground)), dtype=np.float64), np.full(2, colour, np.uint32))
+
+
+def _box(point, size, colour):
+    """A wire cube of half-size ``size`` around ``point`` (12 edges)."""
+    x, y, z = point
+    corners = [(x + sx * size, y + sy * size, z + sz * size) for sz in (-1, 1) for sy in (-1, 1) for sx in (-1, 1)]
+    edges = ((0, 1), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+    ends = np.asarray([corners[i] for edge in edges for i in edge], dtype=np.float64)
+    return _rows(ends, np.full(len(ends), colour, np.uint32))
+
+
+def cinematic_path_part(state):
+    """The fields of a CinematicOverlays that change with the document, not
+    the frame: the views key their path mesh on this (Decision 5)."""
+    return (state.camera_path, state.target_path, state.keys, state.selected)
+
+
+def cinematic_marker_part(state):
+    """The per-frame fields: the current camera and target, the dragged
+    marker and the selected Move destination."""
+    return (state.camera, state.target, state.drag, state.event)
+
+
+def cinematic_path_lines(state, geometry=None):
+    """Line rows that follow the document: the camera path in dark blue and the
+    target path in dark red, a green drop line and a small cross per key, and
+    a white wire box around the selected key's marker."""
+    heights = getattr(geometry, "heights", None)
+    parts = []
+    for lines, colour in ((state.camera_path, CAMERA_PATH), (state.target_path, TARGET_PATH)):
+        for line in lines:
+            parts.append(_polyline(line, colour))
+    for slot, row, position in state.keys:
+        parts.append(_drop_line(position, heights, GREEN))
+        parts.append(_cross(position, 4, CAMERA_PATH if slot == 0 else TARGET_PATH))
+        if state.selected is not None and (slot, row) == tuple(state.selected):
+            parts.append(_box(position, MARKER_BOX, WHITE))
+    return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
+
+
+def cinematic_marker_lines(state, geometry=None):
+    """Line rows that follow the frame: green drop lines from the current
+    camera and target, a magenta camera-to-target line, yellow crosses for the
+    current camera and target, a white wire box around the dragged marker and
+    the selected Move destination in orange."""
+    heights = getattr(geometry, "heights", None)
+    parts = []
+    for point in (state.camera, state.target):
+        if point is not None:
+            parts.append(_drop_line(point, heights, GREEN))
+            parts.append(_cross(point, 8, YELLOW))
+    if state.camera is not None and state.target is not None:
+        parts.append(_rows(np.asarray((state.camera, state.target), dtype=np.float64), np.full(2, MAGENTA, np.uint32)))
+    if state.event is not None:
+        parts.append(_cross(state.event, 8, ORANGE, flag=20.0))
+    if state.drag is not None:
+        parts.append(_box(state.drag, MARKER_BOX, WHITE))
+    return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
+
+
+def cinematic_overlay_lines(state, geometry=None):
+    """Line rows for a CinematicOverlays (inventory §16 Overlays): the path
+    part and the marker part together."""
+    return np.concatenate([cinematic_path_lines(state, geometry), cinematic_marker_lines(state, geometry)])

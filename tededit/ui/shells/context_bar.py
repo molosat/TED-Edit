@@ -7,7 +7,8 @@ from ..theme import apply_theme, theme_batch
 HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fill",
          "passability": "LMB / MMB paint", "objects": "Shift wheel type · Q/E rotate",
          "decals": "Shift place · Ctrl toggle · Del delete", "tracks": "Ctrl+Shift new · Shift add point",
-         "zones": "Shift paint · Shift+MMB erase · Ctrl create"}
+         "zones": "Shift paint · Shift+MMB erase · Ctrl create",
+         "cinematics": "LMB drag marker · Ctrl+click link · V look-through · C/T track"}
 # Commands the bar shows after a controller's settings, and when they show.
 BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
                 "cinematics": (("cinematic.add_key", "cinematic.delete_key"), lambda c: True),

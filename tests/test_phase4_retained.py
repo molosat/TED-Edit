@@ -308,21 +308,17 @@ def test_environment_page_targets_and_files_in_modern(make_window, app, feature_
         assert hub.environment.get("targets")[group] == selector.itemData(1)
 
 
+# Phase 5 M1 delivered I2 (key-tick strip), I3 (marker drags), I6 and I7 (V, C
+# and T) and I17 (frames and options); test_phase5_retained.py now pins those rows.
 DEFERRED = {
- "I2": "The timeline key-tick strip is deferred to Phase 5",
- "I3": "Dragging cinematic markers in the view is deferred to Phase 5",
  "I4": "Cinematic playback is deferred to Phase 5; the timeline slider stands in",
- "I6": "The V key is deferred to Phase 5",
- "I7": "The C and T keys are deferred to Phase 5",
  "I9": "Camera capture is deferred to Phase 5; Look Through stands in",
  "I11": "Live colour preview is deferred to Phase 5",
- "I17": "Auto Key Frame and Preserve Z are deferred to Phase 5",
  "I5-playback": "Replay playback is deferred to Phase 5",
  "planet-filter": "The planet filter is optional and not scheduled",
 }
 # Words a delivered control for the row would carry in its key or label.
-DEFERRED_WORDS = {"I2": ("tick",), "I3": ("drag_marker", "marker_drag"), "I4": ("play",), "I6": (), "I7": (),
-                  "I9": ("capture",), "I11": ("colour_preview", "color_preview"), "I17": ("auto_key", "preserve_z"),
+DEFERRED_WORDS = {"I4": ("play",), "I9": ("capture",), "I11": ("colour_preview", "color_preview"),
                   "I5-playback": ("play",), "planet-filter": ("planet",)}
 STAND_INS = {"I4": "timeline", "I9": "look_through"}
 
@@ -340,11 +336,6 @@ def test_phase4_deferred_row(make_window, app, feature_map, row):
     words = DEFERRED_WORDS[row]
     assert not [key for key, label in entries
                 if any(f"_{word}_" in tokens(key) or f"_{word}_" in tokens(label) for word in words)], reason
-    if row in ("I6", "I7"):
-        keys = {"I6": ("V",), "I7": ("C", "T")}[row]
-        bound = {key for cid, (_, command) in registry.commands() if cid.startswith(("cinematic", "cinematics."))
-                 for key in (command.shortcut or ())}
-        assert not set(keys) & bound, reason
     stand_in = STAND_INS.get(row)
     if stand_in is not None:   # Legacy's stand-in, and the same stand-in in Modern
         assert getattr(window.cinematics_dock.editor if hasattr(window.cinematics_dock, "editor")

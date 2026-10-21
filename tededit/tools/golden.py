@@ -28,7 +28,7 @@ MANIFEST = Path(__file__).resolve().parents[2] / "tests" / "golden" / "modern_sh
 OBJECT_SCENES = ("objects_select", "objects_place", "objects_scatter", "browser_grid", "browser_list",
                  "selection_mixed", "outliner", "history", "asset_preview")
 TOOL_SCENES = ("decals_bar", "tracks_pending", "zones_details", "cinematics_details_pinned",
-               "events_details", "environment_details")
+               "cinematics_bar_options", "events_details", "environment_details")
 SCENES = ("height", "texture", "passability", "water", "height_details_unpinned",
           "height_details_pinned", "palette_over", "chips_minimap", "hint", "minimum_overflow",
           *OBJECT_SCENES, *TOOL_SCENES)
@@ -341,6 +341,13 @@ def _tool_scene(name, window, shell, temporary):
         panel.focus_details("cinematics")
         panel.pin(True)
         shell.activate_entry("Height")   # the pin keeps the page while another tool is active
+    elif name == "cinematics_bar_options":
+        # Phase 5 M1: the bar's Auto Key Frame and Preserve Z (I17) with a seeded path.
+        shell.activate_entry("Cinematics")
+        hub.registry.run("cinematic.new")
+        if not hub.cinematics.seed_at(200., 200., 0.):
+            raise RuntimeError(f"{name}: no seeded path")
+        hub.cinematics.set("auto_key", True)
     elif name == "events_details":
         shell.activate_entry("Cinematics")
         hub.registry.run("tool.events")

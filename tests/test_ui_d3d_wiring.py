@@ -93,8 +93,9 @@ def test_gl_mainwindow_full_editing_contract(editing_window, flat_map, app):
     assert view.input.effective_tool == "Water"
 
 
-# Phase 4 makes Decals, Tracks and AI Zones live in the 3D view (test_viewport_features.py).
-@pytest.mark.parametrize("tool", ["Environment", "Cinematics"])
+# Phase 4 makes Decals, Tracks and AI Zones live in the 3D view (test_viewport_features.py);
+# Phase 5 makes Cinematics live (test_viewport_cinematics.py). Environment has no gestures.
+@pytest.mark.parametrize("tool", ["Environment"])
 def test_modern_deferred_tools_inert_on_real_events(editing_window, seated_map, app, tool):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest

@@ -1,5 +1,6 @@
 """UI-free, lossless cinematic document and transactional snapshot edits."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import fields
 import math
@@ -55,6 +56,8 @@ class CinematicDocument:
         self._undo, self._redo = [], []
         self.max_entries = max_entries
         self.callbacks = []
+        self.revision = 0   # counts content changes (edits, undo, redo); caches key on it
+        self._transaction = None
 
     @classmethod
     def open(cls, path, **kwargs):
@@ -81,6 +84,7 @@ class CinematicDocument:
         return bool(self._redo)
 
     def _notify(self):
+        self.revision += 1
         for callback in tuple(self.callbacks):
             callback(self)
 
@@ -112,7 +116,24 @@ class CinematicDocument:
             raise ValueError("Opaque or unexpected records are preservation-only")
         return key
 
+    def _commit(self, before, after_bytes):
+        if after_bytes != before.to_bytes():
+            if self.max_entries:
+                self._undo.append(before)
+                del self._undo[:-self.max_entries]
+            self._redo.clear()
+            self._notify()
+
     def _edit(self, operation):
+        if self._transaction is not None:
+            # Inside a transaction: validate now, snapshot and notify at its end.
+            try:
+                result = operation()
+                self.tec.to_bytes()
+            except Exception:
+                self.tec = self._transaction
+                raise
+            return result
         before = deepcopy(self.tec)
         try:
             result = operation()
@@ -120,13 +141,36 @@ class CinematicDocument:
         except Exception:
             self.tec = before
             raise
-        if after_bytes != before.to_bytes():
-            if self.max_entries:
-                self._undo.append(before)
-                del self._undo[:-self.max_entries]
-            self._redo.clear()
-            self._notify()
+        self._commit(before, after_bytes)
         return result
+
+    @contextmanager
+    def transaction(self):
+        """Several edits as one undo entry and one notification; a failure
+        restores the state before the transaction. Nested use is a no-op."""
+        if self._transaction is not None:
+            yield
+            return
+        before = self._transaction = deepcopy(self.tec)
+        try:
+            yield
+            after_bytes = self.tec.to_bytes()
+        except Exception:
+            self.tec = before
+            raise
+        finally:
+            self._transaction = None
+        self._commit(before, after_bytes)
+
+    def seed_path(self, frame, camera, target):
+        """The first click's camera and target keys at one frame (I3), one entry;
+        returns the camera key's index."""
+        with self.transaction():
+            index = self.add_key(0, frame)
+            self.set_key_field(0, index, "position", camera)
+            target_index = self.add_key(1, frame)
+            self.set_key_field(1, target_index, "position", target)
+        return index
 
     @staticmethod
     def _frame(value):

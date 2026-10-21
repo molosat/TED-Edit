@@ -123,6 +123,34 @@ def evaluate_position(source, slot, frame, resolver=None, *, orbit_center=None):
     return _mix(values[i], values[i+1], t)
 
 
+def path_polylines(source, slot, frame=None, resolver=None, samples=160):
+    """The sampled flight path of a position track as continuous polylines:
+    every key frame plus ``samples`` even steps from the first key to the last
+    (one orbit period further for an orbiting end key), broken at Cut keys so
+    no fictitious flight is drawn across a discontinuity. The path depends on
+    the document alone, never on the current frame (``frame`` is accepted for
+    callers that pass it and ignored: a held end key adds no flight)."""
+    keys = track_keys(source, slot, codec().PositionKey)
+    if not keys:
+        return ()
+    end = keys[-1].frame
+    if keys[-1].transition == 3:
+        end += max(0, keys[-1].duration)
+    frames = sorted(set([key.frame for key in keys]
+                        + [keys[0].frame + (end - keys[0].frame) * i / samples for i in range(samples + 1)]))
+    cuts = [n.frame for k, n in zip(keys, keys[1:]) if k.transition == 2]
+    lines, current, previous = [], [], None
+    for f in frames:
+        position = tuple(float(v) for v in evaluate_position(source, slot, f, resolver))
+        if previous is not None and any(previous < cut <= f for cut in cuts):
+            lines.append(tuple(current))
+            current = []
+        current.append(position)
+        previous = f
+    lines.append(tuple(current))
+    return tuple(line for line in lines if line)
+
+
 def evaluate_scalar(source, slot, frame, default=None):
     """FUN_14034df90/FUN_14034ef80: eased linear scalars, or Cut holds.
 

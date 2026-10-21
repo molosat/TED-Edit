@@ -28,7 +28,7 @@ from ..d3d.sky_scene import SkyScene, is_sky_texture_key
 from ..d3d.water_scene import WaterScene, is_water_texture_key, water_texture_names
 from ..terrain import build_mesh
 from .timers import call_later
-from .viewport_input import CameraSurface, FeatureOverlays, ViewportInput, ObjectOverlays
+from .viewport_input import CameraSurface, CinematicOverlays, FeatureOverlays, ViewportInput, ObjectOverlays
 
 
 DEFAULT_CLEAR = (0.12, 0.16, 0.20)
@@ -471,6 +471,7 @@ class D3DTerrainView(D3DView):
         self._ghost_scene = None
         self._object_overlays = ObjectOverlays()
         self._feature_overlays = FeatureOverlays()
+        self._cinematic_overlays = CinematicOverlays()
         self._zones = ((), -1, False)   # (zones, selected index, visible)
         self._drag_preview = {}
         self._show_particles = True
@@ -727,6 +728,12 @@ class D3DTerrainView(D3DView):
             self._feature_overlays = overlays
             self.request_frame()
 
+    def set_cinematic_overlays(self, overlays: CinematicOverlays):
+        """The cinematic paths, markers and the dragged marker (Phase 5 M1)."""
+        if overlays != self._cinematic_overlays:
+            self._cinematic_overlays = overlays
+            self.request_frame()
+
     def set_zones(self, zones, selected=-1, visible=False):
         """AI zones drawn as a cell tint with centre markers; the selected zone
         in magenta. Shown while the zones layer is on or AI Zones is active."""
@@ -779,7 +786,8 @@ class D3DTerrainView(D3DView):
     def editing_capabilities(self):
         return frozenset({"pick_terrain", "stroke", "brush_ring", "pick_objects", "pick_tracks",
             "drag_objects", "place_objects", "marquee", "object_overlays", "pick_decals", "decal_overlays",
-            "track_overlays", "pick_zones", "zone_overlays"}) if self.renderer is not None else frozenset()
+            "track_overlays", "pick_zones", "zone_overlays", "pick_cinematics", "cinematic_overlays"}) \
+            if self.renderer is not None else frozenset()
 
     def pick_terrain(self, position):
         point = self._terrain_point(position)
@@ -1182,6 +1190,7 @@ class D3DTerrainView(D3DView):
             self._overlays.set_object_overlays(self._object_overlays, self.devicePixelRatioF(),
                                                ghost_marker=not bool(self.ghost_draws))
             self._overlays.set_feature_overlays(self._feature_overlays)
+            self._overlays.set_cinematic_overlays(self._cinematic_overlays)
             self._overlays.set_zones(*self._zones)
             self._overlays.sync(self.view_camera, *self._pixel_size())
             return list(self._overlays.failures)

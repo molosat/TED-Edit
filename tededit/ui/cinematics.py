@@ -8,9 +8,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..cinematic import TRACK_NAMES, codec
+from ..cinematic_eval import evaluate_position
 from ..controllers import Controllers
 from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending, widget_row,
                        pending_value, display_matches, values_equal, PendingEdit)
+from .key_strip import EVENT_COLOUR, TRACK_COLOURS, KeyStrip
 from .prompts import QtPrompts
 
 
@@ -80,6 +82,30 @@ class CinematicsEditor(QWidget):
         frame_row.addWidget(self.current_frame)
         frame_row.addWidget(self.timeline)
         layout.addLayout(frame_row)
+        # Phase 5 (I2): the key-tick strip under the timeline; a click jumps.
+        self.key_strip = KeyStrip()
+        self.key_strip.setToolTip("Keys of the current track; click to jump to a frame")
+        self.key_strip.frame_clicked.connect(self._seek)
+        layout.addWidget(self.key_strip)
+        # Phase 5 (I17): Cinematic Frames and Cinematic Options (inventory §16.1).
+        self.total_frames, self.start_frame, self.end_frame = QSpinBox(), QSpinBox(), QSpinBox()
+        frames = []
+        for label, widget, key in (("Total", self.total_frames, "cinematics.total_frames"),
+                                   ("Start", self.start_frame, "cinematics.start_frame"),
+                                   ("End", self.end_frame, "cinematics.end_frame")):
+            widget.setKeyboardTracking(False)
+            widget.setAccessibleName(f"{label} frames")
+            self.binder.bind(widget, key)
+            frames += [QLabel(label), widget]
+        layout.addLayout(widget_row(frames, columns))
+        self.auto_key = QCheckBox("Auto Key Frame")
+        self.binder.bind(self.auto_key, "cinematics.auto_key")
+        self.preserve_z = QCheckBox("Preserve Z")
+        self.binder.bind(self.preserve_z, "cinematics.preserve_z")
+        layout.addLayout(widget_row((self.auto_key, self.preserve_z), columns))
+        self.distance = QLabel("Camera to target: 0.00")
+        self.distance.setToolTip("Distance between the camera and the target at the current frame")
+        layout.addWidget(self.distance)
         self.add_button, self.delete_button = QPushButton("Add Key"), QPushButton("Delete Key")
         self.undo_button, self.redo_button = QPushButton("Undo"), QPushButton("Redo")
         layout.addLayout(widget_row((self.add_button, self.delete_button, self.undo_button, self.redo_button),
@@ -150,10 +176,39 @@ class CinematicsEditor(QWidget):
             self.current_frame.setValue(frame)
             self.timeline.setRange(min(self.timeline.minimum(), frame), max(self.timeline.maximum(), frame))
             self.timeline.setValue(frame)
+            self.key_strip.set_range(self.timeline.minimum(), self.timeline.maximum())
+            self.key_strip.set_frame(frame)
+            self._show_distance()
         finally:
             self.timeline.blockSignals(timeline_blocked)
             self.current_frame.blockSignals(blocked)
             self._syncing_playback = False
+
+    def _show_distance(self):
+        """Inventory §16 Information: the camera-to-target distance at the
+        current frame on the Camera and Target tracks, else 0.00 disabled."""
+        document, slot = self.document, self.slot_id
+        distance = None
+        if document is not None and slot in (0, 1):
+            camera = evaluate_position(document, 0, self.frame, self.resolver)
+            target = evaluate_position(document, 1, self.frame, self.resolver)
+            if camera is not None and target is not None:
+                distance = sum((a - b) ** 2 for a, b in zip(camera, target)) ** 0.5
+        self.distance.setText(f"Camera to target: {distance if distance is not None else 0.:3.2f}")
+        self.distance.setEnabled(distance is not None)
+
+    def _show_key_strip(self):
+        document, slot = self.document, self.slot_id
+        frames = ()
+        if document is not None and slot is not None:
+            try:
+                records = document.slot(slot).records
+            except ValueError:
+                records = ()
+            frames = tuple(key.frame for key in records if hasattr(key, "frame"))
+        self.key_strip.set_range(self.timeline.minimum(), self.timeline.maximum())
+        self.key_strip.set_keys(frames, TRACK_COLOURS.get(slot, EVENT_COLOUR))
+        self.key_strip.set_frame(self.frame)
 
     def _playback_changed(self, kind, frame):
         if kind == "cinematic" and not self.current_frame.lineEdit().isModified() \
@@ -273,6 +328,8 @@ class CinematicsEditor(QWidget):
         else:
             self.filename.setText("No cinematic open")
         self.table.blockSignals(False)
+        self._show_key_strip()
+        self._show_distance()
         self.update_buttons()
 
     def _field_widget(self, row, name, axis, value):

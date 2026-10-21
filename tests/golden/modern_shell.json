@@ -154,14 +154,21 @@
     ]
   },
   "cinematics_details_pinned": {
-    "sha256": "216a28148f7a38849f7f4a6568f292949109e5caa3243117cf2e8897e058cbb6",
+    "sha256": "dc1fccb0608954f69f7154e92b191cf70da7592dcec32abf3fb9d0667f737e10",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "cinematics_bar_options": {
+    "sha256": "9abb5aecaf3f79dd0c1f44a2361fffd5f53d6aba2f5e4a6613ba1a83eabc8dc7",
     "size": [
       1280,
       800
     ]
   },
   "events_details": {
-    "sha256": "9c4dd57652c620a65df7ff9f0cf4dd44aa9de65c2591a3334053feb2c4de12ca",
+    "sha256": "ee58c6c5d4de6bb0e942a32e846498393eb8a49c1854ca9e4dbd687be2680021",
     "size": [
       1280,
       800

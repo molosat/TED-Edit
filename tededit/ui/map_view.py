@@ -169,6 +169,31 @@ class MapView(QGraphicsView):
     def _objects_active(self):
         return self.object_input is not None and self.object_tool in ("Select", "Place")
 
+    def _cinematics_active(self):
+        """Phase 5 (Decision 13): the Cinematics tool's marker gestures run
+        through the shared router, as the object tools do."""
+        return self.object_input is not None and self.object_tool == "Cinematics"
+
+    def set_cinematic_overlays(self, state):
+        """The dragged marker (a white ring); the rest comes from set_cinematic."""
+        item = getattr(self, "_cinematic_drag_item", None)
+        if state.drag is None:
+            if item is not None and item.scene() is not None:
+                self.scene().removeItem(item)
+            self._cinematic_drag_item = None
+            return
+        if item is None or item.scene() is None:
+            ring = QPainterPath()
+            ring.addEllipse(-7, -7, 14, 14)
+            pen = QPen(QColor("white"), 2)
+            pen.setCosmetic(True)
+            item = self.scene().addPath(ring, pen)
+            item.setZValue(17)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            self._cinematic_drag_item = item
+        item.setPos(self.grid_to_scene(*world_to_grid(*state.drag[:2])))
+
     @property
     def mouse_capture_target(self):
         return self.viewport()
@@ -357,7 +382,7 @@ class MapView(QGraphicsView):
         self._placement_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape and self._objects_active():
+        if event.key() == Qt.Key_Escape and (self._objects_active() or self._cinematics_active()):
             self.object_input.focus_out()
             event.accept()
             return
@@ -417,6 +442,7 @@ class MapView(QGraphicsView):
         self.markers = []
         self.cinematic_items = []
         self.cinematic_key_markers = []
+        self._cinematic_drag_item = None
         self.replay_items = []
         self.replay_markers = []
         self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
@@ -756,8 +782,11 @@ class MapView(QGraphicsView):
                 path.addRect(-radius, -radius, radius * 2, radius * 2)
             self._outline.setPath(path)
 
-    def set_cinematic(self, document, frame=0, resolver=None):
-        from ..cinematic_eval import evaluate, evaluate_position, resolve_position, track_keys
+    def set_cinematic(self, document, frame=0, resolver=None, paths=None):
+        """Draw the cinematic: ``paths`` (camera, target polylines from
+        CinematicsController.paths()) skips resampling the flight paths on a
+        frame change (Decision 5); without it they are sampled here."""
+        from ..cinematic_eval import evaluate, path_polylines, resolve_position, track_keys
         for item in self.cinematic_items:
             self.scene().removeItem(item)
         self.cinematic_items = []
@@ -781,23 +810,12 @@ class MapView(QGraphicsView):
             keys = track_keys(document, slot)
             if not keys:
                 continue
-            end = max(keys[-1].frame, frame)
-            if keys[-1].transition == 3:
-                end = max(end, keys[-1].frame + max(0, keys[-1].duration))
-            samples = sorted(set([key.frame for key in keys] +
-                [keys[0].frame+(end-keys[0].frame)*i/160 for i in range(161)]))
+            lines = paths[slot] if paths is not None else path_polylines(document, slot, frame, resolver)
             path = QPainterPath()
-            previous = None
-            for f in samples:
-                position = evaluate_position(document, slot, f, resolver)
-                # Cuts are discontinuities; don't draw a fictitious flight across them.
-                cut = previous is not None and any(k.transition == 2 and previous < n.frame <= f
-                                                   for k, n in zip(keys, keys[1:]))
-                if previous is None or cut:
-                    path.moveTo(point(position))
-                else:
+            for line in lines:   # cuts are discontinuities: no fictitious flight across them
+                path.moveTo(point(line[0]))
+                for position in line[1:]:
                     path.lineTo(point(position))
-                previous = f
             add_path(path, colour)
             for key in keys:
                 marker = QPainterPath()
@@ -1039,7 +1057,8 @@ class MapView(QGraphicsView):
                 self.centre_camera_requested.emit(point.x()*20, point.y()*20)
                 event.accept()
                 return
-        if event.button() == Qt.LeftButton and self._objects_active() and self._brush is None:
+        if event.button() == Qt.LeftButton and (self._objects_active() or self._cinematics_active()) \
+                and self._brush is None:
             self.setFocus()
             self.object_input.press(event)
             return
@@ -1139,7 +1158,8 @@ class MapView(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if self._objects_active() and not self._centring and self._pan_position is None and self._brush is None:
+        if (self._objects_active() or self._cinematics_active()) and not self._centring \
+                and self._pan_position is None and self._brush is None:
             self._cursor_point = self.mapToScene(event.position().toPoint())
             point = self._event_grid(event)
             self.cursor_moved.emit(point.x(), point.y())
@@ -1179,7 +1199,8 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton and self._objects_active() and not self._centring and self._brush is None:
+        if event.button() == Qt.LeftButton and (self._objects_active() or self._cinematics_active()) \
+                and not self._centring and self._brush is None:
             self.object_input.release(event)
             return
         if self._centring:

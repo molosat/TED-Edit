@@ -31,6 +31,7 @@ def test_modern_golden(name, app):
 TABS = {"selection_mixed": "Selection", "outliner": "Outliner", "history": "History"}
 TOOL_STATES = {"decals_bar": ("Decals", "decals"), "tracks_pending": ("Tracks", "tracks"),
                "zones_details": ("AI Zones", "zones"), "cinematics_details_pinned": ("Height", "cinematics"),
+               "cinematics_bar_options": ("Cinematics", "cinematics"),
                "events_details": ("Cinematics", "events"), "environment_details": ("Environment", "environment")}
 
 
@@ -48,7 +49,7 @@ def test_every_scene_builds_its_modern_state(name, app):
                 panel = shell.right_panel
                 assert shell.entry == entry and panel.controller_id == page, (shell.entry, panel.controller_id)
                 assert panel.pinned == (name == "cinematics_details_pinned")
-                if name != "decals_bar" and name != "tracks_pending":
+                if name not in ("decals_bar", "tracks_pending", "cinematics_bar_options"):   # bar scenes
                     assert panel.current_tab() == "Tool Details"
                 if name == "tracks_pending":
                     assert window.controllers.tracks.pending.active
