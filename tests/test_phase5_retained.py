@@ -76,6 +76,30 @@ DELIVERED = {
          ("test_playback.py", "test_replay_playback_to_total_frames")),
  "K40": (("test_capture.py", "test_capture_refuses_unwritable_folder_and_reports_partial_runs"),),
  "K41": (("test_capture.py", "test_capture_leaves_every_document_unchanged"),),
+ # M3 (verification criteria): parity dialogs and polish.
+ "J1": (("test_parity_dialogs.py", "test_ctrl_m_shows_map_settings_in_both_shells"),
+        ("test_parity_dialogs.py", "test_map_properties_refuses_inverted_bounds")),
+ "J7": (("test_parity_dialogs.py", "test_compute_shadows_is_one_undoable_entry_and_the_next_save_bakes"),),
+ "J8": (("test_parity_dialogs.py", "test_save_never_removes_teams"),),       # N/A (Decision 10): the evidence
+ "G20": (("test_parity_dialogs.py", "test_objects_dock_category_column_filter_and_centre"),
+         ("test_parity_dialogs.py", "test_modern_outliner_already_has_g20"),
+         ("test_ui_right_tabs.py", "test_outliner_groups_and_select")),
+ "F27": (("test_water_labels.py", "test_water_labels_follow_render_mode_in_both_shells"),
+         ("test_water_labels.py", "test_unused_water_fields_keep_their_values")),
+ "A15": (("test_tooltips_status.py", "test_every_dock_and_page_control_has_a_tooltip"),),
+ "A21": (("test_tooltips_status.py", "test_menu_actions_have_status_tips"),),
+ "D11": (("test_tooltips_status.py", "test_render_stats_segment"),
+         ("test_terrain3d_editing.py", "test_gl_outline_uploads_reference_arrays")),
+ "D16": (("test_tooltips_status.py", "test_modifier_segment"),),
+ "I11": (("test_colour_preview.py", "test_overridable_fields_are_the_renderer_reads"),
+         ("test_colour_preview.py", "test_preview_changes_view_not_document"),
+         ("test_colour_preview.py", "test_preview_in_both_shells"),
+         ("test_colour_preview.py", "test_preview_cancelled_by_swap_or_map_replacement"),
+         ("test_terrain_lighting_overrides.py", "test_override_reads_for_the_shown_environment_only"),
+         ("test_terrain_lighting_overrides.py", "test_water_override_has_no_environment_and_defaults_stay")),
+ "A14-artwork": (("test_parity_dialogs.py", "test_eyedropper_cursor_is_drawn"),
+                 ("test_viewport_objects.py", "test_eyedropper_cursor_and_return")),
+ "K36": (("test_parity_dialogs.py", "test_cut_roll_key_shows_warning"),),    # reproduced deliberately (O11)
 }
 
 # Native halves on a real Direct3D9 and OpenGL view (verification criteria, lead-run).
@@ -86,6 +110,10 @@ NATIVE_GATES = {
  "I4": "300 playback frames on the real map with the tick budget (Decision 18) and the map identity asserted",
  "I9": "A 10-frame 320 x 200 capture on both renderers: TGAs that are not one flat colour, no marker crosses, "
        "the terrain present, no device reset, at least 2 frames per second at 1024 x 768 on D3D9",
+ "I11": "On the real D3D9 view the terrain pixels follow a previewed sun diffuse and water colour before OK "
+        "and return on Cancel; on OpenGL the swatch alone changes (Q5)",
+ "D11": "frame_stats() on the real D3D9 and OpenGL views after a presented frame: draw calls above zero and the "
+        "frame time of that frame, shown in both status bars within one poll (250 ms)",
 }
 
 

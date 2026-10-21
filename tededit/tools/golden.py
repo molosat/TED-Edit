@@ -26,10 +26,10 @@ from .ui_font import FontUnavailable, real_ui_font
 
 MANIFEST = Path(__file__).resolve().parents[2] / "tests" / "golden" / "modern_shell.json"
 OBJECT_SCENES = ("objects_select", "objects_place", "objects_scatter", "browser_grid", "browser_list",
-                 "selection_mixed", "outliner", "history", "asset_preview")
+                 "selection_mixed", "outliner", "history", "asset_preview", "objects_dock_categories")
 TOOL_SCENES = ("decals_bar", "tracks_pending", "zones_details", "cinematics_details_pinned",
                "cinematics_bar_options", "cinematics_playback", "cinematics_capture_details",
-               "events_details", "environment_details")
+               "events_details", "environment_details", "water_lava_labels", "environment_map_group")
 SCENES = ("height", "texture", "passability", "water", "height_details_unpinned",
           "height_details_pinned", "palette_over", "chips_minimap", "hint", "minimum_overflow",
           *OBJECT_SCENES, *TOOL_SCENES)
@@ -375,6 +375,18 @@ def _tool_scene(name, window, shell, temporary):
     elif name == "events_details":
         shell.activate_entry("Cinematics")
         hub.registry.run("tool.events")
+    elif name == "water_lava_labels":
+        # Phase 5 M3 (F27, Decision 11): the Water page relabelled for Render Mode Lava.
+        shell.activate_entry("Water")
+        if not hub.water.set("render_mode", "Lava"):
+            raise RuntimeError(f"{name}: Render Mode Lava refused")
+        panel.focus_details("water", "water.color_1")   # scrolled to the relabelled fields
+    elif name == "environment_map_group":
+        # Phase 5 M3 (J1): Ctrl+M's destination, the Environment page on its Map group.
+        shell.activate_entry("Environment")
+        panel.focus_details("environment", "environment.fields")
+        if not panel.controls["environment.fields"].show_group("Map"):
+            raise RuntimeError(f"{name}: no Map group")
     else:
         shell.activate_entry("Environment")
         panel.focus_details("environment")
@@ -441,6 +453,11 @@ def _object_scene(name, window, shell, temporary):
     if name == "outliner":
         objects.select([12])
         panel.tabs.setCurrentWidget(panel.outliner)
+    if name == "objects_dock_categories":
+        # Phase 5 M3 (G20): the Outliner's category tree narrowed by a search, Modern's
+        # counterpart of the Legacy Objects dock's Category column and filter.
+        panel.tabs.setCurrentWidget(panel.outliner)
+        panel.outliner.search.setText("PROP")
     browser.flush()
 
 
@@ -457,10 +474,12 @@ def _settle_object_scene(name, window, shell):
     if name.startswith("browser_"):
         assert browser.list_mode == (name == "browser_list") and browser.proxy.rowCount()
     panel = shell.right_panel
-    if name == "outliner":
+    if name in ("outliner", "objects_dock_categories"):
         QApplication.processEvents()  # a shown Outliner builds its rows on the next turn
         panel.outliner.tree.expandAll()
         assert panel.outliner.model.rowCount()
+        if name == "objects_dock_categories":
+            assert panel.outliner.proxy.rowCount()
     if name == "history":
         assert panel.history.entries.count() == 3
     QApplication.processEvents()

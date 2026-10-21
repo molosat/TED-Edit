@@ -1,4 +1,6 @@
 """Pinnable schema details and view layers, retained while the shell is parked."""
+from functools import partial
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QFormLayout, QGroupBox, QLabel, QPushButton,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
@@ -68,6 +70,7 @@ class RightPanel(QWidget):
         self.pinned = False
         self.pages = {}
         self.controls = {}
+        self.labels = {}         # controller id -> {setting key: the row's QLabel}
         self.setObjectName("modernRightPanel")
         self.setMinimumWidth(200)
         self.resize(296, 500)
@@ -183,8 +186,10 @@ class RightPanel(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         controls, groups = {}, {}
-        entries = [(key, setting) for key, (controller, setting) in self.registry.settings()
-                   if controller.id == controller_id]
+        labels = self.labels.setdefault(controller_id, {})
+        controller = self.registry.controller(controller_id)
+        entries = [(key, setting) for key, (owner, setting) in self.registry.settings()
+                   if owner.id == controller_id]
         owned = next((PAGE_OWNS[s.editor_id] for _, s in entries if s.editor_id in PAGE_OWNS), ())
         for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
             if owned and setting.editor_id not in PAGE_OWNS and key.startswith(owned):
@@ -206,7 +211,10 @@ class RightPanel(QWidget):
                 groups[setting.group].setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
                 groups[setting.group].setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
                 layout.addWidget(box)
-            groups[setting.group].addRow(setting.label, control)
+            groups[setting.group].addRow(controller.label_for(setting.name), control)
+            labels[key] = groups[setting.group].labelForField(control)
+        if controller.RELABEL_ON:
+            self.scope._links.connect(controller.changed, partial(self._relabel, controller_id))
         for cid in tool_commands(self.registry, controller_id):
             if owned and cid.startswith(owned):
                 continue
@@ -226,6 +234,17 @@ class RightPanel(QWidget):
         self.pages[controller_id] = page, controls
         apply_theme(page)
         return page
+
+    def _relabel(self, controller_id, name):
+        """Re-read a page's labels when one of the controller's relabelling
+        settings changed (water fields per Render Mode, Decision 11)."""
+        controller = self.registry.controller(controller_id)
+        if name not in controller.RELABEL_ON:
+            return
+        for key, label in self.labels.get(controller_id, {}).items():
+            text = controller.label_for(key.split(".", 1)[1])
+            if label.text() != text:
+                label.setText(text)
 
     def target_text(self, controller_id=None):
         """The document the shown page edits: "Cinematic: name.tec",

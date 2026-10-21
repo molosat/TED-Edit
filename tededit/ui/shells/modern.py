@@ -133,7 +133,8 @@ class ModernShell(Shell):
         bottom_layout.setSpacing(0)
         self.browser = self.create_widget(AssetBrowser, self.window, self.bottom)
         self.status = self.create_widget(StatusStrip, self.bottom)
-        self.status.segments = dict.fromkeys(("renderer", "objects", "selection", "hover", "ruler", "message"), "")
+        self.status.segments = dict.fromkeys(("renderer", "render", "modifiers", "objects", "selection", "hover",
+                                              "ruler", "message"), "")
         bottom_layout.addWidget(self.browser)
         bottom_layout.addWidget(self.status)
 
@@ -349,6 +350,7 @@ class ModernShell(Shell):
         self.ever_bound = True
         window, binder, links = self.window, self.binder, self.links
         binder.bind(self.renderer_combo, "session.renderer")
+        binder.register_editor("session.modifiers", self.status)   # the strip's modifiers segment (D16)
         binder.bind_command(self.legacy_button, "interface.legacy")
         binder.bind_command(self.retry_button, "renderer.retry_3d")
         binder.bind_command(self.reset_hints_button, "hints.reset")
@@ -371,6 +373,7 @@ class ModernShell(Shell):
         self.sync_tool_presentation()
         self._refresh_overlays()
         self._session_changed("renderer")
+        self._session_changed("modifiers")
         self.status.set_segment("selection", f"{len(window.session.selection)} selected")
 
     def _details_requested(self, key):
@@ -411,6 +414,8 @@ class ModernShell(Shell):
     def _session_changed(self, name):
         if name == "renderer":
             self.status.set_segment("renderer", self.window.controllers.session_controller.get("renderer"))
+        elif name == "modifiers":
+            self.status.set_segment("modifiers", self.window.controllers.session_controller.get("modifiers"))
         elif name == "tool":
             self.sync_tool_presentation()
             if not getattr(self, "_activating_rail", False) and self.entry in self.RAIL_TOOLS:

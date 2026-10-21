@@ -312,11 +312,10 @@ def test_environment_page_targets_and_files_in_modern(make_window, app, feature_
 # and T) and I17 (frames and options); M2 delivered I4 and I5 (playback) and
 # I9 (capture). test_phase5_retained.py now pins those rows.
 DEFERRED = {
- "I11": "Live colour preview is deferred to Phase 5",
  "planet-filter": "The planet filter is optional and not scheduled",
 }
 # Words a delivered control for the row would carry in its key or label.
-DEFERRED_WORDS = {"I11": ("colour_preview", "color_preview"), "planet-filter": ("planet",)}
+DEFERRED_WORDS = {"planet-filter": ("planet",)}
 STAND_INS = {}
 
 

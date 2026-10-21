@@ -207,6 +207,7 @@ class EventsEditor(QWidget):
                    ("Hard point", self.hard_point), ("Hard point name", self.hard_point_name)]
         per_row = 1 if compact else 3
         for i, (label, widget) in enumerate(widgets):
+            widget.setToolTip(f"{label} of the selected event")
             editors.addWidget(QLabel(label), i // per_row, (i % per_row) * 2)
             editors.addWidget(widget, i // per_row, (i % per_row) * 2 + 1)
         layout.addLayout(editors)

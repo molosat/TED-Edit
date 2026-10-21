@@ -28,13 +28,15 @@ def test_modern_golden(name, app):
     assert ok, f"{name}: {fraction:.3%} changed; use --diff {name}"
 
 
-TABS = {"selection_mixed": "Selection", "outliner": "Outliner", "history": "History"}
+TABS = {"selection_mixed": "Selection", "outliner": "Outliner", "history": "History",
+        "objects_dock_categories": "Outliner"}
 TOOL_STATES = {"decals_bar": ("Decals", "decals"), "tracks_pending": ("Tracks", "tracks"),
                "zones_details": ("AI Zones", "zones"), "cinematics_details_pinned": ("Height", "cinematics"),
                "cinematics_bar_options": ("Cinematics", "cinematics"),
                "cinematics_playback": ("Cinematics", "cinematics"),
                "cinematics_capture_details": ("Cinematics", "cinematics"),
-               "events_details": ("Cinematics", "events"), "environment_details": ("Environment", "environment")}
+               "events_details": ("Cinematics", "events"), "environment_details": ("Environment", "environment"),
+               "water_lava_labels": ("Water", "water"), "environment_map_group": ("Environment", "environment")}
 
 
 @pytest.mark.parametrize("name", golden.SCENES)
@@ -63,6 +65,12 @@ def test_every_scene_builds_its_modern_state(name, app):
                 if name == "tracks_pending":
                     assert window.controllers.tracks.pending.active
                     assert shell.context_bar.findChild(QPushButton, "tracks.finish_track").isVisible()
+                if name == "water_lava_labels":
+                    assert window.controllers.water.render_mode() == "Lava"
+                    assert panel.labels["water"]["water.color_1"].text() == "Crust Specular"
+                if name == "environment_map_group":
+                    editor = panel.controls["environment.fields"]
+                    assert editor.tabs.tabText(editor.tabs.currentIndex()) == "Map"
                 return
             if name not in golden.OBJECT_SCENES:
                 return

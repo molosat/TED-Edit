@@ -413,6 +413,20 @@ WATER_FIELDS = {
        for bank in ("bump", "water") for name in ("size", "tilt", "velocity", "direction")},
 }
 WATER_NAMES = tuple(WATER_FIELDS)
+UNUSED = "Unused"
+# Decision 11 (inventory section 11): per Render Mode, the editor relabels the
+# two scrolling banks (headings), the two colours and the three textures.
+# Values are never rewritten; an Unused field is inert until the mode changes.
+WATER_LABELS = {
+    "None": {"bump": UNUSED, "water": UNUSED, "color_1": UNUSED, "color_2": UNUSED,
+             "bump_high": UNUSED, "bump_low": UNUSED, "texture_2": UNUSED},
+    "Water": {"bump": "Bump scrolling", "water": "Water Texture scrolling", "color_1": "Color", "color_2": UNUSED,
+              "bump_high": "High LOD", "bump_low": "Low LOD", "texture_2": UNUSED},
+    "Lava": {"bump": "Lava scrolling", "water": "Crust scrolling", "color_1": "Crust Specular", "color_2": UNUSED,
+             "bump_high": "Lava Texture", "bump_low": "Crust Texture", "texture_2": "Crust Bump"},
+    "Ice": {"bump": "Ice Texture", "water": "Bump Texture", "color_1": "Ice Diffuse", "color_2": UNUSED,
+            "bump_high": "Ice Texture", "bump_low": "Ice Bump", "texture_2": UNUSED},
+}
 
 
 def _water_bounds(controller, name):
@@ -495,6 +509,41 @@ class WaterController(TerrainController):
     def field_for(self, name):
         return WATER_FIELDS[name]
 
+    def preview_field(self, name):
+        return WATER_FIELDS.get(name)
+
+    RELABEL_ON = ("render_mode",)
+
+    def render_mode(self):
+        """The mode the labels follow, or None when the record is unset or unreadable."""
+        mode = self.get("render_mode") if self.map_document is not None else None
+        return mode if mode in WATER_LABELS else None
+
+    def heading_for(self, bank):
+        """The heading of a scrolling bank ("bump" or "water") in the current mode."""
+        mode = self.render_mode()
+        if mode is None:
+            return {"bump": "Bump scrolling", "water": "Water Texture scrolling"}[bank]
+        return WATER_LABELS[mode][bank]
+
+    def label_for(self, name):
+        mode = self.render_mode()
+        if mode is not None and name in WATER_LABELS[mode]:
+            return WATER_LABELS[mode][name]
+        for bank in ("bump", "water"):
+            if name.startswith(f"{bank}_scroll_") and mode is not None:
+                return f"{self.heading_for(bank)}: {name.rsplit('_', 1)[1]}"
+        return super().label_for(name)
+
+    def is_unused(self, name):
+        mode = self.render_mode()
+        if mode is None:
+            return False
+        if name in WATER_LABELS[mode]:
+            return WATER_LABELS[mode][name] == UNUSED
+        return any(name.startswith(f"{bank}_scroll_") and WATER_LABELS[mode][bank] == UNUSED
+                   for bank in ("bump", "water"))
+
     def record_read(self, name):
         return getattr(self, "_record_reads", {}).get(name)
 
@@ -514,8 +563,12 @@ class WaterController(TerrainController):
             return ValueState.CONCRETE
 
     def record_applicability(self, name):
-        return getattr(self, "_record_states", {}).get(name,
+        state = getattr(self, "_record_states", {}).get(name,
             Applicability.when(False, "Open a map with readable Water settings"))
+        if state.enabled and self.is_unused(name):
+            reason = f"Unused in {self.render_mode()} mode"
+            return Applicability.when(False, reason, reason)
+        return state
 
     def commit_record(self, name, value):
         state = self.record_applicability(name)

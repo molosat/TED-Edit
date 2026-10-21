@@ -107,6 +107,7 @@ class Setting:
     legacy_alias: str | None = None
     modern: bool = False
     surface: str = "details"
+    tooltip: str | None = None             # the control's tooltip; the label when None (Decision 12)
 
     @property
     def editor(self):
@@ -183,6 +184,16 @@ class Command:
     legacy_alias: str | None = None
     modern: bool = False
     scope: str = "global"
+    tooltip: str | None = None             # the trigger's tooltip and the menu status tip; the label when None
+
+    @property
+    def plain_label(self):
+        """The label without its menu mnemonic marker."""
+        return self.label.replace("&", "")
+
+    @property
+    def description(self):
+        return self.tooltip or self.plain_label
 
     def state(self, controller):
         return self.availability(controller) if self.availability is not None else ENABLED

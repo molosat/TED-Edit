@@ -49,6 +49,20 @@ def _land_transform(controller):
                               "Open an editable land map")
 
 
+def _has_map(controller):
+    return Applicability.when(_doc(controller) is not None, "Open a map")
+
+
+def _shadows(controller):
+    """The lighting gate's reason (Decision 9): land maps with terrain only."""
+    doc = _doc(controller)
+    kind = getattr(doc, "kind", None)    # partial viewer documents carry no kind
+    if kind == "space":
+        return Applicability.when(False, "Space maps have no editable terrain or lighting")
+    return Applicability.when(kind == "land" and getattr(doc, "editable", False)
+                              and getattr(doc, "light", None) is not None, "Open an editable land map")
+
+
 def _target(controller):
     """The document Undo and Redo act on: the last edited one (Session.target)."""
     kind = controller.session.target
@@ -144,6 +158,11 @@ class SessionController(ToolController):
                 choices=tuple((m, f"Every {m} minutes" if m else "Off") for m in AUTOSAVE_MINUTES)),
         Setting("renderer", str, "OpenGL", "3D renderer", "Settings", 3, state_source=StateSource.SESSION,
                 choices=RENDERERS, modern=True),
+        # Decision 12 (D16): the modifiers held with viewport focus ("SHIFT",
+        # "CTRL", "SHIFT CTRL" or ""), published by the viewport input and
+        # shown by the status readouts.
+        Setting("modifiers", str, "", "Held modifiers", "Status", 4, modern=True,
+                tooltip="Modifier keys held while the viewport has focus"),
     )
 
     COMMANDS = (
@@ -171,6 +190,10 @@ class SessionController(ToolController):
                 legacy_alias="Rotate Map"),
         Command("map.resize", "Resize Map...", "resize_map", availability=_land_transform,
                 legacy_alias="Resize Map"),
+        Command("map.properties", "Map Properties…", "map_properties", shortcut=("Ctrl+M",),
+                availability=_has_map, transaction_boundary="none", legacy_alias="Map Properties"),
+        Command("map.compute_shadows", "Compute Terrain Shadows", "compute_shadows", shortcut=("Ctrl+E",),
+                availability=_shadows, legacy_alias="Compute Terrain Shadows"),
         Command("settings.game_folder", "Game folder…", "choose_game_folder", target_document="none",
                 transaction_boundary="none"),
         Command("settings.mod_folder", "Choose mod folder…", "choose_mod_folder", target_document="none",
@@ -355,6 +378,21 @@ class SessionController(ToolController):
 
     def resize_map(self, **parameters):
         return self.resize(**parameters) if parameters else self.host.resize_map()
+
+    def map_properties(self):
+        """J1: the Map group of the settings, in whichever shell is up."""
+        return self._host_call("show_map_properties")
+
+    def compute_shadows(self):
+        """J7 (Decision 9): bake the lighting into the preview as one undo
+        entry, and let the next save bake through the kernel."""
+        doc = _doc(self)
+        self.hub.end_stroke()
+        if self.guarded("", doc.compute_shadows) is None:
+            return False
+        self.set("recompute_lighting", True)
+        self.report("info", "Lighting recomputed; it is written at the next save")
+        return True
 
     def _transform(self, operation, message):
         try:

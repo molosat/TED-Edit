@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QApplication, QColorDialog, QAbstractSpinBox, QLineEdit
+from PySide6.QtWidgets import QApplication, QAbstractSpinBox, QLineEdit
 
 from tededit import fields, kernel
 from tededit.document import MapDocument
@@ -48,8 +48,9 @@ def test_build_edit_spin_colour_string_and_undo(dock, settings_map, monkeypatch)
     assert len(doc.history.labels) == 1
     assert "camera.pitch" in pitch.spins[0].toolTip() and "cited" in pitch.toolTip()
     colour = dock.editors["env.sun_diffuse"]
-    monkeypatch.setattr(QColorDialog, "getColor", lambda *a, **k: QColor(10, 20, 30))
-    colour.colour.click()
+    colour.colour.click()                                   # the live-preview dialog (I11)
+    colour.colour_dialog.setCurrentColor(QColor(10, 20, 30))
+    colour.colour_dialog.accept()
     assert fields.read_value(doc, "env.sun_diffuse", {"env": 0}) == pytest.approx((10/255, 20/255, 30/255))
     assert len(doc.history.labels) == 2
     string = dock.editors["map.name"]

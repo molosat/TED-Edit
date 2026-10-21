@@ -5,7 +5,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QIcon, QPixmap, QValidator
-from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDockWidget, QFileDialog,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFileDialog,
                               QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
                               QLineEdit, QPushButton, QScrollArea, QSpinBox,
                               QTabWidget, QVBoxLayout, QWidget)
@@ -200,10 +200,36 @@ class FieldEditor(QWidget):
                 self.dock.commit(self.spec, self.value())
 
     def choose_colour(self):
+        """Open the live-preview colour dialog (I11): the view follows the
+        picker, OK writes one entry, Cancel restores."""
+        from .colour_dialog import ColourPreviewer
         current = fields.read_value(self.displayed_document, self.spec.name, self.displayed_target)
-        colour = QColorDialog.getColor(QColor.fromRgbF(*current), self, self.spec.label)
-        if colour.isValid():
-            self.dock.commit(self.spec, (colour.redF(), colour.greenF(), colour.blueF()))
+        adapter = getattr(self, "water_adapter", None)
+        controller = adapter.controller if adapter is not None else self.dock.controller
+        self._colour_previewer = ColourPreviewer(self, controller, self.spec.name, paint=self._paint_colour,
+                                                 commit=self._commit_colour, restore=self._restore_colour)
+        self._colour_previewer.open(current if current is not None else (0., 0., 0.), self.spec.label)
+
+    @property
+    def colour_dialog(self):
+        previewer = getattr(self, "_colour_previewer", None)
+        return previewer.dialog if previewer is not None else None
+
+    def _paint_colour(self, rgb):
+        self.colour.setStyleSheet(f"background-color: {QColor.fromRgbF(*rgb).name()}")
+
+    def _commit_colour(self, rgb):
+        adapter = getattr(self, "water_adapter", None)
+        if adapter is not None:                 # the Water record contract (refresh, applicability)
+            adapter.controller.set(adapter.name, tuple(rgb))
+            adapter.refresh()
+        else:
+            self.dock.commit(self.spec, tuple(rgb))
+
+    def _restore_colour(self):
+        current = fields.read_value(self.displayed_document, self.spec.name, self.displayed_target)
+        if current is not None:
+            self._paint_colour(current)
 
 
 class WaterFieldAdapter:
@@ -211,6 +237,7 @@ class WaterFieldAdapter:
 
     def __init__(self, editor, controller, name, scope):
         self.editor, self.controller, self.name, self.scope = editor, controller, name, scope
+        self.tip = editor.toolTip()
         editor.water_adapter = self
         scope.register_editor(f"water.{name}", editor, prepare=self.prepare_pending)
         scope._links.connect(controller.changed, self._changed)
@@ -228,6 +255,17 @@ class WaterFieldAdapter:
             self.editor.load(fields.read_field(dock.document, self.controller.field_for(self.name)))
         finally:
             dock._loading = False
+        self.apply_state()
+
+    def apply_state(self):
+        """An Unused field (Decision 11) is inert in this mode: disabled, with
+        the reason as its tooltip; the value stays displayed and stored."""
+        editor = self.editor
+        if self.controller.is_unused(self.name):
+            editor.setEnabled(False)
+            editor.setToolTip(self.controller.record_applicability(self.name).reason)
+        elif editor.toolTip() != self.tip:
+            editor.setToolTip(self.tip)
 
     def commit(self):
         accepted = self.controller.set(self.name, self.editor.value())
@@ -280,6 +318,8 @@ class EnvironmentEditor(QWidget):
         self._links.connect(self.controller.status, self._status)
         self._links.connect(self.controller.changed, self._controller_changed)
         self._links.connect(self.controllers.texture.changed, self._texture_changed)
+        self._links.connect(self.controllers.water.changed, self._water_changed)
+        self.water_labels = {}   # water setting name -> the row's QLabel (relabelled per Render Mode)
         self._follow_map, self._stale = follow_map, False
         # Compact (Modern Tool Details): labels above fields, and the outer
         # panel scrolls instead of a scroll area per field group.
@@ -333,6 +373,20 @@ class EnvironmentEditor(QWidget):
         if self._deferred:
             self.configure(self.document)
 
+    def show_group(self, group):
+        """Select the page of a field group ("Map", "Water", ...); False when
+        the current document has no such group."""
+        self.realize()
+        tabs = getattr(self, "tabs", None)
+        if tabs is None:
+            return False
+        title = group.replace("/", " · ")
+        for index in range(tabs.count()):
+            if tabs.tabText(index) == title:
+                tabs.setCurrentIndex(index)
+                return True
+        return False
+
     def _refresh_stale(self):
         if self._stale and self._page_binder is not None:   # not after release()
             self.refresh(force=True)
@@ -366,6 +420,7 @@ class EnvironmentEditor(QWidget):
         if old is not None:
             old.deleteLater()
         self.editors, self.selectors = {}, {}
+        self.water_labels = {}
         self.environment_buttons = {}
         self.material_set_buttons = {}
         self.environment_current = self.environment_available = None
@@ -408,7 +463,9 @@ class EnvironmentEditor(QWidget):
             if any(s.name.startswith("env.") for s in specs) or group == "Layer materials":
                 selector = QComboBox()
                 self.selectors[group] = selector
-                form.addRow("Layer slot" if group == "Layer materials" else "Environment index", selector)
+                caption = "Layer slot" if group == "Layer materials" else "Environment index"
+                selector.setToolTip(f"{caption} the fields below edit")
+                form.addRow(caption, selector)
                 selector.currentIndexChanged.connect(lambda *_, g=group, s=selector: self._target_chosen(g, s))
             if group == "Layer materials":
                 for action in ("save", "load"):
@@ -425,6 +482,9 @@ class EnvironmentEditor(QWidget):
                 if spec.name in WATER_FIELDS.values():
                     name = next(n for n, field in WATER_FIELDS.items() if field == spec.name)
                     WaterFieldAdapter(editor, self.controllers.water, name, self._page_binder)
+                    form.addRow(self.controllers.water.label_for(name), editor)
+                    self.water_labels[name] = form.labelForField(editor)
+                    continue
                 form.addRow(spec.label, editor)
             if self._compact:
                 self.tabs.addTab(page, group.replace("/", " · "))
@@ -510,8 +570,28 @@ class EnvironmentEditor(QWidget):
             for editor in self.editors.values():
                 read = current.get(editor.spec.name, self.target(editor.spec))
                 editor.load(read)
+                adapter = getattr(editor, "water_adapter", None)
+                if adapter is not None:
+                    adapter.apply_state()
         finally:
             self._loading = False
+        self._relabel_water()
+
+    def _water_changed(self, name):
+        if name in self.controllers.water.RELABEL_ON:
+            self._relabel_water()
+
+    def _relabel_water(self):
+        """Decision 11: the water rows re-read their labels and Unused state
+        when the Render Mode changes; the values stay."""
+        water = self.controllers.water
+        for name, label in self.water_labels.items():
+            text = water.label_for(name)
+            if label.text() != text:
+                label.setText(text)
+            adapter = getattr(self.editors.get(water.field_for(name)), "water_adapter", None)
+            if adapter is not None and not self._loading:
+                adapter.apply_state()
 
     def release(self):
         self._stale = False

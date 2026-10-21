@@ -210,15 +210,15 @@ def test_record_float_control_commits_once_on_editing_finished(controls, land_ma
     assert len(land_map.history.labels) == 1
 
 
-def test_water_colour_dialog_cancel_does_not_preview(controls, land_map, monkeypatch):
+def test_water_colour_dialog_cancel_does_not_preview(controls, land_map):
     from PySide6.QtGui import QColor
-    from PySide6.QtWidgets import QColorDialog
     _, _, build = controls
     control = build("water.color_1")
     before = land_map.preview_bytes, land_map.history.labels
-    monkeypatch.setattr(QColorDialog, "getColor", lambda *a: QColor())
     control.choose_colour()
-    assert (land_map.preview_bytes, land_map.history.labels) == before
+    control.dialog.setCurrentColor(QColor(10, 20, 30))      # previews the view, never the document
+    control.dialog.reject()
+    assert (land_map.preview_bytes, land_map.history.labels) == before and not land_map.colour_overrides
 
 
 def test_generated_choice_refresh_after_material_load_and_undo(app, material_map):

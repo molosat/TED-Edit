@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QComboBox, QColorDialog,
+from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QComboBox,
                               QHBoxLayout, QLayout, QLineEdit, QPushButton, QSizePolicy,
                               QSlider, QStyle, QStyleOptionFrame, QWidget)
 
@@ -627,12 +627,35 @@ class ColourSwatch(BoundControl):
         pixmap.fill(colour)
         return QIcon(pixmap)
 
+    def set_preview_source(self, controller, field):
+        """The controller and kernel field a live preview routes through
+        (build_control sets it); None previews the swatch alone."""
+        self._preview_source = (controller, field)
+
     def choose_colour(self):
-        colour = QColorDialog.getColor(QColor.fromRgbF(*(self._value or (0, 0, 0))), self)
-        if colour.isValid():
-            self._value = (colour.redF(), colour.greenF(), colour.blueF())
-            self.edited.emit()
-            self.committed.emit()
+        """Open the live-preview colour dialog (I11): OK commits one entry
+        through the binding, Cancel restores the bound value."""
+        from ..colour_dialog import ColourPreviewer
+        controller, field = getattr(self, "_preview_source", (None, None))
+        self._previewer = ColourPreviewer(self, controller, field, paint=self._paint, commit=self._commit,
+                                          restore=self._restore)
+        self._previewer.open(self._value or (0., 0., 0.))
+
+    @property
+    def dialog(self):
+        previewer = getattr(self, "_previewer", None)
+        return previewer.dialog if previewer is not None else None
+
+    def _paint(self, rgb):
+        self.button.setIcon(self._icon(QColor.fromRgbF(*rgb)))
+
+    def _commit(self, rgb):
+        self._value = tuple(rgb)
+        self.edited.emit()
+        self.committed.emit()
+
+    def _restore(self):
+        self.set_binding_value(self._value)
 
     def draft_focus_widget(self):
         return self.button

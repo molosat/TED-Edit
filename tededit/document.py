@@ -44,6 +44,25 @@ class ObjectClipboardEntry:
     kind: str = "land"
 
 
+PLAYABLE_BOUNDS = {"map.playable_min": "map.playable_max", "map.playable_max": "map.playable_min"}
+
+
+def _bounds_xy(value):
+    """(x, y) of a playable corner; a scalar variant ({"form": "scalar", ...}
+    or a bare number) applies to both."""
+    if isinstance(value, dict):
+        value = value.get("value")
+    if isinstance(value, (int, float)):
+        return (float(value), float(value))
+    try:
+        parts = tuple(float(v) for v in value)
+    except TypeError:
+        return None
+    if len(parts) == 1:
+        return (parts[0], parts[0])
+    return parts[:2] if len(parts) >= 2 else None
+
+
 def _replay(base, operations, path, light, preview, checkpoint=None):
     """Replay the operations; returns (bytes, opened, checkpoint) for the next replay."""
     current, checkpoint = kernel.stage_operations_from(checkpoint, base, operations)
@@ -94,6 +113,13 @@ class MapDocument:
         self.light = self._readonly(opened.model.light)
         self._saved = self._snapshots()
         self._lit_heights = None if self.heights is None else self.heights.copy()
+        # The lit heights of the light on disk while the preview holds an
+        # in-session bake (compute_shadows); None when the two agree.
+        self._file_lit_heights = None
+        # Live colour preview (I11): {kernel field name: (r, g, b)} the 3D
+        # view reads in place of the record; never part of the bytes,
+        # the history or the dirty state. settings_revision carries it.
+        self.colour_overrides = {}
         # Set by recover: the autosaved copy's light was stale for its heights.
         self.recovered_lighting_stale = False
         # Set by recover: the map file changed after the autosaved edits began.
@@ -178,7 +204,11 @@ class MapDocument:
         """Objects whose identities change whenever a settings read can:
         every settings writer and transform replaces the signature (Undo and
         Redo restore it), and Save the opened bytes. Brush strokes, object
-        and feature edits change neither."""
+        and feature edits change neither. A live colour preview adds its
+        overrides (a new tuple per change)."""
+        overrides = self.colour_overrides
+        if overrides:
+            return (self._settings_signature, self.original_bytes, tuple(sorted(overrides.items())))
         return (self._settings_signature, self.original_bytes)
 
     @property
@@ -217,6 +247,7 @@ class MapDocument:
             self.light = None if light is None else np.frombuffer(light, dtype=np.uint8).reshape(shape)
             self._lit_heights = (None if lit_heights is None else
                                 np.frombuffer(lit_heights, dtype=np.int16).reshape(shape).copy())
+            self._file_lit_heights = None
             self.errors = dict(errors)
             self._transform_state = transform_state
         self._refresh_layer_names()
@@ -306,8 +337,24 @@ class MapDocument:
             options["texture_catalog"] = self.texture_catalog
         return edit.SetField(name, None if target is None else dict(target), deepcopy(value), **options)
 
+    def _check_playable_bounds(self, name, value):
+        """Refuse an inverted playable rectangle (J1): the editor stores one."""
+        if name not in PLAYABLE_BOUNDS:
+            return
+        from . import fields
+        partner = fields.read_value(self, PLAYABLE_BOUNDS[name])
+        if partner is None:
+            return
+        low, high = (value, partner) if name == "map.playable_min" else (partner, value)
+        low, high = _bounds_xy(low), _bounds_xy(high)
+        if low is None or high is None:
+            return
+        if low[0] > high[0] or low[1] > high[1]:
+            raise kernel.WriteRefusal("inverted-bounds", "Playable bounds would be inverted")
+
     def set_field(self, name, target, value):
         """Validate a SetField before touching history, pending ops or preview."""
+        self._check_playable_bounds(name, value)
         op = self._field_operation(name, target, value)
         edit = kernel.import_kernel_module("ted_edit")
         try:
@@ -566,6 +613,10 @@ class MapDocument:
             raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
         if self.history.stroke is not None:
             raise kernel.WriteRefusal("active-stroke", "Finish the stroke before transforming the map")
+        if self._file_lit_heights is not None:
+            # The transform works from the replayed file light; the in-session
+            # bake (compute_shadows) is dropped with it.
+            self._lit_heights, self._file_lit_heights = self._file_lit_heights, None
         # Brushes are deferred in preview_bytes. Replay them before transforming,
         # and retain any direct plane changes as ordered intents as well.
         current, opened = self._replay_operations()
@@ -1196,10 +1247,10 @@ class MapDocument:
         return self.history.end_stroke()
 
     def undo(self):
-        return self.history.undo()
+        return self._lighting_restored(self.history.undo(), "before")
 
     def redo(self):
-        return self.history.redo()
+        return self._lighting_restored(self.history.redo(), "after")
 
     @property
     def can_undo(self):
@@ -1230,6 +1281,65 @@ class MapDocument:
         self._notify()
         return count
 
+    def _stage_current(self, *, recompute_lighting=False):
+        """The bytes Save installs for the current state, through the kernel's
+        replay and gates. Keeps the replay checkpoint for undo after save. The
+        safe preview path coalesces independent terrain samples; other intents
+        keep ordered brush windows (e.g. naming a slot before painting it).
+        No field/record bytes are reconstructed by TED-Edit."""
+        replayed, base = self._save_base()
+        baseline = {"heights": base.heights, "layers": base.model.layers,
+                    "passability": base.model.passability}
+        planes = {name: getattr(self, name) for name, values in baseline.items()
+                  if values is not None and not np.array_equal(getattr(self, name), values)}
+        return kernel.stage_document(replayed, planes, recompute_lighting=recompute_lighting)
+
+    def compute_shadows(self):
+        """Bake the lighting into the preview now, as one undoable, dirtying
+        entry (Decision 9). The kernel's lighting gate admits only its own bake,
+        so the plane comes from the bytes a Save with recompute_lighting would
+        write; nothing is written, and the next Save bakes through the kernel
+        again. Returns True when the preview changed."""
+        if self.kind == "space":
+            raise kernel.WriteRefusal("terrain-unavailable", "Space maps have no editable terrain or lighting")
+        if self.kind != "land" or not self.editable or self.light is None:
+            raise kernel.WriteRefusal("read-only-map", "Lighting needs an editable land map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke before computing shadows")
+        staged = self._stage_current(recompute_lighting=True)
+        baked = kernel.open_document(self.path, staged).model.light
+        if baked is None or baked.shape != self.light.shape:
+            raise kernel.WriteRefusal("lighting-gate", "the baked lighting does not fit the map")
+        lit_before, lit_after = self._lit_heights, self.heights.copy()
+        light = np.array(self.light, copy=True)           # the preview plane becomes writable
+        self.light = light
+        stroke = self.begin_stroke("Compute Terrain Shadows")
+        self.history.capture("light", slice(0, light.shape[0]), slice(0, light.shape[1]))
+        light[...] = baked
+        stroke.lit_heights = (lit_before, lit_after)      # undo and redo move the stale check with the plane
+        file_lit_heights = self._file_lit_heights
+        if file_lit_heights is None:
+            self._file_lit_heights = lit_before           # the file's light stays stale until a baking save
+        self._lit_heights = lit_after
+        entries = len(self.history._undo)
+        self.end_stroke()
+        changed = len(self.history._undo) != entries
+        if not changed:
+            self._file_lit_heights = file_lit_heights     # the file already holds this plane
+        self._notify()
+        return changed
+
+    def _lighting_restored(self, restored, which):
+        """After undo/redo: a bake entry carries the lit heights of each side."""
+        if restored and self.history.last_restored is not None:
+            entry = self.history.last_restored[0]
+            lit = getattr(entry, "lit_heights", None)
+            if lit is not None:
+                before, after = lit
+                self._lit_heights = before if which == "before" else after
+                self._file_lit_heights = None if which == "before" else before
+        return restored
+
     def save(self, path=None, *, backup=True, recompute_lighting=False) -> SaveResult:
         target = self.path if path is None else Path(path)
         if target is None:
@@ -1245,21 +1355,8 @@ class MapDocument:
             if self.path is not None and target.resolve() == self.path.resolve() and target.exists():
                 if target.read_bytes() != self.original_bytes:
                     raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
-            # Keep the replay checkpoint for undo after save. The safe preview
-            # path coalesces independent terrain samples; other intents keep
-            # ordered brush windows (e.g. naming a slot before painting it).
-            # No field/record bytes are reconstructed by TED-Edit.
             source = self._object_base_bytes
-            replayed, base = self._save_base()
-            baseline = {"heights": base.heights, "layers": base.model.layers,
-                        "passability": base.model.passability}
-            planes = {name: getattr(self, name) for name, values in baseline.items()
-                      if values is not None and not np.array_equal(getattr(self, name), values)}
-            terrain_stage = kernel.stage_document(
-                replayed, planes,
-                recompute_lighting=recompute_lighting,
-            )
-            staged = terrain_stage
+            staged = self._stage_current(recompute_lighting=recompute_lighting)
             # All reads needed to adopt the saved state precede installation.
             opened = kernel.open_document(target, staged)
             checkpoint = (kernel.retain_baked_lighting(source, staged)
@@ -1287,6 +1384,9 @@ class MapDocument:
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
             self.recovered_lighting_stale = False
+        elif self._file_lit_heights is not None:
+            self._lit_heights = self._file_lit_heights   # the in-session bake was not written
+        self._file_lit_heights = None
         self.clamps = 0
         self._notify_saved()
         return result
@@ -1319,6 +1419,9 @@ class MapDocument:
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
             self.recovered_lighting_stale = False
+        elif self._file_lit_heights is not None:
+            self._lit_heights = self._file_lit_heights   # the in-session bake was not written
+        self._file_lit_heights = None
         result = SaveResult(target, True, (), {}, self.clamps, recompute_lighting,
                             self.lighting_stale, backup_path)
         self.clamps = 0

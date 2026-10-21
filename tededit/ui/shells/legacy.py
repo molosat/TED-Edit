@@ -32,7 +32,7 @@ class LegacyShell(Shell):
             "settings": SettingsDock, "features": FeaturesDock,
         }
         for name, _area in DOCKS:
-            options = {} if name == "objects" else {"controllers": hub, "binder": binder}
+            options = {"controllers": hub, "binder": binder}
             if name in ("cinematics", "events"):
                 options.update(settings=window.settings, session=window.session)
             dock = self.create_widget(factories[name], window, **options)
@@ -51,6 +51,7 @@ class LegacyShell(Shell):
         links.connect(docks["properties"].move_requested, window._property_move)
         links.connect(docks["properties"].heading_requested, window._property_rotate)
         links.connect(docks["placement"].changed, window._request_object_actions)
+        self.binder.register_editor("session.modifiers", window.modifier_status)   # the status bar pane (D16)
 
     def sync(self):
         """Bespoke views missed notifications while parked; controllers stayed live."""
@@ -88,7 +89,9 @@ class LegacyShell(Shell):
             self.faction_menu = self.create_widget(FactionMenu, self.binder.scope(self.window), self.window)
         window.view_menu.addMenu(self.faction_menu)
         for name, _area in DOCKS:
-            window.view_menu.addAction(self.docks[name].toggleViewAction())
+            action = self.docks[name].toggleViewAction()
+            action.setStatusTip(f"Show or hide the {self.docks[name].windowTitle()} dock")   # A21
+            window.view_menu.addAction(action)
 
     def layout_ready(self):
         if not self._layout_restored:

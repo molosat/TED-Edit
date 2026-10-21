@@ -30,7 +30,9 @@ def initial_payload(spec):
     if codec == "u8":
         return b"\x00"
     if codec in ("u32", "u32_enum"):
-        return struct.pack("<I", 0)
+        # Render Mode Water (1), the common case: mode None labels every
+        # water field Unused and makes it inert (Decision 11, F27).
+        return struct.pack("<I", 1 if spec.name == "terrain.water_render_mode" else 0)
     if codec == "utf16z":
         return "Fixture".encode("utf-16-le") + b"\x00\x00"
     return b"FIXTURE\x00"

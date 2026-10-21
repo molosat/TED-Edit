@@ -1,4 +1,6 @@
 """A single non-scrolling prefix of a controller's common settings."""
+from functools import partial
+
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QWidget
 from ..controls import build_control
@@ -30,6 +32,7 @@ class ContextBar(QFrame):
         self.row.setSpacing(6)
         self.pages = {}
         self.controls = {}
+        self.labels = {}         # controller id -> {setting key: QLabel}
         self.command_rows = {}   # controller id -> (holder, controller, shown)
         self.controller_id = ""
         self._revealed_key = ""
@@ -65,14 +68,19 @@ class ContextBar(QFrame):
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(6)
             controls, rows = {}, []
-            entries = [(key, setting) for key, (controller, setting) in self.registry.settings()
-                       if controller.id == controller_id and setting.surface == "bar"]
+            labels = self.labels.setdefault(controller_id, {})
+            controller = self.registry.controller(controller_id)
+            entries = [(key, setting) for key, (owner, setting) in self.registry.settings()
+                       if owner.id == controller_id and setting.surface == "bar"]
+            if controller.RELABEL_ON:
+                self.scope._links.connect(controller.changed, partial(self._relabel, controller_id))
             for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
                 holder = QWidget(page)
                 row = QHBoxLayout(holder)
                 row.setContentsMargins(0, 0, 0, 0)
                 row.setSpacing(4)
-                label = QLabel(setting.label, holder)
+                label = QLabel(controller.label_for(setting.name), holder)
+                labels[key] = label
                 control = build_control(self.scope, key, setting, holder, surface="bar")
                 if hasattr(control, "details_requested"):   # a compact editor opens its full form
                     self.scope._links.connect(control.details_requested, self.details_requested)
@@ -90,6 +98,18 @@ class ContextBar(QFrame):
         page.show()
         self.hints.setText(HINTS.get(controller_id, ""))
         self._schedule_overflow()
+
+    def _relabel(self, controller_id, name):
+        """Re-read the bar's labels for a controller's relabelling setting
+        (Decision 11); the water bar fields keep their names, so this is rare."""
+        controller = self.registry.controller(controller_id)
+        if name not in controller.RELABEL_ON:
+            return
+        for key, label in self.labels.get(controller_id, {}).items():
+            text = controller.label_for(key.split(".", 1)[1])
+            if label.text() != text:
+                label.setText(text)
+                self._schedule_overflow()
 
     def _build_commands(self, controller_id, page, layout):
         ids, shown = BAR_COMMANDS[controller_id]

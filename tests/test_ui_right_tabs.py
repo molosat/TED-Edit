@@ -327,12 +327,13 @@ def test_legacy_incremental_changed_ids(make_window, monkeypatch, app):
     monkeypatch.setattr(window, "_refresh_templates", lambda: pytest.fail("Types unchanged"))
     window.controllers.objects.move_object(11, 140, 140)
     app.processEvents()
-    assert len(cells) == 6
+    columns = table.columnCount()                   # one row's cells, Category included (G20)
+    assert len(cells) == columns == 7
     cells.clear()
     window.controllers.objects.select(range(11, 61))
     assert window.controllers.objects.set_field("health", 10)
     app.processEvents()
-    assert len(cells) == 300 and table.item(100, 2) is retained
+    assert len(cells) == 50 * columns and table.item(100, 2) is retained
 
 
 def test_outliner_filter_preserves_selection_without_kernel(modern_objects, monkeypatch):

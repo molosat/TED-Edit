@@ -242,10 +242,11 @@ def test_shift_wheel_cycles_add_list_without_zoom(rig):
 
 def test_eyedropper_cursor_and_return(rig):
     doc, hub, surface, router = rig
+    from tededit.ui.viewport_input import eyedropper_cursor
     mode(rig, "Eyedropper"); move(rig, 20, 20, buttons=Qt.NoButton)
-    assert surface.cursor == Qt.ForbiddenCursor
+    assert surface.cursor is eyedropper_cursor(empty=True)          # drawn, with the slash (A14)
     surface.hit = 14; move(rig, 20, 20, buttons=Qt.NoButton)
-    assert surface.cursor == Qt.PointingHandCursor
+    assert surface.cursor is eyedropper_cursor(empty=False)
     click(rig, mods=Qt.ControlModifier)
     assert hub.objects.get("mode") == "Eyedropper"
     click(rig)

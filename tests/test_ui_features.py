@@ -501,7 +501,7 @@ def test_whole_map_zone_button_gates(window, zone_geometry_map, monkeypatch, lab
     window.show_document(doc)
     dock = window.features_dock
     button = dock.commands["zones"][label]
-    assert button.isEnabled() and not button.isCheckable() and not button.toolTip()
+    assert button.isEnabled() and not button.isCheckable() and button.toolTip() == label   # A15: the command's own tooltip
     dock.selectors["zones"].setCurrentIndex(-1)
     assert button.isEnabled()  # Whole-map command needs no selected zone.
     monkeypatch.setattr(kernel.import_kernel_module("ted_edit"), flag, False)

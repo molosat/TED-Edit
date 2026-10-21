@@ -135,6 +135,10 @@ def current_environment(document):
 def _read(document, name, target, default):
     if document is None or not hasattr(document, "preview_bytes"):
         return default
+    overrides = getattr(document, "colour_overrides", None)
+    if overrides and name in overrides and (
+            not name.startswith("env.") or target == {"env": current_environment(document)}):
+        return overrides[name]   # a live colour preview (I11) for the shown environment
     value = fields.read_value(document, name, target)
     return default if value is None else value
 

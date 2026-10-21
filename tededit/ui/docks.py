@@ -114,19 +114,25 @@ class ObjectsDock(QDockWidget):
     selected = Signal(int)
     selection_changed = Signal(object)
 
-    def __init__(self, parent=None) -> None:
+    COLUMNS = ("objectid", "Type", "x", "y", "z", "team", "Category")
+
+    def __init__(self, parent=None, controllers=None, binder=None) -> None:
         super().__init__("Objects", parent)
         self.setObjectName("objectsDock")
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["objectid", "Type", "x", "y", "z", "team"])
+        # The hub gives the Category column (objects.provider) and the
+        # double-click's camera centring (G20); a bare dock gets a private one.
+        self.controllers, _binder = dock_context(parent, controllers, binder)
+        self.table = QTableWidget(0, len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(list(self.COLUMNS))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.itemSelectionChanged.connect(self._selection_changed)
+        self.table.doubleClicked.connect(self._centre_row)
         self.names = {}
         self.model = None
         self.filter = QLineEdit()
-        self.filter.setPlaceholderText("Filter object names…")
+        self.filter.setPlaceholderText("Filter object names or categories…")
         self.filter.textChanged.connect(self._filter_rows)
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -134,15 +140,23 @@ class ObjectsDock(QDockWidget):
         layout.addWidget(self.table)
         self.setWidget(body)
 
+    def _row_values(self, obj):
+        name = self.names.get(obj.type_crc, f"0x{obj.type_crc:08X}")
+        provider = getattr(self.controllers.objects, "provider", None)
+        category = "Unknown"
+        if provider is not None:
+            from ..templates import TemplateChoice
+            category = provider.category(TemplateChoice(name, "map", obj.type_crc))
+        return [str(obj.objectid), name, *(f"{p:.3f}" for p in obj.position),
+                "Yes" if obj.has_team_entry else "No", category]
+
     def configure(self, model: MapModel) -> None:
         self.model = model
         self.table.blockSignals(True)
         self.table.clearContents()
         self.table.setRowCount(len(model.objects))
         for row, obj in enumerate(model.objects):
-            values = [str(obj.objectid), self.names.get(obj.type_crc, f"0x{obj.type_crc:08X}"),
-                      *(f"{p:.3f}" for p in obj.position), "Yes" if obj.has_team_entry else "No"]
-            for column, value in enumerate(values):
+            for column, value in enumerate(self._row_values(obj)):
                 self.table.setItem(row, column, QTableWidgetItem(value))
             self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
             self.table.item(row, 1).setToolTip(f"0x{obj.type_crc:08X}")
@@ -168,9 +182,7 @@ class ObjectsDock(QDockWidget):
                 if row is None:
                     row = self.table.rowCount()
                     self.table.insertRow(row)
-                values = [str(obj.objectid), self.names.get(obj.type_crc, f"0x{obj.type_crc:08X}"),
-                          *(f"{p:.3f}" for p in obj.position), "Yes" if obj.has_team_entry else "No"]
-                for col, value in enumerate(values):
+                for col, value in enumerate(self._row_values(obj)):
                     self.table.setItem(row, col, QTableWidgetItem(value))
                 self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
         finally:
@@ -187,8 +199,25 @@ class ObjectsDock(QDockWidget):
 
     def _filter_rows(self) -> None:
         query = self.filter.text().casefold().strip()
+        category = self.COLUMNS.index("Category")
         for row in range(self.table.rowCount()):
-            self.table.setRowHidden(row, query not in self.table.item(row, 1).text().casefold())
+            texts = (self.table.item(row, 1).text(), self.table.item(row, category).text())
+            self.table.setRowHidden(row, not any(query in text.casefold() for text in texts))
+
+    def _centre_row(self, index) -> None:
+        """G20: a double-click selects the object and centres the camera on
+        it; a hidden object is neither selected nor centred (K20)."""
+        item = self.table.item(index.row(), 0)
+        if item is None:
+            return
+        objectid = item.data(Qt.UserRole)
+        self.selection_changed.emit([objectid])
+        objects = self.controllers.objects
+        if not objects.visible(objectid):
+            return
+        obj = next((o for o in self.model.objects if o.objectid == objectid), None) if self.model else None
+        if obj is not None:
+            self.controllers.camera.centre_on(float(obj.position[0]), float(obj.position[1]))
 
     def _selection_changed(self) -> None:
         rows = self.table.selectionModel().selectedRows()
@@ -238,6 +267,7 @@ class ToolsDock(QDockWidget):
             button = QToolButton()
             button.setText(tool)
             button.setCheckable(True)
+            button.setToolTip(self.controller.tool_tooltip(tool) or f"{tool} tool")
             self.group.addButton(button)
             self.buttons[tool] = button
             layout.addWidget(button)

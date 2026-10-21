@@ -127,7 +127,9 @@ def test_gl_outline_uploads_reference_arrays(adapter, monkeypatch):
     monkeypatch.setattr(GL, "glGetUniformLocation", lambda *args: 0)
     monkeypatch.setattr(GL, "glBufferData", lambda target, size, data, usage: uploads.append(data.copy()))
     monkeypatch.setattr(view, "_attributes", lambda sizes: None)
+    calls = view._draw_calls
     view._draw_brush(view._mvp())
+    assert view._draw_calls == calls + 1          # the D11 readout counts this path's glDraw* calls
     expected = np.concatenate([np.stack((p[:-1], p[1:]), axis=1).reshape(-1, 3) for p in reference])
     assert uploads[0][:, :3] == pytest.approx(expected)
     view._brush_vao = view._brush_vbo = 0

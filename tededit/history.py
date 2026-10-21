@@ -154,7 +154,13 @@ class History:
         self._restores += 1
         self.last_restored = (entry, which, self._restores)
         for name, change in entry.planes.items():
-            getattr(self.document, name)[change.rows, change.columns] = getattr(change, which)
+            plane = getattr(self.document, name)
+            if not plane.flags.writeable:
+                # The light plane is read-only kernel output after a save;
+                # restoring a bake entry writes into a copy of it.
+                plane = plane.copy()
+                setattr(self.document, name, plane)
+            plane[change.rows, change.columns] = getattr(change, which)
         state = getattr(entry, f"objects_{which}")
         if state is not None:
             self.document._restore_objects(state)

@@ -132,6 +132,13 @@
       800
     ]
   },
+  "objects_dock_categories": {
+    "sha256": "a1e011b3df4c68473a5d91198c45e3a5a6b7a39288a269e8869e0697e0babb91",
+    "size": [
+      1280,
+      800
+    ]
+  },
   "decals_bar": {
     "sha256": "d3297c80d555b7b3d7f940404fe7f3cb2f8e4f91e14811cfcae71162a822e743",
     "size": [
@@ -190,6 +197,20 @@
   },
   "environment_details": {
     "sha256": "7de73b2a4db1d21e00c19ea0e9f04d69b533ae197e6ef7d45dc043560cbee874",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "water_lava_labels": {
+    "sha256": "ed04c715072c70ba61968ff83eee01300a058ce4ed6fc7b38f0625053b7040a7",
+    "size": [
+      1280,
+      800
+    ]
+  },
+  "environment_map_group": {
+    "sha256": "cd8157ade8647ae852a52ca09e282b1a26c1b7c3eb4eab6605a5d20c54c7867f",
     "size": [
       1280,
       800

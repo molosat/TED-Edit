@@ -51,6 +51,7 @@ from .new_map_dialog import NewMapDialog
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 DEFAULT_AUTOSAVE_MINUTES = 10
+RENDER_STATS_MS = 250          # the 3D view's draw-call and frame-time readout, polled at 4 Hz (D11)
 WINDOW_STATE_VERSION = 1
 
 
@@ -262,9 +263,26 @@ class MainWindow(QMainWindow):
         self.object_status = QLabel(self)
         self.object_status.setObjectName("objectStatus")
         self.statusBar().addPermanentWidget(self.object_status)
+        # D11 and D16 (Decision 12): draw calls and frame time of the shown 3D
+        # view, polled at 4 Hz while one is shown, and the held modifiers.
+        self.render_status = QLabel(self)
+        self.render_status.setObjectName("renderStatus")
+        self.render_status.setToolTip("Draw calls and frame time of the 3D view")
+        self.statusBar().addPermanentWidget(self.render_status)
+        self.modifier_status = QLabel(self)
+        self.modifier_status.setObjectName("modifierStatus")
+        self.modifier_status.setToolTip("Modifier keys held while the viewport has focus")
+        self.statusBar().addPermanentWidget(self.modifier_status)
+        self.render_stats_timer = QTimer(self)
+        self.render_stats_timer.setInterval(RENDER_STATS_MS)
+        self.render_stats_timer.timeout.connect(self._poll_render_stats)
+        self.view_host.viewport_changed.connect(self._sync_render_poll)
+        self.controllers.session_controller.changed.connect(self._sync_modifier_status)
         self.controllers.objects.readout_changed.connect(self._update_object_status)
         self.controllers.objects.hidden_changed.connect(self._update_object_status)
         self.session.selection_changed.connect(self._update_object_status)
+        for controller in self.controllers.all():
+            controller.colour_override.connect(self._colour_override)   # live colour preview (I11)
         self._update_object_status()
         self.autosave = AutosaveStore()
         self._autosave_revision = 0
@@ -366,6 +384,47 @@ class MainWindow(QMainWindow):
 
     def _thumbnail_progress_changed(self, done, total):
         self.thumbnail_progress = done, total
+
+    def _colour_override(self, field, rgb):
+        """Route a live colour preview to the 3D view that is live now (I11)."""
+        view = self.terrain_view
+        apply = getattr(view, "set_colour_override", None) if view is not None else None
+        if callable(apply):
+            apply(field, rgb)
+
+    def _sync_modifier_status(self, name):
+        if name == "modifiers":
+            self.modifier_status.setText(self.controllers.session_controller.get("modifiers"))
+
+    def _sync_render_poll(self, *_):
+        """Poll the 3D view's frame statistics while one is shown; stop and
+        clear the readout otherwise (D11)."""
+        if self.view_host.three_d_active() and self.terrain_view is not None:
+            if not self.render_stats_timer.isActive():
+                self.render_stats_timer.start()
+            self._poll_render_stats()
+        else:
+            self.render_stats_timer.stop()
+            self._show_render_stats("")
+
+    def _poll_render_stats(self):
+        view = self.terrain_view
+        if not self.view_host.three_d_active() or view is None:
+            self._sync_render_poll()
+            return
+        stats = getattr(view, "frame_stats", None)
+        if not callable(stats) or getattr(view, "rendering_suspended", False):
+            self._show_render_stats("")      # a view without statistics, or one that is not rendering
+            return
+        draws, milliseconds = stats()
+        self._show_render_stats(f"{int(draws)} draws · {milliseconds:.1f} ms")
+
+    def _show_render_stats(self, text):
+        if self.render_status.text() != text:
+            self.render_status.setText(text)
+        status = getattr(self.shell, "status", None)
+        if status is not None and hasattr(status, "set_segment"):
+            status.set_segment("render", text)
 
     def _update_object_status(self, *_):
         c = self.controllers.objects
@@ -470,6 +529,7 @@ class MainWindow(QMainWindow):
     def _command_action(self, menu, command_id):
         _, command = self.controllers.registry.command(command_id)
         action = QAction(command.label, self)
+        action.setStatusTip(command.description)     # A21: the status bar's fly-by prompt
         if command.shortcut:
             action.setShortcuts([self._key_sequence(key) for key in command.shortcut])
         action.setData(command_id)
@@ -505,8 +565,9 @@ class MainWindow(QMainWindow):
             if command.scope == "viewport":
                 self._sync_command(command_id)
 
-    def _action(self, menu, text, slot, shortcuts=None):
+    def _action(self, menu, text, slot, shortcuts=None, status_tip=None):
         action = QAction(text, self)
+        action.setStatusTip(status_tip or text.replace("&", ""))
         if shortcuts:
             action.setShortcuts(shortcuts if isinstance(shortcuts, list) else [shortcuts])
         action.triggered.connect(slot)
@@ -527,6 +588,7 @@ class MainWindow(QMainWindow):
         self.export_preview_action = self._command_action(file_menu, "file.export_preview")
         self.test_game_action = self._command_action(file_menu, "file.test_in_game")
         self.lighting_action = QAction("Recompute lighting on save", self)
+        self.lighting_action.setStatusTip("Bake the terrain lighting through the kernel at the next save")
         self.lighting_action.setCheckable(True)
         file_menu.addAction(self.lighting_action)
         session = self.controllers.session_controller
@@ -550,12 +612,15 @@ class MainWindow(QMainWindow):
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
         self.resize_map_action = self._command_action(tools_menu, "map.resize")
+        self.map_properties_action = self._command_action(tools_menu, "map.properties")
+        self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
         self._command_action(tools_menu, "tool.events")
         self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
         view_menu = self.menuBar().addMenu("&View")
         self.view_menu = view_menu
         self.key_hints_action = QAction("Key hints", self)
+        self.key_hints_action.setStatusTip("Show the key hint strip under the view")
         self.key_hints_action.setCheckable(True)
         self.key_hints_action.setChecked(self.controllers.view.get("key_hints"))
         self.key_hints_action.toggled.connect(self._set_key_hints)
@@ -721,6 +786,8 @@ class MainWindow(QMainWindow):
     def _detach_document(self):
         self.controllers.camera.leaving()
         self.controllers.end_stroke()
+        for controller in self.controllers.all():     # a map replacement ends any live colour preview (I11)
+            controller.cancel_colour_preview()
         self._selection_order = []
         self._track_selection = (-1, -1)
         self.view.clear_track_placement()
@@ -1162,6 +1229,25 @@ class MainWindow(QMainWindow):
         dialog = RotateMapDialog(self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.controllers.session_controller.rotate(dialog.angle.value())
+
+    def show_map_properties(self):
+        """J1 (Ctrl+M): Legacy shows the Settings dock on its Map tab; Modern
+        activates Environment and opens Tool Details on the Map group."""
+        if self.document is None:
+            return False
+        if self.shell is not None and self.shell.name == "modern":
+            if not self.shell.activate_entry("Environment"):
+                return False
+            panel = self.shell.right_panel
+            panel.focus_details("environment", "environment.fields")
+            editor = panel.controls.get("environment.fields")
+            return editor is not None and editor.show_group("Map")
+        dock = self.settings_dock
+        if dock is None:
+            return False
+        dock.show()
+        dock.raise_()
+        return dock.show_group("Map")
 
     def _set_selection(self, ids):
         if self.model is None:
@@ -2511,6 +2597,7 @@ class MainWindow(QMainWindow):
         self.recent_menu.setEnabled(bool(paths))
         for path in paths:
             action = self.recent_menu.addAction(path)
+            action.setStatusTip(f"Open {path}")
             action.setData(path)
             action.triggered.connect(self._open_recent)
 

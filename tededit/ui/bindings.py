@@ -315,6 +315,8 @@ class _Binding:
         self.placeholder = editor.placeholderText() if hasattr(editor, "placeholderText") else ""
         self.button_text = widget.text() if isinstance(widget, QAbstractButton) else ""
         self.tristate = widget.isTristate() if isinstance(widget, QCheckBox) else False
+        self.base_tooltip = ""          # the control's own tooltip (bind fills it)
+        self.applied_tooltip = None     # the applicability text the binder last set, if any
 
 
 class _BindingScope:
@@ -493,6 +495,9 @@ class Binder(QObject):
                            read or _reader(widget, setting), write or _writer(widget, setting))
         self._bindings.append(binding)
         self.widgets.setdefault(key, []).append(widget)
+        if hasattr(widget, "toolTip") and not widget.toolTip():
+            widget.setToolTip(setting.tooltip or setting.label)   # every bound control has one (A15)
+        binding.base_tooltip = widget.toolTip() if hasattr(widget, "toolTip") else ""
         links = Links()
         focus_filter = None
         if hasattr(widget, "capture_draft"):
@@ -546,6 +551,10 @@ class Binder(QObject):
         controller, command = self.registry.command(command_id)
         self._watch(controller)
         self.triggers.setdefault(command_id, []).append(trigger)
+        if hasattr(trigger, "toolTip") and not trigger.toolTip():
+            trigger.setToolTip(command.description)                # every bound trigger has one (A15)
+        if isinstance(trigger, QAction) and not trigger.statusTip():
+            trigger.setStatusTip(command.description)
         registration = (trigger, controller, command)
         self._commands.append(registration)
         links = Links()
@@ -865,18 +874,29 @@ class Binder(QObject):
             widget.setEnabled(state.enabled)
         if isinstance(widget, QLineEdit):
             widget.setReadOnly(not state.enabled)
-        if state.tooltip is not None:
-            widget.setToolTip(state.tooltip)
-        elif not state.enabled:
-            widget.setToolTip(state.reason)
+        # The applicability's tooltip, else its reason while disabled; when
+        # neither applies the control's own tooltip returns (A15: a control
+        # never ends up without one). A tooltip set by the dock meanwhile is
+        # left alone.
+        tip = state.tooltip or ("" if state.enabled else state.reason)
+        applied = getattr(binding, "applied_tooltip", None)
+        if tip:
+            if widget.toolTip() != tip:
+                widget.setToolTip(tip)
+            binding.applied_tooltip = tip
+        elif applied is not None:
+            if widget.toolTip() == applied:
+                widget.setToolTip(getattr(binding, "base_tooltip", "") or binding.setting.label)
+            binding.applied_tooltip = None
 
     @staticmethod
     def _apply_command(trigger, controller, command):
         state = command.state(controller)
         if trigger.isEnabled() != state.enabled:
             trigger.setEnabled(state.enabled)
-        if state.tooltip is not None:
-            trigger.setToolTip(state.tooltip)
+        tip = state.tooltip or ("" if state.enabled else state.reason) or command.description
+        if trigger.toolTip() != tip:
+            trigger.setToolTip(tip)
 
 
     def pending_invalid(self):

@@ -221,6 +221,7 @@ class FactionMenu(FactionControl, QMenu):
         self.checks = {}
         for owner, label in entries:
             action = self.addAction(label)
+            action.setStatusTip("Show every owner's objects" if owner is None else f"Show only the objects of {label}")
             action.setCheckable(True)
             action.setData(owner)
             action.setProperty("ownerIndex", owner)
@@ -285,6 +286,7 @@ def build_control(scope, key, setting, parent, *, surface="details"):
             control = SwatchStrip(setting.choice_list(controller), parent)
         elif setting.editor_id == "colour":
             control = ColourSwatch(parent)
+            control.set_preview_source(controller, controller.preview_field(setting.name))
         elif setting.editor_id in BESPOKE:
             control = BESPOKE[setting.editor_id](scope, key, setting, parent)
             bespoke = True
@@ -311,7 +313,7 @@ def build_control(scope, key, setting, parent, *, surface="details"):
     control.setObjectName(key)
     control.setAccessibleName(setting.label)
     if not (bespoke and control.toolTip()):   # a bespoke editor's own tooltip carries its reason
-        control.setToolTip(setting.label)
+        control.setToolTip(setting.tooltip or setting.label)
     if not bespoke:
         scope.bind(control, key)
     apply_theme(control)

@@ -179,9 +179,7 @@ def test_phase3_matrix_covers_every_delivered_row():
 DEFERRED = {
  "G16-fields": "No verified kernel writer for this field",
  "G19": "The roster has no team-membership mapping; selection is keyed by objectid",
- "G20": "Hide/lock layers and the Object Overview dialog stay in parity Phase 6",
  "planet-filter": "The planet filter is optional and not scheduled",   # Phase 5 (Phase 4 Deferred list)
- "A14-artwork": "Distinct eyedropper artwork is Phase 5; Phase 3 uses stock Qt cursor shapes",
 }
 
 
@@ -199,12 +197,6 @@ def test_phase3_deferred_row_reason(app, row):
         from dataclasses import fields
         from tededit.model import ObjectInfo
         assert not {"team_id", "team_members"} & {f.name for f in fields(ObjectInfo)}, reason
-    elif row == "G20":
-        assert not [k for k in keys if k.startswith(("objects.layer", "objects.lock", "objects.overview"))], reason
-    elif row == "planet-filter":
-        assert not [k for k in keys if "planet" in k], reason
     else:
-        from PySide6.QtCore import Qt
-        from tededit.ui import viewport_input
-        source = Path(viewport_input.__file__).read_text(encoding="utf-8")
-        assert "ForbiddenCursor" in source and not hasattr(Qt.CursorShape, "EyedropperCursor"), reason
+        assert row == "planet-filter"
+        assert not [k for k in keys if "planet" in k], reason

@@ -52,6 +52,11 @@ class ToolController(QObject):
     changed = Signal(str)
     status = Signal(str, str)
     availability_changed = Signal()
+    # Live colour preview (I11): (kernel field name, rgb or None to clear),
+    # routed by the window to the 3D view; the second says the preview was
+    # cancelled from outside the dialog (a shell swap, a map replacement).
+    colour_override = Signal(str, object)
+    colour_preview_cancelled = Signal()
 
     id = ""
     title = ""
@@ -90,12 +95,64 @@ class ToolController(QObject):
         """Called once every controller of the hub exists."""
 
     def configure(self, document):
+        self.cancel_colour_preview()
         self.configured = document
         self._has_configuration = True
         self.request_refresh()
 
+    # Live colour preview (I11). The override lives on the map document as a
+    # transient (outside its bytes and history); the 3D view re-reads it.
+    def preview_field(self, name):
+        """The kernel field a colour setting previews through, or None when
+        the swatch alone previews (the water controller names its records)."""
+        return None
+
+    def preview_colour(self, field, rgb):
+        doc = self.map_document
+        if doc is None or not hasattr(doc, "colour_overrides"):
+            return False
+        self._colour_preview = field
+        doc.colour_overrides[field] = tuple(float(v) for v in rgb)
+        self.colour_override.emit(field, doc.colour_overrides[field])
+        return True
+
+    def end_colour_preview(self):
+        """Clear the override without reporting a cancel (after OK committed)."""
+        field = getattr(self, "_colour_preview", None)
+        self._colour_preview = None
+        if field is None:
+            return
+        doc = self.map_document
+        if doc is not None and hasattr(doc, "colour_overrides"):
+            doc.colour_overrides.pop(field, None)
+        self.colour_override.emit(field, None)
+
+    def colour_dialog_opened(self):
+        """A previewer's dialog is open on this controller (routed or not), so
+        cancel_colour_preview reaches it through colour_preview_cancelled."""
+        self._colour_dialogs = getattr(self, "_colour_dialogs", 0) + 1
+
+    def colour_dialog_closed(self):
+        self._colour_dialogs = max(0, getattr(self, "_colour_dialogs", 0) - 1)
+
+    def cancel_colour_preview(self):
+        routed = getattr(self, "_colour_preview", None) is not None
+        if routed:
+            self.end_colour_preview()
+        if routed or getattr(self, "_colour_dialogs", 0):
+            self.colour_preview_cancelled.emit()
+
+    # Setting names whose change re-reads every label of this controller
+    # (label_for); empty for the static schema labels.
+    RELABEL_ON = ()
+
     def setting(self, name):
         return self._settings[name]
+
+    def label_for(self, name):
+        """The label a shell shows for a setting now; the schema label unless
+        a subclass relabels (water fields per Render Mode, Decision 11)."""
+        return self._settings[name].label
 
     def get(self, name):
         setting = self._settings[name]
@@ -174,6 +231,7 @@ class ToolController(QObject):
         """Cancel uncommitted previews; subclasses also drop transient gestures."""
         for name in tuple(self._previews):
             self.cancel_preview(name)
+        self.cancel_colour_preview()
 
     def values(self):
         return dict(self._values)

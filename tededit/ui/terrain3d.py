@@ -332,6 +332,12 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         super().__init__(parent)
         self._model = None
         self._mesh = None
+        # Render readout (D11): glDraw* calls of the frame being painted, and
+        # the last presented frame's count and time (frame_stats). Tests call
+        # the _draw_* helpers outside paintGL, so the counter starts here.
+        self._draw_calls = 0
+        self._last_draw_calls = 0
+        self._frame_ms = 0.
         self._markers = np.empty((0, 6), dtype=np.float32)
         self._marker_ids = ()
         self._markers_dirty = True
@@ -1301,6 +1307,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                 GL.glBindTexture(GL.GL_TEXTURE_2D, item["texture"])
                 GL.glBindVertexArray(item["vao"])
                 GL.glDrawElements(GL.GL_TRIANGLES, track.indices.size, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+                self._draw_calls += 1
         finally:
             GL.glDepthMask(True)
             GL.glDisable(GL.GL_BLEND)
@@ -1335,6 +1342,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False,
                              np.ascontiguousarray(mvp, dtype=np.float32))
         GL.glDrawArrays(GL.GL_LINES, 0, self._brush_count)
+        self._draw_calls += 1
 
     def _draw_object_lines(self, vertices, mvp):
         if not len(vertices): return
@@ -1349,6 +1357,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False,
                              np.ascontiguousarray(mvp, dtype=np.float32))
         GL.glDrawArrays(GL.GL_LINES, 0, len(vertices))
+        self._draw_calls += 1
 
     def _draw_zone_tint(self, mvp):
         """One VBO of zone quads, rebuilt only when the zones, the selection or
@@ -1385,6 +1394,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glUniform1f(opacity, 0.35)
             GL.glBindVertexArray(self._zone_vao)
             GL.glDrawElements(GL.GL_TRIANGLES, self._zone_count, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+            self._draw_calls += 1
         finally:
             GL.glUniform1f(opacity, 0.0)
             GL.glDepthMask(GL.GL_TRUE)
@@ -1405,12 +1415,35 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def paintGL(self) -> None:
         if self._failure is not None or self._suspended:
             return
+        start = perf_counter()
+        self._draw_calls = 0
         try:
             self._paint_gl()
             self._resume_needs_frame = False
         except Exception as exc:
             self._failure = str(exc)
             self.failed.emit(self._failure)
+        self._frame_ms = (perf_counter() - start) * 1000.
+        self._last_draw_calls = self._draw_calls
+
+    def frame_stats(self):
+        """(draw calls, last frame milliseconds) for the status readout (D11,
+        Decision 12): this path's own glDraw* count; vertex counts are not
+        exposed (Q6)."""
+        return self._last_draw_calls, self._frame_ms
+
+    def set_colour_override(self, field, rgb):
+        """Live colour preview (I11). The OpenGL path reads none of the
+        environment or water colours (Q5), so the override is recorded on the
+        document for the D3D path and this view only repaints."""
+        doc = self._document
+        if doc is None or not hasattr(doc, "colour_overrides"):
+            return
+        if rgb is None:
+            doc.colour_overrides.pop(field, None)
+        else:
+            doc.colour_overrides[field] = tuple(float(v) for v in rgb)
+        self.update()
 
     def _paint_gl(self) -> None:
         # Qt binds its framebuffer, including grabFramebuffer's target.
@@ -1517,6 +1550,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         GL.glUniform2f(uniform("grid_extent"), w - 1, h - 1)
         GL.glBindVertexArray(self._vao)
         GL.glDrawElements(GL.GL_TRIANGLES, self._mesh.indices.size, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+        self._draw_calls += 1
         if not preview:
             self._draw_tracks(mvp, fog)
             self._draw_zone_tint(mvp)
@@ -1529,6 +1563,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, np.ascontiguousarray(mvp, dtype=np.float32))
             GL.glBindVertexArray(self._marker_vao)
             GL.glDrawArrays(GL.GL_LINES, 0, len(self._markers))
+            self._draw_calls += 1
         if not preview and not capture:
             self._draw_brush(mvp)
             self._draw_object_overlays(mvp)

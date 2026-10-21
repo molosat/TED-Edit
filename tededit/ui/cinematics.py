@@ -15,6 +15,11 @@ from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, doc
 from .key_strip import EVENT_COLOUR, TRACK_COLOURS, KeyStrip
 from .prompts import QtPrompts
 
+# K36 / O11: the preview reproduces the engine's reading of a Cut roll key
+# (cinematic_eval.evaluate_scalar), so the dock says so where the key is.
+CUT_ROLL_WARNING = ("Cut roll key: the game holds this value as radians, not degrees "
+                    "(engine quirk H36); the preview shows the same. Use Linear or Spline for a held angle.")
+
 
 class CinematicsDock(ForwardingDock):
     def __init__(self, parent=None, settings=None, session=None, controllers=None, binder=None):
@@ -59,6 +64,7 @@ class CinematicsEditor(QWidget):
         self.filename = QLabel("No cinematic open")
         layout.addWidget(self.filename)
         self.tracks = QComboBox()
+        self.tracks.setToolTip("Track whose keys the table and strip show")
         for slot, name in TRACK_NAMES.items():
             self.tracks.addItem(name, slot)
         self.tracks.currentIndexChanged.connect(self.refresh)
@@ -72,7 +78,9 @@ class CinematicsEditor(QWidget):
         layout.addWidget(self.table)
         self.timeline = QSlider(Qt.Orientation.Horizontal)
         self.timeline.setRange(0, 600)
+        self.timeline.setToolTip("Current frame")
         self.current_frame = QSpinBox()
+        self.current_frame.setToolTip("Current frame")
         self.current_frame.setRange(-2147483648, 2147483647)
         self.current_frame.setKeyboardTracking(False)
         self.timeline.valueChanged.connect(self.current_frame.setValue)
@@ -163,7 +171,15 @@ class CinematicsEditor(QWidget):
         layout.addWidget(self.actor_note)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
-        layout.addWidget(self.notice)
+        self.warning = QLabel()                 # K36 / O11: persistent while a Cut roll key is in the table
+        self.warning.setWordWrap(True)
+        self.warning.setToolTip("Why the preview of this track differs from a degrees reading")
+        self.warning.hide()
+        notice_row = QVBoxLayout()
+        notice_row.setContentsMargins(0, 0, 0, 0)
+        notice_row.addWidget(self.notice)
+        notice_row.addWidget(self.warning)
+        layout.addLayout(notice_row)
         self.binder.register_editor("cinematics.slot", self.tracks)
         self.binder.register_editor("cinematics.frame", self.current_frame, prepare=self.prepare_frame_pending)
         self.binder.register_editor("cinematics.keys", self.table, prepare=self.prepare_pending)
@@ -344,6 +360,7 @@ class CinematicsEditor(QWidget):
             self.table.setHorizontalHeaderLabels([name + ("." + "xyz"[axis] if axis is not None else "")
                                                   for name, axis in self.columns] or ["Preserved record"])
             self.table.setRowCount(len(records))
+            self._show_cut_roll_warning(any(self._cut_roll(key) for key in records))
             for row, key in enumerate(records):
                 try:
                     self.document.key(self.slot_id, row)
@@ -365,10 +382,19 @@ class CinematicsEditor(QWidget):
                 self.table.selectRow(min(max(selected, 0), len(records)-1))
         else:
             self.filename.setText("No cinematic open")
+            self._show_cut_roll_warning(False)
         self.table.blockSignals(False)
         self._show_key_strip()
         self._show_distance()
         self.update_buttons()
+
+    def _cut_roll(self, key):
+        """A Roll-track key held with a Cut transition (K36 / O11)."""
+        return self.slot_id == 3 and getattr(key, "transition", None) == 2
+
+    def _show_cut_roll_warning(self, shown):
+        self.warning.setText(CUT_ROLL_WARNING if shown else "")
+        self.warning.setVisible(shown)
 
     def _field_widget(self, row, name, axis, value):
         if name == "transition":
@@ -394,10 +420,14 @@ class CinematicsEditor(QWidget):
             widget.setValue(value)
             widget.editingFinished.connect(lambda w=widget, r=row, n=name, a=axis: self._finish_field_edit(w, r, n, a))
         widget.setAccessibleName(name + (f".{axis}" if axis is not None else ""))
-        if name == "vector2":
+        if name == "transition" and self.slot_id == 3 and value == 2:
+            widget.setToolTip(CUT_ROLL_WARNING)
+        elif name == "vector2":
             widget.setToolTip("Stored tangent; preview derives tangents from tension")
-        if name in ("field_05", "field_07", "field_08"):
+        elif name in ("field_05", "field_07", "field_08"):
             widget.setToolTip("Stored but inert in the engine")
+        else:
+            widget.setToolTip(f"Key field {name}" + (f" ({axis})" if axis is not None else ""))
         return widget
 
     def _finish_field_edit(self, widget, row, name, axis):

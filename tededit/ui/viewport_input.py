@@ -5,7 +5,8 @@ from time import monotonic
 from typing import Protocol, TYPE_CHECKING, Sequence, Mapping
 
 import numpy as np
-from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtCore import QObject, QPointF, Qt, QTimer
+from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 
 from .. import camera_math
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
@@ -43,6 +44,40 @@ class FeatureOverlays:
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
 CINEMATIC_TOOLS = ("Cinematics",)
 TRACK_PICK_PIXELS = 12
+# The status readout's names for the held modifiers (D16), in display order.
+MODIFIER_NAMES = {Qt.Key_Shift: "SHIFT", Qt.Key_Control: "CTRL"}
+
+_CURSORS = {}
+
+
+def eyedropper_cursor(*, empty):
+    """The Eyedropper mode cursor (A14 artwork, Phase 5): a 16 x 16 pixmap
+    painted in code (no image files), hot spot at the dropper's tip; over
+    empty ground the same dropper carries a slash in place of Qt's
+    ForbiddenCursor. One QCursor per variant for the process."""
+    cursor = _CURSORS.get(empty)
+    if cursor is None:
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Tube from the tip (bottom-left) to the bulb (top-right), outlined
+        # in white so it reads on dark and light ground alike.
+        painter.setPen(QPen(QColor("white"), 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(2.5, 13.5), QPointF(10.5, 5.5))
+        painter.setPen(QPen(QColor(30, 30, 30), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(2.5, 13.5), QPointF(10.5, 5.5))
+        painter.setPen(QPen(QColor("white"), 1))
+        painter.setBrush(QColor(30, 30, 30))
+        painter.drawEllipse(QPointF(12, 4), 3, 3)          # the bulb
+        painter.setPen(QPen(QColor(220, 220, 220), 1))
+        painter.drawLine(QPointF(7, 7), QPointF(9, 9))     # the glass highlight
+        if empty:
+            painter.setPen(QPen(QColor(200, 40, 40), 2))
+            painter.drawLine(QPointF(2, 2), QPointF(14, 14))
+        painter.end()
+        cursor = _CURSORS[empty] = QCursor(pixmap, 1, 14)
+    return cursor
 
 
 class ViewportSurface(Protocol):
@@ -67,7 +102,7 @@ class ViewportSurface(Protocol):
     def set_object_overlays(self, overlays: ObjectOverlays) -> None: ...
     def set_feature_overlays(self, overlays: FeatureOverlays) -> None: ...
     def set_cinematic_overlays(self, overlays: CinematicOverlays) -> None: ...
-    def set_cursor_shape(self, shape: Qt.CursorShape) -> None: ...
+    def set_cursor_shape(self, shape: "Qt.CursorShape | QCursor") -> None: ...
     def pick_track(self, pos) -> bool: ...
     def set_hover(self, point: tuple[float, float] | None) -> None: ...
     def request_frame(self) -> None: ...
@@ -304,6 +339,7 @@ class ViewportInput(QObject):
         self._stroke = False
         self._keys = set()
         self._ctrl = False
+        self._held = set()              # modifier keys held, for the status readout (D16)
         self._object_action = None
         self._object_hit = self._ground_start = self._ground_last = None
         self._pointer = None
@@ -786,8 +822,8 @@ class ViewportInput(QObject):
         line = tuple((x, y, state.pressed[2]) for x, y in state.points) if state.line and state.pressed else ()
         self.surface.set_object_overlays(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts))
         shape = (Qt.ClosedHandCursor if self._object_action == "drag" else Qt.CrossCursor
-            if mode in ("Place", "Scatter", "Ruler") or ghosting else Qt.PointingHandCursor
-            if hit is not None else Qt.ForbiddenCursor if mode == "Eyedropper" else Qt.ArrowCursor)
+            if mode in ("Place", "Scatter", "Ruler") or ghosting else eyedropper_cursor(empty=hit is None)
+            if mode == "Eyedropper" else Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
         self.surface.set_cursor_shape(shape)
         return hit, point
 
@@ -1098,6 +1134,9 @@ class ViewportInput(QObject):
         if event.isAutoRepeat():
             return event.key() in self._keys
         key = event.key()
+        if key in MODIFIER_NAMES:
+            self._held.add(key)
+            self._publish_modifiers()
         if key == Qt.Key_Escape and self._object_tools():
             self.focus_out()
             return True
@@ -1143,6 +1182,9 @@ class ViewportInput(QObject):
         if event.isAutoRepeat():
             return event.key() in self._keys
         key = event.key()
+        if key in MODIFIER_NAMES:
+            self._held.discard(key)
+            self._publish_modifiers()
         if key == Qt.Key_Shift and self._object_tools():
             self._shift = False
             if self._pointer is not None: self._object_hover(self._pointer, event.modifiers() & ~Qt.ShiftModifier)
@@ -1184,8 +1226,9 @@ class ViewportInput(QObject):
     def _cursor(self, pan=False):
         if self._object_tools() and not pan:
             mode = self.controllers.objects.get("mode")
-            shape = (Qt.CrossCursor if mode in ("Place", "Scatter", "Ruler") else Qt.PointingHandCursor
-                if self._hover_hit is not None else Qt.ForbiddenCursor if mode == "Eyedropper" else Qt.ArrowCursor)
+            shape = (Qt.CrossCursor if mode in ("Place", "Scatter", "Ruler")
+                else eyedropper_cursor(empty=self._hover_hit is None) if mode == "Eyedropper"
+                else Qt.PointingHandCursor if self._hover_hit is not None else Qt.ArrowCursor)
             self.surface.set_cursor_shape(shape)
             return
         if hasattr(self.surface, "setCursor"):
@@ -1212,11 +1255,22 @@ class ViewportInput(QObject):
         self._keys.clear()
         self._ctrl = False
         self._shift = False
+        self._held.clear()
+        self._publish_modifiers()
         self.arrow_timer.stop()
         self.controllers.strokes.set_modifier(False)
         self.controllers.camera.hold_game(False)
 
     cancel = focus_out
+
+    def _publish_modifiers(self):
+        """D16 (Decision 12): the held Shift/Ctrl, for the status readouts."""
+        if self.controllers is None:
+            return
+        session = self.controllers.session_controller
+        text = " ".join(name for key, name in MODIFIER_NAMES.items() if key in self._held)
+        if session.get("modifiers") != text:
+            session.set("modifiers", text)
 
     def active(self):
         return self._button is not None or self._stroke

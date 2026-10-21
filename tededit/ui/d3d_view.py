@@ -281,6 +281,25 @@ class D3DView(CameraSurface, QWidget):
         self._frame_start, self._frame_end, self._frame_cost = start, end, end - start
         self._schedule_frame()
 
+    def frame_stats(self):
+        """(draw calls, last frame milliseconds) for the status readout (D11,
+        Decision 12): the draw list the last present submitted and its cost."""
+        return len(self.draw_list), self._frame_cost * 1000.
+
+    def set_colour_override(self, field, rgb):
+        """Live colour preview (I11): the scenes read ``rgb`` for the kernel
+        field (None restores the record) at the next frame; every lighting
+        read goes through terrain_lighting's reader, which consults the
+        document's overrides, and settings_revision carries them."""
+        doc = self._document
+        if doc is None or not hasattr(doc, "colour_overrides"):
+            return
+        if rgb is None:
+            doc.colour_overrides.pop(field, None)
+        else:
+            doc.colour_overrides[field] = tuple(float(v) for v in rgb)
+        self.request_frame()
+
     @property
     def interactive(self):
         """Whether frames run at the interactive rate (input, camera moves,
