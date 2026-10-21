@@ -251,7 +251,10 @@ class RightPanel(QWidget):
         self.show_controller(controller_id, force=True)
         self.tabs.setCurrentWidget(self.details)
         widget = self.controls.get(key) or next(iter(self.controls.values()), self.pin_button)
-        self.scroll.ensureWidgetVisible(widget)
+        if key:
+            self.scroll.ensureWidgetVisible(widget)
+        else:
+            self.scroll.verticalScrollBar().setValue(0)   # the page from its top, not mid-editor
         focus = widget.draft_focus_widget() if hasattr(widget, "draft_focus_widget") else widget
         focus.setFocus(Qt.FocusReason.ShortcutFocusReason)
 

@@ -338,12 +338,18 @@ class ViewportInput(QObject):
             self.controllers.objects.transients_cleared.disconnect(self._clear_objects)
             self.controllers.zones.changed.disconnect(self._zones_changed)
             self.controllers.tracks.pending_changed.disconnect(self._push_pending_track)
+            self.controllers.decals.selection_changed.disconnect(self._push_decal_rings)
+            self.controllers.decals.record_loaded.disconnect(self._push_decal_rings)
         self.controllers = controllers
         controllers.session_controller.changed.connect(self._session_changed)
         controllers.objects.changed.connect(self._objects_changed)
         controllers.objects.transients_cleared.connect(self._clear_objects)
         controllers.zones.changed.connect(self._zones_changed)
         controllers.tracks.pending_changed.connect(self._push_pending_track)
+        # The rings follow the selection however it changes: a Shift-place,
+        # the record list, Delete, undo and redo.
+        controllers.decals.selection_changed.connect(self._push_decal_rings)
+        controllers.decals.record_loaded.connect(self._push_decal_rings)
 
     @property
     def effective_tool(self):
@@ -354,6 +360,7 @@ class ViewportInput(QObject):
             self.focus_out()
             self._effective_tool = tool
             self.surface.set_hover(None)
+            self._push_decal_rings()
         self._cursor()
 
     def _session_changed(self, name):
@@ -379,6 +386,17 @@ class ViewportInput(QObject):
         setter = getattr(self.surface, "set_feature_overlays", None)
         if callable(setter):
             setter(self._feature_overlays)
+
+    def _decal_rings(self):
+        """Selection rings for the Decals tool; none for other tools."""
+        return self._decal_corners() if self.effective_tool == "Decals" else ()
+
+    def _push_decal_rings(self, *_):
+        if self.controllers is None or self.controllers.decals.drag is not None:
+            return   # a drag pushes its moved rings itself
+        rings = self._decal_rings()
+        if rings != self._feature_overlays.decal_selection:
+            self._push_features(decal_selection=rings)
 
     def _push_pending_track(self):
         pending = self.controllers.tracks.pending
@@ -555,8 +573,10 @@ class ViewportInput(QObject):
         self._feature_action = None
         self._feature_hover_cell = None
         self._release_capture()
-        if self._feature_overlays != FeatureOverlays(pending_track=self._feature_overlays.pending_track):
-            self._push_features(decal_footprint=(), decal_selection=(), zone_footprint=frozenset(),
+        # The selection rings stay: they show state, not a gesture.
+        rest = FeatureOverlays(pending_track=self._feature_overlays.pending_track, decal_selection=self._decal_rings())
+        if self._feature_overlays != rest:
+            self._push_features(decal_footprint=(), decal_selection=rest.decal_selection, zone_footprint=frozenset(),
                                 zone_preview=frozenset(), zone_preview_mode="", track_drag=None)
 
     def _object_tools(self):

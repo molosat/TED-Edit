@@ -167,6 +167,7 @@ def test_minimum_window_at_every_scaling(scale, tmp_path):
                  "raise SystemExit(pytest.main(sys.argv[1:]))")
     result = subprocess.run([sys.executable, "-c", bootstrap, "-q", "-rs", "-p", "no:cacheprovider",
         __file__+"::test_minimum_window_child", __file__+"::test_objects_minimum_window_child",
+        __file__+"::test_tools_minimum_window_child",
         "--basetemp", str(tmp_path / "dpi")],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if result.returncode == 0 and "FONT_UNAVAILABLE:" in result.stdout:
@@ -577,4 +578,142 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size):
         target = first_control(page)
         if not target.visibleRegion().boundingRect().width():
             errors.append(f"tab {tabs.tabText(index)!r}: first control {editor_name(target)} not on screen")
+    assert not errors, "\n".join(errors)
+
+
+# Phase 4 verification criteria: the feature, cinematic and environment tools (§8.7).
+from PySide6.QtWidgets import QTabBar  # noqa: E402
+from test_features import feature_map  # noqa: E402,F401
+
+PHASE4_TOOLS = {"Decals": "decals", "Tracks": "tracks", "AI Zones": "zones", "Cinematics": "cinematics",
+                "Environment": "environment"}
+
+
+@pytest.fixture
+def modern_tools(make_window, app, monkeypatch, feature_map):
+    from tededit.ui import main_window
+    monkeypatch.setattr(main_window, "create_terrain_view", FocusableTerrainView)
+    window = make_window()
+    window.show_document(feature_map[0])
+    assert switch(window, app, "modern")[0]
+    app.processEvents()
+    return window
+
+
+@pytest.mark.parametrize("entry", PHASE4_TOOLS)
+@pytest.mark.parametrize("backward", (False, True), ids=("Tab", "ShiftTab"))
+def test_keyboard_reaches_phase4_tool_chrome(modern_tools, app, entry, backward):
+    window = modern_tools
+    shell = window.shell
+    assert shell.activate_entry(entry)
+    shell.hint.close_hint(); app.processEvents()
+    bar, panel = shell.context_bar, shell.right_panel
+    bar._overflow(); bar.more.click(); shell.hint.close_hint(); app.processEvents()
+    page = panel.pages[PHASE4_TOOLS[entry]][0]
+    if entry == "Environment":   # the fixture map has no environments: open the first field group
+        panel.controls["environment.fields"].tabs.setCurrentIndex(1); app.processEvents()
+    internal = ("qt_tableview_cornerbutton", "ScrollLeftButton", "ScrollRightButton")   # Qt's own, not editors
+    editors = {w for root in (bar, page, panel.pin_button) for w in (root, *root.findChildren(QWidget))
+               if isinstance(w, (*EDITOR_TYPES, QTabBar)) and w.isVisibleTo(root) and w.isEnabled()
+               and w.window() is root.window() and w.objectName() not in internal}
+    assert panel.pin_button in editors and len(editors) > 3, sorted(editor_name(w) for w in editors)
+    targets = keyboard_targets(editors)
+    reached, trail = tab_targets(window, app, targets, backward=backward)
+    assert targets <= reached, ([editor_name(w) for w in targets - reached], trail)
+
+
+def test_keyboard_reaches_a_rebuilt_environment_page(modern_tools, app):
+    """A new map rebuilds the shown Environment page's body; its new editors
+    join the Tab chain."""
+    from tededit.document import MapDocument
+    window = modern_tools
+    shell = window.shell
+    assert shell.activate_entry("Environment")
+    shell.hint.close_hint()
+    panel = shell.right_panel
+    panel.focus_details("environment"); app.processEvents()
+    editor = panel.controls["environment.fields"]
+    old = editor.body
+    window.show_document(MapDocument(window.document.path))
+    app.processEvents()
+    assert editor.body is not old
+    editor.tabs.setCurrentIndex(1); app.processEvents()
+    internal = ("qt_tableview_cornerbutton", "ScrollLeftButton", "ScrollRightButton")
+    editors = {w for w in editor.body.findChildren(QWidget)
+               if isinstance(w, (*EDITOR_TYPES, QTabBar)) and w.isVisibleTo(editor.body) and w.isEnabled()
+               and w.objectName() not in internal}
+    assert len(editors) > 3
+    targets = keyboard_targets(editors)
+    reached, trail = tab_targets(window, app, targets)
+    assert targets <= reached, ([editor_name(w) for w in targets - reached], trail)
+
+
+def test_fixed_precision_spins_size_for_the_value_not_the_range(app):
+    from tededit.ui.settings_dock import FloatSpin
+    plain, fixed = FloatSpin(), FloatSpin()
+    fixed.display_decimals = 3
+    fixed.setValue(45.0000012)
+    assert fixed.text() == "45.000"
+    assert fixed.textFromValue(fixed.maximum()) == plain.textFromValue(plain.maximum())
+    assert fixed.sizeHint().width() == plain.sizeHint().width()
+
+
+def test_rail_digits_and_scene_key_reach_phase4_entries(modern_tools, app):
+    window = modern_tools
+    shell, hub = window.shell, window.controllers
+    view = window.terrain_view
+    window.activateWindow()
+    for key, entry in ((Qt.Key_6, "Decals"), (Qt.Key_7, "Tracks"), (Qt.Key_8, "AI Zones"),
+                       (Qt.Key_9, "Cinematics"), (Qt.Key_0, "Environment")):
+        shell.activate_entry("Height"); shell.hint.close_hint()
+        view.setFocus(); app.processEvents()
+        assert QApplication.focusWidget() is view
+        QTest.keyClick(view, key)
+        app.processEvents()
+        assert shell.entry == entry and hub.tool() == entry, (key, shell.entry, hub.tool())
+    shell.activate_entry("Height"); shell.hint.close_hint()
+    view.setFocus(); app.processEvents()
+    QTest.keyClick(view, Qt.Key_F3, Qt.ControlModifier)
+    app.processEvents()
+    assert shell.entry == "Environment"
+    # Digits typed into a field are text, never rail keys.
+    assert shell.activate_entry("AI Zones"); shell.hint.close_hint()
+    shell.right_panel.focus_details("zones"); app.processEvents()
+    field = next(w for w in shell.right_panel.pages["zones"][0].findChildren(QLineEdit)
+                 if w.isVisible() and w.isEnabled() and not w.isReadOnly())
+    field.setFocus(); field.selectAll(); app.processEvents()
+    QTest.keyClicks(field, "67890")
+    app.processEvents()
+    assert field.text().endswith("67890") and shell.entry == "AI Zones" and hub.tool() == "AI Zones"
+
+
+@pytest.mark.skipif(os.environ.get("TEDEDIT_SCALING_CHILD") != "1", reason="run by fresh DPI subprocess")
+def test_tools_minimum_window_child(layout_font, modern_tools, app):
+    """At each scale in a 1024 x 768 window, every Phase 4 bar fits without
+    scrolling and each Tool Details page opens and pins without clipping."""
+    window = modern_tools
+    window.resize(1024, 768); app.processEvents()
+    assert (window.width(), window.height()) == (1024, 768)
+    assert window.devicePixelRatioF() == pytest.approx(float(os.environ["QT_SCALE_FACTOR"]))
+    shell = window.shell
+    bar, panel = shell.context_bar, shell.right_panel
+    errors = []
+    for entry, controller_id in (*PHASE4_TOOLS.items(), ("Cinematics", "events")):
+        panel.pin(False)
+        assert shell.activate_entry(entry)
+        shell.hint.close_hint(); app.processEvents(); bar._overflow(); app.processEvents()
+        assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()], entry
+        for widget in bar.findChildren(QWidget):
+            if widget.isVisibleTo(bar) and not widget.isWindow():
+                if widget.mapTo(bar, QPoint(widget.width(), 0)).x() > bar.width():
+                    errors.append(f"{entry}: {editor_name(widget)} clipped by the context bar")
+        hidden = {key for key, holder in bar.pages[bar.controller_id][2] if holder.isHidden()}
+        assert {a.objectName() for a in bar.more_menu.actions()} == hidden, entry
+        errors.extend(f"{entry} bar: {e}" for e in readable_control_errors(bar))
+        panel.focus_details(controller_id); panel.pin_button.click(); app.processEvents()
+        assert panel.pinned and panel.controller_id == controller_id
+        panel.scroll.verticalScrollBar().setValue(0); app.processEvents()
+        errors.extend(details_layout_errors(shell, controller_id))
+        errors.extend(f"{controller_id}: {e}" for e in readable_control_errors(panel.pages[controller_id][0]))
+    panel.pin(False)
     assert not errors, "\n".join(errors)

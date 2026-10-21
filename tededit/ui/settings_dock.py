@@ -27,7 +27,13 @@ class FloatSpin(QDoubleSpinBox):
         self.setRange(-2e40, 2e40)
         self.setKeyboardTracking(False)
 
+    display_decimals = None   # fixed precision for a settings control (controls.build_control)
+
     def textFromValue(self, value):
+        # Fixed precision for ordinary values; the +-2e40 range ends keep the
+        # short form, since the spin sizes itself from them.
+        if self.display_decimals is not None and abs(value) < 1e6:
+            return f"{value:.{self.display_decimals}f}"
         return format(value, ".12g")
 
     def valueFromText(self, text):
@@ -61,7 +67,17 @@ class FieldEditor(QWidget):
         self.spins = []
         self.line = self.combo = self.unset = self.colour = None
         self.scalar = isinstance(read.value, dict) and read.value.get("form") == "scalar"
-        layout = QHBoxLayout(self)
+        # Compact (Modern Tool Details): spins may narrow, and Colour... takes
+        # its own row, so a vector field fits the panel.
+        compact = getattr(dock, "_compact", False)
+        outer = None
+        if compact:
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            layout = QHBoxLayout()
+            outer.addLayout(layout)
+        else:
+            layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         codec = spec.codec_name
         if codec in ("f32", "f32_degrees", "f32_radians", "vec3_f32",
@@ -90,11 +106,13 @@ class FieldEditor(QWidget):
                 spin.setObjectName(f"{spec.name}.{index}")
                 spin.editingFinished.connect(self.commit)
                 self.spins.append(spin)
+                if compact:
+                    spin.setMinimumWidth(48)
                 layout.addWidget(spin)
             if codec == "vec3_rgb255":
                 self.colour = QPushButton("Colour…")
                 self.colour.clicked.connect(self.choose_colour)
-                layout.addWidget(self.colour)
+                (outer or layout).addWidget(self.colour)
         elif codec == "u32_enum":
             self.combo = QComboBox()
             for number, label in spec.constraints["values"].items():
@@ -243,7 +261,7 @@ class EnvironmentEditor(QWidget):
     shared by the Legacy Settings dock and Modern Tool Details. The page is
     rebuilt per document inside this widget (self.body)."""
 
-    def __init__(self, parent=None, controllers=None, binder=None, *, follow_map=False):
+    def __init__(self, parent=None, controllers=None, binder=None, *, follow_map=False, compact=False):
         super().__init__(parent)
         self.setObjectName("environmentEditor")
         self._layout = QVBoxLayout(self)
@@ -263,6 +281,9 @@ class EnvironmentEditor(QWidget):
         self._links.connect(self.controller.changed, self._controller_changed)
         self._links.connect(self.controllers.texture.changed, self._texture_changed)
         self._follow_map, self._stale = follow_map, False
+        # Compact (Modern Tool Details): labels above fields, and the outer
+        # panel scrolls instead of a scroll area per field group.
+        self._compact = compact
         if follow_map:
             # Modern's Tool Details page has no dock configure to follow maps.
             self._links.connect(self.controllers.session.document_replaced, self._map_replaced)
@@ -382,6 +403,8 @@ class EnvironmentEditor(QWidget):
         for group, specs in groups.items():
             page = QWidget()
             form = QFormLayout(page)
+            if self._compact:
+                form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
             if any(s.name.startswith("env.") for s in specs) or group == "Layer materials":
                 selector = QComboBox()
                 self.selectors[group] = selector
@@ -403,6 +426,9 @@ class EnvironmentEditor(QWidget):
                     name = next(n for n, field in WATER_FIELDS.items() if field == spec.name)
                     WaterFieldAdapter(editor, self.controllers.water, name, self._page_binder)
                 form.addRow(spec.label, editor)
+            if self._compact:
+                self.tabs.addTab(page, group.replace("/", " · "))
+                continue
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setWidget(page)
@@ -413,6 +439,8 @@ class EnvironmentEditor(QWidget):
     def _build_environments(self):
         page = QWidget()
         form = QFormLayout(page)
+        if self._compact:
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         self.environment_available = QLabel()
         self.environment_available.setObjectName("environmentAvailable")
         form.addRow("Available", self.environment_available)

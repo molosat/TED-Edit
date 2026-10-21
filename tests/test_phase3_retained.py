@@ -180,7 +180,7 @@ DEFERRED = {
  "G16-fields": "No verified kernel writer for this field",
  "G19": "The roster has no team-membership mapping; selection is keyed by objectid",
  "G20": "Hide/lock layers and the Object Overview dialog stay in parity Phase 6",
- "planet-filter": "Optional; outside Phase 4's delivered set",
+ "planet-filter": "The planet filter is optional and not scheduled",   # Phase 5 (Phase 4 Deferred list)
  "A14-artwork": "Distinct eyedropper artwork is Phase 5; Phase 3 uses stock Qt cursor shapes",
 }
 

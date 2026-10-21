@@ -260,9 +260,9 @@ BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_fil
            "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList,
            "decal_picker": decal_picker, "feature_record": feature_record, "track_points": track_points,
            "zone_hints": zone_hints,
-           "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor"),
-           "replay_events": _page_editor(".events_dock", "EventsEditor"),
-           "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True)}
+           "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor", compact=True),
+           "replay_events": _page_editor(".events_dock", "EventsEditor", compact=True),
+           "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True, compact=True)}
 
 
 # The context bar's compact form of an editor whose Tool Details form is large.
@@ -296,10 +296,16 @@ def build_control(scope, key, setting, parent, *, surface="details"):
         control = SearchableChoice(setting.choice_list(controller), parent)
     elif setting.type in (int, float):
         bounds = setting.bounds(controller)
-        if bounds is not None and all(math.isfinite(v) for v in bounds):
-            control = ValueSlider(*bounds, 0 if setting.type is int else setting.decimals or 3, parent)
+        decimals = 0 if setting.type is int else setting.decimals or 3
+        finite = bounds is not None and all(math.isfinite(v) for v in bounds)
+        # A slider over an effectively unbounded value (the track widths take
+        # any float) is meaningless, and its field would size for 40 digits.
+        if finite and all(abs(v) < 1e9 for v in bounds):
+            control = ValueSlider(*bounds, decimals, parent)
         else:
             control = FloatSpin(parent)
+            if finite:
+                control.display_decimals = decimals   # the setting's precision, not f32 round-trip digits
     else:
         control = QLineEdit(parent)
     control.setObjectName(key)

@@ -50,6 +50,23 @@ def test_zone_tint_mesh_cells_and_selected_colour():
     assert ov.zone_tint_mesh((), None, heights)[0].shape == (0, 6)
 
 
+def test_gl_zone_tint_follows_the_gl_terrain_diagonal():
+    """A saddle cell, where the two diagonals disagree by 10 units: the
+    OpenGL tint's triangles are build_mesh's terrain triangles lifted 0.5, so
+    no part of the tint sinks under the terrain."""
+    from tededit.terrain import build_mesh
+    from tededit.ui.terrain3d import gl_quad_indices
+    heights = np.zeros((2, 2), np.float32)
+    heights[0, 0] = heights[1, 1] = 10.
+    vertices, indices = ov.zone_tint_mesh((zone([(0, 0)]),), 0, heights)
+    tint = {frozenset(map(tuple, vertices[t, :3].round(3))) for t in gl_quad_indices(indices).reshape(-1, 3)}
+    mesh = build_mesh(SimpleNamespace(heights=heights, layers=None, light=None, objects=()))
+    lifted = mesh.vertices[:, :3] + (0, 0, ov.ZONE_LIFT)
+    terrain = {frozenset(map(tuple, lifted[t].round(3))) for t in mesh.indices.reshape(-1, 3)}
+    assert tint == terrain
+    assert gl_quad_indices(np.zeros(0, np.uint32)).size == 0
+
+
 def test_zone_overlay_scene_draws_tint_before_objects_and_rebuilds_on_change(monkeypatch):
     scene, renderer, _ = overlay_scene(monkeypatch)
     zones = (zone([(1, 1), (2, 1)]), zone([(5, 5)]))

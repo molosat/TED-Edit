@@ -44,6 +44,21 @@ def wait_for(condition, timeout_ms=8000):
     return hotswap_spike.wait_for(condition, timeout_ms)
 
 
+def keep_on_top(window):
+    """Hold the test window above other windows without activating it.
+    Unattended, Windows' foreground lock can leave activateWindow() behind
+    another application's window: Direct3D9 then stops presenting and screen
+    captures read that window's pixels. HWND_TOPMOST with SWP_NOACTIVATE
+    (and no Qt flag, which would recreate the native window) avoids both."""
+    import ctypes
+    user32 = ctypes.windll.user32
+    SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, GWL_EXSTYLE, WS_EX_TOPMOST = 0x1, 0x2, 0x10, -20, 0x8
+    hwnd = ctypes.c_void_p(int(window.winId()))
+    assert user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0,   # HWND_TOPMOST
+                               SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+    assert user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST
+
+
 @pytest.fixture
 def game_root(app):
     try:
@@ -98,6 +113,7 @@ def make_window(app, monkeypatch, request):
         window.move(available.topLeft())
         fits = lambda: available.contains(window.frameGeometry())  # noqa: E731
         assert wait_for(fits, 2000), (window.frameGeometry(), available, window.minimumSizeHint())
+        keep_on_top(window)
         return window
     yield make
     for window in windows:

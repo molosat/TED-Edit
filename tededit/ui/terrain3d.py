@@ -209,6 +209,15 @@ void main() { colour = vec4(marker_colour, opacity > 0.0 ? opacity : 1.0); }
 """
 
 
+def gl_quad_indices(indices):
+    """Re-split zone_tint_mesh's quads (corners 0,0 1,0 1,1 0,1) along this
+    view's terrain diagonal, (1,0) to (0,1) as build_mesh draws it. The
+    shared split, 0,0 to 1,1, matches the Direct3D terrain; on a sloped cell
+    half of it would sink under this mesh and fail the depth test."""
+    base = np.asarray(indices, np.uint32).reshape(-1, 6)[:, :1]
+    return np.ascontiguousarray((base + np.array((0, 1, 3, 1, 2, 3), np.uint32)).reshape(-1), np.uint32)
+
+
 def rgb_rows(rows):
     """The shared overlay rows (x, y, z, ARGB as float, u, v) as the marker
     program's (x, y, z, r, g, b)."""
@@ -1333,7 +1342,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._zone_vbo)
             GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows if len(rows) else None, GL.GL_STATIC_DRAW)
             GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, self._zone_ebo)
-            indices = np.ascontiguousarray(indices, np.uint32)
+            indices = gl_quad_indices(indices)
             GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices if len(indices) else None,
                             GL.GL_STATIC_DRAW)
             self._attributes((3, 3))

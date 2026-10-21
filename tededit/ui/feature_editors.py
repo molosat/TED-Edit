@@ -199,6 +199,7 @@ class ZoneHints(QTableWidget):
         self.setHorizontalHeaderLabels(["Hint Token", "Hint Value"])
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setTabKeyNavigation(False)   # read-only rows: Tab leaves the table (arrows move rows)
         self.horizontalHeader().setStretchLastSection(True)
         self.setMinimumHeight(120)
         self.currentCellChanged.connect(self._row_changed)

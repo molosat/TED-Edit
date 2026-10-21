@@ -153,3 +153,22 @@ def test_decal_cell_opens_picker_and_names_missing_atlas(modern_features, app):
     assert panel.current_tab() == "Tool Details" and picker.isVisibleTo(panel)
     picker.choose(3, 3)                                  # the picker still works without an atlas
     assert (decals.get("column"), decals.get("row")) == (3, 3) and cell.text() == "Decal 3,3"
+
+
+def test_theme_leak_tools(modern_features, app):
+    """Every Phase 4 bar and Tool Details page (Events included) is themed."""
+    from tededit.ui.theme import unthemed_widgets
+    window = modern_features
+    shell = window.shell
+    window.controllers.registry.run("cinematic.new")
+    for entry, page in (("Decals", "decals"), ("Tracks", "tracks"), ("AI Zones", "zones"),
+                        ("Cinematics", "cinematics"), ("Cinematics", "events"), ("Environment", "environment")):
+        assert shell.activate_entry(entry)
+        shell.right_panel.focus_details(page)
+        app.processEvents()
+        assert shell.right_panel.controller_id == page
+    for page, _controls in shell.right_panel.pages.values():
+        assert not unthemed_widgets(page), page
+    leaks = [w for root in shell.theme_roots() for w in unthemed_widgets(root)]
+    assert not leaks, leaks[:5]
+    window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"

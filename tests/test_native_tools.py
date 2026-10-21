@@ -447,3 +447,252 @@ def test_phase4_m3_details_swaps_and_smoke(make_window, renderer, game_root, tmp
     assert all(first <= DETAILS_FIRST_MS and later <= DETAILS_LATER_MS for first, later in details.values()), details
     assert swaps["p95_ms"] < TARGET_MS, swaps
     assert results["zone_stroke_release_ms"] <= 3530, results
+
+
+# --- M4: gestures with save/reopen, and the overlay pixels -------------------
+# The Decision 12 timings stay in test_phase4_viewport_edits (the plan's
+# test_native_tool_timings; the M2 records cite it by that name).
+
+def tools_window(make_window, renderer, game_root, tmp_path):
+    """The real map in Modern's 3D view, the window foreground and the view
+    focused, so Delete reaches it as it does for a user."""
+    from tededit.ui import main_window
+    from test_native_objects import real_window
+    main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
+    window, view, _ = real_window(make_window, renderer, tmp_path)
+    window.thumbnail_manager.stop()
+    window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"
+    window.shell.browser.set_collapsed(True)
+    window.activateWindow(); view.setFocus(); QApplication.processEvents()
+    return window, view
+
+
+def settled(window):
+    assert wait_for(lambda: not [k for k in window._tasks if k[0] not in ("thumbnails", "thumbnail_sources")], 60000)
+    QApplication.processEvents()
+
+
+def ground_pixel(view, x, y):
+    px, py = view.project(np.array([(x, y, view.ground_height_at(x, y))], dtype=float))[0]
+    assert px == px and 40 < px < view.width()-40 and 40 < py < view.height()-40, (x, y)
+    return QPointF(float(px), float(py))
+
+
+def press_release(view, points, button=L, modifiers=Qt.NoModifier):
+    from test_native_objects import send as send_view
+    send_view(view, QEvent.MouseButtonPress, points[0], button, button, modifiers)
+    for point in points[1:]:
+        send_view(view, QEvent.MouseMove, point, N, button, modifiers)
+        QApplication.processEvents()
+    send_view(view, QEvent.MouseButtonRelease, points[-1], button, N, modifiers)
+    QApplication.processEvents()
+
+
+def use_tool(window, entry):
+    assert window.shell.activate_entry(entry)
+    window.shell.hint.close_hint()
+    window.terrain_view.setFocus()
+    QApplication.processEvents()
+
+
+def cells(zone):
+    return {(int(c[0]), int(c[1])) for c in (zone.cells or ())}
+
+
+def free_row(doc, length, below=0):
+    """A grid row with `length` unowned cells and two spare either side."""
+    owned = set().union(*(cells(zone) for zone in doc.zones))
+    model = doc.to_model()
+    return next((x, y) for y in range(model.height//2 + below, model.height-2)
+                for x in range(2, model.width-length-2)
+                if all((c, y) not in owned for c in range(x-2, x+length+2)))
+
+
+def test_native_tool_gestures_and_save_reopen(make_window, renderer, game_root, tmp_path):
+    """Section 8.4 on each renderer: every H4/H5/H8/H14-H16 gesture in the
+    Modern 3D view is one history entry, the result survives save and
+    reopen, and undo returns the map's bytes."""
+    from PySide6.QtTest import QTest
+    from tededit.document import MapDocument
+    from test_native_editing import map_bytes
+    window, view = tools_window(make_window, renderer, game_root, tmp_path)
+    doc, hub = window.document, window.controllers
+    original, labels = map_bytes(doc), doc.history.labels
+    S, C, CS = Qt.ShiftModifier, Qt.ControlModifier, Qt.ControlModifier | Qt.ShiftModifier
+
+    def one_entry(action):
+        before = len(doc.history.labels)
+        action()
+        settled(window)
+        assert len(doc.history.labels) == before+1, doc.history.labels[before:]
+
+    def at(x, y):
+        return ground_pixel(view, (x+.5)*20, (y+.5)*20)
+
+    # AI zones: Shift-drag paints, Shift+MMB erases, Ctrl-click inside the
+    # selected zone moves its centre, Ctrl-click on free ground creates one.
+    use_tool(window, "AI Zones")
+    index = next(i for i, zone in enumerate(doc.zones) if zone.cells)
+    hub.zones.select_record(index)
+    hub.zones.set("brush", "Square"); hub.zones.set("cell_radius", 0)
+    gx, gy = free_row(doc, 6)
+    assert hub.camera.centre_on((gx+3)*20, gy*20); QApplication.processEvents()
+    painted = {(gx+i, gy) for i in range(6)}
+    one_entry(lambda: press_release(view, [at(x, y) for x, y in sorted(painted)], L, S))
+    assert painted <= cells(doc.zones[index])
+    erased = (gx+5, gy)
+    one_entry(lambda: press_release(view, [at(*erased)], Qt.MiddleButton, S))
+    assert erased not in cells(doc.zones[index])
+    centre = ((gx+1.5)*20, (gy+.5)*20)
+    one_entry(lambda: press_release(view, [ground_pixel(view, *centre)], L, C))
+    assert tuple(doc.zones[index].centre[:2]) == pytest.approx(centre, abs=6)
+    zones = len(doc.zones)
+    hx, hy = free_row(doc, 4, below=4)
+    assert hub.camera.centre_on((hx+2)*20, hy*20); QApplication.processEvents()
+    one_entry(lambda: press_release(view, [at(hx+2, hy)], L, C))
+    assert len(doc.zones) == zones+1 and not doc.zones[-1].cells and hub.zones.record == zones
+
+    # Decals: Shift places two, a click on free ground clears, a click selects
+    # one, a drag moves it, and Delete removes the other.
+    use_tool(window, "Decals")
+    model = doc.to_model()
+    middle = (model.width*10., model.height*10.)
+    assert hub.camera.centre_on(*middle); QApplication.processEvents()
+    count = len(doc.decals)
+    a, b = (middle[0]-60, middle[1]), (middle[0]+60, middle[1])
+    one_entry(lambda: press_release(view, [ground_pixel(view, *a)], L, S))
+    one_entry(lambda: press_release(view, [ground_pixel(view, *b)], L, S))
+    assert len(doc.decals) == count+2 and hub.decals.selection == (count+1,)
+    press_release(view, [ground_pixel(view, middle[0], middle[1]-150)])
+    assert hub.decals.selection == ()
+    press_release(view, [ground_pixel(view, *a)])
+    assert hub.decals.selection == (count,)
+    start = ground_pixel(view, *a)
+    one_entry(lambda: press_release(view, [start, start+QPointF(6, 4), start+QPointF(24, 12)]))
+    moved = tuple(doc.decals[count].position[:2])
+    assert moved != pytest.approx(a, abs=2)
+    press_release(view, [ground_pixel(view, *b)])
+    assert hub.decals.selection == (count+1,)
+    view.setFocus(); QApplication.processEvents()
+    one_entry(lambda: QTest.keyClick(view, Qt.Key_Delete))
+    assert len(doc.decals) == count+1
+
+    # Tracks: Ctrl+Shift starts, Shift extends twice, Finish creates, and a
+    # drag moves the new track's middle point.
+    use_tool(window, "Tracks")
+    tracks = len(doc.tracks)
+    t0 = (middle[0]-80, middle[1]+120)
+    press_release(view, [ground_pixel(view, *t0)], L, CS)
+    for dx in (60., 120.):
+        press_release(view, [ground_pixel(view, t0[0]+dx, t0[1]+dx/3)], L, S)
+    assert len(hub.tracks.pending.points) == 3
+    one_entry(lambda: window.command_dispatcher.dispatch("tracks.finish_track"))
+    assert len(doc.tracks) == tracks+1 and not hub.tracks.pending.points
+    px, py = doc.tracks[-1].points[1][:2]
+    start = ground_pixel(view, px, py)
+    one_entry(lambda: press_release(view, [start, start+QPointF(5, 3), start+QPointF(14, 8)]))
+    dragged = tuple(doc.tracks[-1].points[1][:2])
+    assert dragged != pytest.approx((px, py), abs=2)
+
+    # Save a copy and reopen it.
+    target = tmp_path/"tools-saved.ted"
+    doc.save_copy(target)
+    reopened = MapDocument.from_bytes(target.read_bytes(), target)
+    assert len(reopened.zones) == zones+1
+    assert (painted - {erased}) <= cells(reopened.zones[index]) and erased not in cells(reopened.zones[index])
+    assert tuple(reopened.zones[index].centre[:2]) == pytest.approx(centre, abs=6)
+    assert len(reopened.decals) == count+1
+    assert tuple(reopened.decals[count].position[:2]) == pytest.approx(moved, abs=.01)
+    assert len(reopened.tracks) == tracks+1
+    assert tuple(reopened.tracks[-1].points[1][:2]) == pytest.approx(dragged, abs=.01)
+
+    # Undo every entry: the map's bytes return.
+    while len(doc.history.labels) > len(labels):
+        assert doc.undo()
+    settled(window)
+    assert map_bytes(doc) == original
+    RESULTS.setdefault(f"m4_{renderer}", {})["gestures_saved_reopened"] = True
+
+
+def white(p):
+    return (p[..., 0] > 225) & (p[..., 1] > 225) & (p[..., 2] > 225)
+
+
+def green(p):
+    return (p[..., 1] > 200) & (p[..., 0] < 90) & (p[..., 2] < 90)
+
+
+def test_native_feature_overlay_pixels(make_window, renderer, game_root, tmp_path):
+    """H21 on each renderer, by pixel predicates as Phase 3 does: the selected
+    zone's magenta tint, the white brush footprint, a selected decal's magenta
+    outline and the pending track's green markers each appear in the frame
+    only once their state is set."""
+    from test_native_objects import frame_image, magenta, near, send as send_view
+    window, view = tools_window(make_window, renderer, game_root, tmp_path)
+    doc, hub = window.document, window.controllers
+    results = RESULTS.setdefault(f"m4_{renderer}", {})
+
+    def overlays():
+        return view.input._feature_overlays
+
+    # Zone tint: an interior cell of a zone, with the Height tool (no tint)
+    # and with AI Zones (the selected zone draws magenta at 35 percent).
+    index, (cx, cy) = next((i, c) for i, zone in enumerate(doc.zones) for c in sorted(cells(zone))
+                           if all((c[0]+dx, c[1]+dy) in cells(zone) for dx in (-1, 0, 1) for dy in (-1, 0, 1)))
+    hub.zones.select_record(index)
+    use_tool(window, "Height")
+    assert hub.camera.centre_on((cx+.5)*20, (cy+.5)*20); QApplication.processEvents()
+    point = ground_pixel(view, (cx+.5)*20, (cy+.5)*20)
+    plain, ratio = frame_image(window, view)
+    use_tool(window, "AI Zones")
+    tinted, _ = frame_image(window, view)
+
+    def patch(pixels):
+        x, y, r = round(point.x()*ratio), round(point.y()*ratio), round(3*ratio)
+        return pixels[y-r:y+r+1, x-r:x+r+1].reshape(-1, 3).mean(axis=0)
+    shift = patch(tinted) - patch(plain)
+    results["zone_tint_rgb_shift"] = [round(float(v), 1) for v in shift]
+    assert (shift[0]+shift[2])/2 - shift[1] > 15, results
+
+    # Brush footprint: hover a free cell with Shift held and a 3x3 brush;
+    # the outline's top edge turns white.
+    hub.zones.set("brush", "Square"); hub.zones.set("cell_radius", 1)
+    fx_, fy_ = free_row(doc, 5)
+    assert hub.camera.centre_on((fx_+2.5)*20, (fy_+.5)*20); QApplication.processEvents()
+    hover_at = ground_pixel(view, (fx_+2.5)*20, (fy_+.5)*20)
+    edge = ground_pixel(view, (fx_+2.5)*20, (fy_-1)*20)
+    before, _ = frame_image(window, view)
+    send_view(view, QEvent.MouseMove, hover_at, N, N, Qt.ShiftModifier); QApplication.processEvents()
+    assert wait_for(lambda: bool(overlays().zone_footprint), 2000)
+    after, _ = frame_image(window, view)
+    results["footprint_white"] = (near(before, ratio, edge, 3, white), near(after, ratio, edge, 3, white))
+    assert results["footprint_white"][1] > results["footprint_white"][0], results
+
+    # Decal outline: Shift-place one; its selection ring's edge turns magenta.
+    use_tool(window, "Decals")
+    model = doc.to_model()
+    middle = (model.width*10., model.height*10.)
+    assert hub.camera.centre_on(*middle); QApplication.processEvents()
+    before, _ = frame_image(window, view)
+    press_release(view, [ground_pixel(view, *middle)], L, Qt.ShiftModifier)
+    settled(window)
+    corners = overlays().decal_selection[0]
+    edge = ground_pixel(view, (corners[0][0]+corners[1][0])/2, (corners[0][1]+corners[1][1])/2)
+    after, _ = frame_image(window, view)
+    results["decal_outline_magenta"] = (near(before, ratio, edge, 3, magenta), near(after, ratio, edge, 3, magenta))
+    assert results["decal_outline_magenta"][1] > 0 == results["decal_outline_magenta"][0], results
+    assert doc.undo(); settled(window)
+
+    # Track markers: a pending track's first point draws a green cross.
+    use_tool(window, "Tracks")
+    marker = (middle[0]-60, middle[1]+60)
+    before, _ = frame_image(window, view)
+    press_release(view, [ground_pixel(view, *marker)], L, Qt.ControlModifier | Qt.ShiftModifier)
+    press_release(view, [ground_pixel(view, marker[0]+80, marker[1])], L, Qt.ShiftModifier)
+    assert len(overlays().pending_track) == 2
+    after, _ = frame_image(window, view)
+    spot = ground_pixel(view, *marker)
+    results["track_marker_green"] = (near(before, ratio, spot, 4, green), near(after, ratio, spot, 4, green))
+    assert results["track_marker_green"][1] > 0 == results["track_marker_green"][0], results
+    window.command_dispatcher.dispatch("tracks.cancel_track")
+    assert not hub.tracks.pending.points

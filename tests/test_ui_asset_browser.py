@@ -566,7 +566,7 @@ def test_browser_cards_without_atlas_or_textures(modern_features, app):
     assert browser.model.load_image(tracks[0].data(Qt.UserRole)).cacheKey() != generic
 
 
-def test_double_click_never_edits(modern_features, app):
+def test_feature_card_double_click_never_edits(modern_features, app):
     window = modern_features
     browser, doc = window.shell.browser, window.document
     before = (doc.preview_bytes, doc.history.labels, tuple(doc.pending_operations))

@@ -5,6 +5,7 @@ import json
 import numpy as np
 import pytest
 from PySide6.QtGui import QColor, QFontDatabase, QFontMetrics, QImage, QPainter
+from PySide6.QtWidgets import QPushButton
 from tededit.tools import golden
 from tededit.tools import ui_font
 from test_ui_shells import app  # noqa: F401
@@ -28,6 +29,9 @@ def test_modern_golden(name, app):
 
 
 TABS = {"selection_mixed": "Selection", "outliner": "Outliner", "history": "History"}
+TOOL_STATES = {"decals_bar": ("Decals", "decals"), "tracks_pending": ("Tracks", "tracks"),
+               "zones_details": ("AI Zones", "zones"), "cinematics_details_pinned": ("Height", "cinematics"),
+               "events_details": ("Cinematics", "events"), "environment_details": ("Environment", "environment")}
 
 
 @pytest.mark.parametrize("name", golden.SCENES)
@@ -39,6 +43,17 @@ def test_every_scene_builds_its_modern_state(name, app):
             shell = window.shell
             assert shell.name == "modern" and window.size().toTuple() in ((1280, 800), (1024, 768))
             assert not readable_control_errors(shell.context_bar), name
+            if name in golden.TOOL_SCENES:
+                entry, page = TOOL_STATES[name]
+                panel = shell.right_panel
+                assert shell.entry == entry and panel.controller_id == page, (shell.entry, panel.controller_id)
+                assert panel.pinned == (name == "cinematics_details_pinned")
+                if name != "decals_bar" and name != "tracks_pending":
+                    assert panel.current_tab() == "Tool Details"
+                if name == "tracks_pending":
+                    assert window.controllers.tracks.pending.active
+                    assert shell.context_bar.findChild(QPushButton, "tracks.finish_track").isVisible()
+                return
             if name not in golden.OBJECT_SCENES:
                 return
             objects = window.controllers.objects

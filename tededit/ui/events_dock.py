@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDockWidget,
 
 from ..replay import EVENT_TYPES, OpaqueEntry, hard_point_crc
 from ..controllers import Controllers
-from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending,
+from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending, widget_row,
                        pending_value, display_matches, values_equal, PendingEdit, PendingInputError)
 from .prompts import QtPrompts
 
@@ -119,7 +119,7 @@ class EventsEditor(QWidget):
     changed = Signal()
     frame_changed = Signal(int)
 
-    def __init__(self, parent=None, settings=None, controllers=None, binder=None):
+    def __init__(self, parent=None, settings=None, controllers=None, binder=None, *, compact=False):
         super().__init__(parent)
         self.setObjectName("eventsEditor")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
@@ -135,17 +135,19 @@ class EventsEditor(QWidget):
         self._frame_edit_target = None
         self._refreshing = False
         layout = QVBoxLayout(self)
-        file_row = QHBoxLayout()
+        # Compact (Modern Tool Details): rows become grids that fit the panel.
+        columns = 2 if compact else None
+        file_buttons = []
         for label, command_id in (("New", "replay.new"), ("Open", "replay.open"),
                                    ("Save", "replay.save"), ("Save As", "replay.save_as")):
             button = QPushButton(label)
             self.binder.bind_command(button, command_id)
-            file_row.addWidget(button)
+            file_buttons.append(button)
             if label == "Save":
                 self.save_button = button
             elif label == "Save As":
                 self.save_as_button = button
-        layout.addLayout(file_row)
+        layout.addLayout(widget_row(file_buttons, columns))
         self.filename = QLabel()
         self.map_path = QLabel()
         self.map_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -167,6 +169,8 @@ class EventsEditor(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.itemChanged.connect(self._table_edited)
+        if compact:
+            self.table.setMinimumHeight(160)   # the outer panel scrolls; keep several events visible
         layout.addWidget(self.table)
         editors = QGridLayout()
         self.current_frame = QSpinBox()
@@ -192,9 +196,10 @@ class EventsEditor(QWidget):
         widgets = [("Frame", self.current_frame), ("Player", self.player), ("Type", self.type_combo),
                    ("X", self.x), ("Y", self.y), ("Z", self.z), ("Target", self.target),
                    ("Hard point", self.hard_point), ("Hard point name", self.hard_point_name)]
+        per_row = 1 if compact else 3
         for i, (label, widget) in enumerate(widgets):
-            editors.addWidget(QLabel(label), i // 3, (i % 3) * 2)
-            editors.addWidget(widget, i // 3, (i % 3) * 2 + 1)
+            editors.addWidget(QLabel(label), i // per_row, (i % per_row) * 2)
+            editors.addWidget(widget, i // per_row, (i % per_row) * 2 + 1)
         layout.addLayout(editors)
         self.current_frame.setKeyboardTracking(False)
         self.current_frame.valueChanged.connect(self._frame_changed)
@@ -204,7 +209,7 @@ class EventsEditor(QWidget):
         self.target.editingFinished.connect(lambda: self._edit_selected("target", self.target.value()))
         self.hard_point.editingFinished.connect(lambda: self._edit_selected("hard_point", self.hard_point.value()))
         self.hard_point_name.returnPressed.connect(self._name_crc)
-        action_row = QHBoxLayout()
+        action_buttons = []
         for attr, label, command_id in (("add_button", "Add Event", "replay.add_event"),
                 ("delete_button", "Delete Event", "replay.delete_event"),
                 ("undo_button", "Undo", "replay.undo"), ("redo_button", "Redo", "replay.redo")):
@@ -213,17 +218,17 @@ class EventsEditor(QWidget):
             self.binder.bind_command(button, command_id, run=attr != "add_button")
             if attr == "add_button":
                 button.clicked.connect(self.add_event)
-            action_row.addWidget(button)
-        layout.addLayout(action_row)
-        selection_row = QHBoxLayout()
+            action_buttons.append(button)
+        layout.addLayout(widget_row(action_buttons, columns))
+        selection_buttons = []
         for attr, label, command_id in (("objects_button", "Objects From Selection", "replay.objects_from_selection"),
                 ("target_button", "Target From Selection", "replay.target_from_selection"),
                 ("position_button", "Position From Selection", "replay.position_from_selection")):
             button = QPushButton(label)
             setattr(self, attr, button)
             self.binder.bind_command(button, command_id)
-            selection_row.addWidget(button)
-        layout.addLayout(selection_row)
+            selection_buttons.append(button)
+        layout.addLayout(widget_row(selection_buttons, 1 if compact else None))
         self.compatibility_note = QLabel()
         layout.addWidget(self.compatibility_note)
         self.notice = QLabel()

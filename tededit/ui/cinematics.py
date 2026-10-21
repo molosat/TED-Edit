@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWid
 
 from ..cinematic import TRACK_NAMES, codec
 from ..controllers import Controllers
-from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending,
+from .bindings import (ForwardingDock, Links, PendingIdentity, dock_context, document_edit, read_pending, widget_row,
                        pending_value, display_matches, values_equal, PendingEdit)
 from .prompts import QtPrompts
 
@@ -30,7 +30,7 @@ class CinematicsEditor(QWidget):
     changed = Signal()
     frame_changed = Signal(int)
 
-    def __init__(self, parent=None, settings=None, controllers=None, binder=None):
+    def __init__(self, parent=None, settings=None, controllers=None, binder=None, *, compact=False):
         super().__init__(parent)
         self.setObjectName("cinematicsEditor")
         self.controllers, self.binder = dock_context(parent, controllers, binder)
@@ -45,13 +45,15 @@ class CinematicsEditor(QWidget):
         self._refreshing = self._editing_field = False
         self._syncing_playback = False
         layout = QVBoxLayout(self)
-        file_row = QHBoxLayout()
+        # Compact (Modern Tool Details): button rows become two-column grids.
+        columns = 2 if compact else None
+        file_buttons = []
         for label, command_id in (("New", "cinematic.new"), ("Open", "cinematic.open"),
                                    ("Save", "cinematic.save"), ("Save As", "cinematic.save_as")):
             button = QPushButton(label)
             self.binder.bind_command(button, command_id)
-            file_row.addWidget(button)
-        layout.addLayout(file_row)
+            file_buttons.append(button)
+        layout.addLayout(widget_row(file_buttons, columns))
         self.filename = QLabel("No cinematic open")
         layout.addWidget(self.filename)
         self.tracks = QComboBox()
@@ -63,6 +65,8 @@ class CinematicsEditor(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.itemSelectionChanged.connect(self.update_buttons)
+        if compact:
+            self.table.setMinimumHeight(160)   # the outer panel scrolls; keep several keys visible
         layout.addWidget(self.table)
         self.timeline = QSlider(Qt.Orientation.Horizontal)
         self.timeline.setRange(0, 600)
@@ -76,22 +80,17 @@ class CinematicsEditor(QWidget):
         frame_row.addWidget(self.current_frame)
         frame_row.addWidget(self.timeline)
         layout.addLayout(frame_row)
-        key_row = QHBoxLayout()
         self.add_button, self.delete_button = QPushButton("Add Key"), QPushButton("Delete Key")
         self.undo_button, self.redo_button = QPushButton("Undo"), QPushButton("Redo")
-        for button in (self.add_button, self.delete_button, self.undo_button, self.redo_button):
-            key_row.addWidget(button)
-        layout.addLayout(key_row)
-        link_row = QHBoxLayout()
+        layout.addLayout(widget_row((self.add_button, self.delete_button, self.undo_button, self.redo_button),
+                                    columns))
         self.link_button, self.unlink_button = QPushButton("Link To Selected Object"), QPushButton("Unlink")
         for button, command_id in ((self.add_button, "cinematic.add_key"), (self.delete_button, "cinematic.delete_key"),
                                    (self.undo_button, "cinematic.undo"), (self.redo_button, "cinematic.redo"),
                                    (self.link_button, "cinematic.link_key"),
                                    (self.unlink_button, "cinematic.unlink_key")):
             self.binder.bind_command(button, command_id)
-        link_row.addWidget(self.link_button)
-        link_row.addWidget(self.unlink_button)
-        layout.addLayout(link_row)
+        layout.addLayout(widget_row((self.link_button, self.unlink_button), 1 if compact else None))
         self.look_through = QCheckBox("Look Through Camera (3D)")
         self.binder.bind(self.look_through, "cinematics.look_through")
         self.look_through.toggled.connect(lambda *_: self.changed.emit())

@@ -130,6 +130,20 @@ def test_zone_mode_rows(zone_router):
     assert repr(surface.camera) != repr(before) and len(doc.history.labels) == 3  # plain MMB orbits
 
 
+def test_zone_ctrl_click_centre_create_and_shift_middle_erase(zone_router):
+    hub, surface, router, doc, raw = zone_router
+    zones = hub.zones
+    assert (1, 2) in {tuple(c[:2]) for c in doc.zones[0].cells}
+    gesture(router, Qt.LeftButton, [(30., 50.)], Qt.ControlModifier)   # inside the selected zone
+    assert tuple(doc.zones[0].centre[:2]) == pytest.approx((30., 50.))
+    gesture(router, Qt.MiddleButton, [(30., 50.)], Qt.ShiftModifier)
+    assert (1, 2) not in {tuple(c[:2]) for c in doc.zones[0].cells}
+    count = len(doc.zones)
+    gesture(router, Qt.LeftButton, [(55., 15.)], Qt.ControlModifier)   # outside every zone
+    assert len(doc.zones) == count + 1 and doc.zones[-1].cells == () and zones.record == count
+    assert len(doc.history.labels) == 3
+
+
 def test_decal_click_ctrl_drag_and_shift_place(app, feature_map):
     doc, raw = feature_map
     hub, surface, router = make(doc, "Decals")
@@ -145,6 +159,29 @@ def test_decal_click_ctrl_drag_and_shift_place(app, feature_map):
     assert tuple(doc.decals[count].position[:2]) == pytest.approx((220., 210.))
     gesture(router, Qt.LeftButton, [(500., 500.)])
     assert decals.selection == ()
+    router.focus_out()
+
+
+def test_decal_rings_follow_the_selection_however_it_changes(app, feature_map):
+    doc, raw = feature_map
+    hub, surface, router = make(doc, "Decals")
+    decals = hub.decals
+    rings = lambda: surface.overlays[-1].decal_selection if surface.overlays else ()   # noqa: E731
+    count = len(doc.decals)
+    gesture(router, Qt.LeftButton, [(200., 200.)], Qt.ShiftModifier)   # Shift-place selects the new decal
+    assert decals.selection == (count,) and len(rings()) == 1
+    placed = rings()
+    decals.select_record(0)   # the record list
+    assert len(rings()) == 1 and rings() != placed
+    router.focus_out()   # focus moving to Tool Details keeps the ring
+    assert len(rings()) == 1
+    decals.select_record(count)
+    assert hub.registry.run("decals.delete") and decals.selection == () and rings() == ()
+    assert doc.undo() and decals.selection == (count,) and rings() == placed
+    router.set_effective_tool("Tracks")
+    assert rings() == ()
+    router.set_effective_tool("Decals")
+    assert rings() == placed
     router.focus_out()
 
 

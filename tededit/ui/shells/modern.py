@@ -227,7 +227,9 @@ class ModernShell(Shell):
         forward traversal at the last button inside the details scroll area.
         """
         viewport = self.window.view_host.widget_3d()
-        identity = (viewport, self.context_bar.controller_id, self.right_panel.controller_id)
+        # A page that rebuilds its body for a new map (Environment) needs a new order.
+        bodies = tuple(id(getattr(control, "body", control)) for control in self.right_panel.controls.values())
+        identity = (viewport, self.context_bar.controller_id, self.right_panel.controller_id, bodies)
         if viewport is None or identity == getattr(self, "_focus_order_identity", None):
             return
         self._focus_order_identity = identity
@@ -239,6 +241,13 @@ class ModernShell(Shell):
                 widgets.extend(w for w in (control, *control.findChildren(QWidget))
                                if w.focusPolicy() & Qt.FocusPolicy.TabFocus and w.focusProxy() is None
                                and w.window() is self.window)
+        # Then the details page's command buttons, which are not settings.
+        page = self.right_panel.pages.get(self.right_panel.controller_id, (None,))[0]
+        if page is not None:
+            seen = set(widgets)
+            widgets.extend(w for w in page.findChildren(QWidget)
+                           if w not in seen and w.focusPolicy() & Qt.FocusPolicy.TabFocus
+                           and w.focusProxy() is None and w.window() is self.window)
         for previous, following in zip(widgets, widgets[1:]):
             QWidget.setTabOrder(previous, following)
 

@@ -1024,6 +1024,21 @@ class Binder(QObject):
         return committed
 
 
+def widget_row(widgets, columns=None):
+    """A layout of widgets: one row (Legacy docks), or a grid of ``columns``
+    for Modern Tool Details' narrow panel."""
+    from PySide6.QtWidgets import QGridLayout, QHBoxLayout
+    if columns is None:
+        layout = QHBoxLayout()
+        for widget in widgets:
+            layout.addWidget(widget)
+        return layout
+    layout = QGridLayout()
+    for index, widget in enumerate(widgets):
+        layout.addWidget(widget, index // columns, index % columns)
+    return layout
+
+
 def dock_context(parent, controllers=None, binder=None):
     """The hub and binder a dock binds to: given ones, its parent's, or a
     private pair stored on the parent so sibling docks share it (tests build

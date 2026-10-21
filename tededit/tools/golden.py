@@ -27,9 +27,11 @@ from .ui_font import FontUnavailable, real_ui_font
 MANIFEST = Path(__file__).resolve().parents[2] / "tests" / "golden" / "modern_shell.json"
 OBJECT_SCENES = ("objects_select", "objects_place", "objects_scatter", "browser_grid", "browser_list",
                  "selection_mixed", "outliner", "history", "asset_preview")
+TOOL_SCENES = ("decals_bar", "tracks_pending", "zones_details", "cinematics_details_pinned",
+               "events_details", "environment_details")
 SCENES = ("height", "texture", "passability", "water", "height_details_unpinned",
           "height_details_pinned", "palette_over", "chips_minimap", "hint", "minimum_overflow",
-          *OBJECT_SCENES)
+          *OBJECT_SCENES, *TOOL_SCENES)
 UPDATE_MESSAGE = "run tededit.tools.golden --update"
 
 
@@ -251,6 +253,103 @@ def object_provider(document):
     return provider
 
 
+def _field_payload(spec):
+    """tests/test_settings.initial_payload: one value per field codec."""
+    codec = spec.codec_name
+    if codec.startswith("f32"):
+        return struct.pack("<f", max(0.25, spec.constraints.get("range", (0, 1))[0]))
+    if codec.startswith("vec3"):
+        return struct.pack("<3f", .25, .5, .75)
+    if codec == "u8":
+        return b"\x00"
+    if codec in ("u32", "u32_enum"):
+        return struct.pack("<I", 0)
+    if codec == "utf16z":
+        return "Fixture".encode("utf-16-le") + b"\x00\x00"
+    return b"FIXTURE\x00"
+
+
+def feature_document(directory: Path):
+    """tests/test_settings.settings_map (every land field, two environments)
+    with tests/test_features.build_feature_map's decal, track and zone."""
+    import math
+    from ..document import MapDocument
+    kernel, fx = _fixtures()
+    tools = str(kernel.locate_kernel())
+    if tools not in sys.path:
+        sys.path.insert(0, tools)   # the kernel's track and zone test helpers import eaw_formats
+    import test_ted_hint_zones as zones
+    import test_ted_tracks as tracks
+    fmt, decals = kernel.import_kernel_module("ted_format"), kernel.import_kernel_module("ted_decals")
+    grouped = {}
+    for spec in kernel.import_kernel_module("ted_fields").REGISTRY.values():
+        if spec.name.startswith("object.") or spec.codec_name.startswith("grid_") or spec.applicability == "space":
+            continue
+        if spec.mini_id is not None:
+            grouped.setdefault(spec.paths[0].path, {})[spec.mini_id] = _field_payload(spec)
+
+    def minis(path):
+        return b"".join(fx.mini(i, value) for i, value in grouped[path].items())
+    header_path = (("c", 0),)
+    grouped[header_path].update({0: struct.pack("<I", 513), 1: struct.pack("<I", 1), 4: struct.pack("<I", 1)})
+    props_path = (("c", 1), ("c", 0x101), ("c", 0))
+    grouped[props_path].update({0: struct.pack("<I", 4), 1: struct.pack("<I", 4), 4: struct.pack("<I", 16),
+                                5: struct.pack("<I", 64), 0xF: struct.pack("<f", .25),
+                                0x10: struct.pack("<3f", .25, 0, 0)})
+    layers = fx.chunk(2, fx.chunk(3, minis((("c", 1), ("c", 0x101), ("c", 2), ("c", 3)))) * 64)
+    bank = bytes.fromhex("cd5ba40a18000000") + b"".join(fx.mini(i, struct.pack("<f", .25)) for i in range(4))
+    grid = fx.chunk(0x101, fx.chunk(0, minis(props_path)) + layers + fx.chunk(5, struct.pack("<16I", *([0] * 16)))
+                    + fx.chunk(7, bank) + fx.chunk(8, bank))
+    env_path = (("c", 1), ("c", 0x100), ("c", 4), ("c", 6))
+    env = fx.chunk(0x100, fx.env_body(minis(env_path), minis(env_path), global_37=fx.fog_blob()))
+    raw = fx.properties_chunk(minis(header_path)) + fx.land_map(
+        fx.modern_object_record(11, 1234, (20, 20, 0), (0, 0, 0)), grid=grid,
+        extra_terrain=fx.passability_chunk([1] * 16) + env + fx.chunk(0x10C, fx.camera_stream())
+        + fx.land_bounds())[14:]
+    tree = fmt.parse(raw)
+    terrain = tree.find_all((("c", 1), ("c", 0x101)))[0]
+    decal = decals.new_decal((20, 40, 0), angle=math.pi/4, scale=(30, 15), picker=(1, 2))
+    for ident, payload in ((6, decal.to_bytes()), (9, tracks.track_bytes(extras=True))):
+        terrain.body.children.extend(fmt.parse(fx.chunk(ident, payload, container_bit=True)).roots)
+    zone = zones.zone(zones.properties(1234, "Alpha", [("Base", 2.), ("Retreat", 4.)], id_width=8),
+                      connections=[(5678, 32)], cells=[(1, 2, 0), (2, 2, 1)], connection_width=8)
+    tree.find_all((("c", 1),))[0].body.children.extend(fmt.parse(fx.chunk(0x10B, zone, container_bit=True)).roots)
+    path = directory / "features.ted"
+    path.write_bytes(tree.to_bytes(use_cache=False))
+    return MapDocument(path)
+
+
+def _tool_scene(name, window, shell, temporary):
+    hub = window.controllers
+    window.show_document(feature_document(Path(temporary)))
+    panel = shell.right_panel
+    if name == "decals_bar":
+        shell.activate_entry("Decals")
+        hub.decals.select_record(0)
+    elif name == "tracks_pending":
+        shell.activate_entry("Tracks")
+        if not hub.tracks.start_at(10, 10):
+            raise RuntimeError(f"{name}: no pending track")
+    elif name == "zones_details":
+        shell.activate_entry("AI Zones")
+        hub.zones.select_record(0)
+        panel.focus_details("zones")
+    elif name == "cinematics_details_pinned":
+        shell.activate_entry("Cinematics")
+        hub.registry.run("cinematic.new")
+        hub.registry.run("cinematic.add_key")
+        panel.focus_details("cinematics")
+        panel.pin(True)
+        shell.activate_entry("Height")   # the pin keeps the page while another tool is active
+    elif name == "events_details":
+        shell.activate_entry("Cinematics")
+        hub.registry.run("tool.events")
+    else:
+        shell.activate_entry("Environment")
+        panel.focus_details("environment")
+        panel.controls["environment.fields"].tabs.setCurrentIndex(1)
+
+
 def fake_thumbnail(name: str, path: Path) -> Path:
     """A deterministic 96 px card image derived from the type name."""
     seed = zlib.crc32(name.encode("utf-8"))
@@ -369,6 +468,8 @@ def scene(name: str):
                     raise RuntimeError(f"{name}: Modern was refused: {window.statusBar().currentMessage()}")
                 if name in OBJECT_SCENES:
                     _object_scene(name, window, shell, temporary)
+                elif name in TOOL_SCENES:
+                    _tool_scene(name, window, shell, temporary)
                 else:
                     tool = name if name in ("height", "texture", "passability", "water") else "height"
                     shell.show_entry(tool.title())
@@ -419,6 +520,8 @@ def scene(name: str):
                     app.processEvents()
                 yield window
             finally:
+                for controller in (window.controllers.cinematics, window.controllers.events):
+                    controller.prompts.ask = lambda *args, **kwargs: "Discard"   # scenes never save
                 window._detach_tasks()
                 window._detach_document()
                 window.autosave.close()
