@@ -25,7 +25,7 @@ class KeyStrip(QWidget):
         self.setFixedHeight(STRIP_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)   # Tab reaches it; Left/Right/Home/End step frames
         self._low, self._high = 0, 600
         self._keys = ()
         self._colour = QColor(TRACK_COLOURS[0])

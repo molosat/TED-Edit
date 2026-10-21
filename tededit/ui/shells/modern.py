@@ -117,6 +117,7 @@ class ModernShell(Shell):
         self.banner.hide()
         top_layout.addWidget(self.banner)
         self.context_bar = self.create_widget(ContextBar, self.binder, self.top)
+        self._allocations.append(self.context_bar.parked)   # a window child outside the bar's tree; retired with it
         top_layout.addWidget(self.context_bar)
         self.context_bar.setObjectName("modernContextBar")
         self.context_bar.setFixedHeight(CONTEXT_BAR_HEIGHT)
@@ -127,17 +128,23 @@ class ModernShell(Shell):
         self.context_message.setProperty("role", "muted")
         self.renderer_combo = QComboBox(self.context_bar)
         self.renderer_combo.setObjectName("modernRenderer")
+        # Phase 5 (D10): the theme toggle beside the renderer; Legacy keeps View > Theme.
+        self.theme_combo = QComboBox(self.context_bar)
+        self.theme_combo.setObjectName("modernTheme")
+        self.theme_combo.setAccessibleName("Theme")
+        self.theme_combo.setToolTip("Theme of the Modern interface: dark or light; Legacy is never themed")
         self.retry_button = QPushButton("Retry 3D", self.context_bar)
         self.legacy_button = QPushButton("Switch to Legacy", self.context_bar)
         self.legacy_button.setProperty("role", "primary")
         for widget in (self.context_title, self.context_message):
             bar.addWidget(widget)
         bar.addStretch(1)
-        for widget in (self.renderer_combo, self.retry_button, self.legacy_button):
+        for widget in (self.renderer_combo, self.theme_combo, self.retry_button, self.legacy_button):
             bar.addWidget(widget)
         self.reset_hints_button = QPushButton("Reset hints", self.context_bar)
         bar.addWidget(self.reset_hints_button)
         self.right_panel = self.create_widget(RightPanel, self.window, self.binder, regions.get("right", self.root))
+        self._allocations.append(self.right_panel.parked)   # a window child outside the panel's tree; retired with it
         self.context_bar.details_requested.connect(self._details_requested)
 
         self.rail = self.create_widget(QFrame, regions.get("left", self.root))
@@ -205,12 +212,12 @@ class ModernShell(Shell):
         if variant not in ("dark", "light"):
             return False
         set_default_variant(variant)
-        palette = getattr(self.window, "command_palette", None)
         if variant == self.variant:
             # Built while parked under another default (a theme change made
-            # from Legacy): the window is not a themed parent, so check it.
-            if palette is not None and palette.property("tedThemeVariant") != variant:
-                apply_theme(palette, variant, independent=True)
+            # from Legacy): the window is not a themed parent, so check them.
+            for popup in self.themed_popups():
+                if popup.property("tedThemeVariant") != variant:
+                    apply_theme(popup, variant, independent=True)
             return True
         self.variant = variant
         with theme_batch():
@@ -218,11 +225,19 @@ class ModernShell(Shell):
                 apply_theme(root, variant)
         for part in (*self.chrome().values(), self.hint, self.thumbnail_pill, *self.overlay_groups):
             apply_theme(part, variant, independent=True)
-        if palette is not None:
-            apply_theme(palette, variant, independent=True)
+        for popup in self.themed_popups():
+            apply_theme(popup, variant, independent=True)
         for root in self.theme_roots():
             root.update()
         return True
+
+    def themed_popups(self):
+        """Modern-themed windows the main window owns outside the shell's
+        trees, when shown: the command palette and the Settings > Thumbnails
+        dialog. A hidden one is left stale; its open path re-themes it."""
+        return tuple(widget for widget in (getattr(self.window, "command_palette", None),
+                                           getattr(self.window, "thumbnail_settings_dialog", None))
+                     if widget is not None and widget.isVisible())
 
     def chrome(self):
         return {"top": self.top, "left": self.rail, "right": self.right_panel, "bottom": self.bottom}
@@ -261,13 +276,22 @@ class ModernShell(Shell):
 
     def theme_roots(self):
         return (self.root, self.top, self.context_bar, self.rail, self.right_panel, self.bottom, self.thumbnail_pill,
-                *getattr(self, "overlay_groups", ()), *([self.hint] if hasattr(self, "hint") else []))
+                *getattr(self, "overlay_groups", ()), *([self.hint] if hasattr(self, "hint") else []),
+                *self._panel_handles())
+
+    def _panel_handles(self):
+        """The stable host's panel splitter handle, sheeted on its own between
+        the view and the right chrome (view_host.stage), once it is themed."""
+        splitter = getattr(getattr(self.window.view_host, "frame", None), "panel_splitter", None)
+        handle = splitter.handle(1) if splitter is not None and splitter.count() > 1 else None
+        return (handle,) if handle is not None and handle.property("tedTheme") == "modern" else ()
 
     def show_entry(self, name):
         unchanged = self.entry == name
         self.entry = name
         settings = name == "Settings"
         self.renderer_combo.setVisible(settings)
+        self.theme_combo.setVisible(settings)
         self.retry_button.setVisible(settings)
         self.reset_hints_button.setVisible(settings)
         delivered = name in self.RAIL_TOOLS
@@ -317,18 +341,42 @@ class ModernShell(Shell):
             if controls is self.right_panel.controls:
                 widgets.extend((self.context_bar.more, self.right_panel.pin_button))
             for control in controls.values():
-                widgets.extend(w for w in (control, *control.findChildren(QWidget))
-                               if w.focusPolicy() & Qt.FocusPolicy.TabFocus and w.focusProxy() is None
-                               and w.window() is self.window)
+                widgets.extend(self._focus_units(control, widgets))
         # Then the details page's command buttons, which are not settings.
         page = self.right_panel.pages.get(self.right_panel.controller_id, (None,))[0]
         if page is not None:
-            seen = set(widgets)
-            widgets.extend(w for w in page.findChildren(QWidget)
-                           if w not in seen and w.focusPolicy() & Qt.FocusPolicy.TabFocus
-                           and w.focusProxy() is None and w.window() is self.window)
+            widgets.extend(self._focus_units(page, widgets))
         for previous, following in zip(widgets, widgets[1:]):
             QWidget.setTabOrder(previous, following)
+
+    def _focus_units(self, root, ordered):
+        """The Tab stops under root in creation order, not yet in ordered.
+
+        A compound widget whose focus proxy is its own child (a QTabWidget and
+        its tab bar, a choice editor and its combo) is ordered in its proxy's
+        place: Qt 6 moves it with its subtree, and focusing it lands on the
+        proxy. Ordering the proxy alone would leave the focusable parent where
+        creation put it, and Tab from the tab bar's scroll buttons would run
+        into it and back to the bar instead of out of the page.
+        """
+        widgets = (root, *root.findChildren(QWidget))
+        compounds = {}
+        for widget in widgets:
+            proxy = widget.focusProxy()
+            if proxy is not None and widget.isAncestorOf(proxy):
+                while proxy.focusProxy() is not None:
+                    proxy = proxy.focusProxy()
+                compounds[proxy] = widget
+        seen, stops = set(ordered), []
+        for widget in widgets:
+            if (widget.focusProxy() is not None or not widget.focusPolicy() & Qt.FocusPolicy.TabFocus
+                    or widget.window() is not self.window):
+                continue
+            stop = compounds.get(widget, widget)
+            if stop not in seen:
+                seen.add(stop)
+                stops.append(stop)
+        return stops
 
     def message_text(self):
         return self.context_message.text()
@@ -428,6 +476,7 @@ class ModernShell(Shell):
         self.ever_bound = True
         window, binder, links = self.window, self.binder, self.links
         binder.bind(self.renderer_combo, "session.renderer")
+        binder.bind(self.theme_combo, "session.theme")
         binder.register_editor("session.modifiers", self.status)   # the strip's modifiers segment (D16)
         binder.bind_command(self.legacy_button, "interface.legacy")
         binder.bind_command(self.retry_button, "renderer.retry_3d")
@@ -599,12 +648,11 @@ class ModernShell(Shell):
         return True
 
     def focus_pending(self, widget):
-        if self.context_bar.isAncestorOf(widget):
-            for controller_id, (page, _controls, _rows) in self.context_bar.pages.items():
-                if page.isAncestorOf(widget):
-                    self.show_entry(CONTROLLER_ENTRIES[controller_id])
-                    self.context_bar.reveal_editor(widget)
-                    break
+        for controller_id, (page, _controls, _rows) in self.context_bar.pages.items():   # shown or parked
+            if page.isAncestorOf(widget):
+                self.show_entry(CONTROLLER_ENTRIES[controller_id])
+                self.context_bar.reveal_editor(widget)
+                break
         else:
             self.right_panel.reveal_editor(widget)
         super().focus_pending(widget)

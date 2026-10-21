@@ -273,3 +273,67 @@ def test_look_through_at_frame_zero_renders_the_scene(cinematic_window, app):
     assert c.set("look_through", False)
     app.processEvents()
     assert view.cinematic_camera is None
+
+
+def test_keys_table_keeps_its_widgets_across_edits_and_adds(make_window, app, flat_map):
+    """A document change that keeps the columns rebuilds no cell widget: an
+    edit writes the value into the row's spin box, an added key builds only
+    its own row (the rows before it keep their widgets), undo drops the row,
+    and a slot change rebuilds the table. The camera-marker drop with Auto
+    Key Frame adds a key between two others: its cost is one row, not every
+    spin box of the track (Decision 3, the native drop budget)."""
+    from PySide6.QtWidgets import QDoubleSpinBox
+    window = make_window()
+    window.show_document(flat_map)
+    assert switch(window, app, "modern") == (True, "")
+    hub = window.controllers
+    assert hub.session_controller.set("tool", "Cinematics")
+    hub.cinematics.new()
+    c = hub.cinematics
+    tec = hub.session.cinematic_document
+    assert c.seed_at(100., 100., 0.)
+    _panel, editor = cinematics_page(window)
+    app.processEvents()
+    table = editor.table
+    assert table.rowCount() == 1 and editor.columns
+    column = editor.columns.index(("position", 0))
+
+    def widgets():
+        return [[table.cellWidget(row, col) for col in range(table.columnCount())] for row in range(table.rowCount())]
+    before = widgets()
+    assert all(w is not None for row in before for w in row)
+    tec.set_key_field(0, 0, "position", (150., 100., 50.))               # an edit: the value lands in place
+    app.processEvents()
+    assert widgets() == before and isinstance(before[0][column], QDoubleSpinBox)
+    assert before[0][column].value() == 150.
+    with tec.transaction():                                               # a key after: one new row
+        tec.add_key(0, 200)
+        tec.set_key_field(0, 1, "position", (400., 400., 50.))
+    app.processEvents()
+    after = widgets()
+    assert len(after) == 2 and after[0] == before[0] and all(w is not None for w in after[1])
+    assert after[1][column].value() == 400.
+    assert c.set("auto_key", True) and c.set("frame", 100)
+    marker = next(m for m in c.markers() if m.kind == "camera" and m.slot == 0)
+    assert marker.row is None and c.begin_marker_drag(marker)
+    c.drag_marker_to(marker.position[0] + 30., marker.position[1], marker.position[2])
+    started = perf_counter()
+    assert c.end_marker_drag()                                            # the drop: a key at frame 100, row 1
+    elapsed = (perf_counter() - started) * 1000
+    app.processEvents()
+    dropped = widgets()
+    assert len(dropped) == 3 and dropped[0] == before[0] and dropped[1] == after[1]   # rows kept by position
+    assert [tec.key(0, i).frame for i in range(3)] == [0, 100, 200]
+    assert dropped[1][column].value() == pytest.approx(tec.key(0, 1).position[0])
+    assert dropped[2][column].value() == 400. and all(w is not None for w in dropped[2])
+    print(f"camera drop with auto key: {elapsed:.1f} ms offscreen (informational)")
+    assert tec.undo()                                                     # undo: the row goes, the rest stay
+    app.processEvents()
+    assert widgets() == after
+    assert c.set("slot", 1)                                               # another track with the same columns: the
+    app.processEvents()                                                   # row's widgets show its key (callbacks read slot_id)
+    assert editor.slot_id == 1 and table.rowCount() == 1
+    assert table.cellWidget(0, column).value() == pytest.approx(tec.key(1, 0).position[0])
+    assert c.set("slot", 2)                                               # a scalar track: other columns, a rebuild
+    app.processEvents()
+    assert editor.columns != after and table.cellWidget(0, 0) not in {w for row in after for w in row}

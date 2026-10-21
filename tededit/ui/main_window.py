@@ -14,7 +14,7 @@ import numpy as np
 import shiboken6
 from PySide6.QtCore import QByteArray, QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
 from .. import brushes, collector, kernel
 from ..autosave import AutosaveStore
@@ -447,6 +447,10 @@ class MainWindow(QMainWindow):
             self.thumbnail_settings_dialog.resize(640, 360)
             from .theme import apply_theme
             apply_theme(self.thumbnail_settings_dialog)
+        else:
+            from .theme import apply_theme, default_variant
+            if self.thumbnail_settings_dialog.property("tedThemeVariant") != default_variant():
+                apply_theme(self.thumbnail_settings_dialog, default_variant(), independent=True)   # re-shown after a theme change made from Legacy
         self.thumbnail_settings_page.refresh()
         self.thumbnail_settings_dialog.show()
         self.thumbnail_settings_dialog.raise_()
@@ -1762,7 +1766,11 @@ class MainWindow(QMainWindow):
             return
         self._end_stroke()
         if self._confirm_unsaved():
-            set_default_variant("dark")  # the theme default belongs to a live session; none after this window
+            # The theme default belongs to a live session: back to dark only
+            # when this was the last window (tests open several at once).
+            if not any(isinstance(other, MainWindow) and other is not self and not other._closed
+                       for other in QApplication.topLevelWidgets()):
+                set_default_variant("dark")
             self.renderer_recovery.cancel_recovery()
             self._save_layout()
             self.thumbnail_manager.stop()
@@ -3067,8 +3075,11 @@ class MainWindow(QMainWindow):
 
     def open_palette(self):
         from .palette import CommandPalette
+        from .theme import apply_theme, default_variant
         if getattr(self, "command_palette", None) is None:
             self.command_palette = CommandPalette(self)
+        elif self.command_palette.property("tedThemeVariant") != default_variant():
+            apply_theme(self.command_palette, default_variant(), independent=True)   # closed during a theme change
         return self.command_palette.open()
 
     def reset_hints(self):
@@ -3086,8 +3097,11 @@ class MainWindow(QMainWindow):
 
     def apply_saved_interface(self):
         """Startup: Legacy is built first; enter the saved interface without
-        rewriting the saved choice. Unknown values keep Legacy (§2.4, §2.5)."""
-        if self.settings.value("interface", "legacy") == "modern":
+        rewriting the saved choice. Modern is the default (D6, Decision 16 of
+        the Phase 5 plan): an unset preference enters Modern and stays unset,
+        so a recovery that lands in Legacy never writes it; "legacy" keeps
+        Legacy; unknown values keep Legacy (§2.4, §2.5)."""
+        if self.settings.value("interface", "modern") == "modern":
             return self.interface_switcher.request("modern", persist=False)
         return True
 

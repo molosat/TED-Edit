@@ -2,6 +2,7 @@
 persisted as themeVariant and never touches Legacy (Phase 5 M4 verification criteria)."""
 
 import os
+from collections import Counter
 from time import perf_counter
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -17,6 +18,10 @@ from tededit.ui.theme.widgets import _tokens
 from editing_helpers import app, fake_3d, make_window, settings_map  # noqa: F401
 from test_ui_interface_switch import switch
 
+# Sheet roots a busy switch re-sheets: the shell trees, the chrome parts, the
+# hint, the thumbnail pill and the overlay groups (no hidden tree among them).
+SWITCH_SHEET_ROOTS = 13
+
 
 @pytest.fixture(autouse=True)
 def dark_default():
@@ -25,6 +30,22 @@ def dark_default():
     yield
     set_default_variant("dark")
     assert default_variant() == "dark"
+
+
+def sheets(root):
+    """The variants of the sheets in root's tree (None-carrying widgets inherit)."""
+    return {w.property("tedThemeSheet") for w in (root, *root.findChildren(QWidget))
+            if w.property("tedThemeSheet") is not None}
+
+
+def luminance(widget):
+    """The mean luminance of the widget's own pixels (its grab, offscreen too)."""
+    import numpy as np
+    from PySide6.QtGui import QImage
+    image = widget.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    pixels = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.bytesPerLine() // 4, 4)
+    rgb = pixels[:, :image.width(), :3].astype(float)
+    return float((rgb[..., 0] * .299 + rgb[..., 1] * .587 + rgb[..., 2] * .114).mean())
 
 
 def variants(root, exempt=()):
@@ -37,7 +58,7 @@ def variants(root, exempt=()):
     if root in skipped:
         skipped = set()
     return {w.property("tedThemeVariant") for w in (root, *root.findChildren(QWidget))
-            if w not in skipped and not w.objectName().startswith("qt_")}
+            if w not in skipped and (w is root or not w.objectName().startswith("qt_"))}   # a qt_ root: the splitter handle
 
 
 def modern_roots(window):
@@ -59,7 +80,8 @@ def busy_modern(window, app):
     panel.pin(True)
     if "environment" not in panel.pages:
         panel._build_page("environment").hide()
-    assert "environment" in panel.pages and not panel.pages["environment"][0].isVisible()
+    environment = panel.pages["environment"][0]
+    assert not environment.isVisible() and environment.parentWidget() is panel.parked
     shell.hint.book.reset()
     assert shell.hint.activate("Cinematics") and shell.hint.isVisible()
     shell.toasts.show_status("warning", "A toast")
@@ -88,6 +110,11 @@ def test_variant_switch_rethemes_every_root_and_leaves_legacy_alone(make_window,
     for root in modern_roots(window):
         assert variants(root, exempt) == {"light"}, root.objectName()
         assert unthemed_widgets(root, exempt) == [], root.objectName()
+    # The stable host's panel splitter handle is sheeted on its own between
+    # the view and the panel (review of an earlier PR, finding 3): it follows too.
+    handle = window.view_host.frame.panel_splitter.handle(1)
+    assert handle in shell.theme_roots() and handle.property("tedThemeVariant") == "light"
+    assert handle.property("tedThemeSheet") == "light"
     assert _tokens(shell.rail_buttons["Height"]).palette is tk.LIGHT
     assert _tokens(shell.status).palette is tk.LIGHT
     assert shell.root.property("tedThemeSheet") == "light" and shell.hint.property("tedThemeSheet") == "light"
@@ -104,6 +131,7 @@ def test_variant_switch_rethemes_every_root_and_leaves_legacy_alone(make_window,
     assert session.set("theme", "dark")
     app.processEvents()
     assert all(variants(root, exempt) == {"dark"} for root in modern_roots(window))
+    assert handle.property("tedThemeSheet") == "dark"
     assert _tokens(shell.rail_buttons["Height"]).palette is tk.DARK
 
 
@@ -146,6 +174,99 @@ def test_variant_switch_budget(make_window, app, settings_map):
     assert elapsed < 5000.
 
 
+def test_variant_switch_sheets_each_visible_root_once_and_skips_hidden_trees(make_window, app, settings_map,
+                                                                             monkeypatch):
+    """The switch is the sheet passes and nothing else: no setStyle (the
+    variants share every metric; the colours come from the sheet, the root
+    palettes and the properties), one setStyleSheet per visible sheet root,
+    none on a parked page, a closed palette or a closed dialog, which stay
+    tagged with the old variant until shown."""
+    window = make_window()
+    doc, _raw = settings_map
+    window.show_document(doc)
+    shell = busy_modern(window, app)
+    assert window.controllers.registry.run("settings.thumbnails")
+    dialog = window.thumbnail_settings_dialog
+    dialog.close()
+    window.command_palette.close()
+    app.processEvents()
+    panel = shell.right_panel
+    environment = panel.pages["environment"][0]
+    styled, sheets = Counter(), Counter()
+    set_style, set_sheet = QWidget.setStyle, QWidget.setStyleSheet
+
+    def style(widget, value):
+        styled[widget] += 1
+        return set_style(widget, value)
+
+    def sheet(widget, value):
+        sheets[widget] += 1
+        return set_sheet(widget, value)
+
+    monkeypatch.setattr(QWidget, "setStyle", style)
+    monkeypatch.setattr(QWidget, "setStyleSheet", sheet)
+    session = window.controllers.session_controller
+    assert session.set("theme", "light")
+    app.processEvents()
+    assert shell.variant == "light"
+    assert not styled, [w.objectName() for w in styled]
+    repeated = {w.objectName(): n for w, n in sheets.items() if n != 1}
+    assert not repeated, repeated
+    # The stable host's storage root and the idle thumbnail pill are sheeted
+    # hidden: they are the trees things get parked under, and near-empty.
+    hidden = {w: len(w.findChildren(QWidget)) for w in sheets if not w.isVisible()}
+    assert set(hidden) <= {shell.root, shell.thumbnail_pill}, [w.objectName() for w in hidden]
+    assert all(count <= 2 for count in hidden.values()), {w.objectName(): n for w, n in hidden.items()}
+    assert len(sheets) <= SWITCH_SHEET_ROOTS, sorted(w.objectName() for w in sheets)
+    exempt = window.view_host.view_widgets()
+    for root in shell.theme_roots():
+        assert variants(root, exempt) == {"light"}, root.objectName()
+    assert environment.parentWidget() is panel.parked and variants(environment) == {"dark"}   # stale until shown
+    assert variants(window.command_palette) == {"dark"} and variants(dialog) == {"dark"}
+    assert environment not in sheets and window.command_palette not in sheets and dialog not in sheets
+
+
+def test_deferred_trees_show_the_new_variant_when_first_shown(make_window, app, settings_map):
+    """After a switch made while they were hidden, the prebuilt Environment
+    page, the palette and the Thumbnails dialog each come up in the new
+    variant on their next show, with nothing in them left unthemed."""
+    window = make_window()
+    doc, _raw = settings_map
+    window.show_document(doc)
+    shell = busy_modern(window, app)
+    assert window.controllers.registry.run("settings.thumbnails")
+    dialog = window.thumbnail_settings_dialog
+    dialog.close()
+    window.command_palette.close()
+    app.processEvents()
+    panel = shell.right_panel
+    environment = panel.pages["environment"][0]
+    session = window.controllers.session_controller
+    assert session.set("theme", "light")
+    app.processEvents()
+    assert variants(environment) == {"dark"} and not environment.isVisible()
+    panel.focus_details("environment")
+    app.processEvents()
+    assert environment.isVisible() and environment.parentWidget() is panel.stack
+    assert variants(environment) == {"light"} and unthemed_widgets(environment) == []
+    assert environment.property("tedThemeSheet") is None                  # the panel's sheet, inherited
+    cinematics = panel.pages["cinematics"][0]
+    assert cinematics.parentWidget() is panel.parked and variants(cinematics) == {"light"}   # was shown at the switch
+    assert window.open_palette()
+    assert window.command_palette.isVisible() and variants(window.command_palette) == {"light"}
+    assert unthemed_widgets(window.command_palette) == []
+    window.command_palette.close()
+    assert window.controllers.registry.run("settings.thumbnails")
+    assert dialog.isVisible() and variants(dialog) == {"light"} and dialog.property("tedThemeSheet") == "light"
+    dialog.close()
+    assert session.set("theme", "dark")                                   # and back, pages swapping again
+    app.processEvents()
+    panel.focus_details("cinematics")
+    app.processEvents()
+    assert variants(cinematics) == {"dark"} and unthemed_widgets(cinematics) == []
+    assert variants(environment) == {"dark"}                              # was visible at the switch
+
+
 def test_palette_built_in_legacy_follows_the_theme(make_window, app, settings_map):
     """Light theme, Modern, Legacy, Ctrl+K (the palette is built under no
     themed parent), Modern again: the palette is light, and so is a palette
@@ -178,3 +299,94 @@ def test_palette_built_in_legacy_follows_the_theme(make_window, app, settings_ma
     assert window.shell.variant == "dark" and variants(palette) == {"dark"}
     window.close()
     assert default_variant() == "dark"
+
+
+def test_thumbnail_settings_dialog_follows_the_theme(make_window, app, settings_map):
+    """Settings > Thumbnails is a Modern-themed window the main window owns
+   : opened dark, it turns light with the shell; opened
+    from Legacy after a change to light, it is light when Modern returns."""
+    window = make_window()
+    doc, _raw = settings_map
+    window.show_document(doc)
+    session = window.controllers.session_controller
+    assert switch(window, app, "modern") == (True, "")
+    assert window.controllers.registry.run("settings.thumbnails")
+    dialog = window.thumbnail_settings_dialog
+    assert dialog.isVisible() and variants(dialog) == {"dark"}
+    # The page sheets itself at construction under the then-unthemed dialog
+    # (review of an earlier PR, finding 1): the switch must re-sheet it too, or it
+    # keeps painting dark under light properties.
+    assert sheets(dialog) == {"dark"} and window.thumbnail_settings_page.property("tedThemeSheet") == "dark"
+    dark_luminance = luminance(dialog)
+    assert session.set("theme", "light")
+    app.processEvents()
+    assert variants(dialog) == {"light"} and dialog.property("tedThemeSheet") == "light"
+    assert sheets(dialog) == {"light"}, [(w.objectName() or type(w).__name__, w.property("tedThemeSheet"))
+                                        for w in (dialog, *dialog.findChildren(QWidget)) if w.property("tedThemeSheet")]
+    light_luminance = luminance(dialog)
+    assert light_luminance > 160. > 90. > dark_luminance, (dark_luminance, light_luminance)
+    dialog.close()
+    assert switch(window, app, "legacy") == (True, "")
+    assert session.set("theme", "dark")
+    assert window.controllers.registry.run("settings.thumbnails")    # the same dialog, re-shown in Legacy
+    assert variants(dialog) == {"dark"}
+    assert session.set("theme", "light")                               # changed from Legacy, dialog open
+    assert variants(dialog) == {"dark"}                                # Legacy applies nothing...
+    assert switch(window, app, "modern") == (True, "")
+    assert variants(dialog) == {"light"}                               # ...Modern's mount catches up
+    dialog.close()
+
+
+def test_last_theme_switch_before_a_close_persists(make_window, app, settings_map):
+    """The window writes themeVariant on every session.theme change, so the
+    last switch before a close is what the next launch reads: light then dark
+    persists dark, and nothing at the close writes anything else."""
+    from PySide6.QtCore import QSettings
+    from tededit.ui import main_window
+    writes = []
+    original = QSettings.setValue
+
+    def recorded(self, key, value):
+        if key == "themeVariant":
+            writes.append(value)
+        return original(self, key, value)
+    window = make_window()
+    doc, _raw = settings_map
+    window.show_document(doc)
+    assert switch(window, app, "modern") == (True, "")
+    session = window.controllers.session_controller
+    patch = pytest.MonkeyPatch()
+    patch.setattr(QSettings, "setValue", recorded)
+    try:
+        assert session.set("theme", "light")
+        app.processEvents()
+        assert session.set("theme", "dark")
+        app.processEvents()
+        assert writes == ["light", "dark"] and window.settings.value("themeVariant") == "dark"
+        assert window.close()
+        app.processEvents()
+        window.deleteLater()
+        app.processEvents()
+        assert writes == ["light", "dark"]                                 # the close wrote nothing
+        assert main_window.QSettings("tededit", "tededit").value("themeVariant") == "dark"
+        second = make_window()                                             # the next launch reads dark
+        assert second.controllers.session_controller.get("theme") == "dark"
+        assert second.controllers.session_controller.set("theme", "light")
+        assert second.close()
+        app.processEvents()
+        assert main_window.QSettings("tededit", "tededit").value("themeVariant") == "light"
+    finally:
+        patch.undo()
+
+
+def test_closing_one_of_two_windows_keeps_the_default(make_window, app, settings_map):
+    """The default variant belongs to the live session: closing a second
+    window leaves the survivor's variant; the last close resets to dark."""
+    first = make_window()
+    second = make_window()
+    doc, _raw = settings_map
+    first.show_document(doc)
+    assert first.controllers.session_controller.set("theme", "light")
+    assert default_variant() == "light"
+    assert second.close() and default_variant() == "light"
+    assert first.close() and default_variant() == "dark"

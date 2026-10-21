@@ -114,8 +114,8 @@ def test_feature_commands_reachable(modern_features, app, monkeypatch):
             assert button in shell.binder.triggers[cid]
             button.clicked.emit()
             assert calls[-1] == cid
-    assert {"tracks.finish_track", "tracks.cancel_track"} <= {
-        b.objectName() for b in shell.context_bar.findChildren(QPushButton)}
+    assert {"tracks.finish_track", "tracks.cancel_track"} <= {     # the Tracks page, parked while another is shown
+        b.objectName() for page, *_ in shell.context_bar.pages.values() for b in page.findChildren(QPushButton)}
     assert by_setting >= {"zones.paint_cells", "zones.erase_cells", "zones.connect", "zones.set_centre"}
 
 

@@ -70,9 +70,13 @@ class CinematicsEditor(QWidget):
         self.tracks.currentIndexChanged.connect(self.refresh)
         layout.addWidget(self.tracks)
         self.table = QTableWidget()
+        self.columns, self._row_kinds = [], []   # the shown columns and each row's kind (typed or opaque)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.itemSelectionChanged.connect(self.update_buttons)
+        # The cell editors are index widgets in the window's focus chain; the view's own Tab
+        # navigation would wrap from the last cell to the first and trap keyboard focus.
+        self.table.setTabKeyNavigation(False)
         if compact:
             self.table.setMinimumHeight(160)   # the outer panel scrolls; keep several keys visible
         layout.addWidget(self.table)
@@ -339,11 +343,15 @@ class CinematicsEditor(QWidget):
         self.session.set_record("cinematic.row", self.table.currentRow())
 
     def _refresh_table(self):
+        """Show the current slot's records. The cell widgets are kept across a
+        change that leaves the columns and each row's kind (typed or opaque)
+        as they were: values are written in place and only the rows beyond
+        the old count are built, so an edit, an Auto Key Frame drop or an
+        undo costs the rows it adds, not a rebuild of every spin box (the
+        marker-drop budget, Decision 3). The widgets' callbacks carry a row
+        position, so a kept widget at row i reports row i's key."""
         selected = self.table.currentRow() if self.table.rowCount() else self.session.record("cinematic.row", -1)
         self.table.blockSignals(True)
-        self.table.clear()
-        self.table.setRowCount(0)
-        self.table.setColumnCount(0)
         if self.document is not None:
             path = self.document.path
             self.filename.setText(f"{path.name if path else 'Untitled.tec'}{' *' if self.document.dirty else ''}")
@@ -354,39 +362,90 @@ class CinematicsEditor(QWidget):
             if typed is None and self.slot_id in TRACK_NAMES:
                 typed = (codec().ScalarKey() if self.slot_id in (2, 3) else codec().ShakeKey()
                          if self.slot_id == 6 else codec().PositionKey())
-            self.columns = [(field.name, axis) for field in fields(typed) if not field.name.startswith("_")
-                            for axis in (range(3) if isinstance(getattr(typed, field.name), tuple) else (None,))] if typed else []
-            self.table.setColumnCount(max(1, len(self.columns)))
-            self.table.setHorizontalHeaderLabels([name + ("." + "xyz"[axis] if axis is not None else "")
-                                                  for name, axis in self.columns] or ["Preserved record"])
-            self.table.setRowCount(len(records))
-            self._show_cut_roll_warning(any(self._cut_roll(key) for key in records))
-            for row, key in enumerate(records):
+            columns = [(field.name, axis) for field in fields(typed) if not field.name.startswith("_")
+                       for axis in (range(3) if isinstance(getattr(typed, field.name), tuple) else (None,))] if typed else []
+            kinds = []
+            for row in range(len(records)):
                 try:
                     self.document.key(self.slot_id, row)
                 except ValueError:
-                    self.table.setItem(row, 0, QTableWidgetItem("Opaque record (preserved)"))
-                    self.table.item(row, 0).setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    kinds.append(False)
+                else:
+                    kinds.append(True)
+            kept = columns == self.columns and self.table.columnCount() == max(1, len(columns)) \
+                and kinds[:self.table.rowCount()] == self._row_kinds[:len(kinds)]
+            if not kept:
+                self.table.clear()
+                self.table.setRowCount(0)
+                self.columns = columns
+                self.table.setColumnCount(max(1, len(self.columns)))
+                self.table.setHorizontalHeaderLabels([name + ("." + "xyz"[axis] if axis is not None else "")
+                                                      for name, axis in self.columns] or ["Preserved record"])
+            built = self.table.rowCount()
+            self.table.setRowCount(len(records))
+            self._row_kinds = kinds
+            self._show_cut_roll_warning(any(self._cut_roll(key) for key in records))
+            for row, key in enumerate(records):
+                if not kinds[row]:
+                    if row >= built:
+                        self.table.setItem(row, 0, QTableWidgetItem("Opaque record (preserved)"))
+                        self.table.item(row, 0).setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                     continue
                 for column, (name, axis) in enumerate(self.columns):
                     value = getattr(key, name)
                     if axis is not None:
                         value = value[axis]
-                    widget = self._field_widget(row, name, axis, value)
-                    self.table.setCellWidget(row, column, widget)
+                    widget = self.table.cellWidget(row, column) if row < built else None
+                    if widget is None or not self._set_cell_value(widget, name, axis, value):
+                        self.table.setCellWidget(row, column, self._field_widget(row, name, axis, value))
             keys = [key for slot in self.document.tec.slots for key in slot.records if hasattr(key, "frame")]
             self.timeline.setRange(min([0, self.frame] + [key.frame for key in keys]),
                 min(2147483647, max([600, self.frame] + [key.frame+max(0, getattr(key, "duration", 0)) for key in keys])))
-            self.table.resizeColumnsToContents()
+            if not kept or built != len(records):
+                self.table.resizeColumnsToContents()
             if records:
                 self.table.selectRow(min(max(selected, 0), len(records)-1))
         else:
+            self.table.clear()
+            self.table.setRowCount(0)
+            self.table.setColumnCount(0)
+            self.columns, self._row_kinds = [], []
             self.filename.setText("No cinematic open")
             self._show_cut_roll_warning(False)
         self.table.blockSignals(False)
         self._show_key_strip()
         self._show_distance()
         self.update_buttons()
+
+    def _set_cell_value(self, widget, name, axis, value):
+        """Write a key field into an existing cell widget; False when the
+        widget cannot show the value (a transition outside Spline..Rotate, an
+        int field shown by a double box), so the caller rebuilds the cell."""
+        if isinstance(widget, QComboBox):
+            index = widget.findData(value)
+            if index < 0 or widget.count() != 4:
+                return False
+        elif isinstance(widget, QSpinBox) != isinstance(value, int):
+            return False
+        blocked = widget.blockSignals(True)
+        try:
+            if isinstance(widget, QComboBox):
+                widget.setCurrentIndex(index)
+            else:
+                widget.setValue(value)
+        finally:
+            widget.blockSignals(blocked)
+        widget.setToolTip(self._field_tooltip(name, axis, value))
+        return True
+
+    def _field_tooltip(self, name, axis, value):
+        if name == "transition" and self.slot_id == 3 and value == 2:
+            return CUT_ROLL_WARNING
+        if name == "vector2":
+            return "Stored tangent; preview derives tangents from tension"
+        if name in ("field_05", "field_07", "field_08"):
+            return "Stored but inert in the engine"
+        return f"Key field {name}" + (f" ({axis})" if axis is not None else "")
 
     def _cut_roll(self, key):
         """A Roll-track key held with a Cut transition (K36 / O11)."""
@@ -420,14 +479,7 @@ class CinematicsEditor(QWidget):
             widget.setValue(value)
             widget.editingFinished.connect(lambda w=widget, r=row, n=name, a=axis: self._finish_field_edit(w, r, n, a))
         widget.setAccessibleName(name + (f".{axis}" if axis is not None else ""))
-        if name == "transition" and self.slot_id == 3 and value == 2:
-            widget.setToolTip(CUT_ROLL_WARNING)
-        elif name == "vector2":
-            widget.setToolTip("Stored tangent; preview derives tangents from tension")
-        elif name in ("field_05", "field_07", "field_08"):
-            widget.setToolTip("Stored but inert in the engine")
-        else:
-            widget.setToolTip(f"Key field {name}" + (f" ({axis})" if axis is not None else ""))
+        widget.setToolTip(self._field_tooltip(name, axis, value))
         return widget
 
     def _finish_field_edit(self, widget, row, name, axis):
@@ -450,14 +502,8 @@ class CinematicsEditor(QWidget):
                     continue
                 value = getattr(self.document.key(self.slot_id, row), name)
                 value = value[axis] if axis is not None else value
-                blocked = widget.blockSignals(True)
-                try:
-                    if isinstance(widget, QComboBox):
-                        widget.setCurrentIndex(widget.findData(value))
-                    else:
-                        widget.setValue(value)
-                finally:
-                    widget.blockSignals(blocked)
+                if not self._set_cell_value(widget, name, axis, value):
+                    self.table.setCellWidget(row, column, self._field_widget(row, name, axis, value))
 
 
     def edit_field(self, row, field, value, axis=None):

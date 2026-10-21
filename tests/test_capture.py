@@ -249,3 +249,98 @@ def test_capture_controls_in_both_shells(make_window, app, tmp_path, monkeypatch
     assert not pill.isVisibleTo(window.shell.root)
     assert c.get("frame") == 0
     router.focus_out()
+
+
+def test_stop_cancels_a_capture_started_from_a_stopped_clock(make_window, app, tmp_path, monkeypatch):
+    """Decision 8: a capture starts from a stopped clock as a rule, so Stop
+    (either shell's button, the shortcut and the menu run cinematic.stop
+    through the registry) is available while the job runs and cancels it;
+    afterwards it reads "Already stopped" again."""
+    window = make_window()
+    window.show_document(object_map())
+    hub = window.controllers
+    registry = hub.registry
+    assert hub.session_controller.set("tool", "Cinematics")
+    hub.cinematics.new()
+    c = hub.cinematics
+    assert c.seed_at(100., 100., 0.)
+    assert c.set("end_frame", 100)
+    window.tabs.setCurrentIndex(1)                         # the Legacy 3D tab creates the substitute view
+    window.tabs.setCurrentIndex(0)
+    app.processEvents()
+    view = GradientView()
+    window.terrain_view.capture_frame = view.capture_frame
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *_a, **_k: str(tmp_path / "stop")))
+    assert hub.registry.run("cinematic.choose_capture_folder")
+    messages = []
+    c.capture_finished.connect(messages.append)
+    dock = window.cinematics_dock
+    assert c.clock.state == "stopped" and not registry.state("cinematic.stop").enabled
+    assert registry.state("cinematic.stop").reason == "Already stopped" and not dock.stop_button.isEnabled()
+    assert hub.registry.run("cinematic.capture") and c.capture_job is not None
+    app.processEvents()
+    written = len(view.samples)
+    assert written >= 1 and c.clock.state == "stopped"                     # the clock never started
+    assert registry.state("cinematic.stop").enabled and dock.stop_button.isEnabled()   # refreshed with the run
+    assert hub.registry.run("cinematic.stop")
+    assert c.capture_job is None and messages == [f"Capture cancelled after {written} frames"]
+    assert len(list((tmp_path / "stop").glob("Shot*.tga"))) == written and len(view.samples) == written
+    assert not registry.state("cinematic.stop").enabled and registry.state("cinematic.stop").reason == "Already stopped"
+    app.processEvents()
+    assert not dock.stop_button.isEnabled() and c.get("frame") == 0
+    # The Modern bar's Stop button follows the same availability.
+    assert switch(window, app, "modern") == (True, "")
+    window.terrain_view = GradientView()
+    c.request_refresh()
+    app.processEvents()
+    stop = window.shell.context_bar.findChild(QPushButton, "cinematic.stop")
+    assert stop is not None and not stop.isEnabled()
+    assert hub.registry.run("cinematic.capture") and c.capture_job is not None
+    app.processEvents()
+    assert stop.isEnabled() and c.clock.state == "stopped"
+    written = len(window.terrain_view.samples)
+    stop.click()
+    app.processEvents()
+    assert c.capture_job is None and messages[-1] == f"Capture cancelled after {written} frames"
+    assert not stop.isEnabled() and c.get("frame") == 0
+
+
+@pytest.mark.parametrize("replacement", ["new", "none"])
+def test_replacing_or_closing_the_cinematic_cancels_a_capture(make_window, app, tmp_path, monkeypatch, replacement):
+    """A capture renders the document it started with: replacing the cinematic
+    mid-run, or closing it, cancels the job with the count written, and no
+    frame of the new document (or of none) lands in the old folder."""
+    from tededit.cinematic import CinematicDocument
+    window = make_window()
+    window.show_document(object_map())
+    hub = window.controllers
+    assert hub.session_controller.set("tool", "Cinematics")
+    hub.cinematics.new()
+    c = hub.cinematics
+    assert c.seed_at(100., 100., 0.)
+    assert c.set("end_frame", 100)
+    window.tabs.setCurrentIndex(1)                         # the Legacy 3D tab creates the substitute view
+    window.tabs.setCurrentIndex(0)
+    app.processEvents()
+    view = GradientView()
+    window.terrain_view.capture_frame = view.capture_frame
+    folder = tmp_path / replacement
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *_a, **_k: str(folder)))
+    assert hub.registry.run("cinematic.choose_capture_folder")
+    messages = []
+    c.capture_finished.connect(messages.append)
+    assert hub.registry.run("cinematic.capture") and c.capture_job is not None
+    app.processEvents()
+    written = len(view.samples)
+    assert written >= 1
+    hub.session.set_document("cinematic", CinematicDocument.new() if replacement == "new" else None)
+    assert c.capture_job is None and messages == [f"Capture cancelled after {written} frames"]
+    for _ in range(5):
+        app.processEvents()
+    assert len(view.samples) == written                    # nothing rendered after the replacement
+    assert len(list(folder.glob("Shot*.tga"))) == written
+    if replacement == "new":
+        assert c.document is hub.session.cinematic_document and c.document is not None
+        assert c.get("frame") == 0
+    else:
+        assert c.document is None and not hub.registry.state("cinematic.capture").enabled

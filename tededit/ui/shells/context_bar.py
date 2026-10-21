@@ -4,7 +4,7 @@ from functools import partial
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QWidget
 from ..controls import build_control
-from ..theme import apply_theme, theme_batch
+from ..theme import apply_theme, retag, theme_batch
 
 HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fill",
          "passability": "LMB / MMB paint", "objects": "Shift wheel type · Q/E rotate",
@@ -51,6 +51,13 @@ class ContextBar(QFrame):
         self.row.addStretch(1)
         self.row.addWidget(self.hints)
         self.row.addWidget(self.more)
+        # Pages not shown are parked under a hidden holder outside the bar's
+        # tree, as the Tool Details pages are (the M5 theme budget): the top
+        # chrome's sheet pass skips them, and a parked page catches up when it
+        # is shown. The holder is a window child the shell adds to its allocations.
+        self.parked = QWidget(self.window())
+        self.parked.setObjectName("contextBarParked")
+        self.parked.hide()
 
     @theme_batch()
     def show_controller(self, controller_id):
@@ -61,7 +68,7 @@ class ContextBar(QFrame):
             return
         self.controller_id = controller_id
         for page, _controls, _rows in self.pages.values():
-            page.hide()
+            self._park(page)
         if controller_id not in self.pages:
             page = QWidget(self)
             layout = QHBoxLayout(page)
@@ -95,9 +102,30 @@ class ContextBar(QFrame):
             self.pages[controller_id] = page, controls, rows
             apply_theme(page)
         page, self.controls, _rows = self.pages[controller_id]
+        self._attach(page)
         page.show()
         self.hints.setText(HINTS.get(controller_id, ""))
         self._schedule_overflow()
+
+    def _park(self, page):
+        if page.parentWidget() is self.parked:
+            return
+        page.hide()
+        self.row.removeWidget(page)
+        page.setParent(self.parked)
+
+    def _attach(self, page):
+        """Bring a parked page back into the bar, in the bar's variant: the
+        properties first, so the reparent's polish under the bar's sheet is
+        the one pass and apply_theme then finds nothing to do."""
+        if page.parentWidget() is self:
+            return
+        variant = self.property("tedThemeVariant")
+        if variant and page.property("tedThemeVariant") != variant:
+            retag(page, variant)
+        page.setParent(self)
+        self.row.insertWidget(0, page)
+        apply_theme(page)
 
     def _relabel(self, controller_id, name):
         """Re-read the bar's labels for a controller's relabelling setting

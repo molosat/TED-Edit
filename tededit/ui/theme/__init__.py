@@ -66,12 +66,17 @@ def themed(widget, variant=None):
     variant = _resolve(widget, variant)
     if widget.property(THEME_PROPERTY) == "modern" and widget.property("tedThemeVariant") == variant:
         return widget
+    rethemed = widget.property(THEME_PROPERTY) == "modern"
     widget.setProperty(THEME_PROPERTY, "modern")
     widget.setProperty("tedThemeVariant", variant)
     parent = widget.parentWidget()
     # Let Qt inherit the ownership root's proxy style. Explicit styles on
     # every descendant force separate style propagation/polish on construction.
-    if widget.isWindow() or parent is None or parent.property("tedThemeVariant") != variant:
+    # A re-theme keeps the proxy style it has: the variants share every metric
+    # and hint, the colours come from the sheet, the root palette and the
+    # tedThemeVariant property, and setStyle would re-polish the subtree once
+    # more before the sheet does.
+    if not rethemed and (widget.isWindow() or parent is None or parent.property("tedThemeVariant") != variant):
         widget.setStyle(modern_style(variant))
     return widget
 
@@ -109,9 +114,14 @@ def apply_theme(root, variant=None, *, independent=False):
         root.setProperty("tedThemeSheet", variant)
         # Installing QSS can create combo popup/scroll helpers after the first
         # walk. Mark only those new subtrees; they inherit the root's style.
+        # A descendant carrying a sheet of another variant (built under an
+        # unthemed parent, as a page of a dialog is) keeps painting it unless
+        # it is re-sheeted too: the walk above only retagged it.
         for child in root.findChildren(QWidget):
             if child.property("tedThemeVariant") != variant:
                 apply_theme(child, variant)
+            elif child.property("tedThemeSheet") not in (None, variant):
+                apply_theme(child, variant, independent=True)
     elif added:
         # Inherited QSS may have cached a non-matching selector before the
         # dynamic theme properties were set. Refresh only the new subtree,
@@ -122,6 +132,21 @@ def apply_theme(root, variant=None, *, independent=False):
             inherited_style.polish(widget)
             widget.update()
     return tokens
+
+
+def retag(root, variant):
+    """Mark a themed tree as ``variant`` without polishing it: for a tree about
+    to be reparented under a themed parent of that variant, whose reparent
+    polish then reads the right properties (the sheet's selectors carry
+    tedTheme), so apply_theme afterwards finds nothing to do. A widget
+    carrying a sheet of another variant loses it (property and string), so
+    the parent's sheet applies instead of the stale colours."""
+    for widget in (root, *root.findChildren(QWidget)):
+        widget.setProperty(THEME_PROPERTY, "modern")
+        widget.setProperty("tedThemeVariant", variant)
+        if widget.property("tedThemeSheet") not in (None, variant):
+            widget.setProperty("tedThemeSheet", None)
+            widget.setStyleSheet("")
 
 
 def unthemed_widgets(root, exempt=()):

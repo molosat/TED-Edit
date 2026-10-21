@@ -130,7 +130,8 @@ def _pausable(c):
 
 
 def _stoppable(c):
-    return _when(c.clock.state != "stopped", "Already stopped")
+    # A capture starts from a stopped clock as a rule, and Stop cancels it (Decision 8).
+    return _when(c.clock.state != "stopped" or getattr(c, "capture_job", None) is not None, "Already stopped")
 
 
 class SequenceController(ToolController):
@@ -617,6 +618,7 @@ class CinematicsController(SequenceController):
         return False  # key edits go through edit_field
 
     def document_replaced(self, document):
+        self.cancel_capture()     # a run renders the document it started with; a new one or none ends it
         self.cancel_marker_drag()
         self.begin_actor_preview()
         if document is None:

@@ -153,6 +153,8 @@ def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
         assert candidate.right_panel.layer_controls == {}
         assert set(candidate.context_bar.pages) == ({controller_id} if controller_id else set())
         assert set(candidate.right_panel.pages) == set(candidate.context_bar.pages)
+        for holder in (candidate.right_panel.parked, candidate.context_bar.parked):
+            assert holder in candidate._owned_widgets()   # retired with the shell, not left on the window
         assert overflows == [] and not candidate.context_bar._overflow_timer.isActive()
         assert styled and set(styled.values()) == {1}
         assert set(sheets.values()) == {1} and set(sheets) <= set(candidate.theme_roots())

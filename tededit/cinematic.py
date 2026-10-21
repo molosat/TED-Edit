@@ -110,8 +110,9 @@ class CinematicDocument:
         if not isinstance(index, int) or not 0 <= index < len(records):
             raise IndexError("Key index is outside the track")
         key = records[index]
-        expected = {0: codec().PositionKey, 1: codec().PositionKey, 8: codec().PositionKey,
-                    2: codec().ScalarKey, 3: codec().ScalarKey, 6: codec().ShakeKey}[slot]
+        k = codec()   # once: the lookup reads the environment each call, and playback reads keys every tick
+        expected = {0: k.PositionKey, 1: k.PositionKey, 8: k.PositionKey,
+                    2: k.ScalarKey, 3: k.ScalarKey, 6: k.ShakeKey}[slot]
         if not isinstance(key, expected):
             raise ValueError("Opaque or unexpected records are preservation-only")
         return key

@@ -1,14 +1,14 @@
 """Pinnable schema details and view layers, retained while the shell is parked."""
 from functools import partial
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (QFormLayout, QGroupBox, QLabel, QPushButton,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..controls import build_control
 from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
 from .history_tab import HistoryTab
-from ..theme import apply_theme, theme_batch
+from ..theme import apply_theme, retag, theme_batch
 from ..theme.widgets import SegmentedControl, ValueSlider
 from ..timers import call_later
 
@@ -106,6 +106,13 @@ class RightPanel(QWidget):
         self.stack_layout = QVBoxLayout(self.stack)
         self.stack_layout.setContentsMargins(0, 0, 0, 0)
         self.scroll.setWidget(self.stack)
+        # Pages not shown are parked under an unthemed holder outside this
+        # panel's tree (the M5 theme budget): a theme switch re-polishes only
+        # what is visible, and a parked page catches up when it is shown. The
+        # holder is a window child the shell adds to its allocations.
+        self.parked = QWidget(window)
+        self.parked.setObjectName("toolDetailsParked")
+        self.parked.hide()
         details_layout.addWidget(self.scroll)
         self.layers = QScrollArea(self.tabs)
         self.layers.setWidgetResizable(True)
@@ -147,13 +154,34 @@ class RightPanel(QWidget):
             self.pages[controller_id][0].show()
             return
         self.controller_id = controller_id
-        for page, _controls in self.pages.values():
-            page.hide()
+        for other, _controls in self.pages.values():
+            self._park(other)
         if controller_id not in self.pages:
             self._build_page(controller_id)
         page, self.controls = self.pages[controller_id]
+        self._attach(page)
         page.show()
         self._target_changed()
+
+    def _park(self, page):
+        if page.parentWidget() is self.parked:
+            return
+        page.hide()
+        self.stack_layout.removeWidget(page)
+        page.setParent(self.parked)
+
+    def _attach(self, page):
+        """Bring a parked page back under the stack, in the stack's variant.
+        The properties are set first, so the reparent's own polish (under the
+        panel's sheet) is the one pass; apply_theme then finds nothing to do."""
+        if page.parentWidget() is self.stack:
+            return
+        variant = self.stack.property("tedThemeVariant")
+        if variant and page.property("tedThemeVariant") != variant:
+            retag(page, variant)
+        page.setParent(self.stack)
+        self.stack_layout.addWidget(page)
+        apply_theme(page)
 
     def _schedule_prebuild(self, *_):
         self._prebuild_timer.start()
@@ -169,7 +197,7 @@ class RightPanel(QWidget):
             return
         for controller_id in PREBUILT:
             if controller_id not in self.pages:
-                self._build_page(controller_id).hide()   # shown pages are always built
+                self._build_page(controller_id)          # built parked; shown pages are always built
                 break
             deferred = next((c for c in self.pages[controller_id][1].values() if getattr(c, "_deferred", False)),
                             None)
@@ -180,8 +208,15 @@ class RightPanel(QWidget):
             return
         call_later(0, self, self.prebuild)
 
-    @theme_batch()
     def _build_page(self, controller_id):
+        """Build a page themed under the stack, then park it; show_controller
+        attaches the one it shows."""
+        page = self._build_page_tree(controller_id)
+        self._park(page)
+        return page
+
+    @theme_batch()
+    def _build_page_tree(self, controller_id):
         page = QWidget(self.stack)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -230,9 +265,8 @@ class RightPanel(QWidget):
             else:
                 layout.addWidget(button)
         layout.addStretch(1)
-        self.stack_layout.addWidget(page)
         self.pages[controller_id] = page, controls
-        apply_theme(page)
+        apply_theme(page)   # under the stack: inherits its sheet, no sheet of its own
         return page
 
     def _relabel(self, controller_id, name):
@@ -270,7 +304,11 @@ class RightPanel(QWidget):
         self.show_controller(controller_id, force=True)
         self.tabs.setCurrentWidget(self.details)
         widget = self.controls.get(key) or next(iter(self.controls.values()), self.pin_button)
-        if key:
+        if key and widget.height() > self.scroll.viewport().height():
+            # An editor taller than the viewport (a page editor with its group
+            # tabs at its top) from its top; Qt would centre it, cutting the tabs.
+            self.scroll.verticalScrollBar().setValue(widget.mapTo(self.stack, QPoint(0, 0)).y())
+        elif key:
             self.scroll.ensureWidgetVisible(widget)
         else:
             self.scroll.verticalScrollBar().setValue(0)   # the page from its top, not mid-editor

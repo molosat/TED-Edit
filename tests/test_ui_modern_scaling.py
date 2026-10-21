@@ -167,7 +167,7 @@ def test_minimum_window_at_every_scaling(scale, tmp_path):
                  "raise SystemExit(pytest.main(sys.argv[1:]))")
     result = subprocess.run([sys.executable, "-c", bootstrap, "-q", "-rs", "-p", "no:cacheprovider",
         __file__+"::test_minimum_window_child", __file__+"::test_objects_minimum_window_child",
-        __file__+"::test_tools_minimum_window_child",
+        __file__+"::test_tools_minimum_window_child", __file__+"::test_phase5_controls_minimum_window_child",
         "--basetemp", str(tmp_path / "dpi")],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if result.returncode == 0 and "FONT_UNAVAILABLE:" in result.stdout:
@@ -184,6 +184,16 @@ def layout_font():
         pytest.skip(str(exc))
 
 
+def _inside_item_view(widget, page):
+    from PySide6.QtWidgets import QAbstractItemView
+    parent = widget.parentWidget()
+    while parent is not None and parent is not page:
+        if isinstance(parent, QAbstractItemView):
+            return True
+        parent = parent.parentWidget()
+    return False
+
+
 def details_layout_errors(shell, tool):
     panel = shell.right_panel
     viewport = panel.scroll.viewport()
@@ -194,6 +204,8 @@ def details_layout_errors(shell, tool):
         errors.append(f"{tool}: horizontal scrollbar maximum={horizontal.maximum()}")
     for widget in (page, *page.findChildren(QWidget)):
         if not widget.isVisibleTo(page) or widget.window() is not page.window():
+            continue
+        if _inside_item_view(widget, page):   # a record table scrolls its own cells
             continue
         left = widget.mapTo(viewport, QPoint()).x()
         right = left + widget.width()
@@ -717,3 +729,113 @@ def test_tools_minimum_window_child(layout_font, modern_tools, app):
         errors.extend(f"{controller_id}: {e}" for e in readable_control_errors(panel.pages[controller_id][0]))
     panel.pin(False)
     assert not errors, "\n".join(errors)
+
+
+# Phase 5 (section 9): where the delivered controls live, by home.
+PHASE5_HOMES = ("cinematics", "environment", "settings")
+
+
+def phase5_controls(window, app, home, monkeypatch, tmp_path):
+    """Activate one home and return (its root, its Phase 5 controls, the page's
+    controller id or None). Cinematics opens a cinematic with keys, a capture
+    folder and a capturing view so Play, Capture and the strip are enabled."""
+    from PySide6.QtWidgets import QFileDialog
+    shell = window.shell
+    bar, panel = shell.context_bar, shell.right_panel
+    panel.pin(False)
+    if home == "cinematics":
+        hub = window.controllers
+        if hub.cinematics.document is None:
+            hub.registry.run("cinematic.new")
+            hub.cinematics.document.add_key(0, 0)
+            hub.cinematics.document.add_key(0, 100)
+            monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                                staticmethod(lambda *_a, **_k: str(tmp_path / "capture")))
+            assert hub.registry.run("cinematic.choose_capture_folder")
+            window.terrain_view.capture_frame = lambda *_a: None   # a capturing 3D view (never called)
+            hub.cinematics.request_refresh()
+        assert shell.activate_entry("Cinematics"); shell.hint.close_hint()
+        panel.focus_details("cinematics"); app.processEvents()
+        editor = panel.controls["cinematics.keys"]
+        return (panel.pages["cinematics"][0],
+                {editor.key_strip, editor.play_button, editor.pause_button, editor.stop_button,
+                 editor.capture_button}, "cinematics")
+    if home == "environment":
+        assert shell.activate_entry("Environment"); shell.hint.close_hint()
+        panel.focus_details("environment", "environment.fields"); app.processEvents()
+        editor = panel.controls["environment.fields"]
+        assert editor.show_group("Map"); app.processEvents()
+        group = editor.tabs.currentWidget()
+        controls = {w for w in group.findChildren(QWidget)
+                    if isinstance(w, EDITOR_TYPES) and w.isVisibleTo(group) and w.isEnabled()}
+        assert len(controls) > 3, sorted(editor_name(w) for w in controls)
+        return panel.pages["environment"][0], controls, "environment"
+    assert shell.activate_entry("Settings"); shell.hint.close_hint(); app.processEvents()
+    assert shell.theme_combo.isVisibleTo(bar) and shell.theme_combo.isEnabled()
+    return bar, {shell.theme_combo}, None
+
+
+def assert_phase5_controls_reachable(window, app, monkeypatch, tmp_path, *, layout):
+    """Section 9 (verification criteria): Tab from the viewport reaches the key strip, Play,
+    Pause, Stop and Capture, the Environment page's Map group and the theme
+    toggle; the bar never scrolls. With layout (the real UI font, in the DPI
+    subprocess) the pinned pages also fit without clipping."""
+    shell = window.shell
+    bar, panel = shell.context_bar, shell.right_panel
+    hub = window.controllers
+    errors = []
+    for home in PHASE5_HOMES:
+        root, controls, controller_id = phase5_controls(window, app, home, monkeypatch, tmp_path)
+        bar._overflow(); app.processEvents()
+        assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()], home
+        for widget in bar.findChildren(QWidget):
+            if widget.isVisibleTo(bar) and not widget.isWindow():
+                if widget.mapTo(bar, QPoint(widget.width(), 0)).x() > bar.width():
+                    errors.append(f"{home}: {editor_name(widget)} clipped by the context bar")
+        if controller_id and layout:
+            panel.pin_button.click(); app.processEvents()
+            assert panel.pinned and panel.controller_id == controller_id
+            panel.scroll.verticalScrollBar().setValue(0); app.processEvents()
+            errors.extend(f"{home}: {e}" for e in details_layout_errors(shell, controller_id))
+            viewport = panel.scroll.viewport()
+            for widget in controls:
+                left = widget.mapTo(viewport, QPoint()).x()
+                if left < 0 or left + widget.width() > viewport.width():
+                    errors.append(f"{home}: {editor_name(widget)} clipped by the Tool Details viewport")
+            panel.pin(False)
+        # Pause and Stop are enabled only while playing, Play only while not:
+        # Tab's two states cover every transport control.
+        states = ("stopped", "playing") if home == "cinematics" else ("",)
+        covered = set()
+        for state in states:
+            if state == "playing":
+                assert hub.registry.run("cinematic.play"); app.processEvents()
+            enabled = {w for w in controls if w.isEnabled()}
+            targets = keyboard_targets(enabled)
+            found, trail = tab_targets(window, app, targets)
+            assert targets <= found, (home, state, [editor_name(w) for w in targets - found], trail)
+            covered |= enabled
+            if state == "playing":
+                assert hub.registry.run("cinematic.stop"); app.processEvents()
+        assert controls <= covered, (home, [editor_name(w) for w in controls - covered])
+    panel.pin(False)
+    assert not errors, "\n".join(errors)
+
+
+def test_keyboard_and_scaling_reach_phase5_controls(modern_tools, app, monkeypatch, tmp_path):
+    """Keyboard reach at 1024 x 768 in-process (Qt's offscreen fallback font is
+    too wide for layout checks); test_phase5_controls_minimum_window_child adds
+    the layout half with the real font at every scale, 200 percent included."""
+    window = modern_tools
+    window.resize(1024, 768); app.processEvents()
+    assert (window.width(), window.height()) == (1024, 768)
+    assert_phase5_controls_reachable(window, app, monkeypatch, tmp_path, layout=False)
+
+
+@pytest.mark.skipif(os.environ.get("TEDEDIT_SCALING_CHILD") != "1", reason="run by fresh DPI subprocess")
+def test_phase5_controls_minimum_window_child(layout_font, modern_tools, app, monkeypatch, tmp_path):
+    window = modern_tools
+    window.resize(1024, 768); app.processEvents()
+    assert (window.width(), window.height()) == (1024, 768)
+    assert window.devicePixelRatioF() == pytest.approx(float(os.environ["QT_SCALE_FACTOR"]))
+    assert_phase5_controls_reachable(window, app, monkeypatch, tmp_path, layout=True)

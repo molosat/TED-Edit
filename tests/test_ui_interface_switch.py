@@ -1229,6 +1229,56 @@ def test_close_during_pending_switch_rolls_back_then_prompts(map_window, app, fa
     assert asked == ["Unsaved map changes"] and window.isVisible()
 
 
+def test_default_interface_is_modern(app, fake_3d, monkeypatch):
+    """D6 flipped (Phase 5 Decision 16): a fresh settings scope starts in
+    Modern, the preference stays unset (startup never writes it); "legacy"
+    saved starts in Legacy; "modern" saved starts in Modern."""
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    settings = main_window.QSettings("tededit", "tededit")
+    assert not settings.contains("interface")
+    for saved, expected in ((None, "modern"), ("legacy", "legacy"), ("modern", "modern")):
+        if saved is None:
+            settings.remove("interface")
+        else:
+            settings.setValue("interface", saved)
+        settings.sync()
+        window = MainWindow()
+        window.show()
+        try:
+            assert window.shell.name == "legacy"                    # Legacy is built first (§2.4)
+            assert window.apply_saved_interface()
+            run_until(app, lambda: window.interface_switcher.pending is None)
+            assert window.shell.name == expected, saved
+            assert window.settings.value("interface") == saved      # startup never writes the choice
+        finally:
+            window.autosave.close()
+            window.close()
+            window.deleteLater()
+            app.processEvents()
+
+
+def test_recovery_never_writes_the_default_interface(map_window, app, monkeypatch):
+    """A startup renderer failure on a fresh scope lands in Legacy 2D with the
+    map and its history intact, and `interface` stays unset: the next launch
+    tries Modern again rather than remembering the failure."""
+    window = map_window
+    assert window.settings.value("interface") is None
+    labels = list(window.document.history.labels)
+
+    def no_gpu(parent):
+        raise RuntimeError("no GPU here")
+    monkeypatch.setattr(main_window, "create_terrain_view", no_gpu)
+    window.apply_saved_interface()                                  # requests Modern (the default); the request fails at once
+    run_until(app, lambda: window.interface_switcher.pending is None)
+    for _ in range(3):
+        app.processEvents()
+    assert window.shell.name == "legacy" and window.view_host.current_workspace() == 0
+    assert "no GPU here" in window.renderer_failure
+    assert window.settings.value("interface") is None
+    assert list(window.document.history.labels) == labels
+    assert window.command_actions["renderer.retry_3d"].isEnabled()
+
+
 def test_corrupt_saved_interface_and_layout_fall_back_to_legacy_defaults(app, fake_3d, monkeypatch):
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
     settings = main_window.QSettings("tededit", "tededit")
