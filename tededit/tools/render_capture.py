@@ -372,7 +372,16 @@ def build_parser():
     parser.add_argument("--particle-time", type=float,
                         help="Seconds the particle systems run from the map's opening before the frame "
                              "(default: --time; at 0 no system has stepped, so none is drawn)")
+    parser.add_argument("--also-no-particles", type=Path, metavar="PNG",
+                        help="Also write the same scene drawn without particles to PNG, from the same loaded "
+                             "scene (the bytes a separate --no-particles run gives); for the sweep's particle mask")
     return parser
+
+
+def _save_png(rgba, width, height, path):
+    image = QImage(rgba.data, width, height, rgba.strides[0], QImage.Format.Format_RGBA8888)
+    if not image.save(str(path), "PNG"):
+        raise OSError(f"Could not write PNG: {path}")
 
 
 def main(argv=None):
@@ -432,21 +441,27 @@ def main(argv=None):
         widget.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
         widget.resize(args.width, args.height)
         # winId creates the device HWND; it never needs to be shown or presented.
+        options = dict(prims=not args.no_prims, water=not args.no_water, seconds=args.time, sky=not args.no_sky,
+                       objects=objects, shadows=not args.no_shadows, soft_shadows=args.soft_shadows,
+                       heat=not args.no_heat, bloom=args.bloom, passability=args.passability,
+                       wireframe=args.wireframe, obstacles=obstacles, shields=shields, brush=args.brush,
+                       selection=args.select, track_tool=args.tracks_tool, boundary=not args.no_boundary,
+                       fog=not args.no_fog, ranges=args.ranges, heat_debug=args.heat_debug,
+                       particle_seconds=args.particle_time)
         with Renderer(int(widget.winId()), args.width, args.height) as renderer:
             rgba = capture_scene(renderer, effects, model, document, textures, camera,
-                                 args.width, args.height, prims=not args.no_prims, water=not args.no_water,
-                                 seconds=args.time, sky=not args.no_sky, objects=objects,
-                                 shadows=not args.no_shadows, soft_shadows=args.soft_shadows,
-                                 heat=not args.no_heat, bloom=args.bloom, passability=args.passability,
-                                 wireframe=args.wireframe, obstacles=obstacles, shields=shields, brush=args.brush,
-                                 selection=args.select, track_tool=args.tracks_tool,
-                                 boundary=not args.no_boundary, fog=not args.no_fog, ranges=args.ranges,
-                                 heat_debug=args.heat_debug, particles=particles,
-                                 particle_seconds=args.particle_time)
-        image = QImage(rgba.data, args.width, args.height, rgba.strides[0], QImage.Format.Format_RGBA8888)
-        if not image.save(str(args.out), "PNG"):
-            raise OSError(f"Could not write PNG: {args.out}")
+                                 args.width, args.height, particles=particles, **options)
+            without = None
+            if args.also_no_particles is not None:
+                # The same loaded scene drawn again without particles: every scene is rebuilt by
+                # capture_scene, only the device, effects, assets and camera are shared.
+                without = capture_scene(renderer, effects, model, document, textures, camera,
+                                        args.width, args.height, particles=None, **options)
+        _save_png(rgba, args.width, args.height, args.out)
         print(f"Captured {args.width}x{args.height}: {args.out}")
+        if without is not None:
+            _save_png(without, args.width, args.height, args.also_no_particles)
+            print(f"Captured {args.width}x{args.height} without particles: {args.also_no_particles}")
         return 0
     except Exception as exc:
         print(f"Render capture failed: {exc}", file=sys.stderr)

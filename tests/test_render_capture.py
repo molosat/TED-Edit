@@ -140,6 +140,63 @@ def test_capture_uses_shared_scene_on_hidden_widget(app, monkeypatch, tmp_path):
     assert any(key == "WORLDVIEWPROJECTION" for effect, key in renderers[0].values)
 
 
+def test_capture_also_without_particles_draws_the_loaded_scene_twice(app, monkeypatch, tmp_path):
+    """`--also-no-particles PNG` draws the second frame from the same device, assets and camera,
+    with `particles=None` and every other option equal, and writes both PNGs."""
+    from test_ui_smoke import synthetic_model
+    root = tmp_path / "game"
+    (root / "Data/Art/Shaders/Terrain").mkdir(parents=True)
+    (root / "Data/Art/Shaders/Terrain/TerrainRenderBump.fxo").write_bytes(b"effect")
+    source = tmp_path / "map.ted"
+    source.write_bytes(b"synthetic input")
+    dll = tmp_path / "tedrender.dll"
+    dll.write_bytes(b"fake")
+    monkeypatch.setattr(render_capture, "DLL_PATH", dll)
+    monkeypatch.setattr(QApplication, "platformName", lambda *args: "windows")
+    model = synthetic_model()
+    document = type("Document", (), {"to_model": lambda self: model})()
+    monkeypatch.setattr(render_capture.MapDocument, "from_bytes", lambda *args, **options: document)
+    particles = object()
+    monkeypatch.setattr(render_capture, "load_particle_assets", lambda *args, **options: particles)
+    monkeypatch.setattr(render_capture, "object_sources", lambda *args: ())
+    monkeypatch.setattr(render_capture, "sky_sources", lambda *args: ())
+    monkeypatch.setattr(render_capture, "particle_request", lambda *args: None)
+    monkeypatch.setattr(render_capture, "weather_scenario_name", lambda *args: None)
+    renderers = []
+    class CaptureRenderer(FakeRenderer):
+        def __init__(self, hwnd, width, height):
+            super().__init__()
+            renderers.append(self)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.closed = True
+    monkeypatch.setattr(render_capture, "Renderer", CaptureRenderer)
+    calls = []
+    def capture_scene(renderer, effects, model_, document_, textures, camera, width, height, **options):
+        calls.append((renderer, effects, model_, document_, textures, camera, width, height, options))
+        value = 200 if options["particles"] is None else 50
+        return np.full((height, width, 4), (value, value, value, 255), dtype=np.uint8)
+    monkeypatch.setattr(render_capture, "capture_scene", capture_scene)
+    first, second = tmp_path / "with.png", tmp_path / "without.png"
+    assert render_capture.main([str(source), "--game", str(root), "--out", str(first), "--width", "8",
+                                "--height", "6", "--camera", "34,70,50,60,7,460", "--bloom",
+                                "--also-no-particles", str(second)]) == 0
+    assert len(calls) == 2 and len(renderers) == 1 and renderers[0].closed
+    assert calls[0][8]["particles"] is particles and calls[1][8]["particles"] is None
+    assert {k: v for k, v in calls[0][8].items() if k != "particles"} == \
+        {k: v for k, v in calls[1][8].items() if k != "particles"}
+    assert calls[0][:8] == calls[1][:8]  # the same device, effects, assets and camera
+    assert calls[0][8]["bloom"] is True
+    assert QImage(str(first)).pixelColor(0, 0).getRgb() == (50, 50, 50, 255)
+    assert QImage(str(second)).pixelColor(0, 0).getRgb() == (200, 200, 200, 255)
+    # Without the flag the scene is drawn once.
+    calls.clear()
+    assert render_capture.main([str(source), "--game", str(root), "--out", str(first), "--width", "8",
+                                "--height", "6", "--camera", "34,70,50,60,7,460"]) == 0
+    assert len(calls) == 1
+
+
 def test_capture_camera_argument():
     camera = render_capture.camera_argument("34,70,50,60,7,460")
     assert camera.pitch_deg == 34 and camera.yaw_deg == 70 and camera.distance == 460
