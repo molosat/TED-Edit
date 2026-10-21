@@ -328,7 +328,8 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
     return rgba
 
 
-def main(argv=None):
+def build_parser():
+    """The command line."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("map", type=Path)
     parser.add_argument("--out", type=Path, required=True)
@@ -371,7 +372,11 @@ def main(argv=None):
     parser.add_argument("--particle-time", type=float,
                         help="Seconds the particle systems run from the map's opening before the frame "
                              "(default: --time; at 0 no system has stepped, so none is drawn)")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     if not DLL_PATH.is_file():
         print(f"Render capture: missing {DLL_PATH}. Build native\\tedrender\\build.cmd "
               "with VS 2022 x64 and the June 2010 DirectX SDK.", file=sys.stderr)
