@@ -504,6 +504,13 @@ def test_real_map_minimap_metrics(make_window, renderer, monkeypatch):
     monkeypatch.setattr(minimap.Minimap, "paintEvent", paint)
     monkeypatch.setattr(D3DTerrainView, "render", timed("frame", D3DTerrainView.render))
     monkeypatch.setattr(Terrain3DView, "paintGL", timed("frame", Terrain3DView.paintGL))
+    # Phase 2 measured the minimap without thumbnail work (Phase 3 measures it
+    # separately). Stopping the manager cannot interrupt a batch already
+    # building the archive index or the object definitions, minutes of Python
+    # on the cold test cache whose GIL hold stretched the OpenGL captures and
+    # workers past their gates, so thumbnails never start here.
+    from tededit.ui.main_window import MainWindow
+    monkeypatch.setattr(MainWindow, "_start_thumbnails", lambda self, catalogue: None)
     window = make_window(renderer)
     start = perf_counter(); assert window.open_map(path)
     opened_ms = (perf_counter()-start)*1000
@@ -513,11 +520,7 @@ def test_real_map_minimap_metrics(make_window, renderer, monkeypatch):
         qualify_d3d_scene(window)
     elif window.terrain_view is None or not hasattr(window.terrain_view, "context"):
         pytest.skip("OpenGL unavailable for real-map minimap acceptance")
-    # Phase 2 measured the minimap without thumbnail work, which on a cold
-    # cache keeps its tasks open for minutes (Phase 3 measures it separately).
-    window.thumbnail_manager.stop()
-    assert wait_for(lambda: not [k for k in window._tasks if k[0] not in ("thumbnails", "thumbnail_sources")],
-                    60000)
+    assert wait_for(lambda: not window._tasks, 60000), sorted(window._tasks)
     start = perf_counter(); assert switch(window, "modern") == (True, "")
     mini = window.shell.minimap
     original_install, original_dispatch = mini._install, mini._dispatch
