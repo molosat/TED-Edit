@@ -5,6 +5,7 @@ from functools import lru_cache
 import math
 
 from . import kernel
+from .collector import paused
 
 
 FAMILIES = ("decals", "tracks", "zones")
@@ -104,6 +105,7 @@ class FeatureOperation:
 COMMANDS = {family: set(commands) for family, commands in GATES.items()}
 
 
+@paused
 def stage(before, operations, *, results=None):
     """Resolve identities on each preview and use the kernel's full edit gates."""
     edit = kernel.import_kernel_module("ted_edit")
@@ -319,6 +321,7 @@ class ZoneInfo:
     colour: tuple | None = None
 
 
+@paused
 def read(tree, families=FAMILIES):
     """Read independent leaves with kernel parsers; absent is distinct from bad.
 

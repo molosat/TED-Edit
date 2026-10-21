@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .collector import paused
 from .model import MapModel, ObjectInfo
 
 
@@ -87,6 +88,7 @@ _readonly_parse_lock = threading.Lock()
 _READONLY_PARSE_CACHE_SIZE = 4
 
 
+@paused
 def parse_readonly(raw: bytes):
     """Parse immutable bytes, retaining the four most recently used identities.
 
@@ -256,6 +258,7 @@ class EditableMap:
     known_codes: frozenset[int]
 
 
+@paused
 def open_document(path: str | Path | None, data: bytes | None = None) -> EditableMap:
     """Read exact signed samples, without quantizing the viewer's float plane."""
     modules = _modules(editing=False)
@@ -331,6 +334,7 @@ def _round_trip(modules, before, after):
         raise WriteRefusal("kernel-gate", "staged map does not re-encode identically")
 
 
+@paused
 def stage_document(original: bytes, planes: dict[str, np.ndarray],
                    *, recompute_lighting: bool = False) -> bytes:
     """Stage from the saved source, using CLI writer/gate order for each surface.
@@ -760,6 +764,7 @@ def _object_groups(operations):
         yield group
 
 
+@paused
 def stage_object_operations(before, operations):
     """Apply independent per-call edits together; synthesis stays ordered."""
     m = _modules()
@@ -1055,6 +1060,7 @@ class PlaneOperation:
     values: bytes
 
 
+@paused
 def stage_operations(before, operations, *, feature_results=None):
     """Replay field, environment, object, feature, plane and map intents in commit order.
 
@@ -1088,3 +1094,35 @@ def stage_operations(before, operations, *, feature_results=None):
         else:
             before = stage_object_operations(before, [op])
     return before
+
+
+@paused
+def stage_operations_from(checkpoint, before, operations):
+    """stage_operations(before, operations), resuming from an earlier replay.
+
+    checkpoint is the (before, operations, staged) a previous call returned,
+    or None. The replay is a left fold over _object_groups, so when these
+    operations extend the checkpoint's on a group boundary only the rest is
+    staged: the bytes are the same, and a save after one edit no longer
+    replays every edit since the map was opened. Returns (staged, checkpoint).
+    """
+    operations = tuple(operations)
+    if checkpoint is not None:
+        base, prefix, staged = checkpoint
+        if (base is before and len(prefix) <= len(operations)
+                and all(a is b for a, b in zip(prefix, operations))
+                and _group_boundary(operations, len(prefix))):
+            if len(prefix) < len(operations):
+                staged = stage_operations(staged, operations[len(prefix):])
+            return staged, (before, operations, staged)
+    staged = stage_operations(before, operations)
+    return staged, (before, operations, staged)
+
+
+def _group_boundary(operations, index):
+    end = 0
+    for group in _object_groups(operations):
+        if end >= index:
+            break
+        end += len(group)
+    return end == index

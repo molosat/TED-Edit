@@ -55,6 +55,10 @@ def pytest_collection_modifyitems(config, items):
     # QT_QPA_PLATFORM=offscreen, so a mixed collection always skips these.
     if sys.platform == "win32" and not _offscreen_platform():
         return
+    # Frozen objects are invisible to gc.get_objects(), which the offscreen
+    # leak counts read; native runs keep the editor's settled-heap freeze.
+    from tededit import collector
+    collector.freezing = False
     skip = pytest.mark.skip(reason="native Windows test: run on Windows without QT_QPA_PLATFORM, "
                                    "collecting only tests/test_native_*.py")
     for item in items:

@@ -44,8 +44,9 @@ class ObjectClipboardEntry:
     kind: str = "land"
 
 
-def _replay(base, operations, path, light, preview):
-    current = kernel.stage_operations(base, list(operations))
+def _replay(base, operations, path, light, preview, checkpoint=None):
+    """Replay the operations; returns (bytes, opened, checkpoint) for the next replay."""
+    current, checkpoint = kernel.stage_operations_from(checkpoint, base, operations)
     opened = kernel.open_document(path, current)
     # A resized bake cannot be copied into the differently sized original
     # checkpoint. Restore its read-only light on the current replay grid.
@@ -54,7 +55,7 @@ def _replay(base, operations, path, light, preview):
             and not np.array_equal(light, opened.model.light)):
         current = kernel.retain_baked_lighting(current, preview)
         opened = kernel.open_document(path, current)
-    return current, opened
+    return current, opened, checkpoint
 
 
 class MapDocument:
@@ -104,6 +105,8 @@ class MapDocument:
         self.pending_field_ops = []
         self.pending_operations = []
         self._object_base_bytes = self._object_preview_bytes = self.original_bytes
+        # The last replay of pending_operations, which the next one resumes from.
+        self._replay_checkpoint = None
         self._read_cache_revision = None
         self._derived_reads = {}
         self._saved_objects = self.objects
@@ -468,8 +471,10 @@ class MapDocument:
         return self.rotate_objects({objectid: heading})
 
     def _replay_operations(self):
-        return _replay(self._object_base_bytes, self.pending_operations, self.path,
-                       self.light, self.preview_bytes)
+        current, opened, self._replay_checkpoint = _replay(
+            self._object_base_bytes, self.pending_operations, self.path, self.light,
+            self.preview_bytes, self._replay_checkpoint)
+        return current, opened
 
     def _save_base(self):
         """Use verified previews when deferred planes commute with all intents.
@@ -514,12 +519,12 @@ class MapDocument:
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before autosaving")
         base, operations, path = self._object_base_bytes, tuple(self.pending_operations), self.path
-        light, preview = self.light, self.preview_bytes
+        light, preview, checkpoint = self.light, self.preview_bytes, self._replay_checkpoint
         planes = {name: plane.copy() for name in ("heights", "layers", "passability")
                   if (plane := getattr(self, name)) is not None}
 
         def stage():
-            current, opened = _replay(base, operations, path, light, preview)
+            current, opened, _ = _replay(base, operations, path, light, preview, checkpoint)
             baseline = {"heights": opened.heights, "layers": opened.model.layers,
                         "passability": opened.model.passability}
             changed = {name: plane for name, plane in planes.items()

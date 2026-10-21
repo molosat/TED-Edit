@@ -365,6 +365,9 @@ def overlay_round_trip(window, view):
     def toasts():
         for index in range(3):
             window.controllers.height.report("warning", f"Native warning {index+1}")
+        # Hold them: at DPR 2 the pixel checks can outlast the 4 s lifetime,
+        # and an expiry mid-check compared an emptied host with the screen.
+        window.shell.toasts.expiry.stop()
         QApplication.processEvents()
     toasts(); assert_overlay_pixels(window, view)
     # A physical hit-test proves the native viewport is below each clickable

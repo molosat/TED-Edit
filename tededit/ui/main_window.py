@@ -16,7 +16,7 @@ from PySide6.QtCore import QByteArray, QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
-from .. import brushes, kernel
+from .. import brushes, collector, kernel
 from ..autosave import AutosaveStore
 from ..document import MapDocument, SaveRefused
 from ..gamedata import find_game_roots
@@ -274,6 +274,10 @@ class MainWindow(QMainWindow):
         self._autosave_serial = 0
         self.autosave_timer = QTimer(self)
         self.autosave_timer.timeout.connect(self.autosave_now)
+        # Freezes the heap once edits go quiet (collector.settle).
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(collector.settle)
         self._make_menus()
         self._replace_shell("legacy")
         self.interface_switcher = InterfaceSwitcher(self)
@@ -732,6 +736,7 @@ class MainWindow(QMainWindow):
         self._detach_document()
         # The previous map was saved, unchanged or discarded on the way here.
         self._clear_autosave()
+        collector.release()
         self.session.set_document("map", document)
         self.controllers.camera.configure(document)
         self._camera_document = document
@@ -753,6 +758,7 @@ class MainWindow(QMainWindow):
                 self.layers_dock.notice.setText(self.controllers.view.notice)
         self._request_actions()
         call_later(0, self, self._prepare_first_switch)   # the docks gained children for this map
+        self._settle_timer.start(collector.delay_ms())
 
     def show_model(self, model: MapModel):
         """Keep the viewer snapshot entry point for read-only callers and tests."""
@@ -872,6 +878,7 @@ class MainWindow(QMainWindow):
         if document is not self.document:
             return
         self._autosave_revision += 1
+        self._settle_timer.start(collector.delay_ms())
         if (self.model.width, self.model.height) != (document.width, document.height):
             self._refresh_height_map()
             # Recreate dimension-dependent rasters, scene bounds, feature grids
@@ -1624,6 +1631,7 @@ class MainWindow(QMainWindow):
         self._remember(result.path)
         self._clear_autosave()
         self._request_actions()
+        self._settle_timer.start(collector.delay_ms())
         return True
 
     def save_as(self, _checked=False):
@@ -1664,6 +1672,8 @@ class MainWindow(QMainWindow):
             self.thumbnail_manager.task_starter = None
             self.autosave_timer.stop()
             self._shell_refresh_timer.stop()
+            self._settle_timer.stop()
+            collector.release()
             self._detach_tasks()
             # The map is saved, unchanged or explicitly discarded here, so the
             # recovery copy has no edits left to protect.

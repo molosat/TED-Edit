@@ -454,6 +454,52 @@ def test_features_interleave_with_objects_fields_planes_and_save_history(feature
     assert doc.save().written and doc.path.read_bytes() == expected
 
 
+def test_a_save_after_a_save_stages_only_the_new_edits(feature_map, monkeypatch):
+    doc, raw = feature_map
+    doc.move_object(11, 40, 40)
+    doc.add_decal(10, 20)
+    doc.set_field("env.sun_z", {"env": 0}, 20.)
+    brushes.raise_height(doc, Brush(radius=20, strength=1, falloff="constant"), (20, 20))
+    assert doc.save().written
+    staged = []
+    stage = kernel.stage_operations
+    monkeypatch.setattr(kernel, "stage_operations", lambda before, ops, **k: staged.append(list(ops)) or
+                        stage(before, ops, **k))
+    doc.move_decal(1, 70, 80)
+    doc.add_hint(0, "High_Ground", 3.5)
+    staged.clear()
+    assert doc.save().written
+    assert staged[0] == doc.pending_operations[-2:]   # resumed from the first save's replay
+    assert doc.path.read_bytes() == stage(raw, doc.pending_operations)
+    calls = len(staged)
+    assert doc.autosave_job()() == doc.path.read_bytes() and len(staged) == calls   # nothing left to stage
+    doc.undo()
+    doc.set_hint_value(0, 1, 7.25)   # the history diverges from the checkpoint
+    staged.clear()
+    assert doc.save().written
+    assert staged[0] == doc.pending_operations
+    assert doc.path.read_bytes() == stage(raw, doc.pending_operations)
+
+
+def test_a_replay_never_resumes_inside_one_call_s_object_group(monkeypatch):
+    staged = []
+    monkeypatch.setattr(kernel, "stage_operations",
+                        lambda before, ops: staged.append(tuple(ops)) or before + b"+" * len(ops))
+    move = lambda oid, batch: kernel.ObjectOperation("move", oid, (1., 2.), batch=batch)   # noqa: E731
+    one_call = (move(1, 7), move(2, 7))
+    later = one_call + (move(3, 8),)
+    assert not kernel._group_boundary(one_call, 1) and kernel._group_boundary(one_call, 2)
+    assert kernel._group_boundary(later, 0) and kernel._group_boundary(later, 2)
+    inside = (b"map", one_call[:1], b"map+")
+    assert kernel.stage_operations_from(inside, b"map", later) == (b"map+++", (b"map", later, b"map+++"))
+    assert staged == [later]   # a full replay, not the split call's second half
+    staged.clear()
+    after = (b"map", one_call, b"map++")
+    assert kernel.stage_operations_from(after, b"map", later)[0] == b"map+++" and staged == [later[2:]]
+    staged.clear()
+    assert kernel.stage_operations_from(after, b"other", later)[0] == b"other+++" and staged == [later]
+
+
 @pytest.mark.parametrize("map_name,family", [
     ("UM11_RAIDERS_OF_THE_LOST_HOLOCRON", "decals"), ("EM09_A_NEW_WEAPON_OF_WAR", "tracks"),
     ("_MP_LAND_RYLOTH", "zones")])
