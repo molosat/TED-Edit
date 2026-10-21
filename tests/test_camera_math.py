@@ -6,10 +6,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from editing_helpers import app, flat_map, hub, make_editable_map
+from editing_helpers import app, fake_3d, flat_map, hub, make_editable_map, make_window  # noqa: F401
 from tededit.camera_math import (GameCameraTable, arrow, game_pose, game_table,
                                  orbit, overhead, pan, same_pose, zoom)
-from tededit.d3d.camera import EditorCamera, editor_view_basis
+from tededit.d3d.camera import EditorCamera, editor_view_basis, map_camera
 from tededit.d3d.overlays import pick_terrain, view_ray
 
 
@@ -156,6 +156,35 @@ def test_space_hold_preserves_game_latch_and_saved_pose(hub):
     camera.hold_game(False)
     assert camera.get("mode") == "Perspective"
     assert same_pose(camera.current(), before)
+
+
+def test_game_camera_hold_never_touches_the_document_or_settings(make_window, flat_map, app):
+    """E8 / K21: a Space hold previews the game camera and writes nowhere.
+
+    The editor overwrites the home pose, which its next save stores (H21).
+    TED-Edit's hold leaves the map bytes, dirty state, history and stored
+    camera alone, and the window persists no camera key.
+    """
+    from tededit.ui import main_window
+    window = make_window()
+    window.show_document(flat_map)
+    doc = flat_map
+    stored = map_camera(doc)
+    before = (doc.preview_bytes, doc.dirty, doc.history.labels)
+    camera = window.controllers.camera
+    pose = camera.current()
+    camera.hold_game(True)
+    assert same_pose(camera.current(), game_pose(pose, game_table(None, False)))
+    camera.hold_game(False)
+    assert same_pose(camera.current(), pose)
+    window._save_layout()
+    assert (doc.preview_bytes, doc.dirty, doc.history.labels) == before
+    after = map_camera(doc)
+    assert (after is None and stored is None) or same_pose(after, stored)
+    keys = [key for key in main_window.QSettings().allKeys()
+            if any(word in key.lower() for word in ("camera", "pose", "game", "overhead"))]
+    assert keys == []
+    window.close()
 
 
 def test_zero_distance_has_valid_basis_and_pick(flat_map):

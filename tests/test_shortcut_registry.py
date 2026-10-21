@@ -25,6 +25,24 @@ def test_section_3_1_bindings_and_no_conflicts(registry):
         assert (cid, "viewport") in b[key]
 
 
+def test_tool_hotkeys_ctrl_f1_to_f4(registry):
+    """A13: the editor's Texture / Height / Scene / Object hotkeys, as global commands."""
+    b = registry.bindings()
+    for key, cid in (("Ctrl+F1", "tool.texture"), ("Ctrl+F2", "tool.height"),
+                     ("Ctrl+F3", "tool.environment"), ("Ctrl+F4", "tool.objects")):
+        assert (cid, "global") in b[key], key
+    assert registry.conflicts() == []
+
+
+def test_palette_search_reaches_file_clipboard_and_about_commands(registry):
+    """A10: the standard toolbar's commands are one palette search away."""
+    for text, cid in (("Open", "file.open"), ("Save", "file.save"), ("New Land", "file.new_land"),
+                      ("Cut", "objects.cut"), ("Copy", "objects.copy"), ("Paste", "objects.paste"),
+                      ("About", "help.about")):
+        found = [entry.id for entry in registry.search(text) if entry.kind == "command"]
+        assert cid in found, (text, found)
+
+
 def lookup(registry, tool, buttons=(), mods=(), trigger="pointer", key=None, scope="viewport"):
     return registry.lookup_gesture(tool=tool, trigger=trigger, buttons=frozenset(buttons), key=key,
                                    modifiers=frozenset(mods), scope=scope, mode="Place" if tool == "Place" else "Select")
