@@ -15,8 +15,10 @@ objects. On the real map that was half of a zone stroke and of a save
 - ``settle`` moves the surviving heap to the permanent generation
   (``gc.freeze``) once edits go quiet, so later full collections scan only
   what changed since. A frozen cycle that dies is not reclaimed while
-  frozen, so the first settle after ``release`` (a map opening or closing,
-  the window closing) and every ``SWEEP_EVERY``-th settle collect first.
+  frozen, so the first settle after ``sweep_soon`` (a map opening) or
+  ``release`` (the window closing) and every ``SWEEP_EVERY``-th settle
+  collect first. An open leaves the heap frozen: unfrozen, the collections
+  the open itself triggers would rescan the whole earlier heap.
   A sweep is a full collection, about 1 s on the real map, so it waits for
   a longer quiet spell (``delay_ms``).
 
@@ -73,6 +75,12 @@ def settle():
         gc.collect()
     _settles += 1
     gc.freeze()
+
+
+def sweep_soon():
+    """Make the next settle a sweep, leaving the heap frozen until then."""
+    global _settles
+    _settles = 0
 
 
 def release():

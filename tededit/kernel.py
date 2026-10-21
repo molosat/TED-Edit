@@ -122,6 +122,18 @@ def _remember_readonly(raw, tree):
     return tree
 
 
+def forget_readonly_parses(keep=()):
+    """Drop the cached trees of every source but ``keep`` (bytes objects).
+
+    A closed map's trees, about 150k objects each on a real land map, would
+    otherwise stay cached until four newer parses displace them, and every
+    full collection scans them (open 1.1 s -> 2.2 s by the third map)."""
+    keep = {id(raw) for raw in keep}
+    with _readonly_parse_lock:
+        for key in [key for key in _readonly_parse_cache if key not in keep]:
+            del _readonly_parse_cache[key]
+
+
 def document_kind_of(raw: bytes) -> str:
     """Read the header kind using the shared read-only parse."""
     return document_kind(parse_readonly(raw))

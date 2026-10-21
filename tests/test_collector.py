@@ -109,3 +109,17 @@ def test_settle_does_nothing_while_freezing_is_off(collector_state, monkeypatch)
     monkeypatch.setattr(collector, "freezing", False)
     collector.settle()
     assert gc.get_freeze_count() == 0
+
+
+def test_sweep_soon_keeps_the_heap_frozen_until_the_sweep(collector_state):
+    collector.settle()
+    alive = Node()
+    alive.self = alive
+    ref = weakref.ref(alive)
+    collector.settle()
+    del alive
+    collector.sweep_soon()   # a map opened
+    assert gc.get_freeze_count() > 0 and ref() is not None
+    assert collector.delay_ms() == collector.SWEEP_MS
+    collector.settle()
+    assert ref() is None and gc.get_freeze_count() > 0

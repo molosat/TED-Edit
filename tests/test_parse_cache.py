@@ -36,6 +36,17 @@ def test_identity_hits_and_equal_distinct_bytes(settings_map, monkeypatch):
     assert kernel._readonly_parse_cache[id(raw)][0] is raw
 
 
+def test_forget_keeps_only_the_named_sources(settings_map):
+    _, raw = settings_map
+    other, third = bytes(bytearray(raw)), bytes(bytearray(raw))
+    trees = [kernel.parse_readonly(data) for data in (raw, other, third)]
+    kernel.forget_readonly_parses(keep=(other,))
+    assert list(kernel._readonly_parse_cache) == [id(other)]
+    assert kernel.parse_readonly(other) is trees[1] and kernel.parse_readonly(raw) is not trees[0]
+    kernel.forget_readonly_parses()
+    assert not kernel._readonly_parse_cache
+
+
 def test_eviction_is_least_recently_used(settings_map, monkeypatch):
     _, raw = settings_map
     inputs = [bytes(bytearray(raw)) for _ in range(5)]

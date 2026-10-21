@@ -361,21 +361,30 @@ def test_the_heap_freezes_once_edits_settle_and_thaws_on_open_and_close(window, 
     monkeypatch.setattr(collector, "freezing", True)   # the offscreen session turns it off
     monkeypatch.setattr(collector, "SWEEP_MS", 300)
     collector.release()
+    # Interpreter startup can leave a few hundred objects frozen; a settled
+    # heap is far larger.
+    frozen = lambda: gc.get_freeze_count() > 10000   # noqa: E731
     try:
         doc, raw = open_land(window, make_map)
-        assert window._settle_timer.isActive() and gc.get_freeze_count() == 0
+        assert window._settle_timer.isActive() and not frozen()
         assert window._settle_timer.interval() == collector.SWEEP_MS   # the first settle sweeps
         QTest.qWait(window._settle_timer.interval() + 100)
-        assert gc.get_freeze_count() > 0
+        assert frozen()
         drag(window, app)
         assert window._settle_timer.isActive()   # an edit restarts the wait
         assert window._settle_timer.interval() == collector.SETTLE_MS
         other, _ = make_map(9, 9)
         window.document.undo()
-        assert window.open_map(other.path) and gc.get_freeze_count() == 0
+        old = window.document.original_bytes
+        kernel.parse_readonly(old)
+        assert window.open_map(other.path)
+        # The open keeps the heap frozen and makes the next settle a sweep;
+        # the closed map's cached trees go at once.
+        assert frozen() and window._settle_timer.interval() == collector.SWEEP_MS
+        assert all(raw is not old for raw, _ in kernel._readonly_parse_cache.values())
         QTest.qWait(window._settle_timer.interval() + 100)
-        assert gc.get_freeze_count() > 0
+        assert frozen() and collector.delay_ms() == collector.SETTLE_MS
         window.close()
-        assert gc.get_freeze_count() == 0 and not window._settle_timer.isActive()
+        assert not frozen() and not window._settle_timer.isActive()
     finally:
         collector.release()

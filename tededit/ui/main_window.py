@@ -736,8 +736,11 @@ class MainWindow(QMainWindow):
         self._detach_document()
         # The previous map was saved, unchanged or discarded on the way here.
         self._clear_autosave()
-        collector.release()
+        collector.sweep_soon()
         self.session.set_document("map", document)
+        # Tests substitute stand-in documents without source bytes.
+        kernel.forget_readonly_parses(keep=[raw for raw in (getattr(document, "original_bytes", None),
+                                                            getattr(document, "preview_bytes", None)) if raw])
         self.controllers.camera.configure(document)
         self._camera_document = document
         self._configure_settings_panel(document)
@@ -1674,6 +1677,7 @@ class MainWindow(QMainWindow):
             self._shell_refresh_timer.stop()
             self._settle_timer.stop()
             collector.release()
+            kernel.forget_readonly_parses()
             self._detach_tasks()
             # The map is saved, unchanged or explicitly discarded here, so the
             # recovery copy has no edits left to protect.
