@@ -5,6 +5,9 @@ from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QWidget
 from ..controls import build_control
 from ..theme import apply_theme, retag, theme_batch
+from ..timers import call_later
+
+REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
 
 HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fill",
          "passability": "LMB / MMB paint", "objects": "Shift wheel type · Q/E rotate",
@@ -51,10 +54,10 @@ class ContextBar(QFrame):
         self.row.addStretch(1)
         self.row.addWidget(self.hints)
         self.row.addWidget(self.more)
-        # Pages not shown are parked under a hidden holder outside the bar's
-        # tree, as the Tool Details pages are (the M5 theme budget): the top
-        # chrome's sheet pass skips them, and a parked page catches up when it
-        # is shown. The holder is a window child the shell adds to its allocations.
+        # Hidden pages stay in the bar; a theme switch parks them under a
+        # hidden holder outside the bar's tree first, as the Tool Details pages
+        # (the M5 theme budget), and they come back one per idle turn or when
+        # shown. The holder is a window child the shell adds to its allocations.
         self.parked = QWidget(self.window())
         self.parked.setObjectName("contextBarParked")
         self.parked.hide()
@@ -68,7 +71,7 @@ class ContextBar(QFrame):
             return
         self.controller_id = controller_id
         for page, _controls, _rows in self.pages.values():
-            self._park(page)
+            page.hide()
         if controller_id not in self.pages:
             page = QWidget(self)
             layout = QHBoxLayout(page)
@@ -106,6 +109,24 @@ class ContextBar(QFrame):
         page.show()
         self.hints.setText(HINTS.get(controller_id, ""))
         self._schedule_overflow()
+
+    def park_hidden(self):
+        """Before a theme switch: move every hidden page out of the bar's tree."""
+        for page, _controls, _rows in self.pages.values():
+            if page.parentWidget() is self and page.isHidden():
+                self._park(page)
+
+    def reattach_parked(self):
+        """After a theme switch: bring the parked pages back one per idle turn."""
+        window = self.window()
+        if getattr(window, "_closed", False) or getattr(getattr(window, "shell", None), "context_bar", None) is not self:
+            return
+        page = next((page for page, _controls, _rows in self.pages.values() if page.parentWidget() is self.parked), None)
+        if page is None:
+            return
+        self._attach(page)
+        page.hide()
+        call_later(REATTACH_STEP_MS, self, self.reattach_parked)
 
     def _park(self, page):
         if page.parentWidget() is self.parked:

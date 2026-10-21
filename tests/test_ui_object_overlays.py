@@ -105,6 +105,11 @@ def test_scatter_ghosts_never_pickable_or_saved(app, backend, tmp_path):
         assert view.pick_object_at(QPointF(event_pixel(view, (300., 300., 0.)))) is None
         if backend == "gl":
             assert set(view.object_pick_boxes()) == set(boxes)
+            some = [view._marker_ids[0], view._marker_ids[-1], -999]       # a subset, and an id with no marker
+            subset = view.object_pick_boxes(some)
+            assert list(subset) == some[:2]
+            assert all(np.allclose(subset[oid][0], boxes[oid][0]) and np.allclose(subset[oid][1], boxes[oid][1])
+                       for oid in subset)
             assert view._marker_ids == tuple(o.objectid for o in doc.objects)
             lines = view.object_overlay_vertices()
             view.set_object_overlays(ObjectOverlays(ghost=ghosts[0]))

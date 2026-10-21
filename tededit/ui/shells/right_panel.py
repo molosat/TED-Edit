@@ -14,6 +14,8 @@ from ..timers import call_later
 
 from ...controllers.features import ZONE_MODES
 
+REATTACH_STEP_MS = 50   # between parked pages coming back after a theme switch
+
 # Decision 10: a Tool Details page shows its controller's commands, less those
 # reached another way, plus the ones another controller owns for the tool.
 HIDDEN_COMMANDS = frozenset({
@@ -106,10 +108,11 @@ class RightPanel(QWidget):
         self.stack_layout = QVBoxLayout(self.stack)
         self.stack_layout.setContentsMargins(0, 0, 0, 0)
         self.scroll.setWidget(self.stack)
-        # Pages not shown are parked under an unthemed holder outside this
-        # panel's tree (the M5 theme budget): a theme switch re-polishes only
-        # what is visible, and a parked page catches up when it is shown. The
-        # holder is a window child the shell adds to its allocations.
+        # Hidden pages stay in the stack, so a page swap is a hide and a show.
+        # A theme switch parks them under an unthemed holder outside this
+        # panel's tree first (the M5 theme budget: the sheet pass re-polishes
+        # only what is visible), and they come back one per idle turn or when
+        # shown. The holder is a window child the shell adds to its allocations.
         self.parked = QWidget(window)
         self.parked.setObjectName("toolDetailsParked")
         self.parked.hide()
@@ -155,13 +158,33 @@ class RightPanel(QWidget):
             return
         self.controller_id = controller_id
         for other, _controls in self.pages.values():
-            self._park(other)
+            other.hide()
         if controller_id not in self.pages:
             self._build_page(controller_id)
         page, self.controls = self.pages[controller_id]
         self._attach(page)
         page.show()
         self._target_changed()
+
+    def park_hidden(self):
+        """Before a theme switch: move every hidden page out of the panel's
+        tree, so the switch's sheet pass skips it."""
+        for page, _controls in self.pages.values():
+            if page.parentWidget() is self.stack and page.isHidden():
+                self._park(page)
+
+    def reattach_parked(self):
+        """After a theme switch: bring the parked pages back one per idle turn,
+        each paying its re-polish alone, so a later swap is a show again."""
+        window = self.window
+        if getattr(window, "_closed", False) or getattr(getattr(window, "shell", None), "right_panel", None) is not self:
+            return
+        page = next((page for page, _controls in self.pages.values() if page.parentWidget() is self.parked), None)
+        if page is None:
+            return
+        self._attach(page)
+        page.hide()
+        call_later(REATTACH_STEP_MS, self, self.reattach_parked)
 
     def _park(self, page):
         if page.parentWidget() is self.parked:
@@ -197,7 +220,7 @@ class RightPanel(QWidget):
             return
         for controller_id in PREBUILT:
             if controller_id not in self.pages:
-                self._build_page(controller_id)          # built parked; shown pages are always built
+                self._build_page(controller_id)          # built hidden; shown pages are always built
                 break
             deferred = next((c for c in self.pages[controller_id][1].values() if getattr(c, "_deferred", False)),
                             None)
@@ -209,10 +232,11 @@ class RightPanel(QWidget):
         call_later(0, self, self.prebuild)
 
     def _build_page(self, controller_id):
-        """Build a page themed under the stack, then park it; show_controller
-        attaches the one it shows."""
+        """Build a page themed under the stack, hidden; show_controller shows
+        the one it needs."""
         page = self._build_page_tree(controller_id)
-        self._park(page)
+        page.hide()
+        self.stack_layout.addWidget(page)
         return page
 
     @theme_batch()

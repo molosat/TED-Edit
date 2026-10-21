@@ -340,6 +340,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._frame_ms = 0.
         self._markers = np.empty((0, 6), dtype=np.float32)
         self._marker_ids = ()
+        self._marker_rows = {}
         self._markers_dirty = True
         self._object_overlays = ObjectOverlays()
         self._feature_overlays = FeatureOverlays()
@@ -608,17 +609,26 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._markers_dirty = True
             self.request_frame()
 
-    def object_pick_boxes(self):
-        return {oid: (line.mean(axis=0), np.maximum((line.max(axis=0)-line.min(axis=0))/2, 10.))
-                for oid, line in zip(self._marker_ids, self._markers[:, :3].reshape(-1, 2, 3))}
+    def object_pick_boxes(self, oids=None):
+        """Centre and half extents of each object's marker line, for every
+        object or only ``oids``: one array pass, not one numpy call per object
+        (1971 objects on a real map cost about 30 ms per frame that way)."""
+        if oids is None:
+            ids, lines = self._marker_ids, self._markers[:, :3].reshape(-1, 2, 3)
+        else:
+            pairs = [(oid, row) for oid in oids if (row := self._marker_rows.get(oid)) is not None]
+            ids = [oid for oid, _row in pairs]
+            lines = self._markers[:, :3].reshape(-1, 2, 3)[[row for _oid, row in pairs]]
+        centres = lines.mean(axis=1)
+        extents = np.maximum((lines.max(axis=1)-lines.min(axis=1))/2, 10.)
+        return dict(zip(ids, zip(centres, extents)))
 
     def object_overlay_vertices(self):
         from ..d3d.overlays import object_overlay_lines
         state = self._object_overlays
         parts = []
         if self._show_objects:
-            for oid, (centre, extents) in self.object_pick_boxes().items():
-                if oid not in self._selection: continue
+            for oid, (centre, extents) in self.object_pick_boxes(self._selection).items():
                 corners = np.array([centre+extents*np.array((x, y, z)) for x, y, z in
                     ((-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1))])
                 edges = (0,1,1,2,2,3,3,0,4,5,5,6,6,7,7,4,0,4,1,5,2,6,3,7)

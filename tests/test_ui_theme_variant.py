@@ -3,7 +3,7 @@ persisted as themeVariant and never touches Legacy (Phase 5 M4 verification crit
 
 import os
 from collections import Counter
-from time import perf_counter
+from time import perf_counter, sleep
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -81,7 +81,7 @@ def busy_modern(window, app):
     if "environment" not in panel.pages:
         panel._build_page("environment").hide()
     environment = panel.pages["environment"][0]
-    assert not environment.isVisible() and environment.parentWidget() is panel.parked
+    assert not environment.isVisible() and environment.parentWidget() is panel.stack   # hidden pages stay in the stack
     shell.hint.book.reset()
     assert shell.hint.activate("Cinematics") and shell.hint.isVisible()
     shell.toasts.show_status("warning", "A toast")
@@ -207,6 +207,7 @@ def test_variant_switch_sheets_each_visible_root_once_and_skips_hidden_trees(mak
     monkeypatch.setattr(QWidget, "setStyleSheet", sheet)
     session = window.controllers.session_controller
     assert session.set("theme", "light")
+    parked = environment.parentWidget() is panel.parked and variants(environment) == {"dark"}   # out of the pass
     app.processEvents()
     assert shell.variant == "light"
     assert not styled, [w.objectName() for w in styled]
@@ -221,9 +222,15 @@ def test_variant_switch_sheets_each_visible_root_once_and_skips_hidden_trees(mak
     exempt = window.view_host.view_widgets()
     for root in shell.theme_roots():
         assert variants(root, exempt) == {"light"}, root.objectName()
-    assert environment.parentWidget() is panel.parked and variants(environment) == {"dark"}   # stale until shown
+    assert parked
     assert variants(window.command_palette) == {"dark"} and variants(dialog) == {"dark"}
     assert environment not in sheets and window.command_palette not in sheets and dialog not in sheets
+    deadline = perf_counter() + 5            # back under the stack after the switch, in the new variant
+    while environment.parentWidget() is not panel.stack and perf_counter() < deadline:
+        app.processEvents()
+        sleep(.01)
+    assert environment.parentWidget() is panel.stack and environment.isHidden()
+    assert variants(environment) == {"light"} and environment not in sheets
 
 
 def test_deferred_trees_show_the_new_variant_when_first_shown(make_window, app, settings_map):
@@ -243,15 +250,14 @@ def test_deferred_trees_show_the_new_variant_when_first_shown(make_window, app, 
     environment = panel.pages["environment"][0]
     session = window.controllers.session_controller
     assert session.set("theme", "light")
-    app.processEvents()
-    assert variants(environment) == {"dark"} and not environment.isVisible()
-    panel.focus_details("environment")
+    assert environment.parentWidget() is panel.parked and variants(environment) == {"dark"}
+    panel.focus_details("environment")               # shown before the idle reattach: it attaches now
     app.processEvents()
     assert environment.isVisible() and environment.parentWidget() is panel.stack
     assert variants(environment) == {"light"} and unthemed_widgets(environment) == []
     assert environment.property("tedThemeSheet") is None                  # the panel's sheet, inherited
     cinematics = panel.pages["cinematics"][0]
-    assert cinematics.parentWidget() is panel.parked and variants(cinematics) == {"light"}   # was shown at the switch
+    assert cinematics.parentWidget() is panel.stack and variants(cinematics) == {"light"}   # was shown at the switch
     assert window.open_palette()
     assert window.command_palette.isVisible() and variants(window.command_palette) == {"light"}
     assert unthemed_widgets(window.command_palette) == []
@@ -390,3 +396,62 @@ def test_closing_one_of_two_windows_keeps_the_default(make_window, app, settings
     assert default_variant() == "light"
     assert second.close() and default_variant() == "light"
     assert first.close() and default_variant() == "dark"
+
+
+def test_tool_details_swaps_never_reparent_a_page(make_window, app, settings_map, monkeypatch):
+    """A page swap is a hide and a show: no page leaves the stack, so a
+    reopen never pays a re-polish (the Phase 4 reopen budget, 30 ms natively).
+    Only a theme switch parks the hidden pages, and they come back at idle."""
+    window = make_window()
+    doc, _raw = settings_map
+    window.show_document(doc)
+    shell = busy_modern(window, app)
+    window.command_palette.close()
+    panel = shell.right_panel
+    panel.pin(False)
+    moved = []
+    set_parent = QWidget.setParent
+
+    def reparent(widget, *args):
+        if widget in [page for page, _controls in panel.pages.values()]:
+            moved.append(widget)
+        return set_parent(widget, *args)
+
+    monkeypatch.setattr(QWidget, "setParent", reparent)
+    for page in ("environment", "cinematics", "environment", "cinematics"):
+        panel.focus_details(page)
+        app.processEvents()
+    assert moved == []
+    assert all(page.parentWidget() is panel.stack for page, _controls in panel.pages.values())
+    for _bar_page, *_ in shell.context_bar.pages.values():
+        assert _bar_page.parentWidget() is shell.context_bar
+
+
+def test_pages_parked_before_a_swap_to_legacy_come_back_after_it(make_window, app, settings_map):
+    """A theme switch then a swap to Legacy inside the reattach delay: the
+    parked Tool Details and context-bar pages come back after Modern is
+    mounted again, in the new variant, not on their next show."""
+    window = make_window()
+    doc, _raw = settings_map
+    window.show_document(doc)
+    shell = busy_modern(window, app)
+    window.command_palette.close()
+    assert shell.activate_entry("Height") and shell.activate_entry("Cinematics")
+    app.processEvents()
+    panel, bar = shell.right_panel, shell.context_bar
+    environment = panel.pages["environment"][0]
+    height = bar.pages["height"][0]
+    assert height.isHidden() and height.parentWidget() is bar
+    assert window.controllers.session_controller.set("theme", "light")
+    assert environment.parentWidget() is panel.parked and height.parentWidget() is bar.parked
+    assert switch(window, app, "legacy") == (True, "")
+    assert switch(window, app, "modern") == (True, "")
+    assert window.shell is shell
+    deadline = perf_counter() + 5
+    while (environment.parentWidget() is not panel.stack or height.parentWidget() is not bar) \
+            and perf_counter() < deadline:
+        app.processEvents()
+        sleep(.01)
+    assert environment.parentWidget() is panel.stack and environment.isHidden()
+    assert height.parentWidget() is bar and height.isHidden()
+    assert variants(environment) == {"light"} and variants(height) == {"light"}

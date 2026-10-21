@@ -13,6 +13,7 @@ from ..theme.widgets import RailButton, StatusStrip
 from ..hints import HintBook, HintBubble
 from ..minimap import Minimap
 from ..toasts import ToastHost
+from ..timers import call_later
 from ..view_host import ViewportOverlays
 from . import DEFERRED_REASON, Shell
 from .chips import CameraChips, LayerChips, KeyHintStrip
@@ -28,6 +29,9 @@ WELCOME = "Choose a tool in the rail to edit. Search commands with Ctrl+K."
 BANNER_TEXT = "New interface. Switch to Legacy any time with Ctrl+Shift+L"
 BANNER_SEEN_KEY = "modern/bannerSeen"
 BANNER_HEIGHT = 28
+# A theme switch parks hidden pages; they come back after the switch's repaint,
+# one per REATTACH_STEP_MS, each paying its re-polish alone.
+REATTACH_DELAY_MS = 400
 
 
 class FirstRunBanner(QFrame):
@@ -220,6 +224,9 @@ class ModernShell(Shell):
                     apply_theme(popup, variant, independent=True)
             return True
         self.variant = variant
+        holders = (self.right_panel, self.context_bar)
+        for holder in holders:
+            holder.park_hidden()          # the sheet pass skips hidden pages; they return at idle
         with theme_batch():
             for root in self.theme_roots():
                 apply_theme(root, variant)
@@ -229,6 +236,8 @@ class ModernShell(Shell):
             apply_theme(popup, variant, independent=True)
         for root in self.theme_roots():
             root.update()
+        for holder in holders:
+            call_later(REATTACH_DELAY_MS, holder, holder.reattach_parked)   # after the switch's own repaint
         return True
 
     def themed_popups(self):
@@ -550,6 +559,10 @@ class ModernShell(Shell):
 
     def mount(self):
         self.apply_variant(self.session_variant())   # the theme may have changed while parked (Decision 14)
+        for holder in (self.right_panel, self.context_bar):
+            # Pages parked by a switch made just before a swap to Legacy come
+            # back now, not on their next show (a no-op when none are parked).
+            call_later(REATTACH_DELAY_MS, holder, holder.reattach_parked)
         self.context_bar.show()      # a child of the top chrome now (the banner sits above it), shown like bottom's
         self.sync_banner()
         # The preview dialog is created when a card is first previewed, not
