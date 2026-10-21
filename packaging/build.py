@@ -51,7 +51,16 @@ def stage_kernel(tools: Path, destination: Path) -> None:
     (destination / "KERNEL_VERSION").write_text(commit + "\n", encoding="utf-8")
 
 
+def require_renderer(root: Path) -> Path:
+    """The release ships the native Direct3D 9 renderer; OpenGL is only the fallback."""
+    dll = root / "tededit" / "native" / "tedrender.dll"
+    if not dll.is_file():
+        raise FileNotFoundError(f"Missing {dll}. Build native/tedrender/build.cmd first.")
+    return dll
+
+
 def main() -> int:
+    require_renderer(ROOT)
     stage_kernel(locate_kernel(), ROOT / "packaging" / "staging" / "kernel")
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm",
                     "--distpath", str(ROOT / "dist"), "--workpath", str(ROOT / "build"),

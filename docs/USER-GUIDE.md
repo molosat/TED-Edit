@@ -32,6 +32,12 @@ Launch `TED-Edit.exe` from that folder. You can also give it a map path:
 The package includes Python and the libraries the application needs.
 You don't need a separate Python installation to run it.
 
+**Settings > 3D renderer > Direct3D 9** draws the map with the game's own
+shaders. It needs the DirectX End-User Runtime (June 2010), which provides
+`d3dx9_43.dll`; most machines with the game installed already have it. If it
+is missing, TED-Edit uses the OpenGL renderer and says so in the status bar.
+Install the runtime from Microsoft's DirectX End-User Runtime web installer.
+
 TED-Edit looks for your game installation automatically, including Steam
 installations. If it hasn't found the right folder, choose
 **Settings > Game folder…** and select the game folder containing `Data`.

@@ -12,6 +12,8 @@ qt_excludes = [
 a = Analysis(
     [str(root / "packaging" / "entrypoint.py")],
     pathex=[str(root)],
+    # renderer.py loads the DLL from tededit/native beside the package.
+    binaries=[(str(root / "tededit" / "native" / "tedrender.dll"), "tededit/native")],
     datas=[(str(root / "packaging" / "staging" / "kernel"), "kernel")],
     hiddenimports=collect_submodules("OpenGL"),
     excludes=["PySide6." + name for name in qt_excludes],
