@@ -4,6 +4,10 @@ import sys
 
 import pytest
 
+# Read before isolated_session_state replaces it: the golden references live
+# in the real profile, and the comparison only reads them.
+_PROFILE = os.environ.get("LOCALAPPDATA")
+
 
 @pytest.fixture
 def space_object_fields(monkeypatch):
@@ -26,6 +30,8 @@ def isolated_session_state(monkeypatch, tmp_path_factory):
     themselves; that patch replaces this default.
     """
     root = tmp_path_factory.mktemp("session")
+    if _PROFILE and not os.environ.get("TEDEDIT_GOLDEN_DIR"):
+        monkeypatch.setenv("TEDEDIT_GOLDEN_DIR", os.path.join(_PROFILE, "TED-Edit", "golden"))
     monkeypatch.setenv("LOCALAPPDATA", str(root / "user"))
     monkeypatch.setenv("TEDEDIT_AUTOSAVE_DIR", str(root / "autosave"))
     try:

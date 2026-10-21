@@ -41,6 +41,9 @@ class SceneUnavailable(RuntimeError):
 
 
 def reference_dir() -> Path:
+    override = os.environ.get("TEDEDIT_GOLDEN_DIR")
+    if override:
+        return Path(override)
     root = os.environ.get("LOCALAPPDATA")
     if not root:
         raise RuntimeError("LOCALAPPDATA is required for local golden references")
