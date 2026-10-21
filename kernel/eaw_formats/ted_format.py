@@ -116,26 +116,35 @@ class TedFile:
         results: list[ChunkNode | MiniNode] = []
         if not path:
             return results
-
-        def walk(node: ChunkNode, npath: Path) -> None:
-            if npath == path:
-                results.append(node)
-                return
-            if len(npath) >= len(path) or path[:len(npath)] != npath:
-                return
-            nxt = path[len(npath)]
-            if isinstance(node.body, ChunkBody) and nxt[0] == "c":
-                for child in node.body.children:
-                    if child.type_id == nxt[1]:
-                        walk(child, npath + (("c", child.type_id),))
-            elif (isinstance(node.body, MiniBody) and nxt[0] == "m"
-                  and len(npath) + 1 == len(path)):
-                results.extend(m for m in node.body.minis if m.mini_id == nxt[1])
-
         for root in self.roots:
             if path[0] == ("c", root.type_id) or path[0][0] == "c":
-                walk(root, (("c", root.type_id),))
+                _find_walk(root, (("c", root.type_id),), path, results)
         return results
+
+
+# The recursive walks below are module functions or methods, never nested
+# closures: a nested function that calls itself holds itself through its
+# closure cell, and that cycle keeps everything else the closure reaches
+# (results, a CopyOnWrite and its tree) alive until a cyclic collection.
+# On a real map that left every edit's and save's trees, about 300k objects
+# each, for the collector, whose full passes then grew with the heap
+# (save 12 s -> 28 s, 2026-10-20).
+
+def _find_walk(node: ChunkNode, npath: Path, path: tuple[PathElem, ...],
+               results: list["ChunkNode | MiniNode"]) -> None:
+    if npath == path:
+        results.append(node)
+        return
+    if len(npath) >= len(path) or path[:len(npath)] != npath:
+        return
+    nxt = path[len(npath)]
+    if isinstance(node.body, ChunkBody) and nxt[0] == "c":
+        for child in node.body.children:
+            if child.type_id == nxt[1]:
+                _find_walk(child, npath + (("c", child.type_id),), path, results)
+    elif (isinstance(node.body, MiniBody) and nxt[0] == "m"
+          and len(npath) + 1 == len(path)):
+        results.extend(m for m in node.body.minis if m.mini_id == nxt[1])
 
 
 ANY = -1  # wildcard chunk id, legal only as a pattern's final element (s5.2)
@@ -298,18 +307,19 @@ def _collect_degradations(roots: list[ChunkNode], grammar: Grammar) -> list[Degr
     """s5.3 law: exactly the authorised RawBody nodes of the final tree, one
     record each, in header-offset (== pre-order) order."""
     out: list[Degradation] = []
-
-    def walk(node: ChunkNode, path: Path) -> None:
-        if isinstance(node.body, RawBody):
-            if grammar.kind_for(path) != "raw":
-                out.append(Degradation(path, node.src_span.offset))
-        elif isinstance(node.body, ChunkBody):
-            for child in node.body.children:
-                walk(child, path + (("c", child.type_id),))
-
     for root in roots:
-        walk(root, (("c", root.type_id),))
+        _degradation_walk(root, (("c", root.type_id),), grammar, out)
     return out
+
+
+def _degradation_walk(node: ChunkNode, path: Path, grammar: Grammar,
+                      out: list[Degradation]) -> None:
+    if isinstance(node.body, RawBody):
+        if grammar.kind_for(path) != "raw":
+            out.append(Degradation(path, node.src_span.offset))
+    elif isinstance(node.body, ChunkBody):
+        for child in node.body.children:
+            _degradation_walk(child, path + (("c", child.type_id),), grammar, out)
 
 
 def _parse(data: bytes, grammar: Grammar) -> TedFile:
@@ -340,7 +350,9 @@ def parse(data: bytes) -> TedFile:
     the other trees the process holds, which made one parse 3-6x slower
     (0.3 s alone, 0.9-1.8 s beside three live trees, 2026-10-19). The tree
     has no reference cycles, so nothing is collected later than it would
-    be. The caller's collector state is restored, even on TedParseError."""
+    be (the walks over it are kept acyclic for the same reason, see
+    _find_walk). The caller's collector state is restored, even on
+    TedParseError."""
     enabled = gc.isenabled()
     gc.disable()
     try:
@@ -428,14 +440,14 @@ class CopyOnWrite:
 
     def own_all(self, path):
         """Privatise every chunk ``find_all`` visits for a tagged path."""
-        def walk(nodes, depth):
-            if depth == len(path) or path[depth][0] != "c":
-                return
-            for index, node in enumerate(nodes):
-                if node.type_id != path[depth][1]:
-                    continue
-                node = nodes[index] = self._copy(node)
-                if isinstance(node.body, ChunkBody):
-                    walk(node.body.children, depth + 1)
+        self._own_walk(self.tree.roots, path, 0)
 
-        walk(self.tree.roots, 0)
+    def _own_walk(self, nodes, path, depth):
+        if depth == len(path) or path[depth][0] != "c":
+            return
+        for index, node in enumerate(nodes):
+            if node.type_id != path[depth][1]:
+                continue
+            node = nodes[index] = self._copy(node)
+            if isinstance(node.body, ChunkBody):
+                self._own_walk(node.body.children, path, depth + 1)

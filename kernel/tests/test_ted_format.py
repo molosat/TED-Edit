@@ -157,3 +157,29 @@ def test_parse_pauses_the_collector_and_restores_the_callers_state(enabled, data
     finally:
         ted_format._parse = original
         (gc.enable if was else gc.disable)()
+
+
+def test_dropped_trees_free_without_the_cyclic_collector():
+    # The walks must not hold the trees in reference cycles: a real map's
+    # discarded edit and save trees were each left for the collector.
+    import gc
+    import weakref
+    from eaw_formats.ted_format import CopyOnWrite
+
+    layer = (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID))
+    was = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        ted = parse(foreign_wrapped_map())
+        assert ted.find_all(layer + (("m", 12),)) and ted.degradations is not None
+        cow = CopyOnWrite(ted)
+        cow.own_all(layer)
+        assert cow.tree.find_all(layer)[0] is not ted.find_all(layer)[0]
+        refs = [weakref.ref(ted), weakref.ref(cow.tree), weakref.ref(cow),
+                weakref.ref(ted.roots[0])]
+        del ted, cow
+        assert [ref() for ref in refs] == [None] * len(refs)
+    finally:
+        if was:
+            gc.enable()
