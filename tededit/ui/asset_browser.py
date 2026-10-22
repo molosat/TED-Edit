@@ -42,10 +42,9 @@ class _ImageSignals(QObject):
 
 
 class _TextureSources:
-    """Borrow the install worker's immutable indexes; scrolling never parses MEGs."""
+    """Borrow the install worker's archive tables; scrolling never indexes a MEG."""
     def __init__(self, game):
-        self.layers = tuple((loose, tuple((game._packed[path], game._archives[path]._data)
-                            for path in megs if path in game._packed and path in game._archives))
+        self.layers = tuple((loose, tuple(game._archives[path] for path in megs if path in game._archives))
                             for loose, megs in getattr(game, "_layers", ()))
 
     def read(self, name):
@@ -57,10 +56,10 @@ class _TextureSources:
             for loose, archives in reversed(self.layers):
                 if key in loose:
                     return key, loose[key].read_bytes()
-                for entries, raw in reversed(archives):
-                    entry = entries.get(key)
+                for archive in reversed(archives):
+                    entry = archive.table().get(key)
                     if entry is not None:
-                        return key, raw[entry.offset:entry.offset + entry.size]
+                        return key, archive.read(entry)
         raise ValueError("Texture is unavailable; reindex the game folder")
 
 

@@ -13,6 +13,21 @@ from tededit.kernel import KernelNotFound, import_kernel_module
 @pytest.fixture(autouse=True)
 def isolated_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user"))
+    gd.forget_archives()
+
+
+@pytest.fixture
+def table_builds(monkeypatch):
+    """Archive paths whose tables were read from disk, in order."""
+    calls = []
+    original = gd._read_archive_table
+
+    def counted(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(gd, "_read_archive_table", counted)
+    return calls
 
 
 @pytest.fixture
@@ -160,7 +175,7 @@ def test_loose_paths_missing_reads_and_globs(tmp_path):
         data.read("DATA/../../outside")
 
 
-def test_meg_precedence_manifest_and_lazy_cache(meg, monkeypatch, tmp_path):
+def test_meg_precedence_manifest_and_lazy_cache(meg, table_builds, tmp_path):
     root = install(tmp_path)
     pack(root, meg, "ZFirst.meg", [(r"DATA\XML\Common.xml", b"first"),
                                   (r"DATA\XML\Loose.xml", b"packed")])
@@ -168,26 +183,238 @@ def test_meg_precedence_manifest_and_lazy_cache(meg, monkeypatch, tmp_path):
     pack(root, meg, "Ignored.meg", [(r"DATA\XML\Ignored.xml", b"ignored")])
     loose(root, "Data/XML/Loose.xml", b"loose")
     manifest(root, r"data\zfirst.MEG", "aLATER.meg", "Missing.meg")
-    calls = []
-    original = meg.parse
-
-    def counted(raw):
-        calls.append(len(raw))
-        return original(raw)
-
-    monkeypatch.setattr(meg, "parse", counted)
     data = gd.GameData(root)
-    assert calls == []
+    assert table_builds == []
     assert data.read(r"data\xml\LOOSE.xml") == b"loose"
-    assert calls == []
+    assert table_builds == []
     assert data.read("data/xml/common.XML") == b"later"
-    assert len(calls) == 1
+    assert len(table_builds) == 1
     assert data.read("DATA/XML/COMMON.XML") == b"later"
-    assert len(calls) == 1
+    assert len(table_builds) == 1
     assert data.list("DATA/XML/*.XML") == ["DATA/XML/COMMON.XML", "DATA/XML/LOOSE.XML"]
-    assert len(calls) == 2
+    assert len(table_builds) == 2
     assert not data.exists("DATA/XML/IGNORED.XML")
-    assert len(calls) == 2
+    assert len(table_builds) == 2
+
+
+def test_archive_tables_are_read_from_headers_and_shared_across_instances(meg, monkeypatch, table_builds, tmp_path):
+    root = install(tmp_path)
+    blob = bytes(range(256)) * 4096   # 1 MiB of payload after a tiny header
+    archive = pack(root, meg, "models.meg", [(r"DATA\ART\MODELS\Big.alo", blob),
+                                             (r"DATA\ART\MODELS\Small.alo", b"small")])
+    parsed = []
+    original_parse = meg.parse
+
+    def header_only(raw):
+        parsed.append(len(raw))
+        return original_parse(raw)
+
+    original_read_bytes = Path.read_bytes
+
+    def no_whole_archives(path):
+        if path.suffix.casefold() == ".meg":
+            pytest.fail(f"read the whole archive {path.name}")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(meg, "parse", header_only)
+    monkeypatch.setattr(Path, "read_bytes", no_whole_archives)
+    first, second = gd.GameData(root), gd.GameData(root, patches=False)
+    assert first.read("DATA/ART/MODELS/SMALL.ALO") == b"small"
+    assert first.read("DATA/ART/MODELS/BIG.ALO") == blob
+    assert second.read("data/art/models/big.alo") == blob
+    assert second.list("DATA/ART/MODELS/*") == ["DATA/ART/MODELS/BIG.ALO", "DATA/ART/MODELS/SMALL.ALO"]
+    assert table_builds == [archive]
+    assert parsed and max(parsed) < archive.stat().st_size // 64
+    assert first.source_fingerprint("DATA/ART/MODELS/BIG.ALO") == second.source_fingerprint("DATA/ART/MODELS/BIG.ALO")
+
+
+def test_long_entry_names_grow_the_header_read(meg, table_builds, tmp_path):
+    root = install(tmp_path)
+    names = [r"DATA\ART\MODELS\%s_%03d.alo" % ("a_deliberately_long_model_name" * 3, i) for i in range(40)]
+    pack(root, meg, "long.meg", [(name, name.encode()) for name in names])
+    data = gd.GameData(root)
+    assert data.read(names[-1]) == names[-1].encode()
+    assert len(data.list("DATA/ART/MODELS/*.ALO")) == 40
+    assert len(table_builds) == 1
+
+
+def test_live_instance_follows_a_rewritten_archive(meg, monkeypatch, table_builds, tmp_path):
+    monkeypatch.setattr(gd, "ARCHIVE_RECHECK_SECONDS", 0)
+    root = install(tmp_path)
+    archive = pack(root, meg, "config.meg", [(r"DATA\XML\X.XML", b"before")])
+    data, other = gd.GameData(root), gd.GameData(root)
+    assert data.read("DATA/XML/X.XML") == b"before"
+    assert other.read("DATA/XML/X.XML") == b"before"
+    assert len(table_builds) == 1
+    archive.write_bytes(meg.build([(r"DATA\XML\X.XML", b"after rewrite"), (r"DATA\XML\NEW.XML", b"new")]))
+    assert data.read("DATA/XML/X.XML") == b"after rewrite"
+    assert other.exists("DATA/XML/NEW.XML")
+    assert len(table_builds) == 2
+    archive.unlink()
+    with pytest.raises(FileNotFoundError):
+        data.read("DATA/XML/X.XML")
+
+
+def test_a_rewrite_inside_the_recheck_window_never_returns_the_old_offsets(meg, monkeypatch, tmp_path):
+    monkeypatch.setattr(gd, "ARCHIVE_RECHECK_SECONDS", 3600)
+    root = install(tmp_path)
+    archive = pack(root, meg, "config.meg", [(r"DATA\XML\A.XML", b"a" * 64), (r"DATA\XML\B.XML", b"b")])
+    data = gd.GameData(root)
+    assert data.read("DATA/XML/A.XML") == b"a" * 64
+    archive.write_bytes(meg.build([(r"DATA\XML\A.XML", b"short"), (r"DATA\XML\B.XML", b"b" * 200),
+                                   (r"DATA\XML\C.XML", b"c")]))
+    # The lookup still trusts the old stat; the read sees the file moved and re-checks.
+    assert data.read("DATA/XML/A.XML") == b"short"
+    assert data.exists("DATA/XML/C.XML")
+    stale = gd._shared_archive(archive, (1, 1))
+    entry = next(iter(stale.table().values()))
+    with pytest.raises(gd.ArchiveChanged):
+        stale.read(entry)
+
+
+def test_a_failed_memo_write_is_retried(meg, monkeypatch, tmp_path):
+    root = install(tmp_path)
+    pack(root, meg, "models.meg", [(r"DATA\ART\MODELS\A.ALO", b"model a")])
+    cache = tmp_path / "hashes"
+    data = gd.GameData(root, cache_root=cache)
+    data.content_hash("DATA/ART/MODELS/A.ALO")
+    original = gd.tempfile.NamedTemporaryFile
+
+    def refuse(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gd.tempfile, "NamedTemporaryFile", refuse)
+    gd.flush_hash_memos()
+    assert not (cache / "content-hashes.json").exists()
+    monkeypatch.setattr(gd.tempfile, "NamedTemporaryFile", original)
+    gd.flush_hash_memos()
+    assert (cache / "content-hashes.json").exists()
+
+
+def test_lookups_within_the_recheck_window_do_not_stat_archives(meg, monkeypatch, tmp_path):
+    root = install(tmp_path)
+    for name in ("a.meg", "b.meg", "Patch.meg"):
+        pack(root, meg, name, [(r"DATA\XML\%s.XML" % name, name.encode())])
+    data = gd.GameData(root)
+    assert data.read("DATA/XML/A.MEG.XML") == b"a.meg"
+    stats = []
+    original = Path.stat
+
+    def counted(path, *args, **kwargs):
+        if path.suffix.casefold() == ".meg":
+            stats.append(path.name)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", counted)
+    for _ in range(50):
+        assert not data.exists("DATA/ART/TEXTURES/MISSING.DDS")
+        assert gd.texture_path(data, "missing.tga") is None
+    assert stats == []
+    monkeypatch.setattr(gd, "ARCHIVE_RECHECK_SECONDS", 0)
+    assert not data.exists("DATA/ART/TEXTURES/MISSING.DDS")
+    assert sorted(stats) == ["Patch.meg", "a.meg", "b.meg"]
+
+
+def test_content_hash_memo_stays_in_memory_and_merges_on_write(meg, monkeypatch, tmp_path):
+    root = install(tmp_path)
+    pack(root, meg, "models.meg", [(r"DATA\ART\MODELS\A.ALO", b"model a"), (r"DATA\ART\MODELS\B.ALO", b"model b")])
+    cache = tmp_path / "hashes"
+    memo = cache / "content-hashes.json"
+    data = gd.GameData(root, cache_root=cache)
+    import hashlib
+    assert data.content_hash("DATA/ART/MODELS/A.ALO") == hashlib.sha256(b"model a").hexdigest()
+    assert not memo.exists()
+    gd.flush_hash_memos()
+    saved = json.loads(memo.read_text(encoding="utf-8"))
+    assert list(saved.values()) == [hashlib.sha256(b"model a").hexdigest()]
+    reads = []
+    original = Path.read_text
+
+    def counted(path, *args, **kwargs):
+        if path.name == "content-hashes.json":
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    monkeypatch.setattr(gd.GameData, "read", lambda self, path: pytest.fail("memoised hashes read no asset bytes"))
+    assert gd.GameData(root, cache_root=cache).content_hash("DATA/ART/MODELS/A.ALO") == hashlib.sha256(b"model a").hexdigest()
+    assert reads == []
+    monkeypatch.undo()
+    # Another process's entry written meanwhile survives this process's write.
+    memo.write_text(json.dumps({"foreign": "digest"}), encoding="utf-8")
+    assert data.content_hash("DATA/ART/MODELS/B.ALO") == hashlib.sha256(b"model b").hexdigest()
+    gd.flush_hash_memos()
+    saved = json.loads(memo.read_text(encoding="utf-8"))
+    assert saved["foreign"] == "digest"
+    assert sorted(saved.values()) == sorted(["digest", hashlib.sha256(b"model a").hexdigest(),
+                                             hashlib.sha256(b"model b").hexdigest()])
+
+
+def test_content_hash_memo_writes_itself_after_a_delay(meg, monkeypatch, tmp_path):
+    monkeypatch.setattr(gd, "HASH_MEMO_WRITE_DELAY", 0.05)
+    root = install(tmp_path)
+    pack(root, meg, "models.meg", [(r"DATA\ART\MODELS\A.ALO", b"model a")])
+    cache = tmp_path / "hashes"
+    gd.GameData(root, cache_root=cache).content_hash("DATA/ART/MODELS/A.ALO")
+    import time
+    deadline = time.monotonic() + 5
+    while not (cache / "content-hashes.json").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (cache / "content-hashes.json").exists()
+
+
+def test_concurrent_lookups_build_one_table(meg, table_builds, tmp_path):
+    import threading
+    root = install(tmp_path)
+    pack(root, meg, "config.meg", [(r"DATA\XML\X.XML", b"shared")])
+    data = gd.GameData(root)
+    gate = threading.Barrier(8)
+    results = []
+
+    def lookup():
+        gate.wait()
+        results.append(gd.GameData(root).read("DATA/XML/X.XML") + data.read("DATA/XML/X.XML"))
+
+    threads = [threading.Thread(target=lookup) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert results == [b"sharedshared"] * 8
+    assert len(table_builds) == 1
+
+
+def test_entry_past_the_end_of_a_truncated_archive_is_an_error(meg, tmp_path):
+    root = install(tmp_path)
+    archive = pack(root, meg, "config.meg", [(r"DATA\XML\X.XML", b"x" * 4096)])
+    data = gd.GameData(root)
+    assert data.exists("DATA/XML/X.XML")
+    archive.write_bytes(archive.read_bytes()[:-1024])
+    with pytest.raises(meg.MegError, match="X.XML"):
+        data.read("DATA/XML/X.XML")
+
+
+def test_precedence_through_the_shared_tables(meg, table_builds, tmp_path):
+    root = install(tmp_path)
+    base, mod = tmp_path / "GameData", tmp_path / "mod"
+    key = r"DATA\XML\Shared.xml"
+    pack(base, meg, "config.meg", [(key, b"base"), (r"DATA\XML\BaseOnly.xml", b"base only")])
+    pack(root, meg, "early.meg", [(key, b"early"), (r"DATA\XML\Packed.xml", b"packed")])
+    pack(root, meg, "late.meg", [(key, b"late")])
+    pack(root, meg, "Patch2.meg", [(key, b"patch")])
+    manifest(root, "early.meg", "late.meg")
+    loose(root, "Data/XML/Packed.xml", b"loose")
+    pack(mod, meg, "mod.meg", [(key, b"mod packed")])
+    game, editor = gd.GameData(root), gd.GameData(root, patches=False)
+    modded, modded_editor = gd.GameData(root, mods=[mod]), gd.GameData(root, patches=False, mods=[mod])
+    for data, expected in ((game, b"patch"), (editor, b"late"), (modded, b"mod packed"), (modded_editor, b"mod packed")):
+        assert data.read("data/xml/SHARED.XML") == expected
+        assert data.read("DATA/XML/packed.xml") == b"loose"
+        assert data.read("DATA/XML/BASEONLY.XML") == b"base only"
+        assert data.loose_path("DATA/XML/PACKED.XML") == root / "Data/XML/Packed.xml"
+    assert game.list("DATA/XML/*.XML") == editor.list("DATA/XML/*.XML") == [
+        "DATA/XML/BASEONLY.XML", "DATA/XML/PACKED.XML", "DATA/XML/SHARED.XML"]
+    assert sorted(path.name for path in table_builds) == ["Patch2.meg", "config.meg", "early.meg", "late.meg", "mod.meg"]
 
 
 def test_megs_sorted_when_manifest_is_absent(meg, tmp_path):

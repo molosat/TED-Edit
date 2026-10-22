@@ -7,15 +7,20 @@ a fallback beneath all of the selected install's files.
 
 from __future__ import annotations
 
+import atexit
 import fnmatch
 from contextvars import ContextVar
 import hashlib
 import json
 import logging
+from math import inf
 import os
 from pathlib import Path
 import re
+import struct
 import tempfile
+import threading
+from time import monotonic
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -26,12 +31,209 @@ _GAME_FOLDER = Path("steamapps/common/Star Wars Empire at War")
 _LOG = logging.getLogger(__name__)
 _PATCH_MEGS = ("patch.meg", "patch2.meg", "64patch.meg")
 background_ready = ContextVar("game_data_background_ready", default=None)
+# How long an instance trusts an archive's last size/mtime check.
+ARCHIVE_RECHECK_SECONDS = 1.0
+# How long after a new content hash its memo file is rewritten.
+HASH_MEMO_WRITE_DELAY = 2.0
+_HASH_MEMO_LIMIT = 4096
 
 
 def _wait_for_background():
     gate = background_ready.get()
     if gate is not None:
         gate.wait()
+
+
+def _packed_key(name: str) -> str:
+    """_path() for an archive entry name, skipping the checks a plain name passes."""
+    key = name.replace("\\", "/").upper()
+    if (key.startswith("DATA/") and not key.endswith("/") and ".." not in key and ":" not in key
+            and "//" not in key and "/./" not in key):
+        return key
+    return _path(name)
+
+
+def _read_archive_table(path: Path) -> dict:
+    """Virtual path -> entry for one MEG, reading only its name and file tables.
+
+    The kernel parser checks the tables against the bytes it is given and does
+    not touch the data region, so it accepts a prefix that holds the header. A
+    V1 header is 8 + sum(2 + len(name)) + 20 * count bytes; the first guess
+    allows 60 bytes per entry and doubles while the parser reports a truncated
+    table, until the file ends. Any other refusal (encrypted, v2/v3, bad
+    names) is raised at once.
+    """
+    meg = import_kernel_module("meg_format")
+    size = path.stat().st_size
+    with open(path, "rb") as stream:
+        head = stream.read(8)
+        if len(head) < 8:
+            raise meg.MegError(f"too small to be a MEG ({len(head)} bytes)")
+        count = struct.unpack_from("<I", head, 4)[0]
+        wanted = min(size, 8 + 60 * count)
+        prefix = head + stream.read(wanted - 8)
+        while True:
+            try:
+                archive = meg.parse(prefix)
+                break
+            except meg.MegError as exc:
+                if len(prefix) >= size or not str(exc).startswith("truncated"):
+                    raise
+                prefix += stream.read(len(prefix))
+    table = {}
+    for entry in archive.entries:
+        table[_packed_key(entry.name)] = entry
+    return table
+
+
+class ArchiveChanged(OSError):
+    """The archive on disk is no longer the version its table was read from."""
+
+
+class _Archive:
+    """The process-wide table of one archive version; readers seek into the file."""
+
+    __slots__ = ("path", "freshness", "_table", "_lock")
+
+    def __init__(self, path: Path, freshness):
+        self.path = path
+        self.freshness = freshness
+        self._table = None
+        self._lock = threading.Lock()
+
+    def table(self) -> dict:
+        if self._table is None:
+            with self._lock:
+                if self._table is None:
+                    _wait_for_background()
+                    self._table = _read_archive_table(self.path)
+        return self._table
+
+    def read(self, entry) -> bytes:
+        """Entry bytes; ArchiveChanged when the file was rewritten after this table was read."""
+        with open(self.path, "rb") as stream:
+            stat = os.fstat(stream.fileno())
+            if (stat.st_size, stat.st_mtime_ns) != self.freshness:
+                raise ArchiveChanged(f"{self.path.name} changed on disk since its table was read")
+            stream.seek(entry.offset)
+            data = stream.read(entry.size)
+        if len(data) != entry.size:
+            meg = import_kernel_module("meg_format")
+            raise meg.MegError(f"entry '{entry.name}' claims bytes {entry.offset}-{entry.offset + entry.size} "
+                               f"but {self.path.name} ends at {entry.offset + len(data)}")
+        return data
+
+
+_ARCHIVES: dict[str, _Archive] = {}
+_ARCHIVES_LOCK = threading.Lock()
+
+
+def _shared_archive(path: Path, freshness) -> _Archive:
+    """One table per (archive path, size, mtime) for every GameData in the process."""
+    key = os.path.normcase(str(path))
+    with _ARCHIVES_LOCK:
+        record = _ARCHIVES.get(key)
+        if record is None or record.freshness != freshness:
+            record = _ARCHIVES[key] = _Archive(path, freshness)
+    return record
+
+
+def forget_archives():
+    """Drop every shared archive table (tests; a stale table is never served)."""
+    with _ARCHIVES_LOCK:
+        _ARCHIVES.clear()
+
+
+def _read_json_dict(path: Path) -> dict:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+class _HashMemo:
+    """One cache dir's content-hash memo, held in memory and written back a while after it grows.
+
+    The file is read once per process; a write merges the file's current
+    entries first, so another process's hashes survive, and keeps the newest
+    _HASH_MEMO_LIMIT. Losing a racing writer's entries only costs rehashing.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._entries = None
+        self._dirty = False
+        self._timer = None
+
+    def _loaded(self) -> dict:
+        if self._entries is None:
+            self._entries = _read_json_dict(self.path)
+        return self._entries
+
+    def get(self, key: str) -> str | None:
+        with self._lock:
+            return self._loaded().get(key)
+
+    def put(self, key: str, digest: str):
+        with self._lock:
+            self._loaded()[key] = digest
+            self._dirty = True
+            if self._timer is None:
+                self._timer = threading.Timer(HASH_MEMO_WRITE_DELAY, self.flush)
+                self._timer.daemon = True
+                self._timer.start()
+
+    def flush(self):
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if not self._dirty:
+                return
+            merged = _read_json_dict(self.path)
+            merged.update(self._entries)
+            self._entries = dict(list(merged.items())[-_HASH_MEMO_LIMIT:])
+            self._dirty = False
+            temporary = None
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                                 suffix=".tmp", delete=False) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(self._entries, stream)
+                temporary.replace(self.path)
+            except OSError:
+                self._dirty = True
+                _LOG.debug("Cannot write content-hash memo", exc_info=True)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+
+
+_HASH_MEMOS: dict[str, _HashMemo] = {}
+_HASH_MEMOS_LOCK = threading.Lock()
+
+
+def _hash_memo(path: Path) -> _HashMemo:
+    key = os.path.normcase(str(path))
+    with _HASH_MEMOS_LOCK:
+        memo = _HASH_MEMOS.get(key)
+        if memo is None:
+            memo = _HASH_MEMOS[key] = _HashMemo(path)
+    return memo
+
+
+def flush_hash_memos():
+    """Write every memo that grew since its last write (exit, tests)."""
+    with _HASH_MEMOS_LOCK:
+        memos = list(_HASH_MEMOS.values())
+    for memo in memos:
+        memo.flush()
+
+
+atexit.register(flush_hash_memos)
 
 
 def _child(folder: Path, name: str) -> Path | None:
@@ -80,8 +282,10 @@ def _path(path: str) -> str:
 class GameData:
     """A lazy virtual filesystem. Construct a new instance to refresh an install.
 
-    Missing reads raise FileNotFoundError. MEG parsing is deferred until a lookup
-    needs it; the kernel's bytes-only API requires caching each parsed archive.
+    Missing reads raise FileNotFoundError. A MEG's file table is read when a
+    lookup first needs it and shared by every instance in the process, keyed by
+    the archive's path, size and mtime; reads seek into the archive, so no
+    instance holds an archive's bytes.
     Retail patches mount by default; ``patches=False`` gives the editor's view.
     ``mods`` mount above both game installs in list order (last wins), each
     with its own loose tree and ordered MEGs.
@@ -98,9 +302,10 @@ class GameData:
         if data is None or not data.is_dir():
             raise FileNotFoundError(f"No Data directory in {self.root}")
         self.collisions: list[tuple[int, str, str]] = []
-        self._archives = {}
-        self._archive_stats = {}
-        self._packed = {}
+        # Archive path -> the shared _Archive this instance last resolved, and
+        # when its size and mtime were last checked.
+        self._archives: dict[Path, _Archive] = {}
+        self._archive_checks: dict[Path, float] = {}
         self._layers = []
         # Published by the install worker, never populated by a UI refresh.
         self.cached_paths = frozenset()
@@ -156,26 +361,23 @@ class GameData:
         """Whether retail patch archives are mounted (False for the editor view)."""
         return self._patches
 
-    def _archive_index(self, path: Path):
+    def _archive_index(self, path: Path) -> dict:
+        """Virtual path -> entry for one archive, re-checked on disk every ARCHIVE_RECHECK_SECONDS.
+
+        A lookup walks every archive above its winner, and fingerprinting makes
+        thousands of lookups a second, so each instance trusts a stat for a
+        short while instead of repeating it per lookup.
+        """
         _wait_for_background()
-        stat = path.stat()
-        freshness = (stat.st_size, stat.st_mtime_ns)
-        if self._archive_stats.get(path) != freshness:
-            self._archives.pop(path, None)
-            self._packed.pop(path, None)
-        if path not in self._archives:
-            meg = import_kernel_module("meg_format")
-            raw = path.read_bytes()
-            _wait_for_background()
-            archive = meg.parse(raw)
-            self._archives[path] = archive
-            packed = {}
-            for entry in archive.entries:
-                _wait_for_background()
-                packed[_path(entry.name)] = entry
-            self._packed[path] = packed
-            self._archive_stats[path] = freshness
-        return self._packed[path]
+        record = self._archives.get(path)
+        now = monotonic()
+        if record is None or now - self._archive_checks.get(path, -inf) >= ARCHIVE_RECHECK_SECONDS:
+            stat = path.stat()
+            freshness = (stat.st_size, stat.st_mtime_ns)
+            if record is None or record.freshness != freshness:
+                record = self._archives[path] = _shared_archive(path, freshness)
+            self._archive_checks[path] = now
+        return record.table()
 
     def identity(self) -> tuple[str, tuple[str, ...]]:
         return str(self.root), tuple(str(mod) for mod in self.mods)
@@ -193,7 +395,7 @@ class GameData:
         return json.dumps(record, separators=(',', ':'))
 
     def content_hash(self, path) -> str | None:
-        """Hash winning bytes, validating the on-disk memo against current metadata."""
+        """Hash winning bytes, keyed by the source's current metadata in the memo."""
         record = self.source_fingerprint(path)
         if record is None:
             return None
@@ -202,32 +404,11 @@ class GameData:
         memo_key = hashlib.sha256(json.dumps(
             (record, str(source), stat.st_size, stat.st_mtime_ns),
             separators=(',', ':')).encode('utf-8')).hexdigest()
-        memo = self.cache_root / 'content-hashes.json'
-        try:
-            index = json.loads(memo.read_text(encoding='utf-8'))
-            if not isinstance(index, dict):
-                index = {}
-        except (OSError, ValueError):
-            index = {}
-        if memo_key in index:
-            return index[memo_key]
-        digest = hashlib.sha256(self.read(path)).hexdigest()
-        index[memo_key] = digest
-        # Bound the memo; losing a racing writer's entries only costs rehashing.
-        index = dict(list(index.items())[-4096:])
-        temporary = None
-        try:
-            memo.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=memo.parent,
-                                             suffix='.tmp', delete=False) as stream:
-                temporary = Path(stream.name)
-                json.dump(index, stream)
-            temporary.replace(memo)
-        except OSError:
-            _LOG.debug('Cannot write content-hash memo', exc_info=True)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        memo = _hash_memo(self.cache_root / 'content-hashes.json')
+        digest = memo.get(memo_key)
+        if digest is None:
+            digest = hashlib.sha256(self.read(path)).hexdigest()
+            memo.put(memo_key, digest)
         return digest
 
     def _source(self, key: str):
@@ -258,11 +439,21 @@ class GameData:
 
     def read(self, path: str) -> bytes:
         _wait_for_background()
-        source = self._source(_path(path))
-        if source is None:
-            raise FileNotFoundError(path)
-        file, entry = source
-        return file.read_bytes() if entry is None else self._archives[file].read(entry)
+        key = _path(path)
+        for retry in (False, True):
+            source = self._source(key)
+            if source is None:
+                raise FileNotFoundError(path)
+            file, entry = source
+            if entry is None:
+                return file.read_bytes()
+            try:
+                return self._archives[file].read(entry)
+            except ArchiveChanged:
+                if retry:
+                    raise
+                # A rewrite inside the recheck window: stat every archive again and look up afresh.
+                self._archive_checks.clear()
 
     def loose_path(self, path: str) -> Path | None:
         """Physical path if the winning source is loose, otherwise None."""

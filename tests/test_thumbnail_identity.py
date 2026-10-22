@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tededit import gamedata as gd
 from tededit.gamedata import GameData
 from tededit.kernel import import_kernel_module
 from tededit.thumbnails.identity import fingerprint_type
@@ -271,6 +272,7 @@ def test_content_hash_uses_injectable_disk_memo(install, monkeypatch):
     monkeypatch.setattr(data, 'read', unexpected)
     assert data.source_fingerprint(path) is not None
     assert data.content_hash(path) == digest
+    gd.flush_hash_memos()
     assert (install.cache / 'content-hashes.json').is_file()
     # Only the freshness-key hash and content hashes are persisted.
     assert str(install.root) not in (install.cache / 'content-hashes.json').read_text(encoding='utf-8')
