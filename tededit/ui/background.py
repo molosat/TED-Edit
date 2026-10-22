@@ -57,9 +57,16 @@ def index_install(root, mods=()):
 
 
 def build_object_templates(root, names, mods=()):
-    # Each job owns its GameData and archive cache.
-    from ..game_templates import load_or_build
-    return load_or_build(GameData(root, **_mod_options(mods)), names)
+    # Each job owns its GameData and archive cache. A cache miss scans every
+    # shipped map in worker processes, so the GIL stays free for the GUI.
+    from ..game_templates import build_out_of_process, load_or_build
+    return load_or_build(GameData(root, **_mod_options(mods)), names, builder=build_out_of_process)
+
+
+def cancel_object_templates():
+    """Kill running template workers; a stale or closing window drops their result."""
+    from ..game_templates import cancel_builds
+    cancel_builds()
 
 
 def thumbnail_sources(root, mods=(), cache_root=None):

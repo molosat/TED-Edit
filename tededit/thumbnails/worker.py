@@ -9,6 +9,7 @@ import time
 
 from ..d3d.objects import ObjectAssetCache, ObjectRequest, load_object_assets, model_key
 from ..gamedata import type_crc
+from ..workers import restore_standard_streams as _restore_standard_streams
 from .cache import YAWS
 from .identity import from_policy
 
@@ -94,26 +95,6 @@ class D3DBackend:
     def close(self):
         self.renderer.close()
         self.window.close()
-
-
-def _restore_standard_streams():
-    """Windowed frozen builds omit Python streams, even with inherited handles."""
-    if sys.platform != 'win32':
-        return
-    import ctypes
-    from ctypes import wintypes
-    import msvcrt
-    api = ctypes.WinDLL('kernel32', use_last_error=True)
-    api.GetStdHandle.argtypes = (wintypes.DWORD,)
-    api.GetStdHandle.restype = wintypes.HANDLE
-    for name, handle_id, flags, mode in (
-            ('stdin', -10, os.O_RDONLY, 'r'), ('stdout', -11, os.O_WRONLY, 'w'),
-            ('stderr', -12, os.O_WRONLY, 'w')):
-        if getattr(sys, name) is None:
-            handle = api.GetStdHandle(handle_id)
-            if handle and handle != ctypes.c_void_p(-1).value:
-                fd = msvcrt.open_osfhandle(handle, flags | os.O_BINARY)
-                setattr(sys, name, os.fdopen(fd, mode, encoding='utf-8', buffering=1))
 
 
 def main():

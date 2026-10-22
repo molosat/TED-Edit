@@ -3,6 +3,13 @@
 import json
 import base64
 import hashlib
+import os
+import runpy
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -156,15 +163,17 @@ def test_background_job_owns_gamedata(monkeypatch):
         instances.append(instance)
         return instance
     calls = []
-    def load(data, names):
-        calls.append((data, names))
+    def load(data, names, builder=None):
+        calls.append((data, names, builder))
         return {}
     monkeypatch.setattr(background, "GameData", make)
     monkeypatch.setattr(game_templates, "load_or_build", load)
     assert background.build_object_templates("root", NAMES) == {}
     assert background.build_object_templates("root", NAMES) == {}
     assert instances[0] is not instances[1]
-    assert calls == [(instances[0], NAMES), (instances[1], NAMES)]
+    # A cache miss scans the maps in worker processes (in process only if they fail), never on the GIL.
+    assert calls == [(instances[0], NAMES, game_templates.build_out_of_process),
+                     (instances[1], NAMES, game_templates.build_out_of_process)]
 
 
 def test_legacy_from_map_copy_duplicate_and_place():
@@ -208,6 +217,8 @@ def test_templates_task_populates_dock_and_ignores_stale(data, monkeypatch, tmp_
         assert names == NAMES
         return indexes
     monkeypatch.setattr(main_window, "build_object_templates", build)
+    cancels = []
+    monkeypatch.setattr(main_window, "cancel_object_templates", lambda: cancels.append(True))
     window = MainWindow()
     doc = MapDocument.from_bytes(fx.land_map())
     window.show_document(doc)
@@ -222,10 +233,252 @@ def test_templates_task_populates_dock_and_ignores_stale(data, monkeypatch, tmp_
     assert "PROP_A (game)" in [window.placement_dock.types.itemText(i)
                                for i in range(window.placement_dock.types.count())]
     assert window.statusBar().currentMessage() == "Object templates ready: 2 land, 2 space"
+    assert cancels == [True]  # the first set_game_folder
     window.set_game_folder(tmp_path / "other")
+    assert cancels == [True, True]  # a switch kills the stale generation's workers
     assert window.template_provider.game == {}
     window._task_finished(key, indexes)
     assert window.template_provider.game == {}
     window._task_finished(("templates", window._game_generation), RuntimeError("failed"))
     assert "Object templates unavailable" in window.statusBar().currentMessage()
     window.close()
+    assert cancels == [True, True, True]  # closing never waits on a worker
+
+
+# --- out-of-process build -------------------------------------------------
+
+def loose_install(tmp_path, maps):
+    """A loose game tree; the subprocess builder needs a real root on disk."""
+    root = tmp_path / "corruption"
+    (root / "Data").mkdir(parents=True, exist_ok=True)
+    for name, raw in maps.items():
+        path = root / "Data/Art/Maps" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    return root
+
+
+@pytest.fixture
+def install(object_map, space_map, tmp_path, monkeypatch):
+    monkeypatch.setattr(gamedata, "_cache_dir", lambda: tmp_path / "cache")
+    # B's PROP_A carries a team entry, A's does not: the records differ, so
+    # only a first-wins merge in sorted map order reproduces the in-process result.
+    later = fx.land_map(
+        fx.modern_object_record(21, crc("PROP_A"), (30, 30, 0), (0, 0, 90)),
+        fx.modern_object_record(22, crc("DEFENDING FORCES POSITION"), (40, 40, 0), (0, 0, 0)),
+        team_entries=(fx.team_entry(21, key=crc("PROP_A")), fx.team_entry(22, key=crc("DEFENDING FORCES POSITION"))))
+    return loose_install(tmp_path, {"A.ted": object_map[1], "B.ted": later, "Invalid.ted": b"invalid",
+                                    "S.ted": space_map[1]})
+
+
+def worker_script(monkeypatch, script):
+    monkeypatch.setattr(game_templates, "worker_command", lambda: [sys.executable, "-c", script])
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_subprocess_build_is_identical_to_in_process(install, workers):
+    reference, stats = game_templates.build(gamedata.GameData(install), NAMES)
+    assert stats == dict(maps_scanned=4, maps_skipped=1, records_refused=0)
+    assert reference["land"]["PROP_A"][1] is False
+    only_b = loose_install(install.parent / "b", {"B.ted": (install / "Data/Art/Maps/B.ted").read_bytes()})
+    assert game_templates.build(gamedata.GameData(only_b), NAMES)[0]["land"]["PROP_A"][1] is True
+    records, stats = game_templates.build_in_subprocess(gamedata.GameData(install), NAMES, workers=workers)
+    assert records == reference
+    assert stats["maps_scanned"] == 4 and stats["maps_skipped"] == 1
+    assert not game_templates._children
+
+
+def test_subprocess_build_without_maps_spawns_nothing(tmp_path, monkeypatch):
+    root = loose_install(tmp_path, {})
+    worker_script(monkeypatch, "raise SystemExit(9)")
+    records, stats = game_templates.build_in_subprocess(gamedata.GameData(root), NAMES)
+    assert records == {} and stats["maps_scanned"] == 0
+
+
+def test_load_or_build_uses_builder_then_cache(install):
+    calls = []
+    def builder(data, names):
+        calls.append(names)
+        return game_templates.build(data, names)
+    first = game_templates.load_or_build(gamedata.GameData(install), NAMES, builder=builder)
+    second = game_templates.load_or_build(gamedata.GameData(install), NAMES, builder=builder)
+    assert calls == [NAMES] and first == second
+    assert first == game_templates.load_or_build(gamedata.GameData(install), NAMES)
+
+
+@pytest.mark.parametrize("failure, script, message", [
+    ("crash", "import sys; sys.stdin.read(); print('boom', file=sys.stderr); raise SystemExit(3)",
+     "exited with status 3: boom"),
+    ("garbage", "import sys; sys.stdin.read(); print('not json')", "bad output"),
+    ("hang", "import sys, time; sys.stdin.read(); time.sleep(60)", "timed out after 1 s"),
+])
+def test_worker_failures_raise_and_leave_no_child(install, monkeypatch, failure, script, message):
+    worker_script(monkeypatch, script)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=message):
+        game_templates.load_or_build(gamedata.GameData(install), NAMES,
+                                     builder=lambda data, names: game_templates.build_in_subprocess(
+                                         data, names, workers=2, timeout=1))
+    assert time.monotonic() - started < 20
+    assert not game_templates._children
+    assert not list((install.parent / "cache").glob("templates-*"))
+
+
+def test_cancel_builds_kills_workers_and_fails_the_build(install, monkeypatch):
+    worker_script(monkeypatch, "import sys, time; sys.stdin.read(); time.sleep(60)")
+    outcome = []
+    def run():
+        try:
+            outcome.append(game_templates.build_in_subprocess(gamedata.GameData(install), NAMES, workers=2))
+        except RuntimeError as exc:
+            outcome.append(exc)
+    thread = threading.Thread(target=run)
+    thread.start()
+    deadline = time.monotonic() + 15
+    while len(game_templates._children) < 2 and time.monotonic() < deadline:
+        time.sleep(.05)
+    processes = list(game_templates._children)
+    assert len(processes) == 2
+    game_templates.cancel_builds()
+    thread.join(15)
+    assert not thread.is_alive()
+    assert isinstance(outcome[0], game_templates.BuildCancelled)
+    assert all(process.poll() is not None for process in processes)
+    assert not game_templates._children
+
+
+class FakeProcess:
+    def __init__(self):
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+
+
+def test_a_failed_shard_stops_only_its_own_build(monkeypatch):
+    monkeypatch.setattr(game_templates, "_spawn", FakeProcess)
+    first, second = game_templates._Build(), game_templates._Build()
+    mine, other = first.spawn(), second.spawn()
+    try:
+        first.stop()
+        assert mine.killed and not other.killed
+        with pytest.raises(RuntimeError, match="stopped"):
+            first.spawn()
+        assert second.spawn() is not None
+    finally:
+        for build_ in (first, second):
+            for process in list(build_.processes):
+                build_.release(process)
+    assert not game_templates._children
+
+
+def test_cancel_marks_running_builds_and_refuses_later_spawns(monkeypatch):
+    spawned = []
+    monkeypatch.setattr(game_templates, "_spawn", lambda: spawned.append(FakeProcess()) or spawned[-1])
+    build_ = game_templates._Build()
+    process = build_.spawn()
+    game_templates._builds.add(build_)
+    try:
+        game_templates.cancel_builds()
+        assert process.killed and build_.cancelled
+        with pytest.raises(game_templates.BuildCancelled):
+            build_.spawn()
+        assert len(spawned) == 1
+    finally:
+        game_templates._builds.discard(build_)
+        build_.release(process)
+
+
+def test_a_cancel_during_popen_kills_the_new_worker(monkeypatch):
+    # Popen runs outside the lock; a cancel that lands meanwhile is caught at registration.
+    build_ = game_templates._Build()
+    created = []
+
+    def spawn_while_cancelled():
+        created.append(FakeProcess())
+        build_.stop(cancelled=True)
+        return created[-1]
+
+    monkeypatch.setattr(game_templates, "_spawn", spawn_while_cancelled)
+    with pytest.raises(game_templates.BuildCancelled):
+        build_.spawn()
+    assert created[0].killed and not build_.processes and not game_templates._children
+
+
+def test_failed_workers_fall_back_to_the_in_process_build(install, monkeypatch):
+    worker_script(monkeypatch, "import sys; sys.stdin.read(); raise SystemExit(3)")
+    reference, _stats = game_templates.build(gamedata.GameData(install), NAMES)
+    records, _stats = game_templates.build_out_of_process(gamedata.GameData(install), NAMES)
+    assert records == reference
+    assert not game_templates._children
+
+
+def test_a_cancelled_build_is_not_retried_in_process(install, monkeypatch):
+    def cancelled(data, names):
+        raise game_templates.BuildCancelled("Template build cancelled")
+    monkeypatch.setattr(game_templates, "build_in_subprocess", cancelled)
+    monkeypatch.setattr(game_templates, "build", lambda data, names: pytest.fail("cancelled builds stay cancelled"))
+    with pytest.raises(game_templates.BuildCancelled):
+        game_templates.build_out_of_process(gamedata.GameData(install), NAMES)
+
+
+def test_worker_launch_uses_running_interpreter(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    assert game_templates.worker_command() == [sys.executable, "-m", "tededit.game_templates"]
+    monkeypatch.setattr(sys, "frozen", True)
+    assert game_templates.worker_command() == [sys.executable, "--templates-worker"]
+
+
+def test_worker_count_caps_by_cores_memory_and_override(monkeypatch):
+    monkeypatch.delenv("TEDEDIT_TEMPLATES_WORKERS", raising=False)
+    plenty = 8 * 2**30
+    assert game_templates.worker_count(cpus=16, available=plenty) == 4
+    assert game_templates.worker_count(cpus=6, available=plenty) == 3
+    assert game_templates.worker_count(cpus=2, available=plenty) == 1
+    # A test machine with little free memory gets fewer workers, never none.
+    budget = game_templates.WORKER_MEMORY_BUDGET
+    assert game_templates.worker_count(cpus=16, available=2 * budget + 1) == 2
+    assert game_templates.worker_count(cpus=16, available=0) == 1
+    assert game_templates.worker_count(cpus=16, available=None) == 4
+    assert game_templates.worker_count() >= 1  # the real machine
+    assert game_templates.available_memory_bytes() is None or game_templates.available_memory_bytes() > 0
+    monkeypatch.setenv("TEDEDIT_TEMPLATES_WORKERS", "3")
+    assert game_templates.worker_count(cpus=2, available=0) == 3
+
+
+def test_spawn_options_keep_workers_quiet(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.setenv("PYTHONPATH", "elsewhere")
+    environment, flags = game_templates.spawn_options()
+    package_parent = str(Path(game_templates.__file__).resolve().parents[1])
+    assert environment["PYTHONPATH"].split(os.pathsep) == [package_parent, "elsewhere"]
+    assert all(environment[key] == "1" for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"))
+    if sys.platform == "win32":
+        assert flags & subprocess.CREATE_NO_WINDOW and flags & subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    monkeypatch.setattr(sys, "frozen", True)
+    environment, _flags = game_templates.spawn_options()
+    assert environment["PYTHONPATH"] == "elsewhere"  # the frozen bundle imports itself
+
+
+def test_entrypoint_dispatches_templates_worker(monkeypatch):
+    from tededit import __main__ as gui
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["TED-Edit", "--templates-worker"])
+    monkeypatch.setattr(game_templates, "main", lambda: calls.append("worker") or 23)
+    monkeypatch.setattr(gui, "main", lambda: pytest.fail("Worker mode started the GUI"))
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_path(str(Path(__file__).resolve().parents[1] / "packaging/entrypoint.py"), run_name="__main__")
+    assert exited.value.code == 23 and calls == ["worker"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windowed Windows standard handles")
+def test_windowed_worker_restores_streams(install, monkeypatch):
+    # pythonw reproduces the missing streams of the windowed PyInstaller build.
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.is_file():
+        pytest.skip("pythonw.exe is not beside the interpreter")
+    monkeypatch.setattr(game_templates, "worker_command", lambda: [
+        str(pythonw), "-c", "import sys; sys.stdin = sys.stdout = sys.stderr = None\n"
+        "from tededit.game_templates import main\nraise SystemExit(main())"])
+    records, _stats = game_templates.build_in_subprocess(gamedata.GameData(install), NAMES, workers=1)
+    assert records == game_templates.build(gamedata.GameData(install), NAMES)[0]

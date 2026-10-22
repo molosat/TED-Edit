@@ -42,7 +42,7 @@ from ..templates import TemplateProvider, IN_MAP_NOTICE
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
 from .background import (Task, index_install, load_slot_images, load_feature_textures,
-                         build_object_templates, build_xml_catalogue)
+                         build_object_templates, build_xml_catalogue, cancel_object_templates)
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
 from .test_game import TestGameDialog
@@ -1924,6 +1924,7 @@ class MainWindow(QMainWindow):
         """
         self._closed = True
         self._background_ready.set()  # let in-flight jobs finish and drop their results
+        cancel_object_templates()  # a templates job blocked on its workers returns at once
         pool = QThreadPool.globalInstance()
         for task in (*self._tasks.values(), *self._autosave_running):
             if not isinstance(task, Task):
@@ -1992,6 +1993,7 @@ class MainWindow(QMainWindow):
     def set_game_folder(self, root):
         self.thumbnail_manager.stop()
         self._game_generation += 1
+        cancel_object_templates()
         self._game_root = Path(root) if root else None
         self.game_data = None
         # Parsed object types, ALOs and textures are shared by one installation's loads.
