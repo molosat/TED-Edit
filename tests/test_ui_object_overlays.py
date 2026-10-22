@@ -201,6 +201,43 @@ def test_hidden_foreground_does_not_block_visible_behind(d3d):
     assert d3d.pick_object_at(QPointF(event_pixel(d3d, back.position))) == 11
 
 
+def member_view(d3d, placed, camera_pose):
+    """The view over a members scene (test_d3d_members) posed at ``camera_pose``."""
+    from test_d3d_members import scene_for
+    scene, _ = scene_for(placed)
+    d3d.set_model(replace(scene._model, layers=None, light=None)); d3d._objects = scene
+    d3d.camera = camera_pose
+    scene.sync(d3d.camera, 800, 600, budget=None)
+    return scene
+
+
+def test_d3d_member_pick_resolves_company_and_placed_object_in_front_wins(d3d):
+    """G19: a pick on a member selects its company; members are never ids of their own."""
+    from test_d3d_members import SQUAD, HOUSE
+    overhead = replace(camera(), target=np.array((154.8, 200., 0.)), pitch_deg=89.9, distance=300.)
+    scene = member_view(d3d, (SQUAD, HOUSE), overhead)
+    member = scene.members[30][1]            # the second member, beside the company's own box
+    at_member = QPointF(event_pixel(d3d, member.position))
+    assert d3d.pick_object_at(at_member) == 30
+    assert d3d.member_anchors() == [(30, scene.members[30][0].position), (30, member.position)]
+    d3d.set_hidden_objects(frozenset({30}))
+    assert d3d.pick_object_at(at_member) is None and d3d.member_anchors() == []
+    d3d.set_hidden_objects(frozenset())
+    d3d.set_show_objects(False)
+    assert d3d.pick_object_at(at_member) is None and d3d.member_anchors() == []
+    d3d.set_show_objects(True)
+    # A placed object between the eye and the member wins; one behind the member does not.
+    oblique = replace(camera(), target=np.array((154.8, 200., 0.)), pitch_deg=30., distance=300.)
+    towards_eye = np.asarray(oblique.eye[:2]) - np.array((154.8, 200.))
+    towards_eye /= np.linalg.norm(towards_eye)
+    for sign, expected in ((1., 8), (-1., 30)):
+        x, y = np.array((154.8, 200.)) + sign * 20. * towards_eye
+        house = replace(HOUSE, position=(float(x), float(y), 0.))
+        scene = member_view(d3d, (SQUAD, house), oblique)
+        assert scene.members[30][1].position == member.position
+        assert d3d.pick_object_at(QPointF(event_pixel(d3d, member.position))) == expected
+
+
 def test_hidden_owner_particles_removed(d3d, monkeypatch):
     from tededit.d3d import particle_scene as p
     from test_d3d_particle_scene import FakeRenderer, EFFECTS, assets, spread, system

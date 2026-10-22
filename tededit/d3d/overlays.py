@@ -573,8 +573,9 @@ def pick_terrain(heights, origin, direction, step=5.0):
     return origin + b * direction
 
 
-def pick_boxes(origin, direction, boxes):
-    """Index of the nearest (centre, extents) box the ray enters, or None."""
+def pick_boxes(origin, direction, boxes, *, distance=False):
+    """Index of the nearest (centre, extents) box the ray enters, or None;
+    with ``distance`` the (index, entry distance along the ray) pair."""
     if not len(boxes):
         return None
     boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 2, 3)
@@ -586,7 +587,8 @@ def pick_boxes(origin, direction, boxes):
     if not hit.any():
         return None
     candidates = np.flatnonzero(hit)
-    return int(candidates[np.argmin(near[candidates])])
+    index = int(candidates[np.argmin(near[candidates])])
+    return (index, float(near[index])) if distance else index
 
 
 # --- AI zones and feature gestures (Phase 4, H4/H5/H8/H15/H21) ---------------

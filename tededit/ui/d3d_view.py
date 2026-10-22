@@ -913,15 +913,25 @@ class D3DTerrainView(D3DView):
             self.objects_picked.emit([] if hit is None else [hit], additive)
 
     def pick_object_at(self, position):
+        """The placed object whose box the ray enters first, else the company
+        of the nearest member on the ray (G19: a member pick selects its
+        company; a placed object in front of the member wins)."""
         ray = self._ray(position)
         if ray is None or self._model is None or not self._show_objects:
             return
         boxes = self._selection_boxes()
         ids = list(boxes)
-        hit = pick_boxes(*ray, [boxes[oid] for oid in ids])
-        if hit is None:
-            return None
-        return ids[hit]
+        hit = pick_boxes(*ray, [boxes[oid] for oid in ids], distance=True)
+        placed, within = (None, None) if hit is None else (ids[hit[0]], hit[1])
+        company = self._objects.member_hit(*ray, within=within) if self._objects is not None else None
+        return placed if company is None else company
+
+    def member_anchors(self):
+        """(company objectid, position) per drawn member of a visible company:
+        the marquee takes a company whose member it encloses (G19)."""
+        if self._objects is None or self._model is None or not self._show_objects:
+            return []
+        return self._objects.member_anchors()
 
     def _pick_track(self, position):
         """The control point nearest the click on screen, within a few pixels."""
@@ -1325,6 +1335,7 @@ class D3DTerrainView(D3DView):
                 + (overlays.brush_draws if overlays is not None else [])
                 + (overlays.zone_draws if overlays is not None else [])
                 + (objects.opaque_draws if objects is not None else [])
+                + (objects.silhouette_draws if objects is not None else [])
                 + (sky.opaque_draws if sky is not None else [])
                 + volumes + (self._shadows.draws(volumes) if self._shadows is not None else [])
                 + (self._water.draws if self._water is not None else [])

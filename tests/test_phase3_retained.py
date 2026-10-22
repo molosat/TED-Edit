@@ -63,10 +63,16 @@ def test_m1_deferred_g16_reason(app,key):
 
 
 def test_m1_g19_deferred_reason():
-    reason="The roster has no team-membership mapping; selection is keyed by objectid"
+    """G19 is delivered by Phase 6 M2 on top of the company members: a member
+    pick resolves to its company (test_viewport_objects.py::
+    test_member_pick_selects_company). Members are never file objects, so
+    the roster still has no membership mapping; selection stays keyed by
+    objectid."""
     from dataclasses import fields
     from tededit.model import ObjectInfo
-    assert not {"team_id","team_members"} & {f.name for f in fields(ObjectInfo)}, reason
+    assert not {"team_id","team_members"} & {f.name for f in fields(ObjectInfo)}
+    from tededit.ui.d3d_view import D3DTerrainView
+    assert callable(getattr(D3DTerrainView, "member_anchors", None))
 
 
 # Phase 3 delivered-set matrix (verification criteria). One id per delivered-set row of the

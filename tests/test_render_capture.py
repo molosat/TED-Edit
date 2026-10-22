@@ -241,7 +241,7 @@ def test_capture_scene_puts_shadows_after_the_opaque_sky_and_forces_opaque_alpha
     class Objects:
         status = []
         background_draws, opaque_draws, transparent_draws = [], [("house",)], [("tree",)]
-        heat_draws = []
+        heat_draws, silhouette_draws = [], []
         def __init__(self, *args):
             self.shadows = None
         def set_shadows(self, value):

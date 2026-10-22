@@ -38,10 +38,11 @@ import time
 import numpy as np
 
 from ..alo import AloError, declaration_vertices
-from .objects import (DRAW_KEYS, HEAT_PHASE, OPAQUE_PHASES, SHADOW_STEMS, SKIPPED_PHASES, TRANSPARENT_PHASE, TREE,
-                      draw_constant_rows, frame_constants, hysteresis_lods, lod_factors, object_draws, scene_time,
-                      shadow_bounds, shadow_extrusions, shadow_projection, skipped_summary, visible, wind_bend,
-                      wind_vector)
+from .members import company_members, occluded_mask
+from .objects import (DRAW_KEYS, HEAT_PHASE, OCCLUDED_PHASE, OCCLUDED_SHADERS, OPAQUE_PHASES, SHADOW_STEMS, SKIN,
+                      SKIPPED_PHASES, TRANSPARENT_PHASE, TREE, draw_constant_rows, frame_constants, hysteresis_lods,
+                      idle_pose, lod_factors, member_company, member_draws, member_id, object_draws, scene_time, shadow_bounds,
+                      shadow_extrusions, shadow_projection, skipped_summary, visible, wind_bend, wind_vector)
 from .prims import RS, d3d_material, prim_lights
 from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_RENDER, STATE_SAMPLER, STATE_TRANSFORM,
                        TOPOLOGY_TRIANGLES, RendererError, UnknownParameterError)
@@ -80,8 +81,14 @@ BUDGET = 0.025
 SEMI_OPAQUE_PHASE = "SEMIOPAQUE"
 BEND_KEY = ("WIND_BEND_VECTOR", 4)
 SHADOW_PHASE = "SHADOW"
-# Draw groups.
-_BACKGROUND, _OPAQUE, _TRANSPARENT, _SHADOW, _HEAT = 0, 1, 2, 3, 4
+# Draw groups. Silhouettes (the Occluded phase, pass52 / pass54 §2) draw
+# after the opaque groups and before the shadow volumes, whose stencil reset
+# then still runs after them (plan Decision 7).
+_BACKGROUND, _OPAQUE, _TRANSPARENT, _SHADOW, _HEAT, _SILHOUETTE = 0, 1, 2, 3, 4, 5
+_GROUPS = 6
+# How far a terrain edit reaches: companies within this many world units of
+# the changed cells re-spawn their members (their ground and cells moved).
+MEMBER_REACH = 120.
 
 
 def _float_bits(value):
@@ -121,16 +128,17 @@ class _Flat:
         self.transparent = transparent
         self.terrain_mesh = np.array([m.phase == "TERRAINMESH" for _, _, m in entries], dtype=bool)
         self.shadow = np.array([d.shadow for d in draws], dtype=bool)
+        self.silhouette = np.array([d.silhouette for d in draws], dtype=bool)
         heat = np.array([m.phase == HEAT_PHASE for _, _, m in entries], dtype=bool)
-        self.group = np.where(self.shadow, _SHADOW, np.where(heat, _HEAT, np.where(
-            self.background, _BACKGROUND, np.where(transparent, _TRANSPARENT, _OPAQUE))))
+        self.group = np.where(self.silhouette, _SILHOUETTE, np.where(self.shadow, _SHADOW, np.where(heat, _HEAT, np.where(
+            self.background, _BACKGROUND, np.where(transparent, _TRANSPARENT, _OPAQUE)))))
         # World extrusion length per shadow volume (0 elsewhere), for its cull.
         self.extrusions = np.zeros(n)
         if self.shadow.any():
             self.extrusions[self.shadow] = shadow_extrusions([d for d in draws if d.shadow])
         # One LOD row per object: its box and highest LOD.
         objects, rows = {}, []
-        boxes, max_lods, biases = [], [], []
+        boxes, max_lods, biases, anchors, collisions = [], [], [], [], []
         for draw in draws:
             row = objects.get(draw.objectid)
             if row is None:
@@ -138,11 +146,18 @@ class _Flat:
                 boxes.append(draw.box if draw.box is not None else np.array((draw.world[3, :3], np.zeros(3))))
                 max_lods.append(draw.max_lod)
                 biases.append(draw.lod_bias)
+                anchors.append(draw.anchor if draw.anchor is not None else draw.world[3, :3])
+                collisions.append(draw.collider if draw.collider is not None else np.full((2, 3), np.nan))
             rows.append(row)
         self.object_rows = np.array(rows, dtype=np.int64)
         self.boxes = np.array(boxes, dtype=np.float64).reshape(-1, 2, 3)
+        # The collision box (centre, extents) per object with a collision mesh,
+        # NaN for the rest: the silhouettes' occlusion rays test these boxes.
+        self.collisions = np.array(collisions, dtype=np.float64).reshape(-1, 2, 3)
         self.max_lods = np.array(max_lods, dtype=np.int64)
         self.lod_biases = np.array(biases, dtype=np.float64)
+        # Where each object's occlusion rays start (its position).
+        self.anchors = np.array(anchors, dtype=np.float64).reshape(-1, 3)
         self.object_ids = np.array(list(objects), dtype=np.int64)
         # The LOD each object last chose and the factor it chose at (-1: none).
         self.last_factors = np.full(len(boxes), -1.)
@@ -161,8 +176,10 @@ class _Flat:
         self.layouts = list(layout_ids)
         self.layout_rows = np.array(rows, dtype=np.int64)
         # Shadow volumes take no preset: their effect sets every state they use.
+        # Silhouettes take the opaque preset (cull, fog, RGB writes: OBSERVED
+        # trace_land) and their effect sets the Occluded states.
         presets = np.where(self.shadow, -1, np.where(heat, OBJECT_HEAT_PRESET, np.where(
-            transparent, OBJECT_TRANSPARENT_PRESET, OBJECT_PRESET)))
+            transparent & ~self.silhouette, OBJECT_TRANSPARENT_PRESET, OBJECT_PRESET)))
         self.rows = np.array([(m.effect, m.mesh, 0, m.primitives, -1, 0, -1, -1, TOPOLOGY_TRIANGLES, -1)
                               for _, _, m in entries], dtype=np.int64).reshape(n, 10)
         self.rows[:, 5] = presets
@@ -192,10 +209,11 @@ class _Flat:
         self.fixed_dropped = max(0, len(fixed) - OBJECT_FF_LIMIT)
 
     _DRAW_ARRAYS = ("centres", "radii", "worlds", "lods", "tree", "background", "transparent", "terrain_mesh",
-                    "shadow", "group", "extrusions", "sites", "rows", "effects", "fixed", "blocks", "serials",
-                    "times", "selected", "distance")
+                    "shadow", "silhouette", "group", "extrusions", "sites", "rows", "effects", "fixed", "blocks",
+                    "serials", "times", "selected", "distance")
     _DRAW_LISTS = ("entries", "keys", "overrides", "records")
-    _OBJECT_ARRAYS = ("boxes", "max_lods", "lod_biases", "object_ids", "last_factors", "last_lods")
+    _OBJECT_ARRAYS = ("boxes", "max_lods", "lod_biases", "anchors", "collisions", "object_ids", "last_factors",
+                      "last_lods")
 
     def patched(self, changed, extra):
         """These arrays without the draws of the ``changed`` objectids, then
@@ -263,9 +281,18 @@ class ObjectScene:
         self._shadows = True
         self._heat_debug = False
         self._sky = None
-        self._objects = {}         # objectid -> ObjectInfo placed
+        self._objects = {}         # objectid -> ObjectInfo placed (members: MemberInstance, negative ids)
         self._draws = {}           # objectid -> [ObjectDraw]
         self._skipped = {}         # objectid -> {reason: count}
+        # Company members (Phase 6 M2, plan Decision 5): per company objectid
+        # its spawned MemberInstances and the spawn report lines; the idle
+        # poses by (model, animation, frame); the terrain arrays the members
+        # were spawned on.
+        self.members = {}
+        self._member_reports = {}
+        self._members_on = True
+        self._pose_cache = {}
+        self._terrain_seen = (None, None)
         self._materials = {}       # (model, mesh, sub, background) -> Material, or None (failed)
         self._pending = []         # material keys awaiting upload
         self._material_failures = {}
@@ -295,8 +322,8 @@ class ObjectScene:
         # draws changed since: the next _flatten patches them.
         self._patch_base, self._patch_oids = None, set()
         self.failures = []
-        self._lists = ([], [], [], [], [])
-        self._distances = ([], [], [], [], [])
+        self._lists = tuple([] for _ in range(_GROUPS))
+        self._distances = tuple([] for _ in range(_GROUPS))
 
     # --- inputs -----------------------------------------------------------
 
@@ -310,7 +337,42 @@ class ObjectScene:
                 np.array_equal(a, b) for a, b in zip(fow, self._fow))):
             self._fow = fow
             self._frame_key = None
+        reach = self._terrain_change(model)
         self._place()
+        if reach is not None:
+            self._rebuild_members(self._companies_within(reach))
+
+    def _terrain_change(self, model):
+        """None when the terrain the members stand on is unchanged, else the
+        (low, high) world x, y box the changed heights or passability cells
+        cover (the whole map when the arrays were replaced by a different
+        shape), widened by MEMBER_REACH."""
+        heights = None if model is None else model.heights
+        cells = None if model is None else getattr(model, "passability", None)
+        previous = self._terrain_seen
+        self._terrain_seen = (heights, cells)
+        box = None
+        for old, new in zip(previous, (heights, cells)):
+            if old is new:
+                continue
+            if old is None or new is None or old.shape != new.shape:
+                return (np.array((-np.inf, -np.inf)), np.array((np.inf, np.inf)))
+            changed = np.argwhere(old != new)
+            if not len(changed):
+                continue
+            low = changed.min(axis=0)[::-1] * 20. - MEMBER_REACH
+            high = changed.max(axis=0)[::-1] * 20. + MEMBER_REACH
+            box = (low, high) if box is None else (np.minimum(box[0], low), np.maximum(box[1], high))
+        return box
+
+    def _companies_within(self, box):
+        low, high = box
+        return {oid for oid, obj in self._objects.items() if oid >= 0 and self._is_company(obj)
+                and bool(np.all(low <= np.asarray(obj.position[:2])) and np.all(np.asarray(obj.position[:2]) <= high))}
+
+    def _is_company(self, obj):
+        otype = self._assets.types.get(int(obj.type_crc)) if self._assets is not None else None
+        return bool(otype is not None and otype.company_units)
 
     def set_document(self, document):
         if document is not self._document:
@@ -340,6 +402,14 @@ class ObjectScene:
             self._hidden_objects = ids
             if self._flat is not None:
                 self._flat.selected_serial = None
+            # Hidden objects neither spawn members nor block them (pass54 §1.2 (5)).
+            self._rebuild_members()
+
+    def set_members(self, on):
+        """Draw the companies' members (render_capture --no-members off)."""
+        if bool(on) != self._members_on:
+            self._members_on = bool(on)
+            self._rebuild_members()
 
     def set_position_preview(self, positions):
         if positions != self._position_preview:
@@ -431,9 +501,9 @@ class ObjectScene:
                 objects[oid] = replace(objects[oid], position=position)
         assets = self._assets
         for oid in list(self._draws):
-            if oid not in objects:
+            if oid >= 0 and oid not in objects:
                 self._drop_object(oid)
-        for oid in [oid for oid in self._lod_state if oid not in objects]:
+        for oid in [oid for oid in self._lod_state if oid >= 0 and oid not in objects]:
             del self._lod_state[oid]
         placed = []
         for oid, obj in objects.items():
@@ -443,12 +513,73 @@ class ObjectScene:
                 continue
             self._drop_object(oid)
             draws, skipped = (object_draws(obj, assets, self._wind, shadows=True, light=self._light,
-                                           lighting=self.lighting)
+                                           lighting=self.lighting, silhouettes=True)
                               if assets is not None else ([], {}))
             self._objects[oid], self._draws[oid], self._skipped[oid] = obj, draws, skipped
             self._invalidate(oid)
             placed.append(oid)
         self._queue_missing(placed)
+        # A re-placed company (moved, turned, re-owned, damaged) or a gone one
+        # re-spawns its members; new assets or wind re-spawn them all.
+        gone = {oid for oid in self.members if oid not in objects}
+        changed = {oid for oid in placed if self._is_company(objects[oid])}
+        if force is True:
+            self._rebuild_members()
+        elif gone or changed:
+            self._rebuild_members(gone | changed)
+
+    def _rebuild_members(self, company_ids=None):
+        """Re-spawn the members of the given companies (all of them when
+        None) from the placed objects, the terrain and the hidden set, and
+        place their draws (members.company_members, objects.member_draws)."""
+        if company_ids is None:
+            company_ids = {oid for oid, obj in self._objects.items() if oid >= 0 and self._is_company(obj)}
+            company_ids |= set(self.members)
+        for oid in list(self._draws):
+            if oid < 0 and member_company(oid) in company_ids:
+                self._drop_object(oid)
+        for oid in company_ids:
+            self.members.pop(oid, None)
+            self._member_reports.pop(oid, None)
+        if self._assets is None or self._model is None or not self._members_on:
+            return
+        objects = [self._objects[oid] for oid in self._objects if oid >= 0]
+        members, reports = company_members(objects, self._assets, self._model.heights,
+                                           getattr(self._model, "passability", None),
+                                           hidden=self._hidden_objects, only=company_ids)
+        placed = []
+        for oid, spawned in members.items():
+            if reports.get(oid):
+                self._member_reports[oid] = reports[oid]
+            if not spawned:
+                continue
+            self.members[oid] = spawned
+            for member in spawned:
+                member_type = self._assets.type_named(member.type_name)
+                draws, silhouettes = member_draws(member, member_type, self._assets, wind_heading=self._wind,
+                                                  shadows=True, light=self._light, lighting=self.lighting,
+                                                  pose=self._pose(member_type, member))
+                key = member_id(member)
+                self._objects[key], self._draws[key], self._skipped[key] = member, draws + silhouettes, {}
+                self._invalidate(key)
+                placed.append(key)
+        self._queue_missing(placed)
+
+    def _pose(self, member_type, member):
+        """The member's idle pose (objects.idle_pose), cached per model,
+        animation and frame; {} (the rest pose) without the animation."""
+        from .objects import model_key
+        model = self._assets.models.get(model_key(member_type))
+        animation = self._assets.animations.get(member.animation)
+        if model is None or animation is None:
+            return {}
+        key = (id(model), member.animation, int(member.frame))
+        pose = self._pose_cache.get(key)
+        if pose is None:
+            if len(self._pose_cache) > 4096:
+                self._pose_cache.clear()
+            pose = self._pose_cache[key] = idle_pose(model, animation, member.frame)
+        return pose
 
     def _drop_object(self, oid):
         blocks = self._object_blocks.pop(oid, ())
@@ -459,6 +590,7 @@ class ObjectScene:
         self._objects.pop(oid, None)
         self._draws.pop(oid, None)
         self._skipped.pop(oid, None)
+        self._lod_state.pop(oid, None)
 
     def _delete_block(self, key):
         entry = self._blocks.pop(key, None)
@@ -477,7 +609,7 @@ class ObjectScene:
         queued = set(self._pending)
         for draws in (self._draws.values() if oids is None else (self._draws[oid] for oid in oids)):
             for draw in draws:
-                key = (*draw.material, draw.background)
+                key = (*draw.material, draw.background, draw.silhouette)
                 if key not in self._materials and key not in queued:
                     self._pending.append(key)
                     queued.add(key)
@@ -635,17 +767,22 @@ class ObjectScene:
             self._invalidate()
 
     def _load_material(self, key):
-        model_key, mesh_index, sub_index, background = key
+        model_key, mesh_index, sub_index, background, silhouette = key
         model = self._assets.models.get(model_key) if self._assets is not None else None
         if model is None:
             return None
         sub = model.meshes[mesh_index].submeshes[sub_index]
-        name = Path(sub.shader.replace("\\", "/")).name
+        shader = sub.shader
+        if silhouette:
+            # The sub-mesh again with its kind's OccludedUnit effect (pass52).
+            stem = Path(sub.shader.replace("\\", "/")).stem.upper()
+            shader = OCCLUDED_SHADERS["skin" if sub.skinned or stem.startswith("RSKIN") else "rigid"]
+        name = Path(shader.replace("\\", "/")).name
         label = f"{model_key}/{model.meshes[mesh_index].name}"
         if name in self._failed_effects:
             return None
         try:
-            data = self._effect_data(sub.shader)
+            data = self._effect_data(shader)
         except Exception as exc:
             self._failed_effects[name] = str(exc)
             self._material_failures[name] = f"Object effect {name} unavailable: {exc}"
@@ -658,7 +795,9 @@ class ObjectScene:
             shadow = Path(name).stem.upper() in SHADOW_STEMS
             if shadow and phase != SHADOW_PHASE:
                 raise RendererError(f"a shadow volume effect in the {phase} phase")
-            if phase in SKIPPED_PHASES and not shadow:
+            if silhouette and phase != OCCLUDED_PHASE:
+                raise RendererError(f"a silhouette effect in the {phase} phase")
+            if phase in SKIPPED_PHASES and not (shadow or silhouette):
                 self.renderer.release_effect(effect)
                 return None
             if phase == SEMI_OPAQUE_PHASE:
@@ -672,7 +811,7 @@ class ObjectScene:
             self._material_models[key] = model
             probe = getattr(self.renderer, "effect_fixed_function", None)
             fixed = bool(probe(effect)) if probe is not None else False
-            return Material(effect, mesh, len(sub.indices) // 3, phase, sub.shader, fixed)
+            return Material(effect, mesh, len(sub.indices) // 3, phase, shader, fixed)
         except (AloError, Exception) as exc:
             if effect is not None:
                 # A bind that failed part-way may have registered the effect.
@@ -761,7 +900,7 @@ class ObjectScene:
         entries = []
         for oid in oids:
             for index, draw in enumerate(self._draws[oid]):
-                material = self._materials.get((*draw.material, draw.background))
+                material = self._materials.get((*draw.material, draw.background, draw.silhouette))
                 if material is not None:
                     entries.append(((oid, index), draw, material))
         flat = _Flat(entries)
@@ -785,8 +924,8 @@ class ObjectScene:
             self._rebuild()
         self._upload(float("inf") if budget is None else budget)
         self._rebind_clouds()
-        self._lists = ([], [], [], [], [])
-        self._distances = ([], [], [], [], [])
+        self._lists = tuple([] for _ in range(_GROUPS))
+        self._distances = tuple([] for _ in range(_GROUPS))
         if not self._visible or not self._draws:
             return
         _, view, projection = camera.matrices(width, height)
@@ -842,10 +981,12 @@ class ObjectScene:
         heat_order = np.argsort(-flat.distance[heat], kind="stable")
         lists, distances = [], []
         shadow = group == _SHADOW
+        silhouette = group == _SILHOUETTE
         shown_distance = flat.distance[shown]
         for chosen, order in ((group == _BACKGROUND, background_order), (group == _OPAQUE, opaque_order),
                               (group == _TRANSPARENT, transparent_order),
-                              (shadow, np.arange(int(shadow.sum()))), (group == _HEAT, heat_order)):
+                              (shadow, np.arange(int(shadow.sum()))), (group == _HEAT, heat_order),
+                              (silhouette, np.arange(int(silhouette.sum())))):
             lists.append([tuple(row) for row in rows[chosen][order].tolist()])
             distances.append(shown_distance[chosen][order].tolist())
         self._set_time(clock, np.unique(rows[:, 0]), seconds)
@@ -867,6 +1008,26 @@ class ObjectScene:
             mask &= ~np.isin(flat.object_ids[flat.object_rows], tuple(self._hidden_objects))
         if not self._shadows:
             mask &= ~flat.shadow
+        if flat.silhouette.any():
+            # A silhouette shows only while its object is occluded from the eye
+            # (pass54 §2: any of the five rays hits the terrain or, pass54 §4,
+            # another drawn object's collision box).
+            # Only the objects with a silhouette in view are tested: the ray
+            # march costs ~40 us an anchor, every camera move.
+            heights = self._model.heights if self._model is not None else None
+            occluded = np.zeros(len(flat.anchors), dtype=bool)
+            rows = np.unique(flat.object_rows[flat.silhouette & mask])
+            if len(rows):
+                have = np.isfinite(flat.collisions[:, 0, 0])
+                if self._hidden_objects:
+                    have &= ~np.isin(flat.object_ids, tuple(self._hidden_objects))
+                box_rows = np.flatnonzero(have)
+                own = np.full(len(flat.anchors), -1, dtype=np.int64)
+                own[box_rows] = np.arange(len(box_rows))
+                occluded[rows] = occluded_mask(flat.anchors[rows], eye, heights,
+                                               boxes=(flat.collisions[box_rows, 0], flat.collisions[box_rows, 1]),
+                                               own=own[rows])
+            mask &= ~flat.silhouette | occluded[flat.object_rows]
         # The engine's hysteresis (DECOMPILED FUN_1400c3a80): an object keeps
         # its LOD until its factor moves LOD_HYSTERESIS from the one it chose
         # at. The choice runs for the objects in view, and persists across
@@ -917,7 +1078,7 @@ class ObjectScene:
     def _fail_material(self, entry, error):
         """Drop an entry's material (its other draws too) and report it."""
         _, draw, material = entry
-        material_key = (*draw.material, draw.background)
+        material_key = (*draw.material, draw.background, draw.silhouette)
         self._release_material(material_key)
         self._materials[material_key] = None
         label = f"{material_key[0]}/{material_key[1]}.{material_key[2]}"
@@ -993,7 +1154,8 @@ class ObjectScene:
                 key = flat.keys[i]
                 draw = flat.entries[i][1]
                 entry = flat.records[i] = self._blocks[key] = [block, self._serial,
-                                                                (*draw.material, draw.background), clock]
+                                                                (*draw.material, draw.background, draw.silhouette),
+                                                                clock]
                 self._object_blocks.setdefault(key[0], set()).add(key)
             if error is None:
                 break
@@ -1077,7 +1239,34 @@ class ObjectScene:
         wanted = self._draws if ids is None else {oid: self._draws[oid] for oid in ids if oid in self._draws}
         key = "select" if select else "box"
         return {oid: np.asarray(getattr(draws[0], key), dtype=np.float64) for oid, draws in wanted.items()
-                  if oid not in self._hidden_objects and draws and getattr(draws[0], key) is not None}
+                  if oid >= 0 and oid not in self._hidden_objects and draws and getattr(draws[0], key) is not None}
+
+    def _drawn_members(self):
+        """(company objectid, first draw) per drawn member of a visible company."""
+        if not self._visible:
+            return []
+        return [(member_company(oid), draws[0]) for oid, draws in self._draws.items()
+                if oid < 0 and draws and member_company(oid) not in self._hidden_objects]
+
+    def member_hit(self, origin, direction, *, within=None):
+        """The company objectid of the nearest drawn member whose placed model
+        box the ray enters, or None (G19: a member pick selects its company;
+        members are never picked on their own). ``within`` is the entry
+        distance of the placed-object pick: a member counts only when the
+        ray enters its box nearer than that (a placed object in front wins)."""
+        from .overlays import pick_boxes
+        drawn = [(company, draw.box) for company, draw in self._drawn_members() if draw.box is not None]
+        hit = pick_boxes(np.asarray(origin, dtype=np.float64), np.asarray(direction, dtype=np.float64),
+                         [np.asarray(box, dtype=np.float64) for _, box in drawn], distance=True)
+        if hit is None or (within is not None and hit[1] >= within):
+            return None
+        return drawn[hit[0]][0]
+
+    def member_anchors(self):
+        """(company objectid, member position) per drawn member of a visible
+        company, in spawn order (G19: a marquee over a member takes its company)."""
+        return [(company, tuple(float(v) for v in draw.anchor)) for company, draw in self._drawn_members()
+                if draw.anchor is not None]
 
     @property
     def pending(self):
@@ -1121,9 +1310,17 @@ class ObjectScene:
         return list(self._lists[4])
 
     @property
+    def silhouette_draws(self):
+        """The Occluded-phase silhouettes of the occluded members and
+        Occlusion_Silhouette_Enabled units (pass52, pass54 §2), drawn after
+        the opaque objects and before the shadow volumes."""
+        return list(self._lists[5])
+
+    @property
     def draws(self):
         """The scene-phase draws; heat_draws belong to the post scene."""
-        return self.background_draws + self.opaque_draws + self.shadow_draws + self.transparent_draws
+        return (self.background_draws + self.opaque_draws + self.silhouette_draws + self.shadow_draws
+                + self.transparent_draws)
 
     @property
     def status(self):
@@ -1135,7 +1332,11 @@ class ObjectScene:
         assets = list(self._assets.failures) if self._assets is not None else []
         dropped = self._flat.fixed_dropped if self._flat is not None else 0
         extra = [f"{dropped} fixed-function object sub-meshes not drawn (over {OBJECT_FF_LIMIT})"] if dropped else []
-        return assets + list(self._material_failures.values()) + skipped_summary(skipped) + extra
+        members = sum(len(m) for m in self.members.values())
+        if members:
+            extra.append(f"{members} members of {len(self.members)} companies")
+        reports = [line for lines in self._member_reports.values() for line in lines]
+        return assets + list(self._material_failures.values()) + skipped_summary(skipped) + extra + reports
 
 
 class GhostScene(ObjectScene):

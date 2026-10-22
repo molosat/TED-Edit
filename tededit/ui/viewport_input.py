@@ -1060,9 +1060,17 @@ class ViewportInput(QObject):
                 rect = self._rect(event.position())
                 doc = c.session.map_document
                 objects = tuple(o for o in doc.objects if c.visible(o.objectid)) if doc else ()
-                xy = self.surface.project(np.array([o.position for o in objects]).reshape(-1, 3))
-                inside = [o.objectid for o, (x, y) in zip(objects, xy)
-                    if rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]]
+                # G19: a company member inside the marquee brings its company (once,
+                # when the company is visible); only the D3D surface has members.
+                anchors = getattr(self.surface, "member_anchors", None)
+                members = tuple(anchors()) if callable(anchors) and doc else ()
+                positions = [o.position for o in objects] + [position for _, position in members]
+                xy = self.surface.project(np.array(positions, dtype=float).reshape(-1, 3))
+                enclosed = [rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3] for x, y in xy]
+                inside = [o.objectid for o, hit in zip(objects, enclosed) if hit]
+                for (company, _), hit in zip(members, enclosed[len(objects):]):
+                    if hit and company not in inside and c.visible(company):
+                        inside.append(company)
                 c.select_in_rect(inside, additive=self._additive)
             elif action == "drag":
                 if point is not None:

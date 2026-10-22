@@ -62,6 +62,7 @@ def flat_state(flat):
     assert len(set(slots.tolist())) == len(slots)
     out["fixed_slots"] = (flat.fixed_slots >= 0).tolist()
     out.update({name: getattr(flat, name).tolist() for name in scene_module._Flat._OBJECT_ARRAYS})
+    out["collisions"] = [repr(row) for row in out["collisions"]]      # no collision mesh: nan
     out["object_rows"] = flat.object_rows.tolist()
     out["keys"] = list(flat.keys)
     out["layouts"] = [flat.layouts[i] for i in flat.layout_rows.tolist()]

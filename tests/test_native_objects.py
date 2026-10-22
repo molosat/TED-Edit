@@ -84,12 +84,16 @@ def object_map(tmp_path):
 @pytest.fixture
 def object_window(make_window, renderer, game_root, object_map):
     """A Modern window on the object map, game data loaded, Objects active."""
+    return open_object_window(make_window, renderer, game_root, object_map, set(LAYOUT))
+
+
+def open_object_window(make_window, renderer, game_root, path, ids):
     from tededit.ui import main_window
     # make_window only names the game for Direct3D9; OpenGL needs the type
     # names and templates too.
     main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
     window = make_window(renderer)
-    assert window.open_map(object_map)
+    assert window.open_map(path)
     window.tabs.setCurrentIndex(1)
     assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure)
     view = window.terrain_view
@@ -119,8 +123,8 @@ def object_window(make_window, renderer, game_root, object_map):
     if renderer == "Direct3D9":
         # Real model boxes, not the position fallback, so a click picks.
         assert wait_for(lambda: view._objects is not None and all(
-            np.any(box[1] > 0) for box in view._objects.object_boxes(set(LAYOUT)).values())
-            and len(view._objects.object_boxes(set(LAYOUT))) == len(LAYOUT), 60000)
+            np.any(box[1] > 0) for box in view._objects.object_boxes(ids).values())
+            and len(view._objects.object_boxes(ids)) == len(ids), 60000)
     choice = next((c for c in objects.provider.choices() if c.name.upper() == TYPE.upper()), None)
     assert choice is not None, f"{TYPE} is not a placement choice"
     objects.set("placement_type", choice)
@@ -316,6 +320,91 @@ def test_ruler_text_for_two_known_points(object_window):
         f"Ruler: {distance:.2f} (2D {planar:.2f}) · {distance/20:.2f} cells")
     assert planar == pytest.approx(200, abs=8)
     assert (map_bytes(doc), doc.history.labels) == before
+
+
+# --- Phase 6 M2: company members (lead-run; Direct3D9 draws the members) ---
+COMPANY = "Rebel_Infantry_Squad"   # Company_Units SQUAD_REBEL_TROOPER (pass54 section 1)
+COMPANY_ID, COMPANY_AT = 14, (650., 950., 0.)
+MEMBER_SPAWN_BUDGET_MS = 150        # plan Decision 13: thread CPU at open on the real map
+
+
+@pytest.fixture
+def company_map(tmp_path):
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    records = [object_record(oid, crc(TYPE), position, OWNERS.get(oid, 0)) for oid, position in LAYOUT.items()]
+    records.append(object_record(COMPANY_ID, crc(COMPANY), COMPANY_AT, 1))
+    cells = [0]*(SIZE*SIZE)
+    raw = fx.land_map(*records, grid=fx.height_grid(SIZE, SIZE, cells=cells,
+        layers=fx.layer_list(fx.retail_like_names())), extra_terrain=fx.passability_chunk([1]*(SIZE*SIZE)))
+    path = tmp_path/"native-company.ted"
+    path.write_bytes(raw)
+    return path
+
+
+@pytest.fixture
+def company_window(make_window, game_root, company_map):
+    """The object map plus one company, on Direct3D9 (the members' renderer)."""
+    if "Direct3D9" not in RENDERERS:
+        pytest.skip("members are drawn by the Direct3D9 view only")
+    return open_object_window(make_window, "Direct3D9", game_root, company_map, set(LAYOUT) | {COMPANY_ID})
+
+
+def test_members_drawn_and_pickable(company_window):
+    """The company's members spawn on the editor's rings and draw; the status
+    names them; a pick on a member selects the company (G19) and Ctrl+click
+    removes it; members are never ids of their own."""
+    window, view = company_window
+    doc = window.document
+    before = map_bytes(doc), doc.history.labels
+    scene = view._objects
+    assert wait_for(lambda: scene.members.get(COMPANY_ID), 60000), scene.status
+    members = scene.members[COMPANY_ID]
+    assert view.member_anchors() == [(COMPANY_ID, m.position) for m in members]
+    assert any(line == f"{len(members)} members of 1 companies" for line in scene.status), scene.status
+    assert not [line for line in scene.status if line.startswith(f"{COMPANY_ID} ")], scene.status
+    assert presents_again(view)
+    # The member farthest from the company's own box: the pick reaches a member, not the company.
+    member = max(members, key=lambda m: math.dist(m.position[:2], COMPANY_AT[:2]))
+    at_member = pixel_for(view, member.position)
+    assert view.pick_object_at(QPointF(at_member)) == COMPANY_ID
+    click(view, at_member)
+    assert selection(window) == {COMPANY_ID}
+    click(view, at_member, Qt.ControlModifier)
+    assert selection(window) == set()
+    assert {o.objectid for o in doc.objects} == set(LAYOUT) | {COMPANY_ID}
+    assert (map_bytes(doc), doc.history.labels) == before
+    RESULTS.setdefault("Direct3D9", {})["members"] = dict(
+        company=COMPANY, members=len(members), frames=sorted({m.frame for m in members}),
+        ring=[round(math.dist(m.position[:2], COMPANY_AT[:2]), 2) for m in members])
+
+
+def test_member_spawn_budget_on_real_map(make_window, game_root, tmp_path):
+    """Spawning every company's members on the real map costs at most
+    MEMBER_SPAWN_BUDGET_MS of GUI-thread CPU (plan Decision 13); the
+    counts and the time are recorded."""
+    from tededit.ui import main_window
+    from tededit.ui.d3d_view import D3DTerrainView
+    if "Direct3D9" not in RENDERERS:
+        pytest.skip("members are drawn by the Direct3D9 view only")
+    main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
+    window, view, opened = real_window(make_window, "Direct3D9", tmp_path)
+    window.thumbnail_manager.stop()
+    if not isinstance(view, D3DTerrainView):
+        pytest.skip("Direct3D9 unavailable: application selected OpenGL fallback")
+    qualify_d3d_scene(window)
+    scene = view._objects
+    assert wait_for(lambda: scene is not None and scene.pending == 0, 120000)
+    rate = _cycles_per_ms()
+    companies = {oid for oid, obj in scene._objects.items() if oid >= 0 and scene._is_company(obj)}
+    cycles, started = _thread_cycles(), perf_counter()
+    scene._rebuild_members()
+    wall, cpu = (perf_counter()-started)*1000, (_thread_cycles()-cycles)/rate
+    members = sum(len(m) for m in scene.members.values())
+    RESULTS.setdefault("Direct3D9", {})["member_spawn"] = dict(
+        open_map_ms=round(opened), companies=len(companies), spawned=len(scene.members), members=members,
+        reports=len([line for lines in scene._member_reports.values() for line in lines]),
+        spawn_wall_ms=round(wall, 1), spawn_cpu_ms=round(cpu, 1))
+    assert cpu <= MEMBER_SPAWN_BUDGET_MS, RESULTS["Direct3D9"]["member_spawn"]
 
 
 def frame_image(window, view):

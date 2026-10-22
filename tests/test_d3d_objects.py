@@ -57,6 +57,7 @@ TYPES_XML = b"""<?xml version="1.0"?>
 <GameObjectFiles>
   <GenericObject Name="House">
     <Land_Model_Name>W_House.alo</Land_Model_Name>
+    <Land_Model_Anim_Override_Name>RI_Infantry.alo</Land_Model_Anim_Override_Name>
     <Scale_Factor>2.0</Scale_Factor>
     <Land_Damage_Thresholds>1.0, 0.5</Land_Damage_Thresholds>
     <Land_Damage_Alternates>0, 1</Land_Damage_Alternates>
@@ -79,10 +80,15 @@ TYPES_XML = b"""<?xml version="1.0"?>
   </GenericObject>
   <GenericObject Name="Squad">
     <Variant_Of_Existing_Type>House</Variant_Of_Existing_Type>
-    <Company_Units>House, House</Company_Units>
+    <Company_Units>Trooper, Trooper</Company_Units>
   </GenericObject>
   <GenericObject Name="Grove">
     <Land_Model_Name>W_Grove.alo</Land_Model_Name>
+    <Is_Decoration>Yes</Is_Decoration>
+  </GenericObject>
+  <GenericObject Name="Sapling">
+    <Variant_Of_Existing_Type>Grove</Variant_Of_Existing_Type>
+    <Is_Decoration>No</Is_Decoration>
   </GenericObject>
   <GenericObject Name="Shield">
     <Variant_Of_Existing_Type>House</Variant_Of_Existing_Type>
@@ -108,6 +114,7 @@ TYPES_XML = b"""<?xml version="1.0"?>
     <Behavior>SELECTABLE</Behavior>
     <LandBehavior>TARGETING</LandBehavior>
     <Targeting_Max_Attack_Distance>140.0</Targeting_Max_Attack_Distance>
+    <Occlusion_Silhouette_Enabled>Yes</Occlusion_Silhouette_Enabled>
   </GenericObject>
   <Projectile Name="Proj_Laser">
     <Max_Speed>10.0</Max_Speed>
@@ -343,10 +350,11 @@ def test_object_draws_place_meshes_on_their_bones():
     # The tree bends at its box centre with the box height times Scale_Factor.
     np.testing.assert_allclose(leaves.bend, (*(np.array((2.5, 0, 10, 1)) @ placement)[:2], 2 * 22), atol=1e-9)
     assert body.bend is None and leaves.max_lod == 0 and leaves.lod == -1
+    # A company draws its own model; its members are the scene's (members.py).
     squad, reasons = module.object_draws(obj(11, "SQUAD"), assets_for(names=("SQUAD",)))
-    assert squad and reasons == {"shadow": 1, "members": 1}
-    lines = module.skipped_summary({"members": 2, "bones": 1, "owner": 3})
-    assert "2 companies" in lines[0] and "24 bones" in lines[1] and "3 objects" in lines[2]
+    assert squad and reasons == {"shadow": 1}
+    lines = module.skipped_summary({"bones": 1, "owner": 3})
+    assert "24 bones" in lines[0] and "3 objects" in lines[1]
 
 
 def test_lod_factor_and_choice_follow_the_engine():
@@ -466,7 +474,9 @@ class ObjectRenderer:
                b"RSkinGloss.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertRSkinNU2"},
                b"MeshGloss.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2"},
                b"MeshBumpColorize.fx": {"_ALAMO_RENDER_PHASE": "Opaque", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2U3U3"},
-               b"MeshShadowVolume.fx": {"_ALAMO_RENDER_PHASE": "Shadow", "_ALAMO_VERTEX_TYPE": "alD3dVertN"}}
+               b"MeshShadowVolume.fx": {"_ALAMO_RENDER_PHASE": "Shadow", "_ALAMO_VERTEX_TYPE": "alD3dVertN"},
+               b"RSkinOccludedUnit.fx": {"_ALAMO_RENDER_PHASE": "Occluded", "_ALAMO_VERTEX_TYPE": "alD3dVertRSkinNU2"},
+               b"MeshOccludedUnit.fx": {"_ALAMO_RENDER_PHASE": "Occluded", "_ALAMO_VERTEX_TYPE": "alD3dVertNU2"}}
     PARAMETERS = {"Colorization", "BaseTexture", "Diffuse", "Color", "FOW_TEXTURE", "TIME"}
 
     def __init__(self):
@@ -957,9 +967,9 @@ def test_a_new_sun_replaces_only_objects_with_sun_cards(monkeypatch):
     calls = []
     real = scene_module.object_draws
 
-    def recording(obj, assets, wind=0., shadows=False, light=(0., 0., 1.), lighting=None):
+    def recording(obj, assets, wind=0., shadows=False, light=(0., 0., 1.), lighting=None, **kwargs):
         calls.append((obj.objectid, light))
-        draws, skipped = real(obj, assets, wind, shadows=shadows, light=light, lighting=lighting)
+        draws, skipped = real(obj, assets, wind, shadows=shadows, light=light, lighting=lighting, **kwargs)
         if obj.objectid == 8:
             draws = [replace(d, sun=True) for d in draws]
         return draws, skipped
@@ -1152,3 +1162,74 @@ def test_a_material_that_fails_after_its_cloud_bind_is_forgotten():
     # New cloud bytes then rebind nothing (no released effect is touched).
     scene.set_cloud_texture(b"clouds")
     scene.sync(camera(), 640, 480, budget=None)
+
+
+# --- idle poses (pass45 §4, pass54; Phase 6 M2) ---------------------------------
+
+def idle_animation(rotation=(0., 0., 0., 1.), bones=(1,), frames=2):
+    """A kernel Animation whose listed bones hold one constant rotation (x, y, z, w)."""
+    from tededit.kernel import import_kernel_module
+    anim = import_kernel_module("alamo_anim")
+    channels = {b: anim.BoneChannels(f"bone{b}", None, None, None, None, 0, None, None, rotation, None, None)
+                for b in bones}
+    return anim.Animation(frames, 30., channels)
+
+
+def test_idle_pose_samples_bone_worlds_and_falls_back_to_rest():
+    model = alo.parse_alo(building_alo())
+    s = c = np.sqrt(.5)
+    pose = module.idle_pose(model, idle_animation((0., 0., s, c)), 0)
+    assert set(pose) == {0, 1, 2}
+    # Body (bone 1, child of Root): the rest translation (0, 0, 10) with a 90 degree turn about z.
+    expected = np.eye(4)
+    expected[:3, :3] = module._rz(90.).T
+    expected[3, 2] = 10.
+    np.testing.assert_allclose(pose[1], expected, atol=1e-12)
+    # Bones outside the animation keep their rest world; a frame past the end clamps.
+    np.testing.assert_allclose(pose[2], model.bone_world(2), atol=1e-12)
+    np.testing.assert_allclose(module.idle_pose(model, idle_animation((0., 0., s, c)), 99)[1], expected, atol=1e-12)
+    assert module.idle_pose(model, None, 0) == {}
+
+
+def test_posed_palette_applies_bone_transforms_through_the_skin_map():
+    model = alo.parse_alo(building_alo())
+    placement = module.object_matrix((1., 2., 3.), (0., 0., 30.), 1.5)
+    s = c = np.sqrt(.5)
+    pose = module.idle_pose(model, idle_animation((0., 0., s, c)), 0)
+    palette = module.posed_palette(model, placement, pose).reshape(24, 4, 4)
+    np.testing.assert_allclose(palette[0], np.eye(4))
+    rest = model.bone_world(1)
+    np.testing.assert_allclose(palette[1], np.linalg.inv(rest) @ pose[1] @ placement, atol=1e-6)
+    # Bone 2 is unchanged: inv(rest) x rest x placement.
+    np.testing.assert_allclose(palette[2], placement, atol=1e-6)
+    # Entries past the skeleton are the placement, as the rest-pose palette uploads.
+    np.testing.assert_allclose(palette[3:], np.repeat(placement[None], 21, axis=0), atol=1e-6)
+    # A sub-mesh's skin map chooses the bone of each palette entry.
+    mapped = module.posed_palette(model, placement, pose, skin_map=(0, 2, 1)).reshape(24, 4, 4)
+    np.testing.assert_allclose(mapped[1], placement, atol=1e-6)
+    np.testing.assert_allclose(mapped[2], palette[1], atol=1e-6)
+    # No pose: byte-identical to the rest-pose upload.
+    assert module.posed_palette(model, placement, {}).tobytes() == module.skin_palette(placement).tobytes()
+    assert module.posed_palette(model, placement, pose).dtype == np.float32
+
+
+def test_member_draws_pose_rigid_parts_on_animated_bones():
+    """OBSERVED trace_land (pass54 section 4.1): a member's rigid part on an
+    animated bone (Tyber's held basemesh01) draws at the posed bone, not
+    the rest bone; without a pose it keeps its rest world."""
+    from tededit.d3d import members
+    assets = assets_for(names=("HOUSE",))
+    house = assets.type_named("HOUSE")
+    model = assets.models[module.model_key(house)]
+    member = members.MemberInstance(30, "HOUSE", module.model_key(house), "RI_INFANTRY_IDLE_00.ALA",
+                                    (100., 200., 5.), 30., 1.5, 0, 1)
+    s = c = np.sqrt(.5)
+    pose = module.idle_pose(model, idle_animation((0., 0., s, c)), 0)
+    draws, _ = module.member_draws(member, house, assets, pose=pose)
+    placement = module.object_matrix((100., 200., 5.), (0., 0., 30.), 1.5)
+    body = next(d for d in draws if model.meshes[d.mesh].name == "Body_ALT0")
+    np.testing.assert_allclose(body.world, pose[1] @ placement, atol=1e-9)
+    assert not np.allclose(body.world, model.mesh_transform(0) @ placement)
+    rest, _ = module.member_draws(member, house, assets, pose={})
+    np.testing.assert_allclose(next(d for d in rest if d.mesh == body.mesh).world,
+                               model.mesh_transform(0) @ placement, atol=1e-9)

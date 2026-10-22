@@ -147,7 +147,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
                   water=True, seconds=0., sky=True, objects=None, shadows=True, soft_shadows=False,
                   heat=True, bloom=False, passability=False, wireframe=False, obstacles=(), brush=None,
                   selection=(), track_tool=None, boundary=True, fog=True, ranges=False, heat_debug=False,
-                  shields=None, particles=None, particle_seconds=None):
+                  shields=None, particles=None, particle_seconds=None, members=True):
     """Sky background, background objects and a depth-only clear (pass44),
     terrain, prims (pass41 order), opaque objects (pass44), opaque sky,
     shadow volumes and the darken pass (pass46), water, lava or ice (pass42),
@@ -208,6 +208,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         object_scene.set_cloud_texture(textures.get("cloud"))
         object_scene.set_assets(objects)
         object_scene.set_heat_debug(heat_debug)
+        object_scene.set_members(members)
         # OBSERVED (trace_space): no shadow volumes on space maps.
         object_scene.set_shadows(shadows and _has_terrain(model))
         object_scene.sync(camera, width, height, seconds, budget=None)
@@ -279,7 +280,7 @@ def capture_scene(renderer, effects, model, document, textures, camera, width, h
         draws = draws + prim_scene.draws
     draws = draws + overlays.brush_draws
     if object_scene is not None:
-        draws = draws + object_scene.opaque_draws
+        draws = draws + object_scene.opaque_draws + object_scene.silhouette_draws
     if sky_scene is not None:
         draws = draws + sky_scene.opaque_draws
     draws = draws + darken
@@ -369,6 +370,8 @@ def build_parser():
     parser.add_argument("--time", type=float, default=0.,
                         help="Scene clock in seconds (a trace's m_time) for wind, water and animated effects")
     parser.add_argument("--no-particles", action="store_true", help="Leave out the particle systems")
+    parser.add_argument("--no-members", action="store_true",
+                        help="Leave out the companies' spawned members and their silhouettes (Phase 6 M2)")
     parser.add_argument("--particle-time", type=float,
                         help="Seconds the particle systems run from the map's opening before the frame "
                              "(default: --time; at 0 no system has stepped, so none is drawn)")
@@ -447,7 +450,7 @@ def main(argv=None):
                        wireframe=args.wireframe, obstacles=obstacles, shields=shields, brush=args.brush,
                        selection=args.select, track_tool=args.tracks_tool, boundary=not args.no_boundary,
                        fog=not args.no_fog, ranges=args.ranges, heat_debug=args.heat_debug,
-                       particle_seconds=args.particle_time)
+                       particle_seconds=args.particle_time, members=not args.no_members)
         with Renderer(int(widget.winId()), args.width, args.height) as renderer:
             rgba = capture_scene(renderer, effects, model, document, textures, camera,
                                  args.width, args.height, particles=particles, **options)

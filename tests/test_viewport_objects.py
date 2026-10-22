@@ -20,8 +20,11 @@ class ObjectSurface(FakeSurface):
         self.overlays = ObjectOverlays()
         self.captured = False
         self.hidden_objects = frozenset()
+        self.member_company = None   # what the D3D view's member pick would resolve to
+        self.members = ()            # (company objectid, position) per drawn member
 
-    def pick_object_at(self, pos): return self.hit
+    def pick_object_at(self, pos): return self.hit if self.hit is not None else self.member_company
+    def member_anchors(self): return self.members
     def pick_ground(self, pos): return (pos.x(), pos.y(), 0.)
     def ground_height_at(self, x, y): return 0.
     def project(self, points): return np.asarray(points)[:, :2]
@@ -118,6 +121,65 @@ def test_double_click_selects_type(rig):
     assert not doc.history.labels
 
 
+# --- G19: company members resolve to their company (Phase 6 M2, P6-D11) ----
+# The surface resolves a member hit to the company objectid (the D3D view,
+# test_ui_object_overlays.py); the router treats it as any placed pick.
+
+def test_member_pick_selects_company(rig):
+    doc, hub, surface, router = rig
+    surface.member_company = 12
+    click(rig, 60, 60)
+    assert hub.session.selection == (12,)
+    click(rig, 60, 60, Qt.ControlModifier)
+    assert hub.session.selection == ()
+    assert not doc.history.labels
+
+
+def test_marquee_and_double_click_resolve_members(rig):
+    doc, hub, surface, router = rig
+    # Company 14 stands at (100, 60), outside the marquee; two of its members are inside.
+    surface.members = ((14, (50., 70., 0.)), (14, (70., 70., 0.)), (16, (300., 300., 0.)))
+    press(rig, 30, 40); move(rig, 90, 80); release(rig, 90, 80)
+    assert hub.session.selection == (11, 12, 13, 14)
+    surface.hit = None; surface.member_company = 12
+    router.double_click(mouse(Qt.LeftButton, x=50, y=70, kind=QMouseEvent.Type.MouseButtonDblClick))
+    assert hub.session.selection == (11, 13, 12)
+    assert not doc.history.labels
+
+
+def test_member_pick_ignores_hidden_company_and_replacement(rig):
+    doc, hub, surface, router = rig
+    hub.view.set("faction_filter", frozenset({0}))   # owner 1 (12, 14, 16) hidden
+    surface.member_company = 12
+    click(rig, 60, 60)
+    assert hub.session.selection == ()
+    surface.member_company = None
+    surface.members = ((14, (50., 70., 0.)),)
+    press(rig, 30, 40); move(rig, 90, 80); release(rig, 90, 80)
+    assert hub.session.selection == (11, 13)        # a hidden company's members select nothing
+    # A map replacement during a marquee: the shell cancels the gesture; nothing is selected.
+    press(rig, 30, 40); move(rig, 90, 80)
+    assert surface.overlays.marquee == (30, 40, 90, 80)
+    hub.session.set_document("map", object_map(count=2))
+    router.focus_out()
+    assert surface.overlays.marquee is None and hub.session.selection == ()
+    release(rig, 90, 80)
+    assert hub.session.selection == ()
+
+
+def test_gl_and_2d_picks_unchanged_by_members(rig):
+    import inspect
+    from tededit.ui.map_view import MapView
+    from tededit.ui.terrain3d import Terrain3DView
+    for cls in (MapView, Terrain3DView):
+        assert not hasattr(cls, "member_anchors")
+        assert "member" not in inspect.getsource(cls.pick_object_at)
+    doc, hub, surface, router = rig
+    surface.member_anchors = None    # a surface without members: the marquee as before
+    press(rig, 30, 40); move(rig, 90, 80); release(rig, 90, 80)
+    assert hub.session.selection == (11, 12, 13)
+
+
 @pytest.mark.parametrize("value,mods", [("Select", Qt.ShiftModifier), ("Place", Qt.NoModifier)])
 def test_shift_ghost_in_select_and_place_in_place_mode(rig, value, mods):
     doc, hub, surface, router = rig
@@ -156,7 +218,7 @@ class WindowObjectView(FakeTerrainView):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.hit = None; self.overlays = ObjectOverlays()
+        self.hit = self.member_company = None; self.overlays = ObjectOverlays()
         self._hub = Controllers(Session())
         self.input = ViewportInput(self, self._hub)
     def set_tool(self, tool):

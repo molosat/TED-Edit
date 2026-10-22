@@ -34,11 +34,12 @@ Pure numpy, no Qt and no device, so the view and render_capture share one recipe
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections.abc import Iterable
 from functools import lru_cache
 import math
 from pathlib import Path
+import re
 import threading
 import weakref
 
@@ -66,6 +67,16 @@ TEAM_COLOUR_BEHAVIOURS = frozenset(("CAPTURE_POINT", "TACTICAL_BUILD_OBJECTS"))
 # §4). MeshHeat/RSkinHeat draw in the heat phase (Phase 7, pass47).
 SHADOW_STEMS = ("MESHSHADOWVOLUME", "RSKINSHADOWVOLUME")
 NOT_DRAWN = SHADOW_STEMS + ("MESHOCCLUDEDUNIT", "RSKINOCCLUDEDUNIT", "MESHCOLLISION")
+# The Occluded-phase effects a silhouette draws with (OBSERVED trace_land:
+# the 96 skinned silhouette draws bind m_viewProj, m_skinMatrixArray and
+# m_fogVals with a pixel Color; the rigid one m_worldViewProj, m_fogVals and
+# Color: the shipped RSkinOccludedUnit / MeshOccludedUnit signatures) and
+# their phase. The effects set the Occluded states themselves (ZFUNC GREATER,
+# no depth write, SRCALPHA / INVSRCALPHA, stencil NOTEQUAL ref 64 mask 64
+# pass REPLACE; THEORY from the trace's states, as the shadow effects do).
+OCCLUDED_PHASE = "OCCLUDED"
+OCCLUDED_SHADERS = {"skin": "RSkinOccludedUnit.fx", "rigid": "MeshOccludedUnit.fx"}
+SILHOUETTE_ALPHA = float(np.float32(0x80) / np.float32(255))
 # Draw kinds (pass45): rigid meshes, Tree.fx (per-frame wind bend), Grass.fx
 # (scene wind) and skinned meshes (a bone palette).
 RIGID, TREE, GRASS, SKIN = "rigid", "tree", "grass", "skin"
@@ -139,6 +150,14 @@ class ObjectType:
     # the editor draws the unit's silhouette where terrain or an object
     # hides it (pass52; TED-Edit does not, a recorded deviation).
     silhouette: bool = False
+    # Land_Model_Anim_Override_Name (type +0x248, "" when absent): the model
+    # whose animations a land unit plays; a company member's idle animation
+    # is <its stem>_IDLE_00.ALA (pass45 §4, pass54 §1). Members only: a
+    # placed object stays in the rest pose.
+    anim_override: str = ""
+    # Is_Decoration (pass54 §1.2 (5)): a decoration is no formation blocker.
+    # Bushes, weeds and ground cover carry it (OBSERVED trace_land).
+    decoration: bool = False
 
 
 @dataclass(frozen=True)
@@ -157,6 +176,16 @@ class ObjectAssets:
     factions: tuple
     failures: tuple = ()
     colour_override: tuple | None = None  # fixed RGBA for isolated asset captures
+    # Phase 6 M2: every loaded type by name (Company_Units members included)
+    # and the members' idle animations (ALA key -> kernel Animation, None
+    # when unreadable; absent when never asked for).
+    names: dict = field(default_factory=dict)
+    animations: dict = field(default_factory=dict)
+
+    def type_named(self, name):
+        """The ObjectType of a loaded type name (a company's member), or None."""
+        crc = self.names.get(name.upper())
+        return None if crc is None else self.types.get(crc)
 
 
 def object_request(model, document=None, extra_types: Iterable[int] = ()):
@@ -218,10 +247,22 @@ def resolve_type(synth, definitions, name, crc, kind):
     return ObjectType(crc, name, text(MODEL_TAGS[kind]), scale[0] if scale else 1., _bool(text("IN_BACKGROUND")),
                       thresholds, tuple(int(a) for a in alternates), plain,
                       bool(behaviours & TEAM_COLOUR_BEHAVIOURS),
-                      tuple(synth._tokens(units.text or "")) if units is not None else (),
+                      _token_list(synth, units.text or "") if units is not None else (),
                       select_box, range_radius(synth, definitions, chain, behaviours),
                       bias[0] if bias else DEFAULT_LOD_BIAS, shield, shield_colour,
-                      _bool(text("OCCLUSION_SILHOUETTE_ENABLED")))
+                      _bool(text("OCCLUSION_SILHOUETTE_ENABLED")),
+                      text("LAND_MODEL_ANIM_OVERRIDE_NAME") if kind == "land" else "",
+                      _bool(text("IS_DECORATION")))
+
+
+def _token_list(synth, text):
+    """The tag's tokens in order with repeats (Company_Units spawns one
+    member per entry, pass54 §1): the kernel's ``token_list`` when it has
+    one, else the same split here (older kernels only offer the set)."""
+    token_list = getattr(synth, "token_list", None)
+    if token_list is not None:
+        return tuple(token_list(text))
+    return tuple(token for token in re.split(r"[,\s]+", text.strip().upper()) if token)
 
 
 def _first(synth, chain, tag, default=0.):
@@ -309,6 +350,7 @@ class ObjectAssetCache:
         self.types = {}
         self.models = {}
         self.textures = {}
+        self.animations = {}
         # Cache key -> failure message, re-reported by every load that hits it.
         self.failures = {}
 
@@ -358,8 +400,9 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
                 failures[key] = cache.failures[key]
 
         failed("factions")
-        types, models, textures = {}, {}, {}
-        for crc in request.types:
+        types, models, textures, names, animations = {}, {}, {}, {}, {}
+
+        def load_type(crc):
             key = (request.kind, crc)
             if key not in cache.types:
                 name = cache.names.get(crc)
@@ -372,11 +415,12 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
                 cache.types[key] = otype
             failed(("type", key))
             otype = types[crc] = cache.types[key]
-            if otype is None or not otype.model:
-                continue
-            model_key = Path(otype.model.replace("\\", "/")).name.upper()
-            if not model_key.endswith(".ALO"):
-                model_key += ".ALO"
+            if otype is None:
+                return None
+            names[otype.name.upper()] = crc
+            if not otype.model:
+                return otype
+            model_key = _model_file(otype.model)
             if model_key not in cache.models:
                 try:
                     cache.models[model_key] = parse_alo(gamedata.read("DATA/ART/MODELS/" + model_key))
@@ -386,7 +430,7 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
             failed(("model", model_key))
             model = cache.models[model_key]
             if model is None:
-                continue
+                return otype
             models[model_key] = model
             for texture in _model_textures(model, shield_meshes(otype.shield_mesh)):
                 tkey = texture.lower()
@@ -402,7 +446,35 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
                 failed(("texture", tkey))
                 if cache.textures[tkey] is not None:
                     textures[tkey] = cache.textures[tkey]
-        return ObjectAssets(request, types, models, textures, cache.factions, tuple(failures.values()))
+            return otype
+
+        def load_animation(member_type):
+            # The member's idle animation (pass45 §4, members.idle_animation).
+            from .members import idle_animation
+            ala = idle_animation(member_type)
+            if ala not in cache.animations:
+                try:
+                    cache.animations[ala] = import_kernel_module("alamo_anim").parse_animation(
+                        gamedata.read("DATA/ART/MODELS/" + ala))
+                except Exception as exc:
+                    cache.animations[ala] = None
+                    cache.failures[("animation", ala)] = f"Member animation {ala} unavailable ({exc})"
+            failed(("animation", ala))
+            animations[ala] = cache.animations[ala]
+
+        for crc in request.types:
+            otype = load_type(crc)
+            if otype is None or not otype.company_units or request.kind != "land":
+                continue
+            # A company's members: their types, models, textures and idle
+            # animations load with it (Phase 6 M2; the editor spawns them).
+            for member_name in dict.fromkeys(otype.company_units):
+                member_crc = crc32(member_name)
+                member_type = types.get(member_crc) if member_crc in types else load_type(member_crc)
+                if member_type is not None and member_type.model and _model_file(member_type.model) in models:
+                    load_animation(member_type)
+        return ObjectAssets(request, types, models, textures, cache.factions, tuple(failures.values()),
+                            names=names, animations=animations)
 
 
 def model_key(otype):
@@ -525,6 +597,15 @@ class ObjectDraw:
     # (centre, half extents) the selection highlight uses.
     lod_bias: float = 4.
     select: np.ndarray | None = field(default=None, repr=False)
+    # An Occluded-phase silhouette (pass52, pass54 §2): the sub-mesh drawn
+    # again with the MeshOccludedUnit / RSkinOccludedUnit effect in the
+    # owner's faction Color at alpha 128/255, shown only while the object is
+    # occluded (``anchor`` is the position the occlusion rays start from).
+    silhouette: bool = False
+    anchor: np.ndarray | None = field(default=None, repr=False)
+    # Per object: ``select`` again when the model has a collision mesh, else
+    # None: only these boxes occlude (the silhouettes' rays, objects_scene).
+    collider: np.ndarray | None = field(default=None, repr=False)
 
     @property
     def material(self):
@@ -690,15 +771,17 @@ def _model_parts(model, alt, shield=""):
     return tuple(parts), skipped
 
 
-def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.), lighting=None):
+def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.), lighting=None, silhouettes=False):
     """(draws, skipped) for one placed object: skipped counts reasons (owner,
-    shadow, bones, members) for status reporting. ``shadows`` adds the
-    shadow-volume sub-meshes as draws (``ObjectDraw.shadow``) instead of
-    counting them as skipped. ``light`` is the world sun vector (towards
-    the light) that sun-facing billboards turn from. With ``lighting`` (a
-    TerrainLighting) every draw not In_Background carries its object's
-    SPH_LIGHT_FILL and SPH_LIGHT_ALL, the frame's plus the model's own
-    lights (object_sph, pass52)."""
+    shadow, bones) for status reporting. ``shadows`` adds the shadow-volume
+    sub-meshes as draws (``ObjectDraw.shadow``) instead of counting them as
+    skipped; ``silhouettes`` adds the Occluded-phase draws of a type with
+    Occlusion_Silhouette_Enabled (``ObjectDraw.silhouette``). ``light`` is
+    the world sun vector (towards the light) that sun-facing billboards turn
+    from. With ``lighting`` (a TerrainLighting) every draw not In_Background
+    carries its object's SPH_LIGHT_FILL and SPH_LIGHT_ALL, the frame's plus
+    the model's own lights (object_sph, pass52). A company's members are
+    spawned by the scene (members.py), not here."""
     otype = assets.types.get(int(obj.type_crc)) if assets is not None else None
     key = model_key(otype)
     model = assets.models.get(key) if key else None
@@ -715,10 +798,22 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
         skipped.pop("shadow", None)
     else:
         parts = [part for part in parts if not part.shadow]
-    if otype.company_units:
-        skipped["members"] = 1
-    shape = model_shape(model, otype.shield_mesh)
     placement = object_matrix(obj.position, obj.rotation, otype.scale)
+    out = _part_draws(int(obj.objectid), key, model, otype, parts, placement, colour, wind_heading, light, lighting,
+                      anchor=np.asarray(obj.position, dtype=np.float64))
+    # A placed unit with Occlusion_Silhouette_Enabled draws its silhouette
+    # while occluded (pass52; the scene decides per frame).
+    if silhouettes and otype.silhouette:
+        out += silhouette_draws(out, silhouette_colour(getattr(obj, "owner", None), assets.factions))
+    return out, skipped
+
+
+def _part_draws(oid, key, model, otype, parts, placement, colour, wind_heading, light, lighting, *, anchor=None,
+                palettes=None):
+    """ObjectDraws of ``parts`` at ``placement``. ``palettes`` (sub-mesh
+    skin map -> palette) poses the skinned parts; without it they stand in
+    the rest pose."""
+    shape = model_shape(model, otype.shield_mesh)
     if shape.box is not None:
         box = object_box(shape.box, placement)
         # DECOMPILED FUN_140126400: the bend reads the object's box centre and
@@ -729,6 +824,7 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
         box = np.array((placement[3, :3], np.zeros(3)))
         bend = np.array((placement[3, 0], placement[3, 1], 0.))
     select = object_box(shape.collision if shape.collision is not None else UNIT_BOX, placement)
+    collider = select if shape.collision is not None else None
     sph = ()
     if lighting is not None and not otype.in_background:
         # Only a model with lights in reach differs from the frame's SH,
@@ -755,23 +851,109 @@ def object_draws(obj, assets, wind_heading=0., shadows=False, light=(0., 0., 1.)
             # upgraded, never in the editor). OBSERVED (0.2, 0.2, 0.8, 1).
             overrides.append(("Color", np.asarray(otype.shield_colour, dtype=np.float32)))
         if part.kind == SKIN:
-            if palette is None:
-                palette = skin_palette(placement)
-            overrides.append(("SKINMATRIXARRAY", palette))
-        out.append(ObjectDraw(int(obj.objectid), key, part.mesh, part.submesh, part.shader, world,
+            if palettes is not None:
+                overrides.append(("SKINMATRIXARRAY", palettes(part)))
+            else:
+                if palette is None:
+                    palette = skin_palette(placement)
+                overrides.append(("SKINMATRIXARRAY", palette))
+        out.append(ObjectDraw(oid, key, part.mesh, part.submesh, part.shader, world,
                               (part.centre @ world)[:3], part.radius * scale, colour, otype.in_background,
                               tuple(overrides), part.kind, part.lod, shape.max_lod, box,
                               bend if part.kind == TREE else None, part.shadow, part.sun, float(otype.lod_bias),
-                              select))
-    return out, skipped
+                              select, anchor=anchor, collider=collider))
+    return out
+
+
+def silhouette_colour(owner, factions):
+    """The owner faction's Color at alpha 128/255 as a float32 RGBA (DECOMPILED
+    FUN_140215210: FUN_140154890(colour, 0x80)), or None without a faction."""
+    owner = 0 if owner is None else int(owner)
+    if not 0 <= owner < len(factions):
+        return None
+    rgb = factions[owner].colour
+    return np.array([*(np.float32(v) / np.float32(255) for v in rgb), SILHOUETTE_ALPHA], dtype=np.float32)
+
+
+def silhouette_draws(draws, colour):
+    """The Occluded-phase draws of an object's drawn parts (not its shadow
+    volumes): each sub-mesh again with its kind's OccludedUnit effect, the
+    skin palette kept, Color = ``colour`` (none when it is None)."""
+    if colour is None:
+        return []
+    out = []
+    for draw in draws:
+        if draw.shadow or draw.silhouette:
+            continue
+        shader = OCCLUDED_SHADERS["skin" if draw.kind == SKIN else "rigid"]
+        overrides = tuple((name, value) for name, value in draw.overrides if name == "SKINMATRIXARRAY")
+        out.append(replace(draw, shader=shader, overrides=(("Color", colour),) + overrides, silhouette=True))
+    return out
+
+
+def member_draws(member, member_type, assets, animation=None, wind_heading=0., shadows=False, light=(0., 0., 1.),
+                 lighting=None, pose=None):
+    """(draws, silhouette draws) of one spawned company member (members.py):
+    its type's land model at the member's position, heading and scale, the
+    company owner's team colour, skinned parts and the rigid parts on
+    animated bones posed at the member's idle frame (``pose`` from
+    idle_pose, computed here from ``animation`` when None; the rest pose
+    without an animation), full health."""
+    key = model_key(member_type)
+    model = assets.models.get(key) if key else None
+    if model is None:
+        return [], []
+    colour = (np.asarray(assets.colour_override, dtype=np.float32) if assets.colour_override is not None
+              else colorization(member_type, member.owner, assets.factions))
+    if colour is None:
+        return [], []
+    parts, _skipped = model_parts(model, 0, member_type.shield_mesh)
+    if not shadows:
+        parts = [part for part in parts if not part.shadow]
+    placement = object_matrix(member.position, (0., 0., member.heading), member.scale)
+    if pose is None:
+        pose = idle_pose(model, animation, member.frame)
+    # A rigid part on an animated bone (a held weapon) follows the pose too
+    # (OBSERVED trace_land: Tyber's basemesh01 m_world is the posed hand).
+    parts = [replace(part, bone=pose[model.mesh_bone(part.mesh)])
+             if part.kind != SKIN and model.mesh_bone(part.mesh) in pose else part for part in parts]
+    cache = {}
+
+    def palettes(part):
+        sub = model.meshes[part.mesh].submeshes[part.submesh]
+        if sub.skin_map not in cache:
+            cache[sub.skin_map] = posed_palette(model, placement, pose, sub.skin_map)
+        return cache[sub.skin_map]
+    draws = _part_draws(member_id(member), key, model, member_type, parts, placement, colour, wind_heading, light,
+                        lighting, anchor=np.asarray(member.position, dtype=np.float64), palettes=palettes)
+    # A member's silhouette follows its type's Occlusion_Silhouette_Enabled
+    # (OBSERVED trace_land, pass54 §4: the troopers' types carry it, the
+    # Bothan civilians' does not and they draw none).
+    if not getattr(member_type, "silhouette", False):
+        return draws, []
+    return draws, silhouette_draws(draws, silhouette_colour(member.owner, assets.factions))
+
+
+# Members are scene objects without a file objectid: their draws carry a
+# negative id derived from the company's (never a placed object's, which
+# are positive), so the flat arrays, LOD state and hidden set treat them as
+# objects of their own.
+MEMBER_SLOTS = 1024
+
+
+def member_id(member):
+    """The negative draw id of a company member (company objectid, index)."""
+    return -(int(member.company_objectid) * MEMBER_SLOTS + int(member.index) + 1)
+
+
+def member_company(oid):
+    """The company objectid of a member draw id, or None for a placed object."""
+    return None if oid >= 0 else (-oid - 1) // MEMBER_SLOTS
 
 
 def skipped_summary(skipped):
     """Status lines for the objects and sub-meshes the scene leaves out."""
     text = []
-    if skipped.get("members"):
-        text.append(f"{skipped['members']} companies' member units not drawn (the editor spawns them in "
-                    "formation with idle animations; their placed model is drawn)")
     if skipped.get("bones"):
         text.append(f"{skipped['bones']} skinned sub-meshes not drawn: more than {MAX_BONES} bones")
     if skipped.get("owner"):
@@ -791,6 +973,55 @@ def skin_palette(placement):
     palette[0] = np.eye(4, dtype=np.float32)
     palette.setflags(write=False)
     return palette.reshape(-1)
+
+
+def posed_palette(model, placement, pose, skin_map=()):
+    """The SKINMATRIXARRAY palette of a skinned object at a pose (a company
+    member's idle frame, pass45 §4): entry j is inv(rest) x pose x placement
+    of skeleton bone ``skin_map[j]`` (the sub-mesh's 0x10006 map; bone j
+    without one), entry 0 the identity, and the placement alone where the
+    pose has no bone. An empty pose is the rest-pose palette, byte for byte."""
+    palette = np.repeat(np.asarray(placement, dtype=np.float64)[None], MAX_BONES, axis=0)
+    for j in range(1, MAX_BONES):
+        bone = skin_map[j] if j < len(skin_map) else j
+        world = pose.get(bone) if pose else None
+        if world is None or not 0 <= bone < len(model.bones):
+            continue
+        palette[j] = np.linalg.inv(model.bone_world(bone)) @ world @ palette[j]
+    palette = palette.astype(np.float32)
+    palette[0] = np.eye(4, dtype=np.float32)
+    palette.setflags(write=False)
+    return palette.reshape(-1)
+
+
+def idle_pose(model, animation, frame):
+    """{bone index: model-space 4x4 row-vector world matrix} of the model's
+    skeleton at ``frame`` of a kernel ``alamo_anim.Animation`` (clamped to
+    the animation, as the kernel does); {} without an animation (the rest
+    pose). The kernel samples column-vector 3x4 matrices; they come back
+    transposed into the renderer's row-vector form."""
+    if animation is None:
+        return {}
+    from ..kernel import import_kernel_module
+    anim = import_kernel_module("alamo_anim")
+    skeleton = anim.Skeleton(tuple(anim.Bone(b.name, b.parent, _column_matrix(b.local)) for b in model.bones))
+    locals_ = anim.local_pose(skeleton, animation, float(frame))
+    return {i: _row_matrix(m) for i, m in enumerate(anim.world_pose(skeleton, locals_))}
+
+
+def _column_matrix(matrix):
+    """A row-vector 4x4 as the kernel's row-major 3x4 (column-vector) tuple."""
+    m = np.asarray(matrix, dtype=np.float64)
+    return tuple(float(m[c, r]) for r in range(3) for c in range(4))
+
+
+def _row_matrix(values):
+    """The kernel's 3x4 column-vector tuple as a row-vector 4x4."""
+    m = np.asarray(values, dtype=np.float64).reshape(3, 4)
+    out = np.eye(4)
+    out[:3, :3] = m[:, :3].T
+    out[3, :3] = m[:, 3]
+    return out
 
 
 # DECOMPILED FUN_140455390 / FUN_140455460: the cone a raised base shield
