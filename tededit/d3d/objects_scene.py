@@ -296,6 +296,7 @@ class ObjectScene:
         self._materials = {}       # (model, mesh, sub, background) -> Material, or None (failed)
         self._pending = []         # material keys awaiting upload
         self._material_failures = {}
+        self._status_cache = None
         self._textures = {}        # texture name (lower case) -> id
         self._texture_sources = {} # texture name -> the asset bytes it was made from (None: white)
         self._material_models = {} # material key -> the AloModel it was built from
@@ -318,6 +319,7 @@ class ObjectScene:
         self._frame_key = None
         self._serial = 0
         self._flat = None
+        self._constant_rows = None    # ((layout id, serial, group), flat, rows): the last draw_constant_rows
         # The flat arrays an object edit invalidated, and the objectids whose
         # draws changed since: the next _flatten patches them.
         self._patch_base, self._patch_oids = None, set()
@@ -1126,9 +1128,16 @@ class ObjectScene:
                 if not len(group):
                     continue
             layout = self.renderer.block_layout(list(DRAW_KEYS) + list(names) + ([BEND_KEY] if tree else []))
-            columns = [draw_constant_rows(flat.worlds[group], view,
-                                          shadow_projection(projection) if shadow else projection, eye,
-                                          self.lighting)]
+            constant_key = (layout_id, self._serial, group.tobytes())
+            cached = self._constant_rows
+            if cached is not None and cached[1] is flat and cached[0] == constant_key:
+                constants = cached[2]
+            else:
+                constants = draw_constant_rows(flat.worlds[group], view,
+                                               shadow_projection(projection) if shadow else projection, eye,
+                                               self.lighting)
+                self._constant_rows = (constant_key, flat, constants)
+            columns = [constants]
             if names:
                 columns.append(np.stack([flat.overrides[i] for i in group.tolist()]))
             if tree:
@@ -1324,7 +1333,21 @@ class ObjectScene:
 
     @property
     def status(self):
-        """Failures and the objects left out, for the status line."""
+        """Failures and the objects left out, for the status line. Kept
+        while its inputs stand: every placement (the skipped reasons, the
+        members and their reports) drops the flat arrays, so the flat object,
+        the assets and the failure labels identify them."""
+        flat = self._flat
+        key = (None if flat is None else id(flat), id(self._assets), len(self._skipped), len(self._objects),
+               tuple(self._material_failures), len(self._member_reports), len(self.members))
+        cached = self._status_cache
+        if flat is not None and cached is not None and cached[0] == key and cached[1] is flat:
+            return list(cached[2])
+        status = self._status()
+        self._status_cache = None if flat is None else (key, flat, status)
+        return list(status)
+
+    def _status(self):
         skipped = {}
         for reasons in self._skipped.values():
             for key, value in reasons.items():

@@ -131,6 +131,17 @@ def editor_view_basis(pitch_deg, yaw_deg):
     return right, np.cross(back, right), back
 
 
+# The last poses' eyes and matrices (EditorCamera.eye / matrices), bounded.
+_EYES, _MATRICES, _CACHE_SIZE = {}, {}, 64
+
+
+def _remember(cache, key, value):
+    if len(cache) >= _CACHE_SIZE:
+        cache.clear()
+    cache[key] = value
+    return value
+
+
 @dataclass
 class EditorCamera:
     """RH, Z-up, horizontal 55-degree FOV; D3DX row-vector matrices.
@@ -162,9 +173,18 @@ class EditorCamera:
         self.distance = float(np.clip(self.distance, *EDITOR_DISTANCE_RANGE))
         self.matrices(1, 1)  # Validate the pose and projection before native use.
 
+    def _pose(self):
+        """The fields the eye and the view depend on (the instance is mutable)."""
+        return (self.target.tobytes(), self.pitch_deg, self.yaw_deg, self.distance)
+
     @property
     def eye(self):
-        return editor_camera_eye(self.target, self.pitch_deg, self.yaw_deg, self.distance)
+        pose = self._pose()
+        cached = _EYES.get(pose)
+        if cached is None:
+            cached = _remember(_EYES, pose, editor_camera_eye(self.target, self.pitch_deg, self.yaw_deg,
+                                                               self.distance))
+        return cached.copy()
 
     def projection(self, width, height, near=None, far=None):
         aspect = EDITOR_ASPECT if self.editor_aspect else width / height
@@ -172,14 +192,21 @@ class EditorCamera:
                                  self.far if far is None else far, aspect)
 
     def matrices(self, width, height):
-        if not all(math.isfinite(v) and v > 0 for v in (width, height)):
-            raise ValueError("Camera dimensions must be finite and positive")
-        basis = editor_view_basis(self.pitch_deg, self.yaw_deg)
-        view = np.eye(4, dtype=np.float64)
-        view[:3, :3] = np.column_stack(basis)
-        view[3, :3] = -self.eye @ view[:3, :3]
-        return (np.eye(4, dtype=np.float32), np.ascontiguousarray(view, dtype=np.float32),
-                self.projection(width, height))
+        """(world, view, projection); the same pose and size answer from a
+        small cache (the frame asks a dozen times), as fresh copies."""
+        key = (*self._pose(), self.fov_deg, self.near, self.far, self.editor_aspect, width, height)
+        cached = _MATRICES.get(key)
+        if cached is None:
+            if not all(math.isfinite(v) and v > 0 for v in (width, height)):
+                raise ValueError("Camera dimensions must be finite and positive")
+            basis = editor_view_basis(self.pitch_deg, self.yaw_deg)
+            view = np.eye(4, dtype=np.float64)
+            view[:3, :3] = np.column_stack(basis)
+            view[3, :3] = -self.eye @ view[:3, :3]
+            cached = _remember(_MATRICES, key, (np.eye(4, dtype=np.float32),
+                                                np.ascontiguousarray(view, dtype=np.float32),
+                                                self.projection(width, height)))
+        return tuple(m.copy() for m in cached)
 
 
 @dataclass(frozen=True)

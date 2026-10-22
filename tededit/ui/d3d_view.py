@@ -1121,12 +1121,14 @@ class D3DTerrainView(D3DView):
 
     def _sync_scene(self, renderer):
         if self._scene is not None:
-            self._scene.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
+            # One camera and size for the whole frame (view_camera copies the pose).
+            camera, size = self.view_camera, self._pixel_size()
+            self._scene.sync(camera, *size, monotonic() - self._clock)
             prim_failures = []
             if self._prims is not None:
                 try:
                     self._prims.set_lighting(self._scene.lighting)
-                    self._prims.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
+                    self._prims.sync(camera, *size, monotonic() - self._clock)
                     prim_failures = self._prims.failures
                 except RendererError as exc:
                     if exc.status == -4:
@@ -1135,12 +1137,12 @@ class D3DTerrainView(D3DView):
                 except Exception as exc:
                     # Terrain keeps rendering; the prims keep their last good draws.
                     prim_failures = [f"Decals and tracks not drawn: {exc}"]
-            sky_failures = self._sync_sky()
-            object_failures = self._sync_objects()
-            water_failures = self._sync_water()
-            post_failures = self._sync_post()
-            overlay_failures = self._sync_overlays()
-            particle_failures = self._sync_particles()
+            sky_failures = self._sync_sky(camera, size)
+            object_failures = self._sync_objects(camera, size)
+            water_failures = self._sync_water(camera, size)
+            post_failures = self._sync_post(size)
+            overlay_failures = self._sync_overlays(camera, size)
+            particle_failures = self._sync_particles(camera, size)
             self.draw_list = self._scene_draws()
             delivered = getattr(self, "_textures_delivered", False)
             failures = (tuple(self._scene.failures + prim_failures + sky_failures + water_failures + post_failures
@@ -1155,16 +1157,20 @@ class D3DTerrainView(D3DView):
                 if failures:
                     self.message.emit("; ".join(failures))
 
-    def _sync_sky(self):
+    def _frame_inputs(self, camera, size):
+        return (self.view_camera if camera is None else camera), (self._pixel_size() if size is None else size)
+
+    def _sync_sky(self, camera=None, size=None):
         """Bind the sky domes and the map's clear colour; failures never stop the terrain."""
         if self._sky is None:
             return []
+        camera, size = self._frame_inputs(camera, size)
         try:
             # Land shares the terrain's lighting; space (no terrain) reads its own,
             # never the previous map's.
             has_terrain = self._model is not None and self._model.heights is not None
             self._sky.set_lighting(self._scene.lighting if has_terrain else None)
-            self._sky.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
+            self._sky.sync(camera, *size, monotonic() - self._clock)
             self.clear_colour = self._sky.clear_colour or DEFAULT_CLEAR
             return list(self._sky.failures)
         except RendererError as exc:
@@ -1175,16 +1181,17 @@ class D3DTerrainView(D3DView):
             error = exc
         return [f"Sky not drawn: {error}"]
 
-    def _sync_objects(self):
+    def _sync_objects(self, camera=None, size=None):
         """Upload pending object materials and bind the visible objects;
         failures never stop the terrain."""
         if self._objects is None:
             return []
+        camera, size = self._frame_inputs(camera, size)
         try:
             has_terrain = self._model is not None and self._model.heights is not None
             self._objects.set_lighting(self._scene.lighting if has_terrain else None)
             self._objects.set_shadows(self._shadows_drawn())
-            self._objects.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
+            self._objects.sync(camera, *size, monotonic() - self._clock)
             return list(self._objects.status) + self._sync_shadows()
         except WindowLostError:
             raise  # target rendering lost the HWND; render() recreates the device
@@ -1211,14 +1218,15 @@ class D3DTerrainView(D3DView):
         except Exception as exc:
             return [f"Shadows not drawn: {exc}"]
 
-    def _sync_post(self):
+    def _sync_post(self, size=None):
         """Heat and bloom (pass47); failures leave the frame without them."""
         if self._post is None:
             return []
+        size = self._pixel_size() if size is None else size
         try:
             has_terrain = self._model is not None and self._model.heights is not None
             self._post.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
-            self._post.sync(*self._pixel_size())
+            self._post.sync(*size)
             return list(self._post.failures)
         except RendererError as exc:
             if exc.status == -4:
@@ -1227,11 +1235,12 @@ class D3DTerrainView(D3DView):
         except Exception as exc:
             return [f"Heat and bloom not drawn: {exc}"]
 
-    def _sync_overlays(self):
+    def _sync_overlays(self, camera=None, size=None):
         """Passability, wireframe, brush, selection and boundary (pass48);
         failures leave the frame without them (the terrain draws instead)."""
         if self._overlays is None:
             return []
+        camera, size = self._frame_inputs(camera, size)
         try:
             has_terrain = self._model is not None and self._model.heights is not None
             self._overlays.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
@@ -1241,13 +1250,13 @@ class D3DTerrainView(D3DView):
             self._overlays.set_selection([(*boxes[oid], select.get(oid, 0.))
                                           for oid in self._selection if oid in boxes])
             self._overlays.set_ranges(self._range_rings())
-            self._sync_ghost(self.view_camera, *self._pixel_size())
+            self._sync_ghost(camera, *size)
             self._overlays.set_object_overlays(self._object_overlays, self.devicePixelRatioF(),
                                                ghost_marker=not bool(self.ghost_draws))
             self._overlays.set_feature_overlays(self._feature_overlays)
             self._overlays.set_cinematic_overlays(self._cinematic_overlays)
             self._overlays.set_zones(*self._zones)
-            self._overlays.sync(self.view_camera, *self._pixel_size())
+            self._overlays.sync(camera, *size)
             return list(self._overlays.failures)
         except RendererError as exc:
             if exc.status == -4:
@@ -1256,11 +1265,12 @@ class D3DTerrainView(D3DView):
         except Exception as exc:
             return [f"Overlays not drawn: {exc}"]
 
-    def _sync_particles(self):
+    def _sync_particles(self, camera=None, size=None):
         """Advance the particle systems by the frame time and record their
         draws (pass53); failures leave the frame without them."""
         if self._particles is None:
             return []
+        camera, size = self._frame_inputs(camera, size)
         now = monotonic()
         dt = 0. if self._last_frame is None else now - self._last_frame
         self._last_frame = now
@@ -1269,7 +1279,7 @@ class D3DTerrainView(D3DView):
             self._particles.set_lighting(self._scene.lighting if has_terrain else self._sky_lighting())
             self._particles.set_sky_assets(self._raw_textures.get(SKY_ASSETS_KEY),
                                            getattr(self._sky, "settings", None) if self._sky is not None else None)
-            self._particles.sync(self.view_camera, *self._pixel_size(), dt)
+            self._particles.sync(camera, *size, dt)
             return list(self._particles.failures)
         except RendererError as exc:
             if exc.status == -4:
@@ -1281,13 +1291,14 @@ class D3DTerrainView(D3DView):
     def _sky_lighting(self):
         return getattr(self._sky, "lighting", None) if self._sky is not None else None
 
-    def _sync_water(self):
+    def _sync_water(self, camera=None, size=None):
         """Render the water's targets and bind its constants; failures never stop the terrain."""
         if self._water is None:
             return []
+        camera, size = self._frame_inputs(camera, size)
         try:
             self._water.set_lighting(self._scene.lighting)
-            self._water.sync(self.view_camera, *self._pixel_size(), monotonic() - self._clock)
+            self._water.sync(camera, *size, monotonic() - self._clock)
             if self._water.suspended and self._water_error is not None:
                 return [f"Water not drawn: {self._water_error}"]
             self._water_error = None

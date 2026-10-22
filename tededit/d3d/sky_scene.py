@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import binding
 from .prims import RS, STATE_RENDER, STATE_SAMPLER, d3d_material, prim_lights
 from .renderer import (D3DTS_PROJECTION, D3DTS_VIEW, D3DTS_WORLD, STATE_TRANSFORM, TOPOLOGY_TRIANGLES,
                        RendererError, UnknownParameterError)
@@ -48,6 +49,7 @@ _FF_STATES = (("COLORVERTEX", 0), ("LOCALVIEWER", 0), ("NORMALIZENORMALS", 1),
               ("DIFFUSEMATERIALSOURCE", 0), ("SPECULARMATERIALSOURCE", 0),
               ("FOGVERTEXMODE", 3), ("RANGEFOGENABLE", 1))
 _SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER, _LINEAR = 5, 6, 7, 2
+_CUBE_VIEWS, _CUBE_PROJECTION = cube_views(), cube_projection()
 
 
 def _float_bits(value):
@@ -87,6 +89,16 @@ class SkyScene:
         self._suspended = False
         self.failures = []
         self._camera = None
+        # Per-frame caches (binding.FRAME_CACHE), all keyed by the items'
+        # version and the lighting object: the sph matrices per role, each
+        # item's world matrix and the constants bound per (item, role). An
+        # instance's parameters persist on the device, so a pass whose inputs
+        # are unchanged binds nothing but TIME. (The cube faces share one
+        # instance per item, so a face's draws are never kept: each face must
+        # be bound right before it is rendered.)
+        self._sph_cache = (None, {})
+        self._worlds = {}
+        self._bound = {}
 
     # --- inputs -----------------------------------------------------------
 
@@ -189,6 +201,7 @@ class SkyScene:
         self.version += 1
         self._missing = set()
         self._camera = None
+        self._worlds, self._bound = {}, {}
 
     # --- building ---------------------------------------------------------
 
@@ -324,11 +337,44 @@ class SkyScene:
         return (self._instance(index, role), mesh, 0, item.primitive_count, -1, preset, post, -1,
                 TOPOLOGY_TRIANGLES, -1)
 
+    def _sph(self, role):
+        lighting, cache = self._sph_cache
+        if lighting is not self.lighting:
+            cache = {}
+            self._sph_cache = (self.lighting, cache)
+        sph = cache.get(role)
+        if sph is None:
+            sph = cache[role] = sky_sph(self.lighting, role)
+        return sph
+
+    def _world(self, index, role, item, eye, view, sun, cube=False):
+        """item_world, kept while the pose, the sun, the settings and the
+        heights it reads stay (a billboard's needs the eye and the view)."""
+        key = (self.version, self.settings, self._heights, None if eye is None else eye.tobytes(),
+               view.tobytes(), sun.tobytes())
+        cached = self._worlds.get((index, role))
+        if binding.FRAME_CACHE and cached is not None and cached[0][2] is key[2] and cached[0] == key:
+            return cached[1]
+        world = item_world(item, self.settings, self._heights, eye, view, sun, cube=cube)
+        self._worlds[index, role] = (key, world)
+        return world
+
     def _bind_pass(self, index, role, world, view, projection, eye, seconds, sph):
+        """Bind one pass of one item. The instance keeps its parameters, so
+        when everything but the clock is as last bound only TIME is set."""
+        effect = self._instance(index, role)
+        key = (self.version, self.lighting, np.asarray(world).tobytes(), view.tobytes(), projection.tobytes(),
+               np.asarray(eye).tobytes(), np.asarray(sph).tobytes())
+        bound = self._bound.get((index, role))
+        if binding.FRAME_CACHE and bound is not None and bound[1] is key[1] and bound == key:
+            self._bind(effect, "set_float_array", "TIME", np.array((seconds,), dtype=np.float32))
+            return
+        self._bound.pop((index, role), None)
         constants = engine_constants(world, view, projection, eye, seconds, sph, self.lighting)
-        self._bind_constants(self._instance(index, role), constants)
+        self._bind_constants(effect, constants)
         if index in self._fixed:
             self._bind_fixed_function(index, role, world, view, projection)
+        self._bound[index, role] = key
 
     def _bind_fixed_function(self, index, role, world, view, projection):
         """A fixed-function item: the engine sets the transforms and the fog
@@ -387,9 +433,9 @@ class SkyScene:
             self.renderer.set_fixed_function(world0, view, projection, prim_lights(self.lighting), d3d_material())
         eye = np.asarray(camera.eye, dtype=float)
         sun = sun_vector(self.lighting)
-        sph_main, sph_background = sky_sph(self.lighting, "main"), sky_sph(self.lighting, "background")
+        sph_main, sph_background = self._sph("main"), self._sph("background")
         for index, (item, _) in enumerate(self._items):
-            world = item_world(item, self.settings, self._heights, eye, view, sun)
+            world = self._world(index, "main", item, eye, view, sun)
             sph = sph_background if item.in_background else sph_main
             self._bind_pass(index, "main", world, view, projection, eye, seconds, sph)
         self._camera = (view, projection, eye, seconds)
@@ -421,19 +467,26 @@ class SkyScene:
     def draws(self):
         return self.background_draws + self.opaque_draws + self.transparent_draws
 
+    @property
+    def cube_signature(self):
+        """What the cube faces' draws depend on: (version, lighting object).
+        A cube renderer re-renders its faces when this changes (compare the
+        lighting by identity) or the device was reset."""
+        return self.version, self.lighting
+
     def cube_draws(self, face):
         """Bind one sky-cube face (time 0, the cube's light context) and return
-        its draws, opaque then transparent; render them into the face at once."""
+        its draws, opaque then transparent; render them into the face at once
+        (the faces share each item's cube instance)."""
         if not self._items:
             return []
-        views, projection = cube_views(), cube_projection()
-        view = views[face]
-        sph = sky_sph(self.lighting, "cube")
+        view, projection = _CUBE_VIEWS[face], _CUBE_PROJECTION
+        sph = self._sph("cube")
         sun = sun_vector(self.lighting)
         order = sorted(range(len(self._items)), key=lambda i: self._items[i][0].transparent)
         for index in order:
             item, _ = self._items[index]
-            world = item_world(item, self.settings, self._heights, None, view, sun, cube=True)
+            world = self._world(index, ("cube", face), item, None, view, sun, cube=True)
             self._bind_pass(index, "cube", world, view, projection, np.zeros(3), 0., sph)
         return [self._draw(index, "cube", SKY_CUBE_PRESET) for index in order]
 
@@ -449,14 +502,14 @@ class SkyScene:
         _, view, projection = camera.matrices(width, height)
         eye = np.asarray(camera.eye, dtype=float)
         sun = sun_vector(self.lighting)
-        sph = sky_sph(self.lighting, "main")
+        sph = self._sph("main")
         out = []
         order = sorted(range(len(self._items)), key=lambda i: self._items[i][0].transparent)
         for index in order:
             item, _ = self._items[index]
             if item.in_background:
                 continue
-            world = item_world(item, self.settings, self._heights, eye, view, sun)
+            world = self._world(index, "reflection", item, eye, view, sun)
             self._bind_pass(index, "reflection", world, view, projection, eye, seconds, sph)
             out.append(self._draw(index, "reflection", SKY_REFLECTION_PRESET))
         return out

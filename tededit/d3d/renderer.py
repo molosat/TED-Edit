@@ -7,6 +7,8 @@ import threading
 
 import numpy as np
 
+from .binding import DrawListCache, ParameterShadow, TableShadow, float_token
+
 DLL_PATH = Path(__file__).resolve().parents[1] / "native" / "tedrender.dll"
 RENDERER_VERSION = '2'  # Bump when shader binding or the capture path changes.
 UNKNOWN_KEY = -2
@@ -86,10 +88,12 @@ _DECL_TYPE_SIZE = (4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8)
 
 
 class BlockLayout:
-    """Keys and float counts of a parameter block, validated once."""
+    """Keys and float counts of a parameter block, validated once; ``names``
+    are the keys as given (the shadow forgets them when a block is recorded)."""
 
-    def __init__(self, keys, count, sizes, total):
+    def __init__(self, keys, count, sizes, total, names=()):
         self.keys, self.count, self.sizes, self.total = keys, count, sizes, total
+        self.names = tuple(names)
 
 
 class RendererError(RuntimeError):
@@ -167,6 +171,14 @@ class Renderer:
     Load methods return nonnegative resource IDs. Setters raise on failure;
     render and resize return False for transient lost/occluded frames.
     """
+
+    def __new__(cls, *args, **kwargs):
+        # Shadows of the device state (binding.py), so uploads of values the
+        # device holds are skipped; set here so a DLL-less instance has them.
+        self = super().__new__(cls)
+        self._shadow, self._tables, self._draw_cache = ParameterShadow(), TableShadow(), DrawListCache()
+        self._recording = None
+        return self
 
     def __init__(self, hwnd: int, width: int, height: int):
         self._closed = True
@@ -292,6 +304,9 @@ class Renderer:
             self._guard()
             self._check(self._dll.tr_destroy())
             self._closed = True
+            self._shadow.clear()
+            self._tables.clear()
+            self._draw_cache.clear()
 
     destroy = close
 
@@ -314,7 +329,9 @@ class Renderer:
         data = self._bytes(data)
         error = ct.create_string_buffer(4096)
         status = self._dll.tr_load_effect(data, len(data), error, len(error))
-        return self._check(status, error.value.decode("utf-8", errors="replace"))
+        effect = self._check(status, error.value.decode("utf-8", errors="replace"))
+        self._shadow.forget_effect(effect)
+        return effect
 
     def effect_technique(self, effect):
         self._guard()
@@ -376,10 +393,15 @@ class Renderer:
     def begin_param_block(self, effect):
         self._guard()
         self._check(self._dll.tr_begin_param_block(effect))
+        # Nothing is skipped while recording: the block must hold every value.
+        self._recording = effect
 
     def end_param_block(self, effect):
         self._guard()
-        return self._check(self._dll.tr_end_param_block(effect))
+        try:
+            return self._check(self._dll.tr_end_param_block(effect))
+        finally:
+            self._recording = None
 
     def record_block(self, effect, values):
         """Record a parameter block from (key, floats) pairs in one native call:
@@ -401,8 +423,10 @@ class Renderer:
         if not names or len(names) > 256:
             raise ValueError("Expected 1..256 block values")
         blob = b"\0".join(names) + b"\0"
-        return BlockLayout(ct.create_string_buffer(blob, len(blob)), len(names),
-                           np.ascontiguousarray(sizes, dtype=np.int32), int(sum(sizes)))
+        layout = BlockLayout(ct.create_string_buffer(blob, len(blob)), len(names),
+                             np.ascontiguousarray(sizes, dtype=np.int32), int(sum(sizes)))
+        layout.names = tuple(key for key, _ in keys)
+        return layout
 
     def record_block_row(self, effect, layout, row):
         """Record one block from a float row laid out as ``layout``."""
@@ -410,6 +434,7 @@ class Renderer:
         row = _floats(row)
         if row.shape != (layout.total,):
             raise ValueError(f"Expected {layout.total} block floats, got {row.shape}")
+        self._shadow.forget_keys(effect, layout.names)
         return self._check(self._dll.tr_record_block(effect, layout.count, layout.keys,
                                                      layout.sizes.ctypes.data_as(_INT), row.ctypes.data_as(_FLOAT)))
 
@@ -420,6 +445,7 @@ class Renderer:
         row = _floats(row)
         if row.shape != (layout.total,):
             raise ValueError(f"Expected {layout.total} floats, got {row.shape}")
+        self._shadow.forget_keys(effect, layout.names)
         self._check(self._dll.tr_set_values(effect, layout.count, layout.keys, layout.sizes.ctypes.data_as(_INT),
                                             row.ctypes.data_as(_FLOAT)))
 
@@ -442,6 +468,8 @@ class Renderer:
         if ids.shape != (rows,):
             raise ValueError("Expected one block id per row")
         done = ct.c_int(0)
+        for effect in np.unique(effects).tolist():
+            self._shadow.forget_keys(effect, layout.names)
         status = self._dll.tr_record_blocks(rows, effects.ctypes.data_as(_INT), layout.count, layout.keys,
                                             layout.sizes.ctypes.data_as(_INT), table.ctypes.data_as(_FLOAT),
                                             ids.ctypes.data_as(_INT), ct.byref(done))
@@ -491,7 +519,11 @@ class Renderer:
         pairs = _uints(pairs)
         if pairs.ndim != 2 or pairs.shape[1] != 2 or not 0 <= preset <= _INT_MAX:
             raise ValueError("Expected preset id and (state, value) pairs")
+        token = (0, pairs.tobytes())
+        if self._tables.holds("preset", preset, token):
+            return
         self._check(self._dll.tr_set_render_state_preset(preset, pairs.ctypes.data_as(_UINT), len(pairs)))
+        self._tables.set("preset", preset, token)
 
     def set_state_preset(self, preset, quads):
         """quads: (kind, stage, state, value) rows; kind STATE_RENDER,
@@ -508,7 +540,11 @@ class Renderer:
         transforms = quads[quads[:, 0] == STATE_TRANSFORM]
         if np.any(~np.isin(transforms[:, 2], (D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_WORLD))):
             raise ValueError("A transform entry must set VIEW, PROJECTION or WORLD")
+        token = (1, quads.tobytes())
+        if self._tables.holds("preset", preset, token):
+            return
         self._check(self._dll.tr_set_state_preset(preset, quads.ctypes.data_as(_UINT), len(quads)))
+        self._tables.set("preset", preset, token)
 
     def set_prim_mesh(self, vertices, fvf, indices=None):
         """vertices: a structured array whose itemsize is the FVF stride.
@@ -569,19 +605,26 @@ class Renderer:
             raise ValueError("Expected up to eight 104-byte D3DLIGHT9 records")
         if not 1 <= len(materials) <= 16 or any(len(m) != D3DMATERIAL9_SIZE for m in materials):
             raise ValueError("Expected one to sixteen 68-byte D3DMATERIAL9 records")
-        light_bytes = ct.create_string_buffer(b"".join(map(bytes, lights)) or b"\0",
-                                              max(1, D3DLIGHT9_SIZE * len(lights)))
-        material_bytes = ct.create_string_buffer(b"".join(map(bytes, materials)),
-                                                 D3DMATERIAL9_SIZE * len(materials))
+        lights, materials = b"".join(map(bytes, lights)), b"".join(map(bytes, materials))
+        token = b"".join(m.tobytes() for m in matrices) + lights + materials
+        if self._tables.holds("fixed", 0, token):
+            return
+        light_bytes = ct.create_string_buffer(lights or b"\0", max(1, len(lights)))
+        material_bytes = ct.create_string_buffer(materials, len(materials))
         self._check(self._dll.tr_set_fixed_function(*(m.ctypes.data_as(_FLOAT) for m in matrices),
-            light_bytes, len(lights), material_bytes, len(materials)))
+            light_bytes, len(lights) // D3DLIGHT9_SIZE, material_bytes, len(materials) // D3DMATERIAL9_SIZE))
+        self._tables.set("fixed", 0, token)
 
     def set_texture_transform(self, transform, matrix):
         self._guard()
         array = _floats(matrix, (4, 4))
         if not 0 <= transform <= 65535:
             raise ValueError("Texture transform id must be 0..65535")
+        token = array.tobytes()
+        if self._tables.holds("transform", transform, token):
+            return
         self._check(self._dll.tr_set_texture_transform(transform, array.ctypes.data_as(_FLOAT)))
+        self._tables.set("transform", transform, token)
 
     def _set_array(self, function, effect, key, array, count=None):
         self._guard()
@@ -590,31 +633,76 @@ class Renderer:
             args.append(count)
         self._check(getattr(self._dll, function)(*args))
 
-    def set_matrix(self, effect, key, matrix):
-        self._set_array("tr_set_matrix", effect, key, _floats(matrix, (4, 4)))
+    def _upload(self, function, effect, key, value, shape, ndim, convert, counted=False):
+        """Set a float parameter unless the effect already holds the value
+        (binding.py); a value recorded into a block is always set."""
+        shadow = self._shadow
+        token = None
+        if self._recording != effect:
+            token = float_token(value, shape, ndim)
+            if token is not None and (shadow.holds(effect, key, token[1]) if token[0] == "f"
+                                      else shadow.holds_input(effect, key, token[1])):
+                return
+        array = convert(value)
+        held = array.tobytes()
+        if self._recording == effect:
+            self._set_array(function, effect, key, array, array.shape[0] if counted else None)
+            shadow.forget_keys(effect, (key,))
+            return
+        source = token[1] if token is not None and token[0] == "d" else None
+        if not shadow.holds(effect, key, held):
+            self._set_array(function, effect, key, array, array.shape[0] if counted else None)
+        shadow.set(effect, key, held, source)
 
-    def set_matrix_array(self, effect, key, matrices):
-        array = _floats(matrices)
+    @staticmethod
+    def _matrix(value):
+        return _floats(value, (4, 4))
+
+    @staticmethod
+    def _matrices(value):
+        array = _floats(value)
         if array.ndim != 3 or array.shape[1:] != (4, 4) or not len(array):
             raise ValueError("Expected nonempty (n, 4, 4) matrices")
-        self._set_array("tr_set_matrix_array", effect, key, array, len(array))
+        return array
 
-    def set_vector(self, effect, key, vector):
-        self._set_array("tr_set_vector", effect, key, _floats(vector, (4,)))
+    @staticmethod
+    def _vector(value):
+        return _floats(value, (4,))
 
-    def set_float_array(self, effect, key, values):
-        array = _floats(values)
+    @staticmethod
+    def _vector_n(value):
+        array = _floats(value)
         if array.ndim != 1 or not array.size:
             raise ValueError("Expected a nonempty float vector")
-        self._set_array("tr_set_float_array", effect, key, array, array.size)
+        return array
+
+    def set_matrix(self, effect, key, matrix):
+        self._upload("tr_set_matrix", effect, key, matrix, (4, 4), 2, self._matrix)
+
+    def set_matrix_array(self, effect, key, matrices):
+        self._upload("tr_set_matrix_array", effect, key, matrices, None, 3, self._matrices, counted=True)
+
+    def set_vector(self, effect, key, vector):
+        self._upload("tr_set_vector", effect, key, vector, (4,), 1, self._vector)
+
+    def set_float_array(self, effect, key, values):
+        self._upload("tr_set_float_array", effect, key, values, None, 1, self._vector_n, counted=True)
 
     def set_texture(self, effect, key, texture):
         self._guard()
+        texture = int(texture)
+        if self._recording != effect and self._shadow.holds(effect, key, texture):
+            return
         self._check(self._dll.tr_set_texture(effect, self._key(key), texture))
+        if self._recording == effect:
+            self._shadow.forget_keys(effect, (key,))
+        else:
+            self._shadow.set(effect, key, texture)
 
     def release_effect(self, effect):
         self._guard()
         self._check(self._dll.tr_release_effect(effect))
+        self._shadow.forget_effect(effect)
 
     def release_mesh(self, mesh):
         self._guard()
@@ -623,6 +711,7 @@ class Renderer:
     def release_texture(self, texture):
         self._guard()
         self._check(self._dll.tr_release_texture(texture))
+        self._shadow.forget_texture(int(texture))
 
     @staticmethod
     def _draws(draw_list):
@@ -671,7 +760,7 @@ class Renderer:
     def render(self, r, g, b, draw_list):
         self._guard()
         colour = _floats((r, g, b), (3,))
-        draws = self._draws(draw_list)
+        draws = self._draw_cache.packed(draw_list, self._draws)
         status = self._dll.tr_render(*map(float, colour), draws, len(draws))
         return self._check(status) == 0
 
@@ -680,7 +769,7 @@ class Renderer:
         self._guard()
         width, height = self._dimension(width), self._dimension(height)
         colour = _floats(clear, (3,))
-        draws = self._draws(draw_list)
+        draws = self._draw_cache.packed(draw_list, self._draws)
         rgba = np.empty((height, width, 4), dtype=np.uint8)
         status = self._dll.tr_capture(width, height, draws, len(draws),
             *map(float, colour), rgba.ctypes.data_as(ct.POINTER(ct.c_ubyte)))
@@ -706,7 +795,7 @@ class Renderer:
         argb = int(argb)
         if not 0 <= argb <= 0xFFFFFFFF:
             raise ValueError("argb must be a 32-bit D3DCOLOR")
-        draws = self._draws(draw_list)
+        draws = self._draw_cache.packed(draw_list, self._draws)
         return self._check(self._dll.tr_render_target(int(target), int(face), argb, draws, len(draws))) == 0
 
     def bake_texture(self, target):

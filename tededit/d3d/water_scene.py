@@ -10,6 +10,7 @@ from dataclasses import replace
 
 import numpy as np
 
+from . import binding
 from .renderer import RendererError, UnknownParameterError
 from .scene import TERRAIN_PRESET, solid_texture
 from .terrain_lighting import terrain_lighting
@@ -86,6 +87,13 @@ class WaterScene:
         self._baked_textures, self._baked_blocks, self._baked_draws = [], [], []
         self._bake_target = None
         self.failures = []
+        # The target passes already rendered (binding.FRAME_CACHE): the sky
+        # cube's key and the reflection/refraction passes' key. A target
+        # keeps its contents until the device resets (reset_generation), so a
+        # pass whose inputs are unchanged is not rendered again. _bake_serial
+        # counts the bakes (the baked draws the passes read).
+        self._cube_key = self._pass_key = None
+        self._bake_serial = 0
 
     # --- inputs -----------------------------------------------------------
 
@@ -241,6 +249,7 @@ class WaterScene:
         self._bake_chunks = {}
         self._baked_textures, self._baked_blocks, self._baked_draws = [], [], []
         self._bake_key = None
+        self._bake_serial += 1
 
     def _load_effect(self, name, technique):
         effect = self.renderer.load_effect(self.effects.resolve(name).data)
@@ -264,6 +273,7 @@ class WaterScene:
         self._meshes, self._textures, self._draws, self._role_textures = [], [], [], {}
         self._chunks, self._chunk_failures, self._built = {}, {}, None
         self._targets, self._bake_target = {}, None
+        self._cube_key = self._pass_key = None
         self._effect = self._effect_name = self._baked = None
         self._dirty = True
 
@@ -396,9 +406,11 @@ class WaterScene:
         for role in list(self._targets):
             if role not in wanted:
                 self.renderer.release_texture(self._targets.pop(role))
+                self._cube_key = self._pass_key = None
         for role, (size, cube) in wanted.items():
             if role not in self._targets:
                 self._targets[role] = self.renderer.create_target(size, size, cube)
+                self._cube_key = self._pass_key = None     # a new (or reused) id holds nothing yet
         self._target_failures = []
         if settings.needs_reflection or settings.needs_refraction:
             if self._baked is None:
@@ -474,6 +486,7 @@ class WaterScene:
         self._baked_blocks = [entry[2] for entry in self._bake_chunks.values()]
         self._baked_draws = [entry[3] for entry in self._bake_chunks.values()]
         self._bake_key = key
+        self._bake_serial += 1
 
     # --- per frame --------------------------------------------------------
 
@@ -508,18 +521,41 @@ class WaterScene:
         self._render_targets(settings, camera, width, height, seconds)
 
     def _render_targets(self, settings, camera, width, height, seconds=0.):
+        """Render the sky cube and the reflection and refraction targets. A
+        target keeps its contents until a device reset, so a pass is rendered
+        again only when what it draws changed: the sky (its cube_signature),
+        the clear colour, the camera, the baked chunks, the lighting or the
+        device; the Ice reflection draws the time-animated domes every frame."""
         sky = d3dcolor(settings.sky_colour)
         cube = self._targets.get("sky_cube")
+        generation = getattr(self.renderer, "reset_generation", None)
+        dome = self._sky
         if cube is not None:
-            for face in range(6):
-                # DECOMPILED FUN_1401e9d90: cleared to the water sky colour, then the domes.
-                draws = self._sky.cube_draws(face) if self._sky is not None else []
-                self.renderer.render_target(cube, draws, sky, face)
+            # A sky without a signature (a stub) is drawn afresh every frame.
+            signature = None if dome is None else getattr(dome, "cube_signature", None) or (object(), None)
+            key = (cube, sky, generation, None if signature is None else signature[0],
+                   None if signature is None else signature[1])
+            cached = self._cube_key
+            if not (binding.FRAME_CACHE and cached is not None and cached[4] is key[4] and cached == key):
+                self._cube_key = None
+                for face in range(6):
+                    # DECOMPILED FUN_1401e9d90: cleared to the water sky colour, then the domes.
+                    draws = dome.cube_draws(face) if dome is not None else []
+                    self.renderer.render_target(cube, draws, sky, face)
+                self._cube_key = key
         if not (settings.needs_reflection or settings.needs_refraction):
             return
         if self._baked is not None and self._terrain is not None:
             self._bake()
         _, view, projection = camera.matrices(width, height)
+        eye = np.asarray(camera.eye, dtype=np.float64)
+        with_sky = settings.mode != MODE_WATER and dome is not None and "reflection" in self._targets
+        key = (tuple(sorted(self._targets.items())), view.tobytes(), projection.tobytes(), eye.tobytes(), settings,
+               generation, self._baked, self._bake_serial, self.lighting, seconds if with_sky else None)
+        cached = self._pass_key
+        if binding.FRAME_CACHE and cached is not None and cached[8] is key[8] and cached == key:
+            return
+        self._pass_key = None
         passes = []
         if "reflection" in self._targets:
             passes.append((self._targets["reflection"], reflection_camera(view, projection, camera.eye, settings.level),
@@ -530,11 +566,12 @@ class WaterScene:
         for target, pass_camera, clear, preset in passes:
             draws = [draw[:5] + (preset,) + draw[6:] for draw in self._baked_draws]
             if self._baked is not None and draws:
-                for key in ("m_sphAll", "m_fogVals"):
-                    self._bind_value(self._baked, key, self.lighting.constants[key])
+                for name in ("m_sphAll", "m_fogVals"):
+                    self._bind_value(self._baked, name, self.lighting.constants[name])
                 self._bind_camera(self._baked, pass_camera, width, height)
             if (preset == REFLECTION_PRESET and settings.mode != MODE_WATER and self._sky is not None):
                 # OBSERVED trace_ice #22: the dome after the chunks. Water at LOD 2
                 # hides the domes and clears white (FUN_1401e9250, pass42 section 2).
                 draws = draws + self._sky.reflection_draws(pass_camera, width, height, seconds)
             self.renderer.render_target(target, draws, clear)
+        self._pass_key = key

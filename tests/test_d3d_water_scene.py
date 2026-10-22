@@ -229,7 +229,8 @@ def test_sky_domes_draw_into_the_cube_and_the_ice_reflection(monkeypatch, mode):
     sky = SkyStub()
     scene.set_sky(sky)
     renderer.passes.clear()
-    scene.sync(camera, 640, 480, seconds=2.)
+    # A moved camera: the reflection and refraction passes render again.
+    scene.sync(replace(camera, distance=camera.distance + 10), 640, 480, seconds=2.)
     cube = [p for p in renderer.passes if renderer.targets[p[0]][2]]
     reflection = [p for p in renderer.passes if renderer.targets[p[0]][:2] == (512, 512)][:1]
     if mode == water_module.MODE_WATER:
