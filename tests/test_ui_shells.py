@@ -688,8 +688,10 @@ PHASE3_COMMANDS = {"objects.place_at_centre", "objects.clear_add_list", "objects
                    "objects.rotate_right", "objects.delete", "objects.cut", "objects.copy", "objects.paste",
                    "objects.duplicate", "objects.rotate", "thumbnails.rebuild", "thumbnails.retry_failed",
                    "settings.thumbnails", "view.toggle_objects"}
-DEFERRED_G16 = ("vertical_offset", "marker_hint", "starting_object")
-G16_REASON = "No verified kernel writer for this field"
+# Phase 6 M3 built the three fields; two still refuse on this window (no
+# game XML, no build pad) with their reason, the Marker Hint is writable.
+DEFERRED_G16 = {"vertical_offset": "Layer_Z_Adjust needs the game XML",
+                "starting_object": "Not a build pad"}
 
 
 def phase3_keys(registry):
@@ -756,9 +758,11 @@ def test_phase3_deferred_rows_show_their_reasons(make_window, app, shell_name):
         for key in DEFERRED_G16:
             editor = form.editors[key]
             assert not editor.isEnabled(), (type(form).__name__, key)
-            assert G16_REASON in editor.toolTip(), (type(form).__name__, key, editor.toolTip())
-    for key in DEFERRED_G16:
-        assert window.controllers.objects.field_state(key)[:2] == (False, G16_REASON)
+            assert DEFERRED_G16[key] in editor.toolTip(), (type(form).__name__, key, editor.toolTip())
+        assert form.editors["marker_hint"].isEnabled(), type(form).__name__
+    for key, reason in DEFERRED_G16.items():
+        assert window.controllers.objects.field_state(key)[:2] == (False, reason)
+    assert window.controllers.objects.field_state("marker_hint")[:2] == (True, "")
     # G19: selection stays keyed by objectid; the roster carries no team membership.
     from dataclasses import fields
     from tededit.model import ObjectInfo

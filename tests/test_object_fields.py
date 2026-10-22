@@ -1,7 +1,7 @@
 """Roster preflight, atomic multi-object commits and ordered save replay."""
 from dataclasses import replace
 import pytest
-from editing_helpers import app, object_map, fake_provider
+from editing_helpers import app, object_map, pad_map, fake_provider, fx
 from tededit import kernel
 from tededit.controllers import Controllers
 from tededit.session import Session
@@ -53,7 +53,7 @@ def test_mixed_selection_field_gates(objects):
     doc = objects.session.map_document
     doc.set_object_fields([11], "health", 10)
     assert doc.field_values([11,12], "health") is MIXED
-    assert objects.field_state("vertical_offset")[:2] == (False, "No verified kernel writer for this field")
+    assert objects.field_state("vertical_offset")[:2] == (False, "Layer_Z_Adjust needs the game XML")
     target = PreparedTarget(id(doc), (11,12))
     objects.hub.view.set("faction_filter", frozenset({0})); before = doc.preview_bytes
     assert not objects.set_field("health", 50, target=target) and doc.preview_bytes == before
@@ -63,10 +63,13 @@ def test_mixed_selection_field_gates(objects):
             assert objects.field_state(field.key)[:2] == (False, "Not editable on space maps")
 
 
-def test_new_kernel_row_enables_field(objects, monkeypatch):
-    registry = kernel.import_kernel_module("ted_fields").REGISTRY
-    monkeypatch.setitem(registry, "object.vertical_offset", replace(registry["object.health"], name="object.vertical_offset"))
-    assert objects.field_state("vertical_offset")[0]
+def test_catalogue_hook_enables_vertical_offset(objects):
+    doc = objects.session.map_document
+    doc.layer_z_adjust = lambda type_crc: 0.0
+    objects.select([11])   # the field-state cache keys on the catalogue identity, not the hook
+    assert objects.field_state("vertical_offset") == (True, "", 0.0)
+    objects.select([11, 12])   # z 0 and 5 on flat ground
+    assert objects.field_state("vertical_offset") == (True, "", MIXED)
 
 
 def corrupt_member(objects, mini_id, variant):
@@ -244,7 +247,8 @@ def test_field_gate_never_calls_kernel_planner(objects, monkeypatch):
     monkeypatch.setattr(kernel, "parse_readonly", forbidden)
     for field in FIELDS:
         enabled, reason, _ = objects.field_state(field.key)
-        assert enabled == (field.key in VALUES), (field.key, reason)
+        # The Marker Hint needs no kernel row, pad or game XML (M3).
+        assert enabled == (field.key in VALUES or field.key == "marker_hint"), (field.key, reason)
 
 
 def test_commit_refuses_atomically_when_kernel_planning_fails(objects, monkeypatch):
@@ -305,9 +309,16 @@ def test_field_state_memoised_until_edit(objects, monkeypatch):
         objects.hub.view.set("faction_filter", frozenset({0}))
         refresh(); refresh()
         assert calls == {key: 6 for key in expected}
+        # A rebuilt catalogue (game or mod change) clears the memo, whatever its id().
+        objects.provider.xml = catalogue()
+        refresh(); refresh()
+        assert calls == {key: 7 for key in expected}
+        objects.provider.xml = catalogue()
+        refresh(); refresh()
+        assert calls == {key: 8 for key in expected}
         objects.session.set_document("map", object_map())
         objects.select([11, 12]); refresh(); refresh()
-        assert calls == {key: 7 for key in expected}
+        assert calls == {key: 9 for key in expected}
     finally:
         dock.release(); dock.close()
 
@@ -339,3 +350,268 @@ def test_multi_select_refresh_bounded(objects, monkeypatch):
         assert doc.history.labels == ("Edit Initial Health",)
     finally:
         dock.release(); dock.close()
+
+
+# --- Phase 6 M3 verification criteria: behaviour operation kinds in the kernel bridge ---
+
+def _hints():
+    return kernel.import_kernel_module("ted_marker_hints")
+
+
+def _pads():
+    return kernel.import_kernel_module("ted_build_pads")
+
+
+def _read_hint(raw, objectid):
+    return _hints().marker_hint(kernel.parse_readonly(raw), objectid)
+
+
+@pytest.fixture
+def verified_behaviours(monkeypatch):
+    from tededit import document
+    monkeypatch.setattr(document, "MARKER_HINT_WRITES_VERIFIED", True)
+    monkeypatch.setattr(document, "STARTING_OBJECT_WRITES_VERIFIED", True)
+
+
+@pytest.fixture
+def unverified_behaviours(monkeypatch):
+    """The gates as they stood before the lead confirmed pass54 §5."""
+    from tededit import document
+    monkeypatch.setattr(document, "MARKER_HINT_WRITES_VERIFIED", False)
+    monkeypatch.setattr(document, "STARTING_OBJECT_WRITES_VERIFIED", False)
+
+
+def test_marker_hint_operation_writes_the_0x482_leaf(verified_behaviours):
+    doc = object_map(); raw = doc.preview_bytes
+    assert _read_hint(raw, 11) is None
+    staged = kernel.stage_object_operations(raw, [kernel.ObjectOperation("marker_hint", 11, ("pointguard",))])
+    assert _read_hint(staged, 11) == "pointguard" and _read_hint(staged, 12) is None
+    assert _hints().hint_behaviour(kernel.parse_readonly(staged), 11) is not None
+    replaced = kernel.stage_object_operations(staged, [kernel.ObjectOperation("marker_hint", 11, ("guard",))])
+    assert _read_hint(replaced, 11) == "guard"
+    # 1,672 of the 4,160 shipped hints are empty (pass16 §3): an empty text is
+    # a hint of its own, the leaf stays.
+    emptied = kernel.stage_object_operations(replaced, [kernel.ObjectOperation("marker_hint", 11, ("",))])
+    assert _read_hint(emptied, 11) == ""
+    assert kernel.object_roster(emptied)[0].position == kernel.object_roster(raw)[0].position
+
+
+def test_starting_object_operation_writes_mini_02(verified_behaviours):
+    doc = pad_map(); raw = doc.preview_bytes
+    pads = _pads()
+    assert pads.starting_object(kernel.parse_readonly(raw), 11) == 0
+    crc = pads.type_crc("UC_Rebel_Buildable_Anti_Vehicle_Turret")
+    staged = kernel.stage_object_operations(raw, [kernel.ObjectOperation("starting_object", 11, (crc,))])
+    assert pads.starting_object(kernel.parse_readonly(staged), 11) == crc == 0xAF40FB28
+    cleared = kernel.stage_object_operations(staged, [kernel.ObjectOperation("starting_object", 11, (0,))])
+    assert pads.starting_object(kernel.parse_readonly(cleared), 11) == 0
+    with pytest.raises(kernel.WriteRefusal, match="no 0x476") as info:
+        kernel.stage_object_operations(raw, [kernel.ObjectOperation("starting_object", 12, (crc,))])
+    assert info.value.error_class == "starting-object-invalid"
+
+
+@pytest.mark.parametrize("text", ["nul\0here", "snow☃", "x" * 255])
+def test_marker_hint_refuses_invalid_text_before_writing(verified_behaviours, text):
+    doc = object_map(); raw = doc.preview_bytes
+    ops = [kernel.ObjectOperation("marker_hint", 11, ("fine",)), kernel.ObjectOperation("marker_hint", 12, (text,))]
+    with pytest.raises(kernel.WriteRefusal) as info:
+        kernel.stage_object_operations(raw, ops)
+    assert info.value.error_class == "marker-hint-invalid"
+    assert doc.preview_bytes == raw and _read_hint(raw, 11) is None
+    with pytest.raises(kernel.WriteRefusal):
+        doc._apply_objects(ops, "Edit Marker Hint")
+    assert doc.preview_bytes == raw and not doc.dirty and not doc.history.labels
+
+
+@pytest.mark.parametrize("kind,value,code", [
+    ("marker_hint", ("pointguard",), "marker-hint-unverified"),
+    ("starting_object", (0xAF40FB28,), "starting-object-unverified")])
+def test_behaviour_kinds_refuse_while_unverified(unverified_behaviours, kind, value, code):
+    doc = pad_map(); raw = doc.preview_bytes
+    with pytest.raises(kernel.WriteRefusal) as info:
+        kernel.stage_object_operations(raw, [kernel.ObjectOperation(kind, 11, value)])
+    assert info.value.error_class == code
+    with pytest.raises(kernel.WriteRefusal) as info:
+        doc._apply_objects([kernel.ObjectOperation(kind, 11, value)], "Edit")
+    assert info.value.error_class == code and doc.preview_bytes == raw and not doc.dirty
+
+
+def test_behaviour_kinds_batch_with_one_call_id_and_replay_through_save(verified_behaviours, tmp_path, monkeypatch):
+    doc = object_map()
+    stagings = []
+    original = kernel._stage_behaviours
+    monkeypatch.setattr(kernel, "_stage_behaviours", lambda before, group: stagings.append(len(group)) or original(before, group))
+    ops = [kernel.ObjectOperation("marker_hint", oid, ("objective",)) for oid in (11, 12)]
+    assert doc._apply_objects(ops, "Edit Marker Hint")
+    assert len({op.batch for op in doc.pending_object_ops}) == 1 and stagings == [2]
+    assert len(list(kernel._object_groups(doc.pending_object_ops))) == 1
+    assert doc.dirty and doc.history.labels == ("Edit Marker Hint",)
+    doc.save(tmp_path / "hints.ted")
+    reopened = MapDocument(doc.path)
+    assert [_read_hint(reopened.preview_bytes, oid) for oid in (11, 12, 13)] == ["objective", "objective", None]
+    assert doc.undo() and _read_hint(doc.preview_bytes, 11) is None
+
+
+# --- Phase 6 M3 verification criteria: the three fields through the controller ---
+
+MARKER_HINT_GATE = "Marker hint writes are blocked until verified"
+STARTING_OBJECT_GATE = "Starting object writes are blocked until verified"
+NO_CATALOGUE = "Layer_Z_Adjust needs the game XML"
+
+
+def catalogue():
+    """A tiny XML catalogue: PROP_A is a pad with a faction-headed buildables
+    list (the editor's shape, pass16 §6) and a Layer_Z_Adjust; PROP_B inherits
+    its adjust from a base type."""
+    from tededit.templates import XmlCatalogue
+    parser = kernel.import_kernel_module("xml_tolerant")
+    root, _ = parser.parse_bytes(b"""<Objects>
+      <GroundBuildable Name="PROP_A">
+        <Behavior>TACTICAL_BUILD_OBJECTS, REVEAL</Behavior>
+        <Tactical_Buildable_Objects_Multiplayer>
+          Empire, UC_E_Turret,
+          Rebel, UC_R_Turret, UC_R_Bacta
+        </Tactical_Buildable_Objects_Multiplayer>
+        <Layer_Z_Adjust>3.0</Layer_Z_Adjust>
+      </GroundBuildable>
+      <Props Name="PROP_B"><Variant_Of_Existing_Type>PROP_BASE</Variant_Of_Existing_Type></Props>
+      <Props Name="PROP_BASE"><Layer_Z_Adjust>-1.5</Layer_Z_Adjust></Props>
+    </Objects>""")
+    definitions = {child.attrib["Name"].upper(): child for child in root.children}
+    return XmlCatalogue(definitions, ["Rebel", "Empire", "Neutral"], tuple(definitions),
+                        {"land": (), "space": ()})
+
+
+def hub_for(doc, *, xml=None):
+    hub = Controllers(Session()); hub.session.set_document("map", doc)
+    hub.objects.provider = fake_provider(doc)
+    hub.objects.provider.xml = xml
+    return hub
+
+
+def test_marker_hint_text_round_trip(objects, verified_behaviours, tmp_path):
+    doc = objects.session.map_document; raw = doc.preview_bytes
+    assert objects.field_state("marker_hint") == (True, "", None)
+    assert objects.set_field("marker_hint", "pointguard")
+    assert doc.marker_hint(11) == doc.marker_hint(12) == "pointguard" and doc.marker_hint(13) is None
+    assert doc.dirty and doc.history.labels == ("Edit Marker Hint",) and objects.session.selection == (11, 12)
+    assert objects.field_state("marker_hint") == (True, "", "pointguard")
+    doc.save(tmp_path / "hint.ted")
+    assert MapDocument(doc.path).marker_hint(12) == "pointguard"
+    assert doc.undo() and doc.preview_bytes == raw
+
+
+def test_first_hint_insert_undo_restores_bytes(objects, verified_behaviours):
+    doc = objects.session.map_document; raw = doc.preview_bytes
+    objects.select([11])
+    assert objects.set_field("marker_hint", "guard")
+    assert doc.marker_hint(11) == "guard" and doc.preview_bytes != raw
+    assert doc.undo() and doc.preview_bytes == raw and not doc.dirty
+    assert objects.field_state("marker_hint") == (True, "", None)
+
+
+def test_behaviour_fields_report_their_gates_while_unverified(app, unverified_behaviours):
+    hub = hub_for(pad_map(), xml=catalogue())
+    hub.objects.select([11, 12])
+    assert hub.objects.field_state("marker_hint")[:2] == (False, MARKER_HINT_GATE)
+    hub.objects.select([11])
+    assert hub.objects.field_state("starting_object")[:2] == (False, STARTING_OBJECT_GATE)
+    hub.objects.select([12])
+    assert hub.objects.field_state("starting_object")[:2] == (False, "Not a build pad")
+
+
+def test_starting_object_choice_gated_to_pads(app, verified_behaviours, tmp_path):
+    doc = pad_map(); hub = hub_for(doc, xml=catalogue()); pads = _pads()
+    hub.objects.select([11])
+    assert hub.objects.field_state("starting_object") == (True, "", 0)
+    turret, bacta = (pads.type_crc(name) for name in ("UC_R_TURRET", "UC_R_BACTA"))
+    assert hub.objects.field_choices("starting_object") == (("None", 0), ("UC_R_TURRET", turret), ("UC_R_BACTA", bacta))
+    assert hub.objects.set_field("starting_object", turret)
+    assert doc.starting_object(11) == turret and doc.history.labels == ("Edit Starting Object",) and doc.dirty
+    assert hub.objects.field_state("starting_object") == (True, "", turret)
+    doc.save(tmp_path / "pad.ted")
+    assert MapDocument(doc.path).starting_object(11) == turret
+    hub.objects.select([12])
+    assert hub.objects.field_state("starting_object")[:2] == (False, "Not a build pad")
+    assert hub.objects.field_choices("starting_object") == ()
+    bare = hub_for(pad_map()); bare.objects.select([11])
+    assert bare.objects.field_state("starting_object")[:2] == (False, "Buildables need the game XML")
+
+
+def test_starting_object_mixed_selection_refuses_as_a_whole(app, verified_behaviours):
+    doc = pad_map(); hub = hub_for(doc, xml=catalogue()); raw = doc.preview_bytes
+    hub.objects.select([11, 12])   # a pad and a prop
+    assert hub.objects.field_state("starting_object")[:2] == (False, "Not a build pad")
+    assert not hub.objects.set_field("starting_object", 0x1234)
+    assert doc.preview_bytes == raw and not doc.history.labels and not doc.dirty
+    doc = pad_map(pads=(11, 12)); hub = hub_for(doc, xml=catalogue())   # a Rebel and an Empire pad
+    hub.objects.select([11, 12])
+    assert hub.objects.field_state("starting_object")[:2] == (False, "Build pads offer different objects")
+    doc = pad_map(pads=(11, 13)); hub = hub_for(doc, xml=catalogue())   # two Rebel pads
+    hub.objects.select([11, 13])
+    bacta = _pads().type_crc("UC_R_BACTA")
+    assert hub.objects.field_state("starting_object")[0] and hub.objects.set_field("starting_object", bacta)
+    assert doc.starting_object(11) == doc.starting_object(13) == bacta and len(doc.history.labels) == 1
+
+
+def test_buildables_and_layer_z_adjust_from_the_catalogue():
+    from tededit.templates import buildables_for, layer_z_adjust
+    cat = catalogue()
+    assert buildables_for(cat, "PROP_A", 0) == ("UC_R_TURRET", "UC_R_BACTA")
+    assert buildables_for(cat, "PROP_A", 1) == ("UC_E_TURRET",)
+    assert buildables_for(cat, "PROP_A", 2) == () and buildables_for(cat, "PROP_B", 0) == ()
+    assert buildables_for(cat, "NOT_A_TYPE", 0) is None
+    # An owner past the faction list has no section (tokens before the first header never leak).
+    assert buildables_for(cat, "PROP_A", 99) == () and buildables_for(cat, "PROP_A", -1) == ()
+    assert layer_z_adjust(cat, "PROP_A") == 3.0 and layer_z_adjust(cat, "prop_b") == -1.5
+    assert layer_z_adjust(cat, "PROP_BASE") == -1.5 and layer_z_adjust(cat, "NOT_A_TYPE") is None
+
+
+@pytest.mark.parametrize("kind", ["land", "space"])
+def test_vertical_offset_is_ground_relative(app, tmp_path, kind):
+    """z = terrain + Layer_Z_Adjust + offset on land, Layer_Z_Adjust + offset
+    on space (pass54 §3); the field shows the offset back."""
+    import numpy as np
+    from editing_helpers import make_editable_map
+    from tededit.terrain import sample_height
+    if kind == "land":
+        values = np.zeros((33, 33), dtype=np.int16); values[16, 16] = 4096   # 200 world units at (320, 320)
+        doc = make_editable_map(tmp_path, values, objects=(
+            fx.modern_object_record(11, 123, (320, 320, 0), (0, 0, 0)),
+            fx.modern_object_record(12, 123, (330, 320, 75), (0, 0, 0))))
+        world = doc.heights.astype(np.float32) * doc.height_scale
+        ground = lambda obj: float(sample_height(world, *obj.position[:2]))
+    else:
+        doc = object_map("space"); ground = lambda obj: 0.
+    hub = hub_for(doc); hub.objects.select([11, 12])
+    assert hub.objects.field_state("vertical_offset")[:2] == (False, NO_CATALOGUE)
+    doc.layer_z_adjust = lambda type_crc: 3.0
+    hub = hub_for(doc); hub.objects.select([11, 12])
+    assert hub.objects.field_state("vertical_offset")[0]
+    assert hub.objects.set_field("vertical_offset", 2)
+    for oid in (11, 12):
+        obj = doc.object(oid)
+        assert obj.position[2] == pytest.approx(ground(obj) + 3 + 2, abs=1e-4)
+    assert doc.field_values([11, 12], "vertical_offset") == pytest.approx(2, abs=1e-4)
+    assert doc.history.labels == ("Edit Vertical Offset",) and doc.dirty
+    if kind == "land":
+        assert doc.object(11).position[2] == pytest.approx(205, abs=1e-3)
+
+
+def test_ground_height_matches_sampling_the_scaled_map():
+    """ground_height converts only the four cells it blends; the value is
+    bit-identical to sample_height over the whole scaled map, edges and
+    clamps included."""
+    import numpy as np
+    from types import SimpleNamespace
+    from tededit.object_fields import ground_height
+    from tededit.terrain import sample_height
+    rng = np.random.default_rng(3)
+    heights = rng.integers(-32768, 32767, size=(37, 53), dtype=np.int16)
+    doc = SimpleNamespace(kind="land", heights=heights, height_scale=0.0471)
+    world = heights.astype(np.float32) * doc.height_scale
+    points = [(rng.uniform(-200, 1300), rng.uniform(-200, 900)) for _ in range(500)]
+    points += [(0., 0.), (52 * 20., 36 * 20.), (52 * 20. + 5, 36 * 20. + 5), (10., 719.99), (-1., -1.)]
+    for x, y in points:
+        assert ground_height(doc, x, y) == sample_height(world, x, y)
+    assert ground_height(SimpleNamespace(kind="space", heights=heights, height_scale=1.), 10., 10.) == 0.

@@ -33,6 +33,59 @@ class XmlCatalogue:
     categories: dict[str, str] = field(default_factory=dict)
 
 
+def _type_chain(catalogue, type_name):
+    synth = kernel.import_kernel_module("ted_object_synth")
+    try:
+        return synth, synth._type_chain(catalogue.definitions, type_name)
+    except (KeyError, ValueError):
+        return synth, None
+
+
+def buildables_for(catalogue, type_name, owner) -> tuple[str, ...] | None:
+    """The owner faction's section of the type's buildables list, in order.
+
+    The editor's Starting Object combo lists the entries of the pad type's
+    list that belong to the owner's faction (DECOMPILED FUN_1400a9810 and
+    FUN_14026b850, pass54 §5): the list is `Tactical_Buildable_Objects_
+    Multiplayer` or `_Campaign` by a runtime game-mode flag whose editor
+    setting is OPEN; TED-Edit takes Multiplayer and falls back to Campaign
+    when it is absent (the two agree on every shipped skirmish pad). The
+    sections are headed by faction names. None when the type is unknown.
+    """
+    synth, chain = _type_chain(catalogue, type_name)
+    if chain is None:
+        return None
+    node = next((found for tag in ("TACTICAL_BUILDABLE_OBJECTS_MULTIPLAYER", "TACTICAL_BUILDABLE_OBJECTS_CAMPAIGN")
+                 if (found := synth._nearest(chain, tag)) is not None and found.text.strip()), None)
+    if node is None:
+        return ()
+    factions = [faction.upper() for faction in catalogue.factions]
+    if owner is None or not 0 <= owner < len(factions):
+        return ()
+    wanted = factions[owner]
+    section, names = None, []
+    for token in synth.token_list(node.text):
+        if token in factions:
+            section = token
+        elif section == wanted:
+            names.append(token)
+    return tuple(names)
+
+
+def layer_z_adjust(catalogue, type_name) -> float | None:
+    """The type's Layer_Z_Adjust along its variant chain, 0 when unset, None
+    when the type is not in the catalogue (pass54 §3: the editor adds it to
+    every object's z)."""
+    synth, chain = _type_chain(catalogue, type_name)
+    if chain is None:
+        return None
+    node = synth._nearest(chain, "LAYER_Z_ADJUST")
+    try:
+        return float(node.text.strip()) if node is not None and node.text.strip() else 0.
+    except ValueError:
+        return 0.
+
+
 class TemplateProvider:
     def __init__(self, document, names=None, index=None):
         self.document = document

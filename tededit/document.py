@@ -46,6 +46,13 @@ class ObjectClipboardEntry:
 
 PLAYABLE_BOUNDS = {"map.playable_min": "map.playable_max", "map.playable_max": "map.playable_min"}
 
+# Phase 6 M3 (G16): the Marker Hint and Starting Object writers were gated
+# until the comparison with the editor's pass16 saves (pass54 §5, lead
+# confirmed 2026-10-21), as OBJECT_WRITES_VERIFIED was for the position and
+# rotation writers. The flags stay as the switch a failed live load resets.
+MARKER_HINT_WRITES_VERIFIED = True
+STARTING_OBJECT_WRITES_VERIFIED = True
+
 
 def _bounds_xy(value):
     """(x, y) of a playable corner; a scalar variant ({"form": "scalar", ...}
@@ -98,6 +105,9 @@ class MapDocument:
         # Lowercase texture stems from game data; the window fills it in.
         self.texture_catalog = None
         self.obstacle_footprint = lambda type_crc: None
+        # The type's Layer_Z_Adjust from the game XML (0 when unset), None
+        # without a catalogue: Vertical Offset refuses then (pass54 §3).
+        self.layer_z_adjust = lambda type_crc: None
         # (radius, passability bits) of a raised base shield type, else None;
         # the window fills it in (placement_tools.shield_occupation).
         self.shield_occupation = lambda type_crc: None
@@ -136,6 +146,7 @@ class MapDocument:
         self._read_cache_revision = None
         self._derived_reads = {}
         self._saved_objects = self.objects
+        self._saved_object_ops = ()
         self._saved_features = (self.decals, self.tracks, self.zones)
         self.selection = set()
         self._settings_signature = self._saved_settings_signature = None
@@ -188,8 +199,12 @@ class MapDocument:
 
     @property
     def dirty(self):
+        # A Marker Hint or Starting Object write changes record bytes outside
+        # the roster (0x482, 0x476): the object operations since the last
+        # save tell, since undo and redo restore them exactly.
         return (self._transform_state[0] != self._saved_transform_state[0]
                 or bool(self._changes()) or self.objects != self._saved_objects
+                or tuple(self.pending_object_ops) != self._saved_object_ops
                 or (self.decals, self.tracks, self.zones) != self._saved_features
                 or (self._settings_signature or self._initial_settings_signature)
                 != (self._saved_settings_signature or self._initial_settings_signature))
@@ -461,10 +476,20 @@ class MapDocument:
             raise error.with_traceback(None)
         return value
 
+    def marker_hint(self, objectid):
+        """The object's Marker Hint text, None without a 0x482 leaf (kernel read)."""
+        from . import fields
+        return kernel.import_kernel_module("ted_marker_hints").marker_hint(fields.view(self).ted, objectid)
+
+    def starting_object(self, objectid):
+        """A build pad's Starting Object CRC (0 for None), None when not a pad."""
+        from . import fields
+        return kernel.import_kernel_module("ted_build_pads").starting_object(fields.view(self).ted, objectid)
+
     def field_values(self, objectids, key):
         from .object_fields import MIXED, display_value, field_for
         field = field_for(key)
-        values = [display_value(self.object(oid), field) for oid in objectids]
+        values = [display_value(self.object(oid), field, self) for oid in objectids]
         return values[0] if values and all(value == values[0] for value in values) else MIXED
 
     def set_object_fields(self, objectids, key, value) -> None:
@@ -540,7 +565,9 @@ class MapDocument:
             if kernel._local_object_operation(op):
                 edit = kernel.import_kernel_module("ted_edit")
                 if (op.kind == "delete" and not edit.OBJECT_DELETE_VERIFIED
-                        or op.kind in ("move", "rotate", "field") and not edit.OBJECT_WRITES_VERIFIED):
+                        or op.kind in ("move", "rotate", "field") and not edit.OBJECT_WRITES_VERIFIED
+                        or op.kind == "marker_hint" and not MARKER_HINT_WRITES_VERIFIED
+                        or op.kind == "starting_object" and not STARTING_OBJECT_WRITES_VERIFIED):
                     return self._replay_operations()
                 if op.in_map:
                     from .templates import IN_MAP_DUPLICATE_VERIFIED
@@ -1375,6 +1402,7 @@ class MapDocument:
         self._object_preview_bytes = staged
         self.objects = opened.model.objects
         self._saved_objects = self.objects
+        self._saved_object_ops = tuple(self.pending_object_ops)
         self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
         self._saved_features = (self.decals, self.tracks, self.zones)
         self._saved_settings_signature = self._settings_signature

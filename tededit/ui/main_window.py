@@ -829,6 +829,7 @@ class MainWindow(QMainWindow):
         self.template_provider.document = document
         document.texture_catalog = self.texture_catalog
         document.obstacle_footprint = self._obstacle_footprint
+        document.layer_z_adjust = self._layer_z_adjust
         document.shield_occupation = self._shield_occupation
         document.occupancy = self._occupancy
         self._refresh_templates()
@@ -1627,14 +1628,28 @@ class MainWindow(QMainWindow):
         if key not in cache:
             if getattr(self, "_footprints_cached_only", False):
                 return None  # resolving on a worker (_push_obstacles)
-            names = getattr(self, "_obstacle_names", None)
-            if names is None or names[0] is not catalogue:
-                crc = kernel.import_kernel_module("crc").eaw_crc32
-                names = (catalogue, {crc(name): name for name in catalogue.definitions})
-                self._obstacle_names = names
-            cache[key] = obstacle_footprint(self.game_data, catalogue, names[1], type_crc)
+            names = self._catalogue_names(catalogue)
+            cache[key] = obstacle_footprint(self.game_data, catalogue, names, type_crc)
             self._obstacle_footprints = cache
         return cache[key]
+
+    def _catalogue_names(self, catalogue):
+        """CRC -> type name of the catalogue's definitions, built once per catalogue."""
+        names = getattr(self, "_obstacle_names", None)
+        if names is None or names[0] is not catalogue:
+            crc = kernel.import_kernel_module("crc").eaw_crc32
+            names = (catalogue, {crc(name): name for name in catalogue.definitions})
+            self._obstacle_names = names
+        return names[1]
+
+    def _layer_z_adjust(self, type_crc):
+        """The type's Layer_Z_Adjust for the Vertical Offset field (pass54 §3)."""
+        from ..templates import layer_z_adjust
+        catalogue = self.template_provider.xml
+        if catalogue is None:
+            return None
+        name = self._catalogue_names(catalogue).get(type_crc)
+        return None if name is None else layer_z_adjust(catalogue, name)
 
     def _placement_geometry(self, gx, gy, endx, endy, line):
         return self.controllers.objects.placement_geometry(gx, gy, endx, endy, line)

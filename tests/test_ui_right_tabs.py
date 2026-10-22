@@ -48,8 +48,37 @@ def test_selection_tab_mixed_and_disabled_reasons(modern_objects):
     form = editor(window)
     assert form.editors["health"].lineEdit().placeholderText() == "Mixed"
     assert not form.editors["vertical_offset"].isEnabled()
-    assert "No verified kernel writer" in form.editors["vertical_offset"].toolTip()
+    assert "Layer_Z_Adjust needs the game XML" in form.editors["vertical_offset"].toolTip()
     assert not form.z.isEnabled() and "terrain" in form.z.toolTip()
+
+
+@pytest.mark.parametrize("shell_name", ["legacy", "modern"])
+def test_fields_render_in_both_shells(make_window, app, monkeypatch, shell_name):
+    """G16: the Properties dock and the Selection tab both show a line edit
+    for Marker Hint and a combo for Starting Object, and commit one entry."""
+    from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QLineEdit
+    from tededit import document as document_module
+    from test_ui_shells import objects_window
+    monkeypatch.setattr(document_module, "MARKER_HINT_WRITES_VERIFIED", True)
+    window = objects_window(make_window, app)
+    if shell_name == "modern":
+        from test_ui_interface_switch import switch
+        assert switch(window, app, "modern")[0]
+        window.shell.activate_entry("Objects")
+    window.controllers.objects.select([11, 12]); app.processEvents()
+    form = window.properties_dock if shell_name == "legacy" else editor(window)
+    hint, pad, offset = (form.editors[key] for key in ("marker_hint", "starting_object", "vertical_offset"))
+    assert isinstance(hint, QLineEdit) and hint.isEnabled() and hint.text() == ""
+    assert isinstance(pad, QComboBox) and not pad.isEnabled() and pad.toolTip() == "Not a build pad"
+    assert isinstance(offset, QDoubleSpinBox) and not offset.isEnabled()
+    hint.setText("pointguard"); hint.textEdited.emit("pointguard"); hint.editingFinished.emit()
+    app.processEvents()
+    doc = window.document
+    assert doc.marker_hint(11) == doc.marker_hint(12) == "pointguard" and doc.marker_hint(13) is None
+    assert doc.history.labels == ("Edit Marker Hint",) and doc.dirty
+    assert hint.text() == "pointguard" and hint.placeholderText() == ""
+    window.controllers.objects.select([11, 13]); app.processEvents()
+    assert hint.text() == "" and hint.placeholderText() == "Mixed"
 
 
 @pytest.mark.parametrize("key,value", [("health", 10), ("angle_x", 90), ("x", 90)])

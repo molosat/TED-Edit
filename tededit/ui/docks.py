@@ -436,6 +436,10 @@ class ObjectPropertiesMixin:
             elif field.kind == "owner":
                 widget = QComboBox(body)
                 widget.addItems([f"Owner {i}" for i in range(12)])
+            elif field.kind == "choice":
+                widget = QComboBox(body)   # filled per selection from field_choices
+            elif field.kind == "text":
+                widget = QLineEdit(body)
             else:
                 widget = self._spin(body)
             self.editors[field.key] = widget
@@ -462,6 +466,10 @@ class ObjectPropertiesMixin:
             self._links.connect(widget.lineEdit().textChanged, self._editor_changed)
             self._links.connect(widget.valueChanged, self._editor_changed)
             self._links.connect(widget.editingFinished, self._commit_editors)
+        elif isinstance(widget, QLineEdit):
+            # Typed text is a draft until the edit is left, like a spin's.
+            self._links.connect(widget.textEdited, self._editor_changed)
+            self._links.connect(widget.editingFinished, self._commit_editors)
         else:
             signal = widget.checkStateChanged if isinstance(widget, QCheckBox) else widget.currentIndexChanged
             self._links.connect(signal, self._editor_changed)
@@ -472,7 +480,7 @@ class ObjectPropertiesMixin:
         if isinstance(widget, QCheckBox) and widget.checkState() == Qt.PartiallyChecked:
             return
         self._capture(key)
-        if not isinstance(widget, QDoubleSpinBox):
+        if not isinstance(widget, (QDoubleSpinBox, QLineEdit)):
             self._commit_editors()
 
     def _capture(self, key):
@@ -563,6 +571,15 @@ class ObjectPropertiesMixin:
                 elif isinstance(widget, QCheckBox):
                     widget.setTristate(value is MIXED)
                     widget.setCheckState(Qt.PartiallyChecked if value is MIXED else Qt.Checked if value else Qt.Unchecked)
+                elif isinstance(widget, QLineEdit):
+                    widget.setPlaceholderText("Mixed" if value is MIXED else "")
+                    widget.setText("" if value is MIXED or value is None else str(value))
+                elif field.kind == "choice":
+                    choices = self.controller.field_choices(key)
+                    widget.clear()
+                    for label, data in choices: widget.addItem(label, data)
+                    widget.setCurrentIndex(next((i for i, (_, data) in enumerate(choices)
+                                                 if value is not MIXED and value == data), -1))
                 else:
                     catalogue = getattr(self.controller.provider,"xml",None)
                     factions = catalogue.factions if catalogue else []
@@ -593,7 +610,10 @@ class ObjectPropertiesMixin:
             if isinstance(widget, QDoubleSpinBox):
                 value = read_pending(widget,"objects.properties") if previous is MIXED else pending_value(widget,"objects.properties",previous)
             elif isinstance(widget, QCheckBox): value = widget.isChecked()
-            else: value = widget.currentIndex()
+            elif isinstance(widget, QLineEdit): value = widget.text()
+            else:
+                data = widget.currentData()   # a choice combo carries its value; the owner combo its index
+                value = widget.currentIndex() if data is None else data
             if values_equal(value, previous):
                 self._drafts.pop(key,None); self._baselines.pop(key,None); self._draft_generations.pop(key,None)
                 continue

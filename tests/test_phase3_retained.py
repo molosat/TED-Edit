@@ -56,10 +56,19 @@ def test_m1_frozen_target_selection_and_history(app):
     assert hub.session.jump("map",0) and doc.preview_bytes == raw
 
 
-@pytest.mark.parametrize("key", ["vertical_offset","marker_hint","starting_object"])
-def test_m1_deferred_g16_reason(app,key):
+G16_GATES = {"vertical_offset": "Layer_Z_Adjust needs the game XML",
+             "starting_object": "Not a build pad",
+             "marker_hint": ""}
+
+
+@pytest.mark.parametrize("key", G16_GATES)
+def test_m3_g16_gate_reasons(app, key):
+    """Phase 6 M3 built the three fields: on a plain map the Marker Hint is
+    writable, the others refuse with their own reason (no game XML, not a
+    pad); the verification gates' reasons are pinned in test_object_fields.py::
+    test_behaviour_fields_report_their_gates_while_unverified."""
     hub=Controllers(Session());hub.session.set_document("map",object_map());hub.objects.select([11,12])
-    assert hub.objects.field_state(key)[:2] == (False,"No verified kernel writer for this field")
+    assert hub.objects.field_state(key)[:2] == (not G16_GATES[key], G16_GATES[key])
 
 
 def test_m1_g19_deferred_reason():
@@ -183,7 +192,6 @@ def test_phase3_matrix_covers_every_delivered_row():
 
 
 DEFERRED = {
- "G16-fields": "No verified kernel writer for this field",
  "G19": "The roster has no team-membership mapping; selection is keyed by objectid",
  "planet-filter": "The planet filter is optional and not scheduled",   # Phase 5 (Phase 4 Deferred list)
 }
@@ -194,12 +202,7 @@ def test_phase3_deferred_row_reason(app, row):
     reason = DEFERRED[row]
     hub = Controllers(Session())
     keys = {key for key, _ in hub.registry.settings()} | {key for key, _ in hub.registry.commands()}
-    if row == "G16-fields":
-        hub.session.set_document("map", object_map()); hub.objects.select([11, 12])
-        for key in ("vertical_offset", "marker_hint", "starting_object"):
-            assert hub.objects.field_state(key)[:2] == (False, reason)
-        assert _defined("test_ui_shells.py", "test_phase3_deferred_rows_show_their_reasons")
-    elif row == "G19":
+    if row == "G19":
         from dataclasses import fields
         from tededit.model import ObjectInfo
         assert not {"team_id", "team_members"} & {f.name for f in fields(ObjectInfo)}, reason

@@ -175,7 +175,7 @@ HAZARDS = {
  "K23": (AVOIDED, (("test_features.py", "test_zone_geometry_stage_replay_save_undo"),)),
  "K24": ("Avoided (Phase 3/4: field edits are history entries; G16's unwritable fields refuse with the reason)",
          (("test_object_fields.py", "test_mixed_place_field_place_survives_save"),
-          ("test_phase3_retained.py", "test_m1_deferred_g16_reason"))),
+          ("test_phase3_retained.py", "test_m3_g16_gate_reasons"))),
  "K25": ("Avoided (Phase 5: leaving the tool after playback)",
          (("test_playback.py", "test_playback_never_reloads_or_edits_the_map"),
           ("test_playback.py", "test_swap_pauses_and_resumes_playback"))),
@@ -316,7 +316,7 @@ def test_no_retained_row_is_deferred(make_window, app):
     from test_phase3_retained import DEFERRED as phase3
     from test_phase4_retained import DEFERRED as phase4
     from tededit.ui.shells.modern import DEFERRED_REASON
-    assert set(phase3) == {"G16-fields", "G19", "planet-filter"}
+    assert set(phase3) == {"G19", "planet-filter"}   # G16's fields landed in Phase 6 M3
     assert set(phase4) == {"planet-filter"}
     for table in (phase3, phase4):
         for row, reason in table.items():

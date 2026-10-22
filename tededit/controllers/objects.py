@@ -128,7 +128,7 @@ class ObjectsController(ToolController):
         self._roster = {}
         self._map_types = frozenset()
         self._field_states = {}
-        self._field_preview = None
+        self._field_preview = self._field_catalogue = None
         self.hovered_id = None
         self._hover_ordinals = {}
 
@@ -611,14 +611,33 @@ class ObjectsController(ToolController):
         from ..object_fields import field_for, field_gate, MIXED
         doc, ids = self.session.map_document, self.selected_ids()
         preview = doc.preview_bytes if doc is not None else None
-        if self._field_preview is not preview:
-            self._field_states.clear()
-            self._field_preview = preview
+        self._drop_stale_field_states(preview)
         cache_key = (id(doc), key, ids)
         if cache_key not in self._field_states:
-            enabled, reason = field_gate(field_for(key), doc, ids, hidden_ids=self._hidden)
+            enabled, reason = field_gate(field_for(key), doc, ids, hidden_ids=self._hidden, provider=self.provider)
             value = doc.field_values(ids, key) if enabled else MIXED
             self._field_states[cache_key] = enabled, reason, value
+        return self._field_states[cache_key]
+
+    def _drop_stale_field_states(self, preview):
+        """The cache holds for one preview and one catalogue object: a
+        rebuilt catalogue clears it (an id() key could be reused once the
+        old catalogue is freed)."""
+        xml = getattr(self.provider, "xml", None)
+        if self._field_preview is not preview or self._field_catalogue is not xml:
+            self._field_states.clear()
+            self._field_preview, self._field_catalogue = preview, xml
+
+    def field_choices(self, key):
+        """A choice field's (label, value) pairs for the selection, () when
+        the field is not a choice or is disabled."""
+        from ..object_fields import field_choices, field_for
+        if not self.field_state(key)[0]:
+            return ()
+        doc, ids = self.session.map_document, self.selected_ids()
+        cache_key = (id(doc), "choices:" + key, ids)
+        if cache_key not in self._field_states:
+            self._field_states[cache_key] = field_choices(field_for(key), doc, ids, self.provider) or ()
         return self._field_states[cache_key]
 
     def set_field(self, key, value, *, target: PreparedTarget | None = None) -> bool:
@@ -655,7 +674,7 @@ class ObjectsController(ToolController):
         if key not in ("xy", "z"):
             from ..object_fields import field_for, field_gate, field_operations
             field = field_for(key)
-            enabled, reason = field_gate(field, doc, target.objectids)
+            enabled, reason = field_gate(field, doc, target.objectids, provider=self.provider)
             if not enabled:
                 self.report("warning", reason)
                 raise ValueError(reason)

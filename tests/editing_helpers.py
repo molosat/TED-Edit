@@ -27,9 +27,10 @@ def object_map(kind="land", count=6):
         tree, node = kernel.import_kernel_module("ted_templates").parse_record(record)
         minis = kernel._modules().objects._transform_minis(node)
         payload = b"".join(fx.mini(m.mini_id, bytes(m.payload)) for m in minis)
+        # Mini 0x09 is the saved-behaviour count a first Marker Hint flips 0 -> 1.
         extra = (fx.mini(2, struct.pack("<I", i % 2)) + fx.mini(3, struct.pack("<f", 1.0))
                  + fx.mini(0x0B, b"\0") + fx.mini(0x28, b"\1")
-                 + fx.mini(0x29, b"\0") + fx.mini(0x34, b"\0"))
+                 + fx.mini(0x29, b"\0") + fx.mini(0x34, b"\0") + fx.mini(0x09, b"\0" * 4))
         records.append(fx.chunk(0x44C,
             fx.chunk(0x454, fx.mini(0, b"\0"*8) + fx.mini(1, b"\0"*8))
             + fx.chunk(0x459, fx.chunk(0x4B0, payload+extra), container_bit=True), container_bit=True))
@@ -37,6 +38,22 @@ def object_map(kind="land", count=6):
            layers=fx.layer_list(fx.retail_like_names())), extra_terrain=fx.passability_chunk([1]*1089))
            if kind == "land" else fx.space_map(*records))
     return MapDocument.from_bytes(raw, Path("objects.ted"))
+
+
+def pad_map(kind="land", count=6, pads=(11,)):
+    """object_map() whose ``pads`` carry an empty build-pad leaf (0x476/c:1)."""
+    from pathlib import Path
+    m = kernel._modules()
+    synth = kernel.import_kernel_module("ted_object_synth")
+    ChunkNode, RawBody, SrcSpan = (getattr(m.format, name) for name in ("ChunkNode", "RawBody", "SrcSpan"))
+    tree = m.format.parse(object_map(kind, count).preview_bytes)
+    body = synth._chunk(1, synth._BUILD_BODY)
+    for objectid in pads:
+        record = m.objects._object_records(tree)[m.objects.resolve_objectid(tree, objectid)]
+        record.body.children.append(ChunkNode(type_id=0x476, raw_size_word=0x80000000 | len(body),
+                                              body=RawBody(body), src_span=SrcSpan(0, 0)))
+    tree._source = None
+    return MapDocument.from_bytes(tree.to_bytes(), Path("pads.ted"))
 
 
 def fake_provider(document):

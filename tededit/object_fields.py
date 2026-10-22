@@ -7,6 +7,14 @@ if TYPE_CHECKING:
 
 MIXED = object()
 
+# Gate reasons of the Phase 6 M3 fields (pass54 §3, §5).
+MARKER_HINT_GATE = "Marker hint writes are blocked until verified"
+STARTING_OBJECT_GATE = "Starting object writes are blocked until verified"
+NOT_A_PAD = "Not a build pad"
+PADS_DIFFER = "Build pads offer different objects"
+NO_BUILDABLES = "Buildables need the game XML"
+NO_LAYER_Z = "Layer_Z_Adjust needs the game XML"
+
 
 @dataclass(frozen=True)
 class PreparedTarget:
@@ -19,37 +27,71 @@ class ObjectField:
     key: str
     kernel: str
     label: str
-    kind: Literal["angle3", "percent", "int", "bool", "owner", "bit"]
+    kind: Literal["angle3", "percent", "int", "bool", "owner", "bit", "float", "text", "choice"]
     bit: int | None
     applicability: Literal["land", "space", "both"]
 
 
 FIELDS = (
     *(ObjectField(f"angle_{axis}", "object.rotation", f"{axis.upper()} Angle", "angle3", None, "both") for axis in "xyz"),
-    ObjectField("vertical_offset", "object.vertical_offset", "Vertical Offset", "int", None, "both"),
+    # z = terrain + Layer_Z_Adjust + offset on land, Layer_Z_Adjust + offset on
+    # space (DECOMPILED FUN_14007E4E0 case 3 / FUN_140066bd0, pass54 §3),
+    # written through the verified position row.
+    ObjectField("vertical_offset", "object.position", "Vertical Offset", "float", None, "both"),
     ObjectField("health", "object.health", "Initial Health", "percent", None, "land"),
     ObjectField("enable_level", "object.enable_level", "Enable Level", "int", None, "land"),
     ObjectField("reflection", "object.render_flags", "Reflection", "bit", 0, "land"),
     ObjectField("refraction", "object.render_flags", "Refraction", "bit", 1, "land"),
     ObjectField("owner", "object.owner", "Player Owner", "owner", None, "land"),
-    ObjectField("marker_hint", "object.marker_hint", "Marker Hint", "int", None, "both"),
-    ObjectField("starting_object", "object.starting_object", "Starting Object", "bool", None, "both"),
+    # The 0x482 leaf (ted_marker_hints) and a pad's 0x476 mini 02
+    # (ted_build_pads): behaviour operations, not 0x4B0 property minis.
+    ObjectField("marker_hint", "object.marker_hint", "Marker Hint", "text", None, "both"),
+    ObjectField("starting_object", "object.starting_object", "Starting Object", "choice", None, "both"),
     ObjectField("spawns_garrisons", "object.spawns_garrisons", "Spawns Garrisons", "bool", None, "land"),
     ObjectField("ai_usable", "object.ai_usable", "AI Usable", "bool", None, "land"),
 )
+
+BEHAVIOUR_FIELDS = {"marker_hint": "marker_hint", "starting_object": "starting_object"}   # key -> op kind
 
 
 def field_for(key):
     return next(f for f in FIELDS if f.key == key)
 
 
-def stored_value(obj, field):
+def ground_height(document, x, y):
+    """The bilinear terrain height under (x, y) on a land map, 0 on space."""
+    if document.kind != "land" or document.heights is None:
+        return 0.
+    import numpy as np
+    from .terrain import CELL_SIZE
+    # sample_height over heights * height_scale, converting only the four
+    # cells it blends (the whole map per call cost ~0.5 ms an object).
+    heights = document.heights
+    h, w = heights.shape
+    gx, gy = np.clip(x / CELL_SIZE, 0, w - 1), np.clip(y / CELL_SIZE, 0, h - 1)
+    ix, iy = int(gx), int(gy)
+    jx, jy = min(ix + 1, w - 1), min(iy + 1, h - 1)
+    tx, ty = gx - ix, gy - iy
+    c = heights[[iy, iy, jy, jy], [ix, jx, ix, jx]].astype(np.float32) * document.height_scale
+    return float((1 - ty) * ((1 - tx) * c[0] + tx * c[1]) + ty * ((1 - tx) * c[2] + tx * c[3]))
+
+
+def _offset_base(document, obj):
+    """terrain + Layer_Z_Adjust, what the Vertical Offset sits on."""
+    adjust = document.layer_z_adjust(obj.type_crc)
+    return ground_height(document, *obj.position[:2]) + (0. if adjust is None else float(adjust))
+
+
+def stored_value(obj, field, document=None):
     if field.kernel == "object.rotation": return obj.rotation
+    if field.key == "marker_hint": return document.marker_hint(obj.objectid)
+    if field.key == "starting_object": return document.starting_object(obj.objectid)
+    if field.key == "vertical_offset": return obj.position[2] - _offset_base(document, obj)
     return dict(obj.fields).get(field.kernel)
 
 
-def display_value(obj, field):
-    value = stored_value(obj, field)
+def display_value(obj, field, document=None):
+    value = stored_value(obj, field, document)
     if value is None: return None
     if field.kind == "angle3": return value["xyz".index(field.key[-1])]
     if field.kind == "percent": return value * 100
@@ -61,6 +103,20 @@ def display_value(obj, field):
 def field_operations(field, document, objectids, value=MIXED):
     operations = []
     for oid in objectids:
+        if field.key in BEHAVIOUR_FIELDS or field.key == "vertical_offset":
+            obj = document.object(oid)
+            if field.key == "vertical_offset":
+                offset = stored_value(obj, field, document) if value is MIXED else float(value)
+                z = _offset_base(document, obj) + offset
+                operations.append(kernel.ObjectOperation("move", oid, (*obj.position[:2], z)))
+                continue
+            current = stored_value(obj, field, document)
+            if field.key == "marker_hint":
+                encoded = ("" if current is None else current) if value is MIXED else str(value)
+            else:
+                encoded = (0 if current is None else current) if value is MIXED else int(value)
+            operations.append(kernel.ObjectOperation(BEHAVIOUR_FIELDS[field.key], oid, (encoded,)))
+            continue
         matches = document.object_occurrences().get(oid, ())
         obj = matches[0] if len(matches) == 1 else None
         if obj is None and value is not MIXED:
@@ -80,32 +136,101 @@ def field_operations(field, document, objectids, value=MIXED):
     return operations
 
 
+def _resolve(document, ids, hidden_ids):
+    """The selection's single, visible roster entries, or the first refusal."""
+    roster = document.object_occurrences()
+    objects = {}
+    for oid in ids:
+        matches = roster.get(oid, ())
+        if len(matches) != 1:
+            return None, f"OBJECTID {oid}: " + ("Object is missing" if not matches else "Object id is duplicated")
+        if oid in hidden_ids:
+            return None, f"OBJECTID {oid}: Hidden objects cannot be edited"
+        objects[oid] = matches[0]
+    return objects, ""
+
+
+def field_choices(field, document, objectids, provider=None):
+    """A choice field's (label, value) pairs for the selection, () otherwise.
+
+    Starting Object lists "None" then the owner faction's buildables of the
+    pad's type (DECOMPILED FUN_1400a9810, pass54 §5); None when the game XML
+    is unavailable, a type is unknown, or the pads' lists differ.
+    """
+    if field.kind != "choice" or document is None:
+        return ()
+    catalogue = getattr(provider, "xml", None)
+    if catalogue is None:
+        return None
+    from .templates import buildables_for
+    pads = kernel.import_kernel_module("ted_build_pads")
+    lists = set()
+    for oid in objectids:
+        obj = document.object(oid)
+        names = buildables_for(catalogue, provider.type_name(obj), obj.owner)
+        if names is None:
+            return None
+        lists.add(names)
+    if len(lists) != 1:
+        return None
+    return (("None", 0), *((name, pads.type_crc(name)) for name in lists.pop()))
+
+
+def _behaviour_gate(field, document, ids, hidden_ids, provider):
+    from . import document as flags
+    objects, reason = _resolve(document, ids, hidden_ids)
+    if objects is None:
+        return False, reason
+    if field.key == "marker_hint":
+        for oid in ids:
+            try:
+                document.marker_hint(oid)
+            except ValueError as exc:
+                return False, f"OBJECTID {oid}: cannot read the Marker Hint: {exc}"
+        if not flags.MARKER_HINT_WRITES_VERIFIED:
+            return False, MARKER_HINT_GATE
+        return True, ""
+    for oid in ids:
+        try:
+            if document.starting_object(oid) is None:
+                return False, NOT_A_PAD
+        except ValueError as exc:
+            return False, f"OBJECTID {oid}: cannot read the Starting Object: {exc}"
+    if not flags.STARTING_OBJECT_WRITES_VERIFIED:
+        return False, STARTING_OBJECT_GATE
+    if getattr(provider, "xml", None) is None:
+        return False, NO_BUILDABLES
+    if field_choices(field, document, ids, provider) is None:
+        return False, PADS_DIFFER
+    return True, ""
+
+
 def field_gate(field: ObjectField, document: "MapDocument", objectids: Iterable[int], *,
-               hidden_ids=frozenset()) -> tuple[bool, str]:
+               hidden_ids=frozenset(), provider=None) -> tuple[bool, str]:
     """Preflight held roster data; full atomic validation belongs to commit."""
     try:
+        if document is None: return False, "Open a map"
+        ids = tuple(objectids)
+        if not ids: return False, "Select objects"
+        if field.key in BEHAVIOUR_FIELDS:
+            return _behaviour_gate(field, document, ids, hidden_ids, provider)
         registry = kernel.import_kernel_module("ted_fields").REGISTRY
         row = registry.get(field.kernel)
         if row is None: return False, "No verified kernel writer for this field"
-        if document is None: return False, "Open a map"
         if row.access not in ("read-write", "read-write-oracle") or not any(p.writable for p in row.paths):
             return False, "Kernel field is read-only"
         if row.applicability not in ("both", document.kind):
             return False, "Not editable on space maps" if document.kind == "space" else "Not editable on land maps"
         edit = kernel.import_kernel_module("ted_edit")
-        if field.kernel == "object.rotation" and not edit.OBJECT_WRITES_VERIFIED:
+        if field.kernel in ("object.rotation", "object.position") and not edit.OBJECT_WRITES_VERIFIED:
             return False, "Object writes are blocked until verified"
-        ids = tuple(objectids)
-        if not ids: return False, "Select objects"
-        roster = document.object_occurrences()
-        for oid in ids:
+        objects, reason = _resolve(document, ids, hidden_ids)
+        if objects is None:
+            return False, reason
+        for oid, obj in objects.items():
             def refused(reason):
                 return False, f"OBJECTID {oid}: {reason}"
-            matches = roster.get(oid, ())
-            if len(matches) != 1:
-                return refused("Object is missing" if not matches else "Object id is duplicated")
-            if oid in hidden_ids: return refused("Hidden objects cannot be edited")
-            minis = dict(matches[0].fields).get("object.transform_minis", ())
+            minis = dict(obj.fields).get("object.transform_minis", ())
             payloads = [payload for mini, payload in minis if mini == row.mini_id]
             if len(payloads) != 1:
                 return refused(f"cannot set {field.kernel!r}: structural resolution is "
@@ -128,6 +253,8 @@ def field_gate(field: ObjectField, document: "MapDocument", objectids: Iterable[
                 except Exception as exc:
                     return refused(f"cannot set {field.kernel!r}: concomitant payload fails "
                                    f"codec {row.codec_name!r} for {field.kernel!r}: {exc}")
+            if field.key == "vertical_offset" and document.layer_z_adjust(obj.type_crc) is None:
+                return False, NO_LAYER_Z
         return True, ""
     except Exception as exc:
         return False, kernel.error_message(exc)

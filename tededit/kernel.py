@@ -530,7 +530,7 @@ class ObjectOperation:
 def _local_object_operation(op):
     """Known writers confined to objects, team/index data and base markers."""
     return (isinstance(op, ObjectOperation)
-            and op.kind in ("move", "rotate", "field", "place", "duplicate", "delete")
+            and op.kind in ("move", "rotate", "field", "place", "duplicate", "delete", *_BEHAVIOUR_KINDS)
             and (op.kind != "field" or op.value[0] in (
                 "object.position", "object.rotation", "object.owner", "object.health",
                 "object.enable_level", "object.ai_usable", "object.spawns_garrisons",
@@ -748,12 +748,51 @@ def object_edit(op):
 
 _EDIT_KINDS = ("field", "move", "rotate", "delete")
 _SYNTHESIS_KINDS = ("place", "duplicate")
+# Behaviour leaves outside the 0x4B0 property minis: the Marker Hint (0x482,
+# with its first HINT behaviour) and a build pad's Starting Object (0x476
+# mini 02), written by the kernel's ted_marker_hints / ted_build_pads. Each
+# kind is gated by its own verification flag on the document module until
+# the lead's live comparison with the editor (pass54 §5).
+_BEHAVIOUR_KINDS = ("marker_hint", "starting_object")
+_BEHAVIOUR_GATES = {"marker_hint": ("MARKER_HINT_WRITES_VERIFIED", "marker-hint-unverified",
+                                    "Marker hint writes are blocked until verified"),
+                    "starting_object": ("STARTING_OBJECT_WRITES_VERIFIED", "starting-object-unverified",
+                                        "Starting object writes are blocked until verified")}
+
+
+def behaviour_gate(kind):
+    """Raise the kind's refusal while its live comparison is pending."""
+    from . import document
+    flag, code, reason = _BEHAVIOUR_GATES[kind]
+    if not getattr(document, flag):
+        raise WriteRefusal(code, reason)
+
+
+def _stage_behaviours(before, group):
+    """One parse and one encode for a call's hint or starting-object writes.
+
+    Every op is gated and its value validated by the kernel writer before the
+    bytes change; a refusal anywhere in the group leaves ``before`` as it was.
+    """
+    m = _modules(editing=False)
+    writers = {"marker_hint": import_kernel_module("ted_marker_hints").set_marker_hint,
+               "starting_object": import_kernel_module("ted_build_pads").set_starting_object}
+    for op in group:
+        behaviour_gate(op.kind)
+    tree = m.format.parse(before)
+    for op in group:
+        try:
+            writers[op.kind](tree, op.objectid, op.value[0])
+        except ValueError as exc:
+            raise WriteRefusal(op.kind.replace("_", "-") + "-invalid", error_message(exc)) from exc
+    return tree.to_bytes()
 
 
 def _object_family(op):
     if isinstance(op, ObjectOperation):
         if op.kind in _EDIT_KINDS: return _EDIT_KINDS
         if op.kind in _SYNTHESIS_KINDS: return _SYNTHESIS_KINDS
+        if op.kind in _BEHAVIOUR_KINDS: return _BEHAVIOUR_KINDS
     return None
 
 
@@ -789,6 +828,9 @@ def stage_object_operations(before, operations):
                 for item in group:
                     if item.kind == "move": object_position(tree, None, *item.value)
             before = m.edit.apply_edits(before, [object_edit(item) for item in group], kind=kind)[0]
+            continue
+        if op.kind in _BEHAVIOUR_KINDS:
+            before = _stage_behaviours(before, group)
             continue
         before = _synthesize_objects(before, tree, kind, group)
     return before
