@@ -312,6 +312,7 @@ def test_native_view_puts_shadows_after_the_opaque_sky_and_before_water(app):
         status = []
         background_draws, opaque_draws, transparent_draws = [], [("house",)], [("tree",)]
         shadow_draws = [("volume",)]
+        silhouette_draws = []
         def set_shadows(self, value):
             calls.append(("objects shadows", value))
         def __getattr__(self, name):
@@ -355,6 +356,7 @@ def test_native_view_ends_with_heat_and_bloom_and_follows_the_layers(app):
         status = []
         background_draws, opaque_draws, transparent_draws, shadow_draws = [], [("house",)], [("tree",)], []
         heat_draws = [("bacta",)]
+        silhouette_draws = []
         def __getattr__(self, name):
             return lambda *args: None
     class Post:
@@ -392,6 +394,7 @@ def test_native_view_places_the_overlays_and_follows_the_tool(app):
         status = []
         background_draws, opaque_draws, transparent_draws = [], [("house",)], [("tree",)]
         shadow_draws, heat_draws = [], []
+        silhouette_draws = []
         def object_boxes(self, ids=None, select=False):
             return {7: np.array(((1., 2., 3.), (4., 5., 6.)))}
         def __getattr__(self, name):
