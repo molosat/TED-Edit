@@ -23,6 +23,13 @@ def test_section_3_1_bindings_and_no_conflicts(registry):
     assert ("rail.1", "viewport") in b["1"] and registry.conflicts() == []
     for key, cid in (("[", "brush.smaller"), ("]", "brush.larger"), ("Home", "camera.home")):
         assert (cid, "viewport") in b[key]
+    # D2, D3, D5, D6 and C4-C6: the editor's View shortcuts, the clipboard aliases and the moved extras.
+    for key, cid in (("Ctrl+W", "view.toggle_wireframe"), ("Ctrl+H", "view.toggle_objects"),
+                     ("Ctrl+I", "view.toggle_water"), ("Ctrl+F", "view.toggle_fog"),
+                     ("Shift+Del", "objects.cut"), ("Ctrl+Ins", "objects.copy"), ("Shift+Ins", "objects.paste")):
+        assert (cid, "global") in b[key], key
+    for key, cid in (("Q", "objects.rotate_left"), ("E", "objects.rotate_right")):
+        assert (cid, "viewport") in b[key], key
 
 
 def test_tool_hotkeys_ctrl_f1_to_f4(registry):

@@ -480,6 +480,32 @@ def test_each_layer_chip_updates_setting_and_view_setter(make_window, flat_map, 
         assert setters[key] in calls, key
 
 
+@pytest.mark.parametrize("shell", ["legacy", "modern"])
+def test_layer_shortcut_commands_reach_the_view(make_window, flat_map, monkeypatch, app, shell):
+    # D2/D5/D6: Ctrl+W/I/F run these commands; the flag flips and the 3D view's setter gets it.
+    from test_ui_interface_switch import switch
+    window = make_window()
+    window.show_document(flat_map)
+    if shell == "modern":
+        assert switch(window, app, "modern") == (True, "")
+    else:
+        window.tabs.setCurrentIndex(1)                # Legacy builds its 3D view on first show
+        app.processEvents()
+    window.controllers.session_controller._values["renderer"] = "Direct3D9"
+    view = window.terrain_view
+    assert view is not None, window.renderer_failure
+    calls = {}
+    for method in ("set_wireframe", "set_show_water", "set_show_fog"):
+        monkeypatch.setattr(view, method, lambda *args, name=method: calls.__setitem__(name, args))
+    for key, setter in (("wireframe", "set_wireframe"), ("water", "set_show_water"), ("fog", "set_show_fog")):
+        before = window.controllers.view.get(key + "_visible")
+        calls.clear()
+        window.controllers.registry.run("view.toggle_" + key)
+        app.processEvents()
+        assert window.controllers.view.get(key + "_visible") is not before, key
+        assert calls[setter][0] is (not before), key
+
+
 def test_minimap_deferred_delete_cancels_worker_before_late_delivery(hub, app):
     queue, host = Queue(), Host()
     widget = Minimap(hub, host, worker_pool=queue)
