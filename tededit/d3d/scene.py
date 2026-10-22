@@ -8,8 +8,8 @@ import numpy as np
 from ..gamedata import texture_path
 from .renderer import UnknownParameterError
 from .terrain_lighting import cloud_planes, same_lighting, settings_revision, terrain_lighting
-from .terrain_passes import (baked_chunk_indices, changed_box, chunk_counts, chunk_geometry, chunk_passes,
-                             chunks_touching, editor_normals, present_slots)
+from .terrain_passes import (baked_chunk_indices, changed_box, chunk_counts, chunk_geometry, chunk_pass_table,
+                             chunk_passes, chunks_touching, editor_normals, present_slots)
 
 TERRAIN_EFFECT = "TerrainRenderBump.fx"
 TERRAIN_PRESET = 0
@@ -52,6 +52,19 @@ def load_texture_bytes(gamedata, names):
         except Exception as exc:
             failures.append(f"{slot}: {exc}")
     return textures, failures
+
+
+def prepare_terrain(model, document):
+    """Fill, off the GUI thread, the caches the first frame of ``model``
+    reads: the editor normals of its heights and every chunk's passes for
+    the document's hole and hard layers (TerrainScene._rebuild asks for the
+    same keys). Nothing is returned; a model without terrain needs nothing."""
+    if model is None or model.heights is None or min(model.heights.shape) < 2:
+        return
+    slots = np.zeros_like(model.heights, dtype=np.uint8) if model.layers is None else model.layers
+    lighting = terrain_lighting(document, present_slots(slots), model.layer_names)
+    editor_normals(model.heights)
+    chunk_pass_table(slots, *TerrainScene._hole_and_hard(lighting), grid_shape=model.heights.shape)
 
 
 def solid_texture(r, g, b, a=255):
@@ -306,15 +319,20 @@ class TerrainScene:
             lighting = self._environment_lighting
         return lighting, key
 
-    def _build_chunks(self, keys, heights, normals, slots, lighting, per_slot, cloud, created):
+    @staticmethod
+    def _hole_and_hard(lighting):
+        return ([s for s, l in lighting.layers.items() if l.hidden],
+                [s for s, l in lighting.layers.items() if l.hard])
+
+    def _build_chunks(self, keys, heights, normals, slots, lighting, per_slot, cloud, created, table=None):
         """{key: new chunk, or None where every slot is a hole} for the
         chunks ``keys``; the resources are also added to ``created``
-        (blocks, meshes, textures)."""
-        hidden = [s for s, l in lighting.layers.items() if l.hidden]
-        hard = [s for s, l in lighting.layers.items() if l.hard]
+        (blocks, meshes, textures). ``table`` holds every chunk's passes
+        (chunk_pass_table); without it each chunk's are computed here."""
+        hidden, hard = self._hole_and_hard(lighting)
         chunks = {}
         for cx, cy in keys:
-            passes = list(chunk_passes(slots, cx, cy, hidden, hard))
+            passes = list(chunk_passes(slots, cx, cy, hidden, hard)) if table is None else table[cx, cy]
             if not passes:
                 chunks[cx, cy] = None
                 continue
@@ -365,12 +383,14 @@ class TerrainScene:
         model = self._model
         slots = self._slots()
         normals = editor_normals(model.heights)
+        table = chunk_pass_table(slots, *self._hole_and_hard(lighting), grid_shape=model.heights.shape)
         created, failures = ([], [], []), []
         try:
             cloud, per_slot, shared = self._shared_textures(lighting, slots, created, failures)
             ny, nx = chunk_counts(model.heights.shape)
             keys = [(cx, cy) for cy in range(ny) for cx in range(nx)]
-            chunks = self._build_chunks(keys, model.heights, normals, slots, lighting, per_slot, cloud, created)
+            chunks = self._build_chunks(keys, model.heights, normals, slots, lighting, per_slot, cloud, created,
+                                        table)
         except Exception:
             self._release_resources(*created)
             raise

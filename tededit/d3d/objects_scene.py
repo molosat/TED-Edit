@@ -1282,6 +1282,11 @@ class ObjectScene:
         return len(self._pending)
 
     @property
+    def uploads_pending(self):
+        """Materials of the current assets still to place or upload."""
+        return self._dirty or bool(self._pending)
+
+    @property
     def background_draws(self):
         """In_Background objects (space), before the depth-only clear."""
         return list(self._lists[0])

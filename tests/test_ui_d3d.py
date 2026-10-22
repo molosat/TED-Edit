@@ -547,3 +547,78 @@ def test_native_view_hands_the_terrain_cloud_texture_to_the_objects(app):
     assert calls[-1] == ("set_cloud_texture", (None,))
     view._scene = view._objects = None
     view.close()
+
+
+def test_native_view_waits_briefly_for_a_texture_load_before_building(app, monkeypatch):
+    """expect_textures: clear-colour frames until the textures land or the
+    wait runs out, so the terrain (and the water bake) is built once, not
+    first with placeholders and again with the delivered textures."""
+    from time import perf_counter
+    from test_d3d_scene import prepared_scene
+    scene, _ = prepared_scene()
+    view = D3DTerrainView()
+    synced = []
+    monkeypatch.setattr(scene, "sync", lambda *args: synced.append(args))
+    view._scene = scene
+    view.set_texture_bytes({})           # a new map: nothing delivered yet
+    assert not view.waiting_for_textures()
+    view.expect_textures(10)             # the window started the load
+    assert view.waiting_for_textures()
+    view._sync_scene(None)
+    assert view.draw_list == [] and synced == []
+    view.set_texture_bytes({1: b"raw texture"})
+    assert not view.waiting_for_textures()
+    view._sync_scene(None)
+    assert len(synced) == 1
+    # The wait has a deadline: a slow (cold) load gets placeholders.
+    view.set_texture_bytes({})
+    view.expect_textures(0.01)
+    assert view.waiting_for_textures()
+    deadline = perf_counter() + 0.05
+    while perf_counter() < deadline:
+        pass
+    assert not view.waiting_for_textures()
+    view._sync_scene(None)
+    assert len(synced) == 2
+    # A failed load, or textures already delivered, means no wait at all.
+    view.expect_textures(10)
+    view.expect_textures(0)
+    assert not view.waiting_for_textures()
+    view.set_texture_bytes({1: b"raw texture"})
+    view.expect_textures(10)
+    assert not view.waiting_for_textures()
+    view._scene = None
+    view.close()
+
+
+def test_native_view_announces_each_run_of_uploads(app):
+    """objects_uploaded once each time the uploads of the assets set run
+    out: after the assets land, and after an edit's placement and uploads
+    (a task held behind them waits for the announcement)."""
+    from types import SimpleNamespace
+    view = D3DTerrainView()
+    announced = []
+    view.objects_uploaded.connect(lambda: announced.append(True))
+    scene = SimpleNamespace(uploads_pending=False, set_assets=lambda assets: None)
+    view._objects = scene
+    view._announce_uploads()
+    assert announced == []            # no assets yet: nothing to announce
+    view.set_object_assets(SimpleNamespace())
+    scene.uploads_pending = True       # placing
+    view._announce_uploads()
+    assert announced == []
+    scene.uploads_pending = False
+    view._announce_uploads()
+    view._announce_uploads()
+    assert len(announced) == 1
+    scene.uploads_pending = True       # an edit: new materials to upload
+    view._announce_uploads()
+    scene.uploads_pending = False
+    view._announce_uploads()
+    assert len(announced) == 2
+    view.set_object_assets(None)
+    scene.uploads_pending = False
+    view._announce_uploads()
+    assert len(announced) == 2
+    view._objects = None
+    view.close()

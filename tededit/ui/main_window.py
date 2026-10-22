@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime
 import sys
 from threading import Event
+from time import monotonic
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -52,6 +53,10 @@ from .new_map_dialog import NewMapDialog
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 DEFAULT_AUTOSAVE_MINUTES = 10
 RENDER_STATS_MS = 250          # the 3D view's draw-call and frame-time readout, polled at 4 Hz (D11)
+# Work parked behind a map load (the thumbnails, the held tasks) starts by
+# then even if the 3D view stopped presenting (its uploads end only while
+# it presents).
+LOAD_RESUME_FALLBACK_MS = 10_000
 WINDOW_STATE_VERSION = 1
 
 
@@ -102,6 +107,28 @@ def _create_opengl_terrain_view(parent):
 # Notification rounds one shell refresh release may run while each round raises
 # new action requests; one more pass then updates actions without notifying.
 _SHELL_REFRESH_PASSES = 8
+# The open map's asset tasks, in load order: the keys of the tasks whose
+# results the 3D view takes up once the map is shown.
+MAP_LOAD_TASKS = ("textures", "object_assets", "particle_assets", "feature_textures")
+# Queued tasks that wait while the 3D view's objects are on their way: the
+# feature previews are a second of background Python on a big map, and
+# the view's placement and uploads are Python on the GUI thread; run
+# together they share the GIL and the objects appear later.
+HELD_TASKS = ("feature_textures",)
+_load_pool = None
+
+
+def map_load_pool():
+    """One worker for the open map's asset tasks (MAP_LOAD_TASKS), started in
+    load order: textures before objects before feature previews.
+    Their Python shares the GIL with the GUI thread, and four of them at
+    once starved it (the first frame waited 0.6 s for the GIL behind them);
+    one at a time costs nothing where the GIL serializes them anyway."""
+    global _load_pool
+    if _load_pool is None:
+        _load_pool = QThreadPool()
+        _load_pool.setMaxThreadCount(1)
+    return _load_pool
 
 
 class MainWindow(QMainWindow):
@@ -167,13 +194,25 @@ class MainWindow(QMainWindow):
         self._background_ready.set()
         self.destroyed.connect(self._background_ready.set)
         self._queued_tasks = []
+        self._tasks_held_since = None
         self._task_start_timer = QTimer(self)
         self._task_start_timer.setSingleShot(True)
         self._task_start_timer.timeout.connect(self._start_queued_tasks)
+        # The held tasks' fallback has its own timer, so the short start timer
+        # stays free for every other task queued meanwhile.
+        self._task_hold_timer = QTimer(self)
+        self._task_hold_timer.setSingleShot(True)
+        self._task_hold_timer.timeout.connect(self._hold_expired)
         self._deferred_task_results = []
         self._task_delivery_timer = QTimer(self)
         self._task_delivery_timer.setSingleShot(True)
         self._task_delivery_timer.timeout.connect(self._deliver_task_results)
+        # (manager generation, thumbnail sources) whose fingerprinting waits
+        # for the open map's load (_map_loading).
+        self._thumbnails_parked = None
+        self._thumbnail_resume_timer = QTimer(self)
+        self._thumbnail_resume_timer.setSingleShot(True)
+        self._thumbnail_resume_timer.timeout.connect(self._launch_parked_thumbnails)
         # Set once the window accepts its close: no worker starts or reports after it.
         self._closed = False
         self._textures_requested = None
@@ -854,10 +893,12 @@ class MainWindow(QMainWindow):
         self.model = model
         self._model_settings_revision = getattr(self.document, 'settings_revision', None)
         self._map_generation += 1
+        self._drop_stale_map_tasks()
         self._textures_requested = None
         self._object_assets_requested = None
         self._particle_assets_requested = None
         self._feature_textures_requested = None
+        self._prepare_terrain_scene(model)
         self._rasters = {}
         self._render_rasters()
         self._clear_terrain_features()
@@ -880,6 +921,24 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{model.path.name} — TED-Edit")
         self.statusBar().showMessage(self.controllers.view.notice or f"{model.width} × {model.height} vertices")
         self._request_feature_textures()
+
+    def _prepare_terrain_scene(self, model):
+        """Compute what the native view's first frame of this map reads from
+        caches (the editor normals, every chunk's passes: 0.15 s of the GUI
+        thread otherwise) on the map-load lane, now, while the GUI thread
+        is still showing the map. Only for a native 3D view, present or
+        chosen; the OpenGL view reads neither."""
+        if model.heights is None:
+            return
+        view = self.terrain_view
+        native = (hasattr(view, "raw_texture_slots") if view is not None
+                  else self.settings.value("terrainRenderer", "OpenGL") == "Direct3D9")
+        if not native:
+            return
+        from ..d3d.scene import prepare_terrain
+        document = self.document
+        self._start_task(("terrain_prep", self._game_generation, self._map_generation),
+                         lambda: prepare_terrain(model, document), at_once=True)
 
     @staticmethod
     def _expand(window, halo, shape):
@@ -1429,9 +1488,49 @@ class MainWindow(QMainWindow):
         for signal, slot in (("stroke_started", self._begin_stroke), ("stroke_moved", self._move_stroke),
                              ("stroke_finished", self._end_stroke), ("objects_picked", self._terrain_objects_picked),
                              ("feature_picked", self._terrain_feature_picked), ("cursor_moved", self.update_readout),
-                             ("cycle_placement", self.controllers.objects.cycle_placement)):
+                             ("cycle_placement", self.controllers.objects.cycle_placement),
+                             ("objects_uploaded", self._objects_uploaded)):
             if hasattr(view, signal):
                 self._terrain_edit_links.connect(getattr(view, signal), slot)
+
+    def _map_loading(self):
+        """The open map's assets are still arriving, or the 3D view is still
+        uploading its objects' materials."""
+        if any(key[0] in MAP_LOAD_TASKS and key[1] == self._game_generation
+               and key[2] == self._map_generation for key in self._tasks):
+            return True
+        view = self.terrain_view
+        pending = getattr(view, "uploads_pending", None)
+        return view is not None and self.view_host.three_d_active() and pending is not None and bool(pending())
+
+    def _after_task(self, key):
+        """A map-load delivery: the settle sweep waits for the load to end
+        (a full collection is ~0.2 s on the GUI thread), and the thumbnails
+        parked behind the load start once it is over."""
+        if key[0] in MAP_LOAD_TASKS and key[1] == self._game_generation and key[2] == self._map_generation:
+            self._load_progressed()
+
+    def _objects_uploaded(self):
+        self._load_progressed()
+
+    def _load_progressed(self):
+        if self._settle_timer.isActive():
+            self._settle_timer.start(collector.delay_ms())
+        if self._queued_tasks:
+            self._task_start_timer.start(100)   # the held tasks look again
+        self._resume_thumbnails()
+
+    def _objects_arriving(self):
+        """The 3D view's objects are on their way: their assets are loading,
+        or the view is still placing and uploading them."""
+        view = self.terrain_view
+        if view is None or not self.view_host.three_d_active():
+            return False
+        if any(key[0] == "object_assets" and key[1] == self._game_generation
+               and key[2] == self._map_generation for key in self._tasks):
+            return True
+        pending = getattr(view, "uploads_pending", None)
+        return pending is not None and bool(pending())
 
 
 
@@ -1935,25 +2034,33 @@ class MainWindow(QMainWindow):
             # parented to the pool until exit, which closing this window is.
             if shiboken6.isValid(task):
                 try:
-                    pool.tryTake(task)
+                    pool.tryTake(task) or map_load_pool().tryTake(task)
                 except RuntimeError:
                     pass
             task.signals.finished.disconnect()
         self._tasks.clear()
         self._task_start_timer.stop()
+        self._task_hold_timer.stop()
         self._queued_tasks.clear()
+        self._tasks_held_since = None
         self._task_delivery_timer.stop()
         self._deferred_task_results.clear()
         self._autosave_running.clear()
         self._autosave_task = None
 
-    def _start_task(self, key, operation):
+    def _start_task(self, key, operation, *, at_once=False):
         if self._closed:
             return
         task = Task(key, operation, self._background_ready)
         self._tasks[key] = task
         task.signals.finished.connect(self._task_finished)
         self._update_progress()
+        if at_once:
+            # Work the GUI thread's own open overlaps with (its numpy and Qt
+            # parts release the GIL): on the map-load lane, ahead of the
+            # asset tasks the quiet period queues.
+            map_load_pool().start(task)
+            return
         self._queued_tasks.append(task)
         # Begin the quiet period on an event-loop turn, after startup/show work.
         call_later(0, self, self._schedule_task_starts)
@@ -1973,9 +2080,59 @@ class MainWindow(QMainWindow):
                 self._task_start_timer.start(25)
             return
         tasks, self._queued_tasks = self._queued_tasks, []
+        held = [task for task in tasks if task.key[0] in HELD_TASKS]
+        if held and self._objects_arriving() and not self._held_too_long():
+            # Kept queued until the objects are up (_load_progressed looks
+            # again), or until the fallback delay from the first hold.
+            if self._tasks_held_since is None:
+                self._tasks_held_since = monotonic()
+                self._task_hold_timer.start(LOAD_RESUME_FALLBACK_MS)
+            self._queued_tasks = held
+            tasks = [task for task in tasks if task.key[0] not in HELD_TASKS]
+        else:
+            self._tasks_held_since = None
+            self._task_hold_timer.stop()
         pool = QThreadPool.globalInstance()
+        lane = {name: rank for rank, name in enumerate(MAP_LOAD_TASKS)}
         for task in tasks:
-            pool.start(task)
+            if task.key[0] not in lane:
+                pool.start(task)
+        for task in sorted((task for task in tasks if task.key[0] in lane), key=lambda task: lane[task.key[0]]):
+            map_load_pool().start(task)
+
+    def _drop_stale_map_tasks(self):
+        """A new map or game: the previous one's lane tasks that have not
+        started never run (their results would only be dropped), so the new
+        map's textures do not wait behind them on the one-worker lane."""
+        current = (self._game_generation, self._map_generation)
+        lane = map_load_pool()
+        for key, task in list(self._tasks.items()):
+            if key[0] not in MAP_LOAD_TASKS or tuple(key[1:3]) == current:
+                continue
+            if task in self._queued_tasks:
+                self._queued_tasks.remove(task)
+            else:
+                try:
+                    taken = shiboken6.isValid(task) and lane.tryTake(task)
+                except RuntimeError:
+                    taken = False
+                if not taken:
+                    continue   # running or done: its delivery is dropped as stale
+            del self._tasks[key]
+            task.signals.finished.disconnect()
+        self._update_progress()
+
+    @Slot()
+    def _hold_expired(self):
+        # The timer's own timeout ends the hold: a coarse timer may fire a
+        # little before the clock says the fallback delay has passed.
+        if self._tasks_held_since is not None:
+            self._tasks_held_since = monotonic() - LOAD_RESUME_FALLBACK_MS / 1000
+        self._start_queued_tasks()
+
+    def _held_too_long(self):
+        since = self._tasks_held_since
+        return since is not None and monotonic() - since >= LOAD_RESUME_FALLBACK_MS / 1000
 
     def _update_progress(self):
         # Thumbnail keys carry the manager's batch ids and generations, not a map generation.
@@ -1993,6 +2150,7 @@ class MainWindow(QMainWindow):
     def set_game_folder(self, root):
         self.thumbnail_manager.stop()
         self._game_generation += 1
+        self._drop_stale_map_tasks()
         cancel_object_templates()
         self._game_root = Path(root) if root else None
         self.game_data = None
@@ -2003,6 +2161,8 @@ class MainWindow(QMainWindow):
         self._mods = (Path(mod),) if mod else ()
         self.template_provider.game = {}
         self.template_provider.xml = None
+        self._thumbnails_parked = None
+        self._thumbnail_resume_timer.stop()
         self._request_catalog_actions()
         self._set_texture_catalog(None)
         self._refresh_track_textures()
@@ -2041,7 +2201,10 @@ class MainWindow(QMainWindow):
             self._deferred_task_results.append((key, result))
             self._schedule_task_delivery()
             return
-        self._apply_task_result(key, result)
+        try:
+            self._apply_task_result(key, result)
+        finally:
+            self._after_task(key)
 
     def _schedule_task_delivery(self, *_):
         if not self._closed and self._deferred_task_results and not self._task_delivery_timer.isActive():
@@ -2069,6 +2232,8 @@ class MainWindow(QMainWindow):
                     self._apply_task_result(key, result)
                 except Exception as exc:
                     self.statusBar().showMessage(f"Background {key[0]} installation failed. {error_message(exc)}")
+                finally:
+                    self._after_task(key)
         finally:
             self._end_shell_refresh(token)
 
@@ -2084,13 +2249,15 @@ class MainWindow(QMainWindow):
                 return
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f'Thumbnails unavailable. {result}')
+            elif self._map_loading():
+                # Fingerprinting is seconds of background Python: started now
+                # it would share the GIL with the map's own asset uploads. It
+                # starts when the load ends (_load_progressed), or after the
+                # fallback delay should the 3D view stop presenting first.
+                self._thumbnails_parked = (key[2], result)
+                self._thumbnail_resume_timer.start(LOAD_RESUME_FALLBACK_MS)
             else:
-                assets, xml, choices = result
-                try:
-                    self.thumbnail_manager.start(assets, xml, choices)
-                except Exception as exc:  # thumbnails never break a game load (§6)
-                    self.thumbnail_manager.stop()
-                    self.statusBar().showMessage(f'Thumbnails unavailable. {exc}')
+                self._launch_thumbnails(key[2], result)
             return
         if key[0] in ("names", "templates", "xml"):
             self._request_catalog_actions()
@@ -2198,6 +2365,8 @@ class MainWindow(QMainWindow):
         elif key == self._textures_requested and self.terrain_view is not None:
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Textures unavailable; using palette colours. {result}")
+                if hasattr(self.terrain_view, "expect_textures"):
+                    self.terrain_view.expect_textures(0)
                 return
             images, failures = result
             if getattr(self.terrain_view, "raw_texture_slots", None) is not None:
@@ -2217,6 +2386,8 @@ class MainWindow(QMainWindow):
         from .background import thumbnail_sources
         if self.game_data is None:
             return
+        self._thumbnails_parked = None
+        self._thumbnail_resume_timer.stop()
         # Resolver construction and fingerprinting both stay on the task pool.
         # The asset browser shows the open map's kind: index those types first.
         shown = getattr(self.session.map_document, 'kind', 'land')
@@ -2247,10 +2418,32 @@ class MainWindow(QMainWindow):
         # Hover and selection readouts name types; refresh them for the new names.
         self.controllers.objects.readout_changed.emit()
 
+    def _launch_thumbnails(self, generation, sources):
+        self._thumbnails_parked = None
+        self._thumbnail_resume_timer.stop()
+        if generation != self.thumbnail_manager.generation or self.game_data is None:
+            return   # stopped (a game change) since the sources were prepared
+        assets, xml, choices = sources
+        try:
+            self.thumbnail_manager.start(assets, xml, choices)
+        except Exception as exc:  # thumbnails never break a game load (§6)
+            self.thumbnail_manager.stop()
+            self.statusBar().showMessage(f'Thumbnails unavailable. {exc}')
+
+    def _launch_parked_thumbnails(self):
+        if self._thumbnails_parked is not None:
+            self._launch_thumbnails(*self._thumbnails_parked)
+
+    def _resume_thumbnails(self):
+        """Start the thumbnails parked behind a map load once it is over."""
+        if self._thumbnails_parked is not None and not self._map_loading():
+            self._launch_thumbnails(*self._thumbnails_parked)
+
     def _tab_changed(self, index):
         if index == 1:
             self._activate_3d()
         self._request_actions()
+        self._resume_thumbnails()
 
     def _activate_3d(self, *, retry=False):
         self._end_stroke()
@@ -2534,6 +2727,8 @@ class MainWindow(QMainWindow):
                 textures[SKY_ASSETS_KEY] = assets
                 return textures, failures + list(assets.failures)
             self._start_task(key, load)
+            if hasattr(self.terrain_view, "expect_textures"):
+                self.terrain_view.expect_textures()
         else:
             self._start_task(key, lambda: load_slot_images(root, names, **options))
 

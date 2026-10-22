@@ -831,8 +831,11 @@ def test_thumbnail_start_failure_never_breaks_game_load(monkeypatch):
     from tededit.ui.main_window import MainWindow
     shown = []
     def boom(*a): raise RuntimeError('synthetic thumbnail start failure')
-    window = SimpleNamespace(_update_progress=lambda *a: None, _game_generation=0,
+    window = SimpleNamespace(_update_progress=lambda *a: None, _game_generation=0, game_data=object(),
                              thumbnail_manager=SimpleNamespace(generation=3, start=boom, stop=lambda: shown.append('stop')),
-                             statusBar=lambda: SimpleNamespace(showMessage=shown.append))
+                             statusBar=lambda: SimpleNamespace(showMessage=shown.append),
+                             _map_loading=lambda: False, _thumbnails_parked=None,
+                             _thumbnail_resume_timer=SimpleNamespace(stop=lambda: None))
+    window._launch_thumbnails = lambda generation, sources: MainWindow._launch_thumbnails(window, generation, sources)
     MainWindow._apply_task_result(window, ('thumbnail_sources', 0, 3), (object(), object(), []))
     assert shown == ['stop', 'Thumbnails unavailable. synthetic thumbnail start failure']

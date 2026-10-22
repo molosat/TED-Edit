@@ -217,6 +217,36 @@ def chunk_passes(slots, cx, cy, hidden_slots=(), hard_slots=()):
                           np.array((-(20*31*cx-10)/640, -(20*31*cy-10)/640, 0, 0), dtype=np.float32))
 
 
+_PASS_TABLE_CACHE = []   # [(key, {(cx, cy): [TerrainPass]})], most recent last
+_PASS_TABLE_CACHE_SIZE = 2
+PASS_TABLE_STATS = {"built": 0}   # computations, for the call-count tests
+
+
+def chunk_pass_table(slots, hidden_slots=(), hard_slots=(), grid_shape=None):
+    """Every chunk's passes (chunk_passes, row-major keys) for the chunk grid
+    of ``grid_shape`` (the heights'; the slots' when omitted), kept for the
+    last two grids and hole/hard sets. The ~600 chunks of a land map cost
+    the GUI thread 0.15 s in its first frame; a background task builds the
+    open map's table while the map is still being shown
+    (scene.prepare_terrain), and the frame reads it. Shared passes are
+    read-only to their scenes."""
+    slots = np.asarray(slots)
+    grid_shape = tuple(slots.shape if grid_shape is None else grid_shape)
+    key = (slots.shape, slots.dtype.str, hash(slots.tobytes()), frozenset(hidden_slots), frozenset(hard_slots),
+           grid_shape)
+    for i, (cached, table) in enumerate(_PASS_TABLE_CACHE):
+        if cached == key:
+            _PASS_TABLE_CACHE.append(_PASS_TABLE_CACHE.pop(i))
+            return table
+    ny, nx = chunk_counts(grid_shape)
+    table = {(cx, cy): list(chunk_passes(slots, cx, cy, hidden_slots, hard_slots))
+             for cy in range(ny) for cx in range(nx)}
+    PASS_TABLE_STATS["built"] += 1
+    _PASS_TABLE_CACHE.append((key, table))
+    del _PASS_TABLE_CACHE[:-_PASS_TABLE_CACHE_SIZE]
+    return table
+
+
 def chunks_touching(changed):
     """Row-major (cx, cy) of the chunks whose 32x32 vertex grid (chunk_grid)
     holds a True vertex of the ``changed`` grid. Edge rows and columns

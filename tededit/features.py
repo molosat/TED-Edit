@@ -2,7 +2,13 @@
 
 from dataclasses import dataclass, fields
 from functools import lru_cache
+import hashlib
+import json
 import math
+import os
+from pathlib import Path
+import threading
+import types
 
 from . import kernel
 from .collector import paused
@@ -234,6 +240,12 @@ def stage(before, operations, *, results=None):
 # GIL and always move the pair together, so a race costs a decode, never a
 # mismatched entry.
 _zone_cache = [None, ()]
+# The decode of a leaf also lands on disk, keyed by the leaf's bytes and the
+# kernel decoder's file: the decode is pure Python over one chunk record per
+# zone cell (0.5 s on the GUI thread for a 2000-object map), and a map's leaf
+# is the same bytes every time it opens. Bump for a change in what is stored.
+ZONE_DISK_CACHE_VERSION = 1
+ZONE_DISK_CACHE_STATS = {"hits": 0, "misses": 0}
 
 
 def _zone_infos(payload):
@@ -242,15 +254,106 @@ def _zone_infos(payload):
     cached, infos = _zone_cache
     if type(payload) is bytes and payload == cached:
         return infos
-    decoded = kernel.import_kernel_module("ted_hint_zones").parse(payload)
-    infos = tuple(ZoneInfo(z.zone_id, z.name, z.centre,
-        tuple((h.token, h.value) for h in z.hints),
-        tuple((c.target_id, c.code) for c in z.connections), tuple(z.cells), z.hint_count,
-        getattr(z, "zone_id_width", 8), z.colour)
-        for z in decoded.zones)
+    path = _zone_disk_cache_path(payload) if type(payload) is bytes else None
+    infos = _read_zone_disk_cache(path) if path is not None else None
+    if infos is None:
+        decoded = kernel.import_kernel_module("ted_hint_zones").parse(payload)
+        infos = tuple(ZoneInfo(z.zone_id, z.name, z.centre,
+            tuple((h.token, h.value) for h in z.hints),
+            tuple((c.target_id, c.code) for c in z.connections), tuple(z.cells), z.hint_count,
+            getattr(z, "zone_id_width", 8), z.colour)
+            for z in decoded.zones)
+        if path is not None:
+            ZONE_DISK_CACHE_STATS["misses"] += 1
+            _write_zone_disk_cache(path, infos)
+    else:
+        ZONE_DISK_CACHE_STATS["hits"] += 1
     if type(payload) is bytes:
         _zone_cache[:] = [payload, infos]
     return infos
+
+
+@lru_cache(maxsize=1)
+def _zone_decoder_fingerprint():
+    """The identity (size and mtime) of the kernel decoder's file and of the
+    kernel modules it imports as modules (a ``from x import y`` is not seen;
+    bump ZONE_DISK_CACHE_VERSION then), or None when it has no file: the disk
+    cache is then off."""
+    try:
+        decoder = kernel.import_kernel_module("ted_hint_zones")
+        folder = Path(decoder.__file__).resolve().parent
+        sources = {Path(decoder.__file__).resolve()}
+        for value in vars(decoder).values():
+            source = getattr(value, "__file__", None) if isinstance(value, types.ModuleType) else None
+            if source and Path(source).resolve().parent == folder:
+                sources.add(Path(source).resolve())
+        stats = [os.stat(source) for source in sorted(sources)]
+    except (AttributeError, OSError, TypeError, kernel.KernelNotFound, ImportError):
+        return None
+    digest = hashlib.sha256(repr([(s.st_size, s.st_mtime_ns) for s in stats]).encode("ascii"))
+    return digest.hexdigest()[:16]
+
+
+def _zone_disk_cache_path(payload):
+    fingerprint = _zone_decoder_fingerprint()
+    if fingerprint is None or len(payload) < ZONE_DISK_CACHE_MIN_BYTES:
+        return None
+    from .gamedata import _cache_dir
+    digest = hashlib.sha256(payload).hexdigest()[:32]
+    return _cache_dir() / f"zones-{digest}-{fingerprint}-v{ZONE_DISK_CACHE_VERSION}.json"
+
+
+# A small leaf decodes faster than its cache file reads.
+ZONE_DISK_CACHE_MIN_BYTES = 16 * 1024
+
+
+def _tuple_or_none(value):
+    return None if value is None else tuple(value)
+
+
+def _read_zone_disk_cache(path):
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["version"] != ZONE_DISK_CACHE_VERSION:
+            return None
+        infos = []
+        for zone_id, name, centre, hints, connections, cells, hint_count, id_width, colour in saved["zones"]:
+            flat = iter(cells)
+            infos.append(ZoneInfo(zone_id, name, _tuple_or_none(centre),
+                                  tuple((token, value) for token, value in hints),
+                                  tuple((target, code) for target, code in connections),
+                                  tuple(zip(flat, flat, flat)), hint_count, id_width, _tuple_or_none(colour)))
+        return tuple(infos)
+    except Exception:
+        return None
+
+
+def _write_zone_disk_cache(path, infos):
+    """Best effort: an unwritable cache never fails an open."""
+    zones = [[z.zone_id, z.name, z.centre, z.hints, z.connections,
+              [value for cell in z.cells for value in cell], z.hint_count, z.id_width, z.colour]
+             for z in infos]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staged = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+        staged.write_text(json.dumps({"version": ZONE_DISK_CACHE_VERSION, "zones": zones}), encoding="utf-8")
+        os.replace(staged, path)
+    except OSError:
+        return
+    _prune_zone_disk_cache(path.parent)
+
+
+# Each saved version of a map with zones adds a file; keep the newest few.
+ZONE_DISK_CACHE_KEEP = 32
+
+
+def _prune_zone_disk_cache(folder):
+    try:
+        files = sorted(folder.glob("zones-*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+        for stale in files[ZONE_DISK_CACHE_KEEP:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _record(records, index, family):

@@ -41,6 +41,9 @@ DEFAULT_CLEAR = (0.12, 0.16, 0.20)
 # thread idle for half the frame's cost (at most MAX_IDLE_GAP), so background
 # Python threads (thumbnail indexing, the particle worker) get the GIL.
 INTERACTIVE_PERIOD = .016
+# How long frames wait for a texture load under way before building the
+# terrain with placeholders (expect_textures).
+TEXTURES_WAIT_S = .75
 IDLE_PERIOD = 1. / 30.
 IDLE_COST_SHARE = .5
 MAX_IDLE_GAP = .033
@@ -88,6 +91,8 @@ class D3DView(CameraSurface, QWidget):
     first_presented = Signal(float)
     # The new HWND, once the renderer has been recreated on it.
     native_window_replaced = Signal(int)
+    # Every material of the object assets last set is uploaded (once per set).
+    objects_uploaded = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -117,6 +122,7 @@ class D3DView(CameraSurface, QWidget):
         self._timer.timeout.connect(self.render)
         self._frame_start = self._frame_end = None   # perf_counter() of the last frame
         self._frame_cost = 0.
+        self._textures_due = None   # perf_counter() until which frames wait for a texture load
         self._interactive_until = 0.
         self.native_window_generation = 0
         self._hwnd = None
@@ -544,6 +550,7 @@ class D3DTerrainView(D3DView):
         self._show_ranges = False
         self._rings_for, self._rings = None, ()
         self._object_assets = None
+        self._uploads_announced = True
         self._raw_textures = {}
         self._decals, self._tracks = ((), True, 1.0), ((), True, 1.0)
         self._clock = monotonic()
@@ -646,8 +653,27 @@ class D3DTerrainView(D3DView):
         # Placeholders are drawn while textures load; report fallbacks only for
         # a delivered set, not for the empty set before the background load ends.
         self._textures_delivered = bool(textures)
+        self._textures_due = None
         if self._scene is not None:
             self._set_scene_textures()
+
+    def expect_textures(self, seconds=TEXTURES_WAIT_S):
+        """A texture load is under way: frames wait up to ``seconds`` for it
+        before building the terrain with placeholders. A warm load lands in
+        0.2 s, and building the chunks twice (placeholders, then the delivered
+        textures, each with a whole water bake) cost the GUI thread 0.4 s more
+        than waiting. 0 (or a delivery) ends the wait."""
+        delivered = getattr(self, "_textures_delivered", False)
+        self._textures_due = None if seconds <= 0 or delivered else perf_counter() + seconds
+
+    def waiting_for_textures(self):
+        due = self._textures_due
+        if due is None:
+            return False
+        if getattr(self, "_textures_delivered", False) or perf_counter() >= due:
+            self._textures_due = None
+            return False
+        return True
 
     def _set_scene_textures(self):
         terrain = {k: v for k, v in self._raw_textures.items()
@@ -1050,10 +1076,25 @@ class D3DTerrainView(D3DView):
     def set_object_assets(self, assets):
         """Object types, ALOs and texture bytes from the background loader."""
         self._object_assets = assets
+        self._uploads_announced = assets is None
         if self._objects is not None:
             self._objects.set_assets(assets)
         if self._particles is not None:
             self._particles.set_object_assets(assets)
+
+    def uploads_pending(self):
+        """Materials of the object assets last set still to place or upload."""
+        return (self._object_assets is not None and self._objects is not None
+                and bool(self._objects.uploads_pending))
+
+    def _announce_uploads(self):
+        """objects_uploaded once each time the uploads run out: after the
+        assets land, and after an edit's placement and uploads."""
+        if self.uploads_pending():
+            self._uploads_announced = False
+        elif not self._uploads_announced:
+            self._uploads_announced = True
+            self.objects_uploaded.emit()
 
     def set_show_light(self, show):
         # Baked bytes are ignored by the game's terrain vertex shader (pass40).
@@ -1120,6 +1161,11 @@ class D3DTerrainView(D3DView):
                 particles.frame_end(self.next_frame_due(start))
 
     def _sync_scene(self, renderer):
+        if self.waiting_for_textures():
+            # Clear-colour frames until the textures land or the wait runs
+            # out (expect_textures): no placeholder terrain to build twice.
+            self.draw_list = []
+            return
         if self._scene is not None:
             # One camera and size for the whole frame (view_camera copies the pose).
             camera, size = self.view_camera, self._pixel_size()
@@ -1192,6 +1238,7 @@ class D3DTerrainView(D3DView):
             self._objects.set_lighting(self._scene.lighting if has_terrain else None)
             self._objects.set_shadows(self._shadows_drawn())
             self._objects.sync(camera, *size, monotonic() - self._clock)
+            self._announce_uploads()
             return list(self._objects.status) + self._sync_shadows()
         except WindowLostError:
             raise  # target rendering lost the HWND; render() recreates the device
