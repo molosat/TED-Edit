@@ -285,3 +285,16 @@ def test_raw_hook_loads_all_used_colour_normal_and_cloud_bytes(app, settings, mo
     wait_until(lambda: len(window.terrain_view.images) == 5)
     assert window.terrain_view.images == {key: b"mod"+name.encode() for key, name in names.items()}
     window.close()
+
+
+def test_a_game_switch_forgets_the_previous_install_s_parsed_xml(app, settings, monkeypatch, tmp_path):
+    forgotten = []
+    monkeypatch.setattr(MainWindow, "_start_task", lambda self, key, operation: None)
+    monkeypatch.setattr(main_window, "create_terrain_view", FakeTerrain)
+    monkeypatch.setattr(main_window, "forget_parsed_xml", lambda: forgotten.append(True))
+    window = MainWindow()
+    count = len(forgotten)
+    window.set_game_folder(tmp_path / "other")
+    assert len(forgotten) == count + 1
+    window.set_game_folder(tmp_path / "other")            # the same install again keeps its parse
+    assert len(forgotten) == count + 1

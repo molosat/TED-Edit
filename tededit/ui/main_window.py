@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog, QLa
 from .. import brushes, collector, kernel
 from ..autosave import AutosaveStore
 from ..document import MapDocument, SaveRefused
+from ..definitions import forget_parsed_xml
 from ..gamedata import find_game_roots
 from ..kernel import error_message
 from ..feature_preview import composite_features, decal_image, feature_previews
@@ -2152,6 +2153,7 @@ class MainWindow(QMainWindow):
         self._game_generation += 1
         self._drop_stale_map_tasks()
         cancel_object_templates()
+        previous = self._game_root, self._mods
         self._game_root = Path(root) if root else None
         self.game_data = None
         # Parsed object types, ALOs and textures are shared by one installation's loads.
@@ -2159,6 +2161,10 @@ class MainWindow(QMainWindow):
         self._particle_asset_cache = None
         mod = self.settings.value("modFolder", "")
         self._mods = (Path(mod),) if mod else ()
+        if (self._game_root, self._mods) != previous:
+            # The previous install's XML (~100 MB on FoC) is never read again;
+            # re-applying the same one keeps a parse that may be in flight.
+            forget_parsed_xml()
         self.template_provider.game = {}
         self.template_provider.xml = None
         self._thumbnails_parked = None

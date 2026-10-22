@@ -483,7 +483,10 @@ def test_real_map_minimap_metrics(make_window, renderer, monkeypatch):
     # The plan gates the minimap-attributable heartbeat gap: the minimap's own
     # main-thread work plus its worker's overlap (counted as if it held the
     # GIL throughout). Renderer frames and the rest of the shell's repaint are
-    # reported, not gated. Virtual overrides are patched before the window
+    # reported, not gated. The worker term is wall time, so it also counts the
+    # worker's waits for a GIL the GUI thread holds: Python in the renderer's
+    # frames stretches it (2026-10-22: worst 8.5-8.9 ms in a full-file D3D9
+    # run after an earlier change cut the per-frame Python; 16.01 ms before it). Virtual overrides are patched before the window
     # exists so the C++ callers see the timed methods.
     spans = []
     def timed(kind, method):
@@ -629,7 +632,10 @@ def test_real_map_minimap_metrics(make_window, renderer, monkeypatch):
         assert percentile(switch_ms, .95) < 200
         assert percentile(dispatch_ms, .95) <= 8
         assert percentile(install_ms, .95) <= 4
-        assert edit_gap <= 16
+        worst = sorted(zip(attributed, edit_beats), key=lambda pair: pair[0][0], reverse=True)[:3]
+        assert edit_gap <= 16, "worst beats (attributed, beat, frame, minimap, worker ms): " + repr(
+            [(round(a, 2), round(g, 2), round(f, 2), round(overlap("minimap", *b), 2), round(overlap("worker", *b), 2))
+             for (a, g, f), b in worst])
         assert ready_ms and ready_ms[0] <= 500
     finally:
         released.set()

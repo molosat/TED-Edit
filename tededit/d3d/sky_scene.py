@@ -52,6 +52,14 @@ _SAMP_MAGFILTER, _SAMP_MINFILTER, _SAMP_MIPFILTER, _LINEAR = 5, 6, 7, 2
 _CUBE_VIEWS, _CUBE_PROJECTION = cube_views(), cube_projection()
 
 
+def _terrain_bounds(heights):
+    """What dome_position reads of the heights (shape, float32 min and max):
+    the world cache's key, so an edit in place is seen at the next set_model."""
+    if heights is None or not np.size(heights):
+        return None
+    return heights.shape, float(np.float32(np.min(heights))), float(np.float32(np.max(heights)))
+
+
 def _float_bits(value):
     return int(np.array(value, dtype=np.float32).view(np.uint32))
 
@@ -69,6 +77,7 @@ class SkyScene:
         self.renderer, self.effects = renderer, effects
         self._model = self._document = None
         self._heights = None
+        self._terrain_bounds = None
         self.settings = None
         self._settings_stale = True
         self._external_lighting = None
@@ -105,6 +114,7 @@ class SkyScene:
     def set_model(self, model):
         self._model = model
         self._heights = None if model is None else model.heights
+        self._terrain_bounds = _terrain_bounds(self._heights)
 
     def set_document(self, document):
         """Settings are re-read at the next sync (a design decisions this after edits);
@@ -350,10 +360,10 @@ class SkyScene:
     def _world(self, index, role, item, eye, view, sun, cube=False):
         """item_world, kept while the pose, the sun, the settings and the
         heights it reads stay (a billboard's needs the eye and the view)."""
-        key = (self.version, self.settings, self._heights, None if eye is None else eye.tobytes(),
+        key = (self.version, self.settings, self._terrain_bounds, None if eye is None else eye.tobytes(),
                view.tobytes(), sun.tobytes())
         cached = self._worlds.get((index, role))
-        if binding.FRAME_CACHE and cached is not None and cached[0][2] is key[2] and cached[0] == key:
+        if binding.FRAME_CACHE and cached is not None and cached[0] == key:
             return cached[1]
         world = item_world(item, self.settings, self._heights, eye, view, sun, cube=cube)
         self._worlds[index, role] = (key, world)

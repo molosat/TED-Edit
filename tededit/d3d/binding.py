@@ -15,6 +15,11 @@ What invalidates a shadowed value (Renderer calls the forget methods):
 - while a block is being recorded nothing is skipped, or the block would
   miss the value.
 
+Invariant the scenes keep (nothing enforces it): a parameter key of an
+effect is either bound directly or recorded in that effect's parameter
+blocks, never both. A key set directly every frame and also applied by a
+block would read as unchanged after the block's draw and be skipped wrongly.
+
 FRAME_CACHE switches the scenes' input-keyed caches (the water's target
 passes, the sky's per-item worlds and constants) off for the equivalence
 tests, which compare the device state the draws see with and without them.

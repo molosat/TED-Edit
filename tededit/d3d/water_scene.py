@@ -159,10 +159,14 @@ class WaterScene:
 
     def set_terrain(self, terrain):
         """The TerrainScene whose chunk passes the reflections bake."""
+        if terrain is not self._terrain:
+            self._cube_key = self._pass_key = None    # the passes drew the old scene
         self._terrain = terrain
 
     def set_sky(self, sky):
         """The SkyScene whose domes the sky cube and the Ice reflection draw."""
+        if sky is not self._sky:
+            self._cube_key = self._pass_key = None    # the cube and the Ice passes drew the old sky
         self._sky = sky
 
     def set_visible(self, visible):

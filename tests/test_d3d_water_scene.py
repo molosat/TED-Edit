@@ -290,3 +290,20 @@ def test_a_new_hole_set_rebuilds_the_water_once(monkeypatch):
     scene.sync(camera, 640, 480)
     scene.set_model(model)
     assert not scene._dirty
+
+
+def test_a_new_sky_or_terrain_drops_the_cached_target_keys(monkeypatch):
+    # The cube and the passes drew the old scene: a swap must render them again.
+    scene, renderer, terrain, camera, _loaded, _settings = build(monkeypatch=monkeypatch)
+    scene._cube_key = scene._pass_key = ("cached",)
+    scene.set_terrain(terrain)
+    assert scene._pass_key == ("cached",)                  # the same terrain keeps them
+    scene.set_terrain(SimpleNamespace())
+    assert scene._cube_key is None and scene._pass_key is None
+    scene._cube_key = scene._pass_key = ("cached",)
+    sky = SimpleNamespace()
+    scene.set_sky(sky)
+    assert scene._cube_key is None and scene._pass_key is None
+    scene._cube_key = ("cached",)
+    scene.set_sky(sky)
+    assert scene._cube_key == ("cached",)

@@ -272,12 +272,13 @@ class OverlayScene:
 
     def set_model(self, model):
         heights = None if model is None else model.heights
+        key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
         if heights is None:
             self._object_geometry = None
-        elif self._object_geometry is None or self._object_geometry.heights is not heights:
+        elif (self._object_geometry is None or self._object_geometry.heights is not heights
+              or key != self._heights_key):   # a new array, or the same one edited in place
             from ..terrain import HeightfieldGeometry
             self._object_geometry = HeightfieldGeometry(heights)
-        key = None if heights is None else (heights.shape, hash(np.ascontiguousarray(heights).tobytes()))
         if key != self._heights_key:
             # Chunks stay: the next build re-uploads only those whose vertices changed.
             self._heights_key, self._normals = key, None

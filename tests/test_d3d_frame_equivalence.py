@@ -238,6 +238,13 @@ def play(scenario):
     s.model = replace(s.model, heights=heights)
     view.set_model(s.model)
     s.frame(2)
+    s.model.heights[0:10, 0:10] -= 50                   # an in-place edit that lowers the minimum (the dome z)
+    view.set_model(s.model)
+    s.frame(2)
+    s.objects = [obj(7, "PAD", (140., 220., 5.), owner=1)] + s.objects[1:]   # an object move
+    s.model = replace(s.model, objects=tuple(s.objects))
+    view.set_model(s.model)
+    s.frame(2)
     view.set_hidden_objects(frozenset({8}))
     s.frame()
     view.set_hidden_objects(frozenset())
