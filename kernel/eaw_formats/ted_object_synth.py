@@ -110,8 +110,16 @@ def _tag(element: Node, tag: str) -> Node | None:
     return next((child for child in reversed(element.children) if child.tag.upper() == tag), None)
 
 
+def token_list(text: str) -> tuple[str, ...]:
+    """The upper-cased tokens of a comma or space separated tag, in order and
+    with repeats. ``Company_Units`` reads this way: the editor spawns one
+    member per entry in list order (DECOMPILED FUN_140069f20, TED-Edit
+    pass54 §1), so ``Trooper, Trooper`` is two members."""
+    return tuple(token for token in re.split(r"[,\s]+", text.strip().upper()) if token)
+
+
 def _tokens(text: str) -> frozenset[str]:
-    return frozenset(re.split(r"[,\s]+", text.strip().upper())) - {""}
+    return frozenset(token_list(text))
 
 
 def _type_chain(definitions: Mapping[str, Node], type_name: str) -> list[Node]:

@@ -215,6 +215,13 @@ def test_editor_offers_model_or_units_for_map_kind(category, tag, kind):
     assert not S.editor_offers(defs, "A", "space" if kind == "land" else "land")
 
 
+def test_token_list_keeps_order_and_repeats_beside_the_set():
+    text = " squad_trooper,Squad_Trooper  squad_officer,\n squad_trooper "
+    assert S.token_list(text) == ("SQUAD_TROOPER", "SQUAD_TROOPER", "SQUAD_OFFICER", "SQUAD_TROOPER")
+    assert S._tokens(text) == frozenset({"SQUAD_TROOPER", "SQUAD_OFFICER"})
+    assert S.token_list("") == () and S.token_list(" , ") == ()
+
+
 @pytest.mark.parametrize("false", ["NO", " false ", "0"])
 def test_editor_placed_false_and_child_override(false):
     defs = definitions(f'''<Prop Name="BASE"><Land_Model_Name>model</Land_Model_Name>
