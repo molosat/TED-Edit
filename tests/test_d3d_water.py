@@ -149,6 +149,33 @@ def test_baked_texgen_and_bake_camera_cover_the_chunk():
     assert np.count_nonzero(sph) == 3
 
 
+def test_bake_cameras_match_bake_camera_from_one_pass_and_a_cache():
+    """A map that is not 31k + 1 vertices clamps its last chunks at the edge."""
+    heights = np.fromfunction(lambda r, c: np.sin(r / 3) * 40 - c, (70, 45), dtype=np.float32)
+    keys = [(cx, cy) for cy in range(3) for cx in range(2)]
+    lowest, highest = module.chunk_extents(heights)
+    assert lowest.shape == highest.shape == (3, 2)
+    assert float(lowest[2, 1]) == float(heights[62:, 31:].min()) and float(highest[0, 0]) == float(heights[:32, :32].max())
+    module._BAKE_CAMERAS.clear()
+    cameras = module.bake_cameras(heights, keys)
+    assert list(cameras) == keys
+    for key in keys:
+        single = module.bake_camera(heights, *key)
+        for mine, theirs in zip(cameras[key].matrices(), single.matrices()):
+            np.testing.assert_array_equal(mine, theirs)
+        np.testing.assert_array_equal(cameras[key].eye, single.eye)
+        assert cameras[key] is single and not single.view.flags.writeable
+    # The same chunk extents answer from the cache: the bake after a texture
+    # change builds no camera.
+    again = module.bake_cameras(heights, keys)
+    assert all(again[key] is cameras[key] for key in keys) and len(module._BAKE_CAMERAS) == 6
+    raised = heights.copy()
+    raised[5, 5] += 50
+    changed = module.bake_cameras(raised, keys)
+    assert changed[0, 0] is not cameras[0, 0] and all(changed[key] is cameras[key] for key in keys[1:])
+    assert module.bake_cameras(heights, []) == {}
+
+
 def test_settings_from_fields(monkeypatch):
     values = {"terrain.water_render_mode": "Lava", "terrain.water_table_height": -16.,
               "terrain.water_color_1": (0., 0., 0.), "terrain.water_bump_high": "w_lava01.tga",

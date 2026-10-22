@@ -133,6 +133,38 @@ def _uints(value, shape=None):
     return np.ascontiguousarray(array, dtype=np.uint32)
 
 
+# Entry points that can take long (presenting waits for the display, a
+# capture or a texture read waits for the GPU, an effect compiles, a
+# texture decodes, a model's buffers upload): they release the GIL for the
+# call (ctypes.CDLL). Every other call takes microseconds to a millisecond
+# (a chunk's bake renders a few draws to a 256x256 target and reads it back)
+# and keeps it (ctypes.PyDLL): releasing the GIL around a brief call lets a
+# busy background thread take it, and the GUI thread then waits up to a
+# switch interval per call, thousands of times per terrain rebuild and
+# hundreds per frame. tr_render_target releases too: after a lost device
+# it is the call that resets the device (every mesh, texture and effect
+# rebuilt, seconds on a big map), and it runs only a few times a frame.
+RELEASING_CALLS = frozenset((
+    "tr_create", "tr_resize", "tr_destroy", "tr_load_effect", "tr_load_texture", "tr_set_decl_mesh",
+    "tr_set_prim_mesh", "tr_render", "tr_render_target", "tr_read_texture", "tr_capture"))
+
+
+class _Library:
+    """The DLL's entry points, each bound from the handle that fits its GIL
+    policy, with its signature set."""
+
+    def __init__(self, releasing, held, signatures):
+        for name, args in signatures.items():
+            function = getattr(releasing if name in RELEASING_CALLS else held, name)
+            function.argtypes, function.restype = args, ct.c_int
+            setattr(self, name, function)
+
+
+def held_handle(path):
+    """The DLL loaded again as a PyDLL: the same module, calls keep the GIL."""
+    return ct.PyDLL(str(path))
+
+
 def load_dll():
     """Probe DLL/runtime availability without creating the single D3D device."""
     if not DLL_PATH.is_file():
@@ -239,9 +271,7 @@ class Renderer:
             "tr_read_texture": [ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_ubyte)],
             "tr_last_error": [ct.c_void_p, ct.c_int],
         }
-        for name, args in signatures.items():
-            function = getattr(self._dll, name)
-            function.argtypes, function.restype = args, ct.c_int
+        self._dll = _Library(self._dll, held_handle(self._dll._name), signatures)
 
     @staticmethod
     def _dimension(value):

@@ -402,18 +402,61 @@ def ortho_off_center_rh(left, right, bottom, top, near, far):
 def bake_camera(heights, cx, cy):
     """DECOMPILED FUN_14012ebc0: top-down orthographic camera 1000 above the
     chunk's height centre, near 10, far 2000, 0.999999 of the half extents."""
-    from .camera import look_at_rh
     z = np.asarray(heights, dtype=np.float32)
     rows = np.minimum(CHUNK_CELLS * cy + np.arange(CHUNK_CELLS + 1), z.shape[0] - 1)
     cols = np.minimum(CHUNK_CELLS * cx + np.arange(CHUNK_CELLS + 1), z.shape[1] - 1)
     block = z[rows[:, None], cols]
-    centre = np.array(((cx + .5) * CHUNK_SIZE, (cy + .5) * CHUNK_SIZE,
-                       (float(block.min()) + float(block.max())) / 2), dtype=np.float64)
+    return _bake_camera(cx, cy, float(block.min()), float(block.max()))
+
+
+def chunk_extents(heights):
+    """(lowest, highest) heights per chunk, each (rows, columns) of chunks:
+    the 32x32 vertex block bake_camera reads, clamped at the map's edge, for
+    every chunk in one pass."""
+    z = np.ascontiguousarray(heights, dtype=np.float32)
+    ny, nx = chunk_counts(z.shape)
+    padded = np.pad(z, ((0, ny * CHUNK_CELLS + 1 - z.shape[0]), (0, nx * CHUNK_CELLS + 1 - z.shape[1])), mode="edge")
+    s0, s1 = padded.strides
+    blocks = np.lib.stride_tricks.as_strided(padded, (ny, nx, CHUNK_CELLS + 1, CHUNK_CELLS + 1),
+                                             (CHUNK_CELLS * s0, CHUNK_CELLS * s1, s0, s1), writeable=False)
+    return blocks.min(axis=(2, 3)), blocks.max(axis=(2, 3))
+
+
+# (cx, cy, lowest, highest) -> its bake camera: a bake after a texture
+# change, or of a chunk an edit left alone, finds its camera here.
+_BAKE_CAMERAS = {}
+_BAKE_CAMERAS_SIZE = 4096
+_BAKE_PROJECTION = None
+
+
+def bake_cameras(heights, keys):
+    """{(cx, cy): bake_camera(heights, cx, cy)} for the chunks ``keys``."""
+    keys = list(keys)
+    if not keys:
+        return {}
+    lowest, highest = chunk_extents(heights)
+    return {(cx, cy): _bake_camera(cx, cy, float(lowest[cy, cx]), float(highest[cy, cx])) for cx, cy in keys}
+
+
+def _bake_camera(cx, cy, lowest, highest):
+    global _BAKE_PROJECTION
+    from .camera import look_at_rh
+    key = (cx, cy, lowest, highest)
+    camera = _BAKE_CAMERAS.get(key)
+    if camera is not None:
+        return camera
+    if _BAKE_PROJECTION is None:
+        half = CHUNK_SIZE / 2 * BAKE_EXTENT
+        _BAKE_PROJECTION = ortho_off_center_rh(-half, half, -half, half, BAKE_NEAR, BAKE_FAR)
+        _BAKE_PROJECTION.flags.writeable = False
+    centre = np.array(((cx + .5) * CHUNK_SIZE, (cy + .5) * CHUNK_SIZE, (lowest + highest) / 2), dtype=np.float64)
     eye = centre + (0, 0, BAKE_HEIGHT)
-    view = look_at_rh(eye, centre, (0, 1, 0))
-    half = CHUNK_SIZE / 2 * BAKE_EXTENT
-    projection = ortho_off_center_rh(-half, half, -half, half, BAKE_NEAR, BAKE_FAR)
-    return PassCamera(view, projection, eye.astype(np.float32))
+    view, eye = look_at_rh(eye, centre, (0, 1, 0)), eye.astype(np.float32)
+    view.flags.writeable = eye.flags.writeable = False   # shared by every bake of this chunk
+    if len(_BAKE_CAMERAS) >= _BAKE_CAMERAS_SIZE:
+        _BAKE_CAMERAS.clear()
+    camera = _BAKE_CAMERAS[key] = PassCamera(view, _BAKE_PROJECTION, eye)
+    return camera
 
 
 def bake_lighting():

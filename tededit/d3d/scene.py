@@ -91,6 +91,9 @@ class TerrainScene:
         # marks an input every chunk reads (the document, the textures).
         self._built = None
         self._full = True
+        # A new texture set for built chunks: the shared textures and the
+        # pass blocks are replaced, the meshes and blend textures kept.
+        self._retexture = False
         self._lighting_key = None
         self._serial = 0
         # (cx, cy) -> (mesh, first index of the whole-chunk triangle list,
@@ -148,7 +151,7 @@ class TerrainScene:
         textures = dict(textures)
         if textures != self._texture_bytes:
             self._texture_bytes = textures
-            self._dirty = self._full = True
+            self._dirty = self._retexture = True
 
     def _bind(self, effect, method, key, value):
         if (effect, key) in self._missing:
@@ -338,6 +341,25 @@ class TerrainScene:
                 created[0].extend(blocks)
         return chunks
 
+    def _shared_textures(self, lighting, slots, created, failures):
+        """(cloud, {slot: (colour, normal)}, [every texture loaded]) for the
+        slots present; the resources are also added to ``created[2]``."""
+        def texture(key, fallback):
+            data = self._texture_bytes.get(key)
+            if data is None and isinstance(key, int):
+                failures.append(f"Missing colour texture for slot {key}: {lighting.layers[key].colour}; using grey")
+            resource = self.renderer.load_texture(data if data is not None else fallback)
+            created[2].append(resource)
+            return resource
+        cloud = texture("cloud", solid_texture(255, 255, 255))
+        hidden = {s for s, l in lighting.layers.items() if l.hidden}
+        per_slot = {}
+        # Every slot present has a pass in each chunk holding it, unless a hole.
+        for slot in sorted(int(s) for s in present_slots(slots) if int(s) not in hidden):
+            per_slot[slot] = (texture(slot, solid_texture(128, 128, 128)),
+                              texture((slot, "normal"), solid_texture(128, 128, 255)))
+        return cloud, per_slot, list(created[2])
+
     def _rebuild(self, lighting, key):
         """Rebuild every chunk and the textures they share."""
         model = self._model
@@ -345,21 +367,7 @@ class TerrainScene:
         normals = editor_normals(model.heights)
         created, failures = ([], [], []), []
         try:
-            def texture(key, fallback):
-                data = self._texture_bytes.get(key)
-                if data is None and isinstance(key, int):
-                    failures.append(f"Missing colour texture for slot {key}: {lighting.layers[key].colour}; using grey")
-                resource = self.renderer.load_texture(data if data is not None else fallback)
-                created[2].append(resource)
-                return resource
-            cloud = texture("cloud", solid_texture(255, 255, 255))
-            hidden = {s for s, l in lighting.layers.items() if l.hidden}
-            per_slot = {}
-            # Every slot present has a pass in each chunk holding it, unless a hole.
-            for slot in sorted(int(s) for s in present_slots(slots) if int(s) not in hidden):
-                per_slot[slot] = (texture(slot, solid_texture(128, 128, 128)),
-                                  texture((slot, "normal"), solid_texture(128, 128, 255)))
-            shared = list(created[2])
+            cloud, per_slot, shared = self._shared_textures(lighting, slots, created, failures)
             ny, nx = chunk_counts(model.heights.shape)
             keys = [(cx, cy) for cy in range(ny) for cx in range(nx)]
             chunks = self._build_chunks(keys, model.heights, normals, slots, lighting, per_slot, cloud, created)
@@ -372,7 +380,40 @@ class TerrainScene:
         self._shared, self._per_slot, self._cloud = shared, per_slot, cloud
         self.failures = failures
         self._commit(lighting, key, slots, normals, keys)
-        self._full = False
+        self._full = self._retexture = False
+
+    def _reload_textures(self, lighting, slots):
+        """A new texture set for the built chunks (the delivery after the
+        first frame): load the shared textures again and record every pass
+        block again; the meshes, passes and blend textures stay. The chunk
+        serials change, so the water bake draws the new textures."""
+        chunks = list(self._chunks.values())
+        kept = [chunk.inputs for chunk in chunks]
+        created, failures = ([], [], []), []
+        try:
+            cloud, per_slot, shared = self._shared_textures(lighting, slots, created, failures)
+            for chunk in chunks:
+                chunk.inputs = [(mesh, start, terrain_pass, layer, *per_slot[terrain_pass.slot], blend, cloud)
+                                for mesh, start, terrain_pass, layer, _, _, blend, _ in chunk.inputs]
+            made = self._chunk_blocks(self.effect, chunks) if self.effect is not None else None
+        except Exception:
+            for chunk, inputs in zip(chunks, kept):
+                chunk.inputs = inputs
+            self._release_resources(*created)
+            raise
+        for chunk in chunks:
+            if made is not None:
+                blocks, draws = made.pop(0)
+                self._release_resources(chunk.blocks, (), ())   # the device: blocks go before their textures
+                chunk.blocks, chunk.draws = blocks, draws
+            self._serial += 1
+            chunk.serial = self._serial
+        self._release_resources((), (), self._shared)
+        self._shared, self._per_slot, self._cloud = shared, per_slot, cloud
+        self.failures = failures
+        self._assemble()
+        self.generation += 1
+        self._retexture = False
 
     def _rebuild_changed(self, lighting, key):
         """Rebuild only the chunks whose heights, normals or slots changed."""
@@ -437,6 +478,8 @@ class TerrainScene:
                     or self._built[0].shape != self._model.heights.shape or self._built[1].shape != slots.shape):
                 self._rebuild(lighting, key)
             else:
+                if self._retexture:
+                    self._reload_textures(lighting, slots)
                 self._rebuild_changed(lighting, key)
         if not self._pass_inputs:
             return

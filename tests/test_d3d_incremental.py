@@ -14,6 +14,7 @@ from tededit.d3d import terrain_passes
 from tededit.d3d import water as water_module
 from tededit.d3d import water_scene as water_scene_module
 from tededit.d3d.camera import EditorCamera
+from tededit.d3d.renderer import RendererError
 from tededit.d3d.scene import TerrainScene
 from tededit.d3d.terrain_lighting import terrain_lighting
 from tededit.model import ObjectInfo
@@ -185,6 +186,112 @@ def test_texture_paint_rebuilds_only_its_chunks_and_a_new_slot_rebuilds_all():
     scene.set_model(replace(model, layers=layers))
     scene.sync(CAMERA_D3D, 640, 480)
     assert len(scene.rebuilt_chunks) == 4
+
+
+def placeholders(model, renderer=None):
+    """The first frame's scene: built before the textures arrive."""
+    renderer = renderer or CountingRenderer()
+    scene = TerrainScene(renderer, LIBRARY)
+    scene.set_model(model)
+    scene.sync(CAMERA_D3D, 640, 480)
+    assert scene.failures and renderer.calls["set_mesh"] == 4
+    renderer.calls.clear()
+    return scene, renderer
+
+
+def test_a_texture_delivery_keeps_the_chunks_and_records_the_blocks_again():
+    model = land_model()
+    scene, renderer = placeholders(model)
+    generation, serials, blocks = scene.generation, dict(scene.chunk_serials), len(scene.draws)
+    released = len(renderer.released)
+    scene.set_texture_bytes(TEXTURES)
+    scene.sync(CAMERA_D3D, 640, 480)
+    assert renderer.calls["set_mesh"] == renderer.calls["create_alpha_texture"] == renderer.calls["release_mesh"] == 0
+    # The device refuses to release a texture a block still holds (tr_release_texture).
+    assert [kind for kind, _ in renderer.released[released:]] == ["block"] * blocks + ["texture"] * 5
+    # The cloud and slots 1 and 2's colour and normal maps, and nothing else.
+    assert renderer.calls["load_texture"] == renderer.calls["release_texture"] == 5
+    assert renderer.calls["delete_param_block"] == blocks and len(scene.draws) == blocks
+    assert scene.failures == [] and scene.generation == generation + 1 and scene.rebuilt_chunks == ()
+    assert all(scene.chunk_serials[key] != serials[key] for key in serials)   # the water bake draws them again
+    fresh, fresh_renderer = terrain(model)
+    assert content(scene, renderer) == content(fresh, fresh_renderer)
+    renderer.calls.clear()
+    scene.sync(CAMERA_D3D, 640, 480)
+    assert not renderer.calls
+    # The same bytes again change nothing.
+    scene.set_texture_bytes(dict(TEXTURES))
+    scene.sync(CAMERA_D3D, 640, 480)
+    assert not renderer.calls and scene.generation == generation + 1
+
+
+def test_a_texture_delivery_with_a_paint_or_a_new_document_matches_a_full_rebuild():
+    model = land_model()
+    scene, renderer = placeholders(model)
+    layers = model.layers.copy()
+    layers[40:44, 40:44] = 2
+    model = replace(model, layers=layers)
+    scene.set_model(model)
+    scene.set_texture_bytes(TEXTURES)
+    scene.sync(CAMERA_D3D, 640, 480)
+    assert scene.rebuilt_chunks == ((1, 1),) and renderer.calls["set_mesh"] == 1
+    fresh, fresh_renderer = terrain(model)
+    assert content(scene, renderer) == content(fresh, fresh_renderer)
+    # Another document reads every input again: the textures ride on the full rebuild.
+    renderer.calls.clear()
+    scene.set_document(object())
+    scene.set_texture_bytes({1: b"one"})
+    scene.sync(CAMERA_D3D, 640, 480)
+    assert renderer.calls["set_mesh"] == 4 and not scene._retexture
+
+
+def test_a_failed_texture_delivery_keeps_the_placeholders_and_is_retried():
+    model = land_model()
+    scene, renderer = placeholders(model)
+    before = content(scene, renderer)
+    load = renderer.load_texture
+    failing = [True]
+
+    def flaky(data):
+        if failing[0] and data == b"two":
+            failing[0] = False
+            raise RendererError("device lost", -1)
+        return load(data)
+
+    renderer.load_texture = flaky
+    scene.set_texture_bytes(TEXTURES)
+    with pytest.raises(RendererError):
+        scene.sync(CAMERA_D3D, 640, 480)
+    assert content(scene, renderer) == before and scene.failures
+    assert renderer.calls["release_texture"] == renderer.calls["load_texture"] == 3   # the partial set is released
+    scene.sync(CAMERA_D3D, 640, 480)
+    fresh, fresh_renderer = terrain(model)
+    assert content(scene, renderer) == content(fresh, fresh_renderer)
+
+
+def test_a_texture_delivery_rebakes_every_water_chunk(monkeypatch):
+    model = land_model()
+    renderer = CountingRenderer()
+    settings = water_settings(water_module.MODE_WATER, level=1.)
+    monkeypatch.setattr(water_scene_module, "water_settings", lambda document, env=None: settings)
+    land, _ = placeholders(model, renderer)
+    scene = water_scene_module.WaterScene(renderer, LIBRARY)
+    scene.set_model(model)
+    scene.set_document(object())
+    scene.set_lighting(land.lighting)
+    scene.set_terrain(land)
+    scene.set_texture_bytes({water_scene_module.water_texture_key(role): name.encode()
+                             for role, name in settings.texture_names.items()})
+    scene.sync(CAMERA_D3D, 640, 480, seconds=2.)
+    assert renderer.calls["bake_texture"] == 4
+    renderer.calls.clear()
+    land.set_texture_bytes(TEXTURES)
+    land.sync(CAMERA_D3D, 640, 480)
+    scene.set_lighting(land.lighting)
+    scene.sync(CAMERA_D3D, 640, 480, seconds=3.)
+    assert renderer.calls["bake_texture"] == 4 and renderer.calls["set_prim_mesh"] == 0
+    fresh, _, fresh_renderer = water(model, monkeypatch)
+    assert water_content(scene, renderer) == water_content(fresh, fresh_renderer)
 
 
 def test_hole_painting_matches_a_full_rebuild(monkeypatch):

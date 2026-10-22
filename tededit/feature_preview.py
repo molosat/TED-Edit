@@ -285,6 +285,25 @@ def track_image(texture_rgba, track, world_per_pixel=2.):
         return None
 
 
+def feature_previews(atlas_rgba, track_textures, decals, tracks):
+    """{("decals", decal) | ("tracks", track): preview or None} for frozen
+    feature snapshots, keyed as MapView caches them, so a worker can render
+    them before the GUI thread lays the features out."""
+    previews = {}
+    for decal in decals or ():
+        try:
+            previews[("decals", decal)] = decal_image(atlas_rgba, decal)
+        except TypeError:   # an unhashable snapshot is rendered by the view
+            continue
+    for track in tracks or ():
+        texture = track.texture.lower() if isinstance(track.texture, str) else None
+        try:
+            previews[("tracks", track)] = track_image(track_textures.get(texture), track)
+        except TypeError:
+            continue
+    return previews
+
+
 def composite_features(model, atlas, track_textures, world_per_pixel=2.0, cache=None):
     """Multiply, additive and source-over layers across the terrain extent.
 

@@ -60,6 +60,7 @@ class FakeRenderer:
 
     def delete_param_block(self, block):
         self.released.append(("block", block))
+        self.block_values.pop(block, None)
 
     def set_render_state_preset(self, preset, pairs):
         self.preset = dict(pairs)
@@ -127,6 +128,10 @@ class FakeRenderer:
         self.released.append(("mesh", resource))
 
     def release_texture(self, resource):
+        # The device's rule (tr_release_texture): blocks go before their textures.
+        for values in self.block_values.values():
+            if any(key.endswith("Texture") and int(value) == resource for key, value in values.items()):
+                raise RendererError("Delete parameter blocks before their textures", -3)
         self.released.append(("texture", resource))
 
 

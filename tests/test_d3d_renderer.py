@@ -37,6 +37,45 @@ def test_resize_diagnostics_use_native_sizes_and_actual_reset_count():
         renderer.reset_count()
 
 
+def test_brief_native_calls_keep_the_gil_and_blocking_ones_release_it(monkeypatch):
+    """_bind takes every entry point from the PyDLL handle (the call keeps
+    the GIL) except the device-blocking and decoding ones, which release it
+    (the CDLL); both get their signatures."""
+    import ctypes as ct
+    from types import SimpleNamespace
+
+    class Handle:
+        def __init__(self, kind):
+            self.kind, self.functions = kind, {}
+
+        def __getattr__(self, item):
+            if item.startswith("tr_"):
+                return self.functions.setdefault(item, SimpleNamespace(handle=self.kind))
+            raise AttributeError(item)
+
+    releasing, held = Handle("releasing"), Handle("held")
+    releasing._name = "tedrender.dll"
+    real_handle = module.held_handle
+    monkeypatch.setattr(module, "held_handle", lambda path: held if path == "tedrender.dll" else None)
+    renderer = module.Renderer.__new__(module.Renderer)
+    renderer._dll = releasing
+    renderer._bind()
+    library = renderer._dll
+    for name in ("tr_set_texture", "tr_set_vector", "tr_set_float_array", "tr_set_matrix", "tr_begin_param_block",
+                 "tr_end_param_block", "tr_delete_param_block", "tr_record_blocks", "tr_release_texture",
+                 "tr_create_alpha_texture", "tr_set_mesh", "tr_bake_texture", "tr_last_error"):
+        assert getattr(library, name).handle == "held", name
+    for name in module.RELEASING_CALLS:
+        assert getattr(library, name).handle == "releasing", name
+    assert "tr_render_target" in module.RELEASING_CALLS   # it resets a lost device
+    assert set(module.RELEASING_CALLS) == set(releasing.functions)
+    assert len(held.functions) + len(releasing.functions) == 45   # every signature is bound
+    assert library.tr_set_texture.argtypes == [ct.c_int, ct.c_char_p, ct.c_int]
+    assert library.tr_render.restype is ct.c_int and library.tr_set_texture.restype is ct.c_int
+    if module.DLL_PATH.is_file():
+        assert isinstance(real_handle(module.DLL_PATH), ct.PyDLL)
+
+
 def test_missing_dll_has_actionable_import_error(monkeypatch):
     path = module.DLL_PATH.parent / "missing-test-tedrender.dll"
     assert not path.exists()

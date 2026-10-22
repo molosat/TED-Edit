@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from tededit import kernel
-from tededit.feature_preview import composite_features, decal_image, track_image, track_mesh
+from tededit.feature_preview import composite_features, decal_image, feature_previews, track_image, track_mesh
 from tededit.features import DecalInfo, TrackInfo
 from tededit.model import MapModel
 
@@ -578,3 +578,64 @@ def test_terrain_composite_rebuilds_when_textures_arrive_later(qt_app, monkeypat
     assert layers["multiply"] is result.multiply and layers["additive"] is result.additive
     window.terrain_view = None
     window.close()
+
+
+def test_feature_previews_render_what_the_view_would():
+    bad = decal(scale=(float("nan"), 4.))
+    unknown = replace(track(), texture="missing.tga")
+    previews = feature_previews(atlas(), {"river.tga": texture()}, (decal(), bad), (track(), unknown))
+    assert set(previews) == {("decals", decal()), ("decals", bad), ("tracks", track()), ("tracks", unknown)}
+    expected = decal_image(atlas(), decal())
+    np.testing.assert_array_equal(previews[("decals", decal())][0], expected[0])
+    assert previews[("decals", decal())][1:] == expected[1:]
+    expected = track_image(texture(), track())
+    np.testing.assert_array_equal(previews[("tracks", track())][0], expected[0])
+    assert previews[("tracks", track())][1:] == expected[1:]
+    assert previews[("decals", bad)] is None and previews[("tracks", unknown)] is None
+    assert feature_previews(None, {}, (decal(),), (track(),)) == {("decals", decal()): None, ("tracks", track()): None}
+
+
+def test_feature_texture_task_renders_the_previews_off_the_gui_thread(qt_app, monkeypatch):
+    """The task delivers the 2D previews with the textures; sync_features
+    then lays the features out without rendering any preview itself."""
+    from tededit.ui import main_window, map_view
+    monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
+    monkeypatch.setattr(main_window, "QSettings", lambda *a: SimpleNamespace(value=lambda *a: None, setValue=lambda *a: None, remove=lambda *a: None))
+    window = main_window.MainWindow()
+    jobs = []
+    monkeypatch.setattr(window, "_start_task", lambda key, operation: jobs.append((key, operation)))
+    monkeypatch.setattr(main_window, "load_feature_textures",
+                        lambda root, names, mods=(): (atlas(), {"river.tga": texture()}, ["one fallback"]))
+    window.game_data = SimpleNamespace(root=Path("game"), list=lambda pattern: [])
+    window.show_model(model())
+    key, operation = next((key, op) for key, op in jobs if key[0] == "feature_textures")
+    result = operation()
+    assert len(result) == 4 and result[2] == ["one fallback"]
+    previews = result[3]
+    assert set(previews) == {("decals", decal()), ("tracks", track())}
+    np.testing.assert_array_equal(previews[("tracks", track())][0], track_image(texture(), track())[0])
+    rendered = []
+    monkeypatch.setattr(map_view, "track_image", lambda *a: rendered.append("track") or None)
+    monkeypatch.setattr(map_view, "decal_image", lambda *a: rendered.append("decal") or None)
+    window._task_finished(key, result)
+    assert rendered == []
+    assert window.view.feature_preview_data()[2] == previews
+    previews_shown = [item for item in window.view.feature_items["tracks"] if item.data(3) == "preview"]
+    assert len(previews_shown) == 1
+    assert "one fallback" in window.statusBar().currentMessage()
+    # A plain texture result (no previews) still renders them in the view.
+    window._task_finished(key, (atlas(), {"river.tga": texture()}, []))
+    assert sorted(rendered) == ["decal", "track"]
+    window.close()
+    qt_app.processEvents()
+
+
+def test_a_large_seed_survives_the_first_new_preview(qt_app):
+    # More seeded previews than the default cap: the first miss must not clear them.
+    from tededit.ui.map_view import MapView
+    view = MapView()
+    seeded = {("seed", index): index for index in range(600)}
+    view.set_feature_textures(atlas(), {}, previews=seeded)
+    assert view._cached_preview(("new", 0), lambda: "rendered") == "rendered"
+    assert all(view._cached_preview(key, lambda: pytest.fail("seed re-rendered")) == value
+               for key, value in seeded.items())

@@ -136,6 +136,7 @@ class MapView(QGraphicsView):
         self._feature_atlas = None
         self._track_textures = {}
         self._preview_cache = {}
+        self._preview_cap = 512
         self._feature_states = {}
         self._feature_selection = None
         self.scene().selectionChanged.connect(self._selection_changed)
@@ -511,15 +512,20 @@ class MapView(QGraphicsView):
         except TypeError:
             return render()
         result = render()
-        if len(self._preview_cache) > 512:
+        if len(self._preview_cache) > self._preview_cap:
             self._preview_cache.clear()
         self._preview_cache[key] = result
         return result
 
-    def set_feature_textures(self, atlas, track_textures):
+    def set_feature_textures(self, atlas, track_textures, previews=None):
+        """``previews`` seeds the preview cache with results a worker
+        rendered from these textures (feature_previews' keys)."""
         self._feature_atlas = atlas
         self._track_textures = dict(track_textures)
-        self._preview_cache = {}
+        self._preview_cache = dict(previews) if previews else {}
+        # Room for every seeded preview plus edits, so a big map's first edit
+        # does not clear the seed and re-render everything here.
+        self._preview_cap = max(512, 2 * len(self._preview_cache))
         if self._feature_model is not None:
             self.sync_features(self._feature_model)
 

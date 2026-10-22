@@ -16,7 +16,7 @@ from .scene import TERRAIN_PRESET, solid_texture
 from .terrain_lighting import terrain_lighting
 from . import water as water_module
 from .water import (BAKE_CLEAR, BAKE_SIZE, BAKED_EFFECT, BAKED_TECHNIQUE, CUBE_SIZE, FVF_WATER,
-                    MODE_WATER, REFLECTION_SIZE, WATER_TECHNIQUE, bake_camera, bake_lighting, baked_texgen,
+                    MODE_WATER, REFLECTION_SIZE, WATER_TECHNIQUE, bake_cameras, bake_lighting, baked_texgen,
                     chunk_counts, d3dcolor, hole_vertices, reflection_camera, refraction_camera, water_chunk,
                     water_constants, water_settings, water_texture_parameters)
 from .terrain_passes import chunks_touching
@@ -453,9 +453,10 @@ class WaterScene:
             for entry, draw in zip(inputs, bake_draws):
                 by_chunk.setdefault((entry[2].cx, entry[2].cy), []).append(draw)
             clear = d3dcolor(BAKE_CLEAR)
+            cameras = bake_cameras(self._model.heights, stale)
             for cx, cy in stale:
                 mesh, start, count = terrain.chunk_meshes[cx, cy]
-                self._bind_camera(effect, bake_camera(self._model.heights, cx, cy), BAKE_SIZE, BAKE_SIZE)
+                self._bind_camera(effect, cameras[cx, cy], BAKE_SIZE, BAKE_SIZE)
                 self.renderer.render_target(self._bake_target, by_chunk.get((cx, cy), []), clear)
                 texture = self.renderer.bake_texture(self._bake_target)
                 baked[cx, cy] = (serials[cx, cy], texture, None, None)

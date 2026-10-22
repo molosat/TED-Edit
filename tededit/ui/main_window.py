@@ -21,7 +21,7 @@ from ..autosave import AutosaveStore
 from ..document import MapDocument, SaveRefused
 from ..gamedata import find_game_roots
 from ..kernel import error_message
-from ..feature_preview import composite_features, decal_image
+from ..feature_preview import composite_features, decal_image, feature_previews
 from ..model import MapModel
 from ..preview import export_preview, preview_path, render_preview
 from ..session import Session
@@ -2171,8 +2171,8 @@ class MainWindow(QMainWindow):
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Feature textures unavailable. {result}")
                 return
-            atlas, images, failures = result
-            self.view.set_feature_textures(atlas, images)
+            atlas, images, failures, *previews = result
+            self.view.set_feature_textures(atlas, images, previews[0] if previews else None)
             self.controllers.decals.set_atlas(atlas)
             self.controllers.tracks.set_texture_images(images)
             self._rebuild_terrain_features()
@@ -2490,7 +2490,14 @@ class MainWindow(QMainWindow):
             return
         self._feature_textures_requested = key
         options = {"mods": self._mods} if self._mods else {}
-        self._start_task(key, lambda: load_feature_textures(root, names, **options))
+        decals, tracks = self.model.decals, self.model.tracks
+
+        def load():
+            atlas, images, failures = load_feature_textures(root, names, **options)
+            # The 2D previews of the frozen features are rendered here, not
+            # by sync_features on the GUI thread when the textures arrive.
+            return atlas, images, failures, feature_previews(atlas, images, decals, tracks)
+        self._start_task(key, load)
 
     def _request_textures(self):
         if self.game_data is None or self.model is None or self.terrain_view is None or not self.view_host.three_d_active():
