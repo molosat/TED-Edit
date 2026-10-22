@@ -71,21 +71,29 @@ def thumbnail_sources(root, mods=(), cache_root=None):
 def build_xml_catalogue(root, mods=()):
     """Read the editor's Add Object list without constructing any templates."""
     from .. import kernel
+    from ..definitions import parsed_xml
     from ..templates import XmlCatalogue
 
     # Petroglyph's Add Object tree ignores patches: pass38, section 7.
     game = GameData(root, patches=False, **_mod_options(mods))
     synth = kernel.import_kernel_module("ted_object_synth")
     parser = kernel.import_kernel_module("xml_tolerant")
-    definitions = synth.load_definitions(game.read, lambda: game.list("DATA/XML/*.XML"))
+    parsed = parsed_xml(game)
+    definitions = parsed.definitions
     factions = synth.load_factions(game.read)
-    root_node, _warnings = parser.parse_bytes(game.read("DATA/XML/GAMEOBJECTFILES.XML"))
+
+    def tree(path):
+        # The shared parse holds every DATA/XML/*.XML; anything else is read as before.
+        root = parsed.roots.get(path.upper())
+        if root is None:
+            root, _warnings = parser.parse_bytes(game.read(path))
+        return root
+
     names = {}
-    for entry in root_node.children:
+    for entry in tree("DATA/XML/GAMEOBJECTFILES.XML").children:
         if entry.tag.upper() != "FILE":
             continue
-        path = "DATA/XML/" + entry.text.strip().replace("\\", "/")
-        file_root, _warnings = parser.parse_bytes(game.read(path))
+        file_root = tree("DATA/XML/" + entry.text.strip().replace("\\", "/"))
         for child in file_root.children:
             name = next((value for key, value in child.attrib.items() if key.upper() == "NAME"), None)
             if name:

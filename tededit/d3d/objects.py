@@ -385,7 +385,8 @@ def load_object_assets(gamedata, request, cache=None, xml_gamedata=None):
     crc32 = import_kernel_module("crc").eaw_crc32
     with cache._lock:
         if cache.definitions is None:
-            cache.definitions = synth.load_definitions(xml.read, lambda: xml.list("DATA/XML/*.XML"))
+            from ..definitions import definitions
+            cache.definitions = definitions(xml)
         if cache.names is None:
             cache.names = {crc32(name): name for name in cache.definitions}
         if cache.factions is None:

@@ -118,6 +118,8 @@ def test_discovered_install_switch_and_availability_do_no_game_io(
     monkeypatch.setattr(Path, "rglob", forbidden("walk"))
     monkeypatch.setattr(meg, "parse", forbidden("meg"))
     monkeypatch.setattr(kernel.import_kernel_module("ted_object_synth"), "load_definitions", forbidden("definitions"))
+    from tededit import definitions
+    monkeypatch.setattr(definitions, "_parse", forbidden("definitions"))
     imports = kernel._import_module.cache_info().misses
     for destination in ("modern", "legacy", "modern"):
         assert switch(window, app, destination) == (True, "")

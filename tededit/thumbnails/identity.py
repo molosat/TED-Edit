@@ -8,6 +8,7 @@ from typing import Literal
 
 from ..alo import parse_alo
 from ..d3d.objects import model_key, resolve_type, _model_textures, shield_meshes
+from ..definitions import definitions as shared_definitions
 from ..gamedata import texture_path, type_crc
 from ..kernel import import_kernel_module
 
@@ -38,7 +39,7 @@ def canonical_element(element):
 def resolve_definition(xml, name, kind, definitions=None):
     synth = import_kernel_module('ted_object_synth')
     if definitions is None:
-        definitions = synth.load_definitions(xml.read, lambda: xml.list('DATA/XML/*.XML'))
+        definitions = shared_definitions(xml)
     chain = synth._type_chain(definitions, name)
     return resolve_type(synth, definitions, name, type_crc(name), kind), chain
 
@@ -112,8 +113,7 @@ class FingerprintBatches:
             xml = from_policy(self.xml_policy, cache_root=self.cache_root)
             if self.cancelled():
                 return []
-            synth = import_kernel_module('ted_object_synth')
-            self._resolvers = data, xml, synth.load_definitions(xml.read, lambda: xml.list('DATA/XML/*.XML'))
+            self._resolvers = data, xml, shared_definitions(xml)
         data, xml, definitions = self._resolvers
         deadline = None if budget_s is None else time.perf_counter() + budget_s
         results = []
