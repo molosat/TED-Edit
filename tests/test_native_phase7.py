@@ -1,6 +1,6 @@
 """Phase 7 native budgets for the shape tools (plan verification criteria), the Spline
-mode (plan verification criteria) and symmetry (plan verification criteria), the design notes, on the
-real map.
+mode (plan verification criteria), symmetry (plan verification criteria) and the Scatter mode's Density
+fill (plan verification criteria), the design notes, on the real map.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import QApplication
 from tededit.tools.hotswap_spike import percentile
 from test_native_ui_modern import app, game_root, make_window, switch, wait_for  # noqa: F401
 from test_native_tools import ground_pixel, settled, tools_window
+from preview_guard import DENSITY_READS, DENSITY_SCOPES, gesture_reads, preview_reads
 
 pytestmark = pytest.mark.native_windows
 RESULTS = {}
@@ -71,6 +72,32 @@ def settle_ui(window, view, frame=True):
         view.render()
 
 
+def quiet(window):
+    """Edits gone quiet, as between a user's commits: the background tasks
+    done and the window's settle timer fired (collector.settle froze the
+    heap). Without it a full collection of the real map's heap (about 0.1-0.3
+    s offscreen) lands in whichever timed window follows an edit sooner."""
+    settled(window)
+    assert wait_for(lambda: not window._settle_timer.isActive(), 10000)
+    QApplication.processEvents()
+
+
+def plain_placement(window, objects, positions, headings, choices):
+    """The same objects placed through the shared object-edit path as a
+    commit places them: MapDocument.place_objects inside the window's
+    shell-refresh scope (its deferred refresh drained when the scope closes)
+    and the placed objects selected, as Place, a spline and a scatter
+    release all select what they placed."""
+    token = window._begin_shell_refresh()
+    try:
+        ids = window.document.place_objects(objects.provider, choices[0], positions, headings=headings,
+                                            choices=choices)
+        objects.select(ids)
+    finally:
+        window._end_shell_refresh(token)
+    return ids
+
+
 def series(samples):
     return dict(median=round(percentile(samples, .5), 2), p90=round(percentile(samples, .9), 2),
                 max=round(max(samples), 2), per_move=[round(v, 2) for v in samples])
@@ -101,7 +128,7 @@ def test_shape_commit_budget_on_real_map(make_window, game_root, tmp_path, monke
     for _ in range(RUNS):
         before = {o.objectid: o.position for o in doc.objects}
         assert shape.add_point(cx - 1000.0, cy) and shape.add_point(cx + 1000.0, cy)
-        settled(window)
+        quiet(window)
         entries = len(doc.history.labels)
         spans.clear()
         started, wall = clock(), perf_counter()
@@ -120,7 +147,7 @@ def test_shape_commit_budget_on_real_map(make_window, game_root, tmp_path, monke
                     if o.objectid in before and o.position != before[o.objectid]]
         QApplication.processEvents()
         window.undo()
-        settled(window)
+        quiet(window)
         # The same objects moved by one unit through the plain object path.
         assert reseated
         moves = {oid: (before[oid][0] + 1.0, before[oid][1]) for oid in reseated}
@@ -202,6 +229,7 @@ def test_shape_preview_move_budget(make_window, game_root, tmp_path, monkeypatch
 # Phase 7 M2 (plan verification criteria): the Objects Spline mode. A spline of four points
 # across the map centre in the Direct3D view, Prop_Gnarl_Tree01a every 60 units.
 SPLINE_INTERVAL = 60.0
+SPLINE_COMMIT_RUNS = 5           # commits; with the warm-up, one noisy run cannot decide the median
 
 
 def spline_window(make_window, game_root, tmp_path):
@@ -222,57 +250,14 @@ def spline_points(cx, cy, half):
     return ((cx - half, cy), (cx - half / 3, cy + 80.0), (cx + half / 3, cy - 80.0), (cx + half, cy))
 
 
-PREVIEW_READS = ("import_kernel_module", "document_kind")
-
-
-def preview_reads(monkeypatch, doc):
-    """Record each kernel call (the KERNEL_WORK targets, module imports and
-    header reads) and game-data footprint read as (scope, name): "preview"
-    inside SplineTool._preview (preview generation), "idle" inside the idle
-    preparation, "prepare" inside a synchronous SplineTool.prepare (within a
-    gesture or a setting change) and "other" elsewhere (the command refresh
-    reads the header kind, for instance)."""
-    from tededit import kernel
-    from tededit.controllers import spline_tool
-    from test_native_objects import KERNEL_WORK
-    reads, stack = [], []
-
-    def scope_now():
-        for scope in ("preview", "idle", "prepare"):
-            if scope in stack:
-                return scope
-        return "other"
-
-    def scoped(scope, original):
-        def run(*args, **kwargs):
-            stack.append(scope)
-            try:
-                return original(*args, **kwargs)
-            finally:
-                stack.pop()
-        return run
-
-    def recorded(name, original):
-        def run(*args, **kwargs):
-            reads.append((scope_now(), name))
-            return original(*args, **kwargs)
-        return run
-
-    for scope, name in (("prepare", "prepare"), ("preview", "_preview"), ("idle", "_idle_prepare")):
-        monkeypatch.setattr(spline_tool.SplineTool, name, scoped(scope, getattr(spline_tool.SplineTool, name)))
-    for name in (*KERNEL_WORK["tededit.kernel"], *PREVIEW_READS):
-        monkeypatch.setattr(kernel, name, recorded(name, getattr(kernel, name)))
-    monkeypatch.setattr(doc, "obstacle_footprint", recorded("obstacle_footprint", doc.obstacle_footprint))
-    return reads
-
-
-def unseen_choice(objects, doc, used):
+def unseen_choice(objects, doc, *used):
     """A placeable catalogue type the session has not read: not on the map
-    and not ``used``."""
+    and none of ``used``."""
     on_map = {o.type_crc for o in doc.objects}
+    used = {name.upper() for name in used}
     from tededit.controllers.spline_tool import type_crc
     for choice in objects.provider.choices():
-        if (choice.source != "map" and choice.name.upper() != used.upper()
+        if (choice.source != "map" and choice.name.upper() not in used
                 and type_crc(choice) not in on_map and objects.provider.enabled(choice)):
             return choice
     pytest.fail("no unseen placeable type in the catalogue")
@@ -371,22 +356,42 @@ def test_spline_commit_budget_on_real_map(make_window, game_root, tmp_path, monk
     the layouts and the window's repaint: its GUI-thread CPU over a plain
     MapDocument.place_objects of the same positions and headings (the shared
     object-edit path: the kernel's staging, the roster and the object views),
-    timed the same way in the same run, within 200 ms at the median of three,
-    each undone. The staging and the 3D frame are reported apart."""
+    timed the same way in the same run, within 200 ms at the median of
+    five, each undone. The staging and the 3D frame are reported apart.
+
+    Both sides start from the same state: one untimed round of each first
+    (the types resolved, the views' first placement paid), the edits quiet
+    before each timed window (``quiet``: no full collection lands in one
+    side by chance), and the baseline doing what the commit does around
+    place_objects (``plain_placement``: the shell-refresh scope and the
+    selection)."""
     from test_native_objects import outermost_spans
     window, view, objects, choice = spline_window(make_window, game_root, tmp_path)
     doc = window.document
     rows, cols = doc.heights.shape
     cx, cy = (cols - 1) * 10.0, (rows - 1) * 10.0
     points = spline_points(cx, cy, 900.0)
-    spans = outermost_spans(monkeypatch, STAGING)
-    clock = cpu_ms()
-    applied, staged, frames, walls, baseline, extra, counts = [], [], [], [], [], [], []
-    for _ in range(RUNS):
+
+    def pending_plan():
         for point in points:
             assert objects.spline_add_point(*point)
         settled(window)
-        plan = objects.spline.plan()
+        return objects.spline.plan()
+
+    # The warm-up round, untimed.
+    plan = pending_plan()
+    assert objects.spline_apply()
+    window.undo()
+    quiet(window)
+    assert plain_placement(window, objects, plan.positions, plan.headings, plan.choices)
+    window.undo()
+    quiet(window)
+    spans = outermost_spans(monkeypatch, STAGING)
+    clock = cpu_ms()
+    applied, staged, frames, walls, baseline, extra, counts = [], [], [], [], [], [], []
+    for _ in range(SPLINE_COMMIT_RUNS):
+        plan = pending_plan()
+        quiet(window)
         positions, headings = plan.positions, plan.headings
         counts.append(len(positions))
         assert len(positions) >= 10, len(positions)
@@ -404,20 +409,21 @@ def test_spline_commit_budget_on_real_map(make_window, game_root, tmp_path, monk
         assert len(doc.history.labels) == entries + 1 and not objects.spline.pending()
         QApplication.processEvents()
         window.undo()
-        settled(window)
+        quiet(window)
         # The same objects through the plain placement path.
         started = clock()
-        assert doc.place_objects(objects.provider, choice, positions, headings=headings)
+        assert plain_placement(window, objects, positions, headings, plan.choices)
         settle_ui(window, view, frame=False)
         baseline.append(clock() - started)
         extra.append(applied[-1] - baseline[-1])
         QApplication.processEvents()
         window.undo()
-        settled(window)
+        quiet(window)
     result = dict(extra_median=round(percentile(extra, .5), 1), extra=[round(v, 1) for v in extra],
                   place_objects=[round(v, 1) for v in baseline], objects=counts,
                   apply=[round(v, 1) for v in applied], staging=[round(v, 1) for v in staged],
-                  frame=[round(v, 1) for v in frames], wall=[round(v, 1) for v in walls], runs=RUNS)
+                  frame=[round(v, 1) for v in frames], wall=[round(v, 1) for v in walls],
+                  runs=SPLINE_COMMIT_RUNS, warmup="one untimed round of each; quiet before each window")
     RESULTS["spline_commit_ms"] = result
     print(f"PHASE7 spline_commit {result}", flush=True)
     assert percentile(extra, .5) <= COMMIT_BUDGET_MS, result
@@ -530,3 +536,195 @@ def test_mirror_half_real_map(make_window, game_root, tmp_path, monkeypatch):
     window.undo()
     settled(window)
     assert (doc.heights == heights).all() and tuple(doc.objects) == objects
+
+
+# Phase 7 M4 (plan verification criteria and 18): the Scatter mode's Density fill. A stroke
+# across the map centre in the Direct3D view with a two-type palette.
+DENSITY_RADIUS = 40.0            # stamps every 10 units
+DENSITY = 10.0                   # objects per 10,000 square units: about 5 per stamp
+DENSITY_STEP = 10.5              # world units per move: a stamp on (nearly) every move
+DENSITY_RUNS = 7                 # commits; the median of seven, so one noisy run cannot decide it
+
+
+def density_window(make_window, game_root, tmp_path):
+    from tededit.palette import Palette
+    from test_native_objects import TYPE
+    window, view, objects, choice = spline_window(make_window, game_root, tmp_path)
+    other = unseen_choice(objects, window.document, choice.name)
+    assert objects.set("mode", "Scatter") and objects.set("scatter_fill", "Density")
+    assert objects.set("palette", Palette(((TYPE, 50), (other.name, 50))))
+    for key, value in (("scatter_radius", DENSITY_RADIUS), ("scatter_density", DENSITY),
+                       ("scatter_spacing", 20.0), ("scatter_max_slope", 35.0)):
+        assert objects.set(key, value), key
+    view.setFocus()
+    settled(window)                  # the idle preparation reads the palette types
+    return window, view, objects
+
+
+def test_density_scatter_move_budget(make_window, game_root, tmp_path, monkeypatch):
+    """A held Density stroke through the 3D view (a stamp and its ghosts on
+    every move) against a plain hover over the same path (the Density fill,
+    no button), each move timed as the routed move plus the layouts and the
+    window's repaint: the stroke within 4 ms of the hover at the median and
+    8 ms at the 90th percentile, with no kernel call before the release. The
+    3D frames (the ghost models included) are timed apart and reported."""
+    from test_native_objects import KERNEL_WORK, outermost_spans
+    from test_native_objects import send as send_view
+    from tededit.controllers.density_tool import DensityTool
+    from tededit.palette import Palette
+    window, view, objects = density_window(make_window, game_root, tmp_path)
+    doc = window.document
+    centre = view.input._ground_xy(QPointF(view.width() / 2, view.height() / 2))
+    assert centre is not None
+    cx, cy = centre
+    start = (cx - DENSITY_STEP * MOVES / 2, cy)
+    path = [ground_pixel(view, start[0] + DENSITY_STEP * step, cy) for step in range(1, MOVES + 1)]
+    clock = cpu_ms()
+
+    def timed_moves(buttons):
+        moves, frames = [], []
+        for point in path:
+            started = clock()
+            send_view(view, QEvent.MouseMove, point, N, buttons)
+            settle_ui(window, view, frame=False)
+            moved = clock()
+            view.render()
+            moves.append(moved - started)
+            frames.append(clock() - moved)
+            QApplication.processEvents()
+        return moves, frames
+
+    hover, hover_frames = timed_moves(N)
+    assert objects.density.stroke is None
+    first = ground_pixel(view, *start)
+    send_view(view, QEvent.MouseMove, first, N, N)
+    QApplication.processEvents()
+    reads = preview_reads(monkeypatch, doc, DensityTool, DENSITY_SCOPES, DENSITY_READS)
+    spans = outermost_spans(monkeypatch, KERNEL_WORK)
+    send_view(view, QEvent.MouseButtonPress, first, L, L)
+    stroke, stroke_frames = timed_moves(L)
+    stroke_ = objects.density.stroke
+    assert stroke_ is not None and len(stroke_.centres) >= MOVES
+    assert not spans, spans                 # no kernel call before the release
+    # Nor a module import, header or capability read, or footprint, from
+    # the press (its refusal and preparation included), the stamps or their
+    # replays.
+    assert not gesture_reads(reads), reads
+    ghosts = len(objects.scatter_ghosts)
+    entries = len(doc.history.labels)
+    send_view(view, QEvent.MouseButtonRelease, path[-1], L, N)
+    QApplication.processEvents()
+    assert len(doc.history.labels) == entries + 1 and objects.density.stroke is None
+    over = dict(median=round(percentile(stroke, .5) - percentile(hover, .5), 2),
+                p90=round(percentile(stroke, .9) - percentile(hover, .9), 2))
+    result = dict(stroke=series(stroke), hover=series(hover), over_hover=over, ghosts=ghosts,
+                  stamps=len(stroke_.centres), stroke_frame=series(stroke_frames),
+                  hover_frame=series(hover_frames),
+                  moves=MOVES)
+    RESULTS["density_stroke_move_ms"] = result
+    print(f"PHASE7 density_stroke_move {result}", flush=True)
+    assert over["median"] <= MOVE_BUDGET_MS and over["p90"] <= MOVE_P90_MS, result
+    window.undo()
+    settled(window)
+    # A type the session has not read, chosen under a held stroke: read at
+    # the next idle turn, never by the change or the replay.
+    palette = objects.get("palette")
+    fresh = unseen_choice(objects, doc, *palette.names)
+    send_view(view, QEvent.MouseButtonPress, first, L, L)
+    QApplication.processEvents()
+    seen = len(reads)
+    assert objects.set("palette", Palette((*palette.entries, (fresh.name, 50))))
+    assert not [r for r in reads[seen:] if r[0] != "other"], reads[seen:]
+    settled(window)
+    assert ("idle", "obstacle_footprint") in reads[seen:], reads[seen:]
+    assert not gesture_reads(reads), reads
+    send_view(view, QEvent.MouseButtonRelease, first, L, N)
+    QApplication.processEvents()
+    window.undo()
+    settled(window)
+
+
+def test_density_scatter_commit_budget_on_real_map(make_window, game_root, tmp_path, monkeypatch):
+    """Release of a Density stroke (five stamps, about 20 objects of two
+    types), with the layouts and the window's repaint: its GUI-thread CPU
+    over a plain MapDocument.place_objects of the same positions, headings
+    and types (the shared object-edit path), timed the same way in the same
+    run, within 200 ms at the median of seven, each undone. The staging and
+    the 3D frame are reported apart.
+
+    Both sides start from the same state: one untimed round of each first
+    (both palette types resolved, the views' first placement paid), the
+    edits quiet before each timed window (``quiet``: no full collection
+    lands in one side by chance) and the baseline doing what the release
+    does around place_objects (``plain_placement``: the shell-refresh scope
+    and the selection)."""
+    from test_native_objects import outermost_spans
+    from test_native_objects import send as send_view
+    window, view, objects = density_window(make_window, game_root, tmp_path)
+    doc = window.document
+    centre = view.input._ground_xy(QPointF(view.width() / 2, view.height() / 2))
+    assert centre is not None
+    cx, cy = centre
+    path = [ground_pixel(view, cx - 20.0 + DENSITY_STEP * step, cy) for step in range(5)]
+
+    def held_stroke():
+        send_view(view, QEvent.MouseButtonPress, path[0], L, L)
+        for point in path[1:]:
+            send_view(view, QEvent.MouseMove, point, N, L)
+        QApplication.processEvents()
+        return list(objects.density.stroke.placements)
+
+    def plain(placements):
+        return plain_placement(window, objects, [(x, y) for x, y, _h, _c in placements],
+                               [h for _x, _y, h, _c in placements], [c for _x, _y, _h, c in placements])
+
+    # The warm-up round, untimed: the palette's types (about ten of each)
+    # placed by each side.
+    placements = held_stroke()
+    send_view(view, QEvent.MouseButtonRelease, path[-1], L, N)
+    QApplication.processEvents()
+    window.undo()
+    quiet(window)
+    assert plain(placements)
+    window.undo()
+    quiet(window)
+    spans = outermost_spans(monkeypatch, STAGING)
+    clock = cpu_ms()
+    applied, staged, frames, walls, baseline, extra, counts = [], [], [], [], [], [], []
+    for _ in range(DENSITY_RUNS):
+        placements = held_stroke()
+        quiet(window)
+        counts.append(len(placements))
+        assert len(placements) >= 5, len(placements)   # seeded per gesture: the count varies by run
+        entries = len(doc.history.labels)
+        spans.clear()
+        started, wall = clock(), perf_counter()
+        send_view(view, QEvent.MouseButtonRelease, path[-1], L, N)
+        settle_ui(window, view, frame=False)   # the views' layout and repaint
+        done = clock()
+        view.render()                          # the 3D frame
+        frames.append(clock() - done)
+        walls.append((perf_counter() - wall) * 1000)
+        staged.append(sum(span[3] for span in spans))
+        applied.append(done - started)
+        assert len(doc.history.labels) == entries + 1 and objects.density.stroke is None
+        QApplication.processEvents()
+        window.undo()
+        quiet(window)
+        # The same objects through the plain placement path.
+        started = clock()
+        assert plain(placements)
+        settle_ui(window, view, frame=False)
+        baseline.append(clock() - started)
+        extra.append(applied[-1] - baseline[-1])
+        QApplication.processEvents()
+        window.undo()
+        quiet(window)
+    result = dict(extra_median=round(percentile(extra, .5), 1), extra=[round(v, 1) for v in extra],
+                  place_objects=[round(v, 1) for v in baseline], objects=counts,
+                  apply=[round(v, 1) for v in applied], staging=[round(v, 1) for v in staged],
+                  frame=[round(v, 1) for v in frames], wall=[round(v, 1) for v in walls], runs=DENSITY_RUNS,
+                  warmup="one untimed round of each; quiet before each window")
+    RESULTS["density_commit_ms"] = result
+    print(f"PHASE7 density_commit {result}", flush=True)
+    assert percentile(extra, .5) <= COMMIT_BUDGET_MS, result

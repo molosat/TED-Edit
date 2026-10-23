@@ -10,6 +10,7 @@ from time import monotonic
 from PySide6.QtCore import Signal
 from .object_tools import PlacementState, ScatterStroke, RulerState
 from .spline_tool import MODE as SPLINE, SplineTool, reroll
+from .density_tool import DensityTool
 from ..palette import Palette
 import numpy as np
 
@@ -105,6 +106,48 @@ def _palette_clear(c):
     return Applicability.when(bool(c.get("palette")), "The palette is empty")
 
 
+# The Scatter mode's Density fill (W5, Phase 7 verification criteria).
+FILLS = ("Rate", "Density")
+DENSITY_REASON = "Used by the Scatter mode's Density fill"
+SPACE_FILTER_REASON = "Space maps have no terrain: the slope, height and passability filters are off"
+
+
+def _density(c):
+    return Applicability.when(c.get("mode") == "Scatter" and c.get("scatter_fill") == "Density", DENSITY_REASON)
+
+
+def _density_terrain(c):
+    if c.space():
+        return Applicability.when(False, SPACE_FILTER_REASON)
+    return _density(c)
+
+
+def _reapply(c):
+    density = _density(c)
+    if not density.enabled:
+        return density
+    return Applicability.when(c.capabilities()[2] and bool(c.get("palette") or c.get("placement_type")),
+                              "Add types to the palette on a map whose objects can be deleted")
+
+
+def _height_bound(c, value):
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)) and math.isfinite(value) and abs(value) <= 5000:
+        return ""
+    return "Expected a height from -5000 to 5000, or off"
+
+
+def _codes(c, value):
+    from ..scatter import CODE_NAMES
+    known = {code for code, _name in CODE_NAMES}
+    return "" if isinstance(value, frozenset) and value <= known else "Expected a set of passability codes"
+
+
+def _palette_name(c, value):
+    return "" if str(value).strip() and "/" not in str(value) else "A palette name is required (no '/')"
+
+
 class ObjectsController(ToolController):
     transients_cleared = Signal()
     hidden_changed = Signal(object)
@@ -112,6 +155,7 @@ class ObjectsController(ToolController):
     types_changed = Signal()
     readout_changed = Signal()
     spline_changed = Signal()
+    scatter_changed = Signal()      # a density stroke was recomputed without a pointer event
     id = "objects"
     title = "Objects"
     attribute = "objects"
@@ -124,7 +168,15 @@ class ObjectsController(ToolController):
         Setting("random_angle", bool, False, "Random Angle", "Place", 5, surface="bar"),
         Setting("add_list", object, (), "Add List", "Place", 6, state_source=StateSource.SESSION,
                 editor_id="add_list"),
+        Setting("scatter_fill", str, "Rate", "Fill", "Scatter", 7, choices=FILLS, surface="bar",
+                editor_id="segmented",
+                tooltip="Rate: the current type at a rate while held. Density: fill the brush to a density "
+                        "with the palette, filters and spacing (Ctrl erases)"),
         Setting("scatter_rate", float, 1.25, "Objects per second", "Scatter", 7, range=(0.5, 10.), surface="bar"),
+        Setting("scatter_density", float, 2.0, "Density", "Density", 7, range=(0.1, 50.0), decimals=1,
+                applicability=_density, surface="bar", commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Objects per 10,000 square units (a radius-100 brush covers 31,416); "
+                        "palette objects already there count"),
         Setting("scatter_radius", float, 100., "Radius", "Scatter", 8, range=(1., 200.), surface="bar"),
         Setting("type_search", str, "", "Search types", "Place", 0, applicability=_placing,
                 legacy_alias="Search available type names"),
@@ -160,7 +212,33 @@ class ObjectsController(ToolController):
                 commit_policy=CommitPolicy.EDITING_FINISHED,
                 tooltip="The seed of the jitter, random headings and palette types"),
         Setting("palette", object, Palette(()), "Palette", "Palette", 17, state_source=StateSource.SESSION,
-                editor_id="palette", tooltip="Weighted types (1-100) for the spline's Palette types"),
+                editor_id="palette",
+                tooltip="Weighted types (1-100) for the spline's Palette types and the density scatter"),
+        Setting("palette_name", str, "Default", "Palette name", "Palette", 18, state_source=StateSource.SESSION,
+                validation=_palette_name, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="The palette is saved under this name; type a saved name to load that palette"),
+        Setting("scatter_spacing", float, 20.0, "Minimum spacing", "Density", 19, range=(0.0, 500.0), decimals=1,
+                applicability=_density, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="World units between scattered objects, new and existing palette objects alike"),
+        Setting("scatter_random_heading", bool, True, "Random heading", "Density", 20, applicability=_density,
+                tooltip="A seeded random heading for each object (off: heading 0)"),
+        Setting("scatter_max_slope", float, 0.0, "Maximum slope", "Density", 21, range=(0.0, 90.0), decimals=1,
+                applicability=_density_terrain, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Degrees from the editor's terrain normal, as the readout's slope (0 = off)"),
+        Setting("scatter_height_min", float, None, "Minimum height", "Density", 22, editor_id="optional_number",
+                applicability=_density_terrain, validation=_height_bound,
+                tooltip="Scatter only where the ground is at least this high (off: no bound)"),
+        Setting("scatter_height_max", float, None, "Maximum height", "Density", 23, editor_id="optional_number",
+                applicability=_density_terrain, validation=_height_bound,
+                tooltip="Scatter only where the ground is at most this high (off: no bound)"),
+        Setting("scatter_codes", object, frozenset({1}), "Passability", "Density", 24,
+                editor_id="passability_codes", applicability=_density_terrain, validation=_codes,
+                tooltip="The passability codes objects may be scattered on (default Clear only)"),
+        Setting("scatter_skip_occupied", bool, True, "Skip occupied", "Density", 25, applicability=_density,
+                tooltip="Skip cells an object's footprint occupies; each scattered object blocks later ones"),
+        Setting("scatter_seed", int, 1, "Seed", "Density", 26, range=(0, 2**31 - 1), applicability=_density,
+                commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="The seed of the positions, types and headings (with the gesture number)"),
     )
     COMMANDS = (
         Command("objects.place_at_centre", "Place at view centre", "place_at_centre", availability=lambda c: c.centre_availability()),
@@ -189,6 +267,12 @@ class ObjectsController(ToolController):
                 availability=_palette_remove, target_document="none", transaction_boundary="none"),
         Command("objects.palette_clear", "Clear palette", "palette_clear", availability=_palette_clear,
                 target_document="none", transaction_boundary="none"),
+        Command("objects.reapply_scatter", "Reapply scatter", "reapply_scatter", availability=_reapply,
+                tooltip="Delete the palette objects (in the selection, or anywhere with none selected) that "
+                        "now break the Density filters or spacing; the older object stays"),
+        Command("objects.reroll_seed", "Re-roll scatter seed", "reroll_seed", availability=_density,
+                target_document="none", transaction_boundary="none",
+                tooltip="Pick a new seed for the density scatter"),
     )
 
     def __init__(self, hub):
@@ -200,9 +284,12 @@ class ObjectsController(ToolController):
         self.scatter_ghosts = ()
         self.ruler = RulerState()
         self.spline = SplineTool(self)
+        self.density = DensityTool(self)
         self.types_changed.connect(self._reconcile_add_list)
         self.types_changed.connect(self.spline.types_changed)
+        self.types_changed.connect(self.density.types_changed)
         self.changed.connect(self._spline_setting_changed)
+        self.changed.connect(self._density_setting_changed)
         self._drag_origin = self._drag_positions = None
         self._drag_pending = None
         self._extents = {}
@@ -226,8 +313,13 @@ class ObjectsController(ToolController):
             return False
         if name == "mode":
             if value == "Scatter" and self.get("placement_type") is None:
-                self.report("warning", "Choose a type to scatter")
-                return False
+                if self.get("scatter_fill") != "Density":
+                    self.report("warning", "Choose a type to scatter")
+                    return False
+                if not self.density.palette()[0]:
+                    # The Density fill scatters a placeable palette without a type.
+                    self.report("warning", "Choose a type, or add placeable types to the palette, to scatter")
+                    return False
             if value not in MODES:
                 return super().set(name, value, force=force)
             if value != self.get("mode"):
@@ -237,6 +329,7 @@ class ObjectsController(ToolController):
             accepted = super().set(name, value, force=force)
             if accepted:
                 self.spline.schedule_prepare()   # the Spline mode's inputs, read at idle
+                self.density.schedule_prepare()  # the Density fill's, likewise
                 self._changing_mode = True
                 try:
                     self.hub.session_controller.set("tool", "Place" if value in PLACE_MODES else "Select")
@@ -246,21 +339,31 @@ class ObjectsController(ToolController):
         return super().set(name, value, force=force)
 
     def gesture_available(self, entry):
+        if entry.operation_id == "objects.scatter" and self.get("scatter_fill") == "Density":
+            # A palette is enough; the press reports one it cannot place.
+            return self.get("placement_type") is not None or bool(self.get("palette"))
         if entry.operation_id in ("objects.place","objects.place_line","objects.scatter","objects.cycle_placement"):
             return self.get("placement_type") is not None
         if entry.operation_id in ("objects.spline_drag", "objects.spline_remove"):
             return self.spline.hover is not None
+        if entry.operation_id == "objects.scatter_erase":
+            return self.get("scatter_fill") == "Density"   # Rate keeps Ctrl+LMB as before
         return True
 
     def attached(self):
         self.hub.session_controller.changed.connect(self._session_changed)
+        # The new map's inputs are read once the session is configured for it.
+        self.hub.session_controller.map_configured.connect(self.density.schedule_prepare)
+        self._load_palette()
 
     def _session_changed(self, name):
         # Another tool (not Select or Place) cancels a pending spline.
         if name == "tool" and self.hub.tool() not in ("Select", "Place"):
             self.spline.cancel(quiet=True)
-        elif name == "mirror" and self.spline.pending() and self.spline.dragging is None:
-            self.spline.update()     # the plan places every image (W4)
+        elif name == "mirror":
+            if self.spline.pending() and self.spline.dragging is None:
+                self.spline.update()     # the plan places every image (W4)
+            self.density.mirror_changed()
 
     # Live mirror (W4): object creation only (single, line, spline and Rate
     # scatter), never moves, rotates, deletes or field edits.
@@ -313,6 +416,60 @@ class ObjectsController(ToolController):
         if name in ("palette", "placement_type"):
             self.request_refresh()     # the palette commands follow them
 
+    # The Density fill (W5).
+    def _density_setting_changed(self, name):
+        self.density.setting_changed(name)
+        if name == "palette":
+            self._save_palette()
+        elif name == "palette_name":
+            self._palette_name_changed()
+        if name == "scatter_fill":
+            self.request_refresh()     # the Density settings and commands follow the fill
+
+    PALETTE_KEY = "objects/palettes/"
+
+    def _qsettings(self):
+        return getattr(self.host, "settings", None)
+
+    def _load_palette(self):
+        """The last palette name and its palette, saved in QSettings."""
+        settings = self._qsettings()
+        if settings is None:
+            return
+        name = str(settings.value("objects/palette_name", "Default") or "Default")
+        if self.setting("palette_name").check(self, name):
+            name = "Default"
+        self._values["palette_name"] = name
+        text = settings.value(self.PALETTE_KEY + name)
+        if text is not None:
+            self._values["palette"] = Palette.from_text(text)
+
+    def _save_palette(self):
+        settings = self._qsettings()
+        if settings is not None:
+            settings.setValue(self.PALETTE_KEY + self.get("palette_name"), self.get("palette").to_text())
+
+    def _palette_name_changed(self):
+        """A saved name loads its palette; a new name saves the current one under it."""
+        settings = self._qsettings()
+        if settings is None:
+            return
+        name = self.get("palette_name")
+        settings.setValue("objects/palette_name", name)
+        text = settings.value(self.PALETTE_KEY + name)
+        if text is None:
+            self._save_palette()
+            self.report("info", f"Palette saved as {name}")
+        else:
+            self.set("palette", Palette.from_text(text))
+            self.report("info", f"Palette {name} loaded")
+
+    def reapply_scatter(self):
+        return self.density.reapply()
+
+    def reroll_seed(self):
+        return self.set("scatter_seed", reroll(self.get("scatter_seed")))
+
     def _spline_status(self):
         text = self.spline.status_text()
         if text:
@@ -331,8 +488,10 @@ class ObjectsController(ToolController):
 
     def catalogue_changed(self):
         """The host's game data or template catalogue changed (the Spline
-        mode's retained footprints and types are read again at idle)."""
+        mode's and the Density fill's retained footprints and types are read
+        again at idle)."""
         self.spline.catalogue_changed()
+        self.density.catalogue_changed()
 
     def spline_cancel(self):
         return self.spline.cancel()
@@ -494,7 +653,9 @@ class ObjectsController(ToolController):
             return False
         return bool(self.place([point[:2]], 0., False, False))
 
-    def begin_scatter(self, point):
+    def begin_scatter(self, point, *, erase=False):
+        if self.get("scatter_fill") == "Density":
+            return self.density.begin(point, erase=erase)
         if self.get("placement_type") is None:
             self.report("warning", "Choose a type to scatter")
             return False
@@ -530,6 +691,9 @@ class ObjectsController(ToolController):
         return self.scatter is not None
 
     def move_scatter(self, point):
+        if self.density.stroke is not None:
+            self.density.move(point)
+            return
         if self.scatter is not None: self.scatter.centre = tuple(point)
 
     def tick_scatter(self, now):
@@ -584,6 +748,8 @@ class ObjectsController(ToolController):
         return x, y, sample_height(self._scatter_world, x, y)
 
     def end_scatter(self):
+        if self.density.stroke is not None:
+            return self.density.end()
         if self.scatter is None: return False
         doc = self._scatter_document
         try:
@@ -606,6 +772,7 @@ class ObjectsController(ToolController):
             self.cancel_scatter()
 
     def cancel_scatter(self):
+        self.density.cancel()
         self._scatter_world = self._scatter_passability = None
         self._scatter_blocked = set()
         self._scatter_bounds = self._scatter_footprint = None
@@ -794,6 +961,7 @@ class ObjectsController(ToolController):
             if self.provider is not None:
                 self.provider.document = self.session.map_document
             self.spline.map_replaced()
+            self.density.map_replaced()
         doc = self._selection_model()
         roster = {o.objectid: o for o in getattr(doc, "objects", ())}
         changed = frozenset(oid for oid in roster.keys() | self._roster.keys()
@@ -817,6 +985,7 @@ class ObjectsController(ToolController):
             self.objects_changed.emit(changed)
         if not replaced:
             self.spline.map_edited()
+            self.density.map_edited()
         self.readout_changed.emit()
         self.hub.view.request_refresh()
 

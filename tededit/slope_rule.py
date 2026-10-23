@@ -134,6 +134,15 @@ def slope_degrees(heights, x, y):
     return math.degrees(math.acos(min(max(nz, -1.0), 1.0)))
 
 
+def slope_plane(heights):
+    """``slope_degrees`` at every vertex, as a float32 [iy, ix] array (the
+    density scatter's slope filter reads it at the nearest vertex)."""
+    heights = np.asarray(heights)
+    height, width = heights.shape
+    nz = _normals(heights, slice(0, height), slice(0, width))[2].astype(np.float64)
+    return np.degrees(np.arccos(np.clip(nz, -1.0, 1.0))).astype(np.float32)
+
+
 def reset_region(passability, heights, rows, cols):
     """The window of ``passability`` with codes Clear and Steep replaced by the
     rule and every other code kept (a new uint16 array)."""

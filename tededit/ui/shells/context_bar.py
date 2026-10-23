@@ -22,6 +22,8 @@ BAR_LEAD = {"shape": ("height.operation",)}
 # Settings another controller owns, shown last: the live mirror (W4) on the
 # bars of the tools it applies to.
 BAR_TRAIL = {name: ("session.mirror",) for name in ("height", "texture", "passability", "shape", "objects")}
+# The Scatter mode's bar settings (the Fill chooses between rate and density, W5).
+SCATTER_BAR = ("objects.scatter_fill", "objects.scatter_rate", "objects.scatter_density", "objects.scatter_radius")
 # Commands the bar shows after a controller's settings, and when they show.
 BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
                 "shape": (("shape.apply", "shape.cancel"), lambda c: c.pending()),
@@ -208,8 +210,20 @@ class ContextBar(QFrame):
         self.details_requested.emit(self.sender().objectName())
 
     def _objects_changed(self, name):
-        if name == "mode" and self.controller_id == "objects":
+        if name in ("mode", "scatter_fill") and self.controller_id == "objects":
             self._schedule_overflow()
+
+    def _hidden_scatter(self, key):
+        """A Scatter setting outside the Scatter mode, the Rate fill's rate in
+        the Density fill, or the Density fill's density in the Rate fill."""
+        if key not in SCATTER_BAR:
+            return False
+        objects = self.registry.setting(key)[0]
+        if objects.get("mode") != "Scatter":
+            return True
+        fill = objects.get("scatter_fill")
+        return (key == "objects.scatter_rate" and fill == "Density") or (
+            key == "objects.scatter_density" and fill != "Density")
 
     def _other_shape_tool(self, key):
         """A Ramp setting while Plateau is the tool, or the reverse."""
@@ -258,7 +272,7 @@ class ContextBar(QFrame):
         used = sum(holder.sizeHint().width()+6 for key, holder in rows if key == self._revealed_key)
         suffix = False
         for key, holder in rows:
-            if key in ("objects.scatter_rate", "objects.scatter_radius") and self.registry.setting(key)[0].get("mode") != "Scatter":
+            if self._hidden_scatter(key):
                 holder.hide()
                 continue
             if key.startswith("objects.spline_") and self.registry.setting(key)[0].get("mode") != "Spline":

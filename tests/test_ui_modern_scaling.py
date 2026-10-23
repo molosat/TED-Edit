@@ -564,8 +564,10 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size):
     for list_mode in (False, True):
         if browser.list_mode != list_mode:
             browser.toggle_mode()
-        for mode in ("Select", "Place", "Scatter", "Spline"):
-            assert controller.set("mode", mode)
+        for mode in ("Select", "Place", "Scatter", "Density", "Spline"):
+            # Phase 7 M4: "Density" is the Scatter mode with the Density fill.
+            assert controller.set("scatter_fill", "Density" if mode == "Density" else "Rate")
+            assert controller.set("mode", "Scatter" if mode == "Density" else mode)
             app.processEvents(); bar._overflow(); browser.flush(); app.processEvents()
             assert bar.controller_id == "objects"
             assert not [w for w in bar.findChildren(QScrollBar) if w.window() is bar.window()]
@@ -573,11 +575,17 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size):
                 if widget.isVisibleTo(bar) and not widget.isWindow():
                     if widget.mapTo(bar, QPoint(widget.width(), 0)).x() > bar.width():
                         errors.append(f"{mode}: {editor_name(widget)} clipped by the context bar")
-            scatter = {"objects.scatter_rate", "objects.scatter_radius"}
+            scatter = {"objects.scatter_fill", "objects.scatter_rate", "objects.scatter_density",
+                       "objects.scatter_radius"}
             hidden = {key for key, holder in bar.pages["objects"][2] if holder.isHidden()}
-            if mode != "Scatter":
+            if mode not in ("Scatter", "Density"):
                 assert scatter <= hidden
                 hidden -= scatter
+            else:
+                # The Fill shows the rate or the density, never both.
+                other = "objects.scatter_rate" if mode == "Density" else "objects.scatter_density"
+                assert other in hidden
+                hidden.discard(other)
             # Phase 7 M2: the Spline settings show only in the Spline mode.
             spline = {"objects.spline_types", "objects.spline_interval", "objects.spline_heading"}
             if mode != "Spline":

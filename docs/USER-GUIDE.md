@@ -236,7 +236,8 @@ Shape and Objects tools) repeats your edits on the other side of the map:
 - **4-way**: X and Y together, four copies in all.
 
 It applies to the height brushes, texture and passability painting, **Ramp**,
-**Plateau**, and new objects: single, line, spline and rate scatter placement.
+**Plateau**, and new objects: single, line, spline, rate scatter and density
+scatter placement.
 The orange axis and every mirrored copy of the brush outline, ramp, plateau or
 placement ghost are drawn in the 2D map and the 3D view; cinematic captures
 leave them out. Where the playable bounds are not symmetric about the grid
@@ -254,8 +255,9 @@ centre, their own centre is drawn beside the axis in grey.
   would fall off the map, or on top of its own source on the axis, is skipped.
 - A `Team_NN_` marker type is placed once, where you click, and the status bar
   says its copies were skipped: one team never gets two markers.
-- Moving, rotating, deleting and editing existing objects, and decals, tracks,
-  zones and cinematics, are never mirrored.
+- Moving, rotating, deleting (including a density scatter's `Ctrl` erase) and
+  editing existing objects, and decals, tracks, zones and cinematics, are never
+  mirrored.
 
 Props turn; they do not flip. A .ted object has no mirrored scale, so an
 asymmetric model copied across an axis is rotated, not reflected: a building
@@ -601,9 +603,10 @@ Out-of-grid cells are blocked. If no cell is free, it keeps the unsnapped point.
 Snapped objects take their height from terrain. Cell Snap does not affect
 space maps or team-object moves.
 
-Scatter Radius, Scatter Intensity, Current/List and Random Angle do nothing in
-Petroglyph's proven editor build and are therefore not offered. They feed only
-the scatter routine in object sub-mode 3, which the build never enters.
+Petroglyph's own Scatter Radius, Scatter Intensity, Current/List and Random
+Angle controls do nothing in its proven editor build (they feed a scatter
+routine the build never enters). TED-Edit's **Scatter** mode replaces them; see
+[Scattering](#scattering).
 
 Available placement types come from the current map and, optionally,
 an external index chosen through **Settings > Template index…**.
@@ -648,7 +651,10 @@ also discards it. A spline needs two different points.
 - **Types**: the current type, or types drawn from the **Palette**, a list of
   types with weights from 1 to 100. **Add current type to palette**,
   **Remove current type from palette** and **Clear palette** edit it, and each
-  row's weight can be changed in the list. The palette lasts for the session.
+  row's weight can be changed in the list. The palette is saved under its
+  **Palette name** (default `Default`) and restored when TED-Edit starts; type
+  the name of a saved palette to load it, or a new name to save the current
+  palette under it. Spline and density scatter share the palette.
 - **Interval**: world units between objects along the curve. 0 uses the line
   tool's step (Spacing plus the model's X extent).
 - **Jitter along** and **Jitter across**: move each object up to that far
@@ -667,6 +673,62 @@ also discards it. A spline needs two different points.
 Objects take their height from the terrain and their owner from the usual
 placement rule. A spline is not stored: once placed, its objects are ordinary
 objects.
+
+### Scattering
+
+The **Scatter** mode (the Mode list in the **Place type** dock, or the Objects
+mode on the Modern bar) sprays objects under a ring the size of **Radius**.
+Its **Fill** chooses how:
+
+- **Rate** (the default) places the current type at **Objects per second**
+  while the button is held, as one Undo step per hold.
+- **Density** fills the ring to a **Density**: objects per 10,000 square world
+  units (a radius-100 ring covers 31,416, so a density of 2 aims for about six
+  objects there). The objects come from the **Palette** by weight, or are the
+  current type when the palette is empty. With placeable types in the palette,
+  no current type is needed.
+
+With **Density**, hold the button and drag. The ring is stamped every quarter
+radius along the drag, and yellow ghosts show every object before anything is
+written. Release places them all as one Undo step ("Scatter objects"), and the
+status bar counts them; when nothing fits, it says so. Changing mode, tool,
+interface or map discards an unfinished stroke.
+
+- Palette objects already in the ring count toward the density, so painting
+  over the same place again does not pile objects up. Other objects are not
+  counted, but with **Skip occupied** their footprints block the ground.
+- **Minimum spacing**: world units between scattered objects, new and
+  existing palette objects alike.
+- **Random heading**: a random heading for each object; off, every object
+  faces heading 0.
+- **Maximum slope** (degrees, as the cursor readout's slope; 0 = off),
+  **Minimum height** and **Maximum height** (each off until checked), and
+  **Passability** (the codes objects may land on; Clear only by default) limit
+  where objects go. Space maps have no terrain, so these four are disabled
+  there, and their tooltips say why.
+- **Skip occupied** (on by default) skips the cells under an object's obstacle
+  footprint; each scattered object blocks the ones after it.
+- **Seed**: positions, types and headings are drawn from this seed and the
+  stroke's number since the map was opened, so the ghosts are exactly what
+  release places. **Re-roll scatter seed** picks a new seed.
+
+Hold `Ctrl` and drag to erase instead: every palette object under the ring is
+deleted on release, as one Undo step ("Erase scatter"). Objects of other types
+stay. Erasing goes by the palette's type names, so it works even where those
+types cannot be placed.
+
+**Reapply scatter** checks the palette objects already placed (the selected
+ones, or every one on the map when nothing is selected) against the current
+filters and spacing, and deletes those that fail, as one Undo step ("Reapply
+scatter"). Where two are too close, the older one stays. The status bar counts
+the objects removed.
+
+With **Mirror** on, the copies are scattered too. Each drawn object is tried
+at its own position and every copy: each one that passes the filters, spacing
+and free cells on its own side is placed, and the others are skipped. So a
+press on either side of the axis gives the same objects, even where only one
+side is open ground. A `Team_NN_` marker type is placed once, at the press.
+Erasing is not mirrored.
 
 ## Decals, tracks and AI zones
 

@@ -440,6 +440,7 @@ class ViewportInput(QObject):
             self.controllers.shape.preview_changed.disconnect(self._push_shape)
             self.controllers.measure.points_changed.disconnect(self._push_measure)
             self.controllers.objects.spline_changed.disconnect(self._push_spline)
+            self.controllers.objects.scatter_changed.disconnect(self._push_scatter)
             self.controllers.session.document_edited.disconnect(self._push_mirror)
             self.controllers.session.document_replaced.disconnect(self._push_mirror)
             self.controllers.session_controller.map_configured.disconnect(self._push_mirror)
@@ -460,6 +461,7 @@ class ViewportInput(QObject):
         controllers.shape.preview_changed.connect(self._push_shape)
         controllers.measure.points_changed.connect(self._push_measure)
         controllers.objects.spline_changed.connect(self._push_spline)
+        controllers.objects.scatter_changed.connect(self._push_scatter)
         # The mirror axes follow the mode, the map's size and its playable bounds.
         controllers.session.document_edited.connect(self._push_mirror)
         controllers.session.document_replaced.connect(self._push_mirror)
@@ -550,7 +552,28 @@ class ViewportInput(QObject):
         if name == "mode":
             self._clear_objects()
         elif name == "placement_type" and self._object_action in ("place", "place_line", "scatter"):
-            self.controllers.objects.cancel_transients()
+            objects = self.controllers.objects
+            if self._object_action == "scatter" and objects.density.stroke is not None:
+                pass        # a Density stroke replays with the new type (DensityTool.setting_changed)
+            else:
+                objects.cancel_transients()
+        elif name == "scatter_radius" and self.controllers.objects.get("scatter_fill") == "Density":
+            self._push_scatter()        # the Density ring follows its radius with the pointer still
+
+    def _push_scatter(self):
+        """A density stroke recomputed outside a pointer move (a setting,
+        Mirror, an edit, Undo or Redo, the catalogue arriving): the retained
+        ghosts follow, and the ring its radius, without re-picking."""
+        last = getattr(self, "_pushed_objects", None)
+        if self.controllers is None or last is None or not self._object_tools():
+            return
+        c = self.controllers.objects
+        ring = last.scatter_ring
+        if ring is not None:
+            ring = (ring[0], c.get("scatter_radius"))
+        updated = replace(last, scatter_ring=ring, scatter_ghosts=c.scatter_ghosts)
+        if updated != last:
+            self._set_objects(updated)
 
     def _zones_changed(self, name):
         if name == "zone_mode":
@@ -1189,10 +1212,13 @@ class ViewportInput(QObject):
             if point is not None and c.begin_place(point, line=line):
                 if line: c.placement_geometry(point[0]/20, point[1]/20, point[0]/20, point[1]/20, True)
                 self._object_action = "place_line" if line else "place"
-        elif operation == "objects.scatter":
-            if point is not None and c.begin_scatter(point):
+        elif operation in ("objects.scatter", "objects.scatter_erase"):
+            # The Rate fill ticks on the timer; the Density fill stamps as the
+            # pointer moves (and Ctrl erases in it, W5).
+            if point is not None and c.begin_scatter(point, erase=operation == "objects.scatter_erase"):
                 self._object_action = "scatter"
-                self.scatter_timer.start()
+                if c.scatter is not None:
+                    self.scatter_timer.start()
         elif operation.startswith("objects.spline_"):
             self._spline_press(event, operation)
         elif operation == "objects.eyedropper": self._object_action = "eyedropper"

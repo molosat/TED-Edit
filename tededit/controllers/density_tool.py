@@ -1,0 +1,688 @@
+"""The Scatter mode's Density fill (W5, Phase 7 verification criteria).
+
+A press starts a stroke that stamps at the brush step (radius / 4, as the
+terrain brushes), never on the Rate fill's timer. Each stamp fills the brush
+disc up to the density with the palette's types (``scatter.density_points``):
+palette objects already there count, the minimum spacing holds against them
+and every new object, and the filters judge each point. Release places every
+previewed object as one undo entry, "Scatter objects". With Ctrl (the brushes'
+invert) the stroke erases instead: release deletes the palette members under
+the stamps as one entry, "Erase scatter". Reapply deletes, over the selection
+or the whole map, the palette members that now break the filters or the
+spacing (the older object stays), as one entry "Reapply scatter".
+
+The palette is the weighted palette (W3); while it is empty the current type
+alone is scattered (and erased). Erasing needs only the palette's names: an
+object is a member by its type CRC, whether or not its template can be
+placed here.
+
+Under live mirror a stamp samples its canonical disc: of the stamp centre and
+its images, the one with the lowest position key. A candidate drawn there is
+kept when any of its positions (the candidate and its images) passes the
+filters, the spacing and the free cells on its own side, and every passing
+position is placed; the target counts the candidates with an eligible
+position. So the result does not depend on which side is pressed.
+
+Preview and commit are one computation: the stroke keeps its stamp centres,
+and its placements are a function of those centres, the gesture's seeded
+stream (``seeded.rng_for(scatter_seed, gesture)``), the settings, the live
+mirror and the retained map inputs. A stamp extends the retained result;
+when any input changed (a setting, Mirror, the palette, the catalogue, a
+map edit, Undo or Redo) every stamp is replayed from the start, and release
+never places a result older than its inputs.
+
+The retained inputs (the map's editability, the ground and footprint
+occupancy, the palette's types and footprints, the roster) are read by
+``prepare``: at idle in the Density fill, after a map edit or replacement,
+a catalogue change or a type or palette choice. Stamps and replays read none
+of it from the kernel or the game data: when an input changes under a held
+stroke and needs a read, the read and the replay wait for the next idle turn
+(release reads at once rather than place a stale result).
+"""
+
+import math
+
+import numpy as np
+
+from .. import scatter, seeded, symmetry
+from ..gameplay import team_of
+from ..palette import Palette
+from ..placement_tools import footprint_cells
+from .spline_tool import type_crc
+
+MODE, FILL = "Scatter", "Density"
+LABEL, ERASE_LABEL, REAPPLY_LABEL = "Scatter objects", "Erase scatter", "Reapply scatter"
+# The settings a density stroke's result depends on.
+INPUTS = ("scatter_density", "scatter_spacing", "scatter_random_heading", "scatter_max_slope",
+          "scatter_height_min", "scatter_height_max", "scatter_codes", "scatter_skip_occupied",
+          "scatter_seed", "scatter_radius", "palette", "placement_type")
+TEAM_NOTE = "Team_NN types are placed once: live mirror skipped their images"
+
+
+class Stroke:
+    """One density press-drag-release: its stamp centres and their result."""
+
+    def __init__(self, document, gesture, press, erase):
+        self.document, self.gesture, self.press, self.erase = document, gesture, tuple(press[:2]), erase
+        self.centres = []          # world (x, y) of each stamp, in order
+        self.position = np.asarray(press[:2], dtype=float)
+        self.distance = 0.0        # travel since the last stamp, as StrokeEngine.move
+        self.key = None            # the inputs the result was computed from
+        self.catalogue = None      # and the catalogue state
+        self.reset()
+
+    def reset(self):
+        self.placements = []       # (x, y, heading, choice)
+        self.ghosts = []
+        self.erased = {}           # objectid -> None, in stamp order (Erase)
+        self.rng = self.index = self.ground = self.palette = None
+        self.live = None           # the palette less the Team_NN types already drawn (Mirror)
+        self.members = ()          # the palette's names (Erase)
+        self.refused = ""          # why the current inputs cannot scatter
+        self.seen, self.teams = set(), set()
+        self.mirrored = self.off = self.team = 0
+
+
+class DensityTool:
+    def __init__(self, controller):
+        self.c = controller
+        self.stroke = None
+        self._map = None           # (key, inputs): ground, roster
+        self._footprints = {}      # type crc -> obstacle footprint (dims or None)
+        self._catalogue = None     # the game data and catalogue the footprints were read from
+        self._choices = None       # (key, {upper name: TemplateChoice})
+        self._editable = None      # (key, the map's objects are editable)
+        self._edits = 0            # map edits and replacements seen
+        self._idle = False
+        self._replay = False       # a held stroke's replay waits for idle
+        self.applying = False      # a release is committing the stroke
+
+    # -- state ---------------------------------------------------------------
+
+    def active(self):
+        return self.c.get("mode") == MODE and self.c.get("scatter_fill") == FILL
+
+    def _active_document(self):
+        doc = self.c.session.map_document
+        if doc is None:
+            return None
+        # Kept per document (its load state by value, read without the
+        # kernel): an edit does not change whether its objects can be edited.
+        state = (doc.heights is None, "objects" in doc.errors)
+        if self._editable is None or self._editable[0] is not doc or self._editable[1] != state:
+            self._editable = (doc, state, doc.objects_editable)
+        return doc if self._editable[2] else None
+
+    def map_edited(self):
+        """Any map edit, Undo and Redo of other edits included."""
+        self._edits += 1
+        if self.stroke is not None:
+            self.refresh()
+        else:
+            self.schedule_prepare()
+
+    def map_replaced(self):
+        self._edits += 1
+        self._map = self._editable = self._choices = None
+        self._footprints = {}
+        self.schedule_prepare()
+
+    def types_changed(self):
+        self._choices = None
+        if self.stroke is not None:
+            self.refresh()
+        else:
+            self.schedule_prepare()
+
+    def _catalogue_state(self):
+        provider = self.c.provider
+        return (getattr(self.c.host, "game_data", None), provider,
+                *(getattr(provider, name, None) for name in ("xml", "index", "game", "names")))
+
+    def _catalogue_current(self):
+        state = self._catalogue
+        return state is not None and all(a is b for a, b in zip(state, self._catalogue_state()))
+
+    def catalogue_changed(self):
+        if self._catalogue_current():
+            return
+        self._drop_catalogue()
+        if self.stroke is not None:
+            self.refresh()
+        else:
+            self.schedule_prepare()
+
+    def _drop_catalogue(self):
+        self._catalogue = self._catalogue_state()
+        self._footprints = {}
+        self._choices = self._map = None
+
+    def setting_changed(self, name):
+        if name in INPUTS or name in ("mode", "scatter_fill"):
+            if self.stroke is not None:
+                self.refresh()
+            else:
+                self.schedule_prepare()
+
+    def mirror_changed(self):
+        if self.stroke is not None:
+            self.refresh()
+
+    # -- retained inputs -----------------------------------------------------
+
+    def schedule_prepare(self):
+        """Read the retained inputs at the next idle turn (the Density fill
+        only), so the press finds them ready."""
+        if self._idle or not self.active():
+            return
+        from ..ui.timers import call_later
+        self._idle = True
+        call_later(0, self.c, self._idle_prepare)
+
+    def _idle_prepare(self):
+        self._idle = False
+        if not self.active():
+            return
+        try:
+            self.prepare()
+        except Exception:
+            pass  # an unreadable map reports when a stroke starts (prepare runs again)
+
+    def _ready(self, doc):
+        """Whether a replay can run on the retained inputs alone: nothing it
+        needs is left to read from the kernel or the game data."""
+        if self._editable is None or self._editable[0] is not doc or not self._catalogue_current():
+            return False
+        held = self._map
+        if held is None or held[0][0] is not doc or held[0][1] != self._edits or held[0][2] is not doc.objects:
+            return False                  # the ground, bounds and roster are read again (land and space)
+        choices = self._choices
+        if choices is None or choices[0][0] is not self.c.provider or choices[0][1] != self.c._map_types:
+            return False
+        palette, _missing = self.palette()
+        if any(type_crc(self._choice(name)) not in self._footprints for name in palette.names):
+            return False
+        if doc.kind == "land":
+            return all(obj.type_crc is None or obj.type_crc in self._footprints for obj in doc.objects)
+        return True
+
+    def _schedule_replay(self):
+        if self._replay:
+            return
+        from ..ui.timers import call_later
+        self._replay = True
+        call_later(0, self.c, self._idle_replay)
+
+    def _idle_replay(self):
+        self._replay = False
+        stroke = self.stroke
+        if stroke is None or stroke.document is not self.c.session.map_document:
+            return
+        try:
+            self.prepare(stroke.document)
+        except Exception as exc:
+            # The stroke stays stale (not queued again): a later replay or
+            # the release reads again, and release refuses while it fails.
+            stroke.key = None
+            self.c.report("warning", f"Scatter preview: the map's inputs could not be read: {exc}")
+            return
+        self.refresh(prepared=True)       # at idle: replays whatever is left, never queues again
+
+    def prepare(self, doc=None):
+        """Read everything the stamps need into retained inputs; a no-op when
+        they are current. Never called by a stamp that finds them current."""
+        doc = self._active_document() if doc is None else doc
+        if doc is None:
+            return None
+        if not self._catalogue_current():
+            self._drop_catalogue()
+        inputs = self._inputs(doc)
+        self._palette_choices()           # also with the palette empty: replays check this cache
+        palette, _missing = self.palette()
+        for name, _weight in palette.entries:
+            choice = self._choice(name)
+            if choice is not None:
+                self._footprint(doc, type_crc(choice))
+        return inputs
+
+    def _inputs(self, doc):
+        # Kept per document, map edit and roster (the roster object held and
+        # compared by identity, so a freed one's id is never mistaken for it).
+        key = (doc, self._edits, doc.objects)
+        if self._map is not None:
+            held, edits, roster = self._map[0]
+            if held is doc and edits == self._edits and roster is doc.objects:
+                return self._map[1]
+        blocked = set()
+        if doc.kind == "land":
+            for obj in doc.objects:
+                dims = self._footprint(doc, obj.type_crc) if obj.type_crc is not None else None
+                if dims:
+                    blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
+        inputs = dict(ground=scatter.Ground.of(doc, blocked), roster=tuple(doc.objects),
+                      width=doc.width, height=doc.height)
+        self._map = (key, inputs)
+        return inputs
+
+    def _footprint(self, doc, crc):
+        if crc not in self._footprints:
+            self._footprints[crc] = doc.obstacle_footprint(crc) if doc.kind == "land" else None
+        return self._footprints[crc]
+
+    def _palette_choices(self):
+        provider = self.c.provider
+        key = (provider, self.c._map_types)
+        if self._choices is None or self._choices[0][0] is not provider or self._choices[0][1] != key[1]:
+            found = {}
+            if provider is not None:
+                for choice in provider.choices():
+                    if provider.enabled(choice):
+                        found.setdefault(choice.name.upper(), choice)
+            self._choices = (key, found)
+        return self._choices[1]
+
+    def _choice(self, name):
+        current = self.c.get("placement_type")
+        if current is not None and current.name.upper() == name.upper() and not self.c.get("palette"):
+            provider = self.c.provider
+            return current if provider is not None and provider.enabled(current) else None
+        return self._palette_choices().get(name.upper())
+
+    def palette(self):
+        """(the palette the Density fill uses, the names it cannot place): the
+        weighted palette, or the current type alone while it is empty."""
+        pal = self.c.get("palette")
+        if not pal:
+            current = self.c.get("placement_type")
+            pal = Palette(((current.name, 100),)) if current is not None else Palette(())
+        missing = tuple(name for name in pal.names if self._choice(name) is None)
+        usable = Palette(tuple(entry for entry in pal.entries if entry[0] not in missing))
+        return usable, missing
+
+    def members(self):
+        """The palette's names, by which Erase and Reapply know their objects
+        (the current type alone while the palette is empty)."""
+        pal = self.c.get("palette")
+        if pal:
+            return pal.names
+        current = self.c.get("placement_type")
+        return (current.name,) if current is not None else ()
+
+    def filters(self):
+        c = self.c
+        return scatter.Filters(max_slope=float(c.get("scatter_max_slope") or 0.0),
+                               height_min=c.get("scatter_height_min"), height_max=c.get("scatter_height_max"),
+                               codes=frozenset(c.get("scatter_codes")),
+                               skip_occupied=bool(c.get("scatter_skip_occupied")))
+
+    def _key(self):
+        """The inputs a stroke's result depends on, by value: the map edits
+        seen, the live mirror and the settings."""
+        c = self.c
+        return (self._edits, c.mirror_mode(), tuple(_value(c.get(name)) for name in INPUTS))
+
+    def _current(self, stroke):
+        """Whether the stroke's result was computed from the current inputs
+        (the catalogue's long-lived objects compared by identity, as the
+        Spline mode keeps them)."""
+        return (stroke.key == self._key() and stroke.catalogue is not None
+                and all(a is b for a, b in zip(stroke.catalogue, self._catalogue_state())))
+
+    # -- strokes -------------------------------------------------------------
+
+    def refusal(self, erase):
+        """Why a stroke cannot start, or ""."""
+        doc = self._active_document()
+        if doc is None:
+            return "Open a map whose objects can be edited"
+        if erase:
+            return "" if self.members() else "Add types to the palette, or choose a type, to erase"
+        palette, missing = self.palette()
+        if not palette:
+            if missing:
+                return "The palette's types cannot be placed on this map: " + ", ".join(missing)
+            return "Add types to the palette, or choose a type, to scatter"
+        if doc.kind == "land" and doc.heights is not None:
+            filters = self.filters()
+            if not filters.codes:
+                return "Allow at least one passability code to scatter on"
+            if (filters.height_min is not None and filters.height_max is not None
+                    and filters.height_min > filters.height_max):
+                return "The height range is empty (its minimum is above its maximum)"
+        return ""
+
+    def begin(self, point, *, erase=False):
+        c = self.c
+        if self.stroke is not None:
+            self.cancel()
+        reason = self.refusal(erase)
+        if reason:
+            c.report("warning", f"{ERASE_LABEL if erase else 'Scatter'} refused: {reason}")
+            return False
+        doc = self._active_document()
+        try:
+            self.prepare(doc)
+        except Exception as exc:
+            c.report("warning", f"{ERASE_LABEL if erase else 'Scatter'} refused: the map's inputs could not "
+                                f"be read: {exc}")
+            return False
+        self.stroke = Stroke(doc, doc.next_gesture(), point, erase)
+        self.stroke.centres.append(tuple(float(v) for v in point[:2]))
+        self._compute()
+        return True
+
+    def move(self, point):
+        """Stamp every radius / 4 along the drag, as the terrain brushes."""
+        stroke = self.stroke
+        if stroke is None:
+            return
+        end = np.asarray(point[:2], dtype=float)
+        delta = end - stroke.position
+        length = float(np.hypot(*delta))
+        spacing = max(float(self.c.get("scatter_radius")) / 4.0, 1.0)
+        travel = spacing - stroke.distance
+        added = []
+        while length > 0 and travel <= length:
+            centre = stroke.position + delta * (travel / length)
+            added.append((float(centre[0]), float(centre[1])))
+            travel += spacing
+        stroke.distance = (stroke.distance + length) % spacing
+        stroke.position = end
+        if added:
+            stroke.centres.extend(added)
+            self._compute(added)
+
+    def refresh(self, *, prepared=False):
+        """An input changed under a stroke: replay its stamps, and the views
+        redraw them with the pointer still."""
+        if self.applying:
+            return                        # the commit's own edit: the stroke ends with it
+        if self.stroke is not None and self.stroke.document is self.c.session.map_document:
+            if self._compute(prepared=prepared):
+                self.c.scatter_changed.emit()
+
+    def _compute(self, added=None, *, prepared=False):
+        """The stroke's result: the new stamps when its inputs are those it was
+        computed from, else every stamp from the start. A replay that needs a
+        read waits for the next idle turn (False: nothing recomputed), unless
+        ``prepared``: the idle turn or the release has just read them."""
+        stroke = self.stroke
+        if added is None or not self._current(stroke):
+            if not prepared and not self._ready(stroke.document):
+                self._schedule_replay()
+                return False
+            was = stroke.refused
+            stroke.reset()
+            stroke.key, stroke.catalogue = self._key(), self._catalogue
+            stroke.refused = self.refusal(stroke.erase)
+            if stroke.refused:
+                # Inputs that cannot scatter (an unplaceable palette, an empty
+                # height range): no ghosts, and the reason, once.
+                self.c.scatter_ghosts = ()
+                if stroke.refused != was:
+                    self.c.report("warning", f"{ERASE_LABEL if stroke.erase else 'Scatter'} refused: "
+                                             f"{stroke.refused}")
+                return True
+            stroke.rng = seeded.rng_for(self.c.get("scatter_seed"), stroke.gesture)
+            inputs = self._inputs(stroke.document)
+            stroke.ground = inputs["ground"].copy()
+            stroke.members = self.members()
+            stroke.palette = stroke.live = self.palette()[0]
+            names = {scatter.name_crc(name) for name in stroke.palette.names}
+            stroke.index = scatter.SpacingIndex(
+                [obj.position[:2] for obj in inputs["roster"] if obj.type_crc in names],
+                self.c.get("scatter_spacing"))
+            centres = stroke.centres
+        else:
+            if stroke.refused:
+                return True
+            centres = added
+        for centre in centres:
+            if stroke.erase:
+                self._erase_stamp(centre)
+            else:
+                self._stamp(centre)
+        self.c.scatter_ghosts = tuple(stroke.ghosts)
+        return True
+
+    def _stamp(self, centre):
+        stroke, c = self.stroke, self.c
+        filters = self.filters()
+        ground = stroke.ground
+        mode = c.mirror_mode()
+
+        def accept(points):
+            return scatter.accept_mask(points, ground, filters)
+        sample_accept, discs = accept, ()
+        if mode != "Off":
+            # The canonical disc: the same candidates whichever image is pressed.
+            doc = stroke.document
+            orbit = [tuple(centre[:2])] + [(mx, my) for mx, my, _k in
+                                           symmetry.images(mode, centre[0], centre[1], doc.width, doc.height)]
+            centre = min(symmetry.position_key(*point) for point in orbit)
+            discs = tuple((mx, my) for mx, my, _k in symmetry.images(mode, *centre, doc.width, doc.height))
+            rules = symmetry.rules(mode)
+
+            def sample_accept(points):
+                # A candidate is eligible when any of its positions is.
+                points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+                ok = accept(points)
+                for rule in rules:
+                    mx, my = symmetry.map_point(rule, points[:, 0], points[:, 1], doc.width, doc.height)
+                    ok = ok | accept(np.column_stack((mx, my)))
+                return ok
+        scatter.density_points(stroke.rng, centre, c.get("scatter_radius"), c.get("scatter_density"),
+                               c.get("scatter_spacing"), stroke.index, sample_accept,
+                               claim=lambda x, y, pick: self._claim(x, y, pick, accept), discs=discs)
+
+    def _exhaust(self, stroke, name):
+        """A Team_NN type is drawn once under Mirror: later draws skip it."""
+        stroke.teams.add(name.upper())
+        stroke.live = Palette(tuple(entry for entry in stroke.live.entries if entry[0].upper() not in stroke.teams))
+
+    def _claim(self, x, y, pick, accept):
+        """Judge one candidate: its type and heading from ``pick``; its
+        positions (the candidate, and under Mirror its images) each on the
+        filters, the free cells, the spacing and the gesture's dedupe.
+        Returns the positions placed, or None."""
+        stroke, c = self.stroke, self.c
+        if not stroke.live:
+            return None
+        name = stroke.live.pick(float(pick[0]))
+        choice = self._choice(name)
+        if choice is None:
+            return None
+        heading = float(pick[1]) * 360.0 if c.get("scatter_random_heading") else 0.0
+        mode = c.mirror_mode()
+        skip = c.get("scatter_skip_occupied")
+        if mode == "Off":
+            if (skip and not stroke.ground.free(x, y)) or stroke.index.near(x, y):
+                return None
+            self._place(x, y, heading, choice)
+            return [(x, y)]
+        if team_of(choice.name) is not None:
+            # Live mirror (W4): a Team_NN type is placed once, at the press,
+            # with no images; whether or not it fits, it is not drawn again.
+            stroke.team += 1
+            self._exhaust(stroke, name)
+            px, py = stroke.press
+            key = symmetry.position_key(px, py)
+            if key in stroke.seen or not accept([(px, py)])[0] or stroke.index.near(px, py):
+                return None
+            stroke.seen.add(key)
+            self._place(px, py, heading, choice)
+            return [(px, py)]
+        doc = stroke.document
+        positions = [(x, y, 0), *symmetry.images(mode, x, y, doc.width, doc.height)]
+        stroke.off += symmetry.image_count(mode) - (len(positions) - 1)
+        eligible = accept([(px, py) for px, py, _k in positions])
+        spacing = float(c.get("scatter_spacing"))
+        placed = []
+        for (px, py, k), ok in zip(positions, eligible):
+            # Each position on its own side; the gesture's positions are
+            # deduped on their keys (W4).
+            key = symmetry.position_key(px, py)
+            if (not ok or key in stroke.seen or (skip and not stroke.ground.free(px, py))
+                    or stroke.index.near(px, py)
+                    or any(math.hypot(px - qx, py - qy) < spacing for qx, qy in placed)):
+                continue
+            stroke.seen.add(key)
+            self._place(px, py, heading if k == 0 else symmetry.mirror_heading(mode, k, heading), choice)
+            placed.append((px, py))
+            stroke.mirrored += k != 0
+        return placed or None
+
+    def _place(self, x, y, heading, choice):
+        stroke = self.stroke
+        crc = type_crc(choice)
+        dims = self._footprint(stroke.document, crc)
+        if dims:
+            stroke.ground.occupy(footprint_cells(x, y, float(np.float32(heading)), *dims))
+        stroke.placements.append((x, y, heading, choice))
+        z = 0.0
+        if stroke.ground.world is not None:
+            from ..terrain import sample_height
+            z = sample_height(stroke.ground.world, x, y)
+        stroke.ghosts.append((crc, tuple(float(np.float32(v)) for v in (x, y, z)), float(np.float32(heading))))
+
+    def _erase_stamp(self, centre):
+        stroke = self.stroke
+        roster = [obj for obj in self._inputs(stroke.document)["roster"] if obj.objectid not in stroke.erased]
+        for objectid in scatter.erase_ids(roster, stroke.members, centre, self.c.get("scatter_radius")):
+            stroke.erased[objectid] = None
+
+    def cancel(self):
+        had = self.stroke is not None
+        self.stroke = None
+        if had:
+            self.c.scatter_ghosts = ()
+        self.schedule_prepare()
+        return had
+
+    def end(self):
+        """Release: place (or erase) the stroke's result as one undo entry."""
+        c = self.c
+        stroke = self.stroke
+        if stroke is None:
+            return False
+        try:
+            doc = stroke.document
+            if doc is not c.session.map_document:
+                c.report("warning", "The scatter document was replaced")
+                return False
+            if self._replay or not self._current(stroke):
+                # Never commit a result older than its inputs: release reads
+                # what the idle turn has not read yet, and replays.
+                try:
+                    self.prepare(doc)
+                    replayed = self._compute(prepared=True)
+                except Exception as exc:
+                    c.report("warning", f"{ERASE_LABEL if stroke.erase else 'Scatter'} refused: the map's "
+                                        f"inputs could not be read: {exc}")
+                    return False
+                if not replayed or not self._current(stroke):
+                    c.report("warning", f"{ERASE_LABEL if stroke.erase else 'Scatter'} refused: the preview "
+                                        "could not be brought up to date")
+                    return False
+            if stroke.refused:
+                c.report("warning", f"{ERASE_LABEL if stroke.erase else 'Scatter'} refused: {stroke.refused}")
+                return False
+            self.applying = True
+            return self._erase(doc, stroke) if stroke.erase else self._commit(doc, stroke)
+        finally:
+            self.applying = False
+            self.cancel()
+
+    def _shell_refresh(self, operation):
+        hub = self.c.hub
+        begin = getattr(hub.host, "_begin_shell_refresh", None)
+        token = begin() if callable(begin) else None
+        try:
+            return operation()
+        finally:
+            if token is not None:
+                hub.host._end_shell_refresh(token)
+
+    def _commit(self, doc, stroke):
+        c = self.c
+        if not stroke.placements:
+            c.report("warning", "Scatter objects: nothing placed; the filters, the spacing or the "
+                                "objects already there left no room")
+            return False
+        positions = [(x, y) for x, y, _h, _c in stroke.placements]
+        headings = [h for _x, _y, h, _c in stroke.placements]
+        choices = [k for _x, _y, _h, k in stroke.placements]
+        ids = self._shell_refresh(lambda: c._edit(lambda: doc.place_objects(
+            c.provider, choices[0], positions, headings=headings, choices=choices, label=LABEL)))
+        if not ids:
+            return False
+        c.select(ids)
+        notes = []
+        if stroke.mirrored:
+            notes.append(f"{stroke.mirrored} mirrored")
+        if stroke.off:
+            notes.append(f"{stroke.off} mirrored image{'s' if stroke.off != 1 else ''} off the map skipped")
+        if stroke.team:
+            notes.append(TEAM_NOTE)
+        c.mirror_note = "; ".join(notes[1:] if stroke.mirrored else notes)
+        missing = self.palette()[1]
+        if missing:
+            notes.append("not placeable here: " + ", ".join(missing))
+        c.report("info", f"Scattered {len(ids)} objects" + (f" ({'; '.join(notes)})" if notes else ""))
+        return True
+
+    def _erase(self, doc, stroke):
+        c = self.c
+        ids = list(stroke.erased)
+        if not ids:
+            c.report("info", "Erase scatter: no palette objects under the brush")
+            return False
+        done = self._shell_refresh(lambda: c._edit(lambda: doc.delete_objects(ids, label=ERASE_LABEL)))
+        if done:
+            c.report("info", f"Erased {len(ids)} palette objects")
+        return bool(done)
+
+    # -- Reapply -------------------------------------------------------------
+
+    def reapply(self):
+        """Delete the palette members (in the selection, or anywhere with none
+        selected) that now break the filters or the spacing; one entry."""
+        c = self.c
+        doc = self._active_document()
+        if doc is None:
+            c.report("warning", "Reapply scatter refused: open a map whose objects can be edited")
+            return False
+        if c.active():
+            c.report("warning", "Reapply scatter refused: finish the current edit first")
+            return False
+        palette, missing = self.palette()
+        names = palette.names + missing
+        if not names:
+            c.report("warning", "Reapply scatter refused: add types to the palette first")
+            return False
+        self.prepare(doc)
+        crcs = {scatter.name_crc(name) for name in names}
+        blocked = set()
+        if doc.kind == "land":
+            for obj in doc.objects:
+                dims = self._footprint(doc, obj.type_crc) if obj.type_crc not in crcs else None
+                if dims:
+                    blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
+        ground = scatter.Ground.of(doc, blocked)
+        selected = c.selected_ids()
+        ids = scatter.reapply_ids(doc.objects, names, ground, self.filters(), c.get("scatter_spacing"),
+                                  among=selected or None, footprint=lambda crc: self._footprint(doc, crc))
+        where = "in the selection" if selected else "on the map"
+        if not ids:
+            c.report("info", f"Reapply scatter: every palette object {where} meets the filters and the spacing")
+            return False
+        done = self._shell_refresh(lambda: c._edit(lambda: doc.delete_objects(ids, label=REAPPLY_LABEL)))
+        if done:
+            c.report("info", f"Reapply scatter removed {len(ids)} objects {where}")
+        return bool(done)
+
+
+def _value(value):
+    """A setting's value for a key (a palette by its entries)."""
+    return value.entries if isinstance(value, Palette) else value
+

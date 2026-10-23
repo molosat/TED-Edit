@@ -28,6 +28,11 @@ def register_gestures(registry):
         priority=40, modes=("Select",), operation="objects.place_line")
     for mode in ("Eyedropper", "Scatter", "Ruler"):
         row(f"objects.{mode.lower()}", ("Select", "Place"), ("LMB",), modes=(mode,))
+    # The Scatter mode's Density fill (W5): Ctrl erases, as brushes invert.
+    # Available only in the Density fill (gesture_available), so the Rate
+    # fill keeps Ctrl+LMB as objects.scatter, which ignores modifiers.
+    row("objects.scatter_erase", ("Select", "Place"), ("LMB",), ("Ctrl",), ("Shift", "Alt"), priority=40,
+        modes=("Scatter",))
     # The Spline mode (W3, Phase 7 verification criteria): clicks add control points; a press
     # on a point drags it and Ctrl+click on one removes it (available only
     # over a point). Enter, Backspace and Esc are handled by the routers

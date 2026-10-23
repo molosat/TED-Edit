@@ -795,7 +795,8 @@ class PlacementDock(QDockWidget):
             ("mode", "Mode", QComboBox(body)),
             ("random_angle", "Random Angle", QCheckBox("Random Angle",body)),
             ("scatter_rate", "Objects per second", QDoubleSpinBox(body)),
-            ("scatter_radius", "Scatter radius", QDoubleSpinBox(body))):
+            ("scatter_radius", "Scatter radius", QDoubleSpinBox(body)),
+            ("scatter_fill", "Fill", QComboBox(body))):
             widget.setObjectName("objects."+key)
             if not isinstance(widget,QCheckBox): layout.addWidget(QLabel(label,body))
             layout.addWidget(widget)
@@ -808,6 +809,11 @@ class PlacementDock(QDockWidget):
             self.binder.bind_command(button,cid)
         self.spline_group = self._spline_controls(body)
         layout.addWidget(self.spline_group)
+        self.density_group = self._density_controls(body)
+        layout.addWidget(self.density_group)
+        self.palette_group = self._palette_controls(body)
+        layout.addWidget(self.palette_group)
+        self._show_groups()
         self.setWidget(DockScroll(body))
         self.binder.bind(self.search, "objects.type_search")
         self.binder.bind(self.cell_snap, "objects.cell_snap")
@@ -819,9 +825,8 @@ class PlacementDock(QDockWidget):
         self._availability()
 
     def _spline_controls(self, body):
-        """The Spline mode's settings, commands and the weighted palette
-        (W3), shown while the mode is Spline."""
-        from .palette_editor import PaletteEditor
+        """The Spline mode's settings and commands (W3), shown while the
+        mode is Spline."""
         group = QGroupBox("Spline", body)
         group.setObjectName("splineGroup")
         form = QVBoxLayout(group)
@@ -837,18 +842,64 @@ class PlacementDock(QDockWidget):
             form.addWidget(widget)
             self.binder.bind(widget, "objects." + key)
             setattr(self, key, widget)
-        self.palette_editor = PaletteEditor(self.controller, group)
-        self.binder.register_editor("objects.palette", self.palette_editor)
-        form.addWidget(QLabel("Palette", group))
-        form.addWidget(self.palette_editor)
-        for cid in ("objects.palette_add", "objects.palette_remove", "objects.palette_clear",
-                    "objects.spline_reroll", "objects.spline_apply", "objects.spline_cancel"):
+        self._commands(group, form, ("objects.spline_reroll", "objects.spline_apply", "objects.spline_cancel"))
+        return group
+
+    def _commands(self, group, form, ids):
+        for cid in ids:
             button = QPushButton(self.controllers.registry.command(cid)[1].label, group)
             button.setObjectName(cid)
             form.addWidget(button)
             self.binder.bind_command(button, cid)
-        group.setVisible(self.controller.get("mode") == "Spline")
+
+    def _density_controls(self, body):
+        """The Scatter mode's Density fill (W5): its settings, filters and
+        commands, shown while the fill is Density."""
+        from .scatter_editors import CodeChecklist, OptionalNumber
+        group = QGroupBox("Density", body)
+        group.setObjectName("densityGroup")
+        form = QVBoxLayout(group)
+        for key, widget in (("scatter_density", QDoubleSpinBox(group)), ("scatter_spacing", QDoubleSpinBox(group)),
+                            ("scatter_random_heading", QCheckBox("Random heading", group)),
+                            ("scatter_max_slope", QDoubleSpinBox(group)),
+                            ("scatter_height_min", OptionalNumber("On", group)),
+                            ("scatter_height_max", OptionalNumber("On", group)),
+                            ("scatter_codes", CodeChecklist(group)),
+                            ("scatter_skip_occupied", QCheckBox("Skip occupied", group)),
+                            ("scatter_seed", QSpinBox(group))):
+            widget.setObjectName("objects." + key)
+            if not isinstance(widget, QCheckBox):
+                form.addWidget(QLabel(self.controller.setting(key).label, group))
+            form.addWidget(widget)
+            self.binder.bind(widget, "objects." + key)
+            setattr(self, key, widget)
+        self._commands(group, form, ("objects.reroll_seed", "objects.reapply_scatter"))
         return group
+
+    def _palette_controls(self, body):
+        """The weighted palette (W3 and W5), saved by name, shown in the
+        Spline mode and the Scatter mode's Density fill."""
+        from .palette_editor import PaletteEditor
+        group = QGroupBox("Palette", body)
+        group.setObjectName("paletteGroup")
+        form = QVBoxLayout(group)
+        self.palette_name = QLineEdit(group)
+        self.palette_name.setObjectName("objects.palette_name")
+        form.addWidget(QLabel(self.controller.setting("palette_name").label, group))
+        form.addWidget(self.palette_name)
+        self.binder.bind(self.palette_name, "objects.palette_name")
+        self.palette_editor = PaletteEditor(self.controller, group)
+        self.binder.register_editor("objects.palette", self.palette_editor)
+        form.addWidget(self.palette_editor)
+        self._commands(group, form, ("objects.palette_add", "objects.palette_remove", "objects.palette_clear"))
+        return group
+
+    def _show_groups(self):
+        mode = self.controller.get("mode")
+        density = mode == "Scatter" and self.controller.get("scatter_fill") == "Density"
+        self.spline_group.setVisible(mode == "Spline")
+        self.density_group.setVisible(density)
+        self.palette_group.setVisible(mode == "Spline" or density)
 
     def release(self):
         palette = getattr(self, "palette_editor", None)
@@ -860,8 +911,8 @@ class PlacementDock(QDockWidget):
                 resource.release()
 
     def _controller_changed(self, name):
-        if name == "mode":
-            self.spline_group.setVisible(self.controller.get("mode") == "Spline")
+        if name in ("mode", "scatter_fill"):
+            self._show_groups()
         if name == "type_search":
             self.refresh()
         elif name == "placement_type":

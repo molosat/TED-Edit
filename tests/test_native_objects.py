@@ -534,10 +534,9 @@ THUMBNAIL_GUI_WORK = {
     "tededit.ui.asset_browser.AssetModel": ("load_image", "update_card"),
 }
 
-# The kernel entry points an object edit waits on. Callers reach them as
-# kernel.<name>, so patching the module attribute times every call.
-KERNEL_WORK = {"tededit.kernel": ("stage_operations", "stage_object_operations", "object_roster",
-    "incremental_object_roster", "parse_readonly", "preflight_object_moves", "object_position")}
+# The kernel entry points an object edit waits on (shared with the Qt-free
+# preview guards).
+from preview_guard import KERNEL_WORK  # noqa: E402
 
 
 def _thread_cycles(_api=[]):

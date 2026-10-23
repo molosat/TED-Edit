@@ -830,9 +830,9 @@ class MapDocument:
             "heightmap_recompute", hmin=hmin, hmax=hmax), "Recompute height map")
         return changed
 
-    def delete_objects(self, objectids):
+    def delete_objects(self, objectids, *, label="Delete objects"):
         return self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in dict.fromkeys(objectids)],
-                                   "Delete objects")
+                                   label)
 
     def delete_object(self, objectid):
         return self.delete_objects([objectid])

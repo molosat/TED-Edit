@@ -701,15 +701,22 @@ PHASE7_OBJECT_KEYS = {"objects.spline_types", "objects.spline_interval", "object
                       "objects.spline_skip_occupied", "objects.spline_seed", "objects.palette",
                       "objects.spline_apply", "objects.spline_cancel", "objects.spline_reroll",
                       "objects.palette_add", "objects.palette_remove", "objects.palette_clear"}
+# Phase 7 M4's Density fill: its coverage decision is
+# test_ui_scatter_density.py::test_settings_and_commands_reachable_in_both_shells.
+PHASE7_DENSITY_KEYS = {"objects.scatter_fill", "objects.scatter_density", "objects.scatter_spacing",
+                       "objects.scatter_random_heading", "objects.scatter_max_slope",
+                       "objects.scatter_height_min", "objects.scatter_height_max", "objects.scatter_codes",
+                       "objects.scatter_skip_occupied", "objects.scatter_seed", "objects.palette_name",
+                       "objects.reapply_scatter", "objects.reroll_seed"}
 
 
 def phase3_keys(registry):
     prefixed = ("objects.", "thumbnails.")
     named = {"view.toggle_objects", "view.faction_filter", "settings.thumbnails"}
     settings = {k for k, _ in registry.settings()
-                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS}
+                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS}
     commands = {k for k, _ in registry.commands()
-                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS}
+                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS}
     return settings, commands
 
 
