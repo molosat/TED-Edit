@@ -4,8 +4,9 @@
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
 5 MB land map. Results contain numbers only; the lead records them in the
-spike document ("Phase 5 native results"). The banner test uses the real
-settings scope and restores every key it touches.
+spike document ("Phase 5 native results"). Windows keep their settings in
+the conftest's temporary ini store, never the user's registry key; this
+module only reads that key, to show a run leaves it as found.
 """
 import gc
 import json
@@ -40,36 +41,22 @@ def registry_theme_variant():
         return None
 
 
-def write_registry_theme_variant(value):
-    import winreg
-    if value is None:
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_PATH, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.DeleteValue(key, THEME_KEY)
-        except FileNotFoundError:
-            pass
-        return
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REGISTRY_PATH) as key:
-        winreg.SetValueEx(key, THEME_KEY, 0, winreg.REG_SZ, str(value))
-
-
 @pytest.fixture(scope="module", autouse=True)
 def real_theme_variant():
-    """The real scope's themeVariant as found, put back through winreg after
-    the module's last window is gone (every window's QSettings instance
-    released first), and asserted: whatever a window or a flush writes, the
-    user's value is what the run leaves. The printed results carry the found
-    value and the reads before and after the restore."""
+    """The real scope's themeVariant, read through winreg before any window
+    exists and again after the module's last window is gone (deleted,
+    collected, events drained), and asserted unchanged. Read only: windows
+    write to the conftest's temporary store, so a change here means some
+    path reached the user's registry key (or a TED-Edit the user ran
+    meanwhile changed the theme). The printed results carry both reads."""
     found = registry_theme_variant()
     record = RESULTS.setdefault("theme_variant_registry", {"found": found})
     yield found
     QApplication.processEvents()
     gc.collect()                               # a window's Python wrapper, and its QSettings, go now
     QApplication.processEvents()
-    record["before_restore"] = registry_theme_variant()
-    write_registry_theme_variant(found)
-    record["after_restore"] = registry_theme_variant()
-    assert record["after_restore"] == found, record
+    record["after"] = registry_theme_variant()
+    assert record["after"] == found, record
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -162,7 +149,7 @@ def test_native_theme_switch_budget_and_light_pixels(make_window, renderer, game
         QApplication.processEvents()
         again = {name: round(luminance(widget), 1) for name, widget in chrome.items()}
     finally:
-        session.set("theme", saved)        # the session as found; real_theme_variant restores the registry
+        session.set("theme", saved)        # the session as found; real_theme_variant checks the registry
         window.command_palette.close()
     results["theme_switch_ms"] = round(elapsed)
     results["theme_switch_apply_ms"] = round(applied)          # the walk and the sheet passes; the rest is the repaint
@@ -255,7 +242,7 @@ def bar_fits(shell):
 
 
 def test_native_first_run_banner_on_a_fresh_scope(make_window, game_root, tmp_path):
-    """D9 on a real window in the real settings scope: with modern/bannerSeen
+    """D9 on a real window in the window's settings scope: with modern/bannerSeen
     unset the first Modern mount shows the 28 px banner above a bar that still
     fits, Close hides it and records it, and Reset hints brings it back."""
     from tededit.ui import main_window

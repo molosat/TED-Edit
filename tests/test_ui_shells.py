@@ -126,7 +126,7 @@ def fake_3d(monkeypatch):
 
 
 @pytest.fixture
-def make_window(app, monkeypatch, fake_3d):
+def make_window(app, monkeypatch, fake_3d, isolated_session_state):   # the conftest's temporary settings
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
     monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(f"Unexpected dialog: {args[2]}"))
     windows = []

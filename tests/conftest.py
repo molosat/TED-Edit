@@ -22,26 +22,72 @@ def space_object_fields(monkeypatch):
         monkeypatch.setitem(registry, name, dataclasses.replace(registry[name], applicability="both"))
 
 
-@pytest.fixture(autouse=True)
-def isolated_session_state(monkeypatch, tmp_path_factory):
-    """Keep autosave copies and window settings out of the user's profile.
+class _Profile:
+    """Where the window settings (``main_window.QSettings``), LOCALAPPDATA
+    (the thumbnail, game-data and template caches) and the autosave folder
+    point: a temporary folder that is renewed, never restored.
 
-    Tests that need their own QSettings still patch main_window.QSettings
-    themselves; that patch replaces this default.
-    """
-    root = tmp_path_factory.mktemp("session")
-    if _PROFILE and not os.environ.get("TEDEDIT_GOLDEN_DIR"):
-        monkeypatch.setenv("TEDEDIT_GOLDEN_DIR", os.path.join(_PROFILE, "TED-Edit", "golden"))
-    monkeypatch.setenv("LOCALAPPDATA", str(root / "user"))
-    monkeypatch.setenv("TEDEDIT_AUTOSAVE_DIR", str(root / "autosave"))
-    try:
+    Each test starts on a fresh folder and, from its teardown until the next
+    test starts, everything points at another fresh one, so nothing that
+    outlives a test (a worker still running after its window closed, a test
+    that undid its own monkeypatch, a module-scoped fixture) carries state
+    into another test. Nothing is put back at the end of the session either:
+    the process ends with it, and a worker or a window outliving it must not
+    reach the user's registry key or profile. The golden references under
+    the real LOCALAPPDATA stay readable through TEDEDIT_GOLDEN_DIR."""
+
+    root = None
+
+    def renew(self, root):
+        root.mkdir(exist_ok=True)
+        if _PROFILE and not os.environ.get("TEDEDIT_GOLDEN_DIR"):
+            os.environ["TEDEDIT_GOLDEN_DIR"] = os.path.join(_PROFILE, "TED-Edit", "golden")
+        os.environ["LOCALAPPDATA"] = str(root / "user")
+        os.environ["TEDEDIT_AUTOSAVE_DIR"] = str(root / "autosave")
+        self.root = root
+        return root
+
+    def settings(self, *args):
+        """``main_window.QSettings``: whatever the arguments (the editor asks
+        for ``("tededit", "tededit")``), the current folder's ini file.
+        Instances on one file share their values within the process, so a
+        value a fixture sets is the one a window built afterwards reads."""
         from PySide6.QtCore import QSettings
+        return QSettings(str(self.root / "tededit.ini"), QSettings.Format.IniFormat)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def isolated_profile(tmp_path_factory):
+    """The redirect for the whole session, whatever the display mode, set
+    before any test or fixture builds a window. A test that patches
+    main_window.QSettings itself gets this factory back when its monkeypatch
+    is undone, and the factory follows the current test's folder."""
+    profile = _Profile()
+    profile.renew(tmp_path_factory.mktemp("profile"))
+    try:
         from tededit.ui import main_window
     except ImportError:
-        return
-    path = str(root / "tededit.ini")
-    monkeypatch.setattr(main_window, "QSettings",
-                        lambda *args: QSettings(path, QSettings.Format.IniFormat))
+        return profile
+    main_window.QSettings = profile.settings
+    return profile
+
+
+@pytest.fixture(autouse=True)
+def isolated_session_state(isolated_profile, tmp_path_factory):
+    """A fresh settings file, LOCALAPPDATA and autosave folder for each test,
+    returned as their root; another fresh one from its teardown on.
+
+    Independent of the test's monkeypatch, so undoing that cannot expose
+    another test's state. Tests that need their own QSettings still patch
+    main_window.QSettings themselves; that patch replaces this default.
+    Window fixtures shared between files (tests/test_native_ui_modern.py's
+    make_window among them) request this fixture by name, so a module that
+    imports them from outside tests/, without this conftest, fails at setup
+    instead of writing to the user's settings.
+    """
+    root = isolated_profile.renew(tmp_path_factory.mktemp("session"))
+    yield root
+    isolated_profile.renew(root / "idle")
 
 
 GAME_EXECUTABLE_NAMES = frozenset({"swfoc.exe", "starwarsg.exe"})

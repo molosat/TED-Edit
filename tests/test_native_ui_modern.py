@@ -88,7 +88,10 @@ def game_root(app):
 
 
 @pytest.fixture
-def make_window(app, monkeypatch, request):
+def make_window(app, monkeypatch, request, isolated_session_state):
+    # isolated_session_state (tests/conftest.py) points main_window.QSettings
+    # at a temporary ini store: these windows, and the terrainRenderer and
+    # gameFolder written below, never reach the user's registry key.
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QMessageBox
     from tededit.ui import main_window
