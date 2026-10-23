@@ -1,0 +1,508 @@
+"""Ramp and Plateau (W1): gesture tools that preview, then commit once.
+
+The controller owns the pending gesture (ramp ends or plateau corners), the
+settings and the preview; the viewport routers feed it world points and the
+views draw ``preview()``. Apply runs, in order: the reseat preflight, the
+blend, the optional passability reset over the shape's area and one
+``MapDocument.apply_shape`` (one undo entry, "Ramp" or "Plateau").
+"""
+
+import math
+
+import numpy as np
+from PySide6.QtCore import Signal
+
+from .. import kernel, shaping, slope_rule
+from ..shaping import PlateauSpec, RampSpec, ShapeOverlay
+from .base import ToolController
+from .schema import Applicability, Command, CommitPolicy, Setting
+from .terrain import SHAPE_TOOLS, _height_bounds
+
+PROFILES = {"Linear": "linear", "S-curve": "s-curve"}
+PLATEAU_MODES = {"Raise and lower": "both", "Raise only": "raise", "Lower only": "lower"}
+RULE = "editor's Reset slope rule"
+LASSO_STEP = 10.0
+HANDLE_PIXELS = 12
+END_MISMATCH = 2.0
+
+
+def _editable(controller):
+    doc = controller.session.map_document
+    return (doc is not None and doc.editable and doc.kind == "land" and doc.heights is not None)
+
+
+def _for(tool):
+    return lambda c: Applicability.when(_editable(c) and c.hub.tool() == tool, f"Used by {tool}")
+
+
+def _shape_tool(c):
+    return Applicability.when(_editable(c) and c.hub.tool() in SHAPE_TOOLS, "Used by Ramp and Plateau")
+
+
+def _typed_ends(c):
+    return Applicability.when(_editable(c) and c.hub.tool() == "Ramp" and c.get("ramp_ends") == "Typed",
+                              "Used when Ramp end heights are Typed")
+
+
+def _typed_target(c):
+    return Applicability.when(_editable(c) and c.hub.tool() == "Plateau" and c.get("plateau_target_mode") == "Typed",
+                              "Used when the Plateau target is Typed")
+
+
+def _pending(c):
+    return Applicability.when(_editable(c) and c.hub.tool() in SHAPE_TOOLS and bool(c.points),
+                              "Click on the terrain to start a Ramp or Plateau")
+
+
+def _choices(*values):
+    return tuple((v, v) for v in values)
+
+
+class ShapeController(ToolController):
+    id = "shape"
+    title = "Ramp and Plateau"
+    attribute = "shape"
+    rail = "Height"
+    session_tools = SHAPE_TOOLS
+    preview_changed = Signal()
+
+    SETTINGS = (
+        Setting("ramp_width", float, 120.0, "Width", "Ramp", 0, range=(20.0, 2000.0), decimals=1,
+                applicability=_for("Ramp"), surface="bar", commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("ramp_side_falloff", float, 40.0, "Side falloff", "Ramp", 1, range=(0.0, 1000.0), decimals=1,
+                applicability=_for("Ramp"), commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("ramp_profile", str, "Linear", "Profile", "Ramp", 2, choices=_choices(*PROFILES),
+                applicability=_for("Ramp"), surface="bar"),
+        Setting("ramp_ends", str, "From terrain", "End heights", "Ramp", 3, choices=_choices("From terrain", "Typed"),
+                applicability=_for("Ramp")),
+        Setting("ramp_h0", float, 0.0, "Start height", "Ramp", 4, range=_height_bounds, decimals=3,
+                applicability=_typed_ends, commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("ramp_h1", float, 0.0, "End height", "Ramp", 5, range=_height_bounds, decimals=3,
+                applicability=_typed_ends, commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("keep_walkable", str, "Off", "Keep walkable", "Ramp", 6, choices=_choices("Off", "Warn", "Lengthen"),
+                applicability=_for("Ramp"), surface="bar",
+                tooltip="Mark or avoid vertices Steep by the editor's Reset slope rule (whether units "
+                        "have a stricter limit is untested: THEORY)"),
+        Setting("plateau_target_mode", str, "Pick", "Target", "Plateau", 7, choices=_choices("Pick", "Typed"),
+                applicability=_for("Plateau"),
+                tooltip="Pick: the terrain under the first corner, or Ctrl+click anywhere; Typed: the value below"),
+        Setting("plateau_target", float, 0.0, "Target height", "Plateau", 8, range=_height_bounds, decimals=3,
+                applicability=_typed_target, commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("plateau_tiers", float, 0.0, "Tiers", "Plateau", 9, range=(0.0, 10000.0), decimals=1,
+                applicability=_for("Plateau"), surface="bar", commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Snap the target to the nearest multiple of this step (0 = off; 50 suits shared levels)"),
+        Setting("plateau_border", float, 40.0, "Border falloff", "Plateau", 10, range=(0.0, 1000.0), decimals=1,
+                applicability=_for("Plateau"), commit_policy=CommitPolicy.EDITING_FINISHED),
+        Setting("plateau_mode", str, "Raise and lower", "Mode", "Plateau", 11, choices=_choices(*PLATEAU_MODES),
+                applicability=_for("Plateau"), surface="bar"),
+        Setting("update_passability", bool, False, "Update passability", "Both", 12,
+                applicability=_shape_tool, surface="bar",
+                tooltip="After the height write, set Clear or Steep by the editor's Reset slope rule "
+                        "in the shape's area; other codes are kept"),
+    )
+    COMMANDS = (
+        Command("shape.apply", "Apply", "apply", availability=_pending,
+                tooltip="Apply the pending Ramp or Plateau (Enter)"),
+        Command("shape.cancel", "Cancel", "cancel", availability=_pending, transaction_boundary="none",
+                tooltip="Discard the pending Ramp or Plateau (Esc)"),
+    )
+
+    def __init__(self, hub):
+        super().__init__(hub)
+        self.points = []           # world (x, y): the ramp ends or the plateau corners
+        self.ends = []             # the ramp end heights sampled when each end was placed
+        self.picked = None         # a Ctrl+clicked plateau target (world units)
+        self.lasso = False         # a Shift-drag lasso is being drawn
+        self.hover_handle = None   # the ramp end under the cursor (set by the routers)
+        self.dragging = None       # the ramp end being dragged
+        self._tool = None
+        self._preview = None
+        self._spec = None          # the spec Apply writes (Lengthen may move an end)
+        self._surface = None       # (key, PredictedSurface): the 3D preview, rebuilt per spec
+        self._applying = False     # inside apply(): its own edit does not rebuild the preview
+        self._edits = 0            # map edits seen, so the surface follows the terrain
+
+    def attached(self):
+        self.hub.session_controller.changed.connect(self._session_changed)
+        self.session.document_replaced.connect(self._document_replaced)
+        self.session.document_edited.connect(self._document_edited)
+        self.changed.connect(self._setting_changed)
+
+    # -- state ---------------------------------------------------------------
+
+    def pending(self):
+        return bool(self.points)
+
+    def tool(self):
+        tool = self.hub.tool()
+        return tool if tool in SHAPE_TOOLS else None
+
+    def preview(self):
+        return self._preview
+
+    def gesture_available(self, entry):
+        if entry.operation_id == "shape.handle":
+            return self.hover_handle is not None
+        return True
+
+    def _session_changed(self, name):
+        if name == "tool":
+            tool = self.tool()
+            if tool != self._tool:
+                self.cancel(quiet=True)
+                self._tool = tool
+            self.request_refresh()
+
+    def _document_replaced(self, kind, _document):
+        if kind == "map":
+            self.cancel(quiet=True)
+
+    def _document_edited(self, kind, _document):
+        if kind != "map":
+            return
+        self._edits += 1
+        # Undo, redo or any other terrain change under a pending shape: its
+        # preview (surface, steep marks, Lengthen) is rebuilt on the terrain
+        # as it now is. Its own Apply clears it instead.
+        if self.points and not self._applying and self.dragging is None and not self.lasso:
+            self._update()
+
+    def _setting_changed(self, _name):
+        if self.points:
+            self._update()
+
+    def close_transients(self):
+        super().close_transients()
+        self.cancel(quiet=True)
+
+    # -- gestures ------------------------------------------------------------
+
+    def _document(self):
+        return self.session.map_document if _editable(self) else None
+
+    def _ground(self, x, y):
+        from ..terrain import sample_height
+        doc = self.session.map_document
+        return float(sample_height(doc.heights, x, y)) * doc.height_scale
+
+    def add_point(self, x, y):
+        """A click: a ramp end (a third click starts a new ramp) or a plateau corner."""
+        tool = self.tool()
+        if tool is None or self._document() is None:
+            return False
+        point = (float(x), float(y))
+        if tool == "Ramp":
+            if len(self.points) >= 2:
+                self.points, self.ends = [], []
+            self.points.append(point)
+            self.ends.append(self._ground(*point))
+        else:
+            if self.lasso:
+                return False
+            self.points.append(point)
+        self._update()
+        return True
+
+    def remove_last(self):
+        if not self.points or self.lasso:
+            return False
+        self.points.pop()
+        if self.tool() == "Ramp" and self.ends:
+            self.ends.pop()
+        if not self.points:
+            self.picked = None
+        self._update()
+        return True
+
+    def pick_target(self, x, y):
+        if self.tool() != "Plateau" or self._document() is None:
+            return False
+        self.picked = self._ground(x, y)
+        self.report("info", f"Plateau target {self.picked:.2f}")
+        self._update()
+        return True
+
+    def begin_lasso(self, x, y):
+        if self.tool() != "Plateau" or self._document() is None:
+            return False
+        self.points, self.lasso = [(float(x), float(y))], True
+        self._update()
+        return True
+
+    def extend_lasso(self, x, y):
+        """Sample the freehand path every LASSO_STEP world units."""
+        if not self.lasso:
+            return False
+        last = self.points[-1]
+        distance = math.hypot(x - last[0], y - last[1])
+        if distance < LASSO_STEP:
+            return False
+        steps = int(distance // LASSO_STEP)
+        for i in range(1, steps + 1):
+            t = i * LASSO_STEP / distance
+            self.points.append((last[0] + (x - last[0]) * t, last[1] + (y - last[1]) * t))
+        self._update(outline_only=True)
+        return True
+
+    def end_lasso(self, x=None, y=None):
+        if not self.lasso:
+            return False
+        if x is not None:
+            self.extend_lasso(x, y)
+        self.lasso = False
+        self._update()
+        return True
+
+    def handle_points(self):
+        """The ramp ends as drawn on screen: Lengthen's moved end, not the
+        clicked one, so hit testing matches the handles."""
+        if self.tool() != "Ramp":
+            return ()
+        if len(self.points) == 2 and isinstance(self._spec, RampSpec):
+            return (self._spec.start, self._spec.end)
+        return tuple(self.points)
+
+    def begin_handle(self, index):
+        handles = self.handle_points()
+        if self.tool() != "Ramp" or index is None or not 0 <= index < len(handles):
+            return False
+        # Editing starts from the displayed ends (a lengthened end included);
+        # Lengthen runs again from the new ends on release.
+        self.points = list(handles)
+        self.dragging = index
+        return True
+
+    def drag_handle(self, x, y):
+        if self.dragging is None:
+            return False
+        self.points[self.dragging] = (float(x), float(y))
+        # The outline only: the slope rule runs once the end is placed.
+        self._update(outline_only=True)
+        return True
+
+    def end_handle(self):
+        index, self.dragging = self.dragging, None
+        if index is None:
+            return False
+        if index < len(self.ends):
+            self.ends[index] = self._ground(*self.points[index])
+        self._update()
+        return True
+
+    def cancel_drag(self):
+        """A drag cancelled from outside (focus loss, Esc): the outline returns
+        to the placed ends."""
+        if self.dragging is not None:
+            self.dragging = None
+            self._update()
+        if self.lasso:
+            self.lasso = False
+            self._update()
+
+    def cancel(self, quiet=False):
+        had = bool(self.points) or self._preview is not None
+        self.points, self.ends = [], []
+        self.picked, self.lasso, self.dragging, self.hover_handle = None, False, None, None
+        self._spec, self._surface = None, None
+        if self._preview is not None:
+            self._preview = None
+            self.preview_changed.emit()
+        if had:
+            self.request_refresh()
+            if not quiet:
+                self.report("info", "Shape cancelled")
+        return had
+
+    # -- specs and preview ---------------------------------------------------
+
+    def ramp_spec(self):
+        if self.tool() != "Ramp" or len(self.points) < 2:
+            return None
+        if self.get("ramp_ends") == "Typed":
+            h0, h1 = self.get("ramp_h0"), self.get("ramp_h1")
+        else:
+            h0, h1 = self.ends[0], self.ends[1]
+        return RampSpec(self.points[0], self.points[1], self.get("ramp_width"), self.get("ramp_side_falloff"),
+                        PROFILES[self.get("ramp_profile")], float(h0), float(h1))
+
+    def plateau_target(self):
+        if self.get("plateau_target_mode") == "Typed":
+            base = self.get("plateau_target")
+        elif self.picked is not None:
+            base = self.picked
+        elif self.points:
+            base = self._ground(*self.points[0])
+        else:
+            return None
+        return shaping.tier_snap(base, self.get("plateau_tiers"))
+
+    def plateau_spec(self):
+        if self.tool() != "Plateau" or not self.points:
+            return None
+        return PlateauSpec(tuple(self.points), self.plateau_target(), self.get("plateau_border"),
+                           PLATEAU_MODES[self.get("plateau_mode")])
+
+    def _update(self, outline_only=False):
+        doc = self.session.map_document
+        tool = self.tool()
+        overlay, self._spec = None, None
+        if self.points and tool is not None and doc is not None and doc.heights is not None:
+            if tool == "Ramp":
+                overlay = self._ramp_preview(doc, outline_only)
+            else:
+                spec = self.plateau_spec()
+                self._spec = spec
+                drawing = outline_only or self.lasso or len(set(self.points)) < 3
+                overlay = ShapeOverlay(outline=tuple(self.points) + ((self.points[0],) if len(self.points) > 2
+                                                                     and not self.lasso else ()),
+                                       surface=None if drawing else self._predicted(doc, spec))
+        if overlay != self._preview:
+            self._preview = overlay
+            self.preview_changed.emit()
+        self.request_refresh()
+
+    def _ramp_preview(self, doc, outline_only):
+        spec = self.ramp_spec()
+        if spec is None:
+            return ShapeOverlay(handles=tuple(self.points))
+        steep = ()
+        mode = self.get("keep_walkable")
+        if mode == "Lengthen" and not outline_only:
+            longer, found = shaping.lengthen(spec, doc.heights, doc.height_scale)
+            if found and longer != spec:
+                moved = longer.start if longer.start != spec.start else longer.end
+                height = longer.h0 if longer.start != spec.start else longer.h1
+                ground = self._ground(*moved)
+                length = math.hypot(longer.end[0] - longer.start[0], longer.end[1] - longer.start[1])
+                text = f"Ramp lengthened to {length:.0f} units by the {RULE}"
+                if abs(ground - height) > END_MISMATCH:
+                    text += (f"; the terrain at the moved end is {abs(ground - height):.1f} units "
+                             "from its height (smooth it or move the end)")
+                    self.report("warning", text)
+                else:
+                    self.report("info", text)
+                spec = longer
+            elif not found:
+                self.report("warning", f"No walkable length within 4 times the ramp by the {RULE}")
+                steep = self._steep_points(spec, doc)
+        elif mode == "Warn" and not outline_only:
+            steep = self._steep_points(spec, doc)
+            if steep:
+                self.report("warning", f"{len(steep)} vertices Steep by the {RULE}")
+        self._spec = spec
+        handles = (spec.start, spec.end)
+        # The predicted surface hides while an end is dragged (outline only).
+        return ShapeOverlay(outline=shaping.ramp_outline(spec), handles=handles, steep=steep,
+                            surface=None if outline_only else self._predicted(doc, spec))
+
+    def _predicted(self, doc, spec):
+        """The 3D views' predicted surface for ``spec``: the window and the
+        blend Apply runs, sampled by shaping.predicted_surface. Rebuilt only
+        when the spec or the terrain changes, never per hover."""
+        key = (spec, self._edits, id(doc))
+        if self._surface is not None and self._surface[0] == key:
+            return self._surface[1]
+        if isinstance(spec, RampSpec):
+            window, mode = shaping.ramp_window(spec, doc.heights.shape), "both"
+        else:
+            window, mode = shaping.plateau_window(spec, doc.heights.shape), spec.mode
+        surface = None
+        if window is not None:
+            new, _ = shaping.blend(doc.heights[window.rows, window.cols], window, doc.height_scale, mode)
+            surface = shaping.predicted_surface(window, new, doc.height_scale)
+        self._surface = (key, surface)
+        return surface
+
+    def _steep_points(self, spec, doc):
+        result = shaping.steep_in_band(spec, doc.heights, doc.height_scale)
+        if result is None:
+            return ()
+        window, _new, steep = result
+        rows, cols = np.nonzero(steep & (window.weight > 0))
+        return tuple((float((window.cols.start + c) * 20), float((window.rows.start + r) * 20))
+                     for r, c in zip(rows, cols))
+
+    # -- commit --------------------------------------------------------------
+
+    def _window(self, doc):
+        tool = self.tool()
+        if tool == "Ramp":
+            if len(self.points) < 2:
+                return None, "Click the ramp's end point first"
+            spec = self._spec if isinstance(self._spec, RampSpec) else self.ramp_spec()
+            window = shaping.ramp_window(spec, doc.heights.shape)
+            return window, "The ramp's ends must differ and lie on the map"
+        spec = self.plateau_spec()
+        if spec is None or len(set(spec.polygon)) < 3:
+            return None, "A plateau needs at least three distinct corners"
+        window = shaping.plateau_window(spec, doc.heights.shape)
+        return window, "The plateau must lie on the map"
+
+    def apply(self):
+        tool, doc = self.tool(), self._document()
+        if tool is None or doc is None:
+            self.report("warning", "Open an editable land map and choose Ramp or Plateau")
+            return False
+        if self.lasso or self.dragging is not None:
+            return False
+        if not self.points:
+            self.report("warning", f"Click on the terrain to start a {tool}")
+            return False
+        window, reason = self._window(doc)
+        if window is None:
+            self.report("warning", f"{tool} not applied: {reason}")
+            return False
+        self.hub.end_stroke()
+        window = shaping.expand(window, doc.heights.shape)
+        rows, cols = window.rows, window.cols
+        mode = PLATEAU_MODES[self.get("plateau_mode")] if tool == "Plateau" else "both"
+        from ..terrain import sample_heights
+        world = doc.heights.astype(np.float32) * doc.height_scale
+        # Every object's height over the terrain, in one vectorised sample
+        # (sample_height's arithmetic): about 2000 objects on a real map.
+        objects = tuple(doc.objects)
+        xy = np.array([o.position[:2] for o in objects], dtype=np.float64).reshape(-1, 2)
+        ground = sample_heights(world, xy[:, 0], xy[:, 1]) if len(objects) else ()
+        offsets = {o.objectid: o.position[2] - float(z) for o, z in zip(objects, ground)}
+        hub = self.hub
+        # One shell refresh for the commit: the window's actions and bindings
+        # update once when it ends, not per notification and cancel.
+        begin = getattr(hub.host, "_begin_shell_refresh", None)
+        token = begin() if callable(begin) else None
+        self._applying = True
+        try:
+            try:
+                # No separate reseat preflight: apply_shape is one group, and a
+                # refusal while staging the object moves rolls the whole shape back.
+                heights, clamps = shaping.blend(doc.heights[rows, cols], window, doc.height_scale, mode)
+                passability = None
+                if self.get("update_passability") and doc.passability is not None:
+                    full = doc.heights.copy()
+                    full[rows, cols] = heights
+                    passability = slope_rule.reset_region(doc.passability, full, rows, cols)
+                # The views redraw the shape's window for the planes it writes.
+                hub.pending_window = ((rows, cols), ("heights", "passability") if passability is not None
+                                      else "heights")
+                changed = doc.apply_shape(rows, cols, heights, label=tool, passability=passability,
+                                          offsets=offsets, clamps=clamps)
+            except Exception as exc:
+                self.report("error", f"{tool} refused: {kernel.error_message(exc)}")
+                return False
+            finally:
+                hub.pending_window = None
+            self.cancel(quiet=True)
+        finally:
+            self._applying = False
+            if token is not None:
+                hub.host._end_shell_refresh(token)
+        if not changed:
+            self.report("info", f"{tool}: the terrain already has this shape")
+            return False
+        text = f"{tool} applied"
+        if clamps:
+            text += f"; {clamps} vertices clamped to the height range"
+        if passability is not None:
+            text += f"; passability set by the {RULE}"
+        # The shell refresh above already updated the window's actions.
+        self.report("info", text)
+        return True

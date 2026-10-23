@@ -458,6 +458,15 @@ def blob_states(lighting, selection=False):
     return before, after
 
 
+def shape_xray_states(lighting):
+    """The blob's after-BeginPass states with no depth test or depth write:
+    the pending shape's predicted surface draws as an x-ray, so a lowering
+    preview under the current terrain shows as well as a raising one."""
+    _, after = blob_states(lighting)
+    return after + [(STATE_RENDER, 0, RS["ZENABLE"], 0), (STATE_RENDER, 0, RS["ZWRITEENABLE"], 0),
+                    (STATE_RENDER, 0, RS["ZFUNC"], 8)]
+
+
 def expected_render_states(quads):
     """{D3DRS name: value} that a state list sets, for the trace verifier."""
     names = {value: name for name, value in RS.items()}
@@ -603,6 +612,9 @@ ZONE_SELECTED_COLOUR = (1.0, 0.5, 1.0)
 ZONE_LIFT = 0.5
 FEATURE_LIFT = 1.0
 MAGENTA, GREEN, YELLOW, WHITE, RED = 0xFFFF00FF, 0xFF00FF00, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFF4040
+CYAN = 0xFF40E0FF          # Ramp and Plateau outlines (W1)
+SHAPE_SURFACE_ALPHA = 0.2  # the predicted Ramp and Plateau surface (W1), drawn as an x-ray
+DRAPE_STEP = 10.0          # world units between draped samples (W1, W2)
 # Cinematic overlays (inventory §16 Overlays, §20 C9): dark-blue camera and
 # dark-red target paths, the orange Move destination.
 CAMERA_PATH, TARGET_PATH, ORANGE = 0xFF2040C0, 0xFFC02020, 0xFFFF963C
@@ -660,6 +672,31 @@ def zone_tint_mesh(zones, selected, heights, step=CELL):
     points = ((xy[:, None, :] + corners[None]) * step).reshape(-1, 2)
     vertices = _rows(np.c_[points, _ground(heights, points, ZONE_LIFT)], np.repeat(colour, 4))
     indices = (np.arange(len(xy), dtype=np.uint32)[:, None] * 4 + _QUAD_INDICES).reshape(-1)
+    return vertices, indices
+
+
+def shape_surface_mesh(surface):
+    """The pending Ramp or Plateau's predicted terrain as translucent cyan
+    quads (corners 0,0 1,0 1,1 0,1, as the zone tint) ZONE_LIFT above the
+    predicted heights; a cell whose four corners the shape leaves alone is
+    skipped."""
+    empty = np.zeros((0, 6), np.float32), np.zeros(0, np.uint32)
+    if surface is None or surface.z.shape[0] < 2 or surface.z.shape[1] < 2:
+        return empty
+    touched = surface.weight > 0
+    cells = touched[:-1, :-1] | touched[1:, :-1] | touched[1:, 1:] | touched[:-1, 1:]
+    rows, cols = np.nonzero(cells)
+    if not len(rows):
+        return empty
+    corners = ((0, 0), (1, 0), (1, 1), (0, 1))
+    points = np.empty((len(rows), 4, 3), np.float64)
+    for k, (dx, dy) in enumerate(corners):
+        points[:, k, 0] = surface.x[cols + dx]
+        points[:, k, 1] = surface.y[rows + dy]
+        points[:, k, 2] = surface.z[rows + dy, cols + dx] + ZONE_LIFT
+    colour = argb(tuple(((CYAN >> s) & 255) / 255 for s in (16, 8, 0)), SHAPE_SURFACE_ALPHA)
+    vertices = _rows(points.reshape(-1, 3), np.full(len(rows) * 4, colour, np.uint32))
+    indices = (np.arange(len(rows), dtype=np.uint32)[:, None] * 4 + _QUAD_INDICES).reshape(-1)
     return vertices, indices
 
 
@@ -733,7 +770,44 @@ def feature_overlay_lines(state, geometry=None):
     if state.track_drag is not None:
         x, y, z = (tuple(state.track_drag[:3]) + (0.0,) * 3)[:3]
         parts.append(_cross((x, y, max(z, float(_ground(heights, (x, y), FEATURE_LIFT)[0]))), 8, YELLOW, flag=20.0))
+    measured = getattr(state, "measure", ())
+    if measured:
+        parts.append(draped_polyline(measured, heights, YELLOW))
+        for x, y in measured:
+            parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT)[0])), 5, YELLOW))
+    shape = getattr(state, "shape", None)
+    if shape is not None:
+        for outline in (shape.outline, *shape.images):
+            parts.append(draped_polyline(outline, heights, CYAN))
+        for x, y in shape.steep:
+            parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT)[0])), 4, RED))
+        for x, y in shape.handles:
+            parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT)[0])), 8, YELLOW, flag=20.0))
     return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
+
+
+def densify(points, step=DRAPE_STEP):
+    """World (x, y) points with every segment split to at most ``step`` units,
+    so a line laid on the terrain follows it between its corners."""
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(points) < 2:
+        return points
+    out = [points[:1]]
+    for a, b in zip(points[:-1], points[1:]):
+        count = max(1, int(np.ceil(np.hypot(*(b - a)) / step)))
+        t = np.arange(1, count + 1, dtype=np.float64)[:, None] / count
+        out.append(a + (b - a) * t)
+    return np.concatenate(out)
+
+
+def draped_polyline(points, heights, colour, lift=FEATURE_LIFT, step=DRAPE_STEP):
+    """A polyline draped on the terrain (ground + ``lift``), sampled every
+    ``step`` world units."""
+    xy = densify(points, step)
+    if len(xy) < 2:
+        return np.zeros((0, 6), np.float32)
+    ends = np.stack([xy[:-1], xy[1:]], axis=1).reshape(-1, 2)
+    return _rows(np.c_[ends, _ground(heights, ends, lift)], np.full(len(ends), colour, np.uint32))
 
 
 def _polyline(points, colour):

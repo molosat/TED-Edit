@@ -432,7 +432,7 @@ def test_preset_ids_do_not_collide_across_scenes():
            sky_scene.SKY_BACKGROUND_POST, sky_scene.SKY_OPAQUE_PRESET, shadows.DARKEN_PRESET, post.HEAT_PRESET,
            scene_module.PRESET_PASS_SOLID, scene_module.PRESET_PASS_WIRE, scene_module.PRESET_BOUNDARY,
            scene_module.PRESET_BOUNDARY_AFTER, scene_module.PRESET_BLOB, scene_module.PRESET_BLOB_AFTER,
-           scene_module.PRESET_SELECTION]
+           scene_module.PRESET_SELECTION, scene_module.PRESET_SHAPE_XRAY_AFTER]
     assert len(ids) == len(set(ids)) and max(ids) < prim_scene.PRESET_FIRST_TRACK
 
 

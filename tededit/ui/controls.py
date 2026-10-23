@@ -230,7 +230,7 @@ class FactionMenu(FactionControl, QMenu):
 
 
 from .object_editors import AddList, TypePicker, ObjectPropertiesEditor
-from .feature_editors import decal_cell, decal_picker, feature_record, track_points, zone_hints
+from .feature_editors import decal_cell, decal_picker, feature_record, measure_segments, track_points, zone_hints
 
 
 def _page_editor(module, name, **options):
@@ -260,7 +260,7 @@ PAGE_PARTS = frozenset({"track_slots", "timeline", "field_targets"})
 BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter,
            "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList,
            "decal_picker": decal_picker, "feature_record": feature_record, "track_points": track_points,
-           "zone_hints": zone_hints,
+           "zone_hints": zone_hints, "measure_segments": measure_segments,
            "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor", compact=True),
            "replay_events": _page_editor(".events_dock", "EventsEditor", compact=True),
            "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True, compact=True)}
@@ -268,6 +268,9 @@ BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_fil
 
 # The context bar's compact form of an editor whose Tool Details form is large.
 BAR_BESPOKE = {"decal_picker": decal_cell}
+# The most segments the context bar shows in a row; a longer segmented
+# setting is a dropdown on the bar.
+BAR_SEGMENTS = 6
 
 
 @theme_batch()
@@ -280,6 +283,11 @@ def build_control(scope, key, setting, parent, *, surface="details"):
         if surface == "bar" and setting.editor_id in BAR_BESPOKE:
             control = BAR_BESPOKE[setting.editor_id](scope, key, setting, parent)
             bespoke = True
+        elif setting.editor_id == "segmented" and surface == "bar" and len(setting.choice_list(controller)) > BAR_SEGMENTS:
+            # Phase 7: the Height operations grew to eight with Ramp and Plateau;
+            # eight segments push Radius into More at 1024 wide, so the bar
+            # shows them as a list. Tool Details keeps the segmented grid.
+            control = SearchableChoice(setting.choice_list(controller), parent)
         elif setting.editor_id == "segmented":
             control = SegmentedControl(setting.choice_list(controller), parent)
         elif setting.editor_id == "layer_swatches":

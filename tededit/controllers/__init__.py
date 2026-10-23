@@ -165,6 +165,11 @@ from .terrain import (HeightController, PassabilityController, StrokeEngine,  # 
 
 CONTROLLER_CLASSES.extend([HeightController, TextureController, PassabilityController, WaterController])
 
+from .shaping import ShapeController  # noqa: E402
+from .measure import MeasureController  # noqa: E402
+
+CONTROLLER_CLASSES.extend([ShapeController, MeasureController])
+
 from .features import DecalsController, TracksController, ZonesController  # noqa: E402
 
 CONTROLLER_CLASSES.extend([DecalsController, TracksController, ZonesController])

@@ -203,7 +203,7 @@ void main() { gl_Position = mvp * vec4(position,1.0); marker_colour = rgb; }
 """
 _MARKER_FRAGMENT = """#version 330 core
 in vec3 marker_colour;
-uniform float opacity;  // 0 (never set) draws opaque; the zone tint sets 0.35
+uniform float opacity;  // 0 (never set) draws opaque; the zone tint sets 0.35, the shape surface less
 out vec4 colour;
 void main() { colour = vec4(marker_colour, opacity > 0.0 ? opacity : 1.0); }
 """
@@ -348,6 +348,10 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._zones = ((), -1, False)          # (zones, selected index, visible)
         self._zone_vao = self._zone_vbo = self._zone_ebo = 0
         self._zone_count, self._zone_dirty = 0, True
+        # Phase 7 W1: the pending shape's predicted surface, rebuilt for a new
+        # PredictedSurface only (identity), as the Direct3D overlay scene does.
+        self._shape_vao = self._shape_vbo = self._shape_ebo = 0
+        self._shape_count, self._shape_surface_for = 0, None
         self._feature_rows = None              # (key, held objects, rows)
         self._cinematic_marker_rows = None     # (key, geometry, rows): the per-frame cinematic markers
         self._drag_preview = {}
@@ -1059,9 +1063,10 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def _delete_mesh(self) -> None:
         buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo, getattr(self, '_brush_vbo', 0), getattr(self, '_object_vbo', 0),
-                               getattr(self, '_zone_vbo', 0), getattr(self, '_zone_ebo', 0)) if n]
+                               getattr(self, '_zone_vbo', 0), getattr(self, '_zone_ebo', 0),
+                               getattr(self, '_shape_vbo', 0), getattr(self, '_shape_ebo', 0)) if n]
         arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0),
-                              getattr(self, '_zone_vao', 0)) if n]
+                              getattr(self, '_zone_vao', 0), getattr(self, '_shape_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
@@ -1072,6 +1077,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._object_vao = self._object_vbo = 0
         self._zone_vao = self._zone_vbo = self._zone_ebo = 0
         self._zone_dirty = True
+        self._shape_vao = self._shape_vbo = self._shape_ebo = 0
+        self._shape_count, self._shape_surface_for = 0, None
         self._brush_dirty = True
         self._vao = self._vbo = self._ebo = self._marker_vao = self._marker_vbo = self._corners_tex = 0
 
@@ -1391,22 +1398,57 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                             GL.GL_STATIC_DRAW)
             self._attributes((3, 3))
             self._zone_count, self._zone_dirty = len(indices), False
-        if not self._zone_count:
+        self._draw_translucent(self._zone_vao, self._zone_count, mvp)
+
+    def _draw_shape_surface(self, mvp):
+        """The pending Ramp or Plateau's predicted terrain: one VBO, rebuilt
+        only for a new PredictedSurface."""
+        surface = getattr(self._feature_overlays.shape, "surface", None)
+        if surface is not self._shape_surface_for:
+            from ..d3d.overlays import shape_surface_mesh
+            vertices, indices = shape_surface_mesh(surface)
+            if not self._shape_vao:
+                self._shape_vao = GL.glGenVertexArrays(1)
+                self._shape_vbo, self._shape_ebo = GL.glGenBuffers(2)
+            GL.glBindVertexArray(self._shape_vao)
+            rows = rgb_rows(vertices)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._shape_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows if len(rows) else None, GL.GL_STATIC_DRAW)
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, self._shape_ebo)
+            indices = gl_quad_indices(indices)
+            GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices if len(indices) else None,
+                            GL.GL_STATIC_DRAW)
+            self._attributes((3, 3))
+            self._shape_count, self._shape_surface_for = len(indices), surface
+        # An x-ray at a lower opacity, so a lowering preview under the current
+        # terrain shows as well as a raising one (the D3D view's preset 31).
+        from ..d3d.overlays import SHAPE_SURFACE_ALPHA
+        self._draw_translucent(self._shape_vao, self._shape_count, mvp, SHAPE_SURFACE_ALPHA, xray=True)
+
+    def _draw_translucent(self, vao, count, mvp, alpha=0.35, xray=False):
+        """Triangles from the marker program at ``alpha``, depth-tested (or,
+        as an ``xray``, not) and never depth-written: the zone tint and the
+        shape surface."""
+        if not count:
             return
         GL.glEnable(GL.GL_BLEND)
         GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
         GL.glDepthMask(GL.GL_FALSE)
+        if xray:
+            GL.glDisable(GL.GL_DEPTH_TEST)
         GL.glUseProgram(self._marker_program)
         opacity = GL.glGetUniformLocation(self._marker_program, "opacity")
         try:
             GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False,
                                  np.ascontiguousarray(mvp, dtype=np.float32))
-            GL.glUniform1f(opacity, 0.35)
-            GL.glBindVertexArray(self._zone_vao)
-            GL.glDrawElements(GL.GL_TRIANGLES, self._zone_count, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+            GL.glUniform1f(opacity, alpha)
+            GL.glBindVertexArray(vao)
+            GL.glDrawElements(GL.GL_TRIANGLES, count, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
             self._draw_calls += 1
         finally:
             GL.glUniform1f(opacity, 0.0)
+            if xray:
+                GL.glEnable(GL.GL_DEPTH_TEST)
             GL.glDepthMask(GL.GL_TRUE)
             GL.glDisable(GL.GL_BLEND)
 
@@ -1564,6 +1606,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if not preview:
             self._draw_tracks(mvp, fog)
             self._draw_zone_tint(mvp)
+        if not preview and not capture:
+            self._draw_shape_surface(mvp)   # a pending edit, never in a cinematic capture
         if not preview and not capture and self._show_objects and len(self._markers):
             if self._markers_dirty:
                 GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._marker_vbo)

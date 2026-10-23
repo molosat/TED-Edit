@@ -280,7 +280,9 @@ def readable_control_errors(root):
     for control in segments:
         if control.objectName() == "height.operation":
             rows = {button.y() for button in control.buttons}
-            if len(rows) > 3:
+            # At least two columns: six operations fit three rows; Phase 7's
+            # Ramp and Plateau make eight, four rows at the narrowest panel.
+            if len(rows) > (len(control.buttons)+1)//2:
                 errors.append(f"height.operation: {len(rows)} rows; expected a compact grid")
         for button in control.buttons:
             if not control.rect().contains(button.geometry()):

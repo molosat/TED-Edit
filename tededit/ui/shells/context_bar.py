@@ -13,9 +13,16 @@ HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fil
          "passability": "LMB / MMB paint", "objects": "Shift wheel type · Q/E rotate",
          "decals": "Shift place · Ctrl toggle · Del delete", "tracks": "Ctrl+Shift new · Shift add point",
          "zones": "Shift paint · Shift+MMB erase · Ctrl create",
-         "cinematics": "LMB drag marker · Ctrl+click link · V look-through · C/T track"}
+         "cinematics": "LMB drag marker · Ctrl+click link · V look-through · C/T track",
+         "shape": "Click points · Enter apply · Backspace undo point · Esc cancel",
+         "measure": "Click points · Backspace removes the last · Esc clears"}
+# Settings another controller owns, shown first on a controller's bar (the
+# Height operation leads the Ramp and Plateau bar, so the tool can change back).
+BAR_LEAD = {"shape": ("height.operation",)}
 # Commands the bar shows after a controller's settings, and when they show.
 BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
+                "shape": (("shape.apply", "shape.cancel"), lambda c: c.pending()),
+                "measure": (("measure.clear",), lambda c: c.pending()),
                 "cinematics": (("cinematic.play", "cinematic.pause", "cinematic.stop",
                                 "cinematic.add_key", "cinematic.delete_key"), lambda c: True),
                 "environment": (("environment.add", "environment.remove", "environment.mirror_sun"), lambda c: True)}
@@ -82,14 +89,16 @@ class ContextBar(QFrame):
             controller = self.registry.controller(controller_id)
             entries = [(key, setting) for key, (owner, setting) in self.registry.settings()
                        if owner.id == controller_id and setting.surface == "bar"]
+            lead = [(key, self.registry.setting(key)[1]) for key in BAR_LEAD.get(controller_id, ())]
             if controller.RELABEL_ON:
                 self.scope._links.connect(controller.changed, partial(self._relabel, controller_id))
-            for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
+            for key, setting in lead + sorted(entries, key=lambda pair: pair[1].pane_order):
                 holder = QWidget(page)
                 row = QHBoxLayout(holder)
                 row.setContentsMargins(0, 0, 0, 0)
                 row.setSpacing(4)
-                label = QLabel(controller.label_for(setting.name), holder)
+                owner = self.registry.setting(key)[0]
+                label = QLabel(owner.label_for(setting.name), holder)
                 labels[key] = label
                 control = build_control(self.scope, key, setting, holder, surface="bar")
                 if hasattr(control, "details_requested"):   # a compact editor opens its full form
@@ -197,6 +206,14 @@ class ContextBar(QFrame):
         if name == "mode" and self.controller_id == "objects":
             self._schedule_overflow()
 
+    def _other_shape_tool(self, key):
+        """A Ramp setting while Plateau is the tool, or the reverse."""
+        if not key.startswith("shape."):
+            return False
+        tool = self.registry.controller("session").get("tool")
+        ramp = key.startswith(("shape.ramp_", "shape.keep_walkable"))
+        return (ramp and tool != "Ramp") or (key.startswith("shape.plateau_") and tool != "Plateau")
+
     def _schedule_overflow(self):
         if self.isVisible() and not self._overflow_timer.isActive():
             self._overflow_timer.start(0)
@@ -237,6 +254,9 @@ class ContextBar(QFrame):
         suffix = False
         for key, holder in rows:
             if key in ("objects.scatter_rate", "objects.scatter_radius") and self.registry.setting(key)[0].get("mode") != "Scatter":
+                holder.hide()
+                continue
+            if self._other_shape_tool(key):
                 holder.hide()
                 continue
             if key == self._revealed_key:

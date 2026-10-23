@@ -132,6 +132,12 @@ def map_load_pool():
     return _load_pool
 
 
+def _plane_has(plane, name):
+    """Whether a pending window's plane (None for every plane, one plane name,
+    or a tuple of names, as a Ramp or Plateau commit sets) covers ``name``."""
+    return plane is None or plane == name or (isinstance(plane, tuple) and name in plane)
+
+
 class MainWindow(QMainWindow):
     def createPopupMenu(self):
         menu = super().createPopupMenu()
@@ -255,6 +261,7 @@ class MainWindow(QMainWindow):
         self.cancel_track_shortcut.setEnabled(False)
         self.cancel_track_shortcut.activated.connect(self._cancel_track)
         self.controllers.tracks.pending_changed.connect(self.view.sync_pending_track)
+        self.controllers.measure.points_changed.connect(self._measure_changed)
         self.view.track_point_requested.connect(self._track_point)
         self.view.track_placement_changed.connect(self._track_placement_changed)
         self.view.zone_cells_requested.connect(self._zone_cells)
@@ -394,6 +401,16 @@ class MainWindow(QMainWindow):
         natively. Paid here, it stays out of the first switch to Modern."""
         from PySide6.QtGui import QFontMetrics
         QFontMetrics(self.font()).horizontalAdvance("▾▸◇")
+
+    def _warm_slope_rule(self):
+        """Build the slope rule's kernel table while idle after a land map is
+        shown: since Phase 7 the 3D readout runs on every move, and its first
+        call would otherwise pay ~24 ms inside a timed drag."""
+        from .. import slope_rule
+        try:
+            slope_rule.warm()
+        except Exception:
+            pass   # the first readout reports a missing kernel itself
 
     @property
     def document(self):
@@ -879,6 +896,8 @@ class MainWindow(QMainWindow):
                 self.layers_dock.notice.setText(self.controllers.view.notice)
         self._request_actions()
         call_later(0, self, self._prepare_first_switch)   # the docks gained children for this map
+        if document.heights is not None:
+            call_later(0, self, self._warm_slope_rule)
         self._settle_timer.start(collector.delay_ms())
 
     def show_model(self, model: MapModel):
@@ -951,7 +970,7 @@ class MainWindow(QMainWindow):
         """Return the composite's affected window, or None for full refresh."""
         model = self.model
         affected = window
-        if model.heights is not None and plane in (None, "heights"):
+        if model.heights is not None and _plane_has(plane, "heights"):
             limits = (float(model.heights.min()), float(model.heights.max()))
             output = ((slice(0, model.height), slice(0, model.width)) if window is None
                       else self._expand(window, 1, model.heights.shape))
@@ -982,7 +1001,7 @@ class MainWindow(QMainWindow):
         for key, name, values, render in (("light", "light", model.light, light_rgba),
                                          ("texture", "layers", model.layers, layer_rgba),
                                          ("passability", "passability", model.passability, passability_rgba)):
-            if values is not None and plane in (None, name):
+            if values is not None and _plane_has(plane, name):
                 if window is None or key not in self._rasters:
                     self._rasters[key] = render(values)
                 else:
@@ -1068,7 +1087,7 @@ class MainWindow(QMainWindow):
             self._request_actions()
             return
         window, plane = self._pending_window or (None, None)
-        if plane in (None, "layers"):
+        if _plane_has(plane, "layers"):
             self._configure_layers(self.model)
         affected = self._render_rasters(window, plane)
         self._terrain_dirty = True
@@ -1363,8 +1382,8 @@ class MainWindow(QMainWindow):
         from ..features import TOOLS
         tool = self.controllers.tool()
         if self.shell is not None and self.shell.name == "modern":
-            from ..controllers.terrain import HEIGHT_TOOLS
-            if tool not in (*HEIGHT_TOOLS, "Paint texture", "Paint passability", "Water", "Select", "Place",
+            from ..controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
+            if tool not in (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Measure", "Paint texture", "Paint passability", "Water", "Select", "Place",
                             "Decals", "Tracks", "AI Zones", "Cinematics"):
                 tool = None
         editable = self.document is not None and self.document.editable
@@ -2820,7 +2839,27 @@ class MainWindow(QMainWindow):
         if self.view.track_placement:
             self._track_placement_changed(True, len(self.view.pending_track_points))
         else:
-            self.statusBar().showMessage(" | ".join(parts))
+            text = " | ".join(parts) + self._readout_fields(x, y)
+            measured = self.controllers.measure.text() if self.controllers.tool() == "Measure" else ""
+            self.statusBar().showMessage(f"{text} || {measured}" if measured else text)
+
+    def _measure_changed(self):
+        """A Measure click shows the result at once; the readout keeps it after."""
+        text = self.controllers.measure.text()
+        if text:
+            self.statusBar().showMessage(text)
+
+    def _readout_fields(self, x, y):
+        """W2: the surface height, slope, Steep by rule and water depth, after
+        today's fields (their place, order and wording unchanged)."""
+        from ..measure import format_readout, readout
+        doc = self.document
+        if doc is None or doc.heights is None or doc.heights.shape != (self.model.height, self.model.width):
+            return ""
+        water = self.controllers.water.record_value("table_height") if doc.kind == "land" else None
+        result = readout(doc.heights, doc.height_scale, doc.layers, doc.layer_names, doc.passability,
+                         water if isinstance(water, (int, float)) else None, x, y)
+        return "" if result is None else format_readout(result)
 
     def _remember(self, path):
         recent = self._recent_paths()

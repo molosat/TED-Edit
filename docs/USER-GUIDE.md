@@ -228,7 +228,18 @@ object markers from above, with positive world y pointing upwards.
 - Choose **View > Fit**, or press `F`, to fit the map in the window.
 
 The status bar shows the position under the cursor, terrain height,
-texture slot and texture name, and passability information.
+texture slot and texture name, and passability information. After those
+fields it adds:
+
+- **surface**: the height between vertices, interpolated as the editor
+  draws the terrain.
+- **slope**: the steepest slope at the nearest vertex, in degrees.
+- **Steep by rule**: shown when the editor's Reset slope rule would mark
+  that vertex Steep.
+- **water**: the depth below the map's water table, shown only under water.
+
+The 3D view shows the same readout under every tool, but not while you drag
+the camera. In Modern the message segment of the status strip shows it.
 
 Space maps show a dark canvas with the map extent, a world grid and
 object markers. Fit uses the whole extent even when objects occupy only
@@ -270,6 +281,25 @@ their tooltips explain why, while other readable parts of the map still show.
 
 Use **View** to show or hide the application's docks.
 
+### Measure
+
+The **Measure** tool (`M`, the Measure button in the **Tools** dock, or the
+Measure entry on the Modern rail) measures over the terrain in the 2D map or
+the 3D view. Click points to build a line. The status bar shows, in total and
+for the last segment (the segment table in Tool Details, or under the Measure
+button in Legacy, lists every segment and the total):
+
+- the horizontal length in units and cells;
+- the draped length over the terrain;
+- the rise and the grade;
+- the steepest slope along the line.
+
+The line follows the ground in the 3D view. `Backspace` removes the last
+point and `Esc` (or **Clear**) clears the line. Measuring never changes the
+map. Switching tool or map clears it. Measure needs terrain heights, so
+it is off on space maps; the Objects **Ruler** mode, which is unchanged,
+measures there.
+
 ## Terrain tools
 
 Choose a brush in the **Tools** dock, then left-drag across **2D Map**.
@@ -290,6 +320,48 @@ The `[` and `]` keys make the brush smaller and larger.
 **Strength** controls the brush amount. **Falloff** offers `smooth`,
 `linear`, `constant` and `spherical` profiles for the brush influence.
 **Target height** is enabled for Set height; **Noise seed** is enabled for Noise.
+
+### Ramp and Plateau
+
+**Ramp** and **Plateau** shape terrain in one step instead of a stroke. In
+Legacy they are buttons in the **Tools** dock. In Modern they are operations
+of the Height entry. They work in the 2D map and the 3D view on editable land
+maps. Space maps have no heights, so the tools are disabled there.
+
+Both tools work the same way:
+
+1. Click the points. A preview outline appears and the map is not changed.
+2. Press `Enter`, double-click or choose **Apply** to apply the shape. It is
+   one undo entry.
+3. `Backspace` removes the last point. `Esc` or **Cancel** abandons the shape.
+
+Switching tool, map or interface also cancels a pending shape. Objects
+standing on changed terrain are reseated, as they are after a brush stroke.
+
+**Ramp** takes two clicks, the start and the end. Drag either end's yellow
+handle to move it.
+
+- **Width** and **Side falloff** set its footprint.
+- **Profile** is `Linear` or `S-curve`.
+- **End heights** is `From terrain`, which uses the ground under each click,
+  or `Typed`, which uses **Start height** and **End height**.
+- **Keep walkable** is off by default. `Warn` marks in red the vertices that
+  the editor's Reset slope rule would make Steep. `Lengthen` moves the lower
+  end out until none are Steep. If no length up to four times the drawn one
+  works, the status bar reports it.
+
+**Plateau** fills an area with a level top.
+
+- Click three or more corners, or `Shift`+drag to draw a lasso.
+- **Target** `Pick` uses the ground under the first corner. `Ctrl`+click
+  anywhere to pick another height. `Typed` uses **Target height**.
+- **Tiers** snaps the target to the nearest multiple of its step; 0 is off.
+- **Border falloff** blends the edge into the terrain around it.
+- **Mode** is `Raise and lower`, `Raise only` or `Lower only`.
+
+**Update passability** sets Clear or Steep inside the changed area by the
+editor's Reset slope rule. It changes only Clear and Steep cells and leaves
+every other passability code alone.
 
 ### Height map import and export
 

@@ -136,6 +136,8 @@ class MapDocument:
         self.source_changed = False
         self.clamps = 0
         self.callbacks = []
+        self._held = 0                 # notifications held by held_notifications()
+        self._held_pending = False
         self.history = History(self, max_entries)
         self.pending_object_ops = []
         self.pending_field_ops = []
@@ -1197,8 +1199,24 @@ class MapDocument:
 
     def _notify(self):
         self._field_view_cache = None
+        if self._held:
+            self._held_pending = True
+            return
         for callback in tuple(self.callbacks):
             callback(self)
+
+    @contextmanager
+    def held_notifications(self):
+        """Hold change notifications for a compound edit and send one when
+        it ends (after its stroke closes), so the views update once."""
+        self._held += 1
+        try:
+            yield
+        finally:
+            self._held -= 1
+            if not self._held and self._held_pending:
+                self._held_pending = False
+                self._notify()
 
     def _notify_saved(self):
         """A save changes the path and dirty state, not the content: listeners
@@ -1269,6 +1287,24 @@ class MapDocument:
             if abs(z - obj.position[2]) > 1e-5:
                 operations.append(kernel.ObjectOperation("move", obj.objectid, (*obj.position[:2], z)))
         return len(operations) if operations and self._apply_objects(operations, "Seat objects") else 0
+
+    def apply_shape(self, rows, cols, heights, *, label, passability=None, offsets=None, clamps=0):
+        """One undo entry for a Ramp or Plateau (W1): the heights window, the
+        optional passability window (the same rows and columns), then the
+        objects reseated as a stroke reseats them. Returns the count of
+        changed vertices and moved objects."""
+        if not self.editable or self.kind != "land":
+            raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        # One notification for the whole shape: the views redraw its window once.
+        with self.held_notifications(), self.grouped(label):
+            changed = self._apply_plane("heights", rows, cols, heights, label=label, clamps=clamps)
+            if passability is not None and self.passability is not None:
+                changed += self._apply_plane("passability", rows, cols, passability, label=label)
+            if offsets:
+                changed += self.reseat_objects(offsets, (rows.start, rows.stop, cols.start, cols.stop))
+        return changed
 
     def end_stroke(self):
         return self.history.end_stroke()

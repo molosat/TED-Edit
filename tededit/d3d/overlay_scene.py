@@ -35,6 +35,7 @@ from .terrain_passes import editor_normals
 PRESET_PASS_SOLID, PRESET_PASS_WIRE = 24, 25
 PRESET_BOUNDARY, PRESET_BOUNDARY_AFTER = 26, 27
 PRESET_BLOB, PRESET_BLOB_AFTER, PRESET_SELECTION = 28, 29, 30
+PRESET_SHAPE_XRAY_AFTER = 31   # Phase 7: the predicted shape surface, depth test off
 OPAQUE_EFFECT, ALPHA_EFFECT = MODE_EFFECTS[0], MODE_EFFECTS[2]   # PrimOpaque, PrimAlpha
 BRUSH_TEXTURE_KEY, HIGHLIGHT_TEXTURE_KEY = "editor_select_overlay", "select_overlay"
 _TEXTURES = {BRUSH_TEXTURE_KEY: overlays.BRUSH_TEXTURE, HIGHLIGHT_TEXTURE_KEY: overlays.HIGHLIGHT_TEXTURE}
@@ -125,6 +126,7 @@ class OverlayScene:
         self._feature_meshes, self._feature_key = [], None
         self._marker_meshes, self._marker_key = [], None   # the per-frame cinematic markers
         self._zone_tint = self._zone_key = None    # (mesh, triangle count), build key
+        self._shape_surface = self._shape_surface_for = None   # Phase 7 W1: (mesh, triangles), its source
         self._zone_failures, self._line_failures = [], []
 
     # --- inputs -------------------------------------------------------------
@@ -171,6 +173,27 @@ class OverlayScene:
             if not _recoverable(exc): raise
             self._zone_failures = [f"AI zones not drawn: {exc}"]
 
+    def _sync_shape_surface(self):
+        # The pending Ramp or Plateau's predicted terrain: rebuilt only for a
+        # new PredictedSurface (identity), never per frame or hover.
+        shape = getattr(self._feature_state, "shape", None)
+        surface = getattr(shape, "surface", None)
+        if surface is self._shape_surface_for:
+            return
+        if self._shape_surface is not None:
+            self.renderer.release_mesh(self._shape_surface[0])
+            self._shape_surface = None
+        self._shape_surface_for = surface
+        vertices, indices = overlays.shape_surface_mesh(surface)
+        if not len(indices):
+            return
+        try:
+            vertices = np.ascontiguousarray(vertices, np.float32).view(LINE_VERTEX).reshape(-1)
+            self._shape_surface = (self.renderer.set_prim_mesh(vertices, FVF_LINE, indices), len(indices) // 3)
+        except Exception as exc:
+            if not _recoverable(exc): raise
+            self._line_failures = [f"Shape preview not drawn: {exc}"]
+
     def _sync_feature_lines(self):
         state, cinematic = self._feature_state, self._cinematic_state
         zones = tuple(id(z) for z in self._zones) if self._zones_visible else ()
@@ -207,13 +230,19 @@ class OverlayScene:
 
     @property
     def zone_draws(self):
-        """The AI zone tint, after the terrain and prims and before the objects."""
+        """The AI zone tint and the pending shape's predicted surface, after
+        the terrain and prims and before the objects."""
         effect = self._effects.get((ALPHA_EFFECT, -1))
-        if effect is None or self._object_white is None or self._zone_tint is None:
+        if effect is None or self._object_white is None:
             return []
-        mesh, count = self._zone_tint
-        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, self._object_white,
-                 TOPOLOGY_TRIANGLES, -1)]
+        # The zone tint, depth-tested, then the pending shape's predicted
+        # surface (W1) as an x-ray: its after-BeginPass states turn the depth
+        # test and write off for that draw alone (the renderer resets both
+        # before every draw).
+        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, after, self._object_white, TOPOLOGY_TRIANGLES, -1)
+                for part, after in ((self._zone_tint, PRESET_BLOB_AFTER),
+                                    (self._shape_surface, PRESET_SHAPE_XRAY_AFTER)) if part is not None
+                for mesh, count in (part,)]
 
     @property
     def feature_draws(self):
@@ -582,6 +611,7 @@ class OverlayScene:
         self.renderer.set_state_preset(PRESET_BLOB, before + [PRIM_PROJECTION_STATE])
         self.renderer.set_state_preset(PRESET_BLOB_AFTER, after)
         self.renderer.set_state_preset(PRESET_SELECTION, overlays.blob_states(lighting, selection=True)[0])
+        self.renderer.set_state_preset(PRESET_SHAPE_XRAY_AFTER, overlays.shape_xray_states(lighting))
         self._presets_for = lighting
 
     def _sync_rings(self):
@@ -624,8 +654,10 @@ class OverlayScene:
         self._sync_selection()
         self._sync_object_overlays(camera, width, height)
         self._sync_zone_tint()
+        self._sync_shape_surface()
         self._sync_feature_lines()
-        features = bool(self._feature_meshes or self._marker_meshes) or self._zone_tint is not None
+        features = (bool(self._feature_meshes or self._marker_meshes) or self._zone_tint is not None
+                    or self._shape_surface is not None)
         if (self._object_meshes or features) and self._object_white is None:
             self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._sync_texture()
@@ -718,6 +750,9 @@ class OverlayScene:
         if self._zone_tint is not None:
             self.renderer.release_mesh(self._zone_tint[0])
         self._zone_tint = self._zone_key = None
+        if self._shape_surface is not None:
+            self.renderer.release_mesh(self._shape_surface[0])
+        self._shape_surface = self._shape_surface_for = None
         self._release_chunks()
         for mesh, _ in self._boundary:
             self.renderer.release_mesh(mesh)

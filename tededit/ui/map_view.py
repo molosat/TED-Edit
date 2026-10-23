@@ -11,7 +11,7 @@ from ..model import MapModel
 from ..features import PendingTrack
 from ..feature_preview import decal_image, track_image
 from ..raster import RGBA, grid_to_world, world_to_grid
-from .viewport_input import ObjectOverlays, ViewportInput
+from .viewport_input import FeatureOverlays, ObjectOverlays, ViewportInput
 
 
 class FeaturePixmapItem(QGraphicsPixmapItem):
@@ -150,6 +150,7 @@ class MapView(QGraphicsView):
         self._feature_selection = None
         self.scene().selectionChanged.connect(self._selection_changed)
         self._object_overlays = ObjectOverlays()
+        self._feature_overlays = FeatureOverlays()
         self._drag_preview = {}
         self.object_input = None
 
@@ -183,6 +184,22 @@ class MapView(QGraphicsView):
         """Phase 5 (Decision 13): the Cinematics tool's marker gestures run
         through the shared router, as the object tools do."""
         return self.object_input is not None and self.object_tool == "Cinematics"
+
+    def _gestures_active(self):
+        """Phase 7 (Decision 4): Ramp, Plateau and Measure run through the shared router."""
+        from ..controllers.terrain import SHAPE_TOOLS
+        return self.object_input is not None and self.object_tool in (*SHAPE_TOOLS, "Measure")
+
+    def _routed(self):
+        return self._objects_active() or self._cinematics_active() or self._gestures_active()
+
+    def set_feature_overlays(self, overlays):
+        """The router's gesture overlays; 2D draws the shape preview (its
+        decals, tracks and zones are scene items)."""
+        old = self._feature_overlays
+        self._feature_overlays = overlays
+        if overlays.shape != old.shape or overlays.measure != old.measure:
+            self.viewport().update()
 
     def set_cinematic_overlays(self, state):
         """The dragged marker (a white ring); the rest comes from set_cinematic."""
@@ -233,6 +250,10 @@ class MapView(QGraphicsView):
 
     def pick_ground_for_drag(self, pos):
         # Preserve raw displacement; resolve and clamp each object separately.
+        return self._pick_ground(pos, allow_outside=True)
+
+    def pick_ground_plane(self, pos):
+        """Shape and Measure gestures: the plane under the cursor, unbounded."""
         return self._pick_ground(pos, allow_outside=True)
 
     def _pick_ground(self, pos, *, allow_outside):
@@ -291,6 +312,7 @@ class MapView(QGraphicsView):
             angle = math.radians(heading)
             painter.drawEllipse(point, .3, .3)
             painter.drawLine(point, point + QPointF(.7 * math.cos(angle), -.7 * math.sin(angle)))
+        self._draw_gesture_overlays(painter)
         if state.marquee:
             painter.resetTransform()
             pen.setColor(QColor(255, 0, 255)); painter.setPen(pen)
@@ -299,7 +321,50 @@ class MapView(QGraphicsView):
             painter.drawRect(QRectF(x0,y0,x1-x0,y1-y0))
         painter.restore()
 
+    def _draw_gesture_overlays(self, painter):
+        """The pending Ramp or Plateau: outline, end handles and the vertices
+        Steep by the editor's slope rule (cosmetic pens, scene units)."""
+        shape, measured = self._feature_overlays.shape, self._feature_overlays.measure
+        if shape is None and not measured:
+            return
+        painter.save()
+        scale = max(self.transform().m11(), 1e-6)
+        if measured:
+            pen = QPen(QColor("#ffff00"), 2)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            points = [QPointF(x / 20, -y / 20) for x, y in measured]
+            if len(points) > 1:
+                painter.drawPolyline(points)
+            for point in points:
+                painter.drawEllipse(point, 3 / scale, 3 / scale)
+        if shape is None:
+            painter.restore()
+            return
+        pen = QPen(QColor("#40e0ff"), 2)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for outline in (shape.outline, *shape.images):
+            if len(outline) > 1:
+                painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y in outline])
+        pen.setColor(QColor("#ff4040"))
+        painter.setPen(pen)
+        dot = 2.5 / scale
+        for x, y in shape.steep:
+            painter.drawEllipse(QPointF(x / 20, -y / 20), dot, dot)
+        pen.setColor(QColor("#ffff00"))
+        painter.setPen(pen)
+        ring = 6 / scale
+        for x, y in shape.handles:
+            painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
+        painter.restore()
+
     def mouseDoubleClickEvent(self, event):
+        if self._gestures_active():
+            self.setFocus()
+            self.object_input.double_click(event)
+            return
         if self._objects_active():
             self.setFocus()
             self.object_input.double_click(event)
@@ -392,6 +457,9 @@ class MapView(QGraphicsView):
         self._placement_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
     def keyPressEvent(self, event):
+        if self._routed() and self.object_input.gesture_key(event):
+            event.accept()
+            return
         if event.key() == Qt.Key_Escape and (self._objects_active() or self._cinematics_active()):
             self.object_input.focus_out()
             event.accept()
@@ -1072,8 +1140,7 @@ class MapView(QGraphicsView):
                 self.centre_camera_requested.emit(point.x()*20, point.y()*20)
                 event.accept()
                 return
-        if event.button() == Qt.LeftButton and (self._objects_active() or self._cinematics_active()) \
-                and self._brush is None:
+        if event.button() == Qt.LeftButton and self._routed() and self._brush is None:
             self.setFocus()
             self.object_input.press(event)
             return
@@ -1173,8 +1240,7 @@ class MapView(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if (self._objects_active() or self._cinematics_active()) and not self._centring \
-                and self._pan_position is None and self._brush is None:
+        if self._routed() and not self._centring and self._pan_position is None and self._brush is None:
             self._cursor_point = self.mapToScene(event.position().toPoint())
             point = self._event_grid(event)
             self.cursor_moved.emit(point.x(), point.y())
@@ -1194,7 +1260,9 @@ class MapView(QGraphicsView):
             self._outline.setPos(point)
             self._outline.setVisible(self._brush is not None)
         gy = -point.y()
-        self.cursor_moved.emit(point.x(), gy)
+        if self._pan_position is None:
+            # Phase 7 W2: no readout while the camera is dragged (as in 3D).
+            self.cursor_moved.emit(point.x(), gy)
         if self._placement_drag is not None and self._pan_position is None:
             x, y, line = self._placement_drag
             self.placement_preview_requested.emit(x, y, point.x(), gy, line)
@@ -1214,8 +1282,7 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton and (self._objects_active() or self._cinematics_active()) \
-                and not self._centring and self._brush is None:
+        if event.button() == Qt.LeftButton and self._routed() and not self._centring and self._brush is None:
             self.object_input.release(event)
             return
         if self._centring:

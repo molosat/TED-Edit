@@ -83,7 +83,11 @@ SEQUENCE_EDITS = {"cinematic": "cinematic edit", "replay": "replay edit"}
 
 
 from .schema import Choice
-from .terrain import SESSION_TOOLS
+from .terrain import SESSION_TOOLS, SHAPE_TOOLS
+
+SHAPE_TOOL_TIPS = {"Ramp": "Ramp: click the start and the end, then Enter (Esc cancels)",
+                   "Plateau": "Plateau: click corners or Shift+drag a lasso, then Enter (Esc cancels)"}
+SHAPE_UNAVAILABLE = "Ramp and Plateau need an editable land map (space maps have no heights)"
 
 
 def _tool_available(controller, tool, place):
@@ -94,6 +98,10 @@ def _tool_available(controller, tool, place):
         return True
     if tool == "Cinematics":
         return True
+    if tool == "Measure":
+        # Lengths over the terrain: space maps have no heights (the Objects
+        # Ruler measures there).
+        return doc is not None and doc.heights is not None
     if tool == "Water":
         return (doc is not None and getattr(doc, "kind", "unknown") == "land"
                 and getattr(doc, "settings_editable", False))
@@ -114,6 +122,8 @@ def _tool_available(controller, tool, place):
         return editable and doc.layers is not None and "texture" not in doc.errors
     if tool == "Paint passability":
         return editable and doc.passability is not None
+    if tool in SHAPE_TOOLS:
+        return editable and getattr(doc, "kind", "unknown") == "land"
     return editable
 
 
@@ -445,6 +455,16 @@ class SessionController(ToolController):
             return "Select to inspect. " + capability(TOOLS[tool], getattr(self.map_document, "kind", "unknown")).reason
         if tool == "Place":
             return "Click to place the selected type" if self.hub.objects.can_place() else IN_MAP_NOTICE
+        if tool == "Measure":
+            if self.map_document is None:
+                return "Open a map"
+            if self.map_document.heights is None:
+                return "Measure needs terrain heights (space maps have none; the Objects Ruler measures there)"
+            return ("Measure: click points for lengths, rise and grade (M; Backspace removes the last, "
+                    "Esc clears)")
+        if tool in SHAPE_TOOLS:
+            place = self.hub.objects.can_place()
+            return SHAPE_TOOL_TIPS[tool] if _tool_available(self, tool, place) else SHAPE_UNAVAILABLE
         return None
 
     def configure(self, document):

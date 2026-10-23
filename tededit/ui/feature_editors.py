@@ -288,8 +288,49 @@ def _scoped(cls):
     return build
 
 
+class MeasureSegments(QTableWidget):
+    """The Measure tool's read-only segment table (W2): every segment's
+    length, cells, draped length, rise, grade and steepest slope, and the
+    total. Both shells show it."""
+
+    def __init__(self, controller, parent=None):
+        from ..measure import TABLE_COLUMNS
+        super().__init__(0, len(TABLE_COLUMNS), parent)
+        self.controller = controller
+        self._rows = None
+        self._links = Links()
+        self.setObjectName("measure.segments")
+        self.setAccessibleName("Measured segments")
+        self.setHorizontalHeaderLabels(list(TABLE_COLUMNS))
+        self.verticalHeader().hide()
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.setTabKeyNavigation(False)
+        self.horizontalHeader().setStretchLastSection(True)
+        self.setMinimumHeight(120)
+        self._links.connect(controller.points_changed, self.sync)
+        self.sync()
+
+    def release(self):
+        self._links.release()
+
+    def sync(self):
+        rows = self.controller.table()
+        if rows == self._rows:
+            return
+        self._rows = rows
+        self.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, text in enumerate(row):
+                item = QTableWidgetItem(text)
+                if c:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.setItem(r, c, item)
+
+
 decal_picker = _scoped(DecalPicker)
 decal_cell = _scoped(DecalCell)
 feature_record = _scoped(FeatureRecordList)
 track_points = _scoped(TrackPoints)
 zone_hints = _scoped(ZoneHints)
+measure_segments = _scoped(MeasureSegments)

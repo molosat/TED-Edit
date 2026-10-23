@@ -1,6 +1,6 @@
 """Renderer-independent section 3.1 inventory; routers consume operation_id."""
 from .schema import GestureEntry
-from .terrain import HEIGHT_TOOLS
+from .terrain import HEIGHT_TOOLS, SHAPE_TOOLS
 
 
 def register_gestures(registry):
@@ -29,6 +29,16 @@ def register_gestures(registry):
     for mode in ("Eyedropper", "Scatter", "Ruler"):
         row(f"objects.{mode.lower()}", ("Select", "Place"), ("LMB",), modes=(mode,))
     row("tracks.pick", ("Tracks",), ("LMB",), ignored=("Alt",))
+    # Ramp and Plateau (W1, Phase 7 Decision 2). A press on a ramp end handle
+    # drags it; Enter, Return, Backspace and Esc are handled by the routers
+    # while a shape is pending (Decision 4a), never as command shortcuts.
+    row("shape.point", SHAPE_TOOLS, ("LMB",), ignored=())
+    row("shape.pick_target", ("Plateau",), ("LMB",), ("Ctrl",), ignored=())
+    row("shape.lasso", ("Plateau",), ("LMB",), ("Shift",), ignored=())
+    row("shape.handle", ("Ramp",), ("LMB",), ignored=(), priority=30)
+    row("shape.commit", SHAPE_TOOLS, ("LMB",), ignored=(), trigger="double-click")
+    # The Measure tool (W2, Decision 3): clicks add points.
+    row("measure.point", ("Measure",), ("LMB",), ignored=())
     row("camera.pan", buttons=("RMB",), ignored=("Shift", "Alt"), priority=0)
     row("camera.orbit_right", buttons=("RMB",), mods=("Ctrl",), ignored=("Shift", "Alt"), priority=0)
     row("camera.orbit_middle", buttons=("MMB",), priority=0)

@@ -305,6 +305,7 @@ class ToolsDock(QDockWidget):
             for name in names:
                 self.binder.register_editor(f"{family}.{name}", getattr(self, name))
         layout.addLayout(form)
+        self._build_shape_form(layout)
         self.build_up = QCheckBox("Build up while held")
         self.binder.bind(self.build_up, "height.build_up")
         layout.addWidget(self.build_up)
@@ -328,6 +329,68 @@ class ToolsDock(QDockWidget):
             self._brush_setting_keys[controller] = keys
             self._links.connect(controller.changed, self._brush_setting_changed)
         self.sync()
+
+    def _build_shape_form(self, layout):
+        """Ramp and Plateau settings (W1), shown while either is the tool."""
+        from ..controllers.shaping import ShapeController
+        self.shape_box = QWidget()
+        box = QVBoxLayout(self.shape_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        form = QFormLayout()
+        self._shape_form = form
+        self.shape_controls = {}
+        for setting in ShapeController.SETTINGS:
+            key = f"shape.{setting.name}"
+            if setting.type is bool:
+                control = QCheckBox(setting.label)
+            elif setting.choices is not None:
+                control = QComboBox()
+            else:
+                control = QDoubleSpinBox()
+                control.setDecimals(setting.decimals or 3)
+            control.setObjectName(key)
+            if setting.tooltip:
+                control.setToolTip(setting.tooltip)
+            form.addRow("" if setting.type is bool else setting.label, control)
+            self.binder.bind(control, key)
+            self.shape_controls[key] = control
+        box.addLayout(form)
+        buttons = QHBoxLayout()
+        self.shape_buttons = {}
+        for cid in ("shape.apply", "shape.cancel"):
+            _controller, command = self.controllers.registry.command(cid)
+            button = QPushButton(command.label)
+            button.setObjectName(cid)
+            button.setToolTip(command.description)
+            self.binder.bind_command(button, cid)
+            buttons.addWidget(button)
+            self.shape_buttons[cid] = button
+        box.addLayout(buttons)
+        layout.addWidget(self.shape_box)
+        # The Measure tool (W2): its readout is in the status bar.
+        self.measure_clear = QPushButton("Clear measurement")
+        self.measure_clear.setObjectName("measure.clear")
+        self.binder.bind_command(self.measure_clear, "measure.clear")
+        layout.addWidget(self.measure_clear)
+        from .feature_editors import MeasureSegments
+        self.measure_segments = MeasureSegments(self.controllers.measure, self)
+        self.binder.register_editor("measure.segments", self.measure_segments)
+        layout.addWidget(self.measure_segments)
+
+    def _sync_shape_form(self):
+        from ..controllers.terrain import SHAPE_TOOLS
+        tool = self.tool
+        self.shape_box.setVisible(tool in SHAPE_TOOLS)
+        self.measure_clear.setVisible(tool == "Measure")
+        self.measure_segments.setVisible(tool == "Measure")
+        for key, control in self.shape_controls.items():
+            ramp = key.startswith(("shape.ramp_", "shape.keep_walkable"))
+            plateau = key.startswith("shape.plateau_")
+            shown = (not ramp or tool == "Ramp") and (not plateau or tool == "Plateau")
+            control.setVisible(shown)
+            label = self._shape_form.labelForField(control)
+            if label is not None:
+                label.setVisible(shown)
 
     def _tool_clicked(self, button):
         self.controller.set("tool", button.text(), force=True)
@@ -388,6 +451,7 @@ class ToolsDock(QDockWidget):
 
     def _sync_buttons(self):
         self._bind_brush()
+        self._sync_shape_form()
         self.texture_mode.setVisible(self.tool == "Paint texture")
         self._brush_form.labelForField(self.texture_mode).setVisible(self.tool == "Paint texture")
         choices = {c.value: c for c in self.controller.choices("tool")}

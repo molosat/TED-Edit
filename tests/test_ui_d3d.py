@@ -446,6 +446,13 @@ def test_native_view_places_the_overlays_and_follows_the_tool(app):
     assert view.terrain_overlay_active
     view.set_wireframe(True)
     assert calls[-1] == ("set_terrain_overlay", (True, True))
+    # A cinematic capture (editing False) submits no pending shape preview:
+    # neither its predicted surface (a zone draw) nor its outline lines.
+    Overlays.zone_draws, Overlays.feature_draws = [("shape surface",)], [("shape outline",)]
+    assert ("shape surface",) in view._scene_draws() and ("shape outline",) in view._scene_draws()
+    captured = view._scene_draws(editing=False)
+    assert ("shape surface",) not in captured and ("shape outline",) not in captured
+    Overlays.zone_draws = Overlays.feature_draws = []
     # With no overlay terrain the game terrain draws.
     Overlays.terrain_draws = []
     view._sync_scene(None)

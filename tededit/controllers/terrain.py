@@ -13,8 +13,10 @@ from ..raster import grid_to_world
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Parameter, Setting, StateSource, ValueState, Visibility
 
-TOOL_NAMES = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise",
-              "Paint texture", "Paint passability", "Decals", "Tracks", "AI Zones")
+# Ramp and Plateau (W1): gesture tools beside the height brushes, with no brush.
+SHAPE_TOOLS = ("Ramp", "Plateau")
+TOOL_NAMES = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise", *SHAPE_TOOLS,
+              "Paint texture", "Paint passability", "Decals", "Tracks", "AI Zones", "Measure")
 LEGACY_BUTTON_TOOLS = TOOL_NAMES
 SESSION_TOOLS = (*LEGACY_BUTTON_TOOLS, "Water", "Environment", "Cinematics")
 BRUSH_SETTINGS = ("shape", "radius", "strength", "falloff", "target", "seed")
@@ -125,7 +127,8 @@ class HeightController(TerrainController):
     legacy_tools = HEIGHT_TOOLS
 
     SETTINGS = (
-        Setting("operation", str, "Raise", "Operation", "Brush", -1, choices=tuple((t, t) for t in HEIGHT_TOOLS),
+        Setting("operation", str, "Raise", "Operation", "Brush", -1,
+                choices=tuple((t, t) for t in (*HEIGHT_TOOLS, *SHAPE_TOOLS)),
                 editor_id="segmented", applicability=_brush_control, surface="bar"),
         Setting("shape", str, "circle", "Shape", "Brush", 0, choices=(("circle", "circle"), ("square", "square")),
                 applicability=_brush_control),
@@ -182,12 +185,12 @@ class HeightController(TerrainController):
         return controller.scale_radius(1.25) if controller else False
 
     def _session_changed(self, name):
-        if name == "tool" and self.hub.tool() in HEIGHT_TOOLS:
+        if name == "tool" and self.hub.tool() in (*HEIGHT_TOOLS, *SHAPE_TOOLS):
             super().set("operation", self.hub.tool())
         super()._session_changed(name)
 
     def set(self, name, value, *, force=False):
-        if name == "operation" and value in HEIGHT_TOOLS and self.hub.tool() != value:
+        if name == "operation" and value in (*HEIGHT_TOOLS, *SHAPE_TOOLS) and self.hub.tool() != value:
             return self.hub.session_controller.set("tool", value, force=force)
         return super().set(name, value, force=force)
 

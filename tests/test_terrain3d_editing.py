@@ -204,3 +204,83 @@ def test_gl_height_marker_preview_restored_after_cancel(adapter, hub, tmp_path):
     doc.history.cancel_stroke(); hub.end_stroke()
     np.testing.assert_array_equal(view._markers, before[0])
     assert doc.preview_bytes == before[1] and not doc.history.labels
+
+
+class GLRecorder:
+    """Stands in for PyOpenGL: records every call in order, keeps the real
+    enum values and returns ids for the Gen calls."""
+    def __init__(self):
+        from OpenGL import GL as real
+        self._real, self.calls = real, []
+
+    def __getattr__(self, name):
+        if name.startswith("GL_"):
+            return getattr(self._real, name)
+        def call(*args):
+            self.calls.append((name, args))
+            if name == "glGenBuffers":
+                return (7, 8) if args[0] == 2 else 7
+            if name == "glGetUniformLocation":
+                return args[1]
+            return 5
+        return call
+
+
+def shape_preview_overlays(heights):
+    from tededit import shaping
+    from tededit.ui.viewport_input import FeatureOverlays
+    hs = 25 / 512
+    spec = shaping.RampSpec((100.0, 320.0), (500.0, 320.0), 120.0, 40.0, "linear", 0.0, 40.0)
+    window = shaping.ramp_window(spec, heights.shape)
+    new, _ = shaping.blend(np.zeros(window.weight.shape, np.int16), window, hs)
+    surface = shaping.predicted_surface(window, new, hs)
+    return FeatureOverlays(shape=shaping.ShapeOverlay(outline=shaping.ramp_outline(spec), surface=surface))
+
+
+def recorded_frame(view, monkeypatch, *, capture):
+    from tededit.ui import terrain3d
+    recorder = GLRecorder()
+    monkeypatch.setattr(terrain3d, "GL", recorder)
+    monkeypatch.setattr(view, "_attributes", lambda sizes: None)
+    view._program = view._marker_program = 3
+    view._draw_gl(view._mvp(), capture=capture)
+    view._program = view._marker_program = 0
+    view._shape_vao = view._shape_vbo = view._shape_ebo = 0
+    view._zone_vao = view._zone_vbo = view._zone_ebo = 0
+    view._brush_vao = view._brush_vbo = 0
+    return recorder.calls
+
+
+def test_gl_shape_surface_draws_as_an_xray_at_lower_alpha(adapter, monkeypatch):
+    from OpenGL import GL as real
+    from tededit.d3d import overlays as ov
+    view = adapter
+    view.set_feature_overlays(shape_preview_overlays(view._model.heights))
+    calls = recorded_frame(view, monkeypatch, capture=False)
+    draws = [i for i, (name, args) in enumerate(calls) if name == "glDrawElements"
+             and args[1] == shape_index_count(view)]
+    assert len(draws) == 1
+    [draw] = draws
+    depth = [name for name, args in calls[:draw] if name in ("glEnable", "glDisable") and args[0] == real.GL_DEPTH_TEST]
+    assert depth[-1] == "glDisable"                       # x-ray: the surface is never hidden by the terrain
+    opacity = [args[1] for name, args in calls[:draw] if name == "glUniform1f" and args[0] == "opacity"]
+    assert opacity[-1] == pytest.approx(ov.SHAPE_SURFACE_ALPHA) and ov.SHAPE_SURFACE_ALPHA < 0.35
+    after = [name for name, args in calls[draw:] if name in ("glEnable", "glDisable") and args[0] == real.GL_DEPTH_TEST]
+    assert after[0] == "glEnable"                         # later draws are depth-tested again
+
+
+def shape_index_count(view):
+    from tededit.d3d.overlays import shape_surface_mesh
+    from tededit.ui.terrain3d import gl_quad_indices
+    return len(gl_quad_indices(shape_surface_mesh(view._feature_overlays.shape.surface)[1]))
+
+
+def test_gl_capture_submits_no_shape_preview(adapter, monkeypatch):
+    view = adapter
+    view.set_feature_overlays(shape_preview_overlays(view._model.heights))
+    count = shape_index_count(view)
+    calls = recorded_frame(view, monkeypatch, capture=False)
+    assert any(name == "glDrawElements" and args[1] == count for name, args in calls)
+    calls = recorded_frame(view, monkeypatch, capture=True)
+    assert not any(name == "glDrawElements" and args[1] == count for name, args in calls)
+    assert not any(name == "glDrawArrays" for name, _ in calls)    # nor the shape's outline lines

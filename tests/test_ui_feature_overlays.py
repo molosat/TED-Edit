@@ -353,3 +353,84 @@ def test_legacy_2d_seed_and_drag(make_window, app):
     assert len(tec._undo) == 2 and tec.key(0, 0).position[0] > 205.
     assert view._cinematic_drag_item is None
     assert (doc.preview_bytes, doc.history.labels, doc.dirty) == map_before
+
+
+def test_shape_surface_mesh_drapes_predicted_heights_and_skips_untouched_cells():
+    from tededit import shaping
+    hs = 25 / 512
+    heights = np.zeros((33, 41), dtype=np.int16)
+    spec = shaping.RampSpec((200.0, 320.0), (600.0, 320.0), 120.0, 40.0, "linear", 0.0, 40.0)
+    window = shaping.ramp_window(spec, heights.shape)
+    new, _ = shaping.blend(heights[window.rows, window.cols], window, hs)
+    surface = shaping.predicted_surface(window, new, hs)
+    vertices, indices = ov.shape_surface_mesh(surface)
+    assert len(vertices) % 4 == 0 and len(indices) == len(vertices) // 4 * 6
+    # Oracle: every vertex sits ZONE_LIFT above blend's predicted height at
+    # its grid vertex.
+    for x, y, z in vertices[:, :3]:
+        iy, ix = int(round(y / 20)), int(round(x / 20))
+        expected = float(new[iy - window.rows.start, ix - window.cols.start]) * hs + ov.ZONE_LIFT
+        assert z == pytest.approx(expected, abs=1e-4)
+    assert (colours(vertices) >> 24 == round(ov.SHAPE_SURFACE_ALPHA * 255)).all()
+    # A cell whose four corners the ramp leaves alone is not drawn.
+    quads = vertices[:, :2].reshape(-1, 4, 2)
+    touched = window.weight > 0
+    for quad in quads:
+        corners = {(int(round(y / 20)) - window.rows.start, int(round(x / 20)) - window.cols.start) for x, y in quad}
+        assert any(touched[r, c] for r, c in corners)
+    assert ov.shape_surface_mesh(None)[0].shape == (0, 6)
+
+
+def test_shape_surface_scene_draw_rebuilds_only_for_a_new_surface(monkeypatch):
+    from tededit import shaping
+    scene, renderer, _ = overlay_scene(monkeypatch)
+    hs = 25 / 512
+    spec = shaping.RampSpec((100.0, 200.0), (500.0, 200.0), 120.0, 40.0, "linear", 0.0, 40.0)
+    window = shaping.ramp_window(spec, (40, 40))
+    new, _ = shaping.blend(np.zeros(window.weight.shape, np.int16), window, hs)
+    surface = shaping.predicted_surface(window, new, hs)
+    state = FeatureOverlays(shape=shaping.ShapeOverlay(outline=shaping.ramp_outline(spec), surface=surface))
+    scene.set_feature_overlays(state)
+    scene.sync(CAMERA, 640, 480)
+    [draw] = scene.zone_draws
+    assert draw[8] == TOPOLOGY_TRIANGLES and draw[3] == len(ov.shape_surface_mesh(surface)[1]) // 3
+    meshes = len(renderer.prim_meshes)
+    scene.set_feature_overlays(FeatureOverlays(shape=shaping.ShapeOverlay(outline=state.shape.outline,
+                                                                           steep=((0.0, 0.0),), surface=surface)))
+    scene.sync(CAMERA, 640, 480)
+    assert scene.zone_draws[0][1] == draw[1]          # the same surface: no rebuild
+    scene.set_feature_overlays(FeatureOverlays())
+    scene.sync(CAMERA, 640, 480)
+    assert scene.zone_draws == []
+    assert len(renderer.prim_meshes) >= meshes
+    scene.clear()
+
+
+def test_shape_surface_scene_draw_is_an_xray_and_the_zone_tint_is_not(monkeypatch):
+    # Re-review 3: a lowering preview sits under the terrain, so the surface
+    # draws with no depth test and no depth write (after BeginPass, so the
+    # effect cannot turn them back on); the zone tint keeps the depth test.
+    from tededit import shaping
+    from tededit.d3d.prims import RS
+    scene, renderer, _ = overlay_scene(monkeypatch)
+    hs = 25 / 512
+    spec = shaping.RampSpec((100.0, 200.0), (500.0, 200.0), 120.0, 40.0, "linear", 0.0, -40.0)   # a lowering ramp
+    window = shaping.ramp_window(spec, (40, 40))
+    new, _ = shaping.blend(np.zeros(window.weight.shape, np.int16), window, hs)
+    surface = shaping.predicted_surface(window, new, hs)
+    scene.set_zones((zone([(1, 1)]),), 0, True)
+    scene.set_feature_overlays(FeatureOverlays(shape=shaping.ShapeOverlay(outline=shaping.ramp_outline(spec),
+                                                                          surface=surface)))
+    scene.sync(CAMERA, 640, 480)
+    tint, shape = scene.zone_draws
+    assert tint[5:7] == (scene_module.PRESET_SELECTION, scene_module.PRESET_BLOB_AFTER)
+    assert shape[5:7] == (scene_module.PRESET_SELECTION, scene_module.PRESET_SHAPE_XRAY_AFTER)
+    states = {(kind, state): value for kind, _, state, value in renderer.state_presets[shape[6]]}
+    render = {state: value for (kind, state), value in states.items() if kind == ov.STATE_RENDER}
+    assert render[RS["ZENABLE"]] == 0 and render[RS["ZWRITEENABLE"]] == 0 and render[RS["ZFUNC"]] == 8
+    # Otherwise the blob's after-pass states: unfogged and unlit.
+    assert render[RS["FOGENABLE"]] == 0 and render[RS["LIGHTING"]] == 0
+    assert RS["ZENABLE"] not in {state for kind, _, state, _ in renderer.state_presets[tint[6]]}
+    assert (colours(renderer.prim_meshes[shape[1]][0].view(np.float32).reshape(-1, 6)) >> 24
+            == round(ov.SHAPE_SURFACE_ALPHA * 255)).all() and ov.SHAPE_SURFACE_ALPHA < 0.35
+    scene.clear()

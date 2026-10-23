@@ -22,7 +22,7 @@ from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_comma
 from ..asset_browser import AssetBrowser
 
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
-        "Environment")
+        "Environment", "Measure")
 CHROME_POSITIONS = {"top": (0, 0, 1, 3), "left": (1, 0, 1, 1), "right": (1, 2, 1, 1), "bottom": (2, 0, 1, 3)}
 WELCOME = "Choose a tool in the rail to edit. Search commands with Ctrl+K."
 # Decision 15 (D9): the one-line first-run banner above the context bar.
@@ -58,8 +58,10 @@ class FirstRunBanner(QFrame):
 # Rail entries and the controllers whose bar and Tool Details they show (Decision 10).
 ENTRY_CONTROLLERS = {"Height": "height", "Texture": "texture", "Passability": "passability", "Water": "water",
                      "Objects": "objects", "Decals": "decals", "Tracks": "tracks", "AI Zones": "zones",
-                     "Cinematics": "cinematics", "Environment": "environment"}
-CONTROLLER_ENTRIES = {controller: entry for entry, controller in ENTRY_CONTROLLERS.items()}
+                     "Cinematics": "cinematics", "Environment": "environment", "Measure": "measure"}
+# Controllers a rail entry shows for some of its tools (Ramp and Plateau under Height).
+SUB_CONTROLLERS = {"shape": "Height"}
+CONTROLLER_ENTRIES = {**{controller: entry for entry, controller in ENTRY_CONTROLLERS.items()}, **SUB_CONTROLLERS}
 # Tool Details pages without a rail entry, and the entry the rail highlights for them.
 DETAIL_PAGES = {"events": "Cinematics"}
 FEATURE_ENTRIES = ("Decals", "Tracks", "AI Zones")
@@ -87,7 +89,7 @@ class ModernShell(Shell):
     RAIL_TOOLS = {"Height": lambda hub: hub.height.get("operation"), "Texture": "Paint texture",
                   "Passability": "Paint passability", "Water": "Water", "Objects": "Select",
                   "Decals": "Decals", "Tracks": "Tracks", "AI Zones": "AI Zones",
-                  "Cinematics": "Cinematics", "Environment": "Environment"}
+                  "Cinematics": "Cinematics", "Environment": "Environment", "Measure": "Measure"}
 
     @theme_batch()
     def build(self):
@@ -161,7 +163,7 @@ class ModernShell(Shell):
         self.rail_buttons = {}
         rail_keys = {command.label: command.shortcut[0]
                      for cid, (_controller, command) in self.window.controllers.registry.commands()
-                     if cid.startswith("rail.")}
+                     if cid.startswith("rail.") or cid == "measure.tool"}
         for name in (*RAIL, None, "Settings"):
             if name is None:
                 column.addStretch(1)
@@ -312,7 +314,7 @@ class ModernShell(Shell):
             for page, _controls, _rows in self.context_bar.pages.values():
                 page.hide()
         if delivered:
-            controller_id = ENTRY_CONTROLLERS[name]
+            controller_id = self._entry_controller(name)
             self.context_bar.show_controller(controller_id)
             self.right_panel.show_controller(controller_id)
         if not name:
@@ -330,6 +332,14 @@ class ModernShell(Shell):
             button.setChecked(True)
         if delivered:
             self._order_editing_focus()
+
+    def _entry_controller(self, name):
+        """The controller an entry's bar and Tool Details show: Height shows
+        the shape controller while Ramp or Plateau is the tool."""
+        from ...controllers.terrain import SHAPE_TOOLS
+        if name == "Height" and self.window.controllers.tool() in SHAPE_TOOLS:
+            return "shape"
+        return ENTRY_CONTROLLERS[name]
 
     def _order_editing_focus(self):
         """Lazy details pages must not strand Tab before the context bar.
@@ -447,11 +457,11 @@ class ModernShell(Shell):
 
     def sync_tool_presentation(self):
         tool = self.window.controllers.tool()
-        from ...controllers.terrain import HEIGHT_TOOLS
-        name = ("Height" if tool in HEIGHT_TOOLS else "Texture" if tool == "Paint texture" else
+        from ...controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
+        name = ("Height" if tool in (*HEIGHT_TOOLS, *SHAPE_TOOLS) else "Texture" if tool == "Paint texture" else
                 "Passability" if tool == "Paint passability" else "Water" if tool == "Water" else
                 "Objects" if tool in ("Select", "Place") else
-                tool if tool in (*FEATURE_ENTRIES, "Cinematics", "Environment") else "")
+                tool if tool in (*FEATURE_ENTRIES, "Cinematics", "Environment", "Measure") else "")
         self.show_entry(name)
 
     def _build_overlays(self):
@@ -673,7 +683,7 @@ class ModernShell(Shell):
     def reachable(self):
         # Lazy pages expose their schema entries before allocating the editors.
         registry = self.window.controllers.registry
-        tools = {ENTRY_CONTROLLERS[name] for name in self.RAIL_TOOLS} | set(DETAIL_PAGES)
+        tools = {ENTRY_CONTROLLERS[name] for name in self.RAIL_TOOLS} | set(DETAIL_PAGES) | set(SUB_CONTROLLERS)
         settings = {key for key, (controller, _setting) in registry.settings()
                     if controller.id in tools or layer_setting(key)}
         commands = {key for tool in tools for key in tool_commands(registry, tool)}
