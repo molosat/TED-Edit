@@ -167,14 +167,19 @@ class ObjectsDock(QDockWidget):
         self._filter_rows()
 
     def sync_objects(self, model, changed_ids):
+        """Update the rows of ``changed_ids`` and drop rows whose objects are
+        gone; every other row, and its filter state, is left as it is."""
         self.model = model
-        objects = {o.objectid: o for o in model.objects}
+        objects = {o.objectid for o in model.objects}
         self.table.blockSignals(True)
         try:
-            for row in range(self.table.rowCount()-1, -1, -1):
-                if self.table.item(row, 0).data(Qt.UserRole) not in objects:
+            ids = [self.table.item(row, 0).data(Qt.UserRole) for row in range(self.table.rowCount())]
+            for row in range(len(ids)-1, -1, -1):
+                if ids[row] not in objects:
                     self.table.removeRow(row)
-            rows = {self.table.item(row, 0).data(Qt.UserRole): row for row in range(self.table.rowCount())}
+                    del ids[row]
+            rows = {objectid: row for row, objectid in enumerate(ids)}
+            written = []
             for obj in model.objects:
                 if obj.objectid not in changed_ids:
                     continue
@@ -185,9 +190,12 @@ class ObjectsDock(QDockWidget):
                 for col, value in enumerate(self._row_values(obj)):
                     self.table.setItem(row, col, QTableWidgetItem(value))
                 self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
+                written.append(row)
         finally:
             self.table.blockSignals(False)
-        self._filter_rows()
+        # The filter text is unchanged: only the rewritten rows can change
+        # their match (a removed row takes its hidden state with it).
+        self._filter_some_rows(written)
 
     def set_type_names(self, names: dict[int, str]) -> None:
         self.names = dict(names)
@@ -198,9 +206,12 @@ class ObjectsDock(QDockWidget):
             self.select_objectids(selected)
 
     def _filter_rows(self) -> None:
+        self._filter_some_rows(range(self.table.rowCount()))
+
+    def _filter_some_rows(self, rows) -> None:
         query = self.filter.text().casefold().strip()
         category = self.COLUMNS.index("Category")
-        for row in range(self.table.rowCount()):
+        for row in rows:
             texts = (self.table.item(row, 1).text(), self.table.item(row, category).text())
             self.table.setRowHidden(row, not any(query in text.casefold() for text in texts))
 

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import collector
 from .collector import paused
 from .model import MapModel, ObjectInfo
 
@@ -119,6 +120,8 @@ def _remember_readonly(raw, tree):
         _readonly_parse_cache.move_to_end(key)
         while len(_readonly_parse_cache) > _READONLY_PARSE_CACHE_SIZE:
             _readonly_parse_cache.popitem(last=False)
+    # Keep later collections from scanning the long-lived tree.
+    collector.retain()
     return tree
 
 
@@ -700,9 +703,28 @@ def _height_grid(tree):
     return grid
 
 
+_CURRENT_GRID = (None, None, None)
+
+
+def _current_height_grid(grid, heights, scale):
+    """``grid`` with the current terrain plane's world heights, memoised on
+    the plane's values (not its identity: brushes edit it in place).
+
+    Building the 62k-float tuple took about 9 ms a call, and a line or
+    scatter placement samples every point (14 points: 0.13 s)."""
+    from dataclasses import replace
+    global _CURRENT_GRID
+    key = (heights.dtype.str, heights.shape, heights.tobytes(), scale)
+    cached_grid, cached_key, current = _CURRENT_GRID
+    if cached_grid is grid and cached_key == key:
+        return current
+    current = replace(grid, heights=tuple(float(v)*scale for v in heights.ravel()))
+    _CURRENT_GRID = (grid, key, current)
+    return current
+
+
 def object_position(tree, heights, x, y, z, *, keep_z=False):
     """Kernel coordinates and bilinear model over the current terrain plane."""
-    from dataclasses import replace
     import math
     m = _modules()
     if not all(math.isfinite(float(v)) for v in (x, y, z)):
@@ -715,7 +737,7 @@ def object_position(tree, heights, x, y, z, *, keep_z=False):
         units = m.terrain.CELL_WORLD_UNITS
         x, y = max(0., min(float(x), (grid.width-1)*units)), max(0., min(float(y), (grid.height-1)*units))
         if not keep_z:
-            current = replace(grid, heights=tuple(float(v)*m.terrain.HEIGHT_SCALE for v in heights.ravel()))
+            current = _current_height_grid(grid, heights, m.terrain.HEIGHT_SCALE)
             gx, gy = m.terrain.world_to_grid(current, x, y)
             z = m.terrain.sample_height(current, gx, gy)
     elif kind == "space":
@@ -815,6 +837,47 @@ def _object_groups(operations):
         yield group
 
 
+# The kernel's ted_edit.apply_edits pipeline, step by step, as
+# _apply_object_edits runs it. test_object_edit_equivalence pins the
+# reviewed apply_edits by an AST digest (any kernel change fails until this
+# copy is re-reviewed) and records these gates' order and arguments on real
+# edits through both.
+APPLY_EDITS_STEPS = ("_normalize_object_op", "plan_ops", "_derive_script_and_after",
+                     "verify_identity", "verify_readback", "kernel_gate")
+
+
+def _apply_object_edits(before, tree, edits, kind):
+    """ted_edit.apply_edits(before, edits, kind)[0], planned on ``tree``, the
+    read-only parse of ``before``; returns (after, the read-back parse of
+    after, or None when nothing was written).
+
+    apply_edits parses ``before`` afresh and discards the parse its
+    read-back makes of the written bytes, and the roster then parses those
+    bytes a third time: three full parses of a 5 MB map per object edit
+    (about 70 ms each). Its planning and derivation only read the before
+    tree (derivation edits a copy-on-write view), so the cached read-only
+    parse serves them as a fresh one would; placement already plans on it.
+    Every check still runs, in apply_edits' order and on the same inputs:
+    normalization, planning and its refusals, script derivation, the
+    whole-file re-encode and its identity check against ``before``, and the
+    read-back re-parse of the written bytes with its postconditions. The
+    read-back tree is a pristine parse of ``after``; it is returned so the
+    caller can publish it read-only. Family and zone operations, which add
+    apply_edits' structural kernel gate, take apply_edits itself.
+    """
+    import functools
+    edit = import_kernel_module("ted_edit")
+    view = functools.cache(lambda: edit.MapView(tree, kind=kind))
+    requested = [edit._normalize_object_op(before, op, kind, before_view=view) for op in edits]
+    if any(isinstance(op, edit.FAMILY_OPS + (edit.GenerateZones,)) for op in requested):
+        return edit.apply_edits(before, edits, kind=kind)[0], None
+    remaining, _ = edit.plan_ops(before, requested, kind, ted=tree)
+    script, after = edit._derive_script_and_after(before, remaining, ted=tree)
+    edit.verify_identity(before, after, script)
+    after_tree = edit.verify_readback(before, after, remaining, script, before_ted=tree)
+    return after, (None if after is before else after_tree)
+
+
 @paused
 def stage_object_operations(before, operations):
     """Apply independent per-call edits together; synthesis stays ordered."""
@@ -827,7 +890,11 @@ def stage_object_operations(before, operations):
             if kind == "space":
                 for item in group:
                     if item.kind == "move": object_position(tree, None, *item.value)
-            before = m.edit.apply_edits(before, [object_edit(item) for item in group], kind=kind)[0]
+            before, after_tree = _apply_object_edits(before, tree, [object_edit(item) for item in group], kind)
+            if after_tree is not None:
+                # The read-back parse of the staged bytes serves the next
+                # group, the incremental roster and the views.
+                _remember_readonly(before, after_tree)
             continue
         if op.kind in _BEHAVIOUR_KINDS:
             before = _stage_behaviours(before, group)

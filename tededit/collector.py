@@ -38,6 +38,7 @@ _lock = threading.Lock()
 _depth = 0
 _resume = False
 _settles = 0
+_settled = False   # a settle froze the heap and no release has thawed it
 
 
 def paused(function):
@@ -67,7 +68,7 @@ def delay_ms():
 
 def settle():
     """Freeze the settled heap, sweeping it first when due."""
-    global _settles
+    global _settles, _settled
     if not freezing:
         return
     if _settles % SWEEP_EVERY == 0:
@@ -75,6 +76,23 @@ def settle():
         gc.collect()
     _settles += 1
     gc.freeze()
+    _settled = True
+
+
+def retain():
+    """Extend a settled (frozen) heap with what was built since, without
+    counting as a settle.
+
+    Called when a read-only parse is published (kernel._remember_readonly):
+    the tree is acyclic, about 300k objects on a real map, and lives until
+    newer parses displace it. Left young, the first collections after the
+    edit scan all of it (gen0 then gen1, about 80 ms of every object edit on
+    the real map, 2026-10-23). Reference counting still frees it; dead
+    cycles frozen with it wait for the next sweep, as after any settle.
+    Freezing starts only with a settle: before the first one, and after
+    ``release``, this does nothing."""
+    if freezing and _settled:
+        gc.freeze()
 
 
 def sweep_soon():
@@ -85,6 +103,7 @@ def sweep_soon():
 
 def release():
     """Hand the frozen heap back to the collector; the next settle sweeps."""
-    global _settles
+    global _settles, _settled
     _settles = 0
+    _settled = False
     gc.unfreeze()

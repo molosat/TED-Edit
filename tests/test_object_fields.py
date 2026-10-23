@@ -209,9 +209,9 @@ def test_position_delta_moves_selection(objects):
 
 def test_unbatched_operations_stage_individually(objects,monkeypatch):
     doc=objects.session.map_document;raw=doc.preview_bytes;counts=[]
-    edit=kernel._modules().edit;original=edit.apply_edits
-    def apply(before,ops,**kw): counts.append(len(ops));return original(before,ops,**kw)
-    monkeypatch.setattr(edit,"apply_edits",apply)
+    original=kernel._apply_object_edits
+    def apply(before,tree,ops,kind): counts.append(len(ops));return original(before,tree,ops,kind)
+    monkeypatch.setattr(kernel,"_apply_object_edits",apply)
     ops=[kernel.ObjectOperation("move",oid,(100.,100.,0.)) for oid in (11,12)]
     staged=kernel.stage_operations(raw,ops)
     assert counts == [1,1] and all(o.position == (100,100,0) for o in kernel.object_roster(staged)[:2])
@@ -328,7 +328,9 @@ def test_multi_select_refresh_bounded(objects, monkeypatch):
     doc = object_map(count=200)
     objects.session.set_document("map", doc)
     edit = kernel._modules().edit
-    original_plan, original_apply = edit.plan_ops, edit.apply_edits
+    # "apply" counts object staging's kernel pipeline (ted_edit.apply_edits'
+    # steps, kernel._apply_object_edits).
+    original_plan, original_apply = edit.plan_ops, kernel._apply_object_edits
     calls = {"plan": 0, "apply": 0}
     def plan(*args, **kwargs):
         calls["plan"] += 1
@@ -337,7 +339,7 @@ def test_multi_select_refresh_bounded(objects, monkeypatch):
         calls["apply"] += 1
         return original_apply(*args, **kwargs)
     monkeypatch.setattr(edit, "plan_ops", plan)
-    monkeypatch.setattr(edit, "apply_edits", apply)
+    monkeypatch.setattr(kernel, "_apply_object_edits", apply)
     objects.select(o.objectid for o in doc.objects)
     assert len(objects.selected_ids()) == 200 and calls == {"plan": 0, "apply": 0}
     dock = PropertiesDock(controllers=objects.hub)

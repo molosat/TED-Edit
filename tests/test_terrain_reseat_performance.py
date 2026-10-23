@@ -56,7 +56,7 @@ def test_stroke_whole_map_work_budget(populated_land, app, monkeypatch, warm_rea
     doc.callbacks.append(settings_refresh)
     fmt = kernel.import_kernel_module("ted_format")
     edit = kernel.import_kernel_module("ted_edit")
-    build, stage, apply = fmt._build_node, kernel.stage_object_operations, edit.apply_edits
+    build, stage, apply = fmt._build_node, kernel.stage_object_operations, kernel._apply_object_edits
     counts = dict(parse=0, stage=0, apply=0, moves=0)
 
     def counted_build(*args, **kwargs):
@@ -75,7 +75,7 @@ def test_stroke_whole_map_work_budget(populated_land, app, monkeypatch, warm_rea
 
     monkeypatch.setattr(fmt, "_build_node", counted_build)
     monkeypatch.setattr(kernel, "stage_object_operations", counted_stage)
-    monkeypatch.setattr(edit, "apply_edits", counted_apply)
+    monkeypatch.setattr(kernel, "_apply_object_edits", counted_apply)
     before = doc.heights.copy(), doc.objects, doc.preview_bytes
     measured = {}
     for name, operation in (("press", lambda: hub.strokes.begin(128, 128)),
@@ -97,9 +97,11 @@ def test_stroke_whole_map_work_budget(populated_land, app, monkeypatch, warm_rea
     # A cold settings refresh reads env_count/current_env once each.
     assert measured["press"]["parse"] <= (0 if warm_reads else 3)
     assert measured["press"]["stage"] == measured["press"]["apply"] == 0
-    # The batched reseat's apply_edits parses its input and output once each
-    # (an earlier kernel change; six parses before it).
-    assert measured["release"]["parse"] == 3
+    # The batched reseat parses only its output, in the kernel's read-back:
+    # planning uses the cached parse of its input, and the roster the
+    # published read-back parse (perf/object-edits; three parses before it,
+    # six before an earlier kernel change).
+    assert measured["release"]["parse"] == 1
     assert measured["release"]["stage"] == measured["release"]["apply"] == 1
     assert measured["release"]["moves"] == 4
 
@@ -211,14 +213,13 @@ def test_move_batch_preserves_sequential_results(seated_map, monkeypatch, case, 
     expected = raw
     for op in operations:
         expected = kernel.stage_object_operations(expected, [op])
-    edit = kernel.import_kernel_module("ted_edit")
-    apply = edit.apply_edits
+    apply = kernel._apply_object_edits
     applied = []
 
-    def counted_apply(before, ops, **kwargs):
-        applied.append(len(ops))
-        return apply(before, ops, **kwargs)
+    def counted_apply(before, tree, edits, kind):
+        applied.append(len(edits))
+        return apply(before, tree, edits, kind)
 
-    monkeypatch.setattr(edit, "apply_edits", counted_apply)
+    monkeypatch.setattr(kernel, "_apply_object_edits", counted_apply)
     assert kernel.stage_object_operations(raw, operations) == expected
     assert len(applied) == calls and sum(applied) == 2

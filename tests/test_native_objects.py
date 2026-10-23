@@ -782,3 +782,109 @@ def test_native_object_edit_timings_full_catalogue(make_window, renderer, game_r
     # still fails; totals and kernel shares are recorded beside them
     # (spike record, Phase 3 native results).
     assert all(gates.values()), results
+
+
+# perf/object-edits: every object edit's shared cost, against the pre-change
+# paths restored in the same run.
+EDIT_RUNS = 7
+EDIT_RATIO = 0.75     # the current median at most this share of the pre-change one
+
+
+def pre_change_paths(patch):
+    """Restore, on ``patch`` (a MonkeyPatch context), the paths
+    perf/object-edits replaced: staging through ted_edit.apply_edits, no
+    freeze on publishing a parse, a kernel behaviour read (fresh object
+    index) per call, a world-height grid per terrain-following point, a
+    water decode per record change and a full Objects-dock refilter."""
+    from dataclasses import replace
+    from tededit import collector, fields
+    from tededit.controllers.terrain import WaterController
+    from tededit.ui.docks import ObjectsDock
+    edit = kernel.import_kernel_module("ted_edit")
+    patch.setattr(kernel, "_apply_object_edits",
+                  lambda before, tree, edits, kind: (edit.apply_edits(before, edits, kind=kind)[0], None))
+    patch.setattr(collector, "retain", lambda: None)
+    readers = {"marker_hint": "ted_marker_hints", "starting_object": "ted_build_pads"}
+    patch.setattr(MapDocument, "_behaviour_read", lambda doc, name, objectid: getattr(
+        kernel.import_kernel_module(readers[name]), name)(fields.view(doc).ted, objectid))
+    patch.setattr(kernel, "_current_height_grid", lambda grid, heights, scale: replace(
+        grid, heights=tuple(float(v)*scale for v in heights.ravel())))
+    capture = WaterController._capture_records
+    def decode_always(self):
+        self._record_signature = None
+        capture(self)
+    patch.setattr(WaterController, "_capture_records", decode_always)
+    refilter = ObjectsDock._filter_some_rows
+    patch.setattr(ObjectsDock, "_filter_some_rows",
+                  lambda self, rows: refilter(self, range(self.table.rowCount())))
+
+
+def test_native_object_edit_cost_on_real_map(make_window, game_root, tmp_path, monkeypatch):
+    """A move of 77 objects, a placement of 14, a delete of 20 and a 1-field
+    edit on the real map in Modern's 3D view: each edit's GUI-thread CPU with
+    the layouts and the window's repaint (the 3D frame reported apart),
+    against the same edit through the pre-change paths in the same run.
+    Runs alternate (current, pre-change), each after quiet(window) and an
+    untimed warm-up of both; every edit is undone untimed. The staging is
+    reported as a span. Each current median is at most EDIT_RATIO of its
+    pre-change median."""
+    from test_native_phase7 import cpu_ms, quiet, settle_ui
+    from test_native_tools import tools_window
+    window, view = tools_window(make_window, "Direct3D9", game_root, tmp_path)
+    doc, objects = window.document, window.controllers.objects
+    provider = objects.provider
+    assert provider is not None and len(doc.objects) > 300
+    spans = outermost_spans(monkeypatch, {"tededit.kernel": ("stage_object_operations",)})
+    clock = cpu_ms()
+    ids = [o.objectid for o in doc.objects if o.objectid not in view.hidden_objects]
+    moved, deleted, field_id = ids[:77], ids[200:220], ids[5]
+    choice = next(c for c in provider.choices() if provider.enabled(c) and c.source != "map")
+    x0, y0 = doc.object(ids[100]).position[:2]
+    points = [(x0 + 30 + 25 * (k % 7), y0 + 30 + 25 * (k // 7)) for k in range(14)]
+    kinds = {
+        "move_77": (moved, lambda i: doc.move_objects({oid: (doc.object(oid).position[0] + (1, -1)[i % 2],
+                                                             doc.object(oid).position[1]) for oid in moved})),
+        "place_14": (moved, lambda i: doc.place_objects(provider, choice, points)),
+        "delete_20": (moved, lambda i: doc.delete_objects(deleted)),
+        # Always a change: each edit is undone, so the health is the map's.
+        "field_1": ([field_id], lambda i: doc.set_object_fields(
+            [field_id], "health", 50. if doc.field_values([field_id], "health") != 50. else 75.)),
+    }
+
+    def timed(selected, action, i):
+        objects.select(selected)
+        quiet(window)
+        entries, mark = len(doc.history.labels), len(spans)
+        started = clock()
+        action(i)
+        settle_ui(window, view, frame=False)   # the views' layout and repaint
+        done = clock()
+        view.render()                          # the 3D frame: object instances and present
+        frame = clock() - done
+        assert len(doc.history.labels) == entries + 1
+        staging = sum(span[3] for span in spans[mark:])
+        QApplication.processEvents()
+        window.undo()
+        return done - started, staging, frame
+
+    results = RESULTS.setdefault("object_edit_cost", {})
+    for name, (selected, action) in kinds.items():
+        series = {"current": [], "pre_change": []}
+        for i in range(EDIT_RUNS + 1):
+            for label in ("current", "pre_change"):
+                with monkeypatch.context() as patch:
+                    if label == "pre_change":
+                        pre_change_paths(patch)
+                    sample = timed(selected, action, i)
+                if i:                          # run 0 is the untimed warm-up of each
+                    series[label].append(sample)
+        row = {}
+        for label, samples in series.items():
+            total = [s[0] for s in samples]
+            row[label] = dict(median=round(percentile(total, .5), 1), cpu=[round(v, 1) for v in total],
+                              staging=[round(s[1], 1) for s in samples], frame=[round(s[2], 1) for s in samples])
+        row["ratio"] = round(row["current"]["median"] / row["pre_change"]["median"], 2)
+        results[name] = row
+        print(f"OBJECT_EDIT_COST {name} {json.dumps(row)}", flush=True)
+    quiet(window)
+    assert all(row["ratio"] <= EDIT_RATIO for row in results.values()), results

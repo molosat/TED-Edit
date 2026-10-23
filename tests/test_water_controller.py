@@ -103,3 +103,38 @@ def test_unavailable_water_values_cannot_dirty_flat_map(hub, flat_map):
     assert hub.water.applicability("bump_low").reason
     assert not hub.water.set("bump_low", "WATER.TGA")
     assert (flat_map.preview_bytes, flat_map.history.labels) == before
+
+
+def test_water_decode_kept_across_object_edits_and_renewed_by_settings(hub, land_map, monkeypatch, tmp_path):
+    """Object edits never change a settings read (settings_revision): the
+    decoded water records survive them, and equal a fresh decode; settings
+    writes, their Undo and Save decode afresh."""
+    w = hub.water
+    decodes = []
+    list_fields = fields.list_fields
+    monkeypatch.setattr(fields, "list_fields", lambda doc: (decodes.append(1), list_fields(doc))[1])
+
+    def held():
+        return {n: (w.record_read(n), w.record_applicability(n), w.get(n)) for n in WATER_NAMES}
+
+    def fresh():
+        w._record_signature = None
+        w._capture_records()
+        return held()
+
+    assert land_map.objects
+    oid = land_map.objects[0].objectid
+    for edit in (lambda: land_map.move_object(oid, 30, 40), lambda: land_map.rotate_object(oid, 45),
+                 lambda: land_map.delete_object(oid), land_map.undo, land_map.redo):
+        decodes.clear()
+        before = held()
+        edit()
+        assert not decodes
+        assert held() == before == fresh()
+    for edit in (lambda: w.set("table_height", 12.5), land_map.undo, land_map.redo,
+                 lambda: land_map.save(tmp_path / "saved.ted", backup=False)):
+        decodes.clear()
+        edit()
+        assert decodes
+        assert held() == fresh()
+    assert w.get("table_height") == 12.5

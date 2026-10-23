@@ -123,3 +123,71 @@ def test_sweep_soon_keeps_the_heap_frozen_until_the_sweep(collector_state):
     assert collector.delay_ms() == collector.SWEEP_MS
     collector.settle()
     assert ref() is None and gc.get_freeze_count() > 0
+
+
+def tracked(obj):
+    """Whether the collector still tracks ``obj`` in a generation it scans
+    (frozen objects are left out of gc.get_objects())."""
+    return any(o is obj for o in gc.get_objects())
+
+
+def test_retain_freezes_what_was_built_since_the_settle(collector_state):
+    collector.settle()   # settle 0 sweeps
+    young = Node()
+    assert tracked(young)
+    collector.retain()
+    assert not tracked(young)
+    # Not a settle: the next one is still the first plain freeze.
+    assert collector.delay_ms() == collector.SETTLE_MS
+
+
+def test_retained_objects_are_still_reclaimed(collector_state):
+    """Reference counting frees a retained acyclic object at once; a
+    retained dead cycle waits for the next sweep."""
+    collector.settle()
+    acyclic, loop = Node(), Node()
+    loop.self = loop
+    refs = weakref.ref(acyclic), weakref.ref(loop)
+    collector.retain()
+    del acyclic, loop
+    assert refs[0]() is None and refs[1]() is not None
+    gc.collect()
+    assert refs[1]() is not None          # frozen: no collection reaches it
+    collector.sweep_soon()
+    collector.settle()                    # the sweep thaws and collects
+    assert refs[1]() is None
+
+
+def test_retain_waits_for_the_first_settle(collector_state):
+    """Freezing starts with a settle: before it, and after a release, the
+    heap stays thawed so the policy's sweep still comes first."""
+    before = Node()
+    collector.retain()
+    assert tracked(before) and gc.get_freeze_count() == 0
+    collector.settle()
+    after = Node()
+    collector.retain()
+    assert not tracked(after)
+    collector.release()
+    thawed = Node()
+    collector.retain()
+    assert tracked(thawed) and tracked(after) and gc.get_freeze_count() == 0
+
+
+def test_retain_does_nothing_while_freezing_is_off(collector_state, monkeypatch):
+    collector.settle()
+    monkeypatch.setattr(collector, "freezing", False)
+    young = Node()
+    collector.retain()
+    assert tracked(young)
+
+
+def test_a_published_read_only_parse_is_retained(collector_state):
+    """Publishing a parse freezes the heap a settle froze, so the tree's
+    nodes stay out of every later collection."""
+    from tededit import kernel
+    raw = bytes(kernel.new_map_bytes("land"))
+    collector.settle()
+    tree = kernel.parse_readonly(raw)
+    assert not tracked(tree.roots)
+    assert kernel.parse_readonly(raw) is tree

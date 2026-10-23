@@ -319,7 +319,8 @@ def test_refusal_is_visible_and_does_not_mutate(window, app, object_map, monkeyp
     click(window, 1, 1)
     def refuse(*args, **kwargs):
         raise kernel.WriteRefusal("ObjectCouplingUndecodable", "opaque team table")
-    monkeypatch.setattr(kernel._modules().edit, "apply_edits", refuse)
+    # A refusal from the kernel's planning, which every object edit runs.
+    monkeypatch.setattr(kernel._modules().edit, "plan_ops", refuse)
     QTest.keyClick(window.view, Qt.Key.Key_Delete)
     assert "ObjectCouplingUndecodable" in window.statusBar().currentMessage()
     assert "opaque team table" in window.statusBar().currentMessage()
@@ -697,3 +698,47 @@ def test_noop_draft_does_not_survive_unmount(m1_window):
     dock.invalidate_drafts()
     assert dock.prepare_pending() == []
     assert doc.preview_bytes == raw and not doc.history.labels and w.session.selection == (11,12)
+
+
+def test_objects_dock_sync_matches_a_full_refilter_and_rebuild(window, app, monkeypatch):
+    """The dock rewrites and refilters only the changed rows: every row's
+    texts, id and filter state equal a full refilter and a fresh dock."""
+    from editing_helpers import object_map as dense_map, fake_provider
+    from tededit.ui.docks import ObjectsDock
+    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", True)
+    doc = dense_map(count=12)
+    window.show_document(doc)
+    window.set_type_names({kernel.import_kernel_module("crc").eaw_crc32(n): n for n in ("PROP_A", "PROP_B")})
+    dock = window.objects_dock
+    dock.filter.setText("prop_a")
+    app.processEvents()
+    provider = fake_provider(doc)
+
+    def rows(target):
+        table = target.table
+        return {table.item(row, 0).data(Qt.UserRole):
+                (tuple(table.item(row, col).text() for col in range(table.columnCount())),
+                 table.isRowHidden(row)) for row in range(table.rowCount())}
+
+    for edit in (lambda: doc.move_objects({11: (90, 90), 14: (120, 70)}),
+                 lambda: doc.set_object_fields([12], "owner", 2),
+                 lambda: doc.delete_objects([12, 15]),
+                 lambda: doc.place_objects(provider, provider.choices()[0], [(150, 150), (170, 150)]),
+                 lambda: doc.duplicate_objects(provider, [11, 14]),
+                 doc.undo, doc.undo, doc.undo, doc.redo):
+        edit()
+        app.processEvents()
+        incremental = rows(dock)
+        assert dock.table.rowCount() == len(doc.objects)
+        dock._filter_rows()
+        assert rows(dock) == incremental
+        fresh = ObjectsDock(controllers=window.controllers)
+        try:
+            fresh.names = dict(dock.names)
+            fresh.filter.setText(dock.filter.text())
+            fresh.configure(window.model)
+            assert rows(fresh) == incremental
+        finally:
+            fresh.deleteLater()
+    assert any(hidden for _, hidden in incremental.values())
+    assert any(not hidden for _, hidden in incremental.values())

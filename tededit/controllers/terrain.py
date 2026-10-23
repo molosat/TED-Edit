@@ -491,9 +491,17 @@ class WaterController(TerrainController):
     def _capture_records(self):
         """Decode once when record bytes change, before notifying UI consumers."""
         doc = self.map_document
-        signature = (doc, getattr(doc, "_object_preview_bytes", None))
+        # Object edits replace the record bytes but never a settings read
+        # (MapDocument.settings_revision): keep the decode across them. Every
+        # settings writer and transform, Undo/Redo of one and Save replace the
+        # revision; feature edits are included for good measure.
+        revision = getattr(doc, "settings_revision", None)
+        signature = (doc, getattr(doc, "_object_preview_bytes", None)) if revision is None else (
+            doc, *revision[:2], getattr(doc, "decals", None), getattr(doc, "tracks", None),
+            getattr(doc, "zones", None))
         previous = getattr(self, "_record_signature", None)
-        if previous is not None and previous[0] is doc and previous[1] is signature[1]:
+        if (previous is not None and len(previous) == len(signature)
+                and all(a is b for a, b in zip(previous, signature))):
             return
         self._record_signature = signature
         self._record_reads, self._record_states = {}, {}

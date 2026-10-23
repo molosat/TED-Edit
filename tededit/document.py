@@ -1,6 +1,7 @@
 """UI-free terrain, object, field and feature edits with guarded save."""
 
 import hashlib
+import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -557,13 +558,78 @@ class MapDocument:
 
     def marker_hint(self, objectid):
         """The object's Marker Hint text, None without a 0x482 leaf (kernel read)."""
-        from . import fields
-        return kernel.import_kernel_module("ted_marker_hints").marker_hint(fields.view(self).ted, objectid)
+        return self._behaviour_read("marker_hint", objectid)
 
     def starting_object(self, objectid):
         """A build pad's Starting Object CRC (0 for None), None when not a pad."""
+        return self._behaviour_read("starting_object", objectid)
+
+    # The behaviour leaf each read decodes, its kernel module and decoder.
+    _BEHAVIOUR_READS = {"marker_hint": (0x482, "ted_marker_hints", "_decode_hint"),
+                        "starting_object": (0x476, "ted_build_pads", None)}
+
+    def _behaviour_read(self, name, objectid):
+        """ted_marker_hints.marker_hint / ted_build_pads.starting_object over
+        the preview's read-only parse, with one object index per preview.
+
+        The kernel readers resolve the OBJECTID with a fresh ObjectIndex, a
+        scan of every record, per call; the Properties panel reads both for
+        each selected object on every refresh (77 objects: 154 scans, about
+        0.4 s on a real map). The tree is immutable, so one index answers
+        every lookup exactly as a fresh one would. Values and refusals are
+        kept with the preview bytes that produced them."""
+        data = self._object_preview_bytes
+        cache = getattr(self, "_behaviour_cache", None)
+        if cache is None or cache[0] is not data:
+            cache = self._behaviour_cache = (data, {}, [])
+        key = (name, objectid)
+        try:
+            value, message = cache[1][key]
+        except (KeyError, TypeError):
+            value, message = self._read_behaviour(name, objectid, cache[2])
+            try:
+                cache[1][key] = (value, message)
+            except TypeError:
+                pass  # an unhashable id is answered, not kept
+        if message is not None:
+            raise ValueError(message)
+        return value
+
+    def _read_behaviour(self, name, objectid, index_holder):
+        """(value, refusal message) as the kernel reader returns or raises
+        it: the same resolution, framing and leaf checks, then the kernel's
+        own leaf decoder."""
         from . import fields
-        return kernel.import_kernel_module("ted_build_pads").starting_object(fields.view(self).ted, objectid)
+        objects = kernel.import_kernel_module("ted_objects")
+        leaf_type, module_name, decoder = self._BEHAVIOUR_READS[name]
+        module = kernel.import_kernel_module(module_name)
+        if not index_holder:
+            ted = fields.view(self).ted
+            # A failing record list refuses every lookup inside the index.
+            try:
+                records = objects._object_records(ted)
+            except objects.ObjectError:
+                records = None
+            index_holder.extend((objects.ObjectIndex(ted), records))
+        index, records = index_holder
+        try:
+            record = records[index.resolve(objectid)]
+        except objects.ObjectError as exc:
+            return None, str(exc)
+        try:
+            if not isinstance(record.body, kernel.import_kernel_module("ted_format").ChunkBody):
+                raise ValueError("object record is not chunk-framed")
+            leaves = [node for node in record.body.children if node.type_id == leaf_type]
+            if len(leaves) > 1:
+                raise ValueError(f"object has multiple 0x{leaf_type:03X} chunks")
+            if not leaves:
+                return None, None
+            if decoder is not None:
+                return getattr(module, decoder)(leaves[0]), None
+            offset = module._starting_offset(leaves[0])
+            return struct.unpack_from("<I", leaves[0].body.payload, offset)[0], None
+        except ValueError as exc:
+            return None, str(exc)
 
     def pad_ids(self):
         """The objectids whose record carries a Starting Object leaf (0x476),
