@@ -559,6 +559,44 @@ Space maps support selection, movement, heading rotation, Properties,
 placement, duplication and deletion. Their terrain brushes and lighting
 recomputation are unavailable.
 
+### Placing along a spline
+
+The **Spline** mode (the Mode list in the **Place type** dock, or the Objects
+mode on the Modern bar) lays props along a curve. Click on the map to add
+control points; the curve passes through every point. Drag a point to move it,
+`Ctrl`+click a point to remove it, and press `Backspace` to remove the last
+one. Right-click and the middle button keep navigating. Points may lie past
+the map edge: the objects there are dropped, never moved onto the edge, and
+the status bar counts them.
+
+Yellow ghosts show every object before anything is written. Press `Enter`, or
+**Place along spline**, to place them all as one Undo step; `Escape` or
+**Cancel spline** discards the spline. Changing mode, tool, interface or map
+also discards it. A spline needs two different points.
+
+- **Types**: the current type, or types drawn from the **Palette**, a list of
+  types with weights from 1 to 100. **Add current type to palette**,
+  **Remove current type from palette** and **Clear palette** edit it, and each
+  row's weight can be changed in the list. The palette lasts for the session.
+- **Interval**: world units between objects along the curve. 0 uses the line
+  tool's step (Spacing plus the model's X extent).
+- **Jitter along** and **Jitter across**: move each object up to that far
+  along the curve or to either side of it.
+- **Heading**: **Along tangent** faces each object along the curve, plus the
+  **Angle**; **Random** picks a heading; **Fixed** uses the **Angle** itself.
+- **Skip occupied** (on by default): skips a position whose cell fails Cell
+  Snap's free-cell test (Clear or unset, inside the playable bounds, not under
+  an obstacle); each placed object blocks the ones after it. Spline objects
+  are not snapped to cells.
+- **Seed**: the jitter, random headings and palette types are drawn from this
+  seed and the spline's number since the map was opened, so the ghosts are
+  exactly what `Enter` places and repeating the same steps after opening the
+  map gives the same result. **Re-roll spline seed** picks a new seed.
+
+Objects take their height from the terrain and their owner from the usual
+placement rule. A spline is not stored: once placed, its objects are ordinary
+objects.
+
 ## Decals, tracks and AI zones
 
 Choose **Decals**, **Tracks** or **AI Zones** in Tools, and use the

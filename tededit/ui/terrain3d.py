@@ -628,7 +628,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         return dict(zip(ids, zip(centres, extents)))
 
     def object_overlay_vertices(self):
-        from ..d3d.overlays import object_overlay_lines
+        from ..d3d.overlays import ghost_list, object_overlay_lines
         state = self._object_overlays
         parts = []
         if self._show_objects:
@@ -641,8 +641,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         lines = object_overlay_lines(state, self._heightfield_geometry() if self._model is not None
                                       and self._model.heights is not None else None)
         if len(lines): parts.append(np.c_[lines[:, :3], np.tile((1., 1., 0.), (len(lines), 1))])
-        ghosts = ((state.ghost,) if state.ghost is not None else ()) + state.scatter_ghosts
-        for _, (x, y, z), heading in ghosts:
+        for _, (x, y, z), heading in ghost_list(state):
             angle = math.radians(heading)
             points = ((x-8,y,z+2),(x+8,y,z+2),(x,y-8,z+2),(x,y+8,z+2),
                       (x,y,z+2),(x,y,z+22),(x,y,z+2),(x-20*math.sin(angle),y+20*math.cos(angle),z+2))

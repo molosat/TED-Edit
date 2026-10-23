@@ -23,6 +23,7 @@ BAR_LEAD = {"shape": ("height.operation",)}
 BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
                 "shape": (("shape.apply", "shape.cancel"), lambda c: c.pending()),
                 "measure": (("measure.clear",), lambda c: c.pending()),
+                "objects": (("objects.spline_apply", "objects.spline_cancel"), lambda c: c.spline.pending()),
                 "cinematics": (("cinematic.play", "cinematic.pause", "cinematic.stop",
                                 "cinematic.add_key", "cinematic.delete_key"), lambda c: True),
                 "environment": (("environment.add", "environment.remove", "environment.mirror_sun"), lambda c: True)}
@@ -254,6 +255,9 @@ class ContextBar(QFrame):
         suffix = False
         for key, holder in rows:
             if key in ("objects.scatter_rate", "objects.scatter_radius") and self.registry.setting(key)[0].get("mode") != "Scatter":
+                holder.hide()
+                continue
+            if key.startswith("objects.spline_") and self.registry.setting(key)[0].get("mode") != "Spline":
                 holder.hide()
                 continue
             if self._other_shape_tool(key):

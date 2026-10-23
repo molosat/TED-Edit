@@ -154,7 +154,7 @@ class SessionController(ToolController):
         if name == "tool" and value in ("Select", "Place") and hasattr(self.hub, "objects"):
             objects = self.hub.objects
             if not getattr(objects, "_changing_mode", False):
-                mapped = "Place" if objects.get("mode") in ("Place", "Scatter") else "Select"
+                mapped = "Place" if objects.get("mode") in ("Place", "Scatter", "Spline") else "Select"
                 if mapped != value:
                     objects.set("mode", value)
         changed = super().set(name, value, force=force)

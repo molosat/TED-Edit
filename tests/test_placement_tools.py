@@ -160,14 +160,18 @@ def test_document_unit_does_not_block_and_obstacle_line(object_map):
     assert [doc.object(oid).position[:2] for oid in ids] == [(60,60), (40,40)]
 
 
-def test_document_reads_playable_bound_minis(object_map):
-    from test_objects import fx
-    from tededit import kernel
-    doc, _ = object_map
-    bounds = fx.chunk(0x103, fx.mini(5, struct.pack('<3f', 20, 40, -100))
-                      + fx.mini(6, struct.pack('<3f', 100, 120, 100)))
-    # A separate parsed tree isolates the bounds reader from placement fixtures.
-    doc.tree = kernel.import_kernel_module('ted_format').parse(fx.chunk(1, bounds, container_bit=True))
+def test_document_reads_playable_bound_minis(tmp_path):
+    from test_objects import crc, fx
+    from tededit.document import MapDocument
+    # The bounds record is part of the map (playable_bounds reads the
+    # current settings preview, not a replaced tree).
+    raw = fx.land_map(
+        fx.modern_object_record(11, crc("PROP_A"), (20, 20, 75), (3, 4, 15)),
+        grid=fx.height_grid(8, 8, cells=[0] * 64, layers=fx.layer_list(fx.retail_like_names())),
+        extra_terrain=fx.passability_chunk([1] * 64) + fx.land_bounds((20, 40, -100), (100, 120, 100)))
+    path = tmp_path / "bounds.ted"
+    path.write_bytes(raw)
+    doc = MapDocument(path)
     assert doc.playable_bounds() == ((20,40), (100,120))
     doc.passability[:] = 256
     doc.passability[3, 1] = 1  # x equals the lower bound: blocked

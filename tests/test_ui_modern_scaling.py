@@ -564,7 +564,7 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size):
     for list_mode in (False, True):
         if browser.list_mode != list_mode:
             browser.toggle_mode()
-        for mode in ("Select", "Place", "Scatter"):
+        for mode in ("Select", "Place", "Scatter", "Spline"):
             assert controller.set("mode", mode)
             app.processEvents(); bar._overflow(); browser.flush(); app.processEvents()
             assert bar.controller_id == "objects"
@@ -578,6 +578,11 @@ def test_objects_minimum_window_child(layout_font, modern_objects, app, size):
             if mode != "Scatter":
                 assert scatter <= hidden
                 hidden -= scatter
+            # Phase 7 M2: the Spline settings show only in the Spline mode.
+            spline = {"objects.spline_types", "objects.spline_interval", "objects.spline_heading"}
+            if mode != "Spline":
+                assert spline <= hidden
+                hidden -= spline
             assert {a.objectName() for a in bar.more_menu.actions()} == hidden
             assert bar.controls["objects.mode"].isVisibleTo(bar)
             errors.extend(f"{mode}: {e}" for e in readable_control_errors(bar))

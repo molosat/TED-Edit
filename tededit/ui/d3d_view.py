@@ -826,8 +826,8 @@ class D3DTerrainView(D3DView):
 
     def _sync_ghost(self, camera, width, height):
         from ..d3d.objects_scene import GhostScene
-        state = self._object_overlays
-        ghosts = ((state.ghost,) if state.ghost is not None else ()) + state.scatter_ghosts
+        from ..d3d.overlays import ghost_list
+        ghosts = ghost_list(self._object_overlays)
         if self._ghost_scene is None and ghosts and self.renderer is not None:
             self._ghost_scene = GhostScene(self.renderer, self._effects)
         scene = self._ghost_scene

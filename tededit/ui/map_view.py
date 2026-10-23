@@ -307,11 +307,19 @@ class MapView(QGraphicsView):
         if state.scatter_ring:
             (x,y,z), radius = state.scatter_ring
             painter.drawEllipse(QPointF(x/20, -y/20), radius/20, radius/20)
-        for _, (x, y, z), heading in state.scatter_ghosts:
+        spline = state.spline
+        for _, (x, y, z), heading in state.scatter_ghosts + (spline.ghosts if spline is not None else ()):
             point = QPointF(x/20, -y/20)
             angle = math.radians(heading)
             painter.drawEllipse(point, .3, .3)
             painter.drawLine(point, point + QPointF(.7 * math.cos(angle), -.7 * math.sin(angle)))
+        if spline is not None:
+            # The pending spline (W3): its curve and control points.
+            if len(spline.curve) > 1:
+                painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y, _z in spline.curve])
+            ring = 5 / max(self.transform().m11(), 1e-6)
+            for x, y, _z in spline.points:
+                painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
         self._draw_gesture_overlays(painter)
         if state.marquee:
             painter.resetTransform()
@@ -505,10 +513,16 @@ class MapView(QGraphicsView):
         if grabber is not None and grabber in (self, self.viewport()):
             grabber.releaseMouse()
 
-    def show_model(self, model: MapModel) -> None:
+    def refresh_ground_bounds(self, document) -> None:
+        """Space picking's bounds (MapDocument.playable_bounds, else the
+        space extent), read again after a settings change: Undo, Redo and
+        edits of the bounds reach picking without reopening the map."""
         from .viewport_input import CameraSurface
+        CameraSurface._cache_ground_bounds(self, document)
+
+    def show_model(self, model: MapModel) -> None:
         if self.objects_controller is not None:
-            CameraSurface._cache_ground_bounds(self, self.objects_controller.session.map_document)
+            self.refresh_ground_bounds(self.objects_controller.session.map_document)
         self.clear_track_placement()
         self._placement_drag = None
         self.clear_placement_preview()

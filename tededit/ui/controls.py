@@ -231,6 +231,7 @@ class FactionMenu(FactionControl, QMenu):
 
 from .object_editors import AddList, TypePicker, ObjectPropertiesEditor
 from .feature_editors import decal_cell, decal_picker, feature_record, measure_segments, track_points, zone_hints
+from .palette_editor import palette_editor
 
 
 def _page_editor(module, name, **options):
@@ -260,7 +261,7 @@ PAGE_PARTS = frozenset({"track_slots", "timeline", "field_targets"})
 BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter,
            "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList,
            "decal_picker": decal_picker, "feature_record": feature_record, "track_points": track_points,
-           "zone_hints": zone_hints, "measure_segments": measure_segments,
+           "zone_hints": zone_hints, "measure_segments": measure_segments, "palette": palette_editor,
            "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor", compact=True),
            "replay_events": _page_editor(".events_dock", "EventsEditor", compact=True),
            "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True, compact=True)}

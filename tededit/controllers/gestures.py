@@ -28,6 +28,15 @@ def register_gestures(registry):
         priority=40, modes=("Select",), operation="objects.place_line")
     for mode in ("Eyedropper", "Scatter", "Ruler"):
         row(f"objects.{mode.lower()}", ("Select", "Place"), ("LMB",), modes=(mode,))
+    # The Spline mode (W3, Phase 7 verification criteria): clicks add control points; a press
+    # on a point drags it and Ctrl+click on one removes it (available only
+    # over a point). Enter, Backspace and Esc are handled by the routers
+    # while a spline is pending (Decision 4a).
+    row("objects.spline_point", ("Select", "Place"), ("LMB",), ignored=("Shift", "Alt"), modes=("Spline",))
+    row("objects.spline_drag", ("Select", "Place"), ("LMB",), ignored=("Shift", "Alt"), priority=40,
+        modes=("Spline",))
+    row("objects.spline_remove", ("Select", "Place"), ("LMB",), ("Ctrl",), ("Shift", "Alt"), priority=40,
+        modes=("Spline",))
     row("tracks.pick", ("Tracks",), ("LMB",), ignored=("Alt",))
     # Ramp and Plateau (W1, Phase 7 Decision 2). A press on a ramp end handle
     # drags it; Enter, Return, Backspace and Esc are handled by the routers

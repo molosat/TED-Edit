@@ -464,20 +464,26 @@ def resolve_placement_positions(positions, *, position_at, kind, passability=Non
     return result
 
 
+def cell_free(ix, iy, passability, blocked=frozenset(), bounds=None):
+    """Cell Snap's free-cell test: inside the grid and the playable bounds,
+    not blocked, and Clear (1) or unset (0)."""
+    height, width = passability.shape
+    if not (0 <= ix < width and 0 <= iy < height) or (ix, iy) in blocked:
+        return False
+    if bounds is not None:
+        lo, hi = bounds
+        if not (lo[0] < 20 * ix < hi[0] and lo[1] < 20 * iy < hi[1]):
+            return False
+    code = int(passability[iy, ix])
+    return (code & 1) == code
+
+
 def snap_position(x, y, passability, blocked=frozenset(), bounds=None):
     if passability is None:
         return x, y
-    height, width = passability.shape
     cx, cy = world_cell(x, y)
     def free(ix, iy):
-        if not (0 <= ix < width and 0 <= iy < height) or (ix, iy) in blocked:
-            return False
-        if bounds is not None:
-            lo, hi = bounds
-            if not (lo[0] < 20 * ix < hi[0] and lo[1] < 20 * iy < hi[1]):
-                return False
-        code = int(passability[iy, ix])
-        return (code & 1) == code
+        return cell_free(ix, iy, passability, blocked, bounds)
     if free(cx, cy):
         return cx * 20., cy * 20.
     for r in range(10):

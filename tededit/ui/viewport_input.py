@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 from .. import camera_math
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
+from ..controllers.object_tools import SplineOverlay
 from ..controllers.terrain import SHAPE_TOOLS
 from ..shaping import ShapeOverlay
 
@@ -29,6 +30,7 @@ class ObjectOverlays:
     ruler: tuple | None = None
     scatter_ring: tuple[tuple[float, float, float], float] | None = None
     scatter_ghosts: tuple[tuple[int, tuple[float, float, float], float], ...] = ()
+    spline: SplineOverlay | None = None      # the pending spline (W3): points, curve and ghosts
 
 
 @dataclass(frozen=True)
@@ -427,6 +429,7 @@ class ViewportInput(QObject):
             self.controllers.events.gesture_cancelled.disconnect(self.cancel_cinematic_gestures)
             self.controllers.shape.preview_changed.disconnect(self._push_shape)
             self.controllers.measure.points_changed.disconnect(self._push_measure)
+            self.controllers.objects.spline_changed.disconnect(self._push_spline)
         self.controllers = controllers
         # A frame change, a save or a swap cancels a marker drag in the controller;
         # the router then releases its capture and clears the drag overlay.
@@ -443,6 +446,7 @@ class ViewportInput(QObject):
         controllers.decals.record_loaded.connect(self._push_decal_rings)
         controllers.shape.preview_changed.connect(self._push_shape)
         controllers.measure.points_changed.connect(self._push_measure)
+        controllers.objects.spline_changed.connect(self._push_spline)
         self._push_shape()
         self._push_measure()
 
@@ -802,6 +806,23 @@ class ViewportInput(QObject):
             if key == Qt.Key_Escape:
                 self.controllers.measure.clear()
                 return True
+        if self._spline_mode() and self.controllers.objects.spline.pending():
+            objects = self.controllers.objects
+            dragging = self._object_action == "spline_drag"
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                if not dragging:
+                    objects.spline_apply()
+                return True
+            if key == Qt.Key_Backspace:
+                if not dragging and objects.spline.remove_last():
+                    objects._spline_status()
+                return True
+            if key == Qt.Key_Escape:
+                if dragging:
+                    self._clear_objects()
+                    self._finish()
+                objects.spline_cancel()
+                return True
         if self._shape_tools() and self.controllers.shape.pending():
             shape = self.controllers.shape
             if key in (Qt.Key_Return, Qt.Key_Enter):
@@ -941,6 +962,57 @@ class ViewportInput(QObject):
     def _object_tools(self):
         return self.effective_tool in ("Select", "Place") and callable(getattr(self.surface, "pick_object_at", None))
 
+    # The Objects Spline mode (W3, Phase 7 verification criteria). The controller owns the
+    # pending spline and its preview; the router feeds it world points (past
+    # the map edge too: the positions there are dropped) and runs the drag.
+    def _spline_mode(self):
+        return self._object_tools() and self.controllers.objects.get("mode") == "Spline"
+
+    def _spline_overlay(self):
+        objects = self.controllers.objects
+        return objects.spline.overlay() if objects.get("mode") == "Spline" else None
+
+    def _push_spline(self):
+        """The preview changed outside a pointer move (a click, a setting, Enter,
+        Esc, an undo): redraw it. A point drag redraws on its own moves."""
+        if self.controllers is None or not self._object_tools() or self._object_action == "spline_drag":
+            return
+        # The other view of a drag only redraws the spline: no object pick per move.
+        if self._pointer is not None and self.controllers.objects.spline.dragging is None:
+            self._object_hover(self._pointer)
+        else:
+            self.surface.set_object_overlays(ObjectOverlays(spline=self._spline_overlay()))
+
+    def _spline_hover(self, pos):
+        """The control point within HANDLE_PIXELS of the cursor, for
+        objects.spline_drag and objects.spline_remove."""
+        from ..controllers.spline_tool import HANDLE_PIXELS
+        spline = self.controllers.objects.spline
+        best = None
+        if spline.points:
+            points = np.array([(x, y, self.surface.ground_height_at(x, y)) for x, y in spline.points], dtype=float)
+            for index, (x, y) in enumerate(self.surface.project(points)):
+                distance = math.hypot(x - pos.x(), y - pos.y())
+                if math.isfinite(distance) and distance <= HANDLE_PIXELS and (best is None or distance < best[0]):
+                    best = (distance, index)
+        spline.hover = None if best is None else best[1]
+        return spline.hover
+
+    def _spline_press(self, event, operation):
+        c = self.controllers.objects
+        if operation == "objects.spline_drag":
+            if c.spline.begin_drag(c.spline.hover):
+                self._object_action = "spline_drag"
+        elif operation == "objects.spline_remove":
+            if c.spline.remove_point(c.spline.hover):
+                c._spline_status()
+        elif operation == "objects.spline_point":
+            world = self._gesture_xy(event.position())
+            if world is None:
+                c.report("warning", "Point at the terrain")
+            else:
+                c.spline_add_point(*world)
+
     def _capture(self):
         target = getattr(self.surface, "mouse_capture_target", self.surface)
         if not self._captured and hasattr(target, "grabMouse"):
@@ -964,7 +1036,8 @@ class ViewportInput(QObject):
         preview = getattr(self.surface, "set_object_drag_preview", None)
         if callable(preview): preview({})
         if callable(getattr(self.surface, "set_object_overlays", None)):
-            self.surface.set_object_overlays(ObjectOverlays())
+            spline = self._spline_overlay() if self._object_tools() else None
+            self.surface.set_object_overlays(ObjectOverlays(spline=spline))
 
     def _rect(self, pos):
         width, height = self.surface.view_size()
@@ -1015,9 +1088,12 @@ class ViewportInput(QObject):
         ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
         ring = (point, c.get("scatter_radius")) if mode == "Scatter" and point is not None else None
         line = tuple((x, y, state.pressed[2]) for x, y in state.points) if state.line and state.pressed else ()
-        self.surface.set_object_overlays(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts))
-        shape = (Qt.ClosedHandCursor if self._object_action == "drag" else Qt.CrossCursor
-            if mode in ("Place", "Scatter", "Ruler") or ghosting else eyedropper_cursor(empty=hit is None)
+        self.surface.set_object_overlays(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts,
+                                                        self._spline_overlay()))
+        shape = (Qt.ClosedHandCursor if self._object_action == "drag" else Qt.SizeAllCursor
+            if mode == "Spline" and (self._object_action == "spline_drag" or c.spline.hover is not None)
+            else Qt.CrossCursor
+            if mode in ("Place", "Scatter", "Ruler", "Spline") or ghosting else eyedropper_cursor(empty=hit is None)
             if mode == "Eyedropper" else Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
         self.surface.set_cursor_shape(shape)
         return hit, point
@@ -1045,6 +1121,8 @@ class ViewportInput(QObject):
             if point is not None and c.begin_scatter(point):
                 self._object_action = "scatter"
                 self.scatter_timer.start()
+        elif operation.startswith("objects.spline_"):
+            self._spline_press(event, operation)
         elif operation == "objects.eyedropper": self._object_action = "eyedropper"
         elif operation == "objects.ruler": self._object_action = "ruler"
         elif operation == "objects.pick":
@@ -1144,6 +1222,8 @@ class ViewportInput(QObject):
         self._start = self._last = event.position()
         if button == Qt.LeftButton and self._shape_tools():
             self._shape_hover(event.position())     # shape.handle is available over an end
+        if button == Qt.LeftButton and self._spline_mode():
+            self._spline_hover(event.position())    # objects.spline_drag / _remove over a point
         entry = self._lookup(event, button=button)
         operation = entry.operation_id if entry else ""
         if button == Qt.LeftButton and self._shape_tools():
@@ -1219,6 +1299,12 @@ class ViewportInput(QObject):
                 if self._object_hit in c.selected_ids() and not self._additive and self._ground_start is not None:
                     self._object_action = "drag"
                 elif self._object_hit is None: self._object_action = "marquee"
+            if self._object_action == "spline_drag":
+                world = self._gesture_xy(event.position())
+                if world is not None:
+                    self.controllers.objects.spline.drag_to(*world)
+            elif self._object_action is None and self._spline_mode():
+                self._spline_hover(event.position())
             # The readout first (W2), so a mode's own message (the Ruler) follows it, as in 2D.
             point = self._object_ground(event.position())
             self._emit_cursor(point)
@@ -1318,6 +1404,12 @@ class ViewportInput(QObject):
             elif action == "scatter": c.end_scatter()
             elif action == "eyedropper" and self._object_hit is not None:
                 c.eyedrop(self._object_hit, keep=bool(event.modifiers() & Qt.ControlModifier))
+            elif action == "spline_drag":
+                world = self._gesture_xy(event.position())
+                if world is not None:
+                    c.spline.drag_to(*world)
+                c.spline.end_drag()
+                c._spline_status()
             elif action == "ruler" and point is not None:
                 c.ruler_click(point)
                 c.report("info", c.ruler_text())
@@ -1476,7 +1568,9 @@ class ViewportInput(QObject):
     def _cursor(self, pan=False):
         if self._object_tools() and not pan:
             mode = self.controllers.objects.get("mode")
-            shape = (Qt.CrossCursor if mode in ("Place", "Scatter", "Ruler")
+            spline = mode == "Spline" and (self._object_action == "spline_drag"
+                                           or self.controllers.objects.spline.hover is not None)
+            shape = (Qt.SizeAllCursor if spline else Qt.CrossCursor if mode in ("Place", "Scatter", "Ruler", "Spline")
                 else eyedropper_cursor(empty=self._hover_hit is None) if mode == "Eyedropper"
                 else Qt.PointingHandCursor if self._hover_hit is not None else Qt.ArrowCursor)
             self.surface.set_cursor_shape(shape)
@@ -1495,7 +1589,7 @@ class ViewportInput(QObject):
             c = self.controllers.objects
             c.ghost_at(None)
             ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
-            self.surface.set_object_overlays(ObjectOverlays(ruler=ruler))
+            self.surface.set_object_overlays(ObjectOverlays(ruler=ruler, spline=self._spline_overlay()))
             self._pointer = None
 
     def focus_out(self):

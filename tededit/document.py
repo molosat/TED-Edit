@@ -54,6 +54,15 @@ MARKER_HINT_WRITES_VERIFIED = True
 STARTING_OBJECT_WRITES_VERIFIED = True
 
 
+def _read_playable_bounds(tree):
+    canvas = kernel.import_kernel_module("ted_canvas")
+    nodes = tree.find_all(canvas.BOUNDS_PATH)
+    if not nodes:
+        return None
+    minis = canvas._minis_by_id(nodes[0], "playable bounds")
+    return tuple(canvas._vec3_mini(minis, key, "playable bounds")[:2] for key in (5, 6))
+
+
 def _bounds_xy(value):
     """(x, y) of a playable corner; a scalar variant ({"form": "scalar", ...}
     or a bare number) applies to both."""
@@ -139,6 +148,8 @@ class MapDocument:
         self._held = 0                 # notifications held by held_notifications()
         self._held_pending = False
         self.history = History(self, max_entries)
+        # Phase 7 seeded gestures (P7-D7): not saved, so every open starts at 0.
+        self.gesture_counter = 0
         self.pending_object_ops = []
         self.pending_field_ops = []
         self.pending_operations = []
@@ -953,14 +964,13 @@ class MapDocument:
         return self.zones[index]
 
     def playable_bounds(self):
-        """Playable x/y limits from c:1/c:103 minis 5 and 6."""
-        canvas = kernel.import_kernel_module("ted_canvas")
-        nodes = self.tree.find_all(canvas.BOUNDS_PATH)
-        if not nodes:
-            return None
-        minis = canvas._minis_by_id(nodes[0], "playable bounds")
-        return tuple(canvas._vec3_mini(minis, key, "playable bounds")[:2]
-                     for key in (5, 6))
+        """Playable x/y limits from c:1/c:103 minis 5 and 6 of the current
+        settings preview (a map.playable_min/max edit is staged there, not in
+        ``tree``), kept until the settings revision changes: object edits
+        reuse it; settings edits, transforms, Undo, Redo and Save read it
+        again. Previews (the Spline mode) read the retained value. A refusal
+        is kept with the revision as a value is."""
+        return self._cached_read("playable_bounds", _read_playable_bounds)
 
     def _footprint_cells(self, type_crc, position, heading):
         from .placement_tools import footprint_cells
@@ -1040,8 +1050,18 @@ class MapDocument:
                                   z=z, cell_snap=cell_snap)[0]
 
     def place_objects(self, provider, choice, positions, *, heading=0., label="Place objects",
-                      z=None, cell_snap=False, headings=None, cell_snaps=None):
+                      z=None, cell_snap=False, headings=None, cell_snaps=None, choices=None):
+        """Place ``choice`` at each position, in one object transaction.
+
+        ``choices`` (one per position, Phase 7 spline placement) places
+        several types in the same transaction; it never snaps to cells."""
         positions = tuple(positions)
+        if choices is not None:
+            choices = tuple(choices)
+            if len(choices) != len(positions):
+                raise ValueError("Each placement position needs a type")
+            if cell_snap or (cell_snaps is not None and any(cell_snaps)):
+                raise ValueError("Mixed-type placement does not snap to cells")
         individual = headings is not None or cell_snaps is not None
         headings = (heading,) * len(positions) if headings is None else tuple(headings)
         if len(headings) != len(positions):
@@ -1051,6 +1071,16 @@ class MapDocument:
             if len(cell_snaps) != len(positions):
                 raise ValueError("Each placement position needs a snap setting")
         index, template = provider.resolve(choice)
+        if choices is None:
+            resolved = ((index, template),) * len(positions)
+        else:
+            # One resolution per distinct type (setdefault would evaluate
+            # resolve() for every position).
+            by_choice = {choice: (index, template)}
+            for c in choices:
+                if c not in by_choice:
+                    by_choice[c] = provider.resolve(c)
+            resolved = tuple(by_choice[c] for c in choices)
         crc = kernel.import_kernel_module("crc").eaw_crc32(choice.name)
         points = self.placement_positions(positions, cell_snap=cell_snap, type_crc=crc, heading=heading,
                                           headings=headings if individual else None,
@@ -1061,9 +1091,10 @@ class MapDocument:
                       for n, point in enumerate(points)]
         populate = kernel.import_kernel_module("ted_populate")
         ids = populate.allocate_ids([obj.objectid for obj in self.objects], len(points))
+        sources = (choice,) * len(positions) if choices is None else choices
         operations = [kernel.ObjectOperation("duplicate" if label == "Duplicate objects" else "place",
-            oid, (*position, 0., 0., angle), index, template, choice.source == "map")
-            for oid, position, angle in zip(ids, points, headings)]
+            oid, (*position, 0., 0., angle), index_, template_, source.source == "map")
+            for oid, position, angle, (index_, template_), source in zip(ids, points, headings, resolved, sources)]
         if operations:
             self._apply_objects(operations, label)
         return ids
@@ -1236,6 +1267,11 @@ class MapDocument:
             self.layer_names, self.objects, dict(self.errors), self.kind, self.space_extent,
             self.decals, self.tracks, self.zones,
         )
+
+    def next_gesture(self) -> int:
+        """The next gesture number for ``seeded.rng_for``."""
+        self.gesture_counter += 1
+        return self.gesture_counter
 
     def begin_stroke(self, label):
         return self.history.begin_stroke(label)

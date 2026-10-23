@@ -1,17 +1,18 @@
-"""Phase 7 native budgets for the shape tools
-on the real map.
+"""Phase 7 native budgets for the shape tools (plan verification criteria) and the Spline
+mode (plan verification criteria), the design notes, on the real map.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
 5 MB land map. Times are GUI-thread CPU (QueryThreadCycleTime). Results
-contain numbers only; the lead records them in the M1 execution record.
+contain numbers only; the lead records them in the milestone's execution record.
 
 Per-move budgets are over the plain-hover baseline measured in the same
 test: a hover alone pays the window's repaint and the readout (about 10-13
-ms natively), which no Phase 7 gesture can remove. The commit budget leaves
-out the kernel's object staging (stage_object_operations, a whole-document
-pass every object edit and stroke end pays), timed as a span in the same run
-and reported.
+ms natively), which no Phase 7 gesture can remove. Commit budgets are over
+the plain object edit of the same objects, timed the same way in the same
+run (a move of the objects a shape reseats; a place_objects of a spline's
+positions): the shared object-edit path, the kernel's staging included, is
+every object edit's cost. The staging is timed as a span and reported.
 """
 import json
 from time import perf_counter
@@ -195,3 +196,227 @@ def test_shape_preview_move_budget(make_window, game_root, tmp_path, monkeypatch
     print(f"PHASE7 shape_handle_move {result}", flush=True)
     assert over["median"] <= MOVE_BUDGET_MS and over["p90"] <= MOVE_P90_MS, result
     shape.cancel(quiet=True)
+
+
+# Phase 7 M2 (plan verification criteria): the Objects Spline mode. A spline of four points
+# across the map centre in the Direct3D view, Prop_Gnarl_Tree01a every 60 units.
+SPLINE_INTERVAL = 60.0
+
+
+def spline_window(make_window, game_root, tmp_path):
+    from test_native_objects import TYPE
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    objects = window.controllers.objects
+    choice = next((c for c in objects.provider.choices() if c.name.upper() == TYPE.upper()), None)
+    assert choice is not None, f"{TYPE} is not a placement choice"
+    assert objects.set("placement_type", choice)
+    assert objects.set("mode", "Spline") and window.controllers.tool() == "Place"
+    assert objects.set("spline_interval", SPLINE_INTERVAL)
+    view.setFocus()
+    settled(window)
+    return window, view, objects, choice
+
+
+def spline_points(cx, cy, half):
+    return ((cx - half, cy), (cx - half / 3, cy + 80.0), (cx + half / 3, cy - 80.0), (cx + half, cy))
+
+
+PREVIEW_READS = ("import_kernel_module", "document_kind")
+
+
+def preview_reads(monkeypatch, doc):
+    """Record each kernel call (the KERNEL_WORK targets, module imports and
+    header reads) and game-data footprint read as (scope, name): "preview"
+    inside SplineTool._preview (preview generation), "idle" inside the idle
+    preparation, "prepare" inside a synchronous SplineTool.prepare (within a
+    gesture or a setting change) and "other" elsewhere (the command refresh
+    reads the header kind, for instance)."""
+    from tededit import kernel
+    from tededit.controllers import spline_tool
+    from test_native_objects import KERNEL_WORK
+    reads, stack = [], []
+
+    def scope_now():
+        for scope in ("preview", "idle", "prepare"):
+            if scope in stack:
+                return scope
+        return "other"
+
+    def scoped(scope, original):
+        def run(*args, **kwargs):
+            stack.append(scope)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                stack.pop()
+        return run
+
+    def recorded(name, original):
+        def run(*args, **kwargs):
+            reads.append((scope_now(), name))
+            return original(*args, **kwargs)
+        return run
+
+    for scope, name in (("prepare", "prepare"), ("preview", "_preview"), ("idle", "_idle_prepare")):
+        monkeypatch.setattr(spline_tool.SplineTool, name, scoped(scope, getattr(spline_tool.SplineTool, name)))
+    for name in (*KERNEL_WORK["tededit.kernel"], *PREVIEW_READS):
+        monkeypatch.setattr(kernel, name, recorded(name, getattr(kernel, name)))
+    monkeypatch.setattr(doc, "obstacle_footprint", recorded("obstacle_footprint", doc.obstacle_footprint))
+    return reads
+
+
+def unseen_choice(objects, doc, used):
+    """A placeable catalogue type the session has not read: not on the map
+    and not ``used``."""
+    on_map = {o.type_crc for o in doc.objects}
+    from tededit.controllers.spline_tool import type_crc
+    for choice in objects.provider.choices():
+        if (choice.source != "map" and choice.name.upper() != used.upper()
+                and type_crc(choice) not in on_map and objects.provider.enabled(choice)):
+            return choice
+    pytest.fail("no unseen placeable type in the catalogue")
+
+
+def test_spline_preview_move_budget(make_window, game_root, tmp_path, monkeypatch):
+    """Dragging a spline control point through the 3D view (the ghosts and
+    the curve follow every move) against a plain hover over the same path
+    (the Spline mode, nothing pending), each move timed as the routed move
+    plus the layouts and the window's repaint: the drag within 4 ms of the
+    hover at the median and 8 ms at the 90th percentile, with no kernel call
+    before the commit. The 3D frames (the ghost models included) are timed
+    apart and reported.
+
+    Preview generation never reads the kernel or the game data, from the
+    first point on: the first point finds its inputs read at idle; a map
+    edit and its Undo read nothing; only a type the session has not read (at
+    Interval 0, the cold default-interval lookup) is read, by prepare when
+    it is chosen, never by the preview."""
+    from test_native_objects import KERNEL_WORK, outermost_spans
+    from test_native_objects import send as send_view
+    window, view, objects, _choice = spline_window(make_window, game_root, tmp_path)
+    centre = view.input._ground_xy(QPointF(view.width() / 2, view.height() / 2))
+    assert centre is not None
+    cx, cy = centre
+    points = spline_points(cx, cy, 300.0)
+    path = [ground_pixel(view, cx + 300.0 - 2.0 * step, cy + 1.5 * step) for step in range(1, MOVES + 1)]
+    clock = cpu_ms()
+
+    def timed_moves(buttons):
+        moves, frames = [], []
+        for point in path:
+            started = clock()
+            send_view(view, QEvent.MouseMove, point, N, buttons)
+            settle_ui(window, view, frame=False)
+            moved = clock()
+            view.render()
+            moves.append(moved - started)
+            frames.append(clock() - moved)
+            QApplication.processEvents()
+        return moves, frames
+
+    # The baseline: a plain hover in the Spline mode with nothing pending.
+    hover, hover_frames = timed_moves(N)
+    assert not objects.spline.pending()
+    doc = window.document
+    reads = preview_reads(monkeypatch, doc)
+    assert objects.spline_add_point(*points[0])
+    assert not [r for r in reads if r[0] != "other"], reads   # read at idle
+    for point in points[1:]:
+        assert objects.spline_add_point(*point)
+    settled(window)
+    ghosts = len(objects.spline.overlay().ghosts)
+    end = ground_pixel(view, *points[-1])
+    send_view(view, QEvent.MouseMove, end, N, N)
+    QApplication.processEvents()
+    assert objects.spline.hover == len(points) - 1
+    spans = outermost_spans(monkeypatch, KERNEL_WORK)
+    send_view(view, QEvent.MouseButtonPress, end, L, L)
+    QApplication.processEvents()
+    assert objects.spline.dragging == len(points) - 1
+    drag, drag_frames = timed_moves(L)
+    assert not spans, spans                 # no kernel call before the commit
+    send_view(view, QEvent.MouseButtonRelease, path[-1], L, N)
+    QApplication.processEvents()
+    assert objects.spline.pending() and objects.spline.dragging is None
+    # A map edit and its Undo under the pending spline, then a type the
+    # session has not read at Interval 0.
+    obj = doc.objects[0]
+    seen = len(reads)
+    assert doc.move_objects({obj.objectid: (obj.position[0] + 20.0, obj.position[1])})
+    settled(window)
+    window.undo()
+    settled(window)
+    assert not [r for r in reads[seen:] if r[0] in ("preview", "prepare")], reads[seen:]
+    other = unseen_choice(objects, doc, _choice.name)
+    seen = len(reads)
+    assert objects.set("spline_interval", 0.0)
+    assert objects.set("placement_type", other)
+    settled(window)
+    assert ("prepare", "obstacle_footprint") in reads[seen:], reads[seen:]
+    assert objects.spline.plan().step is not None
+    assert not [r for r in reads if r[0] == "preview"], reads
+    over = dict(median=round(percentile(drag, .5) - percentile(hover, .5), 2),
+                p90=round(percentile(drag, .9) - percentile(hover, .9), 2))
+    result = dict(drag=series(drag), hover=series(hover), over_hover=over, ghosts=ghosts,
+                  drag_frame=series(drag_frames), hover_frame=series(hover_frames), moves=MOVES)
+    RESULTS["spline_point_move_ms"] = result
+    print(f"PHASE7 spline_point_move {result}", flush=True)
+    assert over["median"] <= MOVE_BUDGET_MS and over["p90"] <= MOVE_P90_MS, result
+    objects.spline_cancel()
+
+
+def test_spline_commit_budget_on_real_map(make_window, game_root, tmp_path, monkeypatch):
+    """Enter on a pending spline (about 30 objects, Skip occupied on), with
+    the layouts and the window's repaint: its GUI-thread CPU over a plain
+    MapDocument.place_objects of the same positions and headings (the shared
+    object-edit path: the kernel's staging, the roster and the object views),
+    timed the same way in the same run, within 200 ms at the median of three,
+    each undone. The staging and the 3D frame are reported apart."""
+    from test_native_objects import outermost_spans
+    window, view, objects, choice = spline_window(make_window, game_root, tmp_path)
+    doc = window.document
+    rows, cols = doc.heights.shape
+    cx, cy = (cols - 1) * 10.0, (rows - 1) * 10.0
+    points = spline_points(cx, cy, 900.0)
+    spans = outermost_spans(monkeypatch, STAGING)
+    clock = cpu_ms()
+    applied, staged, frames, walls, baseline, extra, counts = [], [], [], [], [], [], []
+    for _ in range(RUNS):
+        for point in points:
+            assert objects.spline_add_point(*point)
+        settled(window)
+        plan = objects.spline.plan()
+        positions, headings = plan.positions, plan.headings
+        counts.append(len(positions))
+        assert len(positions) >= 10, len(positions)
+        entries = len(doc.history.labels)
+        spans.clear()
+        started, wall = clock(), perf_counter()
+        assert objects.spline_apply()
+        settle_ui(window, view, frame=False)   # the views' layout and repaint
+        done = clock()
+        view.render()                          # the 3D frame
+        frames.append(clock() - done)
+        walls.append((perf_counter() - wall) * 1000)
+        staged.append(sum(span[3] for span in spans))
+        applied.append(done - started)
+        assert len(doc.history.labels) == entries + 1 and not objects.spline.pending()
+        QApplication.processEvents()
+        window.undo()
+        settled(window)
+        # The same objects through the plain placement path.
+        started = clock()
+        assert doc.place_objects(objects.provider, choice, positions, headings=headings)
+        settle_ui(window, view, frame=False)
+        baseline.append(clock() - started)
+        extra.append(applied[-1] - baseline[-1])
+        QApplication.processEvents()
+        window.undo()
+        settled(window)
+    result = dict(extra_median=round(percentile(extra, .5), 1), extra=[round(v, 1) for v in extra],
+                  place_objects=[round(v, 1) for v in baseline], objects=counts,
+                  apply=[round(v, 1) for v in applied], staging=[round(v, 1) for v in staged],
+                  frame=[round(v, 1) for v in frames], wall=[round(v, 1) for v in walls], runs=RUNS)
+    RESULTS["spline_commit_ms"] = result
+    print(f"PHASE7 spline_commit {result}", flush=True)
+    assert percentile(extra, .5) <= COMMIT_BUDGET_MS, result

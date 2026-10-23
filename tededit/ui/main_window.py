@@ -1066,6 +1066,7 @@ class MainWindow(QMainWindow):
         self._model_settings_revision = settings_revision
         if not object_only:
             self._refresh_height_map()
+            self.view.refresh_ground_bounds(document)   # settings may have moved the bounds
         if previous_features != (self.model.decals, self.model.tracks, self.model.zones):
             self.view.sync_features(self.model)
             self._request_feature_textures()
@@ -1795,6 +1796,7 @@ class MainWindow(QMainWindow):
             self.placement_dock.provider = self.template_provider
             self.placement_dock.refresh()
             self.placement_dock._template_inputs = self._template_inputs()
+        self.controllers.objects.catalogue_changed()
         self.controllers.request_refresh(self.controllers.objects)
 
     def _request_catalog_actions(self):

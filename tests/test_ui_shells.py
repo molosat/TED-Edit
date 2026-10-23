@@ -694,11 +694,22 @@ DEFERRED_G16 = {"vertical_offset": "Layer_Z_Adjust needs the game XML",
                 "starting_object": "Not a build pad"}
 
 
+# Phase 7 M2's Spline mode and palette keys: their coverage decision is
+# test_ui_spline.py::test_settings_and_commands_reachable_in_both_shells.
+PHASE7_OBJECT_KEYS = {"objects.spline_types", "objects.spline_interval", "objects.spline_jitter_along",
+                      "objects.spline_jitter_across", "objects.spline_heading", "objects.spline_heading_offset",
+                      "objects.spline_skip_occupied", "objects.spline_seed", "objects.palette",
+                      "objects.spline_apply", "objects.spline_cancel", "objects.spline_reroll",
+                      "objects.palette_add", "objects.palette_remove", "objects.palette_clear"}
+
+
 def phase3_keys(registry):
     prefixed = ("objects.", "thumbnails.")
     named = {"view.toggle_objects", "view.faction_filter", "settings.thumbnails"}
-    settings = {k for k, _ in registry.settings() if k.startswith(prefixed) or k in named}
-    commands = {k for k, _ in registry.commands() if k.startswith(prefixed) or k in named}
+    settings = {k for k, _ in registry.settings()
+                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS}
+    commands = {k for k, _ in registry.commands()
+                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS}
     return settings, commands
 
 

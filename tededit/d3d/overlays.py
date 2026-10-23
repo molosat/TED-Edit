@@ -21,9 +21,23 @@ def marquee_quad(rect):
     return vertices, np.array((0, 1, 2, 0, 2, 3), np.uint32)
 
 
+def ghost_list(state):
+    """Every ghost the object overlays draw: the hover ghost, the scatter
+    ghosts and the pending spline's (W3), as (type crc, (x, y, z), heading)."""
+    ghosts = ((state.ghost,) if state.ghost is not None else ()) + tuple(state.scatter_ghosts)
+    spline = getattr(state, "spline", None)
+    return ghosts + spline.ghosts if spline is not None else ghosts
+
+
 def object_overlay_lines(state, geometry=None, *, ghost_marker=False):
-    """World-space ruler, line-placement points and scatter outline, CPU only."""
+    """World-space ruler, line-placement points, scatter outline and the
+    pending spline (its draped curve and control point crosses), CPU only."""
     segments = []
+    spline = getattr(state, "spline", None)
+    if spline is not None:
+        segments.extend(zip(spline.curve[:-1], spline.curve[1:]))
+        for x, y, z in spline.points:
+            segments.extend((((x-6, y, z), (x+6, y, z)), ((x, y-6, z), (x, y+6, z)), ((x, y, z), (x, y, z+12))))
     if state.ruler is not None:
         a, b = np.asarray(state.ruler, dtype=float)
         segments.append((a+(0, 0, 10), b+(0, 0, 10)))
@@ -41,8 +55,7 @@ def object_overlay_lines(state, geometry=None, *, ghost_marker=False):
             theta = np.linspace(0., 2*np.pi, 65)
             points = np.c_[centre[0]+radius*np.cos(theta), centre[1]+radius*np.sin(theta), np.full(65, centre[2]+2)]
             segments.extend(zip(points[:-1], points[1:]))
-    ghosts = ((state.ghost,) if state.ghost is not None else ()) + state.scatter_ghosts
-    for _, (x,y,z), _ in ghosts if ghost_marker else ():
+    for _, (x,y,z), _ in ghost_list(state) if ghost_marker else ():
         corners = [(x+dx, y+dy, z+dz) for dx, dy, dz in
             ((-10,-10,0),(10,-10,0),(10,10,0),(-10,10,0),(-10,-10,20),(10,-10,20),(10,10,20),(-10,10,20))]
         segments.extend((corners[a], corners[b]) for a,b in

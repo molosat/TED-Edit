@@ -9,13 +9,15 @@ import random
 from time import monotonic
 from PySide6.QtCore import Signal
 from .object_tools import PlacementState, ScatterStroke, RulerState
+from .spline_tool import MODE as SPLINE, SplineTool, reroll
+from ..palette import Palette
 import numpy as np
 
 from .. import kernel
 from ..object_fields import PreparedTarget
 from ..raster import grid_to_world
 from .base import ToolController
-from .schema import Applicability, Choice, Command, Setting, StateSource
+from .schema import Applicability, Choice, Command, CommitPolicy, Setting, StateSource
 
 OBJECT_COMMANDS = ("objects.delete", "objects.cut", "objects.copy", "objects.paste",
                    "objects.duplicate", "objects.rotate")
@@ -68,12 +70,42 @@ def _placing(c):
     return Applicability.when(c.capabilities()[0], "Open a map whose objects can be edited")
 
 
+MODES = ("Select", "Place", "Eyedropper", "Scatter", "Ruler", SPLINE)
+# The modes the Place tool runs; the others run under Select.
+PLACE_MODES = ("Place", "Scatter", SPLINE)
+SPLINE_REASON = "Used by the Spline mode"
+
+
+def _spline(c):
+    return Applicability.when(c.get("mode") == SPLINE, SPLINE_REASON)
+
+
+def _spline_pending(c):
+    return Applicability.when(c.get("mode") == SPLINE and c.spline.pending() and c.capabilities()[0],
+                              "Click on the map to start a spline in the Spline mode")
+
+
+def _palette_add(c):
+    return Applicability.when(c.get("placement_type") is not None, "Choose a type to add")
+
+
+def _palette_remove(c):
+    choice = c.get("placement_type")
+    return Applicability.when(choice is not None and c.get("palette").contains(choice.name),
+                              "The current type is not in the palette")
+
+
+def _palette_clear(c):
+    return Applicability.when(bool(c.get("palette")), "The palette is empty")
+
+
 class ObjectsController(ToolController):
     transients_cleared = Signal()
     hidden_changed = Signal(object)
     objects_changed = Signal(object)
     types_changed = Signal()
     readout_changed = Signal()
+    spline_changed = Signal()
     id = "objects"
     title = "Objects"
     attribute = "objects"
@@ -81,7 +113,7 @@ class ObjectsController(ToolController):
     legacy_tools = ("Select", "Place")
 
     SETTINGS = (
-        Setting("mode", str, "Select", "Mode", "Place", -1, choices=("Select", "Place", "Eyedropper", "Scatter", "Ruler"),
+        Setting("mode", str, "Select", "Mode", "Place", -1, choices=MODES,
                 surface="bar", editor_id="segmented"),
         Setting("random_angle", bool, False, "Random Angle", "Place", 5, surface="bar"),
         Setting("add_list", object, (), "Add List", "Place", 6, state_source=StateSource.SESSION,
@@ -96,6 +128,33 @@ class ObjectsController(ToolController):
         Setting("spacing", float, 0.0, "Spacing", "Place", 3, surface="bar", range=(0.0, 100.0), decimals=2),
         Setting("properties", object, None, "Properties", "Properties", 4, state_source=StateSource.RECORDS,
                 editor_id="object_properties"),
+        # The Spline mode (W3, Phase 7 verification criteria).
+        Setting("spline_types", str, "Current type", "Types", "Spline", 9, choices=("Current type", "Palette"),
+                applicability=_spline, surface="bar",
+                tooltip="Place the current type, or types drawn from the weighted palette"),
+        Setting("spline_interval", float, 0.0, "Interval", "Spline", 10, range=(0.0, 5000.0), decimals=1,
+                applicability=_spline, surface="bar", commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="World units between objects along the curve (0 = the line tool's step: "
+                        "Spacing + the model's X extent)"),
+        Setting("spline_jitter_along", float, 0.0, "Jitter along", "Spline", 11, range=(0.0, 500.0), decimals=1,
+                applicability=_spline, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Move each object up to this far along the curve (seeded)"),
+        Setting("spline_jitter_across", float, 0.0, "Jitter across", "Spline", 12, range=(0.0, 500.0), decimals=1,
+                applicability=_spline, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Move each object up to this far to either side of the curve (seeded)"),
+        Setting("spline_heading", str, "Along tangent", "Heading", "Spline", 13,
+                choices=("Along tangent", "Random", "Fixed"), applicability=_spline, surface="bar",
+                tooltip="Face along the curve plus the angle, a seeded random heading, or the angle itself"),
+        Setting("spline_heading_offset", float, 0.0, "Angle", "Spline", 14, range=(-360.0, 360.0), decimals=1,
+                applicability=_spline, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Along tangent: degrees added to the curve's heading; Fixed: the heading"),
+        Setting("spline_skip_occupied", bool, True, "Skip occupied", "Spline", 15, applicability=_spline,
+                tooltip="Skip positions that fail Cell Snap's free-cell test; earlier objects block later ones"),
+        Setting("spline_seed", int, 1, "Seed", "Spline", 16, range=(0, 2**31 - 1), applicability=_spline,
+                commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="The seed of the jitter, random headings and palette types"),
+        Setting("palette", object, Palette(()), "Palette", "Palette", 17, state_source=StateSource.SESSION,
+                editor_id="palette", tooltip="Weighted types (1-100) for the spline's Palette types"),
     )
     COMMANDS = (
         Command("objects.place_at_centre", "Place at view centre", "place_at_centre", availability=lambda c: c.centre_availability()),
@@ -110,6 +169,20 @@ class ObjectsController(ToolController):
         Command("objects.duplicate", "Duplicate objects", "duplicate", availability=_duplicate,
                 shortcut=("Ctrl+J",)),
         Command("objects.rotate", "Rotate heading +15°", "rotate", availability=_rotate, shortcut=("R",)),
+        # Enter and Esc apply and cancel while a spline is pending (Decision 4a).
+        Command("objects.spline_apply", "Place along spline", "spline_apply", availability=_spline_pending,
+                tooltip="Place the previewed objects along the spline (Enter)"),
+        Command("objects.spline_cancel", "Cancel spline", "spline_cancel", availability=_spline_pending,
+                target_document="none", transaction_boundary="none", tooltip="Discard the pending spline (Esc)"),
+        Command("objects.spline_reroll", "Re-roll spline seed", "spline_reroll", availability=_spline,
+                target_document="none", transaction_boundary="none",
+                tooltip="Pick a new seed for the jitter, random headings and palette types"),
+        Command("objects.palette_add", "Add current type to palette", "palette_add", availability=_palette_add,
+                target_document="none", transaction_boundary="none"),
+        Command("objects.palette_remove", "Remove current type from palette", "palette_remove",
+                availability=_palette_remove, target_document="none", transaction_boundary="none"),
+        Command("objects.palette_clear", "Clear palette", "palette_clear", availability=_palette_clear,
+                target_document="none", transaction_boundary="none"),
     )
 
     def __init__(self, hub):
@@ -120,7 +193,10 @@ class ObjectsController(ToolController):
         self.scatter = None
         self.scatter_ghosts = ()
         self.ruler = RulerState()
+        self.spline = SplineTool(self)
         self.types_changed.connect(self._reconcile_add_list)
+        self.types_changed.connect(self.spline.types_changed)
+        self.changed.connect(self._spline_setting_changed)
         self._drag_origin = self._drag_positions = None
         self._drag_pending = None
         self._extents = {}
@@ -145,16 +221,18 @@ class ObjectsController(ToolController):
             if value == "Scatter" and self.get("placement_type") is None:
                 self.report("warning", "Choose a type to scatter")
                 return False
-            if value not in ("Select", "Place", "Eyedropper", "Scatter", "Ruler"):
+            if value not in MODES:
                 return super().set(name, value, force=force)
             if value != self.get("mode"):
                 self.cancel_transients()
+                self.spline.cancel(quiet=True)
                 self.hub.end_stroke()
             accepted = super().set(name, value, force=force)
             if accepted:
+                self.spline.schedule_prepare()   # the Spline mode's inputs, read at idle
                 self._changing_mode = True
                 try:
-                    self.hub.session_controller.set("tool", "Place" if value in ("Place", "Scatter") else "Select")
+                    self.hub.session_controller.set("tool", "Place" if value in PLACE_MODES else "Select")
                 finally:
                     self._changing_mode = False
             return accepted
@@ -163,7 +241,83 @@ class ObjectsController(ToolController):
     def gesture_available(self, entry):
         if entry.operation_id in ("objects.place","objects.place_line","objects.scatter","objects.cycle_placement"):
             return self.get("placement_type") is not None
+        if entry.operation_id in ("objects.spline_drag", "objects.spline_remove"):
+            return self.spline.hover is not None
         return True
+
+    def attached(self):
+        self.hub.session_controller.changed.connect(self._session_changed)
+
+    def _session_changed(self, name):
+        # Another tool (not Select or Place) cancels a pending spline.
+        if name == "tool" and self.hub.tool() not in ("Select", "Place"):
+            self.spline.cancel(quiet=True)
+
+    # The Spline mode (W3).
+    SPLINE_INPUTS = ("spline_types", "spline_interval", "spline_jitter_along", "spline_jitter_across",
+                     "spline_heading", "spline_heading_offset", "spline_skip_occupied", "spline_seed",
+                     "palette", "placement_type", "spacing")
+
+    def _spline_setting_changed(self, name):
+        if name in self.SPLINE_INPUTS and self.spline.pending():
+            self.spline.update()
+            self._spline_status()
+            return
+        if name in ("palette", "placement_type", "spacing"):
+            self.spline.schedule_prepare()   # a type chosen: its footprint and interval at idle
+        if name in ("palette", "placement_type"):
+            self.request_refresh()     # the palette commands follow them
+
+    def _spline_status(self):
+        text = self.spline.status_text()
+        if text:
+            self.report("info", text)
+
+    def spline_add_point(self, x, y):
+        if self.get("mode") != SPLINE:
+            return False
+        added = self.spline.add_point(x, y)
+        if added:
+            self._spline_status()
+        return added
+
+    def spline_apply(self):
+        return self.spline.apply()
+
+    def catalogue_changed(self):
+        """The host's game data or template catalogue changed (the Spline
+        mode's retained footprints and types are read again at idle)."""
+        self.spline.catalogue_changed()
+
+    def spline_cancel(self):
+        return self.spline.cancel()
+
+    def spline_reroll(self):
+        return self.set("spline_seed", reroll(self.get("spline_seed")))
+
+    def palette_add(self):
+        choice = self.get("placement_type")
+        if choice is None:
+            self.report("warning", "Choose a type to add")
+            return False
+        palette = self.get("palette")
+        if palette.contains(choice.name):
+            return True
+        return self.set("palette", palette.add(choice.name))
+
+    def palette_remove(self):
+        choice = self.get("placement_type")
+        return choice is not None and self.set("palette", self.get("palette").remove(choice.name))
+
+    def palette_clear(self):
+        return self.set("palette", Palette(()))
+
+    def set_palette_weight(self, name, weight):
+        try:
+            return self.set("palette", self.get("palette").with_weight(name, int(weight)))
+        except (KeyError, ValueError) as exc:
+            self.report("warning", f"Palette: {exc}")
+            return False
 
     def rotate_left(self): return self.rotate(-5.)
     def rotate_right(self): return self.rotate(5.)
@@ -426,6 +580,9 @@ class ObjectsController(ToolController):
         return f"{len(getattr(self._selection_model(), 'objects', ()))} Objects"
 
     def cancel_transients(self, *, cancel_drag=True):
+        # A pending spline stays (as a pending shape does) through focus loss;
+        # only its point drag is dropped. Mode, tool, shell and map changes cancel it.
+        self.spline.cancel_drag()
         self.cancel_place()
         if cancel_drag and self._drag_origin is not None:
             doc = self._drag_document
@@ -554,8 +711,10 @@ class ObjectsController(ToolController):
         self._field_states.clear()
         if replaced:
             self.cancel_transients()
+            self.spline.cancel(quiet=True)
             if self.provider is not None:
                 self.provider.document = self.session.map_document
+            self.spline.map_replaced()
         doc = self._selection_model()
         roster = {o.objectid: o for o in getattr(doc, "objects", ())}
         changed = frozenset(oid for oid in roster.keys() | self._roster.keys()
@@ -577,6 +736,8 @@ class ObjectsController(ToolController):
             self.types_changed.emit()
         if changed or replaced:
             self.objects_changed.emit(changed)
+        if not replaced:
+            self.spline.map_edited()
         self.readout_changed.emit()
         self.hub.view.request_refresh()
 
@@ -849,16 +1010,28 @@ class ObjectsController(ToolController):
     def close_transients(self):
         super().close_transients()
         self.cancel_transients()
+        self.spline.cancel(quiet=True)
 
     # Placement.
     def placement_geometry(self, gx, gy, endx, endy, line):
-        from ..placement_tools import alo_x_extent, facing_angle, line_positions
+        from ..placement_tools import facing_angle, line_positions
         press, cursor = grid_to_world(gx, gy), grid_to_world(endx, endy)
         heading = facing_angle(press, cursor)
         fallback = False
         if not line:
             return [press], heading, fallback
-        choice, provider = self.get("placement_type"), self.provider
+        step, fallback = self.line_step(self.get("placement_type"))
+        return line_positions(press, cursor, step), heading, fallback
+
+    def line_step(self, choice):
+        """The line tool's step for ``choice``: Spacing plus the model's X
+        extent, or Spacing + 20 when the bounds are unavailable (the second
+        value says so). The extent is read once per type and cached."""
+        from ..placement_tools import alo_x_extent
+        spacing = self.get("spacing")
+        if choice is None:
+            return spacing + 20., True
+        provider = self.provider
         game_data, kind = getattr(self.host, "game_data", None), self.session.map_document.kind
         key = (id(game_data), id(provider.xml), choice.name, kind)
         if key not in self._extents:
@@ -877,10 +1050,9 @@ class ObjectsController(ToolController):
                 except (OSError, ValueError, KeyError):
                     pass
             self._extents[key] = extent
-        extent, spacing = self._extents[key], self.get("spacing")
+        extent = self._extents[key]
         fallback = extent is None or extent + spacing <= 0
-        step = spacing + (20. if fallback else extent)
-        return line_positions(press, cursor, step), heading, fallback
+        return spacing + (20. if fallback else extent), fallback
 
     def preview_positions(self, points, heading, fallback):
         doc = self.session.map_document
