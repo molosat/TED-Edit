@@ -62,7 +62,9 @@ def test_c3_type_not_in_catalogue():
                         record(4, "Unknown_Prop", (310, 300, 0)), record(5, "Unknown_Prop", (320, 300, 0))])
     [finding] = check(doc, ("C3",))
     assert finding.objectids == (4, 5) and f"0x{crc('Unknown_Prop'):08X}" in finding.message
-    assert "2 objects" in finding.message and finding.confidence == "OBSERVED; load effect THEORY (E6)"
+    assert "without crashing (one case, 2026-10-23); other classes are untested (E6)" in finding.message
+    assert "2 objects" in finding.message
+    assert finding.confidence == "OBSERVED; load effect OBSERVED for one prop type, other classes THEORY (E6)"
     doc = gameplay_map([*(make() for make in BASES), record(3, "Prop_Rock", (300, 300, 0))])
     assert check(doc, ("C3",)) == ()
 
@@ -97,7 +99,7 @@ def test_c5_start_markers():
     gap = next(f for f in found if "Team_01 has none" in f.message)
     assert gap.objectids == (2,) and gap.confidence == "OBSERVED" and gap.position == (300., 300.)
     count = next(f for f in found if f.message.startswith("num_players"))
-    assert count.confidence == "THEORY (E3)"
+    assert count.confidence == "OBSERVED (E3)"
     doc = gameplay_map([make() for make in BASES], num_players=2)
     assert check(doc, ("C5",)) == ()
 
@@ -108,7 +110,7 @@ def test_c5_player_count_without_any_base_marker():
     doc = gameplay_map([record(3, "Skirmish_Build_Pad", (300, 300, 0), pad=True)], num_players=2)
     [finding] = check(doc, ("C5",))
     assert finding.message.startswith("num_players is 2 but 0 consecutive base markers")
-    assert finding.confidence == "THEORY (E3)" and finding.objectids == () and finding.position is None
+    assert finding.confidence == "OBSERVED (E3)" and finding.objectids == () and finding.position is None
     assert check(gameplay_map([], num_players=0), ("C5",)) == ()
 
 

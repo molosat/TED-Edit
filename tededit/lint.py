@@ -38,7 +38,7 @@ TITLES = {
 CONFIDENCE = {
     "C1": "OBSERVED (geometry); effect THEORY",
     "C2": "THEORY",
-    "C3": "OBSERVED; load effect THEORY (E6)",
+    "C3": "OBSERVED; load effect OBSERVED for one prop type, other classes THEORY (E6)",
     "C4": "OBSERVED",               # owned past the faction list
     "C4-neutral": "THEORY (E2)",    # a Team_NN object owned by Neutral
     "C5": "as the Gameplay panel (W6)",   # each finding carries its warning's own
@@ -210,7 +210,9 @@ def _c3(ctx):
         count = len(objects)
         out.append(_object_finding("C3", "warning", CONFIDENCE["C3"],
                                    f"Type {label} is not in the loaded game XML: {count} object"
-                                   f"{'s' if count != 1 else ''}", objects))
+                                   f"{'s' if count != 1 else ''}. The game loaded a skirmish with an "
+                                   f"unknown prop type without crashing (one case, 2026-10-23); other "
+                                   f"classes are untested (E6)", objects))
     return out
 
 

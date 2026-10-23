@@ -259,9 +259,10 @@ centre, their own centre is drawn beside the axis in grey.
   editing existing objects, and decals, tracks, zones and cinematics, are never
   mirrored.
 
-Props turn; they do not flip. A .ted object has no mirrored scale, so an
-asymmetric model copied across an axis is rotated, not reflected: a building
-whose door is on its left still has it on its left.
+Props turn; they do not flip. A .ted object has no mirrored scale (OBSERVED:
+its record holds a position and three Euler angles, with no scale or mirror
+field), so an asymmetric model copied across an axis is rotated, not
+reflected: a building whose door is on its left still has it on its left.
 
 ### Mirror Map Half
 
@@ -988,7 +989,9 @@ The panel lists the map's gameplay objects, grouped by player: each Team
   writes the start positions up to the gap and stops), a team with two base
   markers (save uses the first in the object list), a player count that
   differs from the consecutive base markers, also when there are none
-  (THEORY: how the lobby lists a map, E3), objects owned past the game
+  (OBSERVED, E3: the skirmish lobby lists a map as (`num_players`), opens
+  that many player rows whatever the markers, and does not list a map whose
+  `num_players` is below 2), objects owned past the game
   data's factions, and gameplay
   objects outside the playable bounds.
 - Double-click a row or a warning to select its objects and centre both
@@ -1042,7 +1045,7 @@ finding to select its objects and centre both views on it.
 | --- | --- | --- |
 | C1 | an object outside the playable bounds (warning) | OBSERVED (geometry); effect THEORY |
 | C2 | a land object more than the **Buried tolerance** (5 units) below the ground plus its type's `Layer_Z_Adjust` (warning), or more than 50 above (info) | THEORY |
-| C3 | a type the loaded game XML does not define (warning) | OBSERVED; load effect THEORY (E6) |
+| C3 | a type the loaded game XML does not define (warning) | OBSERVED; load effect OBSERVED for one prop type, other classes THEORY (E6): the game loaded a skirmish with an unknown prop type without crashing (one case, 2026-10-23) |
 | C4 | a gameplay object owned past the faction list (error); a `Team_NN_` object owned by Neutral (warning) | OBSERVED / THEORY (E2) |
 | C5 | the Gameplay panel's start and player-count warnings | as the panel |
 | C6 | a start, pad or capture point that start 0 (Team_00's base marker) cannot reach, for ground vehicles (warning) | OBSERVED (graph) |

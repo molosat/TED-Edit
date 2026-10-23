@@ -84,17 +84,31 @@ def test_start_gap_and_duplicate_warnings():
     assert "Team_00" in duplicate.message and "first" in duplicate.message
 
 
-def test_player_count_warning_is_theory():
+def test_player_count_warning_is_observed():
+    """E3 (pass55): the lobby lists a map as (num_players), opens that many
+    player rows and lists none below 2; the markers do not decide it."""
     objects = [record(1, "Team_00_Base_Position_Marker", (100, 100, 0)),
                record(2, "Team_01_Base_Position_Marker", (300, 300, 0))]
     doc, provider = _map(objects, num_players=4)
     report = marker_report(doc, provider)
     (warning,) = report.warnings
-    assert warning.code == "player-count" and warning.confidence == "THEORY (E3)"
-    assert "THEORY" in warning.message and "4" in warning.message and "2" in warning.message
+    assert warning.code == "player-count" and warning.confidence == "OBSERVED (E3)"
+    assert warning.message == ("num_players is 4 but 2 consecutive base markers start the map: the skirmish "
+                               "lobby lists it as (4) and opens 4 player rows; a game with more seats filled "
+                               "than markers is untested (E3)")
     assert set(warning.objectids) == {1, 2}
     doc, provider = _map(objects, num_players=2)
     assert marker_report(doc, provider).warnings == ()
+    doc, provider = _map(objects, num_players=1)
+    (warning,) = marker_report(doc, provider).warnings
+    assert warning.message.endswith("start the map: the skirmish lobby does not list a map whose "
+                                    "num_players is below 2 (E3)")
+    doc, provider = _map(objects[:1], num_players=2)
+    (warning,) = marker_report(doc, provider).warnings
+    assert "lists it as (2) and opens 2 player rows; a game with more seats" in warning.message
+    doc, provider = _map([*objects, record(3, "Team_02_Base_Position_Marker", (500, 500, 0))], num_players=2)
+    (warning,) = marker_report(doc, provider).warnings
+    assert warning.message.endswith("lists it as (2) and opens 2 player rows (E3)")
     # Review fix (M5): a map with no base marker is counted too (spec C5).
     doc, provider = _map([record(1, "Prop_Rock", (100, 100, 0))], num_players=4)
     (warning,) = marker_report(doc, provider).warnings

@@ -61,7 +61,7 @@ KIND_CONFIDENCE = {Kind.START: "OBSERVED (kernel)", Kind.TEAM: "OBSERVED",
                    Kind.REINFORCEMENT: "OBSERVED; behaviour THEORY (E4)",
                    Kind.PAD: "OBSERVED", Kind.CAPTURE: "OBSERVED"}
 # Warning codes (Decision 13) and their confidence.
-WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "player-count": "THEORY (E3)",
+WARNING_CONFIDENCE = {"start-gap": "OBSERVED", "start-duplicate": "OBSERVED", "player-count": "OBSERVED (E3)",
                       "owner-past-factions": "OBSERVED", "outside-bounds": "OBSERVED"}
 
 
@@ -293,10 +293,18 @@ def build_report(rows, *, factions, bounds, num_players, xml=True):
             notes.append("The header has no num_players: the player count is not compared")
     elif num_players != consecutive:
         ids = tuple(oid for team in range(consecutive) for oid in starts[team][:1])
+        # E3 (pass55, land skirmish lobby): the lobby lists a map by num_players,
+        # not by its markers, opens that many player rows, and lists none below 2.
+        if num_players < 2:
+            lobby = "the skirmish lobby does not list a map whose num_players is below 2"
+        else:
+            lobby = f"the skirmish lobby lists it as ({num_players}) and opens {num_players} player rows"
+            if num_players > consecutive:
+                lobby += "; a game with more seats filled than markers is untested"
         warnings.append(Warning(
             "player-count",
             f"num_players is {num_players} but {consecutive} consecutive base marker"
-            f"{'s' if consecutive != 1 else ''} start the map (THEORY: how the lobby lists a map, E3)",
+            f"{'s' if consecutive != 1 else ''} start the map: {lobby} (E3)",
             ids or tuple(oid for ids_ in starts.values() for oid in ids_), WARNING_CONFIDENCE["player-count"]))
     if factions is None:
         notes.append("No game XML: only the name and build-pad rules apply (no capture points, "

@@ -110,7 +110,7 @@ def test_warnings_shown_with_confidence(make_window, app, shell):
     panel = open_gameplay(window, app, document, shell)
     texts = panel.warning_texts()
     assert any("Team_01 has none" in t and t.endswith("[OBSERVED]") for t in texts)
-    assert any("num_players is 3" in t and "THEORY" in t and t.endswith("[THEORY (E3)]") for t in texts)
+    assert any("num_players is 3" in t and "lists it as (3)" in t and t.endswith("[OBSERVED (E3)]") for t in texts)
     assert any("owned past" in t for t in texts) and any("outside the playable bounds" in t for t in texts)
     item = next(panel.warnings.item(i) for i in range(panel.warnings.count())
                 if panel.warnings.item(i).data(Qt.UserRole + 1) == "start-gap")
