@@ -1099,6 +1099,84 @@ Use **Export** in the preview dialog. If replacing a preview, enable
 **Replace the existing lobby preview** first.
 The exporter refuses the game's own Data folder.
 
+### Test again (F5)
+
+**File > Test again** (**F5**) repeats the test with one key, using the
+game folder, mod folder, slot and Windowed choice the Test in Game dialog
+remembered:
+
+1. It saves the map when it has unsaved changes (no prompt).
+2. It installs the map into the slot, as Test in game does.
+3. When **Export the lobby preview with the test** is on (the default), it
+   writes the lobby preview as `<mod>\Data\Art\Textures\<SLOT>.DDS`. The
+   game reads a map's lobby picture by its file name, and the installed
+   map is named after the slot, so this is the picture the skirmish list
+   shows for it. The preview is rewritten on every run, as the slot's
+   `.TED` is. When the file there is not one TED-Edit wrote (TED-Edit
+   remembers the last preview it wrote for each slot), it is first copied
+   once to `<SLOT>.DDS.bak`, and the status bar says so. An earlier backup
+   is never overwritten: a different file goes to `.bak2`, `.bak3` and so
+   on. A failed preview leaves the old file as it was, says why, and the
+   test still runs. Space maps get no preview (no terrain to draw).
+4. If the game is already running, **Close a running game first** decides
+   what happens: **Ask** (the default) asks first, **Always** closes it,
+   and **Never** leaves it running. Closing asks the game's window to
+   close and terminates the game if it is still running 10 seconds later.
+   When the game is left running, nothing is launched; the slot and the
+   preview are still installed. Only `swfoc.exe` or `StarWarsG.exe`
+   running from the game folder counts as the game; nothing else is ever
+   closed.
+5. It waits for the game to exit and then 5 seconds more (an immediate
+   relaunch can fail), and launches the game.
+
+Without remembered settings (no slot yet, a game folder without the game,
+or a slot of the other map kind) F5 opens the Test in Game dialog first;
+**OK** there stores the settings and Test again carries on. Both options
+are in that dialog, in the **Test again (F5)** group. **Test in game…**
+(Ctrl+G) is unchanged: it installs and launches, and it does not export
+the preview or close a running game.
+
+While Test again closes the game or waits to relaunch, or while a launched
+game is still starting (its launcher has exited and the game has not
+appeared yet, for at most 10 seconds), pressing F5 again is refused, and
+the status bar says why. Pressing F5 while the launched game runs closes
+it (as the option says) and launches again; the game TED-Edit just
+launched counts as running even before the process list shows it, so F5
+never starts a second copy beside it. Opening another map cancels a
+pending close or relaunch and leaves the game as it is.
+
+Right before it launches, Test again checks once more, and only this check
+lets the launch through. It launches nothing, and says why, while a game it
+launched earlier is still starting or running, or could not be followed
+to its end; while any game runs under the game folder; and when the
+process list, or a game process in it, cannot be read. When the game
+folder holds only `StarWarsG.exe`, that is the game itself, so there is no
+launcher hand-over: the run ends when that game exits.
+
+F5 always runs the save gate: an edit still typed in a panel is checked
+and applied first (an invalid one stops F5 and says why), and the map is
+saved when it then has unsaved changes. Only a game that TED-Edit has
+checked, through the process it holds, to be `swfoc.exe` or
+`StarWarsG.exe` under the game folder is asked to close or terminated;
+the check is made again just before a terminate. If Windows cannot say
+whether the game is still running, Test again stops there and says why;
+it never takes that for an exit, so nothing is launched beside it.
+
+### Game Log
+
+The **Game Log** panel (a Legacy dock in the View menu, hidden at first;
+the **Game Log** tab on the Modern right panel) lists the files in the
+game's log folder (`log` under the game folder) that are new or changed
+since Test again launched the game. The list fills when the game exits,
+when you press **Refresh**, and when you come back to TED-Edit after the
+run. Select a file to read its text (the last 256 KB of a long file).
+The retail game writes only crash and collector logs (`CrashLog.txt`,
+`PGCrashCollector.txt`), so a run without a crash may list nothing.
+A log folder that does not exist yet lists nothing; one that cannot be
+read is reported in the panel and the status bar, never shown as empty.
+UTF-16 logs are read by the mark at the start of the file, also when only
+their tail is shown.
+
 ## Known limitations
 
 - Space maps have no land terrain tools, lighting bake or feature authoring.

@@ -236,6 +236,12 @@ class SessionController(ToolController):
                 transaction_boundary="file", legacy_alias="Generate Map Preview"),
         Command("file.test_in_game", "Test in game…", "test_in_game", shortcut=("Ctrl+G",),
                 availability=_test_game, transaction_boundary="file"),
+        # Phase 7 W7 (B24): save, install, preview, close a running game if
+        # allowed, relaunch; the Test in Game dialog when nothing is remembered.
+        Command("file.test_again", "Test again", "test_again", shortcut=("F5",),
+                availability=_test_game, transaction_boundary="file",
+                tooltip="Test again: save, install to the remembered slot, export the lobby preview, "
+                        "close the running game if allowed and launch (F5)"),
         Command("app.quit", "&Quit", "quit", target_document="none", shortcut=("std:Quit",),
                 transaction_boundary="none"),
         Command("edit.undo", "Undo", "undo", shortcut=("Ctrl+Z",), availability=_undo),
@@ -388,6 +394,9 @@ class SessionController(ToolController):
 
     def test_in_game(self):
         return self.host.test_in_game()
+
+    def test_again(self):
+        return self.host.test_again()
 
     def quit(self):
         return self.host.close()

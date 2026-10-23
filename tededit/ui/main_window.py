@@ -47,7 +47,9 @@ from .background import (Task, index_install, load_slot_images, load_feature_tex
                          build_object_templates, build_xml_catalogue, cancel_object_templates)
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
-from .test_game import TestGameDialog
+from .game_log import TestLoop
+from .test_game import TestGameDialog, close_running_setting, export_preview_setting
+from .. import testgame
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
 from .new_map_dialog import NewMapDialog
 
@@ -166,6 +168,7 @@ class MainWindow(QMainWindow):
     features_dock = property(lambda self: self._dock("features"))
     gameplay_dock = property(lambda self: self._dock("gameplay"))
     check_dock = property(lambda self: self._dock("check"))
+    game_log_dock = property(lambda self: self._dock("game_log"))
     binder = property(lambda self: self.shell.binder)
 
     def __init__(self, parent=None):
@@ -179,6 +182,9 @@ class MainWindow(QMainWindow):
         self.controllers = Controllers(self.session, host=self, prompts=QtPrompts(self))
         for controller in self.controllers.all():
             controller.status.connect(self._controller_status)
+        # Phase 7 W7: Test again's running part and the Game Log's source.
+        self.test_loop = TestLoop(self)
+        self.test_loop.reported.connect(self._test_loop_changed)
         self._rasters = {}
         self._elevation_limits = None
         self._height_stale = False
@@ -650,6 +656,7 @@ class MainWindow(QMainWindow):
         self.revert_action = self._command_action(file_menu, "file.revert")
         self.export_preview_action = self._command_action(file_menu, "file.export_preview")
         self.test_game_action = self._command_action(file_menu, "file.test_in_game")
+        self.test_again_action = self._command_action(file_menu, "file.test_again")
         self.lighting_action = QAction("Recompute lighting on save", self)
         self.lighting_action.setStatusTip("Bake the terrain lighting through the kernel at the next save")
         self.lighting_action.setCheckable(True)
@@ -865,9 +872,29 @@ class MainWindow(QMainWindow):
         self._configure_settings_panel(None)
         self._configure_features(None, False)
         self.controllers.zones.set("zone_mode", "")
+        self.test_loop.map_replaced()     # no pending close or relaunch survives the map (W7)
         if self.document is not None and self._document_changed in self.document.callbacks:
             self.document.callbacks.remove(self._document_changed)
         self.session.set_document("map", None)
+
+    def _commit_pending_edits(self):
+        """Validate and commit the shell's pending panel drafts, the first
+        half of the save gate: (True, "") or (False, the reason, shown)."""
+        if self.shell is None:
+            return True, ""
+        invalid = self.shell.validate_pending()
+        if invalid is not None:
+            widget, reason = invalid
+            self.controllers.objects.report("warning", reason)
+            self.shell.focus_pending(widget)
+            return False, reason
+        try:
+            self.shell.commit_pending()
+        except Exception as exc:
+            reason = error_message(exc)
+            self.controllers.objects.report("warning", reason)
+            return False, reason
+        return True, ""
 
     def show_document(self, document):
         self.controllers.end_stroke()
@@ -1873,18 +1900,8 @@ class MainWindow(QMainWindow):
         self._end_stroke()
         if self.document is None or not (self.document.editable or self.document.objects_editable):
             return False
-        if self.shell is not None:
-            invalid = self.shell.validate_pending()
-            if invalid is not None:
-                widget, reason = invalid
-                self.controllers.objects.report("warning", reason)
-                self.shell.focus_pending(widget)
-                return False
-            try:
-                self.shell.commit_pending()
-            except Exception as exc:
-                self.controllers.objects.report("warning", error_message(exc))
-                return False
+        if not self._commit_pending_edits()[0]:
+            return False
         if path is None and self.document.path is None:
             return self.save_as()
         try:
@@ -1934,6 +1951,9 @@ class MainWindow(QMainWindow):
             controllers = getattr(self, "controllers", None)
             if controllers is not None:
                 controllers.gameplay.recheck_inputs()
+            loop = getattr(self, "test_loop", None)
+            if loop is not None:
+                loop.recheck()          # the game's log folder, after a run (W7)
 
     def closeEvent(self, event):
         from .theme import set_default_variant
@@ -1963,6 +1983,7 @@ class MainWindow(QMainWindow):
             self._settle_timer.stop()
             collector.release()
             kernel.forget_readonly_parses()
+            self.test_loop.stop()       # follows no game further; closes or launches nothing
             self._detach_tasks()
             # The map is saved, unchanged or explicitly discarded here, so the
             # recovery copy has no edits left to protect.
@@ -2074,11 +2095,154 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel)
             if answer != QMessageBox.StandardButton.Save or not self.save_map():
                 return False
+        folder = self.settings.value("modFolder", "")
         dialog = TestGameDialog(doc, self.settings, self.game_data, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        self._mod_folder_may_have_changed(folder)
+        if not accepted:
             return False
         self.statusBar().showMessage(f"Installed {dialog.installed_path}; launched {dialog.executable.name}")
         return True
+
+    def _mod_folder_may_have_changed(self, before):
+        """The Test in Game dialog stores the mod folder Settings > Choose
+        mod folder sets too; Check map's C10 reads it."""
+        if self.settings.value("modFolder", "") != before:
+            self.controllers.gameplay.mod_folder_changed()
+
+    def _test_again_settings(self, doc):
+        """The remembered game folder, mod folder, slot and Windowed choice,
+        or None and why they cannot be used for this map."""
+        settings = self.settings
+        root, mod = str(settings.value("gameFolder", "") or ""), str(settings.value("modFolder", "") or "")
+        slot = str(settings.value("testGameSlot", "") or "").strip().upper()
+        if not slot:
+            return None, "no skirmish slot is remembered"
+        if not root:
+            return None, "no game folder is remembered"
+        if not mod:
+            return None, "no mod folder is remembered"
+        try:
+            testgame.game_executable(root)
+            testgame.check_destination(root, mod, slot)
+        except ValueError as exc:
+            return None, str(exc)
+        kind = str(getattr(doc, "kind", "") or "").upper()
+        if not slot.startswith(f"_MP_{kind}_"):
+            return None, f"the remembered slot {slot} is not a {kind.lower() or 'matching'} slot"
+        windowed = settings.value("testGameWindowed", True, type=bool)
+        return (Path(root), Path(mod), slot, windowed), ""
+
+    def test_again(self, _checked=False):
+        """Test again (F5, Phase 7 W7): save, install to the remembered slot
+        and mod, export the slot's lobby preview, then close a running game if
+        allowed and launch. The closing, the wait and the launch run from
+        ``test_loop``'s timers, never a wait on this thread. Without
+        remembered settings the Test in Game dialog asks for them first."""
+        self._end_stroke()
+        doc = self.document
+        if doc is None:
+            return False
+        loop = self.test_loop
+        loop.advance()            # a launcher that exited since the last poll is in the hand-over now
+        if loop.busy:
+            self.statusBar().showMessage(loop.busy_reason())
+            return False
+        remembered, reason = self._test_again_settings(doc)
+        if remembered is None:
+            folder = self.settings.value("modFolder", "")
+            dialog = TestGameDialog(doc, self.settings, self.game_data, self, launch=False)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            self._mod_folder_may_have_changed(folder)
+            if not accepted:
+                self.statusBar().showMessage(f"Test again cancelled ({reason})")
+                return False
+            remembered, reason = self._test_again_settings(doc)
+            if remembered is None:
+                self.statusBar().showMessage(f"Test again stopped: {reason}")
+                return False
+        root, mod, slot, windowed = remembered
+        # The save gate, always: panel drafts can be pending on a clean map,
+        # and only committing them makes it dirty.
+        ok, reason = self._commit_pending_edits()
+        if not ok:
+            self.statusBar().showMessage(f"Test again stopped: {reason}")
+            return False
+        if (doc.dirty or doc.path is None) and not self.save_map():
+            self.statusBar().showMessage("Test again stopped: the map was not saved")
+            return False
+        try:
+            installed = testgame.install_test_map(doc.path, root, mod, slot)
+        except Exception as exc:
+            return self._test_again_failed(error_message(exc))
+        notes = [f"installed {installed.name}"]
+        if export_preview_setting(self.settings):
+            notes.append(self._export_slot_preview(doc, root, mod, slot))
+        try:
+            # Held handles, validated through themselves (P7-K4): the
+            # process asked about is the process closed, whatever its id
+            # names by the time the answer comes.
+            running = loop.detect(root)
+        except Exception as exc:
+            return self._test_again_failed(f"Could not check for a running game: {error_message(exc)}. "
+                                           f"The map was installed; nothing was launched.")
+        try:
+            close = False
+            if running:
+                policy = close_running_setting(self.settings)
+                if policy == "Ask":
+                    answer = QMessageBox.question(
+                        self, "Close the running game?",
+                        f"The game is running (process {', '.join(str(p.pid) for p in running)}). Close it "
+                        f"and launch the test? It is asked to close, and terminated if it has not closed "
+                        f"after {loop.close_timeout:g} s.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No)
+                    close = answer == QMessageBox.StandardButton.Yes
+                else:
+                    close = policy == "Always"
+            if self._closed or self.document is not doc:
+                for process in running:
+                    process.release()
+                self.statusBar().showMessage("Test again stopped: the map was replaced while it asked; "
+                                             "nothing was closed or launched")
+                return False
+        except BaseException:
+            for process in running:
+                process.release()
+            raise
+        loop.start(root, mod, windowed, running, close, notes)     # takes the handles over
+        return True
+
+    def _test_again_failed(self, text):
+        self.statusBar().showMessage(f"Test again failed: {text}")
+        QMessageBox.critical(self, "Test again failed", text)
+        return False
+
+    def _export_slot_preview(self, doc, root, mod, slot):
+        """Write the slot's lobby preview; the status note it leaves. A
+        preview TED-Edit did not write is kept as .bak first; a failure leaves
+        the old file and is reported, and the test still runs."""
+        if getattr(doc, "heights", None) is None:
+            return "no lobby preview (a space map has no terrain to draw)"
+        key = f"testGame/previewHash/{slot}"
+        try:
+            path = testgame.slot_preview_path(mod, slot, game_root=root)
+            backup = testgame.preview_backup(path, str(self.settings.value(key, "") or "") or None)
+            image = render_preview(doc, self.game_data)
+            written, digest = testgame.write_slot_preview(path, image)
+        except Exception as exc:
+            return f"the lobby preview was not written: {error_message(exc)}"
+        self.settings.setValue(key, digest)
+        self.controllers.gameplay.inputs_changed()     # C10 reads whether a preview exists
+        note = f"lobby preview {written.name}"
+        if backup is not None:
+            note += f" (the preview TED-Edit had not written was kept as {backup.name})"
+        return note
+
+    def _test_loop_changed(self):
+        loop = self.test_loop
+        self.statusBar().showMessage("Test again: " + "; ".join((*loop.notes, loop.message)))
 
     def export_lobby_preview(self):
         self._end_stroke()

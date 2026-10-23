@@ -147,7 +147,8 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
                           "properties": "PropertiesDock", "placement": "PlacementDock",
                           "cinematics": "CinematicsDock", "events": "EventsDock",
                           "settings": "SettingsDock", "features": "FeaturesDock",
-                          "gameplay": "GameplayDock", "check": "CheckDock"}[name])
+                          "gameplay": "GameplayDock", "check": "CheckDock",
+                          "game_log": "GameLogDock"}[name])
     allocated = []
     original = cls.__init__
 

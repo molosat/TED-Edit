@@ -9,6 +9,7 @@ from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
 from .history_tab import HistoryTab
 from ..check_panel import CheckPanel
+from ..game_log import GameLogPanel
 from ..gameplay_panel import GameplayPanel
 from ..theme import apply_theme, retag, theme_batch
 from ..theme.widgets import SegmentedControl, ValueSlider
@@ -127,6 +128,7 @@ class RightPanel(QWidget):
         self.history = HistoryTab(window, binder, self.tabs)
         self.gameplay = GameplayPanel(window, binder, self.tabs)
         self.check = CheckPanel(window, binder, self.tabs)
+        self.game_log = GameLogPanel(window, binder, self.tabs)
         self.tabs.addTab(self.selection, "Selection")
         self.tabs.addTab(self.outliner, "Outliner")
         self.tabs.addTab(self.layers, "Layers")
@@ -134,6 +136,7 @@ class RightPanel(QWidget):
         self.tabs.addTab(self.details, "Tool Details")
         self.tabs.addTab(self.gameplay, "Gameplay")
         self.tabs.addTab(self.check, "Check")
+        self.tabs.addTab(self.game_log, "Game Log")
         self.tabs.currentChanged.connect(self._show_layers)
 
     @theme_batch()
