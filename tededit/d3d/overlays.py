@@ -244,24 +244,10 @@ def space_rectangle(bounds, colour):
 
 
 def map_bounds(document):
-    """Bounds minis of c:1/c:103: land playable 5/6; space extent 4/5 and
-    playable 7/8 (OBSERVED against the traced lines). None when absent."""
-    if document is None:
-        return None
-    from .. import kernel
-    canvas = kernel.import_kernel_module("ted_canvas")
-    nodes = document.tree.find_all(canvas.BOUNDS_PATH)
-    if not nodes:
-        return None
-    minis = canvas._minis_by_id(nodes[0], "map bounds")
-
-    def pair(a, b):
-        if a not in minis or b not in minis:
-            return None
-        return tuple(tuple(canvas._vec3_mini(minis, key, "map bounds")[:2]) for key in (a, b))
-    if document.kind == "space":
-        return {"extent": pair(4, 5), "playable": pair(7, 8)}
-    return {"playable": pair(5, 6)}
+    """The document's c:1/c:103 bounds (MapDocument.map_bounds: land playable
+    5/6; space extent 4/5 and playable 7/8), read from its settings preview.
+    None without a document or a bounds record."""
+    return None if document is None else document.map_bounds()
 
 
 def boundary_lines(kind, bounds, heights=None, water=0.):

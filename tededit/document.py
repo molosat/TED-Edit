@@ -54,13 +54,35 @@ MARKER_HINT_WRITES_VERIFIED = True
 STARTING_OBJECT_WRITES_VERIFIED = True
 
 
-def _read_playable_bounds(tree):
+def _read_playable_bounds(tree, kind="land"):
+    """The c:1/c:103 playable pair: land minis 5/6; space 7/8 (a space
+    record's 4/5 are the outer extent and 6 is absent, ted_fields s-series)."""
     canvas = kernel.import_kernel_module("ted_canvas")
     nodes = tree.find_all(canvas.BOUNDS_PATH)
     if not nodes:
         return None
     minis = canvas._minis_by_id(nodes[0], "playable bounds")
-    return tuple(canvas._vec3_mini(minis, key, "playable bounds")[:2] for key in (5, 6))
+    keys = (7, 8) if kind == "space" else (5, 6)
+    return tuple(tuple(canvas._vec3_mini(minis, key, "playable bounds")[:2]) for key in keys)
+
+
+def _read_map_bounds(tree, kind):
+    """Bounds minis of c:1/c:103: land playable 5/6; space extent 4/5 and
+    playable 7/8 (OBSERVED against the traced lines). None when absent, a
+    pair None when either of its minis is."""
+    canvas = kernel.import_kernel_module("ted_canvas")
+    nodes = tree.find_all(canvas.BOUNDS_PATH)
+    if not nodes:
+        return None
+    minis = canvas._minis_by_id(nodes[0], "map bounds")
+
+    def pair(a, b):
+        if a not in minis or b not in minis:
+            return None
+        return tuple(tuple(canvas._vec3_mini(minis, key, "map bounds")[:2]) for key in (a, b))
+    if kind == "space":
+        return {"extent": pair(4, 5), "playable": pair(7, 8)}
+    return {"playable": pair(5, 6)}
 
 
 def _bounds_xy(value):
@@ -473,7 +495,10 @@ class MapDocument:
         # Settings/transform snapshots change for every settings writer and are
         # restored by Undo/Redo. The source identity also refreshes after Save.
         # Keep kernel refusals cached on the same revision as successful reads.
-        revision = self.settings_revision
+        # Every read here parses the preview bytes, so a live colour preview's
+        # overrides (part of settings_revision, a new tuple on every access)
+        # are left out of the key: they change no bounds or environments.
+        revision = (self._settings_signature, self.original_bytes)
         if (self._read_cache_revision is None
                 or any(a is not b for a, b in zip(self._read_cache_revision, revision))):
             self._derived_reads.clear()
@@ -964,13 +989,22 @@ class MapDocument:
         return self.zones[index]
 
     def playable_bounds(self):
-        """Playable x/y limits from c:1/c:103 minis 5 and 6 of the current
-        settings preview (a map.playable_min/max edit is staged there, not in
-        ``tree``), kept until the settings revision changes: object edits
-        reuse it; settings edits, transforms, Undo, Redo and Save read it
-        again. Previews (the Spline mode) read the retained value. A refusal
-        is kept with the revision as a value is."""
-        return self._cached_read("playable_bounds", _read_playable_bounds)
+        """Playable x/y limits from c:1/c:103 of the current settings preview
+        (land minis 5 and 6, space 7 and 8; a map.playable_min/max or
+        map.space_playable_min/max edit is staged there, not in ``tree``),
+        kept until the settings revision changes: object edits reuse it;
+        settings edits, transforms, Undo, Redo and Save read it again.
+        Previews (the Spline mode) read the retained value. A refusal is kept
+        with the revision as a value is."""
+        kind = self.kind
+        return self._cached_read("playable_bounds", lambda ted: _read_playable_bounds(ted, kind))
+
+    def map_bounds(self):
+        """The bounds the 3D view outlines, from the current settings preview
+        and kept with the settings revision as playable_bounds is: land
+        {"playable": ...}; space {"extent": ..., "playable": ...}."""
+        kind = self.kind
+        return self._cached_read("map_bounds", lambda ted: _read_map_bounds(ted, kind))
 
     def _footprint_cells(self, type_crc, position, heading):
         from .placement_tools import footprint_cells

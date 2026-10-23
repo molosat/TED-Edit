@@ -77,6 +77,23 @@ def overlay_texture_names():
     return dict(_TEXTURES)
 
 
+def _bounds_revision(document):
+    """The parts of the document's settings revision that the bounds and the
+    water level follow: its settings signature and opened bytes. A live
+    colour preview's overrides (a new tuple on every access) are left out."""
+    revision = getattr(document, "settings_revision", None)
+    return None if revision is None else tuple(revision[:2])
+
+
+def _same_revision(built, document):
+    """Whether the document's bounds revision is the one ``built`` holds
+    (its parts compared by identity, as MapDocument._cached_read does)."""
+    current = _bounds_revision(document)
+    if built is None or current is None:
+        return built is current
+    return len(built) == len(current) and all(a is b for a, b in zip(built, current))
+
+
 class OverlayScene:
     def __init__(self, renderer, effects):
         self.renderer, self.effects = renderer, effects
@@ -99,6 +116,8 @@ class OverlayScene:
         self._terrain_dirty = True
         self._boundary = []            # [(mesh, vertex count)]
         self._boundary_failures, self._boundary_dirty = [], True
+        self._boundary_revision = None  # the document's bounds revision it was built for
+        self._boundary_inputs = None    # (bounds, water) it was built from
         self._rings = self._rings_key = None   # (mesh, vertex count), build key
         self._rings_for = None                 # (model, document) the rings were built for
         self._ring_failures = []
@@ -502,15 +521,31 @@ class OverlayScene:
         from .terrain_lighting import _read
         return float(_read(self._document, "terrain.water_table_height", None, 0.)) if self._document else 0.
 
+    def _boundary_changed(self):
+        """After a settings change (a bounds or water edit, its Undo or Redo,
+        Save, or another setting): whether the outline's inputs moved. Only
+        real changes release and recreate its meshes."""
+        self._boundary_revision = _bounds_revision(self._document)
+        if self._boundary_inputs is None:
+            return True
+        try:
+            return (overlays.map_bounds(self._document), self._water()) != self._boundary_inputs
+        except Exception as exc:
+            if not _recoverable(exc):
+                raise
+            return True   # the rebuild reports it
+
     def _build_boundary(self):
         for mesh, _ in self._boundary:
             self.renderer.release_mesh(mesh)
         self._boundary, failures = [], []
         model, document = self._model, self._document
+        self._boundary_revision, self._boundary_inputs = _bounds_revision(document), None
         if model is not None and document is not None:
             try:
                 kind = "space" if model.heights is None else "land"
-                lines = overlays.boundary_lines(kind, overlays.map_bounds(document), model.heights, self._water())
+                self._boundary_inputs = bounds, water = overlays.map_bounds(document), self._water()
+                lines = overlays.boundary_lines(kind, bounds, model.heights, water)
                 for array in lines:
                     self._boundary.append((self.renderer.set_prim_mesh(array, FVF_LINE), len(array)))
             except Exception as exc:
@@ -647,6 +682,8 @@ class OverlayScene:
         self._sync_presets()
         if self._terrain_dirty:
             self._build_terrain()
+        if not self._boundary_dirty and not _same_revision(self._boundary_revision, self._document):
+            self._boundary_dirty = self._boundary_changed()
         if self._boundary_dirty:
             self._build_boundary()
         self._sync_rings()

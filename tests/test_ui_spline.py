@@ -319,21 +319,14 @@ def test_apply_never_commits_a_plan_older_than_its_inputs(spline_window, monkeyp
     assert len(doc.objects) == 6 + len(kept)
 
 
-def test_2d_space_picking_follows_bounds_edits(make_window, app, monkeypatch):
+def test_2d_space_picking_follows_bounds_edits(make_window, app):
     """The 2D view's space picking bounds follow a settings edit, its Undo
-    and its Redo without reopening the map. MapDocument.playable_bounds
-    reads the land minis (5/6) and refuses a space record, so the space
-    playable pair (minis 7/8, the writable fields) stands in for it here."""
-    from tededit import fields
+    and its Redo without reopening the map: MapDocument.playable_bounds
+    reads the space playable pair (minis 7/8), inset from the +-5000 outer
+    extent, which picking no longer falls back to."""
     from tededit.raster import world_to_grid
     window = make_window()
     doc = object_map("space")
-
-    def space_playable():
-        lo, hi = (fields.read_value(doc, name) for name in ("map.space_playable_min", "map.space_playable_max"))
-        return tuple(lo[:2]), tuple(hi[:2])
-
-    monkeypatch.setattr(doc, "playable_bounds", space_playable)
     window.show_document(doc)
     app.processEvents()
     view = window.view
@@ -343,6 +336,7 @@ def test_2d_space_picking_follows_bounds_edits(make_window, app, monkeypatch):
         return view._pick_ground(QPointF(pos), allow_outside=False) is not None
 
     assert view._ground_bounds == (-4600.0, -4600.0, 4600.0, 4600.0) and picks(4300.0, 0.0)
+    assert not picks(4800.0, 0.0)      # inside the outer extent, outside the playable rectangle
     assert doc.set_field("map.space_playable_max", None, (4000.0, 4000.0, 0.0))
     app.processEvents()
     assert view._ground_bounds == (-4600.0, -4600.0, 4000.0, 4000.0) and not picks(4300.0, 0.0)
