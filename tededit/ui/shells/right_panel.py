@@ -8,6 +8,8 @@ from ..controls import build_control
 from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
 from .history_tab import HistoryTab
+from ..check_panel import CheckPanel
+from ..gameplay_panel import GameplayPanel
 from ..theme import apply_theme, retag, theme_batch
 from ..theme.widgets import SegmentedControl, ValueSlider
 from ..timers import call_later
@@ -123,11 +125,15 @@ class RightPanel(QWidget):
         self.selection = SelectionTab(window, binder, self.tabs)
         self.outliner = OutlinerTab(window, binder, self.tabs)
         self.history = HistoryTab(window, binder, self.tabs)
+        self.gameplay = GameplayPanel(window, binder, self.tabs)
+        self.check = CheckPanel(window, binder, self.tabs)
         self.tabs.addTab(self.selection, "Selection")
         self.tabs.addTab(self.outliner, "Outliner")
         self.tabs.addTab(self.layers, "Layers")
         self.tabs.addTab(self.history, "History")
         self.tabs.addTab(self.details, "Tool Details")
+        self.tabs.addTab(self.gameplay, "Gameplay")
+        self.tabs.addTab(self.check, "Check")
         self.tabs.currentChanged.connect(self._show_layers)
 
     @theme_batch()

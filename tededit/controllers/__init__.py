@@ -184,3 +184,6 @@ CONTROLLER_CLASSES.extend([CinematicsController, EventsController])
 
 from .camera import CameraController  # noqa: E402
 CONTROLLER_CLASSES.append(CameraController)
+
+from .gameplay import GameplayController  # noqa: E402
+CONTROLLER_CLASSES.append(GameplayController)

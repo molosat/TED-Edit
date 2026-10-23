@@ -616,6 +616,8 @@ MAGENTA, GREEN, YELLOW, WHITE, RED = 0xFFFF00FF, 0xFF00FF00, 0xFFFFFF00, 0xFFFFF
 CYAN = 0xFF40E0FF          # Ramp and Plateau outlines (W1)
 ORANGE = 0xFFFF9020        # the live mirror axes (W4)
 GREY = 0xFFB0B0B0          # the playable bounds' own centre, when not symmetric (W4)
+PATH_START = 0xFFFF60D0    # balance report: start-to-start paths (W6)
+PATH_PAD = 0xFF60FFB0      # balance report: each start's path to its nearest pad (W6)
 SHAPE_SURFACE_ALPHA = 0.2  # the predicted Ramp and Plateau surface (W1), drawn as an x-ray
 DRAPE_STEP = 10.0          # world units between draped samples (W1, W2)
 # Cinematic overlays (inventory §16 Overlays, §20 C9): dark-blue camera and
@@ -784,6 +786,13 @@ def feature_overlay_lines(state, geometry=None):
             parts.append(draped_polyline((a, b), heights, ORANGE))
         for a, b in mirror.bounds_axes:
             parts.append(draped_polyline((a, b), heights, GREY))
+    paths = getattr(state, "balance", None)
+    if paths is not None:
+        # The balance report's paths (W6), draped; rebuilt only with the overlay.
+        for path in paths.starts:
+            parts.append(draped_polyline(path, heights, PATH_START))
+        for path in paths.pads:
+            parts.append(draped_polyline(path, heights, PATH_PAD))
     shape = getattr(state, "shape", None)
     if shape is not None:
         for outline in (shape.outline, *shape.images):

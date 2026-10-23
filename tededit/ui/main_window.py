@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import shiboken6
-from PySide6.QtCore import QByteArray, QSettings, QThreadPool, QTimer, Qt, Slot
+from PySide6.QtCore import QByteArray, QEvent, QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
 
@@ -164,6 +164,8 @@ class MainWindow(QMainWindow):
     events_dock = property(lambda self: self._dock("events"))
     settings_dock = property(lambda self: self._dock("settings"))
     features_dock = property(lambda self: self._dock("features"))
+    gameplay_dock = property(lambda self: self._dock("gameplay"))
+    check_dock = property(lambda self: self._dock("check"))
     binder = property(lambda self: self.shell.binder)
 
     def __init__(self, parent=None):
@@ -674,6 +676,7 @@ class MainWindow(QMainWindow):
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
         self.resize_map_action = self._command_action(tools_menu, "map.resize")
         self.mirror_half_action = self._command_action(tools_menu, "map.mirror_half")
+        self.check_map_action = self._command_action(tools_menu, "map.check")
         self.map_properties_action = self._command_action(tools_menu, "map.properties")
         self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
         self._command_action(tools_menu, "tool.events")
@@ -1830,6 +1833,7 @@ class MainWindow(QMainWindow):
             self.placement_dock.refresh()
             self.placement_dock._template_inputs = self._template_inputs()
         self.controllers.objects.catalogue_changed()
+        self.controllers.gameplay.catalogue_changed()
         self.controllers.request_refresh(self.controllers.objects)
 
     def _request_catalog_actions(self):
@@ -1900,6 +1904,7 @@ class MainWindow(QMainWindow):
         self._clear_autosave()
         self._request_actions()
         self._settle_timer.start(collector.delay_ms())
+        self.controllers.gameplay.saved()       # Check map on save, when the option is on
         return True
 
     def save_as(self, _checked=False):
@@ -1920,6 +1925,15 @@ class MainWindow(QMainWindow):
             self._clear_autosave()
             return True
         return False
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and not getattr(self, "_closed", False):
+            # Back from another application: C10's lobby preview may have
+            # been written or removed outside the editor (no file watcher).
+            controllers = getattr(self, "controllers", None)
+            if controllers is not None:
+                controllers.gameplay.recheck_inputs()
 
     def closeEvent(self, event):
         from .theme import set_default_variant
@@ -1987,12 +2001,33 @@ class MainWindow(QMainWindow):
                                                 str(self.settings.value("modFolder", "")))
         if path:
             self.settings.setValue("modFolder", path)
+            self.controllers.gameplay.mod_folder_changed()     # Check map's C10 input
             if self._game_root is not None:
                 self.set_game_folder(self._game_root)
         return path
 
+    def mod_folder(self):
+        """The mod folder Settings > Choose mod folder set, None without one."""
+        folder = self.settings.value("modFolder", "")
+        return Path(folder) if folder else None
+
+    def show_check_panel(self):
+        """Show Check map's findings: the Legacy dock or the Modern tab."""
+        if self.shell is None:
+            return
+        if self.shell.name == "legacy":
+            dock = self.check_dock
+            if dock is not None:
+                dock.show()
+                dock.raise_()
+            return
+        panel = getattr(self.shell, "right_panel", None)
+        if panel is not None and hasattr(panel, "check"):
+            panel.tabs.setCurrentWidget(panel.check)
+
     def clear_mod_folder(self):
         self.settings.remove("modFolder")
+        self.controllers.gameplay.mod_folder_changed()
         if self._game_root is not None:
             self.set_game_folder(self._game_root)
         else:
@@ -2067,6 +2102,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Lobby preview export failed", error_message(exc))
             return False
         self.statusBar().showMessage(f"Lobby preview written: {written}")
+        self.controllers.gameplay.inputs_changed()   # C10 reads whether the preview exists
         return True
 
     def _detach_tasks(self):
@@ -2078,6 +2114,8 @@ class MainWindow(QMainWindow):
         """
         self._closed = True
         self._background_ready.set()  # let in-flight jobs finish and drop their results
+        self.controllers.gameplay.stop_runs()   # a running balance report stops at its next check
+        getattr(self, "_task_callbacks", {}).clear()
         cancel_object_templates()  # a templates job blocked on its workers returns at once
         pool = QThreadPool.globalInstance()
         for task in (*self._tasks.values(), *self._autosave_running):
@@ -2102,6 +2140,34 @@ class MainWindow(QMainWindow):
         self._deferred_task_results.clear()
         self._autosave_running.clear()
         self._autosave_task = None
+
+    def run_background(self, name, operation, deliver):
+        """Run ``operation`` on the task pool and hand its result (or the
+        exception it raised) to ``deliver`` on the GUI thread. The window
+        keeps only a weak reference to ``deliver``; a result arriving after
+        its owner or the window is gone is dropped."""
+        import weakref
+        self._background_serial = getattr(self, "_background_serial", 0) + 1
+        key = ("callback", self._game_generation, self._map_generation, name, self._background_serial)
+        callbacks = getattr(self, "_task_callbacks", None)
+        if callbacks is None:
+            callbacks = self._task_callbacks = {}
+        callbacks[key] = weakref.WeakMethod(deliver)
+        self._start_task(key, operation)
+        return key
+
+    def ensure_occupancy(self):
+        """True when every type on the land map has its obstacle footprint
+        and runtime occupancy; otherwise starts reading the missing ones on
+        a worker (the gameplay controller hears when they arrive)."""
+        document = self.document
+        if document is None or document.kind != "land":
+            return True
+        missing = self._uncached_footprints({obj.type_crc for obj in document.objects})
+        if missing:
+            self._resolve_footprints(missing)
+            return False
+        return True
 
     def _start_task(self, key, operation, *, at_once=False):
         if self._closed:
@@ -2299,6 +2365,14 @@ class MainWindow(QMainWindow):
 
     def _apply_task_result(self, key, result):
         self._update_progress()
+        if key[0] == "callback":
+            # run_background: the owner checks its own inputs, whatever the
+            # game or map generation now is.
+            deliver = getattr(self, "_task_callbacks", {}).pop(key, None)
+            method = None if deliver is None else deliver()
+            if method is not None:
+                method(result)
+            return
         if key[1] != self._game_generation:
             return
         if key[0] == 'thumbnails':
@@ -2384,6 +2458,7 @@ class MainWindow(QMainWindow):
                 runtime.update({self._footprint_key(t): value for t, (_, value) in result.items()})
                 self._occupancies = runtime
                 self._push_obstacles()
+                self.controllers.gameplay.occupancy_arrived()
         elif key[0] == "feature_composite":
             if key[2] != self._map_generation or key[3] != self._feature_composite_serial:
                 return

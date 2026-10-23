@@ -629,7 +629,9 @@ class ModernShell(Shell):
     def save_layout(self):
         return QByteArray(json.dumps({"version": 1, "entry": self.entry,
             "details": self.right_panel.controller_id, "pinned": self.right_panel.pinned,
-            "tab": self.right_panel.tabs.currentIndex(), "panel_width": self.right_panel.width(),
+            "tab": self.right_panel.tabs.currentIndex(),
+            "tab_name": self.right_panel.tabs.currentWidget().objectName(),
+            "panel_width": self.right_panel.width(),
             "browser_collapsed": self.browser.collapsed}).encode("utf-8"))
 
     def restore_layout(self, data):
@@ -647,7 +649,8 @@ class ModernShell(Shell):
         tab = layout.get("tab", 0)
         width = layout.get("panel_width", 296)
         if (details not in ("", *CONTROLLER_ENTRIES, *DETAIL_PAGES) or type(pinned) is not bool
-                or type(tab) is not int or tab not in range(5) or type(width) is not int or not 200 <= width <= 800):
+                or type(tab) is not int or tab not in range(self.right_panel.tabs.count())
+                or type(width) is not int or not 200 <= width <= 800):
             return False
         collapsed = layout.get("browser_collapsed", False)
         if type(collapsed) is not bool:
@@ -657,7 +660,12 @@ class ModernShell(Shell):
         if details:
             self.right_panel.show_controller(details)
         self.right_panel.pin(pinned)
-        self.right_panel.tabs.setCurrentIndex(tab)
+        # A tab is restored by its object name when it has one (tabs added
+        # later keep their place); older layouts carry the index alone.
+        tabs = self.right_panel.tabs
+        name = layout.get("tab_name")
+        named = next((i for i in range(tabs.count()) if name and tabs.widget(i).objectName() == name), None)
+        tabs.setCurrentIndex(tab if named is None else named)
         splitter = getattr(self.window.view_host.frame, "panel_splitter", None)
         if splitter is not None:
             splitter.setSizes([max(1, splitter.width()-width), width])

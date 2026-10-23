@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QDockWidget, QWidget
 
+from tededit.ui.shells.right_panel import PREBUILT
 from tededit.ui.theme import THEME_PROPERTY, default_variant, set_default_variant, unthemed_widgets
 from tededit.ui.theme import tokens as tk
 from tededit.ui.theme.widgets import _tokens
@@ -135,6 +136,25 @@ def test_variant_switch_rethemes_every_root_and_leaves_legacy_alone(make_window,
     assert _tokens(shell.rail_buttons["Height"]).palette is tk.DARK
 
 
+def prebuilt(panel):
+    return all(cid in panel.pages and not any(getattr(c, "_deferred", False) for c in panel.pages[cid][1].values())
+               for cid in PREBUILT)
+
+
+def settle_prebuild(panel):
+    """Finish the right panel's idle prebuild now. Its timer fires
+    PREBUILD_DELAY_MS after the switch to Modern, so in a slow run it lands
+    inside a later measurement and builds the Events page there: a first
+    theming of a new tree, whose combo popups (windows) get their own style
+    by design. That is lazy creation, not the variant switch."""
+    panel._prebuild_timer.stop()
+    for _ in range(4 * len(PREBUILT)):
+        if prebuilt(panel):
+            break
+        panel.prebuild()
+    assert prebuilt(panel), sorted(panel.pages)
+
+
 def test_variant_persists_and_restores(make_window, app, settings_map):
     window = make_window()
     doc, _raw = settings_map
@@ -191,6 +211,8 @@ def test_variant_switch_sheets_each_visible_root_once_and_skips_hidden_trees(mak
     window.command_palette.close()
     app.processEvents()
     panel = shell.right_panel
+    settle_prebuild(panel)   # every PREBUILT page built (hidden), so the switch parks them all
+    app.processEvents()
     environment = panel.pages["environment"][0]
     styled, sheets = Counter(), Counter()
     set_style, set_sheet = QWidget.setStyle, QWidget.setStyleSheet

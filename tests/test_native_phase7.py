@@ -1,6 +1,7 @@
 """Phase 7 native budgets for the shape tools (plan verification criteria), the Spline
-mode (plan verification criteria), symmetry (plan verification criteria) and the Scatter mode's Density
-fill (plan verification criteria), the design notes, on the real map.
+mode (plan verification criteria), symmetry (plan verification criteria), the Scatter mode's Density
+fill (plan verification criteria), and the balance report and Check map (plan verification criteria),
+the design notes, on the real map.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -728,3 +729,154 @@ def test_density_scatter_commit_budget_on_real_map(make_window, game_root, tmp_p
     RESULTS["density_commit_ms"] = result
     print(f"PHASE7 density_commit {result}", flush=True)
     assert percentile(extra, .5) <= COMMIT_BUDGET_MS, result
+
+
+# Phase 7 M5 (plan verification criteria): the balance report and Check map on the real
+# map, through the window: the Modern Gameplay and Check tabs shown.
+BALANCE_BUDGET_S = 10.0          # command to delivery, the search on a worker
+DELIVERY_BUDGET_MS = 4.0         # GUI-thread CPU per delivery, over the window's own repaint
+CHECK_BUDGET_S = 2.0             # Check map without C6
+BALANCE_RUNS = 5               # timed deliveries, after one untimed warm-up delivery
+CHECK_RUNS = 3
+WITHOUT_C6 = ("C1", "C2", "C3", "C4", "C5", "C7", "C8", "C9", "C10")
+
+
+def synthetic_starts(controller):
+    """The marker report with at least two starts: a map without two Team
+    base markers gets eight, at its first pads and capture points (those
+    objects then count as starts, not targets), so the search has work."""
+    from dataclasses import replace
+    from tededit import gameplay
+    marker = controller.marker_report()
+    if len({row.team for row in marker.rows if row.kind is gameplay.Kind.START}) >= 2:
+        return marker, False
+    chosen = [row for row in marker.rows if row.kind in (gameplay.Kind.PAD, gameplay.Kind.CAPTURE)][:8]
+    assert len(chosen) >= 2, "the real map needs two pads or capture points for synthetic starts"
+    starts = tuple(gameplay.Row(row.objectid, gameplay.Kind.START, f"Team_{i:02d}_Base_Position_Marker", i, i,
+                                row.position) for i, row in enumerate(chosen))
+    return replace(marker, rows=starts + tuple(row for row in marker.rows if row not in chosen)), True
+
+
+def test_balance_report_real_map(make_window, game_root, tmp_path, monkeypatch):
+    """The balance report (ground-vehicle) on the real map from the Gameplay
+    tab's Run: command to delivery within 10 s (the search runs on a worker),
+    and the delivery (the controller, the panel's tables and the overlay
+    push) with the window's layout and repaint it causes, timed as one span
+    inside the delivery slot, within 4 ms of GUI-thread CPU over the same
+    repaint alone, timed the same way in the same run (quiet before each
+    window), at the median of five after one untimed run. The panel's
+    tables are views over the report, so a delivery is one model reset per
+    table. The GUI-thread CPU of the command (the preparation) and the wall
+    time are reported."""
+    from tededit.controllers.gameplay import GameplayController
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    controller = window.controllers.gameplay
+    marker, synthetic = synthetic_starts(controller)
+    monkeypatch.setattr(controller, "marker_report", lambda: marker)
+    right = window.shell.right_panel
+    right.tabs.setCurrentWidget(right.gameplay)
+    controller.set("balance_paths", True)
+    settled(window)
+    clock = cpu_ms()
+    delivered = []
+    original = GameplayController._balance_delivered
+
+    def timed(self, result):
+        # One span: the delivery slot and the synchronous layout and repaint
+        # it causes, before the event loop runs anything else (review 7).
+        started, wall = clock(), perf_counter()
+        value = original(self, result)
+        settle_ui(window, view, frame=False)
+        delivered.append((clock() - started, wall))
+        return value
+    monkeypatch.setattr(GameplayController, "_balance_delivered", timed)
+
+    def one_run():
+        delivered.clear()
+        quiet(window)
+        started, wall = clock(), perf_counter()
+        right.gameplay.balance_buttons["gameplay.balance"].click()
+        command = clock() - started
+        assert wait_for(lambda: delivered, int(BALANCE_BUDGET_S * 3000)), controller.balance_message
+        deliver, arrived = delivered[0]
+        assert controller.balance_state == "done", controller.balance_message
+        return command, deliver, arrived - wall
+
+    one_run()                             # untimed: the first search and the panel's first table
+    commands, deliveries, repaints, walls = [], [], [], []
+    for _ in range(BALANCE_RUNS):
+        quiet(window)
+        started = clock()
+        settle_ui(window, view, frame=False)   # the baseline: the same layout and repaint alone
+        repaints.append(clock() - started)
+        command, deliver, wall = one_run()
+        commands.append(command)
+        deliveries.append(deliver)
+        walls.append(wall)
+    report = controller.balance
+    extra = [d - r for d, r in zip(deliveries, repaints)]
+    result = dict(wall_s=[round(v, 2) for v in walls], command_ms=[round(v, 1) for v in commands],
+                  delivery=series(deliveries), repaint=series(repaints), extra_median=round(percentile(extra, .5), 2),
+                  starts=len(report.starts), targets=len(report.kinds), unreachable=len(report.unreachable),
+                  synthetic_starts=synthetic, grid=list(window.document.passability.shape), runs=BALANCE_RUNS,
+                  warmup="one untimed run; quiet before each window")
+    RESULTS["balance_report"] = result
+    print(f"PHASE7 balance_report {result}", flush=True)
+    assert max(walls) <= BALANCE_BUDGET_S, result
+    assert percentile(extra, .5) <= DELIVERY_BUDGET_MS, result
+
+
+def test_check_map_real_map(make_window, game_root, tmp_path):
+    """Check map on the real map: the rules without C6 within 2 s on the GUI
+    thread, cold (the process's first check) and warm (median of three);
+    C6 and the whole F7 run (one rule per idle turn, from the command to
+    the list) are reported, with the longest single rule, not gated."""
+    from tededit import lint
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    controller = window.controllers.gameplay
+    doc = window.document
+    right = window.shell.right_panel
+    right.tabs.setCurrentWidget(right.check)
+    settled(window)
+    quiet(window)
+
+    def without_c6():
+        started = perf_counter()
+        findings = lint.check_map(doc, controller.provider, rules=WITHOUT_C6, types=controller.type_table(doc),
+                                  marker=controller.marker_report(), mod_root=window.mod_folder())
+        return perf_counter() - started, findings
+    cold, findings = without_c6()
+    warm = []
+    for _ in range(CHECK_RUNS):
+        quiet(window)
+        warm.append(without_c6()[0])
+    quiet(window)
+    started = perf_counter()
+    lint.check_map(doc, controller.provider, rules=("C6",), types=controller.type_table(doc),
+                   marker=controller.marker_report())
+    c6 = perf_counter() - started
+    # The whole command, as F7 runs it, with each rule's GUI-thread time.
+    steps = []
+    original = lint.run_rule
+
+    def timed(ctx, rule):
+        begun = perf_counter()
+        out = original(ctx, rule)
+        steps.append((rule, round((perf_counter() - begun) * 1000, 1)))
+        return out
+    lint.run_rule = timed
+    try:
+        quiet(window)
+        started = perf_counter()
+        window.command_actions["map.check"].trigger()
+        assert wait_for(lambda: controller.check_state == "done", 30000), controller.check_message
+        whole = perf_counter() - started
+    finally:
+        lint.run_rule = original
+    result = dict(cold_s=round(cold, 3), warm_s=[round(v, 3) for v in warm], c6_s=round(c6, 3),
+                  command_s=round(whole, 3), steps_ms=steps, longest_step_ms=max(ms for _r, ms in steps),
+                  findings=len(findings), summary=lint.summary(controller.findings),
+                  objects=len(doc.objects), runs=CHECK_RUNS)
+    RESULTS["check_map"] = result
+    print(f"PHASE7 check_map {result}", flush=True)
+    assert cold <= CHECK_BUDGET_S and percentile(warm, .5) <= CHECK_BUDGET_S, result

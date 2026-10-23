@@ -207,7 +207,8 @@ class MapView(QGraphicsView):
         self._feature_overlays = overlays
         if overlays.mirror != old.mirror:
             self.set_brush(self._brush)     # the outline's mirrored images (W4)
-        if overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror:
+        if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
+                or overlays.balance is not old.balance):
             self.viewport().update()
 
     def set_cinematic_overlays(self, state):
@@ -342,11 +343,23 @@ class MapView(QGraphicsView):
         """The pending Ramp or Plateau: outline, end handles and the vertices
         Steep by the editor's slope rule (cosmetic pens, scene units)."""
         shape, measured = self._feature_overlays.shape, self._feature_overlays.measure
-        mirror = self._feature_overlays.mirror
-        if shape is None and not measured and mirror is None:
+        mirror, paths = self._feature_overlays.mirror, self._feature_overlays.balance
+        if shape is None and not measured and mirror is None and paths is None:
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
+        if paths is not None:
+            # The balance report's paths (W6): one cached path per overlay.
+            cached = getattr(self, "_balance_paths", None)
+            if cached is None or cached[0] is not paths:
+                cached = (paths, *(self._polyline_path(group) for group in (paths.starts, paths.pads)))
+                self._balance_paths = cached
+            for drawn, colour in zip(cached[1:], ("#ff60d0", "#60ffb0")):
+                pen = QPen(QColor(colour), 2)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(drawn)
         if mirror is not None:
             # Live mirror (W4): the axes, and the playable bounds' own centre
             # beside them when the bounds are not symmetric.
@@ -387,6 +400,18 @@ class MapView(QGraphicsView):
         for x, y in shape.handles:
             painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
         painter.restore()
+
+    @staticmethod
+    def _polyline_path(polylines):
+        """One QPainterPath of world (k, 2) polylines, in scene units."""
+        path = QPainterPath()
+        for points in polylines:
+            if len(points) < 2:
+                continue
+            path.moveTo(points[0][0] / 20, -points[0][1] / 20)
+            for x, y in points[1:]:
+                path.lineTo(x / 20, -y / 20)
+        return path
 
     def mouseDoubleClickEvent(self, event):
         if self._gestures_active():

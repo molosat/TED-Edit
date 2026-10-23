@@ -465,7 +465,7 @@ def test_repeated_parking_has_bounded_widgets_and_callbacks(map_window, app):
     for _ in range(8):
         assert switch(window, app, "modern") == (True, "")
         assert len(window.interface_switcher.parked) == 1
-        assert len(window.findChildren(QDockWidget)) == 9
+        assert len(window.findChildren(QDockWidget)) == len(legacy.DOCKS)   # nine before Phase 7 M5
         assert not any(dock.isVisible() for dock in legacy_shell.docks.values())
         assert legacy_shell.docks["events"]._document_changed not in doc.callbacks
         assert switch(window, app, "legacy", workspace=0) == (True, "")

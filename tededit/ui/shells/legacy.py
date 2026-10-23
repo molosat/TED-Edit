@@ -3,10 +3,12 @@
 from PySide6.QtCore import QByteArray, Qt
 import shiboken6
 
+from ..check_panel import CheckDock
 from ..cinematics import CinematicsDock
 from ..docks import LayersDock, ObjectsDock, PlacementDock, PropertiesDock, ToolsDock
 from ..events_dock import EventsDock
 from ..features_dock import FeaturesDock
+from ..gameplay_panel import GameplayDock
 from ..settings_dock import SettingsDock
 from . import Shell
 
@@ -14,7 +16,12 @@ LEFT, RIGHT, BOTTOM = (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.R
                        Qt.DockWidgetArea.BottomDockWidgetArea)
 # Construction and placement order of today's window (the saved layouts depend on the object names).
 DOCKS = (("layers", LEFT), ("tools", LEFT), ("objects", RIGHT), ("properties", RIGHT), ("placement", LEFT),
-         ("cinematics", BOTTOM), ("events", BOTTOM), ("settings", RIGHT), ("features", RIGHT))
+         ("cinematics", BOTTOM), ("events", BOTTOM), ("settings", RIGHT), ("features", RIGHT),
+         ("gameplay", RIGHT), ("check", RIGHT))
+# Phase 7 docks start hidden (the View menu shows them), so the default and
+# saved layouts of today's docks are unchanged; a saved layout that shows one
+# restores it by its object name.
+HIDDEN_BY_DEFAULT = frozenset({"gameplay", "check"})
 
 
 class LegacyShell(Shell):
@@ -29,7 +36,8 @@ class LegacyShell(Shell):
             "layers": LayersDock, "tools": ToolsDock, "objects": ObjectsDock,
             "properties": PropertiesDock, "placement": PlacementDock,
             "cinematics": CinematicsDock, "events": EventsDock,
-            "settings": SettingsDock, "features": FeaturesDock,
+            "settings": SettingsDock, "features": FeaturesDock, "gameplay": GameplayDock,
+            "check": CheckDock,
         }
         for name, _area in DOCKS:
             options = {"controllers": hub, "binder": binder}
@@ -79,7 +87,7 @@ class LegacyShell(Shell):
             dock = self.docks[name]
             if not installed:
                 window.addDockWidget(area, dock)
-            dock.setVisible(getattr(self, "_dock_visibility", {}).get(name, True))
+            dock.setVisible(getattr(self, "_dock_visibility", {}).get(name, name not in HIDDEN_BY_DEFAULT))
         if not installed:
             window.tabifyDockWidget(self.docks["cinematics"], self.docks["events"])
         self._docks_installed = True

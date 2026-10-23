@@ -565,6 +565,38 @@ class MapDocument:
         from . import fields
         return kernel.import_kernel_module("ted_build_pads").starting_object(fields.view(self).ted, objectid)
 
+    def pad_ids(self):
+        """The objectids whose record carries a Starting Object leaf (0x476),
+        the build pads (Phase 7 W6). One scan of the object list per object
+        preview, kept with those bytes (the read-only parse is cached with
+        them too); an unreadable list has no pads."""
+        data = self._object_preview_bytes
+        cached = getattr(self, "_pad_cache", None)
+        if cached is not None and cached[0] is data:
+            return cached[1]
+        from . import fields
+        objects = kernel.import_kernel_module("ted_objects")
+        ids = set()
+        try:
+            for record in objects._object_records(fields.view(self).ted):
+                if any(child.type_id == 0x476 for child in getattr(record.body, "children", ())):
+                    minis = objects._transform_minis(record)
+                    objectid = objects._u32(minis, 0x00) if minis else None
+                    if objectid is not None:
+                        ids.add(objectid)
+        except Exception:
+            ids = set()
+        self._pad_cache = (data, frozenset(ids))
+        return self._pad_cache[1]
+
+    def num_players(self):
+        """The header's num_players (c:0 m:0x02), None when absent; kept
+        with the settings revision as playable_bounds is."""
+        def read(ted):
+            views = kernel.import_kernel_module("ted_views")
+            return views.MapView(ted, kernel.document_kind(ted)).get("map.num_players").value
+        return self._cached_read("num_players", read)
+
     def field_values(self, objectids, key):
         from .object_fields import MIXED, display_value, field_for
         field = field_for(key)
@@ -1063,28 +1095,46 @@ class MapDocument:
         rotation and occupancy entry are unchanged: the ray tests take about
         0.5 s on a shipped 6000-object map, and the overlay asks again on
         every edit."""
-        from .placement_tools import footprint_cells, occupied_triangles
         cells = set()
         if self.kind != "land":
             return cells
         previous, memo = getattr(self, "_occupied_memo", {}), {}
         for obj in self.objects:
-            runtime = self.occupancy(obj.type_crc)
-            if not runtime:
-                continue
-            key = (int(obj.type_crc), tuple(float(v) for v in obj.position),
-                   tuple(float(v) for v in obj.rotation))
-            hit = previous.get(key) or memo.get(key)
-            if hit is not None and hit[0] is runtime:
-                own = hit[1]
-            else:
-                dims, mesh = runtime
-                triangles = None if mesh is None else occupied_triangles(mesh, obj.position, obj.rotation)
-                own = frozenset(footprint_cells(*obj.position[:2], obj.rotation[2], *dims, triangles=triangles))
-            memo[key] = (runtime, own)
-            cells.update(own)
+            own = MapDocument._own_cells(self, obj, previous, memo)
+            if own:
+                cells.update(own)
         self._occupied_memo = memo
         return cells
+
+    def _own_cells(self, obj, previous, memo):
+        """One object's occupied cells (occupied_cells), from either memo or
+        computed and stored in ``memo``; None for a type that occupies nothing."""
+        from .placement_tools import footprint_cells, occupied_triangles
+        runtime = self.occupancy(obj.type_crc)
+        if not runtime:
+            return None
+        key = (int(obj.type_crc), tuple(float(v) for v in obj.position),
+               tuple(float(v) for v in obj.rotation))
+        hit = previous.get(key) or memo.get(key)
+        if hit is not None and hit[0] is runtime:
+            own = hit[1]
+        else:
+            dims, mesh = runtime
+            triangles = None if mesh is None else occupied_triangles(mesh, obj.position, obj.rotation)
+            own = frozenset(footprint_cells(*obj.position[:2], obj.rotation[2], *dims, triangles=triangles))
+        memo[key] = (runtime, own)
+        return own
+
+    def object_cells(self, objectid):
+        """The cells one object occupies (the cells occupied_cells unions for
+        it), from the same per-object memo; empty off land or for a type
+        that occupies nothing."""
+        if self.kind != "land":
+            return frozenset()
+        memo = getattr(self, "_occupied_memo", None)
+        if memo is None:
+            memo = self._occupied_memo = {}
+        return MapDocument._own_cells(self, self.object(objectid), memo, memo) or frozenset()
 
     def shield_cells(self):
         """{(x, y): bits} of the cells raised base shields occupy as

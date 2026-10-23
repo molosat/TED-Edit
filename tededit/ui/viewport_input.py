@@ -48,6 +48,7 @@ class FeatureOverlays:
     shape: ShapeOverlay | None = None    # the pending Ramp or Plateau (W1)
     measure: tuple = ()                  # world (x, y) points of the Measure polyline (W2)
     mirror: MirrorOverlay | None = None  # the live mirror's axes (W4); the brush outline's images follow it
+    balance: object = None               # the balance report's BalanceOverlay (W6), equal by identity
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
@@ -444,6 +445,7 @@ class ViewportInput(QObject):
             self.controllers.session.document_edited.disconnect(self._push_mirror)
             self.controllers.session.document_replaced.disconnect(self._push_mirror)
             self.controllers.session_controller.map_configured.disconnect(self._push_mirror)
+            self.controllers.gameplay.overlay_changed.disconnect(self._push_balance)
         self.controllers = controllers
         # A frame change, a save or a swap cancels a marker drag in the controller;
         # the router then releases its capture and clears the drag overlay.
@@ -466,9 +468,11 @@ class ViewportInput(QObject):
         controllers.session.document_edited.connect(self._push_mirror)
         controllers.session.document_replaced.connect(self._push_mirror)
         controllers.session_controller.map_configured.connect(self._push_mirror)
+        controllers.gameplay.overlay_changed.connect(self._push_balance)
         self._push_shape()
         self._push_measure()
         self._push_mirror()
+        self._push_balance()
 
     @property
     def effective_tool(self):
@@ -804,6 +808,12 @@ class ViewportInput(QObject):
 
     def _measure_tools(self):
         return self.effective_tool == "Measure" and self.controllers is not None
+
+    def _push_balance(self):
+        """The balance report's paths (W6), pushed when the overlay changes."""
+        overlay = self.controllers.gameplay.balance_overlay()
+        if overlay is not self._feature_overlays.balance:
+            self._push_features(balance=overlay)
 
     def _push_measure(self):
         points = tuple(self.controllers.measure.points)

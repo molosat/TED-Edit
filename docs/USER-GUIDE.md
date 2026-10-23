@@ -966,6 +966,104 @@ and Deploy have not been verified there.
 
 Deploy and UnDeploy can be authored, but Petroglyph's editor drops them on load.
 
+## Gameplay, balance and Check map
+
+These panels read the map; they change nothing in it. In Legacy they are the
+**Gameplay** and **Check Map** docks (hidden at first; **View** shows them); in
+Modern they are the **Gameplay** and **Check** tabs of the right panel.
+
+### Gameplay panel
+
+The panel lists the map's gameplay objects, grouped by player: each Team
+(`Team_NN_` types) and then each owner.
+
+- **Start**: a `Team_NN_Base_Position_Marker`. **Team family**: any other
+  `Team_NN_` type. **Reinforcement point**: a `Reinforcement_Point` type
+  (where reinforcements land is THEORY, E4). **Build pad**: an object with a
+  Starting Object leaf. **Capture point**: a type with the `CAPTURE_POINT`
+  behaviour in the game XML.
+- The header shows the header's player count (`num_players`), how many Team
+  base markers run from Team_00 without a gap, and the count of each kind.
+- Warnings, each with its confidence: a gap in the Team base markers (save
+  writes the start positions up to the gap and stops), a team with two base
+  markers (save uses the first in the object list), a player count that
+  differs from the consecutive base markers, also when there are none
+  (THEORY: how the lobby lists a map, E3), objects owned past the game
+  data's factions, and gameplay
+  objects outside the playable bounds.
+- Double-click a row or a warning to select its objects and centre both
+  views on them.
+
+Without the game folder's XML only the name and build-pad rules apply: no
+capture points, no faction list, and the panel says so.
+
+### Balance report
+
+The **Balance report** group of the Gameplay panel measures ground paths from
+each start (the first base marker of each Team) to the other starts, the pads
+and the capture points.
+
+- **Locomotor class**: Ground infantry, Ground vehicle (the default) or
+  Hover. Each class crosses the passability codes the measured passability
+  matrix allows it; every figure is labelled with the class and "by the
+  measured passability matrix".
+- Paths move between terrain vertices, straight or diagonal, never cutting a
+  blocked corner, and are blocked by objects' footprints (which need the game
+  folder) and raised base shields. An object's own footprint does not block
+  the paths to and from it, wherever they cross it; each end joins the
+  nearest crossable vertex within 3 vertices (60 units), or the target is
+  unreachable.
+- **Run balance report** runs it in the background; **Cancel balance
+  report** stops it. The table shows, per Team, the nearest pad, the sum of
+  the three nearest pads and the nearest enemy start; a spread (the largest
+  minus the smallest, over the mean) above 10 % is a warning. Contested pads
+  (the two nearest starts within 10 %) and unreachable targets are listed.
+- Under it, **Start to start** lists every distance between two starts, and
+  **Start to pads and capture points** the distance from each start to every
+  pad and capture point, under the class and Speed labels.
+- **Speed** (units per second, empty by default) adds the time each distance
+  takes, without running again.
+- **Show paths** draws the start-to-start paths and each start's path to its
+  nearest pad in the 2D map and the 3D view; cinematic captures leave them
+  out.
+- The report is marked **Stale** (and its paths are hidden) when anything it
+  measured changes: an edit, Undo or Redo, the game folder's catalogue, the
+  class or the obstacle footprints. A run that finishes after such a change
+  is shown stale too. Run it again to refresh it; opening another map clears
+  it. Double-click a row or a cell to select and centre on its object.
+
+### Check map
+
+**Tools > Check map** (**F7**, or **Check map** on the panel) runs these rules
+and lists the findings, errors first, then warnings, then info. Click a
+finding to select its objects and centre both views on it.
+
+| Rule | Finding | Confidence |
+| --- | --- | --- |
+| C1 | an object outside the playable bounds (warning) | OBSERVED (geometry); effect THEORY |
+| C2 | a land object more than the **Buried tolerance** (5 units) below the ground plus its type's `Layer_Z_Adjust` (warning), or more than 50 above (info) | THEORY |
+| C3 | a type the loaded game XML does not define (warning) | OBSERVED; load effect THEORY (E6) |
+| C4 | a gameplay object owned past the faction list (error); a `Team_NN_` object owned by Neutral (warning) | OBSERVED / THEORY (E2) |
+| C5 | the Gameplay panel's start and player-count warnings | as the panel |
+| C6 | a start, pad or capture point that start 0 (Team_00's base marker) cannot reach, for ground vehicles (warning) | OBSERVED (graph) |
+| C7 | an AI zone with no connections (warning) | OBSERVED |
+| C8 | a River track whose ribbon cells lack the Water code (warning; **Apply river passability** writes it) | OBSERVED |
+| C9 | the lighting bake is stale (warning) | OBSERVED |
+| C10 | no lobby preview at `<mod>/Data/Art/Textures/<map file name>.DDS` (info) | OBSERVED |
+
+A rule that cannot run says so in an info finding starting "Skipped" with the
+reason: C3 and C4 need the game folder's XML, C10 a mod folder (**Settings >
+Choose mod folder…**), C6 Team_00's base marker, C7 a readable AI zone list
+and C8 a land map with passability and readable tracks. A check whose
+inputs change while it runs (an edit, the catalogue, the tolerance, a save, the
+map's file name, the mod folder or its lobby preview) waits for the edits to
+settle, saying so, then starts over; if the map keeps changing (five restarts,
+or 500 idle turns of changes) it stops and says why, and you check again when
+you are done. Once a check has finished, such a change marks the list stale
+until you check again; a lobby preview written or removed outside the editor
+is noticed when you come back to the window or show the Check panel. **Check map on save** (off by default) runs the check
+after each save.
+
 ## Testing a map in game
 
 Use **File > Test in game…** (**Ctrl+G**). Save when prompted, then choose

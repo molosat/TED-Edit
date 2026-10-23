@@ -1,0 +1,525 @@
+"""Check map (Phase 7 W6): the rules C1-C10 over one map (Decision 15).
+
+``check_map`` reads the current map, its settings preview and the loaded
+catalogue and returns findings; it changes nothing. Each finding names its
+rule, severity ("error", "warning" or "info"), confidence (OBSERVED or
+THEORY, as the spec's rule table labels it), message, objects and world
+position. A rule that cannot run says so in an info finding whose message
+starts "Skipped" and gives the reason.
+
+Qt-free; the Check panel runs it as a background task.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import balance, gameplay, kernel
+
+RULES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10")
+SEVERITIES = ("error", "warning", "info")
+BURIED_TOLERANCE = 5.0     # setting check_buried_tolerance's default (units)
+FLOATING_LIMIT = 50.0      # C2: higher above the ground than this is an info finding
+WATER = 0x20               # the code apply_river_passability writes
+
+TITLES = {
+    "C1": "Outside the playable bounds",
+    "C2": "Buried or floating",
+    "C3": "Type not in the game XML",
+    "C4": "Owner",
+    "C5": "Start markers",
+    "C6": "Unreachable",
+    "C7": "AI zone without connections",
+    "C8": "River without water",
+    "C9": "Lighting stale",
+    "C10": "Lobby preview",
+}
+
+CONFIDENCE = {
+    "C1": "OBSERVED (geometry); effect THEORY",
+    "C2": "THEORY",
+    "C3": "OBSERVED; load effect THEORY (E6)",
+    "C4": "OBSERVED",               # owned past the faction list
+    "C4-neutral": "THEORY (E2)",    # a Team_NN object owned by Neutral
+    "C5": "as the Gameplay panel (W6)",   # each finding carries its warning's own
+    "C6": "OBSERVED (graph)",
+    "C7": "OBSERVED",
+    "C8": "OBSERVED",
+    "C9": "OBSERVED",
+    "C10": "OBSERVED",
+}
+
+Cancelled = balance.Cancelled
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule: str
+    severity: str
+    confidence: str
+    message: str
+    objectids: tuple = ()
+    position: tuple | None = None    # world (x, y), None for a map-wide finding
+
+    @property
+    def place(self):
+        """Where the finding is, as the panel shows it."""
+        if self.position is not None:
+            x, y = self.position
+            return f"{x:.0f}, {y:.0f}"
+        return "Map"
+
+    @property
+    def skipped(self):
+        return self.message.startswith("Skipped")
+
+
+def _skipped(rule, reason):
+    return Finding(rule, "info", CONFIDENCE.get(rule, "OBSERVED"), f"Skipped: {reason}")
+
+
+def _object_finding(rule, severity, confidence, message, objects):
+    objects = tuple(objects)
+    first = objects[0] if objects else None
+    return Finding(rule, severity, confidence, message, tuple(o.objectid for o in objects),
+                   None if first is None else (float(first.position[0]), float(first.position[1])))
+
+
+def _bounds(document):
+    try:
+        return document.playable_bounds()
+    except Exception:
+        return None
+
+
+def _inside(bounds, x, y):
+    (x0, y0), (x1, y1) = bounds
+    return min(x0, x1) <= x <= max(x0, x1) and min(y0, y1) <= y <= max(y0, y1)
+
+
+class Context:
+    """One check's inputs; what several rules read is read once."""
+
+    def __init__(self, document, provider, *, types=None, marker=None, mod_root=None, tolerance=BURIED_TOLERANCE,
+                 cancelled=lambda: False):
+        self.document, self.provider = document, provider
+        self.kind = getattr(document, "kind", "land")
+        self.types = gameplay.TypeTable(provider, self.kind) if types is None else types
+        self._marker = marker
+        self.mod_root, self.tolerance, self.cancelled = mod_root, tolerance, cancelled
+
+    @property
+    def marker(self):
+        if self._marker is None:
+            self._marker = gameplay.marker_report(self.document, self.provider, types=self.types)
+        return self._marker
+
+    def check(self):
+        if self.cancelled():
+            raise Cancelled()
+
+
+def _c1(ctx):
+    bounds = _bounds(ctx.document)
+    if bounds is None:
+        return [_skipped("C1", "the playable bounds are not readable on this map")]
+    out = []
+    for obj in ctx.document.objects:
+        x, y = obj.position[:2]
+        if not _inside(bounds, x, y):
+            out.append(_object_finding("C1", "warning", CONFIDENCE["C1"],
+                                       f"Object {obj.objectid} lies outside the playable bounds", (obj,)))
+    return out
+
+
+def _c2(ctx):
+    document = ctx.document
+    if ctx.kind != "land" or document.heights is None:
+        return [_skipped("C2", "only land objects sit on the ground")]
+    from .templates import layer_z_adjust
+    xml = ctx.types.xml
+    adjusts = {}
+
+    def adjust(type_crc):
+        if type_crc not in adjusts:
+            name = ctx.types.lookup(type_crc)[0]
+            value = None
+            if xml is not None and name is not None:
+                try:
+                    value = layer_z_adjust(xml, name)
+                except Exception:
+                    value = None
+            adjusts[type_crc] = value
+        return adjusts[type_crc]
+    out = []
+    tolerance = ctx.tolerance
+    objects = document.objects
+    grounds = ground_heights(document, [obj.position[:2] for obj in objects])
+    for index, obj in enumerate(objects):
+        if index % 256 == 0:
+            ctx.check()
+        z = obj.position[2]
+        base = grounds[index]
+        known = adjust(obj.type_crc)
+        offset = z - base - (known or 0.)
+        unknown = "" if known is not None else " (Layer_Z_Adjust unknown without the type in the game XML: taken as 0)"
+        if offset < -tolerance:
+            out.append(_object_finding("C2", "warning", CONFIDENCE["C2"],
+                                       f"Object {obj.objectid} sits {-offset:.1f} below the ground plus its "
+                                       f"Layer_Z_Adjust (tolerance {tolerance:g}){unknown}", (obj,)))
+        elif offset > FLOATING_LIMIT:
+            out.append(_object_finding("C2", "info", CONFIDENCE["C2"],
+                                       f"Object {obj.objectid} floats {offset:.1f} above the ground plus its "
+                                       f"Layer_Z_Adjust{unknown}", (obj,)))
+    return out
+
+
+def ground_heights(document, points):
+    """object_fields.ground_height for many (x, y) at once: the bilinear
+    terrain height of the four cells around each point."""
+    from .terrain import CELL_SIZE
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    heights = document.heights
+    h, w = heights.shape
+    gx = np.clip(points[:, 0] / CELL_SIZE, 0, w - 1)
+    gy = np.clip(points[:, 1] / CELL_SIZE, 0, h - 1)
+    ix, iy = gx.astype(np.intp), gy.astype(np.intp)
+    jx, jy = np.minimum(ix + 1, w - 1), np.minimum(iy + 1, h - 1)
+    tx, ty = gx - ix, gy - iy
+    scale = document.height_scale
+    c00 = heights[iy, ix].astype(np.float32) * scale
+    c10 = heights[iy, jx].astype(np.float32) * scale
+    c01 = heights[jy, ix].astype(np.float32) * scale
+    c11 = heights[jy, jx].astype(np.float32) * scale
+    return (1 - ty) * ((1 - tx) * c00 + tx * c10) + ty * ((1 - tx) * c01 + tx * c11)
+
+
+def _c3(ctx):
+    xml = ctx.types.xml
+    if xml is None:
+        return [_skipped("C3", "no game XML is loaded, so no type can be looked up")]
+    known = ctx.types.catalogue_crcs()
+    missing = {}
+    for obj in ctx.document.objects:
+        if obj.type_crc not in known:
+            missing.setdefault(obj.type_crc, []).append(obj)
+    out = []
+    for type_crc, objects in missing.items():
+        name = ctx.types.lookup(type_crc)[0]
+        label = f"{name} (0x{type_crc:08X})" if name else f"0x{type_crc:08X}"
+        count = len(objects)
+        out.append(_object_finding("C3", "warning", CONFIDENCE["C3"],
+                                   f"Type {label} is not in the loaded game XML: {count} object"
+                                   f"{'s' if count != 1 else ''}", objects))
+    return out
+
+
+def _c4(ctx):
+    factions = ctx.types.factions
+    if factions is None:
+        return [_skipped("C4", "no game XML is loaded, so the faction list is unknown")]
+    marker = ctx.marker
+    by_id = {obj.objectid: obj for obj in ctx.document.objects}
+    neutral = next((i for i, name in enumerate(factions) if name.casefold() == "neutral"), None)
+    out = []
+    for row in marker.rows:
+        obj = by_id.get(row.objectid)
+        if obj is None or row.owner is None:
+            continue
+        if row.owner >= len(factions):
+            out.append(_object_finding(
+                "C4", "error", CONFIDENCE["C4"],
+                f"{row.name} ({row.objectid}) is owned by player {row.owner}, past the {len(factions)} "
+                f"factions of the game data", (obj,)))
+        elif row.team is not None and neutral is not None and row.owner == neutral:
+            out.append(_object_finding(
+                "C4", "warning", CONFIDENCE["C4-neutral"],
+                f"{row.name} ({row.objectid}) is a Team_{row.team:02d} object owned by Neutral "
+                f"(THEORY: the team's marker may not count for a player, E2)", (obj,)))
+    return out
+
+
+C5_CODES = ("start-gap", "start-duplicate", "player-count")
+
+
+def _c5(ctx):
+    marker = ctx.marker
+    by_id = {obj.objectid: obj for obj in ctx.document.objects}
+    out = []
+    for warning in marker.warnings:
+        if warning.code not in C5_CODES:
+            continue      # owners and bounds are C4 and C1
+        objects = [by_id[oid] for oid in warning.objectids if oid in by_id]
+        out.append(_object_finding("C5", "warning", warning.confidence, warning.message, objects))
+    return out
+
+
+def _labels(mask):
+    """4-connected component labels of ``mask`` [iy, ix] (-1 where closed)."""
+    height, width = mask.shape
+    labels = np.full(mask.shape, -1, dtype=np.int32)
+    flat_mask = mask.ravel()
+    flat_labels = labels.ravel()
+    current = 0
+    for start in np.flatnonzero(flat_mask):
+        if flat_labels[start] >= 0:
+            continue
+        stack = [int(start)]
+        flat_labels[start] = current
+        while stack:
+            p = stack.pop()
+            iy, ix = divmod(p, width)
+            for q, ok in ((p - 1, ix > 0), (p + 1, ix < width - 1), (p - width, iy > 0), (p + width, iy < height - 1)):
+                if ok and flat_mask[q] and flat_labels[q] < 0:
+                    flat_labels[q] = current
+                    stack.append(q)
+        current += 1
+    return labels
+
+
+def _reaches(mask, labels, region, vertex, component):
+    """Is ``vertex`` connected to the open ``component`` over the open
+    vertices plus the object's own released cells ``region`` (the balance
+    report's layer for a search to it)? A path may enter the region, cross
+    other open components and enter it again: the region's cells and the
+    open components they touch are the graph."""
+    height, width = mask.shape
+    region = {cell for cell in region if not mask[cell[1], cell[0]]}
+    touching = {}        # region cell -> the open labels next to it
+    by_label = {}        # open label -> the region cells next to it
+    for ix, iy in region:
+        found = set()
+        for nx, ny in ((ix - 1, iy), (ix + 1, iy), (ix, iy - 1), (ix, iy + 1)):
+            if 0 <= nx < width and 0 <= ny < height and mask[ny, nx]:
+                found.add(int(labels[ny, nx]))
+        touching[(ix, iy)] = found
+        for label in found:
+            by_label.setdefault(label, []).append((ix, iy))
+    seen_labels, seen_cells, stack = set(), set(), []
+
+    def visit_label(label):
+        if label not in seen_labels:
+            seen_labels.add(label)
+            stack.extend(by_label.get(label, ()))
+
+    if mask[vertex[1], vertex[0]]:
+        visit_label(int(labels[vertex[1], vertex[0]]))
+    elif vertex in region:
+        stack.append(vertex)
+    while stack:
+        if component in seen_labels:
+            return True
+        cell = stack.pop()
+        if cell in seen_cells:
+            continue
+        seen_cells.add(cell)
+        for label in touching[cell]:
+            visit_label(label)
+        ix, iy = cell
+        for neighbour in ((ix - 1, iy), (ix + 1, iy), (ix, iy - 1), (ix, iy + 1)):
+            if neighbour in region and neighbour not in seen_cells:
+                stack.append(neighbour)
+    return component in seen_labels
+
+
+def _c6(ctx):
+    document = ctx.document
+    if ctx.kind != "land" or getattr(document, "passability", None) is None:
+        return [_skipped("C6", "the map has no passability grid (space maps have none)")]
+    cls = balance.DEFAULT_CLASS
+    inputs = balance.prepare(document, ctx.provider, cls, types=ctx.types, marker=ctx.marker)
+    if not inputs.starts or inputs.starts[0][0] != 0:
+        # Spec C6 measures from start 0; another team never stands in for it.
+        return [_skipped("C6", "Team_00 has no base marker, so there is no start 0 to measure reachability from")]
+    ctx.check()
+    codes_ok = balance.crossable(inputs.passability, cls)
+    base = codes_ok & ~(inputs.block_count > 0)
+    height, width = base.shape
+
+    def released(oid):
+        return frozenset((ix, iy) for ix, iy in inputs.own.get(oid, ())
+                         if 0 <= ix < width and 0 <= iy < height and codes_ok[iy, ix]
+                         and inputs.block_count[iy, ix] == 1)
+    team0, oid0, x0, y0 = inputs.starts[0]
+    mask = base.copy()
+    for ix, iy in released(oid0):
+        mask[iy, ix] = True
+    source = balance.attach(mask, x0, y0)
+    by_id = {obj.objectid: obj for obj in document.objects}
+    label = balance.class_label(cls)
+    if source is None:
+        obj = by_id.get(oid0)
+        return [_object_finding("C6", "warning", CONFIDENCE["C6"],
+                                f"Team_{team0:02d}'s start has no crossable vertex within "
+                                f"{balance.ATTACH_RADIUS:g} units ({label})", (obj,) if obj else ())]
+    labels = _labels(mask)
+    ctx.check()
+    component = labels[source[1], source[0]]
+    kinds = {oid: kind for oid, kind, *_ in inputs.targets}
+    teams = {oid: team for team, oid, *_ in inputs.starts}
+    out = []
+    for oid, x, y in [(oid, x, y) for _t, oid, x, y in inputs.starts[1:]] + [(oid, x, y) for oid, _k, x, y in
+                                                                              inputs.targets]:
+        cells = released(oid)
+        vertex = balance.attach(mask, x, y, cells)
+        reached = vertex is not None and _reaches(mask, labels, cells, vertex, component)
+        if reached:
+            continue
+        what = (f"Team_{teams[oid]:02d}'s start" if oid in teams
+                else f"{gameplay.KIND_LABELS[kinds[oid]]} {oid}")
+        obj = by_id.get(oid)
+        out.append(_object_finding("C6", "warning", CONFIDENCE["C6"],
+                                   f"{what} is not reachable from Team_{team0:02d}'s start ({label})",
+                                   (obj,) if obj else ()))
+    return out
+
+
+def _c7(ctx):
+    document = ctx.document
+    error = (getattr(document, "errors", None) or {}).get("zones")
+    if error:
+        return [_skipped("C7", f"the AI zones are not readable ({error})")]
+    zones = getattr(document, "zones", None)
+    if zones is None:
+        return [_skipped("C7", "the map stores no AI zone list")]
+    out = []
+    for index, zone in enumerate(zones):
+        if zone.connections:
+            continue
+        name = zone.name or f"zone {index}"
+        centre = zone.centre
+        out.append(Finding("C7", "warning", CONFIDENCE["C7"], f"AI zone {name} has no connections", (),
+                           None if centre is None else (float(centre[0]), float(centre[1]))))
+    return out
+
+
+def _c8(ctx):
+    document = ctx.document
+    if ctx.kind != "land":
+        return [_skipped("C8", "space maps have no rivers or passability")]
+    if getattr(document, "passability", None) is None:
+        return [_skipped("C8", "the passability grid is not readable on this map")]
+    error = (getattr(document, "errors", None) or {}).get("tracks")
+    if error:
+        return [_skipped("C8", f"the tracks are not readable ({error})")]
+    from . import fields
+    try:
+        tracks = kernel.import_kernel_module("ted_tracks").read_tracks(fields.view(document).ted).tracks
+    except Exception as exc:
+        return [_skipped("C8", f"the tracks are not readable ({kernel.error_message(exc)})")]
+    river = kernel.import_kernel_module("ted_river_passability")
+    passability = document.passability
+    height, width = passability.shape
+    out = []
+    for index, track in enumerate(tracks):
+        if track.properties.track_type != 2:
+            continue
+        try:
+            cells = _river_cells(river, track, width, height)
+        except Exception as exc:
+            out.append(Finding("C8", "info", CONFIDENCE["C8"],
+                               f"Skipped river track {index}: its cells are not readable "
+                               f"({kernel.error_message(exc)})"))
+            continue
+        if not cells:
+            continue
+        rows, columns = np.asarray(cells, dtype=np.intp).T
+        dry = passability[rows, columns] != WATER
+        count = int(dry.sum())
+        if not count:
+            continue
+        x, y = float(columns[dry].mean()) * 20., float(rows[dry].mean()) * 20.
+        out.append(Finding("C8", "warning", CONFIDENCE["C8"],
+                           f"River track {index}: {count} of {len(cells)} ribbon cells lack the Water code "
+                           f"(Apply river passability writes it)", (), (x, y)))
+    return out
+
+
+def _c9(ctx):
+    if getattr(ctx.document, "lighting_stale", False):
+        return [Finding("C9", "warning", CONFIDENCE["C9"],
+                        "The lighting bake is stale: the heights changed since it was baked")]
+    return []
+
+
+def _c10(ctx):
+    document = ctx.document
+    if ctx.mod_root is None:
+        return [_skipped("C10", "no mod folder is set, so there is no lobby preview path")]
+    if getattr(document, "path", None) is None:
+        return [_skipped("C10", "the map has no file name yet (save it first)")]
+    from .preview import preview_path
+    try:
+        path = preview_path(document, ctx.mod_root)
+    except ValueError as exc:
+        return [_skipped("C10", kernel.error_message(exc))]
+    if path.exists():
+        return []
+    return [Finding("C10", "info", CONFIDENCE["C10"],
+                    f"No lobby preview at {path} (the game reads it by the map's file name)")]
+
+
+_RIVER_CELLS = {}      # (track bytes, width, height) -> cells, the last few tracks read
+
+
+def _river_cells(river, track, width, height):
+    """river_cells_for_track, kept by the track's bytes (~80 ms a river
+    on a large map, so an unchanged river is not walked again)."""
+    key = (track.chunk.to_bytes(), width, height)
+    cells = _RIVER_CELLS.get(key)
+    if cells is None:
+        cells = tuple(river.river_cells_for_track(track, width, height))
+        if len(_RIVER_CELLS) >= 16:
+            _RIVER_CELLS.pop(next(iter(_RIVER_CELLS)))
+        _RIVER_CELLS[key] = cells
+    return cells
+
+
+CHECKS = {"C1": _c1, "C2": _c2, "C3": _c3, "C4": _c4, "C5": _c5, "C6": _c6, "C7": _c7, "C8": _c8,
+          "C9": _c9, "C10": _c10}
+
+
+def check_map(document, provider, *, mod_root=None, rules=RULES, cancelled=lambda: False, types=None,
+              marker=None, tolerance=BURIED_TOLERANCE):
+    """The findings of ``rules`` on ``document`` (Decision 15), in rule
+    order. ``types`` (a gameplay.TypeTable) and ``marker`` (its marker
+    report) may be passed already read; ``tolerance`` is C2's
+    check_buried_tolerance. Raises Cancelled when ``cancelled()`` turns true."""
+    ctx = Context(document, provider, types=types, marker=marker, mod_root=mod_root, tolerance=tolerance,
+                  cancelled=cancelled)
+    findings = []
+    for rule in ordered(rules):
+        findings.extend(run_rule(ctx, rule))
+    return tuple(findings)
+
+
+def ordered(rules):
+    """``rules`` in RULES order; an unknown rule is refused."""
+    unknown = [rule for rule in rules if rule not in CHECKS]
+    if unknown:
+        raise ValueError(f"Unknown check rule {unknown[0]}")
+    return [rule for rule in RULES if rule in rules]
+
+
+def run_rule(ctx, rule):
+    """The findings of one rule (the Check panel runs one per idle turn)."""
+    ctx.check()
+    try:
+        return list(CHECKS[rule](ctx))
+    except Cancelled:
+        raise
+    except Exception as exc:     # one rule failing never hides the others
+        return [Finding(rule, "info", CONFIDENCE.get(rule, "OBSERVED"),
+                        f"Skipped: the rule failed ({kernel.error_message(exc)})")]
+
+
+def summary(findings):
+    """"2 errors, 3 warnings, 1 info" (skipped rules count as info)."""
+    counts = [sum(1 for f in findings if f.severity == severity) for severity in SEVERITIES]
+    return (f"{counts[0]} error{'s' if counts[0] != 1 else ''}, "
+            f"{counts[1]} warning{'s' if counts[1] != 1 else ''}, {counts[2]} info")
+
+
+def sort_key(finding):
+    """Errors, then warnings, then info; rule order within a severity."""
+    return (SEVERITIES.index(finding.severity), RULES.index(finding.rule))

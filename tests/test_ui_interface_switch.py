@@ -146,7 +146,8 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
     cls = getattr(legacy, {"layers": "LayersDock", "tools": "ToolsDock", "objects": "ObjectsDock",
                           "properties": "PropertiesDock", "placement": "PlacementDock",
                           "cinematics": "CinematicsDock", "events": "EventsDock",
-                          "settings": "SettingsDock", "features": "FeaturesDock"}[name])
+                          "settings": "SettingsDock", "features": "FeaturesDock",
+                          "gameplay": "GameplayDock", "check": "CheckDock"}[name])
     allocated = []
     original = cls.__init__
 
