@@ -17,7 +17,7 @@ from ..timers import call_later
 from ..view_host import ViewportOverlays
 from . import DEFERRED_REASON, Shell
 from .chips import CameraChips, LayerChips, KeyHintStrip
-from .context_bar import ContextBar
+from .context_bar import BAR_TRAIL, ContextBar
 from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
 
@@ -686,6 +686,8 @@ class ModernShell(Shell):
         tools = {ENTRY_CONTROLLERS[name] for name in self.RAIL_TOOLS} | set(DETAIL_PAGES) | set(SUB_CONTROLLERS)
         settings = {key for key, (controller, _setting) in registry.settings()
                     if controller.id in tools or layer_setting(key)}
+        # Settings another controller owns, on a tool's context bar (the live mirror).
+        settings |= {key for controller_id, keys in BAR_TRAIL.items() if controller_id in tools for key in keys}
         commands = {key for tool in tools for key in tool_commands(registry, tool)}
         commands |= {key for setting in settings for key in SETTING_COMMANDS.get(setting, ())}
         # The rail is Modern's tool selector.

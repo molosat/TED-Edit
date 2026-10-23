@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from .. import brushes, fields, kernel
+from .. import brushes, fields, kernel, symmetry
 from ..brushes import Brush
 from ..raster import grid_to_world
 from .base import ToolController
@@ -317,8 +317,15 @@ class TextureController(TerrainController):
         if self.refuse_locked(self.get("slot")):
             return 0
         self.hub.end_stroke()
+        doc = self.map_document
+        mode = self.hub.session_controller.mirror_mode()
+        mirrored = ()
+        if mode != "Off" and doc is not None and doc.width and doc.height:
+            # Live mirror (W4): the click's vertex images seed the fill too.
+            mirrored = tuple((round(mx / 20), round(my / 20)) for mx, my, _k in symmetry.images(
+                mode, int(gx) * 20.0, int(gy) * 20.0, doc.width, doc.height))
         try:
-            return brushes.flood_fill_layer(self.map_document, (gx, gy), self.get("slot"))
+            return brushes.flood_fill_layer(doc, (gx, gy), self.get("slot"), mirrored=mirrored)
         except Exception as exc:
             self.report("error", kernel.error_message(exc))
             return 0
@@ -606,6 +613,7 @@ class StrokeEngine:
         self.mode = "primary"
         self.base_tool = None
         self.elapsed = 0.0
+        self.mirror = "Off"        # live mirror (W4), read once at the press
 
     @property
     def active(self):
@@ -629,6 +637,7 @@ class StrokeEngine:
         if mode == "invert" and tool in ("Raise", "Lower"):
             effective = "Lower" if tool == "Raise" else "Raise"
         self.document = doc
+        self.mirror = hub.session_controller.mirror_mode()
         self.bounds, self.offsets, self.original_positions = None, {}, {}
         self.preflighted_objects.clear()
         if tool in HEIGHT_TOOLS:
@@ -637,7 +646,8 @@ class StrokeEngine:
             self.original_positions = {o.objectid: o.position for o in doc.objects}
             self.offsets = {o.objectid: o.position[2] - sample_height(world, *o.position[:2]) for o in doc.objects}
             try:
-                rows, cols, _ = brushes.weights(hub.height.brush(), grid_to_world(gx, gy), doc.width, doc.height)
+                rows, cols, _ = brushes.mirrored_window(hub.height.brush(), grid_to_world(gx, gy),
+                                                        doc.width, doc.height, self.mirror)
                 self.preflighted_objects.update(doc.preflight_reseat(
                     self.offsets, (rows.start, rows.stop, cols.start, cols.stop),
                     checked=self.preflighted_objects))
@@ -661,9 +671,19 @@ class StrokeEngine:
         doc = self.document
         tool, brush, target, seed, slot, code = self.settings
         plane = "layers" if tool == "Paint texture" else "passability" if tool == "Paint passability" else "heights"
-        rows, columns, _ = brushes.weights(brush, centre, doc.width, doc.height)
         kwargs = {"Set height": {"target": target}, "Noise": {"seed": seed},
                   "Paint texture": {"slot": slot}, "Paint passability": {"code": code}}.get(tool, {})
+        if self.mirror == "Off":
+            rows, columns, _ = brushes.weights(brush, centre, doc.width, doc.height)
+        else:
+            # Live mirror (W4): one operation over the union of the stamp's
+            # images, their weights combined by maximum (P7-K2); Flatten's
+            # target is the press's, and Noise samples its source vertices.
+            rows, columns, weight, canonical = brushes.mirrored_stamp(brush, centre, doc.width, doc.height,
+                                                                      self.mirror)
+            kwargs = {**kwargs, "window": (rows, columns, weight)}
+            if tool == "Noise":
+                kwargs["canonical"] = canonical
         hub.pending_window = ((rows, columns), plane)
         try:
             before = doc.heights[rows, columns].copy() if plane == "heights" else None
@@ -740,6 +760,7 @@ class StrokeEngine:
         self.elapsed = 0.0
         self.distance = 0.0
         self.base_tool = None
+        self.mirror = "Off"
 
     def end(self):
         return self.hub.end_stroke()

@@ -265,8 +265,9 @@ def test_object_heading_ticks_follow_world_directions(app):
     from tededit.ui.map_view import MapView
     model = synthetic_model()
     view = MapView()
-    for heading, expected in ((0, (11, 0)), (90, (0, -11)),
-                              (180, (-11, 0)), (270, (0, 11))):
+    # Heading 0 faces +y, counter-clockwise (Phase 7 verification criteria; scene y is -y).
+    for heading, expected in ((0, (0, -11)), (90, (-11, 0)),
+                              (180, (0, 11)), (270, (11, 0))):
         obj = replace(model.objects[0], rotation=(0, 0, heading))
         view.show_model(replace(model, objects=(obj,)))
         marker = view.markers[0]

@@ -272,6 +272,20 @@ class RightPanel(QWidget):
                 layout.addWidget(box)
             groups[setting.group].addRow(controller.label_for(setting.name), control)
             labels[key] = groups[setting.group].labelForField(control)
+        from .context_bar import BAR_TRAIL
+        for key in BAR_TRAIL.get(controller_id, ()):
+            # Another controller's setting on this tool's bar (the live mirror,
+            # W4): its full form here too, so the bar's More menu reaches it.
+            owner, setting = self.registry.setting(key)
+            control = build_control(self.scope, key, setting, page)
+            controls[key] = control
+            box = QGroupBox(setting.label, page)
+            form = QFormLayout(box)
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            form.addRow(owner.label_for(setting.name), control)
+            labels[key] = form.labelForField(control)
+            layout.addWidget(box)
         if controller.RELABEL_ON:
             self.scope._links.connect(controller.changed, partial(self._relabel, controller_id))
         for cid in tool_commands(self.registry, controller_id):

@@ -22,9 +22,11 @@ def marquee_quad(rect):
 
 
 def ghost_list(state):
-    """Every ghost the object overlays draw: the hover ghost, the scatter
-    ghosts and the pending spline's (W3), as (type crc, (x, y, z), heading)."""
-    ghosts = ((state.ghost,) if state.ghost is not None else ()) + tuple(state.scatter_ghosts)
+    """Every ghost the object overlays draw: the hover ghost and its live-mirror
+    images (W4), the scatter ghosts and the pending spline's (W3), as
+    (type crc, (x, y, z), heading)."""
+    ghosts = (((state.ghost,) if state.ghost is not None else ()) + tuple(getattr(state, "mirror_ghosts", ()))
+              + tuple(state.scatter_ghosts))
     spline = getattr(state, "spline", None)
     return ghosts + spline.ghosts if spline is not None else ghosts
 
@@ -612,6 +614,8 @@ ZONE_LIFT = 0.5
 FEATURE_LIFT = 1.0
 MAGENTA, GREEN, YELLOW, WHITE, RED = 0xFFFF00FF, 0xFF00FF00, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFF4040
 CYAN = 0xFF40E0FF          # Ramp and Plateau outlines (W1)
+ORANGE = 0xFFFF9020        # the live mirror axes (W4)
+GREY = 0xFFB0B0B0          # the playable bounds' own centre, when not symmetric (W4)
 SHAPE_SURFACE_ALPHA = 0.2  # the predicted Ramp and Plateau surface (W1), drawn as an x-ray
 DRAPE_STEP = 10.0          # world units between draped samples (W1, W2)
 # Cinematic overlays (inventory §16 Overlays, §20 C9): dark-blue camera and
@@ -774,6 +778,12 @@ def feature_overlay_lines(state, geometry=None):
         parts.append(draped_polyline(measured, heights, YELLOW))
         for x, y in measured:
             parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT)[0])), 5, YELLOW))
+    mirror = getattr(state, "mirror", None)
+    if mirror is not None:
+        for a, b in mirror.axes:
+            parts.append(draped_polyline((a, b), heights, ORANGE))
+        for a, b in mirror.bounds_axes:
+            parts.append(draped_polyline((a, b), heights, GREY))
     shape = getattr(state, "shape", None)
     if shape is not None:
         for outline in (shape.outline, *shape.images):

@@ -673,6 +673,7 @@ class MainWindow(QMainWindow):
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
         self.resize_map_action = self._command_action(tools_menu, "map.resize")
+        self.mirror_half_action = self._command_action(tools_menu, "map.mirror_half")
         self.map_properties_action = self._command_action(tools_menu, "map.properties")
         self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
         self._command_action(tools_menu, "tool.events")
@@ -1313,6 +1314,38 @@ class MainWindow(QMainWindow):
         dialog = ResizeMapDialog(doc.width, doc.height, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.controllers.session_controller.resize(dialog.width_patches.value(), dialog.height_patches.value())
+
+    def mirror_map_half(self, _checked=False):
+        """Mirror map half (W4, J13): the dialog states the counts first; a
+        progress indicator stays up while the planes and objects are written."""
+        from PySide6.QtWidgets import QProgressDialog
+        from .mirror_dialog import MirrorDialog
+        doc = self.document
+        if doc is None or not self.controllers.registry.state("map.mirror_half").enabled:
+            return None
+        dialog = MirrorDialog(doc, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        values = dialog.values()
+        progress = QProgressDialog("Mirroring the map", "", 0, 0, self)
+        progress.setWindowTitle("Mirror Map Half")
+        progress.setCancelButton(None)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        progress.repaint()
+
+        def stage(text):
+            progress.setLabelText(text)
+            progress.repaint()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return self.controllers.session_controller.mirror_half(
+                values["mode"], values["source"], values["seam"], values["renumber"], progress=stage)
+        finally:
+            QApplication.restoreOverrideCursor()
+            progress.close()
+            progress.deleteLater()
 
     def rotate_map(self, _checked=False):
         if self.document is None or not self.controllers.registry.state("map.rotate").enabled:

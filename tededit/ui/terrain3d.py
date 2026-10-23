@@ -654,7 +654,10 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def set_feature_overlays(self, overlays: FeatureOverlays):
         if overlays != self._feature_overlays:
+            mirrored = overlays.mirror != self._feature_overlays.mirror
             self._feature_overlays = overlays
+            if mirrored:
+                self._push_brush()     # the brush outline's mirrored images (W4)
             self.request_frame()
 
     def set_cinematic_overlays(self, overlays: CinematicOverlays):

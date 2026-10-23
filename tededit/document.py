@@ -33,6 +33,47 @@ class SaveResult:
 
 
 @dataclass(frozen=True)
+class MirrorResult:
+    """What Mirror map half did: objects deleted from the target side,
+    copies made, copies whose Team_NN type was renumbered, why Team_NN
+    types were kept ('' when they were not), and other warnings."""
+    deleted: int
+    copied: int
+    renumbered: int
+    kept_types: str
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MirrorPlan:
+    """The objects Mirror map half deletes and the copies it makes:
+    ``copies`` are (source object, x, y, image index, heading)."""
+    deleted: tuple
+    copies: tuple
+    sources: int
+    off_grid: int
+
+
+def _mean3(plane):
+    """The Smooth brush's 3 x 3 mean over a whole plane (missing neighbours
+    at the border contribute neither sum nor count), rounded as it rounds."""
+    values = plane.astype(np.float64)
+    padded, valid = np.pad(values, 1), np.pad(np.ones_like(values), 1)
+    total, count = np.zeros_like(values), np.zeros_like(values)
+    rows, cols = values.shape
+    for dy in range(3):
+        for dx in range(3):
+            total += padded[dy:dy + rows, dx:dx + cols]
+            count += valid[dy:dy + rows, dx:dx + cols]
+    return np.clip(np.rint(total / count), -32768, 32767).astype(plane.dtype)
+
+
+def _bbox(mask):
+    rows, cols = np.nonzero(mask.any(axis=1))[0], np.nonzero(mask.any(axis=0))[0]
+    return slice(int(rows[0]), int(rows[-1]) + 1), slice(int(cols[0]), int(cols[-1]) + 1)
+
+
+@dataclass(frozen=True)
 class ObjectClipboardEntry:
     """Captured record clone, binary32 relative position and copied rotation."""
     source: object
@@ -1375,6 +1416,205 @@ class MapDocument:
             if offsets:
                 changed += self.reseat_objects(offsets, (rows.start, rows.stop, cols.start, cols.stop))
         return changed
+
+    def mirror_plan(self, mode, source):
+        """The objects Mirror map half (W4) would delete and copy: every
+        object off the source side is deleted; every object on it (axis
+        included) is copied to each mirrored image that is not the object's
+        own place (an object on an axis is its own image there) and lies on
+        the grid. The dialog states these counts before it runs (P7-K5)."""
+        from . import symmetry
+        w, h = self.width, self.height
+        deleted, copies, sources, off_grid = [], [], 0, 0
+        for obj in self.objects if self.kind == "land" else ():
+            x, y = float(obj.position[0]), float(obj.position[1])
+            if not symmetry.in_source(mode, source, x, y, w, h, closed=True):
+                deleted.append(obj.objectid)
+                continue
+            seen, made = {(x, y)}, False
+            for mx, my, k in symmetry.point_images(mode, x, y, w, h):
+                if (mx, my) in seen:
+                    continue
+                seen.add((mx, my))
+                if not symmetry.on_grid(mx, my, w, h):
+                    off_grid += 1
+                    continue
+                copies.append((obj, mx, my, k, symmetry.mirror_heading(mode, k, float(obj.rotation[2]))))
+                made = True
+            sources += made
+        return MirrorPlan(tuple(deleted), tuple(copies), sources, off_grid)
+
+    def mirror_half(self, mode, source, seam, renumber, provider, progress=None):
+        """Mirror map half (Phase 7 W4), one undo entry "Mirror map": every
+        per-vertex plane (heights, texture slots, passability) is copied
+        from the source side to the target exactly; the seam band, ``seam``
+        vertices either side of each axis, is smoothed once with the Smooth
+        brush's 3 x 3 mean (heights only). The target's objects are deleted
+        and each source object is copied to its mirrored position with its
+        heading mirrored, z re-sampled (the ground plus its own offset),
+        owner and fields kept; with ``renumber``, Team_NN types are
+        renumbered (Decision 11) when the game XML offers every target type.
+        Objects left in place are reseated where the seam moved the ground.
+        ``progress(text)`` hears each stage. One notification at the end."""
+        from . import symmetry
+        from .gameplay import team_of
+        from .templates import TemplateProvider
+        from .terrain import sample_height
+        if not self.editable or self.kind != "land":
+            raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        reason = symmetry.check_half(mode, source, self.width, self.height)
+        if reason:
+            raise kernel.WriteRefusal("mirror-half", reason)
+        seam = int(seam)
+        if not 0 <= seam <= 16:
+            raise kernel.WriteRefusal("mirror-half", "Seam smoothing is 0 to 16 vertices")
+        report = progress or (lambda text: None)
+        warnings = []
+        if not self.mirror_bounds_symmetric(mode):
+            warnings.append("The playable bounds are not symmetric about the grid centre")
+        plan = self.mirror_plan(mode, source)
+        if plan.off_grid:
+            warnings.append(f"{plan.off_grid} mirrored {'copy' if plan.off_grid == 1 else 'copies'} "
+                            "off the map skipped")
+        if (plan.deleted or plan.copies) and not self.objects_editable:
+            warnings.append("Objects are not editable on this map: they were left as they are")
+            plan = MirrorPlan((), (), 0, plan.off_grid)
+
+        # Team_NN renumbering (Decision 11), decided before anything changes.
+        # T is every team on the source side, the axis included (an object
+        # on an axis is its own image there but its team still counts).
+        provider = provider if provider is not None else TemplateProvider(self)
+        deleted_ids = set(plan.deleted)
+        source_teams = {team_of(provider.type_name(obj)) for obj in self.objects
+                        if obj.objectid not in deleted_ids} - {None}
+        teams = {obj.objectid: provider.type_name(obj) for obj, *_ in plan.copies}
+        teams = {oid: name for oid, name in teams.items() if team_of(name) is not None}
+        targets, kept = {}, ""
+        if renumber and teams:
+            if getattr(provider, "xml", None) is None:
+                kept = "Renumbering Team_NN types needs the game XML; the copies keep their types"
+            else:
+                choices = {c.name.upper(): c for c in provider.choices()}
+                mapping = symmetry.team_renumber(source_teams, symmetry.image_count(mode))
+                names = mapping if isinstance(mapping, str) else symmetry.renumbered_types(
+                    sorted(set(teams.values())), mapping, lambda n: n.upper() in choices)
+                if isinstance(names, str):
+                    kept = f"Team_NN types kept: {names}"
+                else:
+                    targets = {key: choices[name.upper()] for key, name in names.items()}
+
+        old_world = self.heights.astype(np.float32) * self.height_scale
+        offsets = {obj.objectid: float(obj.position[2]) - sample_height(old_world, *obj.position[:2])
+                   for obj in self.objects}
+        sy, sx, target = symmetry.source_vertices(mode, source, self.width, self.height)
+        band = symmetry.seam_band(mode, source, self.width, self.height, seam)
+        copied = renumbered = 0
+        with self.held_notifications(), self.grouped("Mirror map"):
+            report("Mirroring the terrain")
+            for name in ("heights", "layers", "passability"):
+                plane = getattr(self, name)
+                if plane is None:
+                    continue
+                new, region = plane[sy, sx], target
+                if name == "heights" and band.any():
+                    new = np.where(band, _mean3(new), new)
+                    region = target | band
+                if region.any():
+                    rows, cols = _bbox(region)
+                    self._apply_plane(name, rows, cols, new[rows, cols], label="Mirror map")
+            report("Writing the objects")
+            world = self.heights.astype(np.float32) * self.height_scale
+            deleted = set(plan.deleted)
+            operations = []
+            for obj in self.objects:
+                if obj.objectid in deleted:
+                    continue
+                z = float(np.float32(sample_height(world, *obj.position[:2]) + offsets[obj.objectid]))
+                if abs(z - obj.position[2]) > 1e-5:
+                    operations.append(kernel.ObjectOperation("move", obj.objectid, (*obj.position[:2], z)))
+            populate = kernel.import_kernel_module("ted_populate")
+            ids = iter(populate.allocate_ids([o.objectid for o in self.objects], len(plan.copies)))
+            synthesis, templates, failed = [], {}, {}
+            for obj, x, y, k, heading in plan.copies:
+                z = float(np.float32(sample_height(world, x, y) + offsets[obj.objectid]))
+                value = (x, y, z, *obj.rotation[:2], heading)
+                choice = targets.get((teams.get(obj.objectid), k))
+                try:
+                    if choice is not None:
+                        # The source's own record with the renumbered type: every
+                        # field, hint, pad and behaviour it has, and none it lacks.
+                        key = (obj.objectid, choice.name.upper())
+                        if key not in templates:
+                            templates[key] = self._retyped_template(provider, obj.objectid, choice.name)
+                        index, template = templates[key]
+                        synthesis.append(kernel.ObjectOperation("duplicate", next(ids), value, index,
+                                                                template, True))
+                        renumbered += 1
+                    else:
+                        if obj.objectid not in templates:
+                            templates[obj.objectid] = provider.from_map(obj.objectid)
+                        index, template = templates[obj.objectid]
+                        synthesis.append(kernel.ObjectOperation("duplicate", next(ids), value, index,
+                                                                template, True))
+                except Exception as exc:
+                    # A type the provider cannot template (no name without
+                    # the game data, say): this copy is skipped and reported.
+                    message = kernel.error_message(exc)
+                    failed[message] = failed.get(message, 0) + 1
+                    continue
+                copied += 1
+            for message, count in failed.items():
+                warnings.append(f"{count} {'copy' if count == 1 else 'copies'} not made: {message}")
+            # Copies first: the kernel allocates their ids over the roster
+            # before the deletes, as allocate_ids did; then their fields and
+            # the reseat moves. The deletes are a kernel call of their own:
+            # its read-back refuses one edit call that deletes a record before
+            # one it moves or edits (the record indices shift; the real map).
+            operations = synthesis + operations
+            if operations:
+                self._apply_objects(operations, "Mirror map")
+            if plan.deleted:
+                self._apply_objects([kernel.ObjectOperation("delete", oid) for oid in plan.deleted],
+                                    "Mirror map")
+        return MirrorResult(len(plan.deleted), copied, renumbered, kept, tuple(warnings))
+
+    @staticmethod
+    def _retyped_template(provider, objectid, name):
+        """(index, template) of the map object ``objectid``'s own record
+        with its type CRC (c:4B0 mini 01) set to ``name``: a renumbered
+        Mirror map half copy keeps every byte of its source but the type,
+        so a destination type's defaults, hint or pad never leak in and
+        nothing the source lacks appears. The kernel validates it as it
+        validates any in-map template."""
+        import struct
+        index, template = provider.from_map(objectid)
+        module = kernel.import_kernel_module("ted_templates")
+        crc = kernel.import_kernel_module("crc").eaw_crc32
+        name = name.upper()
+        ted, record = module.parse_record(template.record_bytes)
+        minis = module.record_minis(record) or ()
+        types = [m for m in minis if m.mini_id == 1]
+        if len(types) != 1:
+            raise kernel.WriteRefusal("no-template", "The source record has no single type CRC")
+        types[0].payload = struct.pack("<I", crc(name))
+        data = ted.to_bytes(use_cache=False)[len(module.wrap_record(b"")):]
+        parsed, retyped = module.parse_record(data)
+        build = module.E2_PROVEN_EDITOR_BUILD
+        module.validate_template(parsed, retyped, name, template.kind, build, build)
+        result = module.Template(name, template.kind, data, template.team_entry)
+        return module.TemplateIndex(build, {name: result}), result
+
+    def mirror_bounds_symmetric(self, mode):
+        """Whether the playable bounds mirror onto themselves under ``mode``
+        (within a vertex); True when the map has none to read."""
+        from . import symmetry
+        try:
+            bounds = self.playable_bounds()
+        except Exception:
+            return True
+        return bounds is None or symmetry.bounds_symmetric(bounds, self.width, self.height, mode)
 
     def end_stroke(self):
         return self.history.end_stroke()

@@ -8,11 +8,12 @@ blend, the optional passability reset over the shape's area and one
 """
 
 import math
+from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import Signal
 
-from .. import kernel, shaping, slope_rule
+from .. import kernel, shaping, slope_rule, symmetry
 from ..shaping import PlateauSpec, RampSpec, ShapeOverlay
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
@@ -152,6 +153,30 @@ class ShapeController(ToolController):
                 self.cancel(quiet=True)
                 self._tool = tool
             self.request_refresh()
+        elif name == "mirror" and self.points and self.dragging is None and not self.lasso:
+            self._update()    # the mirrored outlines and predicted surface follow the mode
+
+    def mirror(self):
+        """The live mirror mode (W4) the preview and Apply use."""
+        return self.hub.session_controller.mirror_mode()
+
+    def _mirrored(self, window, shape):
+        """``window`` and its live-mirror images: (combined, images)."""
+        mode = self.mirror()
+        if window is None or mode == "Off":
+            return window, (window,) if window is not None else ()
+        images = shaping.mirror_windows(window, mode, shape)
+        return shaping.combine(images), images
+
+    def _images(self, overlay):
+        """The overlay with every image of its outline (W4). Its steep marks
+        already cover every image (_steep_points judges the combined window
+        on the terrain each image lands on)."""
+        mode, doc = self.mirror(), self.session.map_document
+        if overlay is None or mode == "Off" or doc is None:
+            return overlay
+        images = symmetry.image_points(mode, overlay.outline, doc.width, doc.height) if overlay.outline else ()
+        return replace(overlay, images=images)
 
     def _document_replaced(self, kind, _document):
         if kind == "map":
@@ -356,6 +381,7 @@ class ShapeController(ToolController):
                 overlay = ShapeOverlay(outline=tuple(self.points) + ((self.points[0],) if len(self.points) > 2
                                                                      and not self.lasso else ()),
                                        surface=None if drawing else self._predicted(doc, spec))
+        overlay = self._images(overlay)
         if overlay != self._preview:
             self._preview = overlay
             self.preview_changed.emit()
@@ -399,13 +425,14 @@ class ShapeController(ToolController):
         """The 3D views' predicted surface for ``spec``: the window and the
         blend Apply runs, sampled by shaping.predicted_surface. Rebuilt only
         when the spec or the terrain changes, never per hover."""
-        key = (spec, self._edits, id(doc))
+        key = (spec, self._edits, id(doc), self.mirror())
         if self._surface is not None and self._surface[0] == key:
             return self._surface[1]
         if isinstance(spec, RampSpec):
             window, mode = shaping.ramp_window(spec, doc.heights.shape), "both"
         else:
             window, mode = shaping.plateau_window(spec, doc.heights.shape), spec.mode
+        window, _images = self._mirrored(window, doc.heights.shape)
         surface = None
         if window is not None:
             new, _ = shaping.blend(doc.heights[window.rows, window.cols], window, doc.height_scale, mode)
@@ -414,10 +441,13 @@ class ShapeController(ToolController):
         return surface
 
     def _steep_points(self, spec, doc):
-        result = shaping.steep_in_band(spec, doc.heights, doc.height_scale)
-        if result is None:
+        """The vertices Apply would leave Steep by the rule. Under a live
+        mirror, the combined window of every image blended into the terrain
+        each image covers, so asymmetric terrain is judged where it lies."""
+        window, _images = self._mirrored(shaping.ramp_window(spec, doc.heights.shape), doc.heights.shape)
+        if window is None:
             return ()
-        window, _new, steep = result
+        window, _new, steep = shaping.steep_in_window(window, doc.heights, doc.height_scale)
         rows, cols = np.nonzero(steep & (window.weight > 0))
         return tuple((float((window.cols.start + c) * 20), float((window.rows.start + r) * 20))
                      for r, c in zip(rows, cols))
@@ -453,6 +483,9 @@ class ShapeController(ToolController):
             self.report("warning", f"{tool} not applied: {reason}")
             return False
         self.hub.end_stroke()
+        # Live mirror (W4): one write over the union of the images, their
+        # weights combined by maximum.
+        window, images = self._mirrored(window, doc.heights.shape)
         window = shaping.expand(window, doc.heights.shape)
         rows, cols = window.rows, window.cols
         mode = PLATEAU_MODES[self.get("plateau_mode")] if tool == "Plateau" else "both"
@@ -479,7 +512,13 @@ class ShapeController(ToolController):
                 if self.get("update_passability") and doc.passability is not None:
                     full = doc.heights.copy()
                     full[rows, cols] = heights
-                    passability = slope_rule.reset_region(doc.passability, full, rows, cols)
+                    # Each image's own area is reset, never the band between them.
+                    passability = doc.passability[rows, cols].copy()
+                    for image in images:
+                        part = shaping.expand(image, doc.heights.shape)
+                        passability[part.rows.start - rows.start:part.rows.stop - rows.start,
+                                    part.cols.start - cols.start:part.cols.stop - cols.start] = \
+                            slope_rule.reset_region(doc.passability, full, part.rows, part.cols)
                 # The views redraw the shape's window for the planes it writes.
                 hub.pending_window = ((rows, cols), ("heights", "passability") if passability is not None
                                       else "heights")

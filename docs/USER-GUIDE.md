@@ -216,6 +216,77 @@ they report a refusal and leave the map unchanged.
 For rectangular maps, uncheck **Recompute lighting on save**; the lighting
 baker also requires a square grid.
 
+## Symmetry
+
+Symmetric multiplayer maps can be built half by half. Every mirror works about
+the grid centre, x = (width − 1) × 10 and y = (height − 1) × 10 world units,
+where each terrain vertex lands exactly on another vertex.
+
+### Live mirror
+
+The **Mirror** choice (under the tool buttons in the **Tools** dock; on the
+Modern context bar and in Tool Details for the Height, Texture, Passability,
+Shape and Objects tools) repeats your edits on the other side of the map:
+
+- **Off**: no mirror (the default; it is not saved with the map).
+- **X**: left and right. **Y**: top and bottom.
+- **Diagonal**: across the line x = y. Square maps only; on other maps the
+  choice is disabled and its tooltip says why.
+- **180°**: the point opposite through the centre.
+- **4-way**: X and Y together, four copies in all.
+
+It applies to the height brushes, texture and passability painting, **Ramp**,
+**Plateau**, and new objects: single, line, spline and rate scatter placement.
+The orange axis and every mirrored copy of the brush outline, ramp, plateau or
+placement ghost are drawn in the 2D map and the 3D view; cinematic captures
+leave them out. Where the playable bounds are not symmetric about the grid
+centre, their own centre is drawn beside the axis in grey.
+
+- A brush stroke and its copies are one Undo step. Where copies overlap, near
+  the axis, each vertex takes the strongest copy once, never double strength.
+  **Flatten** levels every copy to the height read at the press, and **Noise**
+  mirrors its pattern.
+- A mirrored Ramp or Plateau is one Undo step; **Update passability** works on
+  each copy's own area.
+- Mirrored objects are placed in the same Undo step, with their headings
+  mirrored (heading 0 faces +y; X gives 360 − h, Y 180 − h, Diagonal 270 − h,
+  180° h + 180). **Cell Snap** finds each copy its own free cell. A copy that
+  would fall off the map, or on top of its own source on the axis, is skipped.
+- A `Team_NN_` marker type is placed once, where you click, and the status bar
+  says its copies were skipped: one team never gets two markers.
+- Moving, rotating, deleting and editing existing objects, and decals, tracks,
+  zones and cinematics, are never mirrored.
+
+Props turn; they do not flip. A .ted object has no mirrored scale, so an
+asymmetric model copied across an axis is rotated, not reflected: a building
+whose door is on its left still has it on its left.
+
+### Mirror Map Half
+
+**Tools > Mirror Map Half...** (editable land maps) copies one side of the map
+over the other. Choose the mirror (X, Y, Diagonal, 180° or 4-way) and the side
+to copy from: a half, a triangle for Diagonal, or a quadrant for 4-way.
+
+- Heights, texture layers and passability are copied exactly. **Seam
+  smoothing** (0 to 16 vertices, 4 by default) then smooths the heights that
+  many vertices either side of each axis once, as the Smooth brush does.
+- Objects on the other side are deleted. Each object on the copied side gets
+  a copy at its mirrored position, with its heading mirrored, its height
+  following the terrain and its owner and properties kept. Objects on an axis
+  stay and are copied only where their mirror image is elsewhere.
+- **Renumber Team_NN types** (on by default): with T teams among the copied
+  side's `Team_NN_` markers, numbered 00 to T − 1, the copy of team i in the
+  k-th mirrored part becomes team k × T + i (one team per side gives 00 and
+  01; one team per quadrant gives 00 to 03). It needs the game folder's XML,
+  every renumbered type in the catalogue and at most 8 teams; otherwise the
+  copies keep their types and the status bar says why.
+
+The dialog states how many objects will be deleted and copied before anything
+changes, lists what is not mirrored (AI zones and hints, tracks, decals,
+cinematics, lighting, water and the map header; start positions follow from
+the Team markers at save) and warns when the playable bounds are not symmetric
+about the grid centre. The whole operation is one Undo step, "Mirror map".
+
 ## The map views and layers
 
 ### 2D Map

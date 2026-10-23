@@ -14,6 +14,7 @@ from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 from ..controllers.object_tools import SplineOverlay
 from ..controllers.terrain import SHAPE_TOOLS
 from ..shaping import ShapeOverlay
+from ..symmetry import MirrorOverlay
 
 if TYPE_CHECKING:
     from ..brushes import Brush
@@ -31,6 +32,7 @@ class ObjectOverlays:
     scatter_ring: tuple[tuple[float, float, float], float] | None = None
     scatter_ghosts: tuple[tuple[int, tuple[float, float, float], float], ...] = ()
     spline: SplineOverlay | None = None      # the pending spline (W3): points, curve and ghosts
+    mirror_ghosts: tuple = ()                # the hover ghost's or line's live-mirror images (W4)
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class FeatureOverlays:
     track_drag: tuple | None = None      # world (x, y, z) of the dragged control point
     shape: ShapeOverlay | None = None    # the pending Ramp or Plateau (W1)
     measure: tuple = ()                  # world (x, y) points of the Measure polyline (W2)
+    mirror: MirrorOverlay | None = None  # the live mirror's axes (W4); the brush outline's images follow it
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
@@ -267,10 +270,17 @@ class CameraSurface:
     def _brush_paths(self, centre):
         from ..brush_outline import brush_outline
         geometry = self._heightfield_geometry()
-        key = (geometry, None if centre is None else tuple(centre[:2]), self._brush)
+        overlays = getattr(self, "_feature_overlays", None)
+        mirror = getattr(overlays, "mirror", None)
+        key = (geometry, None if centre is None else tuple(centre[:2]), self._brush, mirror)
         if key != getattr(self, "_outline_key", None):
             self._outline_key = key
-            self._cached_outline = brush_outline(geometry, key[1], self._brush) if centre is not None else ()
+            paths = brush_outline(geometry, key[1], self._brush) if centre is not None else ()
+            if paths and mirror is not None:
+                # Live mirror (W4): the outline at every image of the brush.
+                for x, y, _index in mirror.images(*key[1]):
+                    paths += brush_outline(geometry, (x, y), self._brush)
+            self._cached_outline = paths
         return self._cached_outline
 
     @property
@@ -430,6 +440,9 @@ class ViewportInput(QObject):
             self.controllers.shape.preview_changed.disconnect(self._push_shape)
             self.controllers.measure.points_changed.disconnect(self._push_measure)
             self.controllers.objects.spline_changed.disconnect(self._push_spline)
+            self.controllers.session.document_edited.disconnect(self._push_mirror)
+            self.controllers.session.document_replaced.disconnect(self._push_mirror)
+            self.controllers.session_controller.map_configured.disconnect(self._push_mirror)
         self.controllers = controllers
         # A frame change, a save or a swap cancels a marker drag in the controller;
         # the router then releases its capture and clears the drag overlay.
@@ -447,8 +460,13 @@ class ViewportInput(QObject):
         controllers.shape.preview_changed.connect(self._push_shape)
         controllers.measure.points_changed.connect(self._push_measure)
         controllers.objects.spline_changed.connect(self._push_spline)
+        # The mirror axes follow the mode, the map's size and its playable bounds.
+        controllers.session.document_edited.connect(self._push_mirror)
+        controllers.session.document_replaced.connect(self._push_mirror)
+        controllers.session_controller.map_configured.connect(self._push_mirror)
         self._push_shape()
         self._push_measure()
+        self._push_mirror()
 
     @property
     def effective_tool(self):
@@ -465,6 +483,68 @@ class ViewportInput(QObject):
     def _session_changed(self, name):
         if name == "tool":
             self.focus_out()
+        elif name == "mirror":
+            self._push_mirror()
+            self._push_mirror_ghosts()
+
+    def _push_mirror(self, *_):
+        """The live mirror overlay (W4), pushed only when its value changes."""
+        if self.controllers is None:
+            return
+        mirror = self.controllers.session_controller.mirror_overlay()
+        if mirror != self._feature_overlays.mirror:
+            self._push_features(mirror=mirror)
+
+    def _mirror_ghosts(self, ghost, line, choice):
+        """The live-mirror images (W4) of the hover ghost, or of the line,
+        each facing its mirrored heading on the ground under it."""
+        found, _note = self.controllers.objects.mirror_images(
+            [p[:2] for p in line] if line else [ghost[1][:2]], ghost[2], choice)
+        return tuple((ghost[0], (x, y, float(self.surface.ground_height_at(x, y))), h) for x, y, h in found)
+
+    def _set_objects(self, overlays):
+        """Push the object overlays, retained for _push_mirror_ghosts."""
+        self._pushed_objects = overlays
+        self.surface.set_object_overlays(overlays)
+
+    def _placement_overlay(self, state):
+        """(ghost, line, images) of the placement ``state``: the ghost (at the
+        press for a single object, and for a Team_NN line under Mirror, whose
+        one object is placed there; else at the pointer), the line's points
+        (the ones the commit places) and their live-mirror images."""
+        if state.ghost is None or state.choice is None:
+            return None, (), ()
+        # CRC is cached by the type picker/press, never resolved by the kernel on hover.
+        crc = state.choice.type_crc
+        if crc is None:
+            from zlib import crc32
+            crc = crc32(state.choice.name.upper().encode("ascii")) & 0xffffffff
+        at_press = state.pressed is not None and (
+            not state.line or self.controllers.objects.team_once(state.choice))
+        ghost = (crc, state.pressed if at_press else state.ghost, state.heading)
+        line = tuple((x, y, state.pressed[2]) for x, y in state.points) if state.line and state.pressed else ()
+        return ghost, line, self._mirror_ghosts(ghost, line, state.choice)
+
+    def _push_mirror_ghosts(self):
+        """A Mirror change with the pointer still: the pending line's own
+        positions (a Team_NN line keeps only its press) and every image are
+        recomputed by the code the hover and the commit use."""
+        last = getattr(self, "_pushed_objects", None)
+        if self.controllers is None or last is None or last.ghost is None:
+            return
+        c = self.controllers.objects
+        c.refresh_placement()
+        if self._pointer is not None and self._object_tools():
+            # The held Shift is kept: 3D Select mode ghosts only with it.
+            self._object_hover(self._pointer, Qt.ShiftModifier if self._shift else Qt.NoModifier)
+            return
+        ghost, line, images = self._placement_overlay(c.placement)
+        if ghost is None:
+            ghost, line, images = last.ghost, last.line_preview, self._mirror_ghosts(
+                last.ghost, last.line_preview, c.placement.choice)
+        updated = replace(last, ghost=ghost, line_preview=line, mirror_ghosts=images)
+        if updated != last:
+            self._set_objects(updated)
 
     def _objects_changed(self, name):
         if name == "mode":
@@ -981,7 +1061,7 @@ class ViewportInput(QObject):
         if self._pointer is not None and self.controllers.objects.spline.dragging is None:
             self._object_hover(self._pointer)
         else:
-            self.surface.set_object_overlays(ObjectOverlays(spline=self._spline_overlay()))
+            self._set_objects(ObjectOverlays(spline=self._spline_overlay()))
 
     def _spline_hover(self, pos):
         """The control point within HANDLE_PIXELS of the cursor, for
@@ -1037,7 +1117,7 @@ class ViewportInput(QObject):
         if callable(preview): preview({})
         if callable(getattr(self.surface, "set_object_overlays", None)):
             spline = self._spline_overlay() if self._object_tools() else None
-            self.surface.set_object_overlays(ObjectOverlays(spline=spline))
+            self._set_objects(ObjectOverlays(spline=spline))
 
     def _rect(self, pos):
         width, height = self.surface.view_size()
@@ -1076,20 +1156,12 @@ class ViewportInput(QObject):
             if mode == "Ruler":
                 c.ruler_hover(point)
                 if c.ruler_text(): c.report("info", c.ruler_text())
-        ghost = None
-        if state.ghost is not None and state.choice is not None:
-            # CRC is cached by the type picker/press, never resolved by the kernel on hover.
-            crc = state.choice.type_crc
-            if crc is None:
-                from zlib import crc32
-                crc = crc32(state.choice.name.upper().encode("ascii")) & 0xffffffff
-            ghost = (crc, state.pressed if state.pressed is not None and not state.line else state.ghost, state.heading)
+        ghost, line, images = self._placement_overlay(state)
         rectangle = self._rect(pos) if self._object_action == "marquee" else None
         ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
         ring = (point, c.get("scatter_radius")) if mode == "Scatter" and point is not None else None
-        line = tuple((x, y, state.pressed[2]) for x, y in state.points) if state.line and state.pressed else ()
-        self.surface.set_object_overlays(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts,
-                                                        self._spline_overlay()))
+        self._set_objects(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts,
+                                         self._spline_overlay(), images))
         shape = (Qt.ClosedHandCursor if self._object_action == "drag" else Qt.SizeAllCursor
             if mode == "Spline" and (self._object_action == "spline_drag" or c.spline.hover is not None)
             else Qt.CrossCursor
@@ -1589,7 +1661,7 @@ class ViewportInput(QObject):
             c = self.controllers.objects
             c.ghost_at(None)
             ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
-            self.surface.set_object_overlays(ObjectOverlays(ruler=ruler, spline=self._spline_overlay()))
+            self._set_objects(ObjectOverlays(ruler=ruler, spline=self._spline_overlay()))
             self._pointer = None
 
     def focus_out(self):

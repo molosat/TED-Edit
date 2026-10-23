@@ -1,5 +1,6 @@
-"""Phase 7 native budgets for the shape tools (plan verification criteria) and the Spline
-mode (plan verification criteria), the design notes, on the real map.
+"""Phase 7 native budgets for the shape tools (plan verification criteria), the Spline
+mode (plan verification criteria) and symmetry (plan verification criteria), the design notes, on the
+real map.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -420,3 +421,112 @@ def test_spline_commit_budget_on_real_map(make_window, game_root, tmp_path, monk
     RESULTS["spline_commit_ms"] = result
     print(f"PHASE7 spline_commit {result}", flush=True)
     assert percentile(extra, .5) <= COMMIT_BUDGET_MS, result
+
+
+# Phase 7 M3 (plan verification criteria): symmetry. A Raise stroke at the map's quarter
+# point (off every axis), radius 100, one stamp per move.
+MIRROR_RADIUS = 100.0
+MIRROR_MOVES = 20
+MIRROR_SLACK_MS = 2.0
+
+
+def raise_window(make_window, game_root, tmp_path):
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    hub = window.controllers
+    assert hub.session_controller.set("tool", "Raise") and hub.tool() == "Raise"
+    for key, value in (("radius", MIRROR_RADIUS), ("strength", 5.0)):
+        assert hub.height.set(key, value), key
+    view.setFocus()
+    settled(window)
+    return window, view, hub
+
+
+@pytest.mark.parametrize("mode", ["X", "4-way"])
+def test_mirrored_stroke_budget(make_window, game_root, tmp_path, mode):
+    """A mirrored Raise stroke's stamps against the same stroke unmirrored,
+    in the same run, each move timed as the routed stamp plus the layouts
+    and the window's repaint: the mirrored median within images x the
+    unmirrored median + 2 ms (images counts the stroke's own stamp: 2 for
+    X, 4 for 4-way). One plane write per stamp covers the images' union
+    window (offscreen: test_mirror_strokes.py::test_mirrored_stamp_budget),
+    so a 4-way stroke at the quarter point writes a window across half the
+    map in each direction. The 3D frames are timed apart and reported."""
+    from tededit import symmetry
+    window, view, hub = raise_window(make_window, game_root, tmp_path)
+    doc = window.document
+    rows, cols = doc.heights.shape
+    gx, gy = (cols - 1) / 4.0, (rows - 1) / 4.0
+    step = MIRROR_RADIUS / 4.0 / 20.0       # the stamp spacing, in vertices
+    clock = cpu_ms()
+
+    def timed_stroke():
+        stamps, frames = [], []
+        entries = len(doc.history.labels)
+        hub.strokes.begin(gx, gy)
+        settle_ui(window, view)
+        for n in range(1, MIRROR_MOVES + 1):
+            started = clock()
+            hub.strokes.move(gx + n * step, gy)
+            settle_ui(window, view, frame=False)
+            done = clock()
+            view.render()
+            stamps.append(done - started)
+            frames.append(clock() - done)
+        hub.end_stroke()
+        settled(window)
+        assert len(doc.history.labels) == entries + 1
+        window.undo()
+        settled(window)
+        return stamps, frames
+
+    plain, plain_frames = timed_stroke()
+    assert hub.session_controller.set("mirror", mode)
+    settled(window)
+    mirrored, mirrored_frames = timed_stroke()
+    assert hub.session_controller.set("mirror", "Off")
+    images = symmetry.image_count(mode) + 1
+    budget = images * percentile(plain, .5) + MIRROR_SLACK_MS
+    result = dict(mode=mode, images=images, mirrored=series(mirrored), plain=series(plain),
+                  budget_ms=round(budget, 2), mirrored_frame=series(mirrored_frames),
+                  plain_frame=series(plain_frames), moves=MIRROR_MOVES)
+    RESULTS[f"mirrored_stroke_ms[{mode}]"] = result
+    print(f"PHASE7 mirrored_stroke {result}", flush=True)
+    assert percentile(mirrored, .5) <= budget, result
+
+
+def test_mirror_half_real_map(make_window, game_root, tmp_path, monkeypatch):
+    """Mirror map half (X, from the left, seam 4, Team_NN renumbering on) on
+    the real map, with the layouts and the window's repaint: its GUI-thread
+    CPU, wall time, the kernel's staging and the 3D frame after it are
+    recorded, not gated (spec: the time is reported). One undo entry; Undo
+    restores the heights and the roster."""
+    from test_native_objects import outermost_spans
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    doc = window.document
+    session = window.controllers.session_controller
+    assert window.controllers.registry.state("map.mirror_half").enabled
+    heights, objects = doc.heights.copy(), tuple(doc.objects)
+    plan = doc.mirror_plan("X", "left")
+    spans = outermost_spans(monkeypatch, STAGING)
+    clock = cpu_ms()
+    entries = len(doc.history.labels)
+    started, wall = clock(), perf_counter()
+    result = session.mirror_half("X", "left", 4, True)
+    settle_ui(window, view, frame=False)
+    done = clock()
+    view.render()
+    frame = clock() - done
+    wall = (perf_counter() - wall) * 1000
+    assert result is not None, getattr(session, "mirror_message", "")
+    assert doc.history.labels[entries:] == ("Mirror map",)
+    report = dict(cpu=round(done - started, 1), wall=round(wall, 1), frame=round(frame, 1),
+                  staging=round(sum(span[3] for span in spans), 1), deleted=result.deleted,
+                  copied=result.copied, renumbered=result.renumbered, kept_types=result.kept_types,
+                  warnings=list(result.warnings), planned=(len(plan.deleted), len(plan.copies)),
+                  grid=list(doc.heights.shape), objects_before=len(objects), status=session.mirror_message)
+    RESULTS["mirror_half_ms"] = report
+    print(f"PHASE7 mirror_half {report}", flush=True)
+    QApplication.processEvents()
+    window.undo()
+    settled(window)
+    assert (doc.heights == heights).all() and tuple(doc.objects) == objects

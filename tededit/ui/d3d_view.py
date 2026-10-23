@@ -796,7 +796,10 @@ class D3DTerrainView(D3DView):
     def set_feature_overlays(self, overlays: FeatureOverlays):
         """Decal, track and zone gesture overlays (view state, never document state)."""
         if overlays != self._feature_overlays:
+            mirrored = overlays.mirror != self._feature_overlays.mirror
             self._feature_overlays = overlays
+            if mirrored:
+                self._push_brush()     # the brush outline's mirrored images (W4)
             self.request_frame()
 
     def set_cinematic_overlays(self, overlays: CinematicOverlays):

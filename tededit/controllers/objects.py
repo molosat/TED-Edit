@@ -13,7 +13,8 @@ from .spline_tool import MODE as SPLINE, SplineTool, reroll
 from ..palette import Palette
 import numpy as np
 
-from .. import kernel
+from .. import kernel, symmetry
+from ..gameplay import team_of
 from ..object_fields import PreparedTarget
 from ..raster import grid_to_world
 from .base import ToolController
@@ -22,6 +23,11 @@ from .schema import Applicability, Choice, Command, CommitPolicy, Setting, State
 OBJECT_COMMANDS = ("objects.delete", "objects.cut", "objects.copy", "objects.paste",
                    "objects.duplicate", "objects.rotate")
 FALLBACK_NOTE = "; model bounds unavailable, using Spacing + 20 world units"
+TEAM_MIRROR_NOTE = "Team_NN types are placed once: live mirror skipped their images"
+
+
+def off_grid_note(count):
+    return f"{count} mirrored image{'s' if count != 1 else ''} off the map skipped" if count else ""
 
 
 def _verified():
@@ -207,6 +213,7 @@ class ObjectsController(ToolController):
         self._field_preview = self._field_catalogue = None
         self.hovered_id = None
         self._hover_ordinals = {}
+        self.mirror_note = ""      # the last placement's live-mirror note (W4)
 
     def set(self, name, value, *, force=False):
         from ..templates import TemplateChoice
@@ -252,6 +259,44 @@ class ObjectsController(ToolController):
         # Another tool (not Select or Place) cancels a pending spline.
         if name == "tool" and self.hub.tool() not in ("Select", "Place"):
             self.spline.cancel(quiet=True)
+        elif name == "mirror" and self.spline.pending() and self.spline.dragging is None:
+            self.spline.update()     # the plan places every image (W4)
+
+    # Live mirror (W4): object creation only (single, line, spline and Rate
+    # scatter), never moves, rotates, deletes or field edits.
+    def mirror_mode(self):
+        return self.hub.session_controller.mirror_mode()
+
+    def team_once(self, choice):
+        """Whether a gesture with ``choice`` places one object, at the press
+        point, with no images: a Team_NN type under live mirror (W4; one
+        team never gets a second marker). Off, every mode is unchanged."""
+        return self.mirror_mode() != "Off" and choice is not None and team_of(choice.name) is not None
+
+    def mirror_images(self, points, heading, choice, seen=None):
+        """([(x, y, heading), ...], note): the mirrored images of ``points``
+        placed facing ``heading``. A Team_NN type gets none (it is placed
+        once); an image off the grid is skipped and counted. ``seen`` holds
+        the gesture's positions so far (rounded keys, updated here): an image
+        on any of them, or on any point of ``points``, original or image, is
+        skipped. Originals are never dropped."""
+        mode, doc = self.mirror_mode(), self.session.map_document
+        if mode == "Off" or doc is None or choice is None:
+            return [], ""
+        if team_of(choice.name) is not None:
+            return [], TEAM_MIRROR_NOTE
+        seen = set() if seen is None else seen
+        seen.update(symmetry.position_key(x, y) for x, y in points)
+        result, off, count = [], 0, symmetry.image_count(mode)
+        for x, y in points:
+            kept = symmetry.images(mode, x, y, doc.width, doc.height)
+            off += count - len(kept)
+            for ix, iy, k in kept:
+                key = symmetry.position_key(ix, iy)
+                if key not in seen:
+                    seen.add(key)
+                    result.append((ix, iy, symmetry.mirror_heading(mode, k, heading)))
+        return result, off_grid_note(off)
 
     # The Spline mode (W3).
     SPLINE_INPUTS = ("spline_types", "spline_interval", "spline_jitter_along", "spline_jitter_across",
@@ -374,10 +419,17 @@ class ObjectsController(ToolController):
         if state.pressed is None: return
         points, heading, fallback = self.placement_geometry(state.pressed[0]/20, state.pressed[1]/20,
                                                             point[0]/20, point[1]/20, state.line)
-        state.points = tuple(points)
+        state.points = (tuple(state.pressed[:2]),) if self.team_once(state.choice) else tuple(points)
         if not self.get("random_angle"):
             state.heading = 0. if abs((heading % 360)-360) < 1e-4 else heading % 360
         state.ghost = tuple(point)
+
+    def refresh_placement(self):
+        """Recompute a pending placement's positions for its last point (a
+        Mirror change makes a Team_NN line its press alone, W4)."""
+        state = self.placement
+        if state.pressed is not None and state.ghost is not None:
+            self.drag_place(state.ghost)
 
     def end_place(self) -> bool:
         state = self.placement
@@ -468,6 +520,10 @@ class ObjectsController(ToolController):
         self._scatter_blocked = doc.obstacle_cells()
         self._scatter_bounds = doc.playable_bounds() if doc.kind == "land" else None
         self._scatter_footprint = doc.obstacle_footprint(crc) if doc.kind == "land" else None
+        self._scatter_notes = set()
+        self._scatter_seen = set()
+        self._scatter_resolved = set()      # Cell Snap: snapped positions placed (the dedupe after it)
+        self._scatter_press = tuple(point[:2])
         self.scatter_ghosts = ()
         self.scatter = ScatterStroke(tuple(point), self.get("scatter_radius"), self.get("scatter_rate"), self.rng)
         self.tick_scatter(monotonic())
@@ -484,21 +540,39 @@ class ObjectsController(ToolController):
             self.report("warning", "The scatter document was replaced")
             return
         points = self.scatter.tick(now)
+        if self.team_once(self._scatter_choice):
+            # One object, at the press point, on the first tick (W4).
+            points = [] if self._scatter_points else [self._scatter_press]
+            self._scatter_notes.add(TEAM_MIRROR_NOTE)
         from ..placement_tools import resolve_placement_positions
         ghosts = []
         for point in points:
             heading = self.rng.uniform(0, 360) if self.get("random_angle") else 0.
             snap = self.get("cell_snap")
-            self._scatter_points.append(point)
-            self._scatter_headings.append(heading)
-            self._scatter_snaps.append(snap)
-            position, = resolve_placement_positions(
-                (point,), position_at=self._scatter_position_at, kind=doc.kind,
-                passability=self._scatter_passability, blocked=self._scatter_blocked,
-                bounds=self._scatter_bounds, footprint=self._scatter_footprint,
-                headings=(heading,), cell_snap=snap)
-            position = tuple(float(np.float32(v)) for v in position)
-            ghosts.append((self._scatter_crc, position, float(np.float32(heading))))
+            # Live mirror (W4): each point's images follow it, snapped per image.
+            images, note = self.mirror_images([point], heading, self._scatter_choice,
+                                              seen=self._scatter_seen)
+            if note:
+                self._scatter_notes.add(note if note == TEAM_MIRROR_NOTE else "off")
+            for n, (x, y, angle) in enumerate([(*point, heading), *images]):
+                position, = resolve_placement_positions(
+                    ((x, y),), position_at=self._scatter_position_at, kind=doc.kind,
+                    passability=self._scatter_passability, blocked=self._scatter_blocked,
+                    bounds=self._scatter_bounds, footprint=self._scatter_footprint,
+                    headings=(angle,), cell_snap=snap)
+                if snap:
+                    # Cell Snap: an image snapped onto a placed position is
+                    # dropped. Without it only the raw dedupe above applies
+                    # (an edge-clamped position never suppresses an image).
+                    key = symmetry.position_key(*position[:2])
+                    if n and key in self._scatter_resolved:
+                        continue
+                    self._scatter_resolved.add(key)
+                self._scatter_points.append((x, y))
+                self._scatter_headings.append(angle)
+                self._scatter_snaps.append(snap)
+                position = tuple(float(np.float32(v)) for v in position)
+                ghosts.append((self._scatter_crc, position, float(np.float32(angle))))
         self.scatter_ghosts += tuple(ghosts)
 
     def _scatter_position_at(self, x, y):
@@ -522,6 +596,11 @@ class ObjectsController(ToolController):
             if not ids: return False
             self.select(ids)
             self._remember_choice()
+            notes = getattr(self, "_scatter_notes", set())
+            self.mirror_note = "; ".join(sorted(TEAM_MIRROR_NOTE if n == TEAM_MIRROR_NOTE
+                                                else "mirrored images off the map skipped" for n in notes))
+            if self.mirror_note:
+                self.report("info", f"Scattered {len(ids)} objects; {self.mirror_note}")
             return True
         finally:
             self.cancel_scatter()
@@ -1064,11 +1143,48 @@ class ObjectsController(ToolController):
 
     def place(self, points, heading, fallback, line):
         doc, choice = self.session.map_document, self.get("placement_type")
-        ids = self._edit(lambda: doc.place_objects(self.provider, choice, points, heading=heading,
-                                                   label="Place line" if line else "Place object",
-                                                   cell_snap=self.get("cell_snap")))
+        label = "Place line" if line else "Place object"
+        if self.team_once(choice):
+            points = list(points)[:1]
+        images, self.mirror_note = self.mirror_images([tuple(p[:2]) for p in points], heading, choice)
+        if images:
+            # Live mirror (W4): the images in the same transaction, each with
+            # its mirrored heading; Cell Snap snaps each on its own.
+            positions = [tuple(p[:2]) for p in points] + [(x, y) for x, y, _h in images]
+            headings = [heading] * len(points) + [h for _x, _y, h in images]
+            snap = self.get("cell_snap")
+            if snap:
+                # Cell Snap first, then the gesture's dedupe on the snapped
+                # positions: an image snapping onto an original or an earlier
+                # image is dropped (originals are always kept).
+                crc = kernel.import_kernel_module("crc").eaw_crc32(choice.name)
+                resolved = self._edit(lambda: doc.placement_positions(
+                    positions, cell_snap=True, type_crc=crc, heading=heading, headings=headings))
+                if resolved is None:
+                    return None
+                seen = {symmetry.position_key(*r[:2]) for r in resolved[:len(points)]}
+                keep = list(range(len(points)))
+                for n in range(len(points), len(positions)):
+                    key = symmetry.position_key(*resolved[n][:2])
+                    if key not in seen:
+                        seen.add(key)
+                        keep.append(n)
+                images = images[:len(keep) - len(points)]
+                positions = [tuple(resolved[n][:2]) for n in keep]
+                headings = [headings[n] for n in keep]
+                snap = False             # resolved above
+            ids = self._edit(lambda: doc.place_objects(self.provider, choice, positions, heading=heading,
+                                                       headings=headings, label=label, cell_snap=snap))
+        else:
+            ids = self._edit(lambda: doc.place_objects(self.provider, choice, points, heading=heading,
+                                                       label=label, cell_snap=self.get("cell_snap")))
         if ids:
             self.select(ids)
             self._remember_choice()
-            self.report("info", f"Placed {len(ids)} objects" + (FALLBACK_NOTE if fallback else ""))
+            text = f"Placed {len(ids)} objects" + (FALLBACK_NOTE if fallback else "")
+            if images:
+                text += f" ({len(images)} mirrored)"
+            if self.mirror_note:
+                text += f"; {self.mirror_note}"
+            self.report("info", text)
         return ids

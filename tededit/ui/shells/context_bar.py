@@ -19,6 +19,9 @@ HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fil
 # Settings another controller owns, shown first on a controller's bar (the
 # Height operation leads the Ramp and Plateau bar, so the tool can change back).
 BAR_LEAD = {"shape": ("height.operation",)}
+# Settings another controller owns, shown last: the live mirror (W4) on the
+# bars of the tools it applies to.
+BAR_TRAIL = {name: ("session.mirror",) for name in ("height", "texture", "passability", "shape", "objects")}
 # Commands the bar shows after a controller's settings, and when they show.
 BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
                 "shape": (("shape.apply", "shape.cancel"), lambda c: c.pending()),
@@ -91,9 +94,10 @@ class ContextBar(QFrame):
             entries = [(key, setting) for key, (owner, setting) in self.registry.settings()
                        if owner.id == controller_id and setting.surface == "bar"]
             lead = [(key, self.registry.setting(key)[1]) for key in BAR_LEAD.get(controller_id, ())]
+            trail = [(key, self.registry.setting(key)[1]) for key in BAR_TRAIL.get(controller_id, ())]
             if controller.RELABEL_ON:
                 self.scope._links.connect(controller.changed, partial(self._relabel, controller_id))
-            for key, setting in lead + sorted(entries, key=lambda pair: pair[1].pane_order):
+            for key, setting in lead + sorted(entries, key=lambda pair: pair[1].pane_order) + trail:
                 holder = QWidget(page)
                 row = QHBoxLayout(holder)
                 row.setContentsMargins(0, 0, 0, 0)

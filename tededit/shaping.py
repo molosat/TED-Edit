@@ -207,6 +207,42 @@ def blend(old, window: Window, height_scale, mode="both"):
     return new, clamps
 
 
+def mirror_windows(window: Window, mode, shape) -> tuple[Window, ...]:
+    """The window and its live-mirror images (W4), each remapped vertex for
+    vertex about the grid centre; the identity first."""
+    from . import symmetry
+    height, width = shape
+    return tuple(Window(r, c, np.ascontiguousarray(w), np.ascontiguousarray(t)) for r, c, (w, t) in
+                 symmetry.mirrored_windows(mode, window.rows, window.cols, (window.weight, window.target),
+                                           width, height))
+
+
+def combine(windows) -> Window:
+    """One window over the union of several: the weight is the maximum per
+    vertex (never a sum, so overlapping images are not doubled) and the
+    target is that image's, the mean where images tie, so the result
+    mirrors exactly."""
+    from . import symmetry
+    if len(windows) == 1:
+        return windows[0]
+    rows, cols = symmetry.union([(w.rows, w.cols) for w in windows])
+    size = (rows.stop - rows.start, cols.stop - cols.start)
+    weight = np.zeros(size, np.float32)
+    for w in windows:
+        at = (slice(w.rows.start - rows.start, w.rows.stop - rows.start),
+              slice(w.cols.start - cols.start, w.cols.stop - cols.start))
+        weight[at] = np.maximum(weight[at], w.weight)
+    total, count = np.zeros(size), np.zeros(size)
+    for w in windows:
+        at = (slice(w.rows.start - rows.start, w.rows.stop - rows.start),
+              slice(w.cols.start - cols.start, w.cols.stop - cols.start))
+        top = (w.weight == weight[at]) & (w.weight > 0)
+        total[at] += np.where(top, w.target, 0.0)
+        count[at] += top
+    target = np.divide(total, count, out=np.zeros(size), where=count > 0)
+    return Window(rows, cols, weight, target)
+
+
 def expand(window: Window, shape, n=1) -> Window:
     """The window grown by ``n`` vertices (clipped), the ring at weight 0.
     Every vertex whose editor normal reads a changed height lies inside."""
@@ -265,7 +301,14 @@ def steep_in_band(spec: RampSpec, heights, height_scale):
     window = ramp_window(spec, heights.shape)
     if window is None:
         return None
-    new, _ = blend(heights[window.rows, window.cols], window, height_scale)
+    return steep_in_window(window, heights, height_scale)
+
+
+def steep_in_window(window: Window, heights, height_scale, mode="both"):
+    """(window, new heights, steep mask in the window) for ``window``
+    blended into ``heights``: the vertices the slope rule would mark once it
+    is applied (a live mirror's combined window included)."""
+    new, _ = blend(heights[window.rows, window.cols], window, height_scale, mode)
     full = heights.copy()
     full[window.rows, window.cols] = new
     return window, new, slope_rule.steep_mask(full, window.rows, window.cols)

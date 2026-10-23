@@ -38,6 +38,14 @@ MARKER_FLAGS = (QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
                 | QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
 
 
+def heading_tip(point, heading, length):
+    """The end of a heading tick of ``length`` scene units from ``point``.
+    Heading 0 faces world +y and 90 faces -x (counter-clockwise, as
+    placement_tools.facing_angle and the 3D views); scene y is world -y."""
+    angle = math.radians(heading)
+    return point + QPointF(-length * math.sin(angle), -length * math.cos(angle))
+
+
 class ObjectMarker(QGraphicsPathItem):
     def __init__(self, row: int, model: MapModel) -> None:
         obj = model.objects[row]
@@ -46,9 +54,8 @@ class ObjectMarker(QGraphicsPathItem):
             path.addRect(-4, -4, 8, 8)
         else:
             path.addEllipse(-4, -4, 8, 8)
-        heading = math.radians(obj.rotation[2])
         path.moveTo(0, 0)
-        path.lineTo(11 * math.cos(heading), -11 * math.sin(heading))
+        path.lineTo(heading_tip(QPointF(0, 0), obj.rotation[2], 11))
         super().__init__(path)
         self.setData(0, row)
         self.setData(1, obj)
@@ -198,7 +205,9 @@ class MapView(QGraphicsView):
         decals, tracks and zones are scene items)."""
         old = self._feature_overlays
         self._feature_overlays = overlays
-        if overlays.shape != old.shape or overlays.measure != old.measure:
+        if overlays.mirror != old.mirror:
+            self.set_brush(self._brush)     # the outline's mirrored images (W4)
+        if overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror:
             self.viewport().update()
 
     def set_cinematic_overlays(self, state):
@@ -308,11 +317,11 @@ class MapView(QGraphicsView):
             (x,y,z), radius = state.scatter_ring
             painter.drawEllipse(QPointF(x/20, -y/20), radius/20, radius/20)
         spline = state.spline
-        for _, (x, y, z), heading in state.scatter_ghosts + (spline.ghosts if spline is not None else ()):
+        for _, (x, y, z), heading in (state.scatter_ghosts + state.mirror_ghosts
+                                      + (spline.ghosts if spline is not None else ())):
             point = QPointF(x/20, -y/20)
-            angle = math.radians(heading)
             painter.drawEllipse(point, .3, .3)
-            painter.drawLine(point, point + QPointF(.7 * math.cos(angle), -.7 * math.sin(angle)))
+            painter.drawLine(point, heading_tip(point, heading, .7))
         if spline is not None:
             # The pending spline (W3): its curve and control points.
             if len(spline.curve) > 1:
@@ -333,10 +342,21 @@ class MapView(QGraphicsView):
         """The pending Ramp or Plateau: outline, end handles and the vertices
         Steep by the editor's slope rule (cosmetic pens, scene units)."""
         shape, measured = self._feature_overlays.shape, self._feature_overlays.measure
-        if shape is None and not measured:
+        mirror = self._feature_overlays.mirror
+        if shape is None and not measured and mirror is None:
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
+        if mirror is not None:
+            # Live mirror (W4): the axes, and the playable bounds' own centre
+            # beside them when the bounds are not symmetric.
+            for lines, colour, style in ((mirror.axes, "#ff9020", Qt.PenStyle.DashLine),
+                                         (mirror.bounds_axes, "#b0b0b0", Qt.PenStyle.DotLine)):
+                pen = QPen(QColor(colour), 1.5, style)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                for (x0, y0), (x1, y1) in lines:
+                    painter.drawLine(QPointF(x0 / 20, -y0 / 20), QPointF(x1 / 20, -y1 / 20))
         if measured:
             pen = QPen(QColor("#ffff00"), 2)
             pen.setCosmetic(True)
@@ -451,13 +471,12 @@ class MapView(QGraphicsView):
     def preview_placement(self, positions, heading):
         self.clear_placement_preview()
         path = QPainterPath()
-        angle = math.radians(heading)
         for x, y, *_ in positions:
             gx, gy = world_to_grid(x, y)
             point = QPointF(gx, -gy)
             path.addEllipse(point, .3, .3)
             path.moveTo(point)
-            path.lineTo(point + QPointF(.7 * math.cos(angle), -.7 * math.sin(angle)))
+            path.lineTo(heading_tip(point, heading, .7))
         pen = QPen(QColor("#ffff00"), 2)
         pen.setCosmetic(True)
         self._placement_preview = self.scene().addPath(path, pen)
@@ -551,6 +570,7 @@ class MapView(QGraphicsView):
         self._outline.setZValue(20)
         self._outline.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.scene().addItem(self._outline)
+        self._outline_key = None          # a new item: its path is built afresh
         self.set_brush(self._brush)
         for row in range(len(model.objects)):
             marker = ObjectMarker(row, model)
@@ -871,13 +891,43 @@ class MapView(QGraphicsView):
             return
         self._outline.setVisible(brush is not None and self._cursor_point is not None)
         if brush is not None:
-            radius = brush.radius / 20
-            path = QPainterPath()
-            if brush.shape == "circle":
-                path.addEllipse(-radius, -radius, radius * 2, radius * 2)
+            if self._cursor_point is not None:
+                self._place_outline(self._cursor_point)
             else:
-                path.addRect(-radius, -radius, radius * 2, radius * 2)
-            self._outline.setPath(path)
+                self._set_outline_path(())
+
+    def _outline_path(self, brush, offsets=()):
+        """The brush outline at the item's origin, and at each scene offset
+        (the live mirror's images, W4)."""
+        radius = brush.radius / 20
+        path = QPainterPath()
+        for dx, dy in ((0.0, 0.0), *offsets):
+            if brush.shape == "circle":
+                path.addEllipse(dx - radius, dy - radius, radius * 2, radius * 2)
+            else:
+                path.addRect(dx - radius, dy - radius, radius * 2, radius * 2)
+        return path
+
+    def _place_outline(self, point):
+        """Move the brush outline to the scene ``point``; under live mirror
+        its path also carries the images of the brush (W4)."""
+        self._outline.setPos(point)
+        mirror = self._feature_overlays.mirror
+        if self._brush is None:
+            return
+        offsets = ()
+        if mirror is not None:
+            x, y = point.x() * 20, -point.y() * 20
+            offsets = tuple(((ix - x) / 20, -(iy - y) / 20) for ix, iy, _k in mirror.images(x, y))
+        self._set_outline_path(offsets)
+
+    def _set_outline_path(self, offsets):
+        """Rebuild the outline path when the brush or its images' offsets
+        change (a resize under a still pointer included), else keep it."""
+        key = (self._brush, offsets)
+        if key != getattr(self, "_outline_key", None):
+            self._outline_key = key
+            self._outline.setPath(self._outline_path(self._brush, offsets))
 
     def set_cinematic(self, document, frame=0, resolver=None, paths=None):
         """Draw the cinematic: ``paths`` (camera, target polylines from
@@ -1271,7 +1321,7 @@ class MapView(QGraphicsView):
         point = self.mapToScene(event.position().toPoint())
         self._cursor_point = point
         if self._outline is not None:
-            self._outline.setPos(point)
+            self._place_outline(point)
             self._outline.setVisible(self._brush is not None)
         gy = -point.y()
         if self._pan_position is None:

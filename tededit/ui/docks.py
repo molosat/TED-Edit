@@ -274,6 +274,14 @@ class ToolsDock(QDockWidget):
         self.binder.register_editor("session.tool", self)
         self.binder.register_editor("height.operation", self)
         self.group.buttonClicked.connect(self._tool_clicked)
+        # Live mirror (Phase 7 W4): brushes, Ramp, Plateau and new objects.
+        mirror_row = QFormLayout()
+        self.mirror = QComboBox()
+        self.mirror.setObjectName("session.mirror")
+        self.mirror.setToolTip(self.controller.setting("mirror").tooltip)
+        mirror_row.addRow("Mirror", self.mirror)
+        self.binder.bind(self.mirror, "session.mirror")
+        layout.addLayout(mirror_row)
         form = QFormLayout()
         self._brush_form = form
         self.shape, self.falloff = QComboBox(), QComboBox()

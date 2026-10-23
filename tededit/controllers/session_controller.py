@@ -4,7 +4,9 @@ Commands that need a dialog (Open, Save As, Shift Map...) ask the host to run
 the dialog; the map edits themselves run here and report through status.
 """
 
-from .. import kernel
+from PySide6.QtCore import Signal
+
+from .. import kernel, symmetry
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -41,6 +43,10 @@ def _export(controller):
     doc, model = _doc(controller), getattr(controller.host, "model", None)
     return Applicability.when(model is not None and model.heights is not None
                               and (doc is None or doc.path is not None), "Open a land map saved on disk")
+
+
+def _count(n, one, many):
+    return f"{n} {one if n == 1 else many}"
 
 
 def _land_transform(controller):
@@ -133,6 +139,27 @@ def _tool_choices(controller):
                  for tool in SESSION_TOOLS)
 
 
+def _mirror_choices(controller):
+    """The live mirror modes (W4); Diagonal only on square maps, every mode
+    only on maps with a terrain grid, each refusal with its reason."""
+    doc = controller.map_document
+    width, height = (getattr(doc, "width", 0), getattr(doc, "height", 0)) if doc is not None else (0, 0)
+    result = []
+    for mode in symmetry.MODES:
+        usable, reason = symmetry.available(mode, width, height)
+        if doc is None and mode != "Off":
+            usable, reason = False, "Open a map"
+        result.append(Choice(mode, mode, usable, reason))
+    return tuple(result)
+
+
+def _mirror_valid(controller, value):
+    choice = next((c for c in _mirror_choices(controller) if c.value == value), None)
+    if choice is None:
+        return f"Unknown mirror mode {value}"
+    return "" if choice.enabled else choice.reason
+
+
 def _lighting(controller):
     doc = controller.map_document
     return Applicability.when(doc is not None and doc.editable, "Open an editable map",
@@ -143,6 +170,10 @@ class SessionController(ToolController):
     id = "session"
     title = "Session"
     attribute = "session_controller"
+    # Emitted once configure has taken a new map: views rebuild what reads
+    # map_document (the mirror overlay), which still named the previous map
+    # while the session announced the replacement.
+    map_configured = Signal()
 
     def set(self, name, value, *, force=False):
         if name == "tool" and value != self.get("tool"):
@@ -182,6 +213,11 @@ class SessionController(ToolController):
         Setting("theme", str, "dark", "Theme", "Settings", 5, state_source=StateSource.SESSION,
                 choices=(("dark", "Dark"), ("light", "Light")), modern=True,
                 tooltip="Modern interface colours: dark (default) or light"),
+        # Live mirror (Phase 7 W4, Decision 10): session state, not saved.
+        Setting("mirror", str, "Off", "Mirror", "Tools", 6, state_source=StateSource.SESSION,
+                choices=_mirror_choices, validation=_mirror_valid,
+                tooltip="Mirror brushes, Ramp, Plateau and new objects about the grid centre: "
+                        "X (left-right), Y (top-bottom), Diagonal (square maps), 180° or 4-way"),
     )
 
     COMMANDS = (
@@ -209,6 +245,8 @@ class SessionController(ToolController):
                 legacy_alias="Rotate Map"),
         Command("map.resize", "Resize Map...", "resize_map", availability=_land_transform,
                 legacy_alias="Resize Map"),
+        # Phase 7 W4 (J13): TED-Edit only, no key.
+        Command("map.mirror_half", "Mirror Map Half...", "mirror_map_half", availability=_land_transform),
         Command("map.properties", "Map Properties…", "map_properties", shortcut=("Ctrl+M",),
                 availability=_has_map, transaction_boundary="none", legacy_alias="Map Properties"),
         Command("map.compute_shadows", "Compute Terrain Shadows", "compute_shadows", shortcut=("Ctrl+E",),
@@ -406,6 +444,9 @@ class SessionController(ToolController):
     def resize_map(self, **parameters):
         return self.resize(**parameters) if parameters else self.host.resize_map()
 
+    def mirror_map_half(self, **parameters):
+        return self.mirror_half(**parameters) if parameters else self.host.mirror_map_half()
+
     def map_properties(self):
         """J1: the Map group of the settings, in whichever shell is up."""
         return self._host_call("show_map_properties")
@@ -448,6 +489,27 @@ class SessionController(ToolController):
             return f"Map rotated; {len(deleted)} {noun} deleted"
         return self._transform(lambda: doc.rotate_map(angle), message)
 
+    def mirror_half(self, mode, source, seam, renumber, progress=None):
+        """Mirror map half (W4) with the window's template provider; reports
+        the counts, why Team_NN types were kept and any warning."""
+        doc = _doc(self)
+        try:
+            result = doc.mirror_half(mode, source, seam, renumber, self.hub.objects.provider, progress=progress)
+        except Exception as exc:
+            # Never silent: the status bar shows it and mirror_message keeps
+            # it for the caller (the window, the native test).
+            self.mirror_message = f"Mirror Map Half failed: {kernel.error_message(exc)}"
+            self.report("error", self.mirror_message)
+            return None
+        text = (f"Map mirrored: {_count(result.deleted, 'object', 'objects')} deleted, "
+                f"{_count(result.copied, 'copy', 'copies')} made")
+        if result.renumbered:
+            text += f", {_count(result.renumbered, 'Team_NN type', 'Team_NN types')} renumbered"
+        notes = [note for note in (result.kept_types, *result.warnings) if note]
+        self.mirror_message = "; ".join([text, *notes])
+        self.report("warning" if notes else "info", self.mirror_message)
+        return result
+
     def tool_tooltip(self, tool):
         from ..features import TOOLS, capability
         from ..templates import IN_MAP_NOTICE
@@ -467,14 +529,52 @@ class SessionController(ToolController):
             return SHAPE_TOOL_TIPS[tool] if _tool_available(self, tool, place) else SHAPE_UNAVAILABLE
         return None
 
+    def mirror_mode(self):
+        """The live mirror mode the edits apply: the setting when it is usable
+        on the current map, else "Off"."""
+        mode = self.get("mirror")
+        doc = self.map_document
+        if mode == "Off" or doc is None:
+            return "Off"
+        return mode if symmetry.available(mode, doc.width, doc.height)[0] else "Off"
+
+    def mirror_overlay(self):
+        """The views' MirrorOverlay (axes, and the playable bounds' own centre
+        when they are not symmetric), kept while its inputs are unchanged."""
+        doc = self.map_document
+        mode = self.mirror_mode()
+        if mode == "Off" or doc is None:
+            return None
+        # As MapDocument._cached_read: a live colour preview's overrides (a
+        # new tuple per access) change no bounds, so they are not in the key.
+        key = (mode, id(doc), doc.width, doc.height, doc.settings_revision[:2])
+        cached = getattr(self, "_mirror_overlay", None)
+        if cached is not None and cached[0][:4] == key[:4] and all(
+                a is b for a, b in zip(cached[0][4], key[4])):
+            return cached[1]
+        try:
+            bounds = doc.playable_bounds() if doc.kind == "land" else None
+        except Exception:
+            bounds = None
+        value = symmetry.overlay(mode, doc.width, doc.height, bounds)
+        if cached is not None and cached[1] == value:
+            value = cached[1]
+        self._mirror_overlay = (key, value)
+        return value
+
     def configure(self, document):
         super().configure(document)
+        if self.get("mirror") != "Off" and _mirror_valid(self, self.get("mirror")):
+            # A mode the new map cannot use (Diagonal on a rectangular map,
+            # any mode on a space map) does not carry over.
+            self.set("mirror", "Off")
         editable = document is not None and document.editable
         if not editable:
             self.set("recompute_lighting", False)
         # Configure judges Place by editability (the selected type is checked later), as before.
         if not _tool_available(self, self.get("tool"), editable):
             self.set("tool", "Select", force=True)
+        self.map_configured.emit()
 
     def interface(self):
         shell = getattr(self.host, "shell", None)

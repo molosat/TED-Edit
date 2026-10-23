@@ -68,9 +68,52 @@ def weights(brush: Brush, centre_world, width: int, height: int):
     return slice(r0, r1), slice(c0, c1), w.astype(np.float32)
 
 
-def _window(document, brush, centre_world, plane="heights"):
+def mirrored_stamp(brush: Brush, centre_world, width: int, height: int, mode: str):
+    """A stamp and its live-mirror images (Phase 7 W4): (rows, cols, weight,
+    canonical) over the union window. Each image's weights are the stamp's,
+    remapped vertex for vertex, and they combine by maximum, so the axis
+    band never gets double strength (P7-K2). ``canonical`` is (ix, iy) of
+    the source vertex each union vertex takes its weight from (ties go to
+    the smallest, so the choice mirrors too): Noise samples its field there.
+    """
+    from . import symmetry
+    rows, cols, w = weights(brush, centre_world, width, height)
+    if mode == "Off" or not w.size:
+        return rows, cols, w, None
+    ix = np.broadcast_to(np.arange(cols.start, cols.stop, dtype=np.int64)[None, :], w.shape)
+    iy = np.broadcast_to(np.arange(rows.start, rows.stop, dtype=np.int64)[:, None], w.shape)
+    windows = symmetry.mirrored_windows(mode, rows, cols, (w, ix, iy), width, height)
+    union_rows, union_cols = symmetry.union(windows)
+    shape = (union_rows.stop - union_rows.start, union_cols.stop - union_cols.start)
+    weight = np.zeros(shape, np.float32)
+    canon_x = np.broadcast_to(np.arange(union_cols.start, union_cols.stop, dtype=np.int64)[None, :], shape).copy()
+    canon_y = np.broadcast_to(np.arange(union_rows.start, union_rows.stop, dtype=np.int64)[:, None], shape).copy()
+    assigned = np.zeros(shape, bool)
+    for r, c, (iw, jx, jy) in windows:
+        at = (slice(r.start - union_rows.start, r.stop - union_rows.start),
+              slice(c.start - union_cols.start, c.stop - union_cols.start))
+        old, ox, oy, seen = weight[at], canon_x[at], canon_y[at], assigned[at]
+        smaller = (jy < oy) | ((jy == oy) & (jx < ox))
+        take = (iw > old) | ((iw == old) & (iw > 0) & (~seen | smaller))
+        weight[at] = np.where(take, iw, old)
+        canon_x[at] = np.where(take, jx, ox)
+        canon_y[at] = np.where(take, jy, oy)
+        assigned[at] = seen | (iw > 0)
+    return union_rows, union_cols, weight, (canon_x, canon_y)
+
+
+def mirrored_window(brush: Brush, centre_world, width: int, height: int, mode: str):
+    """(rows, cols, weight): the union window of a stamp and its mirrored
+    images with the weights combined by maximum per vertex."""
+    rows, cols, weight, _canonical = mirrored_stamp(brush, centre_world, width, height, mode)
+    return rows, cols, weight
+
+
+def _window(document, brush, centre_world, plane="heights", window=None):
     if getattr(document, plane) is None:
         raise BrushRefused("plane-unavailable", f"{plane} is not readable on this map")
+    if window is not None:
+        return window
     return weights(brush, centre_world, document.width, document.height)
 
 
@@ -83,20 +126,20 @@ def _height_step(document, brush, rows, columns, w, target, label):
     return document._apply_plane("heights", rows, columns, new, label=label, clamps=clamps)
 
 
-def raise_height(document, brush: Brush, centre_world):
-    r, c, w = _window(document, brush, centre_world)
+def raise_height(document, brush: Brush, centre_world, *, window=None):
+    r, c, w = _window(document, brush, centre_world, window=window)
     target = document.heights[r, c].astype(np.float64) + w.astype(np.float64)*brush.strength/document.height_scale
     return _height_step(document, brush, r, c, w, target, "Raise")
 
 
-def lower_height(document, brush: Brush, centre_world):
-    r, c, w = _window(document, brush, centre_world)
+def lower_height(document, brush: Brush, centre_world, *, window=None):
+    r, c, w = _window(document, brush, centre_world, window=window)
     target = document.heights[r, c].astype(np.float64) - w.astype(np.float64)*brush.strength/document.height_scale
     return _height_step(document, brush, r, c, w, target, "Lower")
 
 
-def smooth(document, brush: Brush, centre_world):
-    r, c, w = _window(document, brush, centre_world)
+def smooth(document, brush: Brush, centre_world, *, window=None):
+    r, c, w = _window(document, brush, centre_world, window=window)
     if not w.size:
         return 0
     # A one-sample halo supplies neighbours outside the brush, without writing
@@ -117,17 +160,17 @@ def smooth(document, brush: Brush, centre_world):
     return _height_step(document, brush, r, c, w, target, "Smooth")
 
 
-def set_height(document, brush: Brush, centre_world, target: float):
+def set_height(document, brush: Brush, centre_world, target: float, *, window=None):
     if not math.isfinite(target):
         raise ValueError("target height must be finite")
-    r, c, w = _window(document, brush, centre_world)
+    r, c, w = _window(document, brush, centre_world, window=window)
     old = document.heights[r, c].astype(np.float64)
     target_plane = old + (target/document.height_scale-old)*np.clip(w.astype(np.float64)*brush.strength, 0, 1)
     return _height_step(document, brush, r, c, w, target_plane, "Set height")
 
 
-def flatten(document, brush: Brush, centre_world):
-    _window(document, brush, centre_world)
+def flatten(document, brush: Brush, centre_world, *, window=None):
+    _window(document, brush, centre_world, window=window)
     x, y = centre_world
     ix, iy = round(x/CELL_WORLD_UNITS), round(y/CELL_WORLD_UNITS)
     stroke = document.history.stroke
@@ -139,15 +182,21 @@ def flatten(document, brush: Brush, centre_world):
         target = float(document.heights[iy, ix])*document.height_scale
         if stroke is not None:
             stroke.flatten_height = target
-    return set_height(document, brush, centre_world, target)
+    return set_height(document, brush, centre_world, target, window=window)
 
 
-def _value_noise(rows, columns, seed):
-    """Smooth interpolated lattice values, independent of window or step order."""
+def _value_noise(rows, columns, seed, canonical=None):
+    """Smooth interpolated lattice values, independent of window or step order.
+    ``canonical`` (ix, iy arrays of the window's shape) samples the field at
+    those vertices instead (a mirrored stamp's source vertices)."""
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError("noise seed must be an integer")
-    x = np.arange(columns.start, columns.stop, dtype=np.float64)[None, :]/4
-    y = np.arange(rows.start, rows.stop, dtype=np.float64)[:, None]/4
+    if canonical is None:
+        x = np.arange(columns.start, columns.stop, dtype=np.float64)[None, :]/4
+        y = np.arange(rows.start, rows.stop, dtype=np.float64)[:, None]/4
+    else:
+        x = np.asarray(canonical[0], dtype=np.float64)/4
+        y = np.asarray(canonical[1], dtype=np.float64)/4
     ix, iy = np.floor(x).astype(np.uint64), np.floor(y).astype(np.uint64)
     tx, ty = x-np.floor(x), y-np.floor(y)
     tx, ty = tx*tx*(3-2*tx), ty*ty*(3-2*ty)
@@ -164,33 +213,37 @@ def _value_noise(rows, columns, seed):
     return a*(1-ty)+b*ty
 
 
-def noise(document, brush: Brush, centre_world, *, seed: int = 0):
-    r, c, w = _window(document, brush, centre_world)
+def noise(document, brush: Brush, centre_world, *, seed: int = 0, window=None, canonical=None):
+    r, c, w = _window(document, brush, centre_world, window=window)
     old = document.heights[r, c].astype(np.float64)
-    target = old + _value_noise(r, c, seed)*w*brush.strength/document.height_scale
+    target = old + _value_noise(r, c, seed, canonical)*w*brush.strength/document.height_scale
     return _height_step(document, brush, r, c, w, target, "Noise")
 
 
-def paint_texture_slot(document, brush: Brush, centre_world, slot: int):
+def paint_texture_slot(document, brush: Brush, centre_world, slot: int, *, window=None):
     maximum = layer_index_max()
     if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= maximum:
         raise BrushRefused("layer-slot-out-of-range", f"texture slot must be an integer in [0, {maximum}]")
     if slot >= len(document.layer_names) or not document.layer_names[slot]:
         raise BrushRefused("layer-slot-empty", f"texture slot {slot} has no texture name")
-    r, c, w = _window(document, brush, centre_world, "layers")
+    r, c, w = _window(document, brush, centre_world, "layers", window)
     new = np.where(w > 0.5, slot, document.layers[r, c]).astype(np.uint8)
     return document._apply_plane("layers", r, c, new, label="Paint texture")
 
 
-def paint_passability(document, brush: Brush, centre_world, code: int):
+def paint_passability(document, brush: Brush, centre_world, code: int, *, window=None):
     if isinstance(code, bool) or not isinstance(code, int) or code not in document.known_codes:
         raise BrushRefused("invalid-passability-code", "only kernel KNOWN_CODES are authorable")
-    r, c, w = _window(document, brush, centre_world, "passability")
+    r, c, w = _window(document, brush, centre_world, "passability", window)
     new = np.where(w > 0.5, code, document.passability[r, c]).astype(np.uint16)
     return document._apply_plane("passability", r, c, new, label="Paint passability")
 
 
-def flood_fill_layer(document, cell, slot):
+def flood_fill_layer(document, cell, slot, *, mirrored=()):
+    """Fill the 4-connected region of the clicked cell's slot with ``slot``.
+    ``mirrored`` (live mirror, W4) adds the click's images as seeds: each
+    floods its own region of the unfilled plane, and the union is one
+    plane write (one undo entry, one notification)."""
     if document is None or not document.editable or document.layers is None:
         raise BrushRefused("read-only-map", "Open an editable land map")
     if (isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= layer_index_max()
@@ -200,13 +253,21 @@ def flood_fill_layer(document, cell, slot):
     if not (0 <= x < document.width and 0 <= y < document.height):
         return 0
     old = document.layers
-    source = int(old[y, x])
-    if source == slot:
+    filled = np.zeros(old.shape, dtype=bool)
+    for sx, sy in ((x, y), *((int(a), int(b)) for a, b in mirrored)):
+        if not (0 <= sx < document.width and 0 <= sy < document.height) or filled[sy, sx]:
+            continue          # off the grid, or inside a region already filled
+        source = int(old[sy, sx])
+        if source == slot:
+            continue
+        queue = deque([(sx, sy)]); filled[sy, sx] = True
+        while queue:
+            px, py = queue.popleft()
+            for nx, ny in ((px-1, py), (px+1, py), (px, py-1), (px, py+1)):
+                if (0 <= nx < document.width and 0 <= ny < document.height and not filled[ny, nx]
+                        and old[ny, nx] == source):
+                    filled[ny, nx] = True; queue.append((nx, ny))
+    if not filled.any():
         return 0
-    new = old.copy(); queue = deque([(x, y)]); new[y, x] = slot
-    while queue:
-        x, y = queue.popleft()
-        for nx, ny in ((x-1, y), (x+1, y), (x, y-1), (x, y+1)):
-            if 0 <= nx < document.width and 0 <= ny < document.height and new[ny, nx] == source:
-                new[ny, nx] = slot; queue.append((nx, ny))
+    new = np.where(filled, slot, old).astype(old.dtype)
     return document._apply_plane("layers", slice(0, document.height), slice(0, document.width), new, label="Fill texture")
