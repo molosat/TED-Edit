@@ -34,6 +34,7 @@ from .ted_format import (
     SharedNodeMutated,
     TedFile,
     TedParseError,
+    TreeMismatch,
     V1_GRAMMAR,
     decode_chunk,
     encode_chunk,
@@ -44,6 +45,7 @@ from .ted_format import (
     parse,
     _encode_checkpointed,
     parse_checkpointed,
+    restage,
     trees_equal_checkpointed,
 )
 from .ted_views import MapView, ViewMemos, _resolve_single
@@ -1363,10 +1365,14 @@ def _derive_script_and_tree(
                     node.src_span.offset,
                     node.src_span.offset + node.src_span.length,
                 ))
-                try:
-                    owning_list.remove(node)
-                except ValueError as exc:
-                    raise ScriptConflict("overlapping planned deletions") from exc
+                # By identity: list.remove compares by value, and a record
+                # equals another only after a walk of both bodies (a delete
+                # near the end of a 2,000-record list compared ~2,000 pairs).
+                position = next((i for i, other in enumerate(owning_list)
+                                 if other is node), None)
+                if position is None:
+                    raise ScriptConflict("overlapping planned deletions")
+                del owning_list[position]
                 for ancestor in ancestors:
                     affected_ancestors[id(ancestor)] = ancestor
             continue
@@ -1890,6 +1896,38 @@ def verify_local(before: bytes, after: bytes, script, private, remaining_ops) ->
             f"could not verify the edit postconditions locally: {exc}") from exc
 
 
+def _restaged(private, before):
+    """ted_format.restage, with its TreeMismatch as this module's refusal."""
+    try:
+        return restage(private, before)
+    except TreeMismatch as exc:
+        raise UnexpectedBytes(f"the before tree is not the parse of the before bytes: "
+                              f"{exc}") from exc
+
+
+def verify_restaged(before: bytes, after: bytes, script, after_ted: TedFile,
+                    before_ted: TedFile, remaining_ops) -> None:
+    """The per-edit gates of the local path for length-changing edits
+    (RT5); raise on the first failure.
+
+    ``after`` and ``after_ted`` are what ``ted_format.restage`` built from
+    the edited copy-on-write view: every untouched node a slice of
+    ``before``, every edited node encoded, the tree proven to frame those
+    bytes (shared nodes where the before tree had them, edited chunk
+    bodies where the grammar decodes chunks, every edited leaf re-decoded
+    by the parser's own decoder). Here:
+    - identity: the after bytes satisfy the script exactly (verify_identity:
+      every untouched interval equals ``before`` at its mapped offset, every
+      replaced region its entry, every deleted one contributes nothing),
+      the full path's own gate, with the untouched nodes taken as slices;
+    - read-back: every semantic postcondition of the ops on the tree,
+      including the degradations offset-mapped through the script.
+    The whole-file re-encode and re-parse are verify_full's.
+    """
+    verify_identity(before, after, script)
+    _readback_postconditions(before_ted, after_ted, remaining_ops, script)
+
+
 def _checkpoint_call(checkpoint, raised):
     """Call a verify_full checkpoint, noting what it raises, so that a
     TedParseError of the caller's is not taken for the parser's."""
@@ -2088,6 +2126,11 @@ def apply_edits(
             # copies it owns, so the next edit can trust it as it is.
             _seal_view(after_ted)
         _rebase_tree_memos(before_ted, private, remaining)
+    elif verify == "local" and (staged := _restaged(private, before)) is not None:
+        # Any other edit (records removed or added, payloads resized) on a
+        # sealed before tree: see verify_restaged.
+        after, after_ted = staged
+        verify_restaged(before, after, script, after_ted, before_ted, remaining)
     else:
         after = (before if private is None
                  else private.tree.to_bytes(use_cache=False))

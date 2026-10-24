@@ -6,6 +6,7 @@ decoded iff its records exactly tile it), and a raw-preserving writer.
 Structure only -- every byte whose meaning is unproven stays opaque.
 """
 from __future__ import annotations
+import bisect
 import copy
 import gc
 import itertools
@@ -562,6 +563,43 @@ def _build_sealed(data: bytes, hdr_off: int, type_id: int, raw_word: int,
     node = ChunkNode(type_id, raw_word, body, span)
     node.__class__ = _SealedChunkNode
     return node
+
+
+_tuple_new = tuple.__new__  # SrcSpan(a, b) without the named tuple's Python __new__
+
+
+def _shifted(node: ChunkNode, delta: int) -> ChunkNode:
+    """A sealed copy of the sealed subtree ``node`` with every span moved by
+    ``delta``: what parse builds for the same bytes ``delta`` further on
+    (the grammar's decisions depend on a body's path and bytes, not its
+    offset). Raw bodies hold no span and are shared. About 0.4 us per mini
+    and 0.5 us per chunk (a 2,000-record object list: 26 ms); every node
+    carries an absolute span, so a moved node is a new node."""
+    body = node.body
+    cls = type(body)
+    if cls is _SealedChunkBody:
+        moved = ChunkBody(_Sealed([_shifted(child, delta) for child in body.children]))
+        moved.__class__ = _SealedChunkBody
+    elif cls is _SealedMiniBody:
+        minis = []
+        append = minis.append
+        for mini in body.minis:
+            offset, length = mini.src_span
+            moved_mini = MiniNode(mini.mini_id, mini.payload,
+                                  _tuple_new(SrcSpan, (offset + delta, length)))
+            moved_mini.__class__ = _SealedMiniNode
+            append(moved_mini)
+        moved = MiniBody(_Sealed(minis))
+        moved.__class__ = _SealedMiniBody
+    elif cls is _SealedRawBody:
+        moved = body
+    else:
+        raise TypeError(f"cannot move a {cls.__name__} body")
+    offset, length = node.src_span
+    out = ChunkNode(node.type_id, node.raw_size_word, moved,
+                    _tuple_new(SrcSpan, (offset + delta, length)))
+    out.__class__ = _SealedChunkNode
+    return out
 
 
 def _collect_degradations(roots: list[ChunkNode], grammar: Grammar) -> list[Degradation]:
@@ -1319,3 +1357,224 @@ class CopyOnWrite:
             node = nodes[index] = self._copy(node)
             if isinstance(node.body, ChunkBody):
                 self._own_walk(node.body.children, path, depth + 1)
+
+
+# --- local staging of length-changing edits (RT5, 2026-10-24) ---------------
+#
+# restage() turns a copy-on-write view of a sealed tree, edited in any way
+# (records removed or added, payloads resized), into the after bytes and a
+# sealed tree of exactly those bytes, without encoding the untouched nodes or
+# parsing the result. Every sealed node of the view is the before tree's own
+# node, provably at a position the before tree had it, so its bytes are a
+# slice of the before bytes; every unsealed node (an owned copy or a node a
+# writer made) is encoded here. A node whose offset moved is re-spanned:
+# the before tree's sealed subtree is copied with shifted spans
+# (``_shifted``), the view's own nodes are updated in place before sealing.
+
+class _NotLocal(Exception):
+    """The view is not one restage can prove; take the full path."""
+
+
+class TreeMismatch(Exception):
+    """restage found a node of the before tree that the edit rewrote not
+    matching the before bytes at its span: the sealed tree is not the parse
+    of those bytes (only an explicit object-level write can make one so),
+    and the edit, planned on it, would write what the tree says."""
+
+
+class _Restage:
+    """One restage walk: the after pieces, offsets and checks."""
+
+    __slots__ = ("view", "pieces", "pos", "copies", "degradations", "before_degradations",
+                 "degradation_offsets", "leaves", "seen")
+
+    def __init__(self, before: bytes, private: "CopyOnWrite") -> None:
+        self.view = memoryview(before)
+        self.pieces = []
+        self.pos = 0
+        # an owned copy -> the before tree's node it copies
+        self.copies = {id(copy_): original for original, copy_ in private.replaced.values()}
+        self.degradations = []
+        self.before_degradations = tuple(private.original.degradations)
+        self.degradation_offsets = [d.offset for d in self.before_degradations]
+        self.leaves = []
+        self.seen = set()
+
+    def place_all(self, nodes, originals, path, kept):
+        """Place ``nodes`` in turn; return them as placed. ``originals`` is
+        the before tree's list this one was copied from, and ``kept`` says
+        that it was at ``path`` there too (the grammar decodes a body by its
+        path, so a subtree keeps its decoding only under an unchanged path).
+        A sealed node must then be one of ``originals``, by identity and in
+        the same relative order; under a changed path none can be shared.
+        A copy keeps the path for its own children only when it is the copy
+        of one of ``originals`` with its type id unchanged."""
+        out = []
+        index, count = 0, len(originals)
+        ids = None
+        copies = self.copies
+        for node in nodes:
+            if type(node) is _SealedChunkNode:
+                if not kept:
+                    raise _NotLocal(f"a shared node under {path!r}, whose path changed")
+                while index < count and originals[index] is not node:
+                    index += 1
+                if index == count:
+                    raise _NotLocal("a shared node is not where the before tree has it")
+                index += 1
+                out.append(self.shared(node))
+            else:
+                original = copies.get(id(node))
+                child_kept = False
+                if kept and original is not None and original.type_id == node.type_id:
+                    if ids is None:
+                        ids = {id(other) for other in originals}
+                    child_kept = id(original) in ids
+                out.append(self.written(node, path + (("c", node.type_id),), child_kept))
+        return out
+
+    def shared(self, node):
+        span = node.src_span
+        start = self.pos
+        self.pieces.append(self.view[span.offset:span.offset + span.length])
+        self.pos = start + span.length
+        delta = start - span.offset
+        if self.degradation_offsets:
+            low = bisect.bisect_left(self.degradation_offsets, span.offset)
+            high = bisect.bisect_left(self.degradation_offsets, span.offset + span.length)
+            self.degradations.extend(Degradation(d.path, d.offset + delta)
+                                     for d in self.before_degradations[low:high])
+        return node if delta == 0 else _shifted(node, delta)
+
+    def check_original(self, original, path):
+        """The before tree's node an owned copy was made from (the content
+        the edit started from) is what the before bytes hold at its span:
+        its header, and its whole body unless it is a chunk list (whose
+        children are placed, and checked, one by one)."""
+        span = original.src_span
+        view = self.view
+        if type(original) is not _SealedChunkNode or span.offset + span.length > len(view):
+            raise TreeMismatch(f"the copied node at {path!r} is not the before tree's")
+        type_id, word = _CHUNK_HEADER.unpack_from(view, span.offset)
+        body = original.body
+        cls = type(body)
+        if (type_id != original.type_id or word != original.raw_size_word
+                or 8 + (word & _SIZE_MASK) != span.length):
+            raise TreeMismatch(f"the before bytes at {span.offset} do not frame {path!r}")
+        start, end = span.offset + 8, span.offset + span.length
+        if cls is _SealedRawBody:
+            same = view[start:end] == body.payload
+        elif cls is _SealedMiniBody:
+            same = view[start:end] == _encode_body(body, path)
+        else:
+            same = cls is _SealedChunkBody
+        if not same:
+            raise TreeMismatch(f"the before bytes at {span.offset} are not {path!r} as the "
+                               "before tree holds it")
+
+    def written(self, node, path, kept):
+        if type(node) is not ChunkNode or id(node) in self.seen:
+            raise _NotLocal(f"cannot place the node at {path!r}")
+        self.seen.add(id(node))
+        start = self.pos
+        header = len(self.pieces)
+        self.pieces.append(b"")
+        self.pos = start + 8
+        body = node.body
+        cls = type(body)
+        original = self.copies.get(id(node))
+        if original is not None:
+            self.check_original(original, path)
+        if cls is ChunkBody:
+            if V1_GRAMMAR.kind_for(path) != "chunks":
+                raise _NotLocal(f"the grammar does not decode chunks at {path!r}")
+            originals = (original.body.children
+                         if original is not None and type(original.body) is _SealedChunkBody
+                         else ())
+            body.children = self.place_all(body.children, originals, path, kept)
+        elif cls is MiniBody:
+            pos = self.pos
+            pieces = self.pieces
+            for mini in body.minis:
+                payload = mini.payload
+                if type(mini) is not MiniNode or type(payload) is not bytes or len(payload) > 255:
+                    raise _NotLocal(f"cannot place a mini at {path!r}")
+                size = len(payload)
+                mini.src_span = SrcSpan(pos, size + 2)
+                pieces.append(bytes((mini.mini_id, size)))
+                pieces.append(payload)
+                pos += size + 2
+            self.pos = pos
+            self.leaves.append((node, path))
+        elif cls is RawBody:
+            if type(body.payload) is not bytes:
+                raise _NotLocal(f"cannot place the raw body at {path!r}")
+            self.pieces.append(body.payload)
+            self.pos += len(body.payload)
+            self.leaves.append((node, path))
+            if V1_GRAMMAR.kind_for(path) != "raw":
+                self.degradations.append(Degradation(path, start))
+        else:
+            raise _NotLocal(f"cannot place a {cls.__name__} at {path!r}")
+        length = self.pos - start - 8
+        if length >= _BIT31:
+            raise _NotLocal(f"the body at {path!r} would collide with bit 31")
+        word = (node.raw_size_word & _BIT31) | length
+        self.pieces[header] = _CHUNK_HEADER.pack(node.type_id, word)
+        node.raw_size_word = word
+        node.src_span = SrcSpan(start, length + 8)
+        return node
+
+
+def restage(private: "CopyOnWrite", before: bytes):
+    """The after bytes and the sealed tree of an edited copy-on-write view of
+    the sealed tree of ``before``, or None when the view is not one this can
+    prove (the caller then encodes and parses in full).
+
+    Proves, without encoding untouched nodes or parsing: every sealed node
+    in the view is the before tree's own, under the copy of its own parent
+    (or among the roots) and in the before order, and every ancestor of it is
+    the copy of its own before-tree ancestor with the type id it had there,
+    so its bytes are its span of ``before`` and its path, which the grammar
+    decodes it by, is unchanged; every unsealed chunk body is
+    where the grammar decodes chunks and frames its children by
+    construction; every unsealed mini or raw chunk re-decodes from the
+    after bytes (``decode_chunk``, the parser's own decoder) to the node as
+    placed, spans included; the tail is the before tail. The tree returned
+    is then what ``parse(after)`` builds (the grammar is position-independent;
+    ``verify_full`` checks it in full later): sealed, with ``_source`` the
+    after bytes and ``deferred_verification`` set. It is ``private.tree``,
+    with its own nodes re-spanned in place and every moved shared subtree
+    replaced by a re-spanned sealed copy (``_shifted``). Whether the result
+    satisfies an edit script or the edit's postconditions is the caller's
+    to check.
+
+    Also proves that every before-tree node the edit copied to rewrite is
+    what the before bytes hold (``TreeMismatch`` otherwise): an edit never
+    writes content the before tree holds but its bytes do not.
+
+    On None the view keeps its content (nothing the encoder reads changed:
+    spans and size words' length bits are recomputed by every encode).
+    """
+    original = private.original
+    tree = private.tree
+    if (type(original) is not _SealedTedFile or type(tree) is not TedFile
+            or not can_reuse(original, before) or type(tree.tail) is not bytes
+            or tree.tail != original.tail):
+        return None
+    try:
+        walk = _Restage(before, private)
+        roots = walk.place_all(tree.roots, original.roots, (), True)
+        pieces = walk.pieces
+        pieces.append(tree.tail)
+        after = b"".join(pieces)
+        for node, path in walk.leaves:
+            if decode_chunk(after, node.src_span.offset, path) != node:
+                raise _NotLocal(f"the after bytes re-decode {path!r} to another node")
+    except (_NotLocal, TedParseError, TypeError, ValueError, OverflowError, struct.error):
+        return None
+    tree.roots = roots
+    tree.degradations = walk.degradations
+    tree._source = after
+    tree.deferred_verification = True
+    return after, _seal_view(tree)

@@ -2082,15 +2082,17 @@ def test_numeric_z_land_prop_never_reads_the_heightfield(monkeypatch):
 def test_numeric_z_land_team_job_reads_the_grid_only_for_normalization(
         monkeypatch):
     calls = []
-    real_read = ted_terrain.read_height_grid
+    real_dims = ted_terrain.height_grid_dims
 
     def counting(ted):
         calls.append(1)
-        return real_read(ted)
+        return real_dims(ted)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("terrain sampled for a numeric-z job")
-    monkeypatch.setattr(ted_terrain, "read_height_grid", counting)
+    monkeypatch.setattr(ted_terrain, "height_grid_dims", counting)
+    # The denominators need the grid's dimensions only (RT5): no samples.
+    monkeypatch.setattr(ted_terrain, "read_height_grid", forbidden)
     monkeypatch.setattr(ted_terrain, "terrain_z", forbidden)
     result = ted_populate.synthesize(
         _team_map(BASE_RECORD), [job("MARKER_M", x=40.0, y=20.0, z=5.0)],

@@ -19,7 +19,7 @@ from . import ted_base_positions, ted_objects, ted_templates, ted_terrain
 from .crc import eaw_crc32
 from .ted_format import (
     ChunkBody, ChunkNode, CopyOnWrite, MiniBody, MiniNode, SrcSpan, TedFile,
-    TedParseError, parse)
+    TedParseError, TreeMismatch, can_reuse, parse, restage)
 
 # E2 evidence flag: the mixed-generation transplant oracle PASSED
 # 2026-09-02 (a normalized minted record kernel-inserted into a shipping-era
@@ -1005,11 +1005,13 @@ def _team_denominators(ted):
     """(20 * width vertices, 20 * height vertices), cross-checked against
     the c:0 m:0x10/0x11 header world dims when the header carries them."""
     try:
-        grid = ted_terrain.read_height_grid(ted)
+        # The dimensions only, with read_height_grid's refusals: decoding
+        # the samples cost 15 ms per call on a 249x249 map, twice a place.
+        width, height = ted_terrain.height_grid_dims(ted)
     except ted_terrain.TerrainRefusal as exc:
         raise PopulateRefusal(exc.error_class, str(exc))
-    wx = ted_terrain.CELL_WORLD_UNITS * grid.width
-    wy = ted_terrain.CELL_WORLD_UNITS * grid.height
+    wx = ted_terrain.CELL_WORLD_UNITS * width
+    wy = ted_terrain.CELL_WORLD_UNITS * height
     header = ted.find_all(_HEADER_PATH)[0]
     dim_minis = [m for m in header.body.minis if m.mini_id in (0x10, 0x11)]
     if dim_minis:
@@ -1268,7 +1270,8 @@ _SYNTHESIS_OWNED_PATHS = (OBJECT_LIST_PATH, (("c", _TEAM_ROOT),),
 
 
 def synthesize(map_bytes, resolved, index, *, evidence=None,
-               kind_assert=None, dry_run=False, tree=None) -> StagedResult:
+               kind_assert=None, dry_run=False, tree=None,
+               verify="full") -> StagedResult:
     """The pure synthesis/write transaction core: one
     in-memory tree, one forced re-encode, gates
     on the staged bytes. Raises PlanError (exit 2), PopulateRefusal or
@@ -1281,10 +1284,31 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
 
     ``tree`` is an optional ``parse(map_bytes)`` the caller already holds.
     Synthesis then works on a copy-on-write view of it and leaves it exactly
-    as parsed, so the input is not parsed again. The staged bytes are always
+    as parsed, so the input is not parsed again. It is used only if
+    ``ted_format.can_reuse(tree, map_bytes)`` (a sealed tree of these bytes
+    at once, any other only after a full check); otherwise the bytes are
+    parsed. The staged bytes are always
     parsed afresh, once, for both gates (kernel_gate's re-parse is the
     deliberate validation that the output reads back); the result carries
-    that parse as ``staged_tree``."""
+    that parse as ``staged_tree``.
+
+    ``verify="local"`` (RT5) skips that re-encode and re-parse when ``tree``
+    is a sealed parse of ``map_bytes``: the staged bytes are built from the
+    edited copy-on-write view (``ted_format.restage``: every untouched node
+    a slice of ``map_bytes``, every new or changed node encoded and proven
+    to frame and re-decode), and ``staged_tree`` is that view, re-spanned
+    and sealed, with ``deferred_verification`` set. Both gates still run on
+    it (degradation count, registry readback); the caller must run
+    ``ted_edit.verify_full(staged_bytes, staged_tree)`` before relying on
+    the bytes. When the view is not one restage can prove, or ``tree`` is
+    not sealed, the full path runs and the flag is False."""
+    if verify not in ("full", "local"):
+        raise ValueError(f"verify must be 'full' or 'local', not {verify!r}")
+    if tree is not None and not can_reuse(tree, map_bytes):
+        # Synthesise from the bytes, never from a tree that says otherwise
+        # (a sealed parse of them is taken at once, any other tree only
+        # after ted_format.tree_represents proves it their parse).
+        tree = None
     if tree is None:
         source = ted = parse(map_bytes)
     else:
@@ -1427,11 +1451,20 @@ def synthesize(map_bytes, resolved, index, *, evidence=None,
         expected = expected_team_table(rebuilt)
 
     ted_base_positions.apply(ted)
-    staged = ted.to_bytes(use_cache=False)
+    try:
+        restaged = (restage(view, map_bytes)
+                    if verify == "local" and tree is not None else None)
+    except TreeMismatch as exc:
+        raise PopulateRefusal(
+            "kernel-gate", f"the supplied tree is not the parse of the map bytes: {exc}")
+    if restaged is None:
+        staged = ted.to_bytes(use_cache=False)
+    else:
+        staged = restaged[0]
     try:
         # ``source`` is only read for its degradation count, recorded at
         # parse time and untouched by synthesis.
-        staged_tree = kernel_gate(source, staged)
+        staged_tree = kernel_gate(source, staged if restaged is None else restaged[1])
         if regen:
             registry_gate(staged_tree, tuple(placed), prior_count,
                           owner_crcs=owner_crcs)
@@ -1465,8 +1498,10 @@ def kernel_gate(original_bytes, staged_bytes) -> TedFile:
     before = (original_bytes if isinstance(original_bytes, TedFile)
               else parse(original_bytes))
     try:
+        # Sealed: the tree is returned for later gates and callers to read
+        # (synthesize publishes it), and a sealed tree is reused as it is.
         after = (staged_bytes if isinstance(staged_bytes, TedFile)
-                 else parse(staged_bytes))
+                 else parse(staged_bytes, sealed=True))
     except TedParseError as exc:
         raise PopulateRefusal(
             "kernel-gate", f"staged bytes do not re-parse: {exc}")
