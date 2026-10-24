@@ -857,9 +857,13 @@ class ObjectsController(ToolController):
         if self.provider is None:
             return ()
         query = self.get("type_search").strip().casefold()
-        return tuple(Choice(value, f"{value.name} ({value.source})", self.provider.enabled(value),
-                            "" if self.provider.enabled(value) else IN_MAP_NOTICE)
-                     for value in self.provider.choices() if query in value.name.casefold())
+        provider = self.provider
+        enabled = provider.enabled
+        values = provider.choices()
+        if query:
+            values = [value for value in values if query in value.name.casefold()]
+        return tuple(Choice(value, f"{value.name} ({value.source})", state, "" if state else IN_MAP_NOTICE)
+                     for value, state in ((value, enabled(value)) for value in values))
 
     def cycle_placement(self, direction):
         if not direction or self.hub.tool() not in ("Select", "Place") or not self.applicability("placement_type").enabled:
@@ -960,8 +964,17 @@ class ObjectsController(ToolController):
         return self._visible_object(obj)
 
     def hidden_ids(self) -> frozenset[int]:
+        """The ids _visible_object hides, with the two filters read once (a
+        real map's 1971 objects asked them twice each per edit)."""
         doc = self._selection_model()
-        return frozenset(o.objectid for o in doc.objects if not self._visible_object(o)) if doc else frozenset()
+        if not doc:
+            return frozenset()
+        owners, shown = self.hub.view.get("faction_filter"), self.hub.view.get("objects_visible")
+        if not shown:
+            return frozenset(o.objectid for o in doc.objects)
+        if not owners:
+            return frozenset()
+        return frozenset(o.objectid for o in doc.objects if not (o.owner is None or o.owner in owners))
 
     def reconcile_visibility(self):
         self._field_states.clear()
@@ -1044,8 +1057,9 @@ class ObjectsController(ToolController):
             self.hub.view.request_refresh()
             return
         roster = {o.objectid: o for o in getattr(doc, "objects", ())}
-        changed = frozenset(oid for oid in roster.keys() | self._roster.keys()
-                            if roster.get(oid) != self._roster.get(oid))
+        previous = self._roster
+        changed = frozenset(oid for oid in roster.keys() | previous.keys()
+                            if (old := previous.get(oid)) is not (new := roster.get(oid)) and old != new)
         types = frozenset(o.type_crc for o in roster.values())
         types_changed = replaced or types != self._map_types
         self._changed_ids = changed

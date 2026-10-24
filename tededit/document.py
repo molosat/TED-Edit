@@ -666,7 +666,8 @@ class MapDocument:
         data = self._object_preview_bytes
         recent = getattr(self, "_behaviour_caches", ())
         if not recent or recent[0][0] is not data:
-            cache = next((entry for entry in recent if entry[0] is data), None) or (data, {}, [])
+            cache = (next((entry for entry in recent if entry[0] is data), None)
+                     or self._carried_behaviours(data, recent[0] if recent else None))
             others = tuple(entry for entry in recent if entry is not cache)
             for older in others:
                 older[2].clear()      # keep their values, not their trees' indexes
@@ -684,6 +685,50 @@ class MapDocument:
         if message is not None:
             raise ValueError(message)
         return value
+
+    def _carried_behaviours(self, data, previous):
+        """A behaviour cache for ``data`` (the new preview) that keeps what
+        ``previous`` (the last preview's cache) proves still holds.
+
+        Its object index answers exactly as a fresh one when the new parse
+        lists as many records and each holds the OBJECTID the record at its
+        place held: the same record node (a copy-on-write edit shares every
+        record it did not touch; on a sealed tree, nodes do not change), or a new one
+        whose transform reads the same id. The index reads nothing else. A
+        kept value's record is that same node, or its lookup refused (which
+        depends on the index alone). Anything else starts empty."""
+        entry = (data, {}, [])
+        if previous is None or not previous[2] or previous[2][1] is None:
+            return entry
+        from . import fields
+        objects = kernel.import_kernel_module("ted_objects")
+        index, before = previous[2]
+        ted = fields.view(self).ted
+        if not kernel.is_sealed(ted):
+            return entry            # shared nodes are unchanged only where sealed
+        try:
+            records = objects._object_records(ted)
+        except objects.ObjectError:
+            return entry
+        if len(records) != len(before):
+            return entry
+        for old, record in zip(before, records):
+            if old is record:
+                continue
+            minis, old_minis = objects._transform_minis(record), objects._transform_minis(old)
+            if (minis is None or old_minis is None
+                    or objects._u32(minis, objects._OBJECTID) != objects._u32(old_minis, objects._OBJECTID)):
+                return entry
+        entry[2].extend((index, records))
+        for key, result in previous[1].items():
+            try:
+                row = index.resolve(key[1])
+            except objects.ObjectError:
+                entry[1][key] = result
+                continue
+            if records[row] is before[row]:
+                entry[1][key] = result
+        return entry
 
     def _read_behaviour(self, name, objectid, index_holder):
         """(value, refusal message) as the kernel reader returns or raises

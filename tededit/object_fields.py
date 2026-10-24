@@ -2,7 +2,10 @@
 from dataclasses import dataclass
 from functools import partial
 from typing import Iterable, Literal, TYPE_CHECKING
+import numpy as np
+
 from . import kernel
+from .terrain import CELL_SIZE
 if TYPE_CHECKING:
     from .document import MapDocument
 
@@ -63,12 +66,21 @@ def ground_height(document, x, y):
     """The bilinear terrain height under (x, y) on a land map, 0 on space."""
     if document.kind != "land" or document.heights is None:
         return 0.
-    import numpy as np
-    from .terrain import CELL_SIZE
     # sample_height over heights * height_scale, converting only the four
     # cells it blends (the whole map per call cost ~0.5 ms an object).
     heights = document.heights
     h, w = heights.shape
+    if type(x) is float and type(y) is float:
+        # Python floats inside the grid: the same float32 cell products and
+        # float64 blend as below, without NumPy scalar arithmetic (~30 us).
+        gx, gy = x / CELL_SIZE, y / CELL_SIZE
+        if 0. <= gx <= w - 1 and 0. <= gy <= h - 1:
+            ix, iy = int(gx), int(gy)
+            jx, jy = min(ix + 1, w - 1), min(iy + 1, h - 1)
+            tx, ty = gx - ix, gy - iy
+            c = (np.array((heights.item(iy, ix), heights.item(iy, jx), heights.item(jy, ix),
+                           heights.item(jy, jx)), np.float32) * document.height_scale).tolist()
+            return float((1 - ty) * ((1 - tx) * c[0] + tx * c[1]) + ty * ((1 - tx) * c[2] + tx * c[3]))
     gx, gy = np.clip(x / CELL_SIZE, 0, w - 1), np.clip(y / CELL_SIZE, 0, h - 1)
     ix, iy = int(gx), int(gy)
     jx, jy = min(ix + 1, w - 1), min(iy + 1, h - 1)

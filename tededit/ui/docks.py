@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..model import MapModel
+from ..templates import IN_MAP_NOTICE, TemplateChoice
 from ..kernel import layer_index_max, error_message
 from ..controllers.terrain import BRUSH_SETTINGS, TOOL_NAMES
 from ..raster import PASSABILITY_COLOURS, PASSABILITY_NAMES, UNKNOWN_COLOUR, slot_palette
@@ -148,7 +149,6 @@ class ObjectsDock(QDockWidget):
         provider = getattr(self.controllers.objects, "provider", None)
         category = "Unknown"
         if provider is not None:
-            from ..templates import TemplateChoice
             category = provider.category(TemplateChoice(name, "map", obj.type_crc))
         return [str(obj.objectid), name, *(f"{p:.3f}" for p in obj.position),
                 "Yes" if obj.has_team_entry else "No", category]
@@ -976,7 +976,6 @@ class PlacementDock(QDockWidget):
         self.changed.emit()
 
     def refresh(self, *_):
-        from ..templates import IN_MAP_NOTICE
         if self.provider is None:
             return  # construction has no catalogue yet; keep controller state
         self.controller.provider = self.provider
@@ -984,12 +983,16 @@ class PlacementDock(QDockWidget):
         self.types.blockSignals(True)
         if self.provider is not None:
             self._replace_rows(self.controller.placement_choices())
-            enabled = [i for i in range(self.types.count()) if self.types.model().item(i).isEnabled()]
-            selected = next((i for i in enabled if self.types.itemData(i) == previous), enabled[0] if enabled else -1)
+            # The rows the list shows (_replace_rows keeps them with its items).
+            enabled = [i for i, row in enumerate(self._rows) if row[2]]
+            selected = next((i for i in enabled if self._rows[i][1] == previous), enabled[0] if enabled else -1)
             self.types.setCurrentIndex(selected)
         self.types.blockSignals(False)
-        self.notice.setText(IN_MAP_NOTICE if self.provider is not None
-                            and any(not self.provider.enabled(choice) for choice in self.provider.choices()) else "")
+        if self.controller.get("type_search").strip():
+            disabled = any(not self.provider.enabled(choice) for choice in self.provider.choices())
+        else:
+            disabled = any(not row[2] for row in self._rows)   # the rows are every choice
+        self.notice.setText(IN_MAP_NOTICE if disabled else "")
         if self.types.currentData() != previous:
             self.controller.set("placement_type", self.types.currentData())
         self.changed.emit()

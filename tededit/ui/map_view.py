@@ -819,9 +819,9 @@ class MapView(QGraphicsView):
         zones = model.zones or ()
         self._zone_grid = (model.width, model.height)
         current = self.feature_items["zones"]
-        held, previous = getattr(self, "_zone_groups", (None, ()))
+        held, previous, members = getattr(self, "_zone_groups", (None, (), None))
         if held is not current:
-            previous = ()       # the scene was cleared or the items replaced
+            previous, members = (), None    # the scene was cleared or the items replaced
         centres = {zone.zone_id: zone.centre for zone in zones}
         groups, kept = [], set()
         for index, zone in enumerate(zones):
@@ -840,12 +840,85 @@ class MapView(QGraphicsView):
                     self.scene().removeItem(item)
         items = [item for group in groups for item in group[2]]
         self.feature_items["zones"] = items
-        self._zone_groups = (items, groups)
         # The lowest index owns a shared cell, as a forward setdefault gives.
+        changed = [index for index in range(len(groups)) if index not in kept]
+        if members is None or len(groups) != len(previous) or 2 * len(changed) > len(groups):
+            owners, members = self._zone_cell_owners(groups)
+        else:
+            owners = self._zone_owners
+            self._update_zone_owners(owners, members, changed, previous, groups)
+        self._zone_groups = (items, groups, members)
+        self._zone_owners = owners
+
+    @staticmethod
+    def _zone_cell_owners(groups):
+        """(owners, shared) of the zones' cell lists: owners maps a cell to the
+        lowest index of a zone listing it; shared maps each cell more than
+        one zone lists to all their indices (usually none)."""
         owners = {}
         for index in range(len(groups) - 1, -1, -1):
             owners.update(dict.fromkeys(groups[index][3], index))
-        self._zone_owners = owners
+        shared = {}
+        if sum(len(group[3]) for group in groups) != len(owners):
+            listed = {}
+            for index, group in enumerate(groups):
+                for cell in group[3]:
+                    listed.setdefault(cell, set()).add(index)
+            shared = {cell: indices for cell, indices in listed.items() if len(indices) > 1}
+        return owners, shared
+
+    @staticmethod
+    def _update_zone_owners(owners, shared, changed, previous, groups):
+        """Bring ``owners`` and ``shared`` (_zone_cell_owners of ``previous``)
+        to those of ``groups``, where only the zones at ``changed`` differ:
+        a real map has 46,656 zone cells and an edit touches one zone's."""
+        # The changed zones listing each of their cells now: an index, or a
+        # set of them where several do.
+        now = {}
+        for index in changed:
+            for cell in groups[index][3]:
+                listed = now.get(cell)
+                if listed is None:
+                    now[cell] = index
+                elif type(listed) is int:
+                    if listed != index:
+                        now[cell] = {listed, index}
+                else:
+                    listed.add(index)
+        touched = set(now)
+        for index in changed:
+            touched.update(previous[index][3])
+        changed = frozenset(changed)
+        for cell in touched:
+            owner = owners.get(cell)
+            listed = now.get(cell)
+            others = shared.get(cell)
+            if others is None:
+                # At most one zone listed the cell: its owner.
+                keep = owner if owner is not None and owner not in changed else None
+                if listed is None or type(listed) is int:
+                    if listed is None or keep is None:
+                        owner = keep if listed is None else listed
+                        if owner is None:
+                            owners.pop(cell, None)
+                        else:
+                            owners[cell] = owner
+                        continue
+                    indices = {keep, listed}
+                else:
+                    indices = set(listed) if keep is None else {keep, *listed}
+            else:
+                indices = others - changed          # the unchanged zones listing the cell
+                if listed is not None:
+                    indices |= {listed} if type(listed) is int else listed
+            if indices:
+                owners[cell] = min(indices)
+            else:
+                owners.pop(cell, None)
+            if len(indices) > 1:
+                shared[cell] = indices
+            else:
+                shared.pop(cell, None)
 
     def _zone_items(self, index, zone, centres, add, finite, point):
         items = []

@@ -659,6 +659,19 @@ def _round_trip(modules, before, after, before_tree=None, *, proven=None):
     return after_tree
 
 
+def _round_trip_unchanged(modules, before, after, tree, *, identity_proven):
+    """_round_trip of a step whose staged bytes equal its input (a plane
+    written with the values it held): ``tree``, the sealed parse of
+    ``before``, is the parse of ``after`` too, so the kernel gate reads it on
+    both sides instead of a new parse. The re-encode identity is checked on
+    it unless an earlier round trip already proved it (``identity_proven``).
+    Every other check of the step runs as before. Returns ``tree``."""
+    _round_trip(modules, before, after, tree, proven=tree)
+    if not identity_proven and tree.to_bytes(use_cache=False) != after:
+        raise WriteRefusal("kernel-gate", "staged map does not re-encode identically")
+    return tree
+
+
 @paused
 def stage_document(original: bytes, planes: dict[str, np.ndarray],
                    *, recompute_lighting: bool = False, publish: bool = False) -> bytes:
@@ -754,7 +767,10 @@ def _stage_document(original, planes, recompute_lighting, source_tree=None):
         staged = staged_tree.to_bytes(use_cache=False)
         _gate(m.sculpt.differential_gate, before, staged, selected, expected,
               byte_mask=mask, chunk_path=path, trees={"original_tree": tree})
-        parsed = _round_trip(m, before, staged, tree)
+        if staged == before and is_sealed(tree, m.format):
+            parsed = _round_trip_unchanged(m, before, staged, tree, identity_proven=proven is tree)
+        else:
+            parsed = _round_trip(m, before, staged, tree)
         _gate(registry, before, staged, trees={"original_tree": tree, "staged_tree": parsed})
         if path is None:
             height_selected.update(selected)
@@ -848,6 +864,9 @@ def retain_baked_lighting(checkpoint, baked):
     if old_flags and saved_flags:
         old_flags[0].payload = saved_flags[0].payload
     copied = copy.to_bytes(use_cache=False)
+    # Both plane steps run whatever the bake changed: a plane the bake's grid
+    # already holds (layers after a height-only edit) stages equal bytes,
+    # whose round trip reads the step's own parse (_stage_document).
     retained, retained_tree = _stage_document(
         copied, {"heights": original_heights, "layers": original_layers}, False)
     # The copied flag byte put back to the baseline's in the gate input, as

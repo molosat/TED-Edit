@@ -11,6 +11,9 @@ validated, and mixed legacy/upgraded maps survived editor and game checks.
 from dataclasses import dataclass, field
 
 from . import kernel
+# Module level: an import statement inside the per-type calls below costs
+# about 2 us each under PySide's import hook (2222 types per catalogue refresh).
+from .object_categories import browser_chip, editor_category
 
 
 IN_MAP_DUPLICATE_VERIFIED = True
@@ -152,12 +155,10 @@ class TemplateProvider:
         names = cached[1]
         category = names.get(choice.name)
         if category is None:
-            from .object_categories import editor_category
             category = names[choice.name] = editor_category(self.xml.definitions, choice.name)
         return category
 
     def chip(self, choice) -> str:
-        from .object_categories import browser_chip
         return browser_chip(self.category(choice), choice.name)
 
     def enabled(self, choice):

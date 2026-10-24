@@ -46,7 +46,7 @@ from .recovery import RendererRecovery
 from .timers import call_later
 from ..controllers.terrain import BRUSH_SETTINGS
 from .prompts import QtPrompts
-from ..templates import TemplateProvider, IN_MAP_NOTICE
+from ..templates import TemplateProvider, IN_MAP_NOTICE, layer_z_adjust
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
 from .background import (Task, index_install, load_slot_images, load_feature_textures,
@@ -1260,8 +1260,14 @@ class MainWindow(QMainWindow):
                 self.view.set_features_visible(family, *self._layer_state(family))
             self._request_feature_textures()
             self._configure_features(self.model, document.editable)
-            if self.controllers.tool() == "AI Zones":
+            # sync_features restyled every item for the view's selection, then
+            # the selected decals' outlines, as a full resync does: the same
+            # selection again changes nothing. Another one restyles every
+            # family, so the decal outlines are put back after it.
+            if (self.controllers.tool() == "AI Zones"
+                    and self.view._feature_selection != ("zones", self.controllers.zones.record, -1)):
                 self.view.select_feature("zones", self.controllers.zones.record, center=False)
+                self.view.set_decal_selection(self.view.decal_selection)
         if change.objects:
             self.view.sync_objects(self.model, self.session.selection, changed=change.objects)
             if self.objects_dock is not None:
@@ -2175,7 +2181,6 @@ class MainWindow(QMainWindow):
 
     def _layer_z_adjust(self, type_crc):
         """The type's Layer_Z_Adjust for the Vertical Offset field (pass54 §3)."""
-        from ..templates import layer_z_adjust
         catalogue = self.template_provider.xml
         if catalogue is None:
             return None

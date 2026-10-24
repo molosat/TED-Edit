@@ -124,6 +124,20 @@ def object_delta(before, after):
                 changed.add(new.objectid)
         else:
             return EMPTY, EMPTY, frozenset(changed)
+    # Objects added or removed: the entries before and after the edited rows
+    # are the same objects. When no id of the rows between also occurs
+    # there, those rows alone give the comparison by id below.
+    start, stop_b, stop_a = 0, len(before), len(after)
+    while start < stop_b and start < stop_a and before[start] is after[start]:
+        start += 1
+    while stop_b > start and stop_a > start and before[stop_b - 1] is after[stop_a - 1]:
+        stop_b -= 1
+        stop_a -= 1
+    middle_b, middle_a = before[start:stop_b], after[start:stop_a]
+    outer = {obj.objectid for obj in before[:start]}
+    outer.update(obj.objectid for obj in before[stop_b:])
+    if not any(obj.objectid in outer for obj in middle_b + middle_a):
+        before, after = middle_b, middle_a
     old, new = _ids(before), _ids(after)
     added = frozenset(new.keys() - old.keys())
     removed = frozenset(old.keys() - new.keys())
