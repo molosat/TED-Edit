@@ -837,44 +837,36 @@ def _object_groups(operations):
         yield group
 
 
-# The kernel's ted_edit.apply_edits pipeline, step by step, as
-# _apply_object_edits runs it. test_object_edit_equivalence pins the
-# reviewed apply_edits by an AST digest (any kernel change fails until this
-# copy is re-reviewed) and records these gates' order and arguments on real
-# edits through both.
-APPLY_EDITS_STEPS = ("_normalize_object_op", "plan_ops", "_derive_script_and_after",
-                     "verify_identity", "verify_readback", "kernel_gate")
+@lru_cache(maxsize=8)
+def _apply_edits_reuses_trees(apply_edits):
+    """Whether the kernel's apply_edits takes ``before_tree`` and
+    ``return_tree`` (kernel perf/apply-edits-tree-reuse); decided
+    once per function object. An older format kernel source lacks them."""
+    import inspect
+    try:
+        parameters = inspect.signature(apply_edits).parameters
+    except (TypeError, ValueError):
+        return False
+    return all(name in parameters and parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+               for name in ("before_tree", "return_tree"))
 
 
 def _apply_object_edits(before, tree, edits, kind):
-    """ted_edit.apply_edits(before, edits, kind)[0], planned on ``tree``, the
+    """ted_edit.apply_edits(before, edits, kind)[0] planned on ``tree``, the
     read-only parse of ``before``; returns (after, the read-back parse of
-    after, or None when nothing was written).
+    after, or None when there is none to publish).
 
-    apply_edits parses ``before`` afresh and discards the parse its
-    read-back makes of the written bytes, and the roster then parses those
-    bytes a third time: three full parses of a 5 MB map per object edit
-    (about 70 ms each). Its planning and derivation only read the before
-    tree (derivation edits a copy-on-write view), so the cached read-only
-    parse serves them as a fresh one would; placement already plans on it.
-    Every check still runs, in apply_edits' order and on the same inputs:
-    normalization, planning and its refusals, script derivation, the
-    whole-file re-encode and its identity check against ``before``, and the
-    read-back re-parse of the written bytes with its postconditions. The
-    read-back tree is a pristine parse of ``after``; it is returned so the
-    caller can publish it read-only. Family and zone operations, which add
-    apply_edits' structural kernel gate, take apply_edits itself.
+    The kernel shares ``tree`` read-only instead of parsing ``before`` again
+    and returns its read-back parse of the written bytes, which the caller
+    publishes, so the roster does not parse them a third time (about 70 ms
+    each on a 5 MB map). Every gate still runs inside apply_edits. A kernel
+    without those parameters gets the plain call: correct, just slower.
     """
-    import functools
     edit = import_kernel_module("ted_edit")
-    view = functools.cache(lambda: edit.MapView(tree, kind=kind))
-    requested = [edit._normalize_object_op(before, op, kind, before_view=view) for op in edits]
-    if any(isinstance(op, edit.FAMILY_OPS + (edit.GenerateZones,)) for op in requested):
+    if not _apply_edits_reuses_trees(edit.apply_edits):
         return edit.apply_edits(before, edits, kind=kind)[0], None
-    remaining, _ = edit.plan_ops(before, requested, kind, ted=tree)
-    script, after = edit._derive_script_and_after(before, remaining, ted=tree)
-    edit.verify_identity(before, after, script)
-    after_tree = edit.verify_readback(before, after, remaining, script, before_ted=tree)
+    after, _, after_tree = edit.apply_edits(before, edits, kind=kind, before_tree=tree,
+                                            return_tree=True)
     return after, (None if after is before else after_tree)
 
 

@@ -1,5 +1,6 @@
 """Registry settings over the existing kernel's synthetic fixture grammar."""
 
+import functools
 import math
 import struct
 import sys
@@ -270,16 +271,12 @@ def test_ordered_field_object_terrain_replay_one_install(settings_map, monkeypat
     edit = kernel.import_kernel_module("ted_edit")
     apply = edit.apply_edits
     install = kernel.install_document
-    stage_objects = kernel._apply_object_edits
-    def record(before, ops, kind="Unknown"):
+    # Object edits pass the cached parse through apply_edits' keywords.
+    @functools.wraps(apply)
+    def record(before, ops, kind="Unknown", **options):
         sequence.extend(op.field_name if isinstance(op, edit.SetField) else type(op).__name__ for op in ops)
-        return apply(before, ops, kind)
-    def record_objects(before, tree, ops, kind):
-        # Object edits run apply_edits' steps on the cached parse.
-        sequence.extend(type(op).__name__ for op in ops)
-        return stage_objects(before, tree, ops, kind)
+        return apply(before, ops, kind, **options)
     monkeypatch.setattr(edit, "apply_edits", record)
-    monkeypatch.setattr(kernel, "_apply_object_edits", record_objects)
     monkeypatch.setattr(kernel, "install_document", lambda *a, **k: (installs.append(a), install(*a, **k))[1])
     # Settings and dependent terrain edits retain their commit order.
     doc.set_field("terrain.layer_color", {"slot": 1}, "NEW")

@@ -328,8 +328,8 @@ def test_multi_select_refresh_bounded(objects, monkeypatch):
     doc = object_map(count=200)
     objects.session.set_document("map", doc)
     edit = kernel._modules().edit
-    # "apply" counts object staging's kernel pipeline (ted_edit.apply_edits'
-    # steps, kernel._apply_object_edits).
+    # "apply" counts object staging's kernel call (kernel._apply_object_edits,
+    # ted_edit.apply_edits on the cached parse).
     original_plan, original_apply = edit.plan_ops, kernel._apply_object_edits
     calls = {"plan": 0, "apply": 0}
     def plan(*args, **kwargs):

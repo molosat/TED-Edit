@@ -1,7 +1,7 @@
 """Object-edit speed-ups give exactly the results of the paths they replace
 (perf/object-edits): behaviour reads, staging, undo/redo, saved bytes,
 notifications and refusals."""
-import ast
+import functools
 import inspect
 import math
 import struct
@@ -124,84 +124,9 @@ def test_behaviour_reads_follow_edits_undo_and_redo():
 # --- Staging: cached read-only parse, published read-back ------------------
 
 def _reference_apply(before, tree, edits, kind):
-    """The pre-change staging: ted_edit.apply_edits on its own fresh parses."""
+    """The pre-change staging: ted_edit.apply_edits on its own fresh parses,
+    nothing published."""
     return kernel.import_kernel_module("ted_edit").apply_edits(before, edits, kind=kind)[0], None
-
-
-# sha256 of ast.dump(ted_edit.apply_edits) as kernel._apply_object_edits
-# was reviewed against it: kernel the reference revision (ted_edit.py last changed
-# in the reference revision). The adapter copies apply_edits' orchestration; the helpers it
-# calls are the kernel's own, so their changes reach it unchanged.
-REVIEWED_APPLY_EDITS = "82a2048eef7da2d87105a5c71286ff93300392866478171b82009f955c41832d"
-
-
-def _function_digest(function):
-    import hashlib
-    import textwrap
-    node = ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
-    return hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
-
-
-def test_the_reviewed_kernel_apply_edits_is_unchanged():
-    """Any change to the kernel's apply_edits (a new gate, a raise, another
-    argument) fails here until the TED-Edit copy is re-reviewed."""
-    edit = kernel.import_kernel_module("ted_edit")
-    assert _function_digest(edit.apply_edits) == REVIEWED_APPLY_EDITS, (
-        "The kernel's ted_edit.apply_edits changed: re-review the TED-Edit staging copy "
-        "(kernel._apply_object_edits, APPLY_EDITS_STEPS) against it, then update "
-        "REVIEWED_APPLY_EDITS and the kernel commit named beside it.")
-
-
-def _normal(value, depth=0):
-    """A comparable form of a gate argument: bytes and trees by content,
-    the shared before-view callable by kind, records by their fields."""
-    import dataclasses
-    import hashlib
-    if depth > 12:
-        return type(value).__name__
-    if isinstance(value, (bytes, bytearray)):
-        return ("bytes", hashlib.sha1(bytes(value)).hexdigest())
-    if hasattr(value, "roots") and hasattr(value, "to_bytes"):
-        return ("tree", hashlib.sha1(value.to_bytes(use_cache=False)).hexdigest())
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, (list, tuple)):
-        return tuple(_normal(v, depth + 1) for v in value)
-    if isinstance(value, dict):
-        return tuple(sorted((repr(k), _normal(v, depth + 1)) for k, v in value.items()))
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return (type(value).__name__,) + tuple(
-            (f.name, _normal(getattr(value, f.name), depth + 1)) for f in dataclasses.fields(value))
-    if callable(value):
-        return "callable"
-    return type(value).__name__
-
-
-@pytest.mark.parametrize("kind", ["move", "rotate", "health", "delete", "same value"])
-def test_adapter_runs_the_kernel_gates_in_order_with_the_same_arguments(kind, monkeypatch):
-    """Record every gate apply_edits runs on a real edit, then the gates
-    _apply_object_edits runs on the same edit: same order, same arguments."""
-    edit = kernel.import_kernel_module("ted_edit")
-    raw = object_map().preview_bytes
-    tree = kernel.parse_readonly(raw)
-    edits = [kernel.object_edit(op) for op in _ops(None)[kind]]
-    calls = []
-    for name in kernel.APPLY_EDITS_STEPS:
-        original = getattr(edit, name, None)
-        if original is None:          # kernel_gate is imported where it runs
-            continue
-        def record(*args, __name=name, __original=original, **kwargs):
-            calls.append((__name, _normal(args), _normal(sorted(kwargs.items()))))
-            return __original(*args, **kwargs)
-        monkeypatch.setattr(edit, name, record)
-    expected = edit.apply_edits(raw, edits, kind="land")[0]
-    reference, calls[:] = list(calls), []
-    staged, _ = kernel._apply_object_edits(raw, tree, edits, "land")
-    assert staged == expected
-    assert [call[0] for call in calls] == [call[0] for call in reference]
-    assert calls == reference
-    assert {call[0] for call in reference} >= {"plan_ops", "_derive_script_and_after",
-                                                "verify_identity", "verify_readback"}
 
 
 def _ops(doc):
@@ -258,6 +183,64 @@ def test_refusals_match_apply_edits(ops, monkeypatch):
         expected = outcome()
     assert outcome() == expected
     assert expected[0] != "staged"
+
+
+def _published(raw):
+    """The read-only parse cached for exactly this bytes object, if any."""
+    entry = kernel._readonly_parse_cache.get(id(raw))
+    return entry[1] if entry is not None and entry[0] is raw else None
+
+
+def test_staging_hands_the_cached_parse_to_apply_edits_and_publishes_its_readback(monkeypatch):
+    edit = kernel.import_kernel_module("ted_edit")
+    if "return_tree" not in inspect.signature(edit.apply_edits).parameters:
+        pytest.skip("this kernel's apply_edits has no before_tree / return_tree")
+    raw = object_map().preview_bytes
+    ops = [kernel.ObjectOperation(op.kind, op.objectid, op.value, batch=1)
+           for op in _ops(None)["move"]]
+    expected = edit.apply_edits(raw, [kernel.object_edit(op) for op in ops], kind="land")[0]
+    tree = kernel.parse_readonly(raw)
+    apply, calls = edit.apply_edits, []
+
+    @functools.wraps(apply)
+    def recorded(*args, **kwargs):
+        result = apply(*args, **kwargs)
+        calls.append((kwargs, result))
+        return result
+
+    monkeypatch.setattr(edit, "apply_edits", recorded)
+    staged = kernel.stage_object_operations(raw, ops)
+    assert staged == expected
+    [(kwargs, (after, _, after_tree))] = calls
+    assert kwargs["before_tree"] is tree and kwargs["return_tree"] is True
+    assert after is staged and _published(staged) is after_tree
+    assert kernel.parse_readonly(raw) is tree and tree.to_bytes(use_cache=False) == raw
+
+
+@pytest.mark.parametrize("kind", ["move", "delete", "same value"])
+def test_staging_falls_back_on_a_kernel_without_tree_reuse(kind, monkeypatch):
+    """An older kernel's apply_edits (no before_tree / return_tree) stages
+    the same bytes through the plain call; nothing is published, so the
+    roster parses the staged bytes itself, as before the kernel change."""
+    edit = kernel.import_kernel_module("ted_edit")
+    raw = object_map().preview_bytes
+    ops = [kernel.ObjectOperation(op.kind, op.objectid, op.value, batch=1) for op in _ops(None)[kind]]
+    expected = kernel.stage_object_operations(raw, ops)
+    apply, calls = edit.apply_edits, []
+
+    def legacy(before, edits, kind="Unknown"):
+        calls.append((before, list(edits), kind))
+        return apply(before, edits, kind)
+
+    assert not kernel._apply_edits_reuses_trees(legacy)
+    monkeypatch.setattr(edit, "apply_edits", legacy)
+    kernel._readonly_parse_cache.clear()
+    staged = kernel.stage_object_operations(raw, ops)
+    assert staged == expected and len(calls) == 1
+    assert (staged is raw) == (kind == "same value")
+    if staged is not raw:
+        assert _published(staged) is None
+    assert kernel.object_roster(staged) == kernel.object_roster(bytes(staged))
 
 
 def _session(doc, provider, steps):
