@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -85,7 +86,7 @@ def document_kind(tree) -> str:
 
 _readonly_parse_cache = OrderedDict()
 # The autosave worker and the GUI thread both read through this cache.
-_readonly_parse_lock = threading.Lock()
+_readonly_parse_lock = threading.RLock()
 _READONLY_PARSE_CACHE_SIZE = 4
 
 
@@ -104,6 +105,9 @@ def parse_readonly(raw: bytes):
         return import_kernel_module("ted_format").parse(raw)
     key = id(raw)
     with _readonly_parse_lock:
+        pinned = _pinned_tree(raw)
+        if pinned is not None:
+            return pinned
         cached = _readonly_parse_cache.get(key)
         if cached is not None and cached[0] is raw:
             _readonly_parse_cache.move_to_end(key)
@@ -128,8 +132,134 @@ def _remember_readonly(raw, tree):
 def _cached_readonly(raw):
     """The cached read-only parse of exactly ``raw``, or None; caches nothing."""
     with _readonly_parse_lock:
+        pinned = _pinned_tree(raw)
+        if pinned is not None:
+            return pinned
         cached = _readonly_parse_cache.get(id(raw))
     return cached[1] if cached is not None and cached[0] is raw else None
+
+
+# id(raw) -> (raw, tree, weak reference to its holder): the trees of staged
+# bytes whose whole-file verification is still owed. The holder is the
+# ``Deferred`` created when apply_edits returned them, kept by the
+# document's verify.PreviewCheck. An edit staged from such bytes plans on
+# exactly that tree, never on a fresh parse of the unverified bytes. A pin
+# lasts while its holder lives (the document and its history snapshots) or
+# until the check releases it once verified, whatever the bounded cache
+# keeps meanwhile.
+_pinned_parses = {}
+
+
+def _pinned_tree(raw):
+    """The pinned tree of exactly ``raw``, or None (caller holds the lock)."""
+    entry = _pinned_parses.get(id(raw))
+    if entry is not None and entry[0] is raw and entry[2]() is not None:
+        return entry[1]
+    return None
+
+
+def pin_readonly(raw, tree, holder):
+    """Serve ``tree`` as the read-only parse of ``raw`` while ``holder``
+    lives, or until ``unpin_readonly(raw, holder)``."""
+    import weakref
+    key = id(raw)
+
+    def released(ref, key=key):
+        with _readonly_parse_lock:
+            entry = _pinned_parses.get(key)
+            if entry is not None and entry[2] is ref:
+                del _pinned_parses[key]
+    with _readonly_parse_lock:
+        _pinned_parses[key] = (raw, tree, weakref.ref(holder, released))
+
+
+def unpin_readonly(raw, holder):
+    """Release the pin ``holder`` placed on ``raw``, if it is still its own."""
+    with _readonly_parse_lock:
+        entry = _pinned_parses.get(id(raw))
+        if entry is not None and entry[0] is raw and entry[2]() is holder:
+            del _pinned_parses[id(raw)]
+
+
+class Deferred:
+    """One locally staged pair whose whole-file checks the kernel deferred:
+    the bytes ``apply_edits(verify="local")`` returned, the copy-on-write
+    tree it returned for them, and the ``Deferred`` whose pinned tree it was
+    planned on (``planned_on``; None when it was planned on any other tree,
+    such as a fresh or full-path parse). Created the moment apply_edits
+    returns and pinned at once (its holder), so nothing between staging and
+    the document's check (roster decoding, other parses, cache traffic) can
+    lose the tree."""
+
+    __slots__ = ("data", "tree", "_planned_on", "__weakref__")
+
+    def __init__(self, data, tree, planned_on=None):
+        import weakref
+        self.data, self.tree = data, tree
+        # Weak: a chain of edits must not keep every earlier tree alive.
+        self._planned_on = None if planned_on is None else weakref.ref(planned_on)
+        pin_readonly(data, tree, self)
+
+    @property
+    def planned_on(self):
+        return None if self._planned_on is None else self._planned_on()
+
+
+def _pin_holder(raw, tree):
+    """The holder of the pin serving exactly ``tree`` for exactly ``raw``, or None."""
+    with _readonly_parse_lock:
+        entry = _pinned_parses.get(id(raw))
+        if entry is not None and entry[0] is raw and entry[1] is tree:
+            return entry[2]()
+    return None
+
+
+_staging = threading.local()
+
+
+@contextmanager
+def deferred_staging():
+    """Let the edits this thread stages inside the block take the kernel's
+    local path, and collect each one's ``Deferred`` (yielded list, in
+    staging order). Outside such a block every edit takes the full gates:
+    a deferred check only exists where a caller takes responsibility for it.
+    A refusal inside the block drops what it collected, and with it the pins."""
+    outer = getattr(_staging, "debts", None)
+    collected = []
+    _staging.debts = collected
+    try:
+        yield collected
+    finally:
+        _staging.debts = outer
+    if outer is not None:
+        outer.extend(collected)
+
+
+def staged_with_debts(debts, staged):
+    """Whether ``staged`` is accounted for: either no deferred tree is known
+    for exactly these bytes, or the last collected debt is theirs. A
+    deferred tree for ``staged`` that the caller did not collect means the
+    staging bypassed the collector, so its verification state is unknown."""
+    if debts and debts[-1].data is staged:
+        return True
+    return deferred_tree(staged) is None
+
+
+def deferred_tree(raw):
+    """The pinned or cached tree of ``raw`` when its whole-file verification
+    was deferred and is still owed, else None. Diagnostic only: a check is
+    built from the ``Deferred`` its staging collected, never from this."""
+    tree = _cached_readonly(raw)
+    return tree if tree is not None and getattr(tree, "deferred_verification", False) else None
+
+
+@paused
+def verify_full(after, after_tree):
+    """The kernel's deferred whole-file gates for a locally staged pair:
+    ``after_tree`` re-encodes to exactly ``after`` and ``after`` parses to a
+    tree equal to it. Raises the kernel's refusal; only reads its inputs,
+    so it may run on a worker thread (it holds the GIL throughout)."""
+    import_kernel_module("ted_edit").verify_full(after, after_tree)
 
 
 def forget_readonly_parses(keep=()):
@@ -975,24 +1105,75 @@ def _apply_edits_reuses_trees(apply_edits):
                for name in ("before_tree", "return_tree"))
 
 
+@lru_cache(maxsize=8)
+def _apply_edits_verifies_locally(apply_edits, verify_full):
+    """Whether the kernel's apply_edits takes ``verify`` (the local path for
+    length-preserving edits, an earlier kernel change) and the module has the
+    ``verify_full`` that completes it; decided once per kernel."""
+    import inspect
+    if verify_full is None:
+        return False
+    try:
+        parameter = inspect.signature(apply_edits).parameters.get("verify")
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+_verification = threading.local()
+
+
+@contextmanager
+def full_verification():
+    """Stage every edit this thread makes inside the block through the
+    kernel's full gates (whole-file re-encode and re-parse), never the local
+    path: a replay from a verified checkpoint must produce verified bytes."""
+    previous = getattr(_verification, "full", False)
+    _verification.full = True
+    try:
+        yield
+    finally:
+        _verification.full = previous
+
+
 def _apply_edits(before, tree, edits, kind):
     """ted_edit.apply_edits(before, edits, kind) planned on ``tree``, the
-    read-only parse of ``before``; returns (after, results, the read-back
-    parse of after, or None when there is none to publish).
+    read-only parse of ``before``; returns (after, results, the tree of
+    after, or None when there is none to publish).
 
     The kernel shares ``tree`` read-only instead of parsing ``before`` again
-    and returns its read-back parse of the written bytes, which the caller
-    publishes, so the next reader does not parse them a third time (about
-    70 ms each on a 5 MB map). Every gate still runs inside apply_edits. A
-    kernel without those parameters gets the plain call: correct, just slower.
+    and returns the tree of the written bytes, which the caller publishes,
+    so the next reader does not parse them a third time (about 70 ms each on
+    a 5 MB map). Inside ``deferred_staging`` (and outside
+    ``full_verification``) an edit that keeps every length takes the
+    kernel's local path: the bytes are spliced, every planner refusal and
+    semantic postcondition still runs, and the returned tree (the edited
+    copy-on-write tree, ``deferred_verification`` set) owes the whole-file
+    checks. Its ``Deferred`` is recorded and pinned before this returns; the
+    document builds its verify.PreviewCheck from it and runs the checks at
+    idle and before any save. A kernel without those parameters gets the
+    plain call: correct, just slower.
     """
     edit = import_kernel_module("ted_edit")
     if not _apply_edits_reuses_trees(edit.apply_edits):
         after, results = edit.apply_edits(before, edits, kind=kind)
         return after, results, None
+    options = {}
+    debts = getattr(_staging, "debts", None)
+    if (debts is not None and not getattr(_verification, "full", False)
+            and _apply_edits_verifies_locally(edit.apply_edits, getattr(edit, "verify_full", None))):
+        options["verify"] = "local"
     after, results, after_tree = edit.apply_edits(before, edits, kind=kind, before_tree=tree,
-                                                  return_tree=True)
-    return after, results, (None if after is before else after_tree)
+                                                  return_tree=True, **options)
+    if after is before:
+        return after, results, None
+    if getattr(after_tree, "deferred_verification", False):
+        if debts is None:
+            # Only a deferred_staging caller asks for the local path.
+            raise WriteRefusal("unverified-edit", "the kernel deferred a whole-file check nobody owns")
+        holder = _pin_holder(before, tree)
+        debts.append(Deferred(after, after_tree, holder if isinstance(holder, Deferred) else None))
+    return after, results, after_tree
 
 
 def _apply_object_edits(before, tree, edits, kind):
@@ -1351,15 +1532,20 @@ def stage_operations_from(checkpoint, before, operations):
     replays every edit since the map was opened. Returns (staged, checkpoint).
     """
     operations = tuple(operations)
-    if checkpoint is not None:
-        base, prefix, staged = checkpoint
-        if (base is before and len(prefix) <= len(operations)
-                and all(a is b for a, b in zip(prefix, operations))
-                and _group_boundary(operations, len(prefix))):
-            if len(prefix) < len(operations):
-                staged = stage_operations(staged, operations[len(prefix):])
-            return staged, (before, operations, staged)
-    staged = stage_operations(before, operations)
+    # A replay starts from verified bytes (an open, a save or an earlier
+    # replay) and must end on verified bytes: what it returns is written,
+    # kept as the next replay's checkpoint or adopted as a verified preview.
+    # So none of its edits takes the local path.
+    with full_verification():
+        if checkpoint is not None:
+            base, prefix, staged = checkpoint
+            if (base is before and len(prefix) <= len(operations)
+                    and all(a is b for a, b in zip(prefix, operations))
+                    and _group_boundary(operations, len(prefix))):
+                if len(prefix) < len(operations):
+                    staged = stage_operations(staged, operations[len(prefix):])
+                return staged, (before, operations, staged)
+        staged = stage_operations(before, operations)
     return staged, (before, operations, staged)
 
 

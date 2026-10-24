@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import kernel
+from . import kernel, verify
 from .collector import paused
 from .history import History
 from .model import MapModel
@@ -150,6 +150,31 @@ def _opened_planes(opened):
             "light": opened.model.light, "passability": opened.model.passability}
 
 
+def _require_verified(check):
+    """Run the preview's owed whole-file checks (verify.PreviewCheck) unless
+    they ran; refuse the write unless they passed.
+
+    None is the one other accepted value: the document sets it only for
+    bytes the kernel's full gates produced (an open, a save, a full-path edit
+    on a verified pair, a replay from the verified checkpoint)."""
+    if check is None:
+        return
+    if check.ensure() == verify.VERIFIED and check.verified:
+        return
+    if check.state == verify.VERIFIED:
+        reason = "it is marked verified without a recorded proof"
+    else:
+        reason = f"the kernel's whole-file check failed: {check.error or 'not verified'}"
+        if check.cause is not None and check.cause is not check:
+            reason += " (in an earlier edit this one depends on)"
+    raise SaveRefused(UNVERIFIED, f"the edited map is not verified ({reason}); replay the edits "
+                                  f"from the last verified state before saving")
+
+
+# SaveRefused.error_class of a write refused because the preview failed verification.
+UNVERIFIED = "unverified-edit"
+
+
 def _replay(base, operations, path, light, preview, checkpoint=None):
     """Replay the operations; returns (bytes, opened, checkpoint) for the next replay."""
     current, checkpoint = kernel.stage_operations_from(checkpoint, base, operations)
@@ -225,6 +250,10 @@ class MapDocument:
         self.pending_field_ops = []
         self.pending_operations = []
         self._object_base_bytes = self._object_preview_bytes = self.original_bytes
+        # The whole-file verification the preview still owes (verify.PreviewCheck),
+        # None for a verified preview. It travels with the preview bytes,
+        # in the undo snapshots too.
+        self._check = None
         # The last replay of pending_operations, which the next one resumes from.
         self._replay_checkpoint = None
         self._read_cache_revision = None
@@ -322,12 +351,12 @@ class MapDocument:
     def _object_snapshot(self):
         return (tuple(self.pending_object_ops), self.objects, self._object_preview_bytes,
                 tuple(self.pending_field_ops), tuple(self.pending_operations), self._settings_signature,
-                self.decals, self.tracks, self.zones, self._transform_state)
+                self.decals, self.tracks, self.zones, self._transform_state, self._check)
 
     def _restore_objects(self, state):
         (operations, self.objects, self._object_preview_bytes,
          fields, ordered, self._settings_signature, self.decals, self.tracks, self.zones,
-         transform_state) = state
+         transform_state, self._check) = state
         self.pending_object_ops = list(operations)
         self.pending_field_ops = list(fields)
         self.pending_operations = list(ordered)
@@ -375,9 +404,13 @@ class MapDocument:
         self._object_batch = getattr(self, "_object_batch", 0) + 1
         operations = [replace(op, batch=self._object_batch) for op in operations]
         # Validate every member before changing display, history or pending ops.
-        staged = kernel.stage_object_operations(self._object_preview_bytes, operations)
+        with kernel.deferred_staging() as debts:
+            staged = kernel.stage_object_operations(self._object_preview_bytes, operations)
         if staged == self._object_preview_bytes:
             return False
+        # The check comes first, from the debts this call collected (their
+        # trees are pinned already), before any other read of the bytes.
+        check = self._check_after(staged, debts, operations)
         objects = kernel.incremental_object_roster(staged, self.objects, operations)
         automatic = self.history.stroke is None
         if automatic:
@@ -385,7 +418,7 @@ class MapDocument:
         self.history.capture_objects()
         self.pending_object_ops.extend(operations)
         self.pending_operations.extend(operations)
-        self._object_preview_bytes, self.objects = staged, objects
+        self._object_preview_bytes, self.objects, self._check = staged, objects, check
         if automatic:
             self.end_stroke()
         self._notify()
@@ -457,17 +490,20 @@ class MapDocument:
         op = self._field_operation(name, target, value)
         edit = kernel.import_kernel_module("ted_edit")
         try:
-            staged = kernel.stage_operations(self.preview_bytes, [op])
+            with kernel.deferred_staging() as debts:
+                staged = kernel.stage_operations(self.preview_bytes, [op])
         except edit.TedEditError as exc:
             if self.kind != "space":
                 raise
             raise kernel.WriteRefusal(type(exc).__name__, str(exc)) from exc
-        return self._commit_settings(staged, op, f"Set {name}")
+        return self._commit_settings(staged, op, f"Set {name}", debts)
 
-    def _commit_settings(self, staged, op, label):
-        """Adopt a validated settings preview with the shared undo snapshot."""
+    def _commit_settings(self, staged, op, label, debts=None):
+        """Adopt a validated settings preview with the shared undo snapshot;
+        ``debts`` as ``kernel.deferred_staging`` collected them (None: unknown)."""
         if staged == self.preview_bytes:
             return False
+        check = self._check_after(staged, debts, [op])
         # Compute metadata on the staged image before any document mutation.
         settings = self._settings_snapshot(staged)
         initial = self._settings_snapshot(self.preview_bytes) if self._initial_settings_signature is None else None
@@ -484,7 +520,7 @@ class MapDocument:
             self._initial_settings_signature = initial
         self.pending_field_ops.append(op)
         self.pending_operations.append(op)
-        self._object_preview_bytes = staged
+        self._object_preview_bytes, self._check = staged, check
         self._settings_signature = settings
         self.layer_names = layer_names
         if automatic:
@@ -496,8 +532,9 @@ class MapDocument:
         if not self.settings_editable:
             raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
         # Kernel refusal and metadata readback precede any history mutation.
-        staged = kernel.stage_environment_operation(self.preview_bytes, op)
-        return self._commit_settings(staged, op, label)
+        with kernel.deferred_staging() as debts:
+            staged = kernel.stage_environment_operation(self.preview_bytes, op)
+        return self._commit_settings(staged, op, label, debts)
 
     def add_environment(self):
         return self._apply_environment(kernel.EnvironmentOperation("add"), "Add environment")
@@ -524,8 +561,9 @@ class MapDocument:
         if not self.editable or self.kind != "land":
             raise kernel.WriteRefusal("read-only-map", "Material sets require editable land")
         op = kernel.MaterialSetOperation(tem_bytes)
-        staged = kernel.stage_operations(self.preview_bytes, [op])
-        return self._commit_settings(staged, op, "Load material set")
+        with kernel.deferred_staging() as debts:
+            staged = kernel.stage_operations(self.preview_bytes, [op])
+        return self._commit_settings(staged, op, "Load material set", debts)
 
     def export_material_set(self) -> bytes:
         if not self.editable or self.kind != "land":
@@ -787,8 +825,13 @@ class MapDocument:
         light, preview, checkpoint = self.light, self.preview_bytes, self._replay_checkpoint
         planes = {name: plane.copy() for name in ("heights", "layers", "passability")
                   if (plane := getattr(self, name)) is not None}
+        check = self._check
 
         def stage():
+            # The copy is the replay's, but it stands for this preview: an
+            # unverified preview is never autosaved (the check runs here, on
+            # the worker, when the idle verifier has not run it yet).
+            _require_verified(check)
             current, opened, _ = _replay(base, operations, path, light, preview, checkpoint)
             baseline = {"heights": opened.heights, "layers": opened.model.layers,
                         "passability": opened.model.passability}
@@ -857,7 +900,8 @@ class MapDocument:
         self.begin_stroke(label)
         self.history.capture_objects()
         self.pending_operations.extend([*extra, operation])
-        self._object_preview_bytes, self.tree = staged, opened.tree
+        # Replayed from the verified checkpoint through the full gates.
+        self._object_preview_bytes, self.tree, self._check = staged, opened.tree, None
         self.width, self.height = opened.model.width, opened.model.height
         self.heights = opened.heights.copy()
         self.layers = None if opened.model.layers is None else opened.model.layers.copy()
@@ -957,7 +1001,9 @@ class MapDocument:
         from .features import FeatureOperation
         # Complete staging and display reads before touching history or redo.
         operation = FeatureOperation(family, command, index, point, values)
-        staged = kernel.stage_operations(self.preview_bytes, [operation], feature_results=results)
+        with kernel.deferred_staging() as debts:
+            staged = kernel.stage_operations(self.preview_bytes, [operation], feature_results=results)
+        check = None if staged == self.preview_bytes else self._check_after(staged, debts, [operation])
         from .features import read
         # Each feature operation changes only its own family's leaf.
         # A read-only parse: later views of the staged bytes reuse it.
@@ -971,7 +1017,7 @@ class MapDocument:
             self.begin_stroke(f"{command.replace('_', ' ').title()} {family}")
         self.history.capture_objects()
         self.pending_operations.append(operation)
-        self._object_preview_bytes = staged
+        self._object_preview_bytes, self._check = staged, check
         setattr(self, family, decoded[family])
         if automatic:
             self.end_stroke()
@@ -1433,6 +1479,81 @@ class MapDocument:
         return self.heights is not None and (self.recovered_lighting_stale
                                              or not np.array_equal(self.heights, self._lit_heights))
 
+    # --- whole-file verification (real-time editing RT3, verify.py) -------
+
+    def _check_after(self, staged, debts, operations):
+        """The check of ``staged``, which one staging call produced from the
+        current preview with ``operations``; ``debts`` is what that call's
+        ``kernel.deferred_staging`` collected (None: unknown, verified only by a
+        replay)."""
+        return verify.PreviewCheck.after_edit(
+            self._check, staged, debts, self._replay_route([*self.pending_operations, *operations]))
+
+    def _replay_route(self, operations):
+        """A callable that rebuilds the object preview the pending
+        ``operations`` describe from the last verified checkpoint, through
+        the kernel's full gates. Brush windows after the last map transform
+        stage at save, not into the preview, so they are left out."""
+        base, operations = self._object_base_bytes, tuple(operations)
+        last = max((i for i, op in enumerate(operations) if isinstance(op, kernel.MapTransformOperation)),
+                   default=-1)
+        operations = tuple(op for i, op in enumerate(operations)
+                           if i < last or not isinstance(op, kernel.PlaneOperation))
+
+        def replay():
+            return kernel.stage_operations_from(None, base, operations)[0]
+        return replay
+
+    @property
+    def verification(self):
+        """verify.VERIFIED, PENDING or FAILED: the state of the (bytes, tree)
+        pair the document shows now. Undo and redo restore a pair together
+        with its state; a failed pair cannot be saved or autosaved."""
+        return verify.VERIFIED if self._check is None else self._check.state
+
+    @property
+    def verification_error(self):
+        """Why the current pair failed verification, else None."""
+        return None if self._check is None else self._check.error
+
+    @property
+    def verification_check(self):
+        """The current pair's verify.PreviewCheck, None when verified."""
+        return self._check
+
+    def verify_now(self):
+        """Run the current pair's owed checks on this thread; returns the state."""
+        return verify.VERIFIED if self._check is None else self._check.ensure()
+
+    @paused
+    def replay_from_checkpoint(self):
+        """Rebuild the preview from the last verified checkpoint: the saved
+        or opened bytes, with every pending operation replayed through the
+        kernel's full gates (the save replay, without its resume point), and
+        adopt that as one undoable entry. Brush windows replay too, so the
+        new preview carries the planes as a map transform's does.
+
+        Returns True when the replay changed the preview bytes. A kernel
+        refusal leaves the document as it was (still unverified)."""
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke before replaying")
+        current, opened, checkpoint = _replay(self._object_base_bytes, self.pending_operations,
+                                              self.path, self.light, self.preview_bytes)
+        settings = self._settings_snapshot(current)
+        changed = current != self.preview_bytes
+        self.begin_stroke("Replay from the verified state")
+        self.history.capture_objects()
+        self._object_preview_bytes, self._check = current, None
+        self._replay_checkpoint = checkpoint
+        model = opened.model
+        self.objects = model.objects
+        self.decals, self.tracks, self.zones = model.decals, model.tracks, model.zones
+        self._settings_signature = settings
+        self.layer_names = model.layer_names
+        self.end_stroke()
+        self._notify()
+        return changed
+
     def _notify(self):
         self._field_view_cache = None
         if self._held:
@@ -1884,6 +2005,10 @@ class MapDocument:
             if self.path is not None and target.resolve() == self.path.resolve() and target.exists():
                 if target.read_bytes() != self.original_bytes:
                     raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
+            # Before anything is staged or written: the preview's deferred
+            # whole-file checks, synchronously when the idle verifier has
+            # not run them. A failure marks the document unverified.
+            _require_verified(self._check)
             source = self._object_base_bytes
             staged, replayed, base = self._stage_with_base(recompute_lighting=recompute_lighting)
             if staged is not self.preview_bytes and staged == self.preview_bytes:
@@ -1904,7 +2029,7 @@ class MapDocument:
         self.path, self.original_bytes, self.tree = target, staged, tree
         self.light = self._readonly(light)
         self._object_base_bytes = checkpoint
-        self._object_preview_bytes = staged
+        self._object_preview_bytes, self._check = staged, None
         self.objects = objects
         self._saved_objects = self.objects
         self._saved_object_ops = tuple(self.pending_object_ops)
@@ -1935,6 +2060,8 @@ class MapDocument:
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before saving")
         target = Path(path)
+        # An unchanged document shows a verified pair: the opened bytes, or
+        # the saved ones, which passed the pre-save check (save above).
         try:
             staged = kernel.stage_document(self.original_bytes, {}, recompute_lighting=recompute_lighting)
             opened = kernel.open_document(target, staged)
@@ -1948,7 +2075,7 @@ class MapDocument:
         self.path, self.original_bytes, self.tree = target, staged, opened.tree
         self.light = self._readonly(opened.model.light)
         self._object_base_bytes = checkpoint
-        self._object_preview_bytes = staged
+        self._object_preview_bytes, self._check = staged, None
         if recompute_lighting:
             self._lit_heights = self.heights.copy()
             self.recovered_lighting_stale = False

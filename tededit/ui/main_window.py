@@ -6,6 +6,7 @@ import os
 from dataclasses import replace
 from datetime import datetime
 import sys
+import weakref
 from threading import Event
 from time import monotonic
 from importlib.metadata import PackageNotFoundError, version
@@ -15,11 +16,12 @@ import numpy as np
 import shiboken6
 from PySide6.QtCore import QByteArray, QEvent, QSettings, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox,
+                               QPushButton, QTabWidget)
 
 from .. import brushes, collector, kernel
 from ..autosave import AutosaveStore
-from ..document import MapDocument, SaveRefused
+from ..document import UNVERIFIED, MapDocument, SaveRefused
 from ..definitions import forget_parsed_xml
 from ..gamedata import find_game_roots
 from ..kernel import error_message
@@ -34,6 +36,7 @@ from ..controllers.features import ZONE_MODE_STATUS
 from .shells import shell_class
 from .view_host import ViewHost
 from .activity import InputWatch
+from .idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP, IdleVerifier
 from .bindings import Links
 from .command_dispatch import CommandDispatcher
 from .interface_switch import InterfaceSwitcher
@@ -362,6 +365,21 @@ class MainWindow(QMainWindow):
         self._overdue_sweep_timer = QTimer(self)
         self._overdue_sweep_timer.setSingleShot(True)
         self._overdue_sweep_timer.timeout.connect(self._overdue_sweep)
+        # The whole-file checks local edits defer, run at real idle (RT3).
+        self.idle_verifier = IdleVerifier(self)
+        self.idle_verifier.finished.connect(self._sync_verification)
+        self._verification_reported = None
+        # Legacy's persistent indicator (Modern shows its own in the context
+        # bar, since it hides this status bar); both offer the replay.
+        self.verification_status = QPushButton(VERIFICATION_INDICATOR)
+        self.verification_status.setFlat(True)
+        # A label's height: a taller status bar would shift the window's layout
+        # (and the Modern goldens) even while the indicator is hidden.
+        self.verification_status.setMaximumHeight(QLabel(VERIFICATION_INDICATOR).sizeHint().height())
+        self.verification_status.setToolTip(VERIFICATION_TOOLTIP)
+        self.verification_status.clicked.connect(self.request_replay)
+        self.verification_status.hide()
+        self.statusBar().addPermanentWidget(self.verification_status)
         self._make_menus()
         self._replace_shell("legacy")
         self.interface_switcher = InterfaceSwitcher(self)
@@ -919,6 +937,8 @@ class MainWindow(QMainWindow):
                                                             getattr(document, "preview_bytes", None)) if raw])
         self.controllers.camera.configure(document)
         self._camera_document = document
+        self.idle_verifier.stop_wait()
+        self._sync_verification()
         self._configure_settings_panel(document)
         document.callbacks.append(self._document_changed)
         self._show_snapshot(document.to_model())
@@ -1080,6 +1100,7 @@ class MainWindow(QMainWindow):
     GESTURE_POLL_MS = 50
 
     def _settled(self):
+        self.idle_verifier.settled()
         if not collector.settle(may_sweep=not self._sweep_blocked()):
             # The sweep after an open waits for the gesture or dialog to end.
             self._settle_timer.start(collector.delay_ms())
@@ -1162,6 +1183,8 @@ class MainWindow(QMainWindow):
         self._autosave_revision += 1
         self._settle_timer.start(collector.delay_ms())
         self._stop_idle_wait()       # editing: the next settle waits again
+        self.idle_verifier.stop_wait()
+        self._sync_verification()    # undo and redo bring back a pair's own state
         self._schedule_overdue_sweep()
         if (self.model.width, self.model.height) != (document.width, document.height):
             self._refresh_height_map()
@@ -2001,7 +2024,11 @@ class MainWindow(QMainWindow):
             options = {"recompute_lighting": self.controllers.session_controller.get("recompute_lighting")}
             result = self.document.save(**options) if path is None else self.document.save_copy(path, **options)
         except SaveRefused as exc:
-            QMessageBox.critical(self, "Save refused", error_message(exc))
+            if exc.error_class == UNVERIFIED:
+                self._sync_verification()
+                self._offer_replay(error_message(exc))
+            else:
+                QMessageBox.critical(self, "Save refused", error_message(exc))
             self._request_actions()
             return False
         cells = ", ".join(f"{plane}: {count}" for plane, count in result.cell_counts.items()) or "0"
@@ -2016,6 +2043,82 @@ class MainWindow(QMainWindow):
         self._settle_timer.start(collector.delay_ms())
         self.controllers.gameplay.saved()       # Check map on save, when the option is on
         return True
+
+    def _sync_verification(self):
+        """Show whether the map failed its whole-file check (RT3); report each
+        failed pair once, as kernel refusals are reported (status bar, and
+        a toast in the Modern shell)."""
+        document = self.document
+        failed = self.verification_failed
+        self.verification_status.setVisible(failed)
+        show = getattr(self.shell, "show_verification", None)
+        if show is not None:
+            show(failed)
+        if not failed:
+            return
+        cause = document.verification_check.cause    # later pairs staged on it share it
+        reported = self._verification_reported
+        if reported is not None and reported() is cause:
+            return
+        self._verification_reported = weakref.ref(cause)
+        self.controllers.session_controller.report(
+            "error", f"Map check failed: {document.verification_error}. Saving is blocked until "
+                     "the edits are replayed from the last verified state (Save offers it).")
+
+    @property
+    def verification_failed(self):
+        """Whether the map shown failed its whole-file check (saving blocked)."""
+        return getattr(self.document, "verification", None) == "failed"
+
+    def request_replay(self, _checked=False):
+        """The Unverified indicator: offer the replay from the last verified
+        state. Returns whether it replayed."""
+        if not self.verification_failed:
+            return False
+        return self._offer_replay(f"the edited map failed the kernel's whole-file check "
+                                  f"({self.document.verification_error})")
+
+    def _offer_replay(self, reason):
+        """A save refused because the map failed verification: offer the
+        replay from the last verified state. Returns whether it replayed."""
+        answer = QMessageBox.question(
+            self, "Map check failed",
+            f"Saving is blocked: {reason}.\n\nReplay every edit since the map was opened or last saved "
+            "through the kernel's full checks? The replayed map replaces the current one as one "
+            "undoable step; review it, then save again.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            self.statusBar().showMessage("Save refused: the map failed its whole-file check")
+            return False
+        return self.replay_from_checkpoint()
+
+    def replay_from_checkpoint(self):
+        """Replay the map's edits from the last verified state (RT3)."""
+        self._end_stroke()
+        document = self.document
+        if document is None:
+            return False
+        try:
+            changed = document.replay_from_checkpoint()
+        except Exception as exc:
+            QMessageBox.critical(self, "Replay failed", error_message(exc))
+            return False
+        self._sync_verification()
+        self.statusBar().showMessage("Replayed the edits from the last verified state"
+                                     + (" (the map changed)" if changed else "")
+                                     + "; review the map and save again")
+        return True
+
+    def _finish_verification(self):
+        """At close, before the unsaved-changes prompt: run the owed check
+        now, so a failure is known before Save is offered."""
+        document = self.document
+        if (document is not None and getattr(document, "verification", None) == "pending"
+                and document.dirty):
+            self.idle_verifier.stop_wait()
+            document.verify_now()
+            self._sync_verification()
 
     def save_as(self, _checked=False):
         if self.document is None:
@@ -2069,6 +2172,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._end_stroke()
+        self._finish_verification()
         if self._confirm_unsaved():
             # The theme default belongs to a live session: back to dark only
             # when this was the last window (tests open several at once).
@@ -2083,6 +2187,7 @@ class MainWindow(QMainWindow):
             self._shell_refresh_timer.stop()
             self._settle_timer.stop()
             self._stop_idle_wait()
+            self.idle_verifier.detach()
             self._overdue_sweep_timer.stop()
             collector.release()
             kernel.forget_readonly_parses()
@@ -3361,6 +3466,7 @@ class MainWindow(QMainWindow):
         if doc is not self.document or not doc.dirty:
             return
         if isinstance(result, Exception):
+            self._sync_verification()       # the worker may have run the check
             self.statusBar().showMessage(f"Autosave failed: {error_message(result)}")
             return
         try:

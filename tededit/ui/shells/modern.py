@@ -20,6 +20,7 @@ from .chips import CameraChips, LayerChips, KeyHintStrip
 from .context_bar import BAR_TRAIL, ContextBar
 from .right_panel import RightPanel, SETTING_COMMANDS, layer_setting, tool_commands
 from ..asset_browser import AssetBrowser
+from ..idle_verify import VERIFICATION_INDICATOR, VERIFICATION_TOOLTIP
 
 RAIL = ("Height", "Texture", "Passability", "Water", "Objects", "Decals", "Tracks", "AI Zones", "Cinematics",
         "Environment", "Measure")
@@ -142,7 +143,14 @@ class ModernShell(Shell):
         self.retry_button = QPushButton("Retry 3D", self.context_bar)
         self.legacy_button = QPushButton("Switch to Legacy", self.context_bar)
         self.legacy_button.setProperty("role", "primary")
-        for widget in (self.context_title, self.context_message):
+        # The persistent "map failed its whole-file check" indicator (RT3):
+        # Modern hides the status bar that carries Legacy's.
+        self.verification_button = QPushButton(VERIFICATION_INDICATOR, self.context_bar)
+        self.verification_button.setObjectName("modernUnverified")
+        self.verification_button.setProperty("role", "primary")
+        self.verification_button.setToolTip(VERIFICATION_TOOLTIP)
+        self.verification_button.hide()
+        for widget in (self.context_title, self.context_message, self.verification_button):
             bar.addWidget(widget)
         bar.addStretch(1)
         for widget in (self.renderer_combo, self.theme_combo, self.retry_button, self.legacy_button):
@@ -500,6 +508,7 @@ class ModernShell(Shell):
         binder.bind_command(self.legacy_button, "interface.legacy")
         binder.bind_command(self.retry_button, "renderer.retry_3d")
         binder.bind_command(self.reset_hints_button, "hints.reset")
+        links.connect(self.verification_button.clicked, window.request_replay)
         links.connect(window.statusBar().messageChanged, self._status_message)
         links.connect(window.controllers.session_controller.changed, self._session_changed)
         links.connect(window.session.selection_changed, self._selection_readout)
@@ -588,11 +597,16 @@ class ModernShell(Shell):
         window.statusBar().hide()
         window.menuBar().setCornerWidget(self.thumbnail_pill, Qt.TopRightCorner)
         self._progress_changed(*window.thumbnail_progress)
+        self.show_verification(window.verification_failed)
         self.overlays.set_active(True)
         if window.view_host.strategy == "reparenting":
             self.root.show()
         else:
             self.root.hide()  # S shows only chrome mounted in ShellFrame
+
+    def show_verification(self, failed):
+        """The window's verification state changed (or this shell mounted)."""
+        self.verification_button.setVisible(failed)
 
     def unmount(self):
         # Trees built while this shell is parked (the palette opened from

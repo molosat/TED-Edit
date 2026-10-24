@@ -97,11 +97,12 @@ def test_stroke_whole_map_work_budget(populated_land, app, monkeypatch, warm_rea
     # A cold settings refresh reads env_count/current_env once each.
     assert measured["press"]["parse"] <= (0 if warm_reads else 3)
     assert measured["press"]["stage"] == measured["press"]["apply"] == 0
-    # The batched reseat parses only its output, in the kernel's read-back:
-    # planning uses the cached parse of its input, and the roster the
-    # published read-back parse (perf/object-edits; three parses before it,
-    # six before an earlier kernel change).
-    assert measured["release"]["parse"] == 1
+    # The batched reseat parses nothing: planning uses the cached parse of
+    # its input, and the kernel's local path (RT3) returns the edited tree
+    # for the roster, leaving its whole-file read-back to the idle verifier
+    # (one parse before RT3, three before perf/object-edits, six before
+    # an earlier kernel change).
+    assert measured["release"]["parse"] == 0
     assert measured["release"]["stage"] == measured["release"]["apply"] == 1
     assert measured["release"]["moves"] == 4
 

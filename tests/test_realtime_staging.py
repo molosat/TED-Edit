@@ -265,6 +265,10 @@ def test_a_save_after_object_and_behaviour_edits_opens_and_parses_nothing(
     install = kernel.install_document
     monkeypatch.setattr(kernel, "install_document",
                         lambda *args, **kwargs: (collecting.append(gc.isenabled()), install(*args, **kwargs))[1])
+    # The idle verifier's whole-file check of the locally staged edits
+    # (RT3); a save that has to run it itself parses once more
+    # (test_realtime_verify).
+    assert doc.verify_now() == "verified"
     parses.clear(), opens.clear()
     assert doc.save(backup=False).written
     assert not opens and not parses
@@ -294,7 +298,8 @@ def test_a_save_after_a_brush_opens_once_and_publishes_that_parse(tmp_path, pars
     tree, saved = doc.tree, doc.preview_bytes
     parses.clear()
     doc.move_object(12, 90, 90)                      # stages on that parse
-    assert len(parses) == 1
+    assert not parses                                # and, on the local path (RT3), parses nothing
+    assert doc.verification == "pending"
     assert_pristine(tree, saved)
 
 
