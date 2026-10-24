@@ -454,6 +454,10 @@ class FamilyBatch:
     checks: tuple
     # Independently derived semantic roster for zone membership operations.
     zone_ids: tuple[int, ...] | None = None
+    # Zones: the before payload's records, each its own source bytes (the
+    # planner proved every one decodes and re-encodes to itself), so the
+    # read-back re-decodes only the records the plan changed or checks.
+    before_records: tuple[bytes, ...] | None = None
 
 
 def _semantic(record, key):
@@ -678,8 +682,39 @@ def _zone_target(collection, original_records, ident):
     return target
 
 
-def _zone_list(zone, ident):
-    """Validate decoded records without discarding unfamiliar chunks/minis."""
+# Undecoded cell list body -> its cell identities (standard_cell_keys). Keyed
+# by the body's content, of which the value is a pure function, so an entry
+# can never be stale; a paint checks every zone's list, and between two
+# edits all but the edited zones' bodies are the same bytes again. Cleared
+# when full (a map's zones hold about a hundred lists).
+_CELL_KEYS: dict[bytes, frozenset[int]] = {}
+_CELL_KEYS_LIMIT = 1024
+
+
+def _cell_keys(node):
+    """standard_cell_keys(node), memoized by the list's source body; None
+    for a decoded list (its ``payload`` no longer says what it holds)."""
+    if node.decoded:
+        return None
+    body = node.payload
+    if type(body) is not bytes:
+        return zones.standard_cell_keys(node)
+    keys = _CELL_KEYS.get(body)
+    if keys is None:
+        keys = zones.standard_cell_keys(node)
+        if keys is None:
+            return None
+        if len(_CELL_KEYS) >= _CELL_KEYS_LIMIT:
+            _CELL_KEYS.clear()
+        _CELL_KEYS[body] = keys
+    return keys
+
+
+def _zone_list(zone, ident, *, keys=False):
+    """Validate decoded records without discarding unfamiliar chunks/minis.
+
+    With ``keys`` (cell lists), also return the cell identities, each as
+    ``x | y << 16``."""
     api = _api()
     found = [c for c in zone.children if c.chunk_id == ident]
     if len(found) != 1:
@@ -688,29 +723,39 @@ def _zone_list(zone, ident):
     if not node.container_flag and (node.payload or node.minis):
         raise api.CodecMismatch(f"zone chunk {ident} has an opaque nonempty list")
     identities = []
-    cells = zones.standard_cells(node) if ident == 7 else None
-    if cells is not None:
+    standard = _cell_keys(node) if ident == 7 else None
+    if standard is not None:
         # Still undecoded: every record is a standard cell, which passes
-        # the per-record checks below; read the ids from the source bytes.
-        identities = [(x, y) for x, y, _ in cells]
-    for record in (() if cells is not None else node.children):
-        if record.chunk_id != 0:
-            continue
-        if record.container_flag or record.minis is None:
-            raise api.CodecMismatch(f"invalid zone chunk {ident} record")
-        target = _unique_minis(record.minis, 1, 4 if ident == 7 else None)
-        _unique_minis(record.minis, 2, 1 if ident == 7 else 4)
-        if ident == 14 and len(target.payload) not in (4, 8):
-            raise api.CodecMismatch("connection id must be 4 or 8 bytes")
-        identities.append(struct.unpack("<2H", target.payload) if ident == 7
-                          else int.from_bytes(target.payload, "little"))
-    if len(set(identities)) != len(identities):
-        raise api.DuplicateTarget(f"duplicate zone chunk {ident} record identity")
+        # the per-record checks below; the identities come from the source
+        # bytes, one per 17-byte record, so they repeat exactly when the
+        # set is smaller than the record count.
+        count = len(node.payload) // zones._CELL_SIZE
+        if len(standard) != count:
+            raise api.DuplicateTarget(f"duplicate zone chunk {ident} record identity")
+    else:
+        for record in node.children:
+            if record.chunk_id != 0:
+                continue
+            if record.container_flag or record.minis is None:
+                raise api.CodecMismatch(f"invalid zone chunk {ident} record")
+            target = _unique_minis(record.minis, 1, 4 if ident == 7 else None)
+            _unique_minis(record.minis, 2, 1 if ident == 7 else 4)
+            if ident == 14 and len(target.payload) not in (4, 8):
+                raise api.CodecMismatch("connection id must be 4 or 8 bytes")
+            identities.append(struct.unpack("<2H", target.payload) if ident == 7
+                              else int.from_bytes(target.payload, "little"))
+        if len(set(identities)) != len(identities):
+            raise api.DuplicateTarget(f"duplicate zone chunk {ident} record identity")
+        count = len(identities)
     if ident == 7:
         _unique_minis(zone.minis, 3, 4)
-        if zone.cell_count != len(identities):
+        if zone.cell_count != count:
             raise api.CodecMismatch("zone cell count does not match cell records")
-    return node
+    if not keys:
+        return node
+    if standard is None:
+        standard = frozenset(x | y << 16 for x, y in identities)
+    return node, standard
 
 
 def _zone_replacement_bytes(zone, *, child=None, child_raw=None, mini=None, mini_raw=None):
@@ -814,8 +859,14 @@ def _mutate_zone_autoconnect(ted, collection):
     return roster[0] if roster else None, ("connections",), goals, addresses
 
 
-def _mutate_zone_geometry(ted, collection, original_records, op, seen):
-    """Independent before-image byte and semantic goals for pass30 gestures."""
+def _mutate_zone_geometry(ted, collection, original_records, op, seen, encoded=None):
+    """Independent before-image byte and semantic goals for pass30 gestures.
+
+    ``encoded`` maps id(chunk) to what each chunk of ``collection`` encodes
+    to now (plan_families' last encode of them; only reads ran since), in
+    place of encoding them all again for the goals of the chunks this op
+    leaves alone. The check after the codec write still encodes every
+    chunk."""
     api = _api()
     target = _zone_target(collection, original_records, op.zone_id)
     targets = [target]
@@ -831,7 +882,8 @@ def _mutate_zone_geometry(ted, collection, original_records, op, seen):
     if any(c is old and _conflict(keys, old_keys)
            for c, keys in addresses for old, old_keys in seen):
         raise api.ConflictingOps("zone operations address overlapping record fields")
-    expected = {id(c): c.to_bytes() for c in collection.chunks}
+    expected = (dict(encoded) if encoded is not None
+                else {id(c): c.to_bytes() for c in collection.chunks})
     goals = []
     if isinstance(op, ZONE_CELL_OPS):
         if not isinstance(op.cells, tuple) or any(
@@ -843,6 +895,9 @@ def _mutate_zone_geometry(ted, collection, original_records, op, seen):
             raise ValueError("duplicate cells in request")
         node = _zone_list(target, 7)
         before_cells = target.cells
+        # An undecoded list is whole standard records: its records' bytes
+        # are its source body, 17 bytes each, in before_cells order.
+        source = zones.standard_cells(node)
         if isinstance(op, PaintZoneCells):
             from .ted_terrain import height_grid_dims, TerrainRefusal
             try:
@@ -851,25 +906,33 @@ def _mutate_zone_geometry(ted, collection, original_records, op, seen):
                 raise api.CodecMismatch(f"cannot read zone cell grid: {exc}") from exc
             if any(x >= width or y >= height for x, y in op.cells):
                 raise ValueError("zone cell is outside the map height grid")
-            occupied = set()
-            for zone in collection.zones:
-                _zone_list(zone, 7)
-                occupied.update((x, y) for x, y, _ in zone.cells)
-            added = tuple(cell for cell in op.cells if cell not in occupied)
+            occupied = [_zone_list(zone, 7, keys=True)[1] for zone in collection.zones]
+            added = tuple(cell for cell in op.cells
+                          if not any((cell[0] | cell[1] << 16) in keys for keys in occupied))
             cells = before_cells + [(x, y, 1) for x, y in added]
-            records = [r.to_bytes() for r in node.children] + [
-                _wire_chunk(0, struct.pack("<BBHHBBB", 1, 4, x, y, 2, 1, 1), False)
-                for x, y in added]
+            new_records = [_wire_chunk(0, struct.pack("<BBHHBBB", 1, 4, x, y, 2, 1, 1), False)
+                           for x, y in added]
+            if source is not None:
+                body = node.payload + b"".join(new_records)
+            else:
+                body = b"".join([r.to_bytes() for r in node.children] + new_records)
             changed = bool(added)
         else:
             removed = set(op.cells)
             cells = [c for c in before_cells if c[:2] not in removed]
-            records = [r.to_bytes() for r in node.children if not (
-                r.chunk_id == 0 and zones._number(r.minis, 1, "2H") in removed)]
+            if source is not None:
+                size = zones._CELL_SIZE
+                body = node.payload
+                body = b"".join(body[i * size:(i + 1) * size]
+                                for i, (x, y, _) in enumerate(source) if (x, y) not in removed)
+            else:
+                body = b"".join(r.to_bytes() for r in node.children if not (
+                    r.chunk_id == 0 and zones._number(r.minis, 1, "2H") in removed))
             changed = len(cells) != len(before_cells)
         if changed:
+            # Every record encodes to at least a header: records <=> bytes.
             expected[id(target.chunk)] = _zone_replacement_bytes(
-                target, child=node, child_raw=_wire_chunk(7, b"".join(records), bool(records)),
+                target, child=node, child_raw=_wire_chunk(7, body, bool(body)),
                 mini=_unique_minis(target.minis, 3, 4),
                 mini_raw=struct.pack("<BBI", 3, 4, len(cells)))
         goals.extend((target.chunk, k, v) for k, v in (("cells", cells), ("cell_count", len(cells))))
@@ -1067,17 +1130,26 @@ def plan_families(ted, ops, kind):
             collection = _read(node.body.payload, name)
         except (ValueError, TypeError, struct.error) as exc:
             raise api.CodecMismatch(f"cannot decode {name}: {exc}") from exc
-        if collection.to_bytes() != node.body.payload:
+        # ``current`` is what every chunk of the collection encodes to as of
+        # the last encode (the collection's encoding is their join). Each
+        # encode below serves every check up to the next write: here, the
+        # codec's reproduction of the payload, the original records' bytes
+        # and the first op's prior image; after each op, its satisfaction
+        # check, the next op's prior image and, after the last, the final
+        # records (a zone map encodes in about 1 ms, and an op ran nine
+        # such encodes, 2026-10-24).
+        current = [(c, c.to_bytes()) for c in collection.chunks]
+        if b"".join(raw for _, raw in current) != node.body.payload:
             raise api.CodecMismatch(f"{name} codec does not reproduce original payload")
         original_records = _records(collection, name)
-        original_chunks = [(c, c.to_bytes()) for c in collection.chunks]
+        original_chunks = list(current)
         original_flag = node.raw_size_word & 0x80000000
         touched, goals, seen = set(), [], []
         zone_ids = None
         for op in requested:
             # Resolve/validate on local codec objects, then check the flag; no
             # mutation ever escapes a refused plan.
-            prior = collection.to_bytes()
+            prior = b"".join(raw for _, raw in current)
             membership_goals = []
             addresses = []
             try:
@@ -1114,7 +1186,8 @@ def plan_families(ted, ops, kind):
                     checks = []
                 elif isinstance(op, ZONE_GEOMETRY_OPS):
                     record, keys, membership_goals, addresses = _mutate_zone_geometry(
-                        ted, collection, original_records, op, seen)
+                        ted, collection, original_records, op, seen,
+                        {id(c): raw for c, raw in current})
                     touched.update(id(c) for c, _ in addresses)
                     preserved = None
                     checks = []
@@ -1179,17 +1252,22 @@ def plan_families(ted, ops, kind):
                 goals = [(r, k, v) for r, k, v in goals
                          if r is not goal_record or k != key]
                 goals.append((goal_record, key, expected))
-            if prior == collection.to_bytes():
+            current = [(c, c.to_bytes()) for c in collection.chunks]
+            if prior == b"".join(raw for _, raw in current):
                 satisfied.append(op)
+        final = {id(c): raw for c, raw in current}
         for c, raw in original_chunks:
-            if id(c) not in touched and c.to_bytes() != raw:
+            if id(c) in touched:
+                continue
+            # A chunk no longer in the collection is encoded on its own.
+            if (final[id(c)] if id(c) in final else c.to_bytes()) != raw:
                 raise api.UnexpectedBytes("codec changed an untargeted family record")
-        expected_records = tuple(c.to_bytes() for c in collection.chunks)
+        expected_records = tuple(raw for _, raw in current)
         final_records = _records(collection, name)
         final_ids = [id(r if name == "decals" else r.chunk) for r in final_records]
         final_checks = tuple((final_ids.index(id(r)), k, v) for r, k, v in goals
                              if id(r) in final_ids)
-        payload = collection.to_bytes()
+        payload = b"".join(expected_records)
         # Call the established writer to plan the family size/flag convention.
         if name == "decals":
             decals.write_decals(ted, collection)
@@ -1207,7 +1285,13 @@ def plan_families(ted, ops, kind):
             "size_flag": node.raw_size_word & 0x80000000,
         }
         resolved = api.ResolvedWrite(None, occurrence)
-        batch = FamilyBatch(name, tuple(requested), expected_records, final_checks, zone_ids)
+        before_records = None
+        if name == "zones" and all(_self_framed(raw) for _, raw in original_chunks):
+            # The raws join to the payload and each frames itself, so each
+            # is the source bytes the parse decoded its chunk from.
+            before_records = tuple(raw for _, raw in original_chunks)
+        batch = FamilyBatch(name, tuple(requested), expected_records, final_checks, zone_ids,
+                            before_records)
         if payload != occurrence["payload"] or original_flag != occurrence["size_flag"]:
             planned.append(api.PlannedOp(batch, resolved, (api.PlannedWrite(resolved, payload),)))
             if original_flag != occurrence["size_flag"]:
@@ -1215,10 +1299,69 @@ def plan_families(ted, ops, kind):
     return planned, satisfied
 
 
+def _self_framed(record):
+    """Whether ``record`` is one whole chunk: its header's length bits
+    are the rest of it."""
+    return (len(record) >= 8
+            and struct.unpack_from("<I", record, 4)[0] & 0x7FFFFFFF == len(record) - 8)
+
+
+def _zone_records_hold(payload, batch):
+    """Whether a zone plan that keeps the record roster (no zone added or
+    removed) reads back, re-decoding only the records the plan changed or
+    checks. True only when every check passes; on any failure (False, or
+    an exception, which this never lets out) verify_batch runs the whole
+    read-back, so a refusal is exactly the one it gives (type, message and
+    which check fails first): this may only skip work on success.
+
+    The after payload must be exactly the planned records, each a whole
+    chunk, so the parser frames it into them one by one; a record equal to
+    the before record at its place is bytes the parse already decoded
+    (planning proved they re-encode to themselves), and decoding depends on
+    a record's bytes alone, so it decodes to that record again. Every other
+    record, and every checked zone, is decoded here and must re-encode to
+    its planned bytes and pass the checks the whole read-back runs."""
+    try:
+        records, before = batch.expected_records, batch.before_records
+        if len(records) != len(before):
+            return False
+        offset = 0
+        for record in records:
+            if not _self_framed(record) or not payload.startswith(record, offset):
+                return False
+            offset += len(record)
+        if offset != len(payload):
+            return False
+        # The zone roster: records that are populated id-0 containers.
+        roster = [i for i, record in enumerate(records)
+                  if struct.unpack_from("<I", record)[0] == 0
+                  and struct.unpack_from("<I", record, 4)[0] & 0x80000000]
+        checked = {roster[index] for index, _, _ in batch.checks}
+        decoded = {}
+        for i, record in enumerate(records):
+            if i in checked or record != before[i]:
+                chunks = zones.parse(record).chunks
+                if len(chunks) != 1 or chunks[0].to_bytes() != record:
+                    return False
+                decoded[i] = zones.Zone(chunks[0])
+        for index, key, expected in batch.checks:
+            _check(decoded[roster[index]], key, expected)
+        for index in {i for i, _, _ in batch.checks}:
+            _validate_zone(decoded[roster[index]])
+    except Exception:
+        return False
+    return True
+
+
 def verify_batch(after_ted, planned):
     batch = planned.op
     node = _node(after_ted, batch.field_name)
     try:
+        if (batch.field_name == "zones" and batch.zone_ids is None
+                and batch.before_records is not None):
+            if _zone_records_hold(node.body.payload, batch):
+                return
+            # Not proven: the whole read-back gives the verdict.
         collection = _read(node.body.payload, batch.field_name)
         if tuple(c.to_bytes() for c in collection.chunks) != batch.expected_records:
             raise _api().PostconditionFailed("family roster/record bytes differ from plan")

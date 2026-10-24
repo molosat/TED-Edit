@@ -1512,6 +1512,19 @@ def _after_offset_map(script, deltas=None):
     return after_offset
 
 
+def _same_bytes(after, a_start: int, a_end: int, before, b_start: int, b_end: int) -> bool:
+    """``after[a_start:a_end] == before[b_start:b_end]`` without copying
+    either slice: a map's untouched intervals are megabytes, and slicing
+    them copied about 5 MB per edit (1.5-3 ms, 2026-10-24). In range, the
+    slices are equal exactly when their lengths are and ``after`` holds
+    ``before``'s bytes at ``a_start`` (a memcmp); anything else compares the
+    slices themselves."""
+    if 0 <= a_start <= a_end <= len(after) and 0 <= b_start <= b_end <= len(before):
+        return (a_end - a_start == b_end - b_start
+                and after.startswith(memoryview(before)[b_start:b_end], a_start))
+    return after[a_start:a_end] == before[b_start:b_end]
+
+
 def verify_identity(before: bytes, after: bytes, script) -> None:
     """Verify exact encoded identity inside and outside a frozen edit script."""
     if not script:
@@ -1532,8 +1545,8 @@ def verify_identity(before: bytes, after: bytes, script) -> None:
     for entry in script:
         gap_after_start = after_offset(before_cursor)
         gap_after_end = after_offset(entry.start)
-        if (after[gap_after_start:gap_after_end]
-                != before[before_cursor:entry.start]):
+        if not _same_bytes(after, gap_after_start, gap_after_end,
+                           before, before_cursor, entry.start):
             raise UnexpectedBytes(
                 f"untouched before interval [{before_cursor}, {entry.start}) "
                 "changed during encoding")
@@ -1541,7 +1554,8 @@ def verify_identity(before: bytes, after: bytes, script) -> None:
         mapped_start = after_offset(entry.start)
         if isinstance(entry, Replace):
             mapped_end = mapped_start + len(entry.new_bytes)
-            if after[mapped_start:mapped_end] != entry.new_bytes:
+            if not _same_bytes(after, mapped_start, mapped_end,
+                               entry.new_bytes, 0, len(entry.new_bytes)):
                 raise UnexpectedBytes(
                     f"replacement at before interval [{entry.start}, "
                     f"{entry.end}) differs from the planned bytes")
@@ -1552,7 +1566,8 @@ def verify_identity(before: bytes, after: bytes, script) -> None:
         before_cursor = entry.end
 
     tail_after_start = after_offset(before_cursor)
-    if after[tail_after_start:] != before[before_cursor:]:
+    if not _same_bytes(after, tail_after_start, len(after),
+                       before, before_cursor, len(before)):
         raise UnexpectedBytes(
             f"untouched trailing interval [{before_cursor}, {len(before)}) "
             "changed during encoding")

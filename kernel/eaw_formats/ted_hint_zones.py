@@ -107,8 +107,31 @@ _STANDARD_CELL = re.compile(
 _STANDARD_CONNECTION = re.compile(
     rb"(?:\x00\x00\x00\x00(?:\x0c\x00\x00\x00\x01\x04.{4}|\x10\x00\x00\x00\x01\x08.{8})\x02\x04.{4})*", re.DOTALL)
 _CELL = struct.Struct("<10xHH2xB")
-# Lists read lazily, by route, with the pattern that proves their framing.
-_LAZY = {(0, 7): _STANDARD_CELL, (0, 14): _STANDARD_CONNECTION}
+_XY = struct.Struct("<2H")
+_CELL_SIZE = 17
+# The bytes every standard cell record has at these offsets (the parts of
+# _STANDARD_CELL that are not '.').
+_CELL_FIXED = tuple(enumerate(b"\x00\x00\x00\x00\x09\x00\x00\x00\x01\x04")) + ((14, 2), (15, 1))
+
+
+class _CellFraming:
+    """_STANDARD_CELL's fullmatch, read as what it says: the body is whole
+    17-byte records, each with the fixed bytes at _CELL_FIXED. One strided
+    slice per fixed offset instead of a pattern walk: about 3x faster on a
+    map's 46k cells (2026-10-24), and the same verdict on every body (the
+    pattern is fixed bytes and single-byte wildcards, DOTALL)."""
+
+    @staticmethod
+    def fullmatch(body):
+        count, rest = divmod(len(body), _CELL_SIZE)
+        if rest:
+            return False
+        return all(body[offset::_CELL_SIZE].count(value) == count
+                   for offset, value in _CELL_FIXED)
+
+
+# Lists read lazily, by route, with the check that proves their framing.
+_LAZY = {(0, 7): _CellFraming, (0, 14): _STANDARD_CONNECTION}
 
 
 def _node(ident, flag, body):
@@ -125,6 +148,21 @@ def standard_cells(chunk: Chunk) -> list[tuple[int, int, int]] | None:
     if chunk.__dict__.get("_lazy") != (0, 7):
         return None
     return list(_CELL.iter_unpack(chunk.payload))
+
+
+def standard_cell_keys(chunk: Chunk) -> frozenset[int] | None:
+    """The (x, y) identities of a cell list that is still undecoded, each as
+    the int ``x | y << 16`` (the u32 at record offset 10), read from its
+    source body: ``{x | y << 16 for x, y, _ in standard_cells(chunk)}``
+    without a tuple per record. None once the list is decoded."""
+    if chunk.__dict__.get("_lazy") != (0, 7):
+        return None
+    body = chunk.payload
+    count = len(body) // _CELL_SIZE
+    packed = bytearray(4 * count)
+    for index in range(4):
+        packed[index::4] = body[10 + index::_CELL_SIZE]
+    return frozenset(struct.unpack(f"<{count}I", packed))
 
 
 def _read_minis(body: bytes) -> list[Mini]:
@@ -348,6 +386,15 @@ class Zone:
                     result.extend(standard_cells(child))
             return result
         for minis in self._records(7):
+            if len(minis) == 2:
+                # The editor's record (paint_cells writes it too): mini 1
+                # of 4 bytes, then mini 2 of 1 byte. _number would find
+                # exactly these two, so read them directly.
+                first, second = minis
+                if (first.mini_id == 1 and second.mini_id == 2
+                        and len(first.payload) == 4 and len(second.payload) == 1):
+                    result.append((*_XY.unpack(first.payload), second.payload[0]))
+                    continue
             xy, flag = _number(minis, 1, "2H"), _number(minis, 2, "B")
             if xy is not None and flag is not None:
                 result.append((*xy, flag))
