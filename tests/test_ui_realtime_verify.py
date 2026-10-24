@@ -176,6 +176,7 @@ def test_a_failure_is_shown_and_reported_once(make_window, app, object_map, chec
     run_for(collector.SETTLE_MS + 3 * IDLE)
     assert len(reports) == 1 and doc.verification == verify.FAILED
     assert doc.undo() and doc.undo() and doc.verification == verify.VERIFIED
+    window.flush_chrome()                            # the indicator follows at the chrome turn
     assert not window.verification_status.isVisible()
 
 

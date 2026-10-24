@@ -60,6 +60,7 @@ def test_refresh_count_and_refusal(window, passreset_map, monkeypatch, kind, lab
     monkeypatch.setattr(main_window.QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
     before = doc.passability.copy()
     getattr(window, kind + "_action").trigger()
+    window.flush_chrome()
     count = int(np.count_nonzero(before != doc.passability))
     assert count > 0
     assert window.statusBar().currentMessage() == f"{label}: {count} cells changed"

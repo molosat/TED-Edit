@@ -1,6 +1,7 @@
 """World +y-up raster view; emitted coordinates stay in the stored grid frame."""
 
 import math
+from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -77,6 +78,11 @@ class ObjectMarker(QGraphicsPathItem):
 # Type checks keep the real class even where a factory replaces ObjectMarker.
 _MARKER_CLASS = ObjectMarker
 
+FEATURE_FAMILIES = ("decals", "tracks", "zones")
+# Equal Z values stack by insertion order: a small step per family keeps the
+# full rebuild's order (decals, tracks, zones) when one family is rebuilt.
+FAMILY_Z = {"decals": 0.0, "tracks": 1e-4, "zones": 2e-4}
+
 
 class MapView(QGraphicsView):
     is_2d = True
@@ -141,6 +147,10 @@ class MapView(QGraphicsView):
         self._placement_drag = None
         self._placement_preview = None
         self.markers: list[ObjectMarker] = []
+        # The object each marker shows, in self.markers order (a Python-side
+        # copy of marker.data(1), read without crossing into Qt).
+        self._marker_objects = []
+        self._objects_visibility = None   # (visible, opacity, hidden) last applied to every marker
         self.space_grid = None
         self.space_boundary = None
         self.cinematic_items = []
@@ -284,12 +294,26 @@ class MapView(QGraphicsView):
         return x, y, sample_height(model.heights, x, y)
 
     def set_object_overlays(self, overlays: ObjectOverlays):
-        self._object_overlays = overlays
+        previous, self._object_overlays = self._object_overlays, overlays
         if overlays.ghost is not None:
             _, point, heading = overlays.ghost
             self.preview_placement(overlays.line_preview or (point,), heading)
-        else:
+        elif self._placement_preview is not None:
             self.clear_placement_preview()
+        # A hover that changes no overlay repaints nothing; the ghost's scene
+        # item repaints itself. drawForeground draws the rest.
+        if overlays == previous:
+            return
+        if (overlays.marquee != previous.marquee
+                and replace(overlays, marquee=None) == replace(previous, marquee=None)):
+            region = None
+            for rect in (overlays.marquee, previous.marquee):
+                if rect is not None:
+                    x0, y0, x1, y1 = rect
+                    box = QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)).adjusted(-3, -3, 3, 3)
+                    region = box if region is None else region.united(box)
+            self.viewport().update(region.toAlignedRect())
+            return
         self.viewport().update()
 
     def ground_height_at(self, x, y):
@@ -298,12 +322,14 @@ class MapView(QGraphicsView):
 
     def set_object_drag_preview(self, positions):
         if positions != self._drag_preview:
+            moved = set(positions) | set(self._drag_preview)
             self._drag_preview = dict(positions)
-            for marker in self.markers:
-                obj = marker.data(1)
-                point = positions.get(obj.objectid, obj.position)
-                marker.setPos(point[0]/20, -point[1]/20)
-            self.viewport().update()
+            # Only the markers that move or return; the scene repaints the
+            # regions they leave and enter.
+            for marker, obj in zip(self.markers, self._marker_objects):
+                if obj.objectid in moved:
+                    point = positions.get(obj.objectid, obj.position)
+                    marker.setPos(point[0]/20, -point[1]/20)
 
     def drawForeground(self, painter, rect):
         super().drawForeground(painter, rect)
@@ -576,6 +602,8 @@ class MapView(QGraphicsView):
         self.zone_index = -1
         self.decal_placement = False
         self.markers = []
+        self._marker_objects = []
+        self._objects_visibility = None
         self.cinematic_items = []
         self.cinematic_key_markers = []
         self._cinematic_drag_item = None
@@ -601,6 +629,7 @@ class MapView(QGraphicsView):
             marker = ObjectMarker(row, model)
             self.scene().addItem(marker)
             self.markers.append(marker)
+        self._marker_objects = list(model.objects)
         if model.kind == "space" and model.space_extent is not None:
             width, height = (value / 20 for value in model.space_extent)
             bounds = QRectF(-width / 2, -height / 2, width, height)
@@ -669,13 +698,16 @@ class MapView(QGraphicsView):
         """Refresh retained geometry without replacing unchanged feature items."""
         self._feature_model = model
 
-    def sync_features(self, model):
-        """Display kernel coordinates using the existing world/20, -y frame."""
+    def sync_features(self, model, families=None):
+        """Display kernel coordinates using the existing world/20, -y frame.
+        ``families`` rebuilds only those families' items (a feature edit
+        changes one family's records)."""
         self._feature_model = model
-        for items in self.feature_items.values():
-            for item in items:
+        families = FEATURE_FAMILIES if families is None else tuple(f for f in FEATURE_FAMILIES if f in families)
+        for family in families:
+            for item in self.feature_items[family]:
                 self.scene().removeItem(item)
-        self.feature_items = {name: [] for name in ("decals", "tracks", "zones")}
+            self.feature_items[family] = []
 
         def point(position):
             return self.grid_to_scene(*world_to_grid(*position[:2]))
@@ -687,7 +719,7 @@ class MapView(QGraphicsView):
             pen = QPen(QColor(colour), 1.5)
             pen.setCosmetic(True)
             item = self.scene().addPath(path, pen)
-            item.setZValue(5)
+            item.setZValue(5 + FAMILY_Z[family])
             item.setData(2, (family, index, control))
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             item.setToolTip(f"{family.title()} {index}" + (f", point {control}" if control >= 0 else ""))
@@ -718,13 +750,13 @@ class MapView(QGraphicsView):
             item._preview_image = image
             item.setPos(point(origin))
             item.setTransform(QTransform.fromScale(step/20, -step/20))
-            item.setZValue(4.9)
+            item.setZValue(4.9 + FAMILY_Z[family])
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             item.setData(2, (family, index, -1))
             item.setData(3, "preview")
             self.feature_items[family].append(item)
 
-        for index, decal in enumerate(model.decals or ()):
+        for index, decal in enumerate(model.decals or () if "decals" in families else ()):
             if not (finite(decal.position) and finite(decal.scale) and decal.angle is not None
                     and math.isfinite(decal.angle)):
                 continue
@@ -736,7 +768,7 @@ class MapView(QGraphicsView):
             item.setRotation(-math.degrees(decal.angle))
             preview("decals", index, self._cached_preview(
                 ("decals", decal), lambda: decal_image(self._feature_atlas, decal)), decal.render_mode)
-        for index, track in enumerate(model.tracks or ()):
+        for index, track in enumerate(model.tracks or () if "tracks" in families else ()):
             path = QPainterPath()
             previous = False
             for control, position in enumerate(track.points):
@@ -752,13 +784,14 @@ class MapView(QGraphicsView):
                 marker.addEllipse(-3, -3, 6, 6)
                 item = add("tracks", index, marker, "#5bddf6", position, control)
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
-                item.setZValue(6)
+                item.setZValue(6 + FAMILY_Z["tracks"])
             add("tracks", index, path, "#5bddf6")
             preview("tracks", index, self._cached_preview(
                 ("tracks", track), lambda: track_image(self._track_textures.get(track.texture.lower()), track)))
-        zones = model.zones or ()
-        self._zone_grid = (model.width, model.height)
-        self._zone_owners = {}
+        zones = model.zones or () if "zones" in families else ()
+        if "zones" in families:
+            self._zone_grid = (model.width, model.height)
+            self._zone_owners = {}
         centres = {zone.zone_id: zone.centre for zone in zones}
         for index, zone in enumerate(zones):
             colour = QColor("#b595ff")
@@ -786,7 +819,7 @@ class MapView(QGraphicsView):
                 item.setData(4, colour)
                 item.setBrush(colour)
                 item.setPen(QPen(Qt.PenStyle.NoPen))
-                item.setZValue(4)
+                item.setZValue(4 + FAMILY_Z["zones"])
             if finite(zone.centre):
                 path = QPainterPath()
                 for target, code in zone.connections:
@@ -799,7 +832,8 @@ class MapView(QGraphicsView):
                     item.setData(3, "connections")
 
         for family, (visible, opacity) in self._feature_states.items():
-            self.set_features_visible(family, visible, opacity)
+            if family in families:
+                self.set_features_visible(family, visible, opacity)
         if self._feature_selection is not None:
             self.select_feature(*self._feature_selection, center=False)
         self.set_decal_selection(self.decal_selection)
@@ -824,7 +858,7 @@ class MapView(QGraphicsView):
                 if item.data(3) == "cells":
                     colour = item.data(4)
                     item.setBrush(colour.lighter(160) if active else colour)
-                    item.setZValue(4.5 if active else 4)
+                    item.setZValue((4.5 if active else 4) + FAMILY_Z[name])
                 else:
                     pen = item.pen()
                     pen.setWidthF(3 if active else 1.5)
@@ -1059,13 +1093,30 @@ class MapView(QGraphicsView):
             obj = marker.data(1)
             marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
 
-    def sync_objects(self, model, selected=()):
+    def _new_marker(self, row, model, selected):
+        obj = model.objects[row]
+        names = getattr(self, "_type_names", {})
+        marker = ObjectMarker(row, model)
+        marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
+        marker.setVisible(obj.objectid not in self.hidden_objects and getattr(self, "_objects_visible", True))
+        marker.setOpacity(getattr(self, "_objects_opacity", 1.0))
+        self.scene().addItem(marker)
+        if obj.objectid in selected:
+            marker.setSelected(True)
+        return marker
+
+    def sync_objects(self, model, selected=(), changed=None):
+        """Keep a marker per object. ``changed`` (object ids) limits the work
+        to those objects' markers; the selection of other markers is left to
+        select_objects."""
+        if changed is not None and len(self._marker_objects) == len(self.markers):
+            self._sync_changed_objects(model, set(selected), set(changed))
+            return
         from collections import defaultdict, deque
         held = defaultdict(deque)
         for marker in self.markers:
             held[marker.data(1).objectid].append(marker)
         selected = set(selected)
-        names = getattr(self, "_type_names", {})
         signals_blocked = self.scene().blockSignals(True)
         try:
             markers = []
@@ -1075,11 +1126,7 @@ class MapView(QGraphicsView):
                     self.scene().removeItem(marker)
                     marker = None
                 if marker is None:
-                    marker = ObjectMarker(row, model)
-                    marker.setToolTip(f"Object {obj.objectid} | {names.get(obj.type_crc, f'0x{obj.type_crc:08X}')}")
-                    marker.setVisible(obj.objectid not in self.hidden_objects and getattr(self, "_objects_visible", True))
-                    marker.setOpacity(getattr(self, "_objects_opacity", 1.0))
-                    self.scene().addItem(marker)
+                    marker = self._new_marker(row, model, selected)
                 elif marker.data(0) != row:
                     marker.setData(0, row)
                 if marker.isSelected() != (obj.objectid in selected):
@@ -1089,6 +1136,65 @@ class MapView(QGraphicsView):
                 for marker in remaining:
                     self.scene().removeItem(marker)
             self.markers = markers
+            self._marker_objects = list(model.objects)
+        finally:
+            self.scene().blockSignals(signals_blocked)
+
+    def _sync_changed_objects(self, model, selected, changed):
+        objects = model.objects
+        shown = self._marker_objects
+        signals_blocked = self.scene().blockSignals(True)
+        try:
+            if len(objects) == len(shown):
+                rows = [row for row, obj in enumerate(objects) if obj.objectid in changed]
+                if all(shown[row].objectid == objects[row].objectid for row in rows):
+                    # The rows hold the same ids (moves, rotations, fields).
+                    for row in rows:
+                        obj = objects[row]
+                        old = shown[row]
+                        if old is obj or old == obj:
+                            shown[row] = obj
+                            continue
+                        if (old.type_crc == obj.type_crc and old.has_team_entry == obj.has_team_entry
+                                and old.rotation[2] == obj.rotation[2]):
+                            # A move (or a field the marker does not draw):
+                            # the marker's shape and tooltip stand.
+                            marker = self.markers[row]
+                            gx, gy = world_to_grid(*obj.position[:2])
+                            marker.setPos(gx, -gy)
+                            marker.setData(1, obj)
+                            shown[row] = obj
+                            continue
+                        self.scene().removeItem(self.markers[row])
+                        self.markers[row] = self._new_marker(row, model, selected)
+                        shown[row] = obj
+                    return
+            # Objects were added or removed: unchanged markers keep their
+            # items, and only rows that moved are renumbered.
+            from collections import defaultdict, deque
+            held = defaultdict(deque)
+            for marker, obj in zip(self.markers, shown):
+                held[obj.objectid].append((marker, obj))
+            markers = []
+            for row, obj in enumerate(objects):
+                entry = held[obj.objectid].popleft() if held[obj.objectid] else None
+                if entry is not None and entry[1] is not obj and (obj.objectid in changed or entry[1] != obj):
+                    self.scene().removeItem(entry[0])
+                    entry = None
+                if entry is None:
+                    marker = self._new_marker(row, model, selected)
+                else:
+                    marker = entry[0]
+                    if marker.data(0) != row:
+                        marker.setData(0, row)
+                    if marker.data(1) is not obj:
+                        marker.setData(1, obj)
+                markers.append(marker)
+            for remaining in held.values():
+                for marker, _obj in remaining:
+                    self.scene().removeItem(marker)
+            self.markers = markers
+            self._marker_objects = list(objects)
         finally:
             self.scene().blockSignals(signals_blocked)
 
@@ -1098,6 +1204,7 @@ class MapView(QGraphicsView):
 
     def set_hidden_objects(self, ids: frozenset[int]):
         self._hidden_objects = frozenset(ids)
+        self._objects_visibility = None
         for marker in self.markers:
             marker.setVisible(marker.data(1).objectid not in ids and getattr(self, "_objects_visible", True))
         self.viewport().update()
@@ -1123,12 +1230,28 @@ class MapView(QGraphicsView):
         finally:
             self.scene().blockSignals(signals_blocked)
 
+    # A marker is picked within this many pixels of its centre.
+    PICK_RADIUS = 9
+
     def _nearest_marker(self, position):
-        candidates = [(math.hypot((p := self.mapFromScene(marker.pos())).x()-position.x(),
-                                  p.y()-position.y()), marker)
-                      for marker in self.markers if marker.isVisible()]
-        distance, marker = min(candidates, default=(float("inf"), None), key=lambda pair: pair[0])
-        return marker if distance <= 9 else None
+        """The visible marker whose centre is nearest ``position`` (viewport
+        pixels) and within PICK_RADIUS, the first in row order on a tie. The
+        scene's index gives the markers near the cursor."""
+        r = self.PICK_RADIUS
+        x, y = position.x(), position.y()
+        area = QRectF(x - r - 1, y - r - 1, 2 * r + 2, 2 * r + 2).toAlignedRect()
+        best = None
+        for item in self.items(area, Qt.ItemSelectionMode.IntersectsItemBoundingRect):
+            if not isinstance(item, _MARKER_CLASS) or not item.isVisible():
+                continue
+            row = item.data(0)
+            if not (isinstance(row, int) and 0 <= row < len(self.markers) and self.markers[row] is item):
+                continue
+            p = self.mapFromScene(item.pos())
+            key = (math.hypot(p.x() - x, p.y() - y), row)
+            if best is None or key < best[0]:
+                best = (key, item)
+        return best[1] if best is not None and best[0][0] <= r else None
 
     def _set_navigation_bounds(self) -> None:
         # Leave room to centre edge objects and to pan beyond the map when fitted.
@@ -1168,8 +1291,14 @@ class MapView(QGraphicsView):
     def set_objects_visible(self, visible: bool, opacity: float) -> None:
         self._objects_visible = visible
         self._objects_opacity = opacity
-        for marker in self.markers:
-            marker.setVisible(visible and marker.data(1).objectid not in self.hidden_objects)
+        # Markers made since are given the current state (_new_marker), so
+        # a repeat of the applied state changes nothing.
+        if self._objects_visibility == (visible, opacity, self.hidden_objects):
+            return
+        self._objects_visibility = (visible, opacity, self.hidden_objects)
+        hidden = self.hidden_objects
+        for marker, obj in zip(self.markers, self._marker_objects):
+            marker.setVisible(visible and obj.objectid not in hidden)
             marker.setOpacity(opacity)
 
     def select_object(self, row: int) -> None:

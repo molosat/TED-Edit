@@ -149,12 +149,14 @@ def test_link_only_with_one_selected_map_object_and_unlink(window, app, object_m
     dock.edit_field(0, "position", (40., 30., 80.))
     assert not dock.link_button.isEnabled()
     window._set_selection({11})
+    window.flush_chrome()
     assert dock.link_button.isEnabled()
     QTest.mouseClick(dock.link_button, Qt.MouseButton.LeftButton)
     assert dock.document.key(0, 0).index == 11
     assert dock.resolver(11) == (doc.object(11).position, doc.object(11).rotation[2])
     assert dock.unlink_button.isEnabled()
     window._set_selection({11, 12})
+    window.flush_chrome()
     assert not dock.link_button.isEnabled()
     QTest.mouseClick(dock.unlink_button, Qt.MouseButton.LeftButton)
     assert dock.document.key(0, 0).index == -1
@@ -167,9 +169,11 @@ def test_selected_link_re_evaluates_after_object_move(window, app, object_map):
     dock.add_key()
     dock.edit_field(0, "position", (40., 30., 80.))
     window._set_selection({11})
+    window.flush_chrome()
     dock.link_key()
     before = window.view.cinematic_key_markers[0].pos()
     doc.move_object(11, 40., 20., keep_z=True)
+    window.flush_chrome()
     after = window.view.cinematic_key_markers[0].pos()
     assert after.x()-before.x() == pytest.approx(1.)  # 20 world units per grid cell.
     dock.set_document(None)

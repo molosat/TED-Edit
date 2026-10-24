@@ -1250,10 +1250,11 @@ class ViewportInput(QObject):
                 space_bounds = _space_ground_bounds(doc)
                 bounds = (doc.playable_bounds() if doc.kind == "land" else
                           (space_bounds[:2], space_bounds[2:]) if space_bounds is not None else None)
+                # The occupied cells only matter to Cell Snap: read once,
+                # at the first snapped frame (_preview_object_drag).
                 self._drag_geometry = dict(kind=doc.kind,
                     land_extent=((doc.width-1)*20., (doc.height-1)*20.),
-                    passability=doc.passability,
-                    blocked=doc.obstacle_cells(exclude=c.selected_ids()),
+                    passability=doc.passability, blocked=None,
                     bounds=bounds, clamp_space=getattr(self.surface, "is_2d", False),
                     footprints={o.type_crc: doc.obstacle_footprint(o.type_crc)
                                 for o in self._drag_objects})
@@ -1381,14 +1382,21 @@ class ViewportInput(QObject):
         # XY remains relative to the press; Z follows each previous move, as
         # it did when every mouse move committed through the kernel.
         if dx != 0 or dy != 0:
+            cell_snap = self.controllers.objects.get("cell_snap")
+            geometry = self._drag_geometry
+            if geometry["blocked"] is None:
+                if cell_snap:
+                    doc = self.controllers.objects.session.map_document
+                    geometry["blocked"] = doc.obstacle_cells(exclude=tuple(o.objectid for o in self._drag_objects))
+                else:
+                    geometry = dict(geometry, blocked=frozenset())
             self._drag_running = resolve_move_positions(
                 {o.objectid: o for o in self._drag_objects},
                 {o.objectid: (o.position[0]+dx, o.position[1]+dy,
                               self._drag_running[o.objectid][2])
                  for o in self._drag_objects},
                 height_at=self.surface.ground_height_at, keep_z=keep_z,
-                cell_snap=self.controllers.objects.get("cell_snap"),
-                **self._drag_geometry)
+                cell_snap=cell_snap, **geometry)
         # Returning to the press remains a cancelled move, including its
         # visual preview. Keep running Z for any later move in this gesture.
         positions = (self._drag_running if dx != 0 or dy != 0

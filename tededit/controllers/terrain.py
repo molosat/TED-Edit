@@ -483,7 +483,12 @@ class WaterController(TerrainController):
             document.callbacks.append(self._document_changed)
 
     def _document_changed(self, *_):
-        self._capture_records()
+        if getattr(getattr(self.map_document, "change", None), "resync", False):
+            self._record_signature = None    # recovery: decode again
+        # Record bytes a settings read can see change only with the settings
+        # revision (or a feature edit): other edits keep the decode.
+        if not self._capture_records():
+            return
         for name in WATER_NAMES:
             self.changed.emit(name)
         self.request_refresh()
@@ -502,7 +507,7 @@ class WaterController(TerrainController):
         previous = getattr(self, "_record_signature", None)
         if (previous is not None and len(previous) == len(signature)
                 and all(a is b for a, b in zip(previous, signature))):
-            return
+            return False
         self._record_signature = signature
         self._record_reads, self._record_states = {}, {}
         specs = {spec.name: spec for spec in fields.list_fields(doc)} if doc is not None else {}
@@ -523,6 +528,7 @@ class WaterController(TerrainController):
             except Exception as exc:
                 self._record_reads[name] = None
                 self._record_states[name] = Applicability.when(False, kernel.error_message(exc))
+        return True
 
     def field_for(self, name):
         return WATER_FIELDS[name]
@@ -615,8 +621,12 @@ class StrokeEngine:
         self.distance = 0.0
         self.document = None
         self.bounds = None
+        # Each object's height above the terrain at the press, for the
+        # objects a stamp's window reaches (filled stamp by stamp).
         self.offsets = {}
         self.original_positions = {}
+        self._world = None              # the press's world heights
+        self._cells = None              # objects by (row, column) cell, for the offsets
         self.preflighted_objects = set()
         self.mode = "primary"
         self.base_tool = None
@@ -649,16 +659,14 @@ class StrokeEngine:
         self.bounds, self.offsets, self.original_positions = None, {}, {}
         self.preflighted_objects.clear()
         if tool in HEIGHT_TOOLS:
-            from ..terrain import sample_height
-            world = doc.to_model().heights
-            self.original_positions = {o.objectid: o.position for o in doc.objects}
-            self.offsets = {o.objectid: o.position[2] - sample_height(world, *o.position[:2]) for o in doc.objects}
+            self._prepare_offsets(doc)
             try:
                 rows, cols, _ = brushes.mirrored_window(hub.height.brush(), grid_to_world(gx, gy),
                                                         doc.width, doc.height, self.mirror)
+                bounds = (rows.start, rows.stop, cols.start, cols.stop)
+                self._note_offsets(bounds)
                 self.preflighted_objects.update(doc.preflight_reseat(
-                    self.offsets, (rows.start, rows.stop, cols.start, cols.stop),
-                    checked=self.preflighted_objects))
+                    self.offsets, bounds, checked=self.preflighted_objects))
             except Exception as exc:
                 self._clear()
                 hub.height.report("error", kernel.error_message(exc))
@@ -666,7 +674,6 @@ class StrokeEngine:
         self.settings = (effective, hub.brush_for(tool), hub.height.get("target"), hub.height.get("seed"),
                          hub.texture.get("slot"), hub.passability.get("code"))
         doc.begin_stroke(effective)
-        hub.notify_actions()
         self.position = np.array(grid_to_world(gx, gy), dtype=float)
         self.distance = 0
         self.elapsed = 0.0
@@ -696,9 +703,10 @@ class StrokeEngine:
         try:
             before = doc.heights[rows, columns].copy() if plane == "heights" else None
             if plane == "heights":
+                bounds = (rows.start, rows.stop, columns.start, columns.stop)
+                self._note_offsets(bounds)
                 self.preflighted_objects.update(doc.preflight_reseat(
-                    self.offsets, (rows.start, rows.stop, columns.start, columns.stop),
-                    checked=self.preflighted_objects))
+                    self.offsets, bounds, checked=self.preflighted_objects))
             getattr(brushes, OPERATIONS[tool])(doc, brush, centre, **kwargs)
             if before is not None:
                 ys, xs = np.nonzero(before != doc.heights[rows, columns])
@@ -756,6 +764,46 @@ class StrokeEngine:
             count += 1
         return count
 
+    def _prepare_offsets(self, doc):
+        """Index the objects by cell for _note_offsets. A stamp changes only
+        vertices inside its window, and every object whose bilinear support
+        touches the window lies in the window's reseat bounds, so an object
+        first reached by a later stamp still stands on its press heights."""
+        self._world = doc.heights.astype(np.float32) * doc.height_scale
+        objects = doc.objects
+        if len({o.objectid for o in objects}) != len(objects):
+            # Duplicated ids: one offset per id, the last record's, as before.
+            self._cells = None
+            self._note_all(objects)
+            return
+        cells = {}
+        width, height = doc.width, doc.height
+        for obj in objects:
+            column = min(max(obj.position[0] / 20, 0), width - 1)
+            row = min(max(obj.position[1] / 20, 0), height - 1)
+            cells.setdefault((int(row), int(column)), []).append((row, column, obj))
+        self._cells = cells
+
+    def _note_all(self, objects):
+        from ..terrain import sample_height
+        world = self._world
+        self.offsets = {o.objectid: o.position[2] - sample_height(world, *o.position[:2]) for o in objects}
+
+    def _note_offsets(self, bounds):
+        """The press offsets of the objects ``bounds`` (a stamp's window, as
+        MapDocument._reseat_candidates reads it) reaches."""
+        cells = self._cells
+        if cells is None:
+            return
+        from ..terrain import sample_height
+        r0, r1, c0, c1 = bounds
+        offsets, world = self.offsets, self._world
+        for row in range(max(0, int(r0) - 1), int(r1) + 1):
+            for column in range(max(0, int(c0) - 1), int(c1) + 1):
+                for gy, gx, obj in cells.get((row, column), ()):
+                    if (obj.objectid not in offsets and c0 - 1 <= gx <= c1 and r0 - 1 <= gy <= r1):
+                        offsets[obj.objectid] = obj.position[2] - sample_height(world, *obj.position[:2])
+
     def _prepare_finish(self):
         if self.document is not None and self.bounds is not None:
             self.document.reseat_objects(self.offsets, self.bounds)
@@ -764,6 +812,7 @@ class StrokeEngine:
     def _clear(self):
         self.settings = self.document = self.position = self.bounds = None
         self.offsets, self.original_positions = {}, {}
+        self._world = self._cells = None
         self.preflighted_objects.clear()
         self.elapsed = 0.0
         self.distance = 0.0

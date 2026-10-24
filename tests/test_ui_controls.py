@@ -476,6 +476,7 @@ def test_object_position_and_heading_have_separate_identities(make_window, setti
     window.show_document(doc)
     window.controllers.session_controller.set("tool", "Select", force=True)
     window._set_selection([11])
+    window.flush_chrome()
     dock = window.properties_dock
     type_pending(dock.x, "40")
     type_pending(dock.y, "40")

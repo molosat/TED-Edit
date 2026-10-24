@@ -131,6 +131,9 @@ class ObjectsDock(QDockWidget):
         self.table.doubleClicked.connect(self._centre_row)
         self.names = {}
         self.model = None
+        # The object id of each table row, in row order (the table's own
+        # items read back through Qt one by one).
+        self._row_ids = []
         self.filter = QLineEdit()
         self.filter.setPlaceholderText("Filter object names or categories…")
         self.filter.textChanged.connect(self._filter_rows)
@@ -160,6 +163,7 @@ class ObjectsDock(QDockWidget):
                 self.table.setItem(row, column, QTableWidgetItem(value))
             self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
             self.table.item(row, 1).setToolTip(f"0x{obj.type_crc:08X}")
+        self._row_ids = [obj.objectid for obj in model.objects]
         self.table.blockSignals(False)
         self.table.setEnabled("objects" not in model.errors)
         self.table.setToolTip(model.errors.get("objects", ""))
@@ -168,16 +172,29 @@ class ObjectsDock(QDockWidget):
 
     def sync_objects(self, model, changed_ids):
         """Update the rows of ``changed_ids`` and drop rows whose objects are
-        gone; every other row, and its filter state, is left as it is."""
+        gone; every other row, and its filter state, is left as it is. None
+        compares every row with the model."""
         self.model = model
-        objects = {o.objectid for o in model.objects}
+        ids = self._row_ids
+        if len(ids) != self.table.rowCount():
+            ids = self._row_ids = [self.table.item(row, 0).data(Qt.UserRole) for row in range(self.table.rowCount())]
+        if changed_ids is None:
+            shown = {}
+            for row, objectid in enumerate(ids):
+                shown[objectid] = row
+            changed_ids = {o.objectid for o in model.objects if o.objectid not in shown}
+            changed_ids |= set(ids)
+        changed_ids = set(changed_ids)
+        if not changed_ids:
+            return
         self.table.blockSignals(True)
         try:
-            ids = [self.table.item(row, 0).data(Qt.UserRole) for row in range(self.table.rowCount())]
-            for row in range(len(ids)-1, -1, -1):
-                if ids[row] not in objects:
-                    self.table.removeRow(row)
-                    del ids[row]
+            gone = changed_ids - {o.objectid for o in model.objects if o.objectid in changed_ids}
+            if gone:
+                for row in range(len(ids)-1, -1, -1):
+                    if ids[row] in gone:
+                        self.table.removeRow(row)
+                        del ids[row]
             rows = {objectid: row for row, objectid in enumerate(ids)}
             written = []
             for obj in model.objects:
@@ -187,9 +204,11 @@ class ObjectsDock(QDockWidget):
                 if row is None:
                     row = self.table.rowCount()
                     self.table.insertRow(row)
+                    ids.append(obj.objectid)
                 for col, value in enumerate(self._row_values(obj)):
                     self.table.setItem(row, col, QTableWidgetItem(value))
                 self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
+                self.table.item(row, 1).setToolTip(f"0x{obj.type_crc:08X}")
                 written.append(row)
         finally:
             self.table.blockSignals(False)
@@ -239,8 +258,9 @@ class ObjectsDock(QDockWidget):
 
     def select_objectids(self, objectids):
         ids = set(objectids)
-        self.select_rows(row for row in range(self.table.rowCount())
-                         if self.table.item(row, 0).data(Qt.UserRole) in ids)
+        if len(self._row_ids) != self.table.rowCount():
+            self._row_ids = [self.table.item(row, 0).data(Qt.UserRole) for row in range(self.table.rowCount())]
+        self.select_rows(row for row, objectid in enumerate(self._row_ids) if objectid in ids)
 
     def select_row(self, row: int) -> None:
         self.table.blockSignals(True)
@@ -248,15 +268,30 @@ class ObjectsDock(QDockWidget):
         self.table.blockSignals(False)
 
     def select_rows(self, rows):
-        from PySide6.QtCore import QItemSelectionModel
+        from PySide6.QtCore import QItemSelection, QItemSelectionModel
+        rows = sorted(set(rows))
+        model, selection_model = self.table.model(), self.table.selectionModel()
+        last = model.columnCount() - 1
+        selection = QItemSelection()
+        start = previous = None
+        # One range per run of adjacent rows, applied in one call.
+        for row in (*rows, None):
+            if start is not None and (row is None or row != previous + 1):
+                selection.select(model.index(start, 0), model.index(previous, last))
+                start = None
+            if row is not None and start is None:
+                start = row
+            previous = row
+        flags = QItemSelectionModel.SelectionFlag
         self.table.blockSignals(True)
-        self.table.clearSelection()
-        for row in rows:
-            index = self.table.model().index(row, 0)
-            self.table.selectionModel().select(index, QItemSelectionModel.SelectionFlag.Select
-                                              | QItemSelectionModel.SelectionFlag.Rows)
-            self.table.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
-        self.table.blockSignals(False)
+        try:
+            current = self.table.currentIndex()
+            if selection_model.selection() != selection:
+                selection_model.select(selection, flags.ClearAndSelect | flags.Rows)
+            if rows and (current.row() != rows[-1] or current.column() != 0):
+                selection_model.setCurrentIndex(model.index(rows[-1], 0), flags.NoUpdate)
+        finally:
+            self.table.blockSignals(False)
 
 
 class ToolsDock(QDockWidget):

@@ -27,6 +27,7 @@ def test_enablement_and_shortcuts(window, app, object_map, monkeypatch):
     click(window, 1, 1)
     assert window.copy_action.isEnabled()
     QTest.keyClick(window.view, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+    window.flush_chrome()
     assert len(window.object_clipboard) == 1 and not doc.dirty
     assert window.paste_action.isEnabled()
     point = window.view.mapFromScene(window.view.grid_to_scene(3, 3))
@@ -97,6 +98,7 @@ def test_paste_view_center_and_clipboard_survives_delete(window, app, object_map
     window._set_selection([11])
     window.copy_selected()
     window.delete_selected()
+    window.flush_chrome()
     assert not window.copy_action.isEnabled() and window.paste_action.isEnabled()
     window.view._cursor_point = None
     centre = window.view.mapToScene(window.view.viewport().rect().center())
@@ -114,6 +116,7 @@ def test_cut_copies_then_deletes_in_one_undo_step(window, app, object_map, monke
     click(window, 1, 1, Qt.KeyboardModifier.ShiftModifier)
     assert window.cut_action.isEnabled()
     QTest.keyClick(window.view, Qt.Key.Key_X, Qt.KeyboardModifier.ControlModifier)
+    window.flush_chrome()
     assert [entry.source.objectid for entry in window.object_clipboard] == [12, 11]
     assert len(doc.objects) == 0 and not doc.selection and doc.dirty
     assert not window.cut_action.isEnabled() and window.paste_action.isEnabled()
@@ -121,4 +124,5 @@ def test_cut_copies_then_deletes_in_one_undo_step(window, app, object_map, monke
     assert sorted(obj.objectid for obj in doc.objects) == [11, 12]
     monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", False)
     window._set_selection([11])
+    window.flush_chrome()
     assert not window.cut_action.isEnabled()

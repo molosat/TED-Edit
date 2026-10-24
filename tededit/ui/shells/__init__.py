@@ -22,6 +22,10 @@ class Shell(QObject):
         super().__init__(window)
         self.window = window
         self.binder = Binder(window.controllers.registry, self)
+        # Bindings refresh requested inside a map notification wait for the
+        # window's coalesced chrome turn (one refresh per edit).
+        self.binder.hold = getattr(window, "_binder_held", None)
+        self.binder.schedule = getattr(window, "_binder_requested", None)
         self.links = Links()
         self.docks = {}
         self._allocations = []

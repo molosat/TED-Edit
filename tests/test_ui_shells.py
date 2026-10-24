@@ -441,6 +441,7 @@ def legacy_editor_case(window, kind, app, object_map, settings_map):
         window.show_document(object_map[0])
         window.controllers.session_controller.set("tool", "Select", force=True)
         window._set_selection([11])
+        window.flush_chrome()
         dock = window.properties_dock
         result = dock.x, window.document, "35", lambda: window.document.object(11).position[0]
     elif kind == "settings":
@@ -550,6 +551,7 @@ def test_prepared_properties_commit_keeps_its_object_target(map_window, app, obj
     type_pending(widget, text)
     assert window.shell.validate_pending() is None
     window._set_selection([12])
+    window.flush_chrome()
     window.shell.commit_pending()
     assert doc.object(11).position[0] == 35 and doc.object(12).position == second
 

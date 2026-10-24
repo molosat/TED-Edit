@@ -45,8 +45,9 @@ class Controllers:
             self.decals.document_changed(document, replaced=True)
 
     def _document_edited(self, kind, document):
+        change = getattr(document, "change", None) if kind == "map" else None
         if kind == "map" and hasattr(self, "objects"):
-            self.objects.document_changed()
+            self.objects.document_changed(change=change)
         if kind == "map" and hasattr(self, "decals"):
             self._sync_feature_records(document)
             self.decals.document_changed(document)

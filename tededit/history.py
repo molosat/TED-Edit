@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .changes import NOTHING, Change, union_window
+
 
 @dataclass
 class PlaneChange:
@@ -128,6 +130,9 @@ class History:
         if (changes or object_changed) and self.max_entries:
             self._undo.append(entry)
             del self._undo[:-self.max_entries]
+        closed = getattr(self.document, "_stroke_closed", None)
+        if closed is not None:
+            closed()
         self._notify()
         return bool(changes or object_changed)
 
@@ -141,7 +146,11 @@ class History:
         if entry.objects_before is not None:
             self.document._restore_objects(entry.objects_before)
         self._redo[:] = entry.redo_before
-        self.document._notify()
+        closed = getattr(self.document, "_stroke_closed", None)
+        if closed is not None:
+            closed(cancelled=True)
+        else:
+            self.document._notify()
         self._notify()
         return True
 
@@ -153,6 +162,8 @@ class History:
         entry = source.pop()
         self._restores += 1
         self.last_restored = (entry, which, self._restores)
+        state = getattr(entry, f"objects_{which}")
+        notified = self._restored_change(entry, state)
         for name, change in entry.planes.items():
             plane = getattr(self.document, name)
             if not plane.flags.writeable:
@@ -161,13 +172,29 @@ class History:
                 plane = plane.copy()
                 setattr(self.document, name, plane)
             plane[change.rows, change.columns] = getattr(change, which)
-        state = getattr(entry, f"objects_{which}")
         if state is not None:
             self.document._restore_objects(state)
         destination.append(entry)
-        self.document._notify()
+        self.document._notify(notified)
         self._notify()
         return True
+
+    def _restored_change(self, entry, state):
+        """What restoring ``entry`` to ``state`` changes (a Change), read
+        before it is restored; None (a full resync) for a document without
+        snapshots."""
+        snapshot = getattr(self.document, "_object_snapshot", None)
+        between = getattr(self.document, "_snapshot_change", None)
+        if state is not None and (snapshot is None or between is None):
+            return None
+        change = NOTHING if state is None else between(snapshot(), state)
+        if entry.planes and not change.full:
+            window = None
+            for plane in entry.planes.values():
+                current = (plane.rows, plane.columns)
+                window = current if window is None else union_window(window, current)
+            change = change.merge(Change(planes=frozenset(entry.planes), window=window))
+        return change
 
     def undo(self):
         return self._restore(self._undo, self._redo, "before")

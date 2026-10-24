@@ -109,6 +109,7 @@ def test_properties_float_edit_preserves_exact_untouched_axes(make_window, objec
     doc = window.document
     doc.move_object(11, 1.25, 2.1251234)
     window._set_selection([11])
+    window.flush_chrome()
     original = doc.object(11).position
     spin = window.properties_dock.x
     type_pending(spin, "35")
@@ -752,12 +753,19 @@ def test_reentrant_release_leaves_drain_to_outermost_release(map_window, monkeyp
 
 @pytest.mark.parametrize("kind", ["actions", "object_actions"])
 def test_plain_action_requests_update_once(make_window, monkeypatch, kind):
+    # RT2: a plain request waits for the next event-loop turn, and the
+    # requests of one turn share one chrome refresh.
     window = make_window()
     calls = []
-    original = getattr(window, f"_update_{kind}")
-    monkeypatch.setattr(window, f"_update_{kind}", lambda: calls.append(True) or original())
+    original = window._refresh_chrome
+    monkeypatch.setattr(window, "_refresh_chrome", lambda parts: calls.append(set(parts)) or original(parts))
     getattr(window, f"_request_{kind}")()
-    assert calls == [True]
+    getattr(window, f"_request_{kind}")()
+    assert calls == [] and window._chrome_timer.isActive()
+    window.flush_chrome()
+    assert calls == [{"actions" if kind == "actions" else "objects"}]
+    window.flush_chrome()
+    assert len(calls) == 1
     assert not window._actions_requested and not window._object_actions_requested
     assert window._shell_refresh_depth == window._shell_refresh_notifications == 0
 

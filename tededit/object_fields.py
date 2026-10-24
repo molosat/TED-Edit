@@ -1,5 +1,6 @@
 """Selected-object field metadata and cheap roster-based structural gates."""
 from dataclasses import dataclass
+from functools import partial
 from typing import Iterable, Literal, TYPE_CHECKING
 from . import kernel
 if TYPE_CHECKING:
@@ -205,9 +206,47 @@ def _behaviour_gate(field, document, ids, hidden_ids, provider):
     return True, ""
 
 
+def _record_refusal(field, row, document, oid, obj):
+    """One roster record's refusal for a mini-backed field, None when it
+    passes. A function of the record, the field's kernel row and the
+    type's Layer_Z_Adjust only (field_gate's ``memo`` keys on that)."""
+    def refused(reason):
+        return False, f"OBJECTID {oid}: {reason}"
+    minis = dict(obj.fields).get("object.transform_minis", ())
+    payloads = [payload for mini, payload in minis if mini == row.mini_id]
+    if len(payloads) != 1:
+        return refused(f"cannot set {field.kernel!r}: structural resolution is "
+                       + ("duplicate" if payloads else "absent"))
+    payload = payloads[0]
+    try:
+        if isinstance(row.payload_lengths, int) and len(payload) != row.payload_lengths:
+            raise ValueError(f"expected {row.payload_lengths} bytes, got {len(payload)}")
+        row.codec.decode(payload)
+    except Exception as exc:
+        return refused(f"cannot set {field.kernel!r}: stored payload fails codec {row.codec_name!r}: {exc}")
+    if field.kernel == "object.rotation":
+        mirrors = [payload for mini, payload in minis if mini == 0x12]
+        if len(mirrors) != 1:
+            return refused(f"cannot set {field.kernel!r}: concomitant mini 0x12 is "
+                           + ("duplicated" if mirrors else "absent"))
+        try:
+            # The vec3 codec enforces exactly 12 bytes and finite floats.
+            row.codec.decode(mirrors[0])
+        except Exception as exc:
+            return refused(f"cannot set {field.kernel!r}: concomitant payload fails "
+                           f"codec {row.codec_name!r} for {field.kernel!r}: {exc}")
+    if field.key == "vertical_offset" and document.layer_z_adjust(obj.type_crc) is None:
+        return False, NO_LAYER_Z
+    return None
+
+
 def field_gate(field: ObjectField, document: "MapDocument", objectids: Iterable[int], *,
-               hidden_ids=frozenset(), provider=None) -> tuple[bool, str]:
-    """Preflight held roster data; full atomic validation belongs to commit."""
+               hidden_ids=frozenset(), provider=None, memo=None) -> tuple[bool, str]:
+    """Preflight held roster data; full atomic validation belongs to commit.
+
+    ``memo(field_key, record, compute)`` may answer a record's check from an
+    earlier call (the Properties panel's per-record cache); a commit's
+    validation passes none."""
     try:
         if document is None: return False, "Open a map"
         ids = tuple(objectids)
@@ -228,33 +267,12 @@ def field_gate(field: ObjectField, document: "MapDocument", objectids: Iterable[
         if objects is None:
             return False, reason
         for oid, obj in objects.items():
-            def refused(reason):
-                return False, f"OBJECTID {oid}: {reason}"
-            minis = dict(obj.fields).get("object.transform_minis", ())
-            payloads = [payload for mini, payload in minis if mini == row.mini_id]
-            if len(payloads) != 1:
-                return refused(f"cannot set {field.kernel!r}: structural resolution is "
-                               + ("duplicate" if payloads else "absent"))
-            payload = payloads[0]
-            try:
-                if isinstance(row.payload_lengths, int) and len(payload) != row.payload_lengths:
-                    raise ValueError(f"expected {row.payload_lengths} bytes, got {len(payload)}")
-                row.codec.decode(payload)
-            except Exception as exc:
-                return refused(f"cannot set {field.kernel!r}: stored payload fails codec {row.codec_name!r}: {exc}")
-            if field.kernel == "object.rotation":
-                mirrors = [payload for mini, payload in minis if mini == 0x12]
-                if len(mirrors) != 1:
-                    return refused(f"cannot set {field.kernel!r}: concomitant mini 0x12 is "
-                                   + ("duplicated" if mirrors else "absent"))
-                try:
-                    # The vec3 codec enforces exactly 12 bytes and finite floats.
-                    row.codec.decode(mirrors[0])
-                except Exception as exc:
-                    return refused(f"cannot set {field.kernel!r}: concomitant payload fails "
-                                   f"codec {row.codec_name!r} for {field.kernel!r}: {exc}")
-            if field.key == "vertical_offset" and document.layer_z_adjust(obj.type_crc) is None:
-                return False, NO_LAYER_Z
+            if memo is None:
+                refusal = _record_refusal(field, row, document, oid, obj)
+            else:
+                refusal = memo(field.key, obj, partial(_record_refusal, field, row, document, oid, obj))
+            if refusal is not None:
+                return refusal
         return True, ""
     except Exception as exc:
         return False, kernel.error_message(exc)

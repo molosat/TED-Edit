@@ -298,6 +298,10 @@ class ObjectsController(ToolController):
         self._map_types = frozenset()
         self._field_states = {}
         self._field_preview = self._field_catalogue = None
+        # Per-record field checks (object_fields.field_gate's memo), keyed by
+        # record identity and kept while _record_gate_inputs holds.
+        self._record_gates = {}
+        self._record_gate_inputs = None
         self.hovered_id = None
         self._hover_ordinals = {}
         self.mirror_note = ""      # the last placement's live-mirror note (W4)
@@ -945,7 +949,9 @@ class ObjectsController(ToolController):
 
     def reconcile_visibility(self):
         self._field_states.clear()
-        hidden = self.hidden_ids()
+        self._reconcile(self.hidden_ids())
+
+    def _reconcile(self, hidden):
         self.session.reconcile_selection(o.objectid for o in getattr(self._selection_model(), "objects", ())
                                          if o.objectid not in hidden)
         if hidden != self._hidden:
@@ -953,8 +959,54 @@ class ObjectsController(ToolController):
             self.hidden_changed.emit(hidden)
         self.request_refresh()
 
-    def document_changed(self, *, replaced=False):
+    def _hover_numbers(self, roster):
+        by_type = {}
+        for obj in roster.values():
+            by_type.setdefault(obj.type_crc, []).append(obj.objectid)
+        return {oid: (number, len(ids)) for ids in by_type.values() for number, oid in enumerate(ids, 1)}
+
+    def _roster_delta(self, doc, ids):
+        """Update the roster for the object ids an edit names; False when
+        only a rebuild keeps it exact (objects added or removed reorder it,
+        and duplicated ids share one entry)."""
+        roster = self._roster
+        objects = getattr(doc, "objects", ())
+        if len(roster) != len(objects):
+            return False
+        found = {}
+        for obj in objects:
+            if obj.objectid in ids:
+                found[obj.objectid] = obj
+        if any(oid not in roster or oid not in found for oid in ids):
+            return False                   # an id came or went
+        changed = frozenset(oid for oid in ids if roster[oid] != found[oid])
+        types = any(roster[oid].type_crc != found[oid].type_crc for oid in changed)
+        roster.update(found)
+        if types:
+            self._map_types = frozenset(o.type_crc for o in roster.values())
+            self._hover_ordinals = self._hover_numbers(roster)
+        self._changed_ids = changed
+        hidden = set(self._hidden)
+        for oid in changed:
+            if self._visible_object(roster[oid]):
+                hidden.discard(oid)
+            else:
+                hidden.add(oid)
         self._field_states.clear()
+        self._reconcile(frozenset(hidden) if hidden != self._hidden else self._hidden)
+        if types:
+            self.types_changed.emit()
+        if changed:
+            self.objects_changed.emit(changed)
+        return True
+
+    def document_changed(self, *, replaced=False, change=None):
+        """``change`` (a changes.Change) limits the roster work to the ids it
+        names; without one the roster is rebuilt."""
+        self._field_states.clear()
+        if change is not None and change.resync:
+            # Recovery: the roster may have advanced before a consumer raised.
+            self._roster_document, self._roster, self._map_types = None, {}, None
         if replaced:
             self.cancel_transients()
             self.spline.cancel(quiet=True)
@@ -963,6 +1015,16 @@ class ObjectsController(ToolController):
             self.spline.map_replaced()
             self.density.map_replaced()
         doc = self._selection_model()
+        if (not replaced and change is not None and not change.full
+                and getattr(self, "_roster_document", None) is doc
+                and (not change.objects or self._roster_delta(doc, change.objects))):
+            if not change.objects:
+                self._changed_ids = frozenset()
+            self.spline.map_edited()
+            self.density.map_edited()
+            self.readout_changed.emit()
+            self.hub.view.request_refresh()
+            return
         roster = {o.objectid: o for o in getattr(doc, "objects", ())}
         changed = frozenset(oid for oid in roster.keys() | self._roster.keys()
                             if roster.get(oid) != self._roster.get(oid))
@@ -971,11 +1033,7 @@ class ObjectsController(ToolController):
         self._changed_ids = changed
         self._roster_document = doc
         self._roster, self._map_types = roster, types
-        by_type = {}
-        for obj in roster.values():
-            by_type.setdefault(obj.type_crc, []).append(obj.objectid)
-        self._hover_ordinals = {oid: (number, len(ids)) for ids in by_type.values()
-                                for number, oid in enumerate(ids, 1)}
+        self._hover_ordinals = self._hover_numbers(roster)
         if replaced:
             self.hovered_id = None
         self.reconcile_visibility()
@@ -1021,12 +1079,58 @@ class ObjectsController(ToolController):
         doc, ids = self.session.map_document, self.selected_ids()
         preview = doc.preview_bytes if doc is not None else None
         self._drop_stale_field_states(preview)
+        self._hold_record_gates()            # the field states keep to the same inputs
         cache_key = (id(doc), key, ids)
         if cache_key not in self._field_states:
-            enabled, reason = field_gate(field_for(key), doc, ids, hidden_ids=self._hidden, provider=self.provider)
+            enabled, reason = field_gate(field_for(key), doc, ids, hidden_ids=self._hidden, provider=self.provider,
+                                         memo=self._record_gate)
             value = doc.field_values(ids, key) if enabled else MIXED
             self._field_states[cache_key] = enabled, reason, value
         return self._field_states[cache_key]
+
+    # Records kept by the per-record memo before it starts again.
+    RECORD_GATE_LIMIT = 20000
+
+    def _record_gate(self, key, record, compute):
+        """A pure memo of one record's mini-field check: the same record
+        object (roster records are immutable; Undo restores the earlier
+        ones). _hold_record_gates keeps it to one set of inputs."""
+        memo_key = (key, id(record))
+        entry = self._record_gates.get(memo_key)
+        if entry is not None and entry[0] is record:
+            return entry[1]
+        result = compute()
+        self._record_gates[memo_key] = (record, result)
+        return result
+
+    def _hold_record_gates(self):
+        """Start the record memo again unless the document, its settings
+        revision, the catalogue, the Layer_Z_Adjust reader, the map kind and
+        the kernel's write-verification flag are the ones it was built
+        under (each compared by identity)."""
+        from .. import kernel
+        doc = self.session.map_document
+        if doc is None:
+            if self._record_gate_inputs is not None:
+                self._field_states.clear()
+            self._record_gates, self._record_gate_inputs = {}, None
+            return
+        try:
+            verified = kernel.import_kernel_module("ted_edit").OBJECT_WRITES_VERIFIED
+        except Exception:
+            verified = None             # field_gate reports the kernel itself
+        # settings_revision's parts change identity whenever a settings
+        # read can change; every input is compared by identity.
+        inputs = (doc, *(getattr(doc, "settings_revision", None) or ()), getattr(self.provider, "xml", None),
+                  getattr(doc, "layer_z_adjust", None), getattr(doc, "kind", None), verified)
+        held = self._record_gate_inputs
+        if (held is None or len(held) != len(inputs)
+                or any(a is not b for a, b in zip(held, inputs))
+                or len(self._record_gates) > self.RECORD_GATE_LIMIT):
+            if held is not None and len(self._record_gates) <= self.RECORD_GATE_LIMIT:
+                self._field_states.clear()   # same inputs as the record checks
+            self._record_gates = {}
+            self._record_gate_inputs = inputs
 
     def _drop_stale_field_states(self, preview):
         """The cache holds for one preview and one catalogue object: a

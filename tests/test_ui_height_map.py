@@ -44,10 +44,12 @@ def test_spins_population_updates_and_enabled_state(window, height_map):
     panel.minimum.setValue(25)
     panel.maximum.setValue(150)
     panel.recompute_button.click()
+    window.flush_chrome()
     assert (panel.minimum.value(), panel.maximum.value()) == (25, 150)
     assert doc.history.labels == ("Recompute height map",)
     window.undo_action.trigger()
     assert (panel.minimum.value(), panel.maximum.value()) == (-25, 100)
+    window.flush_chrome()
     window.redo_action.trigger()
     assert (panel.minimum.value(), panel.maximum.value()) == (25, 150)
     doc.begin_stroke("Active")
@@ -57,6 +59,7 @@ def test_spins_population_updates_and_enabled_state(window, height_map):
     panel.recompute_button.click()
     assert state(doc) == before
     window._end_stroke()
+    window.flush_chrome()
     assert all(control.isEnabled() for control in controls(panel))
     doc.kind = "space"
     panel.refresh()
@@ -80,6 +83,7 @@ def test_load_red_channel_and_history(window, height_map, monkeypatch, tmp_path)
     assert window.model.objects == doc.objects
     assert window.statusBar().currentMessage() == "Height map loaded"
     assert (panel.minimum.value(), panel.maximum.value()) == (100, 400)
+    window.flush_chrome()
     window.undo_action.trigger()
     assert doc.preview_bytes == raw
     assert (panel.minimum.value(), panel.maximum.value()) == (-25, 100)
@@ -100,9 +104,11 @@ def test_load_resized_grid_status_and_undo(window, canvas_map, monkeypatch, tmp_
     assert window.statusBar().currentMessage() == (
         "Height map loaded; map resized to 32 x 32 vertices to fit the image; "
         "passability reset to Steep")
+    window.flush_chrome()
     window.undo_action.trigger()
     assert doc.preview_bytes == raw and (doc.width, doc.height) == (63, 63)
     assert (window.model.width, window.model.height) == (63, 63)
+    window.flush_chrome()
     window.redo_action.trigger()
     assert (window.model.width, window.model.height) == (32, 32)
 

@@ -98,6 +98,13 @@ class Session(QObject):
         callbacks = getattr(document, "callbacks", None)
         if callbacks is not None:
             def listener(changed, kind=kind):
+                # A brush stamp: the stroke's closing change brings the whole
+                # edit (MapDocument._stroke_closed). Objects placed or moved
+                # inside a stroke reach the controllers at once.
+                change = getattr(changed, "change", None)
+                if (change is not None and change.stroke_active and not change.objects
+                        and not change.families and not change.settings_changed):
+                    return
                 # The last edited document is the one Undo and Redo act on, so a
                 # pinned cinematic edit is undone before the map's last stroke.
                 # A save is not an edit.

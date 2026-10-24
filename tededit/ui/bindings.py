@@ -5,6 +5,7 @@ setting key so coverage checks can find them. A shell owns one Binder and
 releases it when the shell is retired, so no signal reaches a retired widget.
 """
 
+from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from math import isfinite, isnan
@@ -453,6 +454,14 @@ class Binder(QObject):
         self._suspended = False
         self._resync = False
         self._dirty = set()
+        # batched(): refresh requests only collect their controllers.
+        self._batch = 0
+        self._batch_requested = False
+        # While hold() is true (a document notification is being sent),
+        # requests collect as in a batch and schedule() asks the owner for
+        # its coalesced turn, which refreshes them inside batched().
+        self.hold = None
+        self.schedule = None
 
     def scope(self, owner):
         scope = _BindingScope(self, owner)
@@ -594,10 +603,35 @@ class Binder(QObject):
         self._resync = True
         self._links.resume()
 
+    def _holding(self):
+        if self.hold is None or not self.hold():
+            return False
+        if self.schedule is not None:
+            self.schedule()
+        return True
+
     def request_refresh(self, controller=None):
         self._dirty.update(self.registry.controllers() if controller is None else (controller,))
-        if not self.deferred and not self._suspended:
+        if self._batch:
+            self._batch_requested = True
+        elif self._holding():
+            self._batch_requested = True
+        elif not self.deferred and not self._suspended:
             self.refresh()
+
+    @contextmanager
+    def batched(self):
+        """Collect refresh requests (each controller's availability signal
+        asks for one) and refresh their bindings once at the end."""
+        self._batch += 1
+        try:
+            yield
+        finally:
+            self._batch -= 1
+            if not self._batch and self._batch_requested and not self._holding():
+                self._batch_requested = False
+                if not self.deferred and not self._suspended and self._dirty:
+                    self.refresh()
 
     def refresh(self, *_):
         if self.deferred or self._suspended:

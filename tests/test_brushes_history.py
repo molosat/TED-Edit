@@ -191,7 +191,7 @@ def test_stroke_restores_exact_planes_and_only_stores_bounds(make_document):
     assert doc.redo() and doc.dirty
     for p in after:
         np.testing.assert_array_equal(getattr(doc, p), after[p])
-    assert len(calls) == 11
+    assert len(calls) == 12      # 9 stamps, the closing change at end_stroke, undo, redo
     assert doc.undo()
     doc.begin_stroke("New drag")
     assert not doc.can_redo

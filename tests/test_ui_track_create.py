@@ -132,6 +132,7 @@ def test_river_passability_button_type_and_raster(window, feature_map):
     dock.controls["tracks"]["track_type"].setCurrentIndex(2)
     assert not button.isEnabled()
     doc.set_track_properties(index, track_type=2)
+    window.flush_chrome()                  # bindings refresh at the chrome turn
     assert button.isEnabled()
     assert not window.layers_dock.checkboxes["passability"].isChecked()
     cells = kernel_cells(doc, index)
@@ -144,6 +145,12 @@ def test_river_passability_button_type_and_raster(window, feature_map):
     assert doc.undo()
     np.testing.assert_array_equal(window._rasters["passability"], passability_rgba(doc.passability))
     doc.set_track_properties(index, track_type=1)
+    # Before the chrome turn the button may still look enabled; a click
+    # rechecks the command and changes nothing.
+    passability, labels = doc.passability.copy(), doc.history.labels
+    button.click()
+    assert np.array_equal(doc.passability, passability) and doc.history.labels == labels
+    window.flush_chrome()
     assert not button.isEnabled()
     dock.selectors["tracks"].setCurrentIndex(-1)
     assert not button.isEnabled()

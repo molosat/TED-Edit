@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from . import kernel, verify
+from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids, plane_change
 from .collector import paused
 from .history import History
 from .model import MapModel
@@ -243,6 +244,21 @@ class MapDocument:
         self.callbacks = []
         self._held = 0                 # notifications held by held_notifications()
         self._held_pending = False
+        # The Change being notified (changes.py), None outside a notification;
+        # held and open-stroke changes merge until they are sent.
+        self.change = None
+        self._held_change = None
+        self._stroke_change = None
+        # Callbacks a failed dispatch did not reach (or that raised): each
+        # gets RESYNC at the next notification or redeliver(). A failed
+        # dispatch calls every recovery hook (an owner schedules redeliver).
+        self._missed = set()
+        self.recovery_hooks = []
+        # What the last dispatch showed; a save compares what it adopted.
+        self._shown = None
+        # One more per notification; dirty's comparison is kept per revision.
+        self.revision = 0
+        self._dirty_memo = None
         self.history = History(self, max_entries)
         # Phase 7 seeded gestures (P7-D7): not saved, so every open starts at 0.
         self.gesture_counter = 0
@@ -315,12 +331,26 @@ class MapDocument:
         # A Marker Hint or Starting Object write changes record bytes outside
         # the roster (0x482, 0x476): the object operations since the last
         # save tell, since undo and redo restore them exactly.
-        return (self._transform_state[0] != self._saved_transform_state[0]
-                or bool(self._changes()) or self.objects != self._saved_objects
-                or tuple(self.pending_object_ops) != self._saved_object_ops
-                or (self.decals, self.tracks, self.zones) != self._saved_features
-                or (self._settings_signature or self._initial_settings_signature)
-                != (self._saved_settings_signature or self._initial_settings_signature))
+        # The planes are compared on every read (direct array edits notify
+        # nothing); the rest is kept while its inputs are the same objects.
+        counts = (self.revision, len(self.pending_object_ops))
+        key = (self._transform_state, self._saved_transform_state, self.objects, self._saved_objects,
+               self.pending_object_ops, self._saved_object_ops, self.decals, self.tracks, self.zones,
+               self._saved_features, self._settings_signature, self._initial_settings_signature,
+               self._saved_settings_signature)
+        memo = self._dirty_memo
+        if memo is not None and memo[0] == counts and all(a is b for a, b in zip(memo[1], key)):
+            static = memo[2]
+        else:
+            operations = tuple(self.pending_object_ops)
+            static = (self._transform_state[0] != self._saved_transform_state[0]
+                      or self.objects != self._saved_objects
+                      or operations != self._saved_object_ops
+                      or (self.decals, self.tracks, self.zones) != self._saved_features
+                      or (self._settings_signature or self._initial_settings_signature)
+                      != (self._saved_settings_signature or self._initial_settings_signature))
+            self._dirty_memo = (counts, key, static)
+        return static or bool(self._changes())
 
     @property
     def preview_bytes(self):
@@ -412,6 +442,11 @@ class MapDocument:
         # trees are pinned already), before any other read of the bytes.
         check = self._check_after(staged, debts, operations)
         objects = kernel.incremental_object_roster(staged, self.objects, operations)
+        added, removed, changed = object_delta(self.objects, objects)
+        touched = operation_ids((), operations) - added - removed
+        if added or removed:
+            present = {o.objectid for o in objects}
+            touched = frozenset(oid for oid in touched if oid in present)
         automatic = self.history.stroke is None
         if automatic:
             self.begin_stroke(label)
@@ -421,7 +456,7 @@ class MapDocument:
         self._object_preview_bytes, self.objects, self._check = staged, objects, check
         if automatic:
             self.end_stroke()
-        self._notify()
+        self._notify(Change(objects_added=added, objects_removed=removed, objects_changed=changed | touched))
         return True
 
     def _refresh_layer_names(self):
@@ -525,7 +560,7 @@ class MapDocument:
         self.layer_names = layer_names
         if automatic:
             self.end_stroke()
-        self._notify()
+        self._notify(Change(settings_changed=True))
         return True
 
     def _apply_environment(self, op, label):
@@ -928,7 +963,7 @@ class MapDocument:
             self._lit_heights = lit
         self._transform_state = self._transform_snapshot()
         self.end_stroke()
-        self._notify()
+        self._notify(FULL)
         return True, deleted
 
     def shift_map(self, dx, dy, *, move_tracks=False, move_decals=False):
@@ -1021,7 +1056,7 @@ class MapDocument:
         setattr(self, family, decoded[family])
         if automatic:
             self.end_stroke()
-        self._notify()
+        self._notify(Change(families=frozenset((family,))))
         return True
 
     def add_decal(self, x, y, *, render_mode=0, angle=0., scale=(10., 10.), intensity=1., picker=(0, 0)):
@@ -1460,7 +1495,7 @@ class MapDocument:
         if operations:
             self._apply_objects(operations, "Paste objects")
         self.paste_clone_count = sum(in_map for _, _, _, _, in_map in surviving)
-        self._notify()
+        self._notify(NOTHING)      # the paste count; the objects were notified above
         return ids
 
     @property
@@ -1554,13 +1589,119 @@ class MapDocument:
         self._notify()
         return changed
 
-    def _notify(self):
+    def _notify(self, change=None):
+        """Call every callback with this document; ``self.change`` is the
+        Change meanwhile. Without one, consumers resync everything."""
+        change = FULL if change is None else change
         self._field_view_cache = None
         if self._held:
             self._held_pending = True
+            self._held_change = change.merge(self._held_change)
             return
-        for callback in tuple(self.callbacks):
-            callback(self)
+        # Whether a stroke is open is read when the change is sent: a held
+        # change may outlive the stroke it began in.
+        active = self.history.stroke is not None and change.content and not change.full
+        if active != change.stroke_active:
+            change = change.with_flags(stroke_active=active)
+        if active:
+            self._stroke_change = change.merge(self._stroke_change)
+        self.revision += 1
+        self._shown = self._shown_state()
+        self._deliver(change, tuple(self.callbacks))
+
+    def _deliver(self, change, callbacks):
+        """Call ``callbacks`` with ``change``; one a failed dispatch missed
+        gets RESYNC instead. If a callback raises, it and every later one
+        are marked missed and the recovery hooks are told before the
+        exception propagates, so no consumer loses the change."""
+        previous = self.change
+        try:
+            for index, callback in enumerate(callbacks):
+                owed = callback in self._missed
+                self._missed.discard(callback)
+                self.change = RESYNC if owed else change
+                try:
+                    callback(self)
+                except BaseException:
+                    self._missed.update(callbacks[index:])
+                    self._recovery_needed()
+                    raise
+        finally:
+            self.change = previous
+
+    def _recovery_needed(self):
+        if getattr(self, "_recovering", False):
+            return
+        for hook in tuple(self.recovery_hooks):
+            try:
+                hook(self)
+            except Exception:
+                pass            # a hook only schedules; the next notification also recovers
+
+    def redeliver(self):
+        """Resync the callbacks a failed dispatch missed (RESYNC to each);
+        the next notification does the same."""
+        if self._held or not self._missed:
+            return
+        self._missed.intersection_update(self.callbacks)     # removed since
+        owed = tuple(callback for callback in self.callbacks if callback in self._missed)
+        if owed:
+            self.revision += 1
+            self._shown = self._shown_state()
+            # A consumer that fails again waits for the next notification:
+            # no hook reschedules, so a persistent failure cannot spin.
+            self._recovering = True
+            try:
+                self._deliver(RESYNC, owed)
+            finally:
+                self._recovering = False
+
+    def _shown_state(self):
+        return (self.light, self.objects, self.decals, self.tracks, self.zones,
+                tuple(self.layer_names or ()), self._settings_signature)
+
+    def _saved_change(self):
+        """What a save adopted that the views have not shown: the bake's
+        light plane, re-read records, layer names."""
+        shown = self._shown
+        if shown is None:
+            return FULL
+        light, objects, decals, tracks, zones, names, signature = shown
+        planes = frozenset()
+        if light is not self.light and not (light is not None and self.light is not None
+                                            and np.array_equal(light, self.light)):
+            planes = frozenset(("light",))
+        added, removed, changed = object_delta(objects, self.objects)
+        families = frozenset(name for name, a, b in zip(("decals", "tracks", "zones"),
+                                                        (decals, tracks, zones),
+                                                        (self.decals, self.tracks, self.zones))
+                             if a is not b and a != b)
+        settings = names != tuple(self.layer_names or ()) or signature != self._settings_signature
+        return Change(objects_added=added, objects_removed=removed, objects_changed=changed,
+                      planes=planes, families=families, settings_changed=settings, saving=True)
+
+    def _stroke_closed(self, cancelled=False):
+        """History closed the stroke: send what its open-stroke notifications
+        changed once more, as one closing change (a cancel resyncs)."""
+        pending, self._stroke_change = self._stroke_change, None
+        if cancelled:
+            self._notify(FULL)
+        elif pending is not None:
+            self._notify(pending.with_flags(stroke_active=False, stroke_end=True))
+
+    def _snapshot_change(self, before, after):
+        """The Change between two ``_object_snapshot()`` states (Undo, Redo)."""
+        if before is after:
+            return NOTHING
+        if before[9] is not after[9] and before[9][0] != after[9][0]:
+            return FULL                    # a map transform
+        added, removed, changed = object_delta(before[1], after[1])
+        changed |= operation_ids(before[0], after[0])
+        families = frozenset(name for name, a, b in zip(("decals", "tracks", "zones"), before[6:9], after[6:9])
+                             if a is not b and a != b)
+        settings = before[5] is not after[5] or tuple(before[3]) != tuple(after[3])
+        return Change(objects_added=added, objects_removed=removed, objects_changed=changed - added - removed,
+                      families=families, settings_changed=settings)
 
     @contextmanager
     def held_notifications(self):
@@ -1573,14 +1714,16 @@ class MapDocument:
             self._held -= 1
             if not self._held and self._held_pending:
                 self._held_pending = False
-                self._notify()
+                change, self._held_change = self._held_change, None
+                self._notify(change)
 
     def _notify_saved(self):
-        """A save changes the path and dirty state, not the content: listeners
-        see ``saving`` set (the session keeps Undo's target)."""
+        """A save changes the path and dirty state; listeners see ``saving``
+        set (the session keeps Undo's target). It also names what the save
+        adopted that the views have not shown (a recomputed light plane)."""
         self.saving = True
         try:
-            self._notify()
+            self._notify(self._saved_change())
         finally:
             self.saving = False
 
@@ -1902,7 +2045,7 @@ class MapDocument:
             plane[rows, columns].tobytes()))
         if automatic:
             self.end_stroke()
-        self._notify()
+        self._notify(plane_change(name, (rows, columns)))
         return count
 
     def _stage_current(self, *, recompute_lighting=False):
@@ -1975,7 +2118,7 @@ class MapDocument:
         changed = len(self.history._undo) != entries
         if not changed:
             self._file_lit_heights = file_lit_heights     # the file already holds this plane
-        self._notify()
+        self._notify(plane_change("light", None))
         return changed
 
     def _lighting_restored(self, restored, which):

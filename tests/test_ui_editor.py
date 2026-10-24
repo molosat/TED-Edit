@@ -136,6 +136,7 @@ def test_raise_drag_undo_redo_and_save(window, app, make_map, monkeypatch):
     assert window.tools_dock.recompute_lighting.isChecked()
     after = doc.heights.copy()
     QTest.keyClick(window.view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    window.flush_chrome()
     np.testing.assert_array_equal(doc.heights, before)
     assert not doc.dirty and "*" not in window.windowTitle()
     assert window.redo_action.text() == "Redo Raise"

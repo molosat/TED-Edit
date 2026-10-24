@@ -37,6 +37,7 @@ def show_objects(window, app, object_map):
 def click(window, gx, gy, modifiers=Qt.KeyboardModifier.NoModifier):
     point = window.view.mapFromScene(window.view.grid_to_scene(gx, gy))
     QTest.mouseClick(window.view.viewport(), Qt.MouseButton.LeftButton, modifiers, point)
+    window.flush_chrome()     # the event-loop turn after a real click (RT2 coalesced chrome)
 
 
 def selected_rows(window):
@@ -89,6 +90,7 @@ def test_select_drag_moves_one_stroke_and_alt(window, app, object_map, keep_z):
                         Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, modifiers)
     app.sendEvent(window.view.viewport(), event)
     QTest.mouseRelease(window.view.viewport(), Qt.MouseButton.LeftButton, modifiers, end)
+    window.flush_chrome()
     assert doc.history.labels == ("Move objects",)
     obj = doc.object(11)
     assert obj.position[:2] == pytest.approx((40, 60), abs=1.5)
@@ -98,6 +100,7 @@ def test_select_drag_moves_one_stroke_and_alt(window, app, object_map, keep_z):
     assert float(window.objects_dock.table.item(0, 2).text()) == pytest.approx(obj.position[0], abs=1e-3)
     QTest.keyClick(window.view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
     assert doc.objects == initial
+    window.flush_chrome()
     QTest.keyClick(window.view, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
     assert doc.object(11) == obj
     from tededit.camera_math import same_pose
@@ -201,6 +204,7 @@ def test_properties_rotation_shortcut_wheel_delete(window, app, object_map, monk
     QTest.keyClick(window.view, Qt.Key.Key_Delete)
     assert [obj.objectid for obj in doc.objects] == [12]
     assert len(window.view.markers) == window.objects_dock.table.rowCount() == 1
+    window.flush_chrome()
     QTest.keyClick(window.view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
     assert len(doc.objects) == len(window.view.markers) == window.objects_dock.table.rowCount() == 2
 
@@ -264,6 +268,7 @@ def test_settings_index_enables_place_without_map_flag(window, app, object_map, 
     monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", False)
     doc = show_objects(window, app, object_map)
     assert window.load_template_index(template_index_path)
+    window.flush_chrome()
     assert window.settings.value("templateIndex") == str(template_index_path)
     assert window.tools_dock.buttons["Place"].isEnabled()
     assert window.placement_dock.choice.source == "index"
@@ -280,6 +285,7 @@ def test_index_names_in_properties_and_hover_without_game(window, app, object_ma
     window.set_type_names({})
     assert window.load_template_index(template_index_path)
     window.objects_dock.table.selectRow(0)
+    window.flush_chrome()
     assert window.properties_dock.type_name.text() == "PROP_A"
     assert "PROP_A" in window.view.markers[0].toolTip()
     assert window.objects_dock.table.item(0, 1).text() == "PROP_A"
@@ -369,6 +375,7 @@ def test_space_tools_properties_extent_and_grid(space_object_fields, window, app
     assert "position-outside-bounds" in window.statusBar().currentMessage()
     assert "outside the space extent" in window.statusBar().currentMessage()
     assert doc.object(11).position == (-500, 2000, -42)
+    window.flush_chrome()
     assert properties.x.value() == -500  # Refused properties reflect the actual object.
 
 
@@ -381,10 +388,12 @@ def test_space_drag_move_rotation_delete_undo_redo(space_object_fields, window, 
     QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=first)
     QTest.mouseMove(view.viewport(), end)
     QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
+    window.flush_chrome()
     assert doc.object(11).position[:2] == pytest.approx((-500, 2000), abs=60)
     assert doc.object(11).position[2] == 75 and doc.history.labels == ("Move objects",)
     QTest.keyClick(view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
     assert doc.objects == initial
+    window.flush_chrome()
     QTest.keyClick(view, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
     assert doc.object(11).position[2] == 75
     properties = window.properties_dock
@@ -444,6 +453,7 @@ def m1_window(window, app):
     from editing_helpers import object_map
     doc = object_map(); window.show_document(doc); app.processEvents()
     window.controllers.objects.select([11,12])
+    window.flush_chrome()
     return window, doc
 
 
@@ -524,6 +534,7 @@ def test_properties_dock_ambiguous_primary_disables_and_drops_stale_target(windo
 def test_properties_dock_missing_primary_disables_and_drops_stale_target(m1_window, app):
     window, doc = m1_window
     window.controllers.objects.select([11])
+    window.flush_chrome()
     dock = window.properties_dock
     health = dock.editors["health"]
     before = (doc.preview_bytes, doc._object_snapshot(), doc.history.labels, doc.dirty)
@@ -566,6 +577,7 @@ def test_mixed_checkbox_click_applies_to_selection(window, app, key):
     assert doc.field_values([11, 12], key) is editor.isChecked()
     assert doc.dirty and len(doc.history.labels) == 1
     assert doc.undo() and doc.objects == original and not doc.dirty
+    window.flush_chrome()
     assert editor.checkState() == Qt.PartiallyChecked
 
 
@@ -608,11 +620,11 @@ def test_legacy_docks_reach_new_settings(m1_window):
 @pytest.mark.parametrize("key,value", [("health",10),("angle_z",90),("x",90)])
 def test_draft_target_captured_at_first_edit(m1_window,key,value):
     w,doc=m1_window; dock=w.properties_dock; objects=w.controllers.objects
-    objects.select([13]); objects.select([11,12])
+    objects.select([13]); objects.select([11,12]); w.flush_chrome()
     widget=getattr(dock,key) if key == "x" else dock.editors[key]
     old=doc.objects; draft(widget,value)
     captured=dock._drafts[key]
-    objects.select([13]); prepared=dock.prepare_pending()
+    objects.select([13]); w.flush_chrome(); prepared=dock.prepare_pending()
     assert prepared and captured.objectids == (11,12) and captured.document_id == id(doc)
     assert all(e.commit() is not False for e in prepared)
     assert doc.object(13) == old[2] and len(doc.history.labels) == 1
@@ -626,7 +638,7 @@ def test_selection_change_between_prepare_and_commit_keeps_target(m1_window,key,
     w,doc=m1_window;dock=w.properties_dock
     widget=getattr(dock,key) if key == "y" else dock.editors[key]
     draft(widget,value);prepared=dock.prepare_pending();old=doc.object(13)
-    w.controllers.objects.select([13]);assert all(e.commit() is not False for e in prepared)
+    w.controllers.objects.select([13]);w.flush_chrome();assert all(e.commit() is not False for e in prepared)
     assert doc.object(13) == old and len(doc.history.labels) == 1
     if key == "y": assert [doc.object(i).position[1] for i in (11,12)] == [90,90]
     else: assert doc.field_values([11,12],key) == pytest.approx(value)

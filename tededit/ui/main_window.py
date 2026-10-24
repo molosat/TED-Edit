@@ -3,6 +3,7 @@
 import html
 import math
 import os
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 import sys
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QL
                                QPushButton, QTabWidget)
 
 from .. import brushes, collector, kernel
+from ..changes import FULL, object_delta
 from ..autosave import AutosaveStore
 from ..document import UNVERIFIED, MapDocument, SaveRefused
 from ..definitions import forget_parsed_xml
@@ -292,6 +294,13 @@ class MainWindow(QMainWindow):
         self._shell_refresh_timer = QTimer(self)
         self._shell_refresh_timer.setSingleShot(True)
         self._shell_refresh_timer.timeout.connect(self._drain_shell_refresh)
+        # The chrome (actions, Properties, controllers, bindings) refreshes
+        # once per event-loop turn, and after an open stroke closes.
+        self._chrome_pending = set()
+        self._chrome_timer = QTimer(self)
+        self._chrome_timer.setSingleShot(True)
+        self._chrome_timer.timeout.connect(self._run_chrome)
+        self._object_types = None
         session = self.controllers.session_controller
         session.changed.connect(self._session_setting_changed)
         self._tool_view_keys = {}
@@ -396,6 +405,7 @@ class MainWindow(QMainWindow):
         self._restore_layout()
         self.statusBar().showMessage("Open a .ted map")
         self._request_actions()
+        self.flush_chrome()          # the window opens with its chrome in step
         self._find_game()
         call_later(0, self, self._warm_chrome_glyphs)
         call_later(0, self, self._prepare_first_switch)
@@ -904,6 +914,9 @@ class MainWindow(QMainWindow):
         self.test_loop.map_replaced()     # no pending close or relaunch survives the map (W7)
         if self.document is not None and self._document_changed in self.document.callbacks:
             self.document.callbacks.remove(self._document_changed)
+        hooks = getattr(self.document, "recovery_hooks", None)
+        if hooks is not None and self._recovery_needed in hooks:
+            hooks.remove(self._recovery_needed)
         self.session.set_document("map", None)
 
     def _commit_pending_edits(self):
@@ -941,6 +954,9 @@ class MainWindow(QMainWindow):
         self._sync_verification()
         self._configure_settings_panel(document)
         document.callbacks.append(self._document_changed)
+        hooks = getattr(document, "recovery_hooks", None)
+        if hooks is not None and self._recovery_needed not in hooks:
+            hooks.append(self._recovery_needed)
         self._show_snapshot(document.to_model())
         self._height_stale = document.lighting_stale
         self.controllers.session_controller.set("recompute_lighting", document.lighting_stale)
@@ -956,7 +972,10 @@ class MainWindow(QMainWindow):
             self.controllers.view.notice = "This is not a land map; editing is read-only."
             if self.layers_dock is not None:
                 self.layers_dock.notice.setText(self.controllers.view.notice)
+        # A replaced map's chrome is refreshed at once: none of it may show
+        # the previous map once the new one is on screen.
         self._request_actions()
+        self.flush_chrome()
         call_later(0, self, self._prepare_first_switch)   # the docks gained children for this map
         if document.heights is not None:
             call_later(0, self, self._warm_slope_rule)
@@ -970,6 +989,7 @@ class MainWindow(QMainWindow):
         self.template_provider.document = None
         self._refresh_templates()
         self._request_actions()
+        self.flush_chrome()
 
     def _show_snapshot(self, model):
         self.model = model
@@ -1074,7 +1094,8 @@ class MainWindow(QMainWindow):
         dock = self.layers_dock
         return dock.state(key) if dock is not None else self.controllers.view.state(key)
 
-    def update_layers(self, window=None):
+    def _update_raster(self, window=None):
+        """Composite the visible rasters (of ``window``) into the 2D view."""
         if self.model is None:
             return
         planes = []
@@ -1089,6 +1110,11 @@ class MainWindow(QMainWindow):
             shape = (window[0].stop-window[0].start, window[1].stop-window[1].start)
         rgba = composite(planes) if planes else np.zeros(shape + (4,), np.uint8)
         self.view.set_raster(rgba, window)
+
+    def update_layers(self, window=None):
+        if self.model is None:
+            return
+        self._update_raster(window)
         self.view.set_objects_visible(*self._layer_state("objects"))
         for family in self.view.feature_items:
             self.view.set_features_visible(family, *self._layer_state(family))
@@ -1180,12 +1206,129 @@ class MainWindow(QMainWindow):
     def _document_changed(self, document):
         if document is not self.document:
             return
+        change = getattr(document, "change", None) or FULL
         self._autosave_revision += 1
         self._settle_timer.start(collector.delay_ms())
         self._stop_idle_wait()       # editing: the next settle waits again
         self.idle_verifier.stop_wait()
-        self._sync_verification()    # undo and redo bring back a pair's own state
+        # Undo and redo bring back a pair's own state: the indicator follows
+        # at the coalesced chrome turn (a stroke's at its release).
+        self._defer_chrome("verification")
         self._schedule_overdue_sweep()
+        if change.resync:
+            self._resync_display(document)
+            return
+        if (change.full or change.settings_changed
+                or (self.model.width, self.model.height) != (document.width, document.height)):
+            self._full_document_changed(document)
+            return
+        stamp = change.stroke_active
+        if stamp and not (change.objects or change.families):
+            # A brush stamp: the raster window and the 3D upload now, the
+            # rest once, at the stroke's closing change.
+            if change.planes:
+                self.model = document.to_model()
+                self.view.set_feature_model(self.model)
+                self._apply_planes(document, change, stamp=True)
+            return
+        if not change.content:
+            self._request_actions()      # a save, or a paste's count
+            return
+        self.model = document.to_model()
+        self.view.set_feature_model(self.model)
+        self._model_settings_revision = getattr(document, "settings_revision", None)
+        if change.families:
+            self.view.sync_features(self.model, families=change.families)
+            for family in change.families:
+                self.view.set_features_visible(family, *self._layer_state(family))
+            self._request_feature_textures()
+            self._configure_features(self.model, document.editable)
+            if self.controllers.tool() == "AI Zones":
+                self.view.select_feature("zones", self.controllers.zones.record, center=False)
+        if change.objects:
+            self.view.sync_objects(self.model, self.session.selection, changed=change.objects)
+            if self.objects_dock is not None:
+                self.objects_dock.sync_objects(self.model, change.objects)
+            self._set_selection(self.session.selection)
+            if change.objects_added or change.objects_removed or change.objects_changed:
+                # The baseline is set whenever the catalogue is refreshed
+                # (every displayed document): the first edit compares too.
+                if frozenset(o.type_crc for o in self.model.objects) != self._object_types:
+                    self._refresh_templates()
+        if change.planes:
+            self._apply_planes(document, change, stamp=stamp)
+        if not stamp and (not change.planes or change.stroke_end):
+            self._terrain_dirty = True
+            self._rebuild_terrain_features()
+            if self.view_host.three_d_active():
+                self._sync_terrain()
+        self._request_actions()
+
+    def _apply_planes(self, document, change, *, stamp):
+        """A plane change: re-render the raster window it names. A stamp
+        stops at the 2D raster and the 3D upload; the closing change of a
+        stroke (already drawn stamp by stamp) refreshes the rest once."""
+        plane = tuple(change.planes)
+        if not stamp:
+            if "heights" in change.planes:
+                with self.binder.batched() if self.shell is not None else nullcontext():
+                    self._refresh_height_map()
+            if "layers" in change.planes:
+                self._configure_layers(self.model)
+        if stamp or not change.stroke_end:
+            affected = self._render_rasters(change.window, plane)
+            self._terrain_dirty = True
+            if stamp:
+                self._update_raster(affected)
+                if self.view_host.three_d_active():
+                    self._sync_terrain_model()
+            else:
+                self.update_layers(affected)
+        if not stamp:
+            if document.lighting_stale and not self._height_stale:
+                self.controllers.session_controller.set("recompute_lighting", True)
+            self._height_stale = document.lighting_stale
+
+    def _recovery_needed(self, document):
+        """A consumer raised during a notification: the chrome turn resyncs
+        the ones it missed (MapDocument.redeliver), with no further edit."""
+        if document is self.document:
+            self._defer_chrome("recover")
+            self._sync_verification()     # not after a recovery that may fail again
+
+    def _resync_display(self, document):
+        """Rebuild the views, docks and rasters from ``document`` without
+        comparing against the shown model (recovery after a consumer raised:
+        the shown state may have advanced before the failure). Keeps the
+        view's transform, the selection and the tool."""
+        view = self.view
+        zone_mode, zone_index = view.zone_mode, view.zone_index
+        self.model = document.to_model()
+        self._model_settings_revision = getattr(document, "settings_revision", None)
+        view.show_model(self.model)
+        view.zone_mode, view.zone_index = zone_mode, zone_index
+        view.set_type_names(self.type_names)
+        view.set_hidden_objects(view.hidden_objects)
+        self._rasters, self._elevation_limits = {}, None
+        self._render_rasters()
+        self._configure_layers(self.model)
+        self._configure_features(self.model, document.editable)
+        self._request_feature_textures()
+        self.update_layers()
+        if self.objects_dock is not None:
+            self.objects_dock.configure(self.model)
+        self._refresh_height_map()
+        self._refresh_templates()
+        self._set_selection(self.session.selection)
+        self._terrain_dirty = True
+        if self.view_host.three_d_active():
+            self._sync_terrain()
+        self._height_stale = document.lighting_stale
+        self._request_actions()
+
+    def _full_document_changed(self, document):
+        """Resync every view and the chrome from ``document`` (a full
+        change: a transform, a settings edit or an unspecified notification)."""
         if (self.model.width, self.model.height) != (document.width, document.height):
             self._refresh_height_map()
             # Recreate dimension-dependent rasters, scene bounds, feature grids
@@ -1223,9 +1366,10 @@ class MainWindow(QMainWindow):
         if previous_objects != self.model.objects:
             self.view.sync_objects(self.model, self.session.selection)
             if self.objects_dock is not None:
-                self.objects_dock.sync_objects(self.model, self.controllers.objects._changed_ids)
+                added, removed, changed = object_delta(previous_objects, self.model.objects)
+                self.objects_dock.sync_objects(self.model, added | removed | changed)
             self._set_selection(self.session.selection)
-            if {o.type_crc for o in previous_objects} != {o.type_crc for o in self.model.objects}:
+            if frozenset(o.type_crc for o in self.model.objects) != self._object_types:
                 self._refresh_templates()
         if object_only:
             self._terrain_dirty = True
@@ -1324,21 +1468,86 @@ class MainWindow(QMainWindow):
 
     def _sequence_history_changed(self, kind, _document):
         # Cinematic and replay edits and undos; the map's refresh through
-        # _document_changed.
+        # _document_changed. A map stroke that closed releases held chrome.
         if kind != "map":
             self._undo_target_changed()
+        elif self._chrome_pending and not self._closed and not self._chrome_held():
+            if not self._chrome_timer.isActive():
+                self._chrome_timer.start(0)
 
     def _request_actions(self):
         if self._shell_refresh_depth or self._shell_refresh_notifications:
             self._actions_requested = True
         else:
-            self._update_actions()
+            self._defer_chrome("actions")
 
     def _request_object_actions(self, *_):
         if self._shell_refresh_depth or self._shell_refresh_notifications:
             self._object_actions_requested = True
         else:
-            self._update_object_actions()
+            self._defer_chrome("objects")
+
+    def _defer_chrome(self, part):
+        """Ask for one chrome refresh at the next event-loop turn; while a
+        stroke is open, at its close."""
+        self._chrome_pending.add(part)
+        if not self._closed and not self._chrome_held() and not self._chrome_timer.isActive():
+            self._chrome_timer.start(0)
+
+    def _binder_held(self):
+        """A map notification is being sent: binder refreshes wait."""
+        return getattr(self.document, "change", None) is not None and not self._closed
+
+    def _binder_requested(self):
+        self._defer_chrome("bindings")
+
+    def _chrome_held(self):
+        doc = self.document
+        history = getattr(doc, "history", None)
+        return history is not None and history.stroke is not None
+
+    def flush_chrome(self):
+        """Run a pending chrome refresh now (the timer's work)."""
+        self._chrome_timer.stop()
+        self._run_chrome()
+
+    @Slot()
+    def _run_chrome(self):
+        if self._closed or not self._chrome_pending:
+            return
+        if self._chrome_held():
+            return                       # the stroke's close asks again
+        # First, and whatever a consumer does: the indicator depends on no
+        # recovery or refresh succeeding.
+        self._sync_verification()
+        redeliver = getattr(self.document, "redeliver", None)
+        if redeliver is not None:
+            redeliver()                  # consumers a failed dispatch missed
+        parts, self._chrome_pending = self._chrome_pending, set()
+        if self._shell_refresh_depth or self._shell_refresh_notifications:
+            # A shell refresh scope drains the requests when it ends.
+            self._actions_requested |= "actions" in parts
+            self._object_actions_requested |= "objects" in parts
+            return
+        self._refresh_chrome(parts)
+
+    def _refresh_chrome(self, parts):
+        binder = self.binder if self.shell is not None else None
+        batch = binder.batched() if binder is not None else nullcontext()
+        with batch:
+            if "actions" in parts:
+                self._sync_actions()
+            else:
+                # The selection decides the object commands' states (Q / E
+                # rotate in the 3D view): they follow it without a full pass.
+                for command_id in self.command_actions:
+                    if command_id.startswith("objects."):
+                        self._sync_command(command_id)
+            self._sync_object_actions()
+            self.controllers.refresh()
+            self._update_cinematic()
+            self._update_replay_view()
+            self._sync_verification()
 
     def _sync_refresh_deferral(self):
         self._shell_refresh_depth = len(self._shell_refresh_tokens)
@@ -1424,6 +1633,11 @@ class MainWindow(QMainWindow):
         self._end_shell_refresh(self._begin_shell_refresh())
 
     def _update_actions(self):
+        self._chrome_pending.discard("actions")
+        self._chrome_pending.discard("objects")
+        self._refresh_chrome({"actions"})
+
+    def _sync_actions(self):
         doc = self.document
         if self.tools_dock is not None:
             self.tools_dock.height_map.set_available()
@@ -1437,8 +1651,6 @@ class MainWindow(QMainWindow):
         session = self.controllers.session_controller
         self.undo_action.setText(session.undo_text())
         self.redo_action.setText(session.redo_text())
-        self.controllers.refresh()
-        self._request_object_actions()
 
 
 
@@ -1758,9 +1970,12 @@ class MainWindow(QMainWindow):
 
 
     def _update_object_actions(self, *_):
+        self._chrome_pending.discard("objects")
+        self._refresh_chrome({"objects"})
+
+    def _sync_object_actions(self):
         if not hasattr(self, "delete_action"):
             return
-        from .. import templates
         doc = self.document
         feature_capability = getattr(doc, "feature_capability", None)
         decal_gate = feature_capability("decals", "delete") if callable(feature_capability) else None
@@ -1786,12 +2001,12 @@ class MainWindow(QMainWindow):
         if self.properties_dock is not None:
             self.properties_dock.configure(obj, self.type_names, bool(editable and not objects.active()),
                                            move_enabled=writes, space=objects.space())
-        self.controllers.refresh()
-        self._update_cinematic()
-        self._update_replay()
+
+    def _update_replay_view(self):
+        self.view.set_replay(self.session.replay_document, self.session.playback["replay"])
 
     def _update_replay(self, *_):
-        self.view.set_replay(self.session.replay_document, self.session.playback["replay"])
+        self._update_replay_view()
         self._update_cinematic()
 
 
@@ -1971,6 +2186,9 @@ class MainWindow(QMainWindow):
         self._place_gesture(gx, gy, gx, gy, False)
 
     def _refresh_templates(self):
+        # The object types the catalogue was built for; a delta that
+        # changes them refreshes it again.
+        self._object_types = frozenset(o.type_crc for o in getattr(self.document, "objects", ()))
         if self.placement_dock is not None:
             self.placement_dock.provider = self.template_provider
             self.placement_dock.refresh()
@@ -2039,7 +2257,9 @@ class MainWindow(QMainWindow):
             f"clamps: {result.clamps} | objects: {result.object_operations} | lighting: {lighting} | backup: {result.backup_path or 'none'}")
         self._remember(result.path)
         self._clear_autosave()
+        # The title and Save state follow a save at once.
         self._request_actions()
+        self.flush_chrome()
         self._settle_timer.start(collector.delay_ms())
         self.controllers.gameplay.saved()       # Check map on save, when the option is on
         return True
@@ -2114,11 +2334,14 @@ class MainWindow(QMainWindow):
         """At close, before the unsaved-changes prompt: run the owed check
         now, so a failure is known before Save is offered."""
         document = self.document
-        if (document is not None and getattr(document, "verification", None) == "pending"
-                and document.dirty):
+        if document is None or not document.dirty:
+            return
+        state = getattr(document, "verification", None)
+        if state == "pending":
             self.idle_verifier.stop_wait()
             document.verify_now()
-            self._sync_verification()
+        if state not in (None, "verified"):
+            self._sync_verification()     # the prompt and the indicator agree
 
     def save_as(self, _checked=False):
         if self.document is None:
@@ -2129,7 +2352,12 @@ class MainWindow(QMainWindow):
     def _confirm_unsaved(self):
         if self.document is None or not self.document.dirty:
             return True
-        answer = QMessageBox.question(self, "Unsaved map changes", "Save changes before continuing?",
+        text = "Save changes before continuing?"
+        if self.verification_failed:
+            text += ("\n\nThe edited map failed the kernel's whole-file check "
+                     f"({self.document.verification_error}): Save offers to replay the edits "
+                     "from the last verified state first.")
+        answer = QMessageBox.question(self, "Unsaved map changes", text,
                                       QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
                                       | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
         if answer == QMessageBox.StandardButton.Save:
@@ -2185,6 +2413,7 @@ class MainWindow(QMainWindow):
             self.thumbnail_manager.task_starter = None
             self.autosave_timer.stop()
             self._shell_refresh_timer.stop()
+            self._chrome_timer.stop()
             self._settle_timer.stop()
             self._stop_idle_wait()
             self.idle_verifier.detach()
@@ -3055,23 +3284,36 @@ class MainWindow(QMainWindow):
             if context is None or not context.isValid():
                 self._terrain_failed("A desktop OpenGL 3.3 context could not be created")
 
+    def _upload_terrain_model(self):
+        if self._terrain_dirty:
+            retained = self.controllers.camera.current()
+            retain = getattr(self, "_camera_document", None) is self.document
+            self.terrain_view.set_model(self.model)
+            if hasattr(self.terrain_view, "set_document"):
+                self.terrain_view.set_document(self.document)
+            self._camera_document = self.document
+            if retain:
+                self.controllers.camera.set_pose(retained)
+            self._terrain_dirty = False
+            self._apply_terrain_features()
+        visible, opacity = self._layer_state("passability")
+        self.terrain_view.set_overlay(self._rasters.get("passability") if visible else None, opacity)
+
+    def _sync_terrain_model(self):
+        """A brush stamp's 3D part: the model (the view uploads the changed
+        window) and the passability overlay; nothing else a stamp changes."""
+        if self.terrain_view is None or self.model is None:
+            return
+        try:
+            self._upload_terrain_model()
+        except Exception as exc:
+            self._terrain_failed(str(exc))
+
     def _sync_terrain(self):
         if self.terrain_view is None or self.model is None:
             return
         try:
-            if self._terrain_dirty:
-                retained = self.controllers.camera.current()
-                retain = getattr(self, "_camera_document", None) is self.document
-                self.terrain_view.set_model(self.model)
-                if hasattr(self.terrain_view, "set_document"):
-                    self.terrain_view.set_document(self.document)
-                self._camera_document = self.document
-                if retain:
-                    self.controllers.camera.set_pose(retained)
-                self._terrain_dirty = False
-                self._apply_terrain_features()
-            visible, opacity = self._layer_state("passability")
-            self.terrain_view.set_overlay(self._rasters.get("passability") if visible else None, opacity)
+            self._upload_terrain_model()
             if hasattr(self.terrain_view, "set_wireframe"):
                 self.terrain_view.set_wireframe(self._layer_state("wireframe")[0])
             self._sync_terrain_tool()

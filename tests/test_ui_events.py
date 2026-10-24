@@ -99,11 +99,13 @@ def test_dock_buttons_fields_history_and_overlay(window, app, object_map):
 def test_objects_target_and_position_from_selection(window, app, object_map):
     dock, doc = load(window, object_map)
     window._set_selection({11, 12})
+    window.flush_chrome()
     dock.add_event()
     assert dock.document.entry(0).object_ids == [11, 12]
     assert dock.objects_button.isEnabled() and not dock.position_button.isEnabled()
     assert len(window.view.replay_items) == 4  # marker, label, two object lines
     window._set_selection({11})
+    window.flush_chrome()
     assert dock.position_button.isEnabled()
     dock.position_from_selection()
     assert dock.document.entry(0).position == doc.object(11).position
@@ -115,6 +117,7 @@ def test_objects_target_and_position_from_selection(window, app, object_map):
     assert previous_path.elementCount() >= 2
     previous = previous_path.elementAt(0)
     doc.move_object(11, 40, 60, keep_z=True)
+    window.flush_chrome()
     current_path = window.view.replay_items[0].path()
     assert current_path.elementCount() >= 2
     current = current_path.elementAt(0)
@@ -124,8 +127,10 @@ def test_objects_target_and_position_from_selection(window, app, object_map):
     dock.target_from_selection()
     assert dock.document.entry(0).target == 11
     window._set_selection({11, 12})
+    window.flush_chrome()
     assert not dock.target_button.isEnabled()
     window._set_selection(set())
+    window.flush_chrome()
     assert not dock.objects_button.isEnabled()
     dock.set_document(None)
 

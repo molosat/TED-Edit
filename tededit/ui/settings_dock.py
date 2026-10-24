@@ -536,6 +536,10 @@ class EnvironmentEditor(QWidget):
     def refresh(self, *_, force=False):
         if self._loading or self._deferred or self.document is None:
             return
+        change = getattr(self.document, "change", None)
+        if (not force and change is not None and not change.full and not change.settings_changed
+                and not change.saving):
+            return      # objects, features and planes are not settings reads (settings_revision)
         if self._follow_map and not force and not self.isVisible():
             # Modern's hidden page: one refresh at idle after a burst of edits.
             if not self._stale:

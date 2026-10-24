@@ -72,6 +72,7 @@ def test_shift_dialog_calls_document_and_refreshes(window, transform_map, monkey
     monkeypatch.setattr(doc, "shift_map", spy)
     monkeypatch.setattr(main_window.ShiftMapDialog, "exec", accept)
     window.shift_map_action.trigger()
+    window.flush_chrome()
     assert calls == [((3, -2), {"move_tracks": True, "move_decals": True})]
     assert window.model.objects == doc.objects and window.model.tracks == doc.tracks
     assert window.undo_action.isEnabled() and window.statusBar().currentMessage() == "Map shifted"
@@ -88,6 +89,7 @@ def test_rotate_dialog_calls_document_and_reports_deletions(window, transform_ma
     monkeypatch.setattr(doc, "rotate_map", spy)
     monkeypatch.setattr(main_window.RotateMapDialog, "exec", lambda dialog: QDialog.DialogCode.Accepted)
     window.rotate_map_action.trigger()
+    window.flush_chrome()
     assert calls == [90.]
     assert "1 object deleted" in window.statusBar().currentMessage()
     assert window.model.objects == doc.objects
@@ -149,6 +151,7 @@ def test_resize_dialog_calls_document_and_rebuilds_views(window, canvas_map, mon
     assert doc.preview_bytes == raw and window.model.heights.shape == (63, 63)
     assert window.view._raster.pixmap().size().toTuple() == (63, 63)
     assert terrain.models[-1].heights.shape == (63, 63)
+    window.flush_chrome()
     window.redo_action.trigger()
     assert terrain.models[-1].heights.shape == (32, 94)
     window.tabs.setCurrentIndex(0)

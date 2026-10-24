@@ -298,6 +298,7 @@ def test_properties_equal_encoded_commit_consumes_display(make_window, object_ma
     doc = window.document
     doc.rotate_object(11, 100000.)
     window._set_selection([11])
+    window.flush_chrome()
     dock = window.properties_dock
     before = doc.preview_bytes
     type_pending(dock.heading, "100000.001")
@@ -307,6 +308,7 @@ def test_properties_equal_encoded_commit_consumes_display(make_window, object_ma
     else:
         QTest.keyClick(dock.heading, Qt.Key.Key_Return)
     assert doc.preview_bytes is before and doc.object(11).rotation[2] == 100000.
+    window.flush_chrome()
     assert dock.heading.value() == 100000.
     assert dock.prepare_pending() == []
 
@@ -354,11 +356,13 @@ def test_prepared_properties_refresh_current_object(make_window, object_map):
     window.show_document(object_map[0])
     window.controllers.session_controller.set("tool", "Select", force=True)
     window._set_selection([11])
+    window.flush_chrome()
     dock, doc = window.properties_dock, window.document
     type_pending(dock.x, "35")
     edits = dock.prepare_pending()
     assert len(edits) == 1
     window._set_selection([12])
+    window.flush_chrome()
     assert dock.x.value() == 80
     for edit in edits:
         edit.validate()

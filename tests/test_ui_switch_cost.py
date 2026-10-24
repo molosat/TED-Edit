@@ -655,6 +655,7 @@ def test_selection_changed_while_parked_updates_legacy_panels(make_window, objec
     doc, _ = object_map
     assert window.open_map(doc.path)
     window.controllers.objects.select([11])
+    window.flush_chrome()
     assert window.properties_dock.objectid == 11
     assert switch(window, app, "modern") == (True, "")
     window.controllers.objects.select([12])

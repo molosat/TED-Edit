@@ -162,6 +162,7 @@ def test_map_properties_and_settings_share_one_validation_staging(make_window, s
     window.show_document(settings_map[0])
     window.controllers.session_controller.set("tool", "Select", force=True)
     window._set_selection([11])
+    window.flush_chrome()
     doc = window.document
     before = doc.preview_bytes
     type_pending(window.properties_dock.x, "35")

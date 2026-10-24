@@ -131,6 +131,7 @@ def test_browse_tool_cannot_delete_previous_object_selection(window, feature_map
     doc, raw = feature_map
     window.show_document(doc)
     window._set_selection({11})
+    window.flush_chrome()
     assert window.delete_action.isEnabled()
     window.tools_dock.set_tool("Tracks")
     window.delete_selected()
@@ -144,6 +145,7 @@ def test_dock_activation_clears_prior_objects_and_activates_inspection(window, f
     doc, raw = feature_map
     window.show_document(doc)
     window._set_selection({11})
+    window.flush_chrome()
     assert window.delete_action.isEnabled()
     window.features_dock.selectors[family].activated.emit(0)
     assert not doc.selection and not window.view.selected_ids()

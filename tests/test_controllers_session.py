@@ -93,6 +93,7 @@ def test_window_menus_come_from_the_registry(window, make_map):
     assert window.open_map(doc.path)
     assert window.save_action.isEnabled() and not window.undo_action.isEnabled()
     brushes.raise_height(window.document, Brush(radius=55, strength=25), (60, 40))
+    window.flush_chrome()
     assert window.undo_action.isEnabled() and window.undo_action.text().startswith("Undo ")
     window.undo_action.trigger()
     assert not window.document.dirty
