@@ -13,7 +13,7 @@ import struct
 from dataclasses import dataclass
 from typing import Sequence
 
-from eaw_formats.ted_format import ChunkNode, RawBody, TedParseError, parse
+from eaw_formats.ted_format import ChunkNode, RawBody, TedParseError, parse, parse_reusing
 from eaw_formats.ted_populate import (
     PlanError,
     PopulateRefusal,
@@ -270,13 +270,17 @@ class Patch:
 
 
 def differential_gate_multi(
-        original_bytes: bytes, staged_bytes: bytes, patches: Sequence[Patch]) -> None:
+        original_bytes: bytes, staged_bytes: bytes, patches: Sequence[Patch], *,
+        original_tree=None) -> None:
     """Prove that staging changed only the masked bytes of each patch's
     selected elements, across every patched chunk, in ONE whole-file
     equality: the expected file is the original with every patch applied at
     its own chunk's payload offset (offsets and lengths come from the
     ORIGINAL parse; every writer replaces payloads in place at the same
-    length, so a length change refuses rather than passes)."""
+    length, so a length change refuses rather than passes).
+    ``original_tree`` is a parse of ``original_bytes`` the caller holds;
+    it replaces that parse only while it still represents those bytes
+    (``ted_format.parse_reusing``), so the proof is always of the bytes."""
     normalised = [(_CELLS_PATH if patch.chunk_path is None else tuple(patch.chunk_path), patch)
                   for patch in patches]
     seen = set()
@@ -291,7 +295,7 @@ def differential_gate_multi(
         label = "heightfield" if patch.chunk_path is None else f"chunk at {_path_label(path)}"
         try:
             if original is None:
-                original = parse(original_bytes)
+                original = parse_reusing(original_bytes, original_tree)
             cells = original.find_all(path)
             if (len(cells) != 1 or not isinstance(cells[0], ChunkNode)
                     or not isinstance(cells[0].body, RawBody)):
@@ -325,7 +329,7 @@ def differential_gate_multi(
 def differential_gate(
         original_bytes: bytes, staged_bytes: bytes, selected: frozenset[int],
         expected: Sequence[int], *, byte_mask: int = 0x0000FFFF,
-        chunk_path=None) -> None:
+        chunk_path=None, original_tree=None) -> None:
     """Prove that staging changed only the masked bytes of selected samples.
 
     Default mask = the low s16 (slice 1 height writes). Slice 2 passes
@@ -334,29 +338,38 @@ def differential_gate(
     passability path with ``byte_mask=0xFFFFFFFF`` (whole u32 elements).
     Since slice 5 this is the one-patch form of ``differential_gate_multi``
     (resolved as a module global, so a stub on the multi form intercepts
-    every caller of this function too).
+    every caller of this function too). ``original_tree`` is as there.
     """
     differential_gate_multi(
         original_bytes, staged_bytes,
-        (Patch(selected, expected, byte_mask, chunk_path),))
+        (Patch(selected, expected, byte_mask, chunk_path),),
+        original_tree=original_tree)
 
 
-def kernel_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
-    """Run the population kernel gate after chaining parse failures locally."""
+def kernel_gate(original_bytes: bytes, staged_bytes: bytes, *,
+                original_tree=None, staged_tree=None) -> None:
+    """Run the population kernel gate after chaining parse failures locally.
+
+    Each input is parsed once and that tree is what the population gate
+    reads. ``original_tree`` / ``staged_tree`` are parses of those bytes
+    the caller holds; each replaces its parse only while it still
+    represents its bytes (``ted_format.parse_reusing``)."""
     try:
-        parse(original_bytes)
-        parse(staged_bytes)
+        original = parse_reusing(original_bytes, original_tree)
+        staged = parse_reusing(staged_bytes, staged_tree)
     except (TedParseError, TerrainRefusal) as exc:
         raise PopulateRefusal(
             "kernel-gate", f"kernel input does not parse: {exc}") from exc
-    population_kernel_gate(original_bytes, staged_bytes)
+    population_kernel_gate(original, staged)
 
 
-def registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
-    """Read both heightfields back and require matching dimensions."""
+def registry_gate(original_bytes: bytes, staged_bytes: bytes, *,
+                  original_tree=None, staged_tree=None) -> None:
+    """Read both heightfields back and require matching dimensions.
+    The tree keywords are the caller's parses, as for kernel_gate."""
     try:
-        original_grid = read_height_grid(parse(original_bytes))
-        staged_grid = read_height_grid(parse(staged_bytes))
+        original_grid = read_height_grid(parse_reusing(original_bytes, original_tree))
+        staged_grid = read_height_grid(parse_reusing(staged_bytes, staged_tree))
         staged_grid.s16_values
     except (TedParseError, TerrainRefusal) as exc:
         raise PopulateRefusal(

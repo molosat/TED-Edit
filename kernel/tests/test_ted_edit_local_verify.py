@@ -833,7 +833,7 @@ def test_copy_on_write_check_sharing_detects_in_place_and_replaced_nodes():
 
 def test_the_local_tree_gets_rebased_memos_equal_to_a_fresh_walk(monkeypatch):
     before = reuse._land_three()
-    tree = ted_format.parse(before)
+    tree = ted_format.parse(before, sealed=True)  # memos are kept for sealed trees only
     ops = reuse._moves(2)(before)
     after, _, out = ted_edit.apply_edits(before, ops, kind="land", before_tree=tree,
                                          return_tree=True, verify="local")

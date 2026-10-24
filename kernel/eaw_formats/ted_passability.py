@@ -4,14 +4,14 @@ the registry and editor-survival gates. Storage is TRANSPOSED relative to
 the heightfield: p = ix * height + iy."""
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import struct
 from dataclasses import dataclass
 from typing import Sequence
 
-from eaw_formats.ted_format import ChunkNode, RawBody, TedFile, TedParseError, parse
+from eaw_formats.ted_format import (
+    ChunkNode, CopyOnWrite, RawBody, TedFile, TedParseError, parse, parse_reusing)
 from eaw_formats.ted_populate import PlanError, PopulateRefusal
 from eaw_formats.ted_sculpt import (
     CircleRegion, RectRegion, Region, _validate_region, rasterize_region,
@@ -96,6 +96,12 @@ def payload_bytes(grid: PassabilityGrid) -> bytes:
 
 def write_passability_grid(
         ted: TedFile, grid: PassabilityGrid, new_codes: Sequence[int]) -> TedFile:
+    """Stage a whole passability plane (storage order).
+
+    Returns a new tree that shares every node off the c:1/c:10A path with
+    ``ted``; ``ted`` itself is never modified. A caller that edits the
+    result anywhere else must copy those nodes first (CopyOnWrite).
+    """
     expected_length = grid.width * grid.height
     if len(new_codes) != expected_length:
         raise TerrainRefusal(
@@ -112,9 +118,12 @@ def write_passability_grid(
         raise TerrainRefusal(
             "passability-snapshot-mismatch",
             "target passability grid does not match the supplied snapshot")
-    out = copy.deepcopy(ted)
+    private = CopyOnWrite(ted)
+    private.own_all(PASSABILITY_PATH)
+    out = private.tree
     node = _sole_passability_node(out)
-    node.body.payload = struct.pack(f"<{expected_length}I", *new_codes)
+    assert private.owns(node)
+    node.body = RawBody(struct.pack(f"<{expected_length}I", *new_codes))
     return out
 
 
@@ -280,12 +289,13 @@ def apply_operations(hgrid: HeightGrid, pgrid: PassabilityGrid,
         codes_written=tuple(sorted(written)), operations=tuple(results))
 
 
-def _read_grids(raw: bytes, label: str, error_class: str):
-    """Parse *raw* and read its heightfield and passability grids; any
-    parse or terrain refusal becomes PopulateRefusal(error_class) naming
-    *label* so the receipt says which buffer failed."""
+def _read_grids(raw: bytes, label: str, error_class: str, tree=None):
+    """Parse *raw* (or reuse ``tree``, its parse) and read its heightfield
+    and passability grids; any parse or terrain refusal becomes
+    PopulateRefusal(error_class) naming *label* so the receipt says which
+    buffer failed."""
     try:
-        ted = parse(raw)
+        ted = parse_reusing(raw, tree)
         hgrid = read_height_grid(ted)
         pgrid = read_passability_grid(ted, hgrid)
     except (TedParseError, TerrainRefusal) as exc:
@@ -316,24 +326,33 @@ def _codes_clause(staged_pass: PassabilityGrid) -> None:
             "registry-gate", "staged passability code outside the preserved set")
 
 
-def registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
+def registry_gate(original_bytes: bytes, staged_bytes: bytes, *,
+                  original_tree=None, staged_tree=None) -> None:
     """Typed read-back of the changed surface: dims unchanged, heightfield
     bit-identical, passability readable with every code preserved. Clause
     order A, B, C is normative (a dimension change also changes cells_u32,
-    so A must run before B to keep its own message)."""
-    original_grid, _original_pass = _read_grids(original_bytes, "original", "registry-gate")
-    staged_grid, staged_pass = _read_grids(staged_bytes, "staged", "registry-gate")
+    so A must run before B to keep its own message). ``original_tree`` /
+    ``staged_tree`` are parses of those bytes the caller holds; each
+    replaces its parse only while it still represents its bytes
+    (``ted_format.parse_reusing``)."""
+    original_grid, _original_pass = _read_grids(
+        original_bytes, "original", "registry-gate", original_tree)
+    staged_grid, staged_pass = _read_grids(
+        staged_bytes, "staged", "registry-gate", staged_tree)
     _dims_clause(original_grid, staged_grid)
     _heightfield_identity_clause(original_grid, staged_grid)
     _codes_clause(staged_pass)
 
 
-def codes_registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
+def codes_registry_gate(original_bytes: bytes, staged_bytes: bytes, *,
+                        original_tree=None, staged_tree=None) -> None:
     """Slice 5: clauses A and C without the heightfield-identity clause, for
     a composite transaction (terraform) that legitimately rewrote heights
-    and layers in the same staging."""
-    original_grid, _original_pass = _read_grids(original_bytes, "original", "registry-gate")
-    staged_grid, staged_pass = _read_grids(staged_bytes, "staged", "registry-gate")
+    and layers in the same staging. Tree keywords as for registry_gate."""
+    original_grid, _original_pass = _read_grids(
+        original_bytes, "original", "registry-gate", original_tree)
+    staged_grid, staged_pass = _read_grids(
+        staged_bytes, "staged", "registry-gate", staged_tree)
     _dims_clause(original_grid, staged_grid)
     _codes_clause(staged_pass)
 

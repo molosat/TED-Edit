@@ -10,13 +10,12 @@ gx = x / 20 and gy = y / 20 (docs/the recorded test results, E1 section).
 """
 from __future__ import annotations
 
-import copy
 import math
 import struct
 from dataclasses import dataclass
 from typing import Sequence
 
-from .ted_format import MiniBody, RawBody, TedFile
+from .ted_format import CopyOnWrite, MiniBody, RawBody, TedFile
 
 # E1 evidence flag (pattern: ted_edit.OBJECT_WRITES_VERIFIED). Flipped
 # 2026-09-02 by the corpus census: 252,436 objects on 186 relief maps, the
@@ -148,7 +147,9 @@ def _sole_u32_mini(minis, mini_id, what):
     return struct.unpack("<I", matches[0].payload)[0]
 
 
-def read_height_grid(ted: TedFile) -> HeightGrid:
+def _grid_parts(ted: TedFile) -> tuple[int, int, bytes]:
+    """Width, height and heightfield payload, with every read_height_grid
+    refusal (the samples themselves always decode once these pass)."""
     dims = _sole(ted.find_all(_DIMS_PATH),
                  "terrain properties chunk (c:101/c:0)")
     if not isinstance(dims.body, MiniBody):
@@ -171,6 +172,18 @@ def read_height_grid(ted: TedFile) -> HeightGrid:
             "structure-ambiguous",
             f"heightfield payload is {len(payload)} bytes; expected "
             f"{width * height * 4} for {width}x{height}")
+    return width, height, payload
+
+
+def height_grid_dims(ted: TedFile) -> tuple[int, int]:
+    """(width, height) of the heightfield, refusing exactly as
+    read_height_grid does, without decoding the samples."""
+    width, height, _ = _grid_parts(ted)
+    return width, height
+
+
+def read_height_grid(ted: TedFile) -> HeightGrid:
+    width, height, payload = _grid_parts(ted)
     cells_u32 = struct.unpack(f"<{width * height}I", payload)
     s16_values = tuple(
         ((value & 0xFFFF) - 0x10000) if (value & 0x8000)
@@ -254,6 +267,12 @@ def grid_to_world(
 def write_height_grid(
         ted: TedFile, grid: HeightGrid,
         new_s16: Sequence[int]) -> TedFile:
+    """Stage a low-s16 height plane; bytes 2-3 of every sample preserved.
+
+    Returns a new tree that shares every node off the heightfield path
+    with ``ted``; ``ted`` itself is never modified. A caller that edits
+    the result anywhere else must copy those nodes first (CopyOnWrite).
+    """
     expected_length = grid.width * grid.height
     if len(new_s16) != expected_length:
         raise TerrainRefusal(
@@ -272,14 +291,25 @@ def write_height_grid(
             "height-snapshot-mismatch",
             "target heightfield does not match the supplied snapshot")
 
-    out = copy.deepcopy(ted)
+    return _with_cells_payload(ted, struct.pack(
+        f"<{expected_length}I",
+        *[(cell & 0xFFFF0000) | (value & 0xFFFF)
+          for cell, value in zip(grid.cells_u32, new_s16)]))
+
+
+def _with_cells_payload(ted: TedFile, payload: bytes) -> TedFile:
+    """A copy of ``ted`` whose sole heightfield chunk holds ``payload``.
+
+    Only the chunks on the c:1/c:101/c:5 path are copied (CopyOnWrite);
+    every other node is shared with ``ted``, which is never modified. The
+    copy has no cached source, so ``to_bytes`` always re-encodes it.
+    """
+    private = CopyOnWrite(ted)
+    private.own_all(_CELLS_PATH)
+    out = private.tree
     cells = _sole(out.find_all(_CELLS_PATH), "heightfield chunk (c:101/c:5)")
-    assert isinstance(cells.body, RawBody)
-    cells.body.payload = b"".join(
-        struct.pack(
-            "<I", (grid.cells_u32[i] & 0xFFFF0000)
-            | (new_s16[i] & 0xFFFF))
-        for i in range(expected_length))
+    assert isinstance(cells.body, RawBody) and private.owns(cells)
+    cells.body = RawBody(payload)
     return out
 
 
@@ -289,7 +319,10 @@ LAYER_INDEX_MAX = 63  # loader bound: b2 >= 64 kills the FoC map loader
 def write_layer_indices(
         ted: TedFile, grid: HeightGrid,
         new_b2: Sequence[int]) -> TedFile:
-    """Stage a byte-2 (texture-layer index) plane; bytes 0-1 and 3 preserved."""
+    """Stage a byte-2 (texture-layer index) plane; bytes 0-1 and 3 preserved.
+
+    Shares nodes with ``ted`` and never modifies it, as write_height_grid.
+    """
     expected_length = grid.width * grid.height
     if len(new_b2) != expected_length:
         raise TerrainRefusal(
@@ -308,15 +341,10 @@ def write_layer_indices(
             "height-snapshot-mismatch",
             "target heightfield does not match the supplied snapshot")
 
-    out = copy.deepcopy(ted)
-    cells = _sole(out.find_all(_CELLS_PATH), "heightfield chunk (c:101/c:5)")
-    assert isinstance(cells.body, RawBody)
-    cells.body.payload = b"".join(
-        struct.pack(
-            "<I", (grid.cells_u32[i] & 0xFF00FFFF)
-            | (new_b2[i] << 16))
-        for i in range(expected_length))
-    return out
+    return _with_cells_payload(ted, struct.pack(
+        f"<{expected_length}I",
+        *[(cell & 0xFF00FFFF) | (value << 16)
+          for cell, value in zip(grid.cells_u32, new_b2)]))
 
 
 def terrain_z(ted, x: float, y: float) -> float:

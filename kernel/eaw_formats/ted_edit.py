@@ -37,7 +37,14 @@ from .ted_format import (
     V1_GRAMMAR,
     decode_chunk,
     encode_chunk,
+    _seal_view,
+    body_kind,
+    can_reuse,
+    is_sealed,
     parse,
+    _encode_checkpointed,
+    parse_checkpointed,
+    trees_equal_checkpointed,
 )
 from .ted_views import MapView, ViewMemos, _resolve_single
 
@@ -979,10 +986,14 @@ def _delete_span(ted, planned, by_type=None):
 # MapView memos (placement walks, degradation verdicts, the OBJECTID index)
 # per tree, kept while the tree lives so that planning on a tree a caller
 # keeps (TED-Edit plans every edit on the tree it shows) walks it once, not
-# once per call. A tree passed to plan_ops or apply_edits must not change
-# afterwards: that has always been the before_tree contract.
-# The entry holds the memos and a weak reference, never the TedFile, so it
-# does not keep a tree alive; the weak reference drops it when the tree dies.
+# once per call. They are kept only for sealed trees (ted_format.parse(...,
+# sealed=True) and the trees apply_edits returns), which cannot change
+# after the memos were derived; an unsealed tree is planned afresh each call.
+# The entry holds the memos, a weak reference, never the TedFile, so it
+# does not keep a tree alive (the weak reference drops it when the tree
+# dies), and the tree's seal generation: a tree unsealed by an explicit
+# object-level call and sealed again is a new seal and never meets the
+# memos of the old one.
 # Only the most recent trees keep theirs. It is a cache: a lost entry (two
 # threads racing on it) only costs one walk.
 _TREE_MEMOS: dict[int, tuple] = {}
@@ -995,11 +1006,21 @@ def _forget_tree_memos(key, ref):
         _TREE_MEMOS.pop(key, None)
 
 
+def _memo_entry(ted):
+    """The memo entry of ``ted``, only while it is the same sealed object
+    with the same seal generation as when the memos were made."""
+    entry = _TREE_MEMOS.get(id(ted))
+    if (entry is None or entry[0]() is not ted or not is_sealed(ted)
+            or entry[2] != ted._seal_generation):
+        return None
+    return entry
+
+
 def _remember_tree_memos(ted, memos) -> None:
     key = id(ted)
     _TREE_MEMOS.pop(key, None)
     _TREE_MEMOS[key] = (weakref.ref(ted, functools.partial(_forget_tree_memos, key)),
-                        memos)
+                        memos, ted._seal_generation)
     while len(_TREE_MEMOS) > _TREE_MEMOS_MAX:
         try:
             _TREE_MEMOS.pop(next(iter(_TREE_MEMOS)), None)
@@ -1008,8 +1029,10 @@ def _remember_tree_memos(ted, memos) -> None:
 
 
 def _tree_memos(ted) -> ViewMemos:
-    entry = _TREE_MEMOS.get(id(ted))
-    if entry is not None and entry[0]() is ted:
+    if not is_sealed(ted):
+        return ViewMemos(ted)
+    entry = _memo_entry(ted)
+    if entry is not None:
         return entry[1]
     memos = ViewMemos(ted)
     _remember_tree_memos(ted, memos)
@@ -1547,8 +1570,8 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script, *,
     """
     try:
         if before_ted is None:
-            before_ted = parse(before)
-        after_ted = parse(after)
+            before_ted = parse(before, sealed=True)
+        after_ted = parse(after, sealed=True)
     except Exception as exc:
         raise PostconditionFailed(
             f"could not verify the re-parsed edit postconditions: {exc}") from exc
@@ -1718,14 +1741,14 @@ def _framing_preserved(private) -> bool:
     """
     tree, original = private.tree, private.original
     if (len(tree.roots) != len(original.roots) or tree.tail != original.tail
-            or tree.degradations != original.degradations):
+            or list(tree.degradations) != list(original.degradations)):
         return False
     if not all(_same_node(private, o, n) for o, n in zip(original.roots, tree.roots)):
         return False
     for before_node, node in private.replaced.values():
         span = node.src_span
         if (node.type_id != before_node.type_id or span != before_node.src_span
-                or type(node.body) is not type(before_node.body)
+                or body_kind(node.body) is not body_kind(before_node.body)
                 or 8 + (node.raw_size_word & 0x7FFFFFFF) != span.length):
             return False
         body, before_body = node.body, before_node.body
@@ -1867,32 +1890,78 @@ def verify_local(before: bytes, after: bytes, script, private, remaining_ops) ->
             f"could not verify the edit postconditions locally: {exc}") from exc
 
 
-def verify_full(after: bytes, after_tree: TedFile) -> TedFile:
+def _checkpoint_call(checkpoint, raised):
+    """Call a verify_full checkpoint, noting what it raises, so that a
+    TedParseError of the caller's is not taken for the parser's."""
+    try:
+        checkpoint()
+    except BaseException as exc:
+        raised.append(exc)
+        raise
+
+
+def verify_full(after: bytes, after_tree: TedFile, *, checkpoint=None) -> TedFile:
     """The whole-file gates apply_edits(verify="local") deferred.
 
     Re-encodes ``after_tree`` and requires exactly ``after`` (identity),
     then parses ``after`` and requires a tree equal to ``after_tree``,
     spans and degradations included (read-back). Raises UnexpectedBytes or
     PostconditionFailed; on success clears ``after_tree``'s
-    ``deferred_verification`` and returns the fresh parse.
+    ``deferred_verification`` and returns the fresh (sealed) parse.
 
     It only reads its arguments, so it can run on a worker thread while
     the caller keeps using the (read-only) tree; it is pure Python and
-    holds the GIL (about 130 ms on a 5 MB map). In another process, pass a
+    holds the GIL (130-150 ms on a 5 MB map). In another process, pass a
     pickled tree and clear the flag on the caller's tree yourself.
+
+    ``checkpoint``, a callable, is called every few hundred nodes of the
+    re-encode, the parse and the compare (about every 0.2-0.5 ms; see
+    ted_format.CHECKPOINT_UNITS), so a caller on another thread can let
+    its GUI thread run: it may block, or raise to abort. An exception from
+    it propagates unchanged; the flag is then left set and nothing else
+    was written. Without it the three passes are the plain ones.
     """
     source = after_tree._source
     if source is not None and source is not after and source != after:
         raise ValueError("after_tree was made for other bytes than after")
+    if checkpoint is not None:
+        fresh = _verify_checkpointed(after, after_tree, checkpoint)
+        after_tree.deferred_verification = False
+        return fresh
     if after_tree.to_bytes(use_cache=False) != after:
         raise UnexpectedBytes("the tree does not re-encode to the after bytes")
     try:
-        fresh = parse(after)
+        fresh = parse(after, sealed=True)
     except TedParseError as exc:
         raise PostconditionFailed(f"the after bytes do not parse: {exc}") from exc
     if fresh != after_tree:
         raise PostconditionFailed("the after bytes parse to another tree")
     after_tree.deferred_verification = False
+    return fresh
+
+
+def _verify_checkpointed(after: bytes, after_tree: TedFile, checkpoint) -> TedFile:
+    """verify_full's three passes with ``checkpoint()`` between nodes, and
+    once more between the passes: a whole-map byte compare and the end of
+    each pass are stretches of their own (about 1 ms each on a 6 MB map)."""
+    raised = []
+    hook = functools.partial(_checkpoint_call, checkpoint, raised)
+    hook()
+    encoded = _encode_checkpointed(after_tree, hook, size_hint=len(after))
+    hook()
+    if encoded != after:
+        raise UnexpectedBytes("the tree does not re-encode to the after bytes")
+    del encoded
+    hook()
+    try:
+        fresh = parse_checkpointed(after, hook)
+    except TedParseError as exc:
+        if raised and raised[-1] is exc:
+            raise  # the caller's checkpoint raised it: theirs, unchanged
+        raise PostconditionFailed(f"the after bytes do not parse: {exc}") from exc
+    hook()
+    if not trees_equal_checkpointed(fresh, after_tree, hook):
+        raise PostconditionFailed("the after bytes parse to another tree")
     return fresh
 
 
@@ -1924,8 +1993,8 @@ def _rebase_tree_memos(before_ted, private, remaining) -> None:
     """Seed the planning memos of the local path's result tree from the
     before tree's: same shape, with the owned copies in place (proven by
     verify_local), so the next edit on it does not walk the map again."""
-    entry = _TREE_MEMOS.get(id(before_ted))
-    if entry is None or entry[0]() is not before_ted:
+    entry = _memo_entry(before_ted)
+    if entry is None or not is_sealed(private.tree):
         return
     from .ted_objects import _OBJECTID
     keep_index = not any(
@@ -1933,23 +2002,6 @@ def _rebase_tree_memos(before_ted, private, remaining) -> None:
         for planned in remaining for write in planned.writes)
     _remember_tree_memos(private.tree, entry[1].rebased(
         private.tree, private.replaced, keep_object_index=keep_index))
-
-
-def _check_before_tree(before, before_tree) -> None:
-    """Refuse a ``before_tree`` that was not parsed from ``before``.
-
-    Identity first, else one byte comparison of the source the parse kept
-    (no re-encode). That the caller left the tree unmodified cannot be
-    checked cheaply; it is the caller's contract.
-    """
-    source = getattr(before_tree, "_source", None)
-    if not isinstance(before_tree, TedFile) or source is None:
-        raise ValueError(
-            "before_tree must be a TedFile returned by ted_format.parse")
-    if source is not before and source != before:
-        raise ValueError(
-            f"before_tree was parsed from other bytes ({len(source)} bytes) "
-            f"than before ({len(before)} bytes)")
 
 
 def apply_edits(
@@ -1965,14 +2017,18 @@ def apply_edits(
     image is parsed once, by readback.
 
     ``before_tree`` is a parse of exactly ``before`` the caller already
-    holds; it replaces that parse and is only read, never mutated. The
-    caller must not have modified it either. A tree parsed from other
-    bytes raises ValueError.
+    holds; it replaces that parse and is only read, never mutated. It is
+    used only if ``ted_format.can_reuse(before_tree, before)``: a sealed
+    tree of these bytes at once, any other tree only after a full check
+    against them (``tree_represents``, about 40% of a parse); a tree
+    modified since, or made from other bytes, is declined and ``before``
+    is parsed (sealed) instead, so planning and every gate read the bytes.
+    Planning memos are kept only for sealed trees.
 
     Returns ``(after, results)``; with ``return_tree=True``,
     ``(after, results, after_tree)``, where ``after_tree`` is readback's
-    fresh parse of ``after``, which nothing here keeps or modifies. Every
-    gate (identity, readback, the family kernel gate) runs either way.
+    fresh, sealed parse of ``after``, which nothing here keeps or modifies.
+    Every gate (identity, readback, the family kernel gate) runs either way.
 
     ``verify="local"`` (needs ``return_tree=True``) is the fast path for
     edits that keep every length (moves, rotations, fixed-width fields):
@@ -1981,7 +2037,9 @@ def apply_edits(
     or resized), the after image is spliced into ``before`` and
     ``after_tree`` is the edited
     copy-on-write tree, which shares every untouched node with the before
-    tree. Every planner refusal and every semantic postcondition still
+    tree (and is sealed when the before tree is: its own copies are sealed
+    before it is returned). Every planner refusal and every semantic
+    postcondition still
     run, and the replaced regions and the edited nodes are checked exactly
     (``verify_local``); the whole-file re-encode and re-parse do not.
     ``after_tree.deferred_verification`` is then True, and the caller must
@@ -1998,10 +2056,11 @@ def apply_edits(
         raise ValueError("verify='local' returns the tree to verify later: "
                          "pass return_tree=True")
     ops = list(ops)
-    if before_tree is not None:
-        _check_before_tree(before, before_tree)
+    if before_tree is not None and not can_reuse(before_tree, before):
+        # Plan and verify on the bytes, never on a tree that says otherwise.
+        before_tree = None
     parsed = functools.cache(
-        lambda: parse(before) if before_tree is None else before_tree)
+        lambda: parse(before, sealed=True) if before_tree is None else before_tree)
     before_view = functools.cache(lambda: _view_for(parsed(), kind))
     requested_ops = [_normalize_object_op(before, op, kind,
                                           before_view=before_view)
@@ -2024,6 +2083,10 @@ def apply_edits(
         after_ted = private.tree
         after_ted._source = after
         after_ted.deferred_verification = True
+        if is_sealed(before_ted):
+            # Every node it shares is the sealed before tree's; seal the
+            # copies it owns, so the next edit can trust it as it is.
+            _seal_view(after_ted)
         _rebase_tree_memos(before_ted, private, remaining)
     else:
         after = (before if private is None

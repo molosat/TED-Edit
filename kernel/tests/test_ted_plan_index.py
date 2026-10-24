@@ -250,9 +250,10 @@ def test_planning_200_ops_walks_the_tree_a_bounded_number_of_times(
 
 def test_planning_again_on_the_same_tree_does_not_walk_it(monkeypatch):
     """plan_ops keeps a tree's MapView memos while the tree lives (RT3,
-    2026-10-23): TED-Edit plans every edit on the tree it shows."""
+    2026-10-23): TED-Edit plans every edit on the tree it shows. Only a
+    sealed tree keeps them (RT4): an unsealed one could change under them."""
     data = _big_map()
-    ted = parse(data)
+    ted = parse(data, sealed=True)
     first = _count_walks(monkeypatch,
                          lambda: plan_ops(data, _batch(20), "land", ted=ted))
     again = _count_walks(monkeypatch,
@@ -267,7 +268,8 @@ def test_planning_again_on_the_same_tree_does_not_walk_it(monkeypatch):
     assert _count_walks(monkeypatch,
                         lambda: plan_ops(data, _batch(20), "land", ted=ted)) == first
     assert _count_walks(monkeypatch,
-                        lambda: plan_ops(data, _batch(20), "land", ted=parse(data))) == first
+                        lambda: plan_ops(data, _batch(20), "land",
+                                         ted=parse(data, sealed=True))) == first
 
 
 def _outcome_plan(plan):
@@ -279,7 +281,7 @@ def test_tree_memos_do_not_keep_a_tree_alive():
     import gc
     import weakref
     data = _big_map()
-    ted = parse(data)
+    ted = parse(data, sealed=True)
     plan_ops(data, _batch(20), "land", ted=ted)
     key = id(ted)
     assert key in ted_edit._TREE_MEMOS
@@ -292,7 +294,7 @@ def test_tree_memos_do_not_keep_a_tree_alive():
 
 def test_tree_memos_are_bounded():
     data = _big_map()
-    trees = [parse(data) for _ in range(ted_edit._TREE_MEMOS_MAX + 3)]
+    trees = [parse(data, sealed=True) for _ in range(ted_edit._TREE_MEMOS_MAX + 3)]
     for tree in trees:
         plan_ops(data, _batch(4), "land", ted=tree)
     assert len(ted_edit._TREE_MEMOS) <= ted_edit._TREE_MEMOS_MAX

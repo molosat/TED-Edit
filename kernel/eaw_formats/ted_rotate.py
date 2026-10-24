@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 
-from .ted_format import ChunkBody, MiniBody, RawBody, TedFile
+from .ted_format import ChunkBody, CopyOnWrite, MiniBody, RawBody, TedFile
 from .ted_objects import ObjectListUnreadable, _object_records, _transform_minis
 from .ted_shift import _mini, _one, _path, _raw
 
@@ -317,6 +317,31 @@ def _triangle_hit(origin, direction, a, b, c):
 
 
 def _light(payload, grid, mode, water, z, tilt):
+    """Bake byte 3 of every sample in ``payload`` (a bytearray) in place.
+
+    ``grid`` is the signed height plane as rows (``_height_grid``). Uses
+    numpy when it imports (the CLI tools promise standard-library-only use,
+    so it stays optional); both paths give the same bytes
+    (test_ted_shadows_numpy pins them against each other).
+    """
+    np = _numpy()
+    if np is None:
+        _light_python(payload, grid, mode, water, z, tilt)
+    else:
+        _light_numpy(np, payload, np.asarray(grid, dtype=np.int64), mode, water, z, tilt)
+
+
+def _numpy():
+    try:
+        import numpy
+    except ImportError:
+        return None
+    return numpy
+
+
+def _light_python(payload, grid, mode, water, z, tilt):
+    """The reference bake: one segment per vertex marched through
+    _ray_cells, triangles tested with _triangle_hit, then the raster blur."""
     n = len(grid)
     d = (math.cos(tilt) * math.sin(z), -math.cos(tilt) * math.cos(z), math.sin(tilt))
     mesh = [[(x * S, y * S, h * HS) for x, h in enumerate(row)]
@@ -354,6 +379,215 @@ def _light(payload, grid, mode, water, z, tilt):
     for y in range(n):
         for x in range(n):
             payload[4 * (y * n + x) + 3] = raw[y][x]
+
+
+# --- the vectorised bake (2026-10-23) ---------------------------------------
+#
+# The same computation as _light_python, ray by ray and operation by
+# operation, run for all rays at once. Every float is an IEEE double formed
+# by the same operations in the same order (numpy evaluates each binary op
+# on its own; nothing is fused or reassociated), the sun vector comes from
+# the same math.sin/cos calls, and the traversal replays _ray_cells' state
+# machine per ray, including its boundary starts, corner near-ties and
+# exits. A vertex is shadowed iff a cell the reference tests before it
+# stops is not pruned and one of its two triangles is hit; the reference
+# stops at the first hit, or at the first yielded cell whose entry height
+# clears the whole map when the sun is above the horizon, and so does this.
+
+def _segment_hits(np, ox, oy, oz, ex, ey, ez, ax, ay, az, bx, by, bz, cx, cy, cz):
+    """_triangle_hit, elementwise."""
+    e1x, e1y, e1z = bx - ax, by - ay, bz - az
+    e2x, e2y, e2z = cx - ax, cy - ay, cz - az
+    px, py, pz = ey * e2z - ez * e2y, ez * e2x - ex * e2z, ex * e2y - ey * e2x
+    det = e1x * px + e1y * py + e1z * pz
+    ok = ~(np.abs(det) < 1e-4)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        inv = 1.0 / det
+        sx, sy, sz = ox - ax, oy - ay, oz - az
+        u = (sx * px + sy * py + sz * pz) * inv
+        ok &= (0 <= u) & (u <= 1)
+        qx, qy, qz = sy * e1z - sz * e1y, sz * e1x - sx * e1z, sx * e1y - sy * e1x
+        w = (ex * qx + ey * qy + ez * qz) * inv
+        ok &= ~((w < 0) | (u + w > 1))
+        t = (e2x * qx + e2y * qy + e2z * qz) * inv
+        ok &= (0 < t) & (t < 1)
+    return ok
+
+
+class _Tracer:
+    """The mesh, its per-cell maxima and every ray's segment."""
+
+    def __init__(self, np, heights, p0, e, d2):
+        n = heights.shape[0]
+        self.np, self.n = np, n
+        self.coords = np.arange(n, dtype=np.float64) * S
+        self.vz = vz = heights.astype(np.float64) * HS
+        self.maxima = np.maximum(np.maximum(vz[:-1, :-1], vz[:-1, 1:]),
+                                 np.maximum(vz[1:, :-1], vz[1:, 1:]))
+        self.maximum = vz.max()
+        self.p0, self.e = p0, e
+        self.up = d2 > 0
+
+    def group(self, rays, xs, ys, entry, end, shadowed):
+        """One neighbours() call per ray: candidate cells are every
+        (xs[i], ys[j]) pair, sharing ``entry`` and ``end``. Returns a mask of
+        the rays that stop here (they cleared the map, or hit); hits are
+        recorded in ``shadowed``."""
+        np, n = self.np, self.n
+        cells = []
+        yielded = np.zeros(len(rays), dtype=bool)
+        for cy in ys:
+            for cx in xs:
+                valid = (0 <= cx) & (cx < n - 1) & (0 <= cy) & (cy < n - 1)
+                cells.append((cx, cy, valid))
+                yielded |= valid
+        z0, ez = self.p0[2][rays], self.e[2][rays]
+        entry_z = z0 + entry * ez
+        stop = yielded & self.up & (entry_z > self.maximum)
+        low = np.minimum(entry_z, z0 + end * ez)
+        hit = np.zeros(len(rays), dtype=bool)
+        for cx, cy, valid in cells:
+            pick = np.flatnonzero(valid & ~stop & ~hit)
+            if not len(pick):
+                continue
+            gx, gy = cx[pick], cy[pick]
+            tested = ~(self.maxima[gy, gx] < low[pick])
+            pick, gx, gy = pick[tested], gx[tested], gy[tested]
+            if len(pick):
+                hit[pick] = self._cell_hits(rays[pick], gx, gy)
+        shadowed[rays[hit]] = True
+        return stop | hit
+
+    def _cell_hits(self, rays, gx, gy):
+        np, xy, vz = self.np, self.coords, self.vz
+        o = tuple(v[rays] for v in self.p0)
+        e = tuple(v[rays] for v in self.e)
+        x0, x1, y0, y1 = xy[gx], xy[gx + 1], xy[gy], xy[gy + 1]
+        a = (x0, y0, vz[gy, gx])
+        b = (x1, y0, vz[gy, gx + 1])
+        c = (x1, y1, vz[gy + 1, gx + 1])
+        last = (x0, y1, vz[gy + 1, gx])
+        hits = _segment_hits(np, *o, *e, *a, *b, *c)
+        pick = np.flatnonzero(~hits)
+        if len(pick):
+            hits[pick] = _segment_hits(
+                np, *(v[pick] for v in o), *(v[pick] for v in e),
+                *(v[pick] for v in a), *(v[pick] for v in c), *(v[pick] for v in last))
+        return hits
+
+
+def _isclose(np, a, b):
+    """math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-15), elementwise
+    (CPython's formula: equal, or both finite and within either bound)."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        diff = np.abs(b - a)
+        close = ((diff <= np.abs(1e-12 * b)) | (diff <= np.abs(1e-12 * a))
+                 | (diff <= 1e-15))
+    return (a == b) | (np.isfinite(a) & np.isfinite(b) & close)
+
+
+def _light_numpy(np, payload, heights, mode, water, z, tilt):
+    """_light_python for an (n, n) integer height array, vectorised."""
+    n = heights.shape[0]
+    d = (math.cos(tilt) * math.sin(z), -math.cos(tilt) * math.cos(z), math.sin(tilt))
+    coords = np.arange(n, dtype=np.float64) * S
+    vx = np.tile(coords, n)
+    vy = np.repeat(coords, n)
+    vz = (heights.astype(np.float64) * HS).ravel()
+    p0 = (vx + d[0], vy + d[1], vz + d[2])
+    e = ((vx + 10000.0 * d[0]) - p0[0], (vy + 10000.0 * d[1]) - p0[1],
+         (vz + 10000.0 * d[2]) - p0[2])
+    shadowed = np.zeros(n * n, dtype=bool)
+    if mode:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            q = (water - p0[2]) / e[2]
+        shadowed |= (e[2] != 0) & (0 < q) & (q < 1)
+    if n >= 2:
+        limit = (n - 1) * S
+        rays = np.flatnonzero(~shadowed & (0 <= p0[0]) & (p0[0] <= limit)
+                              & (0 <= p0[1]) & (p0[1] <= limit))
+        if len(rays):
+            _march(np, _Tracer(np, heights, p0, e, d[2]), rays, shadowed)
+    rows = np.where(shadowed, 0, 255).reshape(n, n).tolist()
+    # The reference blurs in place in raster order: each sample sees the
+    # blurred row above it and the blurred sample to its left.
+    for r in range(1, n - 1):
+        above, here, below = (np.asarray(rows[k]) for k in (r - 1, r, r + 1))
+        partial = (above[:-2] + above[1:-1] + above[2:] + here[1:-1] + here[2:]
+                   + below[:-2] + below[1:-1] + below[2:]).tolist()
+        row = rows[r]
+        left = row[0]
+        for c in range(1, n - 1):
+            left = row[c] = (partial[c - 1] + left) // 9
+    out = np.frombuffer(payload, dtype=np.uint8)
+    out[3::4] = np.asarray(rows, dtype=np.uint8).ravel()
+
+
+def _march(np, tracer, rays, shadowed):
+    """_ray_cells, and the tests _light_python runs per cell, for ``rays``."""
+    n, (p0x, p0y, _), (ex, ey, _) = tracer.n, tracer.p0, tracer.e
+    px, py = p0x[rays], p0y[rays]
+    fx, fy = np.floor(px / S), np.floor(py / S)
+    ix, iy = fx.astype(np.int64), fy.astype(np.int64)
+    bx, by = px == fx * S, py == fy * S
+    rx, ry = ex[rays], ey[rays]
+    sx = (rx > 0).astype(np.int64) - (rx < 0).astype(np.int64)
+    sy = (ry > 0).astype(np.int64) - (ry < 0).astype(np.int64)
+    ix -= bx & (sx < 0)
+    iy -= by & (sy < 0)
+    none = -1  # a coordinate no cell has
+    # Cells touched only by the start point (entry and end 0).
+    start = np.flatnonzero(bx | by)
+    if len(start):
+        sbx, sby = bx[start], by[start]
+        cols = [np.where(sbx, fx[start] - 1, ix[start]).astype(np.int64),
+                np.where(sbx, fx[start], none).astype(np.int64)]
+        rows = [np.where(sby, fy[start] - 1, iy[start]).astype(np.int64),
+                np.where(sby, fy[start], none).astype(np.int64)]
+        zero = np.zeros(len(start))
+        stopped = tracer.group(rays[start], cols, rows, zero, zero, shadowed)
+        keep = np.ones(len(rays), dtype=bool)
+        keep[start[stopped]] = False
+        rays, ix, iy, bx, by, sx, sy = (v[keep] for v in (rays, ix, iy, bx, by, sx, sy))
+    entry = np.zeros(len(rays))
+    while len(rays):
+        live = ((((0 <= ix) & (ix < n - 1)) | ((sx == 0) & bx & (ix == n - 1)))
+                & (((0 <= iy) & (iy < n - 1)) | ((sy == 0) & by & (iy == n - 1))))
+        if not live.all():
+            rays, ix, iy, bx, by, sx, sy, entry = (
+                v[live] for v in (rays, ix, iy, bx, by, sx, sy, entry))
+            if not len(rays):
+                break
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tx = np.where(sx != 0, ((ix + (sx > 0)) * S - p0x[rays]) / ex[rays], np.inf)
+            ty = np.where(sy != 0, ((iy + (sy > 0)) * S - p0y[rays]) / ey[rays], np.inf)
+        end = np.minimum(np.minimum(tx, ty), 1.0)
+        # neighbours(): both columns on a vertical border ray, both rows on
+        # a horizontal one.
+        wide_x, wide_y = bx & (sx == 0), by & (sy == 0)
+        left, below = np.where(wide_x, ix - 1, none), np.where(wide_y, iy - 1, none)
+        stopped = tracer.group(rays, [ix, left], [iy, below], entry, end, shadowed)
+        stopped |= end >= 1.0
+        corner = ~stopped & _isclose(np, tx, ty)
+        pick = np.flatnonzero(corner)
+        if len(pick):
+            cut = np.minimum(np.maximum(tx[pick], ty[pick]), 1.0)
+            nx, ny = ix[pick] + sx[pick], iy[pick] + sy[pick]
+            first = tracer.group(rays[pick], [nx, np.where(wide_x[pick], nx - 1, none)],
+                                 [iy[pick], below[pick]], end[pick], cut, shadowed)
+            later = np.flatnonzero(~first)
+            if len(later):
+                sub = pick[later]
+                first[later] = tracer.group(
+                    rays[sub], [ix[sub], left[sub]],
+                    [ny[later], np.where(wide_y[sub], ny[later] - 1, none)],
+                    end[sub], cut[later], shadowed)
+            stopped[pick] |= first
+        keep = ~stopped
+        ix = (ix + np.where((tx <= ty) | corner, sx, 0))[keep]
+        iy = (iy + np.where((ty <= tx) | corner, sy, 0))[keep]
+        rays, bx, by, sx, sy = (v[keep] for v in (rays, bx, by, sx, sy))
+        entry = end[keep]
 
 
 def _lighting_inputs(ted):
@@ -407,10 +641,15 @@ def _shadow_flag(ted):
     return matches[0]
 
 
-def compute_terrain_shadows(ted: TedFile) -> None:
+def compute_terrain_shadows(ted: TedFile, *, in_place: bool = True) -> TedFile:
     """Bake current-grid byte 3 as Tools > Compute Terrain Shadows (Ctrl+E).
 
     Refusals preserve the tree and source cache; all other bytes are untouched.
+    By default the bake edits ``ted`` and returns it. ``in_place=False``
+    leaves ``ted`` untouched and returns a copy-on-write tree that shares
+    every node off the heightfield and terrain-properties paths with it and
+    keeps no cached source, so a caller can bake a parse it still reads
+    (the tree its save gates share).
     """
     terrain = _raw(ted, _path(1, 0x101, 5))
     payload = terrain.body.payload
@@ -418,13 +657,26 @@ def compute_terrain_shadows(ted: TedFile) -> None:
     if n == 0 or len(payload) != 4 * n * n:
         raise ValueError('terrain grid length must be 4*N*N for positive integer N')
     lighting = _lighting_inputs(ted)
-    flag = _shadow_flag(ted)
+    _shadow_flag(ted)  # refuse a malformed flag before any work
     result = bytearray(payload)
-    _light(result, _height_grid(payload, n), *lighting)
+    np = _numpy()
+    if np is None:
+        _light_python(result, _height_grid(payload, n), *lighting)
+    else:
+        heights = np.frombuffer(payload, dtype='<i2')[0::2].reshape(n, n).astype(np.int64)
+        _light_numpy(np, result, heights, *lighting)
+    if not in_place:
+        private = CopyOnWrite(ted)
+        private.own_all(_path(1, 0x101, 5))
+        private.own_all(_path(1, 0x101, 0))
+        ted = private.tree
+        terrain = _raw(ted, _path(1, 0x101, 5))
+    flag = _shadow_flag(ted)
     terrain.body = RawBody(bytes(result))
     if flag is not None:
         flag.payload = b'\x01'
     ted._source = None
+    return ted
 
 
 def _rotate_teams(root, objects, deleted, width):

@@ -385,44 +385,53 @@ def _preserved(record, op, *, after=False):
     point_topology = isinstance(op, (AddPoint, DeletePoint))
     hint_index = _hint_index(record, op.token) if isinstance(op, SetHintValue) else None
     hint_pair = record._hint_pairs()[hint_index] if hint_index is not None else None
-    def walk(node, path):
-        if node.container_flag:
-            return (node.chunk_id, True, tuple(walk(c, path + (c.chunk_id,)) for c in node.children))
-        if node.minis is None:
-            if isinstance(op, SetTrackTexture) and path == (0x100, 0x103):
-                return node.chunk_id, False, None
-            return node.chunk_id, False, node.payload
-        cells = []
-        occurrence = {}
-        for index, m in enumerate(node.minis):
-            nth = occurrence.get(m.mini_id, 0)
-            occurrence[m.mini_id] = nth + 1
-            owned = False
-            if isinstance(op, TRACK_OPS):
-                if point_topology and ((path[-1], m.mini_id) in ((0x102, 7), (0x104, 8))):
-                    continue
-                if point_topology and (path[-1], m.mini_id) == (0x101, 6):
-                    owned = True
-                elif isinstance(op, MovePoint) and (path[-1], m.mini_id, nth) == (0x102, 7, op.point_index):
-                    owned = True
-                elif isinstance(op, SetPointWidth) and (path[-1], m.mini_id, nth) == (0x104, 8, op.point_index):
-                    owned = True
-                elif isinstance(op, SetTrackWidth) and (path[-1], m.mini_id) == (0x104, 8):
-                    owned = True
-                elif isinstance(op, SetTrackProperty):
-                    slots = {n: (0x101, ident, 0) for n, ident, _ in tracks._PROPERTIES}
-                    slots.update(edge1_opacity=(0x105, 9, 0), edge2_opacity=(0x105, 9, 2))
-                    owned = (path[-1], m.mini_id, nth) == slots.get(op.property_name)
-            elif path == (0, 0):
-                if hint_topology and m.mini_id in (8, 9):
-                    continue
-                owned = ((isinstance(op, (AddHint, RemoveHint)) and m.mini_id == 4)
-                         or (isinstance(op, SetZoneName) and m.mini_id == 1)
-                         or (isinstance(op, SetHintValue) and index == hint_pair[1]))
-            # Strings can grow; every other fixed-field shape is checked by codecs.
-            cells.append((m.mini_id, None if owned else m.payload))
-        return node.chunk_id, False, tuple(cells)
-    return walk(record.chunk, (record.chunk.chunk_id,))
+    context = (op, hint_topology, point_topology, hint_pair)
+    return _preserved_node(record.chunk, (record.chunk.chunk_id,), context)
+
+
+# A module function, not a nested closure: a nested function that calls
+# itself holds itself through its closure cell, a reference cycle that kept
+# the record, the op and the walk alive until a full collection (two such
+# closures per family edit, 2026-10-23; see ted_format._find_walk).
+def _preserved_node(node, path, context):
+    op, hint_topology, point_topology, hint_pair = context
+    if node.container_flag:
+        return (node.chunk_id, True, tuple(_preserved_node(c, path + (c.chunk_id,), context)
+                                           for c in node.children))
+    if node.minis is None:
+        if isinstance(op, SetTrackTexture) and path == (0x100, 0x103):
+            return node.chunk_id, False, None
+        return node.chunk_id, False, node.payload
+    cells = []
+    occurrence = {}
+    for index, m in enumerate(node.minis):
+        nth = occurrence.get(m.mini_id, 0)
+        occurrence[m.mini_id] = nth + 1
+        owned = False
+        if isinstance(op, TRACK_OPS):
+            if point_topology and ((path[-1], m.mini_id) in ((0x102, 7), (0x104, 8))):
+                continue
+            if point_topology and (path[-1], m.mini_id) == (0x101, 6):
+                owned = True
+            elif isinstance(op, MovePoint) and (path[-1], m.mini_id, nth) == (0x102, 7, op.point_index):
+                owned = True
+            elif isinstance(op, SetPointWidth) and (path[-1], m.mini_id, nth) == (0x104, 8, op.point_index):
+                owned = True
+            elif isinstance(op, SetTrackWidth) and (path[-1], m.mini_id) == (0x104, 8):
+                owned = True
+            elif isinstance(op, SetTrackProperty):
+                slots = {n: (0x101, ident, 0) for n, ident, _ in tracks._PROPERTIES}
+                slots.update(edge1_opacity=(0x105, 9, 0), edge2_opacity=(0x105, 9, 2))
+                owned = (path[-1], m.mini_id, nth) == slots.get(op.property_name)
+        elif path == (0, 0):
+            if hint_topology and m.mini_id in (8, 9):
+                continue
+            owned = ((isinstance(op, (AddHint, RemoveHint)) and m.mini_id == 4)
+                     or (isinstance(op, SetZoneName) and m.mini_id == 1)
+                     or (isinstance(op, SetHintValue) and index == hint_pair[1]))
+        # Strings can grow; every other fixed-field shape is checked by codecs.
+        cells.append((m.mini_id, None if owned else m.payload))
+    return node.chunk_id, False, tuple(cells)
 
 
 def _hint_records(zone):
@@ -679,7 +688,12 @@ def _zone_list(zone, ident):
     if not node.container_flag and (node.payload or node.minis):
         raise api.CodecMismatch(f"zone chunk {ident} has an opaque nonempty list")
     identities = []
-    for record in node.children:
+    cells = zones.standard_cells(node) if ident == 7 else None
+    if cells is not None:
+        # Still undecoded: every record is a standard cell, which passes
+        # the per-record checks below; read the ids from the source bytes.
+        identities = [(x, y) for x, y, _ in cells]
+    for record in (() if cells is not None else node.children):
         if record.chunk_id != 0:
             continue
         if record.container_flag or record.minis is None:
@@ -830,12 +844,12 @@ def _mutate_zone_geometry(ted, collection, original_records, op, seen):
         node = _zone_list(target, 7)
         before_cells = target.cells
         if isinstance(op, PaintZoneCells):
-            from .ted_terrain import read_height_grid, TerrainRefusal
+            from .ted_terrain import height_grid_dims, TerrainRefusal
             try:
-                grid = read_height_grid(ted)
+                width, height = height_grid_dims(ted)
             except TerrainRefusal as exc:
                 raise api.CodecMismatch(f"cannot read zone cell grid: {exc}") from exc
-            if any(x >= grid.width or y >= grid.height for x, y in op.cells):
+            if any(x >= width or y >= height for x, y in op.cells):
                 raise ValueError("zone cell is outside the map height grid")
             occupied = set()
             for zone in collection.zones:

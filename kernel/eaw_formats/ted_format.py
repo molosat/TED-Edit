@@ -6,10 +6,13 @@ decoded iff its records exactly tile it), and a raw-preserving writer.
 Structure only -- every byte whose meaning is unproven stays opaque.
 """
 from __future__ import annotations
+import copy
 import gc
+import itertools
+import operator
 import struct
-from dataclasses import dataclass, field
-from typing import Literal, Union
+from dataclasses import dataclass, field, fields
+from typing import Literal, NamedTuple, Union
 
 PathElem = tuple[Literal["c", "m"], int]
 Path = tuple[PathElem, ...]
@@ -36,19 +39,22 @@ class TedWriteError(Exception):
         self.path = path
 
 
-@dataclass(frozen=True)
-class SrcSpan:
-    """Byte offset and length of a node in the source file."""
+class SrcSpan(NamedTuple):
+    """Byte offset and length of a node in the source file.
+
+    A named tuple: immutable with no write path at all (a frozen
+    dataclass can be re-initialised in place through its ``__init__``),
+    and cheaper to build, one per chunk and per mini of every parse."""
     offset: int
     length: int
 
 
-@dataclass
+@dataclass(slots=True, weakref_slot=True)
 class RawBody:
     payload: bytes
 
 
-@dataclass
+@dataclass(slots=True, weakref_slot=True)
 class MiniNode:
     """TERMINAL: payload is always raw bytes."""
     mini_id: int
@@ -56,12 +62,12 @@ class MiniNode:
     src_span: SrcSpan
 
 
-@dataclass
+@dataclass(slots=True, weakref_slot=True)
 class MiniBody:
     minis: list[MiniNode]
 
 
-@dataclass
+@dataclass(slots=True, weakref_slot=True)
 class ChunkNode:
     type_id: int
     raw_size_word: int
@@ -69,7 +75,7 @@ class ChunkNode:
     src_span: SrcSpan
 
 
-@dataclass
+@dataclass(slots=True, weakref_slot=True)
 class ChunkBody:
     children: list[ChunkNode]
 
@@ -77,29 +83,125 @@ class ChunkBody:
 Body = Union[RawBody, ChunkBody, MiniBody]
 
 
-@dataclass(frozen=True)
-class Degradation:
+class SealedTreeError(TypeError):
+    """A write to a sealed tree: ``parse(data, sealed=True)`` and the trees
+    ted_edit returns are read-only, so a reused tree stays the parse of
+    its bytes (see ``can_reuse``). Copy-on-write views of a sealed tree
+    hold unsealed copies of the nodes they own and edit those."""
+
+
+def _refuse_write(self, name, value=None):
+    raise SealedTreeError(
+        f"{type(self).__name__} of a sealed tree is read-only (attribute {name!r})")
+
+
+class _Sealed(tuple):
+    """The children, minis, roots or degradations of a sealed tree: a tuple,
+    so no method changes it, and equal to a list of equal items, as the
+    list it stands for (a plain parse's) is."""
+
+    __slots__ = ()
+
+    def __eq__(self, other):
+        if isinstance(other, list):
+            other = tuple(other)
+        return tuple.__eq__(self, other)
+
+    def __ne__(self, other):
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
+
+    __hash__ = tuple.__hash__
+
+
+def _reseal(sealed_class, base, args):
+    obj = base(*args)
+    obj.__class__ = sealed_class
+    return obj
+
+
+def _sealed_class(base, container=None):
+    """A subclass of the slotted dataclass ``base`` whose instances refuse
+    every attribute write (``__class__`` included; slots leave no
+    ``__dict__``). Same slots, so a node is sealed by assigning its
+    ``__class__`` once, and reads stay the base class's slot reads. A
+    sealed body holds its children or minis as a tuple, so no container
+    method can change it. Equal to a base instance with equal fields (a
+    list and a tuple of equal items compare equal), as parse trees compare."""
+    names = tuple(f.name for f in fields(base))
+    get = (operator.attrgetter(*names) if len(names) > 1
+           else (lambda obj, _get=operator.attrgetter(names[0]): (_get(obj),)))
+    if container is None:
+        key = get
+    else:
+        items = operator.attrgetter(container)
+
+        def key(obj):
+            return (tuple(items(obj)),)
+
+    def __eq__(self, other):
+        if isinstance(other, base):
+            return key(self) == key(other)
+        return NotImplemented
+
+    def __reduce__(self):
+        return _reseal, (type(self), base, get(self))
+
+    def __deepcopy__(self, memo):
+        values = [list(copy.deepcopy(v, memo)) if name == container
+                  else copy.deepcopy(v, memo) for name, v in zip(names, get(self))]
+        return base(*values)
+
+    return type(base.__name__, (base,), {
+        "__slots__": (), "__setattr__": _refuse_write, "__delattr__": _refuse_write,
+        "__eq__": __eq__, "__hash__": None, "__reduce__": __reduce__,
+        "__deepcopy__": __deepcopy__,
+        "__module__": __name__, "__qualname__": f"_Sealed{base.__name__}",
+        "__doc__": f"A sealed {base.__name__} (read-only)."})
+
+
+_SealedRawBody = _sealed_class(RawBody)
+_SealedMiniNode = _sealed_class(MiniNode)
+_SealedMiniBody = _sealed_class(MiniBody, "minis")
+_SealedChunkNode = _sealed_class(ChunkNode)
+_SealedChunkBody = _sealed_class(ChunkBody, "children")
+
+
+class Degradation(NamedTuple):
     """Reference to an authorised RawBody node of the final tree.
 
     offset is the owning chunk's header offset == that node's src_span start.
     Deliberately no reason field: under the s5.2 biconditional a body degrades
-    for exactly one reason -- it did not tile.
+    for exactly one reason -- it did not tile. A named tuple, immutable like
+    SrcSpan.
     """
     path: Path
     offset: int
 
 
-@dataclass
-class TedFile:
-    roots: list[ChunkNode]
+@dataclass(slots=True, weakref_slot=True)
+class _TedFileFields:
+    roots: list[ChunkNode]            # a tuple in a sealed tree
     tail: bytes                       # <8 bytes after the last root chunk (s5.3)
     degradations: list[Degradation]   # exactly the authorised RawBody nodes,
-                                      # header-offset order (s5.3)
+                                      # header-offset order (s5.3); a tuple
+                                      # in a sealed tree
     _source: bytes | None = field(default=None, repr=False, compare=False)
     # True for a tree ted_edit.apply_edits(verify="local") returned: its
     # owned nodes were checked locally, but the whole-file re-encode and
     # re-parse of ``_source`` have not run. ted_edit.verify_full runs them.
     deferred_verification: bool = field(default=False, repr=False, compare=False)
+    # Unique per sealing (0 while unsealed): ted_edit keys planning memos to
+    # it, so a tree sealed again never meets memos of an earlier seal.
+    _seal_generation: int = field(default=0, repr=False, compare=False)
+
+
+class TedFile(_TedFileFields):
+    """A parsed .ted file. The tree's fields are slots; the
+    instance ``__dict__`` only holds caches a caller keeps on the tree
+    (TED-Edit's environment index), never part of its value."""
+
+    __slots__ = ("__dict__",)
 
     def to_bytes(self, *, use_cache: bool = False) -> bytes:
         """Serialize. use_cache=False (default) is a forced structural
@@ -124,6 +226,113 @@ class TedFile:
             if path[0] == ("c", root.type_id) or path[0][0] == "c":
                 _find_walk(root, (("c", root.type_id),), path, results)
         return results
+
+
+_SEALED_FIELDS = frozenset(("roots", "tail", "degradations", "_source",
+                            "_seal_generation", "__class__", "__dict__"))
+_SEALS = itertools.count(1)
+
+
+class _SealedTedFile(TedFile):
+    """A sealed tree: its value (roots, tail, degradations, as _Sealed tuples), its
+    kept source and seal generation are read-only, and so is its class; all
+    its nodes are sealed. ``deferred_verification`` may still be cleared
+    (ted_edit.verify_full does), and other attribute names, caches a caller
+    keeps on the tree, go to its ``__dict__``, which no field reads."""
+
+    __slots__ = ()
+
+    def __setattr__(self, name, value):
+        if name in _SEALED_FIELDS or (name == "deferred_verification" and value):
+            _refuse_write(self, name)
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name):
+        if name in _SEALED_FIELDS or name == "deferred_verification":
+            _refuse_write(self, name)
+        object.__delattr__(self, name)
+
+    def __eq__(self, other):
+        if isinstance(other, TedFile):
+            return ((tuple(self.roots), self.tail, tuple(self.degradations))
+                    == (tuple(other.roots), other.tail, tuple(other.degradations)))
+        return NotImplemented
+
+    __hash__ = None
+
+    def __reduce__(self):
+        return _reseal_tree, (self.roots, self.tail, self.degradations, self._source,
+                              self.deferred_verification)
+
+    def __deepcopy__(self, memo):
+        # A deep copy is made to be written: a plain, writable tree. Pickling
+        # (__reduce__) and copy.copy keep a tree sealed.
+        ted = TedFile([copy.deepcopy(root, memo) for root in self.roots], self.tail,
+                      list(self.degradations), self._source, self.deferred_verification)
+        ted.__dict__.update(copy.deepcopy(self.__dict__, memo))
+        return ted
+
+
+def _seal_tree(ted: TedFile) -> TedFile:
+    """Seal a TedFile whose nodes are all sealed: tuples for its lists, a
+    new seal generation, the sealed class."""
+    ted.roots = _Sealed(ted.roots)
+    ted.degradations = _Sealed(ted.degradations)
+    ted._seal_generation = next(_SEALS)
+    ted.__class__ = _SealedTedFile
+    return ted
+
+
+def _reseal_tree(roots, tail, degradations, source, deferred):
+    return _seal_tree(TedFile(roots, tail, degradations, source, deferred))
+
+
+def is_sealed(ted) -> bool:
+    """Whether ``ted`` is a sealed tree (``parse(data, sealed=True)`` or a
+    tree ted_edit sealed before returning it)."""
+    return isinstance(ted, _SealedTedFile)
+
+
+def _seal_view(ted: TedFile) -> TedFile:
+    """Seal, in place, a copy-on-write tree of a sealed tree.
+
+    Every node the view does not own is the sealed original's; the walk
+    descends only into unsealed nodes (the view's copies, and whatever it
+    put in them) and seals them, their bodies, lists and minis. Returns
+    ``ted``, now sealed, with a new seal generation.
+    """
+    if type(ted) is not TedFile:
+        raise TypeError(f"cannot seal a {type(ted).__name__}")
+    stack = [ted.roots]
+    while stack:
+        nodes = stack.pop()
+        for node in nodes:
+            if type(node) is _SealedChunkNode:
+                continue
+            if type(node) is not ChunkNode:
+                raise TypeError(f"cannot seal a {type(node).__name__} node")
+            body = node.body
+            cls = type(body)
+            if cls is ChunkBody:
+                body.children = _Sealed(body.children)
+                body.__class__ = _SealedChunkBody
+                stack.append(body.children)
+            elif cls is MiniBody:
+                for mini in body.minis:
+                    if type(mini) is MiniNode:
+                        mini.__class__ = _SealedMiniNode
+                    elif type(mini) is not _SealedMiniNode:
+                        raise TypeError(f"cannot seal a {type(mini).__name__} mini")
+                body.minis = _Sealed(body.minis)
+                body.__class__ = _SealedMiniBody
+            elif cls is RawBody:
+                body.__class__ = _SealedRawBody
+            elif cls is _SealedChunkBody:
+                stack.append(body.children)
+            elif cls not in (_SealedMiniBody, _SealedRawBody):
+                raise TypeError(f"cannot seal a {cls.__name__} body")
+            node.__class__ = _SealedChunkNode
+    return _seal_tree(ted)
 
 
 # The recursive walks below are module functions or methods, never nested
@@ -160,7 +369,10 @@ class Grammar:
     """Path-aware allowlist. Full-path, exact-length matching;
     the only possible overlap is exact-vs-wildcard at the final element,
     resolved by exact-beats-wildcard. Unresolvable duplicates are load-time
-    errors. Patterns address chunk paths only: MiniNode is terminal."""
+    errors. Patterns address chunk paths only: MiniNode is terminal.
+    ``sealed`` grammars build sealed trees (``parse(data, sealed=True)``)."""
+
+    sealed = False
 
     def __init__(self, entries: list[tuple[Path, BodyKind]]) -> None:
         table: dict[Path, BodyKind] = {}
@@ -243,6 +455,9 @@ V1_GRAMMAR = Grammar([
     ((("c", 0x01), ("c", 0x103)), "minis"),
     ((("c", 0x01), ("c", 0x10C)), "minis"),
 ])
+# The same grammar, building sealed trees.
+_SEALED_V1_GRAMMAR = copy.copy(V1_GRAMMAR)
+_SEALED_V1_GRAMMAR.sealed = True
 
 
 def _tile_chunks(data: bytes, start: int, end: int) -> list[tuple[int, int, int, int]] | None:
@@ -285,6 +500,9 @@ def _build_node(data: bytes, hdr_off: int, type_id: int, raw_word: int,
     """Decode-or-degrade (s5.2): tiling is settled from this body's own bytes
     before any child body is examined; a body that fails is RawBody whole and
     its contents are never parsed further."""
+    if grammar.sealed:
+        return _build_sealed(data, hdr_off, type_id, raw_word, body_start, body_end,
+                             path, grammar)
     span = SrcSpan(hdr_off, body_end - hdr_off)
     kind = grammar.kind_for(path)
     if kind == "chunks":
@@ -307,6 +525,45 @@ def _build_node(data: bytes, hdr_off: int, type_id: int, raw_word: int,
     return ChunkNode(type_id, raw_word, RawBody(bytes(data[body_start:body_end])), span)
 
 
+def _build_sealed(data: bytes, hdr_off: int, type_id: int, raw_word: int,
+                  body_start: int, body_end: int, path: Path,
+                  grammar: Grammar) -> ChunkNode:
+    """_build_node, building the sealed classes (each object is made as its
+    base class and sealed by one ``__class__`` store)."""
+    span = SrcSpan(hdr_off, body_end - hdr_off)
+    kind = grammar.kind_for(path)
+    if kind == "chunks":
+        frames = _tile_chunks(data, body_start, body_end)
+        if frames is not None:
+            body = ChunkBody(_Sealed([
+                _build_sealed(data, off, ct, cw, off + 8, cend,
+                              path + (("c", ct),), grammar)
+                for ct, cw, off, cend in frames
+            ]))
+            body.__class__ = _SealedChunkBody
+            node = ChunkNode(type_id, raw_word, body, span)
+            node.__class__ = _SealedChunkNode
+            return node
+    elif kind == "minis":
+        frames = _tile_minis(data, body_start, body_end)
+        if frames is not None:
+            minis = []
+            for mid, off, rend in frames:
+                mini = MiniNode(mid, bytes(data[off + 2:rend]), SrcSpan(off, rend - off))
+                mini.__class__ = _SealedMiniNode
+                minis.append(mini)
+            body = MiniBody(_Sealed(minis))
+            body.__class__ = _SealedMiniBody
+            node = ChunkNode(type_id, raw_word, body, span)
+            node.__class__ = _SealedChunkNode
+            return node
+    body = RawBody(bytes(data[body_start:body_end]))
+    body.__class__ = _SealedRawBody
+    node = ChunkNode(type_id, raw_word, body, span)
+    node.__class__ = _SealedChunkNode
+    return node
+
+
 def _collect_degradations(roots: list[ChunkNode], grammar: Grammar) -> list[Degradation]:
     """s5.3 law: exactly the authorised RawBody nodes of the final tree, one
     record each, in header-offset (== pre-order) order."""
@@ -327,6 +584,7 @@ def _degradation_walk(node: ChunkNode, path: Path, grammar: Grammar,
 
 
 def _parse(data: bytes, grammar: Grammar) -> TedFile:
+    sealed = grammar.sealed
     roots: list[ChunkNode] = []
     pos = 0
     n = len(data)
@@ -342,12 +600,18 @@ def _parse(data: bytes, grammar: Grammar) -> TedFile:
     ted = TedFile(roots=roots, tail=bytes(data[pos:]),
                   degradations=_collect_degradations(roots, grammar))
     ted._source = bytes(data)  # cached source for to_bytes(use_cache=True)
-    return ted
+    return _seal_tree(ted) if sealed else ted
 
 
-def parse(data: bytes) -> TedFile:
+def parse(data: bytes, *, sealed: bool = False) -> TedFile:
     """Parse .ted bytes under the fixed v1 grammar. No tuning parameters,
     by design.
+
+    ``sealed=True`` returns a read-only tree: every attribute write on its
+    nodes, bodies and minis, every change to its lists, and every write of
+    its roots, tail, degradations or kept source raises SealedTreeError.
+    It stays the parse of ``data``, so gates and ted_edit reuse it without
+    checking it again (``can_reuse``). The default tree is writable.
 
     The cyclic garbage collector is paused for the parse: a 6 MB land map
     allocates about 100k nodes, and every collection that triggers walks
@@ -360,10 +624,180 @@ def parse(data: bytes) -> TedFile:
     enabled = gc.isenabled()
     gc.disable()
     try:
-        return _parse(data, V1_GRAMMAR)
+        return _parse(data, _SEALED_V1_GRAMMAR if sealed else V1_GRAMMAR)
     finally:
         if enabled:
             gc.enable()
+
+
+def parse_reusing(data: bytes, tree: "TedFile | None" = None) -> TedFile:
+    """``parse(data)``, or ``tree`` when it is exactly that parse.
+
+    Lets a chain of gates over the same bytes share one parse. A gate must
+    prove its property of the bytes, so a supplied ``tree`` stands in for
+    the parse only when ``can_reuse(tree, data)``; any other tree --
+    modified in place, another file's, a copy whose framing moved, not a
+    TedFile -- is declined and ``data`` is parsed instead.
+    """
+    if tree is not None and can_reuse(tree, data):
+        return tree
+    return parse(data)
+
+
+def can_reuse(tree, data) -> bool:
+    """Whether ``tree`` may stand in for ``parse(data)``.
+
+    A sealed tree kept the bytes it was parsed from (or, for a tree
+    ted_edit sealed, the bytes it was proven to encode) and cannot have
+    changed since: it stands in for exactly those bytes, by identity or
+    one comparison. Any other tree is checked against ``data`` in full
+    (``tree_represents``).
+    """
+    if isinstance(tree, _SealedTedFile):
+        source = tree._source
+        if source is not None and (source is data or source == data):
+            return True
+    return tree_represents(tree, data)
+
+
+def tree_represents(tree, data) -> bool:
+    """Whether ``tree`` is exactly what ``parse(data)`` builds.
+
+    Checks, without building anything: the roots and every chunk's
+    children tile their bytes, each chunk's type id, size word and span
+    are its header's, each body has the kind the grammar gives its path
+    and decodes to (a raw body at a decoded path only where the bytes do
+    not tile, recorded in ``degradations``), every mini's id, length, span
+    and payload, and every raw payload and the tail equal the bytes.
+    Equal to ``tree == parse(data)`` (the kept source and the verification
+    flag are not part of a tree's value), at the cost of the comparisons
+    only: about 30 ms against a 80 ms parse on a 5 MB land map. Sealed
+    trees skip it (``can_reuse``).
+    """
+    if not isinstance(tree, TedFile) or type(tree.roots) not in _SEQUENCES:
+        return False
+    if type(data) is not bytes:
+        data = bytes(data)
+    try:
+        return _represents(tree, data, V1_GRAMMAR)
+    except (AttributeError, IndexError, TypeError, ValueError, struct.error):
+        return False
+
+
+def _represents(tree: TedFile, data: bytes, grammar: Grammar) -> bool:
+    unpack, kind_for, startswith = _CHUNK_HEADER.unpack_from, grammar.kind_for, data.startswith
+    n, pos, frames = len(data), 0, []
+    for root in tree.roots:
+        if n - pos < 8:
+            return False
+        type_id, raw_word = unpack(data, pos)
+        end = pos + 8 + (raw_word & _SIZE_MASK)
+        if end > n:
+            return False
+        frames.append((root, pos, end, (("c", type_id),)))
+        pos = end
+    if n - pos >= 8 or type(tree.tail) is not bytes or tree.tail != data[pos:]:
+        return False
+    degradations = []
+    stack = frames[::-1]
+    while stack:
+        node, offset, end, path = stack.pop()
+        if type(node) not in _CHUNK_NODES:
+            return False
+        type_id, raw_word = unpack(data, offset)
+        span, node_type, node_word = node.src_span, node.type_id, node.raw_size_word
+        if type(span) is not SrcSpan:
+            return False
+        span_offset, span_length = span
+        if (node_type != type_id or node_word != raw_word or span_offset != offset
+                or span_length != end - offset or type(node_type) is not int
+                or type(node_word) is not int or type(span_offset) is not int
+                or type(span_length) is not int):
+            return False
+        body, start, kind = node.body, offset + 8, kind_for(path)
+        cls = _BASE.get(type(body))
+        if cls is ChunkBody:
+            children = body.children
+            if kind != "chunks" or type(children) not in _SEQUENCES:
+                return False
+            pos, framed = start, []
+            for child in children:
+                if end - pos < 8:
+                    return False
+                child_type, child_word = unpack(data, pos)
+                child_end = pos + 8 + (child_word & _SIZE_MASK)
+                if child_end > end:
+                    return False
+                framed.append((child, pos, child_end, path + (("c", child_type),)))
+                pos = child_end
+            if pos != end:
+                return False
+            stack.extend(reversed(framed))
+        elif cls is MiniBody:
+            minis = body.minis
+            if kind != "minis" or type(minis) not in _SEQUENCES:
+                return False
+            pos = start
+            for mini in minis:
+                if type(mini) not in _MINI_NODES:
+                    return False
+                payload, mini_span, mini_id = mini.payload, mini.src_span, mini.mini_id
+                if type(mini_span) is not SrcSpan:
+                    return False
+                offset, length = mini_span
+                size = len(payload)
+                if (offset != pos or length != size + 2 or data[pos] != mini_id
+                        or data[pos + 1] != size or type(payload) is not bytes
+                        or not startswith(payload, pos + 2) or type(mini_id) is not int
+                        or type(offset) is not int or type(length) is not int):
+                    return False
+                pos += size + 2
+            if pos != end:
+                return False
+        elif cls is RawBody:
+            payload = body.payload
+            if (type(payload) is not bytes or len(payload) != end - start
+                    or not startswith(payload, start)):
+                return False
+            if kind != "raw":
+                tile = _tile_chunks if kind == "chunks" else _tile_minis
+                if tile(data, start, end) is not None:
+                    return False  # parse would have decoded this body
+                degradations.append(Degradation(path, offset))
+        else:
+            return False
+    found = tree.degradations
+    if type(found) not in _SEQUENCES or len(found) != len(degradations):
+        return False
+    for got, want in zip(found, degradations):
+        if (type(got) is not Degradation or not _same(got.path, want.path)
+                or not _same(got.offset, want.offset)):
+            return False
+    return True
+
+
+def _same(value, want) -> bool:
+    """Equal and of the very types parse builds, element by element (a
+    float offset or a list path compares equal, but is not the parse)."""
+    if type(value) is not type(want):
+        return False
+    if type(want) is tuple:
+        return len(value) == len(want) and all(map(_same, value, want))
+    return value == want
+
+
+_CHUNK_NODES = frozenset((ChunkNode, _SealedChunkNode))
+_MINI_NODES = frozenset((MiniNode, _SealedMiniNode))
+_SEQUENCES = frozenset((list, tuple, _Sealed))
+_BASE = {ChunkBody: ChunkBody, MiniBody: MiniBody, RawBody: RawBody,
+         _SealedChunkBody: ChunkBody, _SealedMiniBody: MiniBody, _SealedRawBody: RawBody}
+
+
+def body_kind(body) -> type:
+    """RawBody, MiniBody or ChunkBody for a body of either a sealed or an
+    unsealed tree (None for anything else): compare kinds with this, not
+    ``type(body)``, since a sealed body is a subclass."""
+    return _BASE.get(type(body))
 
 
 def decode_chunk(data: bytes, offset: int, path: Path) -> ChunkNode:
@@ -410,6 +844,340 @@ def _encode_chunk(node: ChunkNode, path: Path) -> bytes:
     # length bits recomputed; bit 31 carried verbatim, never re-derived (s6.3)
     word = (node.raw_size_word & _BIT31) | len(body)
     return _CHUNK_HEADER.pack(node.type_id, word) + body
+
+
+# --- checkpointed whole-tree passes -------------------------------------------
+#
+# ted_edit.verify_full re-encodes, parses and compares a whole map (130-150
+# ms of pure Python on a 5 MB map). On a worker thread that holds the GIL
+# in 5 ms slices, every Qt-to-Python callback of the GUI thread waits for
+# one: input during the check ran 2-5x slower (RT3, 2026-10-24). These
+# passes call a caller's ``checkpoint()`` about every CHECKPOINT_UNITS
+# nodes, whatever the tree's shape, so the caller can yield (wait with the
+# GIL released while its GUI is busy) or abort by raising. Each pass builds
+# or returns its own result and writes nothing it was given, so an
+# exception from the checkpoint leaves no partial state. The plain passes
+# (parse, to_bytes, ==) are untouched.
+
+# Work units between two checkpoint calls (a chunk node or a mini is one
+# unit), chosen for a call about every 0.2-0.5 ms on a 5 MB land map.
+CHECKPOINT_UNITS = {"encode": 768, "parse": 256, "compare": 768}
+
+# A body of more children or minis than this is walked in runs of this
+# many, with a tick after each run, so a wide body cannot hold the GIL for
+# its whole length; smaller bodies (every record of a real map) are done in
+# one go, at no extra cost. A call can thus come at most WIDE_RUN units
+# late: the gap between two calls is under every + WIDE_RUN units.
+WIDE_RUN = 64
+
+
+class _Ticker:
+    """Calls ``checkpoint()`` once at least ``every`` units have passed.
+    ``done`` counts the units before the latest call (for tests)."""
+
+    __slots__ = ("checkpoint", "every", "units", "done")
+
+    def __init__(self, checkpoint, every):
+        self.checkpoint, self.every, self.units, self.done = checkpoint, every, 0, 0
+
+    def add(self, units):
+        self.units += units
+        if self.units >= self.every:
+            self.done += self.units
+            self.units = 0
+            self.checkpoint()
+
+    def flush(self):
+        """Call now, before a long C-level stretch (making a wide body's
+        tuple and freeing its list)."""
+        self.done += self.units
+        self.units = 0
+        self.checkpoint()
+
+
+def to_bytes_checkpointed(ted: TedFile, checkpoint, every: int | None = None) -> bytes:
+    """``ted.to_bytes(use_cache=False)``, calling ``checkpoint()`` between
+    nodes (see CHECKPOINT_UNITS)."""
+    hint = len(ted._source) if ted._source is not None else 0
+    return bytes(_encode_checkpointed(ted, checkpoint, every, size_hint=hint))
+
+
+def _encode_checkpointed(ted: TedFile, checkpoint, every: int | None = None,
+                         size_hint: int = 0) -> bytearray:
+    """to_bytes_checkpointed's buffer. Every chunk is written in place into
+    one buffer (``size_hint`` bytes up front, doubled when short) and each
+    container's size word patched after its children: no large body is
+    copied again at each level above it, nor the buffer by its growth,
+    which were the longest stretches between two checkpoints."""
+    ticker = _Ticker(checkpoint, every or CHECKPOINT_UNITS["encode"])
+    out = bytearray(size_hint)
+    if size_hint:
+        checkpoint()  # after the allocation, a stretch of its own on a large map
+    pos = 0
+    for root in ted.roots:
+        pos = _encode_into(out, pos, root, (("c", root.type_id),), ticker)
+    end = _put(out, pos, ted.tail)
+    del out[end:]
+    return out
+
+
+def _put(out: bytearray, pos: int, data) -> int:
+    """Write ``data`` at ``pos``, growing ``out`` by doubling when short (a
+    slice assignment past the end grows it to the exact size each time,
+    copying the whole buffer at every write)."""
+    end = pos + len(data)
+    if end > len(out):
+        out += bytes(max(end - len(out), len(out)))
+    out[pos:end] = data
+    return end
+
+
+_HEADER_GAP = bytes(8)
+_RAW_RUN = 1 << 18  # bytes of a raw payload copied between two ticks
+
+
+def _encode_into(out: bytearray, pos: int, node, path, ticker) -> int:
+    body = node.body
+    kind = _BASE.get(type(body))
+    if kind is ChunkBody:
+        at = pos
+        pos = _put(out, pos, _HEADER_GAP)
+        for child in body.children:
+            pos = _encode_into(out, pos, child, path + (("c", child.type_id),), ticker)
+    elif kind is MiniBody and len(body.minis) > WIDE_RUN:
+        at = pos
+        pos = _put(out, pos, _HEADER_GAP)
+        minis = body.minis
+        for start in range(0, len(minis), WIDE_RUN):
+            run = minis[start:start + WIDE_RUN]
+            pos = _put(out, pos, _encode_body(MiniBody(run), path))  # its checks and errors
+            ticker.add(len(run))
+    elif kind is RawBody and len(body.payload) > _RAW_RUN:
+        # A large raw body (a heightfield) is copied in runs, a tick after each.
+        at = pos
+        pos = _put(out, pos, _HEADER_GAP)
+        payload = memoryview(body.payload)
+        for start in range(0, len(payload), _RAW_RUN):
+            pos = _put(out, pos, payload[start:start + _RAW_RUN])
+            ticker.add(WIDE_RUN)
+    else:
+        end = _put(out, pos, _encode_chunk(node, path))
+        ticker.add(1 + len(body.minis) if kind is MiniBody else 1)
+        return end
+    size = pos - at - 8
+    if size >= _BIT31:
+        raise TedWriteError("chunk body length would collide with bit 31", path)
+    # as _encode_chunk: length recomputed, bit 31 carried verbatim (s6.3)
+    _CHUNK_HEADER.pack_into(out, at, node.type_id, (node.raw_size_word & _BIT31) | size)
+    ticker.add(1)
+    return pos
+
+
+def parse_checkpointed(data: bytes, checkpoint, every: int | None = None) -> TedFile:
+    """``parse(data, sealed=True)``, calling ``checkpoint()`` between nodes
+    (see CHECKPOINT_UNITS). Builds the same tree; the collector is paused
+    and restored as in parse, also when the checkpoint raises."""
+    ticker = _Ticker(checkpoint, every or CHECKPOINT_UNITS["parse"])
+    grammar = _SEALED_V1_GRAMMAR
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        roots, degradations = [], []
+        pos, n = 0, len(data)
+        while n - pos >= 8:  # s5.3 top-level termination, as _parse
+            type_id, raw_word = _CHUNK_HEADER.unpack_from(data, pos)
+            body_end = pos + 8 + (raw_word & _SIZE_MASK)
+            if body_end > n:
+                raise TedParseError("root-level chunk body overruns EOF", pos, ())
+            roots.append(_build_ticking(data, pos, type_id, raw_word, pos + 8, body_end,
+                                        (("c", type_id),), grammar, ticker, degradations))
+            pos = body_end
+        ted = TedFile(roots=roots, tail=bytes(data[pos:]), degradations=degradations)
+        ted._source = bytes(data)
+        return _seal_tree(ted)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+# Above this many items, making a body's tuple and freeing the list it came
+# from are stretches worth a call each: CPython makes a tuple subclass in
+# three passes over the items' reference counts and frees a list in a
+# fourth, about 3 ms and 1 ms at 100,000 items (a real map's widest body
+# has about 2,000).
+_FLUSH_WIDTH = 4096
+
+
+def _tile_run(chunks, data, pos, end):
+    """The next frames of the body [pos:end), at most WIDE_RUN of them, as
+    _tile_chunks (``chunks``) or _tile_minis frame them, with the same
+    checks; None where the body does not tile."""
+    frames = []
+    if chunks:
+        while pos < end and len(frames) < WIDE_RUN:
+            if end - pos < 8:
+                return None
+            type_id, raw_word = _CHUNK_HEADER.unpack_from(data, pos)
+            child_end = pos + 8 + (raw_word & _SIZE_MASK)
+            if child_end > end:
+                return None
+            frames.append((type_id, raw_word, pos, child_end))
+            pos = child_end
+    else:
+        while pos < end and len(frames) < WIDE_RUN:
+            if end - pos < 2:
+                return None
+            rec_end = pos + 2 + data[pos + 1]
+            if rec_end > end:
+                return None
+            frames.append((data[pos], pos, rec_end))
+            pos = rec_end
+    return frames
+
+
+def _build_ticking(data, hdr_off, type_id, raw_word, body_start, body_end, path, grammar,
+                   ticker, degradations):
+    """_build_sealed with a tick per node and per run of WIDE_RUN minis.
+
+    A body is tiled and built a run of frames at a time, so no stretch
+    covers a whole wide body and no frame list of it is kept (freeing one
+    was a stretch of its own). Should a later run not tile, the body is raw
+    after all: what was built of it is dropped, its degradations with it,
+    and the result is parse's (decode-or-degrade, s5.2). Degradations are
+    recorded as the leaves are built, in header-offset order, the order
+    _collect_degradations gives."""
+    span = SrcSpan(hdr_off, body_end - hdr_off)
+    kind = grammar.kind_for(path)
+    if kind == "chunks":
+        mark, children, pos = len(degradations), [], body_start
+        while pos < body_end:
+            run = _tile_run(True, data, pos, body_end)
+            if run is None:
+                del degradations[mark:]
+                children = None
+                break
+            for ct, cw, off, cend in run:
+                children.append(_build_ticking(data, off, ct, cw, off + 8, cend,
+                                               path + (("c", ct),), grammar, ticker,
+                                               degradations))
+            pos = run[-1][-1]
+        if children is not None:
+            wide = len(children) > _FLUSH_WIDTH
+            if wide:
+                ticker.flush()
+            body = ChunkBody(_Sealed(children))
+            if wide:
+                ticker.flush()
+                del children  # freeing the list is a stretch of its own
+            body.__class__ = _SealedChunkBody
+            node = ChunkNode(type_id, raw_word, body, span)
+            node.__class__ = _SealedChunkNode
+            ticker.add(1)
+            return node
+    elif kind == "minis":
+        minis, pos = [], body_start
+        while pos < body_end:
+            run = _tile_run(False, data, pos, body_end)
+            if run is None:
+                minis = None
+                break
+            minis += _sealed_minis(data, run)
+            pos = run[-1][-1]
+            ticker.add(len(run))
+        if minis is not None:
+            wide = len(minis) > _FLUSH_WIDTH
+            if wide:
+                ticker.flush()
+            body = MiniBody(_Sealed(minis))
+            if wide:
+                ticker.flush()
+                del minis
+            body.__class__ = _SealedMiniBody
+            node = ChunkNode(type_id, raw_word, body, span)
+            node.__class__ = _SealedChunkNode
+            ticker.add(1)
+            return node
+    body = RawBody(bytes(data[body_start:body_end]))
+    body.__class__ = _SealedRawBody
+    node = ChunkNode(type_id, raw_word, body, span)
+    node.__class__ = _SealedChunkNode
+    if kind != "raw":
+        degradations.append(Degradation(path, hdr_off))
+    ticker.add(1)
+    return node
+
+
+def _sealed_minis(data, frames):
+    minis = []
+    for mid, off, rend in frames:
+        mini = MiniNode(mid, bytes(data[off + 2:rend]), SrcSpan(off, rend - off))
+        mini.__class__ = _SealedMiniNode
+        minis.append(mini)
+    return minis
+
+
+class _Run:
+    """The children of a wide chunk body (or the roots) from ``start`` on,
+    still to compare; each pop pushes the next WIDE_RUN pairs."""
+
+    __slots__ = ("left", "right", "start")
+
+    def __init__(self, left, right, start):
+        self.left, self.right, self.start = left, right, start
+
+
+def trees_equal_checkpointed(a: TedFile, b: TedFile, checkpoint,
+                             every: int | None = None) -> bool:
+    """``a == b`` for two trees (roots, tail and degradations; a tuple and
+    a list of equal items compare equal, as sealed trees compare), calling
+    ``checkpoint()`` between nodes (see CHECKPOINT_UNITS)."""
+    if (a.tail != b.tail or len(a.roots) != len(b.roots)
+            or tuple(a.degradations) != tuple(b.degradations)):
+        return False
+    ticker = _Ticker(checkpoint, every or CHECKPOINT_UNITS["compare"])
+    stack = [_Run(a.roots, b.roots, 0)]
+    while stack:
+        item = stack.pop()
+        if type(item) is _Run:
+            left, right, start = item.left, item.right, item.start
+            stop = start + WIDE_RUN
+            if stop < len(left):
+                stack.append(_Run(left, right, stop))
+            stack.extend(zip(reversed(left[start:stop]), reversed(right[start:stop])))
+            continue
+        x, y = item
+        if type(x) not in _CHUNK_NODES or type(y) not in _CHUNK_NODES:
+            if x != y:
+                return False
+            continue
+        if (x.type_id != y.type_id or x.raw_size_word != y.raw_size_word
+                or x.src_span != y.src_span):
+            return False
+        bx, by = x.body, y.body
+        kx, ky = _BASE.get(type(bx)), _BASE.get(type(by))
+        if kx is ChunkBody and ky is ChunkBody:
+            cx, cy = bx.children, by.children
+            if len(cx) != len(cy):
+                return False
+            if len(cx) > WIDE_RUN:
+                stack.append(_Run(cx, cy, 0))
+            else:
+                stack.extend(zip(reversed(cx), reversed(cy)))
+            ticker.add(1)
+        elif kx is MiniBody and ky is MiniBody and len(bx.minis) > WIDE_RUN:
+            mx, my = bx.minis, by.minis
+            if len(mx) != len(my):
+                return False
+            for start in range(0, len(mx), WIDE_RUN):
+                if tuple(mx[start:start + WIDE_RUN]) != tuple(my[start:start + WIDE_RUN]):
+                    return False
+                ticker.add(min(WIDE_RUN, len(mx) - start))
+            ticker.add(1)
+        else:
+            if bx != by:
+                return False
+            ticker.add(1 + len(bx.minis) if kx is MiniBody else 1)
+    return True
 
 
 class SharedNodeMutated(Exception):

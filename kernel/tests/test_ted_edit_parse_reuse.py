@@ -680,25 +680,27 @@ def test_default_return_shape_is_unchanged():
     assert explicit == result
 
 
-def test_before_tree_of_other_bytes_is_refused():
+def test_before_tree_of_other_bytes_is_declined():
+    # Since 2026-10-23 apply_edits uses a before_tree only while
+    # ted_format.tree_represents(before_tree, before); any other tree is
+    # declined and before is parsed, so the edit is the plain one.
     before = _land_three()
     ops = _moves(1)(before)
+    plain = ted_edit.apply_edits(before, ops, kind="land")
     moved, _ = ted_edit.apply_edits(before, _moves(3)(before), kind="land")
     assert len(moved) == len(before) and moved != before
     for other in (moved, _land_one()):
-        with pytest.raises(ValueError, match="parsed from other bytes"):
-            ted_edit.apply_edits(before, ops, kind="land",
-                                 before_tree=ted_format.parse(other))
-    # A copy-on-write view has no parsed source to check against.
+        assert ted_edit.apply_edits(before, ops, kind="land",
+                                    before_tree=ted_format.parse(other)) == plain
+    # A copy-on-write view of the parse still represents before: used.
     view = ted_format.CopyOnWrite(ted_format.parse(before)).tree
-    with pytest.raises(ValueError, match="returned by ted_format.parse"):
-        ted_edit.apply_edits(before, ops, kind="land", before_tree=view)
+    assert ted_format.tree_represents(view, before)
+    assert ted_edit.apply_edits(before, ops, kind="land", before_tree=view) == plain
     # Equal bytes in another object are the same image.
     twin = bytes(bytearray(before))
     assert twin is not before
     assert (ted_edit.apply_edits(before, ops, kind="land",
-                                 before_tree=ted_format.parse(twin))
-            == ted_edit.apply_edits(before, ops, kind="land"))
+                                 before_tree=ted_format.parse(twin)) == plain)
 
 
 @pytest.mark.parametrize("source", [*FIXTURES, *_REAL])

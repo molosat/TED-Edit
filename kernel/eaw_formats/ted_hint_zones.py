@@ -6,6 +6,7 @@ views of raw records, so untouched float bit patterns are never re-encoded.
 """
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass, field
 
@@ -35,15 +36,40 @@ class Mini:
 
 @dataclass
 class Chunk:
+    """One chunk.
+
+    ``parse`` decodes a zone's cell and connection lists (routes 0/7 and
+    0/14) lazily when every record has the editor's standard shape: until
+    something reads ``children``, such a list keeps only its source body
+    (``payload``, as every parsed container does) and encodes as that body.
+    Nothing can reach records that were never decoded, so the source bytes
+    are exactly what decoding and re-encoding them gives (``parse`` proved
+    their framing). Reading ``children`` or assigning any field decodes
+    them first; the list then encodes from its children like any other
+    container. A large map's zones hold about 50k cell records, and a zone
+    edit touches one or two lists."""
     chunk_id: int
     container_flag: bool = False
     payload: bytes = b""
     children: list[Chunk] = field(default_factory=list)
     minis: list[Mini] | None = None
 
+    def __setattr__(self, name, value):
+        if name != "children" and self.__dict__.get("_lazy") is not None:
+            self.children  # decode from the source body before it changes
+        object.__setattr__(self, name, value)
+
+    @property
+    def decoded(self) -> bool:
+        """False while a lazily read list still holds only its source."""
+        return self.__dict__.get("_lazy") is None
+
     def to_bytes(self) -> bytes:
         if self.container_flag:
-            body = b"".join(child.to_bytes() for child in self.children)
+            if self.__dict__.get("_lazy") is not None:
+                body = self.payload
+            else:
+                body = b"".join(child.to_bytes() for child in self.children)
         elif self.minis is not None:
             body = b"".join(mini.to_bytes() for mini in self.minis)
         else:
@@ -52,6 +78,53 @@ class Chunk:
             raise ValueError("chunk body exceeds 31-bit size")
         return _CHUNK.pack(self.chunk_id, len(body) | (
             _CONTAINER if self.container_flag else 0)) + body
+
+
+def _get_children(chunk):
+    d = chunk.__dict__
+    route = d.get("_lazy")
+    if route is not None:
+        d["_children"] = _read_chunks(d["payload"], route)
+        d["_lazy"] = None
+    return d["_children"]
+
+
+def _set_children(chunk, value):
+    d = chunk.__dict__
+    d["_lazy"] = None
+    d["_children"] = value
+
+
+# Installed after @dataclass so the generated __init__, __eq__ and __repr__
+# go through it like any attribute access.
+Chunk.children = property(_get_children, _set_children)
+
+# A cell record as the editor writes every one of them: id 0, a 9-byte
+# leaf of mini 0x01 (u16 x, u16 y) and mini 0x02 (u8 flag).
+_STANDARD_CELL = re.compile(
+    rb"(?:\x00\x00\x00\x00\x09\x00\x00\x00\x01\x04.{4}\x02\x01.)*", re.DOTALL)
+# A connection record: id 0, mini 0x01 (u32 or u64 target), mini 0x02 (u32).
+_STANDARD_CONNECTION = re.compile(
+    rb"(?:\x00\x00\x00\x00(?:\x0c\x00\x00\x00\x01\x04.{4}|\x10\x00\x00\x00\x01\x08.{8})\x02\x04.{4})*", re.DOTALL)
+_CELL = struct.Struct("<10xHH2xB")
+# Lists read lazily, by route, with the pattern that proves their framing.
+_LAZY = {(0, 7): _STANDARD_CELL, (0, 14): _STANDARD_CONNECTION}
+
+
+def _node(ident, flag, body):
+    node = object.__new__(Chunk)
+    node.__dict__.update(chunk_id=ident, container_flag=flag, payload=body,
+                         _children=[], minis=None, _lazy=None)
+    return node
+
+
+def standard_cells(chunk: Chunk) -> list[tuple[int, int, int]] | None:
+    """The (x, y, flag) records of a cell list that is still undecoded,
+    read straight from its source body (every record is then the standard
+    17-byte cell, so this equals decoding them); None once it is decoded."""
+    if chunk.__dict__.get("_lazy") != (0, 7):
+        return None
+    return list(_CELL.iter_unpack(chunk.payload))
 
 
 def _read_minis(body: bytes) -> list[Mini]:
@@ -80,12 +153,17 @@ def _read_chunks(data: bytes, path: tuple[int, ...] = ()) -> list[Chunk]:
         if end > len(data):
             raise ValueError(f"chunk body overruns input at {offset}")
         body = data[offset + 8:end]
-        node = Chunk(ident, bool(word & _CONTAINER), body)
+        node = _node(ident, bool(word & _CONTAINER), body)
         route = path + (ident,)
         if node.container_flag:
-            node.children = _read_chunks(body, route)
+            pattern = _LAZY.get(route)
+            if pattern is not None and pattern.fullmatch(body):
+                # Framing proven; decode the records only when read.
+                node.__dict__["_lazy"] = route
+            else:
+                node.__dict__["_children"] = _read_chunks(body, route)
         elif route in ((0, 0), (0, 15), (0, 14, 0), (0, 7, 0)):
-            node.minis = _read_minis(body)
+            node.__dict__["minis"] = _read_minis(body)
         chunks.append(node)
         offset = end
     return chunks
@@ -262,6 +340,13 @@ class Zone:
     @property
     def cells(self) -> list[tuple[int, int, int]]:
         result = []
+        if all(not (c.chunk_id == 7 and c.container_flag) or not c.decoded
+               for c in self.children):
+            # Undecoded lists read their records from the source bytes.
+            for child in self.children:
+                if child.chunk_id == 7 and child.container_flag:
+                    result.extend(standard_cells(child))
+            return result
         for minis in self._records(7):
             xy, flag = _number(minis, 1, "2H"), _number(minis, 2, "B")
             if xy is not None and flag is not None:

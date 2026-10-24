@@ -12,7 +12,7 @@ import hashlib
 from dataclasses import dataclass
 
 from eaw_formats.ted_format import (
-    ChunkBody, ChunkNode, MiniBody, TedFile, TedParseError, parse)
+    ChunkBody, ChunkNode, MiniBody, TedFile, TedParseError, parse, parse_reusing)
 from eaw_formats.ted_populate import PlanError, PopulateRefusal
 from eaw_formats.ted_sculpt import (
     CircleRegion, RectRegion, Region, _validate_region, kernel_gate,
@@ -294,11 +294,15 @@ def apply_operations(
         layers_written=tuple(sorted(written)), operations=tuple(results))
 
 
-def registry_gate(original_bytes: bytes, staged_bytes: bytes) -> None:
-    """Read both files back: dimensions, loader bound, layer table identity."""
+def registry_gate(original_bytes: bytes, staged_bytes: bytes, *,
+                  original_tree=None, staged_tree=None) -> None:
+    """Read both files back: dimensions, loader bound, layer table identity.
+    ``original_tree`` / ``staged_tree`` are parses of those bytes the
+    caller holds; each replaces its parse only while it still represents
+    its bytes (``ted_format.parse_reusing``)."""
     try:
-        original = parse(original_bytes)
-        staged = parse(staged_bytes)
+        original = parse_reusing(original_bytes, original_tree)
+        staged = parse_reusing(staged_bytes, staged_tree)
         original_grid = read_height_grid(original)
         staged_grid = read_height_grid(staged)
         original_table = read_layer_table(original)
