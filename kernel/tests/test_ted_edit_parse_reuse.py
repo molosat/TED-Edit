@@ -556,6 +556,204 @@ def test_stepwise_public_api_agrees(scenario, source, kind, build):
     ted_edit.verify_readback(before, after, remaining, script)
 
 
+# --- a caller's before tree, the read-back tree (2026-10-23) ----------------
+#
+# TED-Edit holds a read-only parse of every map image it shows. Passing it
+# as before_tree saves apply_edits' own parse of the before bytes, and
+# return_tree hands back readback's parse of the after bytes, which the
+# caller would otherwise parse again: two of the three ~70 ms parses an
+# object edit cost on a 5 MB map.
+
+def _parsed_or_skip(before):
+    try:
+        return ted_format.parse(before)
+    except ted_format.TedParseError:
+        pytest.skip("the source does not parse: there is no tree to supply")
+
+
+def _chunks(tree):
+    """Every chunk node of ``tree``, in pre-order."""
+    out, stack = [], list(reversed(tree.roots))
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        if isinstance(node.body, ted_format.ChunkBody):
+            stack.extend(reversed(node.body.children))
+    return out
+
+
+def _structure(tree):
+    """The tree's objects by identity, with every field value: equal
+    snapshots mean no node, body, list, mini or cached source was replaced
+    or changed."""
+    shape = [(id(tree.roots), tuple(map(id, tree.roots)), tree.tail,
+              id(tree.degradations), tuple(tree.degradations)),
+             (id(tree._source), tree._source)]
+    for node in _chunks(tree):
+        body = node.body
+        if isinstance(body, ted_format.ChunkBody):
+            content = (id(body.children), tuple(map(id, body.children)))
+        elif isinstance(body, ted_format.MiniBody):
+            content = (id(body.minis), tuple(
+                (id(m), m.mini_id, m.payload, m.src_span) for m in body.minis))
+        else:
+            content = body.payload
+        shape.append((id(node), node.type_id, node.raw_size_word,
+                       node.src_span, id(body), content))
+    return shape
+
+
+@pytest.mark.parametrize("scenario,source,kind,build", SCENARIOS,
+                         ids=[s[0] for s in SCENARIOS])
+def test_supplied_before_tree_keeps_the_outcome_and_is_not_mutated(
+        scenario, source, kind, build, monkeypatch):
+    before = _source(source)
+    ops = build(before)
+    tree = _parsed_or_skip(before)
+    shape = _structure(tree)
+    recorder = _ParseRecorder(monkeypatch)
+    # The supplied tree replaces the before parse; readback still parses
+    # the encoded after bytes.
+    try:
+        after, results = ted_edit.apply_edits(before, ops, kind=kind,
+                                              before_tree=tree)
+    except Exception as exc:  # noqa: BLE001 -- the refusal is the outcome
+        text = f"refused {type(exc).__name__}: {exc}"
+        assert len(recorder.calls) <= 1
+    else:
+        text = f"applied {hashlib.sha256(after).hexdigest()} {results!r}"
+        assert [data for data, _ in recorder.calls] == [after]
+    assert _digest(text) == GOLDENS[scenario], text
+    monkeypatch.undo()
+    assert _structure(tree) == shape
+    assert tree == ted_format.parse(before)
+    assert tree.to_bytes(use_cache=False) == before
+    assert tree.to_bytes(use_cache=True) == before
+
+
+@pytest.mark.parametrize("supplied", [False, True], ids=["parsed", "supplied"])
+@pytest.mark.parametrize("scenario,source,kind,build", SCENARIOS,
+                         ids=[s[0] for s in SCENARIOS])
+def test_return_tree_is_readbacks_parse_of_the_after_bytes(
+        scenario, source, kind, build, supplied, monkeypatch):
+    before = _source(source)
+    ops = build(before)
+    options = {"return_tree": True}
+    if supplied:
+        options["before_tree"] = _parsed_or_skip(before)
+    recorder = _ParseRecorder(monkeypatch)
+    readback = ted_edit.verify_readback
+    read_back = []
+
+    def recording_readback(*args, **kwargs):
+        read_back.append(readback(*args, **kwargs))
+        return read_back[-1]
+
+    monkeypatch.setattr(ted_edit, "verify_readback", recording_readback)
+    try:
+        after, results, after_tree = ted_edit.apply_edits(
+            before, ops, kind=kind, **options)
+    except Exception as exc:  # noqa: BLE001 -- the refusal is the outcome
+        text = f"refused {type(exc).__name__}: {exc}"
+        assert _digest(text) == GOLDENS[scenario], text
+        return
+    text = f"applied {hashlib.sha256(after).hexdigest()} {results!r}"
+    assert _digest(text) == GOLDENS[scenario], text
+    # One parse of after (read-back's), plus one of before unless supplied;
+    # the returned tree is the very object read-back parsed and returned.
+    parsed = [data for data, _ in recorder.calls]
+    assert parsed == ([after] if supplied else [before, after])
+    [checked] = read_back
+    assert checked is recorder.calls[-1][1]
+    assert after_tree is checked
+    monkeypatch.undo()
+    assert after_tree == ted_format.parse(after)
+    assert after_tree.to_bytes(use_cache=False) == after
+
+
+def test_default_return_shape_is_unchanged():
+    before = _land_three()
+    ops = _moves(2)(before)
+    result = ted_edit.apply_edits(before, ops, kind="land")
+    assert isinstance(result, tuple) and len(result) == 2
+    explicit = ted_edit.apply_edits(before, ops, kind="land", return_tree=False)
+    assert explicit == result
+
+
+def test_before_tree_of_other_bytes_is_refused():
+    before = _land_three()
+    ops = _moves(1)(before)
+    moved, _ = ted_edit.apply_edits(before, _moves(3)(before), kind="land")
+    assert len(moved) == len(before) and moved != before
+    for other in (moved, _land_one()):
+        with pytest.raises(ValueError, match="parsed from other bytes"):
+            ted_edit.apply_edits(before, ops, kind="land",
+                                 before_tree=ted_format.parse(other))
+    # A copy-on-write view has no parsed source to check against.
+    view = ted_format.CopyOnWrite(ted_format.parse(before)).tree
+    with pytest.raises(ValueError, match="returned by ted_format.parse"):
+        ted_edit.apply_edits(before, ops, kind="land", before_tree=view)
+    # Equal bytes in another object are the same image.
+    twin = bytes(bytearray(before))
+    assert twin is not before
+    assert (ted_edit.apply_edits(before, ops, kind="land",
+                                 before_tree=ted_format.parse(twin))
+            == ted_edit.apply_edits(before, ops, kind="land"))
+
+
+@pytest.mark.parametrize("source", [*FIXTURES, *_REAL])
+def test_unowned_chunks_take_their_source_span_as_length(source):
+    """A chunk a copy-on-write view does not own is as parsed: the fast
+    body length (spans) equals the full recursive sum for every node."""
+    tree = _parsed_or_skip(_source(source))
+    private = ted_format.CopyOnWrite(tree)
+    nodes = _chunks(private.tree)
+    assert nodes
+    for node in nodes:
+        fast = ted_edit._body_length(node.body, private)
+        assert fast == ted_edit._body_length(node.body) == node.src_span.length - 8
+
+
+@pytest.mark.parametrize("scenario,source,kind,build", SCENARIOS,
+                         ids=[s[0] for s in SCENARIOS])
+def test_derivation_body_lengths_equal_the_full_sums(
+        scenario, source, kind, build, monkeypatch):
+    """At the point derivation rewrites the ancestors' size words, after
+    the edits mutated the copy-on-write tree, every chunk's fast body
+    length equals the recursive sum of its re-encoded children."""
+    before = _source(source)
+    ops = build(before)
+    original = ted_edit._body_length
+    active, checked, swept = [], [], set()
+
+    def checking(body, private=None):
+        if private is None or active:
+            return original(body, private)
+        active.append(body)
+        try:
+            if id(private) not in swept:
+                swept.add(id(private))
+                for node in _chunks(private.tree):
+                    assert (original(node.body, private)
+                            == original(node.body)), node.src_span
+                    checked.append(node)
+            fast = original(body, private)
+            assert fast == original(body)
+        finally:
+            active.pop()
+        return fast
+
+    monkeypatch.setattr(ted_edit, "_body_length", checking)
+    try:
+        after, _ = ted_edit.apply_edits(before, ops, kind=kind)
+    except (ted_edit.TedEditError, ted_format.TedParseError):
+        return  # the goldens pin refusals; a failed check still raises
+    edits_objects = any(isinstance(op, (MoveObject, RotateObject, DeleteObject))
+                        for op in ops)
+    if edits_objects and after != before:
+        assert checked, "no ancestor size word was derived"
+
+
 if __name__ == "__main__":
     class _Skip(Exception):
         pass

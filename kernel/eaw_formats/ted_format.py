@@ -419,6 +419,11 @@ class CopyOnWrite:
         self._owned[id(copy)] = copy
         return copy
 
+    def owns(self, node):
+        """True for this view's private copies. Any other chunk in
+        ``tree`` is the original's own node, unless the caller put it there."""
+        return self._owned.get(id(node)) is node
+
     def own(self, occurrence_path):
         """Privatise the chunks ``_locate_occurrence`` walks for this path.
 

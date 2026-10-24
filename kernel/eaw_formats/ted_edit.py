@@ -1163,7 +1163,16 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
     return remaining, satisfied
 
 
-def _body_length(body) -> int:
+def _body_length(body, private=None) -> int:
+    """Encoded length of ``body``.
+
+    ``private`` is the copy-on-write view whose tree holds ``body``. A
+    child chunk it does not own is shared with the parse, unchanged, so its
+    encoded length is its source span; only owned chunks, the ones on an
+    edited path, are summed again. Without it every descendant is summed:
+    an object edit's ancestors include the object list, which holds every
+    record (about 36k nodes, 35 ms on a 5 MB map).
+    """
     if isinstance(body, RawBody):
         return len(body.payload)
     if isinstance(body, MiniBody):
@@ -1173,7 +1182,12 @@ def _body_length(body) -> int:
                 raise WriterBounds("mini payload exceeds 255 bytes")
             total += 2 + len(mini.payload)
         return total
-    total = sum(8 + _body_length(child.body) for child in body.children)
+    total = 0
+    for child in body.children:
+        if private is not None and not private.owns(child):
+            total += child.src_span.length
+        else:
+            total += 8 + _body_length(child.body, private)
     if total >= 0x80000000:
         raise WriterBounds("chunk body length would collide with bit 31")
     return total
@@ -1283,8 +1297,10 @@ def _derive_script_and_after(
             for ancestor in ancestors:
                 affected_ancestors[id(ancestor)] = ancestor
 
+    # Nothing above put an unparsed node in the tree: a chunk the view does
+    # not own is still as parsed, and _body_length takes its span.
     for ancestor in affected_ancestors.values():
-        body_length = _body_length(ancestor.body)
+        body_length = _body_length(ancestor.body, private)
         word = (ancestor.raw_size_word & 0x80000000) | body_length
         script.append(Replace(
             ancestor.src_span.offset + 4,
@@ -1589,22 +1605,54 @@ def _op_result(op, status) -> OpResult:
     raise ConstraintViolation(f"unsupported edit operation: {op!r}")
 
 
+def _check_before_tree(before, before_tree) -> None:
+    """Refuse a ``before_tree`` that was not parsed from ``before``.
+
+    Identity first, else one byte comparison of the source the parse kept
+    (no re-encode). That the caller left the tree unmodified cannot be
+    checked cheaply; it is the caller's contract.
+    """
+    source = getattr(before_tree, "_source", None)
+    if not isinstance(before_tree, TedFile) or source is None:
+        raise ValueError(
+            "before_tree must be a TedFile returned by ted_format.parse")
+    if source is not before and source != before:
+        raise ValueError(
+            f"before_tree was parsed from other bytes ({len(source)} bytes) "
+            f"than before ({len(before)} bytes)")
+
+
 def apply_edits(
-        before: bytes, ops, kind: str = "Unknown",
-) -> tuple[bytes, list[OpResult]]:
+        before: bytes, ops, kind: str = "Unknown", *,
+        before_tree: TedFile | None = None, return_tree: bool = False,
+) -> (tuple[bytes, list[OpResult]]
+      | tuple[bytes, list[OpResult], TedFile]):
     """Plan, derive, encode, and verify edits without touching the filesystem.
 
     The before image is parsed once, on first use, and shared read-only by
     normalization, planning, derivation and readback; the encoded after
     image is parsed once, by readback.
+
+    ``before_tree`` is a parse of exactly ``before`` the caller already
+    holds; it replaces that parse and is only read, never mutated. The
+    caller must not have modified it either. A tree parsed from other
+    bytes raises ValueError.
+
+    Returns ``(after, results)``; with ``return_tree=True``,
+    ``(after, results, after_tree)``, where ``after_tree`` is readback's
+    fresh parse of ``after``, which nothing here keeps or modifies. Every
+    gate (identity, readback, the family kernel gate) runs either way.
     """
     ops = list(ops)
-    before_tree = functools.cache(lambda: parse(before))
-    before_view = functools.cache(lambda: MapView(before_tree(), kind=kind))
+    if before_tree is not None:
+        _check_before_tree(before, before_tree)
+    parsed = functools.cache(
+        lambda: parse(before) if before_tree is None else before_tree)
+    before_view = functools.cache(lambda: MapView(parsed(), kind=kind))
     requested_ops = [_normalize_object_op(before, op, kind,
                                           before_view=before_view)
                      for op in ops]
-    before_ted = before_tree()
+    before_ted = parsed()
     remaining, satisfied = plan_ops(before, requested_ops, kind, ted=before_ted)
     script, after = _derive_script_and_after(before, remaining, ted=before_ted)
     verify_identity(before, after, script)
@@ -1630,6 +1678,8 @@ def apply_edits(
                    if isinstance(planned.op, FamilyBatch) for op in planned.op.ops}
     results = [replace(result, guards=guard_by_id.get(id(op), ()))
                for op, result in zip(requested_ops, results)]
+    if return_tree:
+        return after, results, after_ted
     return after, results
 
 
