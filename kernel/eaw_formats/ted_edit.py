@@ -16,6 +16,7 @@ import math
 import os
 import struct
 import tempfile
+import weakref
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,14 +27,19 @@ from .ted_format import (
     ChunkBody,
     ChunkNode,
     CopyOnWrite as _CopyOnWrite,
+    Degradation,
     MiniBody,
     MiniNode,
     RawBody,
+    SharedNodeMutated,
     TedFile,
     TedParseError,
+    V1_GRAMMAR,
+    decode_chunk,
+    encode_chunk,
     parse,
 )
-from .ted_views import MapView, _resolve_single
+from .ted_views import MapView, ViewMemos, _resolve_single
 
 
 # Flipped 2026-09-01 after the attended editor-oracle:
@@ -970,6 +976,59 @@ def _delete_span(ted, planned, by_type=None):
     return node.src_span.offset, node.src_span.offset + node.src_span.length
 
 
+# MapView memos (placement walks, degradation verdicts, the OBJECTID index)
+# per tree, kept while the tree lives so that planning on a tree a caller
+# keeps (TED-Edit plans every edit on the tree it shows) walks it once, not
+# once per call. A tree passed to plan_ops or apply_edits must not change
+# afterwards: that has always been the before_tree contract.
+# The entry holds the memos and a weak reference, never the TedFile, so it
+# does not keep a tree alive; the weak reference drops it when the tree dies.
+# Only the most recent trees keep theirs. It is a cache: a lost entry (two
+# threads racing on it) only costs one walk.
+_TREE_MEMOS: dict[int, tuple] = {}
+_TREE_MEMOS_MAX = 8
+
+
+def _forget_tree_memos(key, ref):
+    entry = _TREE_MEMOS.get(key)
+    if entry is not None and entry[0] is ref:
+        _TREE_MEMOS.pop(key, None)
+
+
+def _remember_tree_memos(ted, memos) -> None:
+    key = id(ted)
+    _TREE_MEMOS.pop(key, None)
+    _TREE_MEMOS[key] = (weakref.ref(ted, functools.partial(_forget_tree_memos, key)),
+                        memos)
+    while len(_TREE_MEMOS) > _TREE_MEMOS_MAX:
+        try:
+            _TREE_MEMOS.pop(next(iter(_TREE_MEMOS)), None)
+        except (RuntimeError, StopIteration):  # changed by another thread
+            break
+
+
+def _tree_memos(ted) -> ViewMemos:
+    entry = _TREE_MEMOS.get(id(ted))
+    if entry is not None and entry[0]() is ted:
+        return entry[1]
+    memos = ViewMemos(ted)
+    _remember_tree_memos(ted, memos)
+    return memos
+
+
+def _view_for(ted, kind) -> MapView:
+    """A MapView of ``ted`` sharing the tree's cached memos."""
+    return MapView(ted, kind=kind, memos=_tree_memos(ted))
+
+
+def forget_tree(ted) -> None:
+    """Drop the cached planning memos of ``ted``, for a caller that is
+    about to modify a tree it passed to plan_ops or apply_edits."""
+    entry = _TREE_MEMOS.get(id(ted))
+    if entry is not None and entry[0]() is ted:
+        _TREE_MEMOS.pop(id(ted), None)
+
+
 def _normalize_object_op(before, op, kind, before_tree=None, before_view=None):
     """Turn Move/RotateObject into a SetField; other ops pass through.
 
@@ -1016,7 +1075,7 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
         before_view = functools.cache(
             lambda: MapView(parse(before), kind=kind))
     else:
-        before_view = functools.cache(lambda: MapView(ted, kind=kind))
+        before_view = functools.cache(lambda: _view_for(ted, kind))
     ops = [_normalize_object_op(before, op, kind, before_view=before_view)
            for op in ops]
     view = before_view()
@@ -1201,11 +1260,34 @@ def _derive_script_and_after(
     ``ted`` is an already-parsed tree of ``before``. It is never mutated:
     the derivation edits a copy-on-write view of it.
     """
+    script, private = _derive_script_and_tree(before, remaining_ops, ted=ted)
+    if private is None:
+        return script, before
+    return script, private.tree.to_bytes(use_cache=False)
+
+
+def _derive_script_and_tree(
+        before: bytes, remaining_ops, *, ted: TedFile | None = None,
+        check_sharing: bool = False,
+) -> tuple[list[Replace | Delete], _CopyOnWrite | None]:
+    """Derive a script and the copy-on-write view mutated to produce it,
+    without encoding it. ``(script, None)`` when there is nothing to do."""
     if not remaining_ops:
-        return [], before
+        return [], None
     original = parse(before) if ted is None else ted
-    private = _CopyOnWrite(original)
+    private = _CopyOnWrite(original, check_sharing=check_sharing)
     ted = private.tree
+    # Privatise every written path first, then locate them all on the
+    # settled tree: owning only replaces nodes in place (same type, same
+    # position), so each path locates the same node as when it was owned
+    # right before, and both walks can memoize each sibling list once.
+    positions = {}
+    for planned in remaining_ops:
+        if isinstance(planned.op, DeleteObject):
+            private.own(planned.resolved.occurrence["path"], positions)
+        for write in planned.writes:
+            private.own(write.resolved.occurrence["path"], positions)
+    by_type = {}  # no list changes until the located loop ends
     located = []
     for planned in remaining_ops:
         if isinstance(planned.op, DeleteObject):
@@ -1214,8 +1296,7 @@ def _derive_script_and_after(
             paths.extend(
                 write.resolved.occurrence["path"] for write in planned.writes)
             for path in paths:
-                private.own(path)
-                node, ancestors, owning_list = _locate_occurrence(ted, path)
+                node, ancestors, owning_list = _locate_occurrence(ted, path, by_type)
                 if not isinstance(node, ChunkNode):
                     raise ScriptConflict(
                         "planned deletion does not resolve to a framed chunk")
@@ -1225,9 +1306,8 @@ def _derive_script_and_after(
 
         payload_targets = []
         for write in planned.writes:
-            private.own(write.resolved.occurrence["path"])
             node, ancestors, _ = _locate_occurrence(
-                ted, write.resolved.occurrence["path"])
+                ted, write.resolved.occurrence["path"], by_type)
             if "raw_leaf" in write.resolved.occurrence:
                 if not isinstance(node, ChunkNode) or not isinstance(node.body, RawBody):
                     raise ScriptConflict("family payload does not resolve to a raw chunk")
@@ -1359,7 +1439,7 @@ def _derive_script_and_after(
             raise ScriptConflict(
                 f"derived script spans overlap: "
                 f"[{left.start}, {left.end}) and [{right.start}, {right.end})")
-    return script, ted.to_bytes(use_cache=False)
+    return script, private
 
 
 def derive_script(before: bytes, remaining_ops) -> list[Replace | Delete]:
@@ -1469,7 +1549,19 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script, *,
         if before_ted is None:
             before_ted = parse(before)
         after_ted = parse(after)
+    except Exception as exc:
+        raise PostconditionFailed(
+            f"could not verify the re-parsed edit postconditions: {exc}") from exc
+    _readback_postconditions(before_ted, after_ted, remaining_ops, script)
+    return after_ted
 
+
+def _readback_postconditions(before_ted, after_ted, remaining_ops, script) -> None:
+    """Every semantic postcondition of ``remaining_ops`` on ``after_ted``,
+    a tree of the after bytes: readback's parse, or the local path's
+    copy-on-write tree once it is proven equal to that parse."""
+    by_type = {}  # after_ted is only read here
+    try:
         for planned in remaining_ops:
             if isinstance(planned.op, DeleteObject):
                 continue
@@ -1477,7 +1569,8 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script, *,
                 verify_batch(after_ted, planned)
             for write in planned.writes:
                 occurrence = write.resolved.occurrence
-                node, _, _ = _locate_occurrence(after_ted, occurrence["path"])
+                node, _, _ = _locate_occurrence(after_ted, occurrence["path"],
+                                                by_type)
                 if "raw_leaf" in occurrence:
                     if (not isinstance(node.body, RawBody)
                             or node.body.payload != write.new_payload
@@ -1507,7 +1600,7 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script, *,
 
         owned_paths = {write.resolved.occurrence["path"]
                        for planned in remaining_ops for write in planned.writes}
-        before_view = MapView(before_ted, kind="land")
+        before_view = functools.cache(lambda: _view_for(before_ted, "land"))
         for planned in remaining_ops:
             op = planned.op
             if not isinstance(op, SetField):
@@ -1521,12 +1614,13 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script, *,
                     continue
                 placement = replace(planned.resolved.placement,
                                     path=tuple(declaration["path"]))
-                for occurrence in before_view._placement_occurrences(
+                for occurrence in before_view()._placement_occurrences(
                         placement, declaration["mini_id"], op.target):
                     # A separate explicit bump write owns its own postcondition.
                     if occurrence["path"] in owned_paths:
                         continue
-                    node, _, _ = _locate_occurrence(after_ted, occurrence["path"])
+                    node, _, _ = _locate_occurrence(after_ted, occurrence["path"],
+                                                    by_type)
                     if not isinstance(node, MiniNode) or node.payload != occurrence["payload"]:
                         raise PostconditionFailed("skipped bump companion changed")
 
@@ -1578,7 +1672,228 @@ def verify_readback(before: bytes, after: bytes, remaining_ops, script, *,
     except Exception as exc:
         raise PostconditionFailed(
             f"could not verify the re-parsed edit postconditions: {exc}") from exc
-    return after_ted
+
+
+# --- the local path for length-preserving edits (2026-10-23) ---------------
+#
+# apply_edits(verify="local") skips the whole-file re-encode and re-parse
+# when every script entry replaces bytes with as many bytes and derivation
+# kept the tree's framing (_local_eligible, decided before any local check):
+# the after image is the before image with the replaced regions spliced in,
+# and the edited copy-on-write tree is the after tree. What still runs per
+# edit is below;
+# verify_full runs the two whole-file gates later (TED-Edit: at idle and
+# before every save). The tree a whole-file parse would build equals the
+# copy-on-write tree because the grammar is position-independent: a body's
+# decoding depends on its path and its own bytes only, and with no length
+# change every byte outside the replaced records, every header and every
+# span is where it was.
+
+def _length_preserving(script) -> bool:
+    return all(isinstance(entry, Replace)
+               and len(entry.new_bytes) == entry.end - entry.start
+               for entry in script)
+
+
+def _same_node(private, original, node) -> bool:
+    """``node`` stands where ``original`` stood: the very node, or its copy."""
+    if node is original:
+        return True
+    pair = private.replaced.get(id(original))
+    return pair is not None and pair[0] is original and pair[1] is node
+
+
+def _framing_preserved(private) -> bool:
+    """Whether derivation kept the before tree's framing exactly.
+
+    Equal replacement lengths are not enough: one Replace can shrink a
+    node and insert another (the editor's c:3 root after a shortened
+    header) and still keep its total length. The local path needs every
+    span to stay valid, so: the roots, and the children of every copied
+    chunk, are the same nodes or their copies in the same order (nothing
+    inserted, removed or moved), and every copied chunk keeps its type,
+    span, body kind and size bits, every mini its id, span and payload
+    length, every raw body its length. Costs one pass over the copies
+    and their child lists.
+    """
+    tree, original = private.tree, private.original
+    if (len(tree.roots) != len(original.roots) or tree.tail != original.tail
+            or tree.degradations != original.degradations):
+        return False
+    if not all(_same_node(private, o, n) for o, n in zip(original.roots, tree.roots)):
+        return False
+    for before_node, node in private.replaced.values():
+        span = node.src_span
+        if (node.type_id != before_node.type_id or span != before_node.src_span
+                or type(node.body) is not type(before_node.body)
+                or 8 + (node.raw_size_word & 0x7FFFFFFF) != span.length):
+            return False
+        body, before_body = node.body, before_node.body
+        if isinstance(body, ChunkBody):
+            if (len(body.children) != len(before_body.children)
+                    or not all(_same_node(private, o, n) for o, n in
+                               zip(before_body.children, body.children))):
+                return False
+        elif isinstance(body, MiniBody):
+            if len(body.minis) != len(before_body.minis):
+                return False
+            for mini, before_mini in zip(body.minis, before_body.minis):
+                if (mini.mini_id != before_mini.mini_id
+                        or mini.src_span != before_mini.src_span
+                        or len(mini.payload) != len(before_mini.payload)):
+                    return False
+        elif len(body.payload) != len(before_body.payload):
+            return False
+    return True
+
+
+def _local_eligible(script, private) -> bool:
+    """The local path's precondition, decided before any local check runs:
+    a script of same-length Replaces whose edited tree keeps the before
+    tree's framing. Anything else takes the full path."""
+    return _length_preserving(script) and _framing_preserved(private)
+
+
+def _splice(before: bytes, script) -> bytes:
+    """``before`` with each (sorted, disjoint) Replace's bytes in place."""
+    parts = []
+    cursor = 0
+    for entry in script:
+        parts.append(before[cursor:entry.start])
+        parts.append(entry.new_bytes)
+        cursor = entry.end
+    parts.append(before[cursor:])
+    return b"".join(parts)
+
+
+def _local_walk(after, private, node, path, cursor, unshared, leaves) -> int:
+    """Check ``node``'s place in ``after``; return the offset after it.
+
+    Every node must start where the previous one ended and carry its own
+    header. A node the view does not own is the before tree's node: its
+    range goes to ``unshared``, which no script entry may touch. An owned
+    chunk body must be one the grammar decodes as chunks (its children
+    then tile exactly as before: same headers at the same offsets). An
+    owned mini or raw body goes to ``leaves`` for a full re-decode.
+    """
+    span = node.src_span
+    if span.offset != cursor or span.length < 8 or cursor + span.length > len(after):
+        raise UnexpectedBytes(f"node at {path!r} is not where the after bytes frame it")
+    type_id, word = struct.unpack_from("<II", after, span.offset)
+    if type_id != node.type_id or 8 + (word & 0x7FFFFFFF) != span.length:
+        raise UnexpectedBytes(f"after header at {span.offset} does not frame {path!r}")
+    end = span.offset + span.length
+    if not private.owns(node):
+        unshared.append((span.offset, end))
+        return end
+    if word != node.raw_size_word:
+        raise UnexpectedBytes(f"after size word at {span.offset} differs from the tree")
+    if isinstance(node.body, ChunkBody):
+        if V1_GRAMMAR.kind_for(path) != "chunks":
+            raise UnexpectedBytes(
+                f"edited tree holds chunks the grammar does not decode at {path!r}")
+        position = span.offset + 8
+        for child in node.body.children:
+            position = _local_walk(after, private, child,
+                                   path + (("c", child.type_id),),
+                                   position, unshared, leaves)
+        if position != end:
+            raise UnexpectedBytes(f"children of {path!r} do not tile its body")
+    else:
+        leaves.append((node, path))
+    return end
+
+
+def verify_local(before: bytes, after: bytes, script, private, remaining_ops) -> None:
+    """The per-edit gates of the local path; raise on the first failure.
+
+    ``after`` is ``_splice(before, script)`` and ``private`` the
+    copy-on-write view derivation edited, for which ``_local_eligible``
+    holds (apply_edits decides that before calling this).
+    - identity: verify_identity (every byte outside the script equals
+      ``before``, every replaced region equals its entry); each owned mini
+      or raw chunk is encoded on its own and compared with ``after`` at its
+      span; no script entry touches a node the view shares with the before
+      tree;
+    - read-back: every node of the tree is framed in ``after`` where its
+      span says; each owned mini or raw chunk re-decodes from ``after``
+      (``decode_chunk``, the parser's own decoder) to a node equal to the
+      tree's, spans included, with a matching degradation record; every
+      semantic postcondition of the ops runs on the tree.
+    """
+    if len(after) != len(before) or not _length_preserving(script):
+        raise UnexpectedBytes("the local path needs a length-preserving script")
+    verify_identity(before, after, script)
+    tree = private.tree
+    unshared, leaves = [], []
+    cursor = 0
+    for root in tree.roots:
+        cursor = _local_walk(after, private, root, (("c", root.type_id),),
+                             cursor, unshared, leaves)
+    if len(after) - cursor >= 8 or after[cursor:] != tree.tail:
+        raise UnexpectedBytes("the after bytes past the last root are not the tail")
+    shared = iter(unshared)
+    current = next(shared, None)
+    for entry in script:
+        while current is not None and current[1] <= entry.start:
+            current = next(shared, None)
+        if current is not None and current[0] < entry.end:
+            raise UnexpectedBytes(
+                f"script entry [{entry.start}, {entry.end}) changes a node "
+                "the edited tree shares with the before tree")
+    try:
+        degradations = set(tree.degradations)
+        for node, path in leaves:
+            offset = node.src_span.offset
+            if decode_chunk(after, offset, path) != node:
+                raise PostconditionFailed(
+                    f"the after bytes at {offset} re-decode to another node "
+                    f"than the edited tree's {path!r}")
+            degraded = (isinstance(node.body, RawBody)
+                        and V1_GRAMMAR.kind_for(path) != "raw")
+            if degraded != (Degradation(path, offset) in degradations):
+                raise PostconditionFailed(
+                    f"degradation record of {path!r} at {offset} differs")
+        for node, path in leaves:
+            start = node.src_span.offset
+            if encode_chunk(node, path) != after[start:start + node.src_span.length]:
+                raise UnexpectedBytes(
+                    f"edited node {path!r} at {start} encodes to other bytes")
+        _readback_postconditions(private.original, tree, remaining_ops, script)
+    except (PostconditionFailed, UnexpectedBytes):
+        raise
+    except Exception as exc:
+        raise PostconditionFailed(
+            f"could not verify the edit postconditions locally: {exc}") from exc
+
+
+def verify_full(after: bytes, after_tree: TedFile) -> TedFile:
+    """The whole-file gates apply_edits(verify="local") deferred.
+
+    Re-encodes ``after_tree`` and requires exactly ``after`` (identity),
+    then parses ``after`` and requires a tree equal to ``after_tree``,
+    spans and degradations included (read-back). Raises UnexpectedBytes or
+    PostconditionFailed; on success clears ``after_tree``'s
+    ``deferred_verification`` and returns the fresh parse.
+
+    It only reads its arguments, so it can run on a worker thread while
+    the caller keeps using the (read-only) tree; it is pure Python and
+    holds the GIL (about 130 ms on a 5 MB map). In another process, pass a
+    pickled tree and clear the flag on the caller's tree yourself.
+    """
+    source = after_tree._source
+    if source is not None and source is not after and source != after:
+        raise ValueError("after_tree was made for other bytes than after")
+    if after_tree.to_bytes(use_cache=False) != after:
+        raise UnexpectedBytes("the tree does not re-encode to the after bytes")
+    try:
+        fresh = parse(after)
+    except TedParseError as exc:
+        raise PostconditionFailed(f"the after bytes do not parse: {exc}") from exc
+    if fresh != after_tree:
+        raise PostconditionFailed("the after bytes parse to another tree")
+    after_tree.deferred_verification = False
+    return fresh
 
 
 def _op_result(op, status) -> OpResult:
@@ -1605,6 +1920,21 @@ def _op_result(op, status) -> OpResult:
     raise ConstraintViolation(f"unsupported edit operation: {op!r}")
 
 
+def _rebase_tree_memos(before_ted, private, remaining) -> None:
+    """Seed the planning memos of the local path's result tree from the
+    before tree's: same shape, with the owned copies in place (proven by
+    verify_local), so the next edit on it does not walk the map again."""
+    entry = _TREE_MEMOS.get(id(before_ted))
+    if entry is None or entry[0]() is not before_ted:
+        return
+    from .ted_objects import _OBJECTID
+    keep_index = not any(
+        write.resolved.occurrence["path"][-1][0] == ("m", _OBJECTID)
+        for planned in remaining for write in planned.writes)
+    _remember_tree_memos(private.tree, entry[1].rebased(
+        private.tree, private.replaced, keep_object_index=keep_index))
+
+
 def _check_before_tree(before, before_tree) -> None:
     """Refuse a ``before_tree`` that was not parsed from ``before``.
 
@@ -1625,6 +1955,7 @@ def _check_before_tree(before, before_tree) -> None:
 def apply_edits(
         before: bytes, ops, kind: str = "Unknown", *,
         before_tree: TedFile | None = None, return_tree: bool = False,
+        verify: Literal["full", "local"] = "full", check_sharing: bool = False,
 ) -> (tuple[bytes, list[OpResult]]
       | tuple[bytes, list[OpResult], TedFile]):
     """Plan, derive, encode, and verify edits without touching the filesystem.
@@ -1642,22 +1973,64 @@ def apply_edits(
     ``(after, results, after_tree)``, where ``after_tree`` is readback's
     fresh parse of ``after``, which nothing here keeps or modifies. Every
     gate (identity, readback, the family kernel gate) runs either way.
+
+    ``verify="local"`` (needs ``return_tree=True``) is the fast path for
+    edits that keep every length (moves, rotations, fixed-width fields):
+    when the derived script only replaces bytes with as many bytes and the
+    edited tree keeps the before tree's framing (no node inserted, removed
+    or resized), the after image is spliced into ``before`` and
+    ``after_tree`` is the edited
+    copy-on-write tree, which shares every untouched node with the before
+    tree. Every planner refusal and every semantic postcondition still
+    run, and the replaced regions and the edited nodes are checked exactly
+    (``verify_local``); the whole-file re-encode and re-parse do not.
+    ``after_tree.deferred_verification`` is then True, and the caller must
+    run ``verify_full(after, after_tree)`` before relying on the bytes
+    (TED-Edit: at idle and before every save). Any other edit takes the
+    full path, and its tree has the flag False.
+
+    ``check_sharing`` adds a debug assertion that derivation replaced or
+    changed no node of the before tree (it walks the whole tree twice).
     """
+    if verify not in ("full", "local"):
+        raise ValueError(f"verify must be 'full' or 'local', not {verify!r}")
+    if verify == "local" and not return_tree:
+        raise ValueError("verify='local' returns the tree to verify later: "
+                         "pass return_tree=True")
     ops = list(ops)
     if before_tree is not None:
         _check_before_tree(before, before_tree)
     parsed = functools.cache(
         lambda: parse(before) if before_tree is None else before_tree)
-    before_view = functools.cache(lambda: MapView(parsed(), kind=kind))
+    before_view = functools.cache(lambda: _view_for(parsed(), kind))
     requested_ops = [_normalize_object_op(before, op, kind,
                                           before_view=before_view)
                      for op in ops]
     before_ted = parsed()
     remaining, satisfied = plan_ops(before, requested_ops, kind, ted=before_ted)
-    script, after = _derive_script_and_after(before, remaining, ted=before_ted)
-    verify_identity(before, after, script)
-    after_ted = verify_readback(before, after, remaining, script,
-                                before_ted=before_ted)
+    script, private = _derive_script_and_tree(before, remaining, ted=before_ted,
+                                              check_sharing=check_sharing)
+    if check_sharing and private is not None:
+        try:
+            private.check_sharing()
+        except SharedNodeMutated as exc:
+            raise PostconditionFailed(f"copy-on-write: {exc}") from exc
+    if verify == "local" and private is None:
+        # Nothing to write: the before image and its tree are the result.
+        after, after_ted = before, before_ted
+    elif verify == "local" and _local_eligible(script, private):
+        after = _splice(before, script)
+        verify_local(before, after, script, private, remaining)
+        after_ted = private.tree
+        after_ted._source = after
+        after_ted.deferred_verification = True
+        _rebase_tree_memos(before_ted, private, remaining)
+    else:
+        after = (before if private is None
+                 else private.tree.to_bytes(use_cache=False))
+        verify_identity(before, after, script)
+        after_ted = verify_readback(before, after, remaining, script,
+                                    before_ted=before_ted)
     if any(isinstance(op, FAMILY_OPS + (GenerateZones,)) for op in requested_ops):
         from .ted_populate import kernel_gate, PopulateRefusal
         try:

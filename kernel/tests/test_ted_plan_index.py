@@ -233,11 +233,11 @@ def _count_walks(monkeypatch, run):
 def test_planning_200_ops_walks_the_tree_a_bounded_number_of_times(
         monkeypatch):
     data = _big_map()
-    ted = parse(data)
+    # Separate trees: planning keeps a tree's memos while it lives (below).
     small = _count_walks(monkeypatch,
-                         lambda: plan_ops(data, _batch(20), "land", ted=ted))
+                         lambda: plan_ops(data, _batch(20), "land", ted=parse(data)))
     large = _count_walks(monkeypatch,
-                         lambda: plan_ops(data, _batch(_OBJECTS), "land", ted=ted))
+                         lambda: plan_ops(data, _batch(_OBJECTS), "land", ted=parse(data)))
 
     # Walks do not grow with the batch: each distinct placement path is
     # walked once (position, rotation + its 0x12 mirror, health share the
@@ -246,6 +246,58 @@ def test_planning_200_ops_walks_the_tree_a_bounded_number_of_times(
     assert large["walk"] <= 2
     assert large["degraded"] <= 2
     assert large["records"] == 1
+
+
+def test_planning_again_on_the_same_tree_does_not_walk_it(monkeypatch):
+    """plan_ops keeps a tree's MapView memos while the tree lives (RT3,
+    2026-10-23): TED-Edit plans every edit on the tree it shows."""
+    data = _big_map()
+    ted = parse(data)
+    first = _count_walks(monkeypatch,
+                         lambda: plan_ops(data, _batch(20), "land", ted=ted))
+    again = _count_walks(monkeypatch,
+                         lambda: plan_ops(data, _batch(_OBJECTS), "land", ted=ted))
+    assert first["walk"] >= 1 and first["records"] == 1
+    assert sum(again.values()) == 0
+    # Same plan as on a fresh tree of the same bytes.
+    assert (_outcome_plan(plan_ops(data, _batch(_OBJECTS), "land", ted=ted))
+            == _outcome_plan(plan_ops(data, _batch(_OBJECTS), "land", ted=parse(data))))
+    # forget_tree drops them; a fresh tree of equal bytes never shares them.
+    ted_edit.forget_tree(ted)
+    assert _count_walks(monkeypatch,
+                        lambda: plan_ops(data, _batch(20), "land", ted=ted)) == first
+    assert _count_walks(monkeypatch,
+                        lambda: plan_ops(data, _batch(20), "land", ted=parse(data))) == first
+
+
+def _outcome_plan(plan):
+    remaining, satisfied = plan
+    return (repr([(p.op, p.writes, p.guards) for p in remaining]), repr(satisfied))
+
+
+def test_tree_memos_do_not_keep_a_tree_alive():
+    import gc
+    import weakref
+    data = _big_map()
+    ted = parse(data)
+    plan_ops(data, _batch(20), "land", ted=ted)
+    key = id(ted)
+    assert key in ted_edit._TREE_MEMOS
+    ref = weakref.ref(ted)
+    del ted
+    gc.collect()
+    assert ref() is None
+    assert key not in ted_edit._TREE_MEMOS
+
+
+def test_tree_memos_are_bounded():
+    data = _big_map()
+    trees = [parse(data) for _ in range(ted_edit._TREE_MEMOS_MAX + 3)]
+    for tree in trees:
+        plan_ops(data, _batch(4), "land", ted=tree)
+    assert len(ted_edit._TREE_MEMOS) <= ted_edit._TREE_MEMOS_MAX
+    assert id(trees[-1]) in ted_edit._TREE_MEMOS
+    assert id(trees[0]) not in ted_edit._TREE_MEMOS
 
 
 def test_cold_view_really_rewalks_per_op(monkeypatch):

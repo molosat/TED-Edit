@@ -146,27 +146,87 @@ def _resolve_single(view, row, target):
     return ("one", matched[0][0], matched[0][1])
 
 
+class ViewMemos:
+    """The memos a MapView derives from one tree, independent of ``kind``.
+
+    They reference the tree's nodes but not the TedFile itself, so a cache
+    can keep them per tree (ted_edit keeps them while the tree lives)
+    without keeping the tree alive.
+    """
+
+    __slots__ = ("deg_paths", "walks", "degraded", "object_groups", "object_index")
+
+    def __init__(self, ted):
+        self.deg_paths = {d.path for d in ted.degradations}
+        self.walks = {}
+        self.degraded = {}
+        self.object_groups = {}
+        self.object_index = None
+
+    def rebased(self, ted, replaced, *, keep_object_index):
+        """These memos for ``ted``, a tree of exactly this tree's shape.
+
+        ``replaced`` maps id(node) of this tree to ``(node, new_node)`` for
+        every node ``ted`` holds in its place (CopyOnWrite.replaced); every
+        other node must be shared, at the same position, and the
+        degradations must be the same. Only valid then: the caller proves
+        the shape (ted_edit's local checks). ``keep_object_index`` keeps the
+        OBJECTID index, valid only if no OBJECTID payload changed.
+        """
+        memos = ViewMemos.__new__(ViewMemos)
+        memos.deg_paths = {d.path for d in ted.degradations}
+        if memos.deg_paths != self.deg_paths:
+            raise ValueError("rebased memos need the same degradations")
+        memos.degraded = dict(self.degraded)
+        memos.walks = {
+            key: _rebased_candidates(candidates, replaced)
+            for key, candidates in self.walks.items()}
+        memos.object_groups = {
+            key: {idx: list(_rebased_candidates(candidates, replaced))
+                  for idx, candidates in groups.items()}
+            for key, groups in self.object_groups.items()}
+        memos.object_index = self.object_index if keep_object_index else None
+        return memos
+
+
+def _rebased_candidates(candidates, replaced):
+    out = []
+    for node, occurrence_path in candidates:
+        pair = replaced.get(id(node))
+        if pair is not None and pair[0] is node:
+            node = pair[1]
+        out.append((node, occurrence_path))
+    return tuple(out)
+
+
 class MapView:
     """Read view over one parsed tree.
 
     Placement walks, degradation verdicts and OBJECTID lookups are memoized
     per path, so resolving N targets costs one walk per distinct placement
     rather than N. The view treats its tree as immutable; call
-    ``invalidate()`` after mutating ``self.ted`` in place.
+    ``invalidate()`` after mutating ``self.ted`` in place. ``memos`` adopts
+    a ViewMemos of this same tree (shared, not copied).
     """
 
-    def __init__(self, ted, kind="Unknown"):
+    def __init__(self, ted, kind="Unknown", *, memos=None):
         self.ted = ted
         self.kind = kind
-        self.invalidate()
+        if memos is None:
+            self.invalidate()
+        else:
+            self._adopt(memos)
 
     def invalidate(self):
         """Drop every memo derived from the tree."""
-        self._deg_paths = {d.path for d in self.ted.degradations}
-        self._walks = {}
-        self._degraded = {}
-        self._object_groups = {}
-        self._object_index = None
+        self._adopt(ViewMemos(self.ted))
+
+    def _adopt(self, memos):
+        self.memos = memos
+        self._deg_paths = memos.deg_paths
+        self._walks = memos.walks
+        self._degraded = memos.degraded
+        self._object_groups = memos.object_groups
 
     @staticmethod
     def _matching_chunks(nodes, expected_id):
@@ -179,10 +239,10 @@ class MapView:
 
     def resolve_objectid(self, objectid):
         """``ted_objects.resolve_objectid`` over a once-built index."""
-        if self._object_index is None:
+        if self.memos.object_index is None:
             from . import ted_objects
-            self._object_index = ted_objects.ObjectIndex(self.ted)
-        return self._object_index.resolve(objectid)
+            self.memos.object_index = ted_objects.ObjectIndex(self.ted)
+        return self.memos.object_index.resolve(objectid)
 
     def _path_is_degraded(self, path):
         key = tuple(path)

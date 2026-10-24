@@ -96,6 +96,10 @@ class TedFile:
     degradations: list[Degradation]   # exactly the authorised RawBody nodes,
                                       # header-offset order (s5.3)
     _source: bytes | None = field(default=None, repr=False, compare=False)
+    # True for a tree ted_edit.apply_edits(verify="local") returned: its
+    # owned nodes were checked locally, but the whole-file re-encode and
+    # re-parse of ``_source`` have not run. ted_edit.verify_full runs them.
+    deferred_verification: bool = field(default=False, repr=False, compare=False)
 
     def to_bytes(self, *, use_cache: bool = False) -> bytes:
         """Serialize. use_cache=False (default) is a forced structural
@@ -362,6 +366,27 @@ def parse(data: bytes) -> TedFile:
             gc.enable()
 
 
+def decode_chunk(data: bytes, offset: int, path: Path) -> ChunkNode:
+    """Decode the chunk whose header is at ``offset`` exactly as ``parse``
+    decodes it at the tagged chunk ``path``: the grammar's decision for a
+    body depends only on its path and its own bytes, so this equals the
+    node a whole-file parse builds there. Raises TedParseError when the
+    chunk overruns ``data``."""
+    if len(data) - offset < 8:
+        raise TedParseError("chunk header overruns the data", offset, path)
+    type_id, raw_word = _CHUNK_HEADER.unpack_from(data, offset)
+    body_end = offset + 8 + (raw_word & _SIZE_MASK)
+    if body_end > len(data):
+        raise TedParseError("chunk body overruns the data", offset, path)
+    return _build_node(data, offset, type_id, raw_word, offset + 8, body_end,
+                       path, V1_GRAMMAR)
+
+
+def encode_chunk(node: ChunkNode, path: Path) -> bytes:
+    """Encode one chunk as ``TedFile.to_bytes`` encodes it at ``path``."""
+    return _encode_chunk(node, path)
+
+
 def _encode_body(body: Body, path: Path) -> bytes:
     if isinstance(body, RawBody):
         return body.payload
@@ -387,6 +412,45 @@ def _encode_chunk(node: ChunkNode, path: Path) -> bytes:
     return _CHUNK_HEADER.pack(node.type_id, word) + body
 
 
+class SharedNodeMutated(Exception):
+    """CopyOnWrite.check_sharing found the original tree changed."""
+
+
+def _identity_snapshot(ted):
+    """Every object of ``ted`` by identity, with its scalar fields.
+
+    The snapshot holds the objects themselves (``keep``), so no id in it
+    can be reused by a new object while it lives: equal snapshots mean
+    nothing in the tree was replaced or changed in place.
+    """
+    keep = [ted.roots, ted.degradations, ted.tail]
+    shape = [id(ted.roots), tuple(map(id, ted.roots)), id(ted.tail),
+             id(ted.degradations), tuple(ted.degradations)]
+    stack = list(reversed(ted.roots))
+    while stack:
+        node = stack.pop()
+        body = node.body
+        keep.append(node)
+        keep.append(body)
+        if isinstance(body, ChunkBody):
+            keep.append(body.children)
+            content = (id(body.children), tuple(map(id, body.children)))
+            stack.extend(reversed(body.children))
+        elif isinstance(body, MiniBody):
+            keep.append(body.minis)
+            keep.extend(body.minis)
+            keep.extend(m.payload for m in body.minis)
+            content = (id(body.minis), tuple(
+                (id(m), m.mini_id, id(m.payload), m.src_span)
+                for m in body.minis))
+        else:
+            keep.append(body.payload)
+            content = id(body.payload)
+        shape.append((id(node), node.type_id, node.raw_size_word,
+                      node.src_span, id(body), content))
+    return shape, keep
+
+
 class CopyOnWrite:
     """A mutable view of a parsed tree that leaves the original untouched.
 
@@ -399,10 +463,27 @@ class CopyOnWrite:
     Payload bytes, ids and spans are immutable and stay shared.
     """
 
-    def __init__(self, ted):
+    def __init__(self, ted, *, check_sharing=False):
         self.tree = TedFile(list(ted.roots), ted.tail, list(ted.degradations))
         # Copies by id; holding them keeps every id unique while in use.
         self._owned = {}
+        # id(original node) -> (original, its copy), for callers that map
+        # memos of the original tree onto ``tree`` (MapView.rebased).
+        self.replaced = {}
+        self.original = ted  # the tree this view shares nodes with
+        self._baseline = _identity_snapshot(ted) if check_sharing else None
+
+    def check_sharing(self):
+        """Debug assertion: raise SharedNodeMutated unless every node of the
+        original tree, with its body, child or mini list, minis and payload
+        objects, is still the very object it was when this view was made.
+        Only a view made with ``check_sharing=True`` can check; the
+        snapshot walks the whole tree, so it is off by default."""
+        if self._baseline is None:
+            raise ValueError("this CopyOnWrite was made without check_sharing")
+        if _identity_snapshot(self.original)[0] != self._baseline[0]:
+            raise SharedNodeMutated(
+                "a node shared with the original tree was mutated or replaced")
 
     def _copy(self, node):
         if id(node) in self._owned:
@@ -417,6 +498,7 @@ class CopyOnWrite:
             body = RawBody(body.payload)
         copy = ChunkNode(node.type_id, node.raw_size_word, body, node.src_span)
         self._owned[id(copy)] = copy
+        self.replaced[id(node)] = (node, copy)
         return copy
 
     def owns(self, node):
@@ -424,17 +506,30 @@ class CopyOnWrite:
         ``tree`` is the original's own node, unless the caller put it there."""
         return self._owned.get(id(node)) is node
 
-    def own(self, occurrence_path):
+    def own(self, occurrence_path, positions=None):
         """Privatise the chunks ``_locate_occurrence`` walks for this path.
 
         Minis are copied with their owning chunk. A stale path stops the
         walk; ``_locate_occurrence`` then refuses it as before.
+        ``positions`` memoizes each sibling list's indices by type across
+        calls (one scan of a 2,000-record list, not one per record); share
+        one dict only while no list changes length or order. ``own`` itself
+        only replaces nodes in place.
         """
         nodes = self.tree.roots
         for (kind, ident), occurrence in occurrence_path:
             if kind != "c":
                 return
-            indices = [i for i, node in enumerate(nodes) if node.type_id == ident]
+            if positions is None:
+                indices = [i for i, node in enumerate(nodes) if node.type_id == ident]
+            else:
+                entry = positions.get(id(nodes))
+                if entry is None or entry[0] is not nodes:
+                    groups = {}
+                    for i, node in enumerate(nodes):
+                        groups.setdefault(node.type_id, []).append(i)
+                    entry = positions[id(nodes)] = (nodes, groups)
+                indices = entry[1].get(ident, ())
             if not 0 <= occurrence < len(indices):
                 return
             index = indices[occurrence]
