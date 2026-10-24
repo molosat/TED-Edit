@@ -1124,6 +1124,7 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
     family_plans, family_satisfied = plan_families(family_tree, family_ops, kind)
     planned.extend(family_plans)
 
+    team_keys = None  # ted's team keys, read at the first delete (ted is only read here)
     for op in ops:
         if isinstance(op, FAMILY_OPS + (GenerateZones,)):
             continue
@@ -1133,7 +1134,10 @@ def plan_ops(before: bytes, ops, kind: str, *, ted: TedFile | None = None,
             from . import ted_objects
             _resolve_object_edit(view.resolve_objectid, op.objectid)
             try:
-                entries = ted_objects.team_entry_indices(ted, op.objectid)
+                # team_entry_indices(ted, op.objectid), with the keys read once
+                if team_keys is None:
+                    team_keys = ted_objects._team_keys(ted)
+                entries = team_keys.get(op.objectid, [])
             except ted_objects.TeamEntryUndecodable as exc:
                 raise ObjectCouplingUndecodable(
                     f"cannot couple delete for OBJECTID {op.objectid}: {exc}") from exc
@@ -1671,15 +1675,22 @@ def _readback_postconditions(before_ted, after_ted, remaining_ops, script) -> No
 
         from . import ted_objects
         if any(isinstance(planned.op, DeleteObject) for planned in remaining_ops):
-            roster = ted_objects.objects_roster(after_ted)
+            # objects_roster's reads and refusals, and its team keys, read once
+            # for every delete (team_entry_indices reads the same keys again)
+            fields, team = ted_objects.roster_fields(after_ted)
+            present = {objectid for objectid, _, _, _ in fields}
             for planned in remaining_ops:
                 if not isinstance(planned.op, DeleteObject):
                     continue
-                if any(o.objectid == planned.op.objectid for o in roster):
+                objectid = planned.op.objectid
+                # a stored OBJECTID is an int or None, which compare by hash
+                # as they compare by ==; anything else is scanned
+                if (objectid in present if type(objectid) is int
+                        else any(found == objectid for found, _, _, _ in fields)):
                     raise PostconditionFailed(
                         f"deleted OBJECTID {planned.op.objectid} still present in "
                         f"record list")
-                if ted_objects.team_entry_indices(after_ted, planned.op.objectid):
+                if team.get(objectid, []):
                     raise PostconditionFailed(
                         f"deleted OBJECTID {planned.op.objectid} still keyed in team table")
 

@@ -19,7 +19,7 @@ from . import ted_base_positions, ted_objects, ted_templates, ted_terrain
 from .crc import eaw_crc32
 from .ted_format import (
     ChunkBody, ChunkNode, CopyOnWrite, MiniBody, MiniNode, SrcSpan, TedFile,
-    TedParseError, TreeMismatch, can_reuse, parse, restage)
+    TedParseError, TreeMismatch, can_reuse, parse, restage, span_free_memo)
 
 # E2 evidence flag: the mixed-generation transplant oracle PASSED
 # 2026-09-02 (a normalized minted record kernel-inserted into a shipping-era
@@ -738,6 +738,8 @@ def preflight(ted, kind_assert=None) -> Preflight:
             raise PopulateRefusal(
                 "structure-ambiguous",
                 f"object list child is c:{child.type_id:X}, not c:44C")
+        if _record_shape_proven(child):
+            continue  # a sealed record already found to pass the checks below
         if not isinstance(child.body, ChunkBody):
             raise PopulateRefusal(
                 "structure-ambiguous",
@@ -763,6 +765,37 @@ def preflight(ted, kind_assert=None) -> Preflight:
                     "the E2 transplant oracle has not passed")
     return Preflight(object_list=obj_list, kind=kind,
                      list_root=_locate_list_root(ted, obj_list))
+
+
+def _record_shape(record) -> bool:
+    """Whether a record passes preflight's per-record checks below its type:
+    a chunk body holding exactly one chunk-bodied c:459 that holds exactly
+    one mini-bodied c:4B0."""
+    if not isinstance(record.body, ChunkBody):
+        return False
+    c459s = [c for c in record.body.children if c.type_id == 0x459]
+    if len(c459s) != 1 or not isinstance(c459s[0].body, ChunkBody):
+        return False
+    c4b0s = [c for c in c459s[0].body.children if c.type_id == 0x4B0]
+    return len(c4b0s) == 1 and isinstance(c4b0s[0].body, MiniBody)
+
+
+_SHAPE = "ted_populate.record_shape"  # span-free memo keys
+_SOLE_OBJECTID = "ted_populate.sole_objectid"
+
+
+def _record_shape_proven(record) -> bool:
+    """_record_shape of a sealed record, kept in its span-free memo (it reads
+    types and bodies only); False for any other record, whose checks then
+    run in full. A False only sends the caller to its own checks, which
+    refuse."""
+    memo = span_free_memo(record)
+    if memo is None:
+        return False
+    shape = memo.get(_SHAPE)
+    if shape is None:
+        shape = memo[_SHAPE] = _record_shape(record)
+    return shape
 
 
 def allocate_ids(existing_ids, count, evidence=None):
@@ -936,10 +969,11 @@ def _team_record_inputs(children):
     out = []
     seen = set()
     for index, record in enumerate(children):
-        minis = ted_templates.record_minis(record) or []
-        objectid = _first_u32(minis, 0x00)
-        type_crc = _first_u32(minis, 0x01)
-        position = _first_vec3(minis, 0x04)
+        # ted_objects' record decode: the same transform minis as
+        # record_minis, the same first-of-id-and-size rule as _first_u32 and
+        # _first_vec3, kept in a sealed record's span-free memo
+        fields = ted_objects._record_fields(record)
+        objectid, type_crc, position = (None, None, None) if fields is None else fields[:3]
         if objectid is None or type_crc is None or position is None:
             raise PopulateRefusal(
                 "placement-bookkeeping-unverified",
@@ -1251,13 +1285,21 @@ def _f32x3(vec) -> bytes:
 def _record_objectid_payloads(children):
     ids = []
     for child in children:
+        memo = span_free_memo(child)
+        objectid = None if memo is None else memo.get(_SOLE_OBJECTID)
+        if objectid is not None:
+            ids.append(objectid)  # this sealed record's id, read below before
+            continue
         minis = ted_templates.record_minis(child)
         matches = [m for m in minis if m.mini_id == 0x00]
         if len(matches) != 1 or len(matches[0].payload) != 4:
             raise PopulateRefusal(
                 "structure-ambiguous",
                 "object record lacks exactly one 4-byte id mini (m:0x00)")
-        ids.append(struct.unpack("<I", matches[0].payload)[0])
+        objectid = struct.unpack("<I", matches[0].payload)[0]
+        if memo is not None:
+            memo[_SOLE_OBJECTID] = objectid
+        ids.append(objectid)
     return ids
 
 
@@ -1534,14 +1576,15 @@ def registry_gate(staged_bytes, placed, prior_count,
     ted = (staged_bytes if isinstance(staged_bytes, TedFile)
            else parse(staged_bytes))
     try:
-        roster = ted_objects.objects_roster(ted)
+        # objects_roster's reads and refusals, as rows
+        roster, team = ted_objects.roster_fields(ted)
     except ted_objects.ObjectError as exc:
         raise PopulateRefusal("registry-gate", f"roster readback failed: {exc}")
-    ids = [obj.objectid for obj in roster]
+    ids = [objectid for objectid, _, _, _ in roster]
     if len(ids) != len(set(ids)):
         raise PopulateRefusal(
             "registry-gate", "object ids are not unique across the map")
-    by_id = {obj.objectid: obj for obj in roster}
+    by_id = {fields[0]: fields for fields in roster}
     lists = ted.find_all(OBJECT_LIST_PATH)
     if len(lists) != 1:
         raise PopulateRefusal(
@@ -1607,23 +1650,25 @@ def registry_gate(staged_bytes, placed, prior_count,
             raise PopulateRefusal(
                 "registry-gate",
                 f"placed object {expect.objectid} is not readable back")
-        if obj.type_crc != expect.type_crc:
+        objectid, type_crc, position, rotation = obj
+        if type_crc != expect.type_crc:
             raise PopulateRefusal(
                 "registry-gate",
                 f"object {expect.objectid} reads back type CRC "
-                f"{obj.type_crc:#010x}, not the requested "
+                f"{type_crc:#010x}, not the requested "
                 f"{expect.type_crc:#010x}")
-        if _f32x3(obj.position) != _f32x3(expect.position) \
-                or _f32x3(obj.rotation) != _f32x3(expect.rotation):
+        if _f32x3(position) != _f32x3(expect.position) \
+                or _f32x3(rotation) != _f32x3(expect.rotation):
             raise PopulateRefusal(
                 "registry-gate",
                 f"object {expect.objectid} position/rotation does not "
                 "round-trip through the registry codecs")
-        if obj.has_team_entry != expect.team_entry:
+        has_team_entry = objectid in team
+        if has_team_entry != expect.team_entry:
             raise PopulateRefusal(
                 "registry-gate",
                 f"object {expect.objectid}: team entry readback "
-                f"{obj.has_team_entry} contradicts the template "
+                f"{has_team_entry} contradicts the template "
                 f"declaration {expect.team_entry}")
 
     team_placed = [p for p in placed if p.team_entry]

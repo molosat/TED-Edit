@@ -635,15 +635,18 @@ ALLOWED = Counter({
       "sealed {base.__name__} (read-only).'})")): 1,
     (_SEALING, '_sealed_minis', 'attr:__class__',
      'mini.__class__ = _SealedMiniNode'): 1,
-    # RT5: ted_format.restage re-spans a moved shared subtree as sealed copies.
+    # RT5: ted_format.restage re-spans a moved shared subtree as sealed copies
+    # (RT6: leaf children copied in their parent's loop, minis in one pass).
     (_SEALING, '_shifted', 'attr:__class__',
      'moved.__class__ = _SealedChunkBody'): 1,
     (_SEALING, '_shifted', 'attr:__class__',
-     'moved_mini.__class__ = _SealedMiniNode'): 1,
-    (_SEALING, '_shifted', 'attr:__class__',
-     'moved.__class__ = _SealedMiniBody'): 1,
+     'moved_child.__class__ = _SealedChunkNode'): 1,
     (_SEALING, '_shifted', 'attr:__class__',
      'out.__class__ = _SealedChunkNode'): 1,
+    (_SEALING, '_shifted_minis', 'attr:__class__',
+     'mini.__class__ = _SealedMiniNode'): 1,
+    (_SEALING, '_shifted_minis', 'attr:__class__',
+     'moved.__class__ = _SealedMiniBody'): 1,
     ('eaw_formats/ted_hint_zones.py', 'Chunk.__setattr__', 'attr:__setattr__',
      'object.__setattr__(self, name, value)'): 1,
     ('eaw_formats/ted_sites.py', '_canonical_record', 'attr:__setattr__',

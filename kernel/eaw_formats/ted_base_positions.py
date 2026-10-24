@@ -10,23 +10,30 @@ from .ted_format import ChunkNode, RawBody, SrcSpan
 
 def expected_payload(roster):
     """Return root c:3 bytes, or None, from objects in list order."""
+    return _expected_payload((obj.type_crc, obj.position) for obj in roster)
+
+
+def _expected_payload(pairs):
+    """expected_payload from (type CRC, position) pairs in list order."""
     # DECOMPILED 2026-10-13: FUN_140071a40 -> FUN_14028e6f0;
     # consecutive TEAM_%02d types, first object only, stop at the first gap.
     first = {}
-    for obj in roster:
-        first.setdefault(obj.type_crc, obj.position)
-    pairs = []
+    for type_crc, position in pairs:
+        first.setdefault(type_crc, position)
+    packed = []
     index = 0
     while eaw_crc32(f"TEAM_{index:02d}_BASE_POSITION_MARKER") in first:
         position = first[eaw_crc32(f"TEAM_{index:02d}_BASE_POSITION_MARKER")]
-        pairs.append(struct.pack("<2f", *position[:2]))
+        packed.append(struct.pack("<2f", *position[:2]))
         index += 1
-    return struct.pack("<I", len(pairs)) + b"".join(pairs) if pairs else None
+    return struct.pack("<I", len(packed)) + b"".join(packed) if packed else None
 
 
 def apply(ted):
     """Update c:3 and an existing header m:0x12, preserving other bytes."""
-    payload = expected_payload(ted_objects.objects_roster(ted))
+    # objects_roster's reads and refusals, without an ObjectRead per record
+    fields, _ = ted_objects.roster_fields(ted)
+    payload = _expected_payload((type_crc, position) for _, type_crc, position, _ in fields)
     for mini in ted.find_all((("c", 0), ("m", 0x12))):
         mini.payload = bytes([payload is not None])
     roots = [root for root in ted.roots if root.type_id == 3]

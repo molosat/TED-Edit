@@ -4,7 +4,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
-from .ted_format import ChunkBody, ChunkNode, MiniBody, MiniNode
+from .ted_format import ChunkBody, ChunkNode, MiniBody, MiniNode, span_free_memo
 
 OBJECT_LIST_PATH = (("c", 0x01), ("c", 0x102), ("c", 0x01))
 TRANSFORM_PATH_TAIL = (("c", 0x459), ("c", 0x4B0))
@@ -82,6 +82,32 @@ def _transform_minis(record):
     return None
 
 
+def _record_fields(record):
+    """(objectid, type CRC, position, rotation) of one record by the roster's
+    rules (the first mini of each id with the right size, else None), or
+    None when it has no c:459/c:4B0 transform.
+
+    A sealed record's result is kept in its span-free memo: it reads only
+    the record's types, bodies, mini ids and payloads, which a sealed node
+    cannot change (and a re-spanned copy shares), so a placement's five
+    readings of the list and a delete's two decode each record once."""
+    memo = span_free_memo(record)
+    if memo is not None:
+        fields = memo.get(_FIELDS, _UNSET)
+        if fields is not _UNSET:
+            return fields
+    minis = _transform_minis(record)
+    fields = (None if minis is None else
+              (_u32(minis, _OBJECTID), _u32(minis, _CRC), _vec3(minis, _POS), _vec3(minis, _ROT)))
+    if memo is not None:
+        memo[_FIELDS] = fields
+    return fields
+
+
+_FIELDS = "ted_objects.record_fields"  # the memo key of _record_fields
+_UNSET = object()
+
+
 def _team_keys(ted):
     root_02 = [r for r in ted.roots if r.type_id == 0x02]
     if root_02 and not all(isinstance(r.body, ChunkBody) for r in root_02):
@@ -100,24 +126,31 @@ def _team_keys(ted):
     return keys
 
 
-def objects_roster(ted):
+def roster_fields(ted):
+    """``objects_roster(ted)`` as plain rows: ``(fields, team)``, the
+    (objectid, type CRC, position, rotation) of every record in list order
+    and the team keys (objectid -> entry occurrences). The same reads and
+    the same refusals in the same order as objects_roster, without making
+    an ObjectRead per record (a frozen dataclass: ~1 us each)."""
     records = _object_records(ted)
     team = _team_keys(ted)
     out = []
+    append = out.append
     for idx, rec in enumerate(records):
-        minis = _transform_minis(rec)
-        if minis is None:
+        fields = _record_fields(rec)
+        if fields is None:
             raise ObjectListUnreadable(
                 f"object record {idx} has no 0x4B0 transform")
-        out.append(ObjectRead(
-            objectid=_u32(minis, _OBJECTID),
-            type_crc=_u32(minis, _CRC),
-            position=_vec3(minis, _POS),
-            rotation=_vec3(minis, _ROT),
-            has_team_entry=_u32(minis, _OBJECTID) in team,
-            occurrence_index=idx,
-        ))
-    return out
+        append(fields)
+    return out, team
+
+
+def objects_roster(ted):
+    fields, team = roster_fields(ted)
+    return [ObjectRead(objectid=objectid, type_crc=type_crc, position=position,
+                       rotation=rotation, has_team_entry=objectid in team,
+                       occurrence_index=idx)
+            for idx, (objectid, type_crc, position, rotation) in enumerate(fields)]
 
 
 class ObjectIndex:
@@ -137,11 +170,11 @@ class ObjectIndex:
             self._unreadable = exc.message
             return
         for idx, rec in enumerate(records):
-            minis = _transform_minis(rec)
-            if minis is None:
+            fields = _record_fields(rec)
+            if fields is None:
                 self._unreadable = f"object record {idx} has no 0x4B0 transform"
                 return
-            self._hits.setdefault(_u32(minis, _OBJECTID), []).append(idx)
+            self._hits.setdefault(fields[0], []).append(idx)
 
     def resolve(self, objectid):
         if self._unreadable is not None:

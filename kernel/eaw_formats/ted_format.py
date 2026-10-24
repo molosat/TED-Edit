@@ -12,6 +12,7 @@ import gc
 import itertools
 import operator
 import struct
+import weakref
 from dataclasses import dataclass, field, fields
 from typing import Literal, NamedTuple, Union
 
@@ -568,29 +569,101 @@ def _build_sealed(data: bytes, hdr_off: int, type_id: int, raw_word: int,
 _tuple_new = tuple.__new__  # SrcSpan(a, b) without the named tuple's Python __new__
 
 
+# --- span-free memos of sealed nodes (RT6, 2026-10-24) ----------------------
+#
+# A sealed chunk node cannot change, so a value computed from its content
+# stays that value while the node lives: the object roster's per-record
+# decode, read five times by one placement and twice by one delete, is
+# computed once per record. ``span_free_memo(node)`` is a dict for such
+# values, one per sealed chunk node, found by the node's identity and only
+# while that very node lives (a weak reference, checked on every lookup, so
+# a reused id never meets another node's memo). A re-spanned copy
+# (``_shifted``) has its original's content with other spans, so it shares
+# its original's memo: a value stored there must be a function of the
+# node's type ids, size words, bodies, mini ids and payloads only, never of
+# any span. Unsealed nodes (a copy-on-write view's own, a writer's new
+# ones) have no memo: they can change.
+
+class _MemoRef(weakref.ref):
+    __slots__ = ("key",)
+
+
+_SPAN_FREE_MEMOS: dict[int, tuple[_MemoRef, dict]] = {}
+
+
+def _forget_memo(ref, _memos=_SPAN_FREE_MEMOS):
+    """A memo's node died: drop its entry, unless the id already carries a
+    newer node's (the dict is bound here, so a callback during interpreter
+    shutdown still finds it)."""
+    entry = _memos.get(ref.key)
+    if entry is not None and entry[0] is ref:
+        _memos.pop(ref.key, None)
+
+
+def _attach_memo(node, memo) -> None:
+    ref = _MemoRef(node, _forget_memo)
+    ref.key = id(node)
+    _SPAN_FREE_MEMOS[ref.key] = (ref, memo)
+
+
+def span_free_memo(node) -> dict | None:
+    """The memo of the sealed chunk node ``node`` (made on first use), or
+    None for any other node. Store only values computed from the node's
+    content without reading a span (see above)."""
+    if type(node) is not _SealedChunkNode:
+        return None
+    entry = _SPAN_FREE_MEMOS.get(id(node))
+    if entry is not None and entry[0]() is node:
+        return entry[1]
+    memo = {}
+    _attach_memo(node, memo)
+    return memo
+
+
+def _shifted_minis(body, delta):
+    """The sealed mini body ``body`` with every mini's span moved by ``delta``."""
+    minis = [MiniNode(mini.mini_id, mini.payload,
+                      _tuple_new(SrcSpan, (mini.src_span[0] + delta, mini.src_span[1])))
+             for mini in body.minis]
+    for mini in minis:
+        mini.__class__ = _SealedMiniNode
+    moved = MiniBody(_Sealed(minis))
+    moved.__class__ = _SealedMiniBody
+    return moved
+
+
 def _shifted(node: ChunkNode, delta: int) -> ChunkNode:
     """A sealed copy of the sealed subtree ``node`` with every span moved by
     ``delta``: what parse builds for the same bytes ``delta`` further on
     (the grammar's decisions depend on a body's path and bytes, not its
-    offset). Raw bodies hold no span and are shared. About 0.4 us per mini
-    and 0.5 us per chunk (a 2,000-record object list: 26 ms); every node
-    carries an absolute span, so a moved node is a new node."""
+    offset). Raw bodies hold no span and are shared. Every node carries an
+    absolute span, so a moved node is a new node (about 0.3 us per mini and
+    0.9 us per chunk: a 2,000-record object list, 56k minis, ~30 ms); the
+    leaf children of a chunk body are copied in its own loop. A copied node
+    whose body is a chunk list shares its original's span-free memo (leaf
+    copies start without one, which only costs a lookup's miss)."""
     body = node.body
     cls = type(body)
     if cls is _SealedChunkBody:
-        moved = ChunkBody(_Sealed([_shifted(child, delta) for child in body.children]))
+        children = []
+        append = children.append
+        for child in body.children:
+            child_body = child.body
+            child_cls = type(child_body)
+            if child_cls is _SealedMiniBody:
+                child_body = _shifted_minis(child_body, delta)
+            elif child_cls is not _SealedRawBody:
+                append(_shifted(child, delta))
+                continue
+            offset, length = child.src_span
+            moved_child = ChunkNode(child.type_id, child.raw_size_word, child_body,
+                                    _tuple_new(SrcSpan, (offset + delta, length)))
+            moved_child.__class__ = _SealedChunkNode
+            append(moved_child)
+        moved = ChunkBody(_Sealed(children))
         moved.__class__ = _SealedChunkBody
     elif cls is _SealedMiniBody:
-        minis = []
-        append = minis.append
-        for mini in body.minis:
-            offset, length = mini.src_span
-            moved_mini = MiniNode(mini.mini_id, mini.payload,
-                                  _tuple_new(SrcSpan, (offset + delta, length)))
-            moved_mini.__class__ = _SealedMiniNode
-            append(moved_mini)
-        moved = MiniBody(_Sealed(minis))
-        moved.__class__ = _SealedMiniBody
+        moved = _shifted_minis(body, delta)
     elif cls is _SealedRawBody:
         moved = body
     else:
@@ -599,6 +672,9 @@ def _shifted(node: ChunkNode, delta: int) -> ChunkNode:
     out = ChunkNode(node.type_id, node.raw_size_word, moved,
                     _tuple_new(SrcSpan, (offset + delta, length)))
     out.__class__ = _SealedChunkNode
+    entry = _SPAN_FREE_MEMOS.get(id(node))
+    if entry is not None and entry[0]() is node:
+        _attach_memo(out, entry[1])
     return out
 
 
