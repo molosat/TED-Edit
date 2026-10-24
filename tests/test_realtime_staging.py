@@ -286,13 +286,16 @@ def test_a_save_after_object_and_behaviour_edits_opens_and_parses_nothing(
     assert_pristine(tree, expected)
 
 
-def test_a_save_after_a_brush_opens_once_and_publishes_that_parse(tmp_path, parses, opens):
+def test_a_save_after_a_brush_opens_nothing_and_publishes_its_parse(tmp_path, parses, opens):
     doc = saved_document(tmp_path, object_map())
     doc.move_object(11, 80, 80)
     brushes.raise_height(doc, Brush(radius=25, strength=10, falloff="constant"), (80, 80))
     opens.clear()
     assert doc.save(backup=False).written
-    assert len(opens) == 1                           # the staged terrain is new bytes: one open
+    # The staged terrain is new bytes, but only its samples changed (the
+    # kernel's differential gates): the save adopts the stage's parse and
+    # the document's own roster and features, opening nothing (RT4).
+    assert not opens
     assert _adopted(doc) == _opened(doc.path)
     assert kernel.parse_readonly(doc.preview_bytes) is doc.tree
     tree, saved = doc.tree, doc.preview_bytes

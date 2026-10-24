@@ -391,7 +391,7 @@ class MapDocument:
         self.pending_field_ops = list(fields)
         self.pending_operations = list(ordered)
         if transform_state[0] != self._transform_state[0]:
-            self.tree = kernel.import_kernel_module("ted_format").parse(self.preview_bytes)
+            self.tree = kernel.parse_sealed(self.preview_bytes)
             _, light, lit_heights, errors, shape, planes = transform_state
             self.height, self.width = shape
             # Whole planes belong to the transform snapshot: History's brush
@@ -2061,7 +2061,10 @@ class MapDocument:
         replayed, base = self._save_base()
         planes = {name: getattr(self, name) for name in ("heights", "layers", "passability")
                   if base[name] is not None and not np.array_equal(getattr(self, name), base[name])}
-        staged = kernel.stage_document(replayed, planes, recompute_lighting=recompute_lighting)
+        # Published: a save adopts the staged bytes, and the lighting copy
+        # (retain_baked_lighting) and the adopted state read that parse.
+        staged = kernel.stage_document(replayed, planes, recompute_lighting=recompute_lighting,
+                                       publish=True)
         return staged, replayed, base
 
     def _saved_state(self, target, staged, replayed, base):
@@ -2071,8 +2074,12 @@ class MapDocument:
         When the staged bytes are the current preview (a save after object,
         feature or behaviour edits), the preview's cached parse, its planes and
         the document's own roster and features already describe exactly those
-        bytes: no parse or roster decode. Anything else opens the bytes."""
-        if staged is self.preview_bytes and self.kind == "land":
+        bytes: no parse or roster decode. So they do when the save staged
+        brush planes or a bake onto the preview: the kernel's differential
+        gates proved that only those terrain samples (and the shadow flag)
+        changed, and stage_document published the staged parse. Anything
+        else opens the bytes."""
+        if (staged is self.preview_bytes or replayed is self.preview_bytes) and self.kind == "land":
             try:
                 light = (base if staged is replayed else kernel.terrain_planes(staged))["light"]
                 return (kernel.parse_readonly(staged), light, self.objects, self.decals,

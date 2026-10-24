@@ -25,14 +25,15 @@ class Verifications:
 
     def __init__(self, real):
         self.real, self.calls, self.failing, self.fail_all = real, [], set(), False
-        self.threads = []
+        self.threads, self.checkpoints = [], []
 
-    def __call__(self, after, tree):
+    def __call__(self, after, tree, **kwargs):
         self.calls.append((after, tree))
         self.threads.append(threading.current_thread())
+        self.checkpoints.append(kwargs.get("checkpoint"))
         if self.fail_all or id(after) in self.failing:
             raise kernel.import_kernel_module("ted_edit").UnexpectedBytes("fake whole-file failure")
-        return self.real(after, tree)
+        return self.real(after, tree, **kwargs)
 
     def fail(self, raw):
         self.failing.add(id(raw))

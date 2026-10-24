@@ -22,9 +22,9 @@ def test_identity_hits_and_equal_distinct_bytes(settings_map, monkeypatch):
     parse = fmt.parse
     calls = []
 
-    def spy(data):
+    def spy(data, *args, **kwargs):          # parse(data, sealed=True) on newer kernels
         calls.append(data)
-        return parse(data)
+        return parse(data, *args, **kwargs)
 
     monkeypatch.setattr(fmt, "parse", spy)
     first = kernel.parse_readonly(raw)
@@ -54,9 +54,9 @@ def test_eviction_is_least_recently_used(settings_map, monkeypatch):
     parse = fmt.parse
     calls = []
 
-    def spy(data):
+    def spy(data, *args, **kwargs):          # parse(data, sealed=True) on newer kernels
         calls.append(data)
-        return parse(data)
+        return parse(data, *args, **kwargs)
 
     monkeypatch.setattr(fmt, "parse", spy)
     trees = [kernel.parse_readonly(data) for data in inputs[:4]]

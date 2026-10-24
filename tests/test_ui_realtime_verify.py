@@ -142,10 +142,10 @@ def test_an_edit_during_a_run_leaves_its_outcome_with_its_pair(make_window, app,
     gate, entered = threading.Event(), threading.Event()
     real = checks.real
 
-    def slow(after, tree):
+    def slow(after, tree, **kwargs):
         entered.set()
         gate.wait(5)
-        return real(after, tree)
+        return real(after, tree, **kwargs)
     checks.real = slow
     assert run_until(entered.is_set)
     assert window.idle_verifier.running
@@ -187,7 +187,7 @@ def test_an_error_escaping_the_check_fails_closed_and_is_not_retried(make_window
     window.controllers.session_controller.status.connect(lambda level, text: reports.append((level, text)))
     calls = []
 
-    def broken(check):
+    def broken(check, **kwargs):
         calls.append(check)
         raise RuntimeError("worker crashed")
     monkeypatch.setattr(verify.PreviewCheck, "ensure", broken)

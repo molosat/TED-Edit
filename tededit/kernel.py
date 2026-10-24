@@ -84,6 +84,57 @@ def document_kind(tree) -> str:
     return import_kernel_module("ted_populate").header_kind(tree)
 
 
+def _seals(fmt=None):
+    """Whether the kernel seals trees (an earlier kernel change): ``parse(data,
+    sealed=True)`` returns a read-only tree that the gates and apply_edits
+    trust for its bytes without checking it again. An older kernel parses
+    writable trees only, and every read-only tree here is a plain parse."""
+    fmt = import_kernel_module("ted_format") if fmt is None else fmt
+    return callable(getattr(fmt, "is_sealed", None))
+
+
+def is_sealed(tree, fmt=None):
+    """Whether ``tree`` is a sealed kernel tree (always False on an older kernel)."""
+    fmt = import_kernel_module("ted_format") if fmt is None else fmt
+    return _seals(fmt) and fmt.is_sealed(tree)
+
+
+def parse_sealed(raw, fmt=None):
+    """A read-only parse of ``raw``: sealed where the kernel seals, so any
+    write to it raises SealedTreeError. Nothing is cached."""
+    fmt = import_kernel_module("ted_format") if fmt is None else fmt
+    return fmt.parse(raw, sealed=True) if _seals(fmt) else fmt.parse(raw)
+
+
+def _takes_keywords(function, *names):
+    """Whether ``function`` accepts each of ``names`` as a keyword argument
+    (keyword-only, or through ``**kwargs``). The RT4 kernel's optional
+    keywords (gate trees, ``in_place``, ``checkpoint``) are detected on the
+    function actually called, so an older kernel, or a test's stand-in with
+    the old signature, gets the plain call."""
+    import inspect
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return True
+    return all(name in parameters and parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+               for name in names)
+
+
+def _gate(function, *args, trees, **kwargs):
+    """Call a kernel gate with the parses the caller holds (``trees``:
+    keyword -> tree, None for none held) when it takes them. The kernel
+    replaces a parse only with a tree that represents its bytes (a sealed
+    tree of them at once, any other tree after a full check), so the gate
+    still proves its property of the bytes."""
+    held = {name: tree for name, tree in trees.items() if tree is not None}
+    if held and _takes_keywords(function, *held):
+        kwargs.update(held)
+    return function(*args, **kwargs)
+
+
 _readonly_parse_cache = OrderedDict()
 # The autosave worker and the GUI thread both read through this cache.
 _readonly_parse_lock = threading.RLock()
@@ -95,6 +146,8 @@ def parse_readonly(raw: bytes):
     """Parse immutable bytes, retaining the four most recently used identities.
 
     Callers must NEVER mutate the returned tree (including its nodes/bodies).
+    The tree is sealed where the kernel seals (any write raises), and the
+    kernel's gates and apply_edits take it for its bytes without a check.
     Writers and deliberate fresh-parse validation gates must use parse instead.
     Placement also derives its output from these trees (a kernel copy-on-write
     view), so a mutation would corrupt staged maps, not just a reader.
@@ -102,7 +155,7 @@ def parse_readonly(raw: bytes):
     cached. Equal bytes with distinct identities intentionally parse separately.
     """
     if type(raw) is not bytes:
-        return import_kernel_module("ted_format").parse(raw)
+        return parse_sealed(raw)
     key = id(raw)
     with _readonly_parse_lock:
         pinned = _pinned_tree(raw)
@@ -112,7 +165,7 @@ def parse_readonly(raw: bytes):
         if cached is not None and cached[0] is raw:
             _readonly_parse_cache.move_to_end(key)
             return cached[1]
-    tree = import_kernel_module("ted_format").parse(raw)
+    tree = parse_sealed(raw)
     return _remember_readonly(raw, tree)
 
 
@@ -254,12 +307,21 @@ def deferred_tree(raw):
 
 
 @paused
-def verify_full(after, after_tree):
+def verify_full(after, after_tree, *, checkpoint=None):
     """The kernel's deferred whole-file gates for a locally staged pair:
     ``after_tree`` re-encodes to exactly ``after`` and ``after`` parses to a
     tree equal to it. Raises the kernel's refusal; only reads its inputs,
-    so it may run on a worker thread (it holds the GIL throughout)."""
-    import_kernel_module("ted_edit").verify_full(after, after_tree)
+    so it may run on a worker thread.
+
+    ``checkpoint`` (a callable) is handed to a kernel that takes it (an earlier kernel change): the kernel calls it about every 0.3 ms of work, and it may
+    block (the idle verifier's yield to the GUI thread) or raise, which
+    aborts the check with that exception. An older kernel runs the plain
+    passes, holding the GIL throughout."""
+    function = import_kernel_module("ted_edit").verify_full
+    if checkpoint is not None and _takes_keywords(function, "checkpoint"):
+        function(after, after_tree, checkpoint=checkpoint)
+    else:
+        function(after, after_tree)
 
 
 def forget_readonly_parses(keep=()):
@@ -420,7 +482,9 @@ def open_document(path: str | Path | None, data: bytes | None = None) -> Editabl
         raise ValueError("An untitled document requires map bytes")
     path = Path(path) if path is not None else Path("Untitled.ted")
     original = path.read_bytes() if data is None else bytes(data)
-    tree = modules.format.parse(original)
+    # Read-only (sealed): the document keeps it as its tree and publishes
+    # it to the read cache; nothing writes to it.
+    tree = parse_sealed(original, modules.format)
     planes = {}
     model = _model_from_tree(path, tree, modules, planes=planes)
     heights = None
@@ -449,11 +513,43 @@ def terrain_planes(data: bytes) -> dict:
     Read from the shared read-only parse and the memoised height grid, so a
     save's baseline comparison neither parses ``data`` again nor decodes its
     object roster and features (about 200 ms on a real land map)."""
+    return _tree_planes(parse_readonly(data), _height_grid)
+
+
+# id(tree) -> (weak reference to the tree, its decoded height grid), for
+# sealed trees only (they cannot change): a save reads the grid of one
+# tree in several steps (a plane step and the final proof, the bake and the
+# lighting copy, a replayed window and its staging), and each decode walks
+# every cell in Python (about 15 ms on a real land map).
+_SEALED_GRIDS = OrderedDict()
+_SEALED_GRIDS_SIZE = 8
+
+
+def _decoded_height_grid(tree):
+    """The kernel's height-grid decode of ``tree``, kept per sealed tree
+    (unlike _height_grid, it never displaces the editor's content memo)."""
+    import weakref
+    m = _modules(editing=False)
+    sealed = is_sealed(tree, m.format)
+    if sealed:
+        entry = _SEALED_GRIDS.get(id(tree))
+        if entry is not None and entry[0]() is tree:
+            return entry[1]
+    grid = m.terrain.read_height_grid(tree)
+    if sealed:
+        with _readonly_parse_lock:
+            _SEALED_GRIDS[id(tree)] = (weakref.ref(tree), grid)
+            while len(_SEALED_GRIDS) > _SEALED_GRIDS_SIZE:
+                _SEALED_GRIDS.popitem(last=False)
+    return grid
+
+
+def _tree_planes(tree, read_grid):
+    """terrain_planes of the parse ``tree``, its grid decoded by ``read_grid``."""
     m = _modules(editing=False)
     planes = dict.fromkeys(("heights", "layers", "light", "passability"))
-    tree = parse_readonly(data)
     try:
-        grid = _height_grid(tree)
+        grid = read_grid(tree)
     except Exception:
         return planes
     shape = (grid.height, grid.width)
@@ -523,26 +619,73 @@ def new_map_bytes(kind, patches=None, extent=None) -> bytes:
         raise WriteRefusal("new-map-refused", error_message(exc)) from exc
 
 
-def _round_trip(modules, before, after):
-    modules.sculpt.kernel_gate(before, after)
-    if modules.format.parse(after).to_bytes(use_cache=False) != after:
+def _staging_tree(raw, fmt, *, writes):
+    """The parse of ``raw`` a save stages from or reads: the cached
+    read-only tree, else a fresh read-only parse (not cached).
+
+    On a sealing kernel only a sealed tree whose whole-file checks are not
+    owed is taken (the gates trust it for its bytes at once, and the
+    copy-on-write writers leave it as it is); an unsealed one would cost each
+    gate a full check against the bytes. An older kernel's writers (``writes``)
+    get a fresh parse of their own, as before."""
+    tree = _cached_readonly(raw)
+    if tree is not None and (getattr(tree, "deferred_verification", False)
+                             or (writes or _seals(fmt)) and not is_sealed(tree, fmt)):
+        tree = None
+    return parse_sealed(raw, fmt) if tree is None else tree
+
+
+def _round_trip(modules, before, after, before_tree=None, *, proven=None):
+    """sculpt.kernel_gate(before, after), then the identity of ``after``'s
+    re-encode, over one real parse of ``after``, which it returns (sealed
+    where the kernel seals): the tree the next step stages from.
+    ``before_tree`` is the caller's parse of ``before``. ``proven`` is a
+    parse of exactly these ``after`` bytes whose re-encode an earlier round
+    trip compared: the gate reads it and nothing is parsed again."""
+    fmt = modules.format
+    after_tree = proven
+    if after_tree is None:
+        try:
+            after_tree = parse_sealed(after, fmt)
+        except fmt.TedParseError:
+            # The gate refuses bytes that do not parse, in its own terms.
+            modules.sculpt.kernel_gate(before, after)
+            raise
+    _gate(modules.sculpt.kernel_gate, before, after,
+          trees={"original_tree": before_tree, "staged_tree": after_tree})
+    if proven is None and after_tree.to_bytes(use_cache=False) != after:
         raise WriteRefusal("kernel-gate", "staged map does not re-encode identically")
+    return after_tree
 
 
 @paused
 def stage_document(original: bytes, planes: dict[str, np.ndarray],
-                   *, recompute_lighting: bool = False) -> bytes:
+                   *, recompute_lighting: bool = False, publish: bool = False) -> bytes:
     """Stage from the saved source, using CLI writer/gate order for each surface.
 
     Plane dictionaries contain only changed planes. Selected sets are exact
     differences from the original, in each chunk's own storage order.
+
+    Each set of bytes is parsed once: the source (its cached read-only
+    parse serves), then each staged plane and the bake, by the round trip
+    that proves it, whose parse is also the next step's input and what
+    every gate reads (the kernel's tree keywords, where it takes them).
+    ``publish`` serves the staged bytes' parse to the read-only readers
+    (a save adopts those bytes); replays and autosave leave the cache alone.
     """
+    staged, tree = _stage_document(original, planes, recompute_lighting)
+    if publish and tree is not None:
+        _remember_readonly(staged, tree)
+    return staged
+
+
+def _stage_document(original, planes, recompute_lighting, source_tree=None):
+    """stage_document's bytes and, when a step round-tripped them, their
+    proven parse (else None). ``source_tree`` is a parse of ``original`` the
+    caller holds that nothing else shares (a proven or fresh one)."""
     m = _modules()
-    # Without planes nothing writes into this tree: the edit's published
-    # read-only parse serves (a save after object edits), else a fresh one.
-    tree = None if planes else _cached_readonly(original)
-    if tree is None:
-        tree = m.format.parse(original)
+    tree = (_staging_tree(original, m.format, writes=bool(planes))
+            if source_tree is None else source_tree)
     kind = m.populate.header_kind(tree)
     if kind == "space":
         if planes or recompute_lighting:
@@ -553,9 +696,10 @@ def stage_document(original: bytes, planes: dict[str, np.ndarray],
         m.edit.verify_identity(original, staged, ())
         m.edit.verify_readback(original, staged, (), ())
         m.populate.kernel_gate(original, staged)
-        return staged
+        return staged, None
     if kind != "land":
         raise WriteRefusal("not-a-land-terrain-map", "editing requires a land map")
+    original_tree, proven = tree, None
     before = original
     patches = []
     height_selected = set()
@@ -569,7 +713,7 @@ def stage_document(original: bytes, planes: dict[str, np.ndarray],
         if not getattr(m.terrain, flag):
             category = flag.removesuffix("_VERIFIED").lower().replace("_", "-") + "-unverified"
             raise WriteRefusal(category, f"{name} writes are not verified")
-        grid = m.terrain.read_height_grid(tree)
+        grid = _decoded_height_grid(tree)
         plane = planes[name]
         dtype = {"heights": np.int16, "layers": np.uint8, "passability": np.uint16}[name]
         if plane.shape != (grid.height, grid.width) or plane.dtype != dtype:
@@ -607,48 +751,63 @@ def stage_document(original: bytes, planes: dict[str, np.ndarray],
             registry = m.passability.registry_gate
         selected = frozenset(i for i, (old, new) in enumerate(zip(previous, values)) if old != new)
         staged = staged_tree.to_bytes(use_cache=False)
-        m.sculpt.differential_gate(before, staged, selected, expected,
-                                  byte_mask=mask, chunk_path=path)
-        _round_trip(m, before, staged)
-        registry(before, staged)
+        _gate(m.sculpt.differential_gate, before, staged, selected, expected,
+              byte_mask=mask, chunk_path=path, trees={"original_tree": tree})
+        parsed = _round_trip(m, before, staged, tree)
+        _gate(registry, before, staged, trees={"original_tree": tree, "staged_tree": parsed})
         if path is None:
             height_selected.update(selected)
             height_mask |= mask
         else:
             patches.append(m.sculpt.Patch(selected, expected, mask, path))
-        before, tree = staged, m.format.parse(staged)
+        before, tree = staged, parsed
+        proven = parsed
     if height_selected:
-        final_grid = m.terrain.read_height_grid(tree)
+        final_grid = _decoded_height_grid(tree)
         patches.append(m.sculpt.Patch(frozenset(height_selected), final_grid.cells_u32, height_mask))
-    m.sculpt.differential_gate_multi(original, before, patches)
+    _gate(m.sculpt.differential_gate_multi, original, before, patches,
+          trees={"original_tree": original_tree})
     if recompute_lighting:
-        before = _bake_lighting(m, before)
-    return before
+        before, proven = _bake_lighting(m, before, tree)
+    return before, proven
 
 
-def _bake_lighting(m, before):
-    tree = m.format.parse(before)
-    grid = m.terrain.read_height_grid(tree)
+def _bake_lighting(m, before, tree):
+    """The kernel's shadow bake of ``before`` (``tree`` is its parse) under
+    the lighting gates; returns the baked bytes and their proven parse."""
+    grid = _decoded_height_grid(tree)
     props_path = (("c", 1), ("c", 0x101), ("c", 0))
     props = tree.find_all(props_path)
     flags = [mini for mini in props[0].body.minis if mini.mini_id == 0x11]
     if flags and (len(flags) != 1 or len(flags[0].payload) != 1):
         raise WriteRefusal("lighting-gate", "shadow-valid flag is ambiguous")
-    m.rotate.compute_terrain_shadows(tree)
-    after = tree.to_bytes(use_cache=False)
+    bake = m.rotate.compute_terrain_shadows
+    if _takes_keywords(bake, "in_place"):
+        # A copy-on-write bake: ``tree`` stays the parse of ``before``.
+        baked = bake(tree, in_place=False)
+    else:
+        # An older kernel bakes in place, on a parse of its own.
+        baked = m.format.parse(before)
+        bake(baked)
+    after = baked.to_bytes(use_cache=False)
+    after_tree = _round_trip(m, before, after, tree)
     # Byte 3 is allowed everywhere; the sole u8 shadow flag must become 1.
-    # Mask that declared flag in the gate input, then use the kernel's whole
-    # file differential proof for the baked sample surface.
-    gate_before = bytearray(before)
+    # With that flag byte put back to before's in the gate input, the
+    # kernel's whole-file differential proof covers the baked samples, and
+    # its input stays ``before``, whose parse the gate is handed.
+    gate_after = after
     if flags:
-        gate_before[flags[0].src_span.offset + 2] = 1
-    baked_grid = m.terrain.read_height_grid(m.format.parse(after))
-    m.sculpt.differential_gate(bytes(gate_before), after,
-                              frozenset(range(grid.width * grid.height)),
-                              baked_grid.cells_u32, byte_mask=0xFF000000)
-    _round_trip(m, before, after)
-    m.sculpt.registry_gate(before, after)
-    return after
+        offset = flags[0].src_span.offset + 2
+        if after[offset] != 1:
+            raise WriteRefusal("differential-gate", "the bake did not set the shadow-valid flag")
+        gate_after = after[:offset] + before[offset:offset + 1] + after[offset + 1:]
+    baked_grid = _decoded_height_grid(after_tree)
+    _gate(m.sculpt.differential_gate, before, gate_after,
+          frozenset(range(grid.width * grid.height)), baked_grid.cells_u32,
+          byte_mask=0xFF000000, trees={"original_tree": tree})
+    _gate(m.sculpt.registry_gate, before, after,
+          trees={"original_tree": tree, "staged_tree": after_tree})
+    return after, after_tree
 
 
 def retain_baked_lighting(checkpoint, baked):
@@ -658,12 +817,15 @@ def retain_baked_lighting(checkpoint, baked):
     heights/layers through their masked kernel writers. No settings values
     are encoded here. The bake-owned shadow flag is copied from that bake.
     A final differential proof permits only lighting and its existing flag.
+    The copy is made on a copy-on-write view of the baseline's read-only
+    parse; the save's published parse of ``baked`` is read, not parsed again.
     """
     from copy import deepcopy
     m = _modules()
-    tree, source = m.format.parse(checkpoint), m.format.parse(baked)
-    grid = m.terrain.read_height_grid(tree)
-    saved_grid = m.terrain.read_height_grid(source)
+    tree = _staging_tree(checkpoint, m.format, writes=False)
+    source = _staging_tree(baked, m.format, writes=False)
+    grid = _decoded_height_grid(tree)
+    saved_grid = _decoded_height_grid(source)
     if (grid.width, grid.height) != (saved_grid.width, saved_grid.height):
         # A bake after resize cannot fit the original replay checkpoint.
         # The document retains that light in its preview and copies it onto
@@ -672,23 +834,35 @@ def retain_baked_lighting(checkpoint, baked):
     original_heights = np.asarray(grid.s16_values, dtype=np.int16).reshape(grid.height, grid.width)
     original_layers = np.asarray(grid.layer_indices, dtype=np.uint8).reshape(grid.height, grid.width)
     grid_path = (("c", 1), ("c", 0x101), ("c", 5))
-    tree.find_all(grid_path)[0].body = deepcopy(source.find_all(grid_path)[0].body)
     props_path = (("c", 1), ("c", 0x101), ("c", 0))
-    props, saved_props = tree.find_all(props_path)[0], source.find_all(props_path)[0]
+    view = m.format.CopyOnWrite(tree)
+    view.own_all(grid_path)
+    view.own_all(props_path)
+    copy = view.tree
+    # The view's own copies of the grid and settings chunks take the writes.
+    copy.find_all(grid_path)[0].body = deepcopy(source.find_all(grid_path)[0].body)
+    props, saved_props = copy.find_all(props_path)[0], source.find_all(props_path)[0]
     old_flags = [mini for mini in props.body.minis if mini.mini_id == 0x11]
     saved_flags = [mini for mini in saved_props.body.minis if mini.mini_id == 0x11]
     if old_flags and saved_flags:
         old_flags[0].payload = saved_flags[0].payload
-    copied = tree.to_bytes(use_cache=False)
-    retained = stage_document(copied, {"heights": original_heights, "layers": original_layers})
-    gate_before = bytearray(checkpoint)
+    copied = copy.to_bytes(use_cache=False)
+    retained, retained_tree = _stage_document(
+        copied, {"heights": original_heights, "layers": original_layers}, False)
+    # The copied flag byte put back to the baseline's in the gate input, as
+    # _bake_lighting does, so the proof's input is the baseline itself.
+    gate_after = retained
     if old_flags:
-        gate_before[old_flags[0].src_span.offset + 2] = old_flags[0].payload[0]
-    final_grid = m.terrain.read_height_grid(m.format.parse(retained))
-    m.sculpt.differential_gate(bytes(gate_before), retained,
-                              frozenset(range(grid.width * grid.height)),
-                              final_grid.cells_u32, byte_mask=0xFF000000)
-    _round_trip(m, checkpoint, retained)
+        offset = old_flags[0].src_span.offset + 2
+        if retained[offset] != old_flags[0].payload[0]:
+            raise WriteRefusal("differential-gate", "the retained shadow-valid flag is not the bake's")
+        gate_after = retained[:offset] + checkpoint[offset:offset + 1] + retained[offset + 1:]
+    final_grid = _decoded_height_grid(retained_tree)
+    _gate(m.sculpt.differential_gate, checkpoint, gate_after,
+          frozenset(range(grid.width * grid.height)), final_grid.cells_u32,
+          byte_mask=0xFF000000, trees={"original_tree": tree})
+    # Both planes round-tripped ``retained`` already: the gate reads that parse.
+    _round_trip(m, checkpoint, retained, tree, proven=retained_tree)
     return retained
 
 
@@ -1060,7 +1234,7 @@ def _stage_behaviours(before, group):
     if after == before:
         return before
     if isolated:
-        _remember_readonly(after, m.format.parse(after))
+        _remember_readonly(after, parse_sealed(after, m.format))
     return after
 
 
@@ -1493,7 +1667,9 @@ def stage_operations(before, operations, *, feature_results=None):
     without making a single overlapping kernel plan.
     """
     edit = import_kernel_module("ted_edit")
+    fmt = import_kernel_module("ted_format")
     from .features import FeatureOperation, stage
+    held = None     # (bytes, their proven parse) from the last brush window's staging
     for group in _object_groups(operations):
         op = group[0]
         if isinstance(op, ObjectOperation):
@@ -1507,13 +1683,19 @@ def stage_operations(before, operations, *, feature_results=None):
         elif isinstance(op, FeatureOperation):
             before = stage(before, [op], results=feature_results)
         elif isinstance(op, PlaneOperation):
-            opened = open_document("preview.ted", before)
-            plane = {"heights": opened.heights, "layers": opened.model.layers,
-                     "passability": opened.model.passability}[op.name].copy()
+            # The plane open_document would read (terrain_planes), from the
+            # previous window's proven parse or the bytes' read-only parse:
+            # no roster or feature decode, and no parse of bytes already
+            # parsed. The grid decode skips the memo: a worker's replay must
+            # not displace the grid the editor's next move needs.
+            tree = (held[1] if held is not None and held[0] is before
+                    else _staging_tree(before, fmt, writes=False))
+            plane = _tree_planes(tree, _decoded_height_grid)[op.name].copy()
             rows, columns = slice(*op.rows), slice(*op.columns)
             shape = (op.rows[1] - op.rows[0], op.columns[1] - op.columns[0])
             plane[rows, columns] = np.frombuffer(op.values, dtype=plane.dtype).reshape(shape)
-            before = stage_document(before, {op.name: plane})
+            before, tree = _stage_document(before, {op.name: plane}, False, tree)
+            held = None if tree is None else (before, tree)
         elif isinstance(op, edit.SetField):
             before, _ = edit.apply_edits(before, [op], kind=document_kind_of(before))
         else:

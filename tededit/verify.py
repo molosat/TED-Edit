@@ -50,6 +50,13 @@ The state fails closed: absence of evidence is never "verified".
 - A check travels with its pair: the document keeps it beside its preview
   bytes and in its undo snapshots, so undo and redo bring back the state of
   the pair they restore. A verified pair never becomes unverified again.
+- Yielding (RT4). The idle verifier's run passes a ``checkpoint`` that the
+  kernel calls about every 0.3 ms of the check and that may block while the
+  GUI thread has work. A caller that needs the outcome now (save, autosave,
+  quit: ``ensure()`` without one) makes every run in progress stop yielding
+  until it returns (``_urgent``), waking a wait in progress (the
+  checkpoint's ``hurry()``), so it never waits on a run that waits on it.
+  A checkpoint only delays a check; it never decides one.
 """
 import threading
 
@@ -63,6 +70,33 @@ PROOFS = (OWN_CHECK, FULL_GATES, REPLAY)
 # One lock for every check's state transitions and for the reads after_edit
 # makes of a parent; never held while a check runs.
 _state = threading.RLock()
+# The checkpoints of the ensure() calls in progress that yield, and how many
+# callers that cannot wait are in ensure() now (both under _state): while
+# one is, no run yields.
+_yielding = []
+_urgent = 0
+
+
+def _yielding_while_calm(checkpoint):
+    """``checkpoint`` as the kernel calls it: a no-op while a caller that
+    needs the outcome now is waiting."""
+    def call():
+        if not _urgent:
+            checkpoint()
+    return call
+
+
+def _hurry(add):
+    """Count a caller that cannot wait in (``add`` 1) or out (-1); coming
+    in, wake every yielding run's wait."""
+    global _urgent
+    with _state:
+        _urgent += add
+        waiting = list(_yielding) if add > 0 else ()
+    for checkpoint in waiting:
+        hurry = getattr(checkpoint, "hurry", None)
+        if hurry is not None:
+            hurry()
 
 
 class PreviewCheck:
@@ -153,16 +187,34 @@ class PreviewCheck:
     def _proved(self):
         return self.state == VERIFIED and self.proof in PROOFS
 
-    def ensure(self):
+    def ensure(self, checkpoint=None):
         """Run the owed checks unless they ran; returns the state. Safe on a
         worker thread: it reads the bytes and trees only, and a second
         caller waits for the first one's outcome. Never raises for a check:
-        any error fails this check (fail closed)."""
+        any error fails this check (fail closed).
+
+        ``checkpoint`` goes to each check's kernel.verify_full (a callable
+        the kernel calls about every 0.3 ms; it may block to let the GUI
+        thread run). Without one the caller needs the outcome now: runs in
+        progress stop yielding while it waits for or runs the checks."""
+        if checkpoint is None:
+            _hurry(1)
+            hook = None
+        else:
+            with _state:
+                _yielding.append(checkpoint)
+            hook = _yielding_while_calm(checkpoint)
         try:
             for check in self._owed():
-                check._run_own()
+                check._run_own(hook)
         except Exception as exc:
             self.fail(f"the check could not run: {kernel.error_message(exc)}")
+        finally:
+            if checkpoint is None:
+                _hurry(-1)
+            else:
+                with _state:
+                    _yielding.remove(checkpoint)
         with _state:
             return self.state
 
@@ -187,7 +239,7 @@ class PreviewCheck:
             stack.extend((obligation, False) for obligation in reversed(inherited))
         return order
 
-    def _run_own(self):
+    def _run_own(self, checkpoint=None):
         """This check's own step; its obligations are final already."""
         with self._run:
             with _state:
@@ -202,7 +254,10 @@ class PreviewCheck:
                 return
             try:
                 if debt is not None:
-                    kernel.verify_full(self.data, debt.tree)
+                    if checkpoint is None:
+                        kernel.verify_full(self.data, debt.tree)
+                    else:
+                        kernel.verify_full(self.data, debt.tree, checkpoint=checkpoint)
                     proof = OWN_CHECK
                 elif replay is not None:
                     if replay() != self.data:
