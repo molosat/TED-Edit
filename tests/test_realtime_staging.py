@@ -32,9 +32,9 @@ def parses(monkeypatch):
     fmt = kernel.import_kernel_module("ted_format")
     original, calls = fmt.parse, []
 
-    def counted(data):
+    def counted(data, *args, **kwargs):          # parse(data, sealed=True) on newer kernels
         calls.append(len(data))
-        return original(data)
+        return original(data, *args, **kwargs)
     for name, module in list(sys.modules.items()):
         if name.startswith("eaw_formats") and getattr(module, "parse", None) is original:
             monkeypatch.setattr(module, "parse", counted)
