@@ -388,3 +388,69 @@ def test_the_heap_freezes_once_edits_settle_and_thaws_on_open_and_close(window, 
         assert not frozen() and not window._settle_timer.isActive()
     finally:
         collector.release()
+
+
+@pytest.fixture
+def sweeps(monkeypatch):
+    """The collector's policy on (the offscreen session turns it off), with
+    short waits; yields the list each sweep appends to."""
+    from tededit import collector
+    monkeypatch.setattr(collector, "freezing", True)
+    monkeypatch.setattr(collector, "SWEEP_MS", 50)
+    monkeypatch.setattr(collector, "SWEEP_EVERY", 2)
+    monkeypatch.setattr(collector, "IDLE_SWEEP_MS", 150)
+    swept = []
+    sweep = collector._sweep
+    monkeypatch.setattr(collector, "_sweep", lambda: (swept.append(1), sweep())[1])
+    collector.release()
+    yield swept
+    collector.release()
+
+
+def test_the_periodic_sweep_waits_for_a_long_idle_or_deactivation(window, make_map, app, monkeypatch, sweeps):
+    """RT1: the sweep due every SWEEP_EVERY settles no longer runs on a
+    settle (2 s after an edit); it waits for IDLE_SWEEP_MS with no edit, no
+    pointer, wheel or key event and no held button or open stroke, or for
+    the window to lose activation. A completed click, a pointer that moves
+    away and back and a key press each count as input. The input filter is
+    installed only while a wait is watched and leaves at the first input."""
+    from PySide6.QtCore import QPoint
+    from tededit import collector
+    open_land(window, make_map)
+    QTest.qWait(150)
+    assert len(sweeps) == 1                         # the opening sweep is unchanged
+    window._settled()
+    window._settled()                               # SWEEP_EVERY more: due, not run
+    assert collector.sweep_due() and len(sweeps) == 1
+    assert window._idle_sweep_timer.isActive()
+    assert window._input_watch.installed
+    drag(window, app)                               # an edit cancels the idle wait
+    assert not window._idle_sweep_timer.isActive() and window._settle_timer.isActive()
+    assert not window._input_watch.installed
+    QTest.qWait(window._settle_timer.interval() + 50)
+    assert len(sweeps) == 1 and window._idle_sweep_timer.isActive()   # the settle re-armed it
+    bar = window.statusBar()
+    origin = QPoint(4, 4)
+    QTest.mouseMove(bar, origin)
+    window._arm_idle_sweep()
+    for activity in (lambda: QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=origin),
+                     lambda: (QTest.mouseMove(bar, QPoint(40, 6)), QTest.mouseMove(bar, origin)),
+                     lambda: QTest.keyClick(bar, Qt.Key.Key_Shift)):
+        assert window._input_watch.installed
+        activity()
+        assert not window._input_watch.installed   # gone at the first input event
+        window._idle_sweep()                        # the wait ends: input since, so it waits again
+        assert len(sweeps) == 1 and window._idle_sweep_timer.isActive()
+    QTest.qWait(collector.IDLE_SWEEP_MS + 100)      # still and quiet: the sweep runs
+    assert len(sweeps) == 2 and not collector.sweep_due() and not window._input_watch.installed
+    window._settled()
+    window._settled()
+    assert collector.sweep_due()
+    monkeypatch.setattr(window, "isActiveWindow", lambda: False)
+    window.document.begin_stroke("Held")            # never under an open gesture
+    window.changeEvent(QEvent(QEvent.Type.ActivationChange))
+    assert len(sweeps) == 2
+    window.document.end_stroke()
+    window.changeEvent(QEvent(QEvent.Type.ActivationChange))
+    assert len(sweeps) == 3 and not collector.sweep_due()
+    assert not window._idle_sweep_timer.isActive()

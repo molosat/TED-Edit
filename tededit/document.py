@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from . import kernel
+from .collector import paused
 from .history import History
 from .model import MapModel
 
@@ -141,6 +142,12 @@ def _bounds_xy(value):
     if len(parts) == 1:
         return (parts[0], parts[0])
     return parts[:2] if len(parts) >= 2 else None
+
+
+def _opened_planes(opened):
+    """open_document's terrain planes, keyed as kernel.terrain_planes."""
+    return {"heights": opened.heights, "layers": opened.model.layers,
+            "light": opened.model.light, "passability": opened.model.passability}
 
 
 def _replay(base, operations, path, light, preview, checkpoint=None):
@@ -732,10 +739,11 @@ class MapDocument:
         terrain sample bits. Settings, features and transforms keep ordered
         replay: they can change terrain dependencies or whole-map layout.
         The original replay checkpoint and history snapshots stay intact.
+        Returns (bytes, their terrain planes as kernel.terrain_planes keys).
         """
         if self.kind != "land":
             # Space saves retain the established bounds revalidation path.
-            return self._replay_operations()
+            return self._replayed_planes()
         for op in self.pending_operations:
             if isinstance(op, kernel.PlaneOperation):
                 continue
@@ -745,19 +753,25 @@ class MapDocument:
                         or op.kind in ("move", "rotate", "field") and not edit.OBJECT_WRITES_VERIFIED
                         or op.kind == "marker_hint" and not MARKER_HINT_WRITES_VERIFIED
                         or op.kind == "starting_object" and not STARTING_OBJECT_WRITES_VERIFIED):
-                    return self._replay_operations()
+                    return self._replayed_planes()
                 if op.in_map:
                     from .templates import IN_MAP_DUPLICATE_VERIFIED
                     if not IN_MAP_DUPLICATE_VERIFIED:
-                        return self._replay_operations()
+                        return self._replayed_planes()
                 continue
-            return self._replay_operations()
-        opened = kernel.open_document(self.path, self.preview_bytes)
+            return self._replayed_planes()
+        # The planes open_document would read, from the preview's cached
+        # read-only parse: no second parse, roster or feature decode.
+        planes = kernel.terrain_planes(self.preview_bytes)
         # Undo can restore a pre-bake preview while the replay checkpoint keeps
         # saved lighting. Leave that reconciliation to the established path.
-        if not np.array_equal(self.light, opened.model.light):
-            return self._replay_operations()
-        return self.preview_bytes, opened
+        if not np.array_equal(self.light, planes["light"]):
+            return self._replayed_planes()
+        return self.preview_bytes, planes
+
+    def _replayed_planes(self):
+        current, opened = self._replay_operations()
+        return current, _opened_planes(opened)
 
     def autosave_job(self):
         """Capture the current state and return a callable that stages it.
@@ -1776,12 +1790,37 @@ class MapDocument:
         safe preview path coalesces independent terrain samples; other intents
         keep ordered brush windows (e.g. naming a slot before painting it).
         No field/record bytes are reconstructed by TED-Edit."""
+        return self._stage_with_base(recompute_lighting=recompute_lighting)[0]
+
+    def _stage_with_base(self, *, recompute_lighting=False):
+        """_stage_current's bytes, the bytes it staged from and their planes."""
         replayed, base = self._save_base()
-        baseline = {"heights": base.heights, "layers": base.model.layers,
-                    "passability": base.model.passability}
-        planes = {name: getattr(self, name) for name, values in baseline.items()
-                  if values is not None and not np.array_equal(getattr(self, name), values)}
-        return kernel.stage_document(replayed, planes, recompute_lighting=recompute_lighting)
+        planes = {name: getattr(self, name) for name in ("heights", "layers", "passability")
+                  if base[name] is not None and not np.array_equal(getattr(self, name), base[name])}
+        staged = kernel.stage_document(replayed, planes, recompute_lighting=recompute_lighting)
+        return staged, replayed, base
+
+    def _saved_state(self, target, staged, replayed, base):
+        """What save adopts from ``staged``: (tree, light, objects, decals,
+        tracks, zones, layer names), as open_document(target, staged) reads it.
+
+        When the staged bytes are the current preview (a save after object,
+        feature or behaviour edits), the preview's cached parse, its planes and
+        the document's own roster and features already describe exactly those
+        bytes: no parse or roster decode. Anything else opens the bytes."""
+        if staged is self.preview_bytes and self.kind == "land":
+            try:
+                light = (base if staged is replayed else kernel.terrain_planes(staged))["light"]
+                return (kernel.parse_readonly(staged), light, self.objects, self.decals,
+                        self.tracks, self.zones, kernel.layer_names(staged))
+            except Exception:
+                pass        # an unreadable plane or layer table: the open below decides
+        opened = kernel.open_document(target, staged)
+        # Published like an edit's read-back parse: the next edit stages from
+        # these bytes, and the long-lived tree leaves the collector's scans.
+        kernel._remember_readonly(staged, opened.tree)
+        model = opened.model
+        return opened.tree, model.light, model.objects, model.decals, model.tracks, model.zones, model.layer_names
 
     def compute_shadows(self):
         """Bake the lighting into the preview now, as one undoable, dirtying
@@ -1829,6 +1868,7 @@ class MapDocument:
                 self._file_lit_heights = None if which == "before" else before
         return restored
 
+    @paused
     def save(self, path=None, *, backup=True, recompute_lighting=False) -> SaveResult:
         target = self.path if path is None else Path(path)
         if target is None:
@@ -1845,9 +1885,12 @@ class MapDocument:
                 if target.read_bytes() != self.original_bytes:
                     raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
             source = self._object_base_bytes
-            staged = self._stage_current(recompute_lighting=recompute_lighting)
+            staged, replayed, base = self._stage_with_base(recompute_lighting=recompute_lighting)
+            if staged is not self.preview_bytes and staged == self.preview_bytes:
+                staged = self.preview_bytes        # equal bytes: keep the cached parse's key
             # All reads needed to adopt the saved state precede installation.
-            opened = kernel.open_document(target, staged)
+            tree, light, objects, decals, tracks, zones, names = self._saved_state(
+                target, staged, replayed, base)
             checkpoint = (kernel.retain_baked_lighting(source, staged)
                           if recompute_lighting else source)
             backup_path = kernel.install_document(target, staged, backup=backup)
@@ -1858,17 +1901,17 @@ class MapDocument:
         result = SaveResult(target, True, tuple(counts), counts, self.clamps,
                             recompute_lighting, self.lighting_stale and not recompute_lighting,
                             backup_path, len(self.pending_object_ops), len(self.pending_field_ops))
-        self.path, self.original_bytes, self.tree = target, staged, opened.tree
-        self.light = self._readonly(opened.model.light)
+        self.path, self.original_bytes, self.tree = target, staged, tree
+        self.light = self._readonly(light)
         self._object_base_bytes = checkpoint
         self._object_preview_bytes = staged
-        self.objects = opened.model.objects
+        self.objects = objects
         self._saved_objects = self.objects
         self._saved_object_ops = tuple(self.pending_object_ops)
-        self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
+        self.decals, self.tracks, self.zones = decals, tracks, zones
         self._saved_features = (self.decals, self.tracks, self.zones)
         self._saved_settings_signature = self._settings_signature
-        self.layer_names = opened.model.layer_names
+        self.layer_names = names
         self._saved = self._snapshots()
         self._saved_transform_state = self._transform_state
         if recompute_lighting:

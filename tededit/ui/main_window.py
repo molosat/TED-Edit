@@ -33,6 +33,7 @@ from ..controllers.cinematic_tools import CinematicOverlays
 from ..controllers.features import ZONE_MODE_STATUS
 from .shells import shell_class
 from .view_host import ViewHost
+from .activity import InputWatch
 from .bindings import Links
 from .command_dispatch import CommandDispatcher
 from .interface_switch import InterfaceSwitcher
@@ -350,7 +351,17 @@ class MainWindow(QMainWindow):
         # Freezes the heap once edits go quiet (collector.settle).
         self._settle_timer = QTimer(self)
         self._settle_timer.setSingleShot(True)
-        self._settle_timer.timeout.connect(collector.settle)
+        self._settle_timer.timeout.connect(self._settled)
+        # The periodic full sweep waits for a long idle (collector.idle_sweep).
+        self._idle_sweep_timer = QTimer(self)
+        self._idle_sweep_timer.setSingleShot(True)
+        self._idle_sweep_timer.timeout.connect(self._idle_sweep)
+        self._input_watch = InputWatch(self)   # pointer and key input during the idle wait
+        # An overdue sweep (collector.overdue_in_ms): edits never restart
+        # this one, so editing that never pauses still reaches it.
+        self._overdue_sweep_timer = QTimer(self)
+        self._overdue_sweep_timer.setSingleShot(True)
+        self._overdue_sweep_timer.timeout.connect(self._overdue_sweep)
         self._make_menus()
         self._replace_shell("legacy")
         self.interface_switcher = InterfaceSwitcher(self)
@@ -1065,11 +1076,93 @@ class MainWindow(QMainWindow):
         if self.view_host.three_d_active():
             self._sync_terrain()
 
+    # How often an overdue sweep looks again while a gesture or dialog holds it off.
+    GESTURE_POLL_MS = 50
+
+    def _settled(self):
+        if not collector.settle(may_sweep=not self._sweep_blocked()):
+            # The sweep after an open waits for the gesture or dialog to end.
+            self._settle_timer.start(collector.delay_ms())
+            self._schedule_overdue_sweep()
+            return
+        if not collector.sweep_due():
+            return
+        if collector.sweep_overdue() and not self._sweep_blocked():
+            self._stop_idle_wait()      # overdue at a settle, nothing open
+            collector.idle_sweep()
+            return
+        self._schedule_overdue_sweep()
+        self._arm_idle_sweep()
+
+    def _schedule_overdue_sweep(self):
+        """Run the due sweep when it becomes overdue, whatever edits come
+        between: only a gesture or a dialog defers it (``_overdue_sweep``)."""
+        delay = collector.overdue_in_ms()
+        if delay is None:
+            return
+        delay = math.ceil(delay)
+        timer = self._overdue_sweep_timer
+        if timer.isActive() and timer.remainingTime() <= delay:
+            return
+        timer.start(delay)
+
+    def _overdue_sweep(self):
+        delay = collector.overdue_in_ms()
+        if delay is None:
+            return                   # swept meanwhile
+        if delay > 0:
+            self._overdue_sweep_timer.start(math.ceil(delay))   # due again since, later
+        elif self._sweep_blocked():
+            self._overdue_sweep_timer.start(self.GESTURE_POLL_MS)   # only while overdue
+        else:
+            self._stop_idle_wait()
+            collector.idle_sweep()
+
+    def _arm_idle_sweep(self):
+        self._input_watch.watch()
+        self._idle_sweep_timer.start(collector.IDLE_SWEEP_MS)
+
+    def _stop_idle_wait(self):
+        self._idle_sweep_timer.stop()
+        self._input_watch.stop()
+
+    def _user_busy(self):
+        """Input or a gesture since the idle wait began: any pointer, wheel
+        or key event, a held button, an open stroke or drag, or a modal
+        dialog or popup still open."""
+        return self._sweep_blocked() or self._input_watch.seen
+
+    def _sweep_blocked(self):
+        """Whether a sweep (0.3-1 s on the GUI thread) must wait: a gesture
+        is open, or a modal dialog or a popup has the user, whose nested
+        event loop runs these timers too."""
+        return (self._user_gesture() or QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None)
+
+    def _user_gesture(self):
+        document = self.document
+        return (QApplication.mouseButtons() != Qt.MouseButton.NoButton
+                or (document is not None and getattr(document, "history", None) is not None
+                    and document.history.stroke is not None))
+
+    def _idle_sweep(self):
+        """After IDLE_SWEEP_MS with no edit: sweep, unless the user is busy."""
+        if not collector.sweep_due():
+            self._input_watch.stop()
+            return
+        if self._user_busy():
+            self._arm_idle_sweep()
+            return
+        self._input_watch.stop()
+        collector.idle_sweep()
+
     def _document_changed(self, document):
         if document is not self.document:
             return
         self._autosave_revision += 1
         self._settle_timer.start(collector.delay_ms())
+        self._stop_idle_wait()       # editing: the next settle waits again
+        self._schedule_overdue_sweep()
         if (self.model.width, self.model.height) != (document.width, document.height):
             self._refresh_height_map()
             # Recreate dimension-dependent rasters, scene bounds, feature grids
@@ -1946,6 +2039,14 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.Type.ActivationChange and not getattr(self, "_closed", False):
+            if not self.isActiveWindow() and getattr(self, "_input_watch", None) is not None:
+                # Another application has the user: a due sweep cannot stall
+                # a gesture. Not for a dialog or window of this one, which a
+                # sweep would freeze on the GUI thread.
+                active = QApplication.activeWindow()
+                if (active is None or active is self) and collector.sweep_due() and not self._sweep_blocked():
+                    self._stop_idle_wait()
+                    collector.idle_sweep()
             # Back from another application: C10's lobby preview may have
             # been written or removed outside the editor (no file watcher).
             controllers = getattr(self, "controllers", None)
@@ -1981,6 +2082,8 @@ class MainWindow(QMainWindow):
             self.autosave_timer.stop()
             self._shell_refresh_timer.stop()
             self._settle_timer.stop()
+            self._stop_idle_wait()
+            self._overdue_sweep_timer.stop()
             collector.release()
             kernel.forget_readonly_parses()
             self.test_loop.stop()       # follows no game further; closes or launches nothing

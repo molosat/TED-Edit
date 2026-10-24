@@ -125,6 +125,13 @@ def _remember_readonly(raw, tree):
     return tree
 
 
+def _cached_readonly(raw):
+    """The cached read-only parse of exactly ``raw``, or None; caches nothing."""
+    with _readonly_parse_lock:
+        cached = _readonly_parse_cache.get(id(raw))
+    return cached[1] if cached is not None and cached[0] is raw else None
+
+
 def forget_readonly_parses(keep=()):
     """Drop the cached trees of every source but ``keep`` (bytes objects).
 
@@ -201,6 +208,8 @@ def _model_from_tree(path, ted, modules, *, planes=None):
     objects: tuple[ObjectInfo, ...] = ()
     try:
         candidate = ted_terrain.read_height_grid(ted)
+        # The first object move after an open or save needs this same grid.
+        _remember_height_grid(ted, candidate, ted_terrain)
         shape = (candidate.height, candidate.width)
         heights = np.asarray(candidate.heights, dtype=np.float32).reshape(shape)
         cells = np.asarray(candidate.cells_u32, dtype=np.uint32).reshape(shape)
@@ -302,6 +311,47 @@ def open_document(path: str | Path | None, data: bytes | None = None) -> Editabl
                        frozenset(modules.passability.KNOWN_CODES))
 
 
+@paused
+def terrain_planes(data: bytes) -> dict:
+    """The terrain planes open_document(path, data) reads: exact s16
+    "heights", "layers", "light" and "passability" (None where it reads none).
+
+    Read from the shared read-only parse and the memoised height grid, so a
+    save's baseline comparison neither parses ``data`` again nor decodes its
+    object roster and features (about 200 ms on a real land map)."""
+    m = _modules(editing=False)
+    planes = dict.fromkeys(("heights", "layers", "light", "passability"))
+    tree = parse_readonly(data)
+    try:
+        grid = _height_grid(tree)
+    except Exception:
+        return planes
+    shape = (grid.height, grid.width)
+    cells = np.asarray(grid.cells_u32, dtype=np.uint32).reshape(shape)
+    planes["heights"] = np.asarray(grid.s16_values, dtype=np.int16).reshape(shape)
+    planes["layers"] = ((cells >> 16) & 0xFF).astype(np.uint8)
+    planes["light"] = (cells >> 24).astype(np.uint8)
+    try:
+        codes = m.passability.read_passability_grid(tree, grid).codes
+        # A u32 source must never silently truncate to the editor's u16 plane.
+        if not any(code > 0xFFFF for code in codes):
+            planes["passability"] = np.asarray(codes, dtype=np.uint16).reshape(grid.width, grid.height).T.copy()
+    except Exception:
+        pass
+    return planes
+
+
+def layer_names(data: bytes) -> tuple[str, ...]:
+    """Layer slot names as open_document reads them, from the read-only parse;
+    raises when the layer table does not read."""
+    paint = _modules(editing=False).paint
+    names = [""] * layer_slot_count(paint)
+    for slot in paint.read_layer_table(parse_readonly(data)).slots:
+        if 0 <= slot.index < len(names):
+            names[slot.index] = slot.color_texture
+    return tuple(names)
+
+
 class WriteRefusal(RuntimeError):
     def __init__(self, error_class: str, message: str):
         super().__init__(message)
@@ -358,7 +408,11 @@ def stage_document(original: bytes, planes: dict[str, np.ndarray],
     differences from the original, in each chunk's own storage order.
     """
     m = _modules()
-    tree = m.format.parse(original)
+    # Without planes nothing writes into this tree: the edit's published
+    # read-only parse serves (a save after object edits), else a fresh one.
+    tree = None if planes else _cached_readonly(original)
+    if tree is None:
+        tree = m.format.parse(original)
     kind = m.populate.header_kind(tree)
     if kind == "space":
         if planes or recompute_lighting:
@@ -679,27 +733,60 @@ def space_extent(tree):
     return populate.space_extent(tree, pre.list_root)
 
 
+# (key, grid): the last decoded height grid and the content it came from.
 _HEIGHT_GRID = (None, None)
 
 
-def _height_grid(tree):
-    """The kernel's decoded height grid, memoised on the heightfield payload.
+def _height_grid_key(tree, terrain):
+    """What read_height_grid decodes: the grid dimension minis and the
+    heightfield payload, as bytes; None when the tree has no single raw
+    heightfield or dimension chunk (the decode then runs, and refuses)."""
+    cells_path, dims_path = getattr(terrain, "_CELLS_PATH", None), getattr(terrain, "_DIMS_PATH", None)
+    if cells_path is None or dims_path is None:
+        return None
+    cells, dims = tree.find_all(cells_path), tree.find_all(dims_path)
+    if len(cells) != 1 or len(dims) != 1:
+        return None
+    payload = getattr(cells[0].body, "payload", None)
+    minis = getattr(dims[0].body, "minis", None)
+    if type(payload) is not bytes or minis is None:
+        return None
+    return tuple((mini.mini_id, bytes(mini.payload)) for mini in minis if mini.mini_id in (0, 1)), payload
 
-    The decode walks every cell in Python, and a group move or line placement
-    validates each object against it. The payload is an immutable bytes
-    object that every terrain change replaces, so its identity keys the memo.
+
+def _remember_height_grid(tree, grid, terrain):
+    """Keep ``grid``, the decode of ``tree``, for later trees with equal content.
+
+    Only the GUI thread's opens (map open, save) prime it: the autosave
+    worker's replays would displace the grid the editor's next move needs."""
+    global _HEIGHT_GRID
+    if threading.current_thread() is not threading.main_thread():
+        return
+    key = _height_grid_key(tree, terrain)
+    if key is not None:
+        _HEIGHT_GRID = (key, grid)
+
+
+def _height_grid(tree):
+    """The kernel's decoded height grid, memoised on the content it decodes.
+
+    The decode walks every cell in Python (about 15 ms on a real land map),
+    and a group move or line placement validates each object against it.
+    Every save, transform and published parse brings new payload objects
+    with, mostly, the same bytes, so the memo compares the bytes (a 250 KB
+    compare takes microseconds), not their identity. open_document primes
+    it with its own decode. The plane's current heights are applied apart
+    (_current_height_grid): brushes edit that plane in place.
     """
     global _HEIGHT_GRID
     terrain = _modules().terrain
-    path = getattr(terrain, "_CELLS_PATH", None)
-    cells = tree.find_all(path) if path is not None else ()
-    payload = getattr(cells[0].body, "payload", None) if len(cells) == 1 else None
+    key = _height_grid_key(tree, terrain)
     cached, grid = _HEIGHT_GRID
-    if payload is not None and cached is payload:
+    if key is not None and cached == key:
         return grid
     grid = terrain.read_height_grid(tree)
-    if payload is not None:
-        _HEIGHT_GRID = (payload, grid)
+    if key is not None:
+        _HEIGHT_GRID = (key, grid)
     return grid
 
 
@@ -790,24 +877,61 @@ def behaviour_gate(kind):
         raise WriteRefusal(code, reason)
 
 
+def _own_object_record(private, objects, objectid):
+    """Make the record of ``objectid`` in ``private`` (a kernel CopyOnWrite
+    view) wholly private: the object list's path and the record's whole
+    subtree, so a writer may change anything inside the record without
+    touching the shared read-only parse. Returns False, owning nothing
+    more, when the id does not resolve (the writer then refuses it)."""
+    from copy import deepcopy
+    try:
+        index = objects.resolve_objectid(private.tree, objectid)
+        record = objects._object_records(private.tree)[index]
+    except Exception:
+        return False
+    private.own_all(objects.OBJECT_LIST_PATH)
+    for chunk in private.tree.find_all(objects.OBJECT_LIST_PATH):
+        children = getattr(chunk.body, "children", ())
+        for position, node in enumerate(children):
+            if node is record:
+                # A record is a few dozen small nodes; payloads stay shared.
+                children[position] = deepcopy(record)
+                return True
+    return False
+
+
 def _stage_behaviours(before, group):
-    """One parse and one encode for a call's hint or starting-object writes.
+    """One encode and one parse for a call's hint or starting-object writes.
 
     Every op is gated and its value validated by the kernel writer before the
     bytes change; a refusal anywhere in the group leaves ``before`` as it was.
+    The writers work on a copy-on-write view of the cached read-only parse
+    of ``before`` with each target record made private, instead of a fresh
+    parse. The parse of the written bytes is published for the roster, the
+    views and the next edit.
     """
     m = _modules(editing=False)
     writers = {"marker_hint": import_kernel_module("ted_marker_hints").set_marker_hint,
                "starting_object": import_kernel_module("ted_build_pads").set_starting_object}
     for op in group:
         behaviour_gate(op.kind)
-    tree = m.format.parse(before)
+    private = m.format.CopyOnWrite(parse_readonly(before))
+    isolated = all(_own_object_record(private, m.objects, op.objectid) for op in group)
+    # An id that does not resolve gets the writer's own refusal, on a fresh
+    # parse as before, so the shared parse is never handed to a writer
+    # outside a private record.
+    tree = private.tree if isolated else m.format.parse(before)
     for op in group:
         try:
             writers[op.kind](tree, op.objectid, op.value[0])
         except ValueError as exc:
             raise WriteRefusal(op.kind.replace("_", "-") + "-invalid", error_message(exc)) from exc
-    return tree.to_bytes()
+    after = tree.to_bytes()
+    if after == before:
+        return before
+    if isolated:
+        _remember_readonly(after, m.format.parse(after))
+    return after
 
 
 def _object_family(op):
@@ -851,23 +975,30 @@ def _apply_edits_reuses_trees(apply_edits):
                for name in ("before_tree", "return_tree"))
 
 
-def _apply_object_edits(before, tree, edits, kind):
-    """ted_edit.apply_edits(before, edits, kind)[0] planned on ``tree``, the
-    read-only parse of ``before``; returns (after, the read-back parse of
-    after, or None when there is none to publish).
+def _apply_edits(before, tree, edits, kind):
+    """ted_edit.apply_edits(before, edits, kind) planned on ``tree``, the
+    read-only parse of ``before``; returns (after, results, the read-back
+    parse of after, or None when there is none to publish).
 
     The kernel shares ``tree`` read-only instead of parsing ``before`` again
     and returns its read-back parse of the written bytes, which the caller
-    publishes, so the roster does not parse them a third time (about 70 ms
-    each on a 5 MB map). Every gate still runs inside apply_edits. A kernel
-    without those parameters gets the plain call: correct, just slower.
+    publishes, so the next reader does not parse them a third time (about
+    70 ms each on a 5 MB map). Every gate still runs inside apply_edits. A
+    kernel without those parameters gets the plain call: correct, just slower.
     """
     edit = import_kernel_module("ted_edit")
     if not _apply_edits_reuses_trees(edit.apply_edits):
-        return edit.apply_edits(before, edits, kind=kind)[0], None
-    after, _, after_tree = edit.apply_edits(before, edits, kind=kind, before_tree=tree,
-                                            return_tree=True)
-    return after, (None if after is before else after_tree)
+        after, results = edit.apply_edits(before, edits, kind=kind)
+        return after, results, None
+    after, results, after_tree = edit.apply_edits(before, edits, kind=kind, before_tree=tree,
+                                                  return_tree=True)
+    return after, results, (None if after is before else after_tree)
+
+
+def _apply_object_edits(before, tree, edits, kind):
+    """_apply_edits without the results: (after, read-back parse or None)."""
+    after, _, after_tree = _apply_edits(before, tree, edits, kind)
+    return after, after_tree
 
 
 @paused

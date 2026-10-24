@@ -229,7 +229,11 @@ def stage(before, operations, *, results=None):
                     planned = [edit.SetHintToken(zone.zone_id, token, op.values[0])]
                 else:
                     planned = [edit.SetHintValue(zone.zone_id, token, op.values[0])]
-        before, op_results = edit.apply_edits(before, planned, kind=kind)
+        # Planned on the cached parse; the read-back parse of the staged
+        # bytes serves the next operation, the display read and the views.
+        before, op_results, after_tree = kernel._apply_edits(before, tree, planned, kind)
+        if after_tree is not None:
+            kernel._remember_readonly(before, after_tree)
         if results is not None:
             results.extend(op_results)
     return before
