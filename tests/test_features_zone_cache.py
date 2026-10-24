@@ -114,6 +114,8 @@ def test_small_leaves_and_unwritable_caches_decode_as_before(cold, monkeypatch, 
     monkeypatch.setenv("LOCALAPPDATA", str(blocked))
     monkeypatch.setattr(features, "_zone_disk_cache_path",
                         lambda payload: blocked / "TED-Edit" / "cache" / "zones-x.json")
+    # A fresh decode (no recent decode whose zone records it repeats).
+    features._zone_cache[:] = [None, ()]
     assert len(features._zone_infos(big)) == 2000
     assert counts["parse"] == 2 and features.ZONE_DISK_CACHE_STATS["misses"] == 1
 
@@ -127,3 +129,80 @@ def test_the_disk_cache_keeps_the_newest_files(tmp_path, monkeypatch):
         os.utime(path, ns=(index * 10**9, index * 10**9))
     features._prune_zone_disk_cache(tmp_path)
     assert sorted(path.name for path in tmp_path.glob("zones-*.json")) == ["zones-2.json", "zones-3.json"]
+
+
+# --- edits: the zone records an edit did not touch keep their decode -------------------
+
+def _leaf(zones, alpha_cells, beta_name="Beta"):
+    return (zones.zone(zones.properties(0x123456789abcdef0, "Alpha", [("Base", 2.0)]), [(9, 128)], alpha_cells)
+            + zones.zone(zones.properties(7, beta_name, id_width=4), [], [(1, 2, 255)], connection_width=4)
+            + zones.zone(zones.properties(8, "Gamma"), [], [(x, 50, 0) for x in range(96)]))
+
+
+def _fresh(payload):
+    decoded = kernel.import_kernel_module("ted_hint_zones").parse(payload)
+    return tuple(features._zone_info(zone) for zone in decoded.zones)
+
+
+def test_an_edit_decodes_only_the_zones_it_changed_and_skips_the_disk(cold, monkeypatch):
+    zones = helper("test_ted_hint_zones")
+    cells = [(x, y, 1) for y in range(96) for x in range(96)]
+    before = _leaf(zones, cells)
+    first = features._zone_infos(before)
+    assert len(list(_cache_dir().glob("zones-*.json"))) == 1
+    built = []
+    real = features._zone_info
+    monkeypatch.setattr(features, "_zone_info", lambda zone: built.append(zone.name) or real(zone))
+    reads = []
+    monkeypatch.setattr(features, "_read_zone_disk_cache", lambda path: reads.append(path))
+    after = _leaf(zones, cells[:-40])                    # an erase of 40 cells from Alpha
+    second = features._zone_infos(after)
+    assert built == ["Alpha"] and reads == []
+    assert second == _fresh(after) and second[0] != first[0]
+    assert second[1] is first[1] and second[2] is first[2]
+    assert len(list(_cache_dir().glob("zones-*.json"))) == 1      # nothing written for the edit
+    # Undo and redo: the earlier bytes (equal, not identical) read the recent decode.
+    built.clear()
+    assert features._zone_infos(bytes(bytearray(before))) is first and built == []
+    assert features._zone_infos(bytes(bytearray(after))) is second and built == []
+
+
+def test_most_zones_changed_takes_the_whole_decode(cold):
+    zones = helper("test_ted_hint_zones")
+    features._zone_infos(_leaf(zones, [(1, 1, 1)]))
+    other = (zones.zone(zones.properties(3, "Delta"), [], [(x, 3, 0) for x in range(96)])
+             + zones.zone(zones.properties(4, "Epsilon"), [], [(x, 4, 0) for x in range(96)]))
+    assert features._zone_infos(other) == _fresh(other)
+
+
+def test_an_edit_after_a_disk_hit_still_reuses_the_unchanged_zones(cold, monkeypatch):
+    zones = helper("test_ted_hint_zones")
+    cells = [(x, y, 1) for y in range(96) for x in range(96)]
+    before = _leaf(zones, cells)
+    features._zone_infos(before)
+    features._zone_cache[:] = [None, ()]                 # another process: the disk serves it
+    first = features._zone_infos(before)
+    assert features.ZONE_DISK_CACHE_STATS["hits"] == 1
+    after = _leaf(zones, cells, beta_name="Renamed")
+    second = features._zone_infos(after)
+    assert second == _fresh(after) and second[0] is first[0] and second[2] is first[2]
+
+
+def test_a_saved_leaf_is_written_to_the_disk_cache(cold):
+    zones = helper("test_ted_hint_zones")
+    cells = [(x, y, 1) for y in range(96) for x in range(96)]
+    features._zone_infos(_leaf(zones, cells))
+    edited = _leaf(zones, cells[:-1])
+    infos = features._zone_infos(edited)
+    assert len(list(_cache_dir().glob("zones-*.json"))) == 1
+    fmt = kernel.import_kernel_module("ted_format")
+    leaf = fmt.ChunkNode(type_id=0x10B, raw_size_word=len(edited), body=fmt.RawBody(edited),
+                         src_span=fmt.SrcSpan(0, 0))
+    tree = fmt.TedFile(roots=[fmt.ChunkNode(type_id=1, raw_size_word=0x80000000,
+                                            body=fmt.ChunkBody([leaf]), src_span=fmt.SrcSpan(0, 0))],
+                       tail=b"", degradations=[])
+    features.persist_zone_decode(tree)
+    assert len(list(_cache_dir().glob("zones-*.json"))) == 2
+    features._zone_cache[:] = [None, ()]
+    hits = features.ZONE_DISK_CACHE_STATS["hits"]
+    assert features._zone_infos(edited) == infos and features.ZONE_DISK_CACHE_STATS["hits"] == hits + 1

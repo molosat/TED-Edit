@@ -236,13 +236,14 @@ def unpin_readonly(raw, holder):
 
 class Deferred:
     """One locally staged pair whose whole-file checks the kernel deferred:
-    the bytes ``apply_edits(verify="local")`` returned, the copy-on-write
-    tree it returned for them, and the ``Deferred`` whose pinned tree it was
-    planned on (``planned_on``; None when it was planned on any other tree,
-    such as a fresh or full-path parse). Created the moment apply_edits
-    returns and pinned at once (its holder), so nothing between staging and
-    the document's check (roster decoding, other parses, cache traffic) can
-    lose the tree."""
+    the bytes ``apply_edits(verify="local")`` or
+    ``populate.synthesize(verify="local")`` returned, the tree it returned
+    for them (the edited copy-on-write tree, re-spanned for a length change),
+    and the ``Deferred`` whose pinned tree it was planned on (``planned_on``;
+    None when it was planned on any other tree, such as a fresh or full-path
+    parse). Created the moment the kernel returns and pinned at once (its
+    holder), so nothing between staging and the document's check (roster
+    decoding, other parses, cache traffic) can lose the tree."""
 
     __slots__ = ("data", "tree", "_planned_on", "__weakref__")
 
@@ -1280,15 +1281,17 @@ def _apply_edits_reuses_trees(apply_edits):
 
 
 @lru_cache(maxsize=8)
-def _apply_edits_verifies_locally(apply_edits, verify_full):
-    """Whether the kernel's apply_edits takes ``verify`` (the local path for
-    length-preserving edits, an earlier kernel change) and the module has the
-    ``verify_full`` that completes it; decided once per kernel."""
+def _verifies_locally(function, verify_full):
+    """Whether the kernel's ``function`` (apply_edits, populate.synthesize)
+    takes ``verify`` keyword-only (the local path: length-preserving edits,
+    an earlier kernel change; length-changing edits and placement, RT5) and the
+    kernel has the ``verify_full`` that completes it; decided once per
+    function object."""
     import inspect
     if verify_full is None:
         return False
     try:
-        parameter = inspect.signature(apply_edits).parameters.get("verify")
+        parameter = inspect.signature(function).parameters.get("verify")
     except (TypeError, ValueError):
         return False
     return parameter is not None and parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -1310,6 +1313,30 @@ def full_verification():
         _verification.full = previous
 
 
+def _local_requested(function, edit):
+    """Whether ``function`` should take the kernel's local path: only inside
+    this thread's ``deferred_staging``, never inside ``full_verification``,
+    and only on a kernel whose ``function`` takes ``verify``."""
+    return (getattr(_staging, "debts", None) is not None
+            and not getattr(_verification, "full", False)
+            and _verifies_locally(function, getattr(edit, "verify_full", None)))
+
+
+def _record_deferred(before, tree, after, after_tree):
+    """Record and pin ``after_tree`` (the kernel's tree of ``after``, staged
+    from ``before`` and planned on ``tree``) as a ``Deferred`` in this
+    thread's collected debts when the kernel deferred its whole-file checks.
+    A deferred tree with nobody collecting is refused: only a
+    ``deferred_staging`` caller asks for the local path."""
+    if not getattr(after_tree, "deferred_verification", False):
+        return
+    debts = getattr(_staging, "debts", None)
+    if debts is None:
+        raise WriteRefusal("unverified-edit", "the kernel deferred a whole-file check nobody owns")
+    holder = _pin_holder(before, tree)
+    debts.append(Deferred(after, after_tree, holder if isinstance(holder, Deferred) else None))
+
+
 def _apply_edits(before, tree, edits, kind):
     """ted_edit.apply_edits(before, edits, kind) planned on ``tree``, the
     read-only parse of ``before``; returns (after, results, the tree of
@@ -1319,34 +1346,30 @@ def _apply_edits(before, tree, edits, kind):
     and returns the tree of the written bytes, which the caller publishes,
     so the next reader does not parse them a third time (about 70 ms each on
     a 5 MB map). Inside ``deferred_staging`` (and outside
-    ``full_verification``) an edit that keeps every length takes the
-    kernel's local path: the bytes are spliced, every planner refusal and
-    semantic postcondition still runs, and the returned tree (the edited
-    copy-on-write tree, ``deferred_verification`` set) owes the whole-file
-    checks. Its ``Deferred`` is recorded and pinned before this returns; the
-    document builds its verify.PreviewCheck from it and runs the checks at
-    idle and before any save. A kernel without those parameters gets the
-    plain call: correct, just slower.
+    ``full_verification``) every edit asks for the kernel's local path:
+    length-preserving edits (moves, rotations, fixed-width fields) are
+    spliced into the before bytes (RT3), and length-changing ones (object
+    deletes, zone paint and erase, track point adds and deletes, the other
+    feature writers) are rebuilt from the edited copy-on-write tree, every
+    untouched node a slice of the before bytes (RT5). Every planner refusal
+    and semantic postcondition still runs, and the returned tree
+    (``deferred_verification`` set) owes the whole-file checks. A script
+    the kernel cannot prove locally takes its full path, and then nothing
+    is owed. A deferred tree's ``Deferred`` is recorded and pinned before
+    this returns; the document builds its verify.PreviewCheck from it and
+    runs the checks at idle and before any save. A kernel without those
+    parameters gets the plain call: correct, just slower.
     """
     edit = import_kernel_module("ted_edit")
     if not _apply_edits_reuses_trees(edit.apply_edits):
         after, results = edit.apply_edits(before, edits, kind=kind)
         return after, results, None
-    options = {}
-    debts = getattr(_staging, "debts", None)
-    if (debts is not None and not getattr(_verification, "full", False)
-            and _apply_edits_verifies_locally(edit.apply_edits, getattr(edit, "verify_full", None))):
-        options["verify"] = "local"
+    options = {"verify": "local"} if _local_requested(edit.apply_edits, edit) else {}
     after, results, after_tree = edit.apply_edits(before, edits, kind=kind, before_tree=tree,
                                                   return_tree=True, **options)
     if after is before:
         return after, results, None
-    if getattr(after_tree, "deferred_verification", False):
-        if debts is None:
-            # Only a deferred_staging caller asks for the local path.
-            raise WriteRefusal("unverified-edit", "the kernel deferred a whole-file check nobody owns")
-        holder = _pin_holder(before, tree)
-        debts.append(Deferred(after, after_tree, holder if isinstance(holder, Deferred) else None))
+    _record_deferred(before, tree, after, after_tree)
     return after, results, after_tree
 
 
@@ -1410,12 +1433,22 @@ def _synthesize_objects(before, tree, kind, ops):
     and the run's template indexes agree on every name they share; any
     other op runs alone. Validation stays per op and in order: a refusal
     surfaces only after the ops before it were staged, as before. Each
-    staged tree is the kernel gates' fresh parse, published read-only for
-    the next run and the incremental roster.
+    staged tree (the kernel gates' fresh parse, or the local path's
+    re-spanned view) is published read-only for the next run and the
+    incremental roster.
+
+    Inside ``deferred_staging`` (outside ``full_verification``) a kernel
+    whose synthesize takes ``verify`` (RT5) builds the staged bytes from the
+    edited copy-on-write view of ``tree`` instead of re-encoding and
+    re-parsing the map; both of its gates still run. When it deferred the
+    whole-file checks, the staged tree is recorded and pinned as a
+    ``Deferred``, exactly as _apply_edits records an edit's. An older kernel
+    gets the plain call.
     """
     m = _modules()
     batchable = m.populate.table_classes_have_records(tree)
     run, merged = [], {}
+    options = {"verify": "local"} if _local_requested(m.populate.synthesize, m.edit) else {}
 
     def flush():
         nonlocal before, tree
@@ -1424,9 +1457,10 @@ def _synthesize_objects(before, tree, kind, ops):
         if any(op.index is not index for op, _ in run):
             index = type(index)(index.editor_build, dict(merged))
         staged = m.populate.synthesize(before, [job for _, job in run], index,
-                                       kind_assert=kind, dry_run=False, tree=tree)
+                                       kind_assert=kind, dry_run=False, tree=tree, **options)
         if [placed.objectid for placed in staged.placed] != [op.objectid for op, _ in run]:
             raise WriteRefusal("object-id-conflict", "Kernel allocation differs from the displayed id")
+        _record_deferred(before, tree, staged.staged_bytes, staged.staged_tree)
         before, tree = staged.staged_bytes, _remember_readonly(staged.staged_bytes, staged.staged_tree)
         run.clear()
         merged.clear()

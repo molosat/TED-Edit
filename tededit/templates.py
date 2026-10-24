@@ -140,8 +140,21 @@ class TemplateProvider:
         return sorted(choices, key=lambda choice: (choice.name, choice.source))
 
     def category(self, choice) -> str:
-        from .object_categories import editor_category
-        return editor_category(self.xml.definitions, choice.name) if self.xml else "Unknown"
+        """The type's editor category tag. Kept per name for the catalogue
+        (an XmlCatalogue is immutable): the Modern asset browser asks for
+        every type's category and chip at each map-type change, 2222 types
+        on the real map (about 15 ms of a placement and of its undo)."""
+        if not self.xml:
+            return "Unknown"
+        cached = getattr(self, "_categories", None)
+        if cached is None or cached[0] is not self.xml:
+            cached = self._categories = (self.xml, {})
+        names = cached[1]
+        category = names.get(choice.name)
+        if category is None:
+            from .object_categories import editor_category
+            category = names[choice.name] = editor_category(self.xml.definitions, choice.name)
+        return category
 
     def chip(self, choice) -> str:
         from .object_categories import browser_chip
@@ -150,8 +163,21 @@ class TemplateProvider:
     def enabled(self, choice):
         if choice.source == "map":
             return bool(IN_MAP_DUPLICATE_VERIFIED and self.document is not None and
-                        any(o.type_crc == choice.type_crc for o in self.document.objects))
+                        choice.type_crc in self._map_types())
         return choice.source in ("index", "game", "xml")
+
+    def _map_types(self):
+        """The document's object type CRCs, kept with its roster (a tuple
+        each edit replaces): the catalogue asks once per map choice, three
+        times per refresh, and a scan of a real map's roster each time cost
+        about 20 ms per refresh. A roster that is not a tuple is read each time."""
+        objects = self.document.objects
+        if type(objects) is not tuple:
+            return frozenset(o.type_crc for o in objects)     # may change in place
+        cached = getattr(self, "_types_of", None)
+        if cached is None or cached[0] is not objects:
+            cached = self._types_of = (objects, frozenset(o.type_crc for o in objects))
+        return cached[1]
 
     def from_map(self, objectid):
         if not IN_MAP_DUPLICATE_VERIFIED:

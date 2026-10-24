@@ -22,3 +22,21 @@ def test_categories_from_catalogue():
     catalogue=build_xml_catalogue(roots[0])
     assert catalogue.categories
     assert all(browser_chip(editor_category(catalogue.definitions,n),n) in CHIPS for n in catalogue.offered["land"])
+
+
+def test_provider_categories_follow_the_catalogue():
+    """The provider keeps each type's category for its catalogue; a new
+    catalogue answers afresh."""
+    from types import SimpleNamespace
+    from tededit.templates import TemplateChoice, XmlCatalogue
+
+    def catalogue(tag):
+        return XmlCatalogue({"CRATE": SimpleNamespace(tag=tag)}, [], ("CRATE",), {"land": ("CRATE",)})
+    provider = TemplateProvider(None)
+    crate = TemplateChoice("CRATE", "xml")
+    assert provider.category(crate) == "Unknown" and provider.chip(crate) == "Props"
+    provider.xml = catalogue("GroundStructure")
+    assert provider.category(crate) == "GroundStructure" and provider.chip(crate) == "Structures"
+    assert provider.category(TemplateChoice("MISSING", "xml")) == "Unknown"
+    provider.xml = catalogue("Marker")
+    assert provider.category(crate) == "Marker" and provider.chip(crate) == "Markers"

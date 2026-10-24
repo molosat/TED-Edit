@@ -298,3 +298,95 @@ def test_dimension_change_still_refreshes_height_controls(make_window, app, canv
     assert doc.resize_map(3, 1)
     assert doc.undo() and doc.redo()
     assert calls == [(94, 32), (63, 63), (94, 32)]
+
+
+def test_selected_ids_follow_the_selection_roster_and_filters(make_window, app):
+    """selected_ids is kept between asks; any change it reads gives the
+    answer a fresh scan gives."""
+    doc = object_map()
+    window = make_window()
+    window.show_document(doc)
+    hub = window.controllers
+    objects = hub.objects
+
+    def fresh():
+        return tuple(oid for oid in objects.session.selection if objects.visible(oid))
+    objects.select((11, 12, 13))
+    assert objects.selected_ids() == fresh() == (11, 12, 13)
+    assert objects.selected_ids() is objects.selected_ids()          # kept
+    hub.view.set("faction_filter", frozenset({0}))                  # owner 1 objects hidden
+    assert objects.selected_ids() == fresh() and 12 not in objects.selected_ids()
+    hub.view.set("faction_filter", frozenset())
+    objects.select((11, 12, 13))
+    hub.view.set("faction_filter", frozenset({0}))
+    doc.set_object_fields([11], "owner", 1)                         # the roster hides 11 too
+    assert objects.selected_ids() == fresh() and 11 not in objects.selected_ids()
+    hub.view.set("faction_filter", frozenset())
+    hub.view.set("objects_visible", False)
+    assert objects.selected_ids() == fresh() == ()
+    hub.view.set("objects_visible", True)
+    objects.select((13, 14))
+    assert objects.selected_ids() == fresh() == (13, 14)
+    doc.delete_objects([14])
+    assert objects.selected_ids() == fresh() == (13,)
+
+
+def test_selected_ids_keys_do_not_lean_on_the_selection_reconcile(make_window, app, monkeypatch):
+    """The filters and the roster version are keys of their own: with the
+    selection frozen (it keeps hidden ids, and its identity does not move),
+    a filter change or a roster change still re-answers."""
+    doc = object_map()
+    window = make_window()
+    window.show_document(doc)
+    hub = window.controllers
+    objects = hub.objects
+
+    def fresh():
+        return tuple(oid for oid in objects.session.selection if objects.visible(oid))
+    objects.select((11, 12, 13))
+    monkeypatch.setattr(objects.session, "set_selection", lambda ids: None)
+    selection = objects.session.selection
+    assert objects.selected_ids() == (11, 12, 13)
+    hub.view.set("faction_filter", frozenset({0}))
+    assert objects.session.selection is selection
+    assert objects.selected_ids() == fresh() and 12 not in objects.selected_ids()
+    hub.view.set("faction_filter", frozenset())
+    hub.view.set("objects_visible", False)
+    assert objects.session.selection is selection and objects.selected_ids() == fresh() == ()
+    hub.view.set("objects_visible", True)
+    hub.view.set("faction_filter", frozenset({0}))
+    assert 11 in objects.selected_ids()
+    # A roster change that leaves the document's objects as they were.
+    objects._roster[11] = objects._roster[12]
+    objects._roster_version += 1
+    assert objects.session.selection is selection
+    assert objects.selected_ids() == fresh() and 11 not in objects.selected_ids()
+
+
+def test_behaviour_reads_are_kept_per_preview_for_undo(monkeypatch):
+    """Marker hints read for a preview are answered again after undo and
+    redo without a new object index; each preview keeps its own values."""
+    from tededit import document
+    monkeypatch.setattr(document, "MARKER_HINT_WRITES_VERIFIED", True)
+    doc = object_map()
+    objects = kernel.import_kernel_module("ted_objects")
+    built = []
+    real = objects.ObjectIndex
+
+    class Counted(real):
+        def __init__(self, ted):
+            built.append(ted)
+            super().__init__(ted)
+    monkeypatch.setattr(objects, "ObjectIndex", Counted)
+    assert doc.marker_hint(11) is None and doc.marker_hint(12) is None and len(built) == 1
+    doc.set_object_fields([11], "marker_hint", "guard")             # the writer resolves ids too
+    assert doc.marker_hint(11) == "guard" and doc.marker_hint(12) is None
+    reads = len(built)
+    assert doc.undo() and doc.marker_hint(11) is None and doc.marker_hint(12) is None
+    assert doc.redo() and doc.marker_hint(11) == "guard" and doc.marker_hint(12) is None
+    assert len(built) == reads
+    # An id not read before on a restored preview builds that preview's index again.
+    assert doc.undo() and doc.marker_hint(13) is None and len(built) == reads + 1
+    # Only the current preview keeps an index (and with it a tree) alive.
+    caches = doc._behaviour_caches
+    assert caches[0][2] and not any(entry[2] for entry in caches[1:])

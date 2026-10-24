@@ -66,11 +66,17 @@ def view_state(view):
                          pen().widthF() if pen else None, brush().color().name() if brush else None,
                          round(item.rotation(), 4)))
         features[family] = rows
+    # Feature items in the scene that no family lists (a partial rebuild that
+    # left an old item behind): none, as after a full rebuild.
+    listed = {id(item) for items in view.feature_items.values() for item in items}
+    strays = sum(1 for item in view.scene().items()
+                 if isinstance(item.data(2), tuple) and item.data(2)[:1] in [(f,) for f in view.feature_items]
+                 and id(item) not in listed)
     raster = None
     if view._raster is not None and not view._raster.pixmap().isNull():
         image = view._raster.pixmap().toImage()
         raster = (image.width(), image.height(), bytes(image.constBits()))
-    return dict(markers=markers, markers_in_scene=in_scene, features=features, raster=raster,
+    return dict(markers=markers, markers_in_scene=in_scene, features=features, feature_strays=strays, raster=raster,
                 zone_owners=dict(view._zone_owners), selected=frozenset(view.selected_ids()))
 
 

@@ -982,14 +982,8 @@ class PlacementDock(QDockWidget):
         self.controller.provider = self.provider
         previous = self.controller.get("placement_type")
         self.types.blockSignals(True)
-        self.types.clear()
         if self.provider is not None:
-            for choice in self.controller.placement_choices():
-                self.types.addItem(choice.label, choice.value)
-                item = self.types.model().item(self.types.count()-1)
-                if not choice.enabled:
-                    item.setEnabled(False)
-                    item.setToolTip(choice.reason)
+            self._replace_rows(self.controller.placement_choices())
             enabled = [i for i in range(self.types.count()) if self.types.model().item(i).isEnabled()]
             selected = next((i for i in enabled if self.types.itemData(i) == previous), enabled[0] if enabled else -1)
             self.types.setCurrentIndex(selected)
@@ -999,6 +993,32 @@ class PlacementDock(QDockWidget):
         if self.types.currentData() != previous:
             self.controller.set("placement_type", self.types.currentData())
         self.changed.emit()
+
+    def _replace_rows(self, choices):
+        """Make the type list show ``choices``, replacing only the rows that
+        differ (a placement or its undo changes one type of a few thousand;
+        a rebuild of the list cost about 10 ms)."""
+        rows = [(choice.label, choice.value, choice.enabled, "" if choice.enabled else choice.reason)
+                for choice in choices]
+        shown = getattr(self, "_rows", None)
+        if shown is None or len(shown) != self.types.count():
+            shown = []
+            self.types.clear()
+        start, end = 0, 0
+        limit = min(len(shown), len(rows))
+        while start < limit and shown[start] == rows[start]:
+            start += 1
+        while end < limit - start and shown[-1 - end] == rows[-1 - end]:
+            end += 1
+        for _ in range(len(shown) - start - end):
+            self.types.removeItem(start)
+        for offset, (label, value, enabled, reason) in enumerate(rows[start:len(rows) - end]):
+            self.types.insertItem(start + offset, label, value)
+            if not enabled:
+                item = self.types.model().item(start + offset)
+                item.setEnabled(False)
+                item.setToolTip(reason)
+        self._rows = rows
 
     @property
     def choice(self):

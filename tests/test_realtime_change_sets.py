@@ -19,6 +19,7 @@ from test_features import build_feature_map
 from test_map_transform import transform_map  # noqa: F401
 from test_settings import settings_map  # noqa: F401
 from test_ui_realtime_verify import checks  # noqa: F401
+from test_realtime_length_changes import RT5, zone_map  # noqa: F401
 
 
 @pytest.fixture
@@ -283,6 +284,109 @@ def test_feature_and_settings_edits_match_a_full_resync(features_window, app):
         assert edit(), label
         assert_equivalent(window, app, label)
         check_undo_redo(window, app, label)
+
+
+def test_length_changing_local_edits_match_a_full_resync(objects_window, make_window, app, zone_map):
+    """RT5: deletes, placements, zone paint and erase and track point adds
+    and deletes come back from the kernel's local path (on a kernel that
+    stages them so) with a re-spanned tree; the views it feeds equal a full
+    resync after each, and after its undo and redo."""
+    window = objects_window
+    doc = window.document
+    provider = fake_provider(doc)
+    choice = next(c for c in provider.choices() if c.source == "index")
+    zones = make_window()
+    zones.show_document(zone_map[0])
+    settle(zones, app)
+    zdoc = zones.document
+
+    def free():
+        owned = {tuple(cell[:2]) for zone in zdoc.zones for cell in zone.cells}
+        return [(x, y) for y in range(zdoc.height) for x in range(zdoc.width) if (x, y) not in owned][:2]
+    edits = [
+        (window, "delete", lambda: doc.delete_objects([14, 30])),
+        (window, "place", lambda: doc.place_objects(provider, choice, [(300, 300), (340, 320), (360, 280)])),
+        (window, "place map type", lambda: doc.place_objects(provider, provider.choices()[0], [(200, 220)])),
+        (zones, "zone paint", lambda: zdoc.paint_zone_cells(0, free())),
+        (zones, "zone erase", lambda: zdoc.erase_zone_cells(0, [tuple(zdoc.zones[0].cells[0][:2])])),
+        (zones, "track point add", lambda: zdoc.add_control_point(0, 20, 40)),
+        (zones, "track point delete", lambda: zdoc.delete_control_point(0, 1)),
+    ]
+    for target, label, edit in edits:
+        assert edit() is not False, label
+        check = target.document.verification_check
+        assert (check is not None and check.tree is not None) if RT5 else check is None, label
+        assert_equivalent(target, app, label)
+        check_undo_redo(target, app, label)
+
+
+def test_zone_edits_rebuild_only_the_zones_they_change(make_window, app, zone_map):
+    """The 2D view keeps the items of every zone an edit leaves as it was
+    (same record, same connected centres, same index) and rebuilds the rest;
+    the result, its stacking and the cell owners equal a full rebuild."""
+    window = make_window()
+    window.show_document(zone_map[0])
+    settle(window, app)
+    doc, view = window.document, window.view
+
+    def groups():
+        return [tuple(group[2]) for group in view._zone_groups[1]]
+
+    def free():
+        owned = {tuple(cell[:2]) for zone in doc.zones for cell in zone.cells}
+        return [(x, y) for y in range(doc.height) for x in range(doc.width) if (x, y) not in owned][:2]
+    before = groups()
+    assert len(before) == 2 and all(before)
+    assert doc.paint_zone_cells(1, free())
+    settle(window, app)
+    after = groups()
+    assert after[0] == before[0] and after[1] != before[1]      # zone 0 kept, zone 1 rebuilt
+    assert_equivalent(window, app, "paint zone 1")
+    check_undo_redo(window, app, "paint zone 1")
+    # Moving zone 1's centre moves zone 0's connection line to it: both rebuilt.
+    before = groups()
+    assert doc.set_zone_centre(1, (30., 30., 0.))
+    settle(window, app)
+    after = groups()
+    assert after[0] != before[0] and after[1] != before[1]
+    assert_equivalent(window, app, "zone centre")
+    check_undo_redo(window, app, "zone centre")
+    # Zone 0 rebuilt after zone 1 was kept still stacks under it.
+    assert doc.erase_zone_cells(0, [tuple(doc.zones[0].cells[0][:2])])
+    settle(window, app)
+    zs = [item.zValue() for item in view.feature_items["zones"] if item.data(3) == "cells"]
+    assert len(zs) == 2 and zs[0] < zs[1]
+    assert doc.undo()
+    settle(window, app)
+    for label, edit in (("zone add", lambda: doc.add_zone("Delta", (50., 50., 0.))),
+                        ("zone delete", lambda: doc.delete_zone(0)),
+                        ("zone erase", lambda: doc.erase_zone_cells(0, [tuple(doc.zones[0].cells[0][:2])]))):
+        assert edit(), label
+        assert_equivalent(window, app, label)
+        check_undo_redo(window, app, label)
+    # Stacking follows the zone index, whatever was rebuilt last.
+    stacked = [item.data(2)[1] for item in view.feature_items["zones"] if item.data(3) == "cells"]
+    zs = [item.zValue() for item in view.feature_items["zones"] if item.data(3) == "cells"]
+    assert stacked == sorted(stacked) and zs == sorted(zs)
+    shown = [item for item in view.scene().items() if isinstance(item.data(2), tuple) and item.data(2)[0] == "zones"]
+    assert {id(item) for item in shown} == {id(item) for item in view.feature_items["zones"]}
+    assert len(shown) == len(view.feature_items["zones"])
+    owners = {}
+    for index, zone in enumerate(doc.zones):
+        for x, y, _ in zone.cells:
+            owners.setdefault((x, y), index)
+    assert view._zone_owners == owners
+    # Zones that share a cell (a map may store that): the lowest index owns
+    # it, as a full rebuild's forward scan gives, whichever zone was rebuilt.
+    from dataclasses import replace
+    model = doc.to_model()
+    first, second = model.zones[0], model.zones[1]
+    shared = replace(second, cells=second.cells + first.cells[:1])
+    view.sync_features(replace(model, zones=(first, shared)), families=("zones",))
+    assert view._zone_owners[tuple(first.cells[0][:2])] == 0
+    view.sync_features(replace(model, zones=(replace(first, name="Renamed"), shared)), families=("zones",))
+    assert view._zone_owners[tuple(first.cells[0][:2])] == 0
+    assert len(view._zone_owners) == len({tuple(c[:2]) for c in first.cells + shared.cells})
 
 
 def test_modern_shell_matches_a_full_resync(objects_window, app):
@@ -658,6 +762,66 @@ def test_the_first_object_edit_refreshes_the_placement_catalogue(objects_window,
     settle(window, app)
     assert crc not in {o.type_crc for o in doc.objects}
     assert window.placement_dock._template_inputs == window._template_inputs()
+
+
+def test_the_type_list_replaces_only_the_rows_that_differ(objects_window, app, monkeypatch):
+    """The placement type list after each catalogue change equals a list
+    built afresh: texts, values, enabled states, tooltips and the current
+    row; rows the change left alone keep their items."""
+    from tededit import templates
+    window = objects_window
+    doc, dock = window.document, window.placement_dock
+    picker = dock.types
+
+    def rows():
+        model = picker.model()
+        return ([(picker.itemText(i), picker.itemData(i), model.item(i).isEnabled(), model.item(i).toolTip())
+                 for i in range(picker.count())], picker.currentIndex())
+
+    def rebuilt():
+        dock._rows = None
+        dock.refresh()
+        return rows()
+
+    def check(label, keeps=()):
+        settle(window, app)
+        delta = rows()
+        model = picker.model()
+        assert all(model.item(row) is item for row, item in keeps), label   # before the rebuild below
+        # Enabled states from the document itself, not from the catalogue.
+        types = {o.type_crc for o in doc.objects}
+        for row in range(picker.count()):
+            choice = picker.itemData(row)
+            expected = (templates.IN_MAP_DUPLICATE_VERIFIED and choice.type_crc in types
+                        if choice.source == "map" else choice.source in ("index", "game", "xml"))
+            assert model.item(row).isEnabled() == expected, (label, choice)
+        assert delta == rebuilt(), label
+    provider = fake_provider(doc)
+    window.template_provider.index = provider.index
+    window._refresh_templates()
+    check("index added")
+    kept = [picker.model().item(i) for i in range(picker.count())]
+    crc = doc.objects[-1].type_crc
+    doc.delete_objects([o.objectid for o in doc.objects if o.type_crc == crc])     # a map type goes
+    check("type removed", keeps=[(0, kept[0]), (1, kept[2])])
+    assert doc.undo()
+    check("type back")
+    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", False)           # map rows disabled
+    window._refresh_templates()
+    check("disabled")
+    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", True)
+    window._refresh_templates()
+    check("enabled")
+    dock.search.setText("INDEX")
+    check("search")
+    dock.search.setText("")
+    check("search cleared")
+    # A type new to the map: its map row comes in enabled.
+    before = {o.type_crc for o in doc.objects}
+    index_choice = next(c for c in window.template_provider.choices() if c.source == "index")
+    assert doc.place_objects(window.template_provider, index_choice, [(40, 40)])
+    assert {o.type_crc for o in doc.objects} - before
+    check("type added")
 
 
 def test_a_failing_callback_never_loses_the_change_for_the_rest():

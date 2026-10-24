@@ -1,17 +1,25 @@
 """Whole-file verification of locally staged previews (real-time editing RT3).
 
-A move, rotation or fixed-width field edit is staged by the kernel's local
-path (``kernel._apply_edits`` inside ``kernel.deferred_staging``): every
-planner refusal and semantic postcondition runs, the replaced bytes are
-checked exactly, and the rest of the file is copied from the bytes before.
-The whole-file re-encode and re-parse are deferred (spec decision 1). A
-``PreviewCheck`` is the verification one staged preview still owes.
+Object moves, rotations, field edits and deletes, placements, and decal,
+track and zone edits are staged by the kernel's local path
+(``kernel._apply_edits`` and ``kernel._synthesize_objects`` inside
+``kernel.deferred_staging``): every planner refusal and semantic
+postcondition runs. An edit that keeps every length (a move, a rotation, a
+fixed-width field) has its replaced bytes checked exactly and the rest of
+the file copied from the bytes before (RT3); a length-changing one (a
+delete, a placement, a zone paint or erase, a track point add or delete) is
+rebuilt from its edited copy-on-write tree, every untouched node a slice of
+the bytes before and every written node encoded and re-decoded (RT5). The
+kernel takes its full path for anything it cannot prove locally, and then
+nothing is deferred. The whole-file re-encode and re-parse are deferred
+(spec decision 1). A ``PreviewCheck`` is the verification one staged
+preview still owes.
 
 The state fails closed: absence of evidence is never "verified".
 - Evidence is created, never looked up. The kernel records each deferred
   pair (``kernel.Deferred``: its bytes, its copy-on-write tree and the
   pending local pair it was planned on, if any) and pins its tree the
-  moment apply_edits returns; the document builds the check from the debts
+  moment the kernel returns; the document builds the check from the debts
   its staging call collected (``after_edit``).
 - A pair is verified only by its own evidence: ``kernel.verify_full`` on its
   own (bytes, tree) for a locally staged pair, the kernel's full gates at

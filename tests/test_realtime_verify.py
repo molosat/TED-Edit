@@ -1,8 +1,9 @@
 """Real-time editing RT3: local staging and its deferred whole-file checks.
 
 Moves, rotations and fixed-width fields take the kernel's local path
-(``apply_edits(verify="local")``); the whole-file re-encode and re-parse it
-defers run at idle (tests/test_ui_realtime_verify.py) and always before a
+(``apply_edits(verify="local")``; length-changing edits too on a kernel that
+stages them locally, tests/test_realtime_length_changes.py); the whole-file
+re-encode and re-parse it defers run at idle (tests/test_ui_realtime_verify.py) and always before a
 save, a Save As, an autosave or a Test again export. A pair that fails is
 unverified: nothing is written until the edits are replayed from the last
 verified checkpoint. A fake ``kernel.verify_full`` fails on demand."""
@@ -108,7 +109,8 @@ def test_a_full_path_edit_on_a_pending_pair_inherits_its_check(checks):
     doc = object_map()
     nudge(doc, 11)
     moved = doc.verification_check
-    doc.delete_objects([13])                          # the kernel's full path
+    with kernel.full_verification():
+        doc.delete_objects([13])                      # the kernel's full path
     deleted = doc.verification_check
     assert deleted.tree is None and deleted.inherited == (moved,)
     checks.fail(moved.data)
@@ -124,7 +126,7 @@ def test_a_pair_staged_from_a_failed_pair_is_failed(checks):
     calls = len(checks.calls)
     nudge(doc, 12)                                    # local, on the failed tree
     assert doc.verification == verify.FAILED
-    doc.delete_objects([13])                          # full path
+    doc.delete_objects([13])                          # local or full path: failed either way
     assert doc.verification == verify.FAILED and len(checks.calls) == calls
 
 

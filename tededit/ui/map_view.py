@@ -82,6 +82,16 @@ FEATURE_FAMILIES = ("decals", "tracks", "zones")
 # Equal Z values stack by insertion order: a small step per family keeps the
 # full rebuild's order (decals, tracks, zones) when one family is rebuilt.
 FAMILY_Z = {"decals": 0.0, "tracks": 1e-4, "zones": 2e-4}
+# Zone items stack by zone index within their layer (a full rebuild's
+# insertion order), so a zone rebuilt alone after an edit is not drawn over
+# the zones after it.
+ZONE_INDEX_Z = 1e-9
+
+
+def zone_z(base, index):
+    """The Z value of a zone item on layer ``base`` (4 cells, 4.5 selected
+    cells, 5 markers and connections) for the zone at ``index``."""
+    return base + FAMILY_Z["zones"] + index * ZONE_INDEX_Z
 
 
 class MapView(QGraphicsView):
@@ -705,6 +715,8 @@ class MapView(QGraphicsView):
         self._feature_model = model
         families = FEATURE_FAMILIES if families is None else tuple(f for f in FEATURE_FAMILIES if f in families)
         for family in families:
+            if family == "zones":
+                continue        # rebuilt zone by zone below
             for item in self.feature_items[family]:
                 self.scene().removeItem(item)
             self.feature_items[family] = []
@@ -715,17 +727,17 @@ class MapView(QGraphicsView):
         def finite(values):
             return values is not None and all(math.isfinite(v) for v in values)
 
-        def add(family, index, path, colour, position=None, control=-1):
+        def add(family, index, path, colour, position=None, control=-1, into=None):
             pen = QPen(QColor(colour), 1.5)
             pen.setCosmetic(True)
             item = self.scene().addPath(path, pen)
-            item.setZValue(5 + FAMILY_Z[family])
+            item.setZValue(zone_z(5, index) if family == "zones" else 5 + FAMILY_Z[family])
             item.setData(2, (family, index, control))
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             item.setToolTip(f"{family.title()} {index}" + (f", point {control}" if control >= 0 else ""))
             if position is not None:
                 item.setPos(point(position))
-            self.feature_items[family].append(item)
+            (self.feature_items[family] if into is None else into).append(item)
             return item
 
         def preview(family, index, result, mode=None):
@@ -788,48 +800,8 @@ class MapView(QGraphicsView):
             add("tracks", index, path, "#5bddf6")
             preview("tracks", index, self._cached_preview(
                 ("tracks", track), lambda: track_image(self._track_textures.get(track.texture.lower()), track)))
-        zones = model.zones or () if "zones" in families else ()
         if "zones" in families:
-            self._zone_grid = (model.width, model.height)
-            self._zone_owners = {}
-        centres = {zone.zone_id: zone.centre for zone in zones}
-        for index, zone in enumerate(zones):
-            colour = QColor("#b595ff")
-            if finite(zone.colour) and len(zone.colour) == 4:
-                colour = QColor.fromRgbF(*(max(0., min(1., v)) for v in zone.colour))
-            if finite(zone.centre):
-                path = QPainterPath()
-                path.addEllipse(-5, -5, 10, 10)
-                path.moveTo(-7, 0)
-                path.lineTo(7, 0)
-                path.moveTo(0, -7)
-                path.lineTo(0, 7)
-                item = add("zones", index, path, colour, zone.centre)
-                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
-                item.setToolTip(f"AI zone {zone.name} | {zone.zone_id} | {len(zone.cells)} cells")
-            # One path per zone, independent of cell count. Avoid per-cell Qt items
-            # and Qt's expensive path hit testing by using the ownership lookup.
-            if zone.cells:
-                path = QPainterPath()
-                for x, y, _ in zone.cells:
-                    path.addRect(x, -y-1, 1, 1)
-                    self._zone_owners.setdefault((x, y), index)
-                item = add("zones", index, path, colour)
-                item.setData(3, "cells")
-                item.setData(4, colour)
-                item.setBrush(colour)
-                item.setPen(QPen(Qt.PenStyle.NoPen))
-                item.setZValue(4 + FAMILY_Z["zones"])
-            if finite(zone.centre):
-                path = QPainterPath()
-                for target, code in zone.connections:
-                    centre = centres.get(target)
-                    if code and finite(centre):
-                        path.moveTo(point(zone.centre))
-                        path.lineTo(point(centre))
-                if not path.isEmpty():
-                    item = add("zones", index, path, colour)
-                    item.setData(3, "connections")
+            self._sync_zones(model, add, finite, point)
 
         for family, (visible, opacity) in self._feature_states.items():
             if family in families:
@@ -837,6 +809,82 @@ class MapView(QGraphicsView):
         if self._feature_selection is not None:
             self.select_feature(*self._feature_selection, center=False)
         self.set_decal_selection(self.decal_selection)
+
+    def _sync_zones(self, model, add, finite, point):
+        """Rebuild the zone items, reusing those of every zone whose record and
+        connected centres are as they were at the same index (an edit changes
+        one or two zones of a hundred, each a path of up to thousands of
+        cells). The items, their order and the cell owners are a full
+        rebuild's."""
+        zones = model.zones or ()
+        self._zone_grid = (model.width, model.height)
+        current = self.feature_items["zones"]
+        held, previous = getattr(self, "_zone_groups", (None, ()))
+        if held is not current:
+            previous = ()       # the scene was cleared or the items replaced
+        centres = {zone.zone_id: zone.centre for zone in zones}
+        groups, kept = [], set()
+        for index, zone in enumerate(zones):
+            links = (tuple(centres.get(target) for target, _ in zone.connections)
+                     if finite(zone.centre) else ())
+            old = previous[index] if index < len(previous) else None
+            if old is not None and (old[0] is zone or old[0] == zone) and old[1] == links:
+                groups.append(old)
+                kept.add(index)
+                continue
+            groups.append((zone, links, self._zone_items(index, zone, centres, add, finite, point),
+                           [(x, y) for x, y, _ in zone.cells]))
+        for index, old in enumerate(previous):
+            if index not in kept:
+                for item in old[2]:
+                    self.scene().removeItem(item)
+        items = [item for group in groups for item in group[2]]
+        self.feature_items["zones"] = items
+        self._zone_groups = (items, groups)
+        # The lowest index owns a shared cell, as a forward setdefault gives.
+        owners = {}
+        for index in range(len(groups) - 1, -1, -1):
+            owners.update(dict.fromkeys(groups[index][3], index))
+        self._zone_owners = owners
+
+    def _zone_items(self, index, zone, centres, add, finite, point):
+        items = []
+        colour = QColor("#b595ff")
+        if finite(zone.colour) and len(zone.colour) == 4:
+            colour = QColor.fromRgbF(*(max(0., min(1., v)) for v in zone.colour))
+        if finite(zone.centre):
+            path = QPainterPath()
+            path.addEllipse(-5, -5, 10, 10)
+            path.moveTo(-7, 0)
+            path.lineTo(7, 0)
+            path.moveTo(0, -7)
+            path.lineTo(0, 7)
+            item = add("zones", index, path, colour, zone.centre, into=items)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            item.setToolTip(f"AI zone {zone.name} | {zone.zone_id} | {len(zone.cells)} cells")
+        # One path per zone, independent of cell count. Avoid per-cell Qt items
+        # and Qt's expensive path hit testing by using the ownership lookup.
+        if zone.cells:
+            path = QPainterPath()
+            for x, y, _ in zone.cells:
+                path.addRect(x, -y-1, 1, 1)
+            item = add("zones", index, path, colour, into=items)
+            item.setData(3, "cells")
+            item.setData(4, colour)
+            item.setBrush(colour)
+            item.setPen(QPen(Qt.PenStyle.NoPen))
+            item.setZValue(zone_z(4, index))
+        if finite(zone.centre):
+            path = QPainterPath()
+            for target, code in zone.connections:
+                centre = centres.get(target)
+                if code and finite(centre):
+                    path.moveTo(point(zone.centre))
+                    path.lineTo(point(centre))
+            if not path.isEmpty():
+                item = add("zones", index, path, colour, into=items)
+                item.setData(3, "connections")
+        return items
 
     def set_features_visible(self, family, visible, opacity):
         self._feature_states[family] = (visible, opacity)
@@ -858,7 +906,7 @@ class MapView(QGraphicsView):
                 if item.data(3) == "cells":
                     colour = item.data(4)
                     item.setBrush(colour.lighter(160) if active else colour)
-                    item.setZValue((4.5 if active else 4) + FAMILY_Z[name])
+                    item.setZValue(zone_z(4.5 if active else 4, row))
                 else:
                     pen = item.pen()
                     pen.setWidthF(3 if active else 1.5)

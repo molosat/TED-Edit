@@ -44,6 +44,24 @@ def installs(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def full_path_deletes(monkeypatch):
+    """Object deletes take the kernel's full path: a fresh parse of the
+    written bytes, nothing deferred. RT3's kernel staged every length change
+    so, and a kernel with local staging for length changes (RT5) still does
+    for any script it cannot prove locally; these tests need such a step
+    beside local ones, whichever kernel runs them."""
+    apply = kernel._apply_edits
+    edit = kernel.import_kernel_module("ted_edit")
+
+    def full_for_deletes(before, tree, edits, kind):
+        if any(isinstance(item, edit.DeleteObject) for item in edits):
+            with kernel.full_verification():
+                return apply(before, tree, edits, kind)
+        return apply(before, tree, edits, kind)
+    monkeypatch.setattr(kernel, "_apply_edits", full_for_deletes)
+
+
 def opened(tmp_path, installs, **kwargs):
     doc = saved(tmp_path, object_map(**kwargs))
     installs.armed = True
@@ -135,7 +153,8 @@ def _move_then_delete(doc):
 
 
 @pytest.mark.parametrize("event_index", range(1, 25))
-def test_a_failure_landing_inside_after_edit_still_blocks_the_save(tmp_path, checks, installs, event_index):
+def test_a_failure_landing_inside_after_edit_still_blocks_the_save(tmp_path, checks, installs, event_index,
+                                                                   full_path_deletes):
     doc = opened(tmp_path, installs)
     _move_then_delete(doc)
     moved = doc.verification_check.inherited[0]
@@ -157,7 +176,7 @@ def test_a_failure_landing_inside_after_edit_still_blocks_the_save(tmp_path, che
     assert parent.inherited == (moved,)
 
 
-def test_a_child_of_a_parent_that_fails_later_is_failed(tmp_path, checks, installs):
+def test_a_child_of_a_parent_that_fails_later_is_failed(tmp_path, checks, installs, full_path_deletes):
     doc = opened(tmp_path, installs)
     _move_then_delete(doc)
     parent = doc.verification_check
@@ -541,7 +560,8 @@ def test_a_local_chain_inside_one_staging_owes_one_check(checks, monkeypatch, fi
 
 
 @pytest.mark.parametrize("fails", [None, "first", "last"])
-def test_a_full_path_step_inside_one_staging_keeps_the_earlier_step_owed(checks, monkeypatch, fails):
+def test_a_full_path_step_inside_one_staging_keeps_the_earlier_step_owed(checks, monkeypatch, fails,
+                                                                        full_path_deletes):
     doc = object_map()
     _evicting_between_steps(monkeypatch)
     source = doc.preview_bytes
@@ -606,7 +626,8 @@ def test_undo_to_a_subsumed_parent_still_checks_the_parent(tmp_path, checks, ins
     assert parent.state == verify.FAILED and doc.redo() and doc.verification == verify.VERIFIED
 
 
-def test_subsumption_keeps_obligations_from_paths_that_do_not_preserve_the_tree(tmp_path, checks, installs):
+def test_subsumption_keeps_obligations_from_paths_that_do_not_preserve_the_tree(tmp_path, checks, installs,
+                                                                                full_path_deletes):
     doc = opened(tmp_path, installs)
     nudge(doc, 11)
     first = doc.verification_check                  # local

@@ -1,4 +1,6 @@
 """The editor category tag and stable browser chip precedence."""
+from functools import lru_cache
+
 CHIPS = ("Props", "Units", "Structures", "Markers", "Vegetation")
 
 
@@ -7,6 +9,7 @@ def editor_category(definitions, name) -> str:
     return node.tag if node is not None else "Unknown"
 
 
+@lru_cache(maxsize=16384)
 def browser_chip(category, name) -> str:
     tag, name = category.upper(), name.upper()
     if "MARKER" in tag: return "Markers"

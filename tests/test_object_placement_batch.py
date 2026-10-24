@@ -14,6 +14,7 @@ import pytest
 from tededit import kernel, templates
 from tededit.templates import TemplateProvider
 from test_objects import NAMES, crc, fx, object_map  # noqa: F401
+from test_realtime_length_changes import length_changes_local
 from editing_helpers import fake_provider, object_map as prop_map
 
 
@@ -102,7 +103,9 @@ def test_placement_parses_only_the_staged_map(object_map, monkeypatch):
     # parsed inside a synthetic c:1 wrapper.
     whole_map = [data for data in parsed if data[:4] == b"\0\0\0\0"]
     # The kernel gates' one parse of the staged bytes, reused by the roster.
-    assert whole_map == [doc._object_preview_bytes]
+    # A kernel that stages placements locally (RT5) re-spans the tree it
+    # built and parses no whole map.
+    assert whole_map == ([] if length_changes_local() else [doc._object_preview_bytes])
 
 
 def test_a_refusal_after_valid_placements_matches_one_call_per_object(object_map, monkeypatch, tmp_path):

@@ -6,6 +6,10 @@ import numpy as np
 
 from .changes import NOTHING, Change, union_window
 
+# Dropped entries History holds for release_dropped; past this many batches
+# the oldest is freed at once.
+DROPPED_HELD = 16
+
 
 @dataclass
 class PlaneChange:
@@ -42,6 +46,31 @@ class History:
         # (entry, "before" | "after", serial) of the latest undo or redo.
         self.last_restored = None
         self._restores = 0
+        # Entries that left the stacks, freed by release_dropped (the window
+        # calls it when edits go quiet) rather than inside the commit or undo
+        # that dropped them: a length-changing pair's check pins its
+        # copy-on-write tree (verify.PreviewCheck), and freeing one took 5 ms
+        # of the next undo on the real map.
+        self._dropped = []
+
+    def _drop(self, held):
+        if held:
+            self._dropped.append(held)
+            if len(self._dropped) > DROPPED_HELD:
+                del self._dropped[0]
+
+    @property
+    def dropped_pending(self):
+        """Whether release_dropped has entries to free."""
+        return bool(self._dropped)
+
+    def release_dropped(self):
+        """Free the entries dropped since the last call; returns how many
+        batches went."""
+        dropped, self._dropped = self._dropped, []
+        count = len(dropped)
+        dropped.clear()
+        return count
 
     def _notify(self):
         for callback in tuple(self.callbacks):
@@ -103,6 +132,7 @@ class History:
         if self.stroke is None:
             raise RuntimeError("no stroke is active")
         entry, self.stroke = self.stroke, None
+        self._drop(entry.redo_before)
         entry.redo_before = ()
         changes = {}
         for name, change in entry.planes.items():
@@ -129,6 +159,7 @@ class History:
             object_changed = entry.objects_before != entry.objects_after
         if (changes or object_changed) and self.max_entries:
             self._undo.append(entry)
+            self._drop(self._undo[:-self.max_entries])
             del self._undo[:-self.max_entries]
         closed = getattr(self.document, "_stroke_closed", None)
         if closed is not None:
@@ -161,6 +192,7 @@ class History:
             return False
         entry = source.pop()
         self._restores += 1
+        self._drop(self.last_restored)
         self.last_restored = (entry, which, self._restores)
         state = getattr(entry, f"objects_{which}")
         notified = self._restored_change(entry, state)

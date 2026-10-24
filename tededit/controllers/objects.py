@@ -295,6 +295,7 @@ class ObjectsController(ToolController):
         self._extents = {}
         self._hidden = frozenset()
         self._roster = {}
+        self._roster_version = 0      # bumped by every change to _roster's contents
         self._map_types = frozenset()
         self._field_states = {}
         self._field_preview = self._field_catalogue = None
@@ -893,7 +894,22 @@ class ObjectsController(ToolController):
         return getattr(self.session.map_document, "kind", None) == "space"
 
     def selected_ids(self) -> tuple[int, ...]:
-        return tuple(oid for oid in self.session.selection if self.visible(oid))
+        """The selection's visible ids, in pick order. Kept until the
+        selection, the document, its roster or the visibility filters
+        change: commands, the Properties panel and the chrome ask for it
+        dozens of times per refresh (77 selected: 77 lookups each)."""
+        doc = self._selection_model()
+        view = self.hub.view
+        identities = (self.session.selection, doc, getattr(doc, "objects", None),
+                      getattr(self, "_roster_document", None))
+        values = (self._roster_version, view.get("objects_visible"), view.get("faction_filter"))
+        cached = getattr(self, "_selected_memo", None)
+        if (cached is not None and cached[1] == values and type(identities[2]) is tuple
+                and all(a is b for a, b in zip(cached[0], identities))):
+            return cached[2]
+        ids = tuple(oid for oid in self.session.selection if self.visible(oid))
+        self._selected_memo = (identities, values, ids)
+        return ids
 
     def primary(self) -> int | None:
         ids = self.selected_ids()
@@ -982,6 +998,7 @@ class ObjectsController(ToolController):
         changed = frozenset(oid for oid in ids if roster[oid] != found[oid])
         types = any(roster[oid].type_crc != found[oid].type_crc for oid in changed)
         roster.update(found)
+        self._roster_version += 1
         if types:
             self._map_types = frozenset(o.type_crc for o in roster.values())
             self._hover_ordinals = self._hover_numbers(roster)
@@ -1007,6 +1024,7 @@ class ObjectsController(ToolController):
         if change is not None and change.resync:
             # Recovery: the roster may have advanced before a consumer raised.
             self._roster_document, self._roster, self._map_types = None, {}, None
+            self._roster_version += 1
         if replaced:
             self.cancel_transients()
             self.spline.cancel(quiet=True)
@@ -1033,6 +1051,7 @@ class ObjectsController(ToolController):
         self._changed_ids = changed
         self._roster_document = doc
         self._roster, self._map_types = roster, types
+        self._roster_version += 1
         self._hover_ordinals = self._hover_numbers(roster)
         if replaced:
             self.hovered_id = None

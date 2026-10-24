@@ -374,6 +374,10 @@ class MainWindow(QMainWindow):
         self._overdue_sweep_timer = QTimer(self)
         self._overdue_sweep_timer.setSingleShot(True)
         self._overdue_sweep_timer.timeout.connect(self._overdue_sweep)
+        # Dropped undo entries a gesture or dialog held at the settle.
+        self._release_timer = QTimer(self)
+        self._release_timer.setSingleShot(True)
+        self._release_timer.timeout.connect(self._release_dropped)
         # The whole-file checks local edits defer, run at real idle (RT3).
         self.idle_verifier = IdleVerifier(self)
         self.idle_verifier.finished.connect(self._sync_verification)
@@ -1126,6 +1130,7 @@ class MainWindow(QMainWindow):
     GESTURE_POLL_MS = 50
 
     def _settled(self):
+        self._release_dropped()             # undo entries dropped since the last settle
         self.idle_verifier.settled()
         if not collector.settle(may_sweep=not self._sweep_blocked()):
             # The sweep after an open waits for the gesture or dialog to end.
@@ -1140,6 +1145,18 @@ class MainWindow(QMainWindow):
             return
         self._schedule_overdue_sweep()
         self._arm_idle_sweep()
+
+    def _release_dropped(self):
+        """Free the undo entries dropped since the last settle, once no
+        gesture or dialog is open: freeing a length-changing pair's tree is a
+        few ms of GUI-thread work."""
+        history = getattr(self.document, "history", None)
+        if history is None or not getattr(history, "dropped_pending", False):
+            return
+        if self._sweep_blocked():
+            self._release_timer.start(self.GESTURE_POLL_MS)
+            return
+        history.release_dropped()
 
     def _schedule_overdue_sweep(self):
         """Run the due sweep when it becomes overdue, whatever edits come
@@ -2418,6 +2435,7 @@ class MainWindow(QMainWindow):
             self._stop_idle_wait()
             self.idle_verifier.detach()
             self._overdue_sweep_timer.stop()
+            self._release_timer.stop()
             collector.release()
             kernel.forget_readonly_parses()
             self.test_loop.stop()       # follows no game further; closes or launches nothing

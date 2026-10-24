@@ -172,6 +172,9 @@ def _require_verified(check):
                                   f"from the last verified state before saving")
 
 
+# How many object previews keep their behaviour reads (MapDocument._behaviour_read).
+BEHAVIOUR_CACHES = 4
+
 # SaveRefused.error_class of a write refused because the preview failed verification.
 UNVERIFIED = "unverified-edit"
 
@@ -657,11 +660,18 @@ class MapDocument:
         each selected object on every refresh (77 objects: 154 scans, about
         0.4 s on a real map). The tree is immutable, so one index answers
         every lookup exactly as a fresh one would. Values and refusals are
-        kept with the preview bytes that produced them."""
+        kept with the preview bytes that produced them, for the last few
+        previews: undo and redo bring back earlier bytes (the same objects),
+        and the panel reads every selected object again."""
         data = self._object_preview_bytes
-        cache = getattr(self, "_behaviour_cache", None)
-        if cache is None or cache[0] is not data:
-            cache = self._behaviour_cache = (data, {}, [])
+        recent = getattr(self, "_behaviour_caches", ())
+        if not recent or recent[0][0] is not data:
+            cache = next((entry for entry in recent if entry[0] is data), None) or (data, {}, [])
+            others = tuple(entry for entry in recent if entry is not cache)
+            for older in others:
+                older[2].clear()      # keep their values, not their trees' indexes
+            recent = self._behaviour_caches = (cache, *others[:BEHAVIOUR_CACHES - 1])
+        cache = recent[0]
         key = (name, objectid)
         try:
             value, message = cache[1][key]
@@ -2176,6 +2186,10 @@ class MapDocument:
         result = SaveResult(target, True, tuple(counts), counts, self.clamps,
                             recompute_lighting, self.lighting_stale and not recompute_lighting,
                             backup_path, len(self.pending_object_ops), len(self.pending_field_ops))
+        # The saved hint-zone leaf opens with these bytes next time; an
+        # edit's zone decode skipped the disk cache.
+        from .features import persist_zone_decode
+        persist_zone_decode(tree)
         self.path, self.original_bytes, self.tree = target, staged, tree
         self.light = self._readonly(light)
         self._object_base_bytes = checkpoint

@@ -1,5 +1,5 @@
 """M1 document-targeted history labels and jump."""
-from editing_helpers import app, object_map
+from editing_helpers import app, fake_3d, make_window, object_map  # noqa: F401  (fixtures)
 from tededit.controllers import Controllers
 from tededit.session import Session
 from tededit.cinematic import CinematicDocument
@@ -61,3 +61,76 @@ def test_history_notifications_commit_undo_redo_cancel_and_detach(app):
     assert not doc.history.callbacks
     doc.rotate_object(11, 90)
     assert len(notifications) == 4
+
+
+def test_dropped_entries_are_freed_by_release_not_by_the_call_that_drops_them():
+    """A new edit drops the redo branch and an undo drops the previous
+    undo's record; their entries (and the trees their checks pin) live until
+    release_dropped, which the window calls when edits go quiet."""
+    import gc
+    import weakref
+    doc = object_map()
+    history = doc.history
+    assert doc.rotate_objects({11: 30.}) and doc.rotate_objects({11: 60.})
+    assert doc.undo()
+    undone = weakref.ref(history._redo[-1])
+    assert doc.rotate_objects({11: 90.})                 # the redo branch goes
+    assert doc.undo()                                    # and the record of the last undo
+    gc.collect()
+    assert undone() is not None
+    assert history.release_dropped() >= 2
+    gc.collect()
+    assert undone() is None and history.release_dropped() == 0
+    # The cap: a batch past DROPPED_HELD frees the oldest at once.
+    from tededit import history as history_module
+    for _ in range(history_module.DROPPED_HELD + 3):
+        history._drop((object(),))
+    assert len(history._dropped) == history_module.DROPPED_HELD
+
+
+def test_the_window_settle_releases_dropped_entries(make_window, app):
+    window = make_window()
+    window.show_document(object_map())
+    history = window.document.history
+    assert window.document.rotate_objects({11: 30.}) and window.document.undo()
+    assert window.document.rotate_objects({11: 60.})      # drops the redo branch
+    assert history._dropped
+    window._settled()
+    assert history._dropped == []
+
+
+def test_a_gesture_or_dialog_holds_the_release_until_it_ends(make_window, app, monkeypatch):
+    """Freeing dropped entries is GUI-thread work: a settle during a held
+    drag or an open dialog leaves them, and a window-owned poll frees them
+    once the gesture or dialog ends."""
+    window = make_window()
+    window.show_document(object_map())
+    history = window.document.history
+    assert window.document.rotate_objects({11: 30.}) and window.document.undo()
+    assert window.document.rotate_objects({11: 60.})      # drops the redo branch
+    assert history.dropped_pending
+    blocked = [True]
+    monkeypatch.setattr(window, "_sweep_blocked", lambda: blocked[0])
+    window._settled()
+    assert history.dropped_pending and window._release_timer.isActive()
+    window._release_dropped()                             # the poll, still blocked
+    assert history.dropped_pending and window._release_timer.isActive()
+    blocked[0] = False
+    window._release_dropped()                             # the gesture ended
+    assert not history.dropped_pending and history._dropped == []
+    window._release_timer.stop()
+    window._release_dropped()                             # nothing pending: no poll
+    assert not window._release_timer.isActive()
+
+
+def test_closing_stops_the_release_poll(make_window, app, monkeypatch):
+    window = make_window()
+    window.show_document(object_map())
+    assert window.document.rotate_objects({11: 30.}) and window.document.undo()
+    assert window.document.rotate_objects({11: 60.})
+    monkeypatch.setattr(window, "_sweep_blocked", lambda: True)
+    window._settled()
+    assert window._release_timer.isActive()
+    monkeypatch.setattr(window, "_confirm_unsaved", lambda: True)
+    window.close()
+    assert not window._release_timer.isActive()

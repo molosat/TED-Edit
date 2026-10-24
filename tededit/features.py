@@ -239,11 +239,15 @@ def stage(before, operations, *, results=None):
     return before
 
 
-# [payload bytes, ZoneInfo tuple]: the last decode. The autosave worker shares
-# it unlocked: the unpack and the slice assignment are each one step under the
-# GIL and always move the pair together, so a race costs a decode, never a
-# mismatched entry.
+# [payload bytes, ZoneInfo tuple, zone memo, recent decodes]: the last decode
+# first. The zone memo maps each zone record's body bytes to its ZoneInfo (a
+# ZoneInfo is a function of its record's bytes alone), None when unknown.
+# Recent decodes: ((payload, infos, memo), ...), newest first, for undo and
+# redo. The autosave worker shares it unlocked: the copy and the slice
+# assignment are each one step under the GIL and always move the entries
+# together, so a race costs a decode, never a mismatched entry.
 _zone_cache = [None, ()]
+_ZONE_RECENT = 4
 # The decode of a leaf also lands on disk, keyed by the leaf's bytes and the
 # kernel decoder's file: the decode is pure Python over one chunk record per
 # zone cell (0.5 s on the GUI thread for a 2000-object map), and a map's leaf
@@ -252,29 +256,100 @@ ZONE_DISK_CACHE_VERSION = 1
 ZONE_DISK_CACHE_STATS = {"hits": 0, "misses": 0}
 
 
+def _zone_info(zone):
+    return ZoneInfo(zone.zone_id, zone.name, zone.centre,
+                    tuple((h.token, h.value) for h in zone.hints),
+                    tuple((c.target_id, c.code) for c in zone.connections), tuple(zone.cells), zone.hint_count,
+                    getattr(zone, "zone_id_width", 8), zone.colour)
+
+
+def _zone_memo(payload, infos, memo):
+    """``memo`` of a recent decode, or the one its payload gives: the
+    kernel's parse of ``payload`` names each zone record's bytes (cheap: it
+    decodes cell lists only when they are read)."""
+    if memo is not None or type(payload) is not bytes:
+        return memo
+    try:
+        zones = kernel.import_kernel_module("ted_hint_zones").parse(payload).zones
+    except Exception:
+        return None
+    if len(zones) != len(infos):
+        return None
+    return {zone.chunk.payload: info for zone, info in zip(zones, infos)}
+
+
 def _zone_infos(payload):
-    """Decode the hint-zone leaf, reusing the last decode of equal bytes: a
-    zone stroke resolves its zone on the bytes the previous stroke read back."""
-    cached, infos = _zone_cache
-    if type(payload) is bytes and payload == cached:
-        return infos
-    path = _zone_disk_cache_path(payload) if type(payload) is bytes else None
-    infos = _read_zone_disk_cache(path) if path is not None else None
-    if infos is None:
-        decoded = kernel.import_kernel_module("ted_hint_zones").parse(payload)
-        infos = tuple(ZoneInfo(z.zone_id, z.name, z.centre,
-            tuple((h.token, h.value) for h in z.hints),
-            tuple((c.target_id, c.code) for c in z.connections), tuple(z.cells), z.hint_count,
-            getattr(z, "zone_id_width", 8), z.colour)
-            for z in decoded.zones)
-        if path is not None:
-            ZONE_DISK_CACHE_STATS["misses"] += 1
-            _write_zone_disk_cache(path, infos)
-    else:
-        ZONE_DISK_CACHE_STATS["hits"] += 1
+    """Decode the hint-zone leaf, reusing a recent decode of equal bytes (a
+    zone stroke resolves its zone on the bytes the previous stroke read
+    back; undo and redo bring back earlier bytes).
+
+    New bytes are parsed by the kernel. When most of their zone records are
+    byte for byte the records of the last decode (an edit changes one or two
+    zones), those records keep their ZoneInfo and only the others are
+    decoded; the disk cache is neither read nor written for such an edit
+    (``persist_zone_decode`` writes a saved leaf). Otherwise the disk cache
+    serves the decode, or the whole leaf is decoded and written to it."""
+    entry = _zone_cache[:]
+    cached, infos = entry[0], entry[1]
+    memo = entry[2] if len(entry) > 2 else None
+    recent = entry[3] if len(entry) > 3 else (() if cached is None else ((cached, infos, memo),))
     if type(payload) is bytes:
-        _zone_cache[:] = [payload, infos]
-    return infos
+        if payload == cached:
+            return infos
+        for position, (old, old_infos, old_memo) in enumerate(recent):
+            if old == payload:
+                _zone_cache[:] = [old, old_infos, old_memo,
+                                  ((old, old_infos, old_memo), *recent[:position], *recent[position + 1:])]
+                return old_infos
+    new_infos = new_memo = None
+    if type(payload) is bytes and cached is not None:
+        memo = _zone_memo(cached, infos, memo)
+        if memo:
+            zones = kernel.import_kernel_module("ted_hint_zones").parse(payload).zones
+            bodies = [zone.chunk.payload for zone in zones]
+            if 2 * sum(body in memo for body in bodies) >= len(bodies) > 0:
+                new_infos = tuple(memo[body] if body in memo else _zone_info(zone)
+                                  for body, zone in zip(bodies, zones))
+                new_memo = dict(zip(bodies, new_infos))
+    if new_infos is None:
+        path = _zone_disk_cache_path(payload) if type(payload) is bytes else None
+        new_infos = _read_zone_disk_cache(path) if path is not None else None
+        if new_infos is None:
+            decoded = kernel.import_kernel_module("ted_hint_zones").parse(payload)
+            zones = decoded.zones
+            new_infos = tuple(_zone_info(z) for z in zones)
+            new_memo = {zone.chunk.payload: info for zone, info in zip(zones, new_infos)}
+            if len(new_memo) != len(new_infos):
+                new_memo = None             # duplicate records: no memo
+            if path is not None:
+                ZONE_DISK_CACHE_STATS["misses"] += 1
+                _write_zone_disk_cache(path, new_infos)
+        else:
+            ZONE_DISK_CACHE_STATS["hits"] += 1
+    if type(payload) is bytes:
+        recent = ((payload, new_infos, new_memo),
+                  *(item for item in recent if item[0] is not payload))[:_ZONE_RECENT]
+        _zone_cache[:] = [payload, new_infos, new_memo, recent]
+    return new_infos
+
+
+def persist_zone_decode(tree):
+    """Write the disk cache entry of ``tree``'s hint-zone leaf when a recent
+    decode in memory has it and the cache does not (a saved leaf opens with
+    those bytes next time; an edit's decode skips the disk). Best effort."""
+    try:
+        nodes = tree.find_all((("c", 1), ("c", 0x10B)))
+        payload = getattr(nodes[0].body, "payload", None) if len(nodes) == 1 else None
+        if type(payload) is not bytes:
+            return
+        entry = _zone_cache[:]
+        recent = entry[3] if len(entry) > 3 else ()
+        infos = next((item[1] for item in recent if item[0] == payload), None)
+        path = _zone_disk_cache_path(payload) if infos is not None else None
+        if path is not None and not path.exists():
+            _write_zone_disk_cache(path, infos)
+    except Exception:
+        pass
 
 
 @lru_cache(maxsize=1)
