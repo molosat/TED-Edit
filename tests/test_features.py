@@ -461,6 +461,7 @@ def test_a_save_after_a_save_stages_only_the_new_edits(feature_map, monkeypatch)
     doc.set_field("env.sun_z", {"env": 0}, 20.)
     brushes.raise_height(doc, Brush(radius=20, strength=1, falloff="constant"), (20, 20))
     assert doc.save().written
+    first = len(doc.pending_operations)
     staged = []
     stage = kernel.stage_operations
     monkeypatch.setattr(kernel, "stage_operations", lambda before, ops, **k: staged.append(list(ops)) or
@@ -474,10 +475,10 @@ def test_a_save_after_a_save_stages_only_the_new_edits(feature_map, monkeypatch)
     calls = len(staged)
     assert doc.autosave_job()() == doc.path.read_bytes() and len(staged) == calls   # nothing left to stage
     doc.undo()
-    doc.set_hint_value(0, 1, 7.25)   # the history diverges from the checkpoint
+    doc.set_hint_value(0, 1, 7.25)   # the history diverges from the second save
     staged.clear()
     assert doc.save().written
-    assert staged[0] == doc.pending_operations
+    assert staged[0] == doc.pending_operations[first:]   # replayed from the first save (RT9)
     assert doc.path.read_bytes() == stage(raw, doc.pending_operations)
 
 

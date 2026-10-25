@@ -1,6 +1,7 @@
 """UI-free terrain, object, field and feature edits with guarded save."""
 
 import hashlib
+import operator
 import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -179,18 +180,120 @@ BEHAVIOUR_CACHES = 4
 UNVERIFIED = "unverified-edit"
 
 
-def _replay(base, operations, path, light, preview, checkpoint=None):
-    """Replay the operations; returns (bytes, opened, checkpoint) for the next replay."""
+# How many saves a replay can start from (MapDocument._save_points).
+SAVE_POINTS = 4
+
+# How many baking saves' lighting copies the replay base may owe before the
+# idle settle (MapDocument.settle_replay_base) makes the oldest one: each
+# held copy keeps a map's bytes alive, each copy made costs a lighting copy
+# (about 0.4 s on a large map), and neither happens in a save.
+ROOT_COPIES_HELD = 4
+
+
+def _light_differs(light, replayed):
+    """Whether a replay's light plane needs the document's light copied in."""
+    return (light is not None and replayed is not None and light.shape == replayed.shape
+            and not np.array_equal(light, replayed))
+
+
+def _replay(base, operations, path, light, preview, checkpoint=None, *, planes=None):
+    """Replay the operations; returns (bytes, opened, checkpoint) for the next replay.
+
+    With ``planes`` (kernel.terrain_planes or a reader like it), returns
+    (bytes, their terrain planes, checkpoint) instead: a replay whose bytes
+    equal ``preview`` (a verified preview; the replay ran every full gate)
+    and whose light needs no copy returns the preview and ``planes(preview)``,
+    from the preview's parse, rather than opening equal bytes again."""
     current, checkpoint = kernel.stage_operations_from(checkpoint, base, operations)
+    if planes is not None and (current is preview or current == preview):
+        read = planes(preview)
+        if read["heights"] is not None and not _light_differs(light, read["light"]):
+            return preview, read, checkpoint
     opened = kernel.open_document(path, current)
     # A resized bake cannot be copied into the differently sized original
     # checkpoint. Restore its read-only light on the current replay grid.
-    if (light is not None and opened.model.light is not None
-            and light.shape == opened.model.light.shape
-            and not np.array_equal(light, opened.model.light)):
+    if _light_differs(light, opened.model.light):
         current = kernel.retain_baked_lighting(current, preview)
         opened = kernel.open_document(path, current)
-    return current, opened, checkpoint
+    return current, (opened if planes is None else _opened_planes(opened)), checkpoint
+
+
+def _copied_base(base, copies):
+    """``base`` with the light of each baking save in ``copies`` copied in,
+    in order (kernel.retain_baked_lighting), as each save copied it before."""
+    for baked in copies:
+        base = kernel.retain_baked_lighting(base, baked)
+    return base
+
+
+def _group_boundary(operations, index):
+    """kernel._group_boundary(operations, index) from the two operations
+    around ``index`` alone: a replay group (kernel._object_groups) is a run of
+    one family's operations of one batch, so ``index`` splits one only when
+    the operations on both sides of it share a family and a batch."""
+    if index <= 0 or index >= len(operations):
+        return True
+    before, after = operations[index - 1], operations[index]
+    family = kernel._object_family(before)
+    return not (family is not None and before.batch is not None
+                and kernel._object_family(after) is family and after.batch == before.batch)
+
+
+def _extends(operations, prefix):
+    """Whether ``operations`` start with exactly the operation objects of
+    ``prefix`` and split from the rest on a replay group boundary."""
+    return (len(prefix) <= len(operations) and all(map(operator.is_, prefix, operations))
+            and _group_boundary(operations, len(prefix)))
+
+
+def _independent_of_light_copy(op):
+    """Whether ``op`` neither reads nor writes anything the lighting copy
+    (kernel.retain_baked_lighting) reads or writes, so a copy made after it
+    gives the bytes and refusals of a copy made before it.
+
+    The copy reads and writes the terrain grid's cells (c:1/c:101/c:5: every
+    cell's light byte, its heights and layer indices restored through their
+    writers), the shadow-valid flag in c:1/c:101/c:0, the grid's dimensions
+    and the layer table (c:1/c:101/c:2), against which changed layer indices
+    resolve. Allowed:
+    - the local object edits (records, team and index data, base markers);
+    - zone, track and decal edits (their own chunks; a track's height reads
+      see the same heights either way, since the copy restores them);
+    - height and passability brush windows: the passability plane is its
+      own chunk, and the height writer's masked samples carry no check that
+      reads light, layers or the table (its differential and registry gates
+      compare the height bits only), while the copy restores those samples.
+    Everything else is excluded: layer brush windows (their indices resolve
+    against the table, as the copy's do), settings fields (layer names,
+    dimensions, the flag's chunk), environment and material set loads, and
+    map transforms (dimensions, light)."""
+    from .features import FeatureOperation
+    if isinstance(op, kernel.PlaneOperation):
+        return op.name in ("heights", "passability")
+    if isinstance(op, FeatureOperation):
+        return op.command in _LIGHT_COPY_INDEPENDENT_FEATURES.get(op.family, ())
+    return kernel._local_object_operation(op)
+
+
+# The feature commands reviewed as writing only their own family's chunks (or
+# the passability plane, for river passability). A new family or command is
+# excluded until it is reviewed and added here; a test pins this against
+# features.GATES so additions surface.
+_LIGHT_COPY_INDEPENDENT_FEATURES = {
+    "decals": frozenset({"add", "place_centre", "move", "rotate", "scale", "set", "delete"}),
+    "tracks": frozenset({"add", "new_track", "set_texture", "add_point", "move_point", "delete_point",
+                         "set", "set_point", "set_width", "delete", "apply_river_passability"}),
+    "zones": frozenset({"add", "delete", "paint_cells", "erase_cells", "connect", "disconnect",
+                        "set_centre", "reset_connections", "auto_connect", "generate", "set",
+                        "add_hint", "set_hint_value", "remove_hint", "replace_hint"}),
+}
+
+
+def _replay_planes(data):
+    """kernel.terrain_planes of ``data`` for a worker's replay: from the cached
+    parse or a fresh one, with no cache or grid memo displaced."""
+    fmt = kernel.import_kernel_module("ted_format")
+    return kernel._tree_planes(kernel._staging_tree(data, fmt, writes=False), kernel._decoded_height_grid)
 
 
 class MapDocument:
@@ -268,7 +371,23 @@ class MapDocument:
         self.pending_object_ops = []
         self.pending_field_ops = []
         self.pending_operations = []
-        self._object_base_bytes = self._object_preview_bytes = self.original_bytes
+        self._object_preview_bytes = self.original_bytes
+        # The replay base of a state no save holds: the operations it holds
+        # (none: the opened bytes; else the oldest save every reachable state
+        # extends, _settle_root), its bytes, and the bytes of each baking save
+        # since, whose light that base still owes (_object_base_bytes copies it
+        # in when a replay needs it, settle_replay_base at idle past
+        # ROOT_COPIES_HELD). A copy made at idle that refused is kept as the
+        # refusal the replay that needs the base raises.
+        self._root_prefix, self._root_base, self._root_copies = (), self.original_bytes, ()
+        self._root_refusal = None
+        # (operations, saved bytes) of recent saves, oldest first: a replay of
+        # operations that extend a save's starts from its bytes (SAVE_POINTS).
+        self._save_points = ()
+        # (operations, bytes) the preview was staged from: the opened bytes,
+        # a save, or a replay's base. It travels with the preview bytes, in
+        # the undo snapshots too.
+        self._preview_origin = ((), self.original_bytes)
         # The whole-file verification the preview still owes (verify.PreviewCheck),
         # None for a verified preview. It travels with the preview bytes,
         # in the undo snapshots too.
@@ -402,12 +521,13 @@ class MapDocument:
     def _object_snapshot(self):
         return (tuple(self.pending_object_ops), self.objects, self._object_preview_bytes,
                 tuple(self.pending_field_ops), tuple(self.pending_operations), self._settings_signature,
-                self.decals, self.tracks, self.zones, self._transform_state, self._check)
+                self.decals, self.tracks, self.zones, self._transform_state, self._check,
+                self._preview_origin)
 
     def _restore_objects(self, state):
         (operations, self.objects, self._object_preview_bytes,
          fields, ordered, self._settings_signature, self.decals, self.tracks, self.zones,
-         transform_state, self._check) = state
+         transform_state, self._check, self._preview_origin) = state
         self.pending_object_ops = list(operations)
         self.pending_field_ops = list(fields)
         self.pending_operations = list(ordered)
@@ -895,11 +1015,116 @@ class MapDocument:
     def rotate_object(self, objectid, heading):
         return self.rotate_objects({objectid: heading})
 
+    @property
+    def _object_base_bytes(self):
+        """The replay base of a state no save holds: the opened bytes with
+        the light of each baking save since copied in, in the order of those
+        saves (a save no longer makes the copy; a replay that needs it does,
+        once, and the result is kept)."""
+        while self._root_copies:
+            self._copy_root_light()
+        if self._root_refusal is not None:
+            raise self._root_refusal.with_traceback(None)
+        return self._root_base
+
+    def _copy_root_light(self):
+        """Copy the oldest owed bake's light into the replay base; a refusal
+        replaces every copy still owed (each later one starts from it)."""
+        try:
+            self._root_base = kernel.retain_baked_lighting(self._root_base, self._root_copies[0])
+        except Exception as exc:
+            self._root_refusal = exc.with_traceback(None)
+            self._root_copies = ()
+            raise
+        self._root_copies = self._root_copies[1:]
+
+    def _reachable_operations(self):
+        """The pending operations of every state undo, redo or the current
+        one can show."""
+        yield self.pending_operations
+        for entry in (*self.history._undo, *self.history._redo):
+            for state in (entry.objects_before, entry.objects_after):
+                if state is not None:
+                    yield state[4]
+
+    def _settle_root(self):
+        """When every reachable state extends the oldest save's operations,
+        that save becomes the replay base of the states no save holds: no
+        replay can reach the opened bytes or the lighting copies they owe (the
+        oldest save holds the latest bake's light: a baking save resets the
+        saves), so those are released. Cheap: identity checks only.
+
+        A later baking save's light is then copied into that save's bytes
+        instead of the opened bytes', so the base moves only past operations
+        a copy commutes with (_independent_of_light_copy): every operation
+        between the current base and that save must be one."""
+        if not self._save_points:
+            return
+        prefix, saved = self._save_points[0]
+        if self._root_prefix is prefix and not self._root_copies and self._root_refusal is None:
+            return
+        held = self._root_prefix
+        if not _extends(prefix, held) or not all(map(_independent_of_light_copy, prefix[len(held):])):
+            return
+        if all(_extends(operations, prefix) for operations in self._reachable_operations()):
+            self._root_prefix, self._root_base = prefix, saved
+            self._root_copies, self._root_refusal = (), None
+
+    @property
+    def replay_base_pending(self):
+        """Whether settle_replay_base has work: more owed lighting copies
+        than ROOT_COPIES_HELD."""
+        return len(self._root_copies) > ROOT_COPIES_HELD
+
+    def settle_replay_base(self):
+        """At idle (the window's settle, never in a save): release the
+        opened bytes and their owed copies when nothing can replay from them,
+        else make the oldest owed copy while more than ROOT_COPIES_HELD wait.
+        The copy is the one a replay would make, from the same inputs in the
+        same order; a refusal is kept for that replay (not raised here).
+        Returns whether more copies wait."""
+        self._settle_root()
+        if self.replay_base_pending:
+            try:
+                self._copy_root_light()
+            except Exception:
+                pass            # kept in _root_refusal: the replay that needs the base raises it
+        return self.replay_base_pending
+
+    def _save_point(self, operations):
+        """(the newest save whose operations ``operations`` extend, the
+        operations after it), else (None, all of them)."""
+        operations = tuple(operations)
+        for point in reversed(self._save_points):
+            if _extends(operations, point[0]):
+                return point, operations[len(point[0]):]
+        return None, operations
+
+    def _replay_plan(self, operations):
+        """((operations, bytes) a replay of ``operations`` starts from, the
+        operations it replays): the newest save they extend, else the
+        opened bytes with their lighting copies."""
+        point, rest = self._save_point(operations)
+        if point is not None:
+            return point, rest
+        prefix = self._root_prefix
+        if not _extends(rest, prefix):
+            # _settle_root released the base only when no reachable state
+            # needed it; refuse rather than replay from another base.
+            raise kernel.WriteRefusal("replay-base-released",
+                                      "the edits do not extend the replay base; reopen the map")
+        return (prefix, self._object_base_bytes), rest[len(prefix):]
+
     def _replay_operations(self):
-        current, opened, self._replay_checkpoint = _replay(
-            self._object_base_bytes, self.pending_operations, self.path, self.light,
-            self.preview_bytes, self._replay_checkpoint)
+        _, current, opened = self._replay_with_plan()
         return current, opened
+
+    def _replay_with_plan(self, planes=None):
+        point, operations = self._replay_plan(self.pending_operations)
+        current, read, self._replay_checkpoint = _replay(
+            point[1], operations, self.path, self.light, self.preview_bytes, self._replay_checkpoint,
+            planes=planes)
+        return point, current, read
 
     def _save_base(self):
         """Use verified previews when deferred planes commute with all intents.
@@ -907,13 +1132,19 @@ class MapDocument:
         Object writes touch records/index entries; brush windows replace only
         terrain sample bits. Settings, features and transforms keep ordered
         replay: they can change terrain dependencies or whole-map layout.
+        When the preview was staged from the save the replay starts from,
+        only the intents since that save are deferred (the earlier ones are
+        in its bytes), so only those decide.
         The original replay checkpoint and history snapshots stay intact.
         Returns (bytes, their terrain planes as kernel.terrain_planes keys).
         """
         if self.kind != "land":
             # Space saves retain the established bounds revalidation path.
             return self._replayed_planes()
-        for op in self.pending_operations:
+        point, operations = self._save_point(self.pending_operations)
+        if point is None or point is not self._preview_origin:
+            operations = self.pending_operations
+        for op in operations:
             if isinstance(op, kernel.PlaneOperation):
                 continue
             if kernel._local_object_operation(op):
@@ -939,8 +1170,8 @@ class MapDocument:
         return self.preview_bytes, planes
 
     def _replayed_planes(self):
-        current, opened = self._replay_operations()
-        return current, _opened_planes(opened)
+        _, current, planes = self._replay_with_plan(kernel.terrain_planes)
+        return current, planes
 
     def autosave_job(self):
         """Capture the current state and return a callable that stages it.
@@ -952,8 +1183,20 @@ class MapDocument:
         """
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before autosaving")
-        base, operations, path = self._object_base_bytes, tuple(self.pending_operations), self.path
-        light, preview, checkpoint = self.light, self.preview_bytes, self._replay_checkpoint
+        point, operations = self._save_point(self.pending_operations)
+        # The replay base's owed lighting copies, when the replay needs them,
+        # are made on the worker (and not kept: the document's own replay
+        # makes and keeps them).
+        root = None
+        if point is None:
+            if self._root_refusal is not None:
+                raise SaveRefused(getattr(self._root_refusal, "error_class", type(self._root_refusal).__name__),
+                                  str(self._root_refusal))
+            prefix = self._root_prefix
+            if not _extends(operations, prefix):
+                raise SaveRefused("replay-base-released", "the edits do not extend the replay base")
+            root, operations = (self._root_base, self._root_copies), operations[len(prefix):]
+        path, light, preview, checkpoint = self.path, self.light, self.preview_bytes, self._replay_checkpoint
         planes = {name: plane.copy() for name in ("heights", "layers", "passability")
                   if (plane := getattr(self, name)) is not None}
         check = self._check
@@ -963,9 +1206,9 @@ class MapDocument:
             # unverified preview is never autosaved (the check runs here, on
             # the worker, when the idle verifier has not run it yet).
             _require_verified(check)
-            current, opened, _ = _replay(base, operations, path, light, preview, checkpoint)
-            baseline = {"heights": opened.heights, "layers": opened.model.layers,
-                        "passability": opened.model.passability}
+            base = point[1] if root is None else _copied_base(*root)
+            current, baseline, _ = _replay(base, operations, path, light, preview, checkpoint,
+                                           planes=_replay_planes)
             changed = {name: plane for name, plane in planes.items()
                        if baseline.get(name) is not None and not np.array_equal(plane, baseline[name])}
             return kernel.stage_document(current, changed)
@@ -1011,7 +1254,7 @@ class MapDocument:
             self._lit_heights, self._file_lit_heights = self._file_lit_heights, None
         # Brushes are deferred in preview_bytes. Replay them before transforming,
         # and retain any direct plane changes as ordered intents as well.
-        current, opened = self._replay_operations()
+        origin, current, opened = self._replay_with_plan()
         extra = []
         for name, baseline in (("heights", opened.heights), ("layers", opened.model.layers),
                                ("passability", opened.model.passability)):
@@ -1033,6 +1276,7 @@ class MapDocument:
         self.pending_operations.extend([*extra, operation])
         # Replayed from the verified checkpoint through the full gates.
         self._object_preview_bytes, self.tree, self._check = staged, opened.tree, None
+        self._preview_origin = origin
         self.width, self.height = opened.model.width, opened.model.height
         self.heights = opened.heights.copy()
         self.layers = None if opened.model.layers is None else opened.model.layers.copy()
@@ -1622,10 +1866,16 @@ class MapDocument:
 
     def _replay_route(self, operations):
         """A callable that rebuilds the object preview the pending
-        ``operations`` describe from the last verified checkpoint, through
-        the kernel's full gates. Brush windows after the last map transform
-        stage at save, not into the preview, so they are left out."""
-        base, operations = self._object_base_bytes, tuple(operations)
+        ``operations`` describe from the verified bytes it was staged from
+        (the preview's origin: the opened bytes, a save or a replay's base),
+        through the kernel's full gates. Brush windows after the last map
+        transform stage at save, not into the preview, so they are left out."""
+        (prefix, base), operations = self._preview_origin, tuple(operations)
+        if not _extends(operations, prefix):
+            # Not this preview's operations: nothing to rebuild it from (the
+            # check then fails closed, as for any replay that differs).
+            prefix, base = (), self._root_base
+        operations = operations[len(prefix):]
         last = max((i for i, op in enumerate(operations) if isinstance(op, kernel.MapTransformOperation)),
                    default=-1)
         operations = tuple(op for i, op in enumerate(operations)
@@ -1659,8 +1909,8 @@ class MapDocument:
     @paused
     def replay_from_checkpoint(self):
         """Rebuild the preview from the last verified checkpoint: the saved
-        or opened bytes, with every pending operation replayed through the
-        kernel's full gates (the save replay, without its resume point), and
+        or opened bytes, with every pending operation since replayed through
+        the kernel's full gates (the save replay, without its resume point), and
         adopt that as one undoable entry. Brush windows replay too, so the
         new preview carries the planes as a map transform's does.
 
@@ -1668,13 +1918,14 @@ class MapDocument:
         refusal leaves the document as it was (still unverified)."""
         if self.history.stroke is not None:
             raise kernel.WriteRefusal("active-stroke", "Finish the stroke before replaying")
-        current, opened, checkpoint = _replay(self._object_base_bytes, self.pending_operations,
-                                              self.path, self.light, self.preview_bytes)
+        origin, operations = self._replay_plan(self.pending_operations)
+        current, opened, checkpoint = _replay(origin[1], operations, self.path, self.light, self.preview_bytes)
         settings = self._settings_snapshot(current)
         changed = current != self.preview_bytes
         self.begin_stroke("Replay from the verified state")
         self.history.capture_objects()
         self._object_preview_bytes, self._check = current, None
+        self._preview_origin = origin
         self._replay_checkpoint = checkpoint
         model = opened.model
         self.objects = model.objects
@@ -2157,8 +2408,8 @@ class MapDocument:
         replayed, base = self._save_base()
         planes = {name: getattr(self, name) for name in ("heights", "layers", "passability")
                   if base[name] is not None and not np.array_equal(getattr(self, name), base[name])}
-        # Published: a save adopts the staged bytes, and the lighting copy
-        # (retain_baked_lighting) and the adopted state read that parse.
+        # Published: a save adopts the staged bytes, and the adopted state
+        # (and a later lighting copy of a replay base) reads that parse.
         staged = kernel.stage_document(replayed, planes, recompute_lighting=recompute_lighting,
                                        publish=True)
         return staged, replayed, base
@@ -2255,15 +2506,12 @@ class MapDocument:
             # whole-file checks, synchronously when the idle verifier has
             # not run them. A failure marks the document unverified.
             _require_verified(self._check)
-            source = self._object_base_bytes
             staged, replayed, base = self._stage_with_base(recompute_lighting=recompute_lighting)
             if staged is not self.preview_bytes and staged == self.preview_bytes:
                 staged = self.preview_bytes        # equal bytes: keep the cached parse's key
             # All reads needed to adopt the saved state precede installation.
             tree, light, objects, decals, tracks, zones, names = self._saved_state(
                 target, staged, replayed, base)
-            checkpoint = (kernel.retain_baked_lighting(source, staged)
-                          if recompute_lighting else source)
             backup_path = kernel.install_document(target, staged, backup=backup)
         except SaveRefused:
             raise
@@ -2278,7 +2526,19 @@ class MapDocument:
         persist_zone_decode(tree)
         self.path, self.original_bytes, self.tree = target, staged, tree
         self.light = self._readonly(light)
-        self._object_base_bytes = checkpoint
+        # The next replay starts from these bytes (they hold every operation
+        # so far, the bake included); a replay of a state before this save
+        # starts from an earlier save or the opened bytes, and a bake here
+        # owes that base its light (_object_base_bytes copies it then).
+        point = (tuple(self.pending_operations), staged)
+        if recompute_lighting:
+            if self._root_refusal is None:
+                self._root_copies += (staged,)
+            self._save_points = (point,)        # the earlier saves hold another light
+        else:
+            self._save_points = (*self._save_points, point)[-SAVE_POINTS:]
+        self._preview_origin, self._replay_checkpoint = point, (staged, (), staged)
+        self._settle_root()
         self._object_preview_bytes, self._check = staged, None
         self.objects = objects
         self._saved_objects = self.objects
@@ -2315,8 +2575,6 @@ class MapDocument:
         try:
             staged = kernel.stage_document(self.original_bytes, {}, recompute_lighting=recompute_lighting)
             opened = kernel.open_document(target, staged)
-            checkpoint = (kernel.retain_baked_lighting(self._object_base_bytes, staged)
-                          if recompute_lighting else self._object_base_bytes)
             backup_path = kernel.install_document(target, staged, backup=backup)
         except SaveRefused:
             raise
@@ -2324,7 +2582,13 @@ class MapDocument:
             raise SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc)) from exc
         self.path, self.original_bytes, self.tree = target, staged, opened.tree
         self.light = self._readonly(opened.model.light)
-        self._object_base_bytes = checkpoint
+        if recompute_lighting:
+            # The replay base owes this bake's light (_object_base_bytes);
+            # the saves before it hold another light.
+            if self._root_refusal is None:
+                self._root_copies += (staged,)
+            self._save_points, self._replay_checkpoint = (), None
+        self._preview_origin = (tuple(self.pending_operations), staged)
         self._object_preview_bytes, self._check = staged, None
         if recompute_lighting:
             self._lit_heights = self.heights.copy()

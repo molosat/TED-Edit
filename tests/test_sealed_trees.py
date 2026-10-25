@@ -166,13 +166,17 @@ def test_a_save_with_a_bake_parses_each_staged_step_once(tmp_path, kernel_work):
     kernel.parse_readonly(doc.preview_bytes)        # as the editor's views have it
     kernel_work.update(parse=0, tree_represents=0)
     assert doc.save(backup=False, recompute_lighting=True).written
-    # The heights step's and the bake's round trips, then the lighting copy:
-    # the copied bytes and its heights step (a height-only edit leaves the
-    # bake's layers the baseline's, so the layer step stages equal bytes and
-    # reads the heights step's parse). The replay base is the
-    # preview's cached parse (no object edits), and the bake's parse serves
-    # the copy and the adopted state.
-    assert kernel_work == {"parse": 4, "tree_represents": 0}
+    # The heights step's and the bake's round trips; the bake's parse serves
+    # the adopted state. The save makes no lighting copy (RT9).
+    assert kernel_work == {"parse": 2, "tree_represents": 0}
+    # The copy, made when a replay of a state before the save needs it: the
+    # copied bytes and its heights step (a height-only edit leaves the bake's
+    # layers the baseline's, so the layer step stages equal bytes and reads
+    # the heights step's parse). The replay base is the preview's cached
+    # parse (no object edits), and the bake's published parse serves the copy.
+    kernel_work.update(parse=0, tree_represents=0)
+    assert doc._object_base_bytes != doc.original_bytes
+    assert kernel_work == {"parse": 2, "tree_represents": 0}
 
 
 def test_every_save_gate_still_runs_and_is_handed_the_trees(tmp_path, monkeypatch):
@@ -203,7 +207,11 @@ def test_every_save_gate_still_runs_and_is_handed_the_trees(tmp_path, monkeypatc
     bake = [kernel_gate] + diff + [("ted_sculpt.registry_gate", both)]
     retain = heights + layers + [multi] + diff + [kernel_gate]
     # The order and set of gates of the tree-free path, each handed the parses.
-    assert seen == heights + layers + passability + [multi] + bake + retain
+    assert seen == heights + layers + passability + [multi] + bake
+    # The lighting copy's, when a replay needs it (RT9: not in the save).
+    seen.clear()
+    assert doc._object_base_bytes is not None
+    assert seen == retain
 
 
 # --- byte identity with the path that passes no trees -----------------------------
@@ -300,7 +308,10 @@ def test_a_bake_that_leaves_the_shadow_flag_unset_is_refused(tmp_path, monkeypat
 # step still runs every read, writer and gate in the same order; only its
 # round trip reads the input's sealed parse instead of parsing equal bytes
 # again (kernel._round_trip_unchanged). Each test compares against the full
-# round trip for every step, on the configured kernel.
+# round trip for every step, on the configured kernel. Since RT9 the copy is
+# made when a replay of a state before the baking save needs it, not by the
+# save: each outcome here is the save's and then the copy's (forced through
+# the document's replay base).
 
 def _every_step_in_full(monkeypatch):
     """Every plane step parses its staged bytes, as before RT6."""
@@ -331,14 +342,23 @@ UNCHANGED_STEPS = {"heights": 1, "layers": 1, "both": 0, "objects": 2}
 
 
 def _save_outcome(doc, how):
-    """(written, refusal class and message, the saved file) of one save."""
+    """(written and copied, refusal class and message, the saved file) of
+    one save with a bake and then its lighting copy."""
     from tededit.document import SaveRefused
     target = doc.path if how == "save" else doc.path.with_name("copy.ted")
     try:
+        base = doc._object_base_bytes                  # with any copy an earlier save left owed
         result = (doc.save(backup=False, recompute_lighting=True) if how == "save"
                   else doc.save_copy(target, backup=False, recompute_lighting=True))
+        # The copy a replay of a state before the save makes (the document
+        # releases its base instead when no such state is reachable).
+        kernel.retain_baked_lighting(base, target.read_bytes())
     except SaveRefused as exc:
         return False, (exc.error_class, str(exc)), target.read_bytes() if target.exists() else None
+    except Exception as exc:                            # noqa: BLE001 - compared by the callers
+        # As the save whose replay needs the copy reports it.
+        refused = SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc))
+        return False, (refused.error_class, str(refused)), target.read_bytes() if target.exists() else None
     return result.written, None, target.read_bytes()
 
 
@@ -388,6 +408,7 @@ def test_the_unchanged_layer_step_saves_a_parse(tmp_path, kernel_work):
     kernel.parse_readonly(doc.preview_bytes)
     kernel_work.update(parse=0, tree_represents=0)
     assert doc.save(backup=False, recompute_lighting=True).written
+    doc._object_base_bytes                              # the copy a replay before the save makes
     # The save's heights step and bake, then the copy's bytes and its heights
     # step; the copy's layer step stages equal bytes and reads that parse.
     assert kernel_work == {"parse": 4, "tree_represents": 0}
@@ -539,16 +560,18 @@ def test_a_slot_past_the_loader_bound_refuses_as_every_full_step_does(tmp_path, 
             doc = lit_object_map(folder)
             _brush(doc, 0)
             doc.save(backup=False, recompute_lighting=True)
+            doc._object_base_bytes                      # the copy a replay before the save makes
             outcomes.append(seen[0])
     assert outcomes[0] == outcomes[1] and outcomes[0][0] == "invalid-layer-index"
 
 
-def test_a_failed_re_encode_of_an_unproven_parse_refuses_the_save(tmp_path, monkeypatch):
+def test_a_failed_re_encode_of_an_unproven_parse_refuses_the_save_that_needs_the_copy(tmp_path, monkeypatch):
     """An object-only save with a bake: both plane steps of the lighting copy
     stage the copied bytes again, so the first one's round trip reads the
     copied bytes' fresh parse, whose re-encode nothing has proven yet. Made
-    to re-encode differently, the save is refused, as with every step in
-    full, and the map on disk is untouched."""
+    to re-encode differently, the save that needs the copy (one of a state
+    before the baking save) is refused, as with every step in full, and the
+    map on disk is untouched."""
     from tededit.document import SaveRefused
     sealed = type(fmt.parse(lit_object_map(tmp_path, "probe.ted").preview_bytes, sealed=True))
     real_to_bytes = sealed.to_bytes
@@ -583,11 +606,15 @@ def test_a_failed_re_encode_of_an_unproven_parse_refuses_the_save(tmp_path, monk
             folder = tmp_path / ("full" if full else "fast")
             folder.mkdir()
             doc = lit_object_map(folder)
-            raw = doc.path.read_bytes()
             _edit_objects(doc)
+            assert doc.save(backup=False, recompute_lighting=True).written
+            saved = doc.path.read_bytes()
+            assert not target                          # the save makes no copy (RT9)
+            while doc.can_undo:
+                doc.undo()                             # a state before the save: its replay needs the copy
             with pytest.raises(SaveRefused) as refused:
-                doc.save(backup=False, recompute_lighting=True)
-            assert doc.path.read_bytes() == raw
+                doc.save(backup=False)
+            assert doc.path.read_bytes() == saved
             outcomes.append((refused.value.error_class, str(refused.value)))
             if not full:
                 assert calls == [False]               # the unproven parse's identity check refused

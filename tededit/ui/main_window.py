@@ -1150,10 +1150,15 @@ class MainWindow(QMainWindow):
         """Free the undo entries dropped since the last settle, and the
         parses the read-only cache displaced, once no gesture or dialog is
         open: freeing a length-changing pair's tree, or a displaced parse, is
-        a few ms of GUI-thread work."""
+        a few ms of GUI-thread work. A lighting copy the replay base owes past
+        document.ROOT_COPIES_HELD is made here too, one per turn (about 0.4 s
+        on a large map, which a baking save no longer pays)."""
         history = getattr(self.document, "history", None)
         dropped = history is not None and getattr(history, "dropped_pending", False)
-        if not dropped and not kernel.retired_parses_pending():
+        # A replay base owing more lighting copies than it holds (RT9): one
+        # copy per settle, never in a save.
+        copies = getattr(self.document, "replay_base_pending", False)
+        if not dropped and not copies and not kernel.retired_parses_pending():
             return
         if self._sweep_blocked():
             self._release_timer.start(self.GESTURE_POLL_MS)
@@ -1161,6 +1166,8 @@ class MainWindow(QMainWindow):
         if dropped:
             history.release_dropped()
         kernel.release_retired_parses()
+        if copies and self.document.settle_replay_base():
+            self._release_timer.start(self.GESTURE_POLL_MS)
 
     def _schedule_overdue_sweep(self):
         """Run the due sweep when it becomes overdue, whatever edits come

@@ -869,14 +869,16 @@ def _bake_lighting(m, before, tree):
 
 
 def retain_baked_lighting(checkpoint, baked):
-    """Retain kernel-produced lighting in the replay baseline after save.
+    """Retain kernel-produced lighting in a replay baseline.
 
+    The document calls it when a replay of a state before a baking save
+    needs that save's light in the opened bytes (not in the save itself).
     Copy the kernel's already-encoded grid body, then restore the baseline's
     heights/layers through their masked kernel writers. No settings values
     are encoded here. The bake-owned shadow flag is copied from that bake.
     A final differential proof permits only lighting and its existing flag.
     The copy is made on a copy-on-write view of the baseline's read-only
-    parse; the save's published parse of ``baked`` is read, not parsed again.
+    parse; the save's published parse of ``baked`` is read while it is cached.
     """
     from copy import deepcopy
     m = _modules()
