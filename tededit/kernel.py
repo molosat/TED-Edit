@@ -106,6 +106,21 @@ def parse_sealed(raw, fmt=None):
     return fmt.parse(raw, sealed=True) if _seals(fmt) else fmt.parse(raw)
 
 
+def _mini_offset(fmt, chunk, mini) -> int:
+    """The file offset of the header of ``mini``, one of ``chunk``'s minis.
+
+    Since RT7 a kernel mini's span is relative to its owning chunk
+    (``mini.rel_span``; ``ted_format.mini_span(chunk, mini)`` is the
+    absolute one, and ``mini.src_span`` raises AttributeError); before it,
+    ``mini.src_span`` was absolute. The kernel's own helper is used when it
+    has one, so this reads the same byte on either kernel. Every TED-Edit
+    read of a mini's position goes through here (tests/test_mini_span_reads.py)."""
+    mini_span = getattr(fmt, "mini_span", None)
+    if mini_span is not None:
+        return mini_span(chunk, mini).offset
+    return mini.src_span.offset
+
+
 def _takes_keywords(function, *names):
     """Whether ``function`` accepts each of ``names`` as a keyword argument
     (keyword-only, or through ``**kwargs``). The RT4 kernel's optional
@@ -814,7 +829,7 @@ def _bake_lighting(m, before, tree):
     # its input stays ``before``, whose parse the gate is handed.
     gate_after = after
     if flags:
-        offset = flags[0].src_span.offset + 2
+        offset = _mini_offset(m.format, props[0], flags[0]) + 2
         if after[offset] != 1:
             raise WriteRefusal("differential-gate", "the bake did not set the shadow-valid flag")
         gate_after = after[:offset] + before[offset:offset + 1] + after[offset + 1:]
@@ -873,7 +888,7 @@ def retain_baked_lighting(checkpoint, baked):
     # _bake_lighting does, so the proof's input is the baseline itself.
     gate_after = retained
     if old_flags:
-        offset = old_flags[0].src_span.offset + 2
+        offset = _mini_offset(m.format, props, old_flags[0]) + 2
         if retained[offset] != old_flags[0].payload[0]:
             raise WriteRefusal("differential-gate", "the retained shadow-valid flag is not the bake's")
         gate_after = retained[:offset] + checkpoint[offset:offset + 1] + retained[offset + 1:]

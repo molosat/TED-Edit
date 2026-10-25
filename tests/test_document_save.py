@@ -50,6 +50,18 @@ def make_map(tmp_path):
     return make
 
 
+def mini_header_offset(raw, chunk_offset, mini_id):
+    """The file offset of the first ``mini_id`` mini's header in the mini
+    chunk at ``chunk_offset``, framed from the bytes (no kernel span)."""
+    size = struct.unpack_from("<I", raw, chunk_offset + 4)[0] & 0x7FFFFFFF
+    pos, end = chunk_offset + 8, chunk_offset + 8 + size
+    while pos < end:
+        if raw[pos] == mini_id:
+            return pos
+        pos += 2 + raw[pos + 1]
+    raise AssertionError(f"no mini {mini_id:#x}")
+
+
 def sample_offset(raw):
     m = kernel._modules()
     tree = m.format.parse(raw)
@@ -192,10 +204,10 @@ def test_lighting_calls_actual_kernel_bake_and_only_changes_declared_bytes(make_
     assert not doc.lighting_stale
     off = sample_offset(raw)
     props = m.format.parse(raw).find_all((("c", 1), ("c", 0x101), ("c", 0)))[0]
-    flag = next(p for p in props.body.minis if p.mini_id == 0x11)
+    flag_at = mini_header_offset(raw, props.src_span.offset, 0x11) + 2
     after = doc.path.read_bytes()
-    assert after[flag.src_span.offset+2] == 1
-    allowed = [off+4*i+b for i in range(25) for b in (0, 1, 3)] + [flag.src_span.offset+2]
+    assert after[flag_at] == 1
+    allowed = [off+4*i+b for i in range(25) for b in (0, 1, 3)] + [flag_at]
     assert_only_offsets(raw, after, allowed)
     np.testing.assert_array_equal(kernel.load_map(doc.path).light, doc.light)
     assert doc.undo() and doc.dirty and doc.lighting_stale

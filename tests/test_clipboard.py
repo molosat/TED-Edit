@@ -137,8 +137,9 @@ def test_source_owner_and_properties(tmp_path, catalogue, monkeypatch, xml_state
         11, crc("PROP_A"), (20, 20, 0), (3, 4, 15)))
     minis = templates.record_minis(record)
     minis.extend([
-        fmt.MiniNode(0x02, struct.pack("<I", 3), fmt.SrcSpan(0, 0)),
-        fmt.MiniNode(0x03, struct.pack("<f", .625), fmt.SrcSpan(0, 0)),
+        # a new mini's span (RelSpan since kernel RT7, SrcSpan before)
+        fmt.MiniNode(0x02, struct.pack("<I", 3), getattr(fmt, "RelSpan", fmt.SrcSpan)(0, 0)),
+        fmt.MiniNode(0x03, struct.pack("<f", .625), getattr(fmt, "RelSpan", fmt.SrcSpan)(0, 0)),
     ])
     # parse_record wraps the framed record in three synthetic containers.
     record_bytes = tree.to_bytes(use_cache=False)[24:]
