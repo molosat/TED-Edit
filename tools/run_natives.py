@@ -1,0 +1,977 @@
+"""Run TED-Edit's native test files: the behaviour tier, then the timing tier.
+
+    py -3.12 tools/run_natives.py --log natives.log
+    py -3.12 tools/run_natives.py tests/test_native_phase7.py --tier timing
+    py -3.12 tools/run_natives.py --partial tests/test_native_tools.py -- -k gestures
+
+A run is either full (whole native files, every file by default) or
+explicitly ``--partial``. Runner options and native files may come in any
+order; everything after a lone ``--`` goes to every pytest process.
+
+Every native file runs in processes of its own, one tier at a time:
+
+1. the behaviour tier, ``-m "not native_timing"``: tests that assert only
+   behaviour. ``--jobs N`` runs N files at once; keep the default 1 unless
+   the machine has a screen per window (see docs/testing-natives.md: every
+   window is held topmost, and Windows grants that to the foreground
+   process only, so concurrent native windows fail);
+2. the timing tier, ``-m native_timing``: tests that assert a timing gate,
+   one file at a time, after the behaviour tier, on a quiet machine, always
+   with TEDEDIT_NATIVE_COLD_CACHE=1 (whatever the caller set): every window
+   starts on cold game-data caches as the gates were set and measured
+   before the seed (tests/conftest.py GameDataSeed) existed. Warm caches
+   move background work relative to the timed windows: the OpenGL
+   minimap edit gate of test_real_map_minimap_metrics failed 5 of 6
+   seeded runs (a 250 ms-debounced worker landing in an edit's GUI stall),
+   0 of 4 cold ones.
+
+How a tier is judged. Before running anything, the runner collects each
+file's inventory: one --collect-only process for the whole file, and one
+per tier with exactly the arguments that tier's run uses. Every process
+(the DPI children too) loads tools/native_results.py, which records each
+node's outcome; the verdict comes from those records and the processes'
+real exit statuses, never from pytest's text summary. A file and tier is
+green only when
+
+- every process exited as expected: a run with status 0; a --collect-only
+  with 0, or 5 when it collected nothing and its record agrees; no timeout
+  or kill;
+- the records are this invocation's: each carries the run token from a
+  fresh run directory, from the process the runner started or (DPI
+  children) its child processes; anything else in a process's folder is
+  NOT GREEN;
+- the options in force (from the command line, PYTEST_ADDOPTS or a
+  configuration file's addopts) filter nothing in a full run: the only
+  file argument is the whole file, the marker expression is the tier's,
+  no -k, --deselect, --ignore or --maxfail; in a partial run the run's
+  options equal its inventory's;
+- the collection settings are the repository's: every command line passes
+  CANONICAL_COLLECTION (python_files, python_classes, python_functions)
+  with -o, and the records must show exactly those values in force;
+- nothing is lost between generating a node and running it: every item
+  pytest generated (recorded before any pytest_collection_modifyitems
+  implementation runs) survives in the whole-file collection; each tier
+  generated the same items and keeps exactly its marker's subset; every
+  removal was reported through pytest_deselected. The whole-file
+  inventory is that generated set;
+- every plugin loaded is pytest's own, tools/native_results.py or on
+  ALLOWED_PLUGINS (the plugins installed and loaded today), and every
+  implementation of a hook that can shape collection, running or
+  reporting (native_results.SHAPING_HOOKS) outside pytest is on
+  ALLOWED_HOOKS; this covers the hook shapes the checks below cannot see,
+  such as a pytest_pycollect_makeitem wrapper or pytest_generate_tests;
+- the source agrees: every module-level test function the file's source
+  defines (ast, by those naming rules) appears by name among the
+  whole-file collection's generated items, and the whole module (any
+  depth, inside any statement) has no wildcard import, no class, no test
+  function other than a direct module-level statement, no test function
+  name twice, no
+  pytest_* name (a module's own pytest_generate_tests is called on the
+  module and never appears among the plugins; pytest_plugins) and no
+  pytestmark other than a module-level native mark (ALLOWED_MODULE_MARKS),
+  unless SOURCE_EXEMPT names it;
+- the options in force that can change what collects or runs, or an
+  outcome (native_results.OUTCOME_OPTIONS: --runxfail, --import-mode,
+  --noconftest, -p, --setup-only, --pyargs, ...), have pytest's defaults
+  in every process, the DPI children included, but for what the runner
+  passes itself (REQUIRED_OPTIONS);
+- the whole effective configuration (every ini key, every config.option
+  attribute, the ini file and root, sys.warnoptions, PYTHONWARNINGS, as
+  native_results records it) equals CONFIG_SNAPSHOT for the process's role:
+  the whole-file inventory, a tier's inventory or run, the DPI child. This
+  is the backstop for settings no check names, and it includes the
+  interpreter's flags and the Python and pytest versions (optimize must be 0
+  in any case: PYTHONOPTIMIZE strips helper asserts); --write-config-snapshot
+  rewrites the snapshot, a deliberate, reviewed change;
+- every collected item's markers (item.iter_markers) are on
+  ALLOWED_ITEM_MARKERS (native_windows, native_timing, parametrize) or
+  ITEM_MARKER_EXEMPT names that node (the DPI child's skipif): a
+  filterwarnings, usefixtures, skip or xfail mark, on a function or a
+  pytest.param, is NOT GREEN;
+- no node id appears twice in an inventory or a record, and no node
+  reported twice;
+- a DPI child record counts only when it is complete: status 0, no
+  collection errors or skips, one collected node an ALLOWED_SKIPS entry
+  names, run once and passed, with only allowed plugins and hooks; any
+  other child record is NOT GREEN;
+- every node of the inventory ran and passed, or skipped for a reason on
+  ALLOWED_SKIPS under that entry's condition. Today the only entry is the
+  DPI parent-process skip, allowed only when a child process of the same
+  run passed that very node id.
+
+Anything else is NOT GREEN: a node that did not run, failed, errored,
+xfailed, xpassed or skipped for another reason (an unavailable OpenGL
+context, a missing real map), a node run outside the inventory, a
+collection error or skip (a missing kernel), or a file that collects
+nothing. A tier with no nodes is green only when the file's other tier
+holds all of them. The exit status is 1 when anything is not green.
+
+Partial runs. Extra pytest arguments (after ``--``: -k, -m, -x, ...), node
+ids (tests/test_native_x.py::test_y) and a set PYTEST_ADDOPTS change what
+runs, so they need ``--partial``: the inventory is then collected with the
+same arguments and the totals say PARTIAL; a partial run is never a full
+run's green result.
+
+The log: a head line with the run directory, then per file and tier
+"== <file> [<tier>] HH:MM:SS", the node accounting, every skip with its
+reason, any NOT GREEN reasons and pytest's own summary line (for reading
+only), then per-tier accounting and the totals. Each process's full output
+is written beside the log as <log stem>_<tier>_<file>.log, with pytest's
+durations of a second or more; its result records stay in the run
+directory (a new tempfile.mkdtemp folder beside the log, never reused).
+
+The environment is the caller's, with QT_QPA_PLATFORM and
+TEDEDIT_NATIVE_RENDERER removed (native windows on both renderers),
+PYTHONPATH starting with "." and tools/, and TEDEDIT_THUMBNAIL_BACKEND=fake
+unless set. TEDEDIT_FORMAT_DIR and TEDEDIT_REAL_MAP are the caller's to set.
+"""
+
+import argparse
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from collections import Counter
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+
+TIERS = {"behaviour": "not native_timing", "timing": "native_timing"}
+# The pytest options of every run process and of the --collect-only that takes its inventory.
+RUNNER_OPTIONS = ("-q", "-s", "-rs", "-p", "no:cacheprovider", "-o", "faulthandler_timeout=900",
+                  "--durations=0", "--durations-min=1.0")
+# The repository's collection settings (pyproject.toml sets none of these, so pytest's
+# defaults), passed explicitly on every command line: an ini file or addopts that set
+# them otherwise cannot narrow a run, and the records must show exactly these values.
+CANONICAL_COLLECTION = {"python_files": ["test_*.py", "*_test.py"], "python_classes": ["Test"],
+                        "python_functions": ["test"]}
+# Test functions the source check may find missing from a whole-file inventory, and
+# definitions it cannot vouch for (any class, a test function not at module level or
+# defined twice): (node id prefix "tests/<file>.py::<name>", reason).
+SOURCE_EXEMPT = (
+    ("tests/test_native_editing.py::overlay_round_trip::POINT",
+     "a ctypes structure local to a helper function; pytest collects nothing inside a function body"),
+)
+# Plugins a full run may load besides pytest's own and tools/native_results.py, by the
+# id native_results records ("<distribution>:<module>" or a path under the root): the
+# ones installed and loaded today. Any other plugin is NOT GREEN.
+ALLOWED_PLUGINS = {
+    "tests/conftest.py": "the repository's conftest (seed, markers, offscreen gating)",
+    "pytest-xdist:xdist.plugin": "installed for the offscreen suite's -n; implements no shaping hook",
+    "pytest-xdist:xdist.looponfail": "loaded with pytest-xdist; implements no shaping hook",
+}
+# (plugin id, hook): why an allowed plugin may implement one of native_results'
+# SHAPING_HOOKS (hooks that can change what is collected, run or reported). Any
+# other implementation is NOT GREEN.
+ALLOWED_HOOKS = {
+    ("tests/conftest.py", "pytest_collection_modifyitems"):
+        "under an offscreen platform, marks native_windows tests skipped; removes nothing, and a skip is NOT GREEN",
+}
+# The values a full run's processes (parent and DPI child) must show for native_results'
+# OUTCOME_OPTIONS: pytest's defaults (None when the option is not registered, as lf,
+# failedfirst, newfirst, stepwise and stepwise_skip are without cacheprovider), but for
+# what the runner itself passes (override_ini, plugins; markexpr is the tier's) and the
+# DPI child's own command line (-p no:cacheprovider, no -o).
+REQUIRED_OPTIONS = {
+    "runxfail": False, "setuponly": False, "setupplan": False, "noconftest": False, "confcutdir": None,
+    "rootdir": None, "importmode": "prepend", "inifilename": None, "pyargs": False, "doctestmodules": False,
+    "doctestglob": [], "keepduplicates": False, "continue_on_collection_errors": False,
+    "collect_in_virtualenv": False, "deselect": None, "ignore": None, "ignore_glob": None, "keyword": "",
+    "maxfail": None, "plugins": ["no:cacheprovider"], "disable_plugin_autoload": False, "numprocesses": None,
+    "dist": "no", "looponfail": False, "trace": False, "usepdb": False, "lf": None, "failedfirst": None,
+    "newfirst": None, "stepwise": None, "stepwise_skip": None,
+}
+NO_TESTS = 5                       # pytest's exit status when it collected nothing
+# The DPI child test and the pytest arguments tests/test_native_editing.py starts it with
+# (besides its node and --basetemp); the configuration snapshot's child role is
+# collected with these.
+CHILD_NODE = "tests/test_native_editing.py::test_overlay_groups_child"
+CHILD_ARGS = ("-q", "-rs", "-p", "no:cacheprovider")
+# The marker names a collected native item may carry (item.iter_markers), with why each
+# cannot change which tests run or their outcome. Any other marker (filterwarnings,
+# usefixtures, skip, skipif, xfail, ...) is NOT GREEN unless ITEM_MARKER_EXEMPT names
+# its node; audited on the real suite, which uses these and one skipif.
+ALLOWED_ITEM_MARKERS = {
+    "native_windows": "the module gate every native file sets: the offscreen suite skips these",
+    "native_timing": "chooses the timing tier; the tier partition is checked",
+    "parametrize": "creates the cases the generated-items and source checks account for",
+}
+# (node id prefix, marker, reason): markers allowed on particular nodes.
+ITEM_MARKER_EXEMPT = (
+    (CHILD_NODE + "[", "skipif", "the DPI child gate: skips in the parent process, allowed only when a child "
+                                 "process of the same run passed that node (ALLOWED_SKIPS), and runs in the child"),
+)
+# The expected effective configuration of every process of a full run, per role (the
+# whole-file inventory, each tier's inventory, the DPI child), as native_results
+# records it. Written by `run_natives.py --write-config-snapshot`; updating it is a
+# deliberate edit, reviewed like code (docs/testing-natives.md).
+CONFIG_SNAPSHOT = TOOLS / "native_config_expected.json"
+# (node id prefix, exact skip reason, condition): the skips a green tier may hold.
+ALLOWED_SKIPS = ((CHILD_NODE + "[", "fresh native DPI subprocess only",
+                  "child passed"),)
+
+
+def native_files():
+    return sorted(f"tests/{path.name}" for path in (ROOT / "tests").glob("test_native_*.py"))
+
+
+def nudge_mouse():
+    """A one-pixel move and back: the display stays awake (a sleeping display
+    makes Direct3D9 report S_PRESENT_OCCLUDED)."""
+    if sys.platform == "win32":
+        user32 = ctypes.windll.user32
+        user32.mouse_event(1, 1, 0, 0, 0)
+        user32.mouse_event(1, -1, 0, 0, 0)
+
+
+def environment(tier, results, token):
+    env = dict(os.environ)
+    for name in ("QT_QPA_PLATFORM", "TEDEDIT_NATIVE_RENDERER", "TEDEDIT_NATIVE_CHILD", "TEDEDIT_NATIVE_COVER_DIR"):
+        env.pop(name, None)
+    env["PYTHONPATH"] = os.pathsep.join(part for part in (".", str(TOOLS), env.get("PYTHONPATH")) if part)
+    env["PYTEST_PLUGINS"] = "native_results"
+    env["TEDEDIT_NATIVE_RESULTS_DIR"] = str(Path(results).resolve())
+    env["TEDEDIT_NATIVE_RUN_TOKEN"] = token
+    if tier == "timing":
+        env["TEDEDIT_NATIVE_COLD_CACHE"] = "1"   # the gates' own conditions (module docstring), never inherited
+    env.setdefault("TEDEDIT_THUMBNAIL_BACKEND", "fake")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+def command(path, tier, extra, collect=False):
+    """A tier's run command, or (``collect``) its inventory's: the same
+    arguments plus --collect-only. ``tier`` None: the whole file."""
+    marker = ["-m", TIERS[tier]] if tier else []
+    canonical = [part for name, values in CANONICAL_COLLECTION.items() for part in ("-o", f"{name}={' '.join(values)}")]
+    return [sys.executable, "-m", "pytest", *RUNNER_OPTIONS, *canonical, *(["--collect-only"] if collect else []),
+            *marker, *extra, path]
+
+
+def _pattern_match(name, patterns):
+    """pytest's python_functions/python_classes rule: a prefix, or a glob when
+    the pattern has a wildcard."""
+    from fnmatch import fnmatch
+    return any(fnmatch(name, pattern) if any(c in pattern for c in "*?[") else name.startswith(pattern)
+               for pattern in patterns)
+
+
+def source_tests(source):
+    """The test names a module's source defines by the canonical naming rules:
+    module-level functions, and methods of test classes without __init__, as
+    "name" and "Class::name"."""
+    import ast
+    names = []
+    functions, classes = CANONICAL_COLLECTION["python_functions"], CANONICAL_COLLECTION["python_classes"]
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _pattern_match(node.name, functions):
+            names.append(node.name)
+        elif isinstance(node, ast.ClassDef) and _pattern_match(node.name, classes):
+            members = [item for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            if any(item.name == "__init__" for item in members):
+                continue
+            names += [f"{node.name}::{item.name}" for item in members if _pattern_match(item.name, functions)]
+    return names
+
+
+def unreadable_definitions(source):
+    """Definitions the source check cannot vouch for, walking the whole module
+    at any depth and inside any statement (if, try, with, for, a function, a
+    class): every class ("Name (class)"; nested, inherited or conditional
+    test classes all collect tests the name check cannot list), every test
+    function that is not a direct module-level statement ("Name (test function
+    not at module level)"; a class's own methods are covered by its entry),
+    any test function name defined twice at module level (the later
+    definition hides the earlier), and what pytest_names finds. Names are
+    qualified by their enclosing classes and functions, "Outer::Inner"."""
+    import ast
+    tree, found = ast.parse(source), []
+    functions = CANONICAL_COLLECTION["python_functions"]
+    top = {id(node) for node in tree.body}
+
+    def visit(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = f"{prefix}{child.name}"
+                if isinstance(child, ast.ClassDef):
+                    found.append(f"{name} (class)")
+                elif (_pattern_match(child.name, functions) and id(child) not in top
+                      and not isinstance(node, ast.ClassDef)):           # a method: its class is reported
+                    found.append(f"{name} (test function not at module level)")
+                visit(child, f"{name}::")
+            else:
+                visit(child, prefix)
+
+    visit(tree, "")
+    found += pytest_names(tree)
+    names = [node.name for node in tree.body
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _pattern_match(node.name, functions)]
+    found += [f"{name} (test function defined twice)" for name in sorted(set(names)) if names.count(name) > 1]
+    return found
+
+
+# The module marks a native test file may set with pytestmark: they pick a tier or the
+# native platform gate and cannot change which parameters, outcomes or tests exist.
+ALLOWED_MODULE_MARKS = ("native_windows", "native_timing")
+
+
+def _native_mark(node):
+    """Whether ``node`` is pytest.mark.<an ALLOWED_MODULE_MARKS name>, or a list
+    or tuple of them."""
+    import ast
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return bool(node.elts) and all(_native_mark(item) for item in node.elts)
+    return (isinstance(node, ast.Attribute) and node.attr in ALLOWED_MODULE_MARKS
+            and isinstance(node.value, ast.Attribute) and node.value.attr == "mark"
+            and isinstance(node.value.value, ast.Name) and node.value.value.id == "pytest")
+
+
+def pytest_names(tree):
+    """What a test module binds or names for pytest itself, anywhere in it: a
+    module's own hooks (pytest_generate_tests is called on the module directly
+    and never appears among the plugins), pytest_plugins and other pytest_*
+    names, by definition, assignment, walrus, import or a string constant (a
+    globals()[...] or setattr), any wildcard import (it binds names this
+    source cannot list, a pytest_generate_tests among them), and any
+    pytestmark other than a direct module-level ``pytestmark =
+    pytest.mark.native_windows`` (or another ALLOWED_MODULE_MARKS mark, or a
+    list of them)."""
+    import ast
+    found, allowed = [], set()
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "pytestmark" and _native_mark(node.value)):
+            allowed.add(id(node.targets[0]))
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names = [node.id]
+        elif isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            # binds names nobody can list from this source, a pytest_generate_tests among them
+            found.append(f"{'.' * node.level}{node.module + '.' if node.module else ''}* (wildcard import)")
+        elif isinstance(node, ast.alias):
+            names = [node.asname or node.name.split(".")[0]]
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names = list(node.names)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("pytest_"):
+            found.append(f"{node.value.split()[0][:60]} (string naming a pytest hook or setting)")
+        for name in names:
+            if name.startswith("pytest_"):
+                found.append(f"{name} (pytest hook or setting in a test module)")
+            elif name == "pytestmark" and id(node) not in allowed:
+                found.append("pytestmark (other than a module-level native mark)")
+    return found
+
+
+def exempt(name):
+    """Whether SOURCE_EXEMPT names ``name`` ("tests/<file>.py::<qualified name>")
+    or a definition enclosing it."""
+    return any(name == entry or name.startswith(entry + "::") for entry, _ in SOURCE_EXEMPT)
+
+
+def missing_from_source(path, inventory):
+    """Test functions ``path``'s source defines that the whole-file
+    ``inventory`` lacks (by name, before parametrisation), less SOURCE_EXEMPT."""
+    collected = {node.split("::", 1)[1].split("[", 1)[0] for node in inventory if "::" in node}
+    source = (ROOT / path).read_text(encoding="utf-8-sig")
+    return [name for name in source_tests(source) if name not in collected
+            and not exempt(f"{path}::{name}")]
+
+
+def unread_definitions(path):
+    """unreadable_definitions in ``path``'s source, less SOURCE_EXEMPT."""
+    source = (ROOT / path).read_text(encoding="utf-8-sig")
+    return [entry for entry in unreadable_definitions(source)
+            if not exempt(f"{path}::{entry.split(' ', 1)[0]}")]
+
+
+def git_head(path):
+    try:
+        return subprocess.run(["git", "-C", str(path), "rev-parse", "--short", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def last_line(text):
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-1].strip("= ") if lines else "(no output)"
+
+
+def read_records(folder):
+    records = []
+    for path in sorted(Path(folder).iterdir()) if Path(folder).is_dir() else ():
+        try:
+            records.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            records.append({"unreadable": path.name})
+    return records
+
+
+def accept(records, token, pid):
+    """(parent record, child records, problems): the record of process
+    ``pid`` and those of its DPI children, all with ``token``; any other
+    record in the folder is a problem."""
+    parent, children, problems = None, [], []
+    for record in records:
+        if "unreadable" in record:
+            problems.append(f"an unreadable record {record['unreadable']}")
+        elif record.get("token") != token:
+            problems.append(f"a record from another run (pid {record.get('pid')})")
+        elif record.get("pid") == pid and not record.get("child"):
+            if parent is not None:
+                problems.append(f"two records from pid {pid}")
+            parent = record
+        elif record.get("ppid") == pid and record.get("child"):
+            children.append(record)
+        else:
+            problems.append(f"a record from pid {record.get('pid')}, neither the started process {pid} "
+                            f"nor its child")
+    if parent is None:
+        problems.append(f"no record from the started process {pid} (the result plugin did not run)")
+    return parent, children, problems
+
+
+def duplicates(nodes):
+    return sorted(node for node, count in Counter(nodes).items() if count > 1)
+
+
+def filters(record, path, tier):
+    """Why the options in force in ``record`` (a full run's process) filter
+    what the whole file's tier collects, or []."""
+    effective, problems = record.get("effective", {}), []
+    if [arg.replace("\\", "/") for arg in effective.get("args", [])] != [path]:
+        problems.append(f"file arguments {effective.get('args')} are not the whole file {path}")
+    if effective.get("markexpr", "") != TIERS.get(tier, ""):
+        problems.append(f"marker expression {effective.get('markexpr')!r} is not the tier's {TIERS.get(tier, '')!r}")
+    for name in ("keyword", "deselect", "ignore", "ignore_glob", "maxfail"):
+        if effective.get(name):
+            problems.append(f"{name} {effective.get(name)!r} in force"
+                            + (f" (addopts {record.get('addopts')})" if record.get("addopts") else ""))
+    problems += option_problems(record, tier)
+    ini = record.get("ini")
+    if not isinstance(ini, dict):
+        problems.append("the record has no collection settings")
+    else:
+        for name, values in CANONICAL_COLLECTION.items():
+            if ini.get(name) != values:
+                problems.append(f"{name} {ini.get(name)!r} in force, not the canonical {values!r}")
+    return problems
+
+
+def selection(record, tier, whole_items=None):
+    """Why ``record`` (a full run's process) lost a node between generating
+    and running it, or []. Every generated item (pytest_itemcollected, before
+    any pytest_collection_modifyitems implementation) must survive except
+    what the tier's marker expression removes: the whole file keeps them all,
+    the timing tier exactly the items marked native_timing, the behaviour
+    tier exactly the rest, and every removal must have been reported through
+    pytest_deselected. ``whole_items``: the whole-file collection's items,
+    which every tier's process must have generated too."""
+    if not all(isinstance(record.get(key), list) for key in ("items", "timing_items", "deselected")):
+        return ["the record has no generated items or deselections (an older native_results)"]
+    items, collected, deselected = record["items"], record.get("collected", []), record["deselected"]
+    problems = []
+    if whole_items is not None and Counter(items) != Counter(whole_items):
+        problems.append(f"generated {len(items)} items, not the whole file's {len(whole_items)}")
+    timing = Counter(record["timing_items"])
+    if tier is None:
+        kept = Counter(items)
+    elif TIERS.get(tier) == "native_timing":
+        kept = Counter(items) & timing
+    else:
+        kept = Counter(items) - timing
+    if Counter(collected) != kept:
+        lost, added = sorted((kept - Counter(collected)).elements()), sorted((Counter(collected) - kept).elements())
+        problems.append(f"collected {len(collected)} nodes, not the {sum(kept.values())} the tier selects "
+                        f"from the {len(items)} generated ({len(lost)} removed by something other than the "
+                        f"tier's marker expression, e.g. {lost[:2]}; {len(added)} added, e.g. {added[:2]})")
+    removed = Counter(items) - Counter(collected)
+    if removed - Counter(deselected):
+        problems.append(f"{sum((removed - Counter(deselected)).values())} generated items removed without "
+                        f"being reported as deselected, e.g. {sorted((removed - Counter(deselected)).elements())[:2]}")
+    if Counter(deselected) - removed:
+        problems.append(f"deselections reported for items still collected or never generated: "
+                        f"{sorted((Counter(deselected) - removed).elements())[:2]}")
+    return problems
+
+
+def plugin_problems(record):
+    """Why the plugins ``record``'s process loaded could shape it, or []:
+    any plugin not on ALLOWED_PLUGINS, any shaping hook not on ALLOWED_HOOKS."""
+    plugins = record.get("plugins")
+    if not isinstance(plugins, list):
+        return ["the record has no plugin list (an older native_results)"]
+    problems = []
+    for plugin in plugins:
+        ident = plugin.get("id")
+        if ident not in ALLOWED_PLUGINS:
+            problems.append(f"plugin {ident} is not on ALLOWED_PLUGINS (hooks {plugin.get('hooks')})")
+            continue
+        problems += [f"plugin {ident} implements {hook}, not on ALLOWED_HOOKS" for hook in plugin.get("hooks", [])
+                     if (ident, hook) not in ALLOWED_HOOKS]
+    return problems
+
+
+def runner_overrides():
+    """The -o values every runner command line passes, in order."""
+    line = command("x", None, [])
+    return [line[index + 1] for index, part in enumerate(line) if part == "-o"]
+
+
+def option_problems(record, tier=None, child=False):
+    """Why the OUTCOME_OPTIONS in force in ``record`` differ from what a full
+    run allows, or []: REQUIRED_OPTIONS, the tier's marker expression, and the
+    runner's own -o values (a DPI child: none)."""
+    options = record.get("effective", {}).get("options")
+    if not isinstance(options, dict):
+        return ["the record has no outcome options (an older native_results)"]
+    required = dict(REQUIRED_OPTIONS, markexpr="" if child else TIERS.get(tier, ""),
+                    override_ini=None if child else runner_overrides())
+    return [f"option {name} is {options.get(name)!r}, not {value!r}" for name, value in required.items()
+            if options.get(name, "(missing)") != value]
+
+
+def _flatten(value, prefix=""):
+    if isinstance(value, dict):
+        flat = {}
+        for key, item in value.items():
+            flat.update(_flatten(item, f"{prefix}{key}." if isinstance(item, dict) else f"{prefix}{key}"))
+        return flat if flat or not prefix else {prefix.rstrip("."): {}}
+    return {prefix: value}
+
+
+def config_problems(record, role, collect):
+    """Why ``record``'s effective configuration differs from CONFIG_SNAPSHOT's
+    ``role`` ("file", a tier, "child"), or []. A run differs from its
+    inventory only by --collect-only, so a run is compared with its tier's
+    inventory snapshot with option.collectonly false."""
+    try:
+        snapshot = json.loads(CONFIG_SNAPSHOT.read_text(encoding="utf-8"))
+        expected = snapshot["roles"][role]
+    except (OSError, ValueError, KeyError):
+        return [f"no configuration snapshot for {role} in {CONFIG_SNAPSHOT.name} "
+                "(run_natives.py --write-config-snapshot)"]
+    if role != "child":
+        expected = dict(expected, option=dict(expected["option"], collectonly=collect))
+    actual = record.get("config")
+    if not isinstance(actual, dict):
+        return ["the record has no configuration (an older native_results)"]
+    want, have = _flatten(expected), _flatten(actual)
+    keys = sorted(key for key in set(want) | set(have) if want.get(key, "(absent)") != have.get(key, "(absent)"))
+    if not keys:
+        return []
+    shown = "; ".join(f"{key}: {str(have.get(key, '(absent)'))[:60]} (expected {str(want.get(key, '(absent)'))[:60]})"
+                      for key in keys[:6])
+    return [f"configuration differs from {CONFIG_SNAPSHOT.name} [{role}] at {len(keys)} keys: {shown}"
+            + ("; ..." if len(keys) > 6 else "")]
+
+
+def write_config_snapshot(sample=None, child_node=CHILD_NODE):
+    """Collect ``sample`` (a native file; by default the child's) once per
+    role with the runner's own command lines, and the child node with
+    CHILD_ARGS, and write their recorded configurations to CONFIG_SNAPSHOT."""
+    sample = sample or child_node.split("::")[0]
+    token, roles = uuid.uuid4().hex, {}
+    with tempfile.TemporaryDirectory(prefix="native-config-") as folder:
+        jobs = [(tier or "file", command(sample, tier, [], collect=True), tier, {}) for tier in (None, *TIERS)]
+        jobs.append(("child", [sys.executable, "-m", "pytest", *CHILD_ARGS, child_node, "--collect-only"], None,
+                     {"TEDEDIT_NATIVE_CHILD": "1"}))
+        for role, line, tier, extra_env in jobs:
+            results = Path(folder) / role
+            env = dict(environment(tier, results, token), **extra_env)
+            done = subprocess.run(line, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace")
+            records = read_records(results)
+            if done.returncode != 0 or len(records) != 1 or "config" not in records[0]:
+                raise SystemExit(f"{role}: collection failed ({done.returncode}): {last_line(done.stdout)}")
+            roles[role] = records[0]["config"]
+    roles["child"]["option"]["collectonly"] = False
+    CONFIG_SNAPSHOT.write_text(json.dumps({"roles": roles}, indent=1, sort_keys=True) + "\n", encoding="utf-8",
+                               newline="\n")
+    return roles
+
+
+def marker_problems(record):
+    """Why the markers on ``record``'s collected items could change what runs
+    or an outcome, or []: any marker not on ALLOWED_ITEM_MARKERS that
+    ITEM_MARKER_EXEMPT does not name for that node."""
+    markers = record.get("markers")
+    if not isinstance(markers, dict):
+        return ["the record has no item markers (an older native_results)"]
+    refused = sorted((node, name) for node, names in markers.items() for name in names
+                     if name not in ALLOWED_ITEM_MARKERS
+                     and not any(node.startswith(prefix) and name == mark for prefix, mark, _ in ITEM_MARKER_EXEMPT))
+    if not refused:
+        return []
+    return [f"{len(refused)} item markers not on ALLOWED_ITEM_MARKERS, e.g. "
+            + "; ".join(f"{node} has {name}" for node, name in refused[:3])]
+
+
+def python_problems(record):
+    """Why ``record``'s interpreter could change an outcome, or []: optimize
+    must be 0 (PYTHONOPTIMIZE or -O strips asserts outside the rewritten test
+    modules). The snapshot comparison covers the other flags and versions."""
+    python = record.get("config", {}).get("python")
+    if not isinstance(python, dict) or not isinstance(python.get("flags"), dict):
+        return ["the record has no interpreter flags (an older native_results)"]
+    optimize = python["flags"].get("optimize")
+    return [] if optimize == 0 else [f"the interpreter runs with optimize {optimize} (PYTHONOPTIMIZE or -O)"]
+
+
+def same_options(collected, ran):
+    """Problems when a run's options in force differ from its inventory's."""
+    left = {key: value for key, value in collected.get("effective", {}).items() if key != "collect_only"}
+    right = {key: value for key, value in ran.get("effective", {}).items() if key != "collect_only"}
+    return [] if left == right else [f"options in force differ from the inventory's: {right} vs {left}"]
+
+
+def child_problem(record):
+    """Why a DPI child ``record`` cannot vouch for its node, or None: it must
+    have completed with status 0, collected exactly one node that an
+    ALLOWED_SKIPS entry names, without collection errors or skips, and run
+    it once, passing."""
+    collected = record.get("collected", [])
+    if record.get("exitstatus") != 0:
+        return f"exit status {record.get('exitstatus')}"
+    if record.get("collect_errors") or record.get("collect_skips"):
+        return "collection errors or skips"
+    if len(collected) != 1 or not any(collected[0].startswith(prefix) for prefix, _, _ in ALLOWED_SKIPS):
+        return f"collected {collected[:3]}, not one allowed child node"
+    if record.get("outcomes") != {collected[0]: "passed"} or record.get("calls") != {collected[0]: 1}:
+        return f"outcomes {record.get('outcomes')} with calls {record.get('calls')}, not one pass"
+    plugins = (plugin_problems(record) + option_problems(record, child=True) + config_problems(record, "child", False)
+               + marker_problems(record) + python_problems(record))
+    if plugins:
+        return plugins[0]
+    return None
+
+
+def allowed_skip(node, reason, child_passed):
+    """The ALLOWED_SKIPS condition ``node`` skipped for ``reason`` meets, or None."""
+    for prefix, allowed_reason, condition in ALLOWED_SKIPS:
+        if node.startswith(prefix) and reason == allowed_reason:
+            if condition == "child passed" and node in child_passed:
+                return condition
+    return None
+
+
+def judge(inventory, parent, children):
+    """(accounting, skips, problems) for one run process: ``inventory`` is
+    the node ids it had to run, ``parent`` its record, ``children`` its DPI
+    children's records."""
+    accounting = {"inventory": len(inventory), "passed": 0, "allowed skips": 0}
+    skips, problems = [], []
+    for record in [parent, *children]:
+        twice = duplicates(record.get("collected", [])) + sorted(
+            node for node, count in record.get("calls", {}).items() if count > 1)
+        if twice:
+            problems.append(f"node ids collected or reported twice in pid {record.get('pid')}: {twice[:3]}")
+    child_passed = set()
+    for record in children:
+        problem = child_problem(record)
+        if problem:
+            problems.append(f"DPI child record pid {record.get('pid')} not accepted: {problem}")
+        else:
+            child_passed.add(record["collected"][0])
+    for error in parent.get("collect_errors", []):
+        problems.append(f"collection error in {error['node'] or 'the session'}")
+    for skip in parent.get("collect_skips", []):
+        problems.append(f"collection skipped {skip['node']}: {skip['reason']}")
+    collected = parent.get("collected", [])
+    if Counter(collected) != Counter(inventory):
+        missing, extra = set(inventory) - set(collected), set(collected) - set(inventory)
+        problems.append(f"collected {len(collected)} nodes, not the inventory's {len(inventory)} "
+                        f"({len(missing)} missing, {len(extra)} extra)")
+    outcomes, reasons = parent.get("outcomes", {}), parent.get("reasons", {})
+    for node in inventory:
+        outcome = outcomes.get(node)
+        if outcome == "passed":
+            accounting["passed"] += 1
+            continue
+        if outcome == "skipped":
+            condition = allowed_skip(node, reasons.get(node, ""), child_passed)
+            skips.append((node, reasons.get(node, ""), condition))
+            if condition:
+                accounting["allowed skips"] += 1
+                continue
+            accounting["skipped"] = accounting.get("skipped", 0) + 1
+            problems.append(f"{node} skipped: {reasons.get(node, '')}")
+            continue
+        key = outcome or "not run"
+        accounting[key] = accounting.get(key, 0) + 1
+        problems.append(f"{node} {key}" + (f": {reasons[node]}" if node in reasons else ""))
+    outside = sorted(set(outcomes) - set(inventory))
+    if outside:
+        problems.append(f"{len(outside)} nodes ran outside the inventory, e.g. {outside[0]}")
+    return accounting, skips, problems
+
+
+def describe(accounting):
+    rest = ", ".join(f"{value} {key}" for key, value in accounting.items()
+                     if key not in ("inventory", "passed", "allowed skips") and value)
+    return (f"inventory {accounting['inventory']}: {accounting['passed']} passed, "
+            f"{accounting['allowed skips']} allowed skips" + (f", {rest}" if rest else ""))
+
+
+class Run:
+    def __init__(self, log, timeout, extra, partial=False):
+        self.log, self.timeout, self.extra, self.partial = Path(log), timeout, extra, partial
+        self.failed, self.started = False, time.monotonic()
+        self.not_green, self.inventories, self.tiers = [], {}, {}
+        self.generated = {}               # path: the whole-file collection's generated items
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        # A new folder per invocation (raises if it cannot be made): records of
+        # earlier runs can never be read as this run's.
+        self.run_dir = Path(tempfile.mkdtemp(prefix=f"{self.log.stem}-results-", dir=self.log.parent))
+        self.token = uuid.uuid4().hex
+        self.serial = 0
+
+    def write(self, line):
+        with self.log.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line + "\n")
+        print(line, flush=True)
+
+    def output_path(self, tier, path):
+        return self.log.with_name(f"{self.log.stem}_{tier}_{Path(path.split('::')[0]).stem}.log")
+
+    def folder(self, kind, path):
+        """A new, empty results folder for one process (raises if it exists)."""
+        self.serial += 1
+        folder = self.run_dir / f"{self.serial:03d}-{kind}-{Path(path.split('::')[0]).stem}"
+        folder.mkdir()
+        return folder
+
+    def flag(self, label, problems):
+        for problem in problems[:20]:
+            self.write(f"   NOT GREEN: {problem}")
+        if len(problems) > 20:
+            self.write(f"   NOT GREEN: ... and {len(problems) - 20} more")
+        self.not_green.append(label)
+        self.failed = True
+
+    def collect(self, path, tier):
+        """(the node ids ``path`` collects for ``tier`` (None: the whole file)
+        with its run's arguments, that process's record, problems)."""
+        folder = self.folder(f"collect-{tier or 'file'}", path)
+        try:
+            done = subprocess.Popen(command(path, tier, self.extra, collect=True), cwd=ROOT,
+                                    env=environment(tier, folder, self.token), stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            output, _ = done.communicate(timeout=600)
+            status = done.returncode
+        except subprocess.TimeoutExpired:
+            done.kill()
+            done.communicate()
+            return None, None, ["--collect-only timed out after 600 s and was killed"]
+        parent, children, problems = accept(read_records(folder), self.token, done.pid)
+        if parent is None:
+            return None, None, problems + [f"--collect-only exit status {status}: {last_line(output)}"]
+        nodes = parent["collected"]
+        if status not in (0, NO_TESTS) or parent["exitstatus"] != status or (status == NO_TESTS and nodes):
+            problems.append(f"--collect-only exit status {status} (record {parent['exitstatus']}, "
+                            f"{len(nodes)} nodes)")
+        problems += [f"collection error in {error['node'] or 'the session'}" for error in parent["collect_errors"]]
+        problems += [f"collection skipped {skip['node']}: {skip['reason']}" for skip in parent["collect_skips"]]
+        if duplicates(nodes):
+            problems.append(f"node ids collected twice: {duplicates(nodes)[:3]}")
+        if not self.partial:
+            problems += filters(parent, path, tier)
+            problems += selection(parent, tier, None if tier is None else self.generated.get(path, []))
+            problems += plugin_problems(parent)
+            problems += config_problems(parent, tier or "file", collect=True)
+            problems += marker_problems(parent) + python_problems(parent)
+            if tier is None:
+                self.generated[path] = parent.get("items") or []
+        return (None if problems else nodes), parent, problems
+
+    def inventory(self, path):
+        """{tier: (node ids, collect record)} for ``path``, or None after flagging why not."""
+        if path in self.inventories:
+            return self.inventories[path]
+        found, problems = {}, []
+        for tier in (None, *TIERS):
+            nodes, record, trouble = self.collect(path, tier)
+            problems += [f"[{tier or 'whole file'}] {item}" for item in trouble]
+            found[tier] = (nodes, record)
+        if not problems:
+            whole, behaviour, timing = (set(found[tier][0]) for tier in (None, *TIERS))
+            if not whole:
+                problems.append("the file collects no tests")
+            elif behaviour | timing != whole or behaviour & timing:
+                problems.append("the two tiers' inventories do not partition the file's")
+            if not self.partial and "::" not in path:
+                missing = missing_from_source(path, found[None][1]["items"])
+                if missing:
+                    problems.append(f"{len(missing)} test functions in the source are in no inventory: "
+                                    f"{missing[:5]}")
+                unread = unread_definitions(path)
+                if unread:
+                    problems.append(f"the source check cannot vouch for {len(unread)} definitions (classes, "
+                                    f"test functions not at module level, or defined twice; SOURCE_EXEMPT "
+                                    f"can accept them): {unread[:5]}")
+        if problems:
+            self.write(f"== {path} [inventory] {time.strftime('%H:%M:%S')}")
+            self.flag(f"{Path(path.split('::')[0]).stem} [inventory]", problems)
+            found = None
+        self.inventories[path] = found
+        return found
+
+    def start(self, path, tier):
+        nudge_mouse()
+        self.write(f"== {path} [{tier}] {time.strftime('%H:%M:%S')}")
+        folder = self.folder(tier, path)
+        out = self.output_path(tier, path).open("w", encoding="utf-8", newline="\n")
+        process = subprocess.Popen(command(path, tier, self.extra), cwd=ROOT,
+                                   env=environment(tier, folder, self.token), stdout=out,
+                                   stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        return process, out, time.monotonic(), folder
+
+    def finish(self, path, tier, inventory, collected, process, out, began, folder):
+        problems = []
+        try:
+            status = process.wait(timeout=max(1, self.timeout - (time.monotonic() - began)))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            status = process.wait()
+            out.write(f"\nrun_natives: killed after {self.timeout} s\n")
+            problems.append(f"timed out after {self.timeout} s and was killed")
+        out.close()
+        parent, children, trouble = accept(read_records(folder), self.token, process.pid)
+        problems += trouble
+        if status != 0:
+            problems.append(f"pytest exit status {status}")
+        if parent is not None:
+            if parent.get("exitstatus") != status:
+                problems.append(f"the record's exit status {parent.get('exitstatus')} is not the process's {status}")
+            if self.partial:
+                problems += same_options(collected, parent)
+            else:
+                problems += filters(parent, path, tier)
+                problems += selection(parent, tier, self.generated.get(path, []))
+                problems += plugin_problems(parent)
+                problems += config_problems(parent, tier, collect=False)
+                problems += marker_problems(parent) + python_problems(parent)
+            accounting, skips, verdict = judge(inventory, parent, children)
+            problems += verdict
+        else:
+            accounting, skips = {"inventory": len(inventory), "passed": 0, "allowed skips": 0,
+                                 "not run": len(inventory)}, []
+        self.account(tier, accounting)
+        self.write(f"   {describe(accounting)}")
+        for node, reason, condition in skips:
+            self.write(f"   skipped {node}: {reason}" + (f" (allowed: {condition})" if condition else ""))
+        if problems:
+            self.flag(f"{Path(path.split('::')[0]).stem} [{tier}]", problems)
+        text = self.output_path(tier, path).read_text(encoding="utf-8", errors="replace")
+        self.write(f"   pytest: {last_line(text)}")
+
+    def account(self, tier, accounting):
+        totals = self.tiers.setdefault(tier, {})
+        for key, value in accounting.items():
+            totals[key] = totals.get(key, 0) + value
+
+    def tier(self, files, tier, jobs):
+        running = []
+        for path in files:
+            found = self.inventory(path)
+            if found is None:
+                continue
+            nodes, collected = found[tier]
+            if not nodes:
+                while running:                     # keep each file's lines under its own header
+                    self.finish(*running.pop(0))
+                self.write(f"== {path} [{tier}] {time.strftime('%H:%M:%S')}")
+                self.write(f"   inventory 0: every one of the file's {len(found[None][0])} tests is in the other tier")
+                continue
+            while len(running) >= jobs:
+                self.finish(*running.pop(0))
+            running.append((path, tier, nodes, collected, *self.start(path, tier)))
+        while running:
+            self.finish(*running.pop(0))
+
+
+def parser():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("files", nargs="*", help="native files to run (default: all of them)")
+    parser.add_argument("--tier", choices=("all", "behaviour", "timing"), default="all")
+    parser.add_argument("--jobs", type=int, default=1, help="behaviour-tier files at once (default 1)")
+    parser.add_argument("--log", default=str(Path(tempfile.gettempdir()) / "tededit-natives" / "natives.log"))
+    parser.add_argument("--timeout", type=int, default=3600, help="seconds per process")
+    parser.add_argument("--partial", action="store_true",
+                        help="allow node ids, extra pytest arguments and PYTEST_ADDOPTS; the run is labelled PARTIAL")
+    parser.add_argument("--write-config-snapshot", action="store_true",
+                        help=f"record the repository's effective pytest configuration to {CONFIG_SNAPSHOT.name} "
+                             "and exit (a deliberate, reviewed change)")
+    parser.epilog = "Arguments after a lone -- go to every pytest process (they need --partial)."
+    return parser
+
+
+def parse(argv):
+    """(runner options, pytest arguments): the runner's own options are
+    everything before a lone ``--``; intermixed parsing lets native files and
+    options come in any order. Node ids, pytest arguments and a set
+    PYTEST_ADDOPTS need --partial."""
+    argv = list(argv)
+    extra = []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1:]
+    options = parser()
+    args = options.parse_intermixed_args(argv)
+    args.files = [path.replace("\\", "/") for path in args.files]
+    if not args.partial:
+        if extra or any("::" in path for path in args.files):
+            options.error("node ids and pytest arguments filter what runs: pass --partial (never a full run)")
+        if os.environ.get("PYTEST_ADDOPTS", "").strip():
+            options.error(f"PYTEST_ADDOPTS={os.environ['PYTEST_ADDOPTS']!r} reaches every pytest process: "
+                          "unset it, or pass --partial (never a full run)")
+    return args, extra
+
+
+def main(argv=None):
+    args, extra = parse(sys.argv[1:] if argv is None else argv)
+    if args.write_config_snapshot:
+        roles = write_config_snapshot()
+        counts = ", ".join(f"{role}: {len(_flatten(config))} keys" for role, config in roles.items())
+        print(f"wrote {CONFIG_SNAPSHOT} ({counts})")
+        return 0
+    files = args.files or native_files()
+    log = Path(args.log)
+    log.unlink(missing_ok=True)
+    run = Run(log, args.timeout, extra, args.partial)
+    kernel = os.environ.get("TEDEDIT_FORMAT_DIR")
+    run.write(f"head {git_head(ROOT)} kernel {git_head(kernel) if kernel else 'unset'} "
+              f"files {len(files)} start {time.strftime('%H:%M:%S')}" + (" PARTIAL" if args.partial else ""))
+    run.write(f"results {run.run_dir}")
+    tiers = ("behaviour", "timing") if args.tier == "all" else (args.tier,)
+    if not files:
+        run.flag("no native files", ["no native file to run"])
+    for tier in tiers:
+        run.tier(files, tier, max(1, args.jobs) if tier == "behaviour" else 1)
+    elapsed = time.monotonic() - run.started
+    run.write(f"done {time.strftime('%H:%M:%S')}")
+    for tier in tiers:
+        run.write(f"{tier}: {describe(run.tiers.get(tier, {'inventory': 0, 'passed': 0, 'allowed skips': 0}))}")
+    nodes = sum(totals["inventory"] for totals in run.tiers.values())
+    passed = sum(totals["passed"] + totals["allowed skips"] for totals in run.tiers.values())
+    if run.not_green:
+        status = f"NOT GREEN ({', '.join(run.not_green)})"
+    elif args.partial:
+        status = "PARTIAL (not a full run)"
+    else:
+        status = "GREEN"
+    run.write(f"total {status}: {passed} of {nodes} nodes passed or allowed in {elapsed:.0f} s "
+              f"({elapsed / 60:.1f} min)")
+    return 1 if run.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

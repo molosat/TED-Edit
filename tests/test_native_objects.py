@@ -285,6 +285,7 @@ def test_place_at_view_centre_after_overhead(object_window):
     assert math.dist(new[0].position[:2], CENTRE) <= 20, new[0].position
 
 
+@pytest.mark.native_timing
 def test_scatter_hold_places_as_one_entry(object_window):
     window, view = object_window
     doc = window.document
@@ -378,6 +379,7 @@ def test_members_drawn_and_pickable(company_window):
         ring=[round(math.dist(m.position[:2], COMPANY_AT[:2]), 2) for m in members])
 
 
+@pytest.mark.native_timing
 def test_member_spawn_budget_on_real_map(make_window, game_root, tmp_path):
     """Spawning every company's members on the real map costs at most
     MEMBER_SPAWN_BUDGET_MS of GUI-thread CPU (plan Decision 13); the
@@ -606,6 +608,7 @@ def attribute_thumbnail_work(monkeypatch):
     return outermost_spans(monkeypatch, THUMBNAIL_GUI_WORK)
 
 
+@pytest.mark.native_timing
 def test_real_map_thumbnail_heartbeat(make_window, renderer, game_root, tmp_path, monkeypatch):
     """With the thumbnail worker indexing and rendering on a cold cache, no
     GUI-thread thumbnail call does more than the Phase 2 16 ms attributable
@@ -656,6 +659,7 @@ def test_real_map_thumbnail_heartbeat(make_window, renderer, game_root, tmp_path
     assert not worst or worst[0][1] <= 50, results["thumbnails"]
 
 
+@pytest.mark.native_timing
 def test_native_object_edit_timings_full_catalogue(make_window, renderer, game_root, tmp_path, monkeypatch):
     """verification criteria's retained and new object timings on the real map and full
     catalogue, against verification criteria's baseline. The thumbnail worker is
@@ -819,6 +823,7 @@ def pre_change_paths(patch):
                   lambda self, rows: refilter(self, range(self.table.rowCount())))
 
 
+@pytest.mark.native_timing
 def test_native_object_edit_cost_on_real_map(make_window, game_root, tmp_path, monkeypatch):
     """A move of 77 objects, a placement of 14, a delete of 20 and a 1-field
     edit on the real map in Modern's 3D view: each edit's GUI-thread CPU with

@@ -164,7 +164,12 @@ def current_assets_ready(window):
     if window.game_data is None:
         return False
     # Wait for indexing, textures, object/particle assets and feature work for this generation.
+    # Thumbnail keys carry the manager's batch ids, not a map generation
+    # (MainWindow._update_progress): batch 1 of map 1 is not map work, and
+    # counting it made a fingerprint batch queued just after the assets
+    # landed turn a met wait false again.
     pending = [key for key in window._tasks if key[1] == window._game_generation
+               and key[0] not in ("thumbnails", "thumbnail_sources")
                and (len(key) < 3 or key[0] in ("names", "templates", "xml") or key[2] == window._map_generation)]
     requested = (window._textures_requested, window._object_assets_requested, window._particle_assets_requested)
     view = window.terrain_view
@@ -236,6 +241,7 @@ def summarize(timings, samples=()):
             "continuity_errors": continuity_errors(samples) if samples else []}
 
 
+@pytest.mark.native_timing
 @pytest.mark.parametrize("size", ["small", "large"])
 def test_d3d_round_trips_meet_the_targets(make_window, make_map, size):
     window = make_window()
@@ -374,6 +380,7 @@ def test_recovery_and_retry_with_unsaved_state(make_window, make_map):
     assert window.settings.value("interface") == "modern"
 
 
+@pytest.mark.native_timing
 def test_modern_to_legacy_2d_with_and_without_a_renderer(make_window, make_map, monkeypatch):
     from tededit.ui import main_window
     window = make_window()
@@ -396,6 +403,7 @@ def test_modern_to_legacy_2d_with_and_without_a_renderer(make_window, make_map, 
     RESULTS["legacy_2d_without_renderer"] = "recovered"
 
 
+@pytest.mark.native_timing
 def test_opengl_swaps_with_a_real_context(make_window, make_map):
     window = make_window("OpenGL")
     open_map(window, make_map, "small")

@@ -126,6 +126,7 @@ def busy_modern(window):
     return shell
 
 
+@pytest.mark.native_timing
 def test_native_theme_switch_budget_and_light_pixels(make_window, renderer, game_root, tmp_path):
     """D10 on each renderer: the switch to light with every page prebuilt
     within Decision 18's 300 ms, and the rail, the context bar and the panel
@@ -161,6 +162,7 @@ def test_native_theme_switch_budget_and_light_pixels(make_window, renderer, game
     assert results["gates"]["theme_switch"], results
 
 
+@pytest.mark.native_timing
 def test_native_shortcuts_and_status_readouts(make_window, renderer, game_root, tmp_path):
     """J1, J7, D11 and D16 on a real window: Ctrl+M opens the Map group,
     Ctrl+E bakes the lighting as one undoable entry that undo returns, the

@@ -450,6 +450,7 @@ def test_overlay_groups_child(native_window, native_map):
     overlay_round_trip(window, view)
 
 
+@pytest.mark.native_timing
 def test_real_map_minimap_metrics(make_window, renderer, monkeypatch):
     path = os.environ.get("TEDEDIT_REAL_MAP")
     if not path or not Path(path).is_file():

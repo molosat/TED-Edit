@@ -202,6 +202,7 @@ def renderer(request):
     return request.param
 
 
+@pytest.mark.native_timing
 def test_phase4_viewport_edits(make_window, renderer, game_root, tmp_path, monkeypatch):
     """One zone stroke, a decal place, drag and delete, and a track start,
     extend, finish and point drag in the Modern 3D view, each undone; the
@@ -346,6 +347,7 @@ def test_phase4_viewport_edits(make_window, renderer, game_root, tmp_path, monke
 DETAILS_FIRST_MS, DETAILS_LATER_MS = 150, 30
 
 
+@pytest.mark.native_timing
 def test_phase4_m3_details_swaps_and_smoke(make_window, renderer, game_root, tmp_path):
     """M3 exit: the Tool Details open budget for Cinematics, Events and
     Environment, the swap p95 with the Cinematics page pinned, and the

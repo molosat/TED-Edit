@@ -1,5 +1,8 @@
 import dataclasses
+import json
 import os
+import re
+import shutil
 import sys
 
 import pytest
@@ -37,6 +40,7 @@ class _Profile:
     the real LOCALAPPDATA stay readable through TEDEDIT_GOLDEN_DIR."""
 
     root = None
+    seed = None          # a GameDataSeed in native runs (tests/conftest.py, below)
 
     def renew(self, root):
         root.mkdir(exist_ok=True)
@@ -45,6 +49,8 @@ class _Profile:
         os.environ["LOCALAPPDATA"] = str(root / "user")
         os.environ["TEDEDIT_AUTOSAVE_DIR"] = str(root / "autosave")
         self.root = root
+        if self.seed is not None:
+            self.seed.plant(_game_cache(root / "user"))
         return root
 
     def settings(self, *args):
@@ -56,6 +62,71 @@ class _Profile:
         return QSettings(str(self.root / "tededit.ini"), QSettings.Format.IniFormat)
 
 
+def _game_cache(local):
+    """gamedata._cache_dir() under the LOCALAPPDATA ``local``."""
+    return os.path.join(str(local), "TED-Edit", "cache")
+
+
+class GameDataSeed:
+    """Native runs: the game-data caches a window's first start writes, put
+    into each later test's fresh profile, as a user's second start finds
+    them. Without it every native window rebuilt the type-name index and the
+    object templates from the install (about 4-8 s of its 10-20 s start).
+
+    Only two derived files are carried, both keyed by the install's content
+    (gamedata._cache_key) and revalidated by their readers on every read:
+    ``types-<key>.json`` (gamedata.type_names) and ``templates-<key>-v1.json``
+    (game_templates.load_or_build). Nothing else is: not the thumbnail cards
+    or content hashes (test_real_map_thumbnail_heartbeat measures a cold
+    thumbnail cache), not the zone or golden caches. The first window of
+    each process starts cold and writes them, so the cold path still runs
+    in every native process; TEDEDIT_NATIVE_COLD_CACHE=1 turns the seed off,
+    as tools/run_natives.py does for the native_timing tier (the gates'
+    own cold conditions; docs/testing-natives.md).
+    The seed folder is exported as TEDEDIT_NATIVE_SEED_DIR, so the DPI child
+    processes (tests/test_native_editing.py) start from it too."""
+
+    PATTERNS = (re.compile(r"types-[0-9a-f]{64}\.json"), re.compile(r"templates-[0-9a-f]{64}-v1\.json"))
+
+    def __init__(self, folder):
+        self.folder = folder
+        os.makedirs(folder, exist_ok=True)
+        os.environ["TEDEDIT_NATIVE_SEED_DIR"] = folder
+
+    @classmethod
+    def carried(cls, name):
+        return any(pattern.fullmatch(name) for pattern in cls.PATTERNS)
+
+    def plant(self, cache):
+        names = [name for name in os.listdir(self.folder) if self.carried(name)]
+        if names:
+            os.makedirs(cache, exist_ok=True)
+            for name in names:
+                shutil.copyfile(os.path.join(self.folder, name), os.path.join(cache, name))
+
+    def collect(self, cache):
+        """Keep the carried files a test's windows wrote, once each: whole
+        JSON files only (a reader that finds one torn rebuilds it anyway)."""
+        if not os.path.isdir(cache):
+            return
+        for name in os.listdir(cache):
+            target = os.path.join(self.folder, name)
+            if not self.carried(name) or os.path.exists(target):
+                continue
+            try:
+                with open(os.path.join(cache, name), encoding="utf-8") as handle:
+                    json.load(handle)
+            except (OSError, ValueError):
+                continue
+            temporary = target + ".partial"
+            shutil.copyfile(os.path.join(cache, name), temporary)
+            os.replace(temporary, target)
+
+
+def _native_run():
+    return sys.platform == "win32" and not _offscreen_platform()
+
+
 @pytest.fixture(autouse=True, scope="session")
 def isolated_profile(tmp_path_factory):
     """The redirect for the whole session, whatever the display mode, set
@@ -63,6 +134,9 @@ def isolated_profile(tmp_path_factory):
     main_window.QSettings itself gets this factory back when its monkeypatch
     is undone, and the factory follows the current test's folder."""
     profile = _Profile()
+    if _native_run() and os.environ.get("TEDEDIT_NATIVE_COLD_CACHE") != "1":
+        profile.seed = GameDataSeed(os.environ.get("TEDEDIT_NATIVE_SEED_DIR")
+                                    or str(tmp_path_factory.mktemp("gamedata-seed")))
     profile.renew(tmp_path_factory.mktemp("profile"))
     try:
         from tededit.ui import main_window
@@ -87,6 +161,8 @@ def isolated_session_state(isolated_profile, tmp_path_factory):
     """
     root = isolated_profile.renew(tmp_path_factory.mktemp("session"))
     yield root
+    if isolated_profile.seed is not None:
+        isolated_profile.seed.collect(_game_cache(root / "user"))
     isolated_profile.renew(root / "idle")
 
 
@@ -191,10 +267,20 @@ def no_real_game_process():
 
 
 def pytest_configure(config):
+    """The native markers. tests/test_native_*.py run one file per process
+    (tools/run_natives.py: the behaviour tier, then the native_timing tier,
+    each judged node by node against its collected inventory). A test that
+    asserts any timing gate carries native_timing even when it also checks
+    behaviour, so its gate is only ever measured on a quiet machine. See
+    docs/testing-natives.md."""
     config.addinivalue_line(
         "markers",
         "native_windows: needs Qt's windows platform with real D3D9/OpenGL presentation; "
         "run without QT_QPA_PLATFORM and collect only the native test files")
+    config.addinivalue_line(
+        "markers",
+        "native_timing: a native test that asserts a timing gate (thread CPU, a wall budget or a rate); "
+        "tools/run_natives.py runs these serially on a quiet machine, after the behaviour tier")
 
 
 def _offscreen_platform():

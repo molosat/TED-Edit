@@ -104,6 +104,7 @@ def series(samples):
                 max=round(max(samples), 2), per_move=[round(v, 2) for v in samples])
 
 
+@pytest.mark.native_timing
 def test_shape_commit_budget_on_real_map(make_window, game_root, tmp_path, monkeypatch):
     """Apply of a 2000 x 400 ramp across the map centre (objects on it
     reseated), with the layouts and the window's repaint: its GUI-thread CPU
@@ -170,6 +171,7 @@ def test_shape_commit_budget_on_real_map(make_window, game_root, tmp_path, monke
     assert percentile(extra, .5) <= COMMIT_BUDGET_MS, result
 
 
+@pytest.mark.native_timing
 def test_shape_preview_move_budget(make_window, game_root, tmp_path, monkeypatch):
     """Dragging a ramp end through the 3D view against a plain hover over the
     same path (the Ramp tool, no gesture), each move timed as the routed move
@@ -264,6 +266,7 @@ def unseen_choice(objects, doc, *used):
     pytest.fail("no unseen placeable type in the catalogue")
 
 
+@pytest.mark.native_timing
 def test_spline_preview_move_budget(make_window, game_root, tmp_path, monkeypatch):
     """Dragging a spline control point through the 3D view (the ghosts and
     the curve follow every move) against a plain hover over the same path
@@ -352,6 +355,7 @@ def test_spline_preview_move_budget(make_window, game_root, tmp_path, monkeypatc
     objects.spline_cancel()
 
 
+@pytest.mark.native_timing
 def test_spline_commit_budget_on_real_map(make_window, game_root, tmp_path, monkeypatch):
     """Enter on a pending spline (about 30 objects, Skip occupied on), with
     the layouts and the window's repaint: its GUI-thread CPU over a plain
@@ -448,6 +452,7 @@ def raise_window(make_window, game_root, tmp_path):
     return window, view, hub
 
 
+@pytest.mark.native_timing
 @pytest.mark.parametrize("mode", ["X", "4-way"])
 def test_mirrored_stroke_budget(make_window, game_root, tmp_path, mode):
     """A mirrored Raise stroke's stamps against the same stroke unmirrored,
@@ -562,6 +567,7 @@ def density_window(make_window, game_root, tmp_path):
     return window, view, objects
 
 
+@pytest.mark.native_timing
 def test_density_scatter_move_budget(make_window, game_root, tmp_path, monkeypatch):
     """A held Density stroke through the 3D view (a stamp and its ghosts on
     every move) against a plain hover over the same path (the Density fill,
@@ -645,6 +651,7 @@ def test_density_scatter_move_budget(make_window, game_root, tmp_path, monkeypat
     settled(window)
 
 
+@pytest.mark.native_timing
 def test_density_scatter_commit_budget_on_real_map(make_window, game_root, tmp_path, monkeypatch):
     """Release of a Density stroke (five stamps, about 20 objects of two
     types), with the layouts and the window's repaint: its GUI-thread CPU
@@ -757,6 +764,7 @@ def synthetic_starts(controller):
     return replace(marker, rows=starts + tuple(row for row in marker.rows if row not in chosen)), True
 
 
+@pytest.mark.native_timing
 def test_balance_report_real_map(make_window, game_root, tmp_path, monkeypatch):
     """The balance report (ground-vehicle) on the real map from the Gameplay
     tab's Run: command to delivery within 10 s (the search runs on a worker),
@@ -826,6 +834,7 @@ def test_balance_report_real_map(make_window, game_root, tmp_path, monkeypatch):
     assert percentile(extra, .5) <= DELIVERY_BUDGET_MS, result
 
 
+@pytest.mark.native_timing
 def test_check_map_real_map(make_window, game_root, tmp_path):
     """Check map on the real map: the rules without C6 within 2 s on the GUI
     thread, cold (the process's first check) and warm (median of three);

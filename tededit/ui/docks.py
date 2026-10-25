@@ -1,7 +1,7 @@
 """Layer controls, legends, and the read-only object roster."""
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPixmap, QStandardItem
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDockWidget, QHBoxLayout, QLabel,
     QScrollArea, QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
@@ -1025,14 +1025,23 @@ class PlacementDock(QDockWidget):
             start += 1
         while end < limit - start and shown[-1 - end] == rows[-1 - end]:
             end += 1
-        for _ in range(len(shown) - start - end):
-            self.types.removeItem(start)
-        for offset, (label, value, enabled, reason) in enumerate(rows[start:len(rows) - end]):
-            self.types.insertItem(start + offset, label, value)
+        # Each block in one call: a row inserted or removed one at a time
+        # cost about 5 ms on the native list of a few thousand (the combo
+        # re-measures its contents per row), seconds of GUI thread when the
+        # templates and then the XML catalogue replaced about 920 rows.
+        removed = len(shown) - start - end
+        if removed:
+            self.types.model().removeRows(start, removed)
+        items = []
+        for label, value, enabled, reason in rows[start:len(rows) - end]:
+            item = QStandardItem(label)                  # as QComboBox.insertItem(index, label, value) makes it
+            item.setData(value, Qt.ItemDataRole.UserRole)
             if not enabled:
-                item = self.types.model().item(start + offset)
                 item.setEnabled(False)
                 item.setToolTip(reason)
+            items.append(item)
+        if items:
+            self.types.model().invisibleRootItem().insertRows(start, items)
         self._rows = rows
 
     @property

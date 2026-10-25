@@ -121,6 +121,7 @@ def timed_drag(view, start, end, steps=6):
     return elapsed, moves
 
 
+@pytest.mark.native_timing
 def test_native_marker_drags_undo_and_save_reopen(make_window, renderer, game_root, tmp_path, monkeypatch):
     """I3 and I17 on each renderer: the first click seeds (Decision 2), a key
     marker drag and a current-camera marker drag with Auto Key Frame are one
@@ -194,6 +195,7 @@ def test_native_marker_drags_undo_and_save_reopen(make_window, renderer, game_ro
     assert all(gates.values()), results
 
 
+@pytest.mark.native_timing
 def test_native_playback_tick_budget_and_swap(make_window, renderer, game_root, tmp_path, monkeypatch):
     """I4 on each renderer: 300 frames of time-based playback on the real map
     with the ticks' GUI work within Decision 18's 8 ms of thread CPU at the
@@ -289,6 +291,7 @@ def around(pixels, ratio, point, radius):
     return pixels[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1]
 
 
+@pytest.mark.native_timing
 def test_native_capture_frames(make_window, renderer, game_root, tmp_path, monkeypatch):
     """I9 on each renderer: a 320 x 200 capture of frames 100..200 (End keeps
     a 100-frame span, I17) writes numbered TGAs that are not one flat colour,
@@ -358,6 +361,7 @@ def white(p):
     return (p[..., 0] > 225) & (p[..., 1] > 225) & (p[..., 2] > 225)
 
 
+@pytest.mark.native_timing
 def test_native_overlay_pixels_look_through_and_strip(make_window, renderer, game_root, tmp_path, monkeypatch):
     """I3, I6 and I2 pixels and timing on each renderer: the current camera
     marker's yellow cross and the dark-blue camera path appear in the frame
