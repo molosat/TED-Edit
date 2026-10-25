@@ -79,7 +79,7 @@ from . import ted_build, ted_canvas, ted_objects, ted_populate, ted_stages, ted_
 from .ted_canvas_evidence import (
     EvidenceError, FileRef, canonical_json_sha256, is_sha256,
 )
-from .ted_format import ChunkBody, MiniBody, TedParseError, parse
+from .ted_format import ChunkBody, MiniBody, TedParseError, mini_spans, parse
 
 __all__ = [
     "MANIFEST_SCHEMA", "LEDGER_SCHEMA", "WAVES", "ROW_KINDS",
@@ -428,10 +428,9 @@ def _mask_record(data: bytes, record):
             if (child.type_id != _SLOT_CHUNK
                     or not isinstance(child.body, MiniBody)):
                 continue
-            for m in child.body.minis:
+            for m, span in mini_spans(child):
                 if m.mini_id in _SLOT_MINI_IDS:
-                    spans.append((m.src_span.offset + _MINI_HEADER - start,
-                                  len(m.payload)))
+                    spans.append((span.offset - start + _MINI_HEADER, len(m.payload)))
     if len(spans) != len(_SLOT_MINI_IDS):
         return None, (), (f"expected {len(_SLOT_MINI_IDS)} c:454 pointer "
                           f"slots, found {len(spans)}")

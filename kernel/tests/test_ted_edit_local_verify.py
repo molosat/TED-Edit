@@ -67,7 +67,7 @@ def _spans(tree):
         if isinstance(node.body, ted_format.ChunkBody):
             stack.extend((depth + 1, c) for c in reversed(node.body.children))
         elif isinstance(node.body, ted_format.MiniBody):
-            out.extend((depth + 1, -m.mini_id, m.src_span) for m in node.body.minis)
+            out.extend((depth + 1, -m.mini_id, m.rel_span) for m in node.body.minis)
     return out
 
 
@@ -437,7 +437,7 @@ def _header_slack_map(slack, *, seeded):
     tree = ted_format.parse(reuse._markers(seeded=seeded))
     minis = tree.roots[0].body.minis
     minis[:] = [m for m in minis if m.mini_id != 0x12]
-    minis.append(ted_format.MiniNode(0x12, b"\0" * slack, ted_format.SrcSpan(0, 0)))
+    minis.append(ted_format.MiniNode(0x12, b"\0" * slack, ted_format.RelSpan(0, 0)))
     return tree.to_bytes()
 
 
@@ -528,7 +528,7 @@ def _first_mini_write(script, private):
     for node in private._owned.values():
         if isinstance(node.body, ted_format.MiniBody):
             for mini in node.body.minis:
-                start = mini.src_span.offset + 1
+                start = ted_format.mini_span(node, mini).offset + 1
                 for entry in script:
                     if entry.start == start and len(mini.payload) >= 4:
                         return entry, node, mini
@@ -564,7 +564,7 @@ def test_payload_postcondition_runs_locally(monkeypatch):
         entry, node, mini = _first_mini_write(script, private)
         payload = bytes([mini.payload[0] ^ 1]) + mini.payload[1:]
         index = node.body.minis.index(mini)
-        node.body.minis[index] = ted_format.MiniNode(mini.mini_id, payload, mini.src_span)
+        node.body.minis[index] = ted_format.MiniNode(mini.mini_id, payload, mini.rel_span)
         return [ted_edit.Replace(e.start, e.end, bytes([len(payload)]) + payload)
                 if e is entry else e for e in script]
 
@@ -595,7 +595,7 @@ def test_tree_not_matching_the_bytes_is_refused(monkeypatch):
         entry, node, mini = _first_mini_write(script, private)
         index = node.body.minis.index(mini)
         node.body.minis[index] = ted_format.MiniNode(
-            mini.mini_id, bytes([mini.payload[0] ^ 1]) + mini.payload[1:], mini.src_span)
+            mini.mini_id, bytes([mini.payload[0] ^ 1]) + mini.payload[1:], mini.rel_span)
         return script
 
     _fault(monkeypatch, tamper)
@@ -716,7 +716,7 @@ def test_framing_criterion_rejects_each_structural_change(change):
     elif change == "mini_length":
         index = node.body.minis.index(mini)
         node.body.minis[index] = ted_format.MiniNode(
-            mini.mini_id, mini.payload + b"\0", mini.src_span)
+            mini.mini_id, mini.payload + b"\0", mini.rel_span)
     elif change == "raw_length":
         path = ((("c", 1), 0), (("c", 0x102), 0), (("c", 0), 0))  # a raw leaf
         private.own(path)
@@ -769,7 +769,7 @@ def test_shared_node_mutation_is_caught_by_check_sharing_and_verify_full(monkeyp
         assert not private.owns(last)
         mini = transform.body.minis[-1]
         transform.body.minis[-1] = ted_format.MiniNode(
-            mini.mini_id, bytes([mini.payload[0] ^ 1]) + mini.payload[1:], mini.src_span)
+            mini.mini_id, bytes([mini.payload[0] ^ 1]) + mini.payload[1:], mini.rel_span)
         return script
 
     _fault(monkeypatch, tamper)

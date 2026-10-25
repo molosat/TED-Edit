@@ -27,7 +27,7 @@ from typing import NamedTuple
 
 from . import ted_populate
 from .ted_format import (
-    ChunkBody, ChunkNode, MiniBody, MiniNode, RawBody, SrcSpan, TedFile,
+    ChunkBody, ChunkNode, MiniBody, MiniNode, RawBody, RelSpan, SrcSpan, TedFile, mini_span,
     TedParseError, parse)
 from .ted_passability import (
     PRESERVED_CODES, read_passability_grid)
@@ -763,7 +763,7 @@ def _apply_sites(ted: TedFile, sites) -> None:
         elif site.kind == "append":
             node.body.minis.append(
                 MiniNode(mini_id=site.mini_id, payload=site.payload,
-                         src_span=SrcSpan(0, 0)))
+                         rel_span=RelSpan(0, 0)))
 
 
 # --- the mint (design section 3) --------------------------------------------
@@ -998,7 +998,7 @@ def canvas_differential_gate(template_bytes: bytes, staged_bytes: bytes, sites) 
                     "differential-gate",
                     f"{site.label}: a mini write must keep its length "
                     f"({len(m.payload)} != {len(site.payload)})")
-            start = m.src_span.offset + 2
+            start = mini_span(node, m).offset + 2
             edits.append((start, start + len(m.payload), order, site.payload))
             order += 1
         elif site.kind == "append":

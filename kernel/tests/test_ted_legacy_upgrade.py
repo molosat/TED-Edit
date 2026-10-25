@@ -8,7 +8,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from eaw_formats import ted_templates as T
-from eaw_formats.ted_format import ChunkBody, MiniNode, SrcSpan
+from eaw_formats.ted_format import ChunkBody, MiniNode, RelSpan
 from ted_fixtures import chunk, mini
 from test_ted_templates import BUILD, CLASS_NAME, normalized_record
 
@@ -27,7 +27,7 @@ def modern_record():
     ted, record = T.parse_record(normalized_record())
     transform = T.record_minis(record)
     transform[:] = [m for m in transform if m.mini_id not in dict(DEFAULTS)]
-    transform.extend(MiniNode(mid, value, SrcSpan(0, 0)) for mid, value in DEFAULTS)
+    transform.extend(MiniNode(mid, value, RelSpan(0, 0)) for mid, value in DEFAULTS)
     encoded = ted.to_bytes(use_cache=False)[24:]
     return with_extra(encoded, chunk(0x4BA, entry() * 77, container_bit=True), under_459=True)
 

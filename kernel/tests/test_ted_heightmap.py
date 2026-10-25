@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from eaw_formats import ted_canvas as tc, ted_heightmap as hm, ted_objects, ted_populate, ted_terrain
 from eaw_formats.ted_passability import read_passability_grid
-from eaw_formats.ted_format import parse
+from eaw_formats.ted_format import mini_span, parse
 from eaw_formats.ted_objects import objects_roster, OBJECT_LIST_PATH, TRANSFORM_PATH_TAIL
 from ted_fixtures import canvas_land_template, chunk, height_grid, land_map, modern_object_record, space_map, team_entry
 
@@ -90,8 +90,10 @@ def test_mismatch_resizes_partial_coverage_preserves_bounds_and_resets_passabili
         preserved = tc.resize_land(raw, ((nw - 1) // 31, (nh - 1) // 31), update_bounds=False)
         # Prove the flag changes only the original bounds payload.
         expected = bytearray(resized)
-        mini = next(m for m in parse(resized).find_all(tc.BOUNDS_PATH)[0].body.minis if m.mini_id == 6)
-        expected[mini.src_span.offset + 2:mini.src_span.offset + 2 + len(mini.payload)] = bounds6(raw)
+        bounds = parse(resized).find_all(tc.BOUNDS_PATH)[0]
+        mini = next(m for m in bounds.body.minis if m.mini_id == 6)
+        at = mini_span(bounds, mini).offset + 2
+        expected[at:at + len(mini.payload)] = bounds6(raw)
         assert preserved == bytes(expected)
 
 
@@ -111,8 +113,9 @@ def test_shrink_object_offset_uses_original_grid_and_team_fractions_clamp():
     after = parse(result).find_all(OBJECT_LIST_PATH)[0]
     original = raw[before.src_span.offset:before.src_span.offset + before.src_span.length]
     expected = bytearray(original)
-    pos = next(m for m in ted_objects._transform_minis(ted_objects._object_records(parse(raw))[0]) if m.mini_id == 4)
-    offset = pos.src_span.offset - before.src_span.offset + 2 + 8
+    transform = ted_objects._transform_chunk(ted_objects._object_records(parse(raw))[0])
+    pos = next(m for m in transform.body.minis if m.mini_id == 4)
+    offset = mini_span(transform, pos).offset - before.src_span.offset + 2 + 8
     expected[offset:offset + 4] = bits(obj.position[2])
     assert result[after.src_span.offset:after.src_span.offset + after.src_span.length] == bytes(expected)
     for staged in (result, tc.resize_land(raw, (1, 1))):
@@ -224,7 +227,7 @@ def test_only_low_height_words_and_object_z_change_team_table_is_identical(opera
         struct.pack_into("<h", expected, start + 4 * index, sample)
     transform = before.find_all(OBJECT_LIST_PATH + (("c", 0x44C),) + TRANSFORM_PATH_TAIL)[0]
     pos = next(m for m in transform.body.minis if m.mini_id == 4)
-    z_start = pos.src_span.offset + 2 + 8
+    z_start = mini_span(transform, pos).offset + 2 + 8
     expected[z_start:z_start + 4] = bits(objects_roster(after)[0].position[2])
     assert result == bytes(expected)
     team = next(r for r in before.roots if r.type_id == 2).src_span

@@ -4,7 +4,7 @@ import pytest
 
 from eaw_formats import ted_base_positions as B, ted_edit, ted_objects, ted_populate
 from eaw_formats.crc import eaw_crc32
-from eaw_formats.ted_format import MiniNode, SrcSpan, parse
+from eaw_formats.ted_format import MiniNode, RelSpan, parse
 from ted_fixtures import land_map, modern_object_record, team_entry
 from test_ted_populate import make_index, job
 
@@ -59,7 +59,7 @@ def test_delete_last_marker_and_all_objects_clears_bookkeeping():
 def test_header_flag_only_when_present_and_root_order(present):
     ted = parse(land_map(marker(1, 0, 10, 20), team_entries=(team_entry(1),)))
     if present:
-        ted.roots[0].body.minis.append(MiniNode(0x12, b"\x00", SrcSpan(0, 0)))
+        ted.roots[0].body.minis.append(MiniNode(0x12, b"\x00", RelSpan(0, 0)))
     header = ted.roots[0].body.minis[:]
     B.apply(ted)
     assert [r.type_id for r in ted.roots] == [0, 3, 2, 1]

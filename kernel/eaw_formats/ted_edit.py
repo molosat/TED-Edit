@@ -39,6 +39,7 @@ from .ted_format import (
     decode_chunk,
     encode_chunk,
     _seal_view,
+    mini_span,
     body_kind,
     can_reuse,
     is_sealed,
@@ -969,12 +970,12 @@ def _owned_span(ted, planned_write, by_type=None):
                 "planned raw-offset write does not resolve to a raw chunk")
         start = node.src_span.offset + 8 + occurrence["raw_offset"]
         return (start, start + occurrence["raw_length"])
-    node, _, _ = _locate_occurrence(
+    node, ancestors, _ = _locate_occurrence(
         ted, planned_write.resolved.occurrence["path"], by_type)
     if not isinstance(node, MiniNode):
         raise ScriptConflict("planned payload write does not resolve to a mini")
-    return (node.src_span.offset + 1,
-            node.src_span.offset + node.src_span.length)
+    span = mini_span(ancestors[-1], node)
+    return (span.offset + 1, span.offset + span.length)
 
 
 def _delete_span(ted, planned, by_type=None):
@@ -1402,9 +1403,10 @@ def _derive_script_and_tree(
                 script.append(Replace(start, start + ln, write.new_payload))
                 continue
             node.payload = write.new_payload
+            span = mini_span(ancestors[-1], node)
             script.append(Replace(
-                node.src_span.offset + 1,
-                node.src_span.offset + node.src_span.length,
+                span.offset + 1,
+                span.offset + span.length,
                 bytes((len(write.new_payload),)) + write.new_payload,
             ))
             for ancestor in ancestors:
@@ -1768,7 +1770,8 @@ def _framing_preserved(private) -> bool:
     chunk, are the same nodes or their copies in the same order (nothing
     inserted, removed or moved), and every copied chunk keeps its type,
     span, body kind and size bits, every mini its id, span and payload
-    length, every raw body its length. Costs one pass over the copies
+    length, every raw body its length (a mini's span is relative to its
+    chunk, whose span is compared). Costs one pass over the copies
     and their child lists.
     """
     tree, original = private.tree, private.original
@@ -1794,7 +1797,7 @@ def _framing_preserved(private) -> bool:
                 return False
             for mini, before_mini in zip(body.minis, before_body.minis):
                 if (mini.mini_id != before_mini.mini_id
-                        or mini.src_span != before_mini.src_span
+                        or mini.rel_span != before_mini.rel_span
                         or len(mini.payload) != len(before_mini.payload)):
                     return False
         elif len(body.payload) != len(before_body.payload):

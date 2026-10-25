@@ -24,7 +24,7 @@ from eaw_formats import (  # noqa: E402
     ted_edit, ted_format, ted_passability, ted_rotate, ted_sculpt, ted_paint)
 from eaw_formats.ted_format import (  # noqa: E402
     ChunkBody, ChunkNode, CopyOnWrite, Degradation, MiniBody, MiniNode, RawBody,
-    SealedTreeError, SrcSpan, is_sealed)
+    RelSpan, SealedTreeError, SrcSpan, is_sealed)
 from test_ted_edit_parse_reuse import (  # noqa: E402
     _land_three, _moves, _ParseRecorder, _real_map, _structure)
 from test_ted_gate_tree_reuse import _heights, _map, _outcome  # noqa: E402
@@ -69,7 +69,7 @@ def _writes(tree):
         "chunk.del": lambda: delattr(raw, "body"),
         "mini.mini_id": lambda: setattr(mini, "mini_id", 9),
         "mini.payload": lambda: setattr(mini, "payload", b"x"),
-        "mini.src_span": lambda: setattr(mini, "src_span", SrcSpan(0, 2)),
+        "mini.rel_span": lambda: setattr(mini, "rel_span", RelSpan(0, 2)),
         "mini.del": lambda: delattr(mini, "payload"),
         "raw.payload": lambda: setattr(raw.body, "payload", b"x"),
         "minibody.minis": lambda: setattr(minis.body, "minis", []),
@@ -158,7 +158,7 @@ def test_plain_parses_stay_writable_for_in_place_users():
     tree = ted_format.parse(raw)
     assert ted_rotate.compute_terrain_shadows(tree) is tree
     ted_rotate.rotate_map(ted_format.parse(raw), 30)
-    _first(tree, MiniBody).body.minis.append(MiniNode(1, b"", SrcSpan(0, 2)))
+    _first(tree, MiniBody).body.minis.append(MiniNode(1, b"", RelSpan(0, 2)))
     sealed = ted_format.parse(raw, sealed=True)
     shape = _structure(sealed)
     with pytest.raises(SealedTreeError):

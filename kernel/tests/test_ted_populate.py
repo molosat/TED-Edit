@@ -944,7 +944,7 @@ def test_editor_survival_check_rejects_a_duplicated_mini_inside_the_entry():
         entry = root.body.children[-1]
         entry.body.minis.append(ted_populate.MiniNode(
             mini_id=0x0E, payload=struct.pack("<f", 0.5),
-            src_span=ted_populate.SrcSpan(0, 0)))
+            rel_span=ted_populate.RelSpan(0, 0)))
     assert "shape" in _survival_case(duplicate_mini)
 
 
@@ -964,7 +964,7 @@ def test_editor_survival_check_rejects_a_malformed_entry_for_any_placement():
         root.body.children.append(chunk_node(0x0B, [
             ted_populate.MiniNode(
                 mini_id=0x0C, payload=struct.pack("<I", prop.objectid),
-                src_span=ted_populate.SrcSpan(0, 0))]))
+                rel_span=ted_populate.RelSpan(0, 0))]))
     assert "shape" in _survival_case(malformed_prop_entry)
 
 
@@ -2715,7 +2715,7 @@ def test_registry_gate_owner_mode_refusals():
     ted = staged()
     ted.roots[1].body.children[0].body.minis.append(
         ted_populate.MiniNode(mini_id=0x10, payload=b"\x00" * 4,
-                              src_span=ted_populate.SrcSpan(0, 0)))
+                              rel_span=ted_populate.RelSpan(0, 0)))
     _gate_refuses(ted, phrase="four-mini")
     ted = staged()
     minis = ted.roots[1].body.children[0].body.minis

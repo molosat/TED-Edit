@@ -27,7 +27,7 @@ from numbers import Integral
 
 from . import ted_edit, ted_fields, ted_populate
 from .ted_format import (
-    ChunkBody, ChunkNode, MiniBody, MiniNode, RawBody, SrcSpan, TedFile,
+    ChunkBody, ChunkNode, MiniBody, MiniNode, RawBody, RelSpan, SrcSpan, TedFile,
     TedParseError, TedWriteError, parse,
 )
 from .ted_views import MapView
@@ -41,6 +41,7 @@ _LIST = _ENV + (("c", 4),)
 _MARKER = _ENV + (("c", 8),)
 _TPROPS = (("c", 1), ("c", 0x101), ("c", 0))
 _NEW = SrcSpan(0, 0)
+_NEW_MINI = RelSpan(0, 0)
 
 
 class EnvSetRefusal(Exception):
@@ -179,7 +180,7 @@ def _constructor(number):
             payload = bytes((value,))
         else:
             payload = struct.pack("<f", value)
-        minis.append(MiniNode(ident, payload, _NEW))
+        minis.append(MiniNode(ident, payload, _NEW_MINI))
     return ChunkNode(6, 0, MiniBody(minis), _NEW)
 
 

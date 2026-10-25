@@ -756,7 +756,7 @@ def _tamper_duplicate_written(private, before):
 
 def _tamper_long_mini(private, before):
     header = next(r for r in private.tree.roots if r.type_id == 0)
-    header.body.minis.append(ted_format.MiniNode(0x77, b"\0" * 256, ted_format.SrcSpan(0, 0)))
+    header.body.minis.append(ted_format.MiniNode(0x77, b"\0" * 256, ted_format.RelSpan(0, 0)))
 
 
 def _tamper_sealed_mini(private, before):
@@ -1007,7 +1007,7 @@ def test_a_stray_change_in_a_placed_on_tree_is_refused():
     before = populate_reuse._source("land_one")
     tree = _sealed(before)
     header = next(r for r in tree.roots if r.type_id == 0)
-    extra = ted_format.MiniNode(0x30, b"stray", ted_format.SrcSpan(0, 0))
+    extra = ted_format.MiniNode(0x30, b"stray", ted_format.RelSpan(0, 0))
     _forced(tree, header.body, minis=ted_format._Sealed(list(header.body.minis) + [extra]))
     with pytest.raises(ted_populate.PopulateRefusal, match="not the parse of the map bytes"):
         _place(before, [populate_reuse._job()], populate_reuse.INDEX, tree, verify="local")
@@ -1059,7 +1059,7 @@ def test_a_payload_postcondition_runs_on_the_restaged_tree(monkeypatch):
         entry, node, mini = rt3._first_mini_write(script, private)
         payload = bytes([mini.payload[0] ^ 1]) + mini.payload[1:]
         index = node.body.minis.index(mini)
-        node.body.minis[index] = ted_format.MiniNode(mini.mini_id, payload, mini.src_span)
+        node.body.minis[index] = ted_format.MiniNode(mini.mini_id, payload, mini.rel_span)
         return [ted_edit.Replace(e.start, e.end, bytes([len(payload)]) + payload)
                 if e is entry else e for e in script]
 

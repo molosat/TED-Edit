@@ -42,13 +42,64 @@ class TedWriteError(Exception):
 
 
 class SrcSpan(NamedTuple):
-    """Byte offset and length of a node in the source file.
+    """Absolute byte offset and length of a chunk node in the source file
+   : its header's offset, and header plus body length.
 
     A named tuple: immutable with no write path at all (a frozen
     dataclass can be re-initialised in place through its ``__init__``),
-    and cheaper to build, one per chunk and per mini of every parse."""
+    and cheaper to build, one per chunk of every parse."""
     offset: int
     length: int
+
+
+class RelSpan(NamedTuple):
+    """A mini's span relative to its owning chunk (RT7, 2026-10-24): the
+    offset of the mini's 2-byte header from the chunk's header offset, and
+    the mini's length (2 + payload). The mini is at file offset
+    ``chunk.src_span.offset + mini.rel_span.offset``; ``mini_span(chunk,
+    mini)`` and ``mini_spans(chunk)`` give the absolute SrcSpan.
+
+    Minis are two thirds of a map's nodes and every chunk of the moved
+    region of an edited file changes its absolute position; a relative span
+    stays what it was, so a moved chunk shares its mini body unchanged
+    (``_shifted``). Before RT7 a mini had an absolute ``src_span``; that
+    name is gone (reading it raises AttributeError), and this is a type of
+    its own, so a relative offset never passes for an absolute one: the
+    third field makes it a 3-tuple, which no SrcSpan (or 2-tuple) equals
+    under the C-level tuple comparison, and unpacking it into two names
+    raises ValueError. ``relative_to`` is always ``"chunk"``."""
+    offset: int
+    length: int
+    relative_to: str = "chunk"
+
+
+_RELATIVE_TO = "chunk"
+
+_MINI_SRC_SPAN = (
+    "a mini has no src_span since RT7: its span is relative to its owning "
+    "chunk (mini.rel_span, a RelSpan); use ted_format.mini_span(chunk, mini) "
+    "for the absolute span in the file")
+
+
+def mini_span(chunk, mini) -> SrcSpan:
+    """The absolute span (in ``chunk``'s source bytes) of ``mini``, which
+    must be one of the minis of ``chunk``'s mini body (by identity: a mini
+    of another chunk would give another chunk's bytes, so it raises
+    ValueError)."""
+    for candidate in chunk.body.minis:
+        if candidate is mini:
+            rel = mini.rel_span
+            return SrcSpan(chunk.src_span.offset + rel[0], rel[1])
+    raise ValueError(f"the mini {mini.mini_id:#x} is not a mini of the chunk "
+                     f"{chunk.type_id:#x} at {chunk.src_span.offset}")
+
+
+def mini_spans(chunk):
+    """``(mini, absolute SrcSpan)`` for each mini of ``chunk``'s mini body, in order."""
+    base = chunk.src_span.offset
+    for mini in chunk.body.minis:
+        rel = mini.rel_span
+        yield mini, SrcSpan(base + rel[0], rel[1])
 
 
 @dataclass(slots=True, weakref_slot=True)
@@ -58,10 +109,21 @@ class RawBody:
 
 @dataclass(slots=True, weakref_slot=True)
 class MiniNode:
-    """TERMINAL: payload is always raw bytes."""
+    """TERMINAL: payload is always raw bytes. ``rel_span`` is the
+    mini's RelSpan, relative to its owning chunk; there is deliberately no
+    ``src_span`` (reading it raises AttributeError saying so;
+    ``mini_span(chunk, mini)`` is the absolute span)."""
     mini_id: int
     payload: bytes
-    src_span: SrcSpan
+    rel_span: RelSpan
+
+    @property
+    def src_span(self):
+        raise AttributeError(_MINI_SRC_SPAN)
+
+    @src_span.setter
+    def src_span(self, value):
+        raise AttributeError(_MINI_SRC_SPAN)
 
 
 @dataclass(slots=True, weakref_slot=True)
@@ -520,7 +582,7 @@ def _build_node(data: bytes, hdr_off: int, type_id: int, raw_word: int,
         frames = _tile_minis(data, body_start, body_end)
         if frames is not None:
             minis = [
-                MiniNode(mid, bytes(data[off + 2:rend]), SrcSpan(off, rend - off))
+                MiniNode(mid, bytes(data[off + 2:rend]), _tuple_new(RelSpan, (off - hdr_off, rend - off, _RELATIVE_TO)))
                 for mid, off, rend in frames
             ]
             return ChunkNode(type_id, raw_word, MiniBody(minis), span)
@@ -551,7 +613,7 @@ def _build_sealed(data: bytes, hdr_off: int, type_id: int, raw_word: int,
         if frames is not None:
             minis = []
             for mid, off, rend in frames:
-                mini = MiniNode(mid, bytes(data[off + 2:rend]), SrcSpan(off, rend - off))
+                mini = MiniNode(mid, bytes(data[off + 2:rend]), _tuple_new(RelSpan, (off - hdr_off, rend - off, _RELATIVE_TO)))
                 mini.__class__ = _SealedMiniNode
                 minis.append(mini)
             body = MiniBody(_Sealed(minis))
@@ -620,25 +682,14 @@ def span_free_memo(node) -> dict | None:
     return memo
 
 
-def _shifted_minis(body, delta):
-    """The sealed mini body ``body`` with every mini's span moved by ``delta``."""
-    minis = [MiniNode(mini.mini_id, mini.payload,
-                      _tuple_new(SrcSpan, (mini.src_span[0] + delta, mini.src_span[1])))
-             for mini in body.minis]
-    for mini in minis:
-        mini.__class__ = _SealedMiniNode
-    moved = MiniBody(_Sealed(minis))
-    moved.__class__ = _SealedMiniBody
-    return moved
-
-
 def _shifted(node: ChunkNode, delta: int) -> ChunkNode:
-    """A sealed copy of the sealed subtree ``node`` with every span moved by
-    ``delta``: what parse builds for the same bytes ``delta`` further on
-    (the grammar's decisions depend on a body's path and bytes, not its
-    offset). Raw bodies hold no span and are shared. Every node carries an
-    absolute span, so a moved node is a new node (about 0.3 us per mini and
-    0.9 us per chunk: a 2,000-record object list, 56k minis, ~30 ms); the
+    """A sealed copy of the sealed subtree ``node`` with every chunk span
+    moved by ``delta``: what parse builds for the same bytes ``delta``
+    further on (the grammar's decisions depend on a body's path and bytes,
+    not its offset). Mini spans are relative to their chunk and raw bodies
+    hold no span, so every leaf body is shared; only the chunk nodes are
+    new (about 0.7 us each: a 2,000-record object list, 12k chunks, ~8 ms;
+    before RT7 every one of its 56k minis was a new node too, ~33 ms). The
     leaf children of a chunk body are copied in its own loop. A copied node
     whose body is a chunk list shares its original's span-free memo (leaf
     copies start without one, which only costs a lookup's miss)."""
@@ -649,10 +700,7 @@ def _shifted(node: ChunkNode, delta: int) -> ChunkNode:
         append = children.append
         for child in body.children:
             child_body = child.body
-            child_cls = type(child_body)
-            if child_cls is _SealedMiniBody:
-                child_body = _shifted_minis(child_body, delta)
-            elif child_cls is not _SealedRawBody:
+            if type(child_body) is _SealedChunkBody:
                 append(_shifted(child, delta))
                 continue
             offset, length = child.src_span
@@ -662,9 +710,7 @@ def _shifted(node: ChunkNode, delta: int) -> ChunkNode:
             append(moved_child)
         moved = ChunkBody(_Sealed(children))
         moved.__class__ = _SealedChunkBody
-    elif cls is _SealedMiniBody:
-        moved = _shifted_minis(body, delta)
-    elif cls is _SealedRawBody:
+    elif cls is _SealedMiniBody or cls is _SealedRawBody:
         moved = body
     else:
         raise TypeError(f"cannot move a {cls.__name__} body")
@@ -855,12 +901,13 @@ def _represents(tree: TedFile, data: bytes, grammar: Grammar) -> bool:
             for mini in minis:
                 if type(mini) not in _MINI_NODES:
                     return False
-                payload, mini_span, mini_id = mini.payload, mini.src_span, mini.mini_id
-                if type(mini_span) is not SrcSpan:
+                payload, rel_span, mini_id = mini.payload, mini.rel_span, mini.mini_id
+                if type(rel_span) is not RelSpan:
                     return False
-                offset, length = mini_span
+                offset, length, relative_to = rel_span
                 size = len(payload)
-                if (offset != pos or length != size + 2 or data[pos] != mini_id
+                if (offset != pos - span_offset or length != size + 2 or data[pos] != mini_id
+                        or relative_to != _RELATIVE_TO or type(relative_to) is not str
                         or data[pos + 1] != size or type(payload) is not bytes
                         or not startswith(payload, pos + 2) or type(mini_id) is not int
                         or type(offset) is not int or type(length) is not int):
@@ -1195,7 +1242,7 @@ def _build_ticking(data, hdr_off, type_id, raw_word, body_start, body_end, path,
             if run is None:
                 minis = None
                 break
-            minis += _sealed_minis(data, run)
+            minis += _sealed_minis(data, run, hdr_off)
             pos = run[-1][-1]
             ticker.add(len(run))
         if minis is not None:
@@ -1221,10 +1268,10 @@ def _build_ticking(data, hdr_off, type_id, raw_word, body_start, body_end, path,
     return node
 
 
-def _sealed_minis(data, frames):
+def _sealed_minis(data, frames, hdr_off):
     minis = []
     for mid, off, rend in frames:
-        mini = MiniNode(mid, bytes(data[off + 2:rend]), SrcSpan(off, rend - off))
+        mini = MiniNode(mid, bytes(data[off + 2:rend]), _tuple_new(RelSpan, (off - hdr_off, rend - off, _RELATIVE_TO)))
         mini.__class__ = _SealedMiniNode
         minis.append(mini)
     return minis
@@ -1323,7 +1370,7 @@ def _identity_snapshot(ted):
             keep.extend(body.minis)
             keep.extend(m.payload for m in body.minis)
             content = (id(body.minis), tuple(
-                (id(m), m.mini_id, id(m.payload), m.src_span)
+                (id(m), m.mini_id, id(m.payload), m.rel_span)
                 for m in body.minis))
         else:
             keep.append(body.payload)
@@ -1374,7 +1421,7 @@ class CopyOnWrite:
         if isinstance(body, ChunkBody):
             body = ChunkBody(list(body.children))
         elif isinstance(body, MiniBody):
-            body = MiniBody([MiniNode(m.mini_id, m.payload, m.src_span)
+            body = MiniBody([MiniNode(m.mini_id, m.payload, m.rel_span)
                              for m in body.minis])
         else:
             body = RawBody(body.payload)
@@ -1444,8 +1491,12 @@ class CopyOnWrite:
 # node, provably at a position the before tree had it, so its bytes are a
 # slice of the before bytes; every unsealed node (an owned copy or a node a
 # writer made) is encoded here. A node whose offset moved is re-spanned:
-# the before tree's sealed subtree is copied with shifted spans
-# (``_shifted``), the view's own nodes are updated in place before sealing.
+# the before tree's sealed subtree is copied with shifted chunk spans
+# (``_shifted``; mini spans are relative to their chunk, so its mini bodies
+# are shared as they are), the view's own nodes are updated in place before
+# sealing. Shared siblings that are consecutive in the before tree are
+# placed as one run (``shared_run``): one slice of the before bytes, one
+# degradation lookup and one delta.
 
 class _NotLocal(Exception):
     """The view is not one restage can prove; take the full path."""
@@ -1489,17 +1540,28 @@ class _Restage:
         index, count = 0, len(originals)
         ids = None
         copies = self.copies
+        run = []  # consecutive shared siblings, consecutive in the before tree too
         for node in nodes:
             if type(node) is _SealedChunkNode:
                 if not kept:
                     raise _NotLocal(f"a shared node under {path!r}, whose path changed")
+                if index < count and originals[index] is node:
+                    index += 1
+                    run.append(node)
+                    continue
+                if run:
+                    self.shared_run(run, out)
+                    run = []
                 while index < count and originals[index] is not node:
                     index += 1
                 if index == count:
                     raise _NotLocal("a shared node is not where the before tree has it")
                 index += 1
-                out.append(self.shared(node))
+                run.append(node)
             else:
+                if run:
+                    self.shared_run(run, out)
+                    run = []
                 original = copies.get(id(node))
                 child_kept = False
                 if kept and original is not None and original.type_id == node.type_id:
@@ -1507,20 +1569,36 @@ class _Restage:
                         ids = {id(other) for other in originals}
                     child_kept = id(original) in ids
                 out.append(self.written(node, path + (("c", node.type_id),), child_kept))
+        if run:
+            self.shared_run(run, out)
         return out
 
-    def shared(self, node):
-        span = node.src_span
+    def shared_run(self, run, out):
+        """Place a run of shared siblings that are consecutive in the before
+        tree: one slice of the before bytes (siblings tile their parent's
+        body, so their spans are contiguous, which is checked), one
+        degradation lookup, one delta for every node of the run."""
+        first = run[0].src_span
+        cursor = first.offset
+        for node in run:
+            span = node.src_span
+            if span.offset != cursor:
+                raise _NotLocal("shared siblings are not contiguous in the before bytes")
+            cursor += span.length
         start = self.pos
-        self.pieces.append(self.view[span.offset:span.offset + span.length])
-        self.pos = start + span.length
-        delta = start - span.offset
+        length = cursor - first.offset
+        self.pieces.append(self.view[first.offset:cursor])
+        self.pos = start + length
+        delta = start - first.offset
         if self.degradation_offsets:
-            low = bisect.bisect_left(self.degradation_offsets, span.offset)
-            high = bisect.bisect_left(self.degradation_offsets, span.offset + span.length)
+            low = bisect.bisect_left(self.degradation_offsets, first.offset)
+            high = bisect.bisect_left(self.degradation_offsets, cursor)
             self.degradations.extend(Degradation(d.path, d.offset + delta)
                                      for d in self.before_degradations[low:high])
-        return node if delta == 0 else _shifted(node, delta)
+        if delta == 0:
+            out.extend(run)
+        else:
+            out.extend([_shifted(node, delta) for node in run])
 
     def check_original(self, original, path):
         """The before tree's node an owned copy was made from (the content
@@ -1578,7 +1656,7 @@ class _Restage:
                 if type(mini) is not MiniNode or type(payload) is not bytes or len(payload) > 255:
                     raise _NotLocal(f"cannot place a mini at {path!r}")
                 size = len(payload)
-                mini.src_span = SrcSpan(pos, size + 2)
+                mini.rel_span = RelSpan(pos - start, size + 2)
                 pieces.append(bytes((mini.mini_id, size)))
                 pieces.append(payload)
                 pos += size + 2

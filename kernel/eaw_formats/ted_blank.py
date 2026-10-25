@@ -11,7 +11,8 @@ import struct
 
 from .ted_canvas import CAMERA_STREAM, PATCH_VERTICES, VIEW_STATE_MINI
 from .ted_fields import REGISTRY
-from .ted_format import ChunkBody, ChunkNode, MiniBody, MiniNode, RawBody, SrcSpan, TedFile
+from .ted_format import (ChunkBody, ChunkNode, MiniBody, MiniNode, RawBody, RelSpan,
+                         SrcSpan, TedFile)
 from .ted_terrain import CELL_WORLD_UNITS
 
 __all__ = ["build_new_land", "build_new_space"]
@@ -49,11 +50,12 @@ TERRAIN_RAW_RECORD = (
 # Source spans are meaningful only on parsed nodes. The kernel writer
 # computes all lengths and preserves only bit 31 of each raw size word.
 _NO_SOURCE = SrcSpan(0, 0)
+_NO_MINI_SOURCE = RelSpan(0, 0)
 _CONTAINER_FLAG = 0x80000000
 
 
 def _mini(mini_id: int, payload: bytes) -> MiniNode:
-    return MiniNode(mini_id, payload, _NO_SOURCE)
+    return MiniNode(mini_id, payload, _NO_MINI_SOURCE)
 
 
 def _field(name: str, value: object) -> MiniNode:

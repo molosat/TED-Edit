@@ -43,8 +43,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from eaw_formats import ted_edit, ted_format  # noqa: E402
 from eaw_formats.ted_format import (  # noqa: E402
-    ChunkBody, ChunkNode, Degradation, MiniBody, MiniNode, RawBody, SrcSpan, TedFile,
-    is_sealed, tree_represents)
+    ChunkBody, ChunkNode, Degradation, MiniBody, MiniNode, RawBody, RelSpan, SrcSpan,
+    TedFile, is_sealed, tree_represents)
 from test_ted_edit_families import FLAGS  # noqa: E402
 from test_ted_edit_parse_reuse import _land_three, _moves, _structure  # noqa: E402
 from test_ted_gate_tree_reuse import _outcome  # noqa: E402
@@ -67,7 +67,7 @@ def _snapshot(tree):
     """Identity, value and type of everything a reader of the tree sees."""
     return (_structure(tree), type(tree), getattr(tree, "_seal_generation", None),
             [(type(n), type(n.body), type(n.src_span), n.src_span) for n in _nodes(tree)],
-            [(type(m), type(m.src_span)) for n in _nodes(tree)
+            [(type(m), type(m.rel_span)) for n in _nodes(tree)
              if isinstance(n.body, MiniBody) for m in n.body.minis],
             [type(d) for d in tree.degradations])
 
@@ -100,7 +100,7 @@ def _bypasses(tree):
     containers = {
         "roots": (tree, "roots", [donor]),
         "children": (chunk.body, "children", [donor]),
-        "minis": (minis.body, "minis", [MiniNode(1, b"", SrcSpan(0, 2))]),
+        "minis": (minis.body, "minis", [MiniNode(1, b"", RelSpan(0, 2))]),
         "degradations": (tree, "degradations", [Degradation(OBJECTS, 0)]),
     }
     for name, (owner, attr, new) in containers.items():
@@ -363,9 +363,13 @@ def _wrong_types():
         return SrcSpan(float(s.offset), s.length) if which == "offset" else SrcSpan(
             s.offset, float(s.length))
 
+    def rel_floats(s, which):
+        return RelSpan(float(s.offset), s.length) if which == "offset" else RelSpan(
+            s.offset, float(s.length))
+
     def set_mini(t, **fields):
         m = mini(t)
-        values = {"mini_id": m.mini_id, "payload": m.payload, "src_span": m.src_span}
+        values = {"mini_id": m.mini_id, "payload": m.payload, "rel_span": m.rel_span}
         values.update(fields)
         _first(t, MiniBody).body.minis[0] = MiniNode(**values)
 
@@ -373,23 +377,28 @@ def _wrong_types():
         # a review two
         ("mini.payload-tuple-prefix", "objects",
          lambda t: set_mini(t, payload=(b"",) * len(mini(t).payload))),
-        ("mini.src_span-namespace", "objects",
-         lambda t: set_mini(t, src_span=span_ns(mini(t).src_span))),
+        ("mini.rel_span-namespace", "objects",
+         lambda t: set_mini(t, rel_span=span_ns(mini(t).rel_span))),
         # the rest of the minis
         ("mini.payload-bytearray", "objects",
          lambda t: set_mini(t, payload=bytearray(mini(t).payload))),
         ("mini.payload-memoryview", "objects",
          lambda t: set_mini(t, payload=memoryview(mini(t).payload))),
         ("mini.mini_id-float", "objects", lambda t: set_mini(t, mini_id=float(mini(t).mini_id))),
-        ("mini.src_span-tuple", "objects",
-         lambda t: set_mini(t, src_span=tuple(mini(t).src_span))),
-        ("mini.src_span.offset-float", "objects",
-         lambda t: set_mini(t, src_span=floats(mini(t).src_span, "offset"))),
-        ("mini.src_span.length-float", "objects",
-         lambda t: set_mini(t, src_span=floats(mini(t).src_span, "length"))),
+        ("mini.rel_span-tuple", "objects",
+         lambda t: set_mini(t, rel_span=tuple(mini(t).rel_span))),
+        # RT7: a SrcSpan of the same numbers, a relative offset in the absolute type
+        ("mini.rel_span-srcspan", "objects",
+         lambda t: set_mini(t, rel_span=SrcSpan(*mini(t).rel_span[:2]))),
+        ("mini.rel_span.offset-float", "objects",
+         lambda t: set_mini(t, rel_span=rel_floats(mini(t).rel_span, "offset"))),
+        ("mini.rel_span.length-float", "objects",
+         lambda t: set_mini(t, rel_span=rel_floats(mini(t).rel_span, "length"))),
+        ("mini.rel_span.relative_to-other", "objects",
+         lambda t: set_mini(t, rel_span=mini(t).rel_span._replace(relative_to="file"))),
         ("mini.node-namespace", "objects", lambda t: _first(t, MiniBody).body.minis.__setitem__(
             0, SimpleNamespace(mini_id=mini(t).mini_id, payload=mini(t).payload,
-                               src_span=mini(t).src_span))),
+                               rel_span=mini(t).rel_span))),
         ("minis-container", "objects", lambda t: setattr(
             _first(t, MiniBody).body, "minis", _ListLike(_first(t, MiniBody).body.minis))),
         # chunks
@@ -400,6 +409,8 @@ def _wrong_types():
          lambda t: setattr(raw(t), "raw_size_word", float(raw(t).raw_size_word))),
         ("chunk.src_span-namespace", "objects",
          lambda t: setattr(raw(t), "src_span", span_ns(raw(t).src_span))),
+        ("chunk.src_span-relspan", "objects",
+         lambda t: setattr(raw(t), "src_span", RelSpan(*raw(t).src_span))),
         ("chunk.src_span-tuple", "objects",
          lambda t: setattr(raw(t), "src_span", tuple(raw(t).src_span))),
         ("chunk.src_span.offset-float", "objects",
@@ -466,8 +477,9 @@ def test_tree_represents_rejects_a_field_of_another_type(name, source, mutate):
 
 def test_the_wrong_type_sweep_covers_every_field_tree_represents_reads():
     names = {case[0] for case in WRONG_TYPES}
-    fields = {"mini.payload", "mini.mini_id", "mini.src_span", "mini.src_span.offset",
-              "mini.src_span.length", "mini.node", "minis", "chunk.type_id",
+    fields = {"mini.payload", "mini.mini_id", "mini.rel_span", "mini.rel_span.offset",
+              "mini.rel_span.length", "mini.rel_span.relative_to", "mini.node", "minis",
+              "chunk.type_id",
               "chunk.raw_size_word", "chunk.src_span", "chunk.src_span.offset",
               "chunk.src_span.length", "chunk.node", "chunk.body", "children", "raw.payload",
               "roots", "tail", "degradations", "degradation", "degradation.offset",
@@ -643,10 +655,6 @@ ALLOWED = Counter({
      'moved_child.__class__ = _SealedChunkNode'): 1,
     (_SEALING, '_shifted', 'attr:__class__',
      'out.__class__ = _SealedChunkNode'): 1,
-    (_SEALING, '_shifted_minis', 'attr:__class__',
-     'mini.__class__ = _SealedMiniNode'): 1,
-    (_SEALING, '_shifted_minis', 'attr:__class__',
-     'moved.__class__ = _SealedMiniBody'): 1,
     ('eaw_formats/ted_hint_zones.py', 'Chunk.__setattr__', 'attr:__setattr__',
      'object.__setattr__(self, name, value)'): 1,
     ('eaw_formats/ted_sites.py', '_canonical_record', 'attr:__setattr__',

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import ted_canvas
-from .ted_format import MiniBody, RawBody, TedParseError, parse
+from .ted_format import MiniBody, RawBody, TedParseError, mini_span, parse
 
 MANIFEST_SCHEMA = "ted-canvas-manifest/1"
 LEDGER_SCHEMA = "ted-canvas-ledger/1"
@@ -204,7 +204,7 @@ def _masked(raw: bytes, mask) -> bytes:
             if len(hits) != 1:
                 raise EvidenceError(
                     "mask-unresolved", f"{entry['path']} m:{entry['mini']} is not unique")
-            start = hits[0].src_span.offset + 2
+            start = mini_span(node, hits[0]).offset + 2
             out[start:start + len(hits[0].payload)] = b"\x00" * len(hits[0].payload)
         else:
             if not isinstance(node.body, RawBody):

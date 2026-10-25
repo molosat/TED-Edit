@@ -18,7 +18,7 @@ from typing import NamedTuple
 from . import ted_base_positions, ted_objects, ted_templates, ted_terrain
 from .crc import eaw_crc32
 from .ted_format import (
-    ChunkBody, ChunkNode, CopyOnWrite, MiniBody, MiniNode, SrcSpan, TedFile,
+    ChunkBody, ChunkNode, CopyOnWrite, MiniBody, MiniNode, RelSpan, SrcSpan, TedFile,
     TedParseError, TreeMismatch, can_reuse, parse, restage, span_free_memo)
 
 # E2 evidence flag: the mixed-generation transplant oracle PASSED
@@ -1156,7 +1156,7 @@ def _team_entry_payloads(objectid, type_crc, position, frame):
 
 def _team_entry_node(payloads):
     minis = [MiniNode(mini_id=mini_id, payload=payloads[mini_id],
-                      src_span=SrcSpan(0, 0))
+                      rel_span=RelSpan(0, 0))
              for mini_id, _ in _TEAM_MINIS]
     return ChunkNode(type_id=_TEAM_ENTRY, raw_size_word=0,
                      body=MiniBody(minis), src_span=SrcSpan(0, 0))

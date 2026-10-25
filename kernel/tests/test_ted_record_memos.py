@@ -388,7 +388,7 @@ def _record_two_ids(objectid):
     tree = ted_format.parse(ted_fixtures.land_map(record))
     minis = ted_objects._transform_minis(_records(tree)[0])
     minis.insert(1, ted_format.MiniNode(0x00, struct.pack("<I", objectid + 1),
-                                        ted_format.SrcSpan(0, 0)))
+                                        ted_format.RelSpan(0, 0)))
     return ted_format.encode_chunk(_records(tree)[0], ted_objects.OBJECT_LIST_PATH + (("c", 0x44C),))
 
 

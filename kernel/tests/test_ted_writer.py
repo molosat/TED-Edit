@@ -1,6 +1,7 @@
 """Writer, writer bounds, and oracles 1-2."""
 import pytest
 
+from eaw_formats import ted_format
 from eaw_formats.ted_format import (
     ChunkBody, Grammar, TedWriteError, parse, _parse,
 )
@@ -76,6 +77,7 @@ def test_oracle1_forced_reencode_identity(blob):
 def test_oracle2_same_length_mutation_localises():
     data = foreign_wrapped_map()
     ted = parse(data)
+    (layer,) = ted.find_all((("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID)))
     (color,) = ted.find_all(
         (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID), ("m", 12)))
     assert color.payload == b"GRASS.TGA\x00"
@@ -83,7 +85,7 @@ def test_oracle2_same_length_mutation_localises():
     out = ted.to_bytes()
     assert len(out) == len(data)
     changed = [i for i, (a, b) in enumerate(zip(data, out)) if a != b]
-    lo = color.src_span.offset + 2                     # skip the 2-byte mini header
+    lo = ted_format.mini_span(layer, color).offset + 2      # skip the 2-byte mini header
     assert all(lo <= i < lo + len(color.payload) for i in changed)
     assert changed                                     # something did change
     # and the result reparses to an otherwise identical tree
@@ -96,6 +98,7 @@ def test_oracle2_same_length_mutation_localises():
 def test_oracle2_growing_mutation_updates_ancestor_lengths():
     data = foreign_wrapped_map()
     ted = parse(data)
+    (layer,) = ted.find_all((("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID)))
     (color,) = ted.find_all(
         (("c", 0x01), ("c", 0x101), ("c", 0x02), ("c", FOREIGN_LAYER_ID), ("m", 12)))
     old_len = len(color.payload)          # capture BEFORE mutating

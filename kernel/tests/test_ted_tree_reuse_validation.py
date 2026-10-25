@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from eaw_formats import (  # noqa: E402
     ted_edit, ted_format, ted_paint, ted_passability, ted_sculpt, ted_tracks)
 from eaw_formats.ted_format import (  # noqa: E402
-    ChunkBody, Degradation, MiniBody, RawBody, SrcSpan, tree_represents)
+    ChunkBody, Degradation, MiniBody, RawBody, RelSpan, SrcSpan, tree_represents)
 from test_ted_edit_families import FLAGS, image as families_image  # noqa: E402
 from test_ted_edit_parse_reuse import _land_three, _moves, _real_map  # noqa: E402
 from test_ted_gate_tree_reuse import (  # noqa: E402
@@ -82,7 +82,7 @@ def _mutations():
 
     def mini_span(t):
         mini = _first(t, MiniBody).body.minis[0]
-        mini.src_span = SrcSpan(mini.src_span.offset + 1, mini.src_span.length)
+        mini.rel_span = RelSpan(mini.rel_span.offset + 1, mini.rel_span.length)
 
     def chunk_span(t):
         node = _first(t, RawBody)

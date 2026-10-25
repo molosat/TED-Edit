@@ -595,7 +595,7 @@ def _structure(tree):
             content = (id(body.children), tuple(map(id, body.children)))
         elif isinstance(body, ted_format.MiniBody):
             content = (id(body.minis), tuple(
-                (id(m), m.mini_id, m.payload, m.src_span) for m in body.minis))
+                (id(m), m.mini_id, m.payload, m.rel_span) for m in body.minis))
         else:
             content = body.payload
         shape.append((id(node), node.type_id, node.raw_size_word,

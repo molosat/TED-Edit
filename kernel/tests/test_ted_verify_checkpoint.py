@@ -137,7 +137,7 @@ def _wide(kind, count):
         node = next(n for n in _nodes(tree) if isinstance(n.body, MiniBody)
                     and any(len(m.payload) <= 4 for m in n.body.minis))
         mini = next(m for m in node.body.minis if len(m.payload) <= 4)
-        node.body.minis[:] = [MiniNode(mini.mini_id, mini.payload, mini.src_span)] * count
+        node.body.minis[:] = [MiniNode(mini.mini_id, mini.payload, mini.rel_span)] * count
     else:
         node = next(n for n in _nodes(tree) if isinstance(n.body, ChunkBody) and any(
             isinstance(c.body, RawBody) and len(c.body.payload) <= 16 for c in n.body.children))

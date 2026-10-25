@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .crc import eaw_crc32
-from .ted_format import (ChunkBody, MiniBody, MiniNode, RawBody, SrcSpan,
+from .ted_format import (ChunkBody, MiniBody, MiniNode, RawBody, RelSpan, SrcSpan,
                          TedParseError, parse)
 
 SCHEMA_ID = "ted-template-index/1"
@@ -253,7 +253,7 @@ def upgrade_legacy_record(record_bytes: bytes) -> bytes:
                 have = {mini.mini_id for mini in node.body.minis}
                 for mid, value in defaults:
                     if mid not in have:
-                        node.body.minis.append(MiniNode(mid, value, SrcSpan(0, 0)))
+                        node.body.minis.append(MiniNode(mid, value, RelSpan(0, 0)))
         elif isinstance(node.body, RawBody):
             if node.type_id in (0x476, 0x4B7):
                 node.body.payload = raw_widen(

@@ -71,15 +71,21 @@ def _object_records(ted):
     return [c for c in body.children if c.type_id == 0x44C]
 
 
-def _transform_minis(record):
+def _transform_chunk(record):
+    """The record's c:459/c:4B0 transform chunk (mini-framed), or None."""
     if isinstance(record.body, ChunkBody):
         for c459 in record.body.children:
             if c459.type_id != 0x459 or not isinstance(c459.body, ChunkBody):
                 continue
             for c4b0 in c459.body.children:
                 if c4b0.type_id == 0x4B0 and isinstance(c4b0.body, MiniBody):
-                    return c4b0.body.minis
+                    return c4b0
     return None
+
+
+def _transform_minis(record):
+    chunk = _transform_chunk(record)
+    return None if chunk is None else chunk.body.minis
 
 
 def _record_fields(record):

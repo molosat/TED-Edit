@@ -45,6 +45,7 @@ from eaw_formats.ted_edit import (
     verify_identity,
     verify_readback,
 )
+from eaw_formats import ted_format
 from eaw_formats.ted_format import ChunkBody, MiniBody, RawBody, parse
 from eaw_formats.ted_views import MapView, _resolve_single
 from ted_fixtures import (
@@ -173,9 +174,9 @@ def test_object_panel_write_targets_only_its_mini_payload(
     op = SetField("object." + name, target, value)
     # Independently locate the target's payload in the original file.
     record = ted_objects._object_records(parse(data))[1]
-    stored = next(m for m in ted_objects._transform_minis(record)
-                  if m.mini_id == mini_id)
-    start = stored.src_span.offset + 2
+    transform = ted_objects._transform_chunk(record)
+    stored = next(m for m in transform.body.minis if m.mini_id == mini_id)
+    start = ted_format.mini_span(transform, stored).offset + 2
     expected = bytearray(data)
     expected[start:start + len(stored.payload)] = struct.pack(fmt, value)
 
@@ -520,10 +521,12 @@ def test_satisfied_primary_with_stale_concomitant_is_planned_and_repaired(
     assert satisfied == []
     assert len(remaining) == 1
     assert len(remaining[0].writes) == 2
-    companion = _node_at(
-        parse(data), remaining[0].writes[1].resolved.occurrence["path"])
+    companion_path = remaining[0].writes[1].resolved.occurrence["path"]
+    tree = parse(data)
+    companion = ted_format.mini_span(_node_at(tree, companion_path[:-1]),
+                                     _node_at(tree, companion_path))
     replacement = next(entry for entry in script
-                       if entry.start == companion.src_span.offset + 1)
+                       if entry.start == companion.offset + 1)
     assert replacement.new_bytes == bytes((len(target_payload),)) + target_payload
 
 
@@ -852,9 +855,10 @@ def test_length_change_owns_mini_length_cell_and_every_ancestor_size_word():
 
     assert satisfied == []
     tree = parse(data)
-    mini_node = _node_at(tree, remaining[0].resolved.occurrence["path"])
-    assert any(entry.start == mini_node.src_span.offset + 1
-               and entry.end == mini_node.src_span.offset + mini_node.src_span.length
+    mini_path = remaining[0].resolved.occurrence["path"]
+    mini_node = ted_format.mini_span(_node_at(tree, mini_path[:-1]), _node_at(tree, mini_path))
+    assert any(entry.start == mini_node.offset + 1
+               and entry.end == mini_node.offset + mini_node.length
                for entry in script)
     ancestor_paths = [
         _occurrence_path(("c", 0x01)),
@@ -904,14 +908,16 @@ def test_unset_to_string_replace_owns_length_cell():
     remaining, _ = plan_ops(data, [op], "land")
     script = derive_script(data, remaining)
 
-    mini_node = _node_at(
-        parse(data), remaining[0].resolved.occurrence["path"])
+    mini_path = remaining[0].resolved.occurrence["path"]
+    tree = parse(data)
+    mini_node = ted_format.mini_span(_node_at(tree, mini_path[:-1]),
+                                     _node_at(tree, mini_path))
     payload = ted_fields.asciiz_or_unset.encode("STARS")
     entry = next(item for item in script
-                 if item.start == mini_node.src_span.offset + 1)
+                 if item.start == mini_node.offset + 1)
     assert entry == Replace(
-        mini_node.src_span.offset + 1,
-        mini_node.src_span.offset + mini_node.src_span.length,
+        mini_node.offset + 1,
+        mini_node.offset + mini_node.length,
         bytes((len(payload),)) + payload,
     )
 

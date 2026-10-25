@@ -6,14 +6,14 @@ import pytest
 from eaw_formats.ted_format import (
     ANY, Grammar, V1_GRAMMAR,
     ChunkBody, ChunkNode, Degradation, MiniBody, MiniNode, RawBody,
-    SrcSpan, TedFile, TedParseError, TedWriteError, parse,
+    RelSpan, SrcSpan, TedFile, TedParseError, TedWriteError, parse,
 )
 import ted_fixtures as fx
 from eaw_formats import ted_format
 
 
 def test_model_construction_and_error_fields():
-    mini = MiniNode(12, b"GRASS.TGA\x00", SrcSpan(24, 12))
+    mini = MiniNode(12, b"GRASS.TGA\x00", RelSpan(8, 12))
     leaf = ChunkNode(0x00, 0x0000000C, MiniBody([mini]), SrcSpan(16, 20))
     root = ChunkNode(0x01, 0x80000014, ChunkBody([leaf]), SrcSpan(0, 28))
     ted = TedFile(roots=[root], tail=b"\xFF", degradations=[])

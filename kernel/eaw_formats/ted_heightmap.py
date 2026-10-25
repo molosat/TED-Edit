@@ -26,7 +26,7 @@ from numbers import Integral
 import numpy as np
 
 from . import ted_canvas, ted_objects, ted_passability, ted_populate, ted_terrain
-from .ted_format import TedParseError, parse
+from .ted_format import TedParseError, mini_span, parse
 
 __all__ = ["HeightmapRefusal", "height_range", "import_heights",
            "recompute_heights", "export_heights"]
@@ -138,7 +138,8 @@ def _write(raw, ted, before, samples, *, original_grid=None):
         patched = bytearray(staged)
         expected = {}
         for record in ted_objects._object_records(ted):
-            minis = ted_objects._transform_minis(record)
+            transform = ted_objects._transform_chunk(record)
+            minis = None if transform is None else transform.body.minis
             pos = [m for m in minis or () if m.mini_id == 0x04]
             ids = [m for m in minis or () if m.mini_id == 0x00]
             if len(pos) != 1 or len(pos[0].payload) != 12 or len(ids) != 1 or len(ids[0].payload) != 4:
@@ -150,7 +151,7 @@ def _write(raw, ted, before, samples, *, original_grid=None):
                     + _F(_F(z0) - _terrain_height(original_grid, x, y)))
             if not np.isfinite(z1):
                 raise HeightmapRefusal("object-height-out-of-range", "object height is not finite")
-            struct.pack_into("<f", patched, pos[0].src_span.offset + 2 + 8, z1)
+            struct.pack_into("<f", patched, mini_span(transform, pos[0]).offset + 2 + 8, z1)
             expected[record.src_span.offset] = (x, y, float(z1))
         staged = bytes(patched)
         moved = parse(staged)
