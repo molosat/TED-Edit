@@ -111,6 +111,54 @@ class AssetModel(QAbstractListModel):
         self.loading.clear()
         self.endResetModel()
 
+    def update(self, cards, *, keep_features=False):
+        """Show ``cards`` as replace would, changing only the rows that
+        differ when the list keeps its keys in order, or moves one key (a
+        type that enters or leaves the map moves its card between the map
+        and game sections). A kept card is the shown card object with every
+        field equal, so its image entry stands; a feature card (a decal cell
+        or track texture, whose image comes from controller state) is kept
+        so only with ``keep_features`` (that state unchanged since the shown
+        cards were made). Anything else resets the model. The caller decides
+        that the other image sources are the ones the shown cards were made
+        with."""
+        old = self.cards
+        rows = {(c.name, c.kind): i for i, c in enumerate(cards)}
+        if not old or len(old) != len(cards) or len(rows) != len(cards):
+            return self.replace(cards)
+        moved = [i for i, (a, b) in enumerate(zip(old, cards)) if a.name != b.name or a.kind != b.kind]
+        if moved:
+            lo, hi = moved[0], moved[-1]
+            shown = [(c.name, c.kind) for c in old[lo:hi + 1]]
+            keys = [(c.name, c.kind) for c in cards[lo:hi + 1]]
+            if shown[1:] == keys[:-1] and shown[0] == keys[-1]:
+                source, target = lo, hi            # one card moved down
+            elif shown[:-1] == keys[1:] and shown[-1] == keys[0]:
+                source, target = hi, lo            # one card moved up
+            else:
+                return self.replace(cards)
+            self.beginRemoveRows(QModelIndex(), source, source)
+            gone = old.pop(source)
+            self.loading.discard(gone)
+            self.images.pop((id(gone), gone.path), None)
+            self.endRemoveRows()
+            self.beginInsertRows(QModelIndex(), target, target)
+            old.insert(target, cards[target])
+            self.rows = rows
+            self.endInsertRows()
+        changed = []
+        for row, (now, card) in enumerate(zip(old, cards)):
+            # Every field equal (AssetCard keeps its fields in __dict__).
+            if now is card or ((keep_features or card.feature is None) and now.__dict__ == card.__dict__):
+                continue
+            self.loading.discard(now)
+            self.images.pop((id(now), now.path), None)
+            old[row] = card
+            changed.append(row)
+        self.rows = rows
+        if changed:
+            self.notify_rows(changed, roles=[])
+
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid() or not 0 <= index.row() < len(self.cards):
             return None
@@ -181,9 +229,10 @@ class AssetModel(QAbstractListModel):
         self.images.pop((id(card), card.path), None)
         return row
 
-    def notify_rows(self, rows):
-        """Emit one dataChanged per run of adjacent changed rows."""
-        roles = [Qt.DecorationRole, Qt.ToolTipRole]
+    def notify_rows(self, rows, roles=None):
+        """Emit one dataChanged per run of adjacent changed rows (``roles``
+        [] for every role)."""
+        roles = [Qt.DecorationRole, Qt.ToolTipRole] if roles is None else roles
         start = previous = None
         for row in sorted(row for row in rows if 0 <= row < len(self.cards)):
             if start is not None and row == previous + 1:
@@ -194,6 +243,11 @@ class AssetModel(QAbstractListModel):
             start = previous = row
         if start is not None:
             self.dataChanged.emit(self.index(start), self.index(previous), roles)
+
+
+def _card_fields(card):
+    return (card.name, card.kind, card.choice, card.category, card.source, card.chip, card.path,
+            card.failure, card.feature)
 
 
 class _AssetFilter(QSortFilterProxyModel):
@@ -392,6 +446,11 @@ class AssetBrowser(QWidget):
         self.links.connect(window.thumbnail_manager.card_failed, self.card_failed)
         self.links.connect(window.thumbnail_manager.progress, self.progress_changed)
         self._catalogue_signature = None
+        # (document, game data) the shown cards' images were read with, and
+        # the feature generation (decal atlas, track textures) they show.
+        self._card_sources = None
+        self._feature_generation = 0
+        self._card_features = None
         self.texture_sources = None
         self._selected_key = None
         self._preview_key = None
@@ -420,6 +479,7 @@ class AssetBrowser(QWidget):
 
     def _feature_changed(self, name):
         if name in ("atlas", "texture_names", "texture_images"):
+            self._feature_generation += 1    # the feature cards' images changed
             self.catalogue_stale()
 
     def document_replaced(self, kind, _document=None):
@@ -476,8 +536,16 @@ class AssetBrowser(QWidget):
             self._preview_key = self.preview.card.name, self.preview.card.kind
         if doc is None:
             self.model.replace([])
+            self._card_sources = None
             self._restore_cards()
             return
+        game = self.window.game_data
+        # The image sources: a card's image is read from its path, the game
+        # (textures) or the controllers (feature cards: their generation).
+        sources = (doc, game)
+        incremental = self._card_sources is not None and all(a is b for a, b in zip(self._card_sources, sources))
+        keep_features = incremental and self._card_features == self._feature_generation
+        card = self._card_maker(incremental, keep_features)
         cards = []
         if provider is not None:
             manager = self.window.thumbnail_manager
@@ -486,18 +554,24 @@ class AssetBrowser(QWidget):
             choices = {}
             for choice in sorted(provider.choices(), key=lambda c: ("map", "index", "game", "xml").index(c.source)):
                 choices.setdefault(choice.name, choice)
-            cards = [AssetCard(c.name, doc.kind, c, provider.category(c), c.source, provider.chip(c),
-                               str(manager.path(c.name, doc.kind) or ""), failures.get((c.name, doc.kind), ""))
-                     for c in choices.values()]
+            values = list(choices.values())
+            meta = provider.categories_and_chips(values)
+            kind = doc.kind
+            cards = [card(c.name, kind, c, category, c.source, chip,
+                          str(manager.path(c.name, kind) or ""), failures.get((c.name, kind), ""))
+                     for c, (category, chip) in zip(values, meta)]
         if doc.kind == "land":
-            cards.extend(self._feature_cards())
+            cards.extend(self._feature_cards(card))
         textures = set(filter(None, doc.layer_names))
-        game = self.window.game_data
         self.texture_sources = _TextureSources(game) if game is not None else None
         textures.update(getattr(game, "texture_catalog", ()) or ())
-        cards.extend(AssetCard(name, "texture", category="Texture", source="Material / game", chip="Textures")
+        cards.extend(card(name, "texture", category="Texture", source="Material / game", chip="Textures")
                      for name in sorted(textures))
-        self.model.replace(cards)
+        if incremental:
+            self.model.update(cards, keep_features=keep_features)
+        else:
+            self.model.replace(cards)
+        self._card_sources, self._card_features = sources, self._feature_generation
         self._restore_cards()
         self._schedule_priority()
 
@@ -517,18 +591,39 @@ class AssetBrowser(QWidget):
         order = shown[first:] + shown[:first] + cards
         self.window.thumbnail_manager.prioritize([(card.name, card.kind) for card in order])
 
-    def _feature_cards(self):
+    def _feature_cards(self, card=AssetCard):
         """Sixteen decal atlas cells and one card per track texture (§3.2)."""
         from ..controllers.features import ATLAS_CELLS, ATLAS_MISSING
         hub = self.window.controllers
         missing = "" if hub.decals.atlas() is not None else ATLAS_MISSING
-        cards = [AssetCard(f"Decal {column},{row}", "decal", category="Decal", source="D_MASTER_DECAL",
-                           chip="Decals", failure=missing, feature=(column, row))
+        cards = [card(f"Decal {column},{row}", "decal", category="Decal", source="D_MASTER_DECAL",
+                      chip="Decals", failure=missing, feature=(column, row))
                  for row in range(ATLAS_CELLS) for column in range(ATLAS_CELLS)]
-        cards.extend(AssetCard(name, "track_texture", category="Track texture", source="Game textures",
-                               chip="Tracks", feature=name)
+        cards.extend(card(name, "track_texture", category="Track texture", source="Game textures",
+                          chip="Tracks", feature=name)
                      for name in hub.tracks.texture_names())
         return cards
+
+    def _card_maker(self, incremental, keep_features):
+        """AssetCard(...), or the shown card of that key when every field is
+        equal and AssetModel.update would keep it anyway (``incremental``:
+        the same image sources; a feature card only with ``keep_features``):
+        the update then skips it by identity."""
+        if not incremental:
+            return AssetCard
+        shown, rows = self.model.cards, self.model.rows
+
+        def card(name, kind, choice=None, category="Unknown", source="", chip="Props", path="", failure="",
+                 feature=None):
+            row = rows.get((name, kind))
+            if row is not None and (keep_features or feature is None):
+                old = shown[row]
+                if (old.name == name and old.kind == kind and old.choice == choice and old.category == category
+                        and old.source == source and old.chip == chip and old.path == path
+                        and old.failure == failure and old.feature == feature):
+                    return old
+            return AssetCard(name, kind, choice, category, source, chip, path, failure, feature)
+        return card
 
     def _restore_cards(self):
         if self._selected_key:

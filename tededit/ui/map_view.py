@@ -1248,8 +1248,11 @@ class MapView(QGraphicsView):
                     marker = None
                 if marker is None:
                     marker = self._new_marker(row, model, selected)
-                elif marker.data(0) != row:
-                    marker.setData(0, row)
+                else:
+                    if marker.data(0) != row:
+                        marker.setData(0, row)
+                    if marker.data(1) is not obj:
+                        marker.setData(1, obj)     # equal: hold the shown object itself
                 if marker.isSelected() != (obj.objectid in selected):
                     marker.setSelected(obj.objectid in selected)
                 markers.append(marker)
@@ -1274,6 +1277,8 @@ class MapView(QGraphicsView):
                         obj = objects[row]
                         old = shown[row]
                         if old is obj or old == obj:
+                            if old is not obj:
+                                self.markers[row].setData(1, obj)
                             shown[row] = obj
                             continue
                         if (old.type_crc == obj.type_crc and old.has_team_entry == obj.has_team_entry
@@ -1291,13 +1296,21 @@ class MapView(QGraphicsView):
                         shown[row] = obj
                     return
             # Objects were added or removed: unchanged markers keep their
-            # items, and only rows that moved are renumbered.
+            # items, and only rows that moved are renumbered. Every marker
+            # holds its row and the very object shown there (data 0 and 1),
+            # so a leading run of rows that show the same objects, none of
+            # them changed, keeps its markers as the walk below would.
             from collections import defaultdict, deque
+            start = 0
+            for old, obj in zip(shown, objects):
+                if old is not obj or obj.objectid in changed:
+                    break
+                start += 1
             held = defaultdict(deque)
-            for marker, obj in zip(self.markers, shown):
+            for marker, obj in zip(self.markers[start:], shown[start:]):
                 held[obj.objectid].append((marker, obj))
-            markers = []
-            for row, obj in enumerate(objects):
+            markers = self.markers[:start]
+            for row, obj in enumerate(objects[start:], start):
                 entry = held[obj.objectid].popleft() if held[obj.objectid] else None
                 if entry is not None and entry[1] is not obj and (obj.objectid in changed or entry[1] != obj):
                     self.scene().removeItem(entry[0])

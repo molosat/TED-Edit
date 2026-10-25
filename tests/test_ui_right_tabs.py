@@ -354,15 +354,36 @@ def test_legacy_incremental_changed_ids(make_window, monkeypatch, app):
     original = table.setItem
     monkeypatch.setattr(table, "setItem", lambda row, col, item: (cells.append((row, col)), original(row, col, item)))
     monkeypatch.setattr(window, "_refresh_templates", lambda: pytest.fail("Types unchanged"))
+    dock = window.objects_dock
+
+    def snapshot():
+        return [[table.item(r, c) for c in range(table.columnCount())] for r in range(table.rowCount())],                [[table.item(r, c).text() for c in range(table.columnCount())] for r in range(table.rowCount())]
+
+    def row_of(oid):
+        return next(r for r in range(table.rowCount()) if table.item(r, 0).data(Qt.UserRole) == oid)
+
+    items, texts = snapshot()
     window.controllers.objects.move_object(11, 140, 140)
     app.processEvents()
-    columns = table.columnCount()                   # one row's cells, Category included (G20)
-    assert len(cells) == columns == 7
-    cells.clear()
+    assert table.columnCount() == 7                 # Category included (G20)
+    # RT8: existing rows keep their items; only the moved row's texts that
+    # differ are rewritten, to what a new row would hold.
+    after_items, after_texts = snapshot()
+    row11 = row_of(11)
+    assert not cells and after_items == items
+    assert after_texts[row11] == list(dock._row_values(window.document.object(11)))
+    assert after_texts[row11] != texts[row11]
+    assert all(after_texts[r] == texts[r] for r in range(len(texts)) if r != row11)
     window.controllers.objects.select(range(11, 61))
+    items, texts = snapshot()
     assert window.controllers.objects.set_field("health", 10)
     app.processEvents()
-    assert len(cells) == 50 * columns and table.item(100, 2) is retained
+    after_items, after_texts = snapshot()
+    rows = {row_of(oid) for oid in range(11, 61)}
+    assert not cells and after_items == items and table.item(100, 2) is retained
+    assert all(after_texts[r] == list(dock._row_values(window.document.object(table.item(r, 0).data(Qt.UserRole))))
+               for r in rows)
+    assert all(after_texts[r] == texts[r] for r in range(len(texts)) if r not in rows)
 
 
 def test_outliner_filter_preserves_selection_without_kernel(modern_objects, monkeypatch):

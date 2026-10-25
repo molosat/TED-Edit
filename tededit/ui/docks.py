@@ -205,10 +205,22 @@ class ObjectsDock(QDockWidget):
                     row = self.table.rowCount()
                     self.table.insertRow(row)
                     ids.append(obj.objectid)
+                # A row's items hold its texts, the id (column 0) and the
+                # type tooltip (column 1) only: an existing item is given the
+                # values it lacks, as a new one would be made with them (a
+                # move rewrites three of seven texts).
                 for col, value in enumerate(self._row_values(obj)):
-                    self.table.setItem(row, col, QTableWidgetItem(value))
-                self.table.item(row, 0).setData(Qt.UserRole, obj.objectid)
-                self.table.item(row, 1).setToolTip(f"0x{obj.type_crc:08X}")
+                    item = self.table.item(row, col)
+                    if item is None:
+                        self.table.setItem(row, col, QTableWidgetItem(value))
+                    elif item.text() != value:
+                        item.setText(value)
+                first, second = self.table.item(row, 0), self.table.item(row, 1)
+                if first.data(Qt.UserRole) != obj.objectid:
+                    first.setData(Qt.UserRole, obj.objectid)
+                tip = f"0x{obj.type_crc:08X}"
+                if second.toolTip() != tip:
+                    second.setToolTip(tip)
                 written.append(row)
         finally:
             self.table.blockSignals(False)

@@ -149,17 +149,44 @@ class TemplateProvider:
         on the real map (about 15 ms of a placement and of its undo)."""
         if not self.xml:
             return "Unknown"
-        cached = getattr(self, "_categories", None)
-        if cached is None or cached[0] is not self.xml:
-            cached = self._categories = (self.xml, {})
-        names = cached[1]
+        names = self._catalogue_memo()[0]
         category = names.get(choice.name)
         if category is None:
             category = names[choice.name] = editor_category(self.xml.definitions, choice.name)
         return category
 
+    def _catalogue_memo(self):
+        """(categories, chips) by type name, for the current catalogue object."""
+        cached = getattr(self, "_categories", None)
+        if cached is None or cached[0] is not self.xml:
+            cached = self._categories = (self.xml, {}, {})
+        return cached[1:]
+
     def chip(self, choice) -> str:
-        return browser_chip(self.category(choice), choice.name)
+        """browser_chip of the category, kept per name with the categories
+        (a function of the catalogue and the name)."""
+        category = self.category(choice)
+        if not self.xml:
+            return browser_chip(category, choice.name)
+        chips = self._catalogue_memo()[1]
+        chip = chips.get(choice.name)
+        if chip is None:
+            chip = chips[choice.name] = browser_chip(category, choice.name)
+        return chip
+
+    def categories_and_chips(self, choices):
+        """[(category(c), chip(c)) for c in choices], reading the memo once."""
+        if not self.xml:
+            return [(self.category(c), self.chip(c)) for c in choices]
+        names, chips = self._catalogue_memo()
+        out = []
+        for c in choices:
+            name = c.name
+            category, chip = names.get(name), chips.get(name)
+            if category is None or chip is None:
+                category, chip = self.category(c), self.chip(c)
+            out.append((category, chip))
+        return out
 
     def enabled(self, choice):
         if choice.source == "map":

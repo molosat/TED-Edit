@@ -218,13 +218,31 @@ def _behaviour_gate(field, document, ids, hidden_ids, provider):
     return True, ""
 
 
+def _record_minis(obj):
+    """The record's (mini id, payload) pairs, as the roster read them."""
+    return dict(obj.fields).get("object.transform_minis", ())
+
+
+def record_inputs(field, row, oid, obj, payloads):
+    """Everything of the record that _record_refusal reads for ``field``,
+    with ``payloads(mini_id)`` the record's payloads of one mini id in
+    record order: the object id (in the reason), the type (its
+    Layer_Z_Adjust), the field's own mini payloads and, for the rotation,
+    the 0x12 mirror's. Equal inputs give an equal refusal under the same
+    document, catalogue and Layer_Z_Adjust reader (the memo's holder
+    compares those); a move leaves every other field's inputs alone."""
+    return (oid, obj.type_crc, tuple(payloads(row.mini_id)),
+            tuple(payloads(0x12)) if field.kernel == "object.rotation" else None)
+
+
 def _record_refusal(field, row, document, oid, obj):
     """One roster record's refusal for a mini-backed field, None when it
     passes. A function of the record, the field's kernel row and the
-    type's Layer_Z_Adjust only (field_gate's ``memo`` keys on that)."""
+    type's Layer_Z_Adjust only (field_gate's ``memo`` keys on that;
+    record_inputs names exactly the parts of the record it reads)."""
     def refused(reason):
         return False, f"OBJECTID {oid}: {reason}"
-    minis = dict(obj.fields).get("object.transform_minis", ())
+    minis = _record_minis(obj)
     payloads = [payload for mini, payload in minis if mini == row.mini_id]
     if len(payloads) != 1:
         return refused(f"cannot set {field.kernel!r}: structural resolution is "
@@ -256,8 +274,9 @@ def field_gate(field: ObjectField, document: "MapDocument", objectids: Iterable[
                hidden_ids=frozenset(), provider=None, memo=None) -> tuple[bool, str]:
     """Preflight held roster data; full atomic validation belongs to commit.
 
-    ``memo(field_key, record, compute)`` may answer a record's check from an
-    earlier call (the Properties panel's per-record cache); a commit's
+    ``memo(field_key, record, compute, inputs)`` may answer a record's check
+    from an earlier call (the Properties panel's per-record cache), with
+    ``inputs(payloads)`` the record_inputs the check reads; a commit's
     validation passes none."""
     try:
         if document is None: return False, "Open a map"
@@ -282,7 +301,8 @@ def field_gate(field: ObjectField, document: "MapDocument", objectids: Iterable[
             if memo is None:
                 refusal = _record_refusal(field, row, document, oid, obj)
             else:
-                refusal = memo(field.key, obj, partial(_record_refusal, field, row, document, oid, obj))
+                refusal = memo(field.key, obj, partial(_record_refusal, field, row, document, oid, obj),
+                               partial(record_inputs, field, row, oid, obj))
             if refusal is not None:
                 return refusal
         return True, ""

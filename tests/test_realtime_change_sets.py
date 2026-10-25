@@ -1041,10 +1041,10 @@ def test_the_record_gate_memo_follows_a_corrupt_record(objects_window, app):
     field = field_for("angle_z")
     calls = []
 
-    def memo(key, record, compute):
+    def memo(key, record, compute, inputs=None):
         calls.append(record)
         objects._hold_record_gates()
-        return objects._record_gate(key, record, compute)
+        return objects._record_gate(key, record, compute, inputs)
 
     assert field_gate(field, doc, (good.objectid,), memo=memo) == field_gate(field, doc, (good.objectid,))
     roster = doc.objects

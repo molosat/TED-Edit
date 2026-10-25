@@ -377,9 +377,27 @@ class MapDocument:
         if "objects" in self.errors:
             return False
         try:
-            return self.editable or kernel.document_kind(self.tree) == "space"
+            return self.editable or self._tree_kind() == "space"
         except Exception:
             return False
+
+    def _tree_kind(self):
+        """kernel.document_kind(self.tree), or its exception, kept with the
+        tree object when it is sealed (its header cannot change): the chrome
+        asks for every tool's availability at each turn."""
+        tree = self.tree
+        held = getattr(self, "_kind_memo", None)
+        if held is not None and held[0] is tree:
+            kind, error = held[1], held[2]
+        else:
+            try:
+                kind, error = kernel.document_kind(tree), None
+            except Exception as exc:
+                kind, error = None, exc
+            self._kind_memo = (tree, kind, error) if kernel.is_sealed(tree) else None
+        if error is not None:
+            raise error.with_traceback(None)
+        return kind
 
     def _object_snapshot(self):
         return (tuple(self.pending_object_ops), self.objects, self._object_preview_bytes,
@@ -666,8 +684,16 @@ class MapDocument:
         data = self._object_preview_bytes
         recent = getattr(self, "_behaviour_caches", ())
         if not recent or recent[0][0] is not data:
-            cache = (next((entry for entry in recent if entry[0] is data), None)
-                     or self._carried_behaviours(data, recent[0] if recent else None))
+            cache = next((entry for entry in recent if entry[0] is data), None)
+            if cache is None:
+                cache = self._carried_behaviours(data, recent[0] if recent else None)
+            elif not cache[2] and recent:
+                # Undo or redo back to these bytes, whose index went when
+                # they left the front: the departing index, if it is proven
+                # to answer for them, saves a scan of every record.
+                carried = self._carried_index(recent[0])
+                if carried is not None:
+                    cache[2].extend(carried)
             others = tuple(entry for entry in recent if entry is not cache)
             for older in others:
                 older[2].clear()      # keep their values, not their trees' indexes
@@ -698,28 +724,13 @@ class MapDocument:
         kept value's record is that same node, or its lookup refused (which
         depends on the index alone). Anything else starts empty."""
         entry = (data, {}, [])
-        if previous is None or not previous[2] or previous[2][1] is None:
+        carried = self._carried_index(previous)
+        if carried is None:
             return entry
-        from . import fields
         objects = kernel.import_kernel_module("ted_objects")
-        index, before = previous[2]
-        ted = fields.view(self).ted
-        if not kernel.is_sealed(ted):
-            return entry            # shared nodes are unchanged only where sealed
-        try:
-            records = objects._object_records(ted)
-        except objects.ObjectError:
-            return entry
-        if len(records) != len(before):
-            return entry
-        for old, record in zip(before, records):
-            if old is record:
-                continue
-            minis, old_minis = objects._transform_minis(record), objects._transform_minis(old)
-            if (minis is None or old_minis is None
-                    or objects._u32(minis, objects._OBJECTID) != objects._u32(old_minis, objects._OBJECTID)):
-                return entry
-        entry[2].extend((index, records))
+        index, records = carried
+        before = previous[2][1]
+        entry[2].extend(carried)
         for key, result in previous[1].items():
             try:
                 row = index.resolve(key[1])
@@ -729,6 +740,36 @@ class MapDocument:
             if records[row] is before[row]:
                 entry[1][key] = result
         return entry
+
+    def _carried_index(self, previous):
+        """(index, records) for the current preview's parse from
+        ``previous`` (another preview's behaviour cache), or None: its index
+        answers exactly as a fresh one when the current parse lists as many
+        records and each holds the OBJECTID the record at its place held
+        (the same sealed node, or a new one whose transform reads the same
+        id); the index reads nothing else."""
+        if previous is None or not previous[2] or previous[2][1] is None:
+            return None
+        from . import fields
+        objects = kernel.import_kernel_module("ted_objects")
+        index, before = previous[2]
+        ted = fields.view(self).ted
+        if not kernel.is_sealed(ted):
+            return None             # shared nodes are unchanged only where sealed
+        try:
+            records = objects._object_records(ted)
+        except objects.ObjectError:
+            return None
+        if len(records) != len(before):
+            return None
+        for old, record in zip(before, records):
+            if old is record:
+                continue
+            minis, old_minis = objects._transform_minis(record), objects._transform_minis(old)
+            if (minis is None or old_minis is None
+                    or objects._u32(minis, objects._OBJECTID) != objects._u32(old_minis, objects._OBJECTID)):
+                return None
+        return index, records
 
     def _read_behaviour(self, name, objectid, index_holder):
         """(value, refusal message) as the kernel reader returns or raises
@@ -837,9 +878,9 @@ class MapDocument:
     def _move_resolved_objects(self, resolved):
         """Commit the shared resolver's positions, retaining per-move drag Z."""
         # Keep the kernel's frame/permission/bounds validation at commit only.
-        operations = [kernel.ObjectOperation("move", oid,
-            kernel.object_position(self.tree, self.heights, *position, keep_z=True))
-            for oid, position in resolved.items()]
+        positions = kernel.object_positions(self.tree, self.heights, resolved.values(), keep_z=True)
+        operations = [kernel.ObjectOperation("move", oid, position)
+                      for oid, position in zip(resolved, positions)]
         return self._apply_objects(operations, "Move objects")
 
     def move_object(self, objectid, x, y, *, keep_z=False, z=None):
@@ -1558,7 +1599,7 @@ class MapDocument:
         if self.heights is None:
             return False
         try:
-            return kernel.document_kind(self.tree) == "land"
+            return self._tree_kind() == "land"
         except Exception:
             # Partial reads remain viewable, but an ambiguous header cannot
             # authorize writes. Save still independently runs the kernel gate.

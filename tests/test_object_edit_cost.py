@@ -385,8 +385,10 @@ def test_behaviour_reads_are_kept_per_preview_for_undo(monkeypatch):
     assert doc.undo() and doc.marker_hint(11) is None and doc.marker_hint(12) is None
     assert doc.redo() and doc.marker_hint(11) == "guard" and doc.marker_hint(12) is None
     assert len(built) == reads
-    # An id not read before on a restored preview builds that preview's index again.
-    assert doc.undo() and doc.marker_hint(13) is None and len(built) == reads + 1
+    # An id not read before on a restored preview is answered by the index
+    # carried from the departing preview (RT8: every record keeps its id in
+    # place, so it answers as a fresh one would) without a new index.
+    assert doc.undo() and doc.marker_hint(13) is None and len(built) == reads
     # Only the current preview keeps an index (and with it a tree) alive.
     caches = doc._behaviour_caches
     assert caches[0][2] and not any(entry[2] for entry in caches[1:])

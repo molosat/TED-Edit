@@ -182,8 +182,66 @@ def verification_state(window):
             not window.verification_status.isHidden(), None if modern is None else not modern.isHidden())
 
 
+def _asset_browsers(window):
+    from tededit.ui.asset_browser import AssetBrowser
+    return [browser for browser in window.findChildren(AssetBrowser) if shiboken6.isValid(browser)]
+
+
+def _image_source(browser, card):
+    """Where a card's image is read from: its thumbnail path (type cards),
+    the game's textures (texture cards) or the controllers' feature state
+    (decal and track cards: the browser's feature generation)."""
+    if card.feature is not None:
+        return ("feature", browser._feature_generation, card.feature)
+    if card.chip == "Textures":
+        game = browser.window.game_data
+        return ("texture", None if game is None else id(game), browser.texture_sources is not None, card.name)
+    return ("path", card.path)
+
+
+def asset_state(window):
+    """Each asset browser's cards (every field, in order), each card's image
+    source, failure and loading state, its key index, the rows its filter
+    shows and the current card (RT8: incremental card updates). A held image
+    or a pending load must belong to a shown card under the key it was made
+    with (a reused card must hold nothing a full refresh would not give it)."""
+    from PySide6.QtCore import Qt
+    from tededit.ui.asset_browser import _card_fields
+    out = []
+    for browser in _asset_browsers(window):
+        model, proxy = browser.model, browser.proxy
+        shown = [proxy.index(row, 0).data(Qt.UserRole) for row in range(proxy.rowCount())]
+        current = browser.view.currentIndex().data(Qt.UserRole)
+        live = {id(card): card for card in model.cards}
+        stale_images = [key for key in model.images
+                        if key[0] not in live or live[key[0]].path != key[1]]
+        stale_loading = [(card.name, card.kind) for card in model.loading if live.get(id(card)) is not card]
+        out.append(dict(cards=[_card_fields(card) for card in model.cards], rows=dict(model.rows),
+                        images=[(_image_source(browser, card), card.failure, card in model.loading)
+                                for card in model.cards],
+                        stale_images=stale_images, stale_loading=stale_loading,
+                        rows_match=all(model.cards[row].name == key[0] and model.cards[row].kind == key[1]
+                                       for key, row in model.rows.items()),
+                        shown=[(card.name, card.kind) for card in shown],
+                        current=None if current is None else (current.name, current.kind),
+                        dirty=browser._catalogue_dirty))
+    return out
+
+
+def placement_state(window):
+    """The Legacy placement list's rows with their enabled state and reason."""
+    dock = getattr(window, "placement_dock", None)
+    if dock is None or not shiboken6.isValid(dock):
+        return None
+    combo = dock.types
+    items = combo.model()
+    return (tuple((combo.itemText(i), repr(combo.itemData(i)), items.item(i).isEnabled(), items.item(i).toolTip())
+                  for i in range(combo.count())), combo.currentIndex(), dock.notice.text())
+
+
 def state(window):
     return dict(view=view_state(window.view), dock=dock_state(window.objects_dock),
+                assets=asset_state(window), placement=placement_state(window),
                 verification=verification_state(window),
                 widgets=widgets_state(window), actions=actions_state(window),
                 controllers=controllers_state(window), title=window.windowTitle(),
@@ -221,6 +279,11 @@ def full_resync(window):
     for editor in _environment_editors(window):      # Legacy's dock and Modern's page
         editor.refresh(force=True)
     window._refresh_height_map()
+    window._refresh_templates()
+    for browser in _asset_browsers(window):
+        if not browser._catalogue_dirty:  # a dirty (hidden) browser refreshes when shown
+            browser._card_sources = None  # rebuild every card (the reset path)
+            browser.refresh_catalogue()
     window.session.set_selection(selection)
     window._set_selection(selection)
     window._terrain_dirty = True

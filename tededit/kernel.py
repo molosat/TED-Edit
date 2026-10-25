@@ -154,6 +154,12 @@ _readonly_parse_cache = OrderedDict()
 # The autosave worker and the GUI thread both read through this cache.
 _readonly_parse_lock = threading.RLock()
 _READONLY_PARSE_CACHE_SIZE = 4
+# Entries the cache displaced, freed at the editor's next settle
+# (release_retired_parses) rather than inside the edit that displaced them:
+# dropping a real map's last reference to a tree is ~7 ms of deallocation.
+# Nothing reads them; at most _RETIRED_LIMIT wait, older ones go at once.
+_retired_parses = []
+_RETIRED_LIMIT = 2
 
 
 @paused
@@ -191,7 +197,10 @@ def _remember_readonly(raw, tree):
         _readonly_parse_cache[key] = (raw, tree)
         _readonly_parse_cache.move_to_end(key)
         while len(_readonly_parse_cache) > _READONLY_PARSE_CACHE_SIZE:
-            _readonly_parse_cache.popitem(last=False)
+            _retired_parses.append(_readonly_parse_cache.popitem(last=False)[1])
+        overflow = _retired_parses[:-_RETIRED_LIMIT] if len(_retired_parses) > _RETIRED_LIMIT else ()
+        del _retired_parses[:len(overflow)]
+    del overflow                         # freed here, outside the lock
     # Keep later collections from scanning the long-lived tree.
     collector.retain()
     return tree
@@ -350,6 +359,23 @@ def forget_readonly_parses(keep=()):
     with _readonly_parse_lock:
         for key in [key for key in _readonly_parse_cache if key not in keep]:
             del _readonly_parse_cache[key]
+    release_retired_parses()
+
+
+def retired_parses_pending():
+    """Whether displaced parses wait for release_retired_parses."""
+    return bool(_retired_parses)
+
+
+def release_retired_parses():
+    """Free the parses the read-only cache displaced since the last call
+    (the editor calls it when edits settle); returns how many went."""
+    with _readonly_parse_lock:
+        retired = _retired_parses[:]
+        _retired_parses.clear()
+    count = len(retired)
+    del retired
+    return count
 
 
 def document_kind_of(raw: bytes) -> str:
@@ -978,6 +1004,9 @@ def _decoded_object_fields(objects, tree, *, records=None):
     registry = import_kernel_module("ted_fields").REGISTRY
     if records is None:
         records = objects._object_records(tree)
+    # The registry's object rows, in registry order, chosen once per call.
+    rows = [(name, row) for name, row in registry.items()
+            if name.startswith("object.") and row.mini_id is not None]
     decoded = []
     for record in records:
         minis = objects._transform_minis(record) or ()
@@ -985,8 +1014,7 @@ def _decoded_object_fields(objects, tree, *, records=None):
         # Selection-time field gates must never reparse or plan kernel writes.
         values = [("object.transform_minis", tuple((mini.mini_id, bytes(mini.payload))
                                                    for mini in minis))]
-        for name, row in registry.items():
-            if not name.startswith("object.") or row.mini_id is None: continue
+        for name, row in rows:
             hits = [mini for mini in minis if mini.mini_id == row.mini_id]
             if len(hits) == 1:
                 try: values.append((name, row.codec.decode(bytes(hits[0].payload))))
@@ -1040,29 +1068,42 @@ def incremental_object_roster(data, previous, operations):
             expected.remove(op.objectid)
     m = _modules(editing=False)
     tree = parse_readonly(data)
-    roster = m.objects.objects_roster(tree)
-    if [obj.objectid for obj in roster] != expected:
+    roster_fields = getattr(m.objects, "roster_fields", None)
+    if roster_fields is not None:
+        # objects_roster's reads and refusals, as rows: (objectid, type CRC,
+        # position, rotation) per record in list order, and the team keys
+        # (has_team_entry is ``objectid in team``), without an ObjectRead
+        # per record.
+        rows, team = roster_fields(tree)
+    else:                            # a kernel before roster_fields
+        roster = m.objects.objects_roster(tree)
+        rows = [(obj.objectid, obj.type_crc, obj.position, obj.rotation) for obj in roster]
+        team = {obj.objectid for obj in roster if obj.has_team_entry}
+    if [row[0] for row in rows] != expected:
         return object_roster(data)
     records = m.objects._object_records(tree)
-    if len(records) != len(roster):
+    if len(records) != len(rows):
         return object_roster(data)
     entries = {obj.objectid: obj for obj in previous}
     # Synthesis may regenerate team membership for existing owner types too.
     # These records are collateral changes of the placement, not untouched.
-    for obj in roster:
-        held = entries.get(obj.objectid)
-        if held is not None and (held.type_crc, held.position, held.rotation, held.has_team_entry) != (
-                obj.type_crc, tuple(obj.position), tuple(obj.rotation), obj.has_team_entry):
-            touched.add(obj.objectid)
-    selected = [obj for obj in roster if obj.objectid in touched]
-    changed_records = [records[obj.occurrence_index] for obj in selected]
+    selected = []
+    for index, (objectid, type_crc, position, rotation) in enumerate(rows):
+        held = entries.get(objectid)
+        if objectid in touched or (held is not None and (
+                held.type_crc, held.position, held.rotation, held.has_team_entry) != (
+                type_crc, tuple(position), tuple(rotation), objectid in team)):
+            touched.add(objectid)
+            selected.append(index)
+    changed_records = [records[index] for index in selected]
     states = _owner_health(m.objects, tree, records=changed_records)
     decoded = _decoded_object_fields(m.objects, tree, records=changed_records)
-    for index, obj in enumerate(selected):
-        entries[obj.objectid] = ObjectInfo(
-            obj.objectid, obj.type_crc, tuple(obj.position), tuple(obj.rotation),
-            obj.has_team_entry, *states[index], decoded[index])
-    return tuple(entries[obj.objectid] for obj in roster)
+    for n, index in enumerate(selected):
+        objectid, type_crc, position, rotation = rows[index]
+        entries[objectid] = ObjectInfo(
+            objectid, type_crc, tuple(position), tuple(rotation),
+            objectid in team, *states[n], decoded[n])
+    return tuple(entries[row[0]] for row in rows)
 
 
 def space_extent(tree):
@@ -1151,27 +1192,44 @@ def _current_height_grid(grid, heights, scale):
 
 def object_position(tree, heights, x, y, z, *, keep_z=False):
     """Kernel coordinates and bilinear model over the current terrain plane."""
+    return object_positions(tree, heights, ((x, y, z),), keep_z=keep_z)[0]
+
+
+def object_positions(tree, heights, points, *, keep_z=False):
+    """object_position of each (x, y, z) in ``points``, in order. The header
+    kind, the height grid and the space extent are functions of ``tree``
+    alone, so they are read once, at the point where the first per-point
+    call would read them: the first refusal is the one those calls raise."""
     import math
     m = _modules()
-    if not all(math.isfinite(float(v)) for v in (x, y, z)):
-        raise WriteRefusal("invalid-position", "Position must be finite")
-    kind = m.populate.header_kind(tree)
-    if kind == "land":
-        grid = _height_grid(tree)
-        # Consult E1 even with Alt: an unverified frame cannot authorize a move.
-        m.terrain.world_to_grid(grid, x, y)
-        units = m.terrain.CELL_WORLD_UNITS
-        x, y = max(0., min(float(x), (grid.width-1)*units)), max(0., min(float(y), (grid.height-1)*units))
-        if not keep_z:
-            current = _current_height_grid(grid, heights, m.terrain.HEIGHT_SCALE)
-            gx, gy = m.terrain.world_to_grid(current, x, y)
-            z = m.terrain.sample_height(current, gx, gy)
-    elif kind == "space":
-        extent = space_extent(tree)
-        m.populate._check_space_bounds((x, y, z), extent)
-    else:
-        raise WriteRefusal("unsupported-kind", "Unknown map frame")
-    return float(x), float(y), float(z)
+    frame = None                     # (kind, grid or space extent), read once
+    out = []
+    for x, y, z in points:
+        if not all(math.isfinite(float(v)) for v in (x, y, z)):
+            raise WriteRefusal("invalid-position", "Position must be finite")
+        if frame is None:
+            kind = m.populate.header_kind(tree)
+            if kind == "land":
+                frame = kind, _height_grid(tree)
+            elif kind == "space":
+                frame = kind, space_extent(tree)
+            else:
+                raise WriteRefusal("unsupported-kind", "Unknown map frame")
+        kind, held = frame
+        if kind == "land":
+            grid = held
+            # Consult E1 even with Alt: an unverified frame cannot authorize a move.
+            m.terrain.world_to_grid(grid, x, y)
+            units = m.terrain.CELL_WORLD_UNITS
+            x, y = max(0., min(float(x), (grid.width-1)*units)), max(0., min(float(y), (grid.height-1)*units))
+            if not keep_z:
+                current = _current_height_grid(grid, heights, m.terrain.HEIGHT_SCALE)
+                gx, gy = m.terrain.world_to_grid(current, x, y)
+                z = m.terrain.sample_height(current, gx, gy)
+        else:
+            m.populate._check_space_bounds((x, y, z), held)
+        out.append((float(x), float(y), float(z)))
+    return out
 
 
 def preflight_object_moves(view, objectids):
@@ -1438,8 +1496,14 @@ def stage_object_operations(before, operations):
     return before
 
 
-def _placement_job(op):
-    """Validate one place/duplicate op's template and resolve its kernel job."""
+def _placement_job(op, validated=None):
+    """Validate one place/duplicate op's template and resolve its kernel job.
+
+    ``validated`` (one staging call's dict) holds the templates whose checks
+    passed in that call: parse_record and validate_template are functions of
+    the template's record bytes, type name and kind and the index's editor
+    build, so a later op with the very same template object and build passes
+    them as well (a line of 14 placements validated one template 14 times)."""
     m = _modules()
     if op.kind not in _SYNTHESIS_KINDS:
         raise WriteRefusal("unsupported-operation", f"Unknown object operation {op.kind}")
@@ -1450,9 +1514,13 @@ def _placement_job(op):
     templates = import_kernel_module("ted_templates")
     if op.index.editor_build != templates.E2_PROVEN_EDITOR_BUILD:
         raise WriteRefusal("editor-build", "Template index differs from the E2-proven build")
-    parsed, record = templates.parse_record(op.template.record_bytes)
-    templates.validate_template(parsed, record, op.template.type_name, op.template.kind,
-                                op.index.editor_build, templates.E2_PROVEN_EDITOR_BUILD)
+    key = (id(op.template), op.index.editor_build)
+    if validated is None or validated.get(key) is not op.template:
+        parsed, record = templates.parse_record(op.template.record_bytes)
+        templates.validate_template(parsed, record, op.template.type_name, op.template.kind,
+                                    op.index.editor_build, templates.E2_PROVEN_EDITOR_BUILD)
+        if validated is not None:
+            validated[key] = op.template
     plan = m.populate.validate_plan({"schema": m.populate.PLAN_SCHEMA_ID,
         "placements": [{"type": op.template.type_name, "at": list(op.value[:2]),
                         "z": op.value[2], "rotate": list(op.value[3:])}]})
@@ -1481,7 +1549,7 @@ def _synthesize_objects(before, tree, kind, ops):
     """
     m = _modules()
     batchable = m.populate.table_classes_have_records(tree)
-    run, merged = [], {}
+    run, merged, validated = [], {}, {}
     options = {"verify": "local"} if _local_requested(m.populate.synthesize, m.edit) else {}
 
     def flush():
@@ -1501,7 +1569,7 @@ def _synthesize_objects(before, tree, kind, ops):
 
     for op in ops:
         try:
-            job = _placement_job(op)
+            job = _placement_job(op, validated)
         except Exception:
             flush()
             raise

@@ -1147,16 +1147,20 @@ class MainWindow(QMainWindow):
         self._arm_idle_sweep()
 
     def _release_dropped(self):
-        """Free the undo entries dropped since the last settle, once no
-        gesture or dialog is open: freeing a length-changing pair's tree is a
-        few ms of GUI-thread work."""
+        """Free the undo entries dropped since the last settle, and the
+        parses the read-only cache displaced, once no gesture or dialog is
+        open: freeing a length-changing pair's tree, or a displaced parse, is
+        a few ms of GUI-thread work."""
         history = getattr(self.document, "history", None)
-        if history is None or not getattr(history, "dropped_pending", False):
+        dropped = history is not None and getattr(history, "dropped_pending", False)
+        if not dropped and not kernel.retired_parses_pending():
             return
         if self._sweep_blocked():
             self._release_timer.start(self.GESTURE_POLL_MS)
             return
-        history.release_dropped()
+        if dropped:
+            history.release_dropped()
+        kernel.release_retired_parses()
 
     def _schedule_overdue_sweep(self):
         """Run the due sweep when it becomes overdue, whatever edits come
@@ -2184,8 +2188,15 @@ class MainWindow(QMainWindow):
         catalogue = self.template_provider.xml
         if catalogue is None:
             return None
-        name = self._catalogue_names(catalogue).get(type_crc)
-        return None if name is None else layer_z_adjust(catalogue, name)
+        # Kept per catalogue object, as _catalogue_names is (an XmlCatalogue
+        # is immutable): the Properties panel asks for every selected object.
+        held = getattr(self, "_layer_z_values", None)
+        if held is None or held[0] is not catalogue:
+            held = self._layer_z_values = (catalogue, {})
+        if type_crc not in held[1]:
+            name = self._catalogue_names(catalogue).get(type_crc)
+            held[1][type_crc] = None if name is None else layer_z_adjust(catalogue, name)
+        return held[1][type_crc]
 
     def _placement_geometry(self, gx, gy, endx, endy, line):
         return self.controllers.objects.placement_geometry(gx, gy, endx, endy, line)
