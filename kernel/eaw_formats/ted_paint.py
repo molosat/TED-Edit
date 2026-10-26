@@ -19,7 +19,7 @@ from eaw_formats.ted_sculpt import (
     rasterize_region, reject_constant)
 from eaw_formats.ted_sculpt_evidence import canonical_json_sha256
 from eaw_formats.ted_terrain import (
-    LAYER_INDEX_MAX, HeightGrid, TerrainRefusal, read_height_grid)
+    LAYER_INDEX_MAX, HeightGrid, TerrainRefusal, _grid_parts, read_height_grid)
 
 __all__ = [
     "LayerSlot", "LayerTable", "LayerRefusal", "read_layer_table",
@@ -300,20 +300,22 @@ def registry_gate(original_bytes: bytes, staged_bytes: bytes, *,
     ``original_tree`` / ``staged_tree`` are parses of those bytes the
     caller holds; each replaces its parse only while it still represents
     its bytes (``ted_format.parse_reusing``)."""
+    # The grids are read as read_height_grid reads them, with its refusals
+    # (_grid_parts), without decoding every sample: the staged layer slots
+    # are byte 2 of each u32 sample.
     try:
         original = parse_reusing(original_bytes, original_tree)
         staged = parse_reusing(staged_bytes, staged_tree)
-        original_grid = read_height_grid(original)
-        staged_grid = read_height_grid(staged)
+        original_width, original_height, _ = _grid_parts(original)
+        staged_width, staged_height, staged_payload = _grid_parts(staged)
         original_table = read_layer_table(original)
         staged_table = read_layer_table(staged)
     except (TedParseError, TerrainRefusal) as exc:
         raise PopulateRefusal(
             "registry-gate", f"could not read staged map: {exc}") from exc
-    if (original_grid.width, original_grid.height) != (
-            staged_grid.width, staged_grid.height):
+    if (original_width, original_height) != (staged_width, staged_height):
         raise PopulateRefusal("registry-gate", "staged heightfield dimensions changed")
-    if any(not 0 <= v <= LAYER_INDEX_MAX for v in staged_grid.layer_indices):
+    if max(staged_payload[2::4]) > LAYER_INDEX_MAX:
         raise PopulateRefusal(
             "registry-gate", "staged layer index outside the loader bound [0, 63]")
     if original_table != staged_table:

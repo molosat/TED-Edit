@@ -19,6 +19,7 @@ from functools import lru_cache
 from .ted_format import ChunkBody, CopyOnWrite, MiniBody, RawBody, TedFile
 from .ted_objects import ObjectListUnreadable, _object_records, _transform_minis
 from .ted_shift import _mini, _one, _path, _raw
+from .ted_terrain import restaged
 
 
 def f32(v):
@@ -641,7 +642,8 @@ def _shadow_flag(ted):
     return matches[0]
 
 
-def compute_terrain_shadows(ted: TedFile, *, in_place: bool = True) -> TedFile:
+def compute_terrain_shadows(ted: TedFile, *, in_place: bool = True,
+                            restage_from: bytes | None = None) -> TedFile:
     """Bake current-grid byte 3 as Tools > Compute Terrain Shadows (Ctrl+E).
 
     Refusals preserve the tree and source cache; all other bytes are untouched.
@@ -649,7 +651,10 @@ def compute_terrain_shadows(ted: TedFile, *, in_place: bool = True) -> TedFile:
     leaves ``ted`` untouched and returns a copy-on-write tree that shares
     every node off the heightfield and terrain-properties paths with it and
     keeps no cached source, so a caller can bake a parse it still reads
-    (the tree its save gates share).
+    (the tree its save gates share). With ``in_place=False``,
+    ``restage_from`` (the bytes ``ted`` is the sealed parse of) makes that
+    copy carry its bytes when it can (``ted_terrain.restaged``); the
+    in-place bake ignores it.
     """
     terrain = _raw(ted, _path(1, 0x101, 5))
     payload = terrain.body.payload
@@ -676,6 +681,8 @@ def compute_terrain_shadows(ted: TedFile, *, in_place: bool = True) -> TedFile:
     if flag is not None:
         flag.payload = b'\x01'
     ted._source = None
+    if not in_place and restage_from is not None:
+        return restaged(private, restage_from)
     return ted
 
 

@@ -24,6 +24,7 @@ from eaw_formats.ted_terrain import (
     HeightGrid,
     TerrainRefusal,
     grid_to_world,
+    height_grid_dims,
     read_height_grid,
     world_z_to_s16,
 )
@@ -306,24 +307,101 @@ def differential_gate_multi(
                 raise TerrainRefusal(
                     "structure-ambiguous",
                     f"expected exactly one raw chunk at {_path_label(path)}")
-            located.append((cells[0].src_span.offset + 8, patch))
+            located.append((cells[0].src_span.offset + 8,
+                            len(cells[0].body.payload) // 4, patch))
         except (TedParseError, TerrainRefusal) as exc:
             raise PopulateRefusal(
                 "differential-gate",
                 f"could not validate original {label}: {exc}") from exc
 
     expected_file = bytearray(original_bytes)
-    for off, patch in located:
-        for index in patch.selected:
-            start = off + 4 * index
-            (original_u32,) = struct.unpack("<I", original_bytes[start:start + 4])
-            value = ((original_u32 & ~patch.byte_mask & 0xFFFFFFFF)
-                     | ((patch.expected[index] & 0xFFFFFFFF) & patch.byte_mask))
-            expected_file[start:start + 4] = struct.pack("<I", value)
+    np = _numpy()
+    for off, count, patch in located:
+        if (np is None or not _wide(patch)
+                or not _patch_numpy(np, expected_file, original_bytes, off, count, patch)):
+            _patch_python(expected_file, original_bytes, off, patch)
     if bytes(expected_file) != staged_bytes:
         raise PopulateRefusal(
             "differential-gate",
             "staged bytes differ outside the selected masked sample bytes")
+
+
+# Below this many selected elements the reference loop is the cheaper form
+# (the vectorised one reads the whole ``expected`` sequence).
+_NUMPY_PATCH_MIN = 8192
+
+
+# The selection containers the vectorised form takes: re-iterable, with a
+# len() that matches their iteration. Anything else (a one-shot iterator such
+# as a numpy .flat, a custom sequence) stays on the reference loop.
+_REPLAYABLE = (frozenset, set, list, tuple, range)
+
+
+def _wide(patch):
+    """Whether ``patch`` selects enough elements for the vectorised form."""
+    if type(patch.selected) not in _REPLAYABLE:
+        return False
+    try:
+        return len(patch.selected) >= _NUMPY_PATCH_MIN
+    except (TypeError, OverflowError):
+        return False
+
+
+def _numpy():
+    try:
+        import numpy
+    except ImportError:
+        return None
+    return numpy
+
+
+def _patch_python(expected_file, original_bytes, off, patch):
+    """Write ``patch`` into ``expected_file``: each selected element's
+    masked bytes from ``expected``, the rest from ``original_bytes``. The
+    reference form (the CLI tools promise standard-library-only use)."""
+    for index in patch.selected:
+        start = off + 4 * index
+        (original_u32,) = struct.unpack("<I", original_bytes[start:start + 4])
+        value = ((original_u32 & ~patch.byte_mask & 0xFFFFFFFF)
+                 | ((patch.expected[index] & 0xFFFFFFFF) & patch.byte_mask))
+        expected_file[start:start + 4] = struct.pack("<I", value)
+
+
+def _patch_numpy(np, expected_file, original_bytes, off, count, patch):
+    """_patch_python for every selected element at once, when numpy
+    imports. Takes only the inputs whose result it is proven to compute
+    exactly as the reference does: a mask that is a plain int in
+    [0, 0xFFFFFFFF], plain-int indices inside the chunk's ``count``
+    elements, and ``expected`` a tuple or list of plain ints that fit in
+    64 bits (``type(x) is int``: no bool, numpy scalar or array, whose
+    arithmetic the reference may refuse or compute otherwise). Returns
+    False, having written nothing, for anything else, which the reference
+    then writes, with its own errors or its writes outside the chunk.
+    test_ted_save_costs pins both forms against each other."""
+    mask = patch.byte_mask
+    if (type(mask) is not int or not 0 <= mask <= 0xFFFFFFFF
+            or off + 4 * count > len(original_bytes)):
+        return False
+    selected, expected = patch.selected, patch.expected
+    if type(expected) not in (tuple, list) or not all(type(value) is int for value in expected):
+        return False
+    if type(selected) not in _REPLAYABLE or not all(type(index) is int for index in selected):
+        return False
+    try:
+        indices = np.fromiter(selected, dtype=np.int64, count=len(selected))
+        values = np.array(expected, dtype=np.int64)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if indices.min() < 0 or indices.max() >= min(count, len(values)):
+        return False
+    # The reference's ``value & 0xFFFFFFFF`` on a Python int that fits in
+    # int64: two's complement for a negative one, the low 32 bits otherwise.
+    picked = (values[indices] & np.int64(0xFFFFFFFF)).astype(np.uint32)
+    keep, take = np.uint32(~mask & 0xFFFFFFFF), np.uint32(mask)
+    original = np.frombuffer(original_bytes, dtype="<u4", count=count, offset=off)
+    target = np.frombuffer(expected_file, dtype="<u4", count=count, offset=off)
+    target[indices] = (original[indices] & keep) | (picked & take)
+    return True
 
 
 def differential_gate(
@@ -366,16 +444,18 @@ def kernel_gate(original_bytes: bytes, staged_bytes: bytes, *,
 def registry_gate(original_bytes: bytes, staged_bytes: bytes, *,
                   original_tree=None, staged_tree=None) -> None:
     """Read both heightfields back and require matching dimensions.
-    The tree keywords are the caller's parses, as for kernel_gate."""
+    The tree keywords are the caller's parses, as for kernel_gate.
+
+    ``height_grid_dims`` refuses exactly as ``read_height_grid`` does (its
+    samples always decode once the dimensions and payload length pass), so
+    neither grid's samples are decoded."""
     try:
-        original_grid = read_height_grid(parse_reusing(original_bytes, original_tree))
-        staged_grid = read_height_grid(parse_reusing(staged_bytes, staged_tree))
-        staged_grid.s16_values
+        original_dims = height_grid_dims(parse_reusing(original_bytes, original_tree))
+        staged_dims = height_grid_dims(parse_reusing(staged_bytes, staged_tree))
     except (TedParseError, TerrainRefusal) as exc:
         raise PopulateRefusal(
             "registry-gate", f"could not read staged heightfield: {exc}") from exc
-    if (original_grid.width, original_grid.height) != (
-            staged_grid.width, staged_grid.height):
+    if original_dims != staged_dims:
         raise PopulateRefusal(
             "registry-gate", "staged heightfield dimensions changed")
 

@@ -16,7 +16,7 @@ from eaw_formats.ted_populate import PlanError, PopulateRefusal
 from eaw_formats.ted_sculpt import (
     CircleRegion, RectRegion, Region, _validate_region, rasterize_region,
     reject_constant)
-from eaw_formats.ted_terrain import HeightGrid, TerrainRefusal, read_height_grid
+from eaw_formats.ted_terrain import HeightGrid, TerrainRefusal, read_height_grid, restaged
 
 __all__ = [
     "PASSABILITY_PATH", "KNOWN_CODES", "LEGACY_CODE", "PRESERVED_CODES",
@@ -95,12 +95,15 @@ def payload_bytes(grid: PassabilityGrid) -> bytes:
 
 
 def write_passability_grid(
-        ted: TedFile, grid: PassabilityGrid, new_codes: Sequence[int]) -> TedFile:
+        ted: TedFile, grid: PassabilityGrid, new_codes: Sequence[int], *,
+        restage_from: bytes | None = None) -> TedFile:
     """Stage a whole passability plane (storage order).
 
     Returns a new tree that shares every node off the c:1/c:10A path with
     ``ted``; ``ted`` itself is never modified. A caller that edits the
     result anywhere else must copy those nodes first (CopyOnWrite).
+    ``restage_from``, the bytes ``ted`` is the sealed parse of, makes the
+    result carry its bytes when it can (``ted_terrain.restaged``).
     """
     expected_length = grid.width * grid.height
     if len(new_codes) != expected_length:
@@ -124,6 +127,8 @@ def write_passability_grid(
     node = _sole_passability_node(out)
     assert private.owns(node)
     node.body = RawBody(struct.pack(f"<{expected_length}I", *new_codes))
+    if restage_from is not None:
+        return restaged(private, restage_from)
     return out
 
 

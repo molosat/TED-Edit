@@ -15,7 +15,8 @@ import struct
 from dataclasses import dataclass
 from typing import Sequence
 
-from .ted_format import CopyOnWrite, MiniBody, RawBody, TedFile
+from .ted_format import (
+    CopyOnWrite, MiniBody, RawBody, TedFile, TreeMismatch, restage)
 
 # E1 evidence flag (pattern: ted_edit.OBJECT_WRITES_VERIFIED). Flipped
 # 2026-09-02 by the corpus census: 252,436 objects on 186 relief maps, the
@@ -184,13 +185,15 @@ def height_grid_dims(ted: TedFile) -> tuple[int, int]:
 
 def read_height_grid(ted: TedFile) -> HeightGrid:
     width, height, payload = _grid_parts(ted)
-    cells_u32 = struct.unpack(f"<{width * height}I", payload)
-    s16_values = tuple(
-        ((value & 0xFFFF) - 0x10000) if (value & 0x8000)
-        else (value & 0xFFFF)
-        for value in cells_u32)
-    heights = tuple(value * HEIGHT_SCALE for value in s16_values)
-    layer_indices = tuple((value >> 16) & 0xFF for value in cells_u32)
+    count = width * height
+    cells_u32 = struct.unpack(f"<{count}I", payload)
+    # Each sample is little-endian [low s16 | byte 2 | byte 3]: its low s16
+    # is every other little-endian signed half-word and its layer slot every
+    # fourth byte from byte 2, decoded without a per-sample Python step
+    # (test_ted_terrain pins it against the per-sample masks).
+    s16_values = struct.unpack(f"<{2 * count}h", payload)[0::2]
+    heights = tuple(map(HEIGHT_SCALE.__mul__, s16_values))
+    layer_indices = tuple(payload[2::4])
     return HeightGrid(
         width=width, height=height, heights=heights,
         s16_values=s16_values, cells_u32=cells_u32,
@@ -266,12 +269,14 @@ def grid_to_world(
 
 def write_height_grid(
         ted: TedFile, grid: HeightGrid,
-        new_s16: Sequence[int]) -> TedFile:
+        new_s16: Sequence[int], *, restage_from: bytes | None = None) -> TedFile:
     """Stage a low-s16 height plane; bytes 2-3 of every sample preserved.
 
     Returns a new tree that shares every node off the heightfield path
     with ``ted``; ``ted`` itself is never modified. A caller that edits
     the result anywhere else must copy those nodes first (CopyOnWrite).
+    ``restage_from``, the bytes ``ted`` is the sealed parse of, makes the
+    result carry its bytes when it can (``restaged``).
     """
     expected_length = grid.width * grid.height
     if len(new_s16) != expected_length:
@@ -284,25 +289,77 @@ def write_height_grid(
                 "invalid-s16",
                 "height plane entries must be signed 16-bit integers")
 
-    target = read_height_grid(ted)
-    if (target.width != grid.width or target.height != grid.height
-            or target.cells_u32 != grid.cells_u32):
+    snapshot = _snapshot_payload(ted, grid)
+    # The splice only for a list or tuple plane: a one-shot iterator was used
+    # up by the check above, and a custom sequence's len() may not match its
+    # iteration, which the reference's zip tolerates.
+    if snapshot is None or type(new_s16) not in (list, tuple):
+        payload = struct.pack(
+            f"<{expected_length}I",
+            *[(cell & 0xFFFF0000) | (value & 0xFFFF)
+              for cell, value in zip(grid.cells_u32, new_s16)])
+    else:
+        # The same (cell & 0xFFFF0000) | (value & 0xFFFF) per sample: bytes
+        # 0-1 from the plane, bytes 2-3 from the snapshot's packed samples.
+        payload = bytearray(snapshot)
+        plane = struct.pack(f"<{expected_length}h", *new_s16)
+        payload[0::4] = plane[0::2]
+        payload[1::4] = plane[1::2]
+        payload = bytes(payload)
+    return _with_cells_payload(ted, payload, restage_from=restage_from)
+
+
+def _snapshot_payload(ted: TedFile, grid: HeightGrid) -> bytes | None:
+    """The writers' height-snapshot-mismatch refusal, unless the target
+    matches the snapshot ``grid``: read_height_grid(ted) has its width,
+    height and cells_u32 (a tuple of the payload's u32 samples).
+
+    A snapshot whose cells_u32 is a tuple of plain ints (``type(x) is
+    int``: no bool or numpy scalar, whose bitwise operations the writer's
+    formula may refuse or compute otherwise) that pack as u32 is
+    compared as the payload against those packed bytes (the same test:
+    equal u32 tuples pack to equal bytes, and the payload unpacks to exactly
+    one tuple), and the payload, which then is the snapshot's samples
+    packed, is returned. Any other snapshot is compared by decoding the
+    target, as before, and None is returned: the writer then computes
+    each sample from the snapshot's cells_u32 as it did."""
+    width, height, payload = _grid_parts(ted)
+    cells = grid.cells_u32
+    if width != grid.width or height != grid.height:
+        matches = False
+    elif (type(grid.width) is not int or type(grid.height) is not int
+          or type(cells) is not tuple or not all(type(cell) is int for cell in cells)):
+        # The reference's comparison, with its own operator: != may be
+        # overridden by a snapshot type, and == is not its negation.
+        matches = not (read_height_grid(ted).cells_u32 != cells)
+    else:
+        try:
+            packed = struct.pack(f"<{len(cells)}I", *cells)
+        except (struct.error, TypeError):
+            matches = not (read_height_grid(ted).cells_u32 != cells)
+        else:
+            if packed != payload:
+                raise TerrainRefusal(
+                    "height-snapshot-mismatch",
+                    "target heightfield does not match the supplied snapshot")
+            return payload
+    if not matches:
         raise TerrainRefusal(
             "height-snapshot-mismatch",
             "target heightfield does not match the supplied snapshot")
-
-    return _with_cells_payload(ted, struct.pack(
-        f"<{expected_length}I",
-        *[(cell & 0xFFFF0000) | (value & 0xFFFF)
-          for cell, value in zip(grid.cells_u32, new_s16)]))
+    return None
 
 
-def _with_cells_payload(ted: TedFile, payload: bytes) -> TedFile:
+def _with_cells_payload(ted: TedFile, payload: bytes, *,
+                        restage_from: bytes | None = None) -> TedFile:
     """A copy of ``ted`` whose sole heightfield chunk holds ``payload``.
 
     Only the chunks on the c:1/c:101/c:5 path are copied (CopyOnWrite);
     every other node is shared with ``ted``, which is never modified. The
     copy has no cached source, so ``to_bytes`` always re-encodes it.
+
+    ``restage_from`` is the bytes ``ted`` is the sealed parse of: the copy
+    is then restaged against them (``restaged``).
     """
     private = CopyOnWrite(ted)
     private.own_all(_CELLS_PATH)
@@ -310,7 +367,25 @@ def _with_cells_payload(ted: TedFile, payload: bytes) -> TedFile:
     cells = _sole(out.find_all(_CELLS_PATH), "heightfield chunk (c:101/c:5)")
     assert isinstance(cells.body, RawBody) and private.owns(cells)
     cells.body = RawBody(payload)
+    if restage_from is not None:
+        return restaged(private, restage_from)
     return out
+
+
+def restaged(private: CopyOnWrite, before: bytes) -> TedFile:
+    """The edited view ``private`` of the sealed parse of ``before``, as
+    a tree that carries its bytes when ``ted_format.restage`` proves it:
+    sealed, with ``to_bytes(use_cache=True)`` the after bytes spliced from
+    ``before`` (the bytes a full encode of the view gives) and
+    ``deferred_verification`` set, since the whole-file parse and identity
+    of those bytes are still the caller's to run. Otherwise (restage cannot
+    prove the view, or the parse does not hold ``before``) the view's own
+    tree, unchanged, which ``to_bytes`` encodes in full."""
+    try:
+        result = restage(private, before)
+    except TreeMismatch:
+        result = None
+    return private.tree if result is None else result[1]
 
 
 LAYER_INDEX_MAX = 63  # loader bound: b2 >= 64 kills the FoC map loader
@@ -318,10 +393,11 @@ LAYER_INDEX_MAX = 63  # loader bound: b2 >= 64 kills the FoC map loader
 
 def write_layer_indices(
         ted: TedFile, grid: HeightGrid,
-        new_b2: Sequence[int]) -> TedFile:
+        new_b2: Sequence[int], *, restage_from: bytes | None = None) -> TedFile:
     """Stage a byte-2 (texture-layer index) plane; bytes 0-1 and 3 preserved.
 
-    Shares nodes with ``ted`` and never modifies it, as write_height_grid.
+    Shares nodes with ``ted`` and never modifies it, as write_height_grid
+    (``restage_from`` as there).
     """
     expected_length = grid.width * grid.height
     if len(new_b2) != expected_length:
@@ -334,17 +410,25 @@ def write_layer_indices(
                 "invalid-layer-index",
                 f"layer plane entries must be integers in [0, {LAYER_INDEX_MAX}]")
 
-    target = read_height_grid(ted)
-    if (target.width != grid.width or target.height != grid.height
-            or target.cells_u32 != grid.cells_u32):
-        raise TerrainRefusal(
-            "height-snapshot-mismatch",
-            "target heightfield does not match the supplied snapshot")
-
-    return _with_cells_payload(ted, struct.pack(
-        f"<{expected_length}I",
-        *[(cell & 0xFF00FFFF) | (value << 16)
-          for cell, value in zip(grid.cells_u32, new_b2)]))
+    snapshot = _snapshot_payload(ted, grid)
+    # The splice only for a list or tuple plane: a one-shot iterator was used
+    # up by the check above, and a custom sequence's len() may not match its
+    # iteration, which the reference's zip tolerates.
+    if snapshot is None or type(new_b2) not in (list, tuple):
+        payload = struct.pack(
+            f"<{expected_length}I",
+            *[(cell & 0xFF00FFFF) | (value << 16)
+              for cell, value in zip(grid.cells_u32, new_b2)])
+    else:
+        # The same (cell & 0xFF00FFFF) | (value << 16) per sample, value in
+        # [0, LAYER_INDEX_MAX]: byte 2 from the plane, the rest from the
+        # snapshot's packed samples.
+        payload = bytearray(snapshot)
+        # bytes(list(...)), not bytes(new_b2): an array or memoryview of a
+        # wider item type would give its raw buffer, not one byte per entry.
+        payload[2::4] = bytes(list(new_b2))
+        payload = bytes(payload)
+    return _with_cells_payload(ted, payload, restage_from=restage_from)
 
 
 def terrain_z(ted, x: float, y: float) -> float:
