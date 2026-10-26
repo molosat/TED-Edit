@@ -166,6 +166,111 @@ def isolated_session_state(isolated_profile, tmp_path_factory):
     isolated_profile.renew(root / "idle")
 
 
+def reset_input_state():
+    """Release any keyboard modifier or mouse button Qt still records as
+    held (process-wide: QGuiApplication.keyboardModifiers(),
+    QApplication.mouseButtons()) on a throwaway widget that never shows."""
+    widgets = sys.modules.get("PySide6.QtWidgets")
+    if widgets is None or widgets.QApplication.instance() is None:
+        return
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    held = widgets.QApplication.mouseButtons()
+    if widgets.QApplication.keyboardModifiers() == Qt.KeyboardModifier.NoModifier and held == Qt.MouseButton.NoButton:
+        return
+    probe = widgets.QWidget()
+    probe.resize(8, 8)
+    try:
+        for button in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            if held & button:
+                QTest.mouseRelease(probe, button, Qt.KeyboardModifier.NoModifier, QPoint(4, 4))
+        QTest.keyRelease(probe, Qt.Key.Key_unknown, Qt.KeyboardModifier.NoModifier)
+    finally:
+        probe.deleteLater()
+    assert widgets.QApplication.keyboardModifiers() == Qt.KeyboardModifier.NoModifier
+    assert widgets.QApplication.mouseButtons() == Qt.MouseButton.NoButton
+
+
+@pytest.fixture(autouse=True)
+def neutral_input_state():
+    """Start every test with no keyboard modifier and no mouse button held.
+
+    A QTest click or key with Shift, Ctrl or Alt, or a double click, leaves
+    them recorded as held after the test ends, and the next test in the same
+    process then ran with that key "held": QTableView.selectRow under a
+    leaked Shift selects nothing (test_ui_smoke's viewer selection failed
+    whenever a ShiftTab case of test_ui_modern_scaling had run before it in
+    its xdist worker), and the idle sweep reads a leaked button as a gesture."""
+    reset_input_state()
+    yield
+
+
+def _main_windows():
+    """The editor windows Qt still has (closed or not), or () without Qt."""
+    main_window = sys.modules.get("tededit.ui.main_window")
+    widgets = sys.modules.get("PySide6.QtWidgets")
+    if main_window is None or widgets is None or widgets.QApplication.instance() is None:
+        return ()
+    return tuple(w for w in widgets.QApplication.topLevelWidgets() if isinstance(w, main_window.MainWindow))
+
+
+def _release_window(window):
+    """What a close releases before the window goes: the thumbnail worker
+    through the manager's bounded shutdown (one two-second budget, a worker
+    that survives it is terminated natively and moved off the window, so
+    deleting the window never reaches QProcess's kill-and-wait destructor),
+    then the window's tasks and document. A window whose build failed part
+    way has only what it built; renderer_recovery is set after everything
+    the detach steps read."""
+    manager = getattr(window, "thumbnail_manager", None)
+    if manager is not None:
+        manager.task_starter = None
+        manager.shutdown()
+    if getattr(window, "_closed", True) or not hasattr(window, "renderer_recovery"):
+        return
+    window._detach_tasks()          # running workers drop their results, as a close does
+    window._detach_document()
+
+
+def dispose_windows(windows):
+    """Delete ``windows``. Each one is released and deleted on its own: a
+    release that raises still deletes that window and the rest, and the
+    errors are raised together afterwards."""
+    from PySide6.QtCore import QCoreApplication, QEvent
+    errors = []
+    for window in windows:
+        try:
+            _release_window(window)
+        except Exception as exc:
+            errors.append(f"{type(window).__name__} {id(window):#x}: {type(exc).__name__}: {exc}")
+        finally:
+            try:
+                window.deleteLater()
+            except RuntimeError as exc:     # its C++ object is already gone
+                errors.append(f"{type(window).__name__} {id(window):#x}: {exc}")
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    if errors:
+        raise RuntimeError("releasing a window a test left open failed:\n" + "\n".join(errors))
+
+
+@pytest.fixture(autouse=True)
+def no_window_outlives_its_test(isolated_session_state):
+    """Delete every editor window a test leaves behind (built directly and
+    never closed, or left by a failed assertion), after its own fixtures'
+    teardown. Nothing else frees such a window (gc.collect() does not): it
+    stayed a top-level MainWindow for the rest of the process, so a later
+    test's last close saw it as another live session and kept the light
+    theme default. test_ui_theme_variant's closing-one-of-two test failed
+    whenever an xdist worker had run such a test before it (the game-switch
+    test of test_ui_gamedata, or a failed test_ui_smoke). Set up after the
+    profile, so torn down before it moves on."""
+    before = set(map(id, _main_windows()))
+    yield
+    left = [w for w in _main_windows() if id(w) not in before]
+    if left:
+        dispose_windows(left)
+
+
 GAME_EXECUTABLE_NAMES = frozenset({"swfoc.exe", "starwarsg.exe"})
 
 

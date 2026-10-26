@@ -879,9 +879,13 @@ def test_launch_gate_fails_closed_on_a_listing_error(loop_window, system, monkey
 def test_failed_watch_with_a_running_launcher_blocks_the_gate(loop_window, system, monkeypatch, app):
     """the launcher's poll fails, so the watch fails while the
     launcher may still run, unlisted. F5's own step and the gate keep that
-    run: the launch is refused until the launcher reports its exit."""
+    run: the launch is refused until the launcher reports its exit, and then
+    for the hand-over its game may still appear in (the loop's clock is moved
+    by hand: a real-time bound made this pass only when F5 itself was slow)."""
     window = loop_window
     remember(window, system.root, close="Never")
+    monkeypatch.setattr(TestLoop, "handover", 10.0)
+    clock = window.test_loop.clock = StepClock()
     assert window.test_again()
     run_until(lambda: window.test_loop.state == "running")
     first = system.launches[0][2]
@@ -893,6 +897,10 @@ def test_failed_watch_with_a_running_launcher_blocks_the_gate(loop_window, syste
     assert "the previous launch could not be tracked" in window.test_loop.message
     assert "nothing was launched" in window.statusBar().currentMessage()
     del first.poll                                             # it reports its exit now
+    window.test_again()                                        # its game may still appear: the hand-over
+    assert len(system.launches) == 1
+    assert "nothing was launched" in window.statusBar().currentMessage()
+    clock.now += 10.5                                          # the hand-over bound passes
     assert window.test_again()
     run_until(lambda: len(system.launches) == 2)
 
