@@ -21,6 +21,16 @@ from .bindings import (Links, PendingIdentity, dock_context, DockScroll, documen
                        values_equal)
 
 
+def _slots_used(layers):
+    """The texture slots on the grid. A uint8 grid is counted: np.unique's
+    first call imports numpy.ma, about 20 ms of a first map open on the GUI
+    thread (the real map, Direct3D9 or OpenGL)."""
+    layers = np.asarray(layers)
+    if layers.dtype == np.uint8:
+        return set(np.flatnonzero(np.bincount(layers.ravel(), minlength=256)).tolist())
+    return {int(v) for v in np.unique(layers)}
+
+
 class LayersDock(QDockWidget):
     changed = Signal()
 
@@ -84,7 +94,7 @@ class LayersDock(QDockWidget):
         if configure_controller:
             self.controller.configure_model(model)
         self.notice.setText(self.controller.notice)
-        used = {int(v) for v in np.unique(model.layers)} if model.layers is not None else set()
+        used = _slots_used(model.layers) if model.layers is not None else set()
         maximum, palette = layer_index_max(), slot_palette()
         rows = [(f"Texture slots ({len(used)} used)", None)]
         for index in sorted(used | {i for i, name in enumerate(model.layer_names)
