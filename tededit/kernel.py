@@ -138,6 +138,25 @@ def _takes_keywords(function, *names):
                for name in names)
 
 
+def _names_keyword(function, name):
+    """Whether ``function`` itself declares ``name`` as a keyword-only
+    parameter. Unlike _takes_keywords, a ``**kwargs`` wrapper (a test's spy,
+    which passes its keywords to the function it wraps) does not count, and
+    neither does a signature a wrapper only borrows (``functools.wraps``
+    copies ``__wrapped__`` and any ``__signature__``): the keyword is used
+    only where the function called declares it in its own code."""
+    import types
+    # The code object, not inspect.signature: a wrapper made with
+    # functools.wraps also copies an explicit __signature__, which
+    # inspect.signature honours even with follow_wrapped=False. Anything that
+    # is not a plain function (or a method of one) gets the full encode.
+    function = getattr(function, "__func__", function)
+    if not isinstance(function, types.FunctionType):
+        return False
+    code = function.__code__
+    return name in code.co_varnames[code.co_argcount:code.co_argcount + code.co_kwonlyargcount]
+
+
 def _gate(function, *args, trees, **kwargs):
     """Call a kernel gate with the parses the caller holds (``trees``:
     keyword -> tree, None for none held) when it takes them. The kernel
@@ -567,6 +586,16 @@ _SEALED_GRIDS = OrderedDict()
 _SEALED_GRIDS_SIZE = 8
 
 
+def _sealed_grid(tree):
+    """The grid _decoded_height_grid kept for ``tree`` (a sealed tree, so
+    still its decode), else None. A save's bake decodes the baked bytes'
+    parse, which the save then publishes and reads its planes from."""
+    entry = _SEALED_GRIDS.get(id(tree))
+    if entry is not None and entry[0]() is tree:
+        return entry[1]
+    return None
+
+
 def _decoded_height_grid(tree):
     """The kernel's height-grid decode of ``tree``, kept per sealed tree
     (unlike _height_grid, it never displaces the editor's content memo)."""
@@ -713,6 +742,27 @@ def _round_trip_unchanged(modules, before, after, tree, *, identity_proven):
     return tree
 
 
+def _written(fmt, write, tree, before, *args, **kwargs):
+    """The bytes the kernel writer ``write`` stages from ``tree``, the
+    parse of ``before`` (``write(tree, *args, **kwargs)``).
+
+    A kernel whose writer takes ``restage_from`` returns, for a sealed
+    ``tree``, a tree that carries its bytes: ``ted_format.restage`` proved
+    the writer's copy-on-write edit against ``before`` and spliced the
+    after bytes from it, the bytes a full encode of the edit gives, without
+    encoding the untouched rest of the file. Otherwise (an older kernel, an
+    unsealed tree, an edit restage cannot prove) the writer's tree is
+    encoded in full, as before. Only the bytes go on: the step's gates and
+    its round trip (the real parse of these bytes and the identity of its
+    re-encode) check them as they checked the encoded ones."""
+    if is_sealed(tree, fmt) and _names_keyword(write, "restage_from"):
+        staged_tree = write(tree, *args, restage_from=before, **kwargs)
+        if is_sealed(staged_tree, fmt) and staged_tree.deferred_verification:
+            return staged_tree.to_bytes(use_cache=True)
+        return staged_tree.to_bytes(use_cache=False)
+    return write(tree, *args, **kwargs).to_bytes(use_cache=False)
+
+
 @paused
 def stage_document(original: bytes, planes: dict[str, np.ndarray],
                    *, recompute_lighting: bool = False, publish: bool = False) -> bytes:
@@ -778,7 +828,7 @@ def _stage_document(original, planes, recompute_lighting, source_tree=None):
             values = plane.ravel().tolist()
             previous = grid.s16_values
             mask, expected = 0xFFFF, values
-            staged_tree = m.terrain.write_height_grid(tree, grid, values)
+            write, args = m.terrain.write_height_grid, (grid, values)
             registry = m.sculpt.registry_gate
         elif name == "layers":
             values = plane.ravel().tolist()
@@ -791,7 +841,7 @@ def _stage_document(original, planes, recompute_lighting, source_tree=None):
                         raise WriteRefusal("layer-slot-out-of-range", f"authored slots must be in [0, {maximum}]")
                     m.paint.resolve_layer(table, value, "texture brush")
             mask, expected = 0x00FF0000, [v << 16 for v in values]
-            staged_tree = m.terrain.write_layer_indices(tree, grid, values)
+            write, args = m.terrain.write_layer_indices, (grid, values)
             registry = m.paint.registry_gate
         else:
             pgrid = m.passability.read_passability_grid(tree, grid)
@@ -802,10 +852,10 @@ def _stage_document(original, planes, recompute_lighting, source_tree=None):
                     raise WriteRefusal("invalid-passability-code", "only KNOWN_CODES are authorable")
             mask, expected = 0xFFFFFFFF, values
             path = m.passability.PASSABILITY_PATH
-            staged_tree = m.passability.write_passability_grid(tree, pgrid, values)
+            write, args = m.passability.write_passability_grid, (pgrid, values)
             registry = m.passability.registry_gate
+        staged = _written(m.format, write, tree, before, *args)
         selected = frozenset(i for i, (old, new) in enumerate(zip(previous, values)) if old != new)
-        staged = staged_tree.to_bytes(use_cache=False)
         _gate(m.sculpt.differential_gate, before, staged, selected, expected,
               byte_mask=mask, chunk_path=path, trees={"original_tree": tree})
         if staged == before and is_sealed(tree, m.format):
@@ -842,12 +892,12 @@ def _bake_lighting(m, before, tree):
     bake = m.rotate.compute_terrain_shadows
     if _takes_keywords(bake, "in_place"):
         # A copy-on-write bake: ``tree`` stays the parse of ``before``.
-        baked = bake(tree, in_place=False)
+        after = _written(m.format, bake, tree, before, in_place=False)
     else:
         # An older kernel bakes in place, on a parse of its own.
         baked = m.format.parse(before)
         bake(baked)
-    after = baked.to_bytes(use_cache=False)
+        after = baked.to_bytes(use_cache=False)
     after_tree = _round_trip(m, before, after, tree)
     # Byte 3 is allowed everywhere; the sole u8 shadow flag must become 1.
     # With that flag byte put back to before's in the gate input, the
@@ -1166,7 +1216,9 @@ def _height_grid(tree):
     cached, grid = _HEIGHT_GRID
     if key is not None and cached == key:
         return grid
-    grid = terrain.read_height_grid(tree)
+    grid = _sealed_grid(tree)
+    if grid is None:
+        grid = terrain.read_height_grid(tree)
     if key is not None:
         _HEIGHT_GRID = (key, grid)
     return grid
