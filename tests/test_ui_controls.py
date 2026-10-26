@@ -39,6 +39,58 @@ def test_generator_picks_control(controls, key, cls):
     assert unthemed_widgets(root.children()[-1]) == []
 
 
+def test_a_searchable_choice_list_keeps_its_rows_and_restyles_without_measuring_each(app):
+    """One-line text items in one font: the list may skip measuring every
+    item again at each style change (2222 object types cost about 135 ms a
+    reparent natively), and every label still reads in full: the popup
+    opens as wide as the longest label, wherever it sits in the list."""
+    from PySide6.QtWidgets import QStyleFactory
+    longest = "Empire_Upgrade_Ground_Heavy_Vehicle_Factory_Shield_Level_Three"
+    choices = tuple(Choice(i, longest if i == 200 else f"Type {i:04d}" + "x" * (i % 37)) for i in range(400))
+    widget = SearchableChoice(choices)
+    view = widget.combo.view()
+    assert view.uniformItemSizes()
+    widget.setStyle(QStyleFactory.create("Fusion"))
+    widget.show()
+    widget.combo.showPopup()
+    app.processEvents()
+    heights = {view.visualRect(widget.combo.model().index(row, 0)).height() for row in (0, 1, 36, 399)}
+    assert len(heights) == 1 and heights.pop() > 0
+    assert [widget.combo.itemText(row) for row in range(400)] == [choice.label for choice in choices]
+    assert widget.combo.width() < view.fontMetrics().horizontalAdvance(longest)
+    index = widget.combo.model().index(200, 0)
+    view.scrollTo(index)
+    app.processEvents()
+    rect = view.visualRect(index)
+    assert rect.left() >= 0 and rect.right() < view.viewport().width()
+    assert rect.width() >= view.sizeHintForIndex(index).width() > view.fontMetrics().horizontalAdvance(longest)
+    widget.combo.hidePopup()
+    widget.deleteLater()
+
+
+def test_a_searchable_choice_popup_measures_again_on_another_screen_density(app, monkeypatch):
+    """The widest-row measurement is kept while the font and the screen's
+    density stay; a window moved to another density measures again."""
+    from PySide6.QtCore import QSize
+    widget = SearchableChoice(tuple(Choice(i, f"Type {i}") for i in range(5)))
+    widget.show()
+    combo, view = widget.combo, widget.combo.view()
+    combo.showPopup()
+    app.processEvents()
+    combo.hidePopup()
+    base = view.minimumWidth()
+    monkeypatch.setattr(view, "sizeHintForIndex", lambda index: QSize(base + 300, 10))
+    combo.showPopup()
+    combo.hidePopup()
+    assert view.minimumWidth() == base
+    ratio = combo.devicePixelRatioF()
+    monkeypatch.setattr(combo, "devicePixelRatioF", lambda: ratio + 1)
+    combo.showPopup()
+    combo.hidePopup()
+    assert view.minimumWidth() >= base + 300
+    widget.deleteLater()
+
+
 def type_draft(control, text):
     editor = control.draft_focus_widget() if hasattr(control, "draft_focus_widget") else control.lineEdit()
     editor.selectAll()

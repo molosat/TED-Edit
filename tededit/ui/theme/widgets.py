@@ -344,14 +344,49 @@ class ToggleSwitch(BoundControl):
             painter.drawEllipse(QRectF(23 if self._value else 4, 6, 12, 12))
 
 
+class _ChoiceCombo(QComboBox):
+    """SearchableChoice's combo. Its list promises uniform item sizes, and
+    Qt then gives every row the width of one measured item, at least the
+    viewport's: a long type name would be cut at the popup's edge. The popup
+    opens at least as wide as its widest row (measured once per item set,
+    font and screen density, a few ms for the 2222 object types)."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._row_width = None
+
+    def forget_row_width(self):
+        self._row_width = None
+
+    def showPopup(self):
+        view = self.view()
+        screen = self.screen()
+        # Text widths in pixels follow the font and the screen's density: a
+        # window moved to another monitor measures again.
+        key = (view.font().key(), screen.logicalDotsPerInch() if screen is not None else 0.,
+               self.devicePixelRatioF())
+        if self._row_width is None or self._row_width[0] != key:
+            metrics = view.fontMetrics()
+            widest = max(range(self.count()), key=lambda i: metrics.horizontalAdvance(self.itemText(i)), default=None)
+            width = 0 if widest is None else view.sizeHintForIndex(self.model().index(widest, 0)).width()
+            self._row_width = (key, width)
+        view.setMinimumWidth(self._row_width[1] + view.verticalScrollBar().sizeHint().width() + 2 * view.frameWidth())
+        super().showPopup()
+
+
 class SearchableChoice(BoundControl):
     def __init__(self, choices=(), parent=None):
         super().__init__(parent)
-        self.combo = QComboBox(self)
+        self.combo = _ChoiceCombo(self)
         self.combo.setEditable(True)
         self.combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo.setMinimumContentsLength(6)
         self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        # Every item is one line of text in one font. Without the promise the
+        # list measures each item again at every style change: with the
+        # 2222 object types, a reparent or re-theme of the Objects bar page
+        # cost about 135 ms (natively; 7 ms with it), 70 ms of each theme
+        # switch's park and again at its reattach.
+        self.combo.view().setUniformItemSizes(True)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.combo)
@@ -381,6 +416,7 @@ class SearchableChoice(BoundControl):
         if choices != self._choices or self.combo.count() != len(choices):
             self._choices = choices
             self.combo.clear()
+            self.combo.forget_row_width()
             for choice in self._choices:
                 self.combo.addItem(choice.label, choice.value)
                 item = self.combo.model().item(self.combo.count()-1)

@@ -1,5 +1,6 @@
 """Layer controls, legends, and the read-only object roster."""
 
+import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap, QStandardItem
 from PySide6.QtWidgets import (
@@ -55,6 +56,7 @@ class LayersDock(QDockWidget):
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
+        self._legend_rows = None   # the rows the legend shows (configure)
         self.legend_body = QWidget()
         self.legend = QVBoxLayout(self.legend_body)
         layout.addWidget(self.legend_body)
@@ -82,26 +84,34 @@ class LayersDock(QDockWidget):
         if configure_controller:
             self.controller.configure_model(model)
         self.notice.setText(self.controller.notice)
-        while self.legend.count():
-            item = self.legend.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        used = set(map(int, model.layers.ravel())) if model.layers is not None else set()
+        used = {int(v) for v in np.unique(model.layers)} if model.layers is not None else set()
         maximum, palette = layer_index_max(), slot_palette()
-        self.legend.addWidget(QLabel(f"Texture slots ({len(used)} used)"))
+        rows = [(f"Texture slots ({len(used)} used)", None)]
         for index in sorted(used | {i for i, name in enumerate(model.layer_names)
                                     if name and i <= maximum}):
             name = model.layer_names[index] if index < len(model.layer_names) else ""
             colour = palette[index] if 0 <= index <= maximum else UNKNOWN_COLOUR
-            self._legend_row(f"{index}: {name or '(unnamed)'}", colour)
-        self.legend.addWidget(QLabel("Passability"))
+            rows.append((f"{index}: {name or '(unnamed)'}", tuple(int(c) for c in colour[:3])))
+        rows.append(("Passability", None))
         for code, name in PASSABILITY_NAMES.items():
-            self._legend_row(f"0x{code:X}: {name}", PASSABILITY_COLOURS[code])
-        self._legend_row("Unknown", UNKNOWN_COLOUR)
+            rows.append((f"0x{code:X}: {name}", tuple(int(c) for c in PASSABILITY_COLOURS[code][:3])))
+        rows.append(("Unknown", tuple(int(c) for c in UNKNOWN_COLOUR[:3])))
+        if rows == self._legend_rows:
+            return      # an edit that kept the slots (a height stroke): the legend widgets stand
+        self._legend_rows = rows
+        while self.legend.count():
+            item = self.legend.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for text, colour in rows:     # a heading has no colour
+            if colour is None:
+                self.legend.addWidget(QLabel(text))
+            else:
+                self._legend_row(text, colour)
 
     def _legend_row(self, text: str, colour) -> None:
         label = QLabel(text)
-        r, g, b = (int(c) for c in colour[:3])
+        r, g, b = colour
         label.setStyleSheet(f"border-left: 12px solid rgb({r},{g},{b}); padding-left: 5px;")
         label.setToolTip(text)
         self.legend.addWidget(label)
@@ -132,6 +142,7 @@ class ObjectsDock(QDockWidget):
         self.table.doubleClicked.connect(self._centre_row)
         self.names = {}
         self.model = None
+        self.catalogue = None    # the XML catalogue the Category column was read from
         # The object id of each table row, in row order (the table's own
         # items read back through Qt one by one).
         self._row_ids = []
@@ -144,17 +155,24 @@ class ObjectsDock(QDockWidget):
         layout.addWidget(self.table)
         self.setWidget(body)
 
-    def _row_values(self, obj):
-        name = self.names.get(obj.type_crc, f"0x{obj.type_crc:08X}")
+    def _catalogue(self):
+        return getattr(getattr(self.controllers.objects, "provider", None), "xml", None)
+
+    def _type_name(self, obj):
+        return self.names.get(obj.type_crc, f"0x{obj.type_crc:08X}")
+
+    def _category(self, obj, name):
         provider = getattr(self.controllers.objects, "provider", None)
-        category = "Unknown"
-        if provider is not None:
-            category = provider.category(TemplateChoice(name, "map", obj.type_crc))
+        return "Unknown" if provider is None else provider.category(TemplateChoice(name, "map", obj.type_crc))
+
+    def _row_values(self, obj):
+        name = self._type_name(obj)
         return [str(obj.objectid), name, *(f"{p:.3f}" for p in obj.position),
-                "Yes" if obj.has_team_entry else "No", category]
+                "Yes" if obj.has_team_entry else "No", self._category(obj, name)]
 
     def configure(self, model: MapModel) -> None:
         self.model = model
+        self.catalogue = self._catalogue()
         self.table.blockSignals(True)
         self.table.clearContents()
         self.table.setRowCount(len(model.objects))
@@ -170,14 +188,28 @@ class ObjectsDock(QDockWidget):
         self.table.resizeColumnsToContents()
         self._filter_rows()
 
+    def shown_ids(self):
+        """The object ids of the table's rows, in row order."""
+        if len(self._row_ids) != self.table.rowCount():
+            self._row_ids = [self.table.item(row, 0).data(Qt.UserRole) for row in range(self.table.rowCount())]
+        return self._row_ids
+
     def sync_objects(self, model, changed_ids):
         """Update the rows of ``changed_ids`` and drop rows whose objects are
-        gone; every other row, and its filter state, is left as it is. None
-        compares every row with the model."""
+        gone; every other row, and its filter state, is left as it is. A new
+        object's row is inserted after the row of the object before it in
+        the model (an undone delete returns to its place). None compares
+        every row with the model. Records sharing an id cannot be told apart
+        by id: such a roster is built again, keeping the selection."""
+        ids = self.shown_ids()
+        model_ids = [obj.objectid for obj in model.objects]
+        if len(set(model_ids)) != len(model_ids) or len(set(ids)) != len(ids):
+            selected = [self.table.item(index.row(), 0).data(Qt.UserRole)
+                        for index in self.table.selectionModel().selectedRows()]
+            self.configure(model)
+            self.select_objectids(selected)
+            return
         self.model = model
-        ids = self._row_ids
-        if len(ids) != self.table.rowCount():
-            ids = self._row_ids = [self.table.item(row, 0).data(Qt.UserRole) for row in range(self.table.rowCount())]
         if changed_ids is None:
             shown = {}
             for row, objectid in enumerate(ids):
@@ -196,15 +228,22 @@ class ObjectsDock(QDockWidget):
                         self.table.removeRow(row)
                         del ids[row]
             rows = {objectid: row for row, objectid in enumerate(ids)}
-            written = []
+            written = set()
+            before = -1                     # the row of the last model object shown
             for obj in model.objects:
-                if obj.objectid not in changed_ids:
-                    continue
                 row = rows.get(obj.objectid)
+                if obj.objectid not in changed_ids:
+                    before = before if row is None else row
+                    continue
                 if row is None:
-                    row = self.table.rowCount()
+                    row = before + 1
                     self.table.insertRow(row)
-                    ids.append(obj.objectid)
+                    ids.insert(row, obj.objectid)
+                    if row == len(ids) - 1:
+                        rows[obj.objectid] = row        # appended (placed, pasted)
+                    else:
+                        rows = {objectid: r for r, objectid in enumerate(ids)}
+                before = row
                 # A row's items hold its texts, the id (column 0) and the
                 # type tooltip (column 1) only: an existing item is given the
                 # values it lacks, as a new one would be made with them (a
@@ -221,11 +260,45 @@ class ObjectsDock(QDockWidget):
                 tip = f"0x{obj.type_crc:08X}"
                 if second.toolTip() != tip:
                     second.setToolTip(tip)
-                written.append(row)
+                written.add(obj.objectid)
         finally:
             self.table.blockSignals(False)
         # The filter text is unchanged: only the rewritten rows can change
         # their match (a removed row takes its hidden state with it).
+        self._filter_some_rows([row for row, objectid in enumerate(ids) if objectid in written])
+
+    def sync_categories(self) -> None:
+        """Re-read the Category column for the catalogue in hand (it arrives
+        after the roster is built, and may arrive while the roster is parked
+        with its shell): only the cells whose text changes are written."""
+        catalogue = self._catalogue()
+        if catalogue is self.catalogue or self.model is None:
+            return
+        self.catalogue = catalogue
+        column = self.COLUMNS.index("Category")
+        # Records may share an id: the k-th row showing an id is the k-th
+        # object with it, so each occurrence keeps its own type's category.
+        occurrences = {}
+        for obj in self.model.objects:
+            occurrences.setdefault(obj.objectid, []).append(obj)
+        seen = {}
+        written = []
+        self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()):
+                objectid = self.table.item(row, 0).data(Qt.UserRole)
+                index = seen[objectid] = seen.get(objectid, -1) + 1
+                same = occurrences.get(objectid, ())
+                if index >= len(same):
+                    continue
+                obj = same[index]
+                value = self._category(obj, self._type_name(obj))
+                item = self.table.item(row, column)
+                if item.text() != value:
+                    item.setText(value)
+                    written.append(row)
+        finally:
+            self.table.blockSignals(False)
         self._filter_some_rows(written)
 
     def set_type_names(self, names: dict[int, str]) -> None:

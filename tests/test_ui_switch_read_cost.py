@@ -173,6 +173,28 @@ def test_background_delivery_waits_for_switch_outcome(
     assert not window._deferred_task_results
 
 
+def test_an_installed_xml_catalogue_is_frozen_with_the_settled_heap(make_window, monkeypatch):
+    """The catalogue holds every DATA/XML tree (about 500k objects on the
+    retail game) for the session and usually arrives after the opening
+    settle: it is retained (frozen), or every later full collection rescans
+    it on the GUI thread. A failed load retains nothing."""
+    from tededit import collector
+    from tededit.templates import XmlCatalogue
+    window = make_window()
+    monkeypatch.setattr(window, "_start_task", lambda *args: None)
+    monkeypatch.setattr(window, "_start_thumbnails", lambda catalogue: None)
+    retained = []
+    monkeypatch.setattr(collector, "retain", lambda: retained.append(window.template_provider.xml))
+    key = ("xml", window._game_generation)
+    window._task_finished(key, RuntimeError("catalogue unavailable"))
+    window._deliver_task_results()
+    assert retained == [] and window.template_provider.xml is None
+    catalogue = XmlCatalogue({}, [], (), {"land": (), "space": ()})
+    window._task_finished(key, catalogue)
+    window._deliver_task_results()
+    assert retained == [catalogue]     # installed first, then frozen with it
+
+
 def test_deferred_game_results_drop_stale_generations_and_close(make_window, monkeypatch):
     window = make_window()
     monkeypatch.setattr(window, "_start_task", lambda *args: None)

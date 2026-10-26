@@ -1210,9 +1210,12 @@ class MainWindow(QMainWindow):
     def _sweep_blocked(self):
         """Whether a sweep (0.3-1 s on the GUI thread) must wait: a gesture
         is open, or a modal dialog or a popup has the user, whose nested
-        event loop runs these timers too."""
+        event loop runs these timers too, or an interface switch waits for
+        its first frame (the timers run between its request and present)."""
+        switcher = getattr(self, "interface_switcher", None)
         return (self._user_gesture() or QApplication.activeModalWidget() is not None
-                or QApplication.activePopupWidget() is not None)
+                or QApplication.activePopupWidget() is not None
+                or (switcher is not None and switcher.pending is not None))
 
     def _user_gesture(self):
         document = self.document
@@ -3085,6 +3088,16 @@ class MainWindow(QMainWindow):
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
             else:
+                # Every DATA/XML tree (definitions.parsed_xml, about 500k
+                # objects) lives for the session. It usually arrives after the
+                # opening settle froze the heap, and left young every later
+                # full collection rescans it: about 150 ms on the GUI thread,
+                # wherever the allocation count happens to trigger one (an
+                # interface switch, a brush stamp). Freeze it with the heap,
+                # as a published read-only parse is (collector.retain).
+                collector.retain()
+                if self.objects_dock is not None:
+                    self.objects_dock.sync_categories()
                 self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types{self._mod_status()}")
                 self._start_thumbnails(result)
         elif key[0] == "footprints":
@@ -4030,8 +4043,27 @@ class MainWindow(QMainWindow):
             names_changed = objects.names != self.type_names
             if names_changed:
                 objects.names = dict(self.type_names)
-            if self.model is not None and (names_changed or objects.model is not self.model):
+            previous = objects.model
+            if self.model is None:
+                pass
+            elif (names_changed or previous is None
+                    or previous.errors.get("objects") != self.model.errors.get("objects")
+                    or objects.shown_ids() != [obj.objectid for obj in self.model.objects]):
+                # New names, or the table's rows are not the model's objects
+                # in the model's order (rows added, removed or reordered).
                 objects.configure(self.model)
+                objects.select_objectids(self.session.selection)   # a rebuild clears the table's selection
+            elif previous is not self.model:
+                # Every edit makes a new model; one that kept the roster's
+                # rows (a height stroke, a move, a team change) must not
+                # rebuild 2000 rows in the switch: only the rows whose
+                # fields changed are rewritten. With the legend's own check
+                # this took a Legacy mount after an edit from 155-180 ms to
+                # about 15 on the real map.
+                # (Records sharing an id are rebuilt by sync_objects.)
+                _added, _removed, changed = object_delta(previous.objects, self.model.objects)
+                objects.sync_objects(self.model, changed)
+            objects.sync_categories()     # a catalogue that arrived while the roster was parked
         layers = self.layers_dock
         if layers is not None and self.model is not None:
             notice = self.controllers.view.notice   # show_document may have set a read-only notice

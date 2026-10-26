@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from PySide6.QtCore import QByteArray, QEvent, QPointF, Qt
+from PySide6.QtCore import QByteArray, QEvent, QPointF, Qt, QTimer
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -1224,6 +1224,373 @@ def test_background_result_during_pending_switch_is_deferred_then_applied(map_wi
     run_until(app, lambda: window.interface_switcher.pending is None)
     run_until(app, lambda: bool(seen))            # delivery runs outside the transaction
     assert seen == [images] and window.shell.name == "modern" and window.terrain_view is view
+
+
+@pytest.mark.parametrize("outcome", ["commit", "rollback", "timeout"])
+def test_a_pending_switch_blocks_a_sweep_until_its_outcome(map_window, app, fake_3d, outcome):
+    """A settle's sweep or an overdue sweep (0.3-1 s on the GUI thread on a
+    real map) never runs between a switch's request and its first frame,
+    where the window's timers still fire; it may run again once the
+    transaction ends, whichever way."""
+    window = map_window
+    fake_3d.present_after_ms = 30
+    if outcome == "rollback":
+        fake_3d.fail_on_present = "injected presentation failure"
+    elif outcome == "timeout":
+        fake_3d.present_after_ms = None
+        window.interface_switcher.timeout_ms = 50
+    assert not window._sweep_blocked()
+    seen = []
+
+    def during():
+        seen.append((window.interface_switcher.pending is not None, window._sweep_blocked()))
+
+    QTimer.singleShot(0, during)       # an event-loop turn between the request and the first frame
+    ok, _message = switch(window, app, "modern")
+    assert ok == (outcome == "commit")
+    assert seen == [(True, True)]
+    assert not window._sweep_blocked()
+
+
+def test_legacy_mount_after_edits_rewrites_only_changed_roster_rows_and_legend(make_window, object_map, app, fake_3d):
+    """Every edit makes a new model. Mounting Legacy after a height stroke
+    keeps the roster's rows and the legend's widgets (no rebuild in the
+    switch); an object move made under Modern rewrites only that row; a
+    changed set of texture slots rebuilds the legend."""
+    window = make_window()
+    window.show_document(object_map[0])
+    doc, dock, layers = window.document, window.objects_dock, window.layers_dock
+    window.tabs.setCurrentIndex(1)
+    items = [dock.table.item(row, 0) for row in range(dock.table.rowCount())]
+    legend = [layers.legend.itemAt(i).widget() for i in range(layers.legend.count())]
+    assert items and legend
+    brushes.raise_height(doc, Brush(radius=6, strength=25), (8, 8))
+    assert switch(window, app, "modern") == (True, "")
+    moved = doc.objects[1].objectid
+    doc.move_object(moved, 31.5, 47.25)
+    brushes.raise_height(doc, Brush(radius=6, strength=25), (9, 9))
+    assert switch(window, app, "legacy") == (True, "")
+    assert dock.model is window.model and layers._legend_model is window.model
+    assert [dock.table.item(row, 0) for row in range(dock.table.rowCount())] == items
+    assert [layers.legend.itemAt(i).widget() for i in range(layers.legend.count())] == legend
+    row = next(r for r in range(dock.table.rowCount()) if dock.table.item(r, 0).data(Qt.UserRole) == moved)
+    assert (dock.table.item(row, 2).text(), dock.table.item(row, 3).text()) == ("31.500", "47.250")
+    # The rows equal a fresh build of the same model.
+    shown = [[dock.table.item(r, c).text() for c in range(dock.table.columnCount())]
+             for r in range(dock.table.rowCount())]
+    assert shown == [dock._row_values(obj) for obj in window.model.objects]
+    # Other texture slots: the legend is built again for them.
+    from dataclasses import replace
+    names = list(window.model.layer_names)
+    names[5] = "w_other_slot"
+    layers.configure(replace(window.model, layer_names=tuple(names)), configure_controller=False)
+    rebuilt = [layers.legend.itemAt(i).widget() for i in range(layers.legend.count())]
+    assert not set(rebuilt) & set(legend)
+    assert "5: w_other_slot" in [widget.text() for widget in rebuilt]
+
+
+def test_a_catalogue_arriving_while_the_roster_is_parked_rewrites_its_categories(
+        make_window, object_map, app, fake_3d, monkeypatch):
+    """The Category column follows the XML catalogue whenever it arrives:
+    with the roster mounted at once, else at the roster's next mount; only
+    that column's cells change."""
+    from tededit.templates import XmlCatalogue
+    window = make_window()
+    window.show_document(object_map[0])
+    dock, provider = window.objects_dock, window.template_provider
+    column = dock.COLUMNS.index("Category")
+    monkeypatch.setattr(type(provider), "category",
+                        lambda self, choice: "Unknown" if not self.xml else f"cat-{choice.name}")
+    monkeypatch.setattr(window, "_start_task", lambda *args: None)
+    monkeypatch.setattr(window, "_start_thumbnails", lambda catalogue: None)
+    items = [dock.table.item(row, 0) for row in range(dock.table.rowCount())]
+    assert {dock.table.item(row, column).text() for row in range(len(items))} == {"Unknown"}
+    assert switch(window, app, "modern") == (True, "")
+    window._task_finished(("xml", window._game_generation), XmlCatalogue({}, [], (), {"land": (), "space": ()}))
+    window._deliver_task_results()
+    assert dock.table.item(0, column).text() == "Unknown"        # parked: read at the next mount
+    assert switch(window, app, "legacy") == (True, "")
+    assert [dock.table.item(row, 0) for row in range(dock.table.rowCount())] == items
+    assert [dock.table.item(row, column).text() for row in range(len(items))] == [
+        f"cat-{dock.table.item(row, 1).text()}" for row in range(len(items))]
+    # Mounted when a newer catalogue arrives: rewritten at once.
+    monkeypatch.setattr(type(provider), "category",
+                        lambda self, choice: "Unknown" if not self.xml else f"new-{choice.name}")
+    window._task_finished(("xml", window._game_generation), XmlCatalogue({}, [], (), {"land": (), "space": ()}))
+    window._deliver_task_results()
+    assert dock.table.item(0, column).text() == f"new-{dock.table.item(0, 1).text()}"
+
+
+def test_a_type_index_loaded_while_the_roster_is_parked_renames_its_rows_at_the_mount(
+        make_window, object_map, app, fake_3d, tmp_path):
+    """No map edit, only new type names (a template index loaded under
+    Modern): the remounted roster shows the indexed name instead of the CRC,
+    and the name filter is applied to the new names."""
+    from tededit import kernel
+    from editing_helpers import fx
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    module = kernel.import_kernel_module("ted_templates")
+    index_path = tmp_path / "index.json"
+    module.write_index(index_path, editor_build=module.E2_PROVEN_EDITOR_BUILD, session_id="synthetic",
+                       kind="land", records={"PROP_A": module.normalize_record(
+                           fx.modern_object_record(1, crc("PROP_A"), (0, 0, 0), (0, 0, 0)))},
+                       team_entries={"PROP_A": False})
+    window = make_window()
+    window.show_document(object_map[0])
+    window.set_type_names({})
+    dock = window.objects_dock
+    dock.filter.setText("prop_a")
+    unnamed = f"0x{crc('PROP_A'):08X}"
+    assert {dock.table.item(row, 1).text() for row in range(dock.table.rowCount())} >= {unnamed}
+    assert all(dock.table.isRowHidden(row) for row in range(dock.table.rowCount()))
+    model = window.model
+    assert switch(window, app, "modern") == (True, "")
+    assert window.load_template_index(index_path)
+    assert switch(window, app, "legacy") == (True, "")
+    assert window.model is model                                   # the map itself did not change
+    named = [row for row in range(dock.table.rowCount()) if dock.table.item(row, 1).text() == "PROP_A"]
+    texts = [dock.table.item(row, 1).text() for row in range(dock.table.rowCount())]
+    assert named == [row for row, obj in enumerate(model.objects) if obj.type_crc == crc("PROP_A")] == [0], texts
+    assert unnamed not in {dock.table.item(row, 1).text() for row in range(dock.table.rowCount())}
+    assert [row for row in range(dock.table.rowCount()) if not dock.table.isRowHidden(row)] == named
+
+
+def roster_state(dock):
+    """Every row's texts and filter state in table order, and the selected ids."""
+    table = dock.table
+    rows = [(tuple(table.item(row, col).text() for col in range(table.columnCount())),
+             table.item(row, 0).data(Qt.UserRole), table.isRowHidden(row)) for row in range(table.rowCount())]
+    selected = sorted(table.item(index.row(), 0).data(Qt.UserRole) for index in table.selectionModel().selectedRows())
+    return rows, selected
+
+
+def test_an_undone_delete_returns_to_its_row_and_a_remount_keeps_model_order(make_window, app, fake_3d):
+    """Legacy active: deleting object 12 of 11, 12, 13 and undoing puts its
+    row back between 11 and 13, as the model has it. A table whose rows
+    drifted from the model's order (as an appended row once did) is built
+    again at the next remount, with nothing changed while parked (so no
+    selection refresh is pending), and keeps the selection."""
+    from dataclasses import replace
+    from editing_helpers import object_map as dense_map
+    window = make_window()
+    window.show_document(dense_map(count=3))
+    doc, dock = window.document, window.objects_dock
+    assert dock.shown_ids() == [11, 12, 13]
+    doc.delete_objects([12])
+    app.processEvents()
+    assert dock.shown_ids() == [11, 13]
+    assert doc.undo()
+    app.processEvents()
+    assert dock.shown_ids() == [11, 12, 13] == [obj.objectid for obj in window.model.objects]
+    assert roster_state(dock)[0] == [(tuple(dock._row_values(obj)), obj.objectid, False)
+                                     for obj in window.model.objects]
+    # A drifted table: the rows in another order than the model's.
+    window._set_selection((13,))
+    model = window.model
+    dock.configure(replace(model, objects=(model.objects[0], model.objects[2], model.objects[1])))
+    dock.model = model
+    assert dock.shown_ids() == [11, 13, 12]
+    assert switch(window, app, "modern") == (True, "")
+    assert switch(window, app, "legacy") == (True, "")
+    assert window.model is model and dock.shown_ids() == [11, 12, 13]
+    assert roster_state(dock) == ([(tuple(dock._row_values(obj)), obj.objectid, False)
+                                   for obj in window.model.objects], [13])
+
+
+def duplicate_id_map(path, positions=None):
+    """editing_helpers.object_map(count=4) whose fourth record (a PROP_B)
+    reuses the second's id: ids 11, 12, 13, 12 (as test_ui_objects opens).
+    ``positions`` places records by index."""
+    import struct
+    from editing_helpers import object_map as dense_map
+    from tededit import kernel
+    from tededit.document import MapDocument
+    m = kernel._modules()
+    tree = m.format.parse(dense_map(count=4).preview_bytes)
+    records = m.objects._object_records(tree)
+    next(mini for mini in m.objects._transform_minis(records[3]) if mini.mini_id == 0).payload = struct.pack("<I", 12)
+    for index, xyz in (positions or {}).items():
+        for mini in m.objects._transform_minis(records[index]):
+            if mini.mini_id in (4, 21):                     # position, and its saved copy
+                mini.payload = struct.pack("<3f", *xyz)
+    path.write_bytes(tree.to_bytes())
+    doc = MapDocument(path)
+    assert [obj.objectid for obj in doc.objects] == [11, 12, 13, 12]
+    return doc
+
+
+def test_a_parked_roster_of_shared_ids_remounts_each_occurrence(make_window, app, fake_3d, tmp_path):
+    """While Legacy is parked the shown model becomes one with the same
+    shared-id sequence whose first id-12 record moved (no user route edits
+    an ambiguous record; a model rebuilt from the document can): that row
+    shows the new position. An id names two rows here, so the remount
+    builds the roster again rather than rewriting rows by id."""
+    from tededit.ui.docks import ObjectsDock
+    window = make_window()
+    window.show_document(duplicate_id_map(tmp_path / "a.ted"))
+    assert switch(window, app, "modern") == (True, "")
+    window.model = duplicate_id_map(tmp_path / "b.ted", {1: (90., 95., 5.)}).to_model()
+    assert switch(window, app, "legacy") == (True, "")
+    dock = window.objects_dock
+    assert (dock.table.item(1, 2).text(), dock.table.item(1, 3).text()) == ("90.000", "95.000")
+    fresh = ObjectsDock(controllers=window.controllers)
+    try:
+        fresh.names = dict(window.type_names)
+        fresh.configure(window.model)
+        assert roster_state(dock)[0] == roster_state(fresh)[0]
+    finally:
+        fresh.deleteLater()
+
+
+def test_a_catalogue_categorizes_each_occurrence_of_a_shared_id(
+        make_window, app, fake_3d, tmp_path, monkeypatch):
+    """Records sharing id 12 have different types: a catalogue arriving with
+    the roster mounted gives each row its own type's category, and the
+    category filter shows exactly its rows. (Parked, the remount rebuilds a
+    shared-id roster whole.)"""
+    from tededit import kernel
+    from tededit.templates import XmlCatalogue
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    window = make_window()
+    window.show_document(duplicate_id_map(tmp_path / "a.ted"))
+    window.set_type_names({crc(n): n for n in ("PROP_A", "PROP_B")})
+    dock, provider = window.objects_dock, window.template_provider
+    column = dock.COLUMNS.index("Category")
+    monkeypatch.setattr(type(provider), "category",
+                        lambda self, choice: "Unknown" if not self.xml else f"cat-{choice.name}")
+    monkeypatch.setattr(window, "_start_task", lambda *args: None)
+    monkeypatch.setattr(window, "_start_thumbnails", lambda catalogue: None)
+    dock.filter.setText("cat-prop_a")
+    items = [dock.table.item(row, 0) for row in range(4)]
+    window._task_finished(("xml", window._game_generation), XmlCatalogue({}, [], (), {"land": (), "space": ()}))
+    window._deliver_task_results()
+    assert [dock.table.item(row, 0) for row in range(4)] == items         # rewritten in place
+    assert [dock.table.item(row, column).text() for row in range(4)] == ["cat-PROP_A"] * 3 + ["cat-PROP_B"]
+    assert [dock.table.isRowHidden(row) for row in range(4)] == [False, False, False, True]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_a_legacy_roster_remounted_after_parked_edits_equals_a_fresh_build(
+        make_window, app, fake_3d, monkeypatch, tmp_path, seed):
+    """Edits, deletes, deletes undone, places, duplicates (some reusing a
+    live id), undos, redos, team changes, a late catalogue, type-name loads
+    and maps whose records share ids (of different types), made while
+    Legacy is active and then while it is parked: live, and at each
+    remount, the roster (row order, every cell, filter state,
+    selection) is exactly a fresh full build of the same model. Edits the
+    document refuses (an ambiguous id) are part of the sequence."""
+    import random
+    from editing_helpers import fx, object_map as dense_map, fake_provider
+    from tededit import kernel, templates
+    from tededit.templates import XmlCatalogue
+    from tededit.ui.docks import ObjectsDock
+    monkeypatch.setattr(templates, "IN_MAP_DUPLICATE_VERIFIED", True)
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    rng = random.Random(seed)
+    window = make_window()
+    window.show_document(dense_map(count=12) if seed % 2 == 0 else duplicate_id_map(tmp_path / "start.ted"))
+    window.set_type_names({crc(n): n for n in ("PROP_A", "PROP_B")})
+    window.objects_dock.filter.setText("prop_a")
+    monkeypatch.setattr(window, "_start_task", lambda *args: None)
+    monkeypatch.setattr(window, "_start_thumbnails", lambda catalogue: None)
+    provider_type = type(window.template_provider)
+    monkeypatch.setattr(provider_type, "category",
+                        lambda self, choice: "Unknown" if not self.xml else f"{id(self.xml) % 97}-{choice.name}")
+    populate = kernel.import_kernel_module("ted_populate")
+    allocate = populate.allocate_ids
+    monkeypatch.setattr(populate, "allocate_ids", lambda existing, count, **options: (
+        rng.sample(list(existing), count) if existing and rng.random() < .5
+        else allocate(existing, count, **options)))
+    refused = (kernel.WriteRefusal, kernel.import_kernel_module("ted_edit").TedEditError, populate.PopulateRefusal)
+    module = kernel.import_kernel_module("ted_templates")
+    index_path = tmp_path / "index.json"           # as test_objects.template_index_path
+    module.write_index(index_path, editor_build=module.E2_PROVEN_EDITOR_BUILD, session_id="synthetic",
+                       kind="land", records={"PROP_A": module.normalize_record(
+                           fx.modern_object_record(1, crc("PROP_A"), (0, 0, 0), (0, 0, 0)))},
+                       team_entries={"PROP_A": False})
+    opened, done = [], []
+
+    def doc():
+        return window.document
+
+    def ids():
+        return [obj.objectid for obj in doc().objects]
+
+    def catalogue():
+        window._task_finished(("xml", window._game_generation), XmlCatalogue({}, [], (), {"land": (), "space": ()}))
+        window._deliver_task_results()
+
+    def rename():
+        window.set_type_names({crc("PROP_A"): rng.choice(("PROP_A", "PACK_PROP", "prop_a_renamed")),
+                               crc("PROP_B"): rng.choice(("PROP_B", "OTHER_B"))})
+
+    def index():
+        assert window.load_template_index(index_path)
+
+    def place():
+        provider = fake_provider(doc())
+        doc().place_objects(provider, provider.choices()[0], [(rng.uniform(20, 200), 150)])
+
+    def duplicate():
+        doc().duplicate_objects(fake_provider(doc()), [rng.choice(ids())])
+
+    def reopen():
+        # The same shared-id sequence, records placed elsewhere.
+        moved = {index: (rng.uniform(20, 200), rng.uniform(20, 200), 0.) for index in rng.sample(range(4), 2)}
+        opened.append(tmp_path / f"open{len(opened)}.ted")
+        window.show_document(duplicate_id_map(opened[-1], moved))
+
+    def delete_and_undo():
+        if len(ids()) > 3:
+            doc().delete_objects([rng.choice(ids())])
+            app.processEvents()
+            doc().undo()
+
+    operations = [
+        lambda: doc().move_objects({rng.choice(ids()): (rng.uniform(20, 200), rng.uniform(20, 200))}),
+        delete_and_undo, delete_and_undo,
+        lambda: doc().set_object_fields([rng.choice(ids())], "owner", rng.randrange(4)),
+        lambda: len(ids()) > 3 and doc().delete_objects([rng.choice(ids())]),
+        place, duplicate, duplicate, reopen,
+        lambda: doc().undo(), lambda: doc().undo(), lambda: doc().redo(), catalogue, rename, index,
+    ]
+    def run_operations():
+        for _ in range(rng.randint(1, 4)):
+            operation = rng.choice(operations)
+            try:
+                operation()
+                done.append(getattr(operation, "__name__", "?"))
+            except refused:
+                done.append("refused")              # an ambiguous id: the map is unchanged
+            app.processEvents()
+
+    def select():
+        unique = [oid for oid in dict.fromkeys(ids()) if ids().count(oid) == 1]
+        window._set_selection(tuple(rng.sample(unique, min(2, len(unique)))))
+
+    def matches_a_fresh_build(where):
+        dock = window.objects_dock
+        fresh = ObjectsDock(controllers=window.controllers)
+        try:
+            fresh.names = dict(window.type_names)
+            fresh.filter.setText(dock.filter.text())
+            fresh.configure(window.model)
+            fresh.select_objectids(list(window.session.selection))
+            assert roster_state(dock) == roster_state(fresh), (where, done)
+            assert [row[1] for row in roster_state(dock)[0]] == ids(), (where, done)
+        finally:
+            fresh.deleteLater()
+
+    for _round in range(6):
+        run_operations()                            # Legacy active: the roster follows live
+        select()
+        matches_a_fresh_build("live")
+        assert switch(window, app, "modern") == (True, "")
+        run_operations()                            # Legacy parked
+        select()
+        assert switch(window, app, "legacy") == (True, "")
+        app.processEvents()
+        matches_a_fresh_build("remount")
 
 
 def test_close_during_pending_switch_rolls_back_then_prompts(map_window, app, fake_3d, monkeypatch):
