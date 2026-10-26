@@ -3,10 +3,24 @@
     py -3.12 tools/run_natives.py --log natives.log
     py -3.12 tools/run_natives.py tests/test_native_phase7.py --tier timing
     py -3.12 tools/run_natives.py --partial tests/test_native_tools.py -- -k gestures
+    py -3.12 tools/run_natives.py --select --changed-from origin/master --log natives.log
+    py -3.12 tools/run_natives.py --write-evidence --log natives.log
 
-A run is either full (whole native files, every file by default) or
-explicitly ``--partial``. Runner options and native files may come in any
-order; everything after a lone ``--`` goes to every pytest process.
+Only a run of every native file in both tiers can be GREEN; fewer files or
+one tier is PARTIAL, and so is anything ``--partial``. Runner options and
+native files may come in any order; everything after a lone ``--`` goes to
+every pytest process.
+
+``--select`` runs the native files tools/select_natives.py chooses for the
+working tree (each one whole, judged as in a full run); the log starts with
+the selection and its reasons and the totals say PARTIAL (selected k of N
+native files) unless it chose every file. ``--write-evidence`` is a full run
+that traces every process (tools/native_trace, each started process inside
+a select_natives.Census job) and, when GREEN from a clean checkout whose snapshot
+(trees, external roots, environment) did not change during the run, writes
+the selector's evidence (``--evidence`` chooses the file). The selector
+covers the TED-Edit checkout and the declared external roots only;
+machine drift is left to the nightly full run. See tools/select_natives.py.
 
 Every native file runs in processes of its own, one tier at a time:
 
@@ -140,6 +154,8 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+import select_natives  # noqa: E402  (tools/select_natives.py: --select and --write-evidence)
 
 TIERS = {"behaviour": "not native_timing", "timing": "native_timing"}
 # The pytest options of every run process and of the --collect-only that takes its inventory.
@@ -229,11 +245,18 @@ def nudge_mouse():
         user32.mouse_event(1, -1, 0, 0, 0)
 
 
-def environment(tier, results, token):
+def environment(tier, results, token, trace=None, label=None):
+    """A process's environment; ``trace``: the folder the evidence tracer
+    (tools/native_trace) writes to, ``label`` the native file it traces."""
     env = dict(os.environ)
-    for name in ("QT_QPA_PLATFORM", "TEDEDIT_NATIVE_RENDERER", "TEDEDIT_NATIVE_CHILD", "TEDEDIT_NATIVE_COVER_DIR"):
+    for name in ("QT_QPA_PLATFORM", "TEDEDIT_NATIVE_RENDERER", "TEDEDIT_NATIVE_CHILD", "TEDEDIT_NATIVE_COVER_DIR",
+                 "TEDEDIT_NATIVE_TRACE_DIR", "TEDEDIT_NATIVE_TRACE_LABEL"):
         env.pop(name, None)
-    env["PYTHONPATH"] = os.pathsep.join(part for part in (".", str(TOOLS), env.get("PYTHONPATH")) if part)
+    tracer = str(select_natives.TRACE_DIR) if trace else None
+    env["PYTHONPATH"] = os.pathsep.join(part for part in (".", str(TOOLS), tracer, env.get("PYTHONPATH")) if part)
+    if trace:
+        env["TEDEDIT_NATIVE_TRACE_DIR"] = str(Path(trace).resolve())
+        env["TEDEDIT_NATIVE_TRACE_LABEL"] = label
     env["PYTEST_PLUGINS"] = "native_results"
     env["TEDEDIT_NATIVE_RESULTS_DIR"] = str(Path(results).resolve())
     env["TEDEDIT_NATIVE_RUN_TOKEN"] = token
@@ -722,8 +745,10 @@ def describe(accounting):
 
 
 class Run:
-    def __init__(self, log, timeout, extra, partial=False):
+    def __init__(self, log, timeout, extra, partial=False, evidence=False):
         self.log, self.timeout, self.extra, self.partial = Path(log), timeout, extra, partial
+        # --write-evidence: every process is traced and counted (select_natives.Census)
+        self.evidence, self.traced, self.censuses, self.seconds = evidence, [], {}, {}
         self.failed, self.started = False, time.monotonic()
         self.not_green, self.inventories, self.tiers = [], {}, {}
         self.generated = {}               # path: the whole-file collection's generated items
@@ -733,6 +758,7 @@ class Run:
         self.run_dir = Path(tempfile.mkdtemp(prefix=f"{self.log.stem}-results-", dir=self.log.parent))
         self.token = uuid.uuid4().hex
         self.serial = 0
+        self.started_ns = time.time_ns()  # first-access identities older than this predate the run
 
     def write(self, line):
         with self.log.open("a", encoding="utf-8", newline="\n") as handle:
@@ -749,6 +775,33 @@ class Run:
         folder.mkdir()
         return folder
 
+    def spawn(self, line, path, tier, folder, **kwargs):
+        """Start one pytest process for ``path``; with --write-evidence, traced
+        (into a folder beside its results folder) and inside a
+        select_natives.Census job."""
+        trace = folder.with_name(folder.name + ".trace") if self.evidence else None
+        kwargs["env"] = environment(tier, folder, self.token, trace, path.split("::")[0])
+        if not self.evidence:
+            return subprocess.Popen(line, cwd=ROOT, **kwargs)
+        census = select_natives.Census()
+        process = census.start(subprocess.Popen, line, cwd=ROOT, **kwargs)
+        self.censuses[process.pid] = (census, trace, path.split("::")[0])
+        return process
+
+    def counted(self, process):
+        """Record a finished process's trace folder and process count."""
+        census, trace, native = self.censuses.pop(process.pid, (None, None, None))
+        if census is not None:
+            result = census.result()
+            census.close()
+            self.traced.append((native, trace, result))
+            # kept beside the trace folder for reading: the evidence uses the in-memory result
+            trace.with_name(trace.name + ".census.json").write_text(json.dumps(result) + "\n", encoding="utf-8")
+
+    def spent(self, path, kind, seconds):
+        native = self.seconds.setdefault(path.split("::")[0], {})
+        native[kind] = round(native.get(kind, 0.0) + seconds, 1)
+
     def flag(self, label, problems):
         for problem in problems[:20]:
             self.write(f"   NOT GREEN: {problem}")
@@ -761,16 +814,20 @@ class Run:
         """(the node ids ``path`` collects for ``tier`` (None: the whole file)
         with its run's arguments, that process's record, problems)."""
         folder = self.folder(f"collect-{tier or 'file'}", path)
+        began = time.monotonic()
         try:
-            done = subprocess.Popen(command(path, tier, self.extra, collect=True), cwd=ROOT,
-                                    env=environment(tier, folder, self.token), stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            done = self.spawn(command(path, tier, self.extra, collect=True), path, tier, folder,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                              errors="replace")
             output, _ = done.communicate(timeout=600)
             status = done.returncode
         except subprocess.TimeoutExpired:
             done.kill()
             done.communicate()
+            self.counted(done)
             return None, None, ["--collect-only timed out after 600 s and was killed"]
+        self.counted(done)
+        self.spent(path, "collect", time.monotonic() - began)
         parent, children, problems = accept(read_records(folder), self.token, done.pid)
         if parent is None:
             return None, None, problems + [f"--collect-only exit status {status}: {last_line(output)}"]
@@ -829,9 +886,8 @@ class Run:
         self.write(f"== {path} [{tier}] {time.strftime('%H:%M:%S')}")
         folder = self.folder(tier, path)
         out = self.output_path(tier, path).open("w", encoding="utf-8", newline="\n")
-        process = subprocess.Popen(command(path, tier, self.extra), cwd=ROOT,
-                                   env=environment(tier, folder, self.token), stdout=out,
-                                   stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        process = self.spawn(command(path, tier, self.extra), path, tier, folder, stdout=out,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         return process, out, time.monotonic(), folder
 
     def finish(self, path, tier, inventory, collected, process, out, began, folder):
@@ -844,6 +900,8 @@ class Run:
             out.write(f"\nrun_natives: killed after {self.timeout} s\n")
             problems.append(f"timed out after {self.timeout} s and was killed")
         out.close()
+        self.counted(process)
+        self.spent(path, tier, time.monotonic() - began)
         parent, children, trouble = accept(read_records(folder), self.token, process.pid)
         problems += trouble
         if status != 0:
@@ -899,7 +957,8 @@ class Run:
 
 
 def parser():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=f"{__doc__.splitlines()[0]}\n\n--select {select_natives.SCOPE}",
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", help="native files to run (default: all of them)")
     parser.add_argument("--tier", choices=("all", "behaviour", "timing"), default="all")
     parser.add_argument("--jobs", type=int, default=1, help="behaviour-tier files at once (default 1)")
@@ -910,6 +969,16 @@ def parser():
     parser.add_argument("--write-config-snapshot", action="store_true",
                         help=f"record the repository's effective pytest configuration to {CONFIG_SNAPSHOT.name} "
                              "and exit (a deliberate, reviewed change)")
+    parser.add_argument("--select", action="store_true",
+                        help="run only the native files tools/select_natives.py selects; labelled PARTIAL "
+                             "unless it selects every file")
+    parser.add_argument("--changed-from", metavar="REF",
+                        help="with --select: also count the changes since REF's merge base")
+    parser.add_argument("--write-evidence", action="store_true",
+                        help="a full run that traces every process and, when GREEN from a clean checkout, "
+                             "writes the selector's evidence")
+    parser.add_argument("--evidence", metavar="PATH",
+                        help="the evidence file for --select and --write-evidence (default: in the git common dir)")
     parser.epilog = "Arguments after a lone -- go to every pytest process (they need --partial)."
     return parser
 
@@ -927,6 +996,12 @@ def parse(argv):
     options = parser()
     args = options.parse_intermixed_args(argv)
     args.files = [path.replace("\\", "/") for path in args.files]
+    if args.changed_from and not args.select:
+        options.error("--changed-from needs --select")
+    if args.select and (args.files or args.partial or args.write_evidence):
+        options.error("--select chooses the files itself: no native files, --partial or --write-evidence")
+    if args.write_evidence and (args.files or args.partial or args.tier != "all"):
+        options.error("--write-evidence needs a full run: every native file, both tiers, no --partial")
     if not args.partial:
         if extra or any("::" in path for path in args.files):
             options.error("node ids and pytest arguments filter what runs: pass --partial (never a full run)")
@@ -943,16 +1018,29 @@ def main(argv=None):
         counts = ", ".join(f"{role}: {len(_flatten(config))} keys" for role, config in roles.items())
         print(f"wrote {CONFIG_SNAPSHOT} ({counts})")
         return 0
-    files = args.files or native_files()
+    every = native_files()
     log = Path(args.log)
+    evidence_start = None
+    if args.write_evidence:
+        evidence_preconditions(log)                       # exits when the run could never write evidence
+    selection = select_natives.select(args.evidence, args.changed_from, ROOT) if args.select else None
+    files = selection.files if selection is not None else (args.files or every)
     log.unlink(missing_ok=True)
-    run = Run(log, args.timeout, extra, args.partial)
+    run = Run(log, args.timeout, extra, args.partial, evidence=args.write_evidence)
     kernel = os.environ.get("TEDEDIT_FORMAT_DIR")
     run.write(f"head {git_head(ROOT)} kernel {git_head(kernel) if kernel else 'unset'} "
-              f"files {len(files)} start {time.strftime('%H:%M:%S')}" + (" PARTIAL" if args.partial else ""))
+              f"files {len(files)} start {time.strftime('%H:%M:%S')}" + (" PARTIAL" if args.partial else "")
+              + (" SELECTED" if selection is not None else "") + (" EVIDENCE" if args.write_evidence else ""))
     run.write(f"results {run.run_dir}")
+    if args.write_evidence:
+        # Before the first process: the state the evidence will describe (checked again after the run).
+        evidence_start = select_natives.snapshot(ROOT, excluded=evidence_exclusions(run, args.evidence))
+    if selection is not None:
+        run.write(f"select: {select_natives.SCOPE}")
+        for line in select_natives.describe(selection):
+            run.write(f"select: {line.strip()}")
     tiers = ("behaviour", "timing") if args.tier == "all" else (args.tier,)
-    if not files:
+    if not files and selection is None:
         run.flag("no native files", ["no native file to run"])
     for tier in tiers:
         run.tier(files, tier, max(1, args.jobs) if tier == "behaviour" else 1)
@@ -962,15 +1050,94 @@ def main(argv=None):
         run.write(f"{tier}: {describe(run.tiers.get(tier, {'inventory': 0, 'passed': 0, 'allowed skips': 0}))}")
     nodes = sum(totals["inventory"] for totals in run.tiers.values())
     passed = sum(totals["passed"] + totals["allowed skips"] for totals in run.tiers.values())
+    whole = sorted(files) == every and args.tier == "all"
     if run.not_green:
         status = f"NOT GREEN ({', '.join(run.not_green)})"
     elif args.partial:
         status = "PARTIAL (not a full run)"
+    elif selection is not None and not whole:
+        status = f"PARTIAL (selected {len(files)} of {len(every)} native files; not a full run)"
+    elif not whole:
+        status = (f"PARTIAL ({len(files)} of {len(every)} native files"
+                  + (f", {args.tier} tier only" if args.tier != "all" else "") + "; not a full run)")
     else:
-        status = "GREEN"
+        status = "GREEN" + (" (the selector chose every native file)" if selection is not None else "")
     run.write(f"total {status}: {passed} of {nodes} nodes passed or allowed in {elapsed:.0f} s "
               f"({elapsed / 60:.1f} min)")
+    if args.write_evidence:
+        if not finish_evidence(run, status, evidence_start, args.evidence):
+            return 1
     return 1 if run.failed else 0
+
+
+def evidence_preconditions(log):
+    """SystemExit when the run could never write evidence: a tree (the
+    checkout or the kernel's) that is not clean, or a log folder inside the
+    checkout (the run directory would make it dirty)."""
+    folder = log.resolve().parent
+    if folder == ROOT.resolve() or ROOT.resolve() in folder.parents:
+        raise SystemExit("--write-evidence: put the log outside the checkout (its results folder would dirty it)")
+    for base in select_natives.Trees.of(ROOT).bases.values():
+        problems = select_natives.clean_checkout(base)
+        if problems:
+            raise SystemExit(f"--write-evidence: {problems[0]}; evidence describes committed trees")
+
+
+def evidence_target(path):
+    return Path(path) if path else select_natives.default_evidence(ROOT)
+
+
+def evidence_exclusions(run, path):
+    """The run's own artifacts, the only paths the evidence leaves out: its
+    results and trace folder, the log, the per-process output logs and the
+    evidence file. Never a folder that merely holds one of them."""
+    target = evidence_target(path)
+    outputs = [run.output_path(tier, native) for native in native_files() for tier in TIERS]
+    return [run.run_dir, run.log, target, target.with_suffix(".partial"), *outputs]
+
+
+def finish_evidence(run, status, start, path):
+    """Write the evidence when the run was a GREEN full run and nothing it
+    describes changed between the snapshot before the first process and the
+    one after the last process ended; True when written."""
+    excluded = evidence_exclusions(run, path)
+    problems = [] if status == "GREEN" else [f"the run is {status.split(' (')[0]}, not GREEN"]
+    for base in select_natives.Trees.of(ROOT).bases.values():
+        problems += select_natives.clean_checkout(base)
+    end = select_natives.snapshot(ROOT, excluded=excluded)
+    changed = select_natives.compare_snapshots(start, end)
+    if changed:
+        problems.append(f"changed during the run: {'; '.join(changed[:4])}")
+    if problems:
+        run.write(f"evidence NOT written: {'; '.join(problems)}")
+        return False
+    natives = native_files()
+    info = {"verdict": "GREEN", "head": end["trees"]["<root>"]["head"], "natives": natives, "token": run.token,
+            "log": str(run.log),
+            "elapsed": round(time.monotonic() - run.started, 1),
+            "nodes": {path: len(found[None][0]) for path, found in run.inventories.items() if found}}
+    target = evidence_target(path)
+    evidence = select_natives.assemble(run.traced, ROOT, end, excluded=excluded, run=info, seconds=run.seconds,
+                                       started_ns=run.started_ns)
+    if evidence["invalid"]:
+        run.write(f"evidence NOT written: {len(evidence['invalid'])} inputs changed during the run, e.g. "
+                  f"{evidence['invalid'][0]}")
+        return False
+    select_natives.write_evidence(evidence, target)
+    unbounded = {native: entry["unbounded"] for native, entry in evidence["natives"].items() if entry["unbounded"]}
+    files = sum(len(root["files"]) for root in evidence["roots"].values())
+    run.write(f"evidence written: {target} ({len(evidence['paths'])} traced tree files, {len(evidence['roots'])} "
+              f"roots with {files} entries, {len(unbounded)} unbounded native files)")
+    for native, reasons in sorted(unbounded.items()):
+        run.write(f"   unbounded {native}: {reasons[0]}" + (f" (+{len(reasons) - 1} more)" if len(reasons) > 1 else ""))
+    # The unchanged tree must select only the unbounded files: anything else means
+    # the evidence holds something the run itself changed (narrowing is lost, never safety).
+    check = select_natives.select(target, root=ROOT)
+    run.write(f"evidence self-check: the unchanged tree selects {len(check.files)} of {len(check.natives)} "
+              f"native files")
+    for line in select_natives.describe(check)[1:]:
+        run.write(f"   {line.strip()}")
+    return True
 
 
 if __name__ == "__main__":

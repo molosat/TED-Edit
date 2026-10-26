@@ -11,15 +11,20 @@ set TEDEDIT_REAL_MAP=C:\path\to\a\large.ted
 py -3.12 tools/run_natives.py --log natives.log
 py -3.12 tools/run_natives.py tests/test_native_phase7.py --tier timing
 py -3.12 tools/run_natives.py --partial tests/test_native_tools.py -- -k gestures
+py -3.12 tools/run_natives.py --select --log natives.log
 ```
 
-A run is either full or explicitly partial. The first command runs every
-native file; the second runs one whole file in one tier. Native files and
-runner options can come in any order. Everything after a lone `--` goes to
-each pytest process. Extra pytest arguments, node ids
+Only a run of every native file in both tiers can be GREEN. The first
+command is such a full run; the second runs one whole file in one tier, and
+its totals line says PARTIAL (1 of 9 native files, timing tier only). Native
+files and runner options can come in any order. Everything after a lone
+`--` goes to each pytest process. Extra pytest arguments, node ids
 (`tests/test_native_x.py::test_y`) and a set `PYTEST_ADDOPTS` change what
-runs, so they need `--partial`, as in the last command. A partial run is
-labelled PARTIAL and never counts as a full run's green result.
+runs, so they need `--partial`, as in the third command. The last command
+runs only the files the selector chooses for the working tree (below),
+labelled PARTIAL (selected k of 9 native files) unless it chose all of
+them. A partial run never counts as a full run's green result, but each
+file it runs is judged exactly as in a full run.
 
 `tools/run_natives.py` runs every file in its own pytest process. It
 works in two tiers:
@@ -212,7 +217,8 @@ The log shows, per file and tier, the node accounting
 (`inventory N: P passed, A allowed skips, ...`), every skip with its reason,
 any `NOT GREEN:` reasons, and pytest's summary line for reading only. At the
 end come the per-tier accounting and a totals line that starts with GREEN,
-NOT GREEN or PARTIAL. Each process's full output, including durations of
+NOT GREEN or PARTIAL; with `--write-evidence`, a last line says whether
+the evidence was written. Each process's full output, including durations of
 1 s or more, is written next to the log as `<log stem>_<tier>_<file>.log`.
 
 Before each process the runner moves the mouse one pixel and
@@ -228,22 +234,206 @@ concurrent processes, both background processes failed their topmost checks
 overlap the first and spoil the pixel reads. The safe number of concurrent
 native windows is one.
 
-## Future work: choosing files for a change
+## Choosing files for a change
 
-Running only the native files a change needs is planned for a later
-milestone. The work in progress is kept on the branch `test/native-select`:
-a selector, a coverage plugin and an evidence table of which native files
-ran each tededit module. It is not part of this runner. Its open review
-findings must be solved by design there:
+```
+py -3.12 tools/run_natives.py --write-evidence --log %TEMP%\tededit-natives\evidence.log
+py -3.12 tools/select_natives.py --explain
+py -3.12 tools/run_natives.py --select --changed-from origin/master --log natives.log
+```
 
-- **Source fingerprints.** The evidence must record a fingerprint of the
-  sources it was collected on, and the selector must refuse evidence whose
-  fingerprints do not match the tree.
-- **Shared outcome semantics.** Coverage must judge nodes exactly as this
-  runner does: the same records, inventories, allowlist and exit-status
-  rules.
-- **Complete children.** The DPI child processes must be required to
-  complete, just like their parents.
+`tools/select_natives.py` lists the native files the working tree needs to
+run. It is conservative: when anything is in doubt it selects every file.
+The nightly full run stays the backstop. Both tools print the scope in
+`--help`, and every `--select` run and selector call starts with it.
+
+**Scope.** The selector answers whether a change to the TED-Edit tree, the
+kernel tree or a declared external root needs native tests. Drift on the
+machine outside those (registry, drivers, system DLLs, the display) is out
+of scope and left to the nightly full run, which also rebuilds the
+evidence. What can be fingerprinted cheaply about the machine (the Windows
+build and the display driver versions) is part of the environment
+fingerprint, so a changed machine selects everything.
+
+The selection is fine-grained only inside the two git trees. Outside them,
+completeness does not depend on tracing: every declared external root is
+fingerprinted whole, and any difference in one selects everything.
+
+**The trees.** The TED-Edit checkout contains `kernel/`. Its files are its tracked, untracked
+and ignored files, except scratch (`EPHEMERAL` in the selector, each with
+its reason: `__pycache__` and `.pyc`, `.pytest_cache`, the test base temps
+`.pytest_tmp*`, `.test-tmp`, `.test-temp*` and `tmp_pytest`, and the agent
+folders `.automation-state` and `.automation-drafts`) and a declared root inside it
+(`tededit/native`). The evidence makes a native file unbounded if it read
+anything under a scratch folder, so the list cannot hide an input.
+
+**The external roots.** Everything outside the trees that native code is
+declared to use:
+
+- the Python installation (`sys.base_prefix`, and `sys.prefix` in a venv);
+- every site-packages folder, the user site included (so `numpy.libs`, Qt's
+  DLLs and plugins, and every distribution's files);
+- the real map (`TEDEDIT_REAL_MAP`);
+- the game data, found as `tededit/gamedata.py` finds it: `TEDEDIT_GAME`,
+  Steam's `libraryfolders.vdf`, and each library's game folder;
+- the renderer DLL folder, `tededit/native`.
+
+A root's manifest holds every file under it (relative path, size,
+`mtime_ns` and SHA-256, bytecode skipped) and every folder, by logical
+path. Linked folders (junctions, mount points, directory symlinks) are
+followed, and what they hold is recorded under the link's path along with
+the link's target. A folder whose real location was already walked (a
+cycle, or a second path to one place) is recorded but walked once.
+Something the walk cannot read or follow (a dangling link, access denied)
+makes every native file that read under that root unbounded. A selection
+walks each root again. A path added or removed, another size, another
+link target, or another mtime whose content now hashes differently selects
+everything. A file touched without a content change selects nothing.
+
+**The evidence.** The first command is a full run that also traces every
+Python process it starts. `tools/native_trace/sitecustomize.py` is put on
+`PYTHONPATH`, so the pytest processes, the DPI children and the template and
+thumbnail workers they start all load it. Each process appends to a trace
+file, line by line, so a killed worker keeps what it wrote: every source
+file whose code ran (`sys.monitoring` PY_START, so a module reached only
+through `importlib.import_module` is covered), every file opened for
+reading or writing (`r+`, `a+` and `O_RDWR` give both), renamed, removed or
+created, every directory listed, every library loaded by path, each with
+the file's identity (size, mtime, inode) at its first access, and an end
+record when the process exits.
+
+Each started pytest process runs in a Windows job object, created suspended
+and resumed once inside it. The job counts every process that ran, its
+notifications name each one, and the runner waits until the job has no
+active process left.
+
+Before the first process starts and again after the last one has ended, the
+runner takes a snapshot: the environment fingerprint; for each tree its
+HEAD, index, untracked files, and the size and mtime of every tracked,
+untracked and ignored file; and each root's manifest without hashes. The
+run's own artifacts (its results and trace folder, the log, the
+per-process output logs and the evidence file) are left out, and nothing
+else is, not even the folder holding the log. Evidence is written only when:
+
+- the run is GREEN as a full run;
+- the checkout was clean (no modified or untracked files) and the log lies
+  outside the checkout;
+- the two snapshots are identical;
+- no file changed while it was hashed (each is checked against its size
+  and mtime again after hashing);
+- no traced input inside a tree differs from its identity at first access.
+
+For each native file the evidence records a fingerprint (size, mtime,
+SHA-256, and where the path resolves) of every tree file its processes
+executed or read, the tree folders its own code listed, and the seconds
+each tier took.
+
+The tracer records the path a process used. When that differs from where
+it resolves (a link in a tree, or `DOCS` for the tree's `docs`), the
+evidence keeps both as dependencies: a retargeted link and a changed
+target are each seen. The spelling the process used is matched to its
+tree whatever the case of the drive letter or the checkout folder, since
+recording one more dependency only widens. A path that does not exist keeps its logical
+spelling. Any test that can only add files to a selection (an
+added document's folder against the listed folders, git's spelling of
+the runner or of a test file) ignores case. A test that leaves something
+out needs exact evidence. In the tracer, a listing's code is the first
+frame outside the standard library: a frame is skipped as standard
+library only when its resolved file lies exactly under the standard
+library and no `site-packages` folder, in any case, is on its path. A
+listing counts as pytest's only when that frame's file is inside the
+installed pytest or pluggy package.
+
+A native file is **unbounded**, selected on every change, when:
+
+- the traces do not account for all its processes (but for the console
+  hosts Windows starts for `CREATE_NO_WINDOW` workers);
+- a process was still running, or left neither an exit notification nor an
+  end record;
+- the tracer failed;
+- it read a file that existed before the run and that the run then wrote;
+- it read a tree file that was gone by the end;
+- it read anything under a scratch folder;
+- it read under a root the walk could not read or follow whole;
+- it read, listed or probed anything outside the trees, the declared roots
+  and the Windows folder. The roots are declarations, and this checks them
+  against what the run did.
+
+What the run wrote is output, not evidence, only when the run created it
+(a new file, or one under a directory the run created) and git does not
+track it.
+
+The evidence also holds the checkout manifest and its untracked and
+ignored files with hashes, every root's manifest, and the environment
+fingerprint: the interpreter and its flags, every installed distribution
+and version, the site-packages `.pth` files, the machine identity
+(platform, Windows build, display driver versions), and a hash of each
+inherited environment variable except those listed in `ENV_VOLATILE` (the
+variables the runner sets itself, and a short list of per-session values:
+shell bookkeeping such as `PWD` and `SHLVL`, terminal and agent session
+ids, crash-reporter pipe names), each listed with its reason. Any other
+variable that differs, the launching shell's `SHELL` included, selects
+everything.
+Variable values are never stored, only their hashes. The log must lie
+outside the checkout. The evidence file is
+`<git common dir>/tededit-natives/evidence.json` (shared by every worktree;
+`--evidence PATH` chooses another).
+
+**The selection.** Every native file is selected when:
+
+- the evidence is missing, unreadable, of another format, not from a GREEN
+  full run, or invalid;
+- the environment, the trees' locations or the set of declared roots
+  differ from the evidence run's;
+- any root differs (above);
+- git cannot list the changes;
+- the change touches the runner, the selector, the tracer or the
+  configuration snapshot, or a `conftest.py`, `sitecustomize.py`,
+  `usercustomize.py` or `.pth` file anywhere;
+- the change adds, deletes or renames any file or folder in either tree,
+  untracked and ignored ones included. Two kinds are exempt: inert files,
+  and offscreen test files (`tests/test_*.py`, but not `test_native_*`)
+  that no native process executed or read. These select only a native file
+  whose own code listed their folder. This rule replaces any record of
+  what an import or a glob failed to find;
+- the change modifies a file that is not Python source and not inert.
+  Inert files are the documents (`docs/`, `*.md`), the packaging,
+  instruments and verification-round folders, and `tests/golden/`. Data, images,
+  `pyproject.toml` and C++ sources select everything, because Qt, the DLL
+  or D3D can read a file the tracer cannot see.
+
+The change is each tree (committed, staged, unstaged, untracked and ignored
+files) against the evidence, plus, with `--changed-from REF`, everything
+changed in the TED-Edit tree since REF's merge base. Otherwise a native file
+is selected when it is new, it changed, it is unbounded, or any tree file
+its fingerprints cover changed content, resolves elsewhere, was deleted or
+cannot be read. A Python file no native process executed or read selects
+nothing: an offscreen test, a helper only offscreen tests import, a product
+or kernel module the natives never load.
+
+The log of a selected run starts with the scope, then the selection and its
+reasons, and the totals line says `PARTIAL (selected k of 9 native files;
+not a full run)`. When the selector chooses every file, the run is a full
+run and can be GREEN; the totals line says so. A selection of nothing runs
+nothing and says PARTIAL (selected 0 of 9 native files).
+
+**Blind spots.**
+
+- A root file whose content changed while its size and `mtime_ns` stayed
+  the same. A tree file cannot hide this way: its traced fingerprint is
+  hashed in full.
+- A code path the evidence run did not take (a branch that depends on
+  timing, an error handler). A change there is not selected until it shows
+  in a full run.
+- Anything native code reads outside the roots without Python seeing it
+  (system DLLs, the registry). That is machine scope.
+- An alias outside the checkout and every root (a junction or link elsewhere
+  on the machine) that resolves into a root. A read through it counts as
+  inside that root, but retargeting the alias itself is not seen.
+
+Evidence goes stale as the trees move away from it, and the selection grows
+towards everything. Rebuild it after merges, for example with the nightly
+run (`--write-evidence` on clean checkouts of master).
 
 ## Shared game data between tests
 
@@ -282,7 +472,7 @@ GUI thread for about 10 s per window.
 ## Nightly
 
 ```
-py -3.12 tools/run_natives.py --log %TEMP%\tededit-natives\nightly.log
+py -3.12 tools/run_natives.py --write-evidence --log %TEMP%\tededit-natives\nightly.log
 ```
 
 Run it with the real map configured, with the display

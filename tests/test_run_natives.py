@@ -1124,6 +1124,9 @@ def _main(monkeypatch, tmp_path, argv):
         extras.append(list(self.extra))
     monkeypatch.setattr(run_natives.Run, "tier", tier)
     monkeypatch.setattr(run_natives, "write_config_snapshot", lambda: calls.append(("snapshot", None)) or {})
+    monkeypatch.setattr(run_natives, "evidence_preconditions", lambda log: None)
+    monkeypatch.setattr(run_natives, "finish_evidence", lambda run, status, start, path: True)
+    monkeypatch.setattr(run_natives.select_natives, "snapshot", lambda *args, **kwargs: {})
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     argv = list(argv)
     if "--log" in argv:
@@ -1166,5 +1169,222 @@ def test_every_documented_runner_command_parses(monkeypatch, tmp_path):
 
 def test_no_documented_command_names_a_removed_option():
     text = (ROOT / "docs" / "testing-natives.md").read_text(encoding="utf-8")
-    for removed in ("--changed-from", "--cover", "select_natives.py", "native_owners.json"):
-        assert removed not in text.replace("`test/native-select`", "")
+    for removed in ("--cover", "native_owners.json", "--write-owners", "test/native-select"):
+        assert removed not in text
+
+
+# --- --select and --write-evidence (tools/select_natives.py) ----------------------------------
+
+class _Selection:
+    def __init__(self, files, natives):
+        self.files, self.natives, self.everything, self.reasons, self.evidence = files, natives, [], {}, None
+
+    def seconds(self, files):
+        return None
+
+
+def _stub_selection(project, monkeypatch, chosen):
+    """Two demo native files; the selector stubbed to choose ``chosen``."""
+    first, second = _demo(project, "test_native_a.py"), _demo(project, "test_native_b.py")
+    natives = [first, second]
+    files = [natives[index] for index in chosen]
+    seen = {}
+
+    def select(evidence, changed_from, root):
+        seen.update(evidence=evidence, changed_from=changed_from, root=root)
+        return _Selection(files, natives)
+    monkeypatch.setattr(run_natives.select_natives, "select", select)
+    return natives, seen
+
+
+def test_a_selected_run_is_partial_and_runs_only_the_selection(project, monkeypatch):
+    natives, seen = _stub_selection(project, monkeypatch, [1])
+    status, log = _run(project, "--select", "--changed-from", "main", "--evidence", "e.json")
+    assert status == 0 and "total PARTIAL (selected 1 of 2 native files; not a full run): 2 of 2 nodes" in log, log
+    assert f"== {natives[1]} [behaviour]" in log and f"== {natives[0]} [behaviour]" not in log
+    assert "select: selected 1 of 2 native files" in log and " SELECTED" in log.splitlines()[0]
+    assert seen == {"evidence": "e.json", "changed_from": "main", "root": run_natives.ROOT}
+    scope = log.index(f"select: {run_natives.select_natives.SCOPE}")
+    assert scope < log.index("select: selected 1 of 2")                # the scope tops every selected run
+
+
+def test_the_runner_help_states_the_selector_s_scope_and_backstop():
+    text = run_natives.parser().format_help()
+    assert "machine drift" in text.lower() and "nightly full run" in text
+
+
+def test_a_selection_of_nothing_runs_nothing_and_is_partial(project, monkeypatch):
+    _stub_selection(project, monkeypatch, [])
+    status, log = _run(project, "--select")
+    assert status == 0 and "total PARTIAL (selected 0 of 2 native files; not a full run): 0 of 0 nodes" in log, log
+    assert "[behaviour]" not in log
+
+
+def test_a_selection_of_every_file_is_a_full_run(project, monkeypatch):
+    _stub_selection(project, monkeypatch, [0, 1])
+    status, log = _run(project, "--select")
+    assert status == 0 and "total GREEN (the selector chose every native file): 4 of 4 nodes" in log, log
+
+
+def test_a_failing_selected_file_is_not_green(project, monkeypatch):
+    natives, _ = _stub_selection(project, monkeypatch, [1])
+    _demo(project, "test_native_b.py", behaviour="assert False")
+    status, log = _run(project, "--select")
+    assert status == 1 and "total NOT GREEN" in log
+
+
+def test_a_run_of_some_files_or_one_tier_is_partial(project):
+    first, second = _demo(project, "test_native_a.py"), _demo(project, "test_native_b.py")
+    status, log = _run(project, first)
+    assert status == 0 and "total PARTIAL (1 of 2 native files; not a full run)" in log, log
+    status, log = _run(project, first, second, "--tier", "behaviour")
+    assert status == 0 and "total PARTIAL (2 of 2 native files, behaviour tier only; not a full run)" in log, log
+
+
+@pytest.mark.parametrize("argv", [["--changed-from", "x"], ["--select", "tests/test_native_a.py"],
+                                  ["--select", "--partial"], ["--select", "--write-evidence"],
+                                  ["--write-evidence", "tests/test_native_a.py"], ["--write-evidence", "--partial"],
+                                  ["--write-evidence", "--tier", "timing"]])
+def test_select_and_evidence_options_refuse_what_they_cannot_honour(argv):
+    with pytest.raises(SystemExit):
+        run_natives.parse(argv)
+
+
+def test_the_tracer_reaches_a_process_only_with_evidence(monkeypatch, tmp_path):
+    monkeypatch.setenv("TEDEDIT_NATIVE_TRACE_DIR", "inherited")
+    monkeypatch.setenv("TEDEDIT_NATIVE_TRACE_LABEL", "inherited")
+    plain = run_natives.environment("behaviour", tmp_path, "t")
+    assert "TEDEDIT_NATIVE_TRACE_DIR" not in plain and "TEDEDIT_NATIVE_TRACE_LABEL" not in plain
+    assert str(run_natives.select_natives.TRACE_DIR) not in plain["PYTHONPATH"]
+    traced = run_natives.environment("timing", tmp_path, "t", tmp_path / "trace", "tests/test_native_x.py")
+    assert traced["TEDEDIT_NATIVE_TRACE_DIR"] == str((tmp_path / "trace").resolve())
+    assert traced["TEDEDIT_NATIVE_TRACE_LABEL"] == "tests/test_native_x.py"
+    parts = traced["PYTHONPATH"].split(run_natives.os.pathsep)
+    assert parts[:3] == [".", str(run_natives.TOOLS), str(run_natives.select_natives.TRACE_DIR)]
+
+
+def _git(root, *args):
+    import subprocess
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
+
+
+def _committed(project):
+    _git(project, "init", "-q")
+    _git(project, "config", "user.email", "t@example.com")
+    _git(project, "config", "user.name", "t")
+    _git(project, "add", ".")
+    _git(project, "commit", "-q", "-m", "demo")
+
+
+@pytest.fixture
+def roots(project, tmp_path_factory, monkeypatch):
+    """The external roots of a demo project's evidence run: the interpreter's
+    folders and the runner's tools (its processes load both) and a data
+    folder; no kernel. Hashed by size and mtime only here: the interpreter's
+    16,000 files take minutes to hash (hashing has its own tests)."""
+    import site
+    data = tmp_path_factory.mktemp("data")
+    (data / "input.txt").write_text("input", encoding="utf-8")
+    folders = sorted({sys.base_prefix, sys.prefix, *site.getsitepackages(), site.getusersitepackages()})
+    declared = {f"python {index}": Path(folder) for index, folder in enumerate(folders)}
+    declared.update(tools=run_natives.TOOLS, data=data)
+    monkeypatch.setattr(run_natives.select_natives, "declared_roots", lambda root, env=None: dict(declared))
+    monkeypatch.setattr(run_natives.select_natives, "hash_table", lambda base, table: (
+        {name: list(entry[:2]) + (["-"] if entry[0] >= 0 else list(entry[2:])) for name, entry in table.items()}, []))
+    monkeypatch.setenv("TEDEDIT_FORMAT_DIR", str(data / "no-kernel"))
+    return data
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the evidence's process census is a Windows job object")
+def test_write_evidence_then_select_end_to_end(project, roots, tmp_path_factory, monkeypatch):
+    """A real traced full run of two demo files writes evidence; the selector
+    then picks only the file a change reaches, and nothing for a document."""
+    (project / "tests" / "demo_helper.py").write_text("def value():\n    return 1\n", encoding="utf-8")
+    _demo(project, "test_native_a.py", prelude="from demo_helper import value\n")
+    _demo(project, "test_native_b.py")
+    (project / "notes.md").write_text("notes\n", encoding="utf-8")
+    (project / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _committed(project)
+    outside = tmp_path_factory.mktemp("logs")
+    evidence = outside / "evidence.json"
+    status = run_natives.main(["--log", str(outside / "natives.log"), "--write-evidence", "--evidence", str(evidence)])
+    log = (outside / "natives.log").read_text(encoding="utf-8")
+    assert status == 0 and "total GREEN: 4 of 4 nodes" in log and "evidence written" in log, log
+    assert "0 unbounded native files" in log and "the unchanged tree selects 0 of 2" in log, log
+    data = json.loads(evidence.read_text(encoding="utf-8"))
+    assert "<root>/tests/demo_helper.py" in data["natives"]["tests/test_native_a.py"]["files"]
+    assert "<root>/tests/demo_helper.py" not in data["natives"]["tests/test_native_b.py"]["files"]
+    select = run_natives.select_natives.select
+    assert select(evidence, root=project).files == []
+    (project / "notes.md").write_text("more notes\n", encoding="utf-8")
+    assert select(evidence, root=project).files == []
+    (project / "tests" / "demo_helper.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    assert select(evidence, root=project).files == ["tests/test_native_a.py"]
+
+
+def test_write_evidence_refuses_a_dirty_checkout_or_a_log_inside_it(project, roots, tmp_path_factory):
+    _demo(project)
+    _committed(project)
+    outside = tmp_path_factory.mktemp("logs")
+    with pytest.raises(SystemExit, match="outside the checkout"):
+        run_natives.main(["--log", str(project / "natives.log"), "--write-evidence"])
+    (project / "untracked.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit, match="not clean"):
+        run_natives.main(["--log", str(outside / "natives.log"), "--write-evidence"])
+
+
+def test_a_run_that_is_not_green_writes_no_evidence(project, roots, tmp_path_factory):
+    _demo(project, behaviour="assert False")
+    _committed(project)
+    outside = tmp_path_factory.mktemp("logs")
+    evidence = outside / "evidence.json"
+    status = run_natives.main(["--log", str(outside / "natives.log"), "--write-evidence", "--evidence", str(evidence)])
+    log = (outside / "natives.log").read_text(encoding="utf-8")
+    assert status == 1 and "evidence NOT written: the run is NOT GREEN" in log and not evidence.exists(), log
+
+
+def test_a_checkout_that_changes_during_the_run_writes_no_evidence(project, roots, tmp_path_factory, monkeypatch):
+    _demo(project)
+    _committed(project)
+    outside = tmp_path_factory.mktemp("logs")
+    evidence = outside / "evidence.json"
+    real = run_natives.Run.tier
+
+    def tier(self, files, tier, jobs):
+        real(self, files, tier, jobs)
+        (project / "late.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(run_natives.Run, "tier", tier)
+    status = run_natives.main(["--log", str(outside / "natives.log"), "--write-evidence", "--evidence", str(evidence)])
+    log = (outside / "natives.log").read_text(encoding="utf-8")
+    assert status == 1 and "evidence NOT written" in log and "not clean" in log and not evidence.exists(), log
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the evidence's process census is a Windows job object")
+@pytest.mark.parametrize("edit_input", [False, True])
+def test_the_runner_excludes_only_its_own_artifacts(project, roots, monkeypatch, edit_input):
+    """The log, its results folder, the output logs and the evidence file sit
+    in a folder of a declared root beside an input. The run's own artifacts
+    must not count as a change of the root (or no evidence is ever written);
+    the input beside them must (excluding the log's folder would hide it)."""
+    _demo(project)
+    (project / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _committed(project)
+    logs = roots / "logs"
+    logs.mkdir()
+    beside = logs / "beside.txt"
+    beside.write_text("before", encoding="utf-8")
+    evidence = logs / "evidence.json"
+    if edit_input:
+        real = run_natives.Run.tier
+
+        def tier(self, files, tier, jobs):
+            real(self, files, tier, jobs)
+            beside.write_text("edited during the run", encoding="utf-8")
+        monkeypatch.setattr(run_natives.Run, "tier", tier)
+    status = run_natives.main(["--log", str(logs / "natives.log"), "--write-evidence", "--evidence", str(evidence)])
+    log = (logs / "natives.log").read_text(encoding="utf-8")
+    if edit_input:
+        assert status == 1 and "evidence NOT written: changed during the run: root data: logs/beside.txt" in log, log
+        assert not evidence.exists()
+    else:
+        assert status == 0 and "evidence written" in log and "the unchanged tree selects 0 of 1" in log, log
