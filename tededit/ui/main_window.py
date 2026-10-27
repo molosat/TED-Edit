@@ -4052,7 +4052,8 @@ class MainWindow(QMainWindow):
             data = orphan.read()
             document = MapDocument.recover(data, orphan.map_path, source_digest=orphan.source_digest,
                                            lighting_stale=orphan.lighting_stale,
-                                           map_sidecar=orphan.map_sidecar)
+                                           map_sidecar=orphan.map_sidecar,
+                                           map_sidecar_sha256=orphan.map_sidecar_sha256)
         except Exception as exc:
             orphan.release()
             QMessageBox.critical(self, "Recovery failed", error_message(exc))
@@ -4066,7 +4067,8 @@ class MainWindow(QMainWindow):
             # Take the copy over before removing the orphan, so that a crash
             # in between still leaves one.
             self.autosave.write(data, orphan.map_path, lighting_stale=orphan.lighting_stale,
-                                source_digest=orphan.source_digest, map_sidecar=orphan.map_sidecar)
+                                source_digest=orphan.source_digest,
+                                map_sidecar=sidecars.to_json(document.sidecar))     # held if unproven
             self._autosaved_revision = self._autosave_revision
         except Exception as exc:
             orphan.release()

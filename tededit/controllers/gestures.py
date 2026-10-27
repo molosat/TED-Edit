@@ -51,6 +51,14 @@ def register_gestures(registry):
     row("shape.lasso", ("Plateau", "Protect", *POLYGON_FILLS.values()), ("LMB",), ("Shift",), ignored=())
     row("shape.handle", ("Ramp",), ("LMB",), ignored=(), priority=30)
     row("shape.commit", GESTURE_SHAPE_TOOLS, ("LMB",), ignored=(), trigger="double-click")
+    # The Path tool (X4): clicks add points; a press on a point drags it and
+    # Ctrl+click on one removes it (both only over a point). Enter, Backspace
+    # and Esc are handled by the routers while a path is pending or selected.
+    # The operations carry the controller id ("paths") so its
+    # gesture_available decides the handle rows.
+    row("path.point", ("Path",), ("LMB",), ignored=("Shift", "Alt"), operation="paths.point")
+    row("path.handle", ("Path",), ("LMB",), ignored=("Shift", "Alt"), priority=30, operation="paths.handle")
+    row("path.remove", ("Path",), ("LMB",), ("Ctrl",), ("Shift", "Alt"), priority=40, operation="paths.remove")
     # The Measure tool (W2, Decision 3): clicks add points.
     row("measure.point", ("Measure",), ("LMB",), ignored=())
     row("camera.pan", buttons=("RMB",), ignored=("Shift", "Alt"), priority=0)

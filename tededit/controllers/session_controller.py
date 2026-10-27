@@ -100,8 +100,10 @@ PAINT_TOOL_TIPS = {"Paint texture": "Paint texture: drag to paint the slot; Mode
 SHAPE_TOOL_TIPS = {"Ramp": "Ramp: click the start and the end, then Enter (Esc cancels)",
                    "Plateau": "Plateau: click corners or Shift+drag a lasso, then Enter (Esc cancels)",
                    "Protect": ("Protect: click corners or Shift+drag a lasso, then Enter (Esc cancels); no height, "
-                               "texture or passability write changes the region")}
-SHAPE_UNAVAILABLE = "Ramp, Plateau and Protect need an editable land map (space maps have no heights)"
+                               "texture or passability write changes the region"),
+                   "Path": ("Path: click points, or choose a path in the list; drag a point to move it and "
+                            "Ctrl+click it to remove it; Enter applies the recipe as one undo entry (Esc cancels)")}
+SHAPE_UNAVAILABLE = "Ramp, Plateau, Protect and Path need an editable land map (space maps have no heights)"
 
 
 def _tool_available(controller, tool, place):

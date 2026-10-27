@@ -12,7 +12,7 @@ from .. import camera_math
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 from ..controllers.object_tools import SplineOverlay
-from ..controllers.terrain import GESTURE_SHAPE_TOOLS
+from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
 from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
 
@@ -53,6 +53,7 @@ class FeatureOverlays:
     protect: tuple = ()                  # closed world outlines of the protect regions (X1)
     masked: tuple = ()                   # world (x, y) of brush vertices the mask or a region keeps (X1)
     footprint_selection: tuple = ()      # world (x, y) centres of the selected objects' footprint cells (X3)
+    path: object = None                  # the Path tool's PathOverlay (X4), equal by identity
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
@@ -428,6 +429,7 @@ class ViewportInput(QObject):
         self._cinematic_base = None     # the overlay state at the press; the drag replaces ``drag``
         self._shape_action = None       # "handle" or "lasso" while the button is down
         self._lasso = []                # the object lasso's pixel points while dragging (X3)
+        self._path_action = None        # "handle" while a path point is dragged (X4)
         self._cinematic_last = None
         self.scatter_timer = QTimer(self)
         self.scatter_timer.setTimerType(Qt.PreciseTimer)
@@ -468,6 +470,7 @@ class ViewportInput(QObject):
             self.controllers.gameplay.overlay_changed.disconnect(self._push_balance)
             self.controllers.protect.overlay_changed.disconnect(self._push_protect)
             self.controllers.overlays.footprint_selection_changed.disconnect(self._push_footprint_selection)
+            self.controllers.paths.preview_changed.disconnect(self._push_path)
         self.controllers = controllers
         # A frame change, a save or a swap cancels a marker drag in the controller;
         # the router then releases its capture and clears the drag overlay.
@@ -493,7 +496,9 @@ class ViewportInput(QObject):
         controllers.gameplay.overlay_changed.connect(self._push_balance)
         controllers.protect.overlay_changed.connect(self._push_protect)
         controllers.overlays.footprint_selection_changed.connect(self._push_footprint_selection)
+        controllers.paths.preview_changed.connect(self._push_path)
         self._push_shape()
+        self._push_path()
         self._push_measure()
         self._push_mirror()
         self._push_balance()
@@ -945,6 +950,80 @@ class ViewportInput(QObject):
         if self.controllers is not None:
             self.controllers.shape.cancel_drag()
 
+    # The Path tool (X4): the controller owns the pending points, the selected
+    # path and the drag's copy; the router feeds it world points and runs the
+    # handle drag, which a focus loss cancels. A drag moves the overlay only.
+    def _path_tools(self):
+        return self.effective_tool == PATH_TOOL and self.controllers is not None
+
+    def _push_path(self):
+        path = self.controllers.paths.overlay()
+        if path is not self._feature_overlays.path:
+            self._push_features(path=path)
+
+    def _path_hover(self, pos):
+        """The path point within HANDLE_PIXELS of the cursor, for path.handle and path.remove."""
+        from ..controllers.shaping import HANDLE_PIXELS
+        paths = self.controllers.paths
+        best = None
+        handles = paths.handle_points()
+        if handles:
+            points = np.array([(x, y, self.surface.ground_height_at(x, y)) for x, y in handles], dtype=float)
+            for index, (x, y) in enumerate(self.surface.project(points)):
+                distance = math.hypot(x - pos.x(), y - pos.y())
+                if math.isfinite(distance) and distance <= HANDLE_PIXELS and (best is None or distance < best[0]):
+                    best = (distance, index)
+        paths.hover_handle = None if best is None else best[1]
+        return paths.hover_handle
+
+    def _path_press(self, event, operation):
+        paths = self.controllers.paths
+        if operation == "paths.handle":
+            if paths.begin_handle(paths.hover_handle):
+                self._path_action = "handle"
+                self._capture()
+            return
+        if operation == "paths.remove":
+            paths.remove_point(paths.hover_handle)
+            return
+        if operation == "paths.point":
+            world = self._gesture_xy(event.position())
+            if world is None:
+                paths.report("warning", "Point at the terrain")
+            else:
+                paths.add_point(*world)
+
+    def _path_move(self, event):
+        paths = self.controllers.paths
+        self._pointer = event.position()
+        world = self._ground_xy(event.position())
+        if self._path_action is None:
+            self._path_hover(event.position())
+            self._cursor()
+            return world
+        point = self._gesture_xy(event.position())
+        if point is not None:
+            paths.drag_handle(*point)
+        return world
+
+    def _path_release(self, event):
+        paths = self.controllers.paths
+        self._path_action = None
+        self._release_capture()
+        world = self._gesture_xy(event.position())
+        if world is not None:
+            paths.drag_handle(*world)
+        paths.end_handle()
+
+    def cancel_path_gestures(self):
+        """Drop a path point drag: the stored or pending points stand."""
+        if self._path_action is not None:
+            self._path_action = None
+            self._button = self._start = self._last = None
+            self._release_capture()
+        if self.controllers is not None:
+            self.controllers.paths.cancel_drag()
+
     def gesture_key(self, event):
         """Enter/Return apply, Backspace removes the last point and Esc cancels
         while the active tool has a pending gesture (Decision 4a); False
@@ -975,6 +1054,23 @@ class ViewportInput(QObject):
                     self._clear_objects()
                     self._finish()
                 objects.spline_cancel()
+                return True
+        paths = self.controllers.paths
+        if self._path_tools() and (paths.pending or paths.selected_index() is not None
+                                   or self._path_action is not None):
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                if self._path_action is None:
+                    paths.apply()
+                return True
+            if key == Qt.Key_Backspace:
+                if self._path_action is None:
+                    paths.remove_last()
+                return True
+            if key == Qt.Key_Escape:
+                if self._path_action is not None:
+                    self.cancel_path_gestures()
+                else:
+                    paths.cancel()
                 return True
         if self._shape_tools() and self.controllers.shape.pending():
             shape = self.controllers.shape
@@ -1411,6 +1507,8 @@ class ViewportInput(QObject):
                 self.cancel_cinematic_gestures()
             if self._shape_action is not None:
                 self.cancel_shape_gestures()
+            if self._path_action is not None:
+                self.cancel_path_gestures()
             self._finish()
         button = event.button()
         if button not in (Qt.LeftButton, Qt.MiddleButton, Qt.RightButton):
@@ -1419,12 +1517,18 @@ class ViewportInput(QObject):
         self._start = self._last = event.position()
         if button == Qt.LeftButton and self._shape_tools():
             self._shape_hover(event.position())     # shape.handle is available over an end
+        if button == Qt.LeftButton and self._path_tools():
+            self._path_hover(event.position())      # path.handle / path.remove over a point
         if button == Qt.LeftButton and self._spline_mode():
             self._spline_hover(event.position())    # objects.spline_drag / _remove over a point
         entry = self._lookup(event, button=button)
         operation = entry.operation_id if entry else ""
         if button == Qt.LeftButton and self._shape_tools():
             self._shape_press(event, operation)
+            event.accept()
+            return
+        if button == Qt.LeftButton and self._path_tools():
+            self._path_press(event, operation)
             event.accept()
             return
         if button == Qt.LeftButton and self._measure_tools():
@@ -1544,6 +1648,11 @@ class ViewportInput(QObject):
             self._last = event.position()
             event.accept()
             return
+        if self._path_tools() and self._button in (None, Qt.LeftButton) and not self._keys:
+            self._emit_cursor(self._path_move(event))
+            self._last = event.position()
+            event.accept()
+            return
         if self._measure_tools() and self._button in (None, Qt.LeftButton) and not self._keys:
             self._pointer = event.position()
             self._emit_cursor(self._ground_xy(event.position()))
@@ -1643,6 +1752,11 @@ class ViewportInput(QObject):
             return
         if self._shape_action is not None:
             self._shape_release(event)
+            self._finish()
+            event.accept()
+            return
+        if self._path_action is not None:
+            self._path_release(event)
             self._finish()
             event.accept()
             return
@@ -1791,8 +1905,11 @@ class ViewportInput(QObject):
             return
         if hasattr(self.surface, "setCursor"):
             from ..controllers.terrain import family_of
-            shape = self._shape_tools() or self._measure_tools()
-            handle = self._shape_tools() and (self._shape_action == "handle" or self.controllers.shape.hover_handle is not None)
+            shape = self._shape_tools() or self._measure_tools() or self._path_tools()
+            handle = ((self._shape_tools() and (self._shape_action == "handle"
+                                                or self.controllers.shape.hover_handle is not None))
+                      or (self._path_tools() and (self._path_action == "handle"
+                                                  or self.controllers.paths.hover_handle is not None)))
             self.surface.setCursor(Qt.SizeAllCursor if pan or handle else Qt.CrossCursor
                                    if family_of(self.effective_tool) or shape else Qt.ArrowCursor)
 
@@ -1812,6 +1929,7 @@ class ViewportInput(QObject):
         self.cancel_feature_gestures()
         self.cancel_cinematic_gestures()
         self.cancel_shape_gestures()
+        self.cancel_path_gestures()
         self._clear_objects()
         self._finish()
         self._keys.clear()

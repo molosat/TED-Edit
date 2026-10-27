@@ -488,6 +488,10 @@ class TrackInfo:
     points: tuple
     widths: tuple
     properties: tuple
+    # SHA-256 hex of the track's complete raw record (every chunk and mini,
+    # unknown ones included), as the kernel re-emits it; None when not read
+    # from a map. A path deletes only a track whose raw bytes it recorded.
+    raw_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -521,7 +525,8 @@ def read(tree, families=FAMILIES):
     def track_info(track):
         properties = track.properties
         return TrackInfo(track.texture, tuple(track.points), tuple(track.widths),
-            tuple((f.name, getattr(properties, f.name)) for f in fields(properties)))
+            tuple((f.name, getattr(properties, f.name)) for f in fields(properties)),
+            hashlib.sha256(track.to_bytes()).hexdigest())
 
     for family, path in paths.items():
         if family not in families:

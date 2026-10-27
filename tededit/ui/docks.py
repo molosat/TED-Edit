@@ -480,6 +480,7 @@ class ToolsDock(QDockWidget):
                 self.binder.register_editor(f"{family}.{name}", getattr(self, name))
         layout.addLayout(form)
         self._build_shape_form(layout)
+        self._build_path_box(layout, body)
         # Brush mask filters (X1): one group per tool family.
         self.mask_groups = {}
         for family in ("height", "texture", "passability"):
@@ -509,7 +510,77 @@ class ToolsDock(QDockWidget):
             controller = getattr(self.controllers, name)
             self._brush_setting_keys[controller] = keys
             self._links.connect(controller.changed, self._brush_setting_changed)
+        self._links.connect(self.controllers.paths.changed, self._path_setting_changed)
         self.sync()
+
+    def _build_path_box(self, layout, parent):
+        """The Path tool (X4): the paths list, every recipe setting, Apply and
+        Cancel; shown only for the Path tool, with the rows a recipe's kind
+        does not use hidden."""
+        from ..controllers.paths import PathController
+        from .path_list import PathList
+        self.path_box = QGroupBox("Path", parent)
+        self.path_box.setObjectName("pathGroup")
+        box = QVBoxLayout(self.path_box)
+        self.path_list = PathList(self.controllers.paths, self.path_box)
+        self.binder.bind(self.path_list, "paths.paths")
+        self.path_list.bind_commands(self.binder)
+        box.addWidget(self.path_list)
+        form = QFormLayout()
+        self._path_form = form
+        self.path_controls = {}
+        for setting in PathController.SETTINGS:
+            if setting.name == "paths":
+                continue
+            key = f"paths.{setting.name}"
+            if setting.type is bool:
+                control = QCheckBox(setting.label)
+            elif setting.choices is not None:
+                control = QComboBox()
+            else:
+                control = QDoubleSpinBox()
+                control.setDecimals(setting.decimals or 3)
+            control.setObjectName(key)
+            if setting.tooltip:
+                control.setToolTip(setting.tooltip)
+            form.addRow("" if setting.type is bool else setting.label, control)
+            self.binder.bind(control, key)
+            self.path_controls[key] = control
+        box.addLayout(form)
+        buttons = QHBoxLayout()
+        self.path_buttons = {}
+        for cid in ("paths.apply", "paths.cancel"):
+            _controller, command = self.controllers.registry.command(cid)
+            button = QPushButton(command.label)
+            button.setObjectName(cid)
+            button.setToolTip(command.description)
+            self.binder.bind_command(button, cid)
+            buttons.addWidget(button)
+            self.path_buttons[cid] = button
+        box.addLayout(buttons)
+        layout.addWidget(self.path_box)
+
+    def _path_setting_changed(self, name):
+        if name in ("kind", "grade", "texture"):
+            self._sync_path_box()
+
+    def _sync_path_box(self):
+        from ..controllers.paths import KIND_REASONS
+        from ..controllers.terrain import PATH_TOOL
+        shown = self.tool == PATH_TOOL
+        self.path_box.setVisible(shown)
+        if not shown:
+            return
+        paths = self.controllers.paths
+        for key, control in self.path_controls.items():
+            applies = paths.applicability(key.partition(".")[2])
+            # A row the recipe's kind (or grade) does not use is hidden; one
+            # unavailable for another reason (a newer paths format) stays, greyed.
+            visible = applies.enabled or applies.reason not in KIND_REASONS
+            control.setVisible(visible)
+            label = self._path_form.labelForField(control)
+            if label is not None:
+                label.setVisible(visible)
 
     def _build_shape_form(self, layout):
         """Ramp and Plateau settings (W1), shown while either is the tool."""
@@ -722,6 +793,7 @@ class ToolsDock(QDockWidget):
     def _sync_buttons(self):
         self._bind_brush()
         self._sync_shape_form()
+        self._sync_path_box()
         self._sync_mask_box()
         self._sync_height_extras()
         for control, tool in ((self.texture_mode, "Paint texture"), (self.passability_mode, "Paint passability")):

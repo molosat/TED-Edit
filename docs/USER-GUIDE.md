@@ -125,13 +125,48 @@ the map unsaved. When only the sidecar changed, **Save** writes the sidecar
 alone and leaves the map file untouched. **Save As** writes a sidecar beside
 the new copy. The status bar says whether the sidecar was written; if it could
 not be written, the map is still saved, TED-Edit warns, and the map stays
-unsaved so you can try again. Autosave and **Recover** carry the sidecar too.
+unsaved so you can try again. When a save writes the map file and paths with
+apply records are involved (in the sidecar already there or in the map you
+are saving), it goes in two steps: first the sidecar is written with every
+record marked held (see **Paths**), then the map, then the final sidecar. If
+the sidecar already there cannot be read, or the first write fails, the map
+is not saved either. If only the final write fails, the records on disk stay
+held, so no record meets terrain it was not taken from; save again to write
+it. This holds for **Save**, **Save As** (also over another map, whose own
+paths are held) and saving a recovered map. A save with no paths writes no
+extra file. If the map file on disk changed since you opened or saved it
+(another TED-Edit window saved it, say), **Save** is refused, even when only
+the sidecar changed; use **Save As**. The same goes for the sidecar itself:
+when another program changed, created or deleted it since you opened or
+saved the map, a save that would write it is refused, and nothing is
+changed. A save that does not need to write the sidecar leaves it alone. Autosave and
+**Recover** carry the sidecar too. A recovered copy holds every path record
+unless its own autosaved sidecar is proven to belong to it (copies from older
+TED-Edit versions, or without their sidecar, also when the map file itself is
+gone, are not), and the recovery copy it keeps holds them too.
 **Test in game** never copies it into the game folder.
 
-If the sidecar is unreadable, or was written by a newer TED-Edit, it is
-ignored and the status bar says why when the map opens. Protect regions that
+If the sidecar was written by a newer TED-Edit, or its contents cannot be
+read, it is kept exactly as it is and the status bar says why when the map
+opens: its protect regions and paths are not shown, they cannot be edited,
+and **Shift Map**, **Rotate Map**, **Resize Map** and loading a height map
+are refused, because they would leave that data pointing at the wrong
+ground. Saving writes the file back unchanged. If a newer TED-Edit writes
+the sidecar while the map is open here, a save that would rewrite it, or
+would leave this map's paths beside new terrain, is refused with a message;
+use **Save As**. (A file that is not valid
+JSON at all is ignored.) Paths this build cannot read inside a readable
+sidecar are kept as written and not shown. Protect regions that
 fall outside the map, or have fewer than three corners, are dropped with a
 message.
+
+The sidecar also holds the map's paths (see **Paths**). A TED-Edit build from
+before paths keeps them when it saves the sidecar. Paths written by a newer
+TED-Edit are kept but not shown, and the Path tool is disabled for that map
+so nothing is written beside them. **Shift Map**, **Rotate Map**, **Resize
+Map** and loading a height map move the paths with the map and drop what
+their last apply recorded (the status bar says so), so the next apply of each
+path puts nothing back.
 
 ### Autosave and recovery
 
@@ -575,6 +610,105 @@ handle to move it.
 **Update passability** sets Clear or Steep inside the changed area by the
 editor's Reset slope rule. It changes only Clear and Steep cells and leaves
 every other passability code alone.
+
+### Paths
+
+A path is a curve you keep with the map and apply as a road, a river, a
+carved track or a cliff. Choose **Path** (after Protect in the Tools dock; in
+Modern, an operation of the Height entry). It works in the 2D map and the 3D
+view on editable land maps.
+
+**Drawing and storing.** Click points on the terrain. The curve runs through
+every point, with dashed edges showing the recipe's width; nothing on the map
+changes yet. **Add** stores the points as a path in the **Paths** list, named
+`Path 1`, `Path 2` and so on. **Apply** on clicked points stores and applies
+them in one step. `Backspace` removes the last point; `Esc` drops the clicked
+points.
+
+**The list.** Selecting a path shows its points and loads its recipe into the
+settings. Double-click a row (or press `F2`) to rename it. **New** deselects
+the path so the next clicks start a new one. **Delete** removes the path from
+the list only: its applied terrain and track stay, and undoing its Apply
+removes them.
+
+**Editing points.** With a path selected, drag a point to move it, click to
+add a point at the end, and `Ctrl`+click a point to remove it. A path keeps
+at least two points. Each change is one undo entry. Editing points or
+settings never changes the terrain by itself: only **Apply** does.
+
+**Apply.** Press `Enter` or choose **Apply**. The whole apply is one undo
+entry: the terrain, the texture, the passability, the reseated objects, the
+path's track and its record. Objects standing in the changed area keep their
+height above the ground. Protect regions apply; the brush masks and live
+mirror do not.
+
+**Applying again.** Each apply remembers what it changed. Applying the path
+again first puts back the terrain it changed, wherever nobody has edited it
+since, and then applies the current recipe, so the same recipe twice gives the
+same terrain and a path never carves twice. Vertices edited since the last
+apply keep their edits, plane by plane (a texture painted over the road keeps
+its texture, while its heights still follow the new apply). When there are
+such vertices, TED-Edit asks first and names how many; **No** changes
+nothing. A protect region drawn later also keeps its vertices. If the apply
+would write a texture slot that is locked, including putting back a slot the
+last apply painted over, nothing is changed and the status bar names the slot.
+
+A path whose last apply record TED-Edit cannot read, is missing one of the
+heights, texture and passability (every record holds all three), or does not
+fit the map's size, or whose recipe holds a value it
+does not know (from a newer build, say), is listed as held. It is
+kept exactly as written, and it cannot be applied. Being held is remembered:
+the sidecar marks the path, so it stays held after a save, a reload, an
+autosave recovery and Shift, Rotate or Resize Map (which leave a held path's
+record alone), even if its record would now fit. Delete it to start over;
+its terrain stays.
+
+**The path's track.** A path with a track replaces its own track on each
+apply, but only when it can prove the track is its own: the track at the
+recorded position must have exactly the raw bytes the record holds, unknown
+ones included, and no other track may have the same bytes. Otherwise the old
+track is left in place, a new one is created, and the status bar says so.
+That happens when the track was deleted, moved, retextured, duplicated or
+changed in any byte, when an earlier track was deleted, and for a record
+written before TED-Edit stored the raw bytes.
+
+**The recipe.**
+
+- **Preset** loads `Road`, `Dirt road`, `River`, `Path carve` or `Cliff`.
+  Changing a setting afterwards shows `Custom`. A preset leaves the
+  **Texture slot** and the **End height** alone, because they belong to the
+  map.
+- **Kind** is `Corridor` (a road, river or carve) or `Cliff`.
+- **Width** is the bed's width, and **Bank falloff** blends it into the
+  terrain beyond.
+- **Grade**: `Flatten across` keeps the ground height along the path, with
+  each cross-section flat. `Follow terrain` smooths that height along the path
+  over **Smoothing** units. `Descend` runs from the ground at the first point
+  down (or up) to **End height**.
+- **Carve depth** cuts the bed below the grade; 0 is a road on the ground.
+- **Paint texture** paints **Texture slot** over **Texture width**. A locked
+  slot is refused.
+- **Track** creates a `Road track` or a `River track` along the path, as wide
+  as the bed. Its texture is the editor's default; change it with the Tracks
+  tool.
+- **Passability** is `Off`, `Water in the bed (0x20)` over the width, or
+  `River rule (0x20 under the River track)`, the cells the river track rule
+  marks (it needs a River track). Passability is written only when you choose
+  it.
+
+**Path carve** is the `Path carve` preset: a 40-unit cut with no texture and
+no passability.
+
+**Cliff.** A cliff raises one side of the path, **Raised side** `Left` or
+`Right` of the direction from the first point to the last. The side rises by
+**Height** over **Face width** (20 to 60 units: a near-vertical face), stays
+at full height for **Top width**, then falls back to the terrain over **Bank
+falloff**. A negative height lowers the side instead. **Impassable face
+(0x100)** marks the face's vertices Impassable. Texture stretch on
+near-vertical faces is an engine and renderer fact not yet checked in game
+(E13, THEORY).
+
+Paths are saved in the map's sidecar file (see **Opening and saving maps**).
 
 ### Height map import and export
 

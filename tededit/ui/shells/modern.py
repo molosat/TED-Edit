@@ -60,8 +60,8 @@ class FirstRunBanner(QFrame):
 ENTRY_CONTROLLERS = {"Height": "height", "Texture": "texture", "Passability": "passability", "Water": "water",
                      "Objects": "objects", "Decals": "decals", "Tracks": "tracks", "AI Zones": "zones",
                      "Cinematics": "cinematics", "Environment": "environment", "Measure": "measure"}
-# Controllers a rail entry shows for some of its tools (Ramp and Plateau under Height).
-SUB_CONTROLLERS = {"shape": "Height"}
+# Controllers a rail entry shows for some of its tools (Ramp and Plateau, and Path, under Height).
+SUB_CONTROLLERS = {"shape": "Height", "paths": "Height"}
 CONTROLLER_ENTRIES = {**{controller: entry for entry, controller in ENTRY_CONTROLLERS.items()}, **SUB_CONTROLLERS}
 # Tool Details pages without a rail entry, and the entry the rail highlights for them.
 DETAIL_PAGES = {"events": "Cinematics"}
@@ -344,7 +344,9 @@ class ModernShell(Shell):
     def _entry_controller(self, name):
         """The controller an entry's bar and Tool Details show: Height shows
         the shape controller while Ramp or Plateau is the tool."""
-        from ...controllers.terrain import SHAPE_TOOLS
+        from ...controllers.terrain import PATH_TOOL, SHAPE_TOOLS
+        if name == "Height" and self.window.controllers.tool() == PATH_TOOL:
+            return "paths"          # the Path tool (X4) has its own controller
         if name == "Height" and self.window.controllers.tool() in SHAPE_TOOLS:
             return "shape"
         return ENTRY_CONTROLLERS[name]

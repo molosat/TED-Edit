@@ -10,12 +10,12 @@ family's mask refuses them or a region protects them.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import Signal
 
 from .. import brushes, masking, protection
-from ..sidecar import Sidecar
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 from .terrain import FAMILIES, family_of, view_tool
@@ -63,9 +63,15 @@ class ProtectController(ToolController):
 
     def _document(self):
         doc = self.session.map_document
-        return doc if doc is not None and doc.editable and doc.kind == "land" and doc.heights is not None else None
+        if doc is None or not doc.editable or doc.kind != "land" or doc.heights is None:
+            return None
+        return None if doc.sidecar.raw_top is not None else doc
 
     def availability(self):
+        doc = self.session.map_document
+        if doc is not None and getattr(getattr(doc, "sidecar", None), "raw_top", None) is not None:
+            from ..sidecar import UNREADABLE_TEXT
+            return Applicability.when(False, UNREADABLE_TEXT)
         return Applicability.when(self._document() is not None,
                                   "Protect regions need an editable land map (space maps have no heights)")
 
@@ -123,7 +129,7 @@ class ProtectController(ToolController):
             n += 1
         from ..sidecar import ProtectRegion
         region = ProtectRegion(f"Region {n}", tuple((float(x), float(y)) for x, y in polygon))
-        return doc.set_sidecar(Sidecar((*doc.sidecar.protect, region), doc.sidecar.extra), label="Protect region")
+        return doc.set_sidecar(replace(doc.sidecar, protect=(*doc.sidecar.protect, region)), label="Protect region")
 
     def delete(self):
         doc, index = self._document(), self.selected_index()
@@ -131,7 +137,7 @@ class ProtectController(ToolController):
             return False
         regions = list(doc.sidecar.protect)
         name = regions.pop(index).name
-        changed = doc.set_sidecar(Sidecar(tuple(regions), doc.sidecar.extra), label="Delete protect region")
+        changed = doc.set_sidecar(replace(doc.sidecar, protect=tuple(regions)), label="Delete protect region")
         self.select(None)
         if changed:
             self.report("info", f"Deleted {name}")
@@ -145,7 +151,7 @@ class ProtectController(ToolController):
         if not self.prompts.confirm("Delete protect regions",
                                     f"Delete all {count} protect regions? This can be undone."):
             return False
-        changed = doc.set_sidecar(Sidecar((), doc.sidecar.extra), label="Delete protect regions")
+        changed = doc.set_sidecar(replace(doc.sidecar, protect=()), label="Delete protect regions")
         self.select(None)
         return changed
 

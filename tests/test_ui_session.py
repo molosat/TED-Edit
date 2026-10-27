@@ -185,6 +185,27 @@ def test_save_and_clean_state_remove_sidecar(make_window, make_map, app):
     assert not window.autosave.exists()
 
 
+def test_failed_sidecar_write_keeps_the_recovery_copy(make_window, make_map, app, monkeypatch):
+    from tededit import sidecar as sidecars
+    from tededit.sidecar import ProtectRegion
+    from dataclasses import replace
+    window = make_window()
+    doc, raw = edited(window, make_map)
+    doc.set_sidecar(replace(doc.sidecar, protect=(ProtectRegion("R", ((0.0, 0.0), (60.0, 0.0), (60.0, 60.0))),)),
+                    label="Protect region")
+    autosave(window, app)
+    assert window.autosave.exists()
+    monkeypatch.setattr(sidecars, "write", lambda path, value: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: QMessageBox.Ok)
+    assert not window.save_map()
+    assert doc.dirty and window.autosave.exists()
+    window.autosave_now()
+    run_until(app, lambda: window._autosave_task is None)
+    assert window.autosave.exists()
+    monkeypatch.undo()
+    assert window.save_map() and not doc.dirty and not window.autosave.exists()
+
+
 def test_discard_removes_sidecar(make_window, make_map, app, monkeypatch):
     window = make_window()
     edited(window, make_map)
@@ -486,3 +507,44 @@ def test_close_after_a_partial_save_keeps_recovery_and_stays_open(make_window, m
     assert window.autosave.exists()
     assert warned and "protect regions" in warned[0] and "disk full" in warned[0]
     assert doc.dirty and doc.sidecar_dirty and not doc.map_dirty
+
+
+def recorded_sidecar(doc):
+    """The document's sidecar with one path whose record fits its grid."""
+    from dataclasses import replace
+    from tededit import paths
+    index = np.arange(0, 20, dtype=np.intp)
+    values = {name: np.zeros(len(index), dtype=dtype) for name, dtype in paths.PLANE_DTYPES.items()}
+    after = dict(values, heights=np.full(len(index), -50, dtype=np.int16))
+    record = paths.make_record(doc.heights.shape, index, values, after, None)
+    path = paths.StoredPath("P", ((10.0, 10.0), (90.0, 10.0)), paths.PRESETS["Path carve"], record=record)
+    return replace(doc.sidecar, paths=(path,))
+
+
+def test_legacy_recovery_metadata_holds_and_the_takeover_keeps_it_held(make_window, make_map, app):
+    # a review (2): metadata without a digest is no proof that its
+    # sidecar's records belong to the copy. The recovered records are held,
+    # and the takeover writes the held sidecar under the fresh digest, so a
+    # second recovery is held too.
+    import json
+    window = make_window()
+    doc, _ = edited(window, make_map)
+    assert doc.set_sidecar(recorded_sidecar(doc), label="Path")
+    autosave(window, app)
+    crash(window)
+    meta_path = window.autosave.meta_path
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["map_sidecar"]["paths"]["items"][0].get("record")
+    del meta["data_sha256"]                         # as a build before generations wrote it
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    for _ in range(2):
+        fresh = make_window()
+        timer, _seen = answer_recovery(app, "Recover")
+        try:
+            assert fresh.offer_recovery()
+        finally:
+            timer.stop()
+        assert all(p.held() for p in fresh.document.sidecar.paths)
+        kept = json.loads(fresh.autosave.meta_path.read_text(encoding="utf-8"))
+        assert kept["data_sha256"] and all("held" in item for item in kept["map_sidecar"]["paths"]["items"])
+        crash(fresh)

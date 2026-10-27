@@ -16,7 +16,11 @@ from .base import ToolController
 from .schema import Applicability, Choice, Command, CommitPolicy, Parameter, Setting, StateSource, ValueState, Visibility
 
 # Ramp and Plateau (W1): gesture tools beside the height brushes, with no brush.
-SHAPE_TOOLS = ("Ramp", "Plateau", "Protect")    # Protect (X1): Plateau's polygon, kept in the sidecar
+SHAPE_CONTROLLER_TOOLS = ("Ramp", "Plateau", "Protect")    # Protect (X1): Plateau's polygon, kept in the sidecar
+# The Path tool (X4): a shape tool on the Height rail with its own controller
+# (controllers/paths.py); the shape gestures never fire for it.
+PATH_TOOL = "Path"
+SHAPE_TOOLS = (*SHAPE_CONTROLLER_TOOLS, PATH_TOOL)
 TOOL_NAMES = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise", "Terrace",
               *SHAPE_TOOLS,
               "Paint texture", "Paint passability", "Decals", "Tracks", "AI Zones", "Measure")
@@ -29,7 +33,7 @@ FAMILIES = {"height": HEIGHT_TOOLS, "texture": ("Paint texture",),
 # Polygon fill (X2): a paint tool in its Polygon mode routes this pseudo-tool
 # to the views; the session tool stays the paint tool.
 POLYGON_FILLS = {"Paint texture": "Fill texture", "Paint passability": "Fill passability"}
-GESTURE_SHAPE_TOOLS = (*SHAPE_TOOLS, *POLYGON_FILLS.values())
+GESTURE_SHAPE_TOOLS = (*SHAPE_CONTROLLER_TOOLS, *POLYGON_FILLS.values())
 POLYGON_TIP = "Polygon: click corners or Shift+drag a lasso, then Enter fills with the slot (or code); Esc cancels"
 
 

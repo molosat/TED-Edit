@@ -15,10 +15,11 @@ HINTS = {"height": "Ctrl lower · MMB smooth", "texture": "Draw · Sample · Fil
          "zones": "Shift paint · Shift+MMB erase · Ctrl create",
          "cinematics": "LMB drag marker · Ctrl+click link · V look-through · C/T track",
          "shape": "Click points · Enter apply · Backspace undo point · Esc cancel",
-         "measure": "Click points · Backspace removes the last · Esc clears"}
+         "measure": "Click points · Backspace removes the last · Esc clears",
+         "paths": "Click points · drag a point · Ctrl+click removes · Enter apply · Esc cancel"}
 # Settings another controller owns, shown first on a controller's bar (the
 # Height operation leads the Ramp and Plateau bar, so the tool can change back).
-BAR_LEAD = {"shape": ("height.operation",)}
+BAR_LEAD = {"shape": ("height.operation",), "paths": ("height.operation",)}
 # Settings another controller owns, shown last: the live mirror (W4) on the
 # bars of the tools it applies to.
 BAR_TRAIL = {name: ("session.mirror",) for name in ("height", "texture", "passability", "shape", "objects")}
@@ -28,6 +29,7 @@ SCATTER_BAR = ("objects.scatter_fill", "objects.scatter_rate", "objects.scatter_
 BAR_COMMANDS = {"tracks": (("tracks.finish_track", "tracks.cancel_track"), lambda c: c.pending.active),
                 "shape": (("shape.apply", "shape.cancel"), lambda c: c.pending()),
                 "measure": (("measure.clear",), lambda c: c.pending()),
+                "paths": (("paths.apply", "paths.cancel"), lambda c: c.storable() or c.selected_index() is not None),
                 "objects": (("objects.spline_apply", "objects.spline_cancel"), lambda c: c.spline.pending()),
                 "cinematics": (("cinematic.play", "cinematic.pause", "cinematic.stop",
                                 "cinematic.add_key", "cinematic.delete_key"), lambda c: True),

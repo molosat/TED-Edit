@@ -6,7 +6,8 @@ the same repaint and frame; the "blocked by" readout
 within 20% (+0.5 ms) of the plain readout. M3 (plan verification criteria): Replace type,
 align, distribute and Drop to terrain on 200 objects within a plain move of
 them + 50 ms; the footprints delivered, with the 3D frame that uploads them,
-within 4 ms over the same repaint and frame.
+within 4 ms over the same repaint and frame. M4 (plan verification criteria): a 2000-unit
+road's Apply within a plain move of the objects it reseats + 300 ms.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -533,3 +534,117 @@ def test_footprint_overlay_budget(make_window, game_root, tmp_path, monkeypatch)
     print(f"PHASE8 footprint_overlay {result}", flush=True)
     assert len(computed) == FOOTPRINT_RUNS, result
     assert percentile(extra, .5) <= FOOTPRINT_DELIVERY_MS, result
+
+
+# Phase 8 M4 (plan verification criteria): a 2000-unit road's Apply within a plain move + 300 ms.
+PATH_LENGTH = 2000.0
+PATH_SLACK_MS = 300.0
+PATH_RUNS = 5
+
+
+def road_row(doc, recipe):
+    """(x0, x1, y): a horizontal PATH_LENGTH path across the map's middle
+    x-range, at the y whose +-(width/2 + bank) band holds the most objects."""
+    rows, cols = doc.heights.shape
+    width, height = (cols - 1) * 20.0, (rows - 1) * 20.0
+    assert width > PATH_LENGTH + 40, (rows, cols)
+    x0 = max(20.0, (width - PATH_LENGTH) / 2)
+    x1 = x0 + PATH_LENGTH
+    reach = recipe.width / 2 + recipe.bank
+    xy = np.array([o.position[:2] for o in doc.objects], dtype=float).reshape(-1, 2)
+    along = (xy[:, 0] >= x0) & (xy[:, 0] <= x1)
+    candidates = np.arange(reach + 20.0, height - reach - 20.0, 20.0)
+    counts = [int(np.count_nonzero(along & (np.abs(xy[:, 1] - y) <= reach))) for y in candidates]
+    return x0, x1, float(candidates[int(np.argmax(counts))])
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("case", ["road", "river"])
+def test_path_apply_budget(make_window, game_root, tmp_path, case):
+    """Apply of a 2000-unit path (three points) on the real map, at the row
+    whose band holds the most objects, with the layouts and the window's
+    repaint: its GUI-thread CPU against a plain move of the objects its
+    apply reseats (keep z, one unit along x), timed the same way in the same
+    run. Both are warmed once first (untimed, undone), then PATH_RUNS
+    alternating pairs, each after the edits go quiet and each undone. The
+    road's median within the move's median + 300 ms; the
+    river (a track and the river rule on top) is recorded only."""
+    from PySide6.QtWidgets import QApplication
+    from tededit.paths import PRESETS
+    from tededit.terrain import sample_height
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    hub = window.controllers
+    doc = window.document
+    assert hub.session_controller.set("tool", "Path") and hub.tool() == "Path"
+    view.setFocus()
+    settled(window)
+    paths = hub.paths
+    preset = "Road" if case == "road" else "River"
+    assert paths.set("preset", preset)
+    slot = next(i for i, name in enumerate(doc.layer_names) if name)
+    assert paths.set("texture_slot", slot)
+    x0, x1, y = road_row(doc, PRESETS[preset])
+    # The river slants: the kernel's river rule marks nothing under an exactly
+    # horizontal track.
+    rise = 0.0 if case == "road" else 40.0
+    points = ((x0, y), ((x0 + x1) / 2, y + rise / 2), (x1, y + rise))
+    if case == "river":
+        ground = float(sample_height(doc.heights, x0, y)) * doc.height_scale
+        assert paths.set("end_height", ground - 20.0)
+    paths.prepare()                        # the idle preparation choosing the tool schedules
+    clock = cpu_ms()
+
+    def timed_apply():
+        for point in points:
+            assert paths.add_point(*point)
+        quiet(window)
+        before = {o.objectid: o.position for o in doc.objects}
+        entries = len(doc.history.labels)
+        started = clock()
+        assert paths.apply()
+        settle_ui(window, view, frame=False)
+        done = clock()
+        view.render()
+        frame = clock() - done
+        assert len(doc.history.labels) == entries + 1
+        record = doc.sidecar.paths[-1].record
+        vertices = len(record.index) // 4
+        reseated = [o.objectid for o in doc.objects if o.objectid in before and o.position != before[o.objectid]]
+        QApplication.processEvents()
+        window.undo()
+        settled(window)
+        return done - started, frame, before, reseated, vertices
+
+    def timed_move(before, reseated):
+        quiet(window)
+        moves = {oid: (before[oid][0] + 1.0, before[oid][1]) for oid in reseated}
+        started = clock()
+        assert doc.move_objects(moves, keep_z=True)
+        settle_ui(window, view, frame=False)
+        elapsed = clock() - started
+        QApplication.processEvents()
+        window.undo()
+        settled(window)
+        return elapsed
+
+    _, _, before, reseated, vertices = timed_apply()          # warm-up, both sides
+    assert reseated, "the path must reseat objects for the comparison to mean anything"
+    timed_move(before, reseated)
+    applies, moves, frames = [], [], []
+    for _ in range(PATH_RUNS):
+        elapsed, frame, before, reseated, vertices = timed_apply()
+        applies.append(elapsed)
+        frames.append(frame)
+        moves.append(timed_move(before, reseated))
+    QApplication.processEvents()
+    after = clock()
+    view.render()
+    next_frame = clock() - after
+    budget = percentile(moves, .5) + PATH_SLACK_MS
+    result = dict(case=case, apply=series(applies), move=series(moves), frame=series(frames),
+                  budget_ms=round(budget, 1), extra_median=round(percentile(applies, .5) - percentile(moves, .5), 1),
+                  vertices=vertices, reseated=len(reseated), next_frame=round(next_frame, 1), runs=PATH_RUNS)
+    RESULTS[f"path_apply[{case}]"] = result
+    print(f"PHASE8 path_apply {result}", flush=True)
+    if case == "road":
+        assert percentile(applies, .5) <= budget, result

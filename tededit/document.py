@@ -1,10 +1,12 @@
 """UI-free terrain, object, field and feature edits with guarded save."""
 
 import hashlib
+import json
 import operator
+import os
 import struct
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +19,51 @@ from .model import MapModel
 
 # X2: the whole-map form of reset_region, through the plane hook.
 RESET_SLOPES = "Reset Passability (slope codes only)"
+# X4: a stored path's Apply, one undo entry.
+APPLY_PATH = "Apply path"
+
+
+# Phase-1 outcomes of a save that installs a map file (_harden_before_install).
+SIDECAR_SKIP = "skip"
+SIDECAR_WRITE = "write"
+SIDECAR_VERBATIM = "verbatim"
+
+
+class SidecarBaseline:
+    """The state of the sidecar beside this document's own map file as the
+    document last adopted it from a read or wrote it: a SHA-256, ABSENT, or
+    None (unknown: no own file, or the read failed). The one place its
+    rules live:
+
+    - ``adopted(state)``: a read whose contents the document took (open,
+      recovery);
+    - ``wrote(state)``: this document wrote that file successfully;
+    - ``moved(state)``: the document's path changed (Save As, a copy that
+      adopts its target), to what that route wrote or read at the new path;
+    - ``guard(path, current)``: before any write of the own sidecar, the file
+      must still be in that state (absent versus present included).
+
+    A route that merely looks at the file never changes it."""
+
+    __slots__ = ("state",)
+
+    def __init__(self, state=None):
+        self.state = state
+
+    def adopted(self, state):
+        self.state = state
+
+    def wrote(self, state):
+        self.state = state
+
+    def moved(self, state):
+        self.state = state
+
+    def guard(self, path, current):
+        if current != self.state:
+            raise SaveRefused("sidecar-changed", f"{path.name} changed on disk since it was opened or saved "
+                              "(another program wrote, created or deleted this map's data); "
+                              "save under another name")
 
 
 class SaveRefused(RuntimeError):
@@ -125,6 +172,59 @@ class MirrorPlan:
     copies: tuple
     sources: int
     off_grid: int
+
+
+@dataclass(frozen=True, eq=False)
+class PathPlan:
+    """Everything an Apply path writes (X4), computed by ``plan_path``
+    without touching the document; ``apply_path`` commits it. ``restored``
+    holds full planes after the restore rule, ``final`` the values over
+    ``rows, cols`` (the record's box and the new window), ``touched`` the
+    flat indices of the new footprint."""
+    revision: int
+    sidecar: object
+    index: int | None
+    path: object
+    rows: slice
+    cols: slice
+    restored: dict
+    final: dict
+    touched: np.ndarray
+    kept: dict
+    carry: dict
+    kept_vertices: int
+    protected_kept: int
+    clamps: int
+    stale_record: bool
+    old_track: int | None
+    track_lost: bool
+    track_points: tuple | None
+    offsets: dict
+
+
+@dataclass(frozen=True)
+class PathResult:
+    changed: int
+    reseated: int
+    track: int | None
+    kept_vertices: int
+    protected_kept: int
+    clamps: int
+    track_lost: bool
+    stale_record: bool
+    river_cells: int
+
+
+class _Unchanged(Exception):
+    """Raised inside an Apply path group that ended where it started (the
+    same recipe re-applied: its track deleted and made again identically),
+    so the group is dropped and no entry is made (P7-D5)."""
+
+
+def _union(a, b):
+    if a is None:
+        return b
+    return slice(min(a.start, b.start), max(a.stop, b.stop))
 
 
 def _mean3(plane):
@@ -478,9 +578,13 @@ class MapDocument:
         self._protected_memo = None
 
     def _read_sidecar(self, path):
+        # A save that would write the own sidecar refuses when the file is
+        # no longer as this read found it (SidecarBaseline).
+        self._sidecar_baseline = SidecarBaseline()
         if path is None:
             return sidecars.Sidecar(), ()
-        value, messages = sidecars.read(sidecars.path_for(path))
+        value, messages, state = sidecars.read_state(sidecars.path_for(path))
+        self._sidecar_baseline.adopted(state)
         return self._validated_sidecar(value, messages)
 
     def _validated_sidecar(self, value, messages=()):
@@ -505,6 +609,8 @@ class MapDocument:
         """Replace the sidecar as one undo entry (or inside the open gesture)."""
         if value == self.sidecar:
             return False
+        if self.sidecar.raw_top is not None:
+            raise kernel.WriteRefusal("sidecar-unreadable", sidecars.UNREADABLE_TEXT)
         with self.grouped(label):
             self.history.capture_objects()
             self.sidecar = value
@@ -1487,7 +1593,7 @@ class MapDocument:
 
     @classmethod
     def recover(cls, data: bytes, path: str | Path | None = None, *, source_digest=None,
-                lighting_stale=False, map_sidecar=None, **kwargs):
+                lighting_stale=False, map_sidecar=None, map_sidecar_sha256=None, **kwargs):
         """Open autosaved bytes as an unsaved edit of the map at ``path``.
 
         The document keeps ``path`` and is dirty against the file on disk, so
@@ -1513,6 +1619,13 @@ class MapDocument:
             value, messages = sidecars.from_json(map_sidecar)
             document.sidecar, more = document._validated_sidecar(value, messages)
             document.sidecar_messages = (*document.sidecar_messages, *more)
+        # The autosaved sidecar proves its records belong to these bytes
+        # only when its metadata names their digest. Otherwise (no sidecar,
+        # legacy or mismatched metadata, the map gone) every record is held;
+        # the held sidecar is what later autosaves keep.
+        if map_sidecar is None or map_sidecar_sha256 != hashlib.sha256(data).hexdigest():
+            from . import paths as recipes
+            document.sidecar = sidecars.harden(document.sidecar, recipes.HOLD_RECOVERED)
         return document
 
     def _transform_sidecar(self, operation, opened):
@@ -1545,6 +1658,11 @@ class MapDocument:
             raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
         if self.history.stroke is not None:
             raise kernel.WriteRefusal("active-stroke", "Finish the stroke before transforming the map")
+        if operation.kind in sidecars.DROPS_RECORDS and sidecars.paths_unreadable(self.sidecar):
+            # Data this build cannot read cannot be moved with the map, and
+            # would name the wrong ground for a build that reads it.
+            raise kernel.WriteRefusal("sidecar-unreadable", sidecars.UNREADABLE_TEXT
+                                      + "; Shift, Rotate, Resize and a height map load are refused")
         lighting = self._lit_heights, self._file_lit_heights
         if self._file_lit_heights is not None:
             # The transform works from the replayed file light; the in-session
@@ -1568,9 +1686,10 @@ class MapDocument:
         # confirms the count of protected vertices changed (X1); Rotate,
         # Shift and Resize move the regions with the map.
         moved, messages = self.sidecar, ()
-        if self.sidecar.protect:
+        if self.sidecar.protect or self.sidecar.paths or self.sidecar.raw_items:
+            # Paths move with the map too (X4); only regions are counted.
             moved, messages, count = self._transform_sidecar(operation, opened)
-            if confirm is not None:
+            if confirm is not None and self.sidecar.protect:
                 changed = count()
                 if changed and not confirm(changed):
                     # Declined: nothing changes, the in-session bake included.
@@ -1782,12 +1901,9 @@ class MapDocument:
     def set_track_texture(self, track, texture):
         return self._apply_feature("tracks", "set_texture", track, values=(texture,))
 
-    def apply_river_passability(self, track_index):
-        """Replace cells under the current preview's River track with Water."""
-        if not self.editable or self.kind != "land":
-            raise kernel.WriteRefusal("read-only-map", "River passability requires editable land")
-        if self.passability is None:
-            raise kernel.WriteRefusal("plane-unavailable", "passability is not readable on this map")
+    def _river_cells(self, track_index):
+        """The (row, column) cells the kernel's river rule marks under the
+        current preview's River track ``track_index``."""
         tree = kernel.import_kernel_module("ted_format").parse(self.preview_bytes)
         tracks = kernel.import_kernel_module("ted_tracks").read_tracks(tree).tracks
         if not 0 <= track_index < len(tracks):
@@ -1796,7 +1912,15 @@ class MapDocument:
         if track.properties.track_type != 2:
             raise kernel.WriteRefusal("not-river-track", "Apply river passability requires a River track")
         height, width = self.passability.shape
-        cells = kernel.import_kernel_module("ted_river_passability").river_cells_for_track(track, width, height)
+        return kernel.import_kernel_module("ted_river_passability").river_cells_for_track(track, width, height)
+
+    def apply_river_passability(self, track_index):
+        """Replace cells under the current preview's River track with Water."""
+        if not self.editable or self.kind != "land":
+            raise kernel.WriteRefusal("read-only-map", "River passability requires editable land")
+        if self.passability is None:
+            raise kernel.WriteRefusal("plane-unavailable", "passability is not readable on this map")
+        cells = self._river_cells(track_index)
         if not cells:
             return False
         rows, columns = np.asarray(cells, dtype=np.intp).T
@@ -2623,6 +2747,266 @@ class MapDocument:
                 changed += self.reseat_objects(offsets, (rows.start, rows.stop, cols.start, cols.stop))
         return changed
 
+    def _path_gate(self, command):
+        gate = self.feature_capability("tracks", command)
+        if not gate.enabled:
+            raise kernel.WriteRefusal("feature-write-unverified", gate.reason)
+
+    def plan_path(self, path, *, index):
+        """The Apply of ``path`` (X4) as a ``PathPlan``, reading only.
+
+        ``index`` names the stored path being re-applied (its record is
+        restored first: P8-K4), or None for a new one. Every refusal comes
+        here, before ``apply_path`` touches anything."""
+        from . import paths as recipes, shaping
+        from .terrain import sample_heights
+        if not self.editable or self.kind != "land" or self.heights is None:
+            raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        if sidecars.paths_unreadable(self.sidecar):
+            raise kernel.WriteRefusal("paths-unreadable", "This map's paths were written by a newer TED-Edit")
+        if index is not None and not 0 <= index < len(self.sidecar.paths):
+            raise kernel.WriteRefusal("path-missing", "Select a stored path")
+        # Unknown means don't touch: an unreadable record or recipe value.
+        held = path.held() or (self.sidecar.paths[index].held() if index is not None else None)
+        if held:
+            raise kernel.WriteRefusal("path-held", f"{held}; it cannot be applied")
+        if index is not None:
+            last = self.sidecar.paths[index]
+            if last.record is not None and not recipes.record_complete(last.record):
+                raise kernel.WriteRefusal("path-held", f"{last.name}'s last apply record is incomplete, so a "
+                                          "re-apply could carve twice; it cannot be applied")
+        recipe = path.recipe
+        curve, arc = recipes.curve_of(path.points)
+        if len(curve) < 2:
+            raise kernel.WriteRefusal("path-degenerate", "A path needs two distinct points")
+        problems = recipe.problems()
+        if problems:
+            raise kernel.WriteRefusal("path-recipe", problems[0])
+        corridor = recipe.kind == "Corridor"
+        texture = corridor and recipe.texture
+        river = corridor and recipe.passability == "River rule"
+        writes_passability = (river or corridor and recipe.passability == "Water in the bed"
+                              or not corridor and recipe.impassable)
+        wants_track = corridor and recipe.track != "None"
+        if texture:
+            names, slot = tuple(self.layer_names or ()), recipe.texture_slot
+            if self.layers is None:
+                raise kernel.WriteRefusal("plane-unavailable", "texture slots are not readable on this map")
+            if not (0 <= slot < len(names)) or not names[slot]:
+                raise kernel.WriteRefusal("layer-slot-empty", f"Slot {slot} has no texture name")
+        if writes_passability and self.passability is None:
+            raise kernel.WriteRefusal("plane-unavailable", "passability is not readable on this map")
+        record = self.sidecar.paths[index].record if index is not None else None
+        if wants_track:
+            for command in ("new_track", "set", "set_width"):
+                self._path_gate(command)
+        if record is not None and record.track is not None:
+            self._path_gate("delete")
+        if river:
+            self._path_gate("apply_river_passability")
+
+        # 1-3. Full-plane copies, the record's own writes undone where nobody
+        # edited them since (protected vertices are left alone).
+        restored = {name: getattr(self, name).copy() for name in recipes.PLANE_DTYPES
+                    if getattr(self, name) is not None}
+        shape = restored["heights"].shape
+        protected = self.protected
+        kept, carry, kept_vertices, stale, box = {}, {}, 0, False, None
+        record_index = None
+        if record is not None:
+            result = recipes.restore(restored, record, protected)
+            kept, kept_vertices, stale, box = result.kept, result.kept_vertices, result.stale, result.box
+            carry = result.carry
+            if not stale:
+                record_index = recipes.record_arrays(record)[0]
+        # 4. The new footprint over the restored ground. The grade reads the
+        # ground the path was first applied over: vertices kept (edited since)
+        # or protected still hold the old apply's heights, and sampling those
+        # would pull the new grade.
+        ground = restored["heights"]
+        if "heights" in carry:
+            ground = ground.copy()
+            index_kept, before_kept, _after = carry["heights"]
+            ground.reshape(-1)[index_kept] = before_kept
+        world = ground.astype(np.float32) * self.height_scale
+        field = recipes.path_field(curve, arc, shape, recipes.reach_of(recipe))
+        if field is None:
+            raise kernel.WriteRefusal("path-off-map", "The path must lie on the map")
+        wr, wc = field.rows, field.cols
+        if corridor:
+            centre = recipes.centreline(curve, arc, world, recipe)
+            planned = recipes.corridor(field, world, recipe, centre, arc)
+            window, paint, marks, code = planned.window, planned.texture, planned.water, recipes.WATER
+        else:
+            planned = recipes.cliff(field, world, recipe)
+            window, paint = planned.window, np.zeros(field.inside.shape, dtype=bool)
+            marks = planned.face if recipe.impassable else np.zeros(field.inside.shape, dtype=bool)
+            code = recipes.IMPASSABLE
+        footprint = (window.weight > 0) | paint | marks
+        # 5. Protected vertices and each plane's vertices edited since are
+        # not written by this apply.
+        size = field.inside.shape
+        guard = (protected[wr, wc] if protected is not None else np.zeros(size, dtype=bool))
+        width = shape[1]
+
+        def edited(name):
+            mask = np.zeros(size, dtype=bool)
+            flat = kept.get(name)
+            if flat is not None and len(flat):
+                iy, ix = flat // width - wr.start, flat % width - wc.start
+                inside = (iy >= 0) & (iy < size[0]) & (ix >= 0) & (ix < size[1])
+                mask[iy[inside], ix[inside]] = True
+            return mask
+
+        weight = np.where(guard | edited("heights"), 0.0, window.weight).astype(np.float32)
+        paint = paint & ~guard & ~edited("layers")
+        marks = marks & ~guard & ~edited("passability")
+        # 6-7. The new values written into the restored planes, cut over the
+        # union of the record's box and the new window.
+        new_heights, clamps = shaping.blend(restored["heights"][wr, wc],
+                                            shaping.Window(wr, wc, weight, window.target), self.height_scale)
+        rows = _union(box[0] if box else None, wr)
+        cols = _union(box[1] if box else None, wc)
+        final = {name: plane[rows, cols].copy() for name, plane in restored.items()}
+        local = (slice(wr.start - rows.start, wr.stop - rows.start), slice(wc.start - cols.start, wc.stop - cols.start))
+        final["heights"][local] = new_heights
+        if paint.any():
+            final["layers"][local][paint] = recipe.texture_slot
+        if marks.any():
+            final["passability"][local][marks] = code
+        # Every slot the restore or the new paint would write must be
+        # unlocked (refused here, before any mutation).
+        if "layers" in final:
+            from . import fields
+            written = final["layers"][final["layers"] != self.layers[rows, cols]]
+            for slot in np.flatnonzero(np.bincount(written, minlength=1)) if written.size else ():
+                if fields.read_value(self, "terrain.layer_lock", {"slot": int(slot)}):
+                    raise kernel.WriteRefusal("layer-locked", f"Layer {int(slot)} is locked")
+        # 8. The footprint's flat indices (row-major, so sorted).
+        written = (weight > 0) | paint | marks
+        iy, ix = np.nonzero(written)
+        touched = ((iy + wr.start) * width + (ix + wc.start)).astype(np.intp)
+        # Protected vertices this apply leaves alone: in the footprint or the record.
+        seen = np.zeros((rows.stop - rows.start, cols.stop - cols.start), dtype=bool)
+        seen[local] = footprint
+        if record_index is not None and len(record_index):
+            seen[record_index // width - rows.start, record_index % width - cols.start] = True
+        protected_kept = int(np.count_nonzero(seen & protected[rows, cols])) if protected is not None else 0
+        # 9. Every object's height over the current ground, as Ramp measures it.
+        current = self.heights.astype(np.float32) * self.height_scale
+        objects = tuple(self.objects)
+        xy = np.array([o.position[:2] for o in objects], dtype=np.float64).reshape(-1, 2)
+        ground = sample_heights(current, xy[:, 0], xy[:, 1]) if len(objects) else ()
+        offsets = {o.objectid: o.position[2] - float(z) for o, z in zip(objects, ground)}
+        # 10-11. The path's earlier track, and the new one's points.
+        old_track, lost = None, False
+        if record is not None and record.track is not None:
+            old_track = recipes.resolve_track(self.tracks or (), record.track)
+            lost = old_track is None
+        points = recipes.track_points(curve, arc) if wants_track else None
+        return PathPlan(self.revision, self.sidecar, index, replace(path, record=None), rows, cols, restored,
+                        final, touched, kept, carry, kept_vertices, protected_kept, clamps, stale, old_track, lost,
+                        points, offsets)
+
+    def apply_path(self, plan, *, label=APPLY_PATH):
+        """Commit ``plan`` as one undo entry: the earlier track deleted, the
+        planes written (through the protection hook), the objects reseated,
+        the new track created, the river rule, then the path's record in the
+        sidecar. A plan the document moved past is refused."""
+        from . import paths as recipes
+        if not self.editable or self.kind != "land" or self.heights is None:
+            raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        if self.revision != plan.revision or self.sidecar is not plan.sidecar:
+            raise kernel.WriteRefusal("stale-plan", "The map changed since the path was planned; apply again")
+        recipe = plan.path.recipe
+        rows, cols = plan.rows, plan.cols
+        width = self.heights.shape[1]
+        before = {name: getattr(self, name)[rows, cols].copy() for name in plan.final}
+        tracks, sidecar = self.tracks, self.sidecar
+        track, river_cells, reseated, beyond = None, 0, 0, 0
+        touched = plan.touched
+        try:
+            with self.held_notifications(), self.grouped(label):
+                if plan.old_track is not None:
+                    self.delete_track(plan.old_track)
+                for name in recipes.PLANE_DTYPES:
+                    if name in plan.final:
+                        self._apply_plane(name, rows, cols, plan.final[name], label=label,
+                                          clamps=plan.clamps if name == "heights" else 0)
+                if plan.offsets:
+                    reseated = self.reseat_objects(plan.offsets, (rows.start, rows.stop, cols.start, cols.stop))
+                if plan.track_points is not None:
+                    self.new_track(plan.track_points)
+                    track = len(self.tracks) - 1
+                    # SetTrackWidth adds one delta to every width; new tracks start equal.
+                    self.set_track_width(track, 0, recipe.width)
+                    if recipe.track == "River track":
+                        self.set_track_properties(track, track_type=2)
+                if recipe.kind == "Corridor" and recipe.passability == "River rule":
+                    cells = self._river_cells(track)
+                    if cells:
+                        r, c = (np.asarray(v, dtype=np.intp) for v in np.asarray(cells, dtype=np.intp).T)
+                        flat = r * width + c
+                        held = plan.kept.get("passability")
+                        keep = np.isin(flat, held) if held is not None and len(held) else np.zeros(len(flat), bool)
+                        rr, cc = r[~keep], c[~keep]
+                        river_cells = len(rr)
+                        if river_cells:
+                            r0, c0 = int(rr.min()), int(cc.min())
+                            box = (slice(r0, int(rr.max()) + 1), slice(c0, int(cc.max()) + 1))
+                            values = self.passability[box].copy()
+                            # River cells beyond the planned box this write changes.
+                            outside = ~((rr >= rows.start) & (rr < rows.stop) & (cc >= cols.start) & (cc < cols.stop))
+                            beyond = int(np.count_nonzero(outside & (values[rr - r0, cc - c0] != recipes.WATER)))
+                            values[rr - r0, cc - c0] = recipes.WATER
+                            self._apply_plane("passability", *box, values, label=label)
+                        touched = np.union1d(touched, flat).astype(np.intp)
+                ref = None
+                if track is not None:
+                    info = self.tracks[track]
+                    ref = recipes.TrackRef(track, recipes.track_fingerprint(info), info.raw_sha256)
+                # The record: this apply's footprint, plus the earlier record's
+                # entries it left alone (kept or protected), carried unchanged.
+                index = touched
+                if plan.carry:
+                    index = np.union1d(touched, np.concatenate([c[0] for c in plan.carry.values()])).astype(np.intp)
+                old = {name: plan.restored[name].reshape(-1)[index].copy() for name in plan.final}
+                new = {name: getattr(self, name).reshape(-1)[index].copy() for name in plan.final}
+                for name, (at, was, now) in plan.carry.items():
+                    if name in old:
+                        position = np.searchsorted(index, at)
+                        old[name][position], new[name][position] = was, now
+                # Every record holds all three planes (a plane the map lacks:
+                # equal empty entries), so a missing one always means damage.
+                for name, dtype in recipes.PLANE_DTYPES.items():
+                    if name not in old:
+                        old[name] = new[name] = np.zeros(len(index), dtype=dtype)
+                record = recipes.make_record(self.heights.shape, index, old, new, ref)
+                items = list(self.sidecar.paths)
+                stored = replace(plan.path, record=record, record_source=None)
+                if plan.index is None:
+                    items.append(stored)
+                else:
+                    items[plan.index] = stored
+                self.set_sidecar(replace(self.sidecar, paths=tuple(items)), label=label)
+                # Distinct vertices changed: over the box, plus river cells beyond it.
+                diff = np.zeros(before["heights"].shape, dtype=bool)
+                for name, values in before.items():
+                    diff |= getattr(self, name)[rows, cols] != values
+                changed = int(np.count_nonzero(diff)) + beyond
+                if not changed and not reseated and self.tracks == tracks and self.sidecar == sidecar:
+                    # The same recipe again (its track deleted and made again
+                    # identically): drop the group, so no entry (P7-D5).
+                    raise _Unchanged
+        except _Unchanged:
+            track = plan.old_track
+        return PathResult(changed, reseated, track, plan.kept_vertices, plan.protected_kept, plan.clamps,
+                          plan.track_lost, plan.stale_record, river_cells)
+
     def mirror_plan(self, mode, source):
         """The objects Mirror map half (W4) would delete and copy: every
         object off the source side is deleted; every object on it (axis
@@ -2967,17 +3351,24 @@ class MapDocument:
         if self.path is None and not self.dirty:
             return self.save_copy(target, backup=backup, recompute_lighting=recompute_lighting)
         counts = self._changes()
+        own = self.path is not None and target.resolve() == self.path.resolve()
         if not self.dirty:
             return SaveResult(target, False, (), {}, self.clamps, False, self.lighting_stale)
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before saving")
-        own = self.path is not None and target.resolve() == self.path.resolve()
+        if own and target.exists():
+            # Checked before the sidecar-only route too: a sidecar written
+            # beside terrain another save installed would pair its records
+            # with that terrain.
+            try:
+                changed = target.read_bytes() != self.original_bytes
+            except OSError as exc:
+                raise SaveRefused(type(exc).__name__, str(exc)) from exc
+            if changed:
+                raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
         if own and not self.map_dirty and target.exists():
             return self._save_sidecar_only(target)
         try:
-            if self.path is not None and target.resolve() == self.path.resolve() and target.exists():
-                if target.read_bytes() != self.original_bytes:
-                    raise SaveRefused("source-changed", "the map on disk changed since it was opened or saved")
             # Before anything is staged or written: the preview's deferred
             # whole-file checks, synchronously when the idle verifier has
             # not run them. A failure marks the document unverified.
@@ -2988,12 +3379,18 @@ class MapDocument:
             # All reads needed to adopt the saved state precede installation.
             tree, light, objects, decals, tracks, zones, names = self._saved_state(
                 target, staged, replayed, base)
+            outcome, seen = self._harden_before_install(target, own=own)
             backup_path = kernel.install_document(target, staged, backup=backup)
         except SaveRefused:
             raise
         except Exception as exc:
             raise SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc)) from exc
-        written, error = self._write_sidecar(target, new_target=not own)
+        # Phase 3: the final sidecar, as phase 1 decided.
+        written, error, state = self._write_sidecar(target, new_target=not own, outcome=outcome)
+        if state is not None:
+            self._sidecar_baseline.wrote(state)
+        elif not own:
+            self._sidecar_baseline.moved(seen)  # what phase 1 read or wrote there
         result = SaveResult(target, True, tuple(counts), counts, self.clamps,
                             recompute_lighting, self.lighting_stale and not recompute_lighting,
                             backup_path, len(self.pending_object_ops), len(self.pending_field_ops),
@@ -3037,39 +3434,144 @@ class MapDocument:
         self._notify_saved()
         return result
 
-    def _write_sidecar(self, target, *, new_target):
+    def _target_sidecar(self, path):
+        """(state, parsed JSON or None, Sidecar) of the sidecar file at
+        ``path``; the state is ABSENT when there is none. Any OSError
+        refuses the save; a file that is not JSON (or not UTF-8) is read by
+        nobody and parses to None."""
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return sidecars.ABSENT, None, sidecars.Sidecar()
+        except OSError as exc:
+            raise SaveRefused("sidecar-read", f"{path.name}: {exc} (the map was not saved)") from exc
+        digest = sidecars.state_of(raw)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return digest, None, sidecars.Sidecar()
+        return digest, data, sidecars.from_json(data)[0]
+
+
+    def _harden_before_install(self, target, *, own):
+        """Phase 1 of every save that installs a map file (P8-K4, the
+        two-phase rule). Returns (outcome, the state of the target's sidecar
+        after this phase, as read or written). The outcome phase 3 honours:
+
+        - ``SIDECAR_SKIP``: no path record on either side; the sidecar is
+          written only when it changed (or the target is new), as before.
+        - ``SIDECAR_WRITE``: a record on either side. The sidecar beside
+          ``target`` now holds every record held (the file's own and this
+          document's; written here unless it already did), and phase 3
+          writes the final sidecar whatever changed.
+        - ``SIDECAR_VERBATIM``: the file there is one this build cannot
+          represent (a newer format, unreadable top level or paths), beside
+          the map's own file, the document has no path record and its
+          sidecar would not change it: phase 3 leaves it alone.
+
+        Refuses before anything is installed: an existing sidecar that
+        cannot be read (any OSError), a failed hardening write, and a file
+        this build cannot represent beside another map, or beside its own
+        when the document has a path record or would rewrite it."""
+        from . import paths as recipes
+        path = sidecars.path_for(target)
+        mine = self.sidecar
+        has_records = (any(p.record is not None or p.raw_record is not None for p in mine.paths)
+                       or bool(mine.raw_items))
+        digest, data, on_disk = self._target_sidecar(path)
+        seen = digest                   # the target's state after this phase
+        disk_records = bool(on_disk.raw_items) or any(
+            p.record is not None or p.raw_record is not None for p in on_disk.paths)
+        if data is not None and (on_disk.raw_top is not None or sidecars.paths_unreadable(on_disk)):
+            if not own:
+                raise SaveRefused("sidecar-foreign", f"{path.name} beside {target.name} was written by a newer "
+                                  "TED-Edit (or cannot be read); save under another name")
+            if has_records:
+                raise SaveRefused("sidecar-newer", f"a newer TED-Edit has written this map's data ({path.name}); "
+                                  "saving here would overwrite it, so save under another name")
+            if self.sidecar_dirty:
+                self._sidecar_baseline.guard(path, digest)
+                return SIDECAR_SKIP, seen     # this document read it: its own copy is written back
+            return SIDECAR_VERBATIM, seen
+        if own and (has_records or disk_records or self.sidecar_dirty):
+            self._sidecar_baseline.guard(path, digest)
+        if not has_records and not disk_records:
+            return SIDECAR_SKIP, seen         # no record on either side: the file is left alone
+        reason = recipes.HOLD_SAVING if own else recipes.HOLD_REPLACED
+        disk = sidecars.harden(on_disk, reason)
+
+        def key(item):                  # an item as written, whatever its hold reason
+            return json.dumps({k: v for k, v in item.items() if k != "held"} if isinstance(item, dict) else item,
+                              sort_keys=True)
+        written = {key(item) for item in sidecars.to_json(disk).get("paths", {}).get("items", [])}
+        # Only this document's paths that carry a record matter here: a
+        # path without one pairs with no terrain (and would duplicate the
+        # file's own entry for it).
+        recorded = tuple(p for p in mine.paths if p.record is not None or p.raw_record is not None)
+        extra_paths = tuple(p for p in sidecars.harden(replace(mine, protect=(), extra=(), paths=recorded),
+                                                       recipes.HOLD_SAVING).paths
+                            if key(recipes.path_to_json(p)) not in written)
+        extra_raw = tuple(item for item in sidecars.harden(mine, recipes.HOLD_SAVING).raw_items
+                          if key(json.loads(item[1])) not in written)
+        end = len(disk.paths) + len(disk.raw_items) + len(extra_paths)     # after everything else
+        hardened = replace(disk, paths=(*disk.paths, *extra_paths),
+                           raw_items=(*disk.raw_items, *((end + i, text) for i, (_, text) in enumerate(extra_raw))))
+        if data is None or sidecars.to_json(hardened) != data:
+            try:
+                seen = sidecars.write(path, hardened)
+            except OSError as exc:
+                raise SaveRefused("sidecar-write", f"{path.name}: {exc} (the map was not saved)") from exc
+            if own:
+                self._sidecar_baseline.wrote(seen)
+        if own:
+            self._saved_sidecar = None  # the file no longer holds the saved sidecar
+        return SIDECAR_WRITE, seen
+
+    def _write_sidecar(self, target, *, new_target, outcome=SIDECAR_SKIP):
         """After the map is installed: write the sidecar beside ``target``
         when it changed, or when the target is new and either it holds
         something or the target already has a sidecar (Save As over another
         map: its sidecar must match the map now saved there). An empty
-        sidecar is not written where no file exists. A failure does not
-        raise: the map stays saved and the sidecar dirty.
-        Returns (written, error)."""
+        sidecar is not written where no file exists. ``outcome`` is phase
+        1's: SIDECAR_WRITE always writes (a record on either side; the file
+        there holds them held), SIDECAR_VERBATIM never does. A failure does
+        not raise: the map stays saved, the hardened file stays (every
+        record held), and the sidecar dirty. Returns (written, error, the
+        state written or None)."""
         path = sidecars.path_for(target)
-        if not (self.sidecar_dirty or (new_target and (not self.sidecar.empty or path.exists()))):
-            return False, None
+        if outcome == SIDECAR_VERBATIM:
+            return False, None, None
+        if not (outcome == SIDECAR_WRITE or self.sidecar_dirty
+                or (new_target and (not self.sidecar.empty or path.exists()))):
+            return False, None, None
         if self.sidecar.empty and not path.exists():
             self._saved_sidecar = self.sidecar
-            return False, None
+            return False, None, None
         try:
-            sidecars.write(path, self.sidecar)
+            state = sidecars.write(path, self.sidecar)
         except OSError as exc:
-            if new_target:
-                self._saved_sidecar = None      # the new path holds no copy of it
-            return False, f"{path.name}: {exc}"
+            # The file beside the map does not hold this sidecar: the
+            # document stays dirty, so a retry rewrites it and the autosave
+            # keeps its recovery copy.
+            self._saved_sidecar = None
+            return False, f"{path.name}: {exc}", None
         self._saved_sidecar = self.sidecar
-        return True, None
+        return True, None, state
 
     def _save_sidecar_only(self, target):
         """Save when only the sidecar changed: the map file is not touched
         (P8-D4, P8-K10). Nothing was saved when the write fails."""
         path = sidecars.path_for(target)
         written = False
-        if not (self.sidecar.empty and not path.exists()):
+        current, _, _ = self._target_sidecar(path)
+        self._sidecar_baseline.guard(path, current)
+        if not (self.sidecar.empty and current == sidecars.ABSENT):
             try:
-                sidecars.write(path, self.sidecar)
+                state = sidecars.write(path, self.sidecar)
             except OSError as exc:
+                self._saved_sidecar = None      # dirty: a retry rewrites it (the file is unchanged)
                 raise SaveRefused("sidecar-write", f"{path.name}: {exc}") from exc
+            self._sidecar_baseline.wrote(state)
             written = True
         self._saved_sidecar = self.sidecar
         result = SaveResult(target, False, (), {}, self.clamps, False, self.lighting_stale,
@@ -3093,6 +3595,7 @@ class MapDocument:
         try:
             staged = kernel.stage_document(self.original_bytes, {}, recompute_lighting=recompute_lighting)
             opened = kernel.open_document(target, staged)
+            outcome, seen = self._harden_before_install(target, own=False)
             backup_path = kernel.install_document(target, staged, backup=backup)
         except SaveRefused:
             raise
@@ -3114,7 +3617,8 @@ class MapDocument:
         elif self._file_lit_heights is not None:
             self._lit_heights = self._file_lit_heights   # the in-session bake was not written
         self._file_lit_heights = None
-        written, error = self._write_sidecar(target, new_target=True)
+        written, error, state = self._write_sidecar(target, new_target=True, outcome=outcome)
+        self._sidecar_baseline.moved(seen if state is None else state)
         result = SaveResult(target, True, (), {}, self.clamps, recompute_lighting,
                             self.lighting_stale, backup_path, sidecar_written=written, sidecar_error=error)
         self.clamps = 0

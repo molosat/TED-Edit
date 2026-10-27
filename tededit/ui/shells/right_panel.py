@@ -25,7 +25,8 @@ HIDDEN_COMMANDS = frozenset({
     "brush.smaller", "brush.larger",                         # keyboard brush steps
     "objects.rotate_left", "objects.rotate_right", "objects.rotate",
     "objects.cut", "objects.copy", "objects.paste",          # shortcuts and the Edit menu
-    *(f"zones.{mode}" for mode in ZONE_MODES)})              # the bar's zone mode control
+    *(f"zones.{mode}" for mode in ZONE_MODES),               # the bar's zone mode control
+    "paths.new", "paths.store", "paths.delete"})             # the paths list's own buttons (X4)
 # The polygon fills (X2) apply and cancel from the paint tools' pages.
 EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save", "shape.apply", "shape.cancel"),
                   "passability": ("shape.apply", "shape.cancel"), "cinematics": ("tool.events",)}
@@ -39,7 +40,9 @@ PAGE_TARGETS = {"cinematics": ("cinematic", "Cinematic"), "events": ("replay", "
 # Commands a setting's control runs, so the setting reaches them.
 SETTING_COMMANDS = {"zones.zone_mode": tuple(f"zones.{mode}" for mode in ZONE_MODES),
                     # The protect regions list carries its own buttons (Phase 8 X1).
-                    "protect.regions": ("protect.draw", "protect.delete", "protect.clear")}
+                    "protect.regions": ("protect.draw", "protect.delete", "protect.clear"),
+                    # So does the paths list (Phase 8 X4).
+                    "paths.paths": ("paths.new", "paths.store", "paths.delete")}
 # Commands placed inside a setting group rather than below the page.
 COMMAND_GROUPS = {
     **dict.fromkeys(("height.recompute", "height.load_png", "height.export_png"), "Height Map"),

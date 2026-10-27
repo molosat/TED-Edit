@@ -78,6 +78,10 @@ class Orphan:
     source_digest: str | None = None
     # The map sidecar's JSON at the autosave (P8-D4), None when not stored.
     map_sidecar: dict | None = None
+    # The digest of the bytes the metadata holding map_sidecar names (None:
+    # legacy metadata). Recovery trusts map_sidecar's records only when it
+    # matches the bytes it recovers.
+    map_sidecar_sha256: str | None = None
 
     @property
     def saved_at_local(self) -> str:
@@ -252,7 +256,7 @@ class AutosaveStore:
             lock = _lock(self.directory / f"{ident}.lock")
             if not lock.tryLock(0):
                 continue
-            map_path, stale, saved_at, digest, map_sidecar = None, False, "", None, None
+            map_path, stale, saved_at, digest, map_sidecar, proof = None, False, "", None, None, None
             try:
                 meta = _matching_meta(data_path)
                 map_path = Path(meta["map_path"]) if meta.get("map_path") else None
@@ -262,6 +266,7 @@ class AutosaveStore:
                 map_sidecar = meta.get("map_sidecar")
                 if not isinstance(map_sidecar, dict):
                     map_sidecar = None
+                proof = meta.get("data_sha256") or None
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 pass
             if not data_path.exists():
@@ -270,6 +275,6 @@ class AutosaveStore:
             if not saved_at:
                 saved_at = datetime.fromtimestamp(data_path.stat().st_mtime, timezone.utc).isoformat(
                     timespec="seconds")
-            found.append(Orphan(ident, data_path, map_path, stale, saved_at, lock, digest, map_sidecar))
+            found.append(Orphan(ident, data_path, map_path, stale, saved_at, lock, digest, map_sidecar, proof))
         found.sort(key=lambda orphan: orphan.data_path.stat().st_mtime, reverse=True)
         return found

@@ -3,19 +3,30 @@
 Editor-only data beside the map: the game never reads it and Test in game
 never copies it. M1 holds the protect regions; top-level keys this build
 does not know are kept and written back, so a later milestone's data
-survives a save from this one. A file that cannot be read is ignored with
-a message; the map always wins.
+survives a save from this one. A file whose top level cannot be read (a
+newer format, regions that are not a list) is kept verbatim (``raw_top``),
+written back exactly and not edited; a file that is not JSON is ignored
+with a message.
+
+M4 adds the stored paths (X4) under a ``paths`` key with its own format.
+The top-level format stays 1: the change is additive, and an older build
+keeps ``paths`` as an unknown key. A ``paths`` value this build cannot read
+is kept verbatim in ``extra``, and the Path tool writes nothing beside it.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import paths as path_records
+
 FORMAT = 1
+PATHS_FORMAT = 1
 CELL = 20.0
 SUFFIX = ".tededit.json"
 
@@ -32,10 +43,30 @@ class Sidecar:
     # (key, json.dumps(value, sort_keys=True)) for keys this build does not
     # know, sorted by key, so the value stays hashable and comparable.
     extra: tuple[tuple[str, str], ...] = ()
+    # Last, so the positional Sidecar(protect, extra) keeps its meaning.
+    paths: tuple[path_records.StoredPath, ...] = ()
+    # Path items this build cannot read, kept verbatim and not shown:
+    # (their position in the items list, json.dumps(item, sort_keys=True)).
+    raw_items: tuple[tuple[int, str], ...] = ()
+    # The whole file's JSON when its top level cannot be read (a newer
+    # format, protect regions that are not a list): written back exactly,
+    # and the sidecar is not edited while it is set.
+    raw_top: str | None = None
 
     @property
     def empty(self) -> bool:
-        return not self.protect and not self.extra
+        return (not self.protect and not self.extra and not self.paths and not self.raw_items
+                and self.raw_top is None)
+
+
+def paths_unreadable(sidecar: Sidecar) -> bool:
+    """True while ``extra`` holds a raw ``paths`` value this build cannot
+    read, or the whole file could not be read."""
+    return sidecar.raw_top is not None or any(key == "paths" for key, _ in sidecar.extra)
+
+
+UNREADABLE_TEXT = ("This map's editor sidecar was written by a newer TED-Edit or cannot be read; "
+                   "it is kept exactly as it is")
 
 
 def path_for(map_path) -> Path:
@@ -44,11 +75,18 @@ def path_for(map_path) -> Path:
 
 
 def to_json(sidecar: Sidecar) -> dict:
+    if sidecar.raw_top is not None:
+        return json.loads(sidecar.raw_top)
     data = {"format": FORMAT,
             "protect": [{"name": region.name, "polygon": [[x, y] for x, y in region.polygon]}
                         for region in sidecar.protect]}
     for key, text in sidecar.extra:
         data[key] = json.loads(text)
+    if sidecar.paths or sidecar.raw_items:
+        items = [path_records.path_to_json(path) for path in sidecar.paths]
+        for position, text in sorted(sidecar.raw_items):
+            items.insert(min(position, len(items)), json.loads(text))
+        data["paths"] = {"format": PATHS_FORMAT, "items": items}
     return data
 
 
@@ -77,9 +115,50 @@ def _region(entry):
     return ProtectRegion(name, tuple(points))
 
 
-def _extra(data):
+def _extra(data, known=("format", "protect")):
     return tuple(sorted((key, json.dumps(value, sort_keys=True))
-                        for key, value in data.items() if key not in ("format", "protect")))
+                        for key, value in data.items() if key not in known))
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _paths(data):
+    """(stored paths, reasons, read) for the ``paths`` key; ``read`` is False
+    when the value is kept raw (a newer format, an unreadable value)."""
+    if "paths" not in data:
+        return ((), ()), (), True
+    value = data["paths"]
+    version = value.get("format") if isinstance(value, dict) else None
+    if not (_is_int(version) and isinstance(value.get("items"), list)):
+        if _is_int(version) and version > PATHS_FORMAT:
+            return (), (f"paths format {version} is newer than this editor reads; paths kept but not shown",), False
+        return (), ("paths are not readable; kept but not shown",), False
+    if version > PATHS_FORMAT:
+        return (), (f"paths format {version} is newer than this editor reads; paths kept but not shown",), False
+    items, raw_items, records, recipes, held = [], [], 0, 0, 0
+    for position, entry in enumerate(value["items"]):
+        path, reason = path_records.path_from_json(entry)
+        if path is None:
+            # Unknown means don't touch: kept verbatim, not shown.
+            raw_items.append((position, json.dumps(entry, sort_keys=True)))
+            continue
+        records += reason == "record"
+        held += reason == "held"
+        recipes += path.raw_recipe is not None and reason != "held"
+        items.append(path)
+    reasons = []
+    if raw_items:
+        reasons.append(f"{len(raw_items)} unreadable paths kept as written (not shown)")
+    if records:
+        reasons.append(f"{records} path apply records unreadable (kept; those paths cannot be applied)")
+    if recipes:
+        reasons.append(f"{recipes} path recipes hold values this editor does not know "
+                       "(kept; those paths cannot be applied)")
+    if held:
+        reasons.append(f"{held} held paths kept as written (they cannot be applied; delete one to start over)")
+    return (tuple(items), tuple(raw_items)), tuple(reasons), True
 
 
 def from_json(data) -> tuple[Sidecar, tuple[str, ...]]:
@@ -87,56 +166,87 @@ def from_json(data) -> tuple[Sidecar, tuple[str, ...]]:
     with one reason, an unreadable value gives an empty sidecar."""
     if not isinstance(data, dict):
         return Sidecar(), ("not a JSON object",)
+    raw = json.dumps(data, sort_keys=True)
     version = data.get("format", FORMAT)
+    # Not read: the whole file is kept exactly and written back as it was
+    # (unknown means don't touch); the sidecar is not edited meanwhile.
     if not isinstance(version, int) or isinstance(version, bool):
-        return Sidecar(), ("its format is not a number",)
+        return Sidecar(raw_top=raw), ("its format is not a number",)
     if version > FORMAT:
-        # Not read; its unknown keys are kept should the user change the
-        # sidecar, so they survive the rewrite.
-        return Sidecar(extra=_extra(data)), (f"format {version} is newer than this editor reads",)
+        return Sidecar(raw_top=raw), (f"format {version} is newer than this editor reads",)
     entries = data.get("protect", [])
     if not isinstance(entries, list):
-        return Sidecar(extra=_extra(data)), ("its protect regions are not a list",)
+        return Sidecar(raw_top=raw), ("its protect regions are not a list",)
     regions = tuple(region for entry in entries if (region := _region(entry)) is not None)
     reasons = ()
     dropped = len(entries) - len(regions)
     if dropped:
         reasons = (f"{dropped} unreadable protect region{'s' if dropped != 1 else ''} dropped",)
-    return Sidecar(regions, _extra(data)), reasons
+    found, path_reasons, read = _paths(data)
+    items, raw_items = found if read else ((), ())
+    known = ("format", "protect", "paths") if read else ("format", "protect")
+    return Sidecar(regions, _extra(data, known), items, raw_items), (*reasons, *path_reasons)
+
+
+# The state of a sidecar file: the SHA-256 of its bytes, ABSENT when there is
+# no file, or None when it could not be read (unknown).
+ABSENT = "absent"
+
+
+def state_of(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
 
 
 def read(path) -> tuple[Sidecar, tuple[str, ...]]:
     """The sidecar at ``path`` and its messages; a missing file is empty and silent."""
+    sidecar, messages, _state = read_state(path)
+    return sidecar, messages
+
+
+def read_state(path) -> tuple[Sidecar, tuple[str, ...], str | None]:
+    """``read`` plus the state of the bytes it parsed (one read)."""
     path = Path(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except FileNotFoundError:
-        return Sidecar(), ()
-    except (OSError, UnicodeDecodeError) as exc:
-        return Sidecar(), (f"Sidecar {path.name} ignored: {exc}",)
+        return Sidecar(), (), ABSENT
+    except OSError as exc:
+        return Sidecar(), (f"Sidecar {path.name} ignored: {exc}",), None
+    state = state_of(raw)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return Sidecar(), (f"Sidecar {path.name} ignored: {exc}",), state
     try:
         data = json.loads(text)
     except ValueError:
-        return Sidecar(), (f"Sidecar {path.name} ignored: not valid JSON",)
+        return Sidecar(), (f"Sidecar {path.name} ignored: not valid JSON",), state
     sidecar, reasons = from_json(data)
-    return sidecar, tuple(f"Sidecar {path.name}{'' if reason.endswith('dropped') else ' ignored'}: {reason}"
-                          for reason in reasons)
+    return sidecar, tuple(f"Sidecar {path.name}{'' if _partial(reason) else ' ignored'}: {reason}"
+                          for reason in reasons), state
 
 
-def write(path, sidecar: Sidecar) -> None:
-    """Write atomically: ``<name>.part``, flush, fsync, replace."""
+def _partial(reason):
+    """A reason about part of the file (the rest was read), not the whole."""
+    return reason.endswith("dropped") or "path" in reason
+
+
+def write(path, sidecar: Sidecar) -> str:
+    """Write atomically: ``<name>.part``, flush, fsync, replace. Returns the
+    state of the bytes written."""
     path = Path(path)
     part = path.with_name(path.name + ".part")
+    raw = (json.dumps(to_json(sidecar), indent=1) + "\n").encode("utf-8")
     try:
-        with open(part, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(to_json(sidecar), stream, indent=1)
-            stream.write("\n")
+        with open(part, "wb") as stream:
+            stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(part, path)
     except BaseException:
         part.unlink(missing_ok=True)
         raise
+    return state_of(raw)
 
 
 def _extent(shape):
@@ -146,7 +256,39 @@ def _extent(shape):
 
 def validate(sidecar: Sidecar, shape) -> tuple[Sidecar, tuple[str, ...]]:
     """Drop regions with under three distinct finite points or wholly
-    outside the world extent [0, (w-1)*20] x [0, (h-1)*20]."""
+    outside the world extent [0, (w-1)*20] x [0, (h-1)*20], paths with
+    under two distinct finite points, and apply records of another grid."""
+    checked, path_messages = _validate_paths(sidecar, shape)
+    kept, messages = _validate_regions(checked, shape)
+    return kept, (*messages, *path_messages)
+
+
+def _validate_paths(sidecar, shape):
+    if not sidecar.paths:
+        return sidecar, ()
+    items, short, stale = [], 0, 0
+    for path in sidecar.paths:
+        if (path_records.distinct_points(path.points) < 2
+                or not all(math.isfinite(x) and math.isfinite(y) for x, y in path.points)):
+            short += 1
+            continue
+        if path.record is not None and tuple(path.record.shape) != tuple(shape):
+            # Unknown means don't touch: the record is held verbatim (the
+            # path cannot be applied), not dropped, so nothing carves twice.
+            stale += 1
+            path = path_records.hold_record(path)
+        items.append(path)
+    messages = []
+    if short:
+        messages.append(f"{short} paths with fewer than two points dropped")
+    if stale:
+        messages.append(f"{stale} path apply records do not fit the map's size (kept; those paths cannot be applied)")
+    if not messages:
+        return sidecar, ()
+    return replace(sidecar, paths=tuple(items)), tuple(messages)
+
+
+def _validate_regions(sidecar, shape):
     xmax, ymax = _extent(shape)
     kept, degenerate, outside = [], 0, 0
     for region in sidecar.protect:
@@ -168,7 +310,7 @@ def validate(sidecar: Sidecar, shape) -> tuple[Sidecar, tuple[str, ...]]:
                         "with fewer than three corners dropped")
     if not messages:
         return sidecar, ()
-    return Sidecar(tuple(kept), sidecar.extra), tuple(messages)
+    return replace(sidecar, protect=tuple(kept)), tuple(messages)
 
 
 def remap_objects(sidecar: Sidecar, mapping) -> Sidecar:
@@ -193,9 +335,25 @@ def transform(sidecar: Sidecar, kind, *, dx=0, dy=0, angle=0.0, old_shape, new_s
     Shift translates by (dx*20, dy*20) as objects move (no wrap); Rotate
     turns about the grid centre as the kernel turns objects; Resize and a
     height map load keep coordinates; the same-grid transforms keep all.
+    Paths move as the regions do. Shift, Rotate, Resize and a height map
+    load drop every path's apply record: its flat indices or values no
+    longer name the same ground. A held path keeps its record and recipe
+    JSON exactly (it stays held); unreadable items are marked held.
     """
-    if not sidecar.protect:
+    if sidecar.raw_top is not None:
+        return sidecar, ()          # the document refuses such transforms first
+    if kind in DROPS_RECORDS and sidecar.raw_items:
+        # Unreadable items cannot be moved: held, so no build applies them.
+        reason = f"the map was changed by a {DROPS_RECORDS[kind]}"
+        sidecar = replace(sidecar, raw_items=harden(replace(sidecar, paths=()), reason).raw_items)
+    if not sidecar.protect and not sidecar.paths:
         return sidecar, ()
+    messages = ()
+    if kind in DROPS_RECORDS and any(path.record is not None and not path.held() for path in sidecar.paths):
+        count = sum(path.record is not None and not path.held() for path in sidecar.paths)
+        sidecar = replace(sidecar, paths=tuple(path if path.held() else replace(path, record=None)
+                                               for path in sidecar.paths))
+        messages = (f"{count} path apply records dropped by the {DROPS_RECORDS[kind]}",)
     if kind == "shift":
         tx, ty = dx * CELL, dy * CELL
         def move(x, y):
@@ -207,7 +365,27 @@ def transform(sidecar: Sidecar, kind, *, dx=0, dy=0, angle=0.0, old_shape, new_s
         def move(x, y):
             return rotate_point(x, y, cx, c, s)
     else:
-        return validate(sidecar, new_shape)
+        checked, more = validate(sidecar, new_shape)
+        return checked, (*messages, *more)
     moved = tuple(ProtectRegion(region.name, tuple(move(x, y) for x, y in region.polygon))
                   for region in sidecar.protect)
-    return validate(Sidecar(moved, sidecar.extra), new_shape)
+    items = tuple(replace(path, points=tuple(move(x, y) for x, y in path.points)) for path in sidecar.paths)
+    checked, more = validate(replace(sidecar, protect=moved, paths=items), new_shape)
+    return checked, (*messages, *more)
+
+
+DROPS_RECORDS = {"shift": "shift", "rotate": "rotation", "resize": "resize", "heightmap_load": "height map load"}
+
+
+def harden(sidecar: Sidecar, reason: str) -> Sidecar:
+    """``sidecar`` with every path that has a record held (``reason``) and
+    every unreadable item that is an object marked held: stricter only."""
+    paths = tuple(path_records.hold_record(path, reason) if path.record is not None else path
+                  for path in sidecar.paths)
+    raw_items = []
+    for position, text in sidecar.raw_items:
+        value = json.loads(text)
+        if isinstance(value, dict) and "held" not in value:
+            value = {**value, "held": reason}
+        raw_items.append((position, json.dumps(value, sort_keys=True)))
+    return replace(sidecar, paths=paths, raw_items=tuple(raw_items))

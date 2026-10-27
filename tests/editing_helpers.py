@@ -96,6 +96,28 @@ def make_editable_map(tmp_path, heights, *, layers=None, objects=()):
     return MapDocument.from_bytes(raw, tmp_path / "editing.ted")
 
 
+def path_map(tmp_path, size=65, slope=0, objects=()):
+    """A saved ``size``-square editable land map for the Path tool (X4):
+    heights rising ``slope`` raw units per column, slots 0-3 named and every
+    slot unlocked (a lock can be set), and one fixture track (index 0) in the
+    tracks leaf, so new_track, delete_track and the river rule run on it."""
+    from test_features import helper
+    heights = np.repeat((np.arange(size, dtype=np.int64) * slope)[None, :], size, axis=0).astype(np.int16)
+    layers = np.zeros_like(heights)
+    cells = ((heights.astype(np.int64) & 0xffff) | (layers.astype(np.int64) << 16)).ravel().tolist()
+    raw = fx.land_map(*objects, grid=fx.height_grid(size, size, cells=cells,
+                      layers=fx.layer_list(fx.retail_like_names(), lock=[0] * 64)),
+                      extra_terrain=fx.passability_chunk([1] * (size * size)))
+    fmt = kernel.import_kernel_module("ted_format")
+    tree = fmt.parse(raw)
+    terrain = tree.find_all((("c", 1), ("c", 0x101)))[0]
+    terrain.body.children.extend(fmt.parse(fx.chunk(9, helper("test_ted_tracks").track_bytes(),
+                                                    container_bit=True)).roots)
+    path = tmp_path / "path.ted"
+    path.write_bytes(tree.to_bytes(use_cache=False))
+    return MapDocument(path)
+
+
 @pytest.fixture
 def flat_map(tmp_path):
     return make_editable_map(tmp_path, np.zeros((33, 33), dtype=np.int16))

@@ -36,6 +36,8 @@ MARKER_PEN = QPen(QColor("#20252d"), 1.5)
 PROTECT_COLOUR = "#ffb000"     # protect region outlines (X1)
 FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells (X3)
 MASKED_COLOUR = "#9a9a9a"      # brush vertices a mask or a region keeps (X1)
+PATH_COLOUR = "#40ffa0"        # a stored or pending path's curve (X4)
+PATH_EDGE_COLOUR = "#208060"   # its recipe's edges (X4)
 MARKER_SELECTED_PEN = QPen(QColor("#ffff00"), 2.5)
 MARKER_BRUSHES = {True: QBrush(QColor("#f5a742")), False: QBrush(QColor("#e9eff7"))}
 MARKER_FLAGS = (QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
@@ -252,8 +254,8 @@ class MapView(QGraphicsView):
 
     def _gestures_active(self):
         """Phase 7 (Decision 4): Ramp, Plateau and Measure run through the shared router."""
-        from ..controllers.terrain import GESTURE_SHAPE_TOOLS
-        return self.object_input is not None and self.object_tool in (*GESTURE_SHAPE_TOOLS, "Measure")
+        from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
+        return self.object_input is not None and self.object_tool in (*GESTURE_SHAPE_TOOLS, PATH_TOOL, "Measure")
 
     def _routed(self):
         return self._objects_active() or self._cinematics_active() or self._gestures_active()
@@ -267,7 +269,8 @@ class MapView(QGraphicsView):
             self.set_brush(self._brush)     # the outline's mirrored images (W4)
         if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
                 or overlays.balance is not old.balance or overlays.protect != old.protect
-                or overlays.masked != old.masked or overlays.footprint_selection != old.footprint_selection):
+                or overlays.masked != old.masked or overlays.footprint_selection != old.footprint_selection
+                or overlays.path is not old.path):
             self.viewport().update()
 
     def set_cinematic_overlays(self, state):
@@ -431,8 +434,9 @@ class MapView(QGraphicsView):
         mirror, paths = self._feature_overlays.mirror, self._feature_overlays.balance
         protect, masked = self._feature_overlays.protect, self._feature_overlays.masked
         selected = self._feature_overlays.footprint_selection
+        curve = self._feature_overlays.path
         if (shape is None and not measured and mirror is None and paths is None and not protect and not masked
-                and not selected):
+                and not selected and curve is None):
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
@@ -450,6 +454,8 @@ class MapView(QGraphicsView):
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(cached[1])
+        if curve is not None:
+            self._draw_path(painter, curve, scale)
         if protect:
             # Protect regions (X1): dashed outlines.
             pen = QPen(QColor(PROTECT_COLOUR), 2, Qt.PenStyle.DashLine)
@@ -518,6 +524,29 @@ class MapView(QGraphicsView):
         for x, y in shape.handles:
             painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
         painter.restore()
+
+    @staticmethod
+    def _draw_path(painter, path, scale):
+        """A path (X4): its curve, its recipe's edges (dashed) and square handles."""
+        def line(points):
+            return [QPointF(x / 20, -y / 20) for x, y in points]
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        pen = QPen(QColor(PATH_EDGE_COLOUR), 1.5, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        for edge in path.edges:
+            if len(edge) > 1:
+                painter.drawPolyline(line(edge))
+        pen = QPen(QColor(PATH_COLOUR), 2)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        if len(path.curve) > 1:
+            painter.drawPolyline(line(path.curve))
+        side = 8 / scale
+        pen.setColor(QColor("#ffff00"))
+        painter.setPen(pen)
+        for x, y in path.points:
+            painter.drawRect(QRectF(x / 20 - side / 2, -y / 20 - side / 2, side, side))
 
     @staticmethod
     def _polyline_path(polylines):

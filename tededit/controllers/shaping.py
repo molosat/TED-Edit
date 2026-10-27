@@ -17,7 +17,7 @@ from .. import brushes, kernel, masking, shaping, slope_rule, symmetry
 from ..shaping import PlateauSpec, RampSpec, ShapeOverlay
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
-from .terrain import GESTURE_SHAPE_TOOLS, POLYGON_FILLS, SHAPE_TOOLS, _height_bounds, view_tool
+from .terrain import GESTURE_SHAPE_TOOLS, POLYGON_FILLS, SHAPE_CONTROLLER_TOOLS, _height_bounds, view_tool
 
 PROFILES = {"Linear": "linear", "S-curve": "s-curve"}
 PLATEAU_MODES = {"Raise and lower": "both", "Raise only": "raise", "Lower only": "lower"}
@@ -70,7 +70,7 @@ class ShapeController(ToolController):
     title = "Ramp and Plateau"
     attribute = "shape"
     rail = "Height"
-    session_tools = SHAPE_TOOLS
+    session_tools = SHAPE_CONTROLLER_TOOLS
     preview_changed = Signal()
 
     SETTINGS = (

@@ -169,8 +169,9 @@ CONTROLLER_CLASSES.extend([HeightController, TextureController, PassabilityContr
 from .shaping import ShapeController  # noqa: E402
 from .measure import MeasureController  # noqa: E402
 from .protect import ProtectController  # noqa: E402
+from .paths import PathController  # noqa: E402
 
-CONTROLLER_CLASSES.extend([ShapeController, ProtectController, MeasureController])
+CONTROLLER_CLASSES.extend([ShapeController, ProtectController, PathController, MeasureController])
 
 from .features import DecalsController, TracksController, ZonesController  # noqa: E402
 

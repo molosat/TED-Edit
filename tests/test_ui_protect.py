@@ -136,7 +136,7 @@ def test_protect_reachable_in_both_shells(shape_window, flat_map, app, shell):
     assert keys <= window.shell.reachable(), keys - window.shell.reachable()
     hub = window.controllers
     operations = [c.value for c in hub.height.choices("operation")]
-    assert operations[-3:] == ["Ramp", "Plateau", "Protect"]
+    assert operations[-4:] == ["Ramp", "Plateau", "Protect", "Path"]    # Path (X4) after Protect
     if shell == "legacy":
         names = list(window.tools_dock.buttons)
         assert names[names.index("Plateau") + 1] == "Protect"
