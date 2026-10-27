@@ -77,3 +77,22 @@ def test_refresh_count_and_refusal(window, passreset_map, monkeypatch, kind, lab
     getattr(window, kind + "_action").trigger()
     assert "passability-refused: Synthetic refusal" in window.statusBar().currentMessage()
     assert snapshot(doc) == before and window._pending_window is None
+
+
+def test_reset_slopes_menu_place(window, transform_map):
+    action = window.reset_slopes_action
+    assert not action.isEnabled()
+    doc, _ = transform_map
+    window.show_document(doc)
+    tools = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Tools")
+    assert [a.text() for a in tools.actions()][-3:] == [
+        "Reset Passability (slope codes only)", "Reset Passability", "Convert Water"]
+    assert action.isEnabled()
+    doc.begin_stroke("Paint")
+    window._update_actions()
+    assert not action.isEnabled()
+    doc.end_stroke()
+    window._update_actions()
+    assert action.isEnabled()
+    window.show_document(MapDocument.from_bytes(fx.space_map(), "space.ted"))
+    assert not action.isEnabled()

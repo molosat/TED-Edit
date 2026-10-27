@@ -103,6 +103,22 @@ def composite(layers: list[tuple[RGBA, float]]) -> RGBA:
     return np.rint(np.clip(np.concatenate((straight, alpha), axis=-1), 0, 1) * 255).astype(np.uint8)
 
 
+def downscale_rgba(rgba: ArrayLike, size: int) -> RGBA:
+    """A (size, size, 4) uint8 image: the area average over the largest crop
+    that divides evenly, or the nearest sample from a smaller source (the
+    slot picker's thumbnails, X2)."""
+    image = np.asarray(rgba)[..., :4]
+    height, width = image.shape[:2]
+    if height < size or width < size:
+        rows = np.arange(size) * height // size
+        cols = np.arange(size) * width // size
+        return np.ascontiguousarray(image[rows][:, cols]).astype(np.uint8)
+    fy, fx = height // size, width // size
+    crop = image[:fy * size, :fx * size].astype(np.float64)
+    mean = crop.reshape(size, fy, size, fx, 4).mean(axis=(1, 3))
+    return np.clip(np.rint(mean), 0, 255).astype(np.uint8)
+
+
 def grid_to_world(ix: float, iy: float) -> tuple[float, float]:
     return ix * 20, iy * 20
 

@@ -143,6 +143,14 @@ def load_slot_images(root, names, mods=()):
     return images, failures
 
 
+def load_slot_thumbnails(root, names, mods=(), size=16):
+    """The slot picker's thumbnails (X2): each named slot's texture, decoded
+    and area-averaged to ``size`` square. (images by slot, failures)."""
+    from ..raster import downscale_rgba
+    images, failures = load_slot_images(root, names, mods)
+    return {slot: downscale_rgba(image, size) for slot, image in images.items()}, failures
+
+
 def load_feature_textures(root, names, mods=()):
     """Load the decal atlas and requested tracks with a job-owned archive cache."""
     data = GameData(root, **_mod_options(mods))

@@ -189,3 +189,6 @@ CONTROLLER_CLASSES.append(CameraController)
 
 from .gameplay import GameplayController  # noqa: E402
 CONTROLLER_CLASSES.append(GameplayController)
+
+from .overlays import OverlayController  # noqa: E402
+CONTROLLER_CLASSES.append(OverlayController)

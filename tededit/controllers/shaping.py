@@ -13,11 +13,11 @@ from dataclasses import replace
 import numpy as np
 from PySide6.QtCore import Signal
 
-from .. import kernel, masking, shaping, slope_rule, symmetry
+from .. import brushes, kernel, masking, shaping, slope_rule, symmetry
 from ..shaping import PlateauSpec, RampSpec, ShapeOverlay
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
-from .terrain import SHAPE_TOOLS, _height_bounds
+from .terrain import GESTURE_SHAPE_TOOLS, POLYGON_FILLS, SHAPE_TOOLS, _height_bounds, view_tool
 
 PROFILES = {"Linear": "linear", "S-curve": "s-curve"}
 PLATEAU_MODES = {"Raise and lower": "both", "Raise only": "raise", "Lower only": "lower"}
@@ -50,9 +50,15 @@ def _typed_target(c):
                               "Used when the Plateau target is Typed")
 
 
+# Polygon fill (X2): the pseudo-tool's family, plane and value setting.
+FILLS = {"Fill texture": ("texture", "layers", "slot"), "Fill passability": ("passability", "passability", "code")}
+POLYGON_TOOLS = ("Plateau", "Protect", *FILLS)     # closed polygons: corners or a lasso
+OUTLINE_TOOLS = ("Protect", *FILLS)                # closed outline, no predicted surface
+
+
 def _pending(c):
-    return Applicability.when(_editable(c) and c.hub.tool() in SHAPE_TOOLS and bool(c.points),
-                              "Click on the terrain to start a Ramp, Plateau or protect region")
+    return Applicability.when(_editable(c) and c.tool() is not None and bool(c.points),
+                              "Click on the terrain to start a Ramp, Plateau, protect region or fill polygon")
 
 
 def _choices(*values):
@@ -127,6 +133,9 @@ class ShapeController(ToolController):
     def attached(self):
         self.hub.session_controller.changed.connect(self._session_changed)
         self.hub.height.changed.connect(self._mask_changed)
+        # A paint tool's mode decides its fill pseudo-tool (X2).
+        self.hub.texture.changed.connect(self._family_changed)
+        self.hub.passability.changed.connect(self._family_changed)
         self.session.document_replaced.connect(self._document_replaced)
         self.session.document_edited.connect(self._document_edited)
         self.changed.connect(self._setting_changed)
@@ -137,8 +146,8 @@ class ShapeController(ToolController):
         return bool(self.points)
 
     def tool(self):
-        tool = self.hub.tool()
-        return tool if tool in SHAPE_TOOLS else None
+        tool = view_tool(self.hub)
+        return tool if tool in GESTURE_SHAPE_TOOLS else None
 
     def preview(self):
         return self._preview
@@ -150,13 +159,20 @@ class ShapeController(ToolController):
 
     def _session_changed(self, name):
         if name == "tool":
-            tool = self.tool()
-            if tool != self._tool:
-                self.cancel(quiet=True)
-                self._tool = tool
-            self.request_refresh()
+            self._tool_changed()
         elif name == "mirror" and self.points and self.dragging is None and not self.lasso:
             self._update()    # the mirrored outlines and predicted surface follow the mode
+
+    def _tool_changed(self):
+        tool = self.tool()
+        if tool != self._tool:
+            self.cancel(quiet=True)
+            self._tool = tool
+        self.request_refresh()
+
+    def _family_changed(self, name):
+        if name == "mode":
+            self._tool_changed()
 
     def mirror(self):
         """The live mirror mode (W4) the preview and Apply use."""
@@ -261,7 +277,7 @@ class ShapeController(ToolController):
         return True
 
     def begin_lasso(self, x, y):
-        if self.tool() not in ("Plateau", "Protect") or self._document() is None:
+        if self.tool() not in POLYGON_TOOLS or self._document() is None:
             return False
         self.points, self.lasso = [(float(x), float(y))], True
         self._update()
@@ -394,7 +410,7 @@ class ShapeController(ToolController):
         if self.points and tool is not None and doc is not None and doc.heights is not None:
             if tool == "Ramp":
                 overlay = self._ramp_preview(doc, outline_only)
-            elif tool == "Protect":
+            elif tool in OUTLINE_TOOLS:
                 closed = len(self.points) > 2 and not self.lasso
                 overlay = ShapeOverlay(outline=tuple(self.points) + ((self.points[0],) if closed else ()))
             else:
@@ -500,6 +516,47 @@ class ShapeController(ToolController):
             self.report("info", f"Protect region added ({count} vertices)")
         return added
 
+    def fill_window(self, doc, family=None):
+        """The pending fill polygon's window (X2), combined with its live-mirror
+        images; with ``family``, also through that family's mask filters and
+        the protect regions. None under three distinct corners or off the map."""
+        if doc is None or doc.heights is None or self.lasso:
+            return None
+        window = shaping.polygon_window(self.points, doc.heights.shape)
+        window, _images = self._mirrored(window, doc.heights.shape)
+        if window is not None and family is not None:
+            window = masking.apply_to_window(doc, window, self.hub.by_id(family).filters())
+        return window
+
+    def _apply_fill(self, doc, tool):
+        """Fill texture or Fill passability: one plane write (one entry) of the
+        slot or code inside the polygon and its images, masked and protected."""
+        family, plane, setting = FILLS[tool]
+        controller = self.hub.by_id(family)
+        value = controller.get(setting)
+        if family == "texture" and controller.refuse_locked(value):
+            return False
+        if len(set(shaping._distinct(self.points))) < 3:
+            self.report("warning", f"{tool} not applied: a polygon needs at least three distinct corners")
+            return False
+        window = self.fill_window(doc, family)
+        if window is None:
+            self.report("warning", f"{tool} not applied: the polygon must lie on the map")
+            return False
+        hub = self.hub
+        hub.end_stroke()
+        try:
+            hub.pending_window = ((window.rows, window.cols), plane)
+            changed = brushes.fill_window(doc, window, plane, value, label=tool)
+        except Exception as exc:
+            self.report("error", f"{tool} refused: {kernel.error_message(exc)}")
+            return False
+        finally:
+            hub.pending_window = None
+        self.cancel(quiet=True)
+        self.report("info", f"{tool}: {changed} vertices" if changed else f"{tool}: nothing to change")
+        return bool(changed)
+
     def _window(self, doc):
         tool = self.tool()
         if tool == "Ramp":
@@ -529,6 +586,8 @@ class ShapeController(ToolController):
             return False
         if tool == "Protect":
             return self._apply_protect(doc)
+        if tool in FILLS:
+            return self._apply_fill(doc, tool)
         window, reason = self._window(doc)
         if window is None:
             self.report("warning", f"{tool} not applied: {reason}")

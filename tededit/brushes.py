@@ -312,6 +312,29 @@ def paint_passability(document, brush: Brush, centre_world, code: int, *, window
     return document._apply_plane("passability", r, c, new, label="Paint passability")
 
 
+def fill_window(document, window, plane, value, *, label):
+    """Write ``value`` to ``plane`` wherever ``window.weight > 0``: the polygon
+    fills (X2). Validated as the paint brushes validate; one plane write
+    through the protection hook. Returns the changed vertex count."""
+    if plane == "layers":
+        maximum = layer_index_max()
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+            raise BrushRefused("layer-slot-out-of-range", f"texture slot must be an integer in [0, {maximum}]")
+        if value >= len(document.layer_names) or not document.layer_names[value]:
+            raise BrushRefused("layer-slot-empty", f"texture slot {value} has no texture name")
+    elif plane == "passability":
+        if isinstance(value, bool) or not isinstance(value, int) or value not in document.known_codes:
+            raise BrushRefused("invalid-passability-code", "only kernel KNOWN_CODES are authorable")
+    else:
+        raise ValueError(f"fill_window writes layers or passability, not {plane}")
+    current = getattr(document, plane)
+    if current is None:
+        raise BrushRefused("plane-unavailable", f"{plane} is not readable on this map")
+    old = current[window.rows, window.cols]
+    new = np.where(window.weight > 0, value, old).astype(old.dtype)
+    return document._apply_plane(plane, window.rows, window.cols, new, label=label)
+
+
 def flood_fill_layer(document, cell, slot, *, mirrored=(), allowed=None):
     """Fill the 4-connected region of the clicked cell's slot with ``slot``.
     ``mirrored`` (live mirror, W4) adds the click's images as seeds: each

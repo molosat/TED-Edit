@@ -192,6 +192,26 @@ def plateau_window(spec: PlateauSpec, shape) -> Window | None:
                   np.full(weight.shape, float(spec.target), dtype=np.float64))
 
 
+def polygon_window(polygon, shape) -> Window | None:
+    """The vertices inside ``polygon`` (even-odd) at weight 1, the rest 0:
+    the polygon fills' window (X2). None under three distinct corners or off
+    the map. Vertices on an edge follow the even-odd test alone, as the
+    protect regions do (plateau_window at border 0 would also take them)."""
+    points = _distinct(polygon)
+    if len(set(points)) < 3 or not all(_finite(*p) for p in points):
+        return None
+    xs, ys = zip(*points)
+    box = _box(min(xs), max(xs), min(ys), max(ys), shape)
+    if box is None:
+        return None
+    rows, cols = box
+    x, y = _grid(rows, cols)
+    weight = inside_polygon(points, x, y)
+    if not weight.any():
+        return None
+    return Window(rows, cols, weight.astype(np.float32), np.zeros(weight.shape, dtype=np.float64))
+
+
 def blend(old, window: Window, height_scale, mode="both"):
     """(new int16 heights, clamp count) for ``old = heights[window.rows, window.cols]``."""
     if mode not in MODES:

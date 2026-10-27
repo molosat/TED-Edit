@@ -32,10 +32,12 @@ LAYER_LABELS = {
     "particles": "Particles",
     # Phase 8 X1: the protect regions' outlines (2D and 3D).
     "protect": "Protect regions",
+    # Phase 8 X2: slope in degrees, the Reset contour and the would-change marks (2D and 3D).
+    "slope": "Slope heat map",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
 TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
-                      "ranges", "particles", "protect")
+                      "ranges", "particles", "protect", "slope")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
@@ -84,7 +86,7 @@ def layer_data(model):
             "soft_shadows": None if space else model.objects, "heat": model.kind, "bloom": model.kind,
             "heat_debug": model.kind, "wireframe": None if space else model.heights,
             "fog": None if space else model.heights, "ranges": model.objects, "particles": model.kind,
-            "protect": None if space else model.heights}
+            "protect": None if space else model.heights, "slope": None if space else model.heights}
 
 
 class ViewController(ToolController):

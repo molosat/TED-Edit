@@ -475,7 +475,7 @@ class D3DView(CameraSurface, QWidget):
 # Tools whose left click picks rather than orbits (a drag still orbits).
 PICK_TOOLS = ("Select", "Tracks")
 CLICK_SLOP = 4  # pixels a click may move and still pick
-PASSABILITY_TOOL = "Paint passability"
+PASSABILITY_TOOLS = ("Paint passability", "Fill passability")
 TRACK_PICK_PIXELS = 12
 
 
@@ -739,7 +739,7 @@ class D3DTerrainView(D3DView):
 
     @property
     def terrain_overlay_active(self):
-        return self._passability_on or self._wireframe_on or self._tool == PASSABILITY_TOOL
+        return self._passability_on or self._wireframe_on or self._tool in PASSABILITY_TOOLS
 
     def set_obstacles(self, cells, shields=None):
         """Object-occupied cells (x, y), which the overlay shows as obstacles,
@@ -755,7 +755,7 @@ class D3DTerrainView(D3DView):
         if self._scene is not None:
             self._scene.set_fog_off(self._wireframe_on or not self._show_fog)
         if self._overlays is not None:
-            self._overlays.set_terrain_overlay(self._passability_on or self._tool == PASSABILITY_TOOL,
+            self._overlays.set_terrain_overlay(self._passability_on or self._tool in PASSABILITY_TOOLS,
                                                self._wireframe_on)
 
     def set_brush(self, brush):
@@ -806,6 +806,12 @@ class D3DTerrainView(D3DView):
         """The cinematic paths, markers and the dragged marker (Phase 5 M1)."""
         if overlays != self._cinematic_overlays:
             self._cinematic_overlays = overlays
+            self.request_frame()
+
+    def set_slope_overlay(self, overlay):
+        """The slope heat map (X2): a ``slope_map.SlopeMap`` or None."""
+        if overlay is not getattr(self, "_slope_overlay", None):
+            self._slope_overlay = overlay
             self.request_frame()
 
     def set_zones(self, zones, selected=-1, visible=False):
@@ -1306,6 +1312,7 @@ class D3DTerrainView(D3DView):
             self._overlays.set_feature_overlays(self._feature_overlays)
             self._overlays.set_cinematic_overlays(self._cinematic_overlays)
             self._overlays.set_zones(*self._zones)
+            self._overlays.set_slope(getattr(self, "_slope_overlay", None))
             self._overlays.sync(camera, *size)
             return list(self._overlays.failures)
         except RendererError as exc:

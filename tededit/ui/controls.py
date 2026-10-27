@@ -234,6 +234,7 @@ from .feature_editors import decal_cell, decal_picker, feature_record, measure_s
 from .palette_editor import palette_editor
 from .scatter_editors import choice_set, optional_number, passability_codes
 from .protect_list import protect_regions
+from .slot_usage import slot_usage
 
 
 def _page_editor(module, name, **options):
@@ -265,7 +266,7 @@ BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_fil
            "decal_picker": decal_picker, "feature_record": feature_record, "track_points": track_points,
            "zone_hints": zone_hints, "measure_segments": measure_segments, "palette": palette_editor,
            "optional_number": optional_number, "passability_codes": passability_codes,
-           "choice_set": choice_set, "protect_regions": protect_regions,
+           "choice_set": choice_set, "protect_regions": protect_regions, "slot_usage": slot_usage,
            "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor", compact=True),
            "replay_events": _page_editor(".events_dock", "EventsEditor", compact=True),
            "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True, compact=True)}
@@ -297,6 +298,7 @@ def build_control(scope, key, setting, parent, *, surface="details"):
             control = SegmentedControl(setting.choice_list(controller), parent)
         elif setting.editor_id == "layer_swatches":
             control = SwatchStrip(setting.choice_list(controller), parent)
+            control.set_thumbnail_source(controller)
         elif setting.editor_id == "colour":
             control = ColourSwatch(parent)
             control.set_preview_source(controller, controller.preview_field(setting.name))

@@ -26,7 +26,9 @@ HIDDEN_COMMANDS = frozenset({
     "objects.rotate_left", "objects.rotate_right", "objects.rotate",
     "objects.cut", "objects.copy", "objects.paste",          # shortcuts and the Edit menu
     *(f"zones.{mode}" for mode in ZONE_MODES)})              # the bar's zone mode control
-EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save"), "cinematics": ("tool.events",)}
+# The polygon fills (X2) apply and cancel from the paint tools' pages.
+EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save", "shape.apply", "shape.cancel"),
+                  "passability": ("shape.apply", "shape.cancel"), "cinematics": ("tool.events",)}
 # A shared page editor shows every setting and command with these prefixes
 # itself (its file commands, slots, timeline and toggles), so the page holds
 # the editor alone plus the commands it lacks.
@@ -46,6 +48,8 @@ COMMAND_GROUPS = {
     **dict.fromkeys(("zones.add_hint", "zones.remove_hint", "zones.replace_hint", "zones.set_hint_value"), "Hints"),
     **dict.fromkeys(("zones.reset_connections", "zones.auto_connect"), "Zone"),
     "zones.generate": "Generation",
+    # The slot tools (X2) sit with the slot materials.
+    **dict.fromkeys(("texture.replace_slot", "texture.swap_slots", "texture.clear_unused"), "Material Settings"),
 }
 
 
@@ -157,6 +161,9 @@ class RightPanel(QWidget):
                 control = build_control(self.scope, key, setting, layer_root)
                 self.layer_controls[key] = control
                 form.addRow(setting.label, control)
+        # The passability codes and the classes each blocks (X2).
+        from ..passability_legend import PassabilityLegend
+        form.addRow(PassabilityLegend(layer_root))
         self.layers.setWidget(layer_root)
         apply_theme(layer_root)
 

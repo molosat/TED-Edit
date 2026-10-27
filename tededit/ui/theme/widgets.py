@@ -599,9 +599,34 @@ class SwatchStrip(SearchableChoice):
     """A bounded row of swatches with all named slots in the searchable picker."""
     def __init__(self, choices=(), parent=None):
         self.buttons = []
+        self._thumbnail_source = None
+        self._decorated = None
         super().__init__(choices, parent)
         self.setMinimumWidth(150)
         self.setMaximumWidth(260)
+        from PySide6.QtCore import QSize
+        from PySide6.QtWidgets import QCompleter
+        self.combo.setIconSize(QSize(32, 16))
+        # Search (X2): typing part of a slot's name lists every match.
+        completer = self.combo.completer()
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+
+    def set_thumbnail_source(self, controller):
+        """The controller whose slot thumbnails decorate the list (X2); the
+        three quick-pick buttons keep the colour swatch."""
+        self._thumbnail_source = controller
+        self.redecorate()
+
+    def redecorate(self):
+        from ..bindings import _swatch, decoration_generation
+        source = self._thumbnail_source
+        generation = decoration_generation(source) if source is not None else None
+        if generation == self._decorated:
+            return
+        self._decorated = generation
+        for index, choice in enumerate(self._choices):
+            self.combo.setItemIcon(index, _swatch(choice.value, source))
 
     def replace_choices(self, choices, current):
         super().replace_choices(choices, current)
@@ -622,8 +647,12 @@ class SwatchStrip(SearchableChoice):
             self.layout().insertWidget(index, button)
             self.buttons.append(button)
             apply_theme(button)
+        source = getattr(self, "_thumbnail_source", None)
         for index, choice in enumerate(self._choices):
-            self.combo.setItemIcon(index, _swatch(choice.value))
+            self.combo.setItemIcon(index, _swatch(choice.value, source))
+        if source is not None:
+            from ..bindings import decoration_generation
+            self._decorated = decoration_generation(source)
 
     def set_binding_value(self, value):
         super().set_binding_value(value)

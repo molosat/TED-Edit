@@ -136,6 +136,8 @@ class MapView(QGraphicsView):
         self._content_rect = QRectF(-50, -50, 100, 100)
         self._pan_position = None
         self._raster = None
+        self._slope_item = None       # the slope heat map (X2), over the raster
+        self._slope_image = None
         self._outline = None
         self._brush = None
         self._centring = False
@@ -214,10 +216,28 @@ class MapView(QGraphicsView):
         through the shared router, as the object tools do."""
         return self.object_input is not None and self.object_tool == "Cinematics"
 
+    def set_slope_image(self, image):
+        """The slope heat map (X2): one pixmap item over the raster at
+        OPACITY_2D, placed as the raster is; None removes it."""
+        from ..slope_map import OPACITY_2D
+        self._slope_image = image
+        if image is None:
+            if self._slope_item is not None:
+                self.scene().removeItem(self._slope_item)
+                self._slope_item = None
+            return
+        if self._slope_item is None:
+            self._slope_item = self.scene().addPixmap(QPixmap())
+            self._slope_item.setZValue(0.5)
+            self._slope_item.setOpacity(OPACITY_2D)
+            self._slope_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._slope_item.setPixmap(QPixmap.fromImage(image))
+        self._slope_item.setPos(-0.5, -image.height() + 0.5)
+
     def _gestures_active(self):
         """Phase 7 (Decision 4): Ramp, Plateau and Measure run through the shared router."""
-        from ..controllers.terrain import SHAPE_TOOLS
-        return self.object_input is not None and self.object_tool in (*SHAPE_TOOLS, "Measure")
+        from ..controllers.terrain import GESTURE_SHAPE_TOOLS
+        return self.object_input is not None and self.object_tool in (*GESTURE_SHAPE_TOOLS, "Measure")
 
     def _routed(self):
         return self._objects_active() or self._cinematics_active() or self._gestures_active()
@@ -646,6 +666,10 @@ class MapView(QGraphicsView):
         self._raster = self.scene().addPixmap(QPixmap())
         # Put pixel centres on integer grid samples, including row zero at y=0.
         self._raster.setPos(-0.5, -model.height + 0.5)
+        self._slope_item = None
+        image, self._slope_image = self._slope_image, None
+        if image is not None and (image.width(), image.height()) == (model.width, model.height):
+            self.set_slope_image(image)
         self._outline = QGraphicsPathItem()
         pen = QPen(QColor("white"), 1)
         pen.setCosmetic(True)

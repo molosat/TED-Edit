@@ -441,6 +441,11 @@ class EnvironmentEditor(QWidget):
                 layout.addWidget(button)
                 button.hide()
                 self._page_binder.bind_command(button, f"materials.{action}", run=False)
+            if not self._compact:
+                holder = QWidget(body)
+                self._add_slot_tools(QFormLayout(holder))
+                layout.addWidget(holder)
+                holder.hide()
             body.setEnabled(False)
             return
         groups = {}
@@ -475,6 +480,8 @@ class EnvironmentEditor(QWidget):
                     form.addRow(button)
                     self._page_binder.bind_command(button, f"materials.{action}", run=False)
                     self._page_binder._links.connect(button.clicked, lambda checked=False, action=action: self._material_set_action(action))
+                if not self._compact:
+                    self._add_slot_tools(form)
             for spec in specs:
                 target = spec.targets[0] if spec.targets else None
                 editor = FieldEditor(self, spec, fields.read_field(document, spec.name, target))
@@ -495,6 +502,29 @@ class EnvironmentEditor(QWidget):
             self.tabs.addTab(scroll, group.replace("/", " · "))
         document.callbacks.append(self.refresh)
         return True
+
+    def _add_slot_tools(self, form):
+        """The slot tools (X2) on Legacy's Layer materials page: Replace's two
+        slots and scope, the usage table and its Replace, Swap and Clear
+        unused buttons. Modern shows them in the Texture Material Settings
+        group instead (its Environment page is compact)."""
+        from .slot_usage import SlotUsage, register
+        texture = self.controllers.texture
+        self.slot_tools = {}
+        for name in ("slot_from", "slot_to", "slot_scope"):
+            key = f"texture.{name}"
+            setting = texture.setting(name)
+            combo = QComboBox()
+            combo.setObjectName(key)
+            combo.setToolTip(setting.tooltip or setting.label)
+            form.addRow(setting.label, combo)
+            self._page_binder.bind(combo, key)
+            self.slot_tools[key] = combo
+        usage = SlotUsage(texture)
+        form.addRow(usage)
+        register(self._page_binder, "texture.slot_usage", usage)
+        usage.bind_commands(self._page_binder)
+        self.slot_usage = usage
 
     def _build_environments(self):
         page = QWidget()

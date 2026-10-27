@@ -339,6 +339,17 @@ fields it adds:
 - **Steep by rule**: shown when the editor's Reset slope rule would mark
   that vertex Steep.
 - **water**: the depth below the map's water table, shown only under water.
+- **blocked by**: on land maps, the objects whose runtime occupancy or 2D
+  obstacle footprint covers the vertex, and the raised base shields whose
+  ring passes through it, for example
+  `blocked by Rebel Outpost #12 (footprint), shield of Shield Generator #40`.
+  Each is named by its type and object id; a footprint match says
+  `(footprint)`. Up to three are listed, then `+n more`. Only types whose
+  footprints have already been read count: TED-Edit reads them in the
+  background after game data loads and never on a cursor move, so a type
+  still loading names nothing until it arrives. After the objects change,
+  the field returns once the cursor rests for a moment, and it is not shown
+  while a mouse button is held.
 
 The 3D view shows the same readout under every tool, but not while you drag
 the camera. In Modern the message segment of the status strip shows it.
@@ -373,10 +384,33 @@ The **Layers** dock has visibility checkboxes and opacity sliders for:
 - **Decals**.
 - **Tracks**.
 - **AI Zones**.
+- **Slope** (land maps): the slope heat map, described below.
 
 **Elevation colours** adds a height colour ramp to the 2D terrain.
 The texture legend associates slot colours with texture names.
 The passability legend explains its colours; unknown values appear magenta.
+Each code's row also names the unit classes it blocks (infantry, vehicles,
+hover) by the measured passability matrix. Air units were not measured, and
+code 0x4 (Obstacle) is unresolved as a painted code. The 3D Passability
+overlay draws the cells objects occupy at runtime as Obstacle; those are not
+painted codes. Modern's **Layers** tab shows the same legend below its layer
+controls.
+
+The **Slope** layer is off by default and is a checkbox only. When you turn
+it on, TED-Edit computes it in the background and the status bar reports how
+many vertices are Steep and how many a Reset would change. It shows, in the
+2D map at 60% opacity and in the 3D view at 50%:
+
+- each vertex's slope, green on flat ground, yellow at the Reset rule's
+  threshold (about 16.3 degrees) and red at 45 degrees and steeper;
+- a white contour along the Reset rule's Steep boundary;
+- magenta marks on the vertices whose code a whole-map **Reset Passability**
+  would change, the two-cell border included. The marks are a preview; the
+  layer never changes the map.
+
+After a height or passability edit the layer recomputes once, a moment after
+the last change, and not while a brush stroke is in progress. Opening another
+map clears it.
 
 Decal, track and zone overlays start hidden. Unreadable layers are disabled;
 their tooltips explain why, while other readable parts of the map still show.
@@ -583,6 +617,54 @@ plus `_b`.
 The 2D texture layer uses slot colours. Inspect the actual game textures
 in the 3D view.
 
+#### Sample and Fill
+
+The texture tool's **Mode** is `Draw`, `Sample`, `Fill` or `Polygon`.
+
+- **Sample** picks the slot under a click as the **Texture slot** and returns
+  to `Draw`.
+- **Fill** floods the clicked cell's slot region (cells joined by an edge,
+  not a corner) with the selected slot. It is one undo entry.
+
+Both refuse a locked slot. Fill honours the texture mask filters, live
+mirror (each mirrored click seeds the fill too) and protect regions.
+
+#### Polygon fill
+
+In `Polygon` mode, click three or more corners, or `Shift`+drag a lasso, then
+press `Enter`, double-click or choose **Apply** to paint every vertex inside
+the outline with the selected slot. `Backspace` removes the last corner and
+`Esc` or **Cancel** abandons the polygon, as for Plateau. The fill is one
+undo entry. It honours a locked slot, the texture mask filters, live mirror
+and protect regions. Polygon fill works in the 2D map and the 3D view.
+
+#### Slot tools
+
+Under the slot materials (Legacy: **Settings > Layer materials**; Modern:
+the Texture entry's **Material Settings**), the **Slot usage** table lists
+how many vertices use each slot, and the slot tools work on whole slots:
+
+- **Replace slot** paints every vertex of **Replace slot** with **With slot**.
+- **Swap slots** trades the vertices of the two slots. Each slot keeps its
+  material; only the painted cells move. Both slots must have a texture name.
+- **Where** is `Whole map`, or `Polygon` for only the inside of the pending
+  Polygon-mode outline (with its live-mirror images). Draw the outline in
+  Paint texture's Polygon mode first.
+- **Clear unused slots...** lists the named slots that no vertex uses and,
+  after you confirm, empties their texture names. Their bump textures and
+  every painted cell are unchanged. Locked slots are skipped.
+
+Each command is one undo entry. Replace and Swap honour protect regions and
+locked slots, but not the texture mask filters, which belong to the brushes
+and fills. The status bar reports the vertices changed, or why nothing was.
+
+#### Thumbnails and search
+
+Once game data has loaded, the slot picker's list shows each slot's texture
+as a small thumbnail beside its colour swatch. The three quick-pick slot
+buttons keep their colours. In Modern, type into the slot picker to search:
+it matches any part of the slot's number or texture name.
+
 ### Material sets (.tem)
 
 On editable land maps, open **Settings > Layer materials** and choose
@@ -604,6 +686,11 @@ history untouched. These commands are disabled on space and read-only maps.
 Choose **Paint passability**, select a **Passability code**, then paint.
 Turn on the Passability layer to inspect your changes.
 
+Set **Mode** to `Polygon` to fill an outline with the code instead, as
+texture Polygon fill does: click corners or `Shift`+drag a lasso, then
+`Enter` or **Apply**. It honours the passability mask filters, live mirror
+and protect regions, and is one undo entry.
+
 ### Reset Passability and Convert Water
 
 For editable land maps, **Tools > Reset Passability** replaces every passability
@@ -612,6 +699,13 @@ reset. The slope rule computes terrain normals, encodes them with the editor's
 normal table, then marks cells impassable (0x02) when the decoded normal's Z
 component is below 0.96. Other cells become Clear (0x01). A two-cell border
 around the map is always impassable.
+
+**Tools > Reset Passability (slope codes only)**, just above it, applies the
+same rule but changes only Clear (0x01) and Steep (0x02) cells. Water,
+painted codes and every other code stay. It asks no confirmation, honours
+protect regions and reports the cells changed and the protected vertices
+kept. Turn on the **Slope** layer first to see, in magenta, what a full Reset
+would change.
 
 **Tools > Convert Water** changes interior impassable cells (exactly 0x02)
 inside the playable bounds to Water (0x20) when all four corner height samples

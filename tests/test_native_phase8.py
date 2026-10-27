@@ -1,5 +1,9 @@
-"""Phase 8 M1 native budget: a masked or
-protected brush stamp within the unmasked stamp + 2 ms, on the real map.
+"""Phase 8 native budgets, the design notes, on the real map. M1 (plan Task
+11): a masked or protected brush stamp within the unmasked stamp + 2 ms. M2
+(plan verification criteria): the slope heat map computed within 1 s on a worker and
+delivered, with the 3D frame that uploads it, within 4 ms over
+the same repaint and frame; the "blocked by" readout
+within 20% (+0.5 ms) of the plain readout.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -7,6 +11,7 @@ on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
 contain numbers only; the lead records them in the milestone's execution record.
 """
 import json
+from time import perf_counter
 
 import numpy as np
 
@@ -14,15 +19,21 @@ import pytest
 
 from tededit.sidecar import ProtectRegion, Sidecar
 from tededit.tools.hotswap_spike import percentile
-from test_native_ui_modern import app, game_root, make_window  # noqa: F401
-from test_native_tools import settled
-from test_native_phase7 import cpu_ms, raise_window, series, settle_ui
+from test_native_ui_modern import app, game_root, make_window, wait_for  # noqa: F401
+from test_native_tools import settled, tools_window
+from test_native_phase7 import RENDERER, cpu_ms, quiet, raise_window, series, settle_ui
 
 pytestmark = pytest.mark.native_windows
 RESULTS = {}
 RADIUS = 100.0
 MOVES = 20
 SLACK_MS = 2.0
+SLOPE_BUDGET_S = 1.0             # the computation on the worker, wall time, at the worst run
+SLOPE_DELIVERY_MS = 4.0          # the delivery over the repaint alone, GUI CPU at the median
+SLOPE_RUNS = 5
+READOUTS = 100
+READOUT_RATIO = 1.2
+READOUT_SLACK_MS = 0.5
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -102,3 +113,164 @@ def test_masked_and_protected_stamp_budget(make_window, game_root, tmp_path, cas
     if case == "mask_wide":
         assert result["written_share"] >= 0.8, result   # the masked stamp really writes
     assert percentile(masked, .5) <= budget, result
+
+
+@pytest.mark.native_timing
+def test_slope_overlay_budget(make_window, game_root, tmp_path, monkeypatch):
+    """The slope heat map on the real map: the computation (slope_map.compute
+    on the worker) within 1 s of wall time at the worst of five runs, and
+    the delivery (the controller, the 2D image and the 3D overlay push) with
+    the window's layout and repaint it causes, timed as one span inside the
+    delivery slot, within 4 ms of GUI-thread CPU over the same repaint
+    alone, timed the same way in the same run (quiet before each window), at
+    the median of five after one untimed run. The 3D view uploads the
+    overlay's mesh on its next frame, so the gated span is the delivery plus
+    that frame, and the baseline the same repaint plus a frame of the
+    unchanged view (review: a delivery alone left the upload out and could
+    not fail). The request's GUI-thread CPU (the plane copies), the delivery
+    and the frame are also reported apart."""
+    from tededit import slope_map
+    from tededit.controllers.overlays import OverlayController
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    overlays = window.controllers.overlays
+    clock = cpu_ms()
+    delivered, computed = [], []
+    original_delivered = OverlayController._slope_delivered
+    original_compute = slope_map.compute
+
+    def timed_compute(*args, **kwargs):
+        started = perf_counter()
+        value = original_compute(*args, **kwargs)
+        computed.append(perf_counter() - started)
+        return value
+    monkeypatch.setattr(slope_map, "compute", timed_compute)
+
+    def timed(self, result):
+        started = clock()
+        value = original_delivered(self, result)
+        settle_ui(window, view, frame=False)
+        delivered.append((clock() - started, value))
+        return value
+    monkeypatch.setattr(OverlayController, "_slope_delivered", timed)
+
+    def one_run(first=False):
+        delivered.clear()
+        quiet(window)
+        # No automatic frame from the request to the timed one: the delivery
+        # requests a frame, and a timer frame inside the wait would upload the
+        # mesh before the timed frame (review). The view's own suspend flag
+        # stops its timer and makes render() a no-op until it is cleared.
+        view._suspended = True
+        view._timer.stop()
+        try:
+            started = clock()
+            if first:
+                assert window.controllers.view.set("slope_visible", True)
+            else:
+                assert overlays.request_slope()
+            request = clock() - started
+            assert wait_for(lambda: delivered, int(SLOPE_BUDGET_S * 10000))
+        finally:
+            view._suspended = False
+        deliver, kept = delivered[0]
+        slope = overlays.slope()
+        assert kept and slope is not None
+        assert view._overlays._slope_for is not slope           # not uploaded yet
+        started = clock()
+        view.render()
+        frame = clock() - started
+        scene = view._overlays                         # adopted by the timed frame
+        assert scene._slope_for is slope and scene._slope is not None, scene._slope_failures
+        return request, deliver, frame
+
+    one_run(first=True)                   # untimed: the first computation, image and overlay upload
+    requests, deliveries, repaints, frames, baseline_frames = [], [], [], [], []
+    computed.clear()
+    for _ in range(SLOPE_RUNS):
+        quiet(window)
+        started = clock()
+        settle_ui(window, view, frame=False)   # the baseline: the same layout and repaint,
+        repainted = clock()
+        view.render()                          # and a frame of the unchanged view
+        repaints.append(repainted - started)
+        baseline_frames.append(clock() - repainted)
+        request, deliver, frame = one_run()
+        requests.append(request)
+        deliveries.append(deliver)
+        frames.append(frame)
+    extra = [d + f - r - b for d, f, r, b in zip(deliveries, frames, repaints, baseline_frames)]
+    rows, cols = window.document.heights.shape
+    result = dict(compute_s=[round(v, 3) for v in computed], request=series(requests), delivery=series(deliveries),
+                  repaint=series(repaints), frame=series(frames), baseline_frame=series(baseline_frames),
+                  extra_median=round(percentile(extra, .5), 2),
+                  grid=[cols, rows], budget_s=SLOPE_BUDGET_S, delivery_budget_ms=SLOPE_DELIVERY_MS)
+    RESULTS["slope_overlay"] = result
+    print(f"PHASE8 slope_overlay {result}", flush=True)
+    assert len(computed) == SLOPE_RUNS, result
+    assert max(computed) <= SLOPE_BUDGET_S, result
+    assert percentile(extra, .5) <= SLOPE_DELIVERY_MS, result
+
+
+def dense_vertices(document, count):
+    """``count`` vertices in a square around the object with the most other
+    objects within 200 world units: the readout's worst neighbourhood."""
+    positions = np.array([obj.position[:2] for obj in document.objects], np.float64)
+    assert len(positions), "the real map has no objects"
+    best, best_count = 0, -1
+    for i in range(0, len(positions), max(1, len(positions) // 500)):
+        near = int((np.hypot(*(positions - positions[i]).T) <= 200.0).sum())
+        if near > best_count:
+            best, best_count = i, near
+    cx, cy = positions[best] / 20.0
+    side = int(np.ceil(np.sqrt(count)))
+    rows, cols = document.heights.shape
+    cells = [(min(max(int(cx) + dx - side // 2, 0), cols - 1), min(max(int(cy) + dy - side // 2, 0), rows - 1))
+             for dy in range(side) for dx in range(side)]
+    return cells[:count], best_count
+
+
+@pytest.mark.native_timing
+def test_blocked_readout_hover_cost(make_window, game_root, tmp_path, monkeypatch):
+    """The cursor readout with its "blocked by" suffix over the real map's
+    densest object area, after the footprints and occupancies have resolved
+    and the index has been built at rest,
+    against the same readouts with the suffix stubbed out: both warmed up and
+    timed in the same scope (100 update_readout calls each, GUI-thread CPU
+    per call), the blocked median within the plain median x 1.2 + 0.5 ms."""
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    assert wait_for(window.ensure_occupancy, 120000)
+    settled(window)
+    doc = window.document
+    cells, neighbours = dense_vertices(doc, READOUTS)
+    # The index is built once the cursor rests, never on a move: one hover,
+    # then the idle build.
+    window.update_readout(*map(float, cells[0]))
+    assert wait_for(lambda: not window._blocker_timer.isActive(), 5000)
+    from tededit import blockers
+    assert blockers.current(doc, window._blocker_generation()) is not None
+    clock = cpu_ms()
+    real = window._readout_blockers
+
+    def timed_readouts():
+        times = []
+        for ix, iy in cells:
+            started = clock()
+            window.update_readout(float(ix), float(iy))
+            times.append(clock() - started)
+        return times
+
+    blocked_cells = sum(1 for ix, iy in cells if real(ix, iy))
+    timed_readouts()                       # warm-up: the index, the memos and the names
+    quiet(window)
+    blocked = timed_readouts()
+    monkeypatch.setattr(window, "_readout_blockers", lambda ix, iy: "")
+    timed_readouts()                       # warm-up, the same scope
+    quiet(window)
+    plain = timed_readouts()
+    budget = percentile(plain, .5) * READOUT_RATIO + READOUT_SLACK_MS
+    result = dict(blocked=series(blocked), plain=series(plain), budget_ms=round(budget, 2), readouts=READOUTS,
+                  blocked_cells=blocked_cells, neighbours=neighbours, objects=len(doc.objects))
+    RESULTS["blocked_readout"] = result
+    print(f"PHASE8 blocked_readout {result}", flush=True)
+    assert blocked_cells, result           # the area really names blockers
+    assert percentile(blocked, .5) <= budget, result

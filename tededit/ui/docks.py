@@ -109,9 +109,9 @@ class LayersDock(QDockWidget):
             name = model.layer_names[index] if index < len(model.layer_names) else ""
             colour = palette[index] if 0 <= index <= maximum else UNKNOWN_COLOUR
             rows.append((f"{index}: {name or '(unnamed)'}", tuple(int(c) for c in colour[:3])))
-        rows.append(("Passability", None))
-        for code, name in PASSABILITY_NAMES.items():
-            rows.append((f"0x{code:X}: {name}", tuple(int(c) for c in PASSABILITY_COLOURS[code][:3])))
+        # The passability codes with the classes each blocks (X2).
+        from .passability_legend import passability_rows
+        rows.extend(passability_rows())
         rows.append(("Unknown", tuple(int(c) for c in UNKNOWN_COLOUR[:3])))
         if rows == self._legend_rows:
             return      # an edit that kept the slots (a height stroke): the legend widgets stand
@@ -120,9 +120,12 @@ class LayersDock(QDockWidget):
             item = self.legend.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-        for text, colour in rows:     # a heading has no colour
-            if colour is None:
+        from .passability_legend import legend_label
+        for text, colour, *tooltip in rows:     # a heading (or a note) has no colour
+            if colour is None and not tooltip:
                 self.legend.addWidget(QLabel(text))
+            elif tooltip:
+                self.legend.addWidget(legend_label(text, colour, tooltip[0]))
             else:
                 self._legend_row(text, colour)
 
@@ -442,6 +445,11 @@ class ToolsDock(QDockWidget):
         self.texture_mode = QComboBox()
         form.addRow("Mode", self.texture_mode)
         self.binder.bind(self.texture_mode, "texture.mode")
+        # Polygon fill (X2): Paint passability's Draw or Polygon.
+        self.passability_mode = QComboBox()
+        self.passability_mode.setObjectName("passability.mode")
+        form.addRow("Mode", self.passability_mode)
+        self.binder.bind(self.passability_mode, "passability.mode")
         for label, control, key in (("Shape", self.shape, "height.shape"), ("Radius", self.radius, "height.radius"),
                                     ("Strength", self.strength, "height.strength"),
                                     ("Falloff", self.falloff, "height.falloff"),
@@ -487,7 +495,7 @@ class ToolsDock(QDockWidget):
         # The old dock announced every tool-option change (the window re-reads the brush).
         self._brush_setting_keys = {}
         for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
-                           ("passability", ("shape", "radius", "code"))):
+                           ("passability", ("shape", "radius", "code", "mode"))):
             controller = getattr(self.controllers, name)
             self._brush_setting_keys[controller] = keys
             self._links.connect(controller.changed, self._brush_setting_changed)
@@ -625,16 +633,18 @@ class ToolsDock(QDockWidget):
             group.setVisible(family == shown)
 
     def _sync_shape_form(self):
-        from ..controllers.terrain import SHAPE_TOOLS
-        tool = self.tool
-        self.shape_box.setVisible(tool in SHAPE_TOOLS)
-        self.measure_clear.setVisible(tool == "Measure")
-        self.measure_segments.setVisible(tool == "Measure")
+        # Ramp, Plateau, Protect and the polygon fills (X2): the shape tool
+        # the views route, so a fill shows only Apply and Cancel. Measure is
+        # not a shape tool: its widgets follow the session tool.
+        tool = self.controllers.shape.tool()
+        self.shape_box.setVisible(tool is not None)
+        self.measure_clear.setVisible(self.tool == "Measure")
+        self.measure_segments.setVisible(self.tool == "Measure")
         for key, control in self.shape_controls.items():
             ramp = key.startswith(("shape.ramp_", "shape.keep_walkable"))
             plateau = key.startswith("shape.plateau_")
             shown = ((not ramp or tool == "Ramp") and (not plateau or tool == "Plateau")
-                     and tool != "Protect")          # Protect has no settings, only the polygon
+                     and tool in ("Ramp", "Plateau"))   # Protect and the fills have only the polygon
             control.setVisible(shown)
             label = self._shape_form.labelForField(control)
             if label is not None:
@@ -645,6 +655,8 @@ class ToolsDock(QDockWidget):
 
     def _brush_setting_changed(self, key):
         if key in self._brush_setting_keys[self.sender()]:
+            if key == "mode":
+                self._sync_shape_form()     # Polygon mode shows Apply and Cancel (X2)
             self.changed.emit()
 
     def release(self):
@@ -702,8 +714,9 @@ class ToolsDock(QDockWidget):
         self._sync_shape_form()
         self._sync_mask_box()
         self._sync_height_extras()
-        self.texture_mode.setVisible(self.tool == "Paint texture")
-        self._brush_form.labelForField(self.texture_mode).setVisible(self.tool == "Paint texture")
+        for control, tool in ((self.texture_mode, "Paint texture"), (self.passability_mode, "Paint passability")):
+            control.setVisible(self.tool == tool)
+            self._brush_form.labelForField(control).setVisible(self.tool == tool)
         choices = {c.value: c for c in self.controller.choices("tool")}
         self.group.setExclusive(False)
         for name, button in self.buttons.items():

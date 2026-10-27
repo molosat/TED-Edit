@@ -224,7 +224,8 @@ def test_templates_task_populates_dock_and_ignores_stale(data, monkeypatch, tmp_
     window.show_document(doc)
     window.set_game_folder(tmp_path)
     window._task_finished(jobs[-1][0], (SimpleNamespace(root=tmp_path, list=lambda pattern: []), NAMES))
-    key, operation = jobs[-1]
+    # Game data also queues the slot thumbnails (X2): find the build by key.
+    key, operation = next(job for job in reversed(jobs) if job[0][0] == "templates")
     assert key == ("templates", window._game_generation)
     assert window.progress.text() == "Building object templates…"
     window._task_finished(key, operation())

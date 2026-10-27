@@ -7,12 +7,13 @@ from dataclasses import replace
 
 import numpy as np
 
-from .. import brushes, fields, kernel, masking, symmetry
+from .. import brushes, fields, kernel, masking, slot_tools, symmetry
 from ..brushes import Brush
+from ..document import RESET_SLOPES
 from ..raster import grid_to_world
 from ..protection import protection_confirm
 from .base import ToolController
-from .schema import Applicability, Command, CommitPolicy, Parameter, Setting, StateSource, ValueState, Visibility
+from .schema import Applicability, Choice, Command, CommitPolicy, Parameter, Setting, StateSource, ValueState, Visibility
 
 # Ramp and Plateau (W1): gesture tools beside the height brushes, with no brush.
 SHAPE_TOOLS = ("Ramp", "Plateau", "Protect")    # Protect (X1): Plateau's polygon, kept in the sidecar
@@ -25,6 +26,21 @@ BRUSH_SETTINGS = ("shape", "radius", "strength", "falloff", "target", "seed")
 HEIGHT_TOOLS = ("Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise", "Terrace")
 FAMILIES = {"height": HEIGHT_TOOLS, "texture": ("Paint texture",),
             "passability": ("Paint passability",)}
+# Polygon fill (X2): a paint tool in its Polygon mode routes this pseudo-tool
+# to the views; the session tool stays the paint tool.
+POLYGON_FILLS = {"Paint texture": "Fill texture", "Paint passability": "Fill passability"}
+GESTURE_SHAPE_TOOLS = (*SHAPE_TOOLS, *POLYGON_FILLS.values())
+POLYGON_TIP = "Polygon: click corners or Shift+drag a lasso, then Enter fills with the slot (or code); Esc cancels"
+
+
+def view_tool(hub):
+    """The tool the views route: a paint tool's fill pseudo-tool while its
+    controller's mode is Polygon, otherwise the session tool."""
+    tool = hub.tool()
+    fill = POLYGON_FILLS.get(tool)
+    if fill is not None and hub.by_id(family_of(tool)).get("mode") == "Polygon":
+        return fill
+    return tool
 
 
 def family_of(tool):
@@ -511,6 +527,34 @@ class HeightController(TerrainController):
         return True
 
 
+def _slots_available(controller):
+    doc = controller.map_document
+    usable = (doc is not None and getattr(doc, "editable", False) and getattr(doc, "kind", None) == "land"
+              and getattr(doc, "layers", None) is not None)
+    return Applicability.when(usable, "Open an editable land map with texture layers")
+
+
+def _used_or_named_choices(controller):
+    """Named slots, and used ones without a name (Replace's From)."""
+    doc = controller.map_document
+    if doc is None or getattr(doc, "layers", None) is None:
+        return ()
+    counts = controller.usage()
+    names = doc.layer_names
+    maximum = kernel.layer_index_max()
+    return tuple((slot, f"{slot}: {names[slot]}" if slot < len(names) and names[slot] else f"{slot}: (unnamed)")
+                 for slot in range(maximum + 1)
+                 if (slot < len(names) and names[slot]) or counts[slot])
+
+
+NO_POLYGON = "Draw a polygon with Paint texture's Polygon mode first"
+
+
+def _scope_choices(controller):
+    polygon = controller.pending_polygon() is not None
+    return (Choice("Whole map", "Whole map"), Choice("Polygon", "Polygon", polygon, "" if polygon else NO_POLYGON))
+
+
 class TextureController(TerrainController):
     id = "texture"
     title = "Texture"
@@ -518,18 +562,59 @@ class TextureController(TerrainController):
     rail = "Texture"
     legacy_tools = ("Paint texture",)
     SETTINGS = (
-        Setting("mode", str, "Draw", "Mode", "Brush", -1, choices=tuple((v, v) for v in ("Draw", "Sample", "Fill")),
-                editor_id="segmented", applicability=_for_tool("Paint texture"), surface="bar"),
+        Setting("mode", str, "Draw", "Mode", "Brush", -1,
+                choices=tuple((v, v) for v in ("Draw", "Sample", "Fill", "Polygon")),
+                editor_id="segmented", applicability=_for_tool("Paint texture"), surface="bar", tooltip=POLYGON_TIP),
         *(replace(s, surface="bar") for s in HeightController.SETTINGS if s.name in ("shape", "radius", "strength", "falloff")),
         Setting("slot", int, None, "Texture slot", "Brush", 6, editor_id="layer_swatches", choices=_slot_choices,
                 applicability=_for_tool("Paint texture"), surface="bar"),
         Setting("layer_material", object, None, "Material settings", "Material Settings", 7,
                 state_source=StateSource.RECORDS, editor_id="layer_material", applicability=_for_tool("Paint texture")),
+        # Slot tools (X2), beside the slot materials.
+        Setting("slot_from", int, None, "Replace slot", "Material Settings", 8, editor_id="layer_swatches",
+                choices=_used_or_named_choices, applicability=_slots_available,
+                tooltip="The slot whose cells Replace or Swap changes"),
+        Setting("slot_to", int, None, "With slot", "Material Settings", 9, editor_id="layer_swatches",
+                choices=_slot_choices, applicability=_slots_available,
+                tooltip="The slot Replace paints, or Swap trades with"),
+        Setting("slot_scope", str, "Whole map", "Where", "Material Settings", 10, choices=_scope_choices,
+                applicability=_slots_available,
+                tooltip="Everywhere, or inside the pending Paint texture polygon"),
+        Setting("slot_usage", object, None, "Slot usage", "Material Settings", 11, state_source=StateSource.RECORDS,
+                editor_id="slot_usage", applicability=_slots_available),
         *mask_settings("texture"),
+    )
+    COMMANDS = (
+        Command("texture.replace_slot", "Replace slot", "replace_slot", availability=_slots_available,
+                tooltip="Paint every cell of Replace slot with With slot"),
+        Command("texture.swap_slots", "Swap slots", "swap_slots", availability=_slots_available,
+                tooltip="Trade the cells of the two slots; their materials stay"),
+        Command("texture.clear_unused", "Clear unused slots...", "clear_unused", availability=_slots_available,
+                tooltip="Empty the names of the slots no cell uses, after a confirmation"),
     )
 
     def attached(self):
+        self._usage = None
+        self._thumbnails = {}
+        self.thumbnail_generation = 0
         self.changed.connect(self._material_slot_changed)
+
+    # -- slot thumbnails (X2) --------------------------------------------------
+
+    def set_thumbnails(self, names, images):
+        """Store the pickers' thumbnails, each with the slot name it was
+        loaded for, and let the pickers re-decorate."""
+        self._thumbnails = {slot: (names[slot], image) for slot, image in images.items() if slot < len(names)}
+        self.thumbnail_generation += 1
+        self.request_refresh()
+
+    def thumbnail(self, slot):
+        """The slot's thumbnail while its name is still the one it was loaded for."""
+        stored = self._thumbnails.get(slot)
+        doc = self.map_document
+        if stored is None or doc is None or slot >= len(doc.layer_names) or doc.layer_names[slot] != stored[0]:
+            return None
+        return stored[1]
 
     def _material_slot_changed(self, name):
         if name == "slot":
@@ -589,7 +674,126 @@ class TextureController(TerrainController):
         return self.hub.environment.commit_field(name, self.material_target(), value)
 
     def record_value(self, name):
+        if name == "slot_usage":
+            return self.usage_rows()
         return {f.name: fields.read_field(self.map_document, f.name, self.material_target()) for f in self.material_fields()}
+
+    # -- slot tools (X2) -------------------------------------------------------
+
+    def usage(self):
+        """Vertices per slot (256 counts), cached per document revision."""
+        doc = self.map_document
+        if doc is None or getattr(doc, "layers", None) is None:
+            return np.zeros(256, np.int64)
+        key = (id(doc), doc.revision)
+        if self._usage is None or self._usage[0] != key:
+            self._usage = (key, slot_tools.usage_counts(doc.layers))
+        return self._usage[1]
+
+    def usage_rows(self):
+        """(slot, name, count) per named or used slot."""
+        doc = self.map_document
+        if doc is None or getattr(doc, "layers", None) is None:
+            return ()
+        counts, names = self.usage(), doc.layer_names
+        return tuple((slot, names[slot] if slot < len(names) else "", int(counts[slot]))
+                     for slot in range(kernel.layer_index_max() + 1)
+                     if (slot < len(names) and names[slot]) or counts[slot])
+
+    def pending_polygon(self):
+        """The pending Fill texture polygon's corners, when it has three distinct ones."""
+        shape = self.hub.shape
+        if shape.tool() != "Fill texture" or shape.lasso:
+            return None
+        points = tuple(shape.points)
+        return points if len(set(points)) >= 3 else None
+
+    def _slot_region(self):
+        """(region or None for the whole map, refusal reason)."""
+        if self.get("slot_scope") != "Polygon":
+            return None, ""
+        doc = self.map_document
+        window = self.hub.shape.fill_window(doc) if self.pending_polygon() is not None else None
+        if window is None:
+            return None, NO_POLYGON
+        region = np.zeros(doc.layers.shape, bool)
+        region[window.rows, window.cols] = window.weight > 0
+        return region, ""
+
+    def _slot_command(self, swap):
+        doc = self.map_document
+        a, b = self.get("slot_from"), self.get("slot_to")
+        if a is None or b is None or a == b:
+            self.report("warning", "Choose two different slots")
+            return None
+        names = doc.layer_names
+        for slot in ((a, b) if swap else (b,)):
+            if slot >= len(names) or not names[slot]:
+                self.report("warning", f"Slot {slot} has no texture name")
+                return None
+        if self.refuse_locked(a) or self.refuse_locked(b):
+            return None
+        region, reason = self._slot_region()
+        if reason:
+            self.report("warning", reason)
+            return None
+        inside = " inside the polygon" if region is not None else ""
+        layers = doc.layers if region is None else doc.layers[region]
+        used = {s: int(np.count_nonzero(layers == s)) for s in (a, b)}
+        if not used[a] and (not swap or not used[b]):
+            self.report("info", f"Slots {a} and {b} are not used{inside}" if swap
+                        else f"Slot {a} is not used{inside}")
+            return 0
+        hub = self.hub
+        hub.end_stroke()
+        try:
+            hub.pending_window = (None, "layers")
+            write = slot_tools.swap_slots if swap else slot_tools.replace_slot
+            changed = write(doc, a, b, region=region)
+        except Exception as exc:
+            self.report("error", kernel.error_message(exc))
+            return None
+        finally:
+            hub.pending_window = None
+        if not changed:
+            self.report("info", f"{slot_tools.SWAP if swap else slot_tools.REPLACE}: nothing to change "
+                                "(protected vertices kept)")
+        elif swap:
+            self.report("info", f"Swapped slots {a} and {b} on {changed} vertices")
+        else:
+            self.report("info", f"Replaced slot {a} with {b} on {changed} vertices")
+        self.request_refresh()
+        return changed
+
+    def replace_slot(self):
+        return self._slot_command(False)
+
+    def swap_slots(self):
+        return self._slot_command(True)
+
+    def clear_unused(self):
+        """Empty the names of the named slots no vertex uses (X2), after a
+        confirmation that names them; one entry. Locked slots are kept."""
+        doc = self.map_document
+        names = doc.layer_names
+        slots = tuple(s for s in slot_tools.unused_named_slots(self.usage(), names, kernel.layer_index_max())
+                      if not self.locked(s))
+        if not slots:
+            self.report("info", "Every named slot is in use")
+            return 0
+        listed = ", ".join(f"{s} ({names[s]})" for s in slots)
+        if not self.prompts.confirm("Clear unused slots", f"Clear the names of {len(slots)} unused slots: "
+                                    f"{listed}? Painted cells are unchanged. This can be undone."):
+            return None
+        self.hub.end_stroke()
+        try:
+            changed = doc.clear_layer_colors(slots, label="Clear unused slots")
+        except Exception as exc:
+            self.report("error", kernel.error_message(exc))
+            return None
+        self.report("info", f"Cleared the names of {changed} unused slots")
+        self.request_refresh()
+        return changed
 
     def configure(self, document):
         self.configured = document
@@ -645,6 +849,9 @@ class PassabilityController(TerrainController):
     rail = "Passability"
     legacy_tools = ("Paint passability",)
     SETTINGS = (
+        Setting("mode", str, "Draw", "Mode", "Brush", -1, choices=(("Draw", "Draw"), ("Polygon", "Polygon")),
+                editor_id="segmented", applicability=_for_tool("Paint passability"), surface="bar",
+                tooltip=POLYGON_TIP),
         *(replace(s, surface="bar") for s in HeightController.SETTINGS if s.name in ("shape", "radius")),
         Setting("code", int, None, "Passability code", "Brush", 7,
                 choices=lambda c: tuple((code, f"{name} (0x{code:X})") for code, name in c.codes.items()),
@@ -652,6 +859,9 @@ class PassabilityController(TerrainController):
         *mask_settings("passability"),
     )
     COMMANDS = (
+        Command("passability.reset_slopes", RESET_SLOPES, "reset_slopes", availability=_passability_edit,
+                tooltip="Apply the Reset rule to Clear and Steep vertices only; painted codes "
+                        "and protect regions are kept"),
         Command("passability.reset", "Reset Passability", "reset", availability=_passability_edit),
     )
 
@@ -666,6 +876,25 @@ class PassabilityController(TerrainController):
 
     def reset(self):
         return _map_command(self, "reset_passability", "Reset Passability", confirm=True)
+
+    def reset_slopes(self):
+        """Reset Passability (slope codes only), X2: no confirm, because every
+        painted code is kept."""
+        doc = self.session.map_document
+        hub = self.hub
+        try:
+            hub.pending_window = (None, "passability")
+            changed, kept = doc.reset_slope_passability()
+        except Exception as exc:
+            self.report("error", kernel.error_message(exc))
+            return None
+        finally:
+            hub.pending_window = None
+        text = f"{RESET_SLOPES}: {changed} cells changed" if changed else f"{RESET_SLOPES}: no cells changed"
+        if kept:
+            text += f"; {kept} protected vertices kept"
+        self.report("info", text)
+        return changed
 
 
 WATER_FIELDS = {
@@ -903,6 +1132,8 @@ class StrokeEngine:
         tool = hub.tool()
         if tool not in OPERATIONS or mode not in ("primary", "invert", "smooth"):
             return False
+        if view_tool(hub) != tool:
+            return False        # a paint tool in Polygon mode never strokes (X2)
         if tool == "Paint texture" and hub.texture.refuse_locked(hub.texture.get("slot")):
             return False
         self.mode, self.base_tool = mode, tool

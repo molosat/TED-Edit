@@ -92,6 +92,11 @@ SEQUENCE_EDITS = {"cinematic": "cinematic edit", "replay": "replay edit"}
 from .schema import Choice
 from .terrain import SESSION_TOOLS, SHAPE_TOOLS
 
+# The paint tools name their Polygon mode (X2).
+PAINT_TOOL_TIPS = {"Paint texture": "Paint texture: drag to paint the slot; Mode Sample, Fill or Polygon "
+                                    "(click corners or Shift+drag a lasso, then Enter fills)",
+                   "Paint passability": "Paint passability: drag to paint the code; Mode Polygon "
+                                        "(click corners or Shift+drag a lasso, then Enter fills)"}
 SHAPE_TOOL_TIPS = {"Ramp": "Ramp: click the start and the end, then Enter (Esc cancels)",
                    "Plateau": "Plateau: click corners or Shift+drag a lasso, then Enter (Esc cancels)",
                    "Protect": ("Protect: click corners or Shift+drag a lasso, then Enter (Esc cancels); no height, "
@@ -549,6 +554,8 @@ class SessionController(ToolController):
         if tool in SHAPE_TOOLS:
             place = self.hub.objects.can_place()
             return SHAPE_TOOL_TIPS[tool] if _tool_available(self, tool, place) else SHAPE_UNAVAILABLE
+        if tool in PAINT_TOOL_TIPS:
+            return PAINT_TOOL_TIPS[tool]
         return None
 
     def mirror_mode(self):

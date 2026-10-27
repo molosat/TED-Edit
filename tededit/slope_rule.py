@@ -20,6 +20,10 @@ from . import kernel
 CLEAR, STEEP = 1, 2
 _BATCH = 4096
 _NEAR_TIE = 1e-5
+# Outside this distance of NZ_LIMIT the unquantised nz decides Steep alone:
+# a quantised table pick crosses the limit at most 0.0354 from it (measured;
+# test_slope_reset.test_steep_band_covers_the_table keeps a 2x margin).
+STEEP_BAND = 0.08
 
 
 @lru_cache(maxsize=1)
@@ -112,6 +116,40 @@ def steep_mask(heights, rows, cols, *, border=True):
     limit = _constants()[1]
     steep = _quantised_z(*_normals(heights, rows, cols)) < limit
     return steep | _border(heights.shape, rows, cols) if border else steep
+
+
+def nz_limit():
+    """The kernel's Reset threshold on the quantised normal's z (0.96)."""
+    return _constants()[1]
+
+
+def steep_plane(heights):
+    """``steep_mask`` over the whole grid without the border band, deciding
+    directly where the unquantised nz is more than STEEP_BAND from the limit
+    and quantising only the vertices near it."""
+    heights = np.asarray(heights)
+    height, width = heights.shape
+    if not height or not width:
+        return np.zeros((height, width), dtype=bool)
+    limit = _constants()[1]
+    nx, ny, nz = _normals(heights, slice(0, height), slice(0, width))
+    steep = nz < limit
+    near = np.abs(nz - np.float32(limit)) <= STEEP_BAND
+    if near.any():
+        steep[near] = _quantised_z(nx[near], ny[near], nz[near]) < limit
+    return steep
+
+
+def reset_slope_codes(passability, heights):
+    """``reset_region`` over the whole grid: Clear and Steep replaced by the
+    rule (the border band included), every other code kept (new uint16)."""
+    heights = np.asarray(heights)
+    plane = np.array(passability, dtype=np.uint16)
+    rule = np.where(steep_plane(heights) | _border(heights.shape, slice(0, heights.shape[0]),
+                                                    slice(0, heights.shape[1])), STEEP, CLEAR)
+    replace = (plane == CLEAR) | (plane == STEEP)
+    plane[replace] = rule[replace]
+    return plane
 
 
 def vertex_slope(heights, ix, iy):

@@ -145,6 +145,9 @@ class OverlayScene:
         self._feature_meshes, self._feature_key = [], None
         self._marker_meshes, self._marker_key = [], None   # the per-frame cinematic markers
         self._zone_tint = self._zone_key = None    # (mesh, triangle count), build key
+        self._slope = self._slope_for = None       # Phase 8 X2: (mesh, triangles), its SlopeMap
+        self._slope_source = None
+        self._slope_failures = []
         self._shape_surface = self._shape_surface_for = None   # Phase 7 W1: (mesh, triangles), its source
         self._zone_failures, self._line_failures = [], []
 
@@ -169,6 +172,29 @@ class OverlayScene:
 
     def _heights(self):
         return None if self._model is None else self._model.heights
+
+    def set_slope(self, overlay):
+        """The slope heat map (X2): a ``slope_map.SlopeMap`` or None."""
+        self._slope_source = overlay
+
+    def _sync_slope(self):
+        # Rebuilt only for a new SlopeMap (identity), never per frame.
+        overlay = self._slope_source
+        if overlay is self._slope_for:
+            return
+        if self._slope is not None:
+            self.renderer.release_mesh(self._slope[0])
+            self._slope = None
+        self._slope_for, self._slope_failures = overlay, []
+        if overlay is None or not len(overlay.indices):
+            return
+        try:
+            vertices = np.ascontiguousarray(overlay.vertices, np.float32).view(LINE_VERTEX).reshape(-1)
+            self._slope = (self.renderer.set_prim_mesh(vertices, FVF_LINE, overlay.indices),
+                           len(overlay.indices) // 3)
+        except Exception as exc:
+            if not _recoverable(exc): raise
+            self._slope_failures = [f"Slope heat map not drawn: {exc}"]
 
     def _sync_zone_tint(self):
         # Rebuilt on zone edits, a selection change or new heights, never per frame.
@@ -259,7 +285,7 @@ class OverlayScene:
         # test and write off for that draw alone (the renderer resets both
         # before every draw).
         return [(effect, mesh, 0, count, -1, PRESET_SELECTION, after, self._object_white, TOPOLOGY_TRIANGLES, -1)
-                for part, after in ((self._zone_tint, PRESET_BLOB_AFTER),
+                for part, after in ((self._slope, PRESET_BLOB_AFTER), (self._zone_tint, PRESET_BLOB_AFTER),
                                     (self._shape_surface, PRESET_SHAPE_XRAY_AFTER)) if part is not None
                 for mesh, count in (part,)]
 
@@ -412,7 +438,7 @@ class OverlayScene:
             out += self._selection_failures
             if self._selection_mesh is not None and HIGHLIGHT_TEXTURE_KEY in self._texture_failures:
                 out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
-        return (out + self._object_failures + self._zone_failures + self._line_failures
+        return (out + self._object_failures + self._zone_failures + self._slope_failures + self._line_failures
                 + self._effect_failures(self._needed))
 
     # --- effects ------------------------------------------------------------
@@ -690,11 +716,12 @@ class OverlayScene:
         self._sync_blob()
         self._sync_selection()
         self._sync_object_overlays(camera, width, height)
+        self._sync_slope()
         self._sync_zone_tint()
         self._sync_shape_surface()
         self._sync_feature_lines()
         features = (bool(self._feature_meshes or self._marker_meshes) or self._zone_tint is not None
-                    or self._shape_surface is not None)
+                    or self._shape_surface is not None or self._slope is not None)
         if (self._object_meshes or features) and self._object_white is None:
             self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._sync_texture()
@@ -787,6 +814,9 @@ class OverlayScene:
         if self._zone_tint is not None:
             self.renderer.release_mesh(self._zone_tint[0])
         self._zone_tint = self._zone_key = None
+        if self._slope is not None:
+            self.renderer.release_mesh(self._slope[0])
+        self._slope = self._slope_for = None
         if self._shape_surface is not None:
             self.renderer.release_mesh(self._shape_surface[0])
         self._shape_surface = self._shape_surface_for = None

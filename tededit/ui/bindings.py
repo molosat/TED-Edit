@@ -21,14 +21,43 @@ from PySide6.QtWidgets import (QDockWidget, QAbstractButton, QAbstractSlider, QA
 from ..controllers.schema import CommitPolicy, StateSource, ValueState
 
 
-def _swatch(slot):
+SWATCH = 16
+THUMBNAIL_ICON = QSize(2 * SWATCH, SWATCH)     # the colour swatch, then the slot's thumbnail (X2)
+
+
+def _swatch(slot, controller=None):
+    """The slot's colour swatch (16 x 16), followed by its texture thumbnail
+    (32 x 16 in all) when ``controller`` has one for the slot."""
     from ..raster import slot_palette
-    pixmap = QPixmap(14, 14)
-    pixmap.fill(QColor(*map(int, slot_palette()[slot])))
+    colour = QColor(*map(int, slot_palette()[slot]))
+    thumbnail = getattr(controller, "thumbnail", None)
+    image = thumbnail(slot) if thumbnail is not None and slot is not None else None
+    if image is None:
+        pixmap = QPixmap(SWATCH, SWATCH)
+        pixmap.fill(colour)
+        return QIcon(pixmap)
+    from PySide6.QtGui import QImage, QPainter
+    import numpy as np
+    rgba = np.ascontiguousarray(image[..., :4], dtype=np.uint8)
+    picture = QImage(rgba.data, rgba.shape[1], rgba.shape[0], rgba.shape[1] * 4, QImage.Format_RGBA8888).copy()
+    pixmap = QPixmap(THUMBNAIL_ICON)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    try:
+        painter.fillRect(0, 0, SWATCH, SWATCH, colour)
+        painter.drawImage(SWATCH, 0, picture.scaled(SWATCH, SWATCH))
+    finally:
+        painter.end()
     return QIcon(pixmap)
 
 
+# Choice decorations: callables of (value, controller).
 DECORATIONS = {"layer_swatches": _swatch}
+
+
+def decoration_generation(controller):
+    """What a decorated combo was last decorated for (the thumbnails, X2)."""
+    return getattr(controller, "thumbnail_generation", 0)
 
 
 def _write_text(editor, value):
@@ -859,6 +888,9 @@ class Binder(QObject):
         if hasattr(widget, "replace_choices") and setting.choices is not None:
             choices = setting.choice_list(binding.controller)
             if widget.choice_items() == choices:
+                redecorate = getattr(widget, "redecorate", None)
+                if redecorate is not None:
+                    redecorate()            # thumbnails arrived (X2); no-op when current
                 return False
             widget.replace_choices(choices, binding.controller.get(setting.name))
             return True
@@ -868,16 +900,25 @@ class Binder(QObject):
         current = [(widget.itemData(i), widget.itemText(i)) for i in range(widget.count())]
         rebuild = current != [(choice.value, choice.label) for choice in choices]
         decorate = DECORATIONS.get(setting.editor_id)
+        generation = decoration_generation(binding.controller) if decorate is not None else None
+        redecorate = decorate is not None and widget.property("decorationGeneration") != generation
         self._writing += 1
         blocked = widget.blockSignals(True)
         try:
+            if decorate is not None and widget.iconSize() != THUMBNAIL_ICON:
+                widget.setIconSize(THUMBNAIL_ICON)
             if rebuild:
                 widget.clear()
                 for choice in choices:
                     if decorate is not None:
-                        widget.addItem(decorate(choice.value), choice.label, choice.value)
+                        widget.addItem(decorate(choice.value, binding.controller), choice.label, choice.value)
                     else:
                         widget.addItem(choice.label, choice.value)
+            elif redecorate:
+                for index, choice in enumerate(choices):
+                    widget.setItemIcon(index, decorate(choice.value, binding.controller))
+            if decorate is not None:
+                widget.setProperty("decorationGeneration", generation)
             for index, choice in enumerate(choices):
                 item = widget.model().item(index)
                 item.setEnabled(choice.enabled)

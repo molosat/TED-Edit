@@ -4,6 +4,7 @@ import html
 import math
 import os
 from contextlib import nullcontext
+from functools import partial
 from dataclasses import replace
 from datetime import datetime
 import sys
@@ -50,7 +51,7 @@ from .prompts import QtPrompts
 from ..templates import TemplateProvider, IN_MAP_NOTICE, layer_z_adjust
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
                       hillshade, layer_rgba, light_rgba, passability_rgba)
-from .background import (Task, index_install, load_slot_images, load_feature_textures,
+from .background import (Task, index_install, load_slot_images, load_slot_thumbnails, load_feature_textures,
                          build_object_templates, build_xml_catalogue, cancel_object_templates)
 from .map_view import MapView
 from .preview_dialog import PreviewDialog
@@ -64,6 +65,7 @@ AUTOSAVE_MINUTES = (0, 2, 5, 10)
 DEFAULT_AUTOSAVE_MINUTES = 10
 AUTOSAVE_STRIKES = 3           # deferred autosave cycles in a row before the persistent warning
 RENDER_STATS_MS = 250          # the 3D view's draw-call and frame-time readout, polled at 4 Hz (D11)
+BLOCKER_IDLE_MS = 150          # the cursor at rest this long builds the "blocked by" index (X2)
 # Work parked behind a map load (the thumbnails, the held tasks) starts by
 # then even if the 3D view stopped presenting (its uploads end only while
 # it presents).
@@ -244,6 +246,7 @@ class MainWindow(QMainWindow):
         self._object_asset_cache = None
         self._particle_asset_cache = None
         self._feature_textures_requested = None
+        self._slot_thumbnails_requested = None
         self._feature_composite_serial = 0
         self._feature_composite_signature = None
         self._feature_composite = None
@@ -307,11 +310,12 @@ class MainWindow(QMainWindow):
         session.changed.connect(self._session_setting_changed)
         self._tool_view_keys = {}
         for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
-                           ("passability", ("shape", "radius", "code"))):
+                           ("passability", ("shape", "radius", "code", "mode"))):
             controller = getattr(self.controllers, name)
             self._tool_view_keys[controller] = keys
             controller.changed.connect(self._tool_view_setting_changed)
         self.controllers.zones.changed.connect(self._zone_mode_setting_changed)
+        self.controllers.overlays.slope_changed.connect(self._push_slope)
         self.controllers.objects.changed.connect(self._object_setting_changed)
         self.view.selection_changed.connect(self.controllers.objects.select)
         self.session.selection_changed.connect(self._set_selection)
@@ -362,6 +366,12 @@ class MainWindow(QMainWindow):
         self._autosave_serial = 0
         self.autosave_timer = QTimer(self)
         self.autosave_timer.timeout.connect(self.autosave_now)
+        # The "blocked by" readout's index is built once the cursor rests,
+        # never inside a move or a drag (X2; about 7 ms on the real map).
+        self._blocker_timer = QTimer(self)
+        self._blocker_timer.setSingleShot(True)
+        self._blocker_timer.setInterval(BLOCKER_IDLE_MS)
+        self._blocker_timer.timeout.connect(self._build_blocker_index)
         # Freezes the heap once edits go quiet (collector.settle).
         self._settle_timer = QTimer(self)
         self._settle_timer.setSingleShot(True)
@@ -471,6 +481,10 @@ class MainWindow(QMainWindow):
             slope_rule.warm()
         except Exception:
             pass   # the first readout reports a missing kernel itself
+        # The "blocked by" readout's module (X2): its first import compiles
+        # and builds dataclasses, ~3 ms that would land in the first hover
+        # or a timed drag's first move.
+        from .. import blockers  # noqa: F401
 
     @property
     def document(self):
@@ -739,6 +753,7 @@ class MainWindow(QMainWindow):
         self.map_properties_action = self._command_action(tools_menu, "map.properties")
         self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
         self._command_action(tools_menu, "tool.events")
+        self.reset_slopes_action = self._command_action(tools_menu, "passability.reset_slopes")
         self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
         view_menu = self.menuBar().addMenu("&View")
@@ -1016,6 +1031,7 @@ class MainWindow(QMainWindow):
         self._object_assets_requested = None
         self._particle_assets_requested = None
         self._feature_textures_requested = None
+        self._slot_thumbnails_requested = None
         self._prepare_terrain_scene(model)
         self._rasters = {}
         self._render_rasters()
@@ -1039,6 +1055,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{model.path.name} — TED-Edit")
         self.statusBar().showMessage(self.controllers.view.notice or f"{model.width} × {model.height} vertices")
         self._request_feature_textures()
+        self._request_slot_thumbnails()
 
     def _prepare_terrain_scene(self, model):
         """Compute what the native view's first frame of this map reads from
@@ -1406,6 +1423,9 @@ class MainWindow(QMainWindow):
         if not object_only:
             self._refresh_height_map()
             self.view.refresh_ground_bounds(document)   # settings may have moved the bounds
+        # A material load or slot edit changes names: the pickers' thumbnails
+        # follow (X2; the request is a no-op when the names are unchanged).
+        self._request_slot_thumbnails()
         if previous_features != (self.model.decals, self.model.tracks, self.model.zones):
             self.view.sync_features(self.model)
             self._request_feature_textures()
@@ -1450,8 +1470,10 @@ class MainWindow(QMainWindow):
 
     def _sync_tool_views(self, *, activate=False):
         from ..features import TOOLS
+        from ..controllers.terrain import view_tool
 
-        tool = self.controllers.tool()
+        # A paint tool in Polygon mode routes its fill pseudo-tool (X2).
+        tool = view_tool(self.controllers)
         self.view.set_brush(self.controllers.brush_for(tool) if self.document is not None
                             and self.document.editable and tool not in ("Select", "Place", *TOOLS) else None)
         self.view.object_tool = tool
@@ -1821,10 +1843,11 @@ class MainWindow(QMainWindow):
         if view is None or not hasattr(view, "set_tool"):
             return
         from ..features import TOOLS
-        tool = self.controllers.tool()
+        from ..controllers.terrain import POLYGON_FILLS, view_tool
+        tool = view_tool(self.controllers)
         if self.shell is not None and self.shell.name == "modern":
             from ..controllers.terrain import HEIGHT_TOOLS, SHAPE_TOOLS
-            if tool not in (*HEIGHT_TOOLS, *SHAPE_TOOLS, "Measure", "Paint texture", "Paint passability", "Water", "Select", "Place",
+            if tool not in (*HEIGHT_TOOLS, *SHAPE_TOOLS, *POLYGON_FILLS.values(), "Measure", "Paint texture", "Paint passability", "Water", "Select", "Place",
                             "Decals", "Tracks", "AI Zones", "Cinematics"):
                 tool = None
         editable = self.document is not None and self.document.editable
@@ -1834,6 +1857,15 @@ class MainWindow(QMainWindow):
         view.set_track_selection(*self._track_selection)
         self._push_zones()
         self._push_obstacles()
+
+    def _push_slope(self):
+        """The slope heat map (X2) to the 2D map and the 3D view: the result
+        the overlay controller holds, or None."""
+        overlays = self.controllers.overlays
+        self.view.set_slope_image(overlays.slope_image())
+        view = self.terrain_view
+        if view is not None and hasattr(view, "set_slope_overlay"):
+            view.set_slope_overlay(overlays.slope())
 
     def _push_zones(self, *_):
         """The 3D view's AI zone tint: shown while the zones layer is on or the
@@ -2968,6 +3000,7 @@ class MainWindow(QMainWindow):
         self._object_assets_requested = None
         self._particle_assets_requested = None
         self._feature_textures_requested = None
+        self._slot_thumbnails_requested = None
         self.view.set_feature_textures(None, {})
         self.controllers.decals.set_atlas(None)
         self.controllers.tracks.set_texture_images({})
@@ -3085,6 +3118,7 @@ class MainWindow(QMainWindow):
             self._request_textures()
             self._request_object_assets()
             self._request_feature_textures()
+            self._request_slot_thumbnails()
         elif key[0] == "templates":
             root = self._game_root
             options = {"mods": self._mods} if self._mods else {}
@@ -3148,6 +3182,16 @@ class MainWindow(QMainWindow):
                 return
             self._feature_composite = result
             self._apply_terrain_features()
+        elif key[0] == "slot_thumbnails":
+            # Only the latest request: an older one (other slot names)
+            # delivered late must not replace the newer thumbnails.
+            if key != self._slot_thumbnails_requested or key[2] != self._map_generation:
+                return
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Slot thumbnails unavailable. {result}")
+                return
+            images, _failures = result
+            self.controllers.texture.set_thumbnails(key[3], images)
         elif key == self._feature_textures_requested:
             if key[2] != self._map_generation:
                 return
@@ -3415,6 +3459,7 @@ class MainWindow(QMainWindow):
                 self.terrain_view.set_show_ranges(self._layer_state("ranges")[0])
             if hasattr(self.terrain_view, "set_show_particles"):
                 self.terrain_view.set_show_particles(self._layer_state("particles")[0])
+            self._push_slope()
         except Exception as exc:
             self._terrain_failed(str(exc))
             return
@@ -3496,6 +3541,25 @@ class MainWindow(QMainWindow):
         key = ("feature_composite", self._game_generation, self._map_generation,
                self._feature_composite_serial)
         self._start_task(key, build)
+
+    def _request_slot_thumbnails(self):
+        """The slot pickers' thumbnails (X2): every named slot's texture,
+        downscaled off the GUI thread. Queued after the map-load tasks (it is
+        not one of them); needs game data and an editable land map."""
+        doc = self.document
+        if (self.game_data is None or doc is None or not getattr(doc, "editable", False)
+                or getattr(doc, "kind", None) != "land" or getattr(doc, "layers", None) is None):
+            return      # unknown: never request
+        root = getattr(self.game_data, "root", None)
+        if root is None:
+            return
+        names = tuple(doc.layer_names)
+        key = ("slot_thumbnails", self._game_generation, self._map_generation, names)
+        if self._slot_thumbnails_requested == key:
+            return
+        self._slot_thumbnails_requested = key
+        options = {"mods": self._mods} if self._mods else {}
+        self._start_task(key, partial(load_slot_thumbnails, root, names, **options))
 
     def _request_feature_textures(self):
         if self.game_data is None or self.model is None:
@@ -3646,6 +3710,8 @@ class MainWindow(QMainWindow):
             self._track_placement_changed(True, len(self.view.pending_track_points))
         else:
             text = " | ".join(parts) + self._readout_fields(x, y)
+            if 0 <= ix < model.width and 0 <= iy < model.height:
+                text += self._readout_blockers(ix, iy)
             measured = self.controllers.measure.text() if self.controllers.tool() == "Measure" else ""
             self.statusBar().showMessage(f"{text} || {measured}" if measured else text)
 
@@ -3654,6 +3720,63 @@ class MainWindow(QMainWindow):
         text = self.controllers.measure.text()
         if text:
             self.statusBar().showMessage(text)
+
+    def _blocker_generation(self):
+        # The catalogue too: footprints and shields resolve only once it has
+        # arrived, so an index built before it has no reach (review I1).
+        return (id(self.game_data), id(self.template_provider.xml),
+                len(getattr(self, "_obstacle_footprints", {})), len(getattr(self, "_occupancies", {})))
+
+    def _readout_blockers(self, ix, iy):
+        """X2: the objects and shields that block vertex (ix, iy), after the
+        W2 fields. Land maps only; only footprints already resolved count
+        (never resolved here, on the GUI thread), so a type still resolving
+        names nothing until the worker delivers it. A move only queries an
+        index already built: a missing or stale one names nothing and is
+        built once the cursor rests (_build_blocker_index), and a drag (any
+        mouse button held) does no blocker work at all."""
+        doc = self.document
+        if doc is None or doc.kind != "land" or QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            return ""
+        from .. import blockers       # warmed while idle (_warm_slope_rule)
+        index = blockers.current(doc, self._blocker_generation())
+        if index is None:
+            self._blocker_timer.start()       # restarted by every move: built at rest
+            return ""
+        self._footprints_cached_only = True
+        try:
+            found = blockers.blockers_at(doc, index, ix, iy)
+        finally:
+            self._footprints_cached_only = False
+        if not found:
+            return ""
+        catalogue = self.template_provider.xml
+        names = self._catalogue_names(catalogue) if catalogue is not None else {}
+        return blockers.describe(found, names)
+
+    def _build_blocker_index(self):
+        """The readout's index for the current objects and footprints, built
+        while the cursor rests; starts resolving what is missing (once per
+        new index) and warms the catalogue's names. Waits out a drag."""
+        from .. import blockers
+        doc = self.document
+        if self._closed or doc is None or doc.kind != "land":
+            return
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._blocker_timer.start()
+            return
+        generation = self._blocker_generation()
+        if blockers.current(doc, generation) is not None:
+            return
+        self._footprints_cached_only = True
+        try:
+            blockers.index_for(doc, generation)
+            self.ensure_occupancy()
+        finally:
+            self._footprints_cached_only = False
+        catalogue = self.template_provider.xml
+        if catalogue is not None:
+            self._catalogue_names(catalogue)
 
     def _readout_fields(self, x, y):
         """W2: the surface height, slope, Steep by rule and water depth, after
@@ -3902,6 +4025,9 @@ class MainWindow(QMainWindow):
         self.controllers.pending_window = value
 
     def _begin_stroke(self, gx, gy, mode="primary"):
+        from ..controllers.terrain import view_tool
+        if view_tool(self.controllers) != self.controllers.tool():
+            return False        # a fill polygon is pending input, never a stroke (X2)
         if self.controllers.tool() == "Paint texture":
             texture = self.controllers.texture
             if texture.get("mode") == "Sample":

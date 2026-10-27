@@ -18,7 +18,7 @@ from .. import brushes, masking, protection
 from ..sidecar import Sidecar
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
-from .terrain import FAMILIES, family_of
+from .terrain import FAMILIES, family_of, view_tool
 
 MASK_PREVIEW_POINTS = 2048
 
@@ -195,7 +195,7 @@ class ProtectController(ToolController):
         tool = hub.tool()
         family = family_of(tool)
         doc = self.session.map_document
-        if (family is None or tool not in FAMILIES[family] or doc is None or not doc.editable
+        if (family is None or view_tool(hub) != tool or tool not in FAMILIES[family] or doc is None or not doc.editable
                 or doc.heights is None or not (math.isfinite(x) and math.isfinite(y))):
             self._hover_key = None
             self._set_masked(())

@@ -12,7 +12,7 @@ from .. import camera_math
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 from ..controllers.object_tools import SplineOverlay
-from ..controllers.terrain import SHAPE_TOOLS
+from ..controllers.terrain import GESTURE_SHAPE_TOOLS
 from ..shaping import ShapeOverlay
 from ..symmetry import MirrorOverlay
 
@@ -809,7 +809,7 @@ class ViewportInput(QObject):
     # owns the pending shape; the router feeds it world points and runs the
     # handle drag and the lasso, which a focus loss cancels.
     def _shape_tools(self):
-        return self.effective_tool in SHAPE_TOOLS and self.controllers is not None
+        return self.effective_tool in GESTURE_SHAPE_TOOLS and self.controllers is not None
 
     def _measure_tools(self):
         return self.effective_tool == "Measure" and self.controllers is not None

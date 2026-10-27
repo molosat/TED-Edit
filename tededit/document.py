@@ -15,6 +15,9 @@ from .collector import paused
 from .history import History
 from .model import MapModel
 
+# X2: the whole-map form of reset_region, through the plane hook.
+RESET_SLOPES = "Reset Passability (slope codes only)"
+
 
 class SaveRefused(RuntimeError):
     def __init__(self, error_class: str, message: str):
@@ -713,6 +716,11 @@ class MapDocument:
         """Validate a SetField before touching history, pending ops or preview."""
         self._check_playable_bounds(name, value)
         op = self._field_operation(name, target, value)
+        return self._stage_field(op, f"Set {name}")
+
+    def _stage_field(self, op, label):
+        """Stage one SetField through the kernel, then adopt it (set_field's
+        path, shared with clear_layer_colors)."""
         edit = kernel.import_kernel_module("ted_edit")
         try:
             with kernel.deferred_staging() as debts:
@@ -721,7 +729,23 @@ class MapDocument:
             if self.kind != "space":
                 raise
             raise kernel.WriteRefusal(type(exc).__name__, str(exc)) from exc
-        return self._commit_settings(staged, op, f"Set {name}", debts)
+        return self._commit_settings(staged, op, label, debts)
+
+    def clear_layer_colors(self, slots, *, label):
+        """Unset ``terrain.layer_color`` on each slot as one entry (X2 Clear
+        unused slots); the count of slots changed. Without a texture catalogue
+        an empty one is passed, so the kernel keeps each slot's bump texture
+        (mini 0x13) instead of refusing to derive it from an unset value."""
+        if not self.settings_editable:
+            raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
+        edit = kernel.import_kernel_module("ted_edit")
+        catalog = self.texture_catalog if self.texture_catalog is not None else frozenset()
+        changed = 0
+        with self.grouped(label):
+            for slot in slots:
+                op = edit.SetField("terrain.layer_color", {"slot": int(slot)}, None, texture_catalog=catalog)
+                changed += bool(self._stage_field(op, label))
+        return changed
 
     def _commit_settings(self, staged, op, label, debts=None):
         """Adopt a validated settings preview with the shared undo snapshot;
@@ -1410,6 +1434,26 @@ class MapDocument:
         changed, _ = self._apply_map_transform(
             kernel.MapTransformOperation("reset_passability"), "Reset Passability", confirm=confirm)
         return changed
+
+    def reset_slope_passability(self):
+        """Reset Passability on the Clear and Steep codes only (X2): every other
+        code is kept and protect regions are honoured (the plane hook). One
+        entry, or none when nothing changes. Returns (changed, protected_kept):
+        the vertices written, and the protected vertices the rule would have
+        changed."""
+        if self.kind != "land" or not self.editable:
+            raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        if self.passability is None or self.heights is None:
+            raise kernel.WriteRefusal("plane-unavailable", "passability is not readable on this map")
+        from . import slope_rule
+        target = slope_rule.reset_slope_codes(self.passability, self.heights)
+        mask = self.protected
+        kept = 0 if mask is None else int(np.count_nonzero(mask & (target != self.passability)))
+        changed = self._apply_plane("passability", slice(0, self.height), slice(0, self.width), target,
+                                    label=RESET_SLOPES)
+        return changed, kept
 
     def convert_water(self, *, confirm=None):
         changed, _ = self._apply_map_transform(
