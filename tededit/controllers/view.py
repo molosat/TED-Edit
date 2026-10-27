@@ -30,10 +30,12 @@ LAYER_LABELS = {
     "ranges": "Object ranges",
     # Particle systems (pass53): the editor has no switch and always draws them.
     "particles": "Particles",
+    # Phase 8 X1: the protect regions' outlines (2D and 3D).
+    "protect": "Protect regions",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
 TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
-                      "ranges", "particles")
+                      "ranges", "particles", "protect")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
@@ -49,7 +51,7 @@ D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "particles": ("Particle systems (smoke, sparks, weather, space dust) in the Direct3D 9 view; "
                                  "the editor always draws them")}
 
-DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles")
+DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect")
 DEFAULT_OPACITY = {"height": 100, "light": 25, "texture": 35, "passability": 35, "objects": 100}
 SETTINGS_GROUP = "view/"
 
@@ -81,7 +83,8 @@ def layer_data(model):
             "water": None if space else model.heights, "shadows": None if space else model.objects,
             "soft_shadows": None if space else model.objects, "heat": model.kind, "bloom": model.kind,
             "heat_debug": model.kind, "wireframe": None if space else model.heights,
-            "fog": None if space else model.heights, "ranges": model.objects, "particles": model.kind}
+            "fog": None if space else model.heights, "ranges": model.objects, "particles": model.kind,
+            "protect": None if space else model.heights}
 
 
 class ViewController(ToolController):

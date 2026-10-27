@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import kernel, verify
+from . import kernel, protection, sidecar as sidecars, verify
 from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids, plane_change
 from .collector import paused
 from .history import History
@@ -34,6 +34,9 @@ class SaveResult:
     backup_path: Path | None = None
     object_operations: int = 0
     field_operations: int = 0
+    # The editor sidecar beside the map (P8-D4): written, or why it was not.
+    sidecar_written: bool = False
+    sidecar_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -403,6 +406,44 @@ class MapDocument:
         self._settings_signature = self._saved_settings_signature = None
         self._initial_settings_signature = None
         self._transform_state = self._saved_transform_state = self._transform_snapshot()
+        # The editor sidecar (P8-D4): document state, in every undo snapshot.
+        self.sidecar, self.sidecar_messages = self._read_sidecar(self.path)
+        self._saved_sidecar = self.sidecar
+        self._protected_memo = None
+
+    def _read_sidecar(self, path):
+        if path is None:
+            return sidecars.Sidecar(), ()
+        value, messages = sidecars.read(sidecars.path_for(path))
+        return self._validated_sidecar(value, messages)
+
+    def _validated_sidecar(self, value, messages=()):
+        if self.heights is not None:
+            value, dropped = sidecars.validate(value, self.heights.shape)
+            messages = (*messages, *(f"Sidecar: {text}" for text in dropped))
+        return value, tuple(messages)
+
+    @property
+    def protected(self):
+        """The protected-vertex mask of the sidecar's regions (X1), None
+        without regions; kept while the regions and the grid are the same."""
+        if self.heights is None or not self.sidecar.protect:
+            return None
+        key = (self.sidecar.protect, self.heights.shape)
+        memo = self._protected_memo
+        if memo is None or memo[0] != key:
+            memo = self._protected_memo = (key, protection.protected_mask(*key))
+        return memo[1]
+
+    def set_sidecar(self, value, *, label) -> bool:
+        """Replace the sidecar as one undo entry (or inside the open gesture)."""
+        if value == self.sidecar:
+            return False
+        with self.grouped(label):
+            self.history.capture_objects()
+            self.sidecar = value
+            self._notify(Change(sidecar=True))
+        return True
 
     def _transform_snapshot(self):
         # Bytes keep History's snapshot comparisons scalar, even for planes.
@@ -450,6 +491,14 @@ class MapDocument:
 
     @property
     def dirty(self):
+        return self.map_dirty or self.sidecar_dirty
+
+    @property
+    def sidecar_dirty(self):
+        return self.sidecar != self._saved_sidecar
+
+    @property
+    def map_dirty(self):
         # A Marker Hint or Starting Object write changes record bytes outside
         # the roster (0x482, 0x476): the object operations since the last
         # save tell, since undo and redo restore them exactly.
@@ -522,12 +571,12 @@ class MapDocument:
         return (tuple(self.pending_object_ops), self.objects, self._object_preview_bytes,
                 tuple(self.pending_field_ops), tuple(self.pending_operations), self._settings_signature,
                 self.decals, self.tracks, self.zones, self._transform_state, self._check,
-                self._preview_origin)
+                self._preview_origin, self.sidecar)
 
     def _restore_objects(self, state):
         (operations, self.objects, self._object_preview_bytes,
          fields, ordered, self._settings_signature, self.decals, self.tracks, self.zones,
-         transform_state, self._check, self._preview_origin) = state
+         transform_state, self._check, self._preview_origin, self.sidecar) = state
         self.pending_object_ops = list(operations)
         self.pending_field_ops = list(fields)
         self.pending_operations = list(ordered)
@@ -1221,7 +1270,7 @@ class MapDocument:
 
     @classmethod
     def recover(cls, data: bytes, path: str | Path | None = None, *, source_digest=None,
-                lighting_stale=False, **kwargs):
+                lighting_stale=False, map_sidecar=None, **kwargs):
         """Open autosaved bytes as an unsaved edit of the map at ``path``.
 
         The document keeps ``path`` and is dirty against the file on disk, so
@@ -1241,13 +1290,45 @@ class MapDocument:
         document.original_bytes = disk if disk is not None and not document.source_changed else b""
         document._saved_transform_state = (disk, *document._saved_transform_state[1:])
         document.recovered_lighting_stale = bool(lighting_stale and document.heights is not None)
+        if map_sidecar is not None:
+            # The disk sidecar stays the saved one; the autosaved one is the
+            # document's, so it is dirty when they differ.
+            value, messages = sidecars.from_json(map_sidecar)
+            document.sidecar, more = document._validated_sidecar(value, messages)
+            document.sidecar_messages = (*document.sidecar_messages, *more)
         return document
 
-    def _apply_map_transform(self, operation, label):
+    def _transform_sidecar(self, operation, opened):
+        """(the sidecar after ``operation``, its messages, the protected
+        vertices it changes as a callable count)."""
+        old_shape, new_shape = (self.height, self.width), opened.heights.shape
+        kind = operation.kind
+        moved, messages = sidecars.transform(
+            self.sidecar, kind, dx=getattr(operation, "dx", 0) or 0, dy=getattr(operation, "dy", 0) or 0,
+            angle=getattr(operation, "angle", 0.0) or 0.0, old_shape=old_shape, new_shape=new_shape)
+
+        def count():
+            parameter = ((operation.dx, operation.dy) if kind == "shift"
+                         else operation.angle if kind == "rotate" else None)
+            mask = protection.protected_mask(moved.protect, new_shape)
+            source = protection.source_index(kind, parameter, old_shape, new_shape)
+            old = {name: getattr(self, name) for name in protection.PLANES}
+            new = {"heights": opened.heights, "layers": opened.model.layers,
+                   "passability": opened.model.passability}
+            # Protected vertices the new grid no longer holds (a shrinking
+            # Resize, Rotate's corners) are changed too, even when their
+            # region is dropped with them.
+            removed = protection.removed_count(protection.protected_mask(self.sidecar.protect, old_shape),
+                                               source)
+            return protection.changed_count(mask, old, new, source) + removed
+        return moved, messages, count
+
+    def _apply_map_transform(self, operation, label, *, confirm=None):
         if self.kind != "land" or not self.editable:
             raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
         if self.history.stroke is not None:
             raise kernel.WriteRefusal("active-stroke", "Finish the stroke before transforming the map")
+        lighting = self._lit_heights, self._file_lit_heights
         if self._file_lit_heights is not None:
             # The transform works from the replayed file light; the in-session
             # bake (compute_shadows) is dropped with it.
@@ -1266,6 +1347,18 @@ class MapDocument:
         if staged == current:
             return False, deleted
         opened = kernel.open_document(self.path, staged)
+        # Protect regions do not apply to whole-map transforms: the user
+        # confirms the count of protected vertices changed (X1); Rotate,
+        # Shift and Resize move the regions with the map.
+        moved, messages = self.sidecar, ()
+        if self.sidecar.protect:
+            moved, messages, count = self._transform_sidecar(operation, opened)
+            if confirm is not None:
+                changed = count()
+                if changed and not confirm(changed):
+                    # Declined: nothing changes, the in-session bake included.
+                    self._lit_heights, self._file_lit_heights = lighting
+                    return False, ()
         settings = self._settings_snapshot(staged)
         initial = self._settings_snapshot(self.preview_bytes) if self._initial_settings_signature is None else None
         # All staging/readback must succeed before clearing redo or mutating state.
@@ -1285,6 +1378,7 @@ class MapDocument:
         self.objects = opened.model.objects
         self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
         self.layer_names, self.errors = opened.model.layer_names, dict(opened.model.errors)
+        self.sidecar, self.sidecar_messages = moved, messages
         if initial is not None:
             self._initial_settings_signature = initial
         self._settings_signature = settings
@@ -1306,28 +1400,31 @@ class MapDocument:
         self._notify(FULL)
         return True, deleted
 
-    def shift_map(self, dx, dy, *, move_tracks=False, move_decals=False):
+    def shift_map(self, dx, dy, *, move_tracks=False, move_decals=False, confirm=None):
         changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
-            "shift", dx=dx, dy=dy, move_tracks=move_tracks, move_decals=move_decals), "Shift map")
+            "shift", dx=dx, dy=dy, move_tracks=move_tracks, move_decals=move_decals), "Shift map",
+            confirm=confirm)
         return changed
 
-    def reset_passability(self):
+    def reset_passability(self, *, confirm=None):
         changed, _ = self._apply_map_transform(
-            kernel.MapTransformOperation("reset_passability"), "Reset Passability")
+            kernel.MapTransformOperation("reset_passability"), "Reset Passability", confirm=confirm)
         return changed
 
-    def convert_water(self):
+    def convert_water(self, *, confirm=None):
         changed, _ = self._apply_map_transform(
-            kernel.MapTransformOperation("convert_water"), "Convert Water")
+            kernel.MapTransformOperation("convert_water"), "Convert Water", confirm=confirm)
         return changed
 
-    def rotate_map(self, angle):
-        _, deleted = self._apply_map_transform(kernel.MapTransformOperation("rotate", angle=angle), "Rotate map")
+    def rotate_map(self, angle, *, confirm=None):
+        _, deleted = self._apply_map_transform(kernel.MapTransformOperation("rotate", angle=angle), "Rotate map",
+                                               confirm=confirm)
         return deleted
 
-    def resize_map(self, width_patches, height_patches):
+    def resize_map(self, width_patches, height_patches, *, confirm=None):
         changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
-            "resize", width_patches=width_patches, height_patches=height_patches), "Resize map")
+            "resize", width_patches=width_patches, height_patches=height_patches), "Resize map",
+            confirm=confirm)
         return changed
 
     def height_range(self):
@@ -1340,7 +1437,7 @@ class MapDocument:
         return (np.float32(np.float32(self.heights.min()) * scale),
                 np.float32(np.float32(self.heights.max()) * scale))
 
-    def load_height_map(self, red, hmin, hmax):
+    def load_height_map(self, red, hmin, hmax, *, confirm=None):
         """Load top-first pixels and return (changed, grid_resized)."""
         try:
             red = np.asarray(red)
@@ -1353,12 +1450,12 @@ class MapDocument:
         old_size = self.width, self.height
         changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
             "heightmap_load", hmin=hmin, hmax=hmax, red=red.astype(np.uint8).tobytes(),
-            red_width=red.shape[1], red_height=red.shape[0]), "Load height map")
+            red_width=red.shape[1], red_height=red.shape[0]), "Load height map", confirm=confirm)
         return changed, old_size != (self.width, self.height)
 
-    def recompute_height_map(self, hmin, hmax):
+    def recompute_height_map(self, hmin, hmax, *, confirm=None):
         changed, _ = self._apply_map_transform(kernel.MapTransformOperation(
-            "heightmap_recompute", hmin=hmin, hmax=hmax), "Recompute height map")
+            "heightmap_recompute", hmin=hmin, hmax=hmax), "Recompute height map", confirm=confirm)
         return changed
 
     def delete_objects(self, objectids, *, label="Delete objects"):
@@ -2048,7 +2145,7 @@ class MapDocument:
                              if a is not b and a != b)
         settings = before[5] is not after[5] or tuple(before[3]) != tuple(after[3])
         return Change(objects_added=added, objects_removed=removed, objects_changed=changed - added - removed,
-                      families=families, settings_changed=settings)
+                      families=families, settings_changed=settings, sidecar=before[12] != after[12])
 
     @contextmanager
     def held_notifications(self):
@@ -2376,6 +2473,14 @@ class MapDocument:
 
     def _apply_plane(self, name, rows, columns, values, *, label, clamps=0):
         plane = getattr(self, name)
+        if name in protection.PLANES:
+            # Protect regions (X1, P8-K2): the one hook every brush, shape,
+            # fill, mirror and generator write passes through.
+            mask = self.protected
+            if mask is not None:
+                keep = mask[rows, columns]
+                if keep.any():
+                    values = np.where(keep, plane[rows, columns], values).astype(plane.dtype)
         changed = plane[rows, columns] != values
         count = int(np.count_nonzero(changed))
         self.clamps += clamps
@@ -2498,6 +2603,9 @@ class MapDocument:
             return SaveResult(target, False, (), {}, self.clamps, False, self.lighting_stale)
         if self.history.stroke is not None:
             raise SaveRefused("active-stroke", "finish the stroke before saving")
+        own = self.path is not None and target.resolve() == self.path.resolve()
+        if own and not self.map_dirty and target.exists():
+            return self._save_sidecar_only(target)
         try:
             if self.path is not None and target.resolve() == self.path.resolve() and target.exists():
                 if target.read_bytes() != self.original_bytes:
@@ -2517,9 +2625,11 @@ class MapDocument:
             raise
         except Exception as exc:
             raise SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc)) from exc
+        written, error = self._write_sidecar(target, new_target=not own)
         result = SaveResult(target, True, tuple(counts), counts, self.clamps,
                             recompute_lighting, self.lighting_stale and not recompute_lighting,
-                            backup_path, len(self.pending_object_ops), len(self.pending_field_ops))
+                            backup_path, len(self.pending_object_ops), len(self.pending_field_ops),
+                            written, error)
         # The saved hint-zone leaf opens with these bytes next time; an
         # edit's zone decode skipped the disk cache.
         from .features import persist_zone_decode
@@ -2556,6 +2666,46 @@ class MapDocument:
             self._lit_heights = self._file_lit_heights   # the in-session bake was not written
         self._file_lit_heights = None
         self.clamps = 0
+        self._notify_saved()
+        return result
+
+    def _write_sidecar(self, target, *, new_target):
+        """After the map is installed: write the sidecar beside ``target``
+        when it changed, or when the target is new and either it holds
+        something or the target already has a sidecar (Save As over another
+        map: its sidecar must match the map now saved there). An empty
+        sidecar is not written where no file exists. A failure does not
+        raise: the map stays saved and the sidecar dirty.
+        Returns (written, error)."""
+        path = sidecars.path_for(target)
+        if not (self.sidecar_dirty or (new_target and (not self.sidecar.empty or path.exists()))):
+            return False, None
+        if self.sidecar.empty and not path.exists():
+            self._saved_sidecar = self.sidecar
+            return False, None
+        try:
+            sidecars.write(path, self.sidecar)
+        except OSError as exc:
+            if new_target:
+                self._saved_sidecar = None      # the new path holds no copy of it
+            return False, f"{path.name}: {exc}"
+        self._saved_sidecar = self.sidecar
+        return True, None
+
+    def _save_sidecar_only(self, target):
+        """Save when only the sidecar changed: the map file is not touched
+        (P8-D4, P8-K10). Nothing was saved when the write fails."""
+        path = sidecars.path_for(target)
+        written = False
+        if not (self.sidecar.empty and not path.exists()):
+            try:
+                sidecars.write(path, self.sidecar)
+            except OSError as exc:
+                raise SaveRefused("sidecar-write", f"{path.name}: {exc}") from exc
+            written = True
+        self._saved_sidecar = self.sidecar
+        result = SaveResult(target, False, (), {}, self.clamps, False, self.lighting_stale,
+                            sidecar_written=written)
         self._notify_saved()
         return result
 
@@ -2596,8 +2746,9 @@ class MapDocument:
         elif self._file_lit_heights is not None:
             self._lit_heights = self._file_lit_heights   # the in-session bake was not written
         self._file_lit_heights = None
+        written, error = self._write_sidecar(target, new_target=True)
         result = SaveResult(target, True, (), {}, self.clamps, recompute_lighting,
-                            self.lighting_stale, backup_path)
+                            self.lighting_stale, backup_path, sidecar_written=written, sidecar_error=error)
         self.clamps = 0
         self._notify_saved()
         return result

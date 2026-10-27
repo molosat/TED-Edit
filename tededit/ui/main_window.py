@@ -21,8 +21,9 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QL
                                QPushButton, QTabWidget)
 
 from .. import brushes, collector, kernel
+from .. import sidecar as sidecars
 from ..changes import FULL, object_delta
-from ..autosave import AutosaveStore
+from ..autosave import AutosaveDeferred, AutosaveStore
 from ..document import UNVERIFIED, MapDocument, SaveRefused
 from ..definitions import forget_parsed_xml
 from ..gamedata import find_game_roots
@@ -61,6 +62,7 @@ from .new_map_dialog import NewMapDialog
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 DEFAULT_AUTOSAVE_MINUTES = 10
+AUTOSAVE_STRIKES = 3           # deferred autosave cycles in a row before the persistent warning
 RENDER_STATS_MS = 250          # the 3D view's draw-call and frame-time readout, polled at 4 Hz (D11)
 # Work parked behind a map load (the thumbnails, the held tasks) starts by
 # then even if the 3D view stopped presenting (its uploads end only while
@@ -393,6 +395,13 @@ class MainWindow(QMainWindow):
         self.verification_status.clicked.connect(self.request_replay)
         self.verification_status.hide()
         self.statusBar().addPermanentWidget(self.verification_status)
+        # Autosave that keeps deferring (AUTOSAVE_STRIKES cycles in a row)
+        # warns until a write succeeds: it never stops in silence.
+        self.autosave_warning = QLabel()
+        self.autosave_warning.setObjectName("autosaveWarning")
+        self.autosave_warning.hide()
+        self.statusBar().addPermanentWidget(self.autosave_warning)
+        self._autosave_deferred = 0
         self._make_menus()
         self._replace_shell("legacy")
         self.interface_switcher = InterfaceSwitcher(self)
@@ -983,6 +992,9 @@ class MainWindow(QMainWindow):
         call_later(0, self, self._prepare_first_switch)   # the docks gained children for this map
         if document.heights is not None:
             call_later(0, self, self._warm_slope_rule)
+        messages = getattr(document, "sidecar_messages", ())
+        if messages:
+            self.statusBar().showMessage("; ".join(messages))
         self._settle_timer.start(collector.delay_ms())
 
     def show_model(self, model: MapModel):
@@ -2294,10 +2306,24 @@ class MainWindow(QMainWindow):
             return False
         cells = ", ".join(f"{plane}: {count}" for plane, count in result.cell_counts.items()) or "0"
         lighting = "recomputed" if result.lighting_recomputed else "stale" if result.lighting_stale else "unchanged"
+        error = getattr(result, "sidecar_error", None)
+        sidecar = (f" | sidecar: not written ({error})" if error
+                   else " | sidecar: written" if getattr(result, "sidecar_written", False) else "")
         self.statusBar().showMessage(
             f"{'Saved' if result.written else 'Unchanged'} {result.path.name} | "
             f"planes: {', '.join(result.changed_planes) or 'none'} | cells: {cells} | "
-            f"clamps: {result.clamps} | objects: {result.object_operations} | lighting: {lighting} | backup: {result.backup_path or 'none'}")
+            f"clamps: {result.clamps} | objects: {result.object_operations} | lighting: {lighting} | backup: {result.backup_path or 'none'}"
+            + sidecar)
+        if error:
+            # A partial save is a failed save: the recovery copy stays and
+            # close or quit stops here (P8-D4).
+            QMessageBox.warning(self, "Sidecar not saved",
+                                f"The map was saved, but its editor sidecar was not: {error}. "
+                                "The protect regions are still unsaved; save again or use Save As.")
+            self._remember(result.path)
+            self._request_actions()
+            self.flush_chrome()
+            return False
         self._remember(result.path)
         self._clear_autosave()
         # The title and Save state follow a save at once.
@@ -3601,6 +3627,8 @@ class MainWindow(QMainWindow):
             return
         ix, iy = math.floor(gx + 0.5), math.floor(gy + 0.5)
         x, y = grid_to_world(gx, gy)
+        # The brush preview's masked and protected vertices (X1).
+        self.controllers.protect.hover(x, y)
         parts = [f"grid {ix} {iy}", f"world {x:.1f} {y:.1f}"]
         if 0 <= ix < model.width and 0 <= iy < model.height:
             if model.heights is not None:
@@ -3711,7 +3739,12 @@ class MainWindow(QMainWindow):
         else:
             self.autosave_timer.stop()
 
+    def _clear_autosave_warning(self):
+        self._autosave_deferred = 0
+        self.autosave_warning.hide()
+
     def _clear_autosave(self):
+        self._clear_autosave_warning()
         self._autosaved_revision = None
         # A staging job still running belongs to the state being left behind.
         self._autosave_task = None
@@ -3746,9 +3779,16 @@ class MainWindow(QMainWindow):
         task.signals.finished.connect(self._autosave_finished)
         self._autosave_running.add(task)
         self._autosave_task = (task, doc, self._autosave_revision, doc.path, doc.lighting_stale,
-                               doc.source_digest)
+                               doc.source_digest, self._sidecar_json(doc))
         QThreadPool.globalInstance().start(task)
         return True
+
+    @staticmethod
+    def _sidecar_json(doc):
+        """The document's sidecar as autosave keeps it (P8-D4); None for a
+        stand-in document without one."""
+        value = getattr(doc, "sidecar", None)
+        return None if value is None else sidecars.to_json(value)
 
     def _autosave_finished(self, key, result):
         if self._closed:
@@ -3758,7 +3798,7 @@ class MainWindow(QMainWindow):
         if pending is None or key != pending[0].key:
             return
         self._autosave_task = None
-        _, doc, revision, path, lighting_stale, digest = pending
+        _, doc, revision, path, lighting_stale, digest, map_sidecar = pending
         if doc is not self.document or not doc.dirty:
             return
         if isinstance(result, Exception):
@@ -3766,10 +3806,22 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Autosave failed: {error_message(result)}")
             return
         try:
-            self.autosave.write(result, path, lighting_stale=lighting_stale, source_digest=digest)
+            self.autosave.write(result, path, lighting_stale=lighting_stale, source_digest=digest,
+                                map_sidecar=map_sidecar)
+        except AutosaveDeferred as exc:
+            self._autosave_deferred += 1
+            self.statusBar().showMessage(f"Autosave failed: {exc}")
+            if self._autosave_deferred >= AUTOSAVE_STRIKES:
+                text = (f"Autosave has failed {self._autosave_deferred} times: {exc}. "
+                        "Save your work.")
+                self.autosave_warning.setText(text)
+                self.autosave_warning.setToolTip(text)
+                self.autosave_warning.show()
+            return
         except Exception as exc:
             self.statusBar().showMessage(f"Autosave failed: {error_message(exc)}")
             return
+        self._clear_autosave_warning()
         self._autosaved_revision = revision
         self.statusBar().showMessage(f"Autosaved a recovery copy at {datetime.now():%H:%M}", 5000)
 
@@ -3809,7 +3861,8 @@ class MainWindow(QMainWindow):
         try:
             data = orphan.read()
             document = MapDocument.recover(data, orphan.map_path, source_digest=orphan.source_digest,
-                                           lighting_stale=orphan.lighting_stale)
+                                           lighting_stale=orphan.lighting_stale,
+                                           map_sidecar=orphan.map_sidecar)
         except Exception as exc:
             orphan.release()
             QMessageBox.critical(self, "Recovery failed", error_message(exc))
@@ -3823,7 +3876,7 @@ class MainWindow(QMainWindow):
             # Take the copy over before removing the orphan, so that a crash
             # in between still leaves one.
             self.autosave.write(data, orphan.map_path, lighting_stale=orphan.lighting_stale,
-                                source_digest=orphan.source_digest)
+                                source_digest=orphan.source_digest, map_sidecar=orphan.map_sidecar)
             self._autosaved_revision = self._autosave_revision
         except Exception as exc:
             orphan.release()

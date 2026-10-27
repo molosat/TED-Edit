@@ -132,10 +132,35 @@ def raise_height(document, brush: Brush, centre_world, *, window=None):
     return _height_step(document, brush, r, c, w, target, "Raise")
 
 
-def lower_height(document, brush: Brush, centre_world, *, window=None):
+def water_floor(table_raw) -> int:
+    """The water table in raw units as the one stored height Lower stops at
+    and mark_water compares with: the lowest int16 sample at or above it."""
+    return int(math.ceil(float(table_raw) - 1e-9))
+
+
+def lower_height(document, brush: Brush, centre_world, *, window=None, floor=None):
+    """``floor`` (raw height units; Lower respects water, X1): no vertex is
+    lowered below it, and one already below stays where it is. The floor is
+    quantised by ``water_floor``, as mark_water quantises it."""
     r, c, w = _window(document, brush, centre_world, window=window)
-    target = document.heights[r, c].astype(np.float64) - w.astype(np.float64)*brush.strength/document.height_scale
+    old = document.heights[r, c].astype(np.float64)
+    target = old - w.astype(np.float64)*brush.strength/document.height_scale
+    if floor is not None:
+        target = np.maximum(target, np.minimum(old, float(water_floor(floor))))
     return _height_step(document, brush, r, c, w, target, "Lower")
+
+
+def mark_water(document, rows, cols, weight, floor_raw, code=0x20):
+    """Lower respects water (X1): the Water code at the window's vertices
+    with weight > 0 whose height is at or below the water table, as an
+    explicit passability write (P7-D6). Returns the cells changed."""
+    if document.passability is None:
+        return 0
+    at_floor = (np.asarray(weight) > 0) & (document.heights[rows, cols] <= water_floor(floor_raw))
+    if not at_floor.any():
+        return 0
+    new = np.where(at_floor, code, document.passability[rows, cols]).astype(document.passability.dtype)
+    return document._apply_plane("passability", rows, cols, new, label="Lower")
 
 
 def smooth(document, brush: Brush, centre_world, *, window=None):
@@ -220,6 +245,54 @@ def noise(document, brush: Brush, centre_world, *, seed: int = 0, window=None, c
     return _height_step(document, brush, r, c, w, target, "Noise")
 
 
+def terrace_levels(step, jitter, rng, height_scale):
+    """The Terrace levels (X1): ``(k0, offsets)`` for every level index k
+    covering the int16 world range plus one level each side. Level k is at
+    ``k * step + offsets[k - k0]``; each offset is ``(u - 0.5) * jitter *
+    step`` from the seeded stream ``rng``, so one seed gives the same levels
+    to every stroke and process."""
+    if not math.isfinite(step) or step <= 0:
+        raise ValueError("terrace step must be positive and finite")
+    low, high = -32768 * float(height_scale), 32767 * float(height_scale)
+    k0 = math.floor(low / step) - 1
+    k1 = math.ceil(high / step) + 1
+    u = rng.random(k1 - k0 + 1)
+    return k0, (u - 0.5) * float(jitter) * float(step)
+
+
+def terrace(document, brush: Brush, centre_world, *, levels, step, corner, window=None):
+    """Pull heights toward the nearest terrace level (X1). ``corner`` 0 makes
+    sharp steps; toward 1 the outer fraction of each step blends back to
+    the original height (a sloped edge)."""
+    r, c, w = _window(document, brush, centre_world, window=window)
+    if not w.size:
+        return 0
+    k0, offsets = levels
+    scale = float(document.height_scale)
+    old = document.heights[r, c].astype(np.float64)
+    h = old * scale
+    base = np.floor(h / step).astype(np.int64)
+    best, distance = None, None
+    for dk in (-1, 0, 1, 2):
+        k = base + dk
+        level = k * step + offsets[np.clip(k - k0, 0, len(offsets) - 1)]
+        d = np.abs(h - level)
+        if best is None:
+            best, distance = level, d
+        else:
+            closer = d < distance
+            best, distance = np.where(closer, level, best), np.where(closer, d, distance)
+    f = np.minimum(distance / (step / 2), 1.0)
+    if corner > 0:
+        t = np.clip((f - (1 - corner)) / corner, 0.0, 1.0)
+        s = t * t * (3 - 2 * t)
+    else:
+        s = 0.0
+    target = (best + (h - best) * s) / scale
+    new = old + (target - old) * np.clip(w.astype(np.float64) * brush.strength, 0, 1)
+    return _height_step(document, brush, r, c, w, new, "Terrace")
+
+
 def paint_texture_slot(document, brush: Brush, centre_world, slot: int, *, window=None):
     maximum = layer_index_max()
     if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= maximum:
@@ -239,11 +312,13 @@ def paint_passability(document, brush: Brush, centre_world, code: int, *, window
     return document._apply_plane("passability", r, c, new, label="Paint passability")
 
 
-def flood_fill_layer(document, cell, slot, *, mirrored=()):
+def flood_fill_layer(document, cell, slot, *, mirrored=(), allowed=None):
     """Fill the 4-connected region of the clicked cell's slot with ``slot``.
     ``mirrored`` (live mirror, W4) adds the click's images as seeds: each
     floods its own region of the unfilled plane, and the union is one
-    plane write (one undo entry, one notification)."""
+    plane write (one undo entry, one notification). ``allowed`` (the mask
+    filters, X1) is a plane of the cells the fill may enter: it floods only
+    through admitted cells."""
     if document is None or not document.editable or document.layers is None:
         raise BrushRefused("read-only-map", "Open an editable land map")
     if (isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= layer_index_max()
@@ -257,6 +332,8 @@ def flood_fill_layer(document, cell, slot, *, mirrored=()):
     for sx, sy in ((x, y), *((int(a), int(b)) for a, b in mirrored)):
         if not (0 <= sx < document.width and 0 <= sy < document.height) or filled[sy, sx]:
             continue          # off the grid, or inside a region already filled
+        if allowed is not None and not allowed[sy, sx]:
+            continue          # a masked seed fills nothing
         source = int(old[sy, sx])
         if source == slot:
             continue
@@ -265,7 +342,7 @@ def flood_fill_layer(document, cell, slot, *, mirrored=()):
             px, py = queue.popleft()
             for nx, ny in ((px-1, py), (px+1, py), (px, py-1), (px, py+1)):
                 if (0 <= nx < document.width and 0 <= ny < document.height and not filled[ny, nx]
-                        and old[ny, nx] == source):
+                        and old[ny, nx] == source and (allowed is None or allowed[ny, nx])):
                     filled[ny, nx] = True; queue.append((nx, ny))
     if not filled.any():
         return 0

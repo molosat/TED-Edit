@@ -46,15 +46,55 @@ def name_crc(name: str) -> int:
 
 @dataclass(frozen=True)
 class Filters:
-    """What a scattered point must satisfy. ``max_slope`` 0 is off; a height
-    bound of None is off; ``codes`` are the allowed passability codes (an
-    empty set allows none); ``skip_occupied`` refuses cells an object's
-    footprint occupies. Terrain filters do not apply on space maps."""
+    """What a scattered point (or, as a brush mask, a vertex: X1) must
+    satisfy. ``max_slope`` and ``slope_min`` 0 are off; a height bound of
+    None is off; ``codes`` are the allowed passability codes (an empty set
+    allows none, None any); ``slots`` and ``zones`` the allowed texture
+    slots and AI zone indexes (None any); ``skip_occupied`` refuses cells
+    an object's footprint occupies. ``invert`` is the brush masks' switch
+    (``masking``); the scatter never sets it. Terrain filters do not apply
+    on space maps."""
     max_slope: float = 0.0
     height_min: float | None = None
     height_max: float | None = None
-    codes: frozenset = DEFAULT_CODES
+    codes: frozenset | None = DEFAULT_CODES
     skip_occupied: bool = True
+    slope_min: float = 0.0
+    slots: frozenset | None = None
+    zones: frozenset | None = None
+    invert: bool = False
+
+
+def _allowed(values, allowed):
+    return np.isin(values, np.fromiter(allowed, dtype=np.int64, count=len(allowed)))
+
+
+def judge(filters, *, height=None, slope=None, codes=None, slots=None, zones=None) -> np.ndarray:
+    """The per-criterion tests, shared by the scatter and the brush masks:
+    True where every criterion whose input is given holds. A None input
+    skips its criterion; ``invert`` is not applied here. Values a set names
+    that the map does not hold simply match nothing."""
+    inputs = [v for v in (height, slope, codes, slots, zones) if v is not None]
+    if not inputs:
+        return np.bool_(True)
+    ok = np.ones(np.broadcast(*inputs).shape, dtype=bool)
+    if slope is not None:
+        if filters.max_slope and filters.max_slope > 0:
+            ok &= slope <= filters.max_slope
+        if filters.slope_min and filters.slope_min > 0:
+            ok &= slope >= filters.slope_min
+    if height is not None:
+        if filters.height_min is not None:
+            ok &= height >= filters.height_min
+        if filters.height_max is not None:
+            ok &= height <= filters.height_max
+    if codes is not None and filters.codes is not None:
+        ok &= _allowed(codes, filters.codes)
+    if slots is not None and filters.slots is not None:
+        ok &= _allowed(slots, filters.slots)
+    if zones is not None and filters.zones is not None:
+        ok &= _allowed(zones, filters.zones)
+    return ok
 
 
 class Ground:
@@ -145,17 +185,13 @@ def accept_mask(points, ground, filters) -> np.ndarray:
     # The vertex (cell) under each point, as world_cell rounds (x >= 0 here).
     ix = np.clip(((np.where(ok, x, 0.0) + 10.0) / 20.0).astype(np.intp), 0, w - 1)
     iy = np.clip(((np.where(ok, y, 0.0) + 10.0) / 20.0).astype(np.intp), 0, h - 1)
-    if filters.max_slope and filters.max_slope > 0:
-        ok &= ground.slope[iy, ix] <= filters.max_slope
+    slope = ground.slope[iy, ix] if (filters.max_slope or filters.slope_min) else None
+    height = None
     if filters.height_min is not None or filters.height_max is not None:
         from .terrain import sample_heights
         height = sample_heights(ground.world, np.where(ok, x, 0.0), np.where(ok, y, 0.0))
-        if filters.height_min is not None:
-            ok &= height >= filters.height_min
-        if filters.height_max is not None:
-            ok &= height <= filters.height_max
-    if ground.passability is not None:
-        ok &= np.isin(ground.passability[iy, ix], np.fromiter(filters.codes, dtype=np.int64))
+    codes = ground.passability[iy, ix] if ground.passability is not None else None
+    ok &= judge(filters, height=height, slope=slope, codes=codes)
     if filters.skip_occupied and ground.occupied is not None:
         ok &= ~ground.occupied[iy, ix]
     return ok

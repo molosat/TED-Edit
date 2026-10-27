@@ -99,6 +99,56 @@ class CodeChecklist(_Control, QWidget):
             check.blockSignals(blocked)
 
 
+class ChoiceChecklist(_Control, QWidget):
+    """One checkbox per choice of the setting (texture slots, AI zones: the
+    mask filters, X1); the value is the frozenset of the checked values.
+    The rows are rebuilt from the setting's choices on refresh, so a choice
+    that no longer exists (an emptied slot, a removed zone) drops out."""
+    edited = Signal()
+    committed = Signal()
+    cancelled = Signal()
+
+    def __init__(self, choices=(), parent=None):
+        super().__init__(parent)
+        self._box = QVBoxLayout(self)
+        self._box.setContentsMargins(0, 0, 0, 0)
+        self.checks = {}
+        self._choices = ()
+        self.replace_choices(tuple(choices), frozenset())
+
+    def choice_items(self):
+        return self._choices
+
+    def replace_choices(self, choices, current):
+        current = frozenset(current or ())
+        for check in self.checks.values():
+            self._box.removeWidget(check)
+            check.deleteLater()
+        self.checks = {}
+        self._choices = tuple(choices)
+        for choice in self._choices:
+            check = QCheckBox(choice.label, self)
+            check.setObjectName(f"choice{choice.value}")
+            check.setChecked(choice.value in current)
+            check.toggled.connect(self._toggled)
+            self._box.addWidget(check)
+            self.checks[choice.value] = check
+
+    def _toggled(self, _on):
+        self.edited.emit()
+        self.committed.emit()
+
+    def binding_value(self):
+        return frozenset(value for value, check in self.checks.items() if check.isChecked())
+
+    def set_binding_value(self, value):
+        value = frozenset(value or ())
+        for code, check in self.checks.items():
+            blocked = check.blockSignals(True)
+            check.setChecked(code in value)
+            check.blockSignals(blocked)
+
+
 def _bespoke(make):
     def build(scope, key, setting, parent):
         control = make(setting, parent)
@@ -110,3 +160,14 @@ def _bespoke(make):
 
 optional_number = _bespoke(lambda setting, parent: OptionalNumber("On", parent))
 passability_codes = _bespoke(lambda setting, parent: CodeChecklist(parent))
+
+
+def _choice_set(scope, key, setting, parent):
+    controller = scope._binder.registry.setting(key)[0]
+    control = ChoiceChecklist(setting.choice_list(controller), parent)
+    scope.bind(control, key)
+    apply_theme(control)
+    return control
+
+
+choice_set = _choice_set

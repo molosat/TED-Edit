@@ -144,7 +144,7 @@ def test_load_refusal_has_status_and_preserves_redo(window, height_map, monkeypa
 def test_recompute_refusal_status_without_history(window, height_map, monkeypatch):
     doc, _ = height_map
     window.show_document(doc)
-    def refuse(*args):
+    def refuse(*args, **kwargs):
         raise kernel.WriteRefusal("heightmap-refused", "synthetic kernel refusal")
     monkeypatch.setattr(doc, "recompute_height_map", refuse)
     before = state(doc)

@@ -13,7 +13,7 @@ from dataclasses import replace
 import numpy as np
 from PySide6.QtCore import Signal
 
-from .. import kernel, shaping, slope_rule, symmetry
+from .. import kernel, masking, shaping, slope_rule, symmetry
 from ..shaping import PlateauSpec, RampSpec, ShapeOverlay
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
@@ -37,7 +37,7 @@ def _for(tool):
 
 
 def _shape_tool(c):
-    return Applicability.when(_editable(c) and c.hub.tool() in SHAPE_TOOLS, "Used by Ramp and Plateau")
+    return Applicability.when(_editable(c) and c.hub.tool() in ("Ramp", "Plateau"), "Used by Ramp and Plateau")
 
 
 def _typed_ends(c):
@@ -52,7 +52,7 @@ def _typed_target(c):
 
 def _pending(c):
     return Applicability.when(_editable(c) and c.hub.tool() in SHAPE_TOOLS and bool(c.points),
-                              "Click on the terrain to start a Ramp or Plateau")
+                              "Click on the terrain to start a Ramp, Plateau or protect region")
 
 
 def _choices(*values):
@@ -84,9 +84,10 @@ class ShapeController(ToolController):
                 applicability=_for("Ramp"), surface="bar",
                 tooltip="Mark or avoid vertices Steep by the editor's Reset slope rule (whether units "
                         "have a stricter limit is untested: THEORY)"),
-        Setting("plateau_target_mode", str, "Pick", "Target", "Plateau", 7, choices=_choices("Pick", "Typed"),
-                applicability=_for("Plateau"),
-                tooltip="Pick: the terrain under the first corner, or Ctrl+click anywhere; Typed: the value below"),
+        Setting("plateau_target_mode", str, "Pick", "Target", "Plateau", 7,
+                choices=_choices("Pick", "Typed", "Pick from selection"), applicability=_for("Plateau"),
+                tooltip="Pick: the terrain under the first corner, or Ctrl+click anywhere; Typed: the value "
+                        "below; Pick from selection: the mean ground height under the selected objects"),
         Setting("plateau_target", float, 0.0, "Target height", "Plateau", 8, range=_height_bounds, decimals=3,
                 applicability=_typed_target, commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("plateau_tiers", float, 0.0, "Tiers", "Plateau", 9, range=(0.0, 10000.0), decimals=1,
@@ -125,6 +126,7 @@ class ShapeController(ToolController):
 
     def attached(self):
         self.hub.session_controller.changed.connect(self._session_changed)
+        self.hub.height.changed.connect(self._mask_changed)
         self.session.document_replaced.connect(self._document_replaced)
         self.session.document_edited.connect(self._document_edited)
         self.changed.connect(self._setting_changed)
@@ -168,13 +170,24 @@ class ShapeController(ToolController):
         images = shaping.mirror_windows(window, mode, shape)
         return shaping.combine(images), images
 
+    def _masked(self, doc, window):
+        """The height mask filters (X1) and the protect regions on a
+        (mirrored) shape window: weight 0 where a vertex is refused."""
+        if window is None:
+            return None
+        return masking.apply_to_window(doc, window, self.hub.height.filters())
+
+    def _mask_changed(self, name):
+        if name.startswith("mask_") and self.points:
+            self._update()
+
     def _images(self, overlay):
         """The overlay with every image of its outline (W4). Its steep marks
         already cover every image (_steep_points judges the combined window
         on the terrain each image lands on)."""
         mode, doc = self.mirror(), self.session.map_document
-        if overlay is None or mode == "Off" or doc is None:
-            return overlay
+        if overlay is None or mode == "Off" or doc is None or self.tool() == "Protect":
+            return overlay        # live mirror does not apply to Protect
         images = symmetry.image_points(mode, overlay.outline, doc.width, doc.height) if overlay.outline else ()
         return replace(overlay, images=images)
 
@@ -248,7 +261,7 @@ class ShapeController(ToolController):
         return True
 
     def begin_lasso(self, x, y):
-        if self.tool() != "Plateau" or self._document() is None:
+        if self.tool() not in ("Plateau", "Protect") or self._document() is None:
             return False
         self.points, self.lasso = [(float(x), float(y))], True
         self._update()
@@ -353,6 +366,11 @@ class ShapeController(ToolController):
     def plateau_target(self):
         if self.get("plateau_target_mode") == "Typed":
             base = self.get("plateau_target")
+        elif self.get("plateau_target_mode") == "Pick from selection":
+            from .terrain import selection_ground
+            base = selection_ground(self.session.map_document, self.hub.objects.selected_ids())
+            if base is None:
+                return None
         elif self.picked is not None:
             base = self.picked
         elif self.points:
@@ -364,6 +382,8 @@ class ShapeController(ToolController):
     def plateau_spec(self):
         if self.tool() != "Plateau" or not self.points:
             return None
+        if self.plateau_target() is None:
+            return None
         return PlateauSpec(tuple(self.points), self.plateau_target(), self.get("plateau_border"),
                            PLATEAU_MODES[self.get("plateau_mode")])
 
@@ -374,13 +394,16 @@ class ShapeController(ToolController):
         if self.points and tool is not None and doc is not None and doc.heights is not None:
             if tool == "Ramp":
                 overlay = self._ramp_preview(doc, outline_only)
+            elif tool == "Protect":
+                closed = len(self.points) > 2 and not self.lasso
+                overlay = ShapeOverlay(outline=tuple(self.points) + ((self.points[0],) if closed else ()))
             else:
                 spec = self.plateau_spec()
                 self._spec = spec
                 drawing = outline_only or self.lasso or len(set(self.points)) < 3
                 overlay = ShapeOverlay(outline=tuple(self.points) + ((self.points[0],) if len(self.points) > 2
                                                                      and not self.lasso else ()),
-                                       surface=None if drawing else self._predicted(doc, spec))
+                                       surface=None if drawing or spec is None else self._predicted(doc, spec))
         overlay = self._images(overlay)
         if overlay != self._preview:
             self._preview = overlay
@@ -425,7 +448,7 @@ class ShapeController(ToolController):
         """The 3D views' predicted surface for ``spec``: the window and the
         blend Apply runs, sampled by shaping.predicted_surface. Rebuilt only
         when the spec or the terrain changes, never per hover."""
-        key = (spec, self._edits, id(doc), self.mirror())
+        key = (spec, self._edits, id(doc), self.mirror(), self.hub.height.filters(), doc.sidecar.protect)
         if self._surface is not None and self._surface[0] == key:
             return self._surface[1]
         if isinstance(spec, RampSpec):
@@ -433,6 +456,7 @@ class ShapeController(ToolController):
         else:
             window, mode = shaping.plateau_window(spec, doc.heights.shape), spec.mode
         window, _images = self._mirrored(window, doc.heights.shape)
+        window = self._masked(doc, window)
         surface = None
         if window is not None:
             new, _ = shaping.blend(doc.heights[window.rows, window.cols], window, doc.height_scale, mode)
@@ -454,6 +478,28 @@ class ShapeController(ToolController):
 
     # -- commit --------------------------------------------------------------
 
+    def _apply_protect(self, doc):
+        """Add the pending polygon as a protect region (X1): one undo entry,
+        the planes untouched, the region kept in the sidecar."""
+        points = shaping._distinct(self.points)
+        if len(set(points)) < 3:
+            self.report("warning", "Protect region not added: a protect region needs at least three "
+                                   "distinct corners")
+            return False
+        from ..protection import protected_mask
+        from ..sidecar import ProtectRegion
+        count = int(protected_mask((ProtectRegion("", tuple(points)),), doc.heights.shape).sum())
+        self.hub.end_stroke()
+        try:
+            added = self.hub.protect.add(points)
+        except Exception as exc:
+            self.report("error", f"Protect refused: {kernel.error_message(exc)}")
+            return False
+        self.cancel(quiet=True)
+        if added:
+            self.report("info", f"Protect region added ({count} vertices)")
+        return added
+
     def _window(self, doc):
         tool = self.tool()
         if tool == "Ramp":
@@ -463,6 +509,9 @@ class ShapeController(ToolController):
             window = shaping.ramp_window(spec, doc.heights.shape)
             return window, "The ramp's ends must differ and lie on the map"
         spec = self.plateau_spec()
+        if spec is None and self.points and self.plateau_target() is None:
+            from .terrain import NO_SELECTION
+            return None, NO_SELECTION
         if spec is None or len(set(spec.polygon)) < 3:
             return None, "A plateau needs at least three distinct corners"
         window = shaping.plateau_window(spec, doc.heights.shape)
@@ -478,6 +527,8 @@ class ShapeController(ToolController):
         if not self.points:
             self.report("warning", f"Click on the terrain to start a {tool}")
             return False
+        if tool == "Protect":
+            return self._apply_protect(doc)
         window, reason = self._window(doc)
         if window is None:
             self.report("warning", f"{tool} not applied: {reason}")
@@ -486,6 +537,7 @@ class ShapeController(ToolController):
         # Live mirror (W4): one write over the union of the images, their
         # weights combined by maximum.
         window, images = self._mirrored(window, doc.heights.shape)
+        window = self._masked(doc, window)
         window = shaping.expand(window, doc.heights.shape)
         rows, cols = window.rows, window.cols
         mode = PLATEAU_MODES[self.get("plateau_mode")] if tool == "Plateau" else "both"
@@ -513,12 +565,20 @@ class ShapeController(ToolController):
                     full = doc.heights.copy()
                     full[rows, cols] = heights
                     # Each image's own area is reset, never the band between them.
-                    passability = doc.passability[rows, cols].copy()
+                    old = doc.passability[rows, cols]
+                    passability = old.copy()
                     for image in images:
                         part = shaping.expand(image, doc.heights.shape)
                         passability[part.rows.start - rows.start:part.rows.stop - rows.start,
                                     part.cols.start - cols.start:part.cols.stop - cols.start] = \
                             slope_rule.reset_region(doc.passability, full, part.rows, part.cols)
+                    # The height mask gates the passability write as it gates
+                    # the heights (judged on the terrain before the shape);
+                    # _apply_plane keeps the protect regions.
+                    filters = self.hub.height.filters()
+                    if masking.active(filters):
+                        allowed = masking.window_mask(doc, rows, cols, filters)
+                        passability = np.where(allowed, passability, old).astype(old.dtype)
                 # The views redraw the shape's window for the planes it writes.
                 hub.pending_window = ((rows, cols), ("heights", "passability") if passability is not None
                                       else "heights")

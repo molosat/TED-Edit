@@ -145,7 +145,7 @@ def _distinct(polygon):
     return points
 
 
-def _inside(points, x, y):
+def inside_polygon(points, x, y):
     """Even-odd crossings, so a self-intersecting lasso works."""
     inside = np.zeros(np.broadcast(x, y).shape, dtype=bool)
     for (x1, y1), (x2, y2) in zip(points, points[1:] + points[:1]):
@@ -155,6 +155,9 @@ def _inside(points, x, y):
         xint = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
         inside ^= crosses & (x < xint)
     return inside
+
+
+_inside = inside_polygon
 
 
 def _segment_distance(points, x, y):
@@ -180,7 +183,7 @@ def plateau_window(spec: PlateauSpec, shape) -> Window | None:
         return None
     rows, cols = box
     x, y = _grid(rows, cols)
-    inside = _inside(points, x, y)
+    inside = inside_polygon(points, x, y)
     weight = np.where(inside, 1.0, _smoothstep_falloff(_segment_distance(points, x, y),
                                                        spec.border))
     if not (weight > 0).any():
@@ -274,6 +277,15 @@ def predicted_surface(window: Window, new, height_scale, max_vertices=SURFACE_VE
     z = np.asarray(new, dtype=np.float64)[np.ix_(iy, ix)] * float(height_scale)
     return PredictedSurface((window.cols.start + ix) * CELL, (window.rows.start + iy) * CELL, z,
                             window.weight[np.ix_(iy, ix)])
+
+
+def round_heights(old, step, height_scale):
+    """Heights rounded to a grid of ``step`` world units (Round heights,
+    X1): ``rint(round(h * s / step) * step / s)``, clamped to int16."""
+    old = np.asarray(old)
+    s = float(height_scale)
+    world = np.round(old.astype(np.float64) * s / step) * step
+    return np.clip(np.rint(world / s), -32768, 32767).astype(np.int16)
 
 
 def tier_snap(h, step):

@@ -7,6 +7,7 @@ the dialog; the map edits themselves run here and report through status.
 from PySide6.QtCore import Signal
 
 from .. import kernel, symmetry
+from ..protection import protection_confirm
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -92,8 +93,10 @@ from .schema import Choice
 from .terrain import SESSION_TOOLS, SHAPE_TOOLS
 
 SHAPE_TOOL_TIPS = {"Ramp": "Ramp: click the start and the end, then Enter (Esc cancels)",
-                   "Plateau": "Plateau: click corners or Shift+drag a lasso, then Enter (Esc cancels)"}
-SHAPE_UNAVAILABLE = "Ramp and Plateau need an editable land map (space maps have no heights)"
+                   "Plateau": "Plateau: click corners or Shift+drag a lasso, then Enter (Esc cancels)",
+                   "Protect": ("Protect: click corners or Shift+drag a lasso, then Enter (Esc cancels); no height, "
+                               "texture or passability write changes the region")}
+SHAPE_UNAVAILABLE = "Ramp, Plateau and Protect need an editable land map (space maps have no heights)"
 
 
 def _tool_available(controller, tool, place):
@@ -471,24 +474,33 @@ class SessionController(ToolController):
         self.report("info", "Lighting recomputed; it is written at the next save")
         return True
 
-    def _transform(self, operation, message):
+    def _transform(self, operation, message, confirm=None):
         try:
             result = operation()
         except Exception as exc:
             self.report("error", kernel.error_message(exc))
             return False
+        if confirm is not None and confirm.declined:
+            self.report("info", confirm.message)
+            return False
         self.report("info", message(result))
+        doc = self.session.map_document
+        for text in getattr(doc, "sidecar_messages", ()) if doc is not None else ():
+            self.report("warning", text)
         return result
 
     def shift(self, dx, dy, move_tracks=False, move_decals=False):
         doc = _doc(self)
-        return self._transform(lambda: doc.shift_map(dx, dy, move_tracks=move_tracks, move_decals=move_decals),
-                               lambda changed: "Map shifted" if changed else "Map unchanged")
+        confirm = protection_confirm(self.prompts, "Shift map", True)
+        return self._transform(lambda: doc.shift_map(dx, dy, move_tracks=move_tracks, move_decals=move_decals,
+                                                     confirm=confirm),
+                               lambda changed: "Map shifted" if changed else "Map unchanged", confirm)
 
     def resize(self, width_patches, height_patches):
         doc = _doc(self)
-        return self._transform(lambda: doc.resize_map(width_patches, height_patches),
-                               lambda changed: "Map resized" if changed else "Map unchanged")
+        confirm = protection_confirm(self.prompts, "Resize map", True)
+        return self._transform(lambda: doc.resize_map(width_patches, height_patches, confirm=confirm),
+                               lambda changed: "Map resized" if changed else "Map unchanged", confirm)
 
     def rotate(self, angle):
         doc = _doc(self)
@@ -496,7 +508,8 @@ class SessionController(ToolController):
         def message(deleted):
             noun = "object" if len(deleted) == 1 else "objects"
             return f"Map rotated; {len(deleted)} {noun} deleted"
-        return self._transform(lambda: doc.rotate_map(angle), message)
+        confirm = protection_confirm(self.prompts, "Rotate map", True)
+        return self._transform(lambda: doc.rotate_map(angle, confirm=confirm), message, confirm)
 
     def mirror_half(self, mode, source, seam, renumber, progress=None):
         """Mirror map half (W4) with the window's template provider; reports

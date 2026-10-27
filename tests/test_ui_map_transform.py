@@ -73,7 +73,9 @@ def test_shift_dialog_calls_document_and_refreshes(window, transform_map, monkey
     monkeypatch.setattr(main_window.ShiftMapDialog, "exec", accept)
     window.shift_map_action.trigger()
     window.flush_chrome()
-    assert calls == [((3, -2), {"move_tracks": True, "move_decals": True})]
+    # The protect-region confirm (Phase 8 X1) rides along on every transform.
+    assert [(args, {k: v for k, v in kwargs.items() if k != "confirm"}) for args, kwargs in calls]         == [((3, -2), {"move_tracks": True, "move_decals": True})]
+    assert callable(calls[0][1]["confirm"])
     assert window.model.objects == doc.objects and window.model.tracks == doc.tracks
     assert window.undo_action.isEnabled() and window.statusBar().currentMessage() == "Map shifted"
 
@@ -83,9 +85,9 @@ def test_rotate_dialog_calls_document_and_reports_deletions(window, transform_ma
     window.show_document(doc)
     calls = []
     original = doc.rotate_map
-    def spy(angle):
+    def spy(angle, **kwargs):
         calls.append(angle)
-        return original(angle)
+        return original(angle, **kwargs)
     monkeypatch.setattr(doc, "rotate_map", spy)
     monkeypatch.setattr(main_window.RotateMapDialog, "exec", lambda dialog: QDialog.DialogCode.Accepted)
     window.rotate_map_action.trigger()
@@ -125,9 +127,9 @@ def test_resize_dialog_calls_document_and_rebuilds_views(window, canvas_map, mon
     terrain = window.terrain_view
     calls = []
     original = doc.resize_map
-    def spy(*args):
+    def spy(*args, **kwargs):
         calls.append(args)
-        return original(*args)
+        return original(*args, **kwargs)
     def accept(dialog):
         dialog.width_patches.setValue(3)
         dialog.height_patches.setValue(1)

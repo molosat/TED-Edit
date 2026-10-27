@@ -35,6 +35,8 @@ class Change:
     window: tuple | None = None
     families: frozenset = EMPTY
     settings_changed: bool = False
+    # The editor sidecar (protect regions, P8-D4) changed.
+    sidecar: bool = False
     # Set at dispatch: a brush stroke or drag commit is still open. Consumers
     # may skip all but the raster window until the stroke's closing
     # notification (stroke_end), which carries the merged change.
@@ -56,7 +58,7 @@ class Change:
     def content(self):
         """Whether anything in the map changed (not just its saved state)."""
         return bool(self.full or self.objects_added or self.objects_removed or self.objects_changed
-                    or self.planes or self.families or self.settings_changed)
+                    or self.planes or self.families or self.settings_changed or self.sidecar)
 
     def merge(self, other):
         """One change covering both (in either order)."""
@@ -79,6 +81,7 @@ class Change:
             planes=self.planes | other.planes, window=window,
             families=self.families | other.families,
             settings_changed=self.settings_changed or other.settings_changed,
+            sidecar=self.sidecar or other.sidecar,
             stroke_active=self.stroke_active and other.stroke_active,
             # A closing change's windows were drawn stamp by stamp; one
             # merged with an undrawn plane change (held across the close) is

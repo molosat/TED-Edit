@@ -143,6 +143,17 @@ def slope_plane(heights):
     return np.degrees(np.arccos(np.clip(nz, -1.0, 1.0))).astype(np.float32)
 
 
+def slope_window(heights, rows, cols):
+    """``slope_plane(heights)[rows, cols]`` computed over the window only
+    (its one-vertex halo read), as float32 degrees."""
+    heights = np.asarray(heights)
+    rows, cols = _clip(heights, rows, cols)
+    if rows.start == rows.stop or cols.start == cols.stop:
+        return np.zeros((rows.stop - rows.start, cols.stop - cols.start), dtype=np.float32)
+    nz = _normals(heights, rows, cols)[2].astype(np.float64)
+    return np.degrees(np.arccos(np.clip(nz, -1.0, 1.0))).astype(np.float32)
+
+
 def reset_region(passability, heights, rows, cols):
     """The window of ``passability`` with codes Clear and Steep replaced by the
     rule and every other code kept (a new uint16 array)."""

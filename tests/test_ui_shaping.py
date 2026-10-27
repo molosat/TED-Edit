@@ -418,7 +418,8 @@ def test_update_passability_equals_kernel_reset_in_area(shape_window, flat_map, 
 def test_legacy_buttons_and_modern_operations_list_ramp_and_plateau(shape_window, flat_map, app):
     window = shape_window
     names = list(window.tools_dock.buttons)
-    assert names[names.index("Noise") + 1:names.index("Noise") + 3] == ["Ramp", "Plateau"]
+    # Phase 8 adds Terrace after Noise and Protect after Plateau (an order change, A9).
+    assert names[names.index("Ramp"):names.index("Ramp") + 3] == ["Ramp", "Plateau", "Protect"]
     window.tools_dock.buttons["Ramp"].click()
     assert window.controllers.tool() == "Ramp" and window.tools_dock.shape_box.isVisibleTo(window.tools_dock)
     assert window.tools_dock.shape_controls["shape.ramp_width"].isVisibleTo(window.tools_dock)
@@ -430,7 +431,7 @@ def test_legacy_buttons_and_modern_operations_list_ramp_and_plateau(shape_window
     shell = window.shell
     hub = window.controllers
     operations = [c.value for c in hub.height.choices("operation")]
-    assert operations[-2:] == ["Ramp", "Plateau"]
+    assert operations[-3:] == ["Ramp", "Plateau", "Protect"]
     assert hub.height.set("operation", "Plateau") and hub.tool() == "Plateau"
     assert shell.entry == "Height" and shell.context_bar.controller_id == "shape"
     assert {"height.operation", "shape.plateau_mode"} <= set(shell.context_bar.controls)

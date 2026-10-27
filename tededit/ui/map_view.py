@@ -33,6 +33,8 @@ class FeaturePixmapItem(QGraphicsPixmapItem):
 # copy them, and parsing a colour string per object was most of a big
 # map's marker build (2000 markers: 62 -> 17 ms).
 MARKER_PEN = QPen(QColor("#20252d"), 1.5)
+PROTECT_COLOUR = "#ffb000"     # protect region outlines (X1)
+MASKED_COLOUR = "#9a9a9a"      # brush vertices a mask or a region keeps (X1)
 MARKER_SELECTED_PEN = QPen(QColor("#ffff00"), 2.5)
 MARKER_BRUSHES = {True: QBrush(QColor("#f5a742")), False: QBrush(QColor("#e9eff7"))}
 MARKER_FLAGS = (QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
@@ -228,7 +230,8 @@ class MapView(QGraphicsView):
         if overlays.mirror != old.mirror:
             self.set_brush(self._brush)     # the outline's mirrored images (W4)
         if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
-                or overlays.balance is not old.balance):
+                or overlays.balance is not old.balance or overlays.protect != old.protect
+                or overlays.masked != old.masked):
             self.viewport().update()
 
     def set_cinematic_overlays(self, state):
@@ -380,10 +383,27 @@ class MapView(QGraphicsView):
         Steep by the editor's slope rule (cosmetic pens, scene units)."""
         shape, measured = self._feature_overlays.shape, self._feature_overlays.measure
         mirror, paths = self._feature_overlays.mirror, self._feature_overlays.balance
-        if shape is None and not measured and mirror is None and paths is None:
+        protect, masked = self._feature_overlays.protect, self._feature_overlays.masked
+        if shape is None and not measured and mirror is None and paths is None and not protect and not masked:
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
+        if protect:
+            # Protect regions (X1): dashed outlines.
+            pen = QPen(QColor(PROTECT_COLOUR), 2, Qt.PenStyle.DashLine)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for outline in protect:
+                painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y in outline])
+        if masked:
+            # The brush's masked or protected vertices (X1): grey dots.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(MASKED_COLOUR))
+            dot = 1.5 / scale
+            for x, y in masked:
+                painter.drawEllipse(QPointF(x / 20, -y / 20), dot, dot)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
         if paths is not None:
             # The balance report's paths (W6): one cached path per overlay.
             cached = getattr(self, "_balance_paths", None)

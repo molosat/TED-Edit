@@ -615,7 +615,8 @@ FEATURE_LIFT = 1.0
 MAGENTA, GREEN, YELLOW, WHITE, RED = 0xFFFF00FF, 0xFF00FF00, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFF4040
 CYAN = 0xFF40E0FF          # Ramp and Plateau outlines (W1)
 ORANGE = 0xFFFF9020        # the live mirror axes (W4)
-GREY = 0xFFB0B0B0          # the playable bounds' own centre, when not symmetric (W4)
+GREY = 0xFFB0B0B0          # the playable bounds' own centre, when not symmetric (W4); masked vertices (X1)
+PROTECT = 0xFFFFB000       # protect region outlines (X1)
 PATH_START = 0xFFFF60D0    # balance report: start-to-start paths (W6)
 PATH_PAD = 0xFF60FFB0      # balance report: each start's path to its nearest pad (W6)
 SHAPE_SURFACE_ALPHA = 0.2  # the predicted Ramp and Plateau surface (W1), drawn as an x-ray
@@ -750,6 +751,16 @@ def _cross(point, size, colour, flag=0.0):
     return _rows(np.asarray(segments, dtype=np.float64).reshape(-1, 3), np.full(len(segments) * 2, colour, np.uint32))
 
 
+def _crosses(points, heights, size, colour):
+    """``_cross`` at many world (x, y) points on the ground, built at once."""
+    xy = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    z = np.asarray(_ground(heights, xy, FEATURE_LIFT), dtype=np.float64)
+    x, y = xy[:, 0], xy[:, 1]
+    ends = np.stack([np.stack([x - size, y, z], 1), np.stack([x + size, y, z], 1),
+                     np.stack([x, y - size, z], 1), np.stack([x, y + size, z], 1)], axis=1).reshape(-1, 3)
+    return _rows(ends, np.full(len(ends), colour, np.uint32))
+
+
 def feature_overlay_lines(state, geometry=None):
     """Line rows for a FeatureOverlays: decal footprints and selection rings
     in magenta, the zone brush footprint (white) and stroke preview (green to
@@ -793,6 +804,11 @@ def feature_overlay_lines(state, geometry=None):
             parts.append(draped_polyline(path, heights, PATH_START))
         for path in paths.pads:
             parts.append(draped_polyline(path, heights, PATH_PAD))
+    for outline in getattr(state, "protect", ()):
+        parts.append(draped_polyline(outline, heights, PROTECT))
+    masked = getattr(state, "masked", ())
+    if masked:
+        parts.append(_crosses(masked, heights, 3, GREY))
     shape = getattr(state, "shape", None)
     if shape is not None:
         for outline in (shape.outline, *shape.images):

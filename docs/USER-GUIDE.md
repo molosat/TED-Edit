@@ -110,8 +110,28 @@ A refused object or feature edit appears in the status bar and changes
 nothing. This is where the application's kernel checks affect editing.
 Settings errors appear in the settings dock.
 
-When opening another map or closing with unsaved changes, the application
+When the map has unsaved edits, the application
 offers **Save**, **Discard** and **Cancel**.
+
+### The map sidecar file
+
+TED-Edit keeps its own data about a map, such as the protect regions (see
+**Terrain tools**), in a sidecar file beside it: `<map>.tededit.json` next to
+`<map>.ted`. The game and Petroglyph's editor never read it. A map without
+TED-Edit data has no sidecar.
+
+A sidecar change is an edit like any other: it is one **Undo** step and marks
+the map unsaved. When only the sidecar changed, **Save** writes the sidecar
+alone and leaves the map file untouched. **Save As** writes a sidecar beside
+the new copy. The status bar says whether the sidecar was written; if it could
+not be written, the map is still saved, TED-Edit warns, and the map stays
+unsaved so you can try again. Autosave and **Recover** carry the sidecar too.
+**Test in game** never copies it into the game folder.
+
+If the sidecar is unreadable, or was written by a newer TED-Edit, it is
+ignored and the status bar says why when the map opens. Protect regions that
+fall outside the map, or have fewer than three corners, are dropped with a
+message.
 
 ### Autosave and recovery
 
@@ -167,6 +187,14 @@ Finish any active brush or object drag before using them. All three commands wor
 with unsaved edits, and each adds one step to **Edit > Undo**. Undo restores
 the previous terrain, objects, features, lighting and settings; Redo reapplies
 the transform. A refused transform appears in the status bar and changes nothing.
+
+Protect regions (see **Terrain tools**) do not stop whole-map commands. When
+Shift, Rotate, Resize, Reset passability, Convert water, Load height map or
+Recompute heights would change protected vertices, TED-Edit first asks with
+the number of protected vertices it would change; **No** changes nothing.
+The regions move with the map on **Shift Map** and **Rotate Map**, and keep
+their coordinates on **Resize Map**; a region left outside the map is dropped
+with a message. Undo restores them with the map.
 
 ### Shift Map
 
@@ -387,6 +415,7 @@ The height brushes are:
 - **Flatten**: flatten terrain under the brush.
 - **Set height**: use the **Target height** value.
 - **Noise**: add height noise using **Noise seed**.
+- **Terrace**: snap terrain under the brush to level steps.
 
 Set **Shape** to `circle` or `square` and adjust **Radius** in world units.
 The `[` and `]` keys make the brush smaller and larger.
@@ -394,6 +423,63 @@ The `[` and `]` keys make the brush smaller and larger.
 **Strength** controls the brush amount. **Falloff** offers `smooth`,
 `linear`, `constant` and `spherical` profiles for the brush influence.
 **Target height** is enabled for Set height; **Noise seed** is enabled for Noise.
+
+**Flatten to** is `Press point`, the ground where the stroke starts, or
+`Pick from selection`, the average ground under the selected objects. With no
+selection, the stroke is refused and the status bar says why.
+
+**Stop at the water table** (Lower) stops lowering at the map's water table,
+and the vertices it brings there get Water passability. It is disabled when
+the map has no water table.
+
+### Terrace
+
+**Terrace** moves terrain under the brush toward evenly spaced levels.
+
+- **Terrace step** is the height between levels, in world units.
+- **Jitter** moves each level by up to half this fraction of a step. The
+  levels come from **Terrace seed**, so every stroke with the same seed uses
+  the same levels. **Re-roll** picks a new seed.
+- **Corner** is 0 for sharp steps; toward 1 the outer part of each step slopes
+  back toward the terrain.
+
+Each stroke is one undo entry labelled Terrace.
+
+### Mask filters
+
+The **Mask** group limits which vertices a brush, shape or fill may change.
+Height tools (with Ramp and Plateau), texture tools and passability tools
+each keep their own mask.
+
+- **Height at least** and **Height at most**, in world units (empty is off).
+- **Slope at least** and **Slope at most**, in degrees (0 and 90 are off).
+- **Texture slots**, **Passability** and **AI zones**: tick the values to
+  allow; none ticked allows any.
+- **Invert mask** changes only the vertices the mask refuses.
+
+While a mask is active, the vertices under the brush it refuses are drawn as
+grey dots in the 2D map and the 3D view. A stroke that changes nothing makes
+no undo entry.
+
+### Protect regions
+
+A protect region is an area no brush, shape, fill or paint can change.
+Choose **Protect** (after Plateau in the Tools dock; in Modern, an operation
+of the Height entry), then click three or more corners or `Shift`+drag a
+lasso, and press `Enter` or double-click. Each region is one undo entry.
+
+The regions are listed under **Protect regions** in the Layers dock (Modern:
+the Layers panel), with **Draw**, **Delete** and **Delete all**. Their
+outlines are drawn in orange in the 2D map and the 3D view while the
+**Protect regions** layer is shown. Mirror images never fall inside a region.
+Regions are saved in the map's sidecar file (see **Opening and saving maps**).
+
+### Round heights
+
+**Round heights...** rounds terrain heights to the **Round to** grid, over
+the whole map or inside the pending Plateau polygon (**Round**). It asks first
+with the number of vertices it will change, follows the height mask and the
+protect regions, and is one undo entry.
 
 ### Ramp and Plateau
 
@@ -429,6 +515,7 @@ handle to move it.
 - Click three or more corners, or `Shift`+drag to draw a lasso.
 - **Target** `Pick` uses the ground under the first corner. `Ctrl`+click
   anywhere to pick another height. `Typed` uses **Target height**.
+  `Pick from selection` uses the average ground under the selected objects.
 - **Tiers** snaps the target to the nearest multiple of its step; 0 is off.
 - **Border falloff** blends the edge into the terrain around it.
 - **Mode** is `Raise and lower`, `Raise only` or `Lower only`.

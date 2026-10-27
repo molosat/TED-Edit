@@ -116,3 +116,14 @@ def test_launch_injection(game):
         assert options["creationflags"] == subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         assert options["start_new_session"]
+
+
+def test_install_never_copies_the_sidecar(game, tmp_path):
+    from tededit import sidecar
+    source = tmp_path / "saved.ted"
+    source.write_bytes(b"map")
+    sidecar.write(sidecar.path_for(source), sidecar.Sidecar(
+        (sidecar.ProtectRegion("a", ((0.0, 0.0), (40.0, 0.0), (0.0, 40.0))),)))
+    target = testgame.install_test_map(source, game, game / "Mods/Test", "_MP_LAND_X")
+    assert list(target.parent.glob("*.tededit.json")) == []
+    assert [p.name for p in target.parent.iterdir()] == [target.name]

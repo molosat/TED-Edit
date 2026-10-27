@@ -166,6 +166,32 @@ def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
         candidate.retire()
 
 
+def test_an_edit_postpones_the_idle_page_prebuild(make_window, flat_map, app):
+    """The idle prebuild builds a whole page in one GUI turn; an edit
+    restarts its delay, and a pending chain stops while it runs, so the
+    prebuild never lands inside a run of edits."""
+    from tededit import brushes
+    from tededit.brushes import Brush
+    from tededit.ui.shells.right_panel import PREBUILD_DELAY_MS, PREBUILT
+    window = make_window()
+    window.show_document(flat_map)
+    assert switch(window, app, "modern") == (True, "")
+    panel = window.shell.right_panel
+    pending = [c for c in PREBUILT if c not in panel.pages]
+    assert pending, "the test needs a page left to prebuild"
+    panel._prebuild_timer.stop()
+    brushes.raise_height(window.document, Brush(radius=60, strength=20), (320, 320))
+    app.processEvents()
+    assert panel._prebuild_timer.isActive()
+    assert panel._prebuild_timer.remainingTime() > PREBUILD_DELAY_MS - 200
+    built = set(panel.pages)
+    panel.prebuild()                       # a chain step while the delay runs
+    assert set(panel.pages) == built
+    panel._prebuild_timer.stop()
+    panel.prebuild()                       # after the quiet delay
+    assert set(panel.pages) == built | {pending[0]}
+
+
 def test_missing_tool_pages_build_once_and_pin_defers_details(make_window, flat_map, monkeypatch, app):
     from tededit.ui.shells import context_bar, right_panel
     from tededit.ui.theme import unthemed_widgets

@@ -48,7 +48,7 @@ def register_gestures(registry):
     # while a shape is pending (Decision 4a), never as command shortcuts.
     row("shape.point", SHAPE_TOOLS, ("LMB",), ignored=())
     row("shape.pick_target", ("Plateau",), ("LMB",), ("Ctrl",), ignored=())
-    row("shape.lasso", ("Plateau",), ("LMB",), ("Shift",), ignored=())
+    row("shape.lasso", ("Plateau", "Protect"), ("LMB",), ("Shift",), ignored=())
     row("shape.handle", ("Ramp",), ("LMB",), ignored=(), priority=30)
     row("shape.commit", SHAPE_TOOLS, ("LMB",), ignored=(), trigger="double-click")
     # The Measure tool (W2, Decision 3): clicks add points.

@@ -360,3 +360,129 @@ def test_stale_lighting_survives_repeated_recovery(make_window, make_map, app):
         brushes.raise_height(fresh.document, Brush(radius=55, strength=25), (30, 30))
         autosave(fresh, app)
         crash(fresh)
+
+
+# -- Phase 8 M1: the map sidecar (P8-D4) -----------------------------------------
+
+from tededit import sidecar as sidecars  # noqa: E402
+
+REGION = sidecars.Sidecar((sidecars.ProtectRegion("Region 1", ((20.0, 20.0), (120.0, 20.0), (120.0, 120.0))),))
+
+
+def opened(window, make_map):
+    doc, raw = make_map(14, 14, lighting=True)
+    assert window.open_map(doc.path)
+    return window.document, raw
+
+
+def test_repeated_deferred_autosaves_warn_until_a_write_succeeds(make_window, make_map, app, monkeypatch):
+    """Autosave never stops in silence: three deferred cycles in a row show
+    a persistent warning; a successful write clears it."""
+    from tededit.autosave import AutosaveDeferred
+    window = make_window()
+    edited(window, make_map)
+    real = window.autosave.write
+    def deferred(*args, **kwargs):
+        raise AutosaveDeferred("cannot read map.json (sharing violation)")
+    monkeypatch.setattr(window.autosave, "write", deferred)
+    for strike in (1, 2):
+        autosave(window, app)
+        assert window.autosave_warning.isHidden(), strike
+    autosave(window, app)
+    assert not window.autosave_warning.isHidden()
+    text = window.autosave_warning.text()
+    assert text == "Autosave has failed 3 times: cannot read map.json (sharing violation). Save your work."
+    autosave(window, app)                       # it keeps retrying
+    assert "failed 4 times" in window.autosave_warning.text()
+    monkeypatch.setattr(window.autosave, "write", real)
+    autosave(window, app)
+    assert window.autosave_warning.isHidden() and window.autosave.exists()
+
+
+def test_sidecar_messages_show_on_open(make_window, make_map):
+    window = make_window()
+    doc, _ = make_map(14, 14, lighting=True)
+    sidecars.path_for(doc.path).write_text("{", encoding="utf-8")
+    assert window.open_map(doc.path)
+    assert "sidecar" in window.statusBar().currentMessage().lower()
+
+
+def test_close_with_only_a_sidecar_change_asks_to_save(make_window, make_map, monkeypatch):
+    window = make_window()
+    doc, raw = opened(window, make_map)
+    mtime = doc.path.stat().st_mtime_ns
+    doc.set_sidecar(REGION, label="Protect region")
+    asked = []
+    def question(*args, **kwargs):
+        asked.append(args)
+        return QMessageBox.StandardButton.Save
+    monkeypatch.setattr(QMessageBox, "question", question)
+    assert window.close()
+    assert asked
+    assert doc.path.read_bytes() == raw and doc.path.stat().st_mtime_ns == mtime
+    assert sidecars.read(sidecars.path_for(doc.path)) == (REGION, ())
+
+
+def test_autosave_and_recovery_carry_the_sidecar(make_window, make_map, app):
+    window = make_window()
+    doc, raw = opened(window, make_map)
+    doc.set_sidecar(REGION, label="Protect region")
+    autosave(window, app)
+    crash(window)
+    fresh = make_window()
+    orphans = fresh.autosave.orphans()
+    assert [o.map_sidecar for o in orphans] == [sidecars.to_json(REGION)]
+    for orphan in orphans:
+        orphan.release()
+    timer, seen = answer_recovery(app, "Recover")
+    try:
+        assert fresh.offer_recovery()
+    finally:
+        timer.stop()
+    recovered = fresh.document
+    assert recovered.sidecar == REGION and recovered.sidecar_dirty and recovered.dirty
+    assert doc.path.read_bytes() == raw
+    assert not sidecars.path_for(doc.path).exists()
+    # The take-over copy keeps the sidecar too.
+    meta = __import__("json").loads(fresh.autosave.meta_path.read_text(encoding="utf-8"))
+    assert meta["map_sidecar"] == sidecars.to_json(REGION)
+
+
+def test_save_status_names_the_sidecar(make_window, make_map, monkeypatch):
+    window = make_window()
+    doc, _ = opened(window, make_map)
+    doc.set_sidecar(REGION, label="Protect region")
+    assert window.save_map()
+    assert "sidecar: written" in window.statusBar().currentMessage()
+    brushes.raise_height(doc, Brush(radius=55, strength=25), (60, 40))
+    doc.set_sidecar(sidecars.Sidecar(), label="Delete protect region")
+    def refuse(path, value):
+        raise OSError("disk full")
+    monkeypatch.setattr(sidecars, "write", refuse)
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warned.append(args[2]))
+    # A partial save (the map written, the sidecar not) is a failed save.
+    assert not window.save_map()
+    assert "disk full" in window.statusBar().currentMessage()
+    assert warned and "disk full" in warned[0] and doc.dirty
+
+
+def test_close_after_a_partial_save_keeps_recovery_and_stays_open(make_window, make_map, app, monkeypatch):
+    """The map saves but its sidecar does not: close and quit refuse, the
+    recovery copy stays, and the warning says what was not saved."""
+    window = make_window()
+    doc, _ = opened(window, make_map)
+    brushes.raise_height(doc, Brush(radius=55, strength=25), (60, 40))
+    doc.set_sidecar(REGION, label="Protect region")
+    autosave(window, app)
+    assert window.autosave.exists()
+    def refuse(path, value):
+        raise OSError("disk full")
+    monkeypatch.setattr(sidecars, "write", refuse)
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warned.append(args[2]))
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Save)
+    assert not window.close()
+    assert window.autosave.exists()
+    assert warned and "protect regions" in warned[0] and "disk full" in warned[0]
+    assert doc.dirty and doc.sidecar_dirty and not doc.map_dirty

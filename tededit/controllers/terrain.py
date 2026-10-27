@@ -7,20 +7,22 @@ from dataclasses import replace
 
 import numpy as np
 
-from .. import brushes, fields, kernel, symmetry
+from .. import brushes, fields, kernel, masking, symmetry
 from ..brushes import Brush
 from ..raster import grid_to_world
+from ..protection import protection_confirm
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Parameter, Setting, StateSource, ValueState, Visibility
 
 # Ramp and Plateau (W1): gesture tools beside the height brushes, with no brush.
-SHAPE_TOOLS = ("Ramp", "Plateau")
-TOOL_NAMES = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise", *SHAPE_TOOLS,
+SHAPE_TOOLS = ("Ramp", "Plateau", "Protect")    # Protect (X1): Plateau's polygon, kept in the sidecar
+TOOL_NAMES = ("Select", "Place", "Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise", "Terrace",
+              *SHAPE_TOOLS,
               "Paint texture", "Paint passability", "Decals", "Tracks", "AI Zones", "Measure")
 LEGACY_BUTTON_TOOLS = TOOL_NAMES
 SESSION_TOOLS = (*LEGACY_BUTTON_TOOLS, "Water", "Environment", "Cinematics")
 BRUSH_SETTINGS = ("shape", "radius", "strength", "falloff", "target", "seed")
-HEIGHT_TOOLS = ("Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise")
+HEIGHT_TOOLS = ("Raise", "Lower", "Smooth", "Flatten", "Set height", "Noise", "Terrace")
 FAMILIES = {"height": HEIGHT_TOOLS, "texture": ("Paint texture",),
             "passability": ("Paint passability",)}
 
@@ -31,7 +33,7 @@ def family_of(tool):
 # Brush operations by tool; looked up on the brushes module at call time.
 OPERATIONS = {"Raise": "raise_height", "Lower": "lower_height", "Smooth": "smooth", "Flatten": "flatten",
               "Set height": "set_height", "Noise": "noise", "Paint texture": "paint_texture_slot",
-              "Paint passability": "paint_passability"}
+              "Paint passability": "paint_passability", "Terrace": "terrace"}
 
 
 def read_height_png(path):
@@ -95,6 +97,132 @@ def _height_map(controller):
     return Applicability.when(controller.height_map_available(), "Open an editable land map")
 
 
+NO_SELECTION = "Select an object to pick its ground height"
+NO_WATER_TABLE = "This map has no water table"
+
+
+def selection_ground(document, ids):
+    """The mean bilinear terrain height (world units) under the objects
+    ``ids``; None without a selection (Pick from selection, X1)."""
+    if document is None or document.heights is None:
+        return None
+    wanted = set(ids or ())
+    xy = [o.position[:2] for o in document.objects if o.objectid in wanted]
+    if not xy:
+        return None
+    from ..terrain import sample_heights
+    world = document.heights.astype(np.float32) * document.height_scale
+    points = np.asarray(xy, dtype=np.float64)
+    return float(np.mean(sample_heights(world, points[:, 0], points[:, 1])))
+
+
+def water_table_raw(controller):
+    """The water table in raw height units, None when unreadable."""
+    doc = controller.map_document
+    if doc is None or doc.heights is None:
+        return None
+    try:
+        value = controller.hub.water.record_value("table_height")
+    except Exception:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
+        return None
+    return float(value) / float(doc.height_scale)
+
+
+def _lower_water(controller):
+    if not (_terrain(controller) and controller.hub.tool() in ("Lower", "Raise")):
+        return Applicability.when(False, "Used by Lower")
+    return Applicability.when(water_table_raw(controller) is not None, NO_WATER_TABLE)
+
+
+def _round_scope_choices(controller):
+    from .schema import Choice
+    pending = controller.pending_plateau() is not None
+    return (Choice("Whole map", "Whole map"),
+            Choice("Plateau polygon", "Plateau polygon", pending, "" if pending else
+                   "Draw a Plateau with at least three corners first"))
+
+
+def _round_available(controller):
+    return Applicability.when(controller.height_map_available(), "Open an editable land map")
+
+
+# Brush mask filters (X1): one filter set per tool family, shared by the
+# family's tools (and, for height, by Ramp, Plateau and Round heights).
+MASK_SHARED = {"height": "the height brushes, Ramp, Plateau and Round heights",
+               "texture": "Paint texture and its Fill", "passability": "Paint passability"}
+
+
+def _mask_tools(family):
+    return (*FAMILIES[family], *(("Ramp", "Plateau") if family == "height" else ()))
+
+
+def _for_mask(family):
+    tools = _mask_tools(family)
+    return lambda c: Applicability.when(_terrain(c) and c.hub.tool() in tools,
+                                        f"Used by {MASK_SHARED[family]}")
+
+
+def _mask_height(c, value):
+    if value is None or (isinstance(value, (int, float)) and abs(value) <= 100000):
+        return ""
+    return "Expected a world height, or off"
+
+
+def _int_set(c, value):
+    if isinstance(value, frozenset) and all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+        return ""
+    return "Expected a set of values"
+
+
+def _zone_choices(controller):
+    doc = controller.map_document
+    zones = getattr(doc, "zones", None) or ()
+    return tuple((index, f"{index}: {zone.name or 'Zone'}") for index, zone in enumerate(zones))
+
+
+def mask_settings(family):
+    """The family's mask filters (group "Mask"): height and slope ranges,
+    slots, codes, zones and Invert. Empty sets mean any value."""
+    applies, shared = _for_mask(family), MASK_SHARED[family]
+    tip = f" (shared by {shared})"
+    return (
+        Setting("mask_height_min", float, None, "Height at least", "Mask", 40, editor_id="optional_number",
+                applicability=applies, validation=_mask_height,
+                tooltip="Change only vertices at least this high, in world units" + tip),
+        Setting("mask_height_max", float, None, "Height at most", "Mask", 41, editor_id="optional_number",
+                applicability=applies, validation=_mask_height,
+                tooltip="Change only vertices at most this high, in world units" + tip),
+        Setting("mask_slope_min", float, 0.0, "Slope at least", "Mask", 42, range=(0.0, 90.0), decimals=1,
+                applicability=applies, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Degrees from the editor's terrain normal (0 = off)" + tip),
+        Setting("mask_slope_max", float, 90.0, "Slope at most", "Mask", 43, range=(0.0, 90.0), decimals=1,
+                applicability=applies, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Degrees from the editor's terrain normal (90 = off)" + tip),
+        Setting("mask_slots", object, frozenset(), "Texture slots", "Mask", 44, editor_id="choice_set",
+                choices=_slot_choices, applicability=applies, validation=_int_set,
+                tooltip="Change only vertices painted with these slots (none ticked = any)" + tip),
+        Setting("mask_codes", object, frozenset(), "Passability", "Mask", 45, editor_id="passability_codes",
+                applicability=applies, validation=_int_set,
+                tooltip="Change only vertices with these passability codes (none ticked = any)" + tip),
+        Setting("mask_zones", object, frozenset(), "AI zones", "Mask", 46, editor_id="choice_set",
+                choices=_zone_choices, applicability=applies, validation=_int_set,
+                tooltip="Change only vertices in these AI zones (none ticked = any)" + tip),
+        Setting("mask_invert", bool, False, "Invert mask", "Mask", 47, applicability=applies,
+                tooltip="Change only the vertices the mask refuses" + tip),
+    )
+
+
+def _slot_choices(controller):
+    doc = controller.map_document
+    if doc is None:
+        return ()
+    maximum = kernel.layer_index_max()
+    return tuple((slot, f"{slot}: {name}") for slot, name in enumerate(doc.layer_names)
+                 if name and slot <= maximum)
+
+
 class TerrainController(ToolController):
     """Shared by the terrain tools: refresh when the active tool changes."""
 
@@ -117,6 +245,18 @@ class TerrainController(ToolController):
     def scale_radius(self, factor):
         low, high = self.setting("radius").bounds(self)
         return self.set("radius", min(high, max(low, round(self.get("radius") * factor, 2))))
+
+    def filters(self):
+        """The family's mask filters as ``scatter.Filters`` (X1)."""
+        if "mask_invert" not in self._settings:
+            return masking.MASK_OFF
+        slope_max = self.get("mask_slope_max")
+        return masking.Filters(
+            max_slope=0.0 if slope_max >= 90.0 else float(slope_max), slope_min=float(self.get("mask_slope_min")),
+            height_min=self.get("mask_height_min"), height_max=self.get("mask_height_max"),
+            codes=frozenset(self.get("mask_codes")) or None, slots=frozenset(self.get("mask_slots")) or None,
+            zones=frozenset(self.get("mask_zones")) or None, skip_occupied=False,
+            invert=bool(self.get("mask_invert")))
 
 
 class HeightController(TerrainController):
@@ -144,10 +284,40 @@ class HeightController(TerrainController):
         Setting("seed", int, 0, "Noise seed", "Brush", 5, range=(-2147483647, 2147483647),
                 applicability=_for_tool("Noise")),
         Setting("build_up", bool, False, "Build up while held", "Brush", 6, applicability=_brush_control),
+        # Terrace (X1): levels every step world units, seeded jitter, a sloped corner.
+        Setting("terrace_step", float, 50.0, "Terrace step", "Terrace", 20, range=(1.0, 10000.0), decimals=1,
+                applicability=_for_tool("Terrace"), commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="World units between terrace levels"),
+        Setting("terrace_jitter", float, 0.0, "Jitter", "Terrace", 21, range=(0.0, 1.0), decimals=2,
+                applicability=_for_tool("Terrace"), commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Moves each level by up to half this fraction of a step (seeded; 0 = even levels)"),
+        Setting("terrace_corner", float, 0.0, "Corner", "Terrace", 22, range=(0.0, 1.0), decimals=2,
+                applicability=_for_tool("Terrace"), commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="0 = sharp steps; toward 1 the outer part of each step slopes back to the terrain"),
+        Setting("terrace_seed", int, 1, "Terrace seed", "Terrace", 23, range=(0, 2**31 - 1),
+                applicability=_for_tool("Terrace"), commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="The seed of the levels' jitter; one seed gives the same levels to every stroke"),
+        # Small items (X1).
+        Setting("flatten_source", str, "Press point", "Flatten to", "Brush", 24,
+                choices=(("Press point", "Press point"), ("Pick from selection", "Pick from selection")),
+                applicability=_for_tool("Flatten"),
+                tooltip="Press point: the height under the first stamp; Pick from selection: the mean "
+                        "ground height under the selected objects"),
+        Setting("lower_water", bool, False, "Stop at the water table", "Brush", 25,
+                applicability=_lower_water,
+                tooltip="Lower stops at the water table, and the vertices it brings there get the Water "
+                        "passability code (an explicit passability write)"),
+        Setting("round_step", float, 10.0, "Round to", "Round heights", 26, range=(0.5, 1000.0), decimals=1,
+                applicability=_round_available, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Round heights to a grid of this many world units"),
+        Setting("round_scope", str, "Whole map", "Round", "Round heights", 27, choices=_round_scope_choices,
+                applicability=_round_available,
+                tooltip="The whole map, or the vertices inside the pending Plateau polygon"),
         Setting("height_min", float, 0.0, "Min", "Height Map", 6, range=_height_bounds, decimals=3,
                 applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("height_max", float, 0.0, "Max", "Height Map", 7, range=_height_bounds, decimals=3,
                 applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED),
+        *mask_settings("height"),
     )
     SETTINGS = tuple(replace(s, surface="bar") if s.name in BRUSH_SETTINGS else s for s in SETTINGS)
     COMMANDS = (
@@ -157,6 +327,10 @@ class HeightController(TerrainController):
                 legacy_alias="Recompute height map"),
         Command("height.export_png", "Export PNG...", "export_png", parameters=(Parameter("path", str, "PNG file"),),
                 availability=_height_map, transaction_boundary="file", legacy_alias="Export height map"),
+        Command("height.round", "Round heights...", "round_heights", availability=_round_available,
+                tooltip="Round heights to the Round to grid, with the height mask (asks with a count first)"),
+        Command("height.terrace_reroll", "Re-roll", "terrace_reroll", availability=_for_tool("Terrace"),
+                transaction_boundary="none", tooltip="A new Terrace seed (new jittered levels)"),
         Command("brush.smaller", "Smaller brush", "smaller", target_document="none", shortcut=("[",),
                 transaction_boundary="none", scope="viewport"),
         Command("brush.larger", "Larger brush", "larger", target_document="none", shortcut=("]",),
@@ -175,6 +349,75 @@ class HeightController(TerrainController):
     def scale_radius(self, factor):
         low, high = self.setting("radius").bounds(self)
         self.set("radius", min(high, max(low, round(self.get("radius") * factor, 2))))
+
+    def pending_plateau(self):
+        """The pending Plateau polygon (at least three distinct corners), else None."""
+        shape = getattr(self.hub, "shape", None)
+        if shape is None or self.hub.tool() != "Plateau" or len(set(shape.points)) < 3:
+            return None
+        return tuple(shape.points)
+
+    def round_heights(self):
+        """Round heights (X1): to a grid of ``round_step`` world units over
+        the whole map or the pending Plateau polygon, times the height mask
+        and the protect regions; confirms with the count; one undo entry."""
+        from .. import masking, shaping
+        doc = self.map_document
+        if doc is None or not doc.editable or doc.heights is None:
+            self.report("warning", "Open an editable land map")
+            return False
+        self.hub.end_stroke()
+        height, width = doc.heights.shape
+        rows, cols = slice(0, height), slice(0, width)
+        weight = np.ones((height, width), dtype=np.float32)
+        if self.get("round_scope") == "Plateau polygon":
+            polygon = self.pending_plateau()
+            if polygon is None:
+                self.report("warning", "Round heights: draw a Plateau with at least three corners first")
+                return False
+            x, y = shaping._grid(rows, cols)
+            weight = shaping.inside_polygon(shaping._distinct(polygon), x, y).astype(np.float32)
+        window = masking.apply_to_window(doc, shaping.Window(rows, cols, weight, np.zeros(weight.shape)),
+                                         self.filters())
+        step = float(self.get("round_step"))
+        old = doc.heights
+        rounded = shaping.round_heights(old, step, doc.height_scale)
+        new = np.where(window.weight > 0, rounded, old).astype(np.int16)
+        count = int(np.count_nonzero(new != old))
+        if not count:
+            self.report("info", f"Round heights: every vertex is already on a {step:g}-unit grid")
+            return False
+        if not self.prompts.confirm("Round heights",
+                                    f"Round {count} vertices to a {step:g}-unit grid? This can be undone."):
+            return False
+        from ..terrain import sample_heights
+        world = old.astype(np.float32) * doc.height_scale
+        objects = tuple(doc.objects)
+        xy = np.array([o.position[:2] for o in objects], dtype=np.float64).reshape(-1, 2)
+        ground = sample_heights(world, xy[:, 0], xy[:, 1]) if len(objects) else ()
+        offsets = {o.objectid: o.position[2] - float(z) for o, z in zip(objects, ground)}
+        try:
+            self.hub.pending_window = ((rows, cols), "heights")
+            doc.apply_shape(rows, cols, new, label="Round heights", offsets=offsets)
+        except Exception as exc:
+            self.report("error", f"Round heights refused: {kernel.error_message(exc)}")
+            return False
+        finally:
+            self.hub.pending_window = None
+        self.report("info", f"Rounded {count} vertices to a {step:g}-unit grid")
+        return True
+
+    def terrace_reroll(self):
+        from .spline_tool import reroll
+        return self.set("terrace_seed", reroll(self.get("terrace_seed")))
+
+    def terrace_levels(self, document):
+        """The levels for this press: from ``rng_for(terrace_seed, 0)``, so
+        every stroke with one seed shares them."""
+        from ..seeded import rng_for
+        step = float(self.get("terrace_step"))
+        return brushes.terrace_levels(step, float(self.get("terrace_jitter")),
+                                      rng_for(self.get("terrace_seed"), 0), document.height_scale)
 
     def smaller(self):
         controller = self.hub.by_id(family_of(self.hub.tool()) or "height")
@@ -224,9 +467,14 @@ class HeightController(TerrainController):
             if (w, h) != (doc.width, doc.height) and not self.prompts.confirm(
                     "Resize map", f"The image is {w} × {h}; the map is {doc.width} × {doc.height}. Resize the map to the image?"):
                 return False
-            changed, resized = doc.load_height_map(red, self.get("height_min"), self.get("height_max"))
+            confirm = protection_confirm(self.prompts, "Load height map", (w, h) != (doc.width, doc.height))
+            changed, resized = doc.load_height_map(red, self.get("height_min"), self.get("height_max"),
+                                                   confirm=confirm)
         except Exception as exc:
             self.report("error", kernel.error_message(exc))
+            return False
+        if confirm.declined:
+            self.report("info", confirm.message)
             return False
         if resized:
             self.report("info", f"Height map loaded; map resized to {doc.width} x {doc.height} vertices "
@@ -236,10 +484,15 @@ class HeightController(TerrainController):
         return changed
 
     def recompute(self):
+        confirm = protection_confirm(self.prompts, "Recompute height map")
         try:
-            changed = self.map_document.recompute_height_map(self.get("height_min"), self.get("height_max"))
+            changed = self.map_document.recompute_height_map(
+                self.get("height_min"), self.get("height_max"), confirm=confirm)
         except Exception as exc:
             self.report("error", kernel.error_message(exc))
+            return False
+        if confirm.declined:
+            self.report("info", confirm.message)
             return False
         self.report("info", "Height map recomputed" if changed else "Height map unchanged")
         return changed
@@ -258,15 +511,6 @@ class HeightController(TerrainController):
         return True
 
 
-def _slot_choices(controller):
-    doc = controller.map_document
-    if doc is None:
-        return ()
-    maximum = kernel.layer_index_max()
-    return tuple((slot, f"{slot}: {name}") for slot, name in enumerate(doc.layer_names)
-                 if name and slot <= maximum)
-
-
 class TextureController(TerrainController):
     id = "texture"
     title = "Texture"
@@ -281,6 +525,7 @@ class TextureController(TerrainController):
                 applicability=_for_tool("Paint texture"), surface="bar"),
         Setting("layer_material", object, None, "Material settings", "Material Settings", 7,
                 state_source=StateSource.RECORDS, editor_id="layer_material", applicability=_for_tool("Paint texture")),
+        *mask_settings("texture"),
     )
 
     def attached(self):
@@ -324,8 +569,12 @@ class TextureController(TerrainController):
             # Live mirror (W4): the click's vertex images seed the fill too.
             mirrored = tuple((round(mx / 20), round(my / 20)) for mx, my, _k in symmetry.images(
                 mode, int(gx) * 20.0, int(gy) * 20.0, doc.width, doc.height))
+        filters = self.filters()
+        allowed = None
+        if doc is not None and doc.layers is not None and masking.active(filters):
+            allowed = masking.window_mask(doc, slice(0, doc.height), slice(0, doc.width), filters)
         try:
-            return brushes.flood_fill_layer(doc, (gx, gy), self.get("slot"), mirrored=mirrored)
+            return brushes.flood_fill_layer(doc, (gx, gy), self.get("slot"), mirrored=mirrored, allowed=allowed)
         except Exception as exc:
             self.report("error", kernel.error_message(exc))
             return 0
@@ -375,7 +624,10 @@ def _map_command(controller, kind, label, *, confirm=False):
     hub = controller.hub
     try:
         hub.pending_window = (None, "passability")
-        getattr(doc, kind)()
+        protected = protection_confirm(controller.prompts, label)
+        if not getattr(doc, kind)(confirm=protected):
+            controller.report("info", protected.message if protected.declined else f"{label}: no cells changed")
+            return 0
         count = int(np.count_nonzero(before != doc.passability))
         controller.report("info", f"{label}: {count} cells changed")
         return count
@@ -397,6 +649,7 @@ class PassabilityController(TerrainController):
         Setting("code", int, None, "Passability code", "Brush", 7,
                 choices=lambda c: tuple((code, f"{name} (0x{code:X})") for code, name in c.codes.items()),
                 applicability=_for_tool("Paint passability"), surface="bar"),
+        *mask_settings("passability"),
     )
     COMMANDS = (
         Command("passability.reset", "Reset Passability", "reset", availability=_passability_edit),
@@ -631,6 +884,9 @@ class StrokeEngine:
         self.base_tool = None
         self.elapsed = 0.0
         self.mirror = "Off"        # live mirror (W4), read once at the press
+        self.filters = None        # the family's mask filters (X1), read once at the press
+        self.terrace = None        # Terrace's levels, step and corner (X1), read once at the press
+        self.water_floor = None    # Lower respects water: the table in raw units (X1)
 
     @property
     def active(self):
@@ -653,8 +909,15 @@ class StrokeEngine:
         effective = "Smooth" if mode == "smooth" and tool in HEIGHT_TOOLS else tool
         if mode == "invert" and tool in ("Raise", "Lower"):
             effective = "Lower" if tool == "Raise" else "Raise"
+        picked = None
+        if effective == "Flatten" and hub.height.get("flatten_source") == "Pick from selection":
+            picked = selection_ground(doc, hub.objects.selected_ids())
+            if picked is None:
+                hub.height.report("warning", NO_SELECTION)
+                return False
         self.document = doc
         self.mirror = hub.session_controller.mirror_mode()
+        self.filters = hub.by_id(family_of(tool)).filters()
         self.bounds, self.offsets, self.original_positions = None, {}, {}
         self.preflighted_objects.clear()
         if tool in HEIGHT_TOOLS:
@@ -672,7 +935,17 @@ class StrokeEngine:
                 return False
         self.settings = (effective, hub.brush_for(tool), hub.height.get("target"), hub.height.get("seed"),
                          hub.texture.get("slot"), hub.passability.get("code"))
-        doc.begin_stroke(effective)
+        # Terrace (X1): the levels and their shape, read once at the press.
+        self.terrace = ({"levels": hub.height.terrace_levels(doc), "step": float(hub.height.get("terrace_step")),
+                         "corner": float(hub.height.get("terrace_corner"))} if effective == "Terrace" else None)
+        # Lower respects water (X1): the floor in raw units, read at the press
+        # whenever the option is on for Raise or Lower, so a Raise that Ctrl
+        # turns into Lower mid-stroke stops at the table too.
+        self.water_floor = (water_table_raw(hub.height)
+                            if tool in ("Raise", "Lower") and hub.height.get("lower_water") else None)
+        stroke = doc.begin_stroke(effective)
+        if picked is not None:
+            stroke.flatten_height = picked
         self.position = np.array(grid_to_world(gx, gy), dtype=float)
         self.distance = 0
         self.elapsed = 0.0
@@ -686,9 +959,10 @@ class StrokeEngine:
         tool, brush, target, seed, slot, code = self.settings
         plane = "layers" if tool == "Paint texture" else "passability" if tool == "Paint passability" else "heights"
         kwargs = {"Set height": {"target": target}, "Noise": {"seed": seed},
-                  "Paint texture": {"slot": slot}, "Paint passability": {"code": code}}.get(tool, {})
+                  "Paint texture": {"slot": slot}, "Paint passability": {"code": code},
+                  "Terrace": self.terrace}.get(tool) or {}
         if self.mirror == "Off":
-            rows, columns, _ = brushes.weights(brush, centre, doc.width, doc.height)
+            rows, columns, weight = brushes.weights(brush, centre, doc.width, doc.height)
         else:
             # Live mirror (W4): one operation over the union of the stamp's
             # images, their weights combined by maximum (P7-K2); Flatten's
@@ -698,6 +972,13 @@ class StrokeEngine:
             kwargs = {**kwargs, "window": (rows, columns, weight)}
             if tool == "Noise":
                 kwargs["canonical"] = canonical
+        if masking.active(self.filters):
+            # Mask filters (X1): the stamp's weight, mirrored images
+            # included, is 0 where the vertex the image lands on is refused.
+            mask = masking.window_mask(doc, rows, columns, self.filters)
+            kwargs = {**kwargs, "window": (rows, columns, (weight * mask).astype(np.float32))}
+        if tool == "Lower" and self.water_floor is not None:
+            kwargs = {**kwargs, "floor": self.water_floor}
         hub.pending_window = ((rows, columns), plane)
         try:
             before = doc.heights[rows, columns].copy() if plane == "heights" else None
@@ -707,6 +988,9 @@ class StrokeEngine:
                 self.preflighted_objects.update(doc.preflight_reseat(
                     self.offsets, bounds, checked=self.preflighted_objects))
             getattr(brushes, OPERATIONS[tool])(doc, brush, centre, **kwargs)
+            if tool == "Lower" and self.water_floor is not None:
+                stamp = kwargs.get("window", (rows, columns, weight))
+                brushes.mark_water(doc, stamp[0], stamp[1], stamp[2], self.water_floor)
             if before is not None:
                 ys, xs = np.nonzero(before != doc.heights[rows, columns])
                 if len(ys):
@@ -817,6 +1101,9 @@ class StrokeEngine:
         self.distance = 0.0
         self.base_tool = None
         self.mirror = "Off"
+        self.filters = None
+        self.terrace = None
+        self.water_floor = None
 
     def end(self):
         return self.hub.end_stroke()

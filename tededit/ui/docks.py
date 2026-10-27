@@ -63,6 +63,13 @@ class LayersDock(QDockWidget):
         self.elevation = QCheckBox("Elevation colours")
         self.binder.bind(self.elevation, "view.elevation")
         layout.addWidget(self.elevation)
+        # Protect regions (X1): the list with Draw, Delete and Delete all.
+        from .protect_list import ProtectList
+        layout.addWidget(QLabel("Protect regions"))
+        self.protect_list = ProtectList(self.controllers.protect, body)
+        self.binder.bind(self.protect_list, "protect.regions")
+        self.protect_list.bind_commands(self.binder)
+        layout.addWidget(self.protect_list)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
@@ -455,6 +462,13 @@ class ToolsDock(QDockWidget):
                 self.binder.register_editor(f"{family}.{name}", getattr(self, name))
         layout.addLayout(form)
         self._build_shape_form(layout)
+        # Brush mask filters (X1): one group per tool family.
+        self.mask_groups = {}
+        for family in ("height", "texture", "passability"):
+            group = self._mask_controls(family, body)
+            self.mask_groups[family] = group
+            layout.addWidget(group)
+        self._build_height_extras(layout, body)
         self.build_up = QCheckBox("Build up while held")
         self.binder.bind(self.build_up, "height.build_up")
         layout.addWidget(self.build_up)
@@ -526,6 +540,90 @@ class ToolsDock(QDockWidget):
         self.binder.register_editor("measure.segments", self.measure_segments)
         layout.addWidget(self.measure_segments)
 
+    def _mask_controls(self, family, parent):
+        """The family's mask filters (X1), bound to ``<family>.mask_*``."""
+        from .scatter_editors import ChoiceChecklist, CodeChecklist, OptionalNumber
+        controller = getattr(self.controllers, family)
+        group = QGroupBox(f"{family.capitalize()} mask", parent)
+        group.setObjectName(f"{family}MaskGroup")
+        form = QVBoxLayout(group)
+        for name, widget in (("mask_height_min", OptionalNumber("On", group, low=-100000.0, high=100000.0)),
+                             ("mask_height_max", OptionalNumber("On", group, low=-100000.0, high=100000.0)),
+                             ("mask_slope_min", QDoubleSpinBox(group)), ("mask_slope_max", QDoubleSpinBox(group)),
+                             ("mask_slots", ChoiceChecklist((), group)), ("mask_codes", CodeChecklist(group)),
+                             ("mask_zones", ChoiceChecklist((), group)),
+                             ("mask_invert", QCheckBox("Invert mask", group))):
+            key = f"{family}.{name}"
+            setting = controller.setting(name)
+            widget.setObjectName(key)
+            if setting.tooltip:
+                widget.setToolTip(setting.tooltip)
+            if not isinstance(widget, QCheckBox):
+                form.addWidget(QLabel(setting.label, group))
+            form.addWidget(widget)
+            self.binder.bind(widget, key)
+        return group
+
+    def _height_group(self, title, name, keys, commands, parent):
+        """A group of height settings and command buttons (Phase 8 X1)."""
+        group = QGroupBox(title, parent)
+        group.setObjectName(name)
+        form = QFormLayout(group)
+        for key in keys:
+            setting = self.controllers.height.setting(key.split(".", 1)[1])
+            if setting.type is bool:
+                control = QCheckBox(setting.label, group)
+            elif setting.choices is not None:
+                control = QComboBox(group)
+            elif setting.type is int:
+                control = QSpinBox(group)
+            else:
+                control = QDoubleSpinBox(group)
+                control.setDecimals(setting.decimals or 3)
+            control.setObjectName(key)
+            if setting.tooltip:
+                control.setToolTip(setting.tooltip)
+            form.addRow("" if setting.type is bool else setting.label, control)
+            self.binder.bind(control, key)
+            self.height_controls[key] = control
+        for cid in commands:
+            _controller, command = self.controllers.registry.command(cid)
+            button = QPushButton(command.label, group)
+            button.setObjectName(cid)
+            self.binder.bind_command(button, cid)
+            form.addRow(button)
+            self.height_controls[cid] = button
+        return group
+
+    def _build_height_extras(self, layout, parent):
+        """Terrace's settings and Re-roll, Flatten's source, Lower's water
+        stop and Round heights (Phase 8 X1), shown with their tools."""
+        self.height_controls = {}
+        self.terrace_box = self._height_group(
+            "Terrace", "terraceGroup", ("height.terrace_step", "height.terrace_jitter", "height.terrace_corner",
+                                        "height.terrace_seed"), ("height.terrace_reroll",), parent)
+        self.flatten_box = self._height_group("Flatten", "flattenGroup", ("height.flatten_source",), (), parent)
+        self.lower_box = self._height_group("Lower", "lowerGroup", ("height.lower_water",), (), parent)
+        self.round_box = self._height_group("Round heights", "roundGroup", ("height.round_step", "height.round_scope"),
+                                            ("height.round",), parent)
+        for box in (self.terrace_box, self.flatten_box, self.lower_box, self.round_box):
+            layout.addWidget(box)
+
+    def _sync_height_extras(self):
+        from ..controllers.terrain import HEIGHT_TOOLS
+        tool = self.tool
+        self.terrace_box.setVisible(tool == "Terrace")
+        self.flatten_box.setVisible(tool == "Flatten")
+        self.lower_box.setVisible(tool in ("Lower", "Raise"))
+        self.round_box.setVisible(tool in (*HEIGHT_TOOLS, "Ramp", "Plateau"))
+
+    def _sync_mask_box(self):
+        from ..controllers.terrain import family_of
+        tool = self.tool
+        shown = "height" if tool in ("Ramp", "Plateau") else family_of(tool)
+        for family, group in self.mask_groups.items():
+            group.setVisible(family == shown)
+
     def _sync_shape_form(self):
         from ..controllers.terrain import SHAPE_TOOLS
         tool = self.tool
@@ -535,7 +633,8 @@ class ToolsDock(QDockWidget):
         for key, control in self.shape_controls.items():
             ramp = key.startswith(("shape.ramp_", "shape.keep_walkable"))
             plateau = key.startswith("shape.plateau_")
-            shown = (not ramp or tool == "Ramp") and (not plateau or tool == "Plateau")
+            shown = ((not ramp or tool == "Ramp") and (not plateau or tool == "Plateau")
+                     and tool != "Protect")          # Protect has no settings, only the polygon
             control.setVisible(shown)
             label = self._shape_form.labelForField(control)
             if label is not None:
@@ -601,6 +700,8 @@ class ToolsDock(QDockWidget):
     def _sync_buttons(self):
         self._bind_brush()
         self._sync_shape_form()
+        self._sync_mask_box()
+        self._sync_height_extras()
         self.texture_mode.setVisible(self.tool == "Paint texture")
         self._brush_form.labelForField(self.texture_mode).setVisible(self.tool == "Paint texture")
         choices = {c.value: c for c in self.controller.choices("tool")}

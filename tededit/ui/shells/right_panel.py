@@ -35,7 +35,9 @@ PAGE_OWNS = {"cinematic_keys": ("cinematics.", "cinematic."), "replay_events": (
 # The document a tool's edits target, named in the Tool Details header.
 PAGE_TARGETS = {"cinematics": ("cinematic", "Cinematic"), "events": ("replay", "Replay")}
 # Commands a setting's control runs, so the setting reaches them.
-SETTING_COMMANDS = {"zones.zone_mode": tuple(f"zones.{mode}" for mode in ZONE_MODES)}
+SETTING_COMMANDS = {"zones.zone_mode": tuple(f"zones.{mode}" for mode in ZONE_MODES),
+                    # The protect regions list carries its own buttons (Phase 8 X1).
+                    "protect.regions": ("protect.draw", "protect.delete", "protect.clear")}
 # Commands placed inside a setting group rather than below the page.
 COMMAND_GROUPS = {
     **dict.fromkeys(("height.recompute", "height.load_png", "height.export_png"), "Height Map"),
@@ -63,7 +65,8 @@ PREBUILD_DELAY_MS = 500
 
 
 def layer_setting(key):
-    return key.startswith("view.") and (key.endswith(("_visible", "_opacity")) or key == "view.faction_filter")
+    return key == "protect.regions" or (
+        key.startswith("view.") and (key.endswith(("_visible", "_opacity")) or key == "view.faction_filter"))
 
 
 class RightPanel(QWidget):
@@ -98,12 +101,16 @@ class RightPanel(QWidget):
         for signal in (session.document_replaced, session.document_edited, session.history_changed):
             self.scope._links.connect(signal, self._target_changed)
         # One restartable timer: the prebuild starts PREBUILD_DELAY_MS after
-        # the latest open or switch, not after an earlier one.
+        # the latest open, switch or edit, not after an earlier one. A page
+        # build is one GUI turn of 150-250 ms on the real map (the Environment
+        # page); during editing it held the GIL through a minimap worker
+        # (2026-10-26: a 30 ms worker step in test_real_map_minimap_metrics),
+        # so an edit postpones it until editing pauses.
         self._prebuild_timer = QTimer(self)
         self._prebuild_timer.setSingleShot(True)
         self._prebuild_timer.setInterval(PREBUILD_DELAY_MS)
         self._prebuild_timer.timeout.connect(self.prebuild)
-        for signal in (session.document_replaced, window.interface_switcher.finished):
+        for signal in (session.document_replaced, session.document_edited, window.interface_switcher.finished):
             self.scope._links.connect(signal, self._schedule_prebuild)
         self.scroll = QScrollArea(self.details)
         self.scroll.setWidgetResizable(True)
@@ -225,8 +232,9 @@ class RightPanel(QWidget):
         window = self.window
         switcher = getattr(window, "interface_switcher", None)
         if getattr(window, "_closed", False) or getattr(getattr(window, "shell", None), "right_panel", None) is not self \
-                or window.document is None or (switcher is not None and switcher.pending is not None):
-            return
+                or window.document is None or (switcher is not None and switcher.pending is not None) \
+                or self._prebuild_timer.isActive():
+            return      # a later open, switch or edit rescheduled it
         for controller_id in PREBUILT:
             if controller_id not in self.pages:
                 self._build_page(controller_id)          # built hidden; shown pages are always built

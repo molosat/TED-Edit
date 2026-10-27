@@ -49,6 +49,8 @@ class FeatureOverlays:
     measure: tuple = ()                  # world (x, y) points of the Measure polyline (W2)
     mirror: MirrorOverlay | None = None  # the live mirror's axes (W4); the brush outline's images follow it
     balance: object = None               # the balance report's BalanceOverlay (W6), equal by identity
+    protect: tuple = ()                  # closed world outlines of the protect regions (X1)
+    masked: tuple = ()                   # world (x, y) of brush vertices the mask or a region keeps (X1)
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
@@ -446,6 +448,7 @@ class ViewportInput(QObject):
             self.controllers.session.document_replaced.disconnect(self._push_mirror)
             self.controllers.session_controller.map_configured.disconnect(self._push_mirror)
             self.controllers.gameplay.overlay_changed.disconnect(self._push_balance)
+            self.controllers.protect.overlay_changed.disconnect(self._push_protect)
         self.controllers = controllers
         # A frame change, a save or a swap cancels a marker drag in the controller;
         # the router then releases its capture and clears the drag overlay.
@@ -469,10 +472,12 @@ class ViewportInput(QObject):
         controllers.session.document_replaced.connect(self._push_mirror)
         controllers.session_controller.map_configured.connect(self._push_mirror)
         controllers.gameplay.overlay_changed.connect(self._push_balance)
+        controllers.protect.overlay_changed.connect(self._push_protect)
         self._push_shape()
         self._push_measure()
         self._push_mirror()
         self._push_balance()
+        self._push_protect()
 
     @property
     def effective_tool(self):
@@ -814,6 +819,14 @@ class ViewportInput(QObject):
         overlay = self.controllers.gameplay.balance_overlay()
         if overlay is not self._feature_overlays.balance:
             self._push_features(balance=overlay)
+
+    def _push_protect(self):
+        """The protect regions' outlines and the masked-vertex preview (X1)."""
+        protect = self.controllers.protect
+        outlines = getattr(protect, "outlines", tuple)()
+        masked = protect.masked_points()
+        if outlines != self._feature_overlays.protect or masked != self._feature_overlays.masked:
+            self._push_features(protect=outlines, masked=masked)
 
     def _push_measure(self):
         points = tuple(self.controllers.measure.points)

@@ -71,7 +71,7 @@ def test_refresh_count_and_refusal(window, passreset_map, monkeypatch, kind, lab
     window.redo_action.trigger()
     np.testing.assert_array_equal(window.model.passability, doc.passability)
     before = snapshot(doc)
-    def refuse():
+    def refuse(**kwargs):
         raise kernel.WriteRefusal("passability-refused", "Synthetic refusal")
     monkeypatch.setattr(doc, kind, refuse)
     getattr(window, kind + "_action").trigger()

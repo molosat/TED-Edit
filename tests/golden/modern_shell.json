@@ -28,14 +28,14 @@
     ]
   },
   "height_details_unpinned": {
-    "sha256": "4b9b06cf84e54066a219c78558b2891dadfe9c56b48968ff2536e0f531e9b9f1",
+    "sha256": "a305ec9c07c4ec0eee187643459d73557a0c69d6a023d226a43372891eb9ed39",
     "size": [
       1280,
       800
     ]
   },
   "height_details_pinned": {
-    "sha256": "29048584f8547089f0492e2bbe88913ca2b13b49aacb696b1f77d212e7ef71c9",
+    "sha256": "ec22d8a8da2ff89320ff64474427988aac6e31239f627b6adebe037a7ea4c602",
     "size": [
       1280,
       800
@@ -259,7 +259,7 @@
     ]
   },
   "passability_details": {
-    "sha256": "720c1b92768d00bee91163554d510559e9cc0daafa7c88402453463b0e9e5a68",
+    "sha256": "45a70a0bdeb0627577b1d5dbbc2384c253d9d1bdcf45d9dc46f6bc84f0d76c0e",
     "size": [
       1280,
       800
@@ -308,14 +308,14 @@
     ]
   },
   "height_details_unpinned@light": {
-    "sha256": "11e41844b2edad915243f994c7134070c6dc92669b180be1c3233454718139c6",
+    "sha256": "78b73338e0ae96f1bf0def7e847b7687a8b6acae1dfdc504c423001f40f02c62",
     "size": [
       1280,
       800
     ]
   },
   "height_details_pinned@light": {
-    "sha256": "a94d546665a168d576007a5a04a43f832ac533897f6f63d1d6881a9c35b00a6f",
+    "sha256": "eb891e9c4c7966c1b4aa6936d534a6108543168f05094770cf442b201f81f64b",
     "size": [
       1280,
       800
@@ -539,7 +539,7 @@
     ]
   },
   "passability_details@light": {
-    "sha256": "f7645864a22059690d409367ffee518022944e47d22ae679d72ad7aabda0cbaf",
+    "sha256": "eb8c81170c0492d1d71ad2f6f612e99a8c56ad6e4fc830ee652f876e81dc3c56",
     "size": [
       1280,
       800
