@@ -259,7 +259,8 @@ def _page_editor(module, name, **options):
 
 # Settings whose control is part of a page editor: the page editor built for
 # its primary setting already shows them, so build_control returns None.
-PAGE_PARTS = frozenset({"track_slots", "timeline", "field_targets"})
+# relative_toggle: the ± mode checkbox each Properties surface owns (X3).
+PAGE_PARTS = frozenset({"track_slots", "timeline", "field_targets", "relative_toggle"})
 
 BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_filter": FactionFilter,
            "type_picker": TypePicker, "object_properties": ObjectPropertiesEditor, "add_list": AddList,

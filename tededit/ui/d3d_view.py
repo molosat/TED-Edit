@@ -814,6 +814,12 @@ class D3DTerrainView(D3DView):
             self._slope_overlay = overlay
             self.request_frame()
 
+    def set_footprint_overlay(self, overlay):
+        """The footprints (X3): a ``footprints.FootprintMap`` or None."""
+        if overlay is not getattr(self, "_footprint_overlay", None):
+            self._footprint_overlay = overlay
+            self.request_frame()
+
     def set_zones(self, zones, selected=-1, visible=False):
         """AI zones drawn as a cell tint with centre markers; the selected zone
         in magenta. Shown while the zones layer is on or AI Zones is active."""
@@ -1313,6 +1319,7 @@ class D3DTerrainView(D3DView):
             self._overlays.set_cinematic_overlays(self._cinematic_overlays)
             self._overlays.set_zones(*self._zones)
             self._overlays.set_slope(getattr(self, "_slope_overlay", None))
+            self._overlays.set_footprints(getattr(self, "_footprint_overlay", None))
             self._overlays.sync(camera, *size)
             return list(self._overlays.failures)
         except RendererError as exc:

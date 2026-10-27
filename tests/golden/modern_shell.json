@@ -119,7 +119,7 @@
     ]
   },
   "selection_mixed": {
-    "sha256": "f30bd61e8d2f7a0c90136654d049d624ef54b16b28933821bad0c8f8b055d1f6",
+    "sha256": "d80548fb0b06a28976a963661eb660cf9528faa405b0577008d4c1740cd03d52",
     "size": [
       1280,
       800
@@ -399,7 +399,7 @@
     ]
   },
   "selection_mixed@light": {
-    "sha256": "d8e770ff9fdc6420db1d1e99a194a9659259cca707f38703307ecc367c564b27",
+    "sha256": "2f07064bf0eb816c2600ae73995a60568db6d812eaced30cedc99d2294003d58",
     "size": [
       1280,
       800

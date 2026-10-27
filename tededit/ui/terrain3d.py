@@ -352,6 +352,10 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._slope_overlay = None
         self._slope_vao = self._slope_vbo = self._slope_ebo = 0
         self._slope_count, self._slope_for = 0, None
+        # Phase 8 X3: the footprints, uploaded once per FootprintMap.
+        self._footprint_overlay = None
+        self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
+        self._footprint_count, self._footprint_for = 0, None
         # Phase 7 W1: the pending shape's predicted surface, rebuilt for a new
         # PredictedSurface only (identity), as the Direct3D overlay scene does.
         self._shape_vao = self._shape_vbo = self._shape_ebo = 0
@@ -673,6 +677,12 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         """The slope heat map (X2): a ``slope_map.SlopeMap`` or None."""
         if overlay is not self._slope_overlay:
             self._slope_overlay = overlay
+            self.request_frame()
+
+    def set_footprint_overlay(self, overlay):
+        """The footprints (X3): a ``footprints.FootprintMap`` or None."""
+        if overlay is not self._footprint_overlay:
+            self._footprint_overlay = overlay
             self.request_frame()
 
     def set_zones(self, zones, selected=-1, visible=False):
@@ -1077,10 +1087,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo, getattr(self, '_brush_vbo', 0), getattr(self, '_object_vbo', 0),
                                getattr(self, '_zone_vbo', 0), getattr(self, '_zone_ebo', 0),
                                getattr(self, '_shape_vbo', 0), getattr(self, '_shape_ebo', 0),
-                               getattr(self, '_slope_vbo', 0), getattr(self, '_slope_ebo', 0)) if n]
+                               getattr(self, '_slope_vbo', 0), getattr(self, '_slope_ebo', 0),
+                               getattr(self, '_footprint_vbo', 0), getattr(self, '_footprint_ebo', 0)) if n]
         arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0),
                               getattr(self, '_zone_vao', 0), getattr(self, '_shape_vao', 0),
-                              getattr(self, '_slope_vao', 0)) if n]
+                              getattr(self, '_slope_vao', 0), getattr(self, '_footprint_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
@@ -1095,6 +1106,8 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._shape_count, self._shape_surface_for = 0, None
         self._slope_vao = self._slope_vbo = self._slope_ebo = 0
         self._slope_count, self._slope_for = 0, None
+        self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
+        self._footprint_count, self._footprint_for = 0, None
         self._brush_dirty = True
         self._vao = self._vbo = self._ebo = self._marker_vao = self._marker_vbo = self._corners_tex = 0
 
@@ -1394,25 +1407,36 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def _draw_slope(self, mvp):
         """The slope heat map (X2): one VBO, uploaded once per SlopeMap."""
-        overlay = self._slope_overlay
+        from ..slope_map import MESH_ALPHA
+        self._draw_tint("_slope", self._slope_overlay, mvp, MESH_ALPHA)
+
+    def _draw_footprints(self, mvp):
+        """The footprints (X3): one VBO, uploaded once per FootprintMap."""
+        from ..footprints import MESH_ALPHA
+        self._draw_tint("_footprint", self._footprint_overlay, mvp, MESH_ALPHA)
+
+    def _draw_tint(self, prefix, overlay, mvp, alpha):
+        """A translucent quad overlay held in ``prefix``_vao/_vbo/_ebo/_count/_for."""
         if overlay is None:
             return
-        if overlay is not self._slope_for:
-            if not self._slope_vao:
-                self._slope_vao = GL.glGenVertexArrays(1)
-                self._slope_vbo, self._slope_ebo = GL.glGenBuffers(2)
-            GL.glBindVertexArray(self._slope_vao)
+        if overlay is not getattr(self, prefix + "_for"):
+            if not getattr(self, prefix + "_vao"):
+                setattr(self, prefix + "_vao", GL.glGenVertexArrays(1))
+                vbo, ebo = GL.glGenBuffers(2)
+                setattr(self, prefix + "_vbo", vbo)
+                setattr(self, prefix + "_ebo", ebo)
+            GL.glBindVertexArray(getattr(self, prefix + "_vao"))
             rows = rgb_rows(overlay.vertices)
-            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._slope_vbo)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, getattr(self, prefix + "_vbo"))
             GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows if len(rows) else None, GL.GL_STATIC_DRAW)
-            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, self._slope_ebo)
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, getattr(self, prefix + "_ebo"))
             indices = gl_quad_indices(overlay.indices)
             GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices if len(indices) else None,
                             GL.GL_STATIC_DRAW)
             self._attributes((3, 3))
-            self._slope_count, self._slope_for = len(indices), overlay
-        from ..slope_map import MESH_ALPHA
-        self._draw_translucent(self._slope_vao, self._slope_count, mvp, MESH_ALPHA)
+            setattr(self, prefix + "_count", len(indices))
+            setattr(self, prefix + "_for", overlay)
+        self._draw_translucent(getattr(self, prefix + "_vao"), getattr(self, prefix + "_count"), mvp, alpha)
 
     def _draw_zone_tint(self, mvp):
         """One VBO of zone quads, rebuilt only when the zones, the selection or
@@ -1500,6 +1524,18 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             points = np.c_[points[:, 0]*2/width-1, 1-points[:, 1]*2/height, np.full(4, -.999)]
             points = points[[0,1,1,2,2,3,3,0]]
             vertices = np.ascontiguousarray(np.c_[points, np.tile((1., 0., 1.), (8, 1))], dtype=np.float32)
+            self._draw_object_lines(vertices, np.eye(4, dtype=np.float32))
+        lasso = getattr(self._object_overlays, "lasso", ())
+        if len(lasso) >= 2:
+            # The object lasso (X3), closed, in the marquee's colour.
+            width, height = self.view_size()
+            points = np.asarray(lasso, dtype=np.float64)
+            points = np.c_[points[:, 0]*2/width-1, 1-points[:, 1]*2/height, np.full(len(points), -.999)]
+            order = np.repeat(np.arange(len(points)), 2)
+            order = np.roll(order, -1)
+            points = points[order]
+            vertices = np.ascontiguousarray(np.c_[points, np.tile((1., 0., 1.), (len(points), 1))],
+                                            dtype=np.float32)
             self._draw_object_lines(vertices, np.eye(4, dtype=np.float32))
 
     def paintGL(self) -> None:
@@ -1644,6 +1680,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if not preview:
             self._draw_tracks(mvp, fog)
             self._draw_slope(mvp)
+            self._draw_footprints(mvp)
             self._draw_zone_tint(mvp)
         if not preview and not capture:
             self._draw_shape_surface(mvp)   # a pending edit, never in a cinematic capture

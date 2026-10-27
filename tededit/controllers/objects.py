@@ -19,7 +19,7 @@ from ..gameplay import team_of
 from ..object_fields import PreparedTarget
 from ..raster import grid_to_world
 from .base import ToolController
-from .schema import Applicability, Choice, Command, CommitPolicy, Setting, StateSource
+from .schema import Applicability, Choice, Command, CommitPolicy, Setting, StateSource, Visibility
 
 OBJECT_COMMANDS = ("objects.delete", "objects.cut", "objects.copy", "objects.paste",
                    "objects.duplicate", "objects.rotate")
@@ -148,6 +148,75 @@ def _palette_name(c, value):
     return "" if str(value).strip() and "/" not in str(value) else "A palette name is required (no '/')"
 
 
+# Arrange, drop and raise (Phase 8 X3): commands on the selection's unlocked
+# targets, each one undo entry.
+ARRANGE = "Arrange"
+NO_TERRAIN = "Space maps have no terrain"
+
+
+def _arrange_ready(c):
+    editable, writes, _ = c.capabilities()
+    return bool(editable and writes and c.hub.tool() == "Select" and not c.active())
+
+
+def _arrange(c):
+    return Applicability.when(_arrange_ready(c) and bool(c.selected_ids()), SELECT_REASON)
+
+
+def _arrange_command(minimum, *, land=False):
+    def availability(c):
+        if not (_arrange_ready(c) and c.selected_ids()):
+            return Applicability.when(False, SELECT_REASON)
+        if land and c.space():
+            return Applicability.when(False, NO_TERRAIN)
+        return Applicability.when(len(c.selected_ids()) >= minimum, f"Select at least {minimum} objects")
+    return availability
+
+
+def _relative(c):
+    """The ± box shows only with a selection (nothing to offset otherwise), so
+    an empty Properties surface keeps its layout."""
+    if c.selected_ids():
+        return Applicability()
+    return Applicability(Visibility.HIDDEN, SELECT_REASON)
+
+
+def _select_mode(c):
+    return Applicability.when(c.get("mode") == "Select", "Used by the Select mode")
+
+
+# Select by (X3): the primary selected object is the reference.
+SELECT_BY = {"owner": "objects.select_by_owner", "category": "objects.select_by_category",
+             "type": "objects.select_by_type", "zone": "objects.select_in_zone"}
+NO_CATEGORY = "Select by category needs the game XML"
+
+
+def _select_by(kind):
+    def availability(c):
+        doc = c.session.map_document
+        if doc is None or c.primary() is None:
+            return Applicability.when(False, "Select an object first")
+        if kind == "category" and getattr(c.provider, "xml", None) is None:
+            return Applicability.when(False, NO_CATEGORY)
+        if kind == "zone" and c.space():
+            return Applicability.when(False, "Space maps have no AI zones")
+        return Applicability.when(True)
+    return availability
+
+
+REPLACE_REASON = "Open an editable map with objects"
+REPLACE_SCOPES = ("Selection", "Whole map", "Inside the last lasso")
+NO_LASSO = "Draw a lasso with the Select tool's Lasso shape first"
+
+
+def _replace(c):
+    editable, _, deletes = c.capabilities()
+    doc = c.session.map_document
+    return Applicability.when(bool(editable and deletes and _verified() and c.provider is not None
+                                   and c.hub.tool() == "Select" and not c.active()
+                                   and getattr(doc, "objects", ())), REPLACE_REASON)
+
+
 class ObjectsController(ToolController):
     transients_cleared = Signal()
     hidden_changed = Signal(object)
@@ -184,6 +253,10 @@ class ObjectsController(ToolController):
                 applicability=_placing),
         Setting("cell_snap", bool, False, "Cell Snap", "Place", 2, surface="bar"),
         Setting("spacing", float, 0.0, "Spacing", "Place", 3, surface="bar", range=(0.0, 100.0), decimals=2),
+        Setting("relative_edit", bool, False, "± mode", "Properties", 3, editor_id="relative_toggle",
+                applicability=_relative,
+                tooltip="Typed numbers add to each selected object's own value: x, y, z, angles, Vertical "
+                        "Offset, Initial Health, Enable Level. Land z is editable only in this mode"),
         Setting("properties", object, None, "Properties", "Properties", 4, state_source=StateSource.RECORDS,
                 editor_id="object_properties"),
         # The Spline mode (W3, Phase 7 verification criteria).
@@ -239,6 +312,36 @@ class ObjectsController(ToolController):
         Setting("scatter_seed", int, 1, "Seed", "Density", 26, range=(0, 2**31 - 1), applicability=_density,
                 commit_policy=CommitPolicy.EDITING_FINISHED,
                 tooltip="The seed of the positions, types and headings (with the gesture number)"),
+        # The object lasso (Phase 8 X3).
+        Setting("select_shape", str, "Marquee", "Select shape", "Select", 27, choices=("Marquee", "Lasso"),
+                editor_id="segmented", surface="bar", applicability=_select_mode,
+                tooltip="Marquee drags a rectangle; Lasso drags a free outline. Ctrl and Shift add and "
+                        "toggle as they do for the marquee"),
+        # Arrange (Phase 8 X3).
+        Setting("align_axis", str, "X", "Align axis", ARRANGE, 28, choices=("X", "Y"), editor_id="segmented",
+                applicability=_arrange, tooltip="The axis Align and Distribute evenly work on"),
+        Setting("align_to", str, "Centre", "Align to", ARRANGE, 29, choices=("Min", "Centre", "Max"),
+                editor_id="segmented", applicability=_arrange,
+                tooltip="Align to the lowest, the middle or the highest coordinate of the selection"),
+        Setting("circle_radius", float, 200.0, "Radius", ARRANGE, 30, range=(1.0, 100000.0), decimals=1,
+                applicability=_arrange, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Arrange on circle: world units from the selection's centre"),
+        Setting("circle_start", float, 0.0, "Start angle", ARRANGE, 31, range=(-360.0, 360.0), decimals=1,
+                applicability=_arrange, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Arrange on circle: degrees counter-clockwise from +x of the first object"),
+        Setting("circle_facing", str, "Face centre", "Facing", ARRANGE, 32,
+                choices=("Face centre", "Face outward", "Keep heading"), applicability=_arrange,
+                tooltip="Arrange on circle: the headings the objects get"),
+        Setting("grid_columns", int, 4, "Columns", ARRANGE, 33, range=(1, 1000), applicability=_arrange,
+                commit_policy=CommitPolicy.EDITING_FINISHED, tooltip="Arrange on grid: objects per row"),
+        Setting("grid_spacing", float, 40.0, "Spacing", ARRANGE, 34, range=(1.0, 100000.0), decimals=1,
+                applicability=_arrange, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="Arrange on grid: world units between rows and columns"),
+        Setting("snap_step", int, 15, "Snap step", ARRANGE, 35, choices=((15, "15°"), (45, "45°"), (90, "90°")),
+                applicability=_arrange, tooltip="Snap headings to multiples of this angle"),
+        Setting("raise_offset", float, 10.0, "Raise by", ARRANGE, 36, range=(-100000.0, 100000.0), decimals=1,
+                applicability=_arrange, commit_policy=CommitPolicy.EDITING_FINISHED,
+                tooltip="World units Raise by adds to each object's z (negative lowers)"),
     )
     COMMANDS = (
         Command("objects.place_at_centre", "Place at view centre", "place_at_centre", availability=lambda c: c.centre_availability()),
@@ -273,6 +376,39 @@ class ObjectsController(ToolController):
         Command("objects.reroll_seed", "Re-roll scatter seed", "reroll_seed", availability=_density,
                 target_document="none", transaction_boundary="none",
                 tooltip="Pick a new seed for the density scatter"),
+        # Arrange, drop and raise (Phase 8 X3).
+        Command("objects.align", "Align", "align", availability=_arrange_command(2),
+                tooltip="Align the selection's x or y to its min, centre or max; heights above the ground are kept"),
+        Command("objects.distribute", "Distribute evenly", "distribute", availability=_arrange_command(3),
+                tooltip="Space the selection evenly on the axis between its first and last object"),
+        Command("objects.arrange_circle", "Arrange on circle", "arrange_circle", availability=_arrange_command(2),
+                tooltip="Place the selection on a circle around its centre, in angular order"),
+        Command("objects.arrange_grid", "Arrange on grid", "arrange_grid", availability=_arrange_command(2),
+                tooltip="Place the selection on a grid in selection order, from its lowest x and y"),
+        Command("objects.snap_headings", "Snap headings", "snap_headings", availability=_arrange_command(1),
+                tooltip="Round each heading to the snap step"),
+        Command("objects.face_point", "Face a point", "face_point", availability=_arrange_command(1),
+                target_document="none", transaction_boundary="none",
+                tooltip="Click a point in the map: the selection turns to face it (Esc cancels)"),
+        Command("objects.drop_to_terrain", "Drop to terrain", "drop_to_terrain",
+                availability=_arrange_command(1, land=True), tooltip="Set each selected object's z to the ground"),
+        Command("objects.raise_by", "Raise by", "raise_by", availability=_arrange_command(1),
+                tooltip="Add Raise by to each selected object's z; reseats keep it as an offset"),
+        Command("objects.select_by_owner", "Select by owner", "select_by_owner", availability=_select_by("owner"),
+                target_document="none", transaction_boundary="none",
+                tooltip="Select the visible objects with the primary object's owner (Shift adds)"),
+        Command("objects.select_by_category", "Select by category", "select_by_category",
+                availability=_select_by("category"), target_document="none", transaction_boundary="none",
+                tooltip="Select the visible objects in the primary object's asset browser category (Shift adds)"),
+        Command("objects.select_by_type", "Select by type", "select_by_type", availability=_select_by("type"),
+                target_document="none", transaction_boundary="none",
+                tooltip="Select the visible objects of the primary object's type (Shift adds)"),
+        Command("objects.select_in_zone", "Select inside AI zone", "select_in_zone",
+                availability=_select_by("zone"), target_document="none", transaction_boundary="none",
+                tooltip="Select the visible objects in the primary object's AI zone (Shift adds)"),
+        Command("objects.replace_type", "Replace type...", "replace_type", availability=_replace,
+                tooltip="Replace objects of one type with another, keeping position, heading, owner, "
+                        "the team entry and every field the new type holds"),
     )
 
     def __init__(self, hub):
@@ -309,6 +445,8 @@ class ObjectsController(ToolController):
         self.hovered_id = None
         self._hover_ordinals = {}
         self.mirror_note = ""      # the last placement's live-mirror note (W4)
+        self.face_pending = False  # Face a point armed (X3): the next Select press fires it
+        self._lasso_polygon = None # the last object lasso, world (x, y) points (X3)
 
     def set(self, name, value, *, force=False):
         from ..templates import TemplateChoice
@@ -366,6 +504,8 @@ class ObjectsController(ToolController):
 
     def _session_changed(self, name):
         # Another tool (not Select or Place) cancels a pending spline.
+        if name == "tool":
+            self.face_pending = False
         if name == "tool" and self.hub.tool() not in ("Select", "Place"):
             self.spline.cancel(quiet=True)
         elif name == "mirror":
@@ -836,6 +976,7 @@ class ObjectsController(ToolController):
     def cancel_transients(self, *, cancel_drag=True):
         # A pending spline stays (as a pending shape does) through focus loss;
         # only its point drag is dropped. Mode, tool, shell and map changes cancel it.
+        self.face_pending = False
         self.spline.cancel_drag()
         self.cancel_place()
         if cancel_drag and self._drag_origin is not None:
@@ -1089,6 +1230,7 @@ class ObjectsController(ToolController):
             self._roster_version += 1
         if replaced:
             self.cancel_transients()
+            self._lasso_polygon = None
             self.spline.cancel(quiet=True)
             if self.provider is not None:
                 self.provider.document = self.session.map_document
@@ -1309,6 +1451,105 @@ class ObjectsController(ToolController):
         scratch.move_objects(positions)
         return operations
 
+    # The ± mode (X3, P8-D10 c): typed numbers add to each object's own value.
+    def _relative_targets(self, key, target):
+        """(ids with a value, ids without one, locked count) of ``target``,
+        through the lock hook; a field's gate is checked on the ids with a
+        value (refusal raises ValueError after a warning)."""
+        from .. import object_ops
+        from ..object_fields import display_value, field_for, field_gate
+        if not self.validate_target(target):
+            raise ValueError("The pending target is unavailable (replaced, missing or hidden)")
+        doc = self.session.map_document
+        ids, locked = object_ops.unlocked(doc, target.objectids)
+        if key in ("xy", "z"):
+            if key == "z" and not self.capabilities()[1]:
+                self.report("warning", "Object moves are unavailable on this map")
+                raise ValueError("Object moves are unavailable on this map")
+            return ids, (), locked
+        field = field_for(key)
+        valued = tuple(oid for oid in ids if display_value(doc.object(oid), field, doc) is not None)
+        missing = tuple(oid for oid in ids if oid not in valued)
+        if valued:
+            enabled, reason = field_gate(field, doc, valued, provider=self.provider)
+            if not enabled:
+                self.report("warning", reason)
+                raise ValueError(reason)
+        return valued, missing, locked
+
+    def _apply_offset(self, doc, key, delta, ids):
+        """The offset write of ``key`` on ``ids``: (changed, skipped ids)."""
+        from ..object_fields import field_for
+        if key == "xy":
+            dx, dy = delta
+            positions = {oid: (doc.object(oid).position[0] + dx, doc.object(oid).position[1] + dy) for oid in ids}
+            return doc.move_objects_keeping_offset(positions, label="Offset position"), ()
+        if key == "z":
+            return doc.offset_objects_z({oid: delta for oid in ids}, label="Offset z"), ()
+        written, skipped = doc.offset_object_fields(ids, key, delta, label=f"Offset {field_for(key).label}")
+        return bool(written), skipped
+
+    @staticmethod
+    def _zero_delta(key, delta):
+        return all(not v for v in delta) if key == "xy" else not delta
+
+    def relative_state(self, key):
+        """(enabled, reason) of a ± field: its gate on the selected objects
+        that have a value (the others are skipped)."""
+        from ..object_fields import display_value, field_for, field_gate
+        doc, ids = self.session.map_document, self.selected_ids()
+        field = field_for(key)
+        if doc is None or not ids:
+            return False, "Select objects"
+        try:
+            valued = tuple(oid for oid in ids if display_value(doc.object(oid), field, doc) is not None)
+        except Exception as exc:
+            return False, kernel.error_message(exc)
+        if not valued:
+            return False, f"No selected object has a {field.label}"
+        return field_gate(field, doc, valued, hidden_ids=self._hidden, provider=self.provider)
+
+    def offset_operations(self, key, delta, *, target):
+        """Validate and plan the ± edit ``offset_field`` commits, without
+        staging it (the pending edit's stage)."""
+        from copy import copy
+        ids, _missing, _locked = self._relative_targets(key, target)
+        if self._zero_delta(key, delta) or not ids:
+            return []
+        doc = self.session.map_document
+        scratch, operations = copy(doc), []
+        scratch._apply_objects = lambda ops, label: operations.extend(ops) or bool(ops)
+        self._apply_offset(scratch, key, delta, ids)
+        return operations
+
+    def offset_field(self, key, delta, *, target=None) -> bool:
+        """Add ``delta`` to each target's own ``key`` (x/y as "xy", "z", or
+        a field key): one "Offset ..." entry. Objects with no stored value
+        are skipped and counted; a delta of 0 changes nothing."""
+        from ..object_fields import field_for
+        from ..object_ops import locked_note
+        target = self.prepared_target() if target is None else target
+        if self._zero_delta(key, delta):
+            return False
+        try:
+            ids, missing, locked = self._relative_targets(key, target)
+        except ValueError:
+            return False
+        doc = self.session.map_document
+        label = "position" if key == "xy" else "z" if key == "z" else field_for(key).label
+        result = self._edit(lambda: self._apply_offset(doc, key, delta, ids) if ids else (False, ()),
+                            refusal_level="warning")
+        if result is None:
+            return False
+        changed, skipped = result
+        skipped = len(missing) + len(skipped)
+        notes = (f"; {skipped} without a value skipped" if skipped else "") + locked_note(locked)
+        if not changed:
+            self.report("info", f"Offset {label}: nothing to change{notes}")
+            return False
+        self.report("info", f"Offset {label} on {len(ids)} objects{notes}")
+        return True
+
     def can_place(self):
         editable, _, _ = self.capabilities()
         choice = self.get("placement_type")
@@ -1352,6 +1593,253 @@ class ObjectsController(ToolController):
             return
         headings = {oid: doc.object(oid).rotation[2] + delta for oid in ids}
         return self._edit(lambda: doc.rotate_objects(headings))
+
+    # Bulk commands (Phase 8 X3): every one takes its targets through the
+    # lock hook, once, before anything reads them (P8-D11).
+    def bulk_targets(self) -> tuple[tuple[int, ...], int]:
+        from .. import object_ops
+        return object_ops.unlocked(self.session.map_document, self.selected_ids())
+
+    def _bulk(self, label, apply, done, *, ids=None, locked=0):
+        """Run ``apply(doc, ids) -> bool`` on the unlocked targets and report
+        ``done(n)``, or "{label}: nothing to change" when it changed nothing."""
+        from ..object_ops import locked_note
+        doc = self.session.map_document
+        if ids is None:
+            ids, locked = self.bulk_targets()
+        if doc is None:
+            self.report("warning", "Open a map")
+            return False
+        changed = self._edit(lambda: apply(doc, ids) if ids else False, refusal_level="warning")
+        if changed is None:
+            return False
+        if not changed:
+            self.report("info", f"{label}: nothing to change{locked_note(locked)}")
+            return False
+        self.report("info", done(len(ids)) + locked_note(locked))
+        self.hub.notify_actions()
+        return True
+
+    def _points(self, doc, ids):
+        return {oid: tuple(doc.object(oid).position[:2]) for oid in ids}
+
+    def align(self):
+        from .. import arrange
+        axis, to = self.get("align_axis"), self.get("align_to")
+        return self._bulk("Align objects", lambda doc, ids: doc.move_objects_keeping_offset(
+            arrange.align(self._points(doc, ids), axis.lower(), to.lower()), label="Align objects"),
+            lambda n: f"Aligned {n} objects ({axis} {to})")
+
+    def distribute(self):
+        from .. import arrange
+        axis = self.get("align_axis")
+        return self._bulk("Distribute objects", lambda doc, ids: doc.move_objects_keeping_offset(
+            arrange.distribute(self._points(doc, ids), axis.lower()), label="Distribute objects"),
+            lambda n: f"Distributed {n} objects on {axis}")
+
+    def arrange_circle(self):
+        from .. import arrange
+        radius, start, facing = self.get("circle_radius"), self.get("circle_start"), self.get("circle_facing")
+
+        def apply(doc, ids):
+            points = self._points(doc, ids)
+            placed = arrange.circle(points, radius, start)
+            centre = (sum(x for x, _ in points.values()) / len(points),
+                      sum(y for _, y in points.values()) / len(points))
+            # Headings from the final positions: the write clamps land ones to the grid.
+            return doc.move_objects_keeping_offset(
+                placed, label="Arrange on circle",
+                headings=lambda oid, xy: arrange.circle_heading(xy, centre, facing))
+        return self._bulk("Arrange on circle", apply,
+                          lambda n: f"Arranged {n} objects on a circle of radius {radius:g}")
+
+    def arrange_grid(self):
+        from .. import arrange
+        columns, spacing = self.get("grid_columns"), self.get("grid_spacing")
+        return self._bulk("Arrange on grid", lambda doc, ids: doc.move_objects_keeping_offset(
+            arrange.grid(self._points(doc, ids), columns, spacing), label="Arrange on grid"),
+            lambda n: f"Arranged {n} objects on a {columns}-column grid")
+
+    def snap_headings(self):
+        from .. import arrange
+        step = self.get("snap_step")
+        return self._bulk("Snap headings", lambda doc, ids: doc.rotate_objects(
+            {oid: arrange.snap_heading(doc.object(oid).rotation[2], step) for oid in ids}, label="Snap headings"),
+            lambda n: f"Snapped {n} headings to {step}°")
+
+    def face_point(self):
+        """Arm Face a point: the next Select press on the ground turns the
+        selection to face it. Esc, a mode, tool or map change disarms it."""
+        self.face_pending = True
+        self.report("info", "Click the point to face (Esc cancels)")
+        return True
+
+    def face_at(self, point) -> bool:
+        from .. import arrange
+        self.face_pending = False
+        x, y = float(point[0]), float(point[1])
+        return self._bulk("Face point", lambda doc, ids: doc.rotate_objects(
+            {oid: arrange.face(doc.object(oid).position[:2], (x, y)) for oid in ids}, label="Face point"),
+            lambda n: f"{n} objects face ({x:.0f}, {y:.0f})")
+
+    def drop_to_terrain(self):
+        return self._bulk("Drop to terrain", lambda doc, ids: doc.drop_objects_to_terrain(ids),
+                          lambda n: f"Dropped {n} objects to the terrain")
+
+    def raise_by(self):
+        offset = self.get("raise_offset")
+        return self._bulk("Raise by", lambda doc, ids: doc.offset_objects_z(
+            {oid: offset for oid in ids}, label="Raise by"), lambda n: f"Raised {n} objects by {offset:g}")
+
+    # Select by (X3).
+    @staticmethod
+    def _shift_held():
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QGuiApplication
+        return bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+
+    def select_by_owner(self): return self.select_by("owner", add=self._shift_held())
+    def select_by_category(self): return self.select_by("category", add=self._shift_held())
+    def select_by_type(self): return self.select_by("type", add=self._shift_held())
+    def select_in_zone(self): return self.select_by("zone", add=self._shift_held())
+
+    def select_by(self, kind, *, add) -> int:
+        """Select the visible, unlocked objects that share the primary's
+        owner, category, type or AI zone, the primary last; ``add`` adds
+        them to the selection. Returns how many were selected."""
+        from .. import object_ops
+        from ..templates import TemplateChoice
+        doc, primary = self.session.map_document, self.primary()
+        if doc is None or primary is None:
+            self.report("warning", "Select an object first")
+            return 0
+        reference = doc.object(primary)
+        candidates = [o for o in doc.objects if self.visible(o.objectid)]
+        if kind == "owner":
+            if reference.owner is None:
+                self.report("warning", f"OBJECTID {primary} has no owner")
+                return 0
+            matches = [o for o in candidates if o.owner is not None and o.owner == reference.owner]
+        elif kind == "type":
+            matches = [o for o in candidates if o.type_crc == reference.type_crc]
+        elif kind == "category":
+            provider = self.provider
+            if getattr(provider, "xml", None) is None:
+                self.report("warning", NO_CATEGORY)
+                return 0
+            chips = {}
+
+            def chip(obj):
+                # A type the game XML does not define has no category (None):
+                # the chip helper would call it Props.
+                if obj.type_crc not in chips:
+                    name = provider.type_name(obj)
+                    choice = TemplateChoice(name, "map", obj.type_crc) if name else None
+                    chips[obj.type_crc] = (None if choice is None or provider.category(choice) == "Unknown"
+                                           else provider.chip(choice))
+                return chips[obj.type_crc]
+            wanted = chip(reference)
+            if wanted is None:
+                self.report("warning", f"OBJECTID {primary}: its type is not in the game XML")
+                return 0
+            matches = [o for o in candidates if chip(o) == wanted]
+        elif kind == "zone":
+            from ..masking import zone_plane
+            from ..placement_tools import world_cell
+            if doc.kind != "land" or doc.heights is None:
+                self.report("warning", "Space maps have no AI zones")
+                return 0
+            plane = zone_plane(doc.zones, doc.heights.shape)
+            h, w = plane.shape
+
+            def zone_of(obj):
+                cx, cy = world_cell(*obj.position[:2])
+                return int(plane[cy, cx]) if 0 <= cx < w and 0 <= cy < h else -1
+            zone = zone_of(reference)
+            if zone < 0:
+                self.report("warning", f"OBJECTID {primary} is in no AI zone")
+                return 0
+            matches = [o for o in candidates if zone_of(o) == zone]
+        else:
+            raise ValueError(f"Unknown Select by kind: {kind}")
+        ids, locked = object_ops.unlocked(doc, [o.objectid for o in matches])
+        ids = [oid for oid in ids if oid != primary] + ([primary] if primary in ids else [])
+        self.select(ids, mode="add" if add else "replace")
+        self.report("info", f"Selected {len(ids)} objects by {kind}{object_ops.locked_note(locked)}")
+        return len(ids)
+
+    # Replace type (X3).
+    def lasso_polygon(self):
+        """The last object lasso's outline in world (x, y), or None."""
+        return self._lasso_polygon
+
+    def set_lasso_polygon(self, polygon):
+        self._lasso_polygon = None if polygon is None else tuple(tuple(map(float, p)) for p in polygon)
+
+    def replace_candidates(self, from_crc, scope) -> tuple[tuple[int, ...], int]:
+        """The visible objects of ``from_crc`` in ``scope``, through the lock
+        hook: (ids, locked). "Selection" with no From type is every selected
+        object."""
+        from .. import object_ops
+        doc = self.session.map_document
+        if doc is None or scope not in REPLACE_SCOPES:
+            return (), 0
+        if scope == "Selection":
+            ids = tuple(oid for oid in self.selected_ids()
+                        if from_crc is None or doc.object(oid).type_crc == from_crc)
+        else:
+            if from_crc is None:
+                return (), 0
+            objects = [o for o in doc.objects if o.type_crc == from_crc and self.visible(o.objectid)]
+            if scope == "Inside the last lasso":
+                polygon = self.lasso_polygon()
+                if polygon is None or len(set(polygon)) < 3:
+                    return (), 0
+                from ..shaping import inside_polygon
+                xy = np.array([o.position[:2] for o in objects], dtype=float).reshape(-1, 2)
+                inside = inside_polygon(list(polygon), xy[:, 0], xy[:, 1]) if len(xy) else ()
+                objects = [o for o, hit in zip(objects, inside) if hit]
+            ids = tuple(o.objectid for o in objects)
+        return object_ops.unlocked(doc, ids)
+
+    def replace_type(self, from_crc=None, to=None, scope=None):
+        """Replace type: with no arguments, the host's dialog; with them, the
+        command (one "Replace type" entry, the new ids selected)."""
+        from .. import cinematic
+        from ..object_ops import locked_note
+        if to is None and scope is None and from_crc is None:
+            dialog = getattr(self.host, "replace_type_dialog", None)
+            if dialog is None:
+                self.report("warning", "Choose the types in the Replace type dialog")
+                return None
+            return dialog()
+        doc = self.session.map_document
+        if doc is None or to is None:
+            self.report("warning", "Choose the type to replace with")
+            return None
+        ids, locked = self.replace_candidates(from_crc, scope)
+        if not ids:
+            self.report("warning", "No objects to replace" + locked_note(locked))
+            return None
+        target = kernel.import_kernel_module("crc").eaw_crc32(to.name)
+        linked = cinematic.linked_keys(self.session.cinematic_document,
+                                       [oid for oid in ids if doc.object(oid).type_crc != target])
+        result = self._edit(lambda: doc.replace_type(ids, self.provider, to))
+        if result is None:
+            return None
+        name = to.name.upper()
+        message = f"Replaced {len(result.mapping)} objects with {name}{locked_note(locked)}"
+        if result.skipped_same:
+            message += f"; {result.skipped_same} already {name}"
+        if result.dropped:
+            message += "; not carried: " + ", ".join(f"{label} ({count})" for label, count in result.dropped.items())
+        if linked:
+            message += (f"; {linked} cinematic keys still link to the replaced ids "
+                        "(the .tec file is not changed)")
+        self.select(tuple(result.mapping.values()))
+        self.report("warning" if result.dropped or linked else "info", message)
+        self.hub.notify_actions()
+        return result
 
     def _ordered_selection(self):
         doc = self.session.map_document

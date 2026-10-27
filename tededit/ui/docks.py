@@ -4,7 +4,7 @@ import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap, QStandardItem
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDockWidget, QHBoxLayout, QLabel,
+    QAbstractItemView, QApplication, QCheckBox, QDockWidget, QHBoxLayout, QLabel,
     QScrollArea, QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
     QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox, QFormLayout, QButtonGroup, QToolButton, QPushButton, QGroupBox,
 )
@@ -160,6 +160,9 @@ class ObjectsDock(QDockWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.doubleClicked.connect(self._centre_row)
+        # The object menu (X3): Select by, Replace type, Drop and Raise.
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
         self.names = {}
         self.model = None
         self.catalogue = None    # the XML catalogue the Category column was read from
@@ -338,6 +341,13 @@ class ObjectsDock(QDockWidget):
         for row in rows:
             texts = (self.table.item(row, 1).text(), self.table.item(row, category).text())
             self.table.setRowHidden(row, not any(query in text.casefold() for text in texts))
+
+    def _context_menu(self, pos) -> None:
+        from .object_menu import show_object_menu
+        index = self.table.indexAt(pos)
+        item = self.table.item(index.row(), 0) if index.isValid() else None
+        show_object_menu(self.window(), self.table, item.data(Qt.UserRole) if item is not None else None,
+                         self.table.viewport().mapToGlobal(pos))
 
     def _centre_row(self, index) -> None:
         """G20: a double-click selects the object and centres the camera on
@@ -729,6 +739,11 @@ class ToolsDock(QDockWidget):
         self.group.setExclusive(True)
 
 
+# The Properties fields the ± mode (X3, P8-D10 c) adds to each object's own value.
+RELATIVE_KEYS = ("x", "y", "z", "angle_x", "angle_y", "angle_z", "vertical_offset", "health", "enable_level")
+RELATIVE_PREFIX = "± "
+
+
 class ObjectPropertiesMixin:
     """Shared field editor and frozen-draft contract for both shells."""
     move_requested = Signal(int, float, float, object)
@@ -744,10 +759,29 @@ class ObjectPropertiesMixin:
         self._loading = False
         self._generation = 0
         self._drafts, self._baselines, self._draft_generations = {}, {}, {}
+        self._draft_modes = {}          # key -> the ± mode a draft was typed in
         self._pending, self._pending_meta = {}, {}
         self._displayed_target = self.controller.prepared_target()
         self.objectid = None
         body = QWidget(); form = QFormLayout(body)
+        # The ± mode (X3): one checkbox per Properties surface, above the fields.
+        self.relative = QCheckBox(self.controller.setting("relative_edit").label, body)
+        self.relative.setObjectName("objects.relative_edit")
+        self.relative.setToolTip(self.controller.setting("relative_edit").tooltip)
+        form.addRow(self.relative)
+        self.binder.bind(self.relative, "objects.relative_edit")
+        self._links.connect(self.controller.changed, self._setting_changed)
+        # A click on the box takes the focus (the field's editingFinished)
+        # before the box toggles: the commit waits until the focus leaves the
+        # box, so a draft typed in the old mode is dropped by the mode change.
+        self._links.connect(QApplication.instance().focusChanged, self._focus_changed)
+        # A commit deferred that way is dropped, never applied, once the
+        # document changes under the dock (undo, redo, revert, open...).
+        self._deferred = False
+        session = self.controller.session
+        if hasattr(session, "document_edited"):
+            self._links.connect(session.document_edited, self._document_edited)
+            self._links.connect(session.document_replaced, self._document_replaced)
         self.identity, self.type_name, self.team = QLabel(), QLabel(), QLabel()
         form.addRow("objectid", self.identity); form.addRow("Type", self.type_name)
         self.editors = {}
@@ -810,15 +844,22 @@ class ObjectPropertiesMixin:
         if not isinstance(widget, (QDoubleSpinBox, QLineEdit)):
             self._commit_editors()
 
+    def _relative_mode(self):
+        return bool(self.controller.get("relative_edit"))
+
     def _capture(self, key):
         if self._loading or key in self._drafts or not self._field_contexts[key].isEnabled(): return
         target = self._displayed_target
         if not target.objectids: return
         doc = self.controller.session.map_document
         if id(doc) != target.document_id: return
+        relative = self._relative_mode() and key in RELATIVE_KEYS
         try:
             obj = doc.object(target.objectids[-1])
-            baseline = obj.position if key in ("x", "y", "z") else doc.field_values(target.objectids, key)
+            if key in ("x", "y", "z"):
+                baseline = (0., 0., 0.) if relative else obj.position
+            else:
+                baseline = 0. if relative else doc.field_values(target.objectids, key)
         except Exception as exc:
             self._refuse_primary(error_message(exc))
             return
@@ -828,12 +869,14 @@ class ObjectPropertiesMixin:
         self._drafts[key] = target
         self._draft_generations[key] = self._generation
         self._baselines[key] = baseline
+        self._draft_modes[key] = relative
 
     def _refuse_primary(self, reason):
         from ..object_fields import PreparedTarget
         self._displayed_target = PreparedTarget(id(self.controller.session.map_document), ())
         self.invalidate_drafts()
         self._drafts.clear(); self._baselines.clear(); self._draft_generations.clear()
+        self._draft_modes.clear()
         self._pending.clear(); self._pending_meta.clear()
         self.objectid = None
         self.identity.setText(reason)
@@ -844,6 +887,33 @@ class ObjectPropertiesMixin:
 
     def invalidate_drafts(self):
         self._generation = getattr(self,"_generation",0) + 1
+
+    def _setting_changed(self, name):
+        """A change of the ± mode drops every draft and pending edit: a typed
+        value never commits under the other mode (X3)."""
+        if name != "relative_edit":
+            return
+        self._drop_drafts()
+
+    def _document_edited(self, _kind, changed):
+        """A draft whose commit waits for the focus to leave the ± box is
+        dropped when the document changes first: applied afterwards it would
+        write over the undone (or reverted) state and erase redo. A save is
+        not a change."""
+        if self._deferred and not getattr(changed, "saving", False):
+            self._drop_drafts()
+
+    def _document_replaced(self, _kind, _document):
+        if self._deferred:
+            self._drop_drafts()
+
+    def _drop_drafts(self):
+        self._deferred = False
+        self.invalidate_drafts()
+        self._drafts.clear(); self._baselines.clear(); self._draft_generations.clear()
+        self._draft_modes.clear()
+        self._pending.clear(); self._pending_meta.clear()
+        self.refresh_values()
 
     def release(self):
         self.invalidate_drafts()
@@ -875,20 +945,38 @@ class ObjectPropertiesMixin:
         self.type_name.setText(names.get(primary.type_crc, f"0x{primary.type_crc:08X}") if primary else "")
         self.team.setText(("Yes" if primary.has_team_entry else "No") if primary else "")
         self._displayed_target = self.controller.prepared_target()
+        relative = self._relative_mode()
         self._loading = True
         try:
+            # Land z is editable in the ± mode only (P8-D10 c).
+            z_editable = space or relative
             for axis, widget in zip("xyz", (self.x,self.y,self.z)):
                 if axis in self._drafts or self._pending_for_display(axis): continue
                 index = "xyz".index(axis)
-                widget.setValue(primary.position[index] if primary else 0)
-                widget.setEnabled(primary is not None and editable and move_enabled and (axis != "z" or space))
-                widget.setToolTip("Land object z follows terrain" if axis == "z" and not space else "")
-            self.z.setReadOnly(not space)
-            self.z.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.UpDownArrows if space else QDoubleSpinBox.ButtonSymbols.NoButtons)
+                widget.setPrefix(RELATIVE_PREFIX if relative else "")
+                widget.setValue(0 if relative else primary.position[index] if primary else 0)
+                widget.setEnabled(primary is not None and editable and move_enabled and (axis != "z" or z_editable))
+                widget.setToolTip("Land object z follows terrain" if axis == "z" and not z_editable else "")
+            self.z.setReadOnly(not z_editable)
+            self.z.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.UpDownArrows if z_editable
+                                    else QDoubleSpinBox.ButtonSymbols.NoButtons)
             for field in FIELDS:
                 key, widget = field.key, self.editors[field.key]
                 if key in self._drafts or self._pending_for_display(key): continue
                 enabled, reason, value = self.controller.field_state(key)
+                if relative and key in RELATIVE_KEYS:
+                    # Objects without a value are skipped, so the gate is the
+                    # one of the objects with a value; the box shows the delta.
+                    if not enabled:
+                        enabled, reason = self.controller.relative_state(key)
+                    widget.setEnabled(enabled and editable)
+                    widget.setToolTip(reason)
+                    widget.setPrefix(RELATIVE_PREFIX)
+                    widget.lineEdit().setPlaceholderText("")
+                    widget.setValue(0)
+                    continue
+                if isinstance(widget, QDoubleSpinBox):
+                    widget.setPrefix("")
                 widget.setEnabled(enabled and editable)
                 widget.setToolTip(reason)
                 if isinstance(widget, QDoubleSpinBox):
@@ -922,6 +1010,7 @@ class ObjectPropertiesMixin:
     def prepare_pending(self):
         from .bindings import PendingEdit, PendingInputError, read_pending
         from ..object_fields import MIXED
+        self._deferred = False          # resolved here, committed or refused
         existing = list(self._pending.values())
         for edit in existing:
             try: edit.stage()
@@ -933,6 +1022,12 @@ class ObjectPropertiesMixin:
                 self.controller.report("warning", "The pending editor was unmounted")
                 raise PendingInputError(widget,"objects.properties","The pending editor was unmounted")
             baseline = self._baselines[key]
+            relative = self._draft_modes.get(key, False)
+            if relative != (self._relative_mode() and key in RELATIVE_KEYS):
+                # Typed under the other mode: never committed (X3).
+                self._drafts.pop(key,None); self._baselines.pop(key,None); self._draft_generations.pop(key,None)
+                self._draft_modes.pop(key,None)
+                continue
             previous = baseline["xyz".index(key)] if key in ("x","y","z") else baseline
             if isinstance(widget, QDoubleSpinBox):
                 value = read_pending(widget,"objects.properties") if previous is MIXED else pending_value(widget,"objects.properties",previous)
@@ -943,17 +1038,19 @@ class ObjectPropertiesMixin:
                 value = widget.currentIndex() if data is None else data
             if values_equal(value, previous):
                 self._drafts.pop(key,None); self._baselines.pop(key,None); self._draft_generations.pop(key,None)
+                self._draft_modes.pop(key,None)
                 continue
             if key in ("x","y"):
-                if target not in positions:
+                if (target, relative) not in positions:
                     spec = dict(key="xy", target=target, widget=widget, names=[], baseline=baseline,
-                                value=list(baseline[:2]), argument=[0.,0.])
-                    positions[target] = spec; specs.append(spec)
-                spec = positions[target]; index = "xy".index(key)
+                                value=list(baseline[:2]), argument=[0.,0.], relative=relative)
+                    positions[(target, relative)] = spec; specs.append(spec)
+                spec = positions[(target, relative)]; index = "xy".index(key)
                 spec["value"][index] = value; spec["argument"][index] = value-baseline[index]
                 spec["names"].append(key)
             else:
-                specs.append(dict(key=key,target=target,widget=widget,names=[key],value=value,argument=value))
+                specs.append(dict(key=key,target=target,widget=widget,names=[key],value=value,argument=value,
+                                  relative=relative))
         edits = existing
         for spec in specs:
             key, target, widget = spec["key"],spec["target"],spec["widget"]
@@ -961,20 +1058,24 @@ class ObjectPropertiesMixin:
             argument = tuple(spec["argument"]) if key == "xy" else spec["argument"]
             generation = self._generation
             document = self.controller.session.map_document
-            def stage(k=key,v=argument,t=target,g=generation):
+            relative = spec["relative"]
+            def stage(k=key,v=argument,t=target,g=generation,r=relative):
                 if g != self._generation:
                     self.controller.report("warning", "The pending editor was unmounted")
                     raise ValueError("The pending editor was unmounted")
+                if r:
+                    return self.controller.offset_operations(k,v,target=t)
                 return self.controller.property_operations(k,v,target=t)
             try: stage()
             except Exception as exc: raise PendingInputError(widget,"objects.properties",error_message(exc)) from exc
             token = object()
-            def commit(k=key,v=argument,t=target,g=generation,token=token):
+            def commit(k=key,v=argument,t=target,g=generation,token=token,r=relative):
                 if g != self._generation:
                     self.controller.report("warning", "The pending editor was unmounted")
                     return False
                 if not self.controller.validate_target(t): return False
-                if k == "xy": accepted = self.controller.move_selection_by(*v,target=t)
+                if r: accepted = self.controller.offset_field(k,v,target=t)
+                elif k == "xy": accepted = self.controller.move_selection_by(*v,target=t)
                 elif k == "z": accepted = self.controller.set_selection_z(v,target=t)
                 else: accepted = self.controller.set_field(k,v,target=t)
                 if accepted:
@@ -989,11 +1090,20 @@ class ObjectPropertiesMixin:
             self._pending_meta[token] = (tuple(spec["names"]),target)
             for name in spec["names"]:
                 self._drafts.pop(name,None); self._baselines.pop(name,None); self._draft_generations.pop(name,None)
+                self._draft_modes.pop(name,None)
             edits.append(edit)
         return edits
 
+    def _focus_changed(self, old, _new):
+        if old is self.relative and (self._drafts or self._pending):
+            self._commit_editors()
+
     def _commit_editors(self, *_):
         if self._loading: return
+        if QApplication.focusWidget() is self.relative:
+            # Deferred to _focus_changed: the box may be about to toggle.
+            self._deferred = bool(self._drafts or self._pending)
+            return
         try:
             for edit in self.prepare_pending(): edit.commit()
         except Exception as exc:
@@ -1003,6 +1113,7 @@ class ObjectPropertiesMixin:
             if all(t.document_id == id(doc) and all(oid in valid_ids and self.controller.visible(oid) for oid in t.objectids)
                    for t in targets):
                 self._drafts.clear(); self._baselines.clear(); self._draft_generations.clear()
+                self._draft_modes.clear()
                 self._pending.clear(); self._pending_meta.clear()
                 self.refresh_values()
             self.controller.report("warning", str(exc))
@@ -1018,7 +1129,16 @@ class PropertiesDock(ObjectPropertiesMixin, QDockWidget):
         ObjectPropertiesMixin.__init__(self, parent, controllers, binder)
 
     def _set_properties_body(self, body):
-        self.setWidget(DockScroll(body))
+        # Legacy shows the Arrange group (X3) below the fields.
+        from .arrange_group import ArrangeGroup
+        holder = QWidget()
+        layout = QVBoxLayout(holder)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(body)
+        self.arrange_group = ArrangeGroup(self.controllers, self.binder, holder)
+        layout.addWidget(self.arrange_group)
+        layout.addStretch(1)
+        self.setWidget(DockScroll(holder))
 
 
 class PlacementDock(QDockWidget):
@@ -1048,6 +1168,7 @@ class PlacementDock(QDockWidget):
             layout.addWidget(widget)
         for key, label, widget in (
             ("mode", "Mode", QComboBox(body)),
+            ("select_shape", "Select shape", QComboBox(body)),
             ("random_angle", "Random Angle", QCheckBox("Random Angle",body)),
             ("scatter_rate", "Objects per second", QDoubleSpinBox(body)),
             ("scatter_radius", "Scatter radius", QDoubleSpinBox(body)),

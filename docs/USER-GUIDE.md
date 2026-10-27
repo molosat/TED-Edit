@@ -385,6 +385,7 @@ The **Layers** dock has visibility checkboxes and opacity sliders for:
 - **Tracks**.
 - **AI Zones**.
 - **Slope** (land maps): the slope heat map, described below.
+- **Footprints** (land maps): each object's obstacle rectangle, described below.
 
 **Elevation colours** adds a height colour ramp to the 2D terrain.
 The texture legend associates slot colours with texture names.
@@ -411,6 +412,23 @@ many vertices are Steep and how many a Reset would change. It shows, in the
 After a height or passability edit the layer recomputes once, a moment after
 the last change, and not while a brush stroke is in progress. Opening another
 map clears it.
+
+The **Footprints** layer is also off by default and a checkbox only. It
+fills each object's full obstacle rectangle (Obstacle_Width and the other
+sizes, or the model's collision box) in its owner's colour, at 50% opacity
+in the 2D map and 45% in the 3D view. Twelve owner colours repeat for higher
+owners, and objects without an owner are grey. Where two objects overlap,
+the later one in the object list shows. The rectangles are not yet trimmed
+to the collision mesh, so they can be larger than what blocks units in game;
+the layer's tooltip says so. The 3D Passability overlay's runtime Obstacle
+cells are separate and unchanged.
+
+TED-Edit computes the layer in the background from the footprints it has
+already read. Types still being read show nothing at first: the status bar
+counts them, and the layer recomputes when they arrive. The selected
+objects' cells are outlined in yellow, in 2D and 3D; changing the selection
+updates only the outlines. After an object or height edit the layer
+recomputes once, and not during a drag or stroke.
 
 Decal, track and zone overlays start hidden. Unreadable layers are disabled;
 their tooltips explain why, while other readable parts of the map still show.
@@ -746,12 +764,87 @@ Hold `Alt` during the drag to retain their existing z positions.
 Use **Edit > Rotate heading +15°**, or press `R`, to rotate the selection.
 `Shift`+wheel rotates selected objects by 5 degrees per wheel step.
 
-The **Properties** dock edits one selected object's **x**, **y** and
-**Heading**. Its identity, type and team-entry information are read-only.
-Land **z** is read-only.
+The **Properties** dock edits the whole selection. A field whose value
+differs between the selected objects shows **Mixed**; typing a value sets it
+on every selected object as one Undo step. Identity, type and team-entry
+information are read-only.
+
+Check **± mode** to make typed numbers add to each object's own value
+instead: **x**, **y**, **z**, the three angles, **Vertical Offset**,
+**Initial Health** (kept within 0-100%) and **Enable Level** (never below 0).
+The fields show **± 0** while the mode is on. Objects without a stored value
+for the field are skipped and counted in the status bar. Land **z** is
+editable only in ± mode: the change is kept as the object's height above the
+ground, so later reseats keep it.
 
 Space objects also allow editing z. Moving them retains their current z
 unless you explicitly change it. Out-of-bounds space moves are refused.
+
+### Replace type
+
+**Edit > Replace type...** replaces objects of one type with another, as one
+Undo step. Choose the **From** type (one of the map's types, preset to the
+primary selected object's), the **To** type and **Where**: **Selection**,
+**Whole map**, or **Inside the last lasso** (the last outline drawn with the
+Select tool's Lasso shape). The dialog counts the objects it will replace.
+
+Each new object is the To type's own record with new object ids, at the old
+position and heading. The owner and team entry are kept; if the new type
+cannot hold them, nothing changes and the status bar says why. Initial
+Health, Enable Level, reflection, garrison spawning and AI use are carried
+when the new type accepts them; the status bar lists the fields it could not
+carry. Objects that are already the To type are skipped. Protect regions are
+areas, not object lists, so a replace leaves them as they are. If the open cinematic has
+Camera or Target keys linked to a replaced object, a warning counts them:
+those keys keep the old id.
+
+### Arrange
+
+The **Arrange** group (Legacy: the Properties dock; Modern: the right panel)
+and **Edit > Arrange** work on the selection:
+
+- **Align** moves the objects' x or y (**Align axis**) to the selection's
+  lowest, middle or highest value (**Align to**).
+- **Distribute evenly** spaces three or more objects evenly on the axis
+  between the first and the last.
+- **Arrange on circle** places them on a circle of **Radius** around their
+  centre, in angular order from **Start angle**, facing the centre, facing
+  outward, or keeping their headings (**Facing**).
+- **Arrange on grid** places them in selection order on a grid of
+  **Columns** and **Spacing**, from their lowest x and y.
+- **Snap headings** rounds each heading to the **Snap step** (15, 45 or 90
+  degrees).
+- **Face a point** waits for a click with the Select tool, in 2D or 3D, and
+  turns each object toward it. `Esc` cancels.
+
+Each is one Undo step. On land, the objects stay on the map and keep their
+height above the ground.
+
+### Drop to terrain and Raise by
+
+**Drop to terrain** (land maps) sets each selected object's z to the ground
+under it. **Raise by** adds its value (negative lowers) to each object's z;
+reseats keep the change as an offset above the ground. Both are one Undo
+step.
+
+### Lasso and Select by
+
+The Select tool's **Select shape** chooses **Marquee** (a rectangle) or
+**Lasso** (a free outline). Drag on empty ground to draw it. Release selects
+the objects inside; `Ctrl` or `Shift` adds them to the selection. A lasso
+whose points lie on one line selects nothing.
+
+**Edit > Select by** selects every visible object that matches the primary
+selected object: **Select by owner**, **Select by category** (the Place type
+categories; needs the game XML), **Select by type**, or **Select inside AI
+zone** (land maps; the zone of the primary object's cell). Hold `Shift` when
+choosing to add to the selection. Objects without an owner or outside every
+zone never match.
+
+Right-click a row in the Legacy **Objects** dock or the Modern outliner for
+Select by, Replace type, Drop to terrain and Raise by. A row that is not
+selected becomes the primary selection first. Right-dragging in the map
+views still pans.
 
 ### Placing, duplicating and deleting
 

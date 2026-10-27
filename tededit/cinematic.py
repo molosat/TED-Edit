@@ -39,6 +39,19 @@ def _atomic_write(path, data):
             os.unlink(name)
 
 
+def linked_keys(document, objectids) -> int:
+    """How many Camera and Target keys (slots 0 and 1) of the cinematic
+    ``document`` link to one of ``objectids``; 0 without a document. Replace
+    type warns with this count: the .tec file is not rewritten (P8-D3)."""
+    if document is None:
+        return 0
+    ids = frozenset(objectids)
+    k = codec()
+    return sum(1 for track in document.tec.slots if track.slot_id in (0, 1)
+               for key in track.records
+               if isinstance(key, k.PositionKey) and key.index in ids)
+
+
 class CinematicDocument:
     """Indices are record indices, including opaque rows. Slot arguments are IDs.
 

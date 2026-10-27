@@ -21,6 +21,23 @@ def marquee_quad(rect):
     return vertices, np.array((0, 1, 2, 0, 2, 3), np.uint32)
 
 
+LASSO_COLOUR = 0xFFFF00FF
+
+
+def lasso_lines(points):
+    """The object lasso's closed outline (X3) as pixel-space magenta line
+    rows, two per segment, in the marquee's vertex layout."""
+    points = np.asarray(points, np.float32).reshape(-1, 2)
+    if len(points) < 2:
+        return np.zeros((0, 6), np.float32)
+    ends = np.roll(points, -1, axis=0)
+    rows = np.zeros((2 * len(points), 6), np.float32)
+    rows[0::2, :2] = points
+    rows[1::2, :2] = ends
+    rows[:, 3] = np.array([LASSO_COLOUR], np.uint32).view(np.float32)[0]
+    return rows
+
+
 def ghost_list(state):
     """Every ghost the object overlays draw: the hover ghost and its live-mirror
     images (W4), the scatter ghosts and the pending spline's (W3), as
@@ -735,6 +752,16 @@ def cell_outline_lines(cells, heights, colour, step=CELL):
     return _rows(np.c_[points, _ground(heights, points, FEATURE_LIFT)], np.full(len(points), colour, np.uint32))
 
 
+def _squares(centres, heights, half, colour):
+    """A draped square of side 2 * ``half`` round each world (x, y) centre:
+    four segments, eight rows each."""
+    centres = np.asarray(centres, dtype=np.float64).reshape(-1, 2)
+    corners = np.array(((-half, -half), (half, -half), (half, half), (-half, half)), np.float64)
+    loop = corners[[0, 1, 1, 2, 2, 3, 3, 0]]
+    ends = (centres[:, None, :] + loop[None, :, :]).reshape(-1, 2)
+    return _rows(np.c_[ends, _ground(heights, ends, FEATURE_LIFT)], np.full(len(ends), colour, np.uint32))
+
+
 def _loop(corners, heights, colour):
     corners = np.asarray(corners, dtype=np.float64).reshape(-1, 2)
     if not len(corners):
@@ -809,6 +836,9 @@ def feature_overlay_lines(state, geometry=None):
     masked = getattr(state, "masked", ())
     if masked:
         parts.append(_crosses(masked, heights, 3, GREY))
+    selected = getattr(state, "footprint_selection", ())
+    if selected:
+        parts.append(_squares(selected, heights, CELL / 2, YELLOW))
     shape = getattr(state, "shape", None)
     if shape is not None:
         for outline in (shape.outline, *shape.images):

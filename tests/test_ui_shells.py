@@ -710,15 +710,23 @@ PHASE7_DENSITY_KEYS = {"objects.scatter_fill", "objects.scatter_density", "objec
                        "objects.scatter_height_min", "objects.scatter_height_max", "objects.scatter_codes",
                        "objects.scatter_skip_occupied", "objects.scatter_seed", "objects.palette_name",
                        "objects.reapply_scatter", "objects.reroll_seed"}
+# Phase 8 M3's object editing (X3): its coverage decisions are the
+# reachability tests of test_ui_arrange.py, test_ui_replace_type.py,
+# test_relative_edit.py and test_select_by.py.
+PHASE8_OBJECT_KEYS = {*(f"objects.{name}" for name in (
+    "align_axis", "align_to", "circle_radius", "circle_start", "circle_facing", "grid_columns", "grid_spacing",
+    "snap_step", "raise_offset", "align", "distribute", "arrange_circle", "arrange_grid", "snap_headings",
+    "face_point", "drop_to_terrain", "raise_by", "replace_type", "relative_edit", "select_shape", "select_by_owner",
+    "select_by_category", "select_by_type", "select_in_zone"))}
 
 
 def phase3_keys(registry):
     prefixed = ("objects.", "thumbnails.")
     named = {"view.toggle_objects", "view.faction_filter", "settings.thumbnails"}
     settings = {k for k, _ in registry.settings()
-                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS}
+                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS}
     commands = {k for k, _ in registry.commands()
-                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS}
+                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS}
     return settings, commands
 
 

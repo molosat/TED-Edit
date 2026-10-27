@@ -34,6 +34,7 @@ class FeaturePixmapItem(QGraphicsPixmapItem):
 # map's marker build (2000 markers: 62 -> 17 ms).
 MARKER_PEN = QPen(QColor("#20252d"), 1.5)
 PROTECT_COLOUR = "#ffb000"     # protect region outlines (X1)
+FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells (X3)
 MASKED_COLOUR = "#9a9a9a"      # brush vertices a mask or a region keeps (X1)
 MARKER_SELECTED_PEN = QPen(QColor("#ffff00"), 2.5)
 MARKER_BRUSHES = {True: QBrush(QColor("#f5a742")), False: QBrush(QColor("#e9eff7"))}
@@ -138,6 +139,9 @@ class MapView(QGraphicsView):
         self._raster = None
         self._slope_item = None       # the slope heat map (X2), over the raster
         self._slope_image = None
+        self._footprint_item = None   # the footprints (X3), over the slope heat map
+        self._footprint_image = None
+        self._footprint_squares = None   # (selection, QPainterPath) of the highlighted cells
         self._outline = None
         self._brush = None
         self._centring = False
@@ -221,18 +225,30 @@ class MapView(QGraphicsView):
         OPACITY_2D, placed as the raster is; None removes it."""
         from ..slope_map import OPACITY_2D
         self._slope_image = image
+        self._slope_item = self._overlay_pixmap(self._slope_item, image, 0.5, OPACITY_2D)
+
+    def set_footprint_image(self, image):
+        """The footprints (X3): one pixmap item over the slope heat map at
+        footprints.OPACITY_2D, placed as the raster is; None removes it."""
+        from ..footprints import OPACITY_2D
+        self._footprint_image = image
+        self._footprint_item = self._overlay_pixmap(self._footprint_item, image, 0.55, OPACITY_2D)
+
+    def _overlay_pixmap(self, item, image, z, opacity):
+        """``item`` showing ``image`` (created at ``z`` and ``opacity``), or
+        None once removed for a None image."""
         if image is None:
-            if self._slope_item is not None:
-                self.scene().removeItem(self._slope_item)
-                self._slope_item = None
-            return
-        if self._slope_item is None:
-            self._slope_item = self.scene().addPixmap(QPixmap())
-            self._slope_item.setZValue(0.5)
-            self._slope_item.setOpacity(OPACITY_2D)
-            self._slope_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-        self._slope_item.setPixmap(QPixmap.fromImage(image))
-        self._slope_item.setPos(-0.5, -image.height() + 0.5)
+            if item is not None:
+                self.scene().removeItem(item)
+            return None
+        if item is None:
+            item = self.scene().addPixmap(QPixmap())
+            item.setZValue(z)
+            item.setOpacity(opacity)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        item.setPixmap(QPixmap.fromImage(image))
+        item.setPos(-0.5, -image.height() + 0.5)
+        return item
 
     def _gestures_active(self):
         """Phase 7 (Decision 4): Ramp, Plateau and Measure run through the shared router."""
@@ -251,7 +267,7 @@ class MapView(QGraphicsView):
             self.set_brush(self._brush)     # the outline's mirrored images (W4)
         if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
                 or overlays.balance is not old.balance or overlays.protect != old.protect
-                or overlays.masked != old.masked):
+                or overlays.masked != old.masked or overlays.footprint_selection != old.footprint_selection):
             self.viewport().update()
 
     def set_cinematic_overlays(self, state):
@@ -337,15 +353,19 @@ class MapView(QGraphicsView):
         # item repaints itself. drawForeground draws the rest.
         if overlays == previous:
             return
-        if (overlays.marquee != previous.marquee
-                and replace(overlays, marquee=None) == replace(previous, marquee=None)):
+        if replace(overlays, marquee=None, lasso=()) == replace(previous, marquee=None, lasso=()):
+            # Only the marquee or the lasso (X3) changed: repaint their boxes.
             region = None
-            for rect in (overlays.marquee, previous.marquee):
-                if rect is not None:
-                    x0, y0, x1, y1 = rect
-                    box = QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)).adjusted(-3, -3, 3, 3)
-                    region = box if region is None else region.united(box)
-            self.viewport().update(region.toAlignedRect())
+            boxes = [rect for rect in (overlays.marquee, previous.marquee) if rect is not None]
+            for lasso in (overlays.lasso, previous.lasso):
+                if lasso:
+                    xs, ys = [p[0] for p in lasso], [p[1] for p in lasso]
+                    boxes.append((min(xs), min(ys), max(xs), max(ys)))
+            for x0, y0, x1, y1 in boxes:
+                box = QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)).adjusted(-3, -3, 3, 3)
+                region = box if region is None else region.united(box)
+            if region is not None:
+                self.viewport().update(region.toAlignedRect())
             return
         self.viewport().update()
 
@@ -396,6 +416,12 @@ class MapView(QGraphicsView):
             painter.setBrush(QColor(255, 0, 255, 26))
             x0,y0,x1,y1 = state.marquee
             painter.drawRect(QRectF(x0,y0,x1-x0,y1-y0))
+        if state.lasso:
+            # The object lasso (X3): its closed outline, as the marquee is drawn.
+            painter.resetTransform()
+            pen.setColor(QColor(255, 0, 255)); painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolygon([QPointF(x, y) for x, y in state.lasso])
         painter.restore()
 
     def _draw_gesture_overlays(self, painter):
@@ -404,10 +430,26 @@ class MapView(QGraphicsView):
         shape, measured = self._feature_overlays.shape, self._feature_overlays.measure
         mirror, paths = self._feature_overlays.mirror, self._feature_overlays.balance
         protect, masked = self._feature_overlays.protect, self._feature_overlays.masked
-        if shape is None and not measured and mirror is None and paths is None and not protect and not masked:
+        selected = self._feature_overlays.footprint_selection
+        if (shape is None and not measured and mirror is None and paths is None and not protect and not masked
+                and not selected):
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
+        if selected:
+            # The selected objects' footprint cells (X3): yellow squares of one
+            # cell, one cached path per highlight.
+            cached = self._footprint_squares
+            if cached is None or cached[0] is not selected:
+                path = QPainterPath()
+                for x, y in selected:
+                    path.addRect(QRectF(x / 20 - 0.5, -y / 20 - 0.5, 1.0, 1.0))
+                cached = self._footprint_squares = (selected, path)
+            pen = QPen(QColor(FOOTPRINT_SELECTED_COLOUR), 1)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(cached[1])
         if protect:
             # Protect regions (X1): dashed outlines.
             pen = QPen(QColor(PROTECT_COLOUR), 2, Qt.PenStyle.DashLine)
@@ -670,6 +712,10 @@ class MapView(QGraphicsView):
         image, self._slope_image = self._slope_image, None
         if image is not None and (image.width(), image.height()) == (model.width, model.height):
             self.set_slope_image(image)
+        self._footprint_item = None
+        image, self._footprint_image = self._footprint_image, None
+        if image is not None and (image.width(), image.height()) == (model.width, model.height):
+            self.set_footprint_image(image)
         self._outline = QGraphicsPathItem()
         pen = QPen(QColor("white"), 1)
         pen.setCosmetic(True)

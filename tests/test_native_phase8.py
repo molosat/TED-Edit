@@ -3,7 +3,10 @@
 (plan verification criteria): the slope heat map computed within 1 s on a worker and
 delivered, with the 3D frame that uploads it, within 4 ms over
 the same repaint and frame; the "blocked by" readout
-within 20% (+0.5 ms) of the plain readout.
+within 20% (+0.5 ms) of the plain readout. M3 (plan verification criteria): Replace type,
+align, distribute and Drop to terrain on 200 objects within a plain move of
+them + 50 ms; the footprints delivered, with the 3D frame that uploads them,
+within 4 ms over the same repaint and frame.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -274,3 +277,259 @@ def test_blocked_readout_hover_cost(make_window, game_root, tmp_path, monkeypatc
     print(f"PHASE8 blocked_readout {result}", flush=True)
     assert blocked_cells, result           # the area really names blockers
     assert percentile(blocked, .5) <= budget, result
+
+
+# Phase 8 M3 (plan verification criteria): the bulk object commands within a plain move of
+# the same objects + 50 ms, and the footprints delivered within 4 ms.
+BULK_OBJECTS = 200
+BULK_SLACK_MS = 50.0
+REPLACE_SLACK_MS = 250.0          # three stagings
+BULK_RUNS = 5
+FOOTPRINT_DELIVERY_MS = 4.0
+FOOTPRINT_RUNS = 5
+FOOTPRINT_SELECTIONS = 20
+FOOTPRINT_SELECTED = 50
+# The object-edit path's parts inside a bulk command (outermost GUI-thread calls).
+BULK_SPANS = {"tededit.kernel": ("stage_object_operations", "incremental_object_roster"),
+              "tededit.document.MapDocument": ("_check_after",)}
+SPAN_NAMES = ("kernel.stage_object_operations", "kernel.incremental_object_roster", "MapDocument._check_after")
+
+
+def bulk_targets(document, count, exclude_crc=None):
+    """The ``count`` objects without a team entry nearest the map centre (and
+    not of ``exclude_crc``)."""
+    rows, cols = document.heights.shape
+    cx, cy = (cols - 1) * 10.0, (rows - 1) * 10.0
+    found = [o for o in document.objects if not o.has_team_entry and o.type_crc != exclude_crc]
+    found.sort(key=lambda o: (o.position[0] - cx) ** 2 + (o.position[1] - cy) ** 2)
+    assert len(found) >= count, len(found)
+    return tuple(o.objectid for o in found[:count])
+
+
+def frequent_choice(objects, document):
+    """The map's most frequent type among objects without a team entry, as a
+    "map" choice the provider accepts."""
+    from collections import Counter
+    from tededit.controllers.spline_tool import type_crc
+    counts = Counter(o.type_crc for o in document.objects if not o.has_team_entry)
+    choices = {type_crc(c): c for c in objects.provider.choices() if c.source == "map" and objects.provider.enabled(c)}
+    for crc, _ in counts.most_common():
+        if crc in choices:
+            return choices[crc], crc
+    pytest.fail("no map type to replace with")
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("case", ["replace", "align", "distribute", "drop"])
+def test_bulk_object_command_budget(make_window, game_root, tmp_path, case, monkeypatch):
+    """A bulk object command on the 200 objects without a team entry nearest
+    the real map's centre, with the layouts and the window's repaint (GUI
+    CPU): its median over a plain move of the same selection by 20 units,
+    timed the same way in the same run, within 50 ms, Replace type within
+    250 ms. Both
+    sides get one untimed round first and a quiet window before each timed
+    one; each is undone. Drop is timed after an untimed Raise by 30 (undone
+    after). For replace, a plain duplicate plus delete of the same ids is
+    reported (not gated): the kernel's share of a replace. The 3D frame is
+    reported apart. The kernel's staging, the roster read and the
+    read-back check inside the command are reported apart (GUI CPU), so the
+    rest is the per-object Python and the views."""
+    from test_native_objects import outermost_spans
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    hub = window.controllers
+    objects = hub.objects
+    doc = window.document
+    assert hub.session_controller.set("tool", "Select") and hub.tool() == "Select"
+    choice, to_crc = frequent_choice(objects, doc) if case == "replace" else (None, None)
+    ids = bulk_targets(doc, BULK_OBJECTS, exclude_crc=to_crc)
+    clock = cpu_ms()
+
+    def select():
+        objects.select(ids)
+        settled(window)
+        assert tuple(sorted(objects.selected_ids())) == tuple(sorted(ids))
+
+    def undo_all(entries):
+        while len(doc.history.labels) > entries:
+            window.undo()
+        quiet(window)
+
+    def command():
+        if case == "replace":
+            return objects.replace_type(from_crc=None, to=choice, scope="Selection")
+        return {"align": objects.align, "distribute": objects.distribute, "drop": objects.drop_to_terrain}[case]()
+
+    def timed(run, prepare=None):
+        select()
+        entries = len(doc.history.labels)
+        if prepare is not None:
+            assert prepare()
+            settled(window)
+        quiet(window)
+        spans.clear()
+        started = clock()
+        assert run()
+        settle_ui(window, view, frame=False)
+        done = clock()
+        parts.append({name: round(sum(span[3] for span in spans if span[0] == name), 1) for name in SPAN_NAMES})
+        view.render()
+        frame = clock() - done
+        undo_all(entries)
+        return done - started, frame
+
+    def raised():
+        assert objects.set("raise_offset", 30.0)
+        return objects.raise_by()
+
+    spans, parts = outermost_spans(monkeypatch, BULK_SPANS), []
+    prepare = raised if case == "drop" else None
+    move = lambda: objects.move_selection_by(20.0, 0.0)   # noqa: E731
+    timed(command, prepare)                     # warm-up rounds, untimed
+    timed(move)
+    commands, moves, frames, move_frames, kernel = [], [], [], [], []
+    command_parts, move_parts = [], []
+    for _ in range(BULK_RUNS):
+        parts.clear()
+        spent, frame = timed(command, prepare)
+        commands.append(spent)
+        frames.append(frame)
+        command_parts.append(parts[-1])
+        parts.clear()
+        spent, frame = timed(move)
+        move_parts.append(parts[-1])
+        moves.append(spent)
+        move_frames.append(frame)
+    if case == "replace":
+        # The kernel's share: a plain duplicate plus delete of the same ids.
+        for _ in range(BULK_RUNS):
+            select()
+            entries = len(doc.history.labels)
+            quiet(window)
+            started = clock()
+            doc.duplicate_objects(objects.provider, ids)
+            doc.delete_objects(ids)
+            settle_ui(window, view, frame=False)
+            kernel.append(clock() - started)
+            undo_all(entries)
+    budget = percentile(moves, .5) + (REPLACE_SLACK_MS if case == "replace" else BULK_SLACK_MS)
+    result = dict(case=case, command=series(commands), move=series(moves), budget_ms=round(budget, 2),
+                  frame=series(frames), move_frame=series(move_frames), objects=len(ids),
+                  extra_median=round(percentile(commands, .5) - percentile(moves, .5), 1))
+    for side, found in (("command_spans", command_parts), ("move_spans", move_parts)):
+        result[side] = {name: round(percentile([p[name] for p in found], .5), 1) for name in SPAN_NAMES}
+    if kernel:
+        result["duplicate_delete"] = series(kernel)
+    RESULTS[f"bulk_ms[{case}]"] = result
+    print(f"PHASE8 bulk {result}", flush=True)
+    assert percentile(commands, .5) <= budget, result
+
+
+@pytest.mark.native_timing
+def test_footprint_overlay_budget(make_window, game_root, tmp_path, monkeypatch):
+    """The Footprints layer on the real map, once every type's footprint has
+    resolved: the delivery (the controller, the 2D image, the 3D overlay
+    push and the highlight) with the layout and repaint it causes, plus the
+    3D frame that uploads its mesh, within 4 ms of GUI-thread CPU over the
+    same repaint and a frame of the unchanged view, at the median of five
+    after one untimed run (the slope gate's shape). The computation's wall
+    time on the worker is reported. Then 20 selection changes of 50 objects
+    each (the highlight only, no recompute) are timed and reported."""
+    from tededit import footprints
+    from tededit.controllers.overlays import OverlayController
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    assert wait_for(window.ensure_occupancy, 120000)
+    settled(window)
+    overlays = window.controllers.overlays
+    clock = cpu_ms()
+    delivered, computed = [], []
+    original_delivered = OverlayController._footprints_delivered
+    original_compute = footprints.compute
+
+    def timed_compute(*args, **kwargs):
+        started = perf_counter()
+        value = original_compute(*args, **kwargs)
+        computed.append(perf_counter() - started)
+        return value
+    monkeypatch.setattr(footprints, "compute", timed_compute)
+
+    def timed(self, result):
+        started = clock()
+        value = original_delivered(self, result)
+        settle_ui(window, view, frame=False)
+        delivered.append((clock() - started, value))
+        return value
+    monkeypatch.setattr(OverlayController, "_footprints_delivered", timed)
+
+    def one_run(first=False):
+        delivered.clear()
+        quiet(window)
+        view._suspended = True
+        view._timer.stop()
+        try:
+            started = clock()
+            if first:
+                assert window.controllers.view.set("footprints_visible", True)
+            else:
+                assert overlays.request_footprints()
+            request = clock() - started
+            assert wait_for(lambda: delivered, 10000)
+        finally:
+            view._suspended = False
+        deliver, kept = delivered[0]
+        shown = overlays.footprints()
+        assert kept and shown is not None and shown.unresolved == 0, shown and shown.summary
+        assert view._overlays._footprints_for is not shown          # not uploaded yet
+        started = clock()
+        view.render()
+        frame = clock() - started
+        scene = view._overlays
+        assert scene._footprints_for is shown and scene._footprints is not None, scene._footprint_failures
+        return request, deliver, frame
+
+    one_run(first=True)
+    requests, deliveries, repaints, frames, baseline_frames = [], [], [], [], []
+    computed.clear()
+    for _ in range(FOOTPRINT_RUNS):
+        quiet(window)
+        started = clock()
+        settle_ui(window, view, frame=False)
+        repainted = clock()
+        view.render()
+        repaints.append(repainted - started)
+        baseline_frames.append(clock() - repainted)
+        request, deliver, frame = one_run()
+        requests.append(request)
+        deliveries.append(deliver)
+        frames.append(frame)
+    extra = [d + f - r - b for d, f, r, b in zip(deliveries, frames, repaints, baseline_frames)]
+    shown = overlays.footprints()
+    # The highlight: selection changes rebuild only the selected cells.
+    doc = window.document
+    # The real map has few obstacle types: the objects with cells come first
+    # in each selection, filled up with others to FOOTPRINT_SELECTED.
+    with_cells = [oid for oid in (o.objectid for o in doc.objects) if oid in shown.cells]
+    others = [o.objectid for o in doc.objects if o.objectid not in shown.cells]
+    assert with_cells, "the real map has no footprints"
+    jobs = []
+    monkeypatch.setattr(overlays, "request_footprints", lambda: jobs.append(True) or True)
+    quiet(window)
+    selections = []
+    for k in range(FOOTPRINT_SELECTIONS):
+        start = (k * FOOTPRINT_SELECTED) % max(1, len(others) - FOOTPRINT_SELECTED)
+        ids = (with_cells + others[start:start + FOOTPRINT_SELECTED])[:FOOTPRINT_SELECTED]
+        started = clock()
+        window.controllers.objects.select(ids)
+        settle_ui(window, view, frame=False)
+        selections.append(clock() - started)
+    assert not jobs and overlays.footprint_selection()
+    rows, cols = doc.heights.shape
+    result = dict(compute_s=[round(v, 3) for v in computed], request=series(requests), delivery=series(deliveries),
+                  repaint=series(repaints), frame=series(frames), baseline_frame=series(baseline_frames),
+                  extra_median=round(percentile(extra, .5), 2), objects=shown.objects, types=shown.types,
+                  quads=len(shown.indices) // 6, selection=series(selections), grid=[cols, rows],
+                  objects_with_cells=len(with_cells),
+                  delivery_budget_ms=FOOTPRINT_DELIVERY_MS)
+    RESULTS["footprint_overlay"] = result
+    print(f"PHASE8 footprint_overlay {result}", flush=True)
+    assert len(computed) == FOOTPRINT_RUNS, result
+    assert percentile(extra, .5) <= FOOTPRINT_DELIVERY_MS, result

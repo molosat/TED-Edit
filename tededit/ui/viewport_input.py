@@ -33,6 +33,7 @@ class ObjectOverlays:
     scatter_ghosts: tuple[tuple[int, tuple[float, float, float], float], ...] = ()
     spline: SplineOverlay | None = None      # the pending spline (W3): points, curve and ghosts
     mirror_ghosts: tuple = ()                # the hover ghost's or line's live-mirror images (W4)
+    lasso: tuple[tuple[int, int], ...] = ()  # the object lasso's outline in view pixels (X3)
 
 
 @dataclass(frozen=True)
@@ -51,9 +52,12 @@ class FeatureOverlays:
     balance: object = None               # the balance report's BalanceOverlay (W6), equal by identity
     protect: tuple = ()                  # closed world outlines of the protect regions (X1)
     masked: tuple = ()                   # world (x, y) of brush vertices the mask or a region keeps (X1)
+    footprint_selection: tuple = ()      # world (x, y) centres of the selected objects' footprint cells (X3)
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
+LASSO_POINTS = 512       # the object lasso keeps every other point past this (the first kept)
+LASSO_STEP = 4           # pixels between kept lasso points
 CINEMATIC_TOOLS = ("Cinematics",)
 TRACK_PICK_PIXELS = 12
 # The status readout's names for the held modifiers (D16), in display order.
@@ -61,6 +65,19 @@ MODIFIER_NAMES = {Qt.Key_Shift: "SHIFT", Qt.Key_Control: "CTRL"}
 
 _CURSORS = {}
 _UNPICKED = object()     # _object_hover picks the ground itself
+
+
+def _collinear(points, tolerance=0.5):
+    """Whether every point lies within ``tolerance`` pixels of the line from
+    the first point to the farthest one (a lasso that encloses nothing)."""
+    v = np.asarray(points, dtype=float).reshape(-1, 2)
+    v = v - v[0]
+    lengths = np.hypot(v[:, 0], v[:, 1])
+    far = int(np.argmax(lengths))
+    if lengths[far] == 0:
+        return True
+    d = v[far] / lengths[far]
+    return bool(np.abs(v[:, 0] * d[1] - v[:, 1] * d[0]).max() <= tolerance)
 
 
 def eyedropper_cursor(*, empty):
@@ -410,6 +427,7 @@ class ViewportInput(QObject):
         self._cinematic_action = None
         self._cinematic_base = None     # the overlay state at the press; the drag replaces ``drag``
         self._shape_action = None       # "handle" or "lasso" while the button is down
+        self._lasso = []                # the object lasso's pixel points while dragging (X3)
         self._cinematic_last = None
         self.scatter_timer = QTimer(self)
         self.scatter_timer.setTimerType(Qt.PreciseTimer)
@@ -449,6 +467,7 @@ class ViewportInput(QObject):
             self.controllers.session_controller.map_configured.disconnect(self._push_mirror)
             self.controllers.gameplay.overlay_changed.disconnect(self._push_balance)
             self.controllers.protect.overlay_changed.disconnect(self._push_protect)
+            self.controllers.overlays.footprint_selection_changed.disconnect(self._push_footprint_selection)
         self.controllers = controllers
         # A frame change, a save or a swap cancels a marker drag in the controller;
         # the router then releases its capture and clears the drag overlay.
@@ -473,11 +492,13 @@ class ViewportInput(QObject):
         controllers.session_controller.map_configured.connect(self._push_mirror)
         controllers.gameplay.overlay_changed.connect(self._push_balance)
         controllers.protect.overlay_changed.connect(self._push_protect)
+        controllers.overlays.footprint_selection_changed.connect(self._push_footprint_selection)
         self._push_shape()
         self._push_measure()
         self._push_mirror()
         self._push_balance()
         self._push_protect()
+        self._push_footprint_selection()
 
     @property
     def effective_tool(self):
@@ -828,6 +849,12 @@ class ViewportInput(QObject):
         if outlines != self._feature_overlays.protect or masked != self._feature_overlays.masked:
             self._push_features(protect=outlines, masked=masked)
 
+    def _push_footprint_selection(self):
+        """The selected objects' footprint cells (X3), while the layer shows."""
+        cells = self.controllers.overlays.footprint_selection()
+        if cells != self._feature_overlays.footprint_selection:
+            self._push_features(footprint_selection=cells)
+
     def _push_measure(self):
         points = tuple(self.controllers.measure.points)
         if points != self._feature_overlays.measure:
@@ -1155,6 +1182,7 @@ class ViewportInput(QObject):
         if self._object_action is not None:
             self._button = self._start = self._last = None
         self._object_action = None
+        self._lasso = []
         self._object_hit = self._ground_start = self._ground_last = None
         self._drag_objects = ()
         self._drag_running = {}
@@ -1172,6 +1200,44 @@ class ViewportInput(QObject):
         return tuple(round(v) for v in (max(0, min(width, min(x0, x1))),
             max(0, min(height, min(y0, y1))), max(0, min(width, max(x0, x1))),
             max(0, min(height, max(y0, y1)))))
+
+    def _pixel(self, pos):
+        """``pos`` in integer view pixels, clamped to the view."""
+        width, height = self.surface.view_size()
+        return (round(max(0, min(width, pos.x()))), round(max(0, min(height, pos.y()))))
+
+    def _add_lasso_point(self, pos):
+        point = self._pixel(pos)
+        last = self._lasso[-1] if self._lasso else None
+        if last is not None and (point[0] - last[0]) ** 2 + (point[1] - last[1]) ** 2 < LASSO_STEP ** 2:
+            return
+        self._lasso.append(point)
+        if len(self._lasso) > LASSO_POINTS:
+            self._lasso = self._lasso[::2]
+
+    def _enclosed(self, inside):
+        """The visible objects, and the companies of drawn members (G19),
+        whose projected position passes ``inside(x, y) -> bool array``;
+        non-finite projections are never inside."""
+        c = self.controllers.objects
+        doc = c.session.map_document
+        objects = tuple(o for o in doc.objects if c.visible(o.objectid)) if doc else ()
+        # G19: a company member inside brings its company (once, when the
+        # company is visible); only the D3D surface has members.
+        anchors = getattr(self.surface, "member_anchors", None)
+        members = tuple(anchors()) if callable(anchors) and doc else ()
+        positions = [o.position for o in objects] + [position for _, position in members]
+        xy = np.asarray(self.surface.project(np.array(positions, dtype=float).reshape(-1, 3)),
+                        dtype=float).reshape(-1, 2)
+        finite = np.isfinite(xy).all(axis=1)
+        hits = np.zeros(len(xy), dtype=bool)
+        if finite.any():
+            hits[finite] = inside(xy[finite, 0], xy[finite, 1])
+        ids = [o.objectid for o, hit in zip(objects, hits) if hit]
+        for (company, _), hit in zip(members, hits[len(objects):]):
+            if hit and company not in ids and c.visible(company):
+                ids.append(company)
+        return ids
 
     def _object_ground(self, pos):
         picker = (getattr(self.surface, "pick_ground_for_drag", self.surface.pick_ground)
@@ -1204,11 +1270,13 @@ class ViewportInput(QObject):
                 if c.ruler_text(): c.report("info", c.ruler_text())
         ghost, line, images = self._placement_overlay(state)
         rectangle = self._rect(pos) if self._object_action == "marquee" else None
+        lasso = tuple(self._lasso) if self._object_action == "lasso" else ()
         ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
         ring = (point, c.get("scatter_radius")) if mode == "Scatter" and point is not None else None
         self._set_objects(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts,
-                                         self._spline_overlay(), images))
-        shape = (Qt.ClosedHandCursor if self._object_action == "drag" else Qt.SizeAllCursor
+                                         self._spline_overlay(), images, lasso))
+        shape = (Qt.CrossCursor if c.face_pending and mode == "Select" else
+                 Qt.ClosedHandCursor if self._object_action == "drag" else Qt.SizeAllCursor
             if mode == "Spline" and (self._object_action == "spline_drag" or c.spline.hover is not None)
             else Qt.CrossCursor
             if mode in ("Place", "Scatter", "Ruler", "Spline") or ghosting else eyedropper_cursor(empty=hit is None)
@@ -1219,6 +1287,13 @@ class ViewportInput(QObject):
     def _object_press(self, event, operation):
         c = self.controllers.objects
         hit, point = self._object_hover(event.position(), event.modifiers())
+        if c.face_pending and c.get("mode") == "Select":
+            # Face a point (X3) takes the press before any pick; a press off
+            # the ground leaves it armed.
+            if point is not None:
+                c.face_at(point)
+                self._finish()
+            return
         self._object_hit, self._ground_start = hit, point
         self._additive = bool(event.modifiers() & Qt.ControlModifier)
         self._selection_mode = ("toggle" if self._additive else "add" if getattr(self.surface, "is_2d", False)
@@ -1427,7 +1502,15 @@ class ViewportInput(QObject):
                 c = self.controllers.objects
                 if self._object_hit in c.selected_ids() and not self._additive and self._ground_start is not None:
                     self._object_action = "drag"
-                elif self._object_hit is None: self._object_action = "marquee"
+                elif self._object_hit is None:
+                    # The Select shape at this moment decides; later changes leave the gesture.
+                    if c.get("select_shape") == "Lasso":
+                        self._object_action = "lasso"
+                        self._lasso = [self._pixel(self._start)]
+                    else:
+                        self._object_action = "marquee"
+            if self._object_action == "lasso":
+                self._add_lasso_point(event.position())
             if self._object_action == "spline_drag":
                 world = self._gesture_xy(event.position())
                 if world is not None:
@@ -1507,20 +1590,21 @@ class ViewportInput(QObject):
                 c.end_drag()
             elif action == "marquee":
                 rect = self._rect(event.position())
-                doc = c.session.map_document
-                objects = tuple(o for o in doc.objects if c.visible(o.objectid)) if doc else ()
-                # G19: a company member inside the marquee brings its company (once,
-                # when the company is visible); only the D3D surface has members.
-                anchors = getattr(self.surface, "member_anchors", None)
-                members = tuple(anchors()) if callable(anchors) and doc else ()
-                positions = [o.position for o in objects] + [position for _, position in members]
-                xy = self.surface.project(np.array(positions, dtype=float).reshape(-1, 3))
-                enclosed = [rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3] for x, y in xy]
-                inside = [o.objectid for o, hit in zip(objects, enclosed) if hit]
-                for (company, _), hit in zip(members, enclosed[len(objects):]):
-                    if hit and company not in inside and c.visible(company):
-                        inside.append(company)
+                inside = self._enclosed(lambda x, y: (rect[0] <= x) & (x <= rect[2]) & (rect[1] <= y) & (y <= rect[3]))
                 c.select_in_rect(inside, additive=self._additive)
+            elif action == "lasso":
+                self._add_lasso_point(event.position())
+                points = list(dict.fromkeys(self._lasso))
+                outline = list(self._lasso)
+                if len(points) < 3 or _collinear(outline):     # fewer than three corners, or a line
+                    inside, world = [], None
+                else:
+                    from ..shaping import inside_polygon
+                    inside = self._enclosed(lambda x, y: inside_polygon(outline, x, y))
+                    world = [xy for xy in (self._gesture_xy(QPointF(*p)) for p in outline) if xy is not None]
+                    world = world if len(set(world)) >= 3 else None
+                c.select_in_rect(inside, additive=self._additive)
+                c.set_lasso_polygon(world)
             elif action == "drag":
                 if point is not None:
                     self._preview_object_drag(bool(event.modifiers() & Qt.AltModifier))
@@ -1699,7 +1783,8 @@ class ViewportInput(QObject):
             mode = self.controllers.objects.get("mode")
             spline = mode == "Spline" and (self._object_action == "spline_drag"
                                            or self.controllers.objects.spline.hover is not None)
-            shape = (Qt.SizeAllCursor if spline else Qt.CrossCursor if mode in ("Place", "Scatter", "Ruler", "Spline")
+            face = mode == "Select" and self.controllers.objects.face_pending
+            shape = (Qt.SizeAllCursor if spline else Qt.CrossCursor if face or mode in ("Place", "Scatter", "Ruler", "Spline")
                 else eyedropper_cursor(empty=self._hover_hit is None) if mode == "Eyedropper"
                 else Qt.PointingHandCursor if self._hover_hit is not None else Qt.ArrowCursor)
             self.surface.set_cursor_shape(shape)

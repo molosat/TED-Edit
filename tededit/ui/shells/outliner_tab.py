@@ -39,6 +39,9 @@ class OutlinerTab(QWidget):
         self.search.textChanged.connect(self.filter_rows)
         self.tree.selectionModel().selectionChanged.connect(self.select_rows)
         self.tree.doubleClicked.connect(self.centre_object)
+        # The object menu (X3): Select by, Replace type, Drop and Raise.
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.context_menu)
         layout.addWidget(self.search)
         layout.addWidget(self.tree)
         self.scope._links.connect(self.controller.objects_changed, self.objects_changed)
@@ -250,6 +253,13 @@ class OutlinerTab(QWidget):
             self._selected_ids = ids
         finally:
             self._syncing = False
+
+    def context_menu(self, pos):
+        from ..object_menu import show_object_menu
+        index = self.tree.indexAt(pos)
+        objectid = index.data(Qt.UserRole) if index.isValid() else None
+        show_object_menu(self.window, self.tree, objectid if isinstance(objectid, int) else None,
+                         self.tree.viewport().mapToGlobal(pos))
 
     def centre_object(self, index):
         obj = self.controller._roster.get(index.data(Qt.UserRole))

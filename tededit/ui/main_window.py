@@ -60,6 +60,7 @@ from .test_game import TestGameDialog, close_running_setting, export_preview_set
 from .. import testgame
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
 from .new_map_dialog import NewMapDialog
+from .object_menu import SELECT_BY_MENU
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 DEFAULT_AUTOSAVE_MINUTES = 10
@@ -71,6 +72,9 @@ BLOCKER_IDLE_MS = 150          # the cursor at rest this long builds the "blocke
 # it presents).
 LOAD_RESUME_FALLBACK_MS = 10_000
 WINDOW_STATE_VERSION = 1
+# The Edit menu's Arrange submenu (Phase 8 X3), in order.
+ARRANGE_MENU = ("objects.align", "objects.distribute", "objects.arrange_circle", "objects.arrange_grid",
+                "objects.snap_headings", "objects.face_point")
 
 
 def create_terrain_view(parent):
@@ -316,6 +320,7 @@ class MainWindow(QMainWindow):
             controller.changed.connect(self._tool_view_setting_changed)
         self.controllers.zones.changed.connect(self._zone_mode_setting_changed)
         self.controllers.overlays.slope_changed.connect(self._push_slope)
+        self.controllers.overlays.footprints_changed.connect(self._push_footprints)
         self.controllers.objects.changed.connect(self._object_setting_changed)
         self.view.selection_changed.connect(self.controllers.objects.select)
         self.session.selection_changed.connect(self._set_selection)
@@ -744,6 +749,17 @@ class MainWindow(QMainWindow):
         self.paste_action = self._command_action(edit_menu, "objects.paste")
         self.duplicate_action = self._command_action(edit_menu, "objects.duplicate")
         self.rotate_action = self._command_action(edit_menu, "objects.rotate")
+        # Object editing (Phase 8 X3).
+        edit_menu.addSeparator()
+        self._command_action(edit_menu, "objects.replace_type")
+        self.arrange_menu = edit_menu.addMenu("Arrange")
+        for command in ARRANGE_MENU:
+            self._command_action(self.arrange_menu, command)
+        for command in ("objects.drop_to_terrain", "objects.raise_by"):
+            self._command_action(edit_menu, command)
+        self.select_by_menu = edit_menu.addMenu("Select by")
+        for command in SELECT_BY_MENU:
+            self._command_action(self.select_by_menu, command)
         tools_menu = self.menuBar().addMenu("&Tools")
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
@@ -1776,6 +1792,19 @@ class MainWindow(QMainWindow):
             progress.close()
             progress.deleteLater()
 
+    def replace_type_dialog(self):
+        """Replace type (X3, G30): the dialog chooses From, To and the scope
+        and shows the count; Replace runs the command."""
+        from .replace_type_dialog import ReplaceTypeDialog
+        dialog = ReplaceTypeDialog(self.controllers.objects, self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return None
+            from_crc, to, scope = dialog.values()
+        finally:
+            dialog.deleteLater()
+        return self.controllers.objects.replace_type(from_crc=from_crc, to=to, scope=scope)
+
     def rotate_map(self, _checked=False):
         if self.document is None or not self.controllers.registry.state("map.rotate").enabled:
             return
@@ -1866,6 +1895,40 @@ class MainWindow(QMainWindow):
         view = self.terrain_view
         if view is not None and hasattr(view, "set_slope_overlay"):
             view.set_slope_overlay(overlays.slope())
+
+    def _push_footprints(self):
+        """The footprints (X3) to the 2D map and the 3D view: the result the
+        overlay controller holds, or None."""
+        overlays = self.controllers.overlays
+        self.view.set_footprint_image(overlays.footprint_image())
+        view = self.terrain_view
+        if view is not None and hasattr(view, "set_footprint_overlay"):
+            view.set_footprint_overlay(overlays.footprints())
+
+    def _footprint_cached(self, type_crc):
+        """Whether ``type_crc``'s obstacle footprint is in the window's cache."""
+        if self.game_data is None or self.template_provider.xml is None:
+            return False
+        return self._footprint_key(type_crc) in getattr(self, "_obstacle_footprints", {})
+
+    def cached_footprints(self, types):
+        """(CRC -> dims or None, missing count) for the Footprints layer (X3):
+        cached types only. The missing ones start resolving on a worker
+        (ensure_occupancy), whose arrival recomputes the layer; nothing is
+        resolved on the GUI thread."""
+        dims, missing = {}, 0
+        self._footprints_cached_only = True
+        try:
+            for type_crc in types:
+                if self._footprint_cached(type_crc):
+                    dims[type_crc] = self._obstacle_footprint(type_crc)
+                else:
+                    missing += 1
+        finally:
+            self._footprints_cached_only = False
+        if missing:
+            self.ensure_occupancy()
+        return dims, missing
 
     def _push_zones(self, *_):
         """The 3D view's AI zone tint: shown while the zones layer is on or the
@@ -3145,6 +3208,8 @@ class MainWindow(QMainWindow):
                     finally:
                         cache._lock.release()
             self._refresh_templates()
+            # The Footprints layer's types can resolve now (X3).
+            self.controllers.overlays.footprints_arrived()
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"XML object catalogue unavailable. {result}")
             else:
@@ -3174,6 +3239,7 @@ class MainWindow(QMainWindow):
                 self._occupancies = runtime
                 self._push_obstacles()
                 self.controllers.gameplay.occupancy_arrived()
+                self.controllers.overlays.footprints_arrived()
         elif key[0] == "feature_composite":
             if key[2] != self._map_generation or key[3] != self._feature_composite_serial:
                 return
@@ -3460,6 +3526,7 @@ class MainWindow(QMainWindow):
             if hasattr(self.terrain_view, "set_show_particles"):
                 self.terrain_view.set_show_particles(self._layer_state("particles")[0])
             self._push_slope()
+            self._push_footprints()
         except Exception as exc:
             self._terrain_failed(str(exc))
             return

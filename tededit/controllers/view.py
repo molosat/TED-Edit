@@ -3,6 +3,7 @@ visibility and opacity and elevation colours. Persisted in settings; it
 edits no document."""
 
 from PySide6.QtCore import Signal
+from .. import footprints
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -34,10 +35,12 @@ LAYER_LABELS = {
     "protect": "Protect regions",
     # Phase 8 X2: slope in degrees, the Reset contour and the would-change marks (2D and 3D).
     "slope": "Slope heat map",
+    # Phase 8 X3: each object's full obstacle rectangle in its owner's colour (2D and 3D).
+    "footprints": "Footprints",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
 TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
-                      "ranges", "particles", "protect", "slope")
+                      "ranges", "particles", "protect", "slope", "footprints")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
@@ -52,6 +55,8 @@ D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                               "(the editor's Show Object Ranges)"),
                    "particles": ("Particle systems (smoke, sparks, weather, space dust) in the Direct3D 9 view; "
                                  "the editor always draws them")}
+# Tooltips of layers every view draws (after D3D_LAYER_NOTES).
+LAYER_TOOLTIPS = {"footprints": footprints.NOTE}
 
 DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect")
 DEFAULT_OPACITY = {"height": 100, "light": 25, "texture": 35, "passability": 35, "objects": 100}
@@ -86,7 +91,8 @@ def layer_data(model):
             "soft_shadows": None if space else model.objects, "heat": model.kind, "bloom": model.kind,
             "heat_debug": model.kind, "wireframe": None if space else model.heights,
             "fog": None if space else model.heights, "ranges": model.objects, "particles": model.kind,
-            "protect": None if space else model.heights, "slope": None if space else model.heights}
+            "protect": None if space else model.heights, "slope": None if space else model.heights,
+            "footprints": None if space else model.objects}
 
 
 class ViewController(ToolController):
@@ -181,7 +187,8 @@ class ViewController(ToolController):
         if slider:
             tooltip = error or f"Opacity: {self.get(f'{key}_opacity')}%"
         else:
-            tooltip = error or ("Unavailable" if not enabled else D3D_LAYER_NOTES.get(key, ""))
+            tooltip = error or ("Unavailable" if not enabled
+                                else D3D_LAYER_NOTES.get(key, "") or LAYER_TOOLTIPS.get(key, ""))
         return Applicability.when(enabled, error or "Unavailable", tooltip)
 
     def elevation_applicability(self):

@@ -163,7 +163,7 @@ class ObjectPropertiesEditor(ObjectPropertiesMixin, QWidget):
         identities = (doc, controller._roster, controller._hidden, provider, names,
                       getattr(provider, "xml", None), getattr(doc, "preview_bytes", None))
         values = (getattr(doc, "objects_editable", None), getattr(doc, "kind", None), controller.session.selection,
-                  frozenset(self._drafts), tuple(self._pending_meta))
+                  frozenset(self._drafts), tuple(self._pending_meta), controller.get("relative_edit"))
         return identities, values
 
     def refresh(self, *_):

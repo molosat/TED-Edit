@@ -54,6 +54,69 @@ class MirrorResult:
     warnings: tuple[str, ...]
 
 
+REPLACE_TYPE = "Replace type"
+# Replace type (X3): the 0x4B0 values carried raw, each with the field key
+# whose gate decides whether the new type holds it.
+_CARRIED_FIELDS = (("object.owner", "owner"), ("object.health", "health"),
+                   ("object.enable_level", "enable_level"), ("object.render_flags", "reflection"),
+                   ("object.spawns_garrisons", "spawns_garrisons"), ("object.ai_usable", "ai_usable"))
+
+
+def _template_behaviours(template):
+    """The To template record's own Marker Hint (None without a 0x482 leaf)
+    and Starting Object (None when not a pad), read from its bytes with the
+    kernel readers' decoders: no staging."""
+    templates = kernel.import_kernel_module("ted_templates")
+    hints = kernel.import_kernel_module("ted_marker_hints")
+    pads = kernel.import_kernel_module("ted_build_pads")
+    try:
+        _ted, record = templates.parse_record(template.record_bytes)
+        children = list(getattr(record.body, "children", ()))
+        hint = [node for node in children if node.type_id == 0x482]
+        pad = [node for node in children if node.type_id == 0x476]
+        if len(hint) > 1 or len(pad) > 1:
+            raise ValueError("the record repeats a behaviour chunk")
+        marker = hints._decode_hint(hint[0]) if hint else None
+        starting = (struct.unpack_from("<I", pad[0].body.payload, pads._starting_offset(pad[0]))[0]
+                    if pad else None)
+    except Exception as exc:
+        raise kernel.WriteRefusal(
+            "replace-type", f"{template.type_name}: cannot read the template's behaviours: {exc}") from exc
+    return {"marker_hint": marker, "starting_object": starting}
+
+
+def _behaviour_writable(key, held, provider, type_name, owner, value):
+    """Whether Replace type can write ``value`` as a new object's Marker Hint
+    or Starting Object (``held``: the To template's own values). A Starting
+    Object is checked against the carried ``owner``'s buildables of the To
+    type; 0 (None) needs only a pad."""
+    if key == "marker_hint":
+        return MARKER_HINT_WRITES_VERIFIED
+    if not STARTING_OBJECT_WRITES_VERIFIED or held["starting_object"] is None:
+        return False
+    if value == 0:
+        return True
+    catalogue = getattr(provider, "xml", None)
+    if catalogue is None:
+        return False
+    from .templates import buildables_for
+    names = buildables_for(catalogue, type_name, owner)
+    if names is None:
+        return False
+    pads = kernel.import_kernel_module("ted_build_pads")
+    return value in {pads.type_crc(n) for n in names}
+
+
+@dataclass(frozen=True)
+class ReplaceResult:
+    """What Replace type did: old id -> new id in input order, how many
+    targets were already of the type, and the optional fields the new type
+    could not hold, by label and count."""
+    mapping: dict
+    skipped_same: int
+    dropped: dict
+
+
 @dataclass(frozen=True)
 class MirrorPlan:
     """The objects Mirror map half deletes and the copies it makes:
@@ -1068,22 +1131,152 @@ class MapDocument:
                         for obj in objects.values()} if cell_snap else {})
         return self._move_resolved_objects(resolved)
 
-    def _move_resolved_objects(self, resolved):
+    def _move_resolved_objects(self, resolved, label="Move objects"):
         """Commit the shared resolver's positions, retaining per-move drag Z."""
         # Keep the kernel's frame/permission/bounds validation at commit only.
         positions = kernel.object_positions(self.tree, self.heights, resolved.values(), keep_z=True)
         operations = [kernel.ObjectOperation("move", oid, position)
                       for oid, position in zip(resolved, positions)]
-        return self._apply_objects(operations, "Move objects")
+        return self._apply_objects(operations, label)
+
+    def _changed_positions(self, resolved):
+        """``resolved`` without the objects whose stored binary32 position it
+        repeats (within the reseat's 1e-5), so an unchanged object stages
+        nothing."""
+        out = {}
+        for oid, position in resolved.items():
+            current = self.object(oid).position
+            if any(abs(float(a) - float(b)) > 1e-5 for a, b in zip(position, current)):
+                out[oid] = position
+        return out
+
+    def move_objects_keeping_offset(self, positions, *, label, headings=None) -> bool:
+        """Move objects to new (x, y), each keeping its height above the
+        ground as reseats and Mirror map half do (Phase 8 X3 arrange). On
+        land x and y are clamped to the grid and z is ground(new) plus the
+        object's offset over ground(old); on space z is unchanged.
+        ``headings`` (object id -> heading, or a callable (object id, final
+        (x, y)) -> heading or None, so a heading follows the clamped
+        position) rotates in the same call (Arrange on circle). One object
+        transaction; False when nothing changes."""
+        import math
+        from .object_fields import ground_height
+        resolved = {}
+        land = self.kind == "land"
+        extent = ((self.width - 1) * 20., (self.height - 1) * 20.)
+        for oid, coordinates in positions.items():
+            obj = self.object(oid)
+            x, y = (float(v) for v in coordinates[:2])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise kernel.WriteRefusal("invalid-position", "Position must be finite")
+            z = float(obj.position[2])
+            if land:
+                x = max(0., min(x, extent[0]))
+                y = max(0., min(y, extent[1]))
+                z = ground_height(self, x, y) + (z - ground_height(self, *obj.position[:2]))
+            resolved[oid] = tuple(float(np.float32(v)) for v in (x, y, z))
+        moved = self._changed_positions(resolved)
+        if callable(headings):
+            # From the positions actually written: a move within the 1e-5
+            # tolerance is dropped, so that object keeps its stored position.
+            final = {oid: (moved[oid] if oid in moved else tuple(self.object(oid).position))[:2]
+                     for oid in resolved}
+            found = {oid: headings(oid, xy) for oid, xy in final.items()}
+            headings = {oid: heading for oid, heading in found.items() if heading is not None}
+        resolved = moved
+        rotations = {}
+        for oid, heading in (headings or {}).items():
+            rotation = self.object(oid).rotation
+            if abs(float(np.float32(heading)) - float(rotation[2])) > 1e-5:
+                rotations[oid] = (*rotation[:2], float(heading))
+        if not resolved and not rotations:
+            return False
+        if not rotations:
+            return self._move_resolved_objects(resolved, label)
+        moved = kernel.object_positions(self.tree, self.heights, resolved.values(), keep_z=True)
+        operations = [*(kernel.ObjectOperation("move", oid, position) for oid, position in zip(resolved, moved)),
+                      *(kernel.ObjectOperation("rotate", oid, value) for oid, value in rotations.items())]
+        return self._apply_objects(operations, label)
+
+    def offset_objects_z(self, deltas, *, label) -> bool:
+        """Add each delta to its object's stored z: the write the Vertical
+        Offset field makes, which land reseats keep as an offset. One object
+        transaction; False when nothing changes."""
+        resolved = {}
+        for oid, dz in deltas.items():
+            if not dz:
+                continue
+            x, y, z = self.object(oid).position
+            resolved[oid] = (float(x), float(y), float(z) + float(dz))
+        if not resolved:
+            return False
+        return self._move_resolved_objects(resolved, label)
+
+    def drop_objects_to_terrain(self, objectids, *, label="Drop to terrain") -> bool:
+        """Set each object's z to the terrain under it (the move resolver's
+        sample, as a move without keep_z). Objects already on the ground
+        stage nothing. Space maps have no terrain."""
+        from functools import partial
+        from .placement_tools import resolve_move_positions
+        from .terrain import sample_height
+        if self.kind != "land" or self.heights is None:
+            raise kernel.WriteRefusal("terrain-z", "Space maps have no terrain")
+        ids = tuple(dict.fromkeys(objectids))
+        objects = {oid: self.object(oid) for oid in ids}
+        world = self.heights.astype(np.float32) * self.height_scale
+        resolved = resolve_move_positions(objects, {oid: tuple(objects[oid].position[:2]) for oid in ids},
+            kind=self.kind, land_extent=((self.width-1)*20., (self.height-1)*20.),
+            height_at=partial(sample_height, world))
+        resolved = self._changed_positions(resolved)
+        if not resolved:
+            return False
+        return self._move_resolved_objects(resolved, label)
+
+    def offset_object_fields(self, objectids, key, delta, *, label) -> tuple[int, tuple[int, ...]]:
+        """Add ``delta`` to each object's own value of ``key`` (the ± mode).
+
+        Angles add without wrapping, Vertical Offset adds to z, Initial
+        Health adds to the display percent clamped to [0, 100], and Enable
+        Level adds round(delta) clamped at 0. An object with no stored value
+        is skipped and returned. One object transaction; returns (objects
+        written, ids skipped), and (0, skipped) when nothing changes."""
+        from .object_fields import display_value, field_for, field_operations
+        field = field_for(key)
+        ids = tuple(dict.fromkeys(objectids))
+        delta = float(delta)
+        if not delta:
+            return 0, ()
+        if key == "vertical_offset":
+            return (len(ids) if self.offset_objects_z({oid: delta for oid in ids}, label=label) else 0), ()
+        operations, skipped = [], []
+        for oid in ids:
+            current = display_value(self.object(oid), field, self)
+            if current is None:
+                skipped.append(oid)
+                continue
+            if field.kind == "angle3":
+                value = float(current) + delta
+            elif key == "health":
+                value = min(100., max(0., float(current) + delta))
+            elif key == "enable_level":
+                value = max(0, int(current) + round(delta))
+            else:
+                raise kernel.WriteRefusal("relative-field", f"{field.label} has no relative edit")
+            operations.extend(field_operations(field, self, (oid,), value))
+        written = len(ids) - len(skipped)
+        if not operations:
+            return 0, tuple(skipped)
+        applied = self._apply_objects(operations, label)
+        return (written if applied else 0), tuple(skipped)
 
     def move_object(self, objectid, x, y, *, keep_z=False, z=None):
         coordinates = (x, y) if z is None else (x, y, z)
         return self.move_objects({objectid: coordinates}, keep_z=keep_z)
 
-    def rotate_objects(self, headings):
+    def rotate_objects(self, headings, *, label="Rotate objects"):
         operations = [kernel.ObjectOperation("rotate", oid, (*self.object(oid).rotation[:2], heading))
                       for oid, heading in headings.items()]
-        return self._apply_objects(operations, "Rotate objects")
+        return self._apply_objects(operations, label)
 
     def rotate_object(self, objectid, heading):
         return self.rotate_objects({objectid: heading})
@@ -1878,6 +2071,137 @@ class MapDocument:
                 (*obj.position, *obj.rotation), index, template, True))
         self._apply_objects(operations, "Duplicate objects")
         return ids
+
+    def replace_type(self, objectids, provider, choice, *, label=REPLACE_TYPE) -> ReplaceResult:
+        """Replace each object with a new object of ``choice`` (P8-D3, X3):
+        one entry that places the new objects at the same position and
+        rotation with the same team entry, carries the owner and every
+        other field the new type holds, deletes the old objects and moves
+        the sidecar's memberships to the new ids. Owner and team entry are
+        kept or the whole command refuses with nothing changed; every
+        value is read before anything is staged."""
+        import dataclasses
+        import math
+        from . import object_fields
+        from .object_fields import field_for, field_operations
+        if not self.objects_editable:
+            raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        ids = tuple(objectids)
+        if len(set(ids)) != len(ids):
+            raise kernel.WriteRefusal("object-resolution", "An object is listed twice")
+        sources = [self.object(oid) for oid in ids]
+        index, template = provider.resolve(choice)
+        name = choice.name.upper()
+        target_crc = kernel.import_kernel_module("crc").eaw_crc32(choice.name)
+        targets = [obj for obj in sources if obj.type_crc != target_crc]
+        skipped = len(sources) - len(targets)
+        if not targets:
+            raise kernel.WriteRefusal("replace-type", f"Every target is already {name}")
+        # Read every carried value now: an unreadable one refuses before staging.
+        # Both behaviours are kept even when empty: the To template's own hint
+        # or Starting Object must not reach an object that had none.
+        carried = []
+        for obj in targets:
+            values = dict(obj.fields)
+            raw = [(kernel_name, key, values[kernel_name]) for kernel_name, key in _CARRIED_FIELDS
+                   if values.get(kernel_name) is not None]
+            behaviours = []
+            for key in ("marker_hint", "starting_object"):
+                label_ = field_for(key).label
+                try:
+                    value = getattr(self, key)(obj.objectid)
+                except ValueError as exc:
+                    raise kernel.WriteRefusal(
+                        "replace-type", f"OBJECTID {obj.objectid}: cannot read the {label_}: {exc}") from exc
+                behaviours.append((key, value))
+            carried.append((obj, raw, behaviours))
+        # Each new object takes its source's exact position: the commit helper
+        # clamps land coordinates to the grid, and Replace type never moves one.
+        if self.kind == "land":
+            positions = [tuple(float(v) for v in obj.position) for obj in targets]
+            if not all(math.isfinite(v) for position in positions for v in position):
+                raise kernel.WriteRefusal("invalid-position", "Position must be finite")
+        else:
+            positions = kernel.object_positions(self.tree, self.heights,
+                                                [tuple(obj.position) for obj in targets], keep_z=True)
+        indices = {}
+        for team_entry in {obj.has_team_entry for obj in targets}:
+            variant = dataclasses.replace(template, team_entry=team_entry)
+            indices[team_entry] = (type(index)(index.editor_build, {variant.type_name: variant}), variant)
+        dropped = {}
+        # The Marker Hint and Starting Object writes, decided before anything is
+        # staged from the To template's own record (every new object is that
+        # record): a refusal here leaves the map untouched.
+        held = _template_behaviours(template)
+        behaviour_writes = {}
+        for obj, _raw, behaviours in carried:
+            writes = behaviour_writes[obj.objectid] = []
+            for key, value in behaviours:
+                field = field_for(key)
+                empty = "" if key == "marker_hint" else 0
+                new_value = held[key]
+                template_set = new_value is not None and new_value != empty
+                if value is None or value == empty:
+                    if template_set:
+                        if not _behaviour_writable(key, held, provider, template.type_name, obj.owner, empty):
+                            raise kernel.WriteRefusal(
+                                "replace-type", f"OBJECTID {obj.objectid} has no {field.label}; {name}'s "
+                                f"{field.label} cannot be cleared on the new object")
+                        writes.append((field, empty))
+                elif _behaviour_writable(key, held, provider, template.type_name, obj.owner, value):
+                    writes.append((field, value))
+                else:
+                    # Dropped: the To template's own value must not stand in for it.
+                    if template_set:
+                        if not _behaviour_writable(key, held, provider, template.type_name, obj.owner, empty):
+                            raise kernel.WriteRefusal(
+                                "replace-type", f"OBJECTID {obj.objectid}: its {field.label} cannot be "
+                                f"carried and {name}'s cannot be cleared")
+                        writes.append((field, empty))
+                    dropped[field.label] = dropped.get(field.label, 0) + 1
+        with self.held_notifications(), self.grouped(label):
+            populate = kernel.import_kernel_module("ted_populate")
+            new_ids = populate.allocate_ids([o.objectid for o in self.objects], len(targets))
+            mapping = dict(zip((obj.objectid for obj in targets), new_ids))
+            self._apply_objects([kernel.ObjectOperation(
+                "place", new, (*position, *obj.rotation), *indices[obj.has_team_entry],
+                choice.source == "map") for obj, new, position in zip(targets, new_ids, positions)], label)
+            for obj, new in zip(targets, new_ids):
+                if self.object(new).has_team_entry != obj.has_team_entry:
+                    raise kernel.WriteRefusal(
+                        "team-entry", f"{name} cannot keep the team entry of OBJECTID {obj.objectid}")
+            operations = []
+            for obj, raw, _behaviours in carried:
+                new = mapping[obj.objectid]
+                made = dict(self.object(new).fields)
+                if made.get("object.owner") is not None and dict(obj.fields).get("object.owner") is None:
+                    raise kernel.WriteRefusal(
+                        "owner", f"OBJECTID {obj.objectid} has no owner; {name} would give it one")
+                for kernel_name, key, value in raw:
+                    if object_fields.field_gate(field_for(key), self, (new,))[0]:
+                        operations.append(kernel.ObjectOperation("field", new, (kernel_name, value)))
+                    elif made.get(kernel_name) == value:
+                        continue        # not writable here, but the new record already holds it
+                    elif key == "owner":
+                        raise kernel.WriteRefusal(
+                            "owner", f"{name} cannot hold an owner (OBJECTID {obj.objectid})")
+                    else:
+                        for dropped_key in (("reflection", "refraction") if key == "reflection" else (key,)):
+                            text = field_for(dropped_key).label
+                            dropped[text] = dropped.get(text, 0) + 1
+                for field, value in behaviour_writes[obj.objectid]:
+                    operations.extend(field_operations(field, self, (new,), value))
+            # Separate stagings: deletes shift the record occurrences an edit in
+            # the same call resolved (the kernel refuses it as a conflict).
+            if operations:
+                self._apply_objects(operations, label)
+            self._apply_objects([kernel.ObjectOperation("delete", obj.objectid) for obj in targets], label)
+            remapped = sidecars.remap_objects(self.sidecar, mapping)
+            if remapped != self.sidecar:
+                self.set_sidecar(remapped, label=label)
+        return ReplaceResult(mapping, skipped, dropped)
 
     def copy_objects(self, objectids, *, provider=None):
         """Copy in caller selection order without changing history.

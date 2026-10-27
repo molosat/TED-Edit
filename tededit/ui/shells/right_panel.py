@@ -50,6 +50,12 @@ COMMAND_GROUPS = {
     "zones.generate": "Generation",
     # The slot tools (X2) sit with the slot materials.
     **dict.fromkeys(("texture.replace_slot", "texture.swap_slots", "texture.clear_unused"), "Material Settings"),
+    # Object editing (X3): the arrange, drop, raise and replace commands.
+    **dict.fromkeys(("objects.align", "objects.distribute", "objects.arrange_circle", "objects.arrange_grid",
+                     "objects.snap_headings", "objects.face_point", "objects.drop_to_terrain",
+                     "objects.raise_by", "objects.replace_type"), "Arrange"),
+    **dict.fromkeys(("objects.select_by_owner", "objects.select_by_category", "objects.select_by_type",
+                     "objects.select_in_zone"), "Select"),
 }
 
 

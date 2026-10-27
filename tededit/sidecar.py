@@ -171,6 +171,15 @@ def validate(sidecar: Sidecar, shape) -> tuple[Sidecar, tuple[str, ...]]:
     return Sidecar(tuple(kept), sidecar.extra), tuple(messages)
 
 
+def remap_objects(sidecar: Sidecar, mapping) -> Sidecar:
+    """The sidecar with its object memberships moved from each old id of
+    ``mapping`` to the new one (Replace type, P8-D3). M3's sidecar holds no
+    object ids (protect regions are polygons, unknown keys stay as they
+    are), so it is returned unchanged; M5 remaps the group and layer
+    memberships here."""
+    return sidecar
+
+
 def rotate_point(x, y, cx, c, s):
     """The kernel's object rotation (ted_rotate._rotate_xy) in float64."""
     dx, dy = x - cx, y - cx
