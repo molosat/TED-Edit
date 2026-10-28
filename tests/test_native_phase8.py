@@ -648,3 +648,228 @@ def test_path_apply_budget(make_window, game_root, tmp_path, case):
     print(f"PHASE8 path_apply {result}", flush=True)
     if case == "road":
         assert percentile(applies, .5) <= budget, result
+
+
+# Phase 8 M5 (plan verification criteria): the armed prefab's ghost follows a routed move
+# within 4 ms, its first move within a frame; the layer
+# filter costs the hover and the 3D frame no more than 20 % (+ slack).
+PREFAB_OBJECTS = 50
+PREFAB_MOVE_MS = 4.0
+PREFAB_FIRST_MOVE_MS = 16.0
+PREFAB_MOVES = 60
+LAYER_HOVERS = 100
+LAYER_FRAMES = 30
+LAYER_RATIO = 1.2
+LAYER_HOVER_SLACK_MS = 0.5
+LAYER_FRAME_SLACK_MS = 50.0
+
+
+def _send_move(widget, point):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+    QApplication.sendEvent(widget, QMouseEvent(QEvent.Type.MouseMove, point, point, Qt.NoButton, Qt.NoButton,
+                                               Qt.NoModifier))
+
+
+def _map_centre(doc):
+    rows, cols = doc.heights.shape
+    return (cols - 1) * 10.0, (rows - 1) * 10.0
+
+
+def _legacy_2d(window):
+    from PySide6.QtWidgets import QApplication
+    from test_native_objects import switch
+    if window.shell.name != "legacy":
+        assert switch(window, "legacy") == (True, "")
+    window.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
+    return window.view
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("case", ["2d", "3d"])
+def test_prefab_ghost_move_budget(make_window, game_root, tmp_path, case):
+    """Fifty objects nearest the map centre saved as a prefab and armed
+    (after the idle warm-up); 60 routed moves across the centre in the 2D
+    map or the 3D view: the first timed alone, 10 untimed, then each move
+    plus the layouts in GUI-thread CPU after the window went quiet, the
+    repaint or frame timed apart. Median within 4 ms, the first within
+    16 ms; live mirror X (100 ghosts) reported, not gated."""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtWidgets import QApplication
+    from tededit import prefabs
+    from test_native_tools import ground_pixel
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    settled(window)
+    hub, doc = window.controllers, window.document
+    library = prefabs.library_dir()
+    assert tmp_path.parent in library.parents or tmp_path in library.parents, library
+    cx, cy = _map_centre(doc)
+    near = sorted((o for o in doc.objects if not o.has_team_entry),
+                  key=lambda o: (o.position[0] - cx) ** 2 + (o.position[1] - cy) ** 2)[:PREFAB_OBJECTS]
+    assert len(near) == PREFAB_OBJECTS
+    hub.objects.select(tuple(o.objectid for o in near))
+    assert hub.prefabs.save_selection("native")
+    hub.objects.select(())
+    two_d = _legacy_2d(window) if case == "2d" else None    # a shell switch disarms: switch first
+    hub.prefabs.set("prefab", "native")
+    assert hub.registry.run("prefabs.place") and hub.prefabs.armed()
+    assert wait_for(lambda: window._warmed_prefab == hub.prefabs.armed_crcs(), 10000)
+    settled(window)
+    if case == "2d":
+        target, overlays_of = two_d.viewport(), two_d
+
+        def pixel(x, y):
+            return QPointF(two_d.mapFromScene(QPointF(x / 20, -y / 20)))
+
+        def paint():
+            target.repaint()
+    else:
+        hub.camera.centre_on(cx, cy)
+        settle_ui(window, view)
+        target, overlays_of = view, view
+
+        def pixel(x, y):
+            return ground_pixel(view, x, y)
+
+        def paint():
+            view.render()
+    span = 300.0
+    points = [pixel(cx - span + 2 * span * n / PREFAB_MOVES, cy) for n in range(PREFAB_MOVES + 1)]
+    clock = cpu_ms()
+
+    def run(label):
+        quiet(window)
+        started = clock()
+        _send_move(target, points[0])
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        first = clock() - started
+        paint()
+        for point in points[1:11]:
+            _send_move(target, point)
+        moves, paints = [], []
+        for point in points[11:]:
+            quiet(window)
+            started = clock()
+            _send_move(target, point)
+            QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+            done = clock()
+            paint()
+            moves.append(done - started)
+            paints.append(clock() - done)
+        ghosts = len(overlays_of._object_overlays.prefab_ghosts)
+        return dict(label=label, first=round(first, 2), move=series(moves), paint=series(paints), ghosts=ghosts)
+
+    plain = run("plain")
+    assert plain["ghosts"] == PREFAB_OBJECTS, plain
+    hub.session_controller.set("mirror", "X")
+    mirrored = run("mirror X")
+    hub.session_controller.set("mirror", "Off")
+    result = dict(case=case, plain=plain, mirror=mirrored, budget_ms=PREFAB_MOVE_MS,
+                  first_budget_ms=PREFAB_FIRST_MOVE_MS, objects=PREFAB_OBJECTS, moves=PREFAB_MOVES - 10)
+    RESULTS[f"prefab_ghost[{case}]"] = result
+    print(f"PHASE8 prefab_ghost {result}", flush=True)
+    assert doc.history.labels == ()
+    assert plain["move"]["median"] <= PREFAB_MOVE_MS, result
+    assert plain["first"] <= PREFAB_FIRST_MOVE_MS, result
+
+
+@pytest.mark.native_timing
+def test_layer_filter_hover_and_frame_cost(make_window, game_root, tmp_path):
+    """Select-mode routed hovers (each with the cursor readout) over the
+    densest object area, and 3D frames, with no layers against a user layer
+    holding every fourth object locked, a hidden layer of one object and,
+    with the game XML, Props locked: both sides warmed and timed in the same
+    scope and order after the window went quiet. The hover median within
+    the plain median x 1.2 + 0.5 ms; the frames fail only past both x 1.2
+    and + 50 ms. A quarter of the objects hidden is reported, not gated."""
+    from dataclasses import replace
+    from PySide6.QtWidgets import QApplication
+    from tededit.object_layers import AutoLayer, UserLayer
+    from test_native_tools import ground_pixel
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    settled(window)
+    hub, doc = window.controllers, window.document
+    hub.objects.set("mode", "Select")
+    cells, neighbours = dense_vertices(doc, LAYER_HOVERS)
+    gx, gy = cells[len(cells) // 2]
+    hub.camera.centre_on(gx * 20.0, gy * 20.0)
+    settle_ui(window, view)
+    pixels = []
+    for ix, iy in cells:
+        try:
+            pixels.append((ix, iy, ground_pixel(view, ix * 20.0, iy * 20.0)))
+        except AssertionError:
+            continue
+    assert len(pixels) >= LAYER_HOVERS // 2, len(pixels)
+    clock = cpu_ms()
+    ids = [o.objectid for o in doc.objects]
+
+    def use(sidecar):
+        assert doc.set_sidecar(sidecar, label="Layers")
+        settled(window)
+        QApplication.processEvents()
+
+    def hovers():
+        times = []
+        for ix, iy, point in pixels:
+            started = clock()
+            _send_move(view, point)
+            window.update_readout(float(ix), float(iy))
+            times.append(clock() - started)
+        return times
+
+    def frames():
+        times = []
+        for _ in range(LAYER_FRAMES):
+            started = clock()
+            settle_ui(window, view, frame=True)
+            times.append(clock() - started)
+        return times
+
+    def measure():
+        hovers(); frames()                 # warm-up, the same scope and order
+        quiet(window)
+        hover = hovers()
+        quiet(window)
+        return hover, frames()
+
+    base = doc.sidecar
+    plain_hover, plain_frame = measure()
+    autos = (AutoLayer("Props", locked=True),) if doc.automatic_layers else ()
+    use(replace(base, layers=(UserLayer("Every fourth", tuple(ids[::4]), locked=True),
+                              UserLayer("One hidden", (ids[1],), hidden=True)), auto_layers=autos))
+    locked = len(hub.objects.locked_ids())
+    filtered_hover, filtered_frame = measure()
+    use(replace(base, layers=(UserLayer("Quarter hidden", tuple(ids[2::4]), hidden=True),), auto_layers=()))
+    hidden_hover, hidden_frame = measure()
+    hover_budget = percentile(plain_hover, .5) * LAYER_RATIO + LAYER_HOVER_SLACK_MS
+    plain_f, filtered_f = percentile(plain_frame, .5), percentile(filtered_frame, .5)
+    result = dict(plain_hover=series(plain_hover), filtered_hover=series(filtered_hover),
+                  hidden_hover=series(hidden_hover), plain_frame=series(plain_frame),
+                  filtered_frame=series(filtered_frame), hidden_frame=series(hidden_frame),
+                  hover_budget_ms=round(hover_budget, 2), hovers=len(pixels), frames=LAYER_FRAMES,
+                  neighbours=neighbours, objects=len(ids), props_locked=bool(autos), locked=locked)
+    RESULTS["layer_filter"] = result
+    print(f"PHASE8 layer_filter {result}", flush=True)
+    assert locked >= len(ids) // 4, result       # the filtered side really locks
+    assert percentile(filtered_hover, .5) <= hover_budget, result
+    assert not (filtered_f > plain_f * LAYER_RATIO and filtered_f > plain_f + LAYER_FRAME_SLACK_MS), result
+
+
+def test_starter_prefab_types_resolve(make_window, game_root, tmp_path):
+    """Every type of the starter prefabs resolves through the shipped XML."""
+    from tededit import prefabs
+    from tededit.templates import TemplateChoice
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    settled(window)
+    provider = window.template_provider
+    assert provider.xml is not None, "the game XML did not load"
+    failures = {}
+    for name in dict.fromkeys(t for p in prefabs.STARTERS for t in p.types):
+        try:
+            provider.resolve(TemplateChoice(name, "xml"))
+        except Exception as exc:            # name every type that fails
+            failures[name] = str(exc)
+    assert not failures, failures

@@ -149,7 +149,8 @@ def test_failed_legacy_dock_constructor_releases_allocations_and_callbacks(make_
                           "cinematics": "CinematicsDock", "events": "EventsDock",
                           "settings": "SettingsDock", "features": "FeaturesDock",
                           "gameplay": "GameplayDock", "check": "CheckDock",
-                          "game_log": "GameLogDock"}[name])
+                          "game_log": "GameLogDock",
+                          "prefabs": "PrefabsDock"}[name])
     allocated = []
     original = cls.__init__
 
@@ -1660,13 +1661,15 @@ def test_corrupt_saved_interface_and_layout_fall_back_to_legacy_defaults(app, fa
     monkeypatch.setattr(main_window, "find_game_roots", lambda: [])
     settings = main_window.QSettings("tededit", "tededit")
     settings.setValue("interface", "foo")
-    settings.setValue("windowState", QByteArray(b"garbage"))
+    from test_ui_prefabs import layout_envelope
+    settings.setValue("windowState", layout_envelope(1, b"garbage"))   # a valid envelope, placed, unreadable
     settings.setValue("modernLayout", QByteArray(b"\xff not json"))
     settings.sync()
     window = MainWindow()
     window.show()
     try:
         assert window.layout_restored[1] is False and window.shell.name == "legacy"
+        assert window.prefabs_placed is False       # a layout that did not restore places nothing
         assert window.apply_saved_interface() and window.shell.name == "legacy"
         window.settings.setValue("interface", "modern")
         window.apply_saved_interface()
@@ -1677,3 +1680,30 @@ def test_corrupt_saved_interface_and_layout_fall_back_to_legacy_defaults(app, fa
         window.autosave.close()
         window.deleteLater()
         app.processEvents()
+
+
+def test_a_commit_failure_rolls_back_the_prefabs_placed_flag(make_window, app, monkeypatch):
+    """the placed flag is part of the stored layout, so the
+    commit's settings rollback restores it with the layout, and a retry
+    writes it."""
+    window = make_window()
+    unplaced = window.shell.save_layout()
+    window.settings.setValue("windowState", unplaced)
+    window.shell.docks["prefabs"].show(); app.processEvents()
+    assert window.prefabs_placed
+    original_write, failed = window.settings.setValue, []
+
+    def write(key, value):
+        original_write(key, value)
+        if key == "interface" and not failed:
+            failed.append(key)
+            raise RuntimeError("commit boom")
+    with monkeypatch.context() as patch:
+        patch.setattr(window.settings, "setValue", write)
+        ok, message = switch(window, app, "modern")
+    assert failed and not ok and "commit boom" in message
+    stored = window.settings.value("windowState")
+    assert stored == unplaced and window.split_layout(stored)[0] is False
+    assert window.shell.name == "legacy" and window.prefabs_placed
+    assert switch(window, app, "modern") == (True, "")
+    assert window.split_layout(window.settings.value("windowState"))[0] is True

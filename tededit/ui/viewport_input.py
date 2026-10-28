@@ -34,6 +34,7 @@ class ObjectOverlays:
     spline: SplineOverlay | None = None      # the pending spline (W3): points, curve and ghosts
     mirror_ghosts: tuple = ()                # the hover ghost's or line's live-mirror images (W4)
     lasso: tuple[tuple[int, int], ...] = ()  # the object lasso's outline in view pixels (X3)
+    prefab_ghosts: tuple = ()                # the armed prefab's ghosts and their mirror images (X5)
 
 
 @dataclass(frozen=True)
@@ -464,6 +465,7 @@ class ViewportInput(QObject):
             self.controllers.measure.points_changed.disconnect(self._push_measure)
             self.controllers.objects.spline_changed.disconnect(self._push_spline)
             self.controllers.objects.scatter_changed.disconnect(self._push_scatter)
+            self.controllers.prefabs.armed_changed.disconnect(self._prefab_changed)
             self.controllers.session.document_edited.disconnect(self._push_mirror)
             self.controllers.session.document_replaced.disconnect(self._push_mirror)
             self.controllers.session_controller.map_configured.disconnect(self._push_mirror)
@@ -489,6 +491,8 @@ class ViewportInput(QObject):
         controllers.measure.points_changed.connect(self._push_measure)
         controllers.objects.spline_changed.connect(self._push_spline)
         controllers.objects.scatter_changed.connect(self._push_scatter)
+        # An armed prefab's ghost turns with R and Shift+R with the pointer still (X5).
+        controllers.prefabs.armed_changed.connect(self._prefab_changed)
         # The mirror axes follow the mode, the map's size and its playable bounds.
         controllers.session.document_edited.connect(self._push_mirror)
         controllers.session.document_replaced.connect(self._push_mirror)
@@ -523,6 +527,8 @@ class ViewportInput(QObject):
         elif name == "mirror":
             self._push_mirror()
             self._push_mirror_ghosts()
+            if self.controllers.prefabs.armed():
+                self._prefab_changed(True)
 
     def _push_mirror(self, *_):
         """The live mirror overlay (W4), pushed only when its value changes."""
@@ -561,6 +567,19 @@ class ViewportInput(QObject):
         ghost = (crc, state.pressed if at_press else state.ghost, state.heading)
         line = tuple((x, y, state.pressed[2]) for x, y in state.points) if state.line and state.pressed else ()
         return ghost, line, self._mirror_ghosts(ghost, line, state.choice)
+
+    def _prefab_changed(self, armed):
+        """Arming, disarming or turning a prefab (X5): the hover runs again
+        at the still pointer with the held Shift, as a Mirror change does;
+        with no pointer, a disarm drops the ghosts."""
+        if self.controllers is None:
+            return
+        if self._pointer is not None and self._object_tools():
+            self._object_hover(self._pointer, Qt.ShiftModifier if self._shift else Qt.NoModifier)
+            return
+        last = getattr(self, "_pushed_objects", None)
+        if not armed and last is not None and last.prefab_ghosts:
+            self._set_objects(replace(last, prefab_ghosts=()))
 
     def _push_mirror_ghosts(self):
         """A Mirror change with the pointer still: the pending line's own
@@ -1317,7 +1336,7 @@ class ViewportInput(QObject):
         non-finite projections are never inside."""
         c = self.controllers.objects
         doc = c.session.map_document
-        objects = tuple(o for o in doc.objects if c.visible(o.objectid)) if doc else ()
+        objects = tuple(o for o in doc.objects if c.pickable(o.objectid)) if doc else ()
         # G19: a company member inside brings its company (once, when the
         # company is visible); only the D3D surface has members.
         anchors = getattr(self.surface, "member_anchors", None)
@@ -1331,7 +1350,7 @@ class ViewportInput(QObject):
             hits[finite] = inside(xy[finite, 0], xy[finite, 1])
         ids = [o.objectid for o, hit in zip(objects, hits) if hit]
         for (company, _), hit in zip(members, hits[len(objects):]):
-            if hit and company not in ids and c.visible(company):
+            if hit and company not in ids and c.pickable(company):
                 ids.append(company)
         return ids
 
@@ -1345,6 +1364,8 @@ class ViewportInput(QObject):
         c = self.controllers.objects
         mode = c.get("mode")
         hit = self.surface.pick_object_at(pos)
+        if hit is not None and not c.pickable(hit):
+            hit = None              # hidden or locked: the router defends every surface
         self._hover_hit = hit
         c.set_hovered(hit)
         if point is _UNPICKED:
@@ -1365,12 +1386,18 @@ class ViewportInput(QObject):
                 c.ruler_hover(point)
                 if c.ruler_text(): c.report("info", c.ruler_text())
         ghost, line, images = self._placement_overlay(state)
+        prefab = ()
+        prefabs = self.controllers.prefabs
+        if mode == "Place" and prefabs.armed():
+            # The armed prefab replaces the single-type ghost, line and images (X5).
+            ghosts, mirrored = prefabs.ghost(point)
+            prefab, ghost, line, images = ghosts + mirrored, None, (), ()
         rectangle = self._rect(pos) if self._object_action == "marquee" else None
         lasso = tuple(self._lasso) if self._object_action == "lasso" else ()
         ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
         ring = (point, c.get("scatter_radius")) if mode == "Scatter" and point is not None else None
         self._set_objects(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts,
-                                         self._spline_overlay(), images, lasso))
+                                         self._spline_overlay(), images, lasso, prefab))
         shape = (Qt.CrossCursor if c.face_pending and mode == "Select" else
                  Qt.ClosedHandCursor if self._object_action == "drag" else Qt.SizeAllCursor
             if mode == "Spline" and (self._object_action == "spline_drag" or c.spline.hover is not None)
@@ -1390,6 +1417,13 @@ class ViewportInput(QObject):
                 c.face_at(point)
                 self._finish()
             return
+        if c.get("mode") == "Place" and self.controllers.prefabs.armed():
+            # One press places the armed prefab (X5); it stays armed.
+            if point is not None:
+                self.controllers.prefabs.place_at(point)
+                self._object_hover(event.position(), event.modifiers())
+            self._finish()
+            return
         self._object_hit, self._ground_start = hit, point
         self._additive = bool(event.modifiers() & Qt.ControlModifier)
         self._selection_mode = ("toggle" if self._additive else "add" if getattr(self.surface, "is_2d", False)
@@ -1399,7 +1433,7 @@ class ViewportInput(QObject):
             if mode == "Select":
                 operation = "objects.pick"
                 if hit is not None and self._selection_mode == "primary":
-                    c.select((hit,), mode="primary")
+                    c.pick((hit,), mode="primary")
             elif mode == "Place" and self._additive: operation = "objects.place_line"
         if operation in ("objects.place", "objects.place_line"):
             line = operation.endswith("line")
@@ -1464,7 +1498,8 @@ class ViewportInput(QObject):
             entry = self._lookup(event, "double-click", button=Qt.LeftButton)
             if entry and entry.operation_id == "objects.select_type":
                 hit = self.surface.pick_object_at(event.position())
-                if hit is not None: self.controllers.objects.select_type_of(hit)
+                if hit is not None and self.controllers.objects.pickable(hit):
+                    self.controllers.objects.select_type_of(hit)
                 self._clear_objects()
                 event.accept()
 
@@ -1693,14 +1728,14 @@ class ViewportInput(QObject):
             self._object_hover(event.position(), event.modifiers())
             point = self._ground_last
             if action == "pending":
-                c.select((self._object_hit,) if self._object_hit is not None else (),
+                c.pick((self._object_hit,) if self._object_hit is not None else (),
                     mode=self._selection_mode if self._object_hit is not None else
                         "add" if self._selection_mode in ("add", "toggle") else "replace")
                 c.end_drag()
             elif action == "marquee":
                 rect = self._rect(event.position())
                 inside = self._enclosed(lambda x, y: (rect[0] <= x) & (x <= rect[2]) & (rect[1] <= y) & (y <= rect[3]))
-                c.select_in_rect(inside, additive=self._additive)
+                c.pick(inside, mode="add" if self._additive else "replace")
             elif action == "lasso":
                 self._add_lasso_point(event.position())
                 points = list(dict.fromkeys(self._lasso))
@@ -1712,7 +1747,7 @@ class ViewportInput(QObject):
                     inside = self._enclosed(lambda x, y: inside_polygon(outline, x, y))
                     world = [xy for xy in (self._gesture_xy(QPointF(*p)) for p in outline) if xy is not None]
                     world = world if len(set(world)) >= 3 else None
-                c.select_in_rect(inside, additive=self._additive)
+                c.pick(inside, mode="add" if self._additive else "replace")
                 c.set_lasso_polygon(world)
             elif action == "drag":
                 if point is not None:

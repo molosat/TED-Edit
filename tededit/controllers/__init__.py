@@ -170,8 +170,11 @@ from .shaping import ShapeController  # noqa: E402
 from .measure import MeasureController  # noqa: E402
 from .protect import ProtectController  # noqa: E402
 from .paths import PathController  # noqa: E402
+from .object_layers import ObjectLayersController  # noqa: E402
+from .prefabs import PrefabController  # noqa: E402
 
-CONTROLLER_CLASSES.extend([ShapeController, ProtectController, PathController, MeasureController])
+CONTROLLER_CLASSES.extend([ShapeController, ProtectController, PathController, MeasureController,
+                           ObjectLayersController, PrefabController])
 
 from .features import DecalsController, TracksController, ZonesController  # noqa: E402
 

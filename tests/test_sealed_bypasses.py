@@ -122,6 +122,8 @@ ALLOWED = Counter({
      "object.__setattr__(self, 'entries', entries)"): 1,
     ("tededit/ui/check_panel.py", "CheckPanel.show_findings", "list.clear",
      "self.list.clear()"): 1,
+    ("tededit/ui/prefab_panel.py", "PrefabPanel._fill", "list.clear",
+     "self.list.clear()"): 1,
 })
 
 

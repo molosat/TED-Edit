@@ -168,6 +168,32 @@ Map** and loading a height map move the paths with the map and drop what
 their last apply recorded (the status bar says so), so the next apply of each
 path puts nothing back.
 
+The sidecar also holds the map's groups and object layers (see **Groups** and
+**Layers, hide and lock**). Each section records which map file it was
+written beside, and each member carries a fingerprint of the whole object it
+names (type, position, heading, owner and every other value). When the map
+opens beside a different map file (it was changed without its sidecar), a
+member is used only if its object still matches its fingerprint exactly. Any
+other entry, and one naming an object that is gone, is **held**: kept in the
+file, but it groups, hides and locks nothing, and the status bar counts it on
+every open. A held entry never comes back by itself; lock, hide or group the
+object again if you want it. An entry TED-Edit cannot use at all (two
+layers naming the same object, a group of one, a hand edit it cannot read)
+is written back held too, so it never starts working later. Recovery checks
+entries against the recovered map the same way, and holds every entry when
+the autosave cannot be shown to belong to it; a save holds the file's
+entries before it replaces the map, so a failure part-way never lends a lock
+to a different object. An object whose id another object shares cannot join
+a layer or a group.
+
+A groups or layers section written by a newer TED-Edit, or one this build
+cannot read, is kept exactly as written and not used: its groups do not
+select together, its layers hide and lock nothing, and their commands are
+disabled for that map. As with stored paths, Shift, Rotate, Resize and a
+height map load are refused beside it, a save over another map with such a
+sidecar is refused, and so is a map save beside your own map's when the map
+also holds groups, layers or path records.
+
 ### Autosave and recovery
 
 While a map has unsaved edits, TED-Edit keeps a recovery copy every 10
@@ -980,6 +1006,51 @@ Select by, Replace type, Drop to terrain and Raise by. A row that is not
 selected becomes the primary selection first. Right-dragging in the map
 views still pans.
 
+### Groups
+
+Select two or more objects and choose **Edit > Group** (`Ctrl+Shift+G`).
+From then on a click on any member, or a marquee or lasso that takes one,
+selects the whole group in the 2D map and the 3D view. A row of the Objects
+dock or the outliner still selects one member, which is how you edit one
+member alone. **Edit > Ungroup** (`Ctrl+Shift+U`) dissolves the groups of the
+selected objects. An object belongs to one group at most (grouping it again
+moves it), groups do not nest, and a group left with fewer than two members
+(after a delete, say) dissolves. Group and Ungroup are each one **Undo** step
+and are saved in the map's sidecar; the map file does not change.
+
+### Layers, hide and lock
+
+The **Layers** list (Legacy: the Layers dock; Modern: the Layers tab) has the
+map's user layers and four automatic layers: **Gameplay markers**, **Props**
+(vegetation included), **Units** and **Structures**, the asset browser's
+chips. The automatic layers need the game XML; without it, and for a type the
+catalogue does not know, an object is in no automatic layer, so hiding or
+locking one never touches an unknown.
+
+**New**, **Rename** and **Delete** manage user layers; **Assign selection**
+moves the selected objects into the chosen user layer (an object is in one
+user layer at most) and **Remove selection** takes them out. **Edit > Layers**
+has New layer, Assign and Remove too. The **Hide** and **Lock** check boxes
+(or **Hide or show** and **Lock or unlock**) work on user and automatic
+layers alike. Every layer change, hide and lock included, is one **Undo**
+step that marks the map unsaved and is saved in the sidecar; the map file
+does not change.
+
+A hidden object is not drawn or picked in any view, but it still counts:
+in occupancy, **Cell Snap**, the balance report and Check map. A locked
+object is drawn but cannot be picked, selected or edited: clicks, the
+marquee, the lasso, Select by, list rows, dragging, nudging, Properties,
+Delete, Replace type and the arrange commands all skip it (the status bar
+counts what was skipped). Locking or hiding a layer drops its objects from
+the selection. Terrain edits still reseat locked objects and map transforms
+still move them. No command removes a locked or hidden object you did not
+pick: **Mirror map half** keeps them on the target side, Erase scatter and
+Reapply scatter leave them (they still count for spacing), and a Shift,
+Rotate or Resize that would move one off the map is refused.
+
+The Legacy **Objects** dock and the Modern outliner show each object's layer
+in a **Layer** column, with a filter that shows the objects of one layer.
+
 ### Placing, duplicating and deleting
 
 Search for a type in the **Place type** dock, choose it, then choose
@@ -1138,6 +1209,42 @@ and free cells on its own side is placed, and the others are skipped. So a
 press on either side of the axis gives the same objects, even where only one
 side is open ground. A `Team_NN_` marker type is placed once, at the press.
 Erasing is not mirrored.
+
+### Prefabs
+
+A prefab is a saved set of objects you can stamp again. Select the objects
+and choose **Save selection as prefab...** (Edit menu, the object lists'
+context menu, or the Prefabs panel), then name it. TED-Edit keeps each
+object's type, its position relative to the set's centre, its height above
+the ground (on space maps, its z about the set's mean), its heading, team
+entry and owner and other fields, with a small picture of the 2D map.
+
+The **Prefabs** panel is the asset browser's **Prefabs** chip in Modern and
+the **Prefabs** dock in Legacy (View menu; it opens tabbed with Place type).
+It lists three starter prefabs (Base layout, Build-pad ring and
+Reinforcement cluster), which cannot be changed, then yours. Double-click a
+prefab, or choose it and press **Place**: the Objects tool switches to Place
+and a ghost of the prefab follows the cursor in every view, with the live
+mirror's images when Mirror is on. `R` turns the ghost 15 degrees and
+`Shift+R` 90, with the pointer still. Each click places the whole prefab as
+one **Place prefab** step: every object on the ground at its saved height
+above it, with the fields its type can hold; the status bar names fields
+that could not be kept, objects off the map and objects that land in a
+hidden or locked layer, and the new objects are selected. The prefab stays
+armed for the next click; `Esc`, another mode or type, another map or a
+change of the game data stops it (**Stop placing** does too).
+
+When a prefab uses types the current catalogue lacks, TED-Edit names them
+when you arm it and asks whether to skip those objects or cancel. A prefab
+saved from a land map places only on land maps, and a space one on space
+maps.
+
+Your prefabs live in one file, `%APPDATA%\tededit\prefabs.json` (the
+`TEDEDIT_USER_LIBRARY` environment variable names another folder). A file
+written by a newer TED-Edit, or one that cannot be read, is never rewritten:
+saving, renaming and deleting are disabled with the reason, and placing still
+works. Every save reads the file again first, so prefabs another TED-Edit
+window saved meanwhile are kept.
 
 ## Decals, tracks and AI zones
 

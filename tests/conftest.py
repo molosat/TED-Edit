@@ -27,7 +27,8 @@ def space_object_fields(monkeypatch):
 
 class _Profile:
     """Where the window settings (``main_window.QSettings``), LOCALAPPDATA
-    (the thumbnail, game-data and template caches) and the autosave folder
+    (the thumbnail, game-data and template caches), APPDATA, the prefab
+    library (TEDEDIT_USER_LIBRARY) and the autosave folder
     point: a temporary folder that is renewed, never restored.
 
     Each test starts on a fresh folder and, from its teardown until the next
@@ -48,6 +49,9 @@ class _Profile:
             os.environ["TEDEDIT_GOLDEN_DIR"] = os.path.join(_PROFILE, "TED-Edit", "golden")
         os.environ["LOCALAPPDATA"] = str(root / "user")
         os.environ["TEDEDIT_AUTOSAVE_DIR"] = str(root / "autosave")
+        # The prefab library (Phase 8 X5) and anything else under APPDATA.
+        os.environ["TEDEDIT_USER_LIBRARY"] = str(root / "library")
+        os.environ["APPDATA"] = str(root / "roaming")
         self.root = root
         if self.seed is not None:
             self.seed.plant(_game_cache(root / "user"))

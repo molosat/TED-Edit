@@ -520,11 +520,13 @@ class D3DTerrainView(D3DView):
         self._shadows = self._post = self._overlays = None
         self._particles = None
         self._ghost_scene = None
+        self._ghost_warm = ()           # an armed prefab's types, drawn once out of sight to warm (X5)
         self._object_overlays = ObjectOverlays()
         self._feature_overlays = FeatureOverlays()
         self._cinematic_overlays = CinematicOverlays()
         self._zones = ((), -1, False)   # (zones, selected index, visible)
         self._drag_preview = {}
+        self._pick_memo = None          # (key, (ids, boxes)): pick_object_at's inputs (_pick_boxes)
         self._show_particles = True
         self._particle_assets = None
         self._last_frame = None
@@ -779,6 +781,14 @@ class D3DTerrainView(D3DView):
     def hidden_objects(self):
         return getattr(self, "_hidden_objects", frozenset())
 
+    @property
+    def locked_objects(self):
+        return getattr(self, "_locked_objects", frozenset())
+
+    def set_locked_objects(self, ids: frozenset[int]):
+        """Locked layers' objects (P8-D11): drawn, never picked."""
+        self._locked_objects = frozenset(ids)
+
     def set_hidden_objects(self, ids: frozenset[int]):
         self._hidden_objects = frozenset(ids)
         self._rings_for = None
@@ -839,10 +849,25 @@ class D3DTerrainView(D3DView):
     def ghost_draws(self):
         return self._ghost_scene.draws if self._ghost_scene is not None else []
 
+    def warm_ghost_types(self, crcs):
+        """Warm the ghost path for ``crcs`` at idle (X5): the GhostScene is
+        made now and the next frame places the types far below the map
+        through set_ghosts, which builds their draws and loads their
+        materials, so the first ghost after arming costs nothing new."""
+        from ..d3d.objects_scene import GhostScene
+        if self.renderer is None or not crcs:
+            return
+        if self._ghost_scene is None:
+            self._ghost_scene = GhostScene(self.renderer, self._effects)
+        self._ghost_warm = tuple((crc, (0.0, 0.0, -1.0e6), 0.0) for crc in crcs)
+        self.request_frame()
+
     def _sync_ghost(self, camera, width, height):
         from ..d3d.objects_scene import GhostScene
         from ..d3d.overlays import ghost_list
         ghosts = ghost_list(self._object_overlays)
+        if not ghosts and self._ghost_warm and self._object_assets is not None:
+            ghosts, self._ghost_warm = self._ghost_warm, ()
         if self._ghost_scene is None and ghosts and self.renderer is not None:
             self._ghost_scene = GhostScene(self.renderer, self._effects)
         scene = self._ghost_scene
@@ -953,6 +978,27 @@ class D3DTerrainView(D3DView):
         if hit is not None or not additive:
             self.objects_picked.emit([] if hit is None else [hit], additive)
 
+    def _pick_boxes(self):
+        """(ids, (n, 2, 3) boxes) of the placed objects a pick may enter:
+        not hidden, not locked. Memoised on what they are read from (the
+        model and its roster, the objects scene and its draws version, the
+        hidden and locked sets), never during a drag preview: a hover on a
+        real map otherwise walked every object per move."""
+        model, scene = self._model, self._objects
+        key = (model, getattr(model, "objects", None), scene, getattr(scene, "boxes_version", None),
+               getattr(scene, "_hidden_objects", None), self.hidden_objects, self.locked_objects)
+        memo = self._pick_memo
+        if (not self._drag_preview and memo is not None
+                and all(a is b or (type(a) is frozenset and a == b) for a, b in zip(key, memo[0]))):
+            return memo[1]
+        boxes = self._selection_boxes()
+        locked = self.locked_objects
+        ids = [oid for oid in boxes if oid not in locked]
+        stacked = (np.asarray([boxes[oid] for oid in ids], dtype=np.float64).reshape(-1, 2, 3) if ids
+                   else np.zeros((0, 2, 3)))
+        self._pick_memo = None if self._drag_preview else (key, (ids, stacked))
+        return ids, stacked
+
     def pick_object_at(self, position):
         """The placed object whose box the ray enters first, else the company
         of the nearest member on the ray (G19: a member pick selects its
@@ -960,11 +1006,13 @@ class D3DTerrainView(D3DView):
         ray = self._ray(position)
         if ray is None or self._model is None or not self._show_objects:
             return
-        boxes = self._selection_boxes()
-        ids = list(boxes)
-        hit = pick_boxes(*ray, [boxes[oid] for oid in ids], distance=True)
+        ids, stacked = self._pick_boxes()
+        locked = self.locked_objects
+        hit = pick_boxes(*ray, stacked, distance=True) if ids else None
         placed, within = (None, None) if hit is None else (ids[hit[0]], hit[1])
         company = self._objects.member_hit(*ray, within=within) if self._objects is not None else None
+        if company is not None and company in locked:
+            company = None
         return placed if company is None else company
 
     def member_anchors(self):

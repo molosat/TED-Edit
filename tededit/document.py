@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import kernel, protection, sidecar as sidecars, verify
+from . import kernel, object_layers, protection, sidecar as sidecars, verify
 from .changes import FULL, NOTHING, RESYNC, Change, object_delta, operation_ids, plane_change
 from .collector import paused
 from .history import History
@@ -164,6 +164,47 @@ class ReplaceResult:
     dropped: dict
 
 
+# Replace type refuses rather than lose the owner, or let the To template's
+# own Marker Hint or Starting Object stand in for the carried one.
+_REPLACE_REQUIRED = frozenset({"owner", "marker_hint", "starting_object"})
+_CARRIED_KEY = dict(_CARRIED_FIELDS)
+PLACE_PREFAB = "Place prefab"
+
+
+@dataclass(frozen=True)
+class Carried:
+    """An object's values that Replace type and Place prefab carry to a new
+    object: the raw 0x4B0 values by kernel name (``_CARRIED_FIELDS``), and
+    its Marker Hint and Starting Object (None: it has none)."""
+    raw: tuple
+    marker_hint: str | None
+    starting_object: int | None
+
+
+@dataclass(frozen=True)
+class PrefabPlacement:
+    """One object of a placed prefab: the type, the world x and y, z (the
+    height above the ground on land, the z on space), the rotation, the team
+    entry (None: the template's) and the carried values."""
+    choice: object
+    x: float
+    y: float
+    z: float
+    rotation: tuple
+    team_entry: bool | None
+    carried: Carried
+
+
+@dataclass(frozen=True)
+class PrefabResult:
+    """What Place prefab did: the new ids in placement order (off-map
+    placements left out), how many were off the map, and the carried fields
+    the new types could not hold, by label and count."""
+    ids: tuple
+    off_map: int
+    dropped: dict
+
+
 @dataclass(frozen=True)
 class MirrorPlan:
     """The objects Mirror map half deletes and the copies it makes:
@@ -172,6 +213,8 @@ class MirrorPlan:
     copies: tuple
     sources: int
     off_grid: int
+    # Locked or hidden objects on the target side: kept, not deleted (P8-D11).
+    protected_kept: int = 0
 
 
 @dataclass(frozen=True, eq=False)
@@ -572,6 +615,9 @@ class MapDocument:
         self._settings_signature = self._saved_settings_signature = None
         self._initial_settings_signature = None
         self._transform_state = self._saved_transform_state = self._transform_snapshot()
+        # {type CRC: automatic layer name} from the catalogue (X5); None, or
+        # a CRC missing from it, means unknown: no automatic layer.
+        self.automatic_layers = None
         # The editor sidecar (P8-D4): document state, in every undo snapshot.
         self.sidecar, self.sidecar_messages = self._read_sidecar(self.path)
         self._saved_sidecar = self.sidecar
@@ -581,16 +627,27 @@ class MapDocument:
         # A save that would write the own sidecar refuses when the file is
         # no longer as this read found it (SidecarBaseline).
         self._sidecar_baseline = SidecarBaseline()
+        self._raw_sidecar = (sidecars.Sidecar(), ())
         if path is None:
             return sidecars.Sidecar(), ()
         value, messages, state = sidecars.read_state(sidecars.path_for(path))
         self._sidecar_baseline.adopted(state)
+        self._raw_sidecar = (value, messages)        # as read, unbound (recovery binds it again)
         return self._validated_sidecar(value, messages)
 
-    def _validated_sidecar(self, value, messages=()):
+    def _validated_sidecar(self, value, messages=(), *, data=None):
         if self.heights is not None:
             value, dropped = sidecars.validate(value, self.heights.shape)
             messages = (*messages, *(f"Sidecar: {text}" for text in dropped))
+        # Memberships are used only when bound to these objects: the map
+        # bytes the sections name, or each member's record proof (P8-K1:
+        # ids are reused, and the map always wins); the others are held.
+        # ``data``: the bytes the roster was read from, when they are not
+        # original_bytes (recovery).
+        digest = (hashlib.sha256(self.original_bytes if data is None else data).hexdigest()
+                  if object_layers.has_members(value) else None)
+        value, unproven, held = object_layers.check(value, self.objects, map_digest=digest)
+        messages = (*messages, *(f"Sidecar: {text}" for text in object_layers.check_messages(unproven, held)))
         return value, tuple(messages)
 
     @property
@@ -816,9 +873,17 @@ class MapDocument:
         self.pending_object_ops.extend(operations)
         self.pending_operations.extend(operations)
         self._object_preview_bytes, self.objects, self._check = staged, objects, check
+        pruned = False
+        if removed and object_layers.has_members(self.sidecar):
+            # In the same entry: a later object that reuses a freed id never
+            # inherits its group or layer, and Undo restores both together.
+            value, count = object_layers.prune(self.sidecar, {o.objectid for o in objects})
+            if count:
+                self.sidecar, pruned = value, True
         if automatic:
             self.end_stroke()
-        self._notify(Change(objects_added=added, objects_removed=removed, objects_changed=changed | touched))
+        self._notify(Change(objects_added=added, objects_removed=removed, objects_changed=changed | touched,
+                            sidecar=pruned))
         return True
 
     def _refresh_layer_names(self):
@@ -1613,19 +1678,27 @@ class MapDocument:
         document.original_bytes = disk if disk is not None and not document.source_changed else b""
         document._saved_transform_state = (disk, *document._saved_transform_state[1:])
         document.recovered_lighting_stale = bool(lighting_stale and document.heights is not None)
+        # The autosaved sidecar proves its bound data (path records, group
+        # and layer members) belongs to these bytes only when its metadata
+        # names their digest. Otherwise (no sidecar, legacy or mismatched
+        # metadata, the map gone) every section's bound data is held before
+        # anything uses it (sidecars.harden, the one recovery gate); the
+        # held sidecar is what later autosaves keep.
+        proven = map_sidecar is not None and map_sidecar_sha256 == hashlib.sha256(data).hexdigest()
         if map_sidecar is not None:
             # The disk sidecar stays the saved one; the autosaved one is the
             # document's, so it is dirty when they differ.
             value, messages = sidecars.from_json(map_sidecar)
-            document.sidecar, more = document._validated_sidecar(value, messages)
-            document.sidecar_messages = (*document.sidecar_messages, *more)
-        # The autosaved sidecar proves its records belong to these bytes
-        # only when its metadata names their digest. Otherwise (no sidecar,
-        # legacy or mismatched metadata, the map gone) every record is held;
-        # the held sidecar is what later autosaves keep.
-        if map_sidecar is None or map_sidecar_sha256 != hashlib.sha256(data).hexdigest():
+        else:
+            value, messages = document._raw_sidecar
+        if not proven:
             from . import paths as recipes
-            document.sidecar = sidecars.harden(document.sidecar, recipes.HOLD_RECOVERED)
+            value = sidecars.harden(value, recipes.HOLD_RECOVERED)
+        # Proven or not, members are then bound to the recovered bytes like
+        # any open: a section the autosave copied unchanged (written by an
+        # older build) names other bytes, so its own proofs decide.
+        document.sidecar, more = document._validated_sidecar(value, messages, data=data)
+        document.sidecar_messages = more
         return document
 
     def _transform_sidecar(self, operation, opened):
@@ -1658,7 +1731,7 @@ class MapDocument:
             raise kernel.WriteRefusal("read-only-map", "Map transforms require editable land")
         if self.history.stroke is not None:
             raise kernel.WriteRefusal("active-stroke", "Finish the stroke before transforming the map")
-        if operation.kind in sidecars.DROPS_RECORDS and sidecars.paths_unreadable(self.sidecar):
+        if operation.kind in sidecars.DROPS_RECORDS and sidecars.unreadable_sections(self.sidecar):
             # Data this build cannot read cannot be moved with the map, and
             # would name the wrong ground for a build that reads it.
             raise kernel.WriteRefusal("sidecar-unreadable", sidecars.UNREADABLE_TEXT
@@ -1681,6 +1754,13 @@ class MapDocument:
         staged, deleted = kernel.stage_map_transform(current, operation)
         if staged == current:
             return False, deleted
+        from . import object_ops
+        _, spared = object_ops.spare_protected(self, deleted)
+        if spared:
+            # A bulk route never removes a locked or hidden object (P8-D11).
+            self._lit_heights, self._file_lit_heights = lighting
+            raise kernel.WriteRefusal("protected-objects", f"{spared} locked or hidden objects would leave the map; "
+                                      "unlock or show their layers first")
         opened = kernel.open_document(self.path, staged)
         # Protect regions do not apply to whole-map transforms: the user
         # confirms the count of protected vertices changed (X1); Rotate,
@@ -1714,6 +1794,9 @@ class MapDocument:
         self.objects = opened.model.objects
         self.decals, self.tracks, self.zones = opened.model.decals, opened.model.tracks, opened.model.zones
         self.layer_names, self.errors = opened.model.layer_names, dict(opened.model.errors)
+        # Ids survive the transform; members it deleted leave their groups
+        # and layers in the same entry (locked objects move with the map).
+        moved, _ = object_layers.prune(moved, {o.objectid for o in self.objects})
         self.sidecar, self.sidecar_messages = moved, messages
         if initial is not None:
             self._initial_settings_signature = initial
@@ -2206,8 +2289,6 @@ class MapDocument:
         value is read before anything is staged."""
         import dataclasses
         import math
-        from . import object_fields
-        from .object_fields import field_for, field_operations
         if not self.objects_editable:
             raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
         if self.history.stroke is not None:
@@ -2226,21 +2307,7 @@ class MapDocument:
         # Read every carried value now: an unreadable one refuses before staging.
         # Both behaviours are kept even when empty: the To template's own hint
         # or Starting Object must not reach an object that had none.
-        carried = []
-        for obj in targets:
-            values = dict(obj.fields)
-            raw = [(kernel_name, key, values[kernel_name]) for kernel_name, key in _CARRIED_FIELDS
-                   if values.get(kernel_name) is not None]
-            behaviours = []
-            for key in ("marker_hint", "starting_object"):
-                label_ = field_for(key).label
-                try:
-                    value = getattr(self, key)(obj.objectid)
-                except ValueError as exc:
-                    raise kernel.WriteRefusal(
-                        "replace-type", f"OBJECTID {obj.objectid}: cannot read the {label_}: {exc}") from exc
-                behaviours.append((key, value))
-            carried.append((obj, raw, behaviours))
+        carried = [(obj, self.carried_values(obj.objectid)) for obj in targets]
         # Each new object takes its source's exact position: the commit helper
         # clamps land coordinates to the grid, and Replace type never moves one.
         if self.kind == "land":
@@ -2254,37 +2321,12 @@ class MapDocument:
         for team_entry in {obj.has_team_entry for obj in targets}:
             variant = dataclasses.replace(template, team_entry=team_entry)
             indices[team_entry] = (type(index)(index.editor_build, {variant.type_name: variant}), variant)
-        dropped = {}
         # The Marker Hint and Starting Object writes, decided before anything is
         # staged from the To template's own record (every new object is that
         # record): a refusal here leaves the map untouched.
-        held = _template_behaviours(template)
-        behaviour_writes = {}
-        for obj, _raw, behaviours in carried:
-            writes = behaviour_writes[obj.objectid] = []
-            for key, value in behaviours:
-                field = field_for(key)
-                empty = "" if key == "marker_hint" else 0
-                new_value = held[key]
-                template_set = new_value is not None and new_value != empty
-                if value is None or value == empty:
-                    if template_set:
-                        if not _behaviour_writable(key, held, provider, template.type_name, obj.owner, empty):
-                            raise kernel.WriteRefusal(
-                                "replace-type", f"OBJECTID {obj.objectid} has no {field.label}; {name}'s "
-                                f"{field.label} cannot be cleared on the new object")
-                        writes.append((field, empty))
-                elif _behaviour_writable(key, held, provider, template.type_name, obj.owner, value):
-                    writes.append((field, value))
-                else:
-                    # Dropped: the To template's own value must not stand in for it.
-                    if template_set:
-                        if not _behaviour_writable(key, held, provider, template.type_name, obj.owner, empty):
-                            raise kernel.WriteRefusal(
-                                "replace-type", f"OBJECTID {obj.objectid}: its {field.label} cannot be "
-                                f"carried and {name}'s cannot be cleared")
-                        writes.append((field, empty))
-                    dropped[field.label] = dropped.get(field.label, 0) + 1
+        behaviour_writes, dropped = self._behaviour_writes(
+            [(obj.objectid, f"OBJECTID {obj.objectid}", values, template, name, obj.owner)
+             for obj, values in carried], provider, required=_REPLACE_REQUIRED)
         with self.held_notifications(), self.grouped(label):
             populate = kernel.import_kernel_module("ted_populate")
             new_ids = populate.allocate_ids([o.objectid for o in self.objects], len(targets))
@@ -2296,36 +2338,189 @@ class MapDocument:
                 if self.object(new).has_team_entry != obj.has_team_entry:
                     raise kernel.WriteRefusal(
                         "team-entry", f"{name} cannot keep the team entry of OBJECTID {obj.objectid}")
-            operations = []
-            for obj, raw, _behaviours in carried:
-                new = mapping[obj.objectid]
-                made = dict(self.object(new).fields)
-                if made.get("object.owner") is not None and dict(obj.fields).get("object.owner") is None:
-                    raise kernel.WriteRefusal(
-                        "owner", f"OBJECTID {obj.objectid} has no owner; {name} would give it one")
-                for kernel_name, key, value in raw:
-                    if object_fields.field_gate(field_for(key), self, (new,))[0]:
-                        operations.append(kernel.ObjectOperation("field", new, (kernel_name, value)))
-                    elif made.get(kernel_name) == value:
-                        continue        # not writable here, but the new record already holds it
-                    elif key == "owner":
-                        raise kernel.WriteRefusal(
-                            "owner", f"{name} cannot hold an owner (OBJECTID {obj.objectid})")
-                    else:
-                        for dropped_key in (("reflection", "refraction") if key == "reflection" else (key,)):
-                            text = field_for(dropped_key).label
-                            dropped[text] = dropped.get(text, 0) + 1
-                for field, value in behaviour_writes[obj.objectid]:
-                    operations.extend(field_operations(field, self, (new,), value))
-            # Separate stagings: deletes shift the record occurrences an edit in
-            # the same call resolved (the kernel refuses it as a conflict).
-            if operations:
-                self._apply_objects(operations, label)
-            self._apply_objects([kernel.ObjectOperation("delete", obj.objectid) for obj in targets], label)
+            for text, count in self._carry(
+                    [(mapping[obj.objectid], values) for obj, values in carried], provider,
+                    required=_REPLACE_REQUIRED, label=label,
+                    behaviours={mapping[old]: writes for old, writes in behaviour_writes.items()},
+                    sources={new: old for old, new in mapping.items()}, name=name).items():
+                dropped[text] = dropped.get(text, 0) + count
+            # The memberships move before the delete, whose prune would
+            # otherwise drop them with the old ids.
             remapped = sidecars.remap_objects(self.sidecar, mapping)
             if remapped != self.sidecar:
                 self.set_sidecar(remapped, label=label)
+            self._apply_objects([kernel.ObjectOperation("delete", obj.objectid) for obj in targets], label)
         return ReplaceResult(mapping, skipped, dropped)
+
+    def carried_values(self, objectid) -> Carried:
+        """The values Replace type and Place prefab carry from ``objectid``;
+        an unreadable Marker Hint or Starting Object refuses."""
+        from .object_fields import field_for
+        values = dict(self.object(objectid).fields)
+        raw = tuple((kernel_name, values[kernel_name]) for kernel_name, _key in _CARRIED_FIELDS
+                    if values.get(kernel_name) is not None)
+        behaviours = {}
+        for key in ("marker_hint", "starting_object"):
+            try:
+                behaviours[key] = getattr(self, key)(objectid)
+            except ValueError as exc:
+                raise kernel.WriteRefusal(
+                    "replace-type", f"OBJECTID {objectid}: cannot read the {field_for(key).label}: {exc}") from exc
+        return Carried(raw, **behaviours)
+
+    def _behaviour_writes(self, items, provider, *, required):
+        """Each new object's Marker Hint and Starting Object writes, decided
+        before anything is staged. ``items`` are ``(key, who, Carried, To
+        template, type name, owner)``. A carried value the type cannot hold
+        is dropped and counted; where the template's own value would then
+        stand in and cannot be cleared, a behaviour in ``required`` refuses
+        and any other is counted as dropped. Returns ({key: [(field,
+        value)]}, {label: count})."""
+        from .object_fields import field_for
+        held_by, writes_by, dropped = {}, {}, {}
+        for key_, who, carried, template, name, owner in items:
+            held = held_by.get(id(template))
+            if held is None:
+                held = held_by[id(template)] = _template_behaviours(template)
+            writes = writes_by[key_] = []
+            for key in ("marker_hint", "starting_object"):
+                value = getattr(carried, key)
+                field = field_for(key)
+                empty = "" if key == "marker_hint" else 0
+                new_value = held[key]
+                template_set = new_value is not None and new_value != empty
+                clearable = (not template_set
+                             or _behaviour_writable(key, held, provider, template.type_name, owner, empty))
+                if value is None or value == empty:
+                    if not template_set:
+                        continue
+                    if clearable:
+                        writes.append((field, empty))
+                    elif key in required:
+                        raise kernel.WriteRefusal(
+                            "replace-type", f"{who} has no {field.label}; {name}'s "
+                            f"{field.label} cannot be cleared on the new object")
+                    else:
+                        dropped[field.label] = dropped.get(field.label, 0) + 1
+                elif _behaviour_writable(key, held, provider, template.type_name, owner, value):
+                    writes.append((field, value))
+                else:
+                    # Dropped: the To template's own value must not stand in for it.
+                    if template_set:
+                        if clearable:
+                            writes.append((field, empty))
+                        elif key in required:
+                            raise kernel.WriteRefusal(
+                                "replace-type", f"{who}: its {field.label} cannot be "
+                                f"carried and {name}'s cannot be cleared")
+                    dropped[field.label] = dropped.get(field.label, 0) + 1
+        return writes_by, dropped
+
+    def _carry(self, pairs, provider, *, required, label, behaviours=None, sources=None, name=""):
+        """Stage one ``_apply_objects`` writing to each new object of
+        ``pairs`` ((new id, Carried)) the raw fields its type holds and its
+        decided behaviour writes. A field the type cannot hold is dropped
+        and counted, unless it is the owner and "owner" is in ``required``
+        (then the whole command refuses), and so is a field name this editor
+        does not carry. Returns the dropped labels and counts."""
+        from . import object_fields
+        from .object_fields import field_for, field_operations
+        dropped, operations = {}, []
+        for new, carried in pairs:
+            who = f"OBJECTID {sources[new] if sources else new}"
+            made = dict(self.object(new).fields)
+            raw = dict(carried.raw)
+            if ("owner" in required and made.get("object.owner") is not None
+                    and raw.get("object.owner") is None):
+                raise kernel.WriteRefusal("owner", f"{who} has no owner; {name} would give it one")
+            for kernel_name, value in carried.raw:
+                key = _CARRIED_KEY.get(kernel_name)
+                if key is None:
+                    dropped[kernel_name] = dropped.get(kernel_name, 0) + 1
+                elif object_fields.field_gate(field_for(key), self, (new,))[0]:
+                    operations.append(kernel.ObjectOperation("field", new, (kernel_name, value)))
+                elif made.get(kernel_name) == value:
+                    continue        # not writable here, but the new record already holds it
+                elif key == "owner" and "owner" in required:
+                    raise kernel.WriteRefusal("owner", f"{name} cannot hold an owner ({who})")
+                else:
+                    for dropped_key in (("reflection", "refraction") if key == "reflection" else (key,)):
+                        text = field_for(dropped_key).label
+                        dropped[text] = dropped.get(text, 0) + 1
+            for field, value in (behaviours or {}).get(new, ()):
+                operations.extend(field_operations(field, self, (new,), value))
+        # Separate stagings: deletes shift the record occurrences an edit in
+        # the same call resolved (the kernel refuses it as a conflict).
+        if operations:
+            self._apply_objects(operations, label)
+        return dropped
+
+    def place_prefab(self, provider, placements, *, label=PLACE_PREFAB) -> PrefabResult:
+        """Place every object of a prefab in one entry (P8-D5, X5): each new
+        object of its placement's type at its x, y (z: the height above the
+        ground on land, the z on space) and rotation, with its team entry
+        when given, carrying every field its type holds; a field it cannot
+        hold is dropped and counted, never refused. Placements off the map
+        are left out and counted. Every template is resolved before anything
+        is staged, so a refusal there changes nothing."""
+        import dataclasses
+        import math
+        from dataclasses import replace as replaced
+        if not self.objects_editable:
+            raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        placements = tuple(placements)
+        m = kernel._modules()
+        if self.kind == "land":
+            grid = m.terrain.read_height_grid(self.tree)
+            grid = replaced(grid, s16_values=tuple(int(v) for v in self.heights.ravel()))
+            cell = m.terrain.CELL_WORLD_UNITS
+            bounds = (0., (grid.width - 1) * cell, 0., (grid.height - 1) * cell)
+            sampler = kernel.import_kernel_module("ted_heightmap")._terrain_height
+        else:
+            width, height = kernel.space_extent(self.tree)
+            bounds = (-width / 2, width / 2, -height / 2, height / 2)
+        inside = [p for p in placements
+                  if all(math.isfinite(v) for v in (p.x, p.y, p.z, *p.rotation))
+                  and bounds[0] <= p.x <= bounds[1] and bounds[2] <= p.y <= bounds[3]]
+        off_map = len(placements) - len(inside)
+        if not inside:
+            raise kernel.WriteRefusal("prefab", "Every object of the prefab is off the map")
+        resolved, indices = {}, {}
+        for p in inside:
+            if p.choice not in resolved:
+                resolved[p.choice] = provider.resolve(p.choice)
+            key = (p.choice, p.team_entry)
+            if key not in indices:
+                index, template = resolved[p.choice]
+                if p.team_entry is not None and p.team_entry != template.team_entry:
+                    template = dataclasses.replace(template, team_entry=p.team_entry)
+                    index = type(index)(index.editor_build, {template.type_name: template})
+                indices[key] = (index, template)
+        positions = []
+        for p in inside:
+            z = float(sampler(grid, p.x, p.y)) + p.z if self.kind == "land" else p.z
+            positions.append(kernel.object_position(self.tree, self.heights, p.x, p.y, z, keep_z=True))
+        behaviour_writes, dropped = self._behaviour_writes(
+            [(n, f"Object {n + 1} of the prefab", p.carried, indices[(p.choice, p.team_entry)][1],
+              p.choice.name.upper(), dict(p.carried.raw).get("object.owner"))
+             for n, p in enumerate(inside)], provider, required=frozenset())
+        with self.held_notifications(), self.grouped(label):
+            populate = kernel.import_kernel_module("ted_populate")
+            ids = tuple(populate.allocate_ids([o.objectid for o in self.objects], len(inside)))
+            self._apply_objects([kernel.ObjectOperation(
+                "place", oid, (*position, *p.rotation), *indices[(p.choice, p.team_entry)],
+                p.choice.source == "map") for oid, position, p in zip(ids, positions, inside)], label)
+            for oid, p in zip(ids, inside):
+                if p.team_entry is not None and self.object(oid).has_team_entry != p.team_entry:
+                    raise kernel.WriteRefusal(
+                        "team-entry", f"{p.choice.name.upper()} cannot keep the prefab's team entry")
+            for text, count in self._carry(
+                    [(oid, p.carried) for oid, p in zip(ids, inside)], provider, required=frozenset(),
+                    label=label, behaviours={ids[n]: writes for n, writes in behaviour_writes.items()}).items():
+                dropped[text] = dropped.get(text, 0) + count
+        return PrefabResult(ids, off_map, dropped)
 
     def copy_objects(self, objectids, *, provider=None):
         """Copy in caller selection order without changing history.
@@ -3013,7 +3208,7 @@ class MapDocument:
         included) is copied to each mirrored image that is not the object's
         own place (an object on an axis is its own image there) and lies on
         the grid. The dialog states these counts before it runs (P7-K5)."""
-        from . import symmetry
+        from . import object_ops, symmetry
         w, h = self.width, self.height
         deleted, copies, sources, off_grid = [], [], 0, 0
         for obj in self.objects if self.kind == "land" else ():
@@ -3032,7 +3227,9 @@ class MapDocument:
                 copies.append((obj, mx, my, k, symmetry.mirror_heading(mode, k, float(obj.rotation[2]))))
                 made = True
             sources += made
-        return MirrorPlan(tuple(deleted), tuple(copies), sources, off_grid)
+        # A bulk route never removes a locked or hidden object (P8-D11).
+        deleted, kept = object_ops.spare_protected(self, deleted)
+        return MirrorPlan(tuple(deleted), tuple(copies), sources, off_grid, kept)
 
     def mirror_half(self, mode, source, seam, renumber, provider, progress=None):
         """Mirror map half (Phase 7 W4), one undo entry "Mirror map": every
@@ -3065,6 +3262,9 @@ class MapDocument:
         if not self.mirror_bounds_symmetric(mode):
             warnings.append("The playable bounds are not symmetric about the grid centre")
         plan = self.mirror_plan(mode, source)
+        if plan.protected_kept:
+            warnings.append(f"{plan.protected_kept} locked or hidden object{'' if plan.protected_kept == 1 else 's'} "
+                            "on the target side kept")
         if plan.off_grid:
             warnings.append(f"{plan.off_grid} mirrored {'copy' if plan.off_grid == 1 else 'copies'} "
                             "off the map skipped")
@@ -3386,7 +3586,8 @@ class MapDocument:
         except Exception as exc:
             raise SaveRefused(getattr(exc, "error_class", type(exc).__name__), str(exc)) from exc
         # Phase 3: the final sidecar, as phase 1 decided.
-        written, error, state = self._write_sidecar(target, new_target=not own, outcome=outcome)
+        written, error, state = self._write_sidecar(target, new_target=not own, outcome=outcome, roster=objects,
+                                                    map_bytes=staged)
         if state is not None:
             self._sidecar_baseline.wrote(state)
         elif not own:
@@ -3476,23 +3677,27 @@ class MapDocument:
         from . import paths as recipes
         path = sidecars.path_for(target)
         mine = self.sidecar
-        has_records = (any(p.record is not None or p.raw_record is not None for p in mine.paths)
-                       or bool(mine.raw_items))
+        # Data bound to the map bytes, of any registered section (path
+        # records, group and layer members): held on disk before the install.
+        has_records = sidecars.bound(mine)
         digest, data, on_disk = self._target_sidecar(path)
         seen = digest                   # the target's state after this phase
-        disk_records = bool(on_disk.raw_items) or any(
-            p.record is not None or p.raw_record is not None for p in on_disk.paths)
-        if data is not None and (on_disk.raw_top is not None or sidecars.paths_unreadable(on_disk)):
+        disk_records = sidecars.bound(on_disk)
+        if data is not None and sidecars.unreadable_sections(on_disk):
             if not own:
                 raise SaveRefused("sidecar-foreign", f"{path.name} beside {target.name} was written by a newer "
                                   "TED-Edit (or cannot be read); save under another name")
             if has_records:
                 raise SaveRefused("sidecar-newer", f"a newer TED-Edit has written this map's data ({path.name}); "
                                   "saving here would overwrite it, so save under another name")
-            if self.sidecar_dirty:
-                self._sidecar_baseline.guard(path, digest)
-                return SIDECAR_SKIP, seen     # this document read it: its own copy is written back
-            return SIDECAR_VERBATIM, seen
+            if not disk_records:
+                if self.sidecar_dirty:
+                    self._sidecar_baseline.guard(path, digest)
+                    return SIDECAR_SKIP, seen     # this document read it: its own copy is written back
+                return SIDECAR_VERBATIM, seen
+            # Bound data of a readable section beside the unreadable one:
+            # guarded and held below like any other (to_json keeps the
+            # unreadable section verbatim).
         if own and (has_records or disk_records or self.sidecar_dirty):
             self._sidecar_baseline.guard(path, digest)
         if not has_records and not disk_records:
@@ -3527,28 +3732,32 @@ class MapDocument:
             self._saved_sidecar = None  # the file no longer holds the saved sidecar
         return SIDECAR_WRITE, seen
 
-    def _write_sidecar(self, target, *, new_target, outcome=SIDECAR_SKIP):
+    def _write_sidecar(self, target, *, new_target, outcome=SIDECAR_SKIP, roster=None, map_bytes=None):
         """After the map is installed: write the sidecar beside ``target``
         when it changed, or when the target is new and either it holds
         something or the target already has a sidecar (Save As over another
         map: its sidecar must match the map now saved there). An empty
         sidecar is not written where no file exists. ``outcome`` is phase
         1's: SIDECAR_WRITE always writes (a record on either side; the file
-        there holds them held), SIDECAR_VERBATIM never does. A failure does
+        there holds them held), SIDECAR_VERBATIM never does. A sidecar with
+        group or layer members is always written, with proofs of ``roster``
+        (the objects installed). A failure does
         not raise: the map stays saved, the hardened file stays (every
         record held), and the sidecar dirty. Returns (written, error, the
         state written or None)."""
         path = sidecars.path_for(target)
         if outcome == SIDECAR_VERBATIM:
             return False, None, None
-        if not (outcome == SIDECAR_WRITE or self.sidecar_dirty
+        members = roster is not None and object_layers.has_members(self.sidecar)
+        if not (outcome == SIDECAR_WRITE or self.sidecar_dirty or members
                 or (new_target and (not self.sidecar.empty or path.exists()))):
             return False, None, None
         if self.sidecar.empty and not path.exists():
             self._saved_sidecar = self.sidecar
             return False, None, None
         try:
-            state = sidecars.write(path, self.sidecar)
+            state = sidecars.write(path, self.sidecar if roster is None else sidecars.bind(
+                self.sidecar, roster, None if map_bytes is None else hashlib.sha256(map_bytes).hexdigest()))
         except OSError as exc:
             # The file beside the map does not hold this sidecar: the
             # document stays dirty, so a retry rewrites it and the autosave
@@ -3567,7 +3776,8 @@ class MapDocument:
         self._sidecar_baseline.guard(path, current)
         if not (self.sidecar.empty and current == sidecars.ABSENT):
             try:
-                state = sidecars.write(path, self.sidecar)
+                state = sidecars.write(path, sidecars.bind(self.sidecar, self.objects,
+                                                           hashlib.sha256(self.original_bytes).hexdigest()))
             except OSError as exc:
                 self._saved_sidecar = None      # dirty: a retry rewrites it (the file is unchanged)
                 raise SaveRefused("sidecar-write", f"{path.name}: {exc}") from exc
@@ -3617,7 +3827,8 @@ class MapDocument:
         elif self._file_lit_heights is not None:
             self._lit_heights = self._file_lit_heights   # the in-session bake was not written
         self._file_lit_heights = None
-        written, error, state = self._write_sidecar(target, new_target=True, outcome=outcome)
+        written, error, state = self._write_sidecar(target, new_target=True, outcome=outcome,
+                                                    roster=opened.model.objects, map_bytes=staged)
         self._sidecar_baseline.moved(seen if state is None else state)
         result = SaveResult(target, True, (), {}, self.clamps, recompute_lighting,
                             self.lighting_stale, backup_path, sidecar_written=written, sidecar_error=error)

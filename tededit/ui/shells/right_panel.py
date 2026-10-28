@@ -42,7 +42,10 @@ SETTING_COMMANDS = {"zones.zone_mode": tuple(f"zones.{mode}" for mode in ZONE_MO
                     # The protect regions list carries its own buttons (Phase 8 X1).
                     "protect.regions": ("protect.draw", "protect.delete", "protect.clear"),
                     # So does the paths list (Phase 8 X4).
-                    "paths.paths": ("paths.new", "paths.store", "paths.delete")}
+                    "paths.paths": ("paths.new", "paths.store", "paths.delete"),
+                    # And the object layers list (Phase 8 X5).
+                    "object_layers.rows": tuple(f"object_layers.{name}" for name in (
+                        "new", "rename", "delete", "assign", "unassign", "toggle_hidden", "toggle_locked"))}
 # Commands placed inside a setting group rather than below the page.
 COMMAND_GROUPS = {
     **dict.fromkeys(("height.recompute", "height.load_png", "height.export_png"), "Height Map"),
@@ -58,7 +61,7 @@ COMMAND_GROUPS = {
                      "objects.snap_headings", "objects.face_point", "objects.drop_to_terrain",
                      "objects.raise_by", "objects.replace_type"), "Arrange"),
     **dict.fromkeys(("objects.select_by_owner", "objects.select_by_category", "objects.select_by_type",
-                     "objects.select_in_zone"), "Select"),
+                     "objects.select_in_zone", "objects.group", "objects.ungroup"), "Select"),
 }
 
 
@@ -78,7 +81,7 @@ PREBUILD_DELAY_MS = 500
 
 
 def layer_setting(key):
-    return key == "protect.regions" or (
+    return key in ("protect.regions", "object_layers.rows") or (
         key.startswith("view.") and (key.endswith(("_visible", "_opacity")) or key == "view.faction_filter"))
 
 

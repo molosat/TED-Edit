@@ -12,6 +12,29 @@ M4 adds the stored paths (X4) under a ``paths`` key with its own format.
 The top-level format stays 1: the change is additive, and an older build
 keeps ``paths`` as an unknown key. A ``paths`` value this build cannot read
 is kept verbatim in ``extra``, and the Path tool writes nothing beside it.
+
+M5 adds groups and layers (X5) under ``groups`` and ``layers``, each with
+its own format, after the same pattern; ``object_layers`` holds their
+rules, the binding of each member to the map and the unknowns kept
+verbatim.
+
+**Versioned sections.** Every versioned section registers in ``SECTIONS``
+(``Section``: how it is read, whether it holds data bound to the map bytes,
+how that data is held). Registering is what gives a section the rules
+every section has, each enforced in one place:
+
+- verbatim preservation: a value this build cannot read is kept in
+  ``extra`` exactly (``from_json``), and ``section_unreadable`` /
+  ``unreadable_sections`` say so;
+- a save that installs a map refuses beside a foreign file holding an
+  unreadable section, and beside its own when the document holds bound
+  data (``MapDocument._harden_before_install``);
+- before a map is installed, the file beside it holds every section's
+  bound data held (``harden``);
+- recovery activates bound data only when its metadata names the
+  recovered bytes, else holds it (``harden``) before anything uses it;
+- Shift, Rotate, Resize and a height map load refuse while any section is
+  unreadable.
 """
 
 from __future__ import annotations
@@ -20,13 +43,17 @@ import hashlib
 import json
 import math
 import os
-from dataclasses import dataclass, replace
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import object_layers
 from . import paths as path_records
 
 FORMAT = 1
 PATHS_FORMAT = 1
+GROUPS_FORMAT = 1
+LAYERS_FORMAT = 1
 CELL = 20.0
 SUFFIX = ".tededit.json"
 
@@ -52,17 +79,89 @@ class Sidecar:
     # format, protect regions that are not a list): written back exactly,
     # and the sidecar is not edited while it is set.
     raw_top: str | None = None
+    # M5: groups, user layers and the automatic layers' non-default states.
+    groups: tuple[object_layers.Group, ...] = ()
+    layers: tuple[object_layers.UserLayer, ...] = ()
+    auto_layers: tuple[object_layers.AutoLayer, ...] = ()
+    # Group and layer items this build cannot use, kept verbatim and not
+    # used: (list "groups", "layers" or "automatic", position, JSON text).
+    raw_members: tuple[tuple[str, int, str], ...] = ()
+    # The proofs the members are written with, (((section, id), proof or
+    # None), ...), each section's its own: as loaded until open or recovery
+    # checks them against the roster (object_layers.check), else set from
+    # the roster written beside (object_layers.with_proofs). Not part of the
+    # value.
+    member_proofs: tuple = field(default=(), compare=False)
+    # (("groups" or "layers", the map SHA-256 the section names), ...) as
+    # loaded, until open or recovery binds the members (object_layers.check).
+    member_maps: tuple = field(default=(), compare=False)
 
     @property
     def empty(self) -> bool:
         return (not self.protect and not self.extra and not self.paths and not self.raw_items
-                and self.raw_top is None)
+                and self.raw_top is None and not self.groups and not self.layers and not self.auto_layers
+                and not self.raw_members)
+
+
+@dataclass(frozen=True)
+class Section:
+    """A versioned top-level section (see the module docstring).
+
+    ``read(data, context)`` gives its Sidecar fields, or None when the value
+    is kept verbatim (its reason added to ``context["reasons"]``); ``bound``
+    says whether a sidecar holds data of this section bound to the map bytes
+    it was written beside; ``harden(sidecar, reason)`` holds that data for
+    good (stricter only)."""
+    key: str
+    read: Callable
+    bound: Callable
+    harden: Callable
+
+
+SECTIONS: dict[str, Section] = {}
+
+
+def register(section: Section):
+    SECTIONS[section.key] = section
+
+
+def section_unreadable(sidecar: Sidecar, key: str) -> bool:
+    """True while the section ``key`` is kept verbatim because this build
+    cannot read it, or the whole file could not be read."""
+    return sidecar.raw_top is not None or any(name == key for name, _ in sidecar.extra)
+
+
+def unreadable_sections(sidecar: Sidecar) -> tuple[str, ...]:
+    """The registered sections this build keeps verbatim (all of them when
+    the whole file could not be read)."""
+    return tuple(key for key in SECTIONS if section_unreadable(sidecar, key))
+
+
+def bound(sidecar: Sidecar) -> bool:
+    """True when any section holds data bound to the map bytes."""
+    return any(section.bound(sidecar) for section in SECTIONS.values())
+
+
+def harden(sidecar: Sidecar, reason: str) -> Sidecar:
+    """``sidecar`` with every section's bound data held (``reason``)."""
+    for section in SECTIONS.values():
+        sidecar = section.harden(sidecar, reason)
+    return sidecar
+
+
+def bind(sidecar: Sidecar, roster, map_digest=None) -> Sidecar:
+    """``sidecar`` as written beside a map: its members proven by
+    ``roster`` (that map's objects) and its sections naming ``map_digest``
+    (the SHA-256 of the map bytes, when the writer knows them)."""
+    sidecar = object_layers.with_proofs(sidecar, roster)
+    maps = () if map_digest is None else tuple((key, map_digest) for key in object_layers.SECTIONS)
+    return replace(sidecar, member_maps=maps)
 
 
 def paths_unreadable(sidecar: Sidecar) -> bool:
     """True while ``extra`` holds a raw ``paths`` value this build cannot
     read, or the whole file could not be read."""
-    return sidecar.raw_top is not None or any(key == "paths" for key, _ in sidecar.extra)
+    return section_unreadable(sidecar, "paths")
 
 
 UNREADABLE_TEXT = ("This map's editor sidecar was written by a newer TED-Edit or cannot be read; "
@@ -74,7 +173,11 @@ def path_for(map_path) -> Path:
     return Path(map_path).with_suffix(SUFFIX)
 
 
-def to_json(sidecar: Sidecar) -> dict:
+def to_json(sidecar: Sidecar, *, roster=None, map_digest=None) -> dict:
+    """The JSON value of ``sidecar``. With ``roster`` (the objects of the
+    map written beside it), the members carry proofs from it and the
+    sections name ``map_digest`` (the SHA-256 of those map bytes, when the
+    writer knows them); without, the proofs and bindings ``sidecar`` holds."""
     if sidecar.raw_top is not None:
         return json.loads(sidecar.raw_top)
     data = {"format": FORMAT,
@@ -87,6 +190,14 @@ def to_json(sidecar: Sidecar) -> dict:
         for position, text in sorted(sidecar.raw_items):
             items.insert(min(position, len(items)), json.loads(text))
         data["paths"] = {"format": PATHS_FORMAT, "items": items}
+    if roster is not None:
+        sidecar = bind(sidecar, roster, map_digest)
+    maps = dict(sidecar.member_maps)
+    proofs = {oid: proof for oid, proof in sidecar.member_proofs if proof is not None}
+    if object_layers.has_groups(sidecar):
+        data["groups"] = object_layers.groups_to_json(sidecar, proofs, maps.get("groups"))
+    if object_layers.has_layers(sidecar):
+        data["layers"] = object_layers.layers_to_json(sidecar, proofs, maps.get("layers"))
     return data
 
 
@@ -182,10 +293,65 @@ def from_json(data) -> tuple[Sidecar, tuple[str, ...]]:
     dropped = len(entries) - len(regions)
     if dropped:
         reasons = (f"{dropped} unreadable protect region{'s' if dropped != 1 else ''} dropped",)
-    found, path_reasons, read = _paths(data)
-    items, raw_items = found if read else ((), ())
-    known = ("format", "protect", "paths") if read else ("format", "protect")
-    return Sidecar(regions, _extra(data, known), items, raw_items), (*reasons, *path_reasons)
+    # Every registered section: read, or kept verbatim in extra.
+    known, fields = ["format", "protect"], {}
+    context = {"reasons": [], "proofs": {}, "maps": {}, "raw": []}
+    for key, section in SECTIONS.items():
+        if key not in data:
+            continue
+        found = section.read(data, context)
+        if found is not None:
+            known.append(key)
+            fields.update(found)
+    if context["raw"]:
+        fields["raw_members"] = tuple(context["raw"])
+    proofs = tuple(sorted(((key, oid), proof) for key, found in context["proofs"].items()
+                          for oid, proof in found.items()))
+    if proofs:
+        fields["member_proofs"] = proofs
+    if context["maps"]:
+        fields["member_maps"] = tuple(sorted(context["maps"].items()))
+    value = Sidecar(regions, _extra(data, tuple(known)), **fields)
+    return value, (*reasons, *context["reasons"])
+
+
+def _read_paths(data, context):
+    found, reasons, read = _paths(data)
+    context["reasons"].extend(reasons)
+    if not read:
+        return None
+    items, raw_items = found
+    return {"paths": items, "raw_items": raw_items}
+
+
+def _read_groups(data, context):
+    value = data["groups"]
+    reason = object_layers.section_reason("groups", value)
+    if reason is not None:
+        context["reasons"].append(reason)
+        return None
+    groups, raw_groups = object_layers.groups_from_json(value, context["proofs"].setdefault("groups", {}))
+    context["raw"].extend(("groups", position, text) for position, text in raw_groups)
+    if value.get("map") is not None:
+        context["maps"]["groups"] = value["map"]
+    if raw_groups:
+        context["reasons"].append(f"{len(raw_groups)} unreadable groups kept but not used")
+    return {"groups": groups}
+
+
+def _read_layers(data, context):
+    value = data["layers"]
+    reason = object_layers.section_reason("layers", value)
+    if reason is not None:
+        context["reasons"].append(reason)
+        return None
+    layers, autos, raw_layers = object_layers.layers_from_json(value, context["proofs"].setdefault("layers", {}))
+    context["raw"].extend(raw_layers)
+    if value.get("map") is not None:
+        context["maps"]["layers"] = value["map"]
+    if raw_layers:
+        context["reasons"].append(f"{len(raw_layers)} unreadable layers kept but not used")
+    return {"layers": layers, "auto_layers": autos}
 
 
 # The state of a sidecar file: the SHA-256 of its bytes, ABSENT when there is
@@ -228,12 +394,13 @@ def read_state(path) -> tuple[Sidecar, tuple[str, ...], str | None]:
 
 def _partial(reason):
     """A reason about part of the file (the rest was read), not the whole."""
-    return reason.endswith("dropped") or "path" in reason
+    return reason.endswith("dropped") or reason.endswith("not used") or "path" in reason
 
 
 def write(path, sidecar: Sidecar) -> str:
     """Write atomically: ``<name>.part``, flush, fsync, replace. Returns the
-    state of the bytes written."""
+    state of the bytes written. A sidecar beside a map is first bound to it
+    (``bind``)."""
     path = Path(path)
     part = path.with_name(path.name + ".part")
     raw = (json.dumps(to_json(sidecar), indent=1) + "\n").encode("utf-8")
@@ -314,12 +481,9 @@ def _validate_regions(sidecar, shape):
 
 
 def remap_objects(sidecar: Sidecar, mapping) -> Sidecar:
-    """The sidecar with its object memberships moved from each old id of
-    ``mapping`` to the new one (Replace type, P8-D3). M3's sidecar holds no
-    object ids (protect regions are polygons, unknown keys stay as they
-    are), so it is returned unchanged; M5 remaps the group and layer
-    memberships here."""
-    return sidecar
+    """The sidecar with its group and layer memberships moved from each old
+    id of ``mapping`` to the new one (Replace type, P8-D3)."""
+    return object_layers.remap(sidecar, mapping)
 
 
 def rotate_point(x, y, cx, c, s):
@@ -345,7 +509,7 @@ def transform(sidecar: Sidecar, kind, *, dx=0, dy=0, angle=0.0, old_shape, new_s
     if kind in DROPS_RECORDS and sidecar.raw_items:
         # Unreadable items cannot be moved: held, so no build applies them.
         reason = f"the map was changed by a {DROPS_RECORDS[kind]}"
-        sidecar = replace(sidecar, raw_items=harden(replace(sidecar, paths=()), reason).raw_items)
+        sidecar = replace(sidecar, raw_items=_harden_paths(replace(sidecar, paths=()), reason).raw_items)
     if not sidecar.protect and not sidecar.paths:
         return sidecar, ()
     messages = ()
@@ -377,7 +541,7 @@ def transform(sidecar: Sidecar, kind, *, dx=0, dy=0, angle=0.0, old_shape, new_s
 DROPS_RECORDS = {"shift": "shift", "rotate": "rotation", "resize": "resize", "heightmap_load": "height map load"}
 
 
-def harden(sidecar: Sidecar, reason: str) -> Sidecar:
+def _harden_paths(sidecar: Sidecar, reason: str) -> Sidecar:
     """``sidecar`` with every path that has a record held (``reason``) and
     every unreadable item that is an object marked held: stricter only."""
     paths = tuple(path_records.hold_record(path, reason) if path.record is not None else path
@@ -389,3 +553,31 @@ def harden(sidecar: Sidecar, reason: str) -> Sidecar:
             value = {**value, "held": reason}
         raw_items.append((position, json.dumps(value, sort_keys=True)))
     return replace(sidecar, paths=paths, raw_items=tuple(raw_items))
+
+
+def _paths_bound(sidecar):
+    return bool(sidecar.raw_items) or any(p.record is not None or p.raw_record is not None
+                                          for p in sidecar.paths)
+
+
+def _groups_bound(sidecar):
+    return (any(g.members or g.held for g in sidecar.groups)
+            or any(kind == "groups" for kind, _, _ in sidecar.raw_members))
+
+
+def _layers_bound(sidecar):
+    return (any(la.members or la.held for la in sidecar.layers)
+            or any(kind == "layers" for kind, _, _ in sidecar.raw_members))
+
+
+def _harden_groups(sidecar, reason):
+    return object_layers.harden_section(sidecar, "groups", reason)
+
+
+def _harden_layers(sidecar, reason):
+    return object_layers.harden_section(sidecar, "layers", reason)
+
+
+register(Section("paths", _read_paths, _paths_bound, _harden_paths))
+register(Section("groups", _read_groups, _groups_bound, _harden_groups))
+register(Section("layers", _read_layers, _layers_bound, _harden_layers))

@@ -283,6 +283,7 @@ class ObjectScene:
         self._sky = None
         self._objects = {}         # objectid -> ObjectInfo placed (members: MemberInstance, negative ids)
         self._draws = {}           # objectid -> [ObjectDraw]
+        self.boxes_version = 0     # bumped whenever _draws may change (_invalidate): object_boxes' memo key
         self._skipped = {}         # objectid -> {reason: count}
         # Company members (Phase 6 M2, plan Decision 5): per company objectid
         # its spawned MemberInstances and the spawn report lines; the idle
@@ -879,6 +880,7 @@ class ObjectScene:
     def _invalidate(self, oid=None):
         """Drop the flat arrays: all of them, or (an ``oid`` re-placed or
         dropped) only that object's draws, which _flatten then patches."""
+        self.boxes_version += 1
         if oid is None:
             self._flat = self._patch_base = None
             self._patch_oids = set()

@@ -131,7 +131,7 @@ def test_objects_dock_category_column_filter_and_centre(make_window, app, monkey
     dock = window.objects_dock
     table = dock.table
     headers = [table.horizontalHeaderItem(i).text() for i in range(table.columnCount())]
-    assert headers == ["objectid", "Type", "x", "y", "z", "team", "Category"]
+    assert headers == ["objectid", "Type", "x", "y", "z", "team", "Category", "Layer"]
     column = headers.index("Category")
     rows = {table.item(row, 0).data(Qt.UserRole): row for row in range(table.rowCount())}
     assert table.item(rows[11], column).text() == "Props" and table.item(rows[14], column).text() == "Buildings"

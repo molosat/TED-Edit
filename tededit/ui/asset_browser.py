@@ -7,7 +7,7 @@ from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QP
                             QSortFilterProxyModel, Qt, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListView,
-                               QMenu, QPushButton, QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QMenu, QPushButton, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from .bindings import Links
 from .theme import apply_theme
@@ -408,7 +408,8 @@ class AssetBrowser(QWidget):
         chips = QHBoxLayout()
         chips.setSpacing(2)
         self.chips = {}
-        for chip in ("Props", "Units", "Structures", "Markers", "Vegetation", "Textures", "Decals", "Tracks"):
+        for chip in ("Props", "Units", "Structures", "Markers", "Vegetation", "Textures", "Decals", "Tracks",
+                     "Prefabs"):
             button = QPushButton(chip, self.body)
             button.setCheckable(True)
             button.setProperty("assetChip", chip)
@@ -434,7 +435,14 @@ class AssetBrowser(QWidget):
         self.view.customContextMenuRequested.connect(self.context_menu)
         self.view.installEventFilter(self)
         self.view.verticalScrollBar().valueChanged.connect(self._schedule_priority)
-        body.addWidget(self.view)
+        # The Prefabs chip (X5) shows the prefab panel in place of the cards.
+        # The panel is built when the chip is first chosen: hidden, it would
+        # still be walked and re-polished by every theme switch (D10).
+        self.stack = QStackedWidget(self.body)
+        self.stack.addWidget(self.view)
+        self.prefab_panel = None
+        self.prefab_binding = None      # the shell's binder hook, called with the panel once built
+        body.addWidget(self.stack)
         self.layout_root.addWidget(self.body)
         self.preview = AssetPreview(self)
         self.links.connect(self.controller.types_changed, self.catalogue_stale)
@@ -654,9 +662,13 @@ class AssetBrowser(QWidget):
     def set_chip(self, chip):
         if chip not in self.chips or not self.chips[chip].isEnabled():
             return
-        self.proxy.refilter(self.search.text(), chip)
         for name, button in self.chips.items():
             button.setChecked(name == chip)
+        if chip == "Prefabs":
+            self.stack.setCurrentWidget(self.ensure_prefab_panel())
+            return
+        self.stack.setCurrentWidget(self.view)
+        self.proxy.refilter(self.search.text(), chip)
         self._schedule_priority()
 
     def select_card(self, index):
@@ -822,6 +834,18 @@ class AssetBrowser(QWidget):
         if self.preview is None:
             self.preview = AssetPreview(self)
 
+    def ensure_prefab_panel(self):
+        """The prefab panel, built and bound on first use."""
+        if self.prefab_panel is None:
+            from .prefab_panel import PrefabPanel
+            self.prefab_panel = PrefabPanel(self.window.controllers.prefabs, self.stack)
+            self.stack.addWidget(self.prefab_panel)
+            apply_theme(self.prefab_panel)      # under the stack: inherits the browser's sheet
+            if self.prefab_binding is not None:
+                self.prefab_binding(self.prefab_panel)
+        return self.prefab_panel
+
     def release(self):
+        self.prefab_binding = None
         self.delete_preview()
         self.links.release()

@@ -5,7 +5,7 @@ import shiboken6
 
 from ..check_panel import CheckDock
 from ..cinematics import CinematicsDock
-from ..docks import LayersDock, ObjectsDock, PlacementDock, PropertiesDock, ToolsDock
+from ..docks import LayersDock, ObjectsDock, PlacementDock, PrefabsDock, PropertiesDock, ToolsDock
 from ..events_dock import EventsDock
 from ..features_dock import FeaturesDock
 from ..game_log import GameLogDock
@@ -18,11 +18,12 @@ LEFT, RIGHT, BOTTOM = (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.R
 # Construction and placement order of today's window (the saved layouts depend on the object names).
 DOCKS = (("layers", LEFT), ("tools", LEFT), ("objects", RIGHT), ("properties", RIGHT), ("placement", LEFT),
          ("cinematics", BOTTOM), ("events", BOTTOM), ("settings", RIGHT), ("features", RIGHT),
-         ("gameplay", RIGHT), ("check", RIGHT), ("game_log", RIGHT))
-# Phase 7 docks start hidden (the View menu shows them), so the default and
-# saved layouts of today's docks are unchanged; a saved layout that shows one
-# restores it by its object name.
-HIDDEN_BY_DEFAULT = frozenset({"gameplay", "check", "game_log"})
+         ("gameplay", RIGHT), ("check", RIGHT), ("game_log", RIGHT), ("prefabs", LEFT))
+# Phase 7 docks and the Prefabs dock (Phase 8 X5, tabbed with Place type)
+# start hidden (the View menu shows them), so the default and saved layouts
+# of today's docks are unchanged; a saved layout that shows one restores it
+# by its object name.
+HIDDEN_BY_DEFAULT = frozenset({"gameplay", "check", "game_log", "prefabs"})
 
 
 class LegacyShell(Shell):
@@ -38,7 +39,7 @@ class LegacyShell(Shell):
             "properties": PropertiesDock, "placement": PlacementDock,
             "cinematics": CinematicsDock, "events": EventsDock,
             "settings": SettingsDock, "features": FeaturesDock, "gameplay": GameplayDock,
-            "check": CheckDock, "game_log": GameLogDock,
+            "check": CheckDock, "game_log": GameLogDock, "prefabs": PrefabsDock,
         }
         for name, _area in DOCKS:
             options = {"controllers": hub, "binder": binder}
@@ -60,6 +61,7 @@ class LegacyShell(Shell):
         links.connect(docks["properties"].move_requested, window._property_move)
         links.connect(docks["properties"].heading_requested, window._property_rotate)
         links.connect(docks["placement"].changed, window._request_object_actions)
+        links.connect(docks["prefabs"].visibilityChanged, self._prefabs_shown)
         self.binder.register_editor("session.modifiers", window.modifier_status)   # the status bar pane (D16)
 
     def sync(self):
@@ -91,6 +93,9 @@ class LegacyShell(Shell):
             dock.setVisible(getattr(self, "_dock_visibility", {}).get(name, name not in HIDDEN_BY_DEFAULT))
         if not installed:
             window.tabifyDockWidget(self.docks["cinematics"], self.docks["events"])
+            # The Prefabs dock joins Place type's tab group when first shown
+            # (_prefabs_shown): a group with a hidden member still costs a
+            # tab strip that every interface switch shows and hides again.
         self._docks_installed = True
         self._layout_restored = False
         from ..controls import FactionMenu
@@ -101,6 +106,19 @@ class LegacyShell(Shell):
             action = self.docks[name].toggleViewAction()
             action.setStatusTip(f"Show or hide the {self.docks[name].windowTitle()} dock")   # A21
             window.view_menu.addAction(action)
+
+    def _prefabs_shown(self, visible):
+        """The first time the Prefabs dock shows (the View menu), it joins
+        Place type's tab group and is placed (MainWindow.prefabs_placed,
+        saved in the layout). A placed dock is never moved: later shows,
+        and a restored layout that carries the flag, leave it where it is."""
+        window = self.window
+        if not visible or self._parked or window.restoring_state or window.prefabs_placed:
+            return
+        window.prefabs_placed = True
+        dock = self.docks["prefabs"]
+        window.tabifyDockWidget(self.docks["placement"], dock)
+        dock.raise_()
 
     def layout_ready(self):
         if not self._layout_restored:
@@ -141,7 +159,7 @@ class LegacyShell(Shell):
             self._raised_docks = [name for name, dock in self.docks.items()
                                   if self.window.tabifiedDockWidgets(dock) and not dock.visibleRegion().isEmpty()]
         self.window.layout().activate()
-        return self.window.saveState(WINDOW_STATE_VERSION)
+        return self.window.layout_snapshot(WINDOW_STATE_VERSION)     # with the Prefabs placed flag
 
     def restore_layout(self, data):
         from ..main_window import WINDOW_STATE_VERSION
@@ -155,8 +173,15 @@ class LegacyShell(Shell):
         # Compare only after the destination's final outer layout activation.
         # A redundant restore redistributes docks and resizes the viewport;
         # rearranged splitters must still restore when Qt retained stale sizes.
-        restored = (self.window.saveState(WINDOW_STATE_VERSION) == QByteArray(data)
-                    or bool(self.window.restoreState(QByteArray(data), WINDOW_STATE_VERSION)))
+        split = self.window.split_layout(data)
+        if split is None:
+            return False                            # a damaged envelope: keep the live layout and flag
+        placed, state = split
+        if self.window.saveState(WINDOW_STATE_VERSION) == state:
+            restored = True
+            self.window.prefabs_placed = placed     # what restoreState would take back
+        else:
+            restored = bool(self.window.restoreState(QByteArray(data), WINDOW_STATE_VERSION))
         if restored:
             if bytes(data) == bytes(getattr(self, "_unmounted_layout", b"")):
                 # Qt clamps floating windows to the current screen on restore.

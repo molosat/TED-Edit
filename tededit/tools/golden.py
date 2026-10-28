@@ -542,7 +542,8 @@ def scene(name: str):
         with patch.object(main_window, "QSettings", lambda *args: settings), \
                 patch.object(main_window, "find_game_roots", lambda: []), \
                 patch.object(main_window, "create_terrain_view", _Viewport), \
-                patch.dict(os.environ, {"TEDEDIT_AUTOSAVE_DIR": str(Path(temporary)/"autosave")}):
+                patch.dict(os.environ, {"TEDEDIT_AUTOSAVE_DIR": str(Path(temporary)/"autosave"),
+                                        "TEDEDIT_USER_LIBRARY": str(Path(temporary)/"library")}):
             window = main_window.MainWindow()
             try:
                 window.setFont(font)

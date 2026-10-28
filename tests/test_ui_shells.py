@@ -717,7 +717,9 @@ PHASE8_OBJECT_KEYS = {*(f"objects.{name}" for name in (
     "align_axis", "align_to", "circle_radius", "circle_start", "circle_facing", "grid_columns", "grid_spacing",
     "snap_step", "raise_offset", "align", "distribute", "arrange_circle", "arrange_grid", "snap_headings",
     "face_point", "drop_to_terrain", "raise_by", "replace_type", "relative_edit", "select_shape", "select_by_owner",
-    "select_by_category", "select_by_type", "select_in_zone"))}
+    "select_by_category", "select_by_type", "select_in_zone",
+    # Phase 8 M5: their coverage is test_groups.py's reachability test.
+    "group", "ungroup"))}
 
 
 def phase3_keys(registry):

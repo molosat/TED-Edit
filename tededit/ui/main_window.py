@@ -7,8 +7,10 @@ from contextlib import nullcontext
 from functools import partial
 from dataclasses import replace
 from datetime import datetime
+import struct
 import sys
 import weakref
+import zlib
 from threading import Event
 from time import monotonic
 from importlib.metadata import PackageNotFoundError, version
@@ -60,7 +62,7 @@ from .test_game import TestGameDialog, close_running_setting, export_preview_set
 from .. import testgame
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
 from .new_map_dialog import NewMapDialog
-from .object_menu import SELECT_BY_MENU
+from .object_menu import GROUP_COMMANDS, LAYER_MENU, SELECT_BY_MENU
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 DEFAULT_AUTOSAVE_MINUTES = 10
@@ -72,6 +74,8 @@ BLOCKER_IDLE_MS = 150          # the cursor at rest this long builds the "blocke
 # it presents).
 LOAD_RESUME_FALLBACK_MS = 10_000
 WINDOW_STATE_VERSION = 1
+# Commands outside objects.* whose state follows the object selection (X5).
+SELECTION_COMMANDS = frozenset({"prefabs.save", "object_layers.assign", "object_layers.unassign"})
 # The Edit menu's Arrange submenu (Phase 8 X3), in order.
 ARRANGE_MENU = ("objects.align", "objects.distribute", "objects.arrange_circle", "objects.arrange_grid",
                 "objects.snap_headings", "objects.face_point")
@@ -155,6 +159,71 @@ def _plane_has(plane, name):
 
 
 class MainWindow(QMainWindow):
+    # The Prefabs dock joins Place type's tab group the first time it is
+    # shown (LegacyShell._prefabs_shown); from then on it is placed, and no
+    # show moves it, hidden, split, floating or in another area. Qt saves
+    # every installed dock, shown or not, so a layout's mention of the dock
+    # says nothing about where the user put it: the placed flag travels in
+    # the layout itself (layout_snapshot), so every write of the layout
+    # (exit, an interface switch, its rollback) writes the flag with it, and
+    # every successful restore takes it back.
+    #
+    # The envelope: LAYOUT_MAGIC, a version byte, the flag byte (0 or 1),
+    # the payload's length and CRC-32 (little-endian uint32 each), then the
+    # payload, the Qt state. Anything that starts with the magic and does
+    # not validate exactly is rejected whole (split_layout returns None).
+    LAYOUT_MAGIC = b"TEDEditLayout"
+    LAYOUT_VERSION = 2
+    LAYOUT_HEADER = struct.Struct("<BBII")     # version, flag, length, crc32
+    prefabs_placed = False
+    restoring_state = False
+
+    def layout_snapshot(self, version):
+        """The window's dock layout with the Prefabs placed flag."""
+        payload = bytes(super().saveState(version))
+        header = self.LAYOUT_HEADER.pack(self.LAYOUT_VERSION, int(bool(self.prefabs_placed)),
+                                         len(payload), zlib.crc32(payload))
+        return QByteArray(self.LAYOUT_MAGIC + header + payload)
+
+    @classmethod
+    def split_layout(cls, data):
+        """(placed, Qt state) of a stored layout. A plain Qt state (saved
+        before the flag existed, or by saveState) carries no flag: (False,
+        it). An envelope that does not validate (version, a flag other than
+        0 or 1, a length or CRC-32 that does not match the payload, a
+        truncation anywhere) is None: restore nothing."""
+        raw, magic = bytes(data), cls.LAYOUT_MAGIC
+        if not raw.startswith(magic):
+            return False, QByteArray(raw)
+        head = cls.LAYOUT_HEADER
+        if len(raw) < len(magic) + head.size:
+            return None
+        version, flag, length, crc = head.unpack_from(raw, len(magic))
+        payload = raw[len(magic) + head.size:]
+        if (version != cls.LAYOUT_VERSION or flag not in (0, 1) or length != len(payload)
+                or crc != zlib.crc32(payload)):
+            return None
+        return bool(flag), QByteArray(payload)
+
+    def restoreState(self, state, version=0):
+        """Every layout restore (startup, a shell's restore_layout, a
+        rollback) comes here. A dock the layout shows during the restore is
+        the layout's; a successful restore takes the layout's placed flag.
+        An envelope that does not validate is refused before Qt sees it:
+        the live layout and flag stay."""
+        split = self.split_layout(state)
+        if split is None:
+            return False
+        placed, state = split
+        self.restoring_state = True
+        try:
+            restored = super().restoreState(state, version)
+        finally:
+            self.restoring_state = False
+        if restored:
+            self.prefabs_placed = placed
+        return restored
+
     def createPopupMenu(self):
         menu = super().createPopupMenu()
         if menu is not None:
@@ -437,6 +506,60 @@ class MainWindow(QMainWindow):
         self._find_game()
         call_later(0, self, self._warm_chrome_glyphs)
         call_later(0, self, self._prepare_first_switch)
+        # The prefab library (X5) is read at idle, never inside a click.
+        self.controllers.prefabs.armed_changed.connect(self._prefab_armed_changed)
+        self._warmed_prefab = ()
+        call_later(0, self, self.controllers.prefabs.reload)
+
+    def _prefab_armed_changed(self, armed):
+        """A newly armed prefab's ghost assets and footprints load at idle
+        (X5), so the first move after arming draws warm."""
+        crcs = self.controllers.prefabs.armed_crcs() if armed else ()
+        if crcs and crcs != self._warmed_prefab:
+            call_later(0, self, self._warm_prefab)
+
+    def _warm_prefab(self):
+        crcs = self.controllers.prefabs.armed_crcs()
+        if not crcs:
+            return
+        self._warmed_prefab = crcs
+        self._request_object_assets()
+        warm = getattr(self.terrain_view, "warm_ghost_types", None)
+        if callable(warm):
+            warm(crcs)
+        document = self.document
+        if document is not None and getattr(document, "kind", None) == "land":
+            missing = self._uncached_footprints(set(crcs))
+            if missing:
+                self._resolve_footprints(missing)
+
+    def prefab_thumbnail(self, ids):
+        """PNG bytes of the 2D map over the objects ``ids`` (their box grown
+        by 40 world units, squared), THUMBNAIL pixels square; None without a
+        2D view."""
+        from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF
+        from PySide6.QtGui import QImage, QPainter
+        from ..prefabs import THUMBNAIL
+        view, document = getattr(self, "view", None), self.document
+        if view is None or document is None or not ids or view.scene() is None:
+            return None
+        objects = [document.object(oid) for oid in ids]
+        xs = [o.position[0] for o in objects]
+        ys = [o.position[1] for o in objects]
+        side = max(max(xs) - min(xs), max(ys) - min(ys)) + 80.0
+        cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+        source = QRectF((cx - side / 2) / 20, -(cy + side / 2) / 20, side / 20, side / 20)
+        image = QImage(THUMBNAIL, THUMBNAIL, QImage.Format.Format_ARGB32)
+        image.fill(0xff1d232c)
+        painter = QPainter(image)
+        view.scene().render(painter, QRectF(0, 0, THUMBNAIL, THUMBNAIL), source)
+        painter.end()
+        data = QByteArray()
+        buffer = QBuffer(data)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        buffer.close()
+        return bytes(data)
 
     def _prepare_first_switch(self):
         """Idle work that keeps first-switch costs out of the transaction: the
@@ -760,6 +883,14 @@ class MainWindow(QMainWindow):
         self.select_by_menu = edit_menu.addMenu("Select by")
         for command in SELECT_BY_MENU:
             self._command_action(self.select_by_menu, command)
+        # Groups, prefabs and layers (X5).
+        edit_menu.addSeparator()
+        for command in GROUP_COMMANDS:
+            self._command_action(edit_menu, command)
+        self._command_action(edit_menu, "prefabs.save")
+        self.object_layers_menu = edit_menu.addMenu("Layers")
+        for command in LAYER_MENU:
+            self._command_action(self.object_layers_menu, command)
         tools_menu = self.menuBar().addMenu("&Tools")
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
@@ -1626,9 +1757,10 @@ class MainWindow(QMainWindow):
                 self._sync_actions()
             else:
                 # The selection decides the object commands' states (Q / E
-                # rotate in the 3D view): they follow it without a full pass.
+                # rotate in the 3D view) and the other selection commands':
+                # they follow it without a full pass.
                 for command_id in self.command_actions:
-                    if command_id.startswith("objects."):
+                    if command_id.startswith("objects.") or command_id in SELECTION_COMMANDS:
                         self._sync_command(command_id)
             self._sync_object_actions()
             self.controllers.refresh()
@@ -2001,13 +2133,17 @@ class MainWindow(QMainWindow):
         """A click in the 3D view with the Select tool (Ctrl toggles)."""
         if self.model is None:
             return
-        self.controllers.objects.select(ids, mode="toggle" if additive else "primary")
+        self.controllers.objects.pick(ids, mode="toggle" if additive else "primary")
 
     def _bind_object_visibility(self, view):
         setter = getattr(view, "set_hidden_objects", None)
         if callable(setter):
             setter(self.controllers.objects.hidden_ids())
             self.controllers.objects.hidden_changed.connect(setter)
+        locker = getattr(view, "set_locked_objects", None)
+        if callable(locker):
+            locker(self.controllers.objects.locked_ids())
+            self.controllers.objects.locked_changed.connect(locker)
 
     def _terrain_feature_picked(self, family, index, point):
         self._select_feature(family, index, point)
@@ -2346,6 +2482,44 @@ class MainWindow(QMainWindow):
         self.controllers.objects.catalogue_changed()
         self.controllers.gameplay.catalogue_changed()
         self.controllers.request_refresh(self.controllers.objects)
+        # Each map type's automatic layer (X5), at idle: never inside the
+        # open, the catalogue load or the edit that brought a new type.
+        call_later(0, self, self._sync_automatic_layers)
+
+    def _sync_automatic_layers(self):
+        """Set the document's {type CRC: automatic layer} from the catalogue
+        (None without the game XML), keeping the entries already resolved
+        against the same catalogue; a type the XML does not define maps to
+        None (unknown: no automatic layer). Then the layers re-read it."""
+        from .. import object_layers
+        from ..templates import TemplateChoice
+        doc = self.document
+        if doc is None or not hasattr(doc, "automatic_layers"):
+            return
+        provider = self.template_provider
+        xml = getattr(provider, "xml", None)
+        if xml is None:
+            mapping = None
+        else:
+            source = getattr(self, "_automatic_source", None)
+            held = doc.automatic_layers if source is not None and source[0] == id(doc) and source[1] is xml else None
+            mapping = dict(held or {})
+            first = {}
+            for obj in doc.objects:
+                if obj.type_crc not in mapping:
+                    first.setdefault(obj.type_crc, obj)
+            for crc, obj in first.items():
+                choice = TemplateChoice(provider.type_name(obj), "map", crc)
+                known = provider.category(choice) != "Unknown"
+                mapping[crc] = object_layers.CHIP_LAYER.get(provider.chip(choice)) if known else None
+            if held is not None and mapping == held:
+                mapping = held
+            self._automatic_source = (id(doc), xml)
+        if mapping is doc.automatic_layers:
+            return
+        doc.automatic_layers = mapping
+        self.controllers.objects.layers_resolved()
+        self.controllers.object_layers.layers_resolved()
 
     def _request_catalog_actions(self):
         """Coalesce availability changes from install/catalogue completions."""
@@ -3705,6 +3879,8 @@ class MainWindow(QMainWindow):
         if choice is not None:
             from zlib import crc32
             extra = (choice.type_crc if choice.type_crc is not None else crc32(choice.name.upper().encode("ascii")) & 0xffffffff,)
+        # The armed prefab's types (X5) load with the map's.
+        extra = tuple(dict.fromkeys((*extra, *self.controllers.prefabs.armed_crcs())))
         request = view.object_request(self.model, self.document, extra_types=extra)
         key = ("object_assets", self._game_generation, self._map_generation, request)
         if self._object_assets_requested == key:
@@ -3978,7 +4154,7 @@ class MainWindow(QMainWindow):
         """The document's sidecar as autosave keeps it (P8-D4); None for a
         stand-in document without one."""
         value = getattr(doc, "sidecar", None)
-        return None if value is None else sidecars.to_json(value)
+        return None if value is None else sidecars.to_json(value, roster=doc.objects)
 
     def _autosave_finished(self, key, result):
         if self._closed:
@@ -4068,7 +4244,8 @@ class MainWindow(QMainWindow):
             # in between still leaves one.
             self.autosave.write(data, orphan.map_path, lighting_stale=orphan.lighting_stale,
                                 source_digest=orphan.source_digest,
-                                map_sidecar=sidecars.to_json(document.sidecar))     # held if unproven
+                                map_sidecar=sidecars.to_json(document.sidecar,     # held if unproven
+                                                             roster=document.objects))
             self._autosaved_revision = self._autosave_revision
         except Exception as exc:
             orphan.release()

@@ -40,10 +40,10 @@ def lasso_lines(points):
 
 def ghost_list(state):
     """Every ghost the object overlays draw: the hover ghost and its live-mirror
-    images (W4), the scatter ghosts and the pending spline's (W3), as
-    (type crc, (x, y, z), heading)."""
+    images (W4), the scatter ghosts, the armed prefab's (X5) and the pending
+    spline's (W3), as (type crc, (x, y, z), heading)."""
     ghosts = (((state.ghost,) if state.ghost is not None else ()) + tuple(getattr(state, "mirror_ghosts", ()))
-              + tuple(state.scatter_ghosts))
+              + tuple(state.scatter_ghosts) + tuple(getattr(state, "prefab_ghosts", ())))
     spline = getattr(state, "spline", None)
     return ghosts + spline.ghosts if spline is not None else ghosts
 

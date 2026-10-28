@@ -130,7 +130,8 @@ def test_select_by_reachable_and_in_context_menus(make_window, app, shell, monke
     menu = object_context_menu(window, window)
     labels = [a.text() for a in menu.actions() if not a.isSeparator()]
     assert labels == ["Select by owner", "Select by category", "Select by type", "Select inside AI zone",
-                      "Replace type...", "Drop to terrain", "Raise by"]
+                      "Replace type...", "Drop to terrain", "Raise by", "Group", "Ungroup",
+                      "Save selection as prefab...", "Assign selection to layer"]
     menu.deleteLater()
     shown = []
     from tededit.ui import object_menu

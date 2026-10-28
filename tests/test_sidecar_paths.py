@@ -197,7 +197,7 @@ def test_sidecar_without_paths_writes_what_m1_wrote(tmp_path):
     assert set(sidecar.to_json(Sidecar(protect=(region,)))) == {"format", "protect"}
     path = tmp_path / "m.tededit.json"
     m1 = {"format": 1, "protect": [{"name": "Region 1", "polygon": [list(p) for p in SQUARE]}],
-          "layers": {"x": 1}}
+          "future": {"x": 1}}
     path.write_text(json.dumps(m1, indent=1) + "\n", encoding="utf-8", newline="\n")
     original = path.read_bytes()
     value, messages = sidecar.read(path)

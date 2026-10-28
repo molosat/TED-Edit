@@ -288,3 +288,19 @@ def event_pixel(view, world):
     ndc = clip[:3]/clip[3]
     width, height = view.view_size()
     return QPoint(round((ndc[0]+1)*width/2), round((1-ndc[1])*height/2))
+
+
+def layered(doc, *, groups=(), layers=(), auto_layers=(), label="Layers"):
+    """Set ``doc``'s groups, user layers and automatic-layer states through
+    ``set_sidecar`` (one undo entry), keeping the rest of the sidecar."""
+    from dataclasses import replace
+    doc.set_sidecar(replace(doc.sidecar, groups=tuple(groups), layers=tuple(layers),
+                            auto_layers=tuple(auto_layers)), label=label)
+    return doc
+
+
+def auto_map(doc):
+    """object_map's types in automatic layers: PROP_A Props, PROP_B Units."""
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    doc.automatic_layers = {crc("PROP_A"): "Props", crc("PROP_B"): "Units"}
+    return doc

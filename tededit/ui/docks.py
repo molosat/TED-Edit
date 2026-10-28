@@ -70,6 +70,13 @@ class LayersDock(QDockWidget):
         self.binder.bind(self.protect_list, "protect.regions")
         self.protect_list.bind_commands(self.binder)
         layout.addWidget(self.protect_list)
+        # Object layers (X5): user and automatic layers with Hide and Lock.
+        from .object_layers_list import ObjectLayersList
+        layout.addWidget(QLabel("Object layers"))
+        self.object_layers_list = ObjectLayersList(self.controllers.object_layers, body)
+        self.binder.bind(self.object_layers_list, "object_layers.rows")
+        self.object_layers_list.bind_commands(self.binder)
+        layout.addWidget(self.object_layers_list)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
@@ -145,7 +152,7 @@ class ObjectsDock(QDockWidget):
     selected = Signal(int)
     selection_changed = Signal(object)
 
-    COLUMNS = ("objectid", "Type", "x", "y", "z", "team", "Category")
+    COLUMNS = ("objectid", "Type", "x", "y", "z", "team", "Category", "Layer")
 
     def __init__(self, parent=None, controllers=None, binder=None) -> None:
         super().__init__("Objects", parent)
@@ -172,11 +179,76 @@ class ObjectsDock(QDockWidget):
         self.filter = QLineEdit()
         self.filter.setPlaceholderText("Filter object names or categories…")
         self.filter.textChanged.connect(self._filter_rows)
+        # The layer filter (X5): view state, not persisted.
+        self.layer_filter = QComboBox()
+        self.layer_filter.setObjectName("objectsLayerFilter")
+        self.layer_filter.setToolTip("Show the objects of one layer")
+        self.layer_filter.addItem("All layers")
+        self.layer_filter.currentIndexChanged.connect(self._filter_rows)
+        layers = getattr(self.controllers, "object_layers", None)
+        if layers is not None:
+            layers.changed.connect(self._layers_changed)
+        self._layers_stale = False      # a layer change while hidden: caught up when shown
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.addWidget(self.filter)
+        layout.addWidget(self.layer_filter)
         layout.addWidget(self.table)
         self.setWidget(body)
+
+    def _layer_text(self, obj):
+        layers = getattr(self.controllers, "object_layers", None)
+        return "" if layers is None else layers.layer_text(obj.objectid, obj.type_crc)
+
+    def _layers_changed(self, name):
+        """The layers changed (a membership, a hide or lock, the automatic
+        map): the filter's entries and the Layer cells whose text changes."""
+        if name != "rows":
+            return
+        if not self.isVisible():
+            # Hidden (Modern, or a tab behind another): rows built later
+            # read their Layer text afresh; the rest catch up when shown.
+            self._layers_stale = True
+            return
+        self._layers_stale = False
+        layers = self.controllers.object_layers
+        names = layers.filter_names()
+        current = self.layer_filter.currentText()
+        if [self.layer_filter.itemText(i) for i in range(self.layer_filter.count())] != names:
+            blocked = self.layer_filter.blockSignals(True)
+            self.layer_filter.clear()
+            self.layer_filter.addItems(names)
+            self.layer_filter.setCurrentIndex(max(0, self.layer_filter.findText(current)))
+            self.layer_filter.blockSignals(blocked)
+        if self.model is None:
+            return
+        column = self.COLUMNS.index("Layer")
+        objects = {obj.objectid: obj for obj in self.model.objects}
+        written = []
+        self.table.blockSignals(True)
+        try:
+            for row, objectid in enumerate(self.shown_ids()):
+                obj = objects.get(objectid)
+                item = self.table.item(row, column)
+                if obj is None or item is None:
+                    continue
+                text = self._layer_text(obj)
+                if item.text() != text:
+                    item.setText(text)
+                    written.append(row)
+        finally:
+            self.table.blockSignals(False)
+        if self.layer_filter.currentText() in ("", "All layers") and current in ("", "All layers"):
+            self._filter_some_rows(written)     # the text filter reads only the cells written
+        else:
+            # A layer filter, or its fallback to All layers when its layer
+            # went: a membership change can move any row in or out.
+            self._filter_rows()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._layers_stale:
+            self._layers_changed("rows")
 
     def _catalogue(self):
         return getattr(getattr(self.controllers.objects, "provider", None), "xml", None)
@@ -191,7 +263,7 @@ class ObjectsDock(QDockWidget):
     def _row_values(self, obj):
         name = self._type_name(obj)
         return [str(obj.objectid), name, *(f"{p:.3f}" for p in obj.position),
-                "Yes" if obj.has_team_entry else "No", self._category(obj, name)]
+                "Yes" if obj.has_team_entry else "No", self._category(obj, name), self._layer_text(obj)]
 
     def configure(self, model: MapModel) -> None:
         self.model = model
@@ -338,9 +410,17 @@ class ObjectsDock(QDockWidget):
     def _filter_some_rows(self, rows) -> None:
         query = self.filter.text().casefold().strip()
         category = self.COLUMNS.index("Category")
+        layer = self.layer_filter.currentText()
+        layers = getattr(self.controllers, "object_layers", None)
+        objects = ({obj.objectid: obj for obj in self.model.objects}
+                   if layer not in ("", "All layers") and self.model is not None else {})
         for row in rows:
             texts = (self.table.item(row, 1).text(), self.table.item(row, category).text())
-            self.table.setRowHidden(row, not any(query in text.casefold() for text in texts))
+            shown = any(query in text.casefold() for text in texts)
+            if shown and objects:
+                obj = objects.get(self.table.item(row, 0).data(Qt.UserRole))
+                shown = obj is not None and layers.matches(layer, obj.objectid, obj.type_crc)
+            self.table.setRowHidden(row, not shown)
 
     def _context_menu(self, pos) -> None:
         from .object_menu import show_object_menu
@@ -1211,6 +1291,22 @@ class PropertiesDock(ObjectPropertiesMixin, QDockWidget):
         layout.addWidget(self.arrange_group)
         layout.addStretch(1)
         self.setWidget(DockScroll(holder))
+
+
+class PrefabsDock(QDockWidget):
+    """Legacy's Prefabs dock (X5): the shared PrefabPanel, tabbed with the
+    Place type dock."""
+
+    def __init__(self, parent=None, controllers=None, binder=None):
+        super().__init__("Prefabs", parent)
+        self.setObjectName("prefabsDock")
+        self.controllers, self.binder = dock_context(parent, controllers, binder)
+        self.binder = self.binder.scope(self)
+        from .prefab_panel import PrefabPanel
+        self.panel = PrefabPanel(self.controllers.prefabs, self)
+        self.binder.bind(self.panel, "prefabs.prefab")
+        self.panel.bind_commands(self.binder)
+        self.setWidget(self.panel)
 
 
 class PlacementDock(QDockWidget):

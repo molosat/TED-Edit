@@ -356,8 +356,10 @@ class MapView(QGraphicsView):
         # item repaints itself. drawForeground draws the rest.
         if overlays == previous:
             return
-        if replace(overlays, marquee=None, lasso=()) == replace(previous, marquee=None, lasso=()):
-            # Only the marquee or the lasso (X3) changed: repaint their boxes.
+        if (replace(overlays, marquee=None, lasso=(), prefab_ghosts=())
+                == replace(previous, marquee=None, lasso=(), prefab_ghosts=())):
+            # Only the marquee, the lasso (X3) or the prefab ghost (X5)
+            # changed: repaint their boxes.
             region = None
             boxes = [rect for rect in (overlays.marquee, previous.marquee) if rect is not None]
             for lasso in (overlays.lasso, previous.lasso):
@@ -367,10 +369,26 @@ class MapView(QGraphicsView):
             for x0, y0, x1, y1 in boxes:
                 box = QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)).adjusted(-3, -3, 3, 3)
                 region = box if region is None else region.united(box)
+            if overlays.prefab_ghosts != previous.prefab_ghosts:
+                for ghosts in (overlays.prefab_ghosts, previous.prefab_ghosts):
+                    box = self._ghost_box(ghosts)
+                    if box is not None:
+                        region = box if region is None else region.united(box)
             if region is not None:
                 self.viewport().update(region.toAlignedRect())
             return
         self.viewport().update()
+
+    def _ghost_box(self, ghosts):
+        """The view-pixel box of ``ghosts`` (each drawn as a dot and a
+        heading tick), grown by 8 px; None for no ghosts."""
+        if not ghosts:
+            return None
+        points = [self.mapFromScene(QPointF(x / 20, -y / 20)) for _, (x, y, _z), _h in ghosts]
+        xs, ys = [p.x() for p in points], [p.y() for p in points]
+        scale = max(self.transform().m11(), 1e-6)
+        grow = 8 + 0.7 * scale
+        return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)).adjusted(-grow, -grow, grow, grow)
 
     def ground_height_at(self, x, y):
         from ..terrain import sample_height
@@ -400,7 +418,7 @@ class MapView(QGraphicsView):
             (x,y,z), radius = state.scatter_ring
             painter.drawEllipse(QPointF(x/20, -y/20), radius/20, radius/20)
         spline = state.spline
-        for _, (x, y, z), heading in (state.scatter_ghosts + state.mirror_ghosts
+        for _, (x, y, z), heading in (state.scatter_ghosts + state.mirror_ghosts + state.prefab_ghosts
                                       + (spline.ghosts if spline is not None else ())):
             point = QPointF(x/20, -y/20)
             painter.drawEllipse(point, .3, .3)
@@ -1462,6 +1480,14 @@ class MapView(QGraphicsView):
             marker.setVisible(marker.data(1).objectid not in ids and getattr(self, "_objects_visible", True))
         self.viewport().update()
 
+    @property
+    def locked_objects(self):
+        return getattr(self, "_locked_objects", frozenset())
+
+    def set_locked_objects(self, ids: frozenset[int]):
+        """Locked layers' objects (P8-D11): drawn, never picked."""
+        self._locked_objects = frozenset(ids)
+
     def selected_ids(self):
         selected = set()
         for item in self.scene().selectedItems():
@@ -1494,8 +1520,11 @@ class MapView(QGraphicsView):
         x, y = position.x(), position.y()
         area = QRectF(x - r - 1, y - r - 1, 2 * r + 2, 2 * r + 2).toAlignedRect()
         best = None
+        locked = self.locked_objects
         for item in self.items(area, Qt.ItemSelectionMode.IntersectsItemBoundingRect):
             if not isinstance(item, _MARKER_CLASS) or not item.isVisible():
+                continue
+            if locked and item.data(1).objectid in locked:
                 continue
             row = item.data(0)
             if not (isinstance(row, int) and 0 <= row < len(self.markers) and self.markers[row] is item):

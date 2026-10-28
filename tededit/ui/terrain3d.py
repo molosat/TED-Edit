@@ -561,6 +561,17 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
     def hidden_objects(self):
         return getattr(self, "_hidden_objects", frozenset())
 
+    @property
+    def locked_objects(self):
+        return getattr(self, "_locked_objects", frozenset())
+
+    def set_locked_objects(self, ids: frozenset[int]):
+        """Locked layers' objects (P8-D11): drawn, never picked."""
+        self._locked_objects = frozenset(ids)
+
+    def warm_ghost_types(self, crcs):
+        """The GL view draws ghosts as markers: nothing to warm (X5)."""
+
     def set_hidden_objects(self, ids: frozenset[int]):
         self._hidden_objects = frozenset(ids)
         self._refresh_markers()
@@ -817,8 +828,9 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if ray is None:
             return
         boxes = self.object_pick_boxes()
-        ids = tuple(boxes)
-        hit = pick_boxes(*ray, list(boxes.values())) if boxes else None
+        locked = self.locked_objects
+        ids = tuple(oid for oid in boxes if oid not in locked)
+        hit = pick_boxes(*ray, [boxes[oid] for oid in ids]) if ids else None
         return ids[hit] if hit is not None else None
 
     def set_hover(self, point):

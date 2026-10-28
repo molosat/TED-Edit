@@ -14,7 +14,7 @@ from .density_tool import DensityTool
 from ..palette import Palette
 import numpy as np
 
-from .. import kernel, symmetry
+from .. import kernel, object_layers, symmetry
 from ..gameplay import team_of
 from ..object_fields import PreparedTarget
 from ..raster import grid_to_world
@@ -50,6 +50,10 @@ def _delete(c):
 
 
 def _rotate(c):
+    # R (and Q, E) turn an armed prefab's ghost (X5) and change no object.
+    prefabs = getattr(c.hub, "prefabs", None)
+    if prefabs is not None and prefabs.armed():
+        return Applicability.when(True)
     return Applicability.when(_selected(c) and c.capabilities()[1], SELECT_REASON)
 
 
@@ -204,6 +208,26 @@ def _select_by(kind):
     return availability
 
 
+# Groups (X5): a click on one member selects the group (pick).
+def _group(c):
+    doc = c.session.map_document
+    if getattr(doc, "sidecar", None) is None:
+        return Applicability.when(False, "Open a map")
+    if object_layers.unreadable(doc.sidecar, "groups"):
+        return Applicability.when(False, object_layers.GROUPS_UNREADABLE)
+    return Applicability.when(len(c.selected_ids()) >= 2, "Select at least 2 objects")
+
+
+def _ungroup(c):
+    doc = c.session.map_document
+    if getattr(doc, "sidecar", None) is None:
+        return Applicability.when(False, "Open a map")
+    if object_layers.unreadable(doc.sidecar, "groups"):
+        return Applicability.when(False, object_layers.GROUPS_UNREADABLE)
+    return Applicability.when(any(object_layers.group_of(doc.sidecar, oid) is not None
+                                  for oid in c.selected_ids()), "The selection is not grouped")
+
+
 REPLACE_REASON = "Open an editable map with objects"
 REPLACE_SCOPES = ("Selection", "Whole map", "Inside the last lasso")
 NO_LASSO = "Draw a lasso with the Select tool's Lasso shape first"
@@ -220,6 +244,7 @@ def _replace(c):
 class ObjectsController(ToolController):
     transients_cleared = Signal()
     hidden_changed = Signal(object)
+    locked_changed = Signal(object)    # the ids of locked layers' present objects (P8-D11)
     objects_changed = Signal(object)
     types_changed = Signal()
     readout_changed = Signal()
@@ -406,6 +431,11 @@ class ObjectsController(ToolController):
         Command("objects.select_in_zone", "Select inside AI zone", "select_in_zone",
                 availability=_select_by("zone"), target_document="none", transaction_boundary="none",
                 tooltip="Select the visible objects in the primary object's AI zone (Shift adds)"),
+        Command("objects.group", "Group", "group", availability=_group, shortcut=("Ctrl+Shift+G",),
+                tooltip="Tie the selected objects together: a click on one selects them all (the map file "
+                        "does not change)"),
+        Command("objects.ungroup", "Ungroup", "ungroup", availability=_ungroup, shortcut=("Ctrl+Shift+U",),
+                tooltip="Release every group a selected object belongs to"),
         Command("objects.replace_type", "Replace type...", "replace_type", availability=_replace,
                 tooltip="Replace objects of one type with another, keeping position, heading, owner, "
                         "the team entry and every field the new type holds"),
@@ -430,6 +460,11 @@ class ObjectsController(ToolController):
         self._drag_pending = None
         self._extents = {}
         self._hidden = frozenset()
+        # The hidden and locked layers' ids (object_layers.layer_filter),
+        # read again when the sidecar, the roster's membership or the
+        # automatic-layer map change; and the locked ids last emitted.
+        self._layers = object_layers.EMPTY_FILTER
+        self._locked = frozenset()
         self._roster = {}
         self._roster_version = 0      # bumped by every change to _roster's contents
         self._map_types = frozenset()
@@ -488,7 +523,11 @@ class ObjectsController(ToolController):
         if entry.operation_id == "objects.scatter" and self.get("scatter_fill") == "Density":
             # A palette is enough; the press reports one it cannot place.
             return self.get("placement_type") is not None or bool(self.get("palette"))
-        if entry.operation_id in ("objects.place","objects.place_line","objects.scatter","objects.cycle_placement"):
+        if entry.operation_id == "objects.place":
+            # An armed prefab places without a type (X5).
+            prefabs = getattr(self.hub, "prefabs", None)
+            return self.get("placement_type") is not None or (prefabs is not None and prefabs.armed())
+        if entry.operation_id in ("objects.place_line","objects.scatter","objects.cycle_placement"):
             return self.get("placement_type") is not None
         if entry.operation_id in ("objects.spline_drag", "objects.spline_remove"):
             return self.spline.hover is not None
@@ -640,6 +679,9 @@ class ObjectsController(ToolController):
         again at idle)."""
         self.spline.catalogue_changed()
         self.density.catalogue_changed()
+        prefabs = getattr(self.hub, "prefabs", None)
+        if prefabs is not None:
+            prefabs.catalogue_changed()     # its types resolve again only when armed again
 
     def spline_cancel(self):
         return self.spline.cancel()
@@ -1050,12 +1092,12 @@ class ObjectsController(ToolController):
         view = self.hub.view
         identities = (self.session.selection, doc, getattr(doc, "objects", None),
                       getattr(self, "_roster_document", None))
-        values = (self._roster_version, view.get("objects_visible"), view.get("faction_filter"))
+        values = (self._roster_version, view.get("objects_visible"), view.get("faction_filter"), id(self._layers))
         cached = getattr(self, "_selected_memo", None)
         if (cached is not None and cached[1] == values and type(identities[2]) is tuple
                 and all(a is b for a, b in zip(cached[0], identities))):
             return cached[2]
-        ids = tuple(oid for oid in self.session.selection if self.visible(oid))
+        ids = tuple(oid for oid in self.session.selection if self.pickable(oid))
         self._selected_memo = (identities, values, ids)
         return ids
 
@@ -1064,7 +1106,7 @@ class ObjectsController(ToolController):
         return ids[-1] if ids else None
 
     def select(self, ids, *, mode="replace"):
-        ids = list(dict.fromkeys(oid for oid in ids if self.visible(oid)))
+        ids = list(dict.fromkeys(oid for oid in ids if self.pickable(oid)))
         current = list(self.selected_ids())
         if mode == "replace":
             result = ids
@@ -1079,6 +1121,64 @@ class ObjectsController(ToolController):
         else:
             raise ValueError(f"Unknown selection mode: {mode}")
         self.session.set_selection(result)
+
+    def pick(self, ids, *, mode="replace"):
+        """A view's pick (a click, the marquee or the lasso): each id brings
+        its group's pickable members, the picked id last (X5). The list
+        views call ``select``, so a row selects one member."""
+        doc = self.session.map_document
+        ids = [oid for oid in ids if self.pickable(oid)]
+        if doc is not None and ids:
+            ids = object_layers.expand_groups(doc.sidecar, ids, self.pickable)
+        self.select(ids, mode=mode)
+
+    def group(self):
+        """Group the selection (one "Group" entry): its members leave their
+        old groups, and a group left with one member dissolves."""
+        from dataclasses import replace
+        doc, ids = self.session.map_document, self.selected_ids()
+        shared = 0
+        if doc is not None:
+            ids, shared = object_layers.unique_ids(doc.objects, ids)
+        if doc is None or len(ids) < 2:
+            self.report("warning", "Select at least 2 objects" + (
+                f" ({shared} selected share an id with another object and cannot be grouped)" if shared else ""))
+            return False
+        chosen = set(ids)
+        kept = []
+        for group in doc.sidecar.groups:
+            rest = tuple(oid for oid in group.members if oid not in chosen)
+            if len(rest) >= 2:
+                kept.append(group if len(rest) == len(group.members) else replace(group, members=rest))
+        names, n = {group.name for group in kept}, 1
+        while f"Group {n}" in names:
+            n += 1
+        made = object_layers.Group(f"Group {n}", tuple(ids))
+        if self._edit(lambda: doc.set_sidecar(replace(doc.sidecar, groups=(*kept, made)), label="Group"),
+                      refusal_level="warning") is None:
+            return False
+        self.report("info", f"Grouped {len(ids)} objects as {made.name}")
+        self.hub.notify_actions()
+        return True
+
+    def ungroup(self):
+        """Remove every group with a selected member (one "Ungroup" entry)."""
+        from dataclasses import replace
+        doc = self.session.map_document
+        if doc is None:
+            return False
+        chosen = set(self.selected_ids())
+        groups = tuple(g for g in doc.sidecar.groups if not chosen.intersection(g.members))
+        released = len(doc.sidecar.groups) - len(groups)
+        if not released:
+            self.report("warning", "The selection is not grouped")
+            return False
+        if self._edit(lambda: doc.set_sidecar(replace(doc.sidecar, groups=groups), label="Ungroup"),
+                      refusal_level="warning") is None:
+            return False
+        self.report("info", f"Ungrouped {released} group{'' if released == 1 else 's'}")
+        self.hub.notify_actions()
+        return True
 
     def select_in_rect(self, ids_inside, *, additive):
         self.select(ids_inside, mode="add" if additive else "replace")
@@ -1097,7 +1197,40 @@ class ObjectsController(ToolController):
     def _visible_object(self, obj):
         owners = self.hub.view.get("faction_filter")
         return bool(obj is not None and self.hub.view.get("objects_visible") and
-                    (not owners or obj.owner is None or obj.owner in owners))
+                    (not owners or obj.owner is None or obj.owner in owners)
+                    and obj.objectid not in self._layers.hidden)
+
+    def pickable(self, objectid: int) -> bool:
+        """Visible and not in a locked layer: what a view or a list may select."""
+        return objectid not in self._layers.locked and self.visible(objectid)
+
+    def locked_ids(self) -> frozenset[int]:
+        return self._layers.locked
+
+    def _read_layers(self, doc) -> bool:
+        """Take the document's hide and lock filter; True when it changed."""
+        found = object_layers.EMPTY_FILTER if doc is None else object_layers.layer_filter(doc)
+        if getattr(doc, "sidecar", None) is not None:
+            # The group index too, with the document or sidecar change: a
+            # pick never builds it (the first click on a real map).
+            object_layers.index_groups(doc.sidecar)
+        current = self._layers
+        if found.hidden == current.hidden and found.locked == current.locked:
+            return False
+        self._layers = found
+        return True
+
+    def refresh_layers(self) -> bool:
+        """Read the hide and lock filter again; when it changed, reconcile the
+        selection and the views (hidden_changed, locked_changed)."""
+        if not self._read_layers(self.session.map_document):
+            return False
+        self.reconcile_visibility()
+        return True
+
+    def layers_resolved(self):
+        """The window set the document's automatic-layer map (Decision 10)."""
+        self.refresh_layers()
 
     def visible(self, objectid: int) -> bool:
         doc = self._selection_model()
@@ -1116,20 +1249,26 @@ class ObjectsController(ToolController):
         owners, shown = self.hub.view.get("faction_filter"), self.hub.view.get("objects_visible")
         if not shown:
             return frozenset(o.objectid for o in doc.objects)
+        layered = self._layers.hidden
         if not owners:
-            return frozenset()
-        return frozenset(o.objectid for o in doc.objects if not (o.owner is None or o.owner in owners))
+            return layered
+        return frozenset(o.objectid for o in doc.objects
+                         if not (o.owner is None or o.owner in owners)) | layered
 
     def reconcile_visibility(self):
         self._field_states.clear()
         self._reconcile(self.hidden_ids())
 
     def _reconcile(self, hidden):
+        locked = self._layers.locked
         self.session.reconcile_selection(o.objectid for o in getattr(self._selection_model(), "objects", ())
-                                         if o.objectid not in hidden)
+                                         if o.objectid not in hidden and o.objectid not in locked)
         if hidden != self._hidden:
             self._hidden = hidden
             self.hidden_changed.emit(hidden)
+        if locked != self._locked:
+            self._locked = locked
+            self.locked_changed.emit(locked)
         self.request_refresh()
 
     def _hover_numbers(self, roster):
@@ -1237,11 +1376,18 @@ class ObjectsController(ToolController):
             self.spline.map_replaced()
             self.density.map_replaced()
         doc = self._selection_model()
+        # The hide and lock filter first: the roster work below hides through
+        # it. Only these changes can change it (a move or a field edit cannot).
+        layers = ((replaced or change is None or change.full or change.sidecar
+                   or bool(change.objects_added) or bool(change.objects_removed))
+                  and self._read_layers(self.session.map_document))
         if (not replaced and change is not None and not change.full
                 and getattr(self, "_roster_document", None) is doc
                 and (not change.objects or self._roster_delta(doc, change.objects))):
             if not change.objects:
                 self._changed_ids = frozenset()
+            if layers:
+                self.reconcile_visibility()
             self.spline.map_edited()
             self.density.map_edited()
             self.readout_changed.emit()
@@ -1282,6 +1428,13 @@ class ObjectsController(ToolController):
             return False
         if any(not self.visible(oid) for oid in ids):
             self.report("warning", "Hidden objects cannot be edited")
+            return False
+        # The document's own lock state, not the cached filter: a stale
+        # selection, a pending draft or a drag begun before the lock never
+        # reaches a locked object.
+        locked = object_layers.layer_filter(doc).locked
+        if locked and any(oid in locked for oid in ids):
+            self.report("warning", "Locked objects cannot be edited (unlock their layer)")
             return False
         return True
 
@@ -1587,6 +1740,9 @@ class ObjectsController(ToolController):
             return self._edit(lambda: doc.delete_objects(ids))
 
     def rotate(self, delta=15.0, *, objectids=None):
+        prefabs = getattr(self.hub, "prefabs", None)
+        if objectids is None and prefabs is not None and prefabs.armed():
+            return prefabs.rotate_ghost(delta)      # the ghost turns; no object changes
         doc = self.session.map_document
         ids = tuple(self.session.selection if objectids is None else objectids)
         if not self._validate_ids(ids):

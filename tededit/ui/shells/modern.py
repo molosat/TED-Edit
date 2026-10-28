@@ -489,6 +489,10 @@ class ModernShell(Shell):
             apply_theme(widget)
         self.overlays.set_active(False)
 
+    def _bind_prefab_panel(self, panel):
+        self.binder.bind(panel, "prefabs.prefab")
+        panel.bind_commands(self.binder)
+
     def _refresh_overlays(self, *_):
         self._order_editing_focus()
         for widget in (self.camera_chips, self.layer_chips, self.key_hint_strip):
@@ -510,6 +514,10 @@ class ModernShell(Shell):
         binder.bind_command(self.legacy_button, "interface.legacy")
         binder.bind_command(self.retry_button, "renderer.retry_3d")
         binder.bind_command(self.reset_hints_button, "hints.reset")
+        # The Prefabs chip's panel (X5) is built on first use and bound then.
+        self.browser.prefab_binding = self._bind_prefab_panel
+        if self.browser.prefab_panel is not None:
+            self._bind_prefab_panel(self.browser.prefab_panel)
         links.connect(self.verification_button.clicked, window.request_replay)
         links.connect(window.statusBar().messageChanged, self._status_message)
         links.connect(window.controllers.session_controller.changed, self._session_changed)
@@ -714,6 +722,9 @@ class ModernShell(Shell):
         settings |= {key for controller_id, keys in BAR_TRAIL.items() if controller_id in tools for key in keys}
         commands = {key for tool in tools for key in tool_commands(registry, tool)}
         commands |= {key for setting in settings for key in SETTING_COMMANDS.get(setting, ())}
+        # The Prefabs chip's panel, built on first use, like a lazy page.
+        from ..prefab_panel import BUTTONS
+        commands |= {"prefabs.prefab", *(command_id for command_id, _text in BUTTONS)}
         # The rail is Modern's tool selector.
         return super().reachable() | settings | commands | {"session.tool"}
 

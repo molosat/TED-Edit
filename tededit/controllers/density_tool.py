@@ -44,7 +44,7 @@ import math
 
 import numpy as np
 
-from .. import scatter, seeded, symmetry
+from .. import object_ops, scatter, seeded, symmetry
 from ..gameplay import team_of
 from ..palette import Palette
 from ..placement_tools import footprint_cells
@@ -548,7 +548,9 @@ class DensityTool:
     def _erase_stamp(self, centre):
         stroke = self.stroke
         roster = [obj for obj in self._inputs(stroke.document)["roster"] if obj.objectid not in stroke.erased]
-        for objectid in scatter.erase_ids(roster, stroke.members, centre, self.c.get("scatter_radius")):
+        found = scatter.erase_ids(roster, stroke.members, centre, self.c.get("scatter_radius"))
+        # Never a locked object or one in a hidden layer (P8-D11).
+        for objectid in object_ops.spare_protected(stroke.document, found)[0]:
             stroke.erased[objectid] = None
 
     def cancel(self):
@@ -670,8 +672,12 @@ class DensityTool:
                     blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
         ground = scatter.Ground.of(doc, blocked)
         selected = c.selected_ids()
+        # Locked objects and those in a hidden layer are never removed (X5,
+        # P8-D11): the candidates pass the one protection filter; the
+        # protected still count for the spacing.
+        among = object_ops.spare_protected(doc, selected or [o.objectid for o in doc.objects])[0]
         ids = scatter.reapply_ids(doc.objects, names, ground, self.filters(), c.get("scatter_spacing"),
-                                  among=selected or None, footprint=lambda crc: self._footprint(doc, crc))
+                                  among=among, footprint=lambda crc: self._footprint(doc, crc))
         where = "in the selection" if selected else "on the map"
         if not ids:
             c.report("info", f"Reapply scatter: every palette object {where} meets the filters and the spacing")

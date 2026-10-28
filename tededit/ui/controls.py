@@ -235,6 +235,8 @@ from .palette_editor import palette_editor
 from .scatter_editors import choice_set, optional_number, passability_codes
 from .protect_list import protect_regions
 from .path_list import path_list
+from .object_layers_list import object_layers_editor
+from .prefab_panel import prefab_list
 from .slot_usage import slot_usage
 
 
@@ -269,7 +271,7 @@ BESPOKE = {"layer_material": MaterialBundle, "resource": _resource, "faction_fil
            "zone_hints": zone_hints, "measure_segments": measure_segments, "palette": palette_editor,
            "optional_number": optional_number, "passability_codes": passability_codes,
            "choice_set": choice_set, "protect_regions": protect_regions, "slot_usage": slot_usage,
-           "path_list": path_list,
+           "path_list": path_list, "object_layers": object_layers_editor, "prefab_list": prefab_list,
            "cinematic_keys": _page_editor(".cinematics", "CinematicsEditor", compact=True),
            "replay_events": _page_editor(".events_dock", "EventsEditor", compact=True),
            "map_fields": _page_editor(".settings_dock", "EnvironmentEditor", follow_map=True, compact=True)}

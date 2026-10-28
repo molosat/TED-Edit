@@ -4,7 +4,44 @@ While the tab is hidden (another tab, Legacy) it only records what changed
 and catches up once when shown."""
 from PySide6.QtCore import QItemSelectionModel, QSortFilterProxyModel, Qt
 from PySide6.QtGui import QColor, QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import QAbstractItemView, QLineEdit, QTreeView, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractItemView, QComboBox, QHeaderView, QLineEdit, QTreeView, QVBoxLayout, QWidget
+
+ALL_LAYERS = "All layers"
+
+
+class _LayerProxy(QSortFilterProxyModel):
+    """The search filter, and the layer filter (X5): under a layer filter a
+    group row shows only through an accepted object row (recursive
+    filtering), and an object row must pass both."""
+
+    def __init__(self, tab):
+        super().__init__(tab)
+        self.tab = tab
+        self.layer = ALL_LAYERS
+
+    def refilter(self, layer=None):
+        """Filter again, with ``layer`` when given (Qt 6.9 replaced
+        invalidateFilter with begin/endFilterChange)."""
+        begin = getattr(self, "beginFilterChange", None)
+        if begin is not None:
+            begin()
+        if layer is not None:
+            self.layer = layer
+        if begin is not None:
+            self.endFilterChange()
+        else:
+            self.invalidateFilter()
+
+    def filterAcceptsRow(self, row, parent):
+        if self.layer in ("", ALL_LAYERS):
+            return super().filterAcceptsRow(row, parent)
+        oid = self.sourceModel().index(row, 0, parent).data(Qt.UserRole)
+        if not isinstance(oid, int):
+            return False
+        obj = self.tab.controller._roster.get(oid)
+        layers = self.tab.window.controllers.object_layers
+        return (obj is not None and layers.matches(self.layer, oid, obj.type_crc)
+                and super().filterAcceptsRow(row, parent))
 
 
 class OutlinerTab(QWidget):
@@ -17,25 +54,37 @@ class OutlinerTab(QWidget):
         self._syncing = False
         self._selected_ids = set()
         self._hidden = frozenset()
+        self._locked = frozenset()
         self._stale_rebuild = True
         self._stale_ids = set()
         self._stale_all = self._stale_hidden = self._stale_selection = False
         layout = QVBoxLayout(self)
         self.search = QLineEdit(self)
         self.search.setPlaceholderText("Search objects…")
+        # The layer filter (X5): view state, not persisted. Built at the
+        # tab's first show: hidden, a combo and its popup would still be
+        # walked and re-polished by every theme switch (D10).
+        self.layer_filter = None
         self.tree = QTreeView(self)
         self.tree.setHeaderHidden(True)
         self.tree.setUniformRowHeights(True)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.model = QStandardItemModel(self)
-        self.proxy = QSortFilterProxyModel(self)
+        self.model.setColumnCount(2)
+        self.proxy = _LayerProxy(self)
         self.proxy.setSourceModel(self.model)
         self.proxy.setRecursiveFilteringEnabled(True)
         self.proxy.setAutoAcceptChildRows(True)
         self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
         self.proxy.setFilterRole(Qt.ToolTipRole)
         self.tree.setModel(self.proxy)
+        # The Layer column (X5) takes its contents' width; the tree the rest.
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.search.textChanged.connect(self.filter_rows)
         self.tree.selectionModel().selectionChanged.connect(self.select_rows)
         self.tree.doubleClicked.connect(self.centre_object)
@@ -46,6 +95,8 @@ class OutlinerTab(QWidget):
         layout.addWidget(self.tree)
         self.scope._links.connect(self.controller.objects_changed, self.objects_changed)
         self.scope._links.connect(self.controller.hidden_changed, self.hidden_changed)
+        self.scope._links.connect(self.controller.locked_changed, self.locked_changed)
+        self.scope._links.connect(window.controllers.object_layers.changed, self.layers_changed)
         self.scope._links.connect(window.session.document_replaced, self.document_replaced)
         self.scope._links.connect(window.session.selection_changed, self.sync_selection)
         self.scope._links.connect(self.controller.availability_changed, self.catalogue_changed)
@@ -85,7 +136,20 @@ class OutlinerTab(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._ensure_layer_filter()
         self.flush()
+
+    def _ensure_layer_filter(self):
+        if self.layer_filter is not None:
+            return
+        from ..theme import apply_theme
+        combo = self.layer_filter = QComboBox(self)
+        combo.setObjectName("outlinerLayerFilter")
+        combo.setToolTip("Show the objects of one layer")
+        combo.addItem(ALL_LAYERS)
+        combo.currentIndexChanged.connect(self._layer_filter_changed)
+        self.layout().insertWidget(1, combo)
+        apply_theme(combo)        # under the themed tab: inherits its sheet
 
     def flush(self):
         """Apply everything recorded while hidden; a replaced map rebuilds."""
@@ -95,7 +159,11 @@ class OutlinerTab(QWidget):
         ids, self._stale_ids = self._stale_ids, set()
         if self._stale_all:
             ids.update(self.rows)
+            # Every row is refreshed from the controller below: the lock
+            # state it compares later changes against is the live one.
+            self._locked = self.controller.locked_ids()
         self._stale_all = False
+        self._sync_layer_filter()
         if ids:
             self.objects_changed(tuple(ids))
         if self._stale_hidden:
@@ -109,6 +177,7 @@ class OutlinerTab(QWidget):
         self._stale_ids.clear()
         self.document = document
         self.model.clear()
+        self.model.setColumnCount(2)
         self.rows, self.groups, self.paths, self.counts = {}, {}, {}, {}
         self._selected_ids.clear()
 
@@ -119,7 +188,9 @@ class OutlinerTab(QWidget):
         for obj in getattr(self.document, "objects", ()):
             self.update_object(obj.objectid)
         self._hidden = self.controller.hidden_ids()
+        self._locked = self.controller.locked_ids()
         self._syncing = False
+        self._sync_layer_filter()
         self.sync_selection()
 
     def _group(self, path):
@@ -175,20 +246,90 @@ class OutlinerTab(QWidget):
             item = QStandardItem()
             item.setEditable(False)
             item.setData(oid, Qt.UserRole)
-            self._group(path).appendRow(item)
+            layer = QStandardItem()
+            layer.setEditable(False)
+            self._group(path).appendRow([item, layer])
             self.rows[oid], self.paths[oid] = item, path
             self._change_counts(path, 1)
         item = self.rows[oid]
         item.setText(f"{oid} · " + ", ".join(f"{p:.2f}" for p in obj.position))
         item.setToolTip(" / ".join(path) + f" / {oid}")
+        self._set_layer_text(oid, obj)
         self._set_visibility(oid)
+
+    def _layer_item(self, oid):
+        item = self.rows[oid]
+        return item.parent().child(item.row(), 1)
+
+    def _set_layer_text(self, oid, obj):
+        text = self.window.controllers.object_layers.layer_text(oid, obj.type_crc)
+        cell = self._layer_item(oid)
+        if cell is not None and cell.text() != text:
+            cell.setText(text)
 
     def _set_visibility(self, oid):
         visible = self.controller.visible(oid)
+        pickable = visible and self.controller.pickable(oid)
         item = self.rows[oid]
         item.setEnabled(visible)
-        item.setSelectable(visible)
+        item.setSelectable(pickable)
         item.setForeground(QColor("#c5cfdd" if visible else "#697381"))
+        cell = self._layer_item(oid)
+        if cell is not None:
+            cell.setEnabled(visible)
+            cell.setSelectable(pickable)
+            cell.setForeground(QColor("#c5cfdd" if visible else "#697381"))
+
+    def locked_changed(self, ids):
+        if self._rebuild_pending() or not self.isVisible():
+            self._stale_all = True
+            return
+        self._syncing = True
+        for oid in self._locked ^ ids:
+            if oid in self.rows:
+                self._set_visibility(oid)
+        self._locked = ids
+        self._syncing = False
+
+    def layers_changed(self, name):
+        """The layers changed: the filter's entries and every Layer cell."""
+        if name != "rows":
+            return
+        if self._rebuild_pending() or not self.isVisible():
+            self._stale_all = True
+            return
+        self._sync_layer_filter()
+        for oid in self.rows:
+            obj = self.controller._roster.get(oid)
+            if obj is not None:
+                self._set_layer_text(oid, obj)
+        if self.proxy.layer != ALL_LAYERS:
+            self.proxy.refilter()
+
+    def _sync_layer_filter(self):
+        combo = self.layer_filter
+        if combo is None:           # not shown yet: built and filled at the first show
+            return
+        names = self.window.controllers.object_layers.filter_names()
+        if [combo.itemText(i) for i in range(combo.count())] == names:
+            return
+        current = combo.currentText()
+        blocked = combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(names)
+        combo.setCurrentIndex(max(0, combo.findText(current)))
+        combo.blockSignals(blocked)
+        if combo.currentText() != self.proxy.layer:
+            self._layer_filter_changed()
+
+    def _layer_filter_changed(self, *_):
+        self._syncing = True
+        try:
+            self.proxy.refilter(self.layer_filter.currentText() or ALL_LAYERS)
+            self._selected_ids = set(self._tree_selection())
+        finally:
+            self._syncing = False
+        self.sync_selection()
 
     def objects_changed(self, ids):
         if self._rebuild_pending():
@@ -219,17 +360,24 @@ class OutlinerTab(QWidget):
         self._syncing = False
         self.sync_selection()
 
+    def _tree_selection(self):
+        """The object ids of the selected rows, in selection order (a row
+        counts when its first cell is selected: the Layer column is a cell
+        of the same row)."""
+        found = (i.data(Qt.UserRole) for i in self.tree.selectionModel().selectedIndexes() if i.column() == 0)
+        return dict.fromkeys(oid for oid in found if isinstance(oid, int))
+
     def select_rows(self, *_):
         if self._syncing:
             return
-        ids = [i.data(Qt.UserRole) for i in self.tree.selectionModel().selectedRows()]
+        ids = list(self._tree_selection())
         self.controller.select(oid for oid in ids if oid in self.rows and self.controller.visible(oid))
 
     def filter_rows(self, query):
         self._syncing = True
         try:
             self.proxy.setFilterFixedString(query)
-            self._selected_ids = {i.data(Qt.UserRole) for i in self.tree.selectionModel().selectedRows()}
+            self._selected_ids = set(self._tree_selection())
         finally:
             self._syncing = False
         self.sync_selection()

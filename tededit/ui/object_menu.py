@@ -7,6 +7,9 @@ from PySide6.QtWidgets import QMenu
 SELECT_BY_MENU = ("objects.select_by_owner", "objects.select_by_category", "objects.select_by_type",
                   "objects.select_in_zone")
 EDIT_COMMANDS = ("objects.replace_type", "objects.drop_to_terrain", "objects.raise_by")
+GROUP_COMMANDS = ("objects.group", "objects.ungroup")
+LAYER_MENU = ("object_layers.new", "object_layers.assign", "object_layers.unassign")
+CONTEXT_GROUP_COMMANDS = (*GROUP_COMMANDS, "prefabs.save", "object_layers.assign")
 
 
 def object_context_menu(window, parent) -> QMenu:
@@ -14,7 +17,7 @@ def object_context_menu(window, parent) -> QMenu:
     commands' availability."""
     menu = QMenu(parent)
     menu.setObjectName("objectContextMenu")
-    for group in (SELECT_BY_MENU, EDIT_COMMANDS):
+    for group in (SELECT_BY_MENU, EDIT_COMMANDS, CONTEXT_GROUP_COMMANDS):
         if menu.actions():
             menu.addSeparator()
         for cid in group:

@@ -238,3 +238,15 @@ def test_overlay_compare_rejects_textured_covers_on_smooth_minimap_shading(app):
         return change
     for change in (textured(rows=slice(-12, None)), textured(cols=slice(-64, None)), textured()):
         assert not golden.overlay_compare(_modified(expected, change), expected)[0]
+
+
+def test_scenes_read_no_user_prefab_library(app):
+    # The reference machine's own prefabs never reach a scene: the Prefabs
+    # panel reads the scene's temporary folder (X5).
+    from tededit import prefabs
+    try:
+        with golden.scene("hint"):
+            folder = prefabs.library_dir()
+    except (golden.FontUnavailable, golden.SceneUnavailable) as exc:
+        pytest.skip(str(exc))
+    assert "tededit-golden-" in str(folder), folder

@@ -1276,3 +1276,24 @@ def test_quit_shows_why_an_already_failed_map_cannot_simply_be_saved(objects_win
     # for later tests (the theme default).
     monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Discard)
     assert window.close()
+
+
+def test_selection_commands_of_other_controllers_follow_the_selection(objects_window, app):
+    # Save selection as prefab and Assign selection to layer depend on the
+    # object selection only: a selection change refreshes them without a
+    # full actions pass, as it does the object commands.
+    window = objects_window
+    hub = window.controllers
+    from dataclasses import replace
+    from tededit.object_layers import UserLayer
+    doc = window.document
+    assert doc.set_sidecar(replace(doc.sidecar, layers=(UserLayer("Walls", (11,)),)), label="New layer")
+    hub.object_layers.select(0)
+    settle(window, app)
+    for ids in ([12], [], [12, 13], []):
+        hub.objects.select(ids)
+        settle(window, app)
+        for command in ("prefabs.save", "object_layers.assign", "object_layers.unassign"):
+            enabled = hub.registry.state(command).enabled
+            assert window.command_actions[command].isEnabled() == enabled == bool(ids), (command, ids)
+        assert_equivalent(window, app, f"select {ids}")

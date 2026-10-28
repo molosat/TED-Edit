@@ -365,7 +365,7 @@ def test_legacy_incremental_changed_ids(make_window, monkeypatch, app):
     items, texts = snapshot()
     window.controllers.objects.move_object(11, 140, 140)
     app.processEvents()
-    assert table.columnCount() == 7                 # Category included (G20)
+    assert table.columnCount() == 8                 # Category (G20) and Layer (X5) included
     # RT8: existing rows keep their items; only the moved row's texts that
     # differ are rewritten, to what a new row would hold.
     after_items, after_texts = snapshot()

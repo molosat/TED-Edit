@@ -21,13 +21,13 @@ def test_path_for_replaces_the_suffix():
 
 def test_round_trip_keeps_regions_and_unknown_keys(tmp_path):
     value = Sidecar((ProtectRegion("Region 1", SQUARE), ProtectRegion("Region 2", TRIANGLE)),
-                    (("layers", '{"x": 1}'),))
+                    (("future", '{"x": 1}'),))
     path = tmp_path / "m.tededit.json"
     sidecar.write(path, value)
     assert sidecar.read(path) == (value, ())
     raw = path.read_bytes()
     assert raw.endswith(b"\n") and b"\r" not in raw
-    assert json.loads(raw)["layers"] == {"x": 1} and json.loads(raw)["format"] == 1
+    assert json.loads(raw)["future"] == {"x": 1} and json.loads(raw)["format"] == 1
 
 
 def test_missing_file_is_empty_without_message(tmp_path):

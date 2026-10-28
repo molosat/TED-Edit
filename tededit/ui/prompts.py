@@ -1,6 +1,6 @@
 """QMessageBox prompts for controllers (Legacy shows message boxes where it does today, §6)."""
 
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from ..controllers.base import Prompts
 
@@ -20,6 +20,11 @@ class QtPrompts(Prompts):
         self.asked.append(("ask", title, text))
         answer = QMessageBox.question(self.parent, title, text, flags, BUTTONS[default])
         return next((name for name in buttons if BUTTONS[name] == answer), default)
+
+    def text(self, title, label, default=""):
+        self.asked.append(("text", title, label))
+        value, accepted = QInputDialog.getText(self.parent, title, label, text=default)
+        return value if accepted else None
 
     def warn(self, title, text):
         self.asked.append(("warn", title, text))
