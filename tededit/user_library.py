@@ -92,12 +92,17 @@ else:
 def atomic_write_text(path: Path, text: str) -> None:
     """Write ``text`` (UTF-8, as given: LF stays LF) to ``path``: stage in a
     file of this writer's own, flush, fsync, replace."""
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` the same way: never a partial file, and on
+    any failure the old file keeps its bytes and no ``.part`` remains."""
     path = Path(path)
-    raw = text.encode("utf-8")
     part = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.part")
     try:
         with open(part, "wb") as stream:
-            stream.write(raw)
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(part, path)

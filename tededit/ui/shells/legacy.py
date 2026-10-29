@@ -50,6 +50,11 @@ class LegacyShell(Shell):
     LAYOUT_KEY = "windowState"
     DOCKS = DOCKS
 
+    def reachable(self):
+        # The Tools dock's lazy groups (the brush image, X7) expose their keys
+        # before they are built, as Modern's lazy pages do.
+        return super().reachable() | set(ToolsDock.LAZY_KEYS)
+
     def build(self):
         window = self.window
         hub, binder = window.controllers, self.binder

@@ -20,6 +20,7 @@ from PySide6.QtCore import QTimer, Signal
 
 from .. import kernel, lint
 from .base import ToolController
+from .requests import Request as _Request
 
 DEBOUNCE_MS = 300
 SLOPE_PLANES = frozenset({"heights", "passability"})
@@ -27,24 +28,6 @@ FOOTPRINT_PLANES = frozenset({"heights"})     # the 3D mesh sits on the terrain
 OPENNESS_PLANES = frozenset({"heights", "passability"})
 SYMMETRY_PLANES = frozenset({"heights", "layers"})
 SYMMETRY_SETTINGS = ("symmetry_tolerance", "symmetry_height_tolerance")
-
-
-class _Request:
-    """One background request's identity, taken when it starts (a review
-    an earlier run): its serial, the document and the inputs it read. The host
-    keeps only a weak reference to ``deliver``, so the controller holds
-    each layer's latest request; ``deliver`` hands the worker's result, or
-    its failure, to the layer's handler with this identity, and the handler
-    judges both by the same freshness check: an older request's failure is
-    as stale as its result would be."""
-
-    __slots__ = ("handler", "serial", "document", "inputs", "__weakref__")
-
-    def __init__(self, handler, serial, document, inputs=None):
-        self.handler, self.serial, self.document, self.inputs = handler, serial, document, inputs
-
-    def deliver(self, result):
-        return self.handler(result, self)
 
 
 class _Tint:

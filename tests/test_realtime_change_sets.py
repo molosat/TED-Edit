@@ -1279,8 +1279,8 @@ def test_quit_shows_why_an_already_failed_map_cannot_simply_be_saved(objects_win
 
 
 def test_selection_commands_of_other_controllers_follow_the_selection(objects_window, app):
-    # Save selection as prefab and Assign selection to layer depend on the
-    # object selection only: a selection change refreshes them without a
+    # Save selection as prefab, Assign selection to layer and Export
+    # selected objects depend on the object selection only: a selection change refreshes them without a
     # full actions pass, as it does the object commands.
     window = objects_window
     hub = window.controllers
@@ -1293,7 +1293,8 @@ def test_selection_commands_of_other_controllers_follow_the_selection(objects_wi
     for ids in ([12], [], [12, 13], []):
         hub.objects.select(ids)
         settle(window, app)
-        for command in ("prefabs.save", "object_layers.assign", "object_layers.unassign"):
+        for command in ("prefabs.save", "object_layers.assign", "object_layers.unassign",
+                        "transfer.export_selected_objects"):
             enabled = hub.registry.state(command).enabled
             assert window.command_actions[command].isEnabled() == enabled == bool(ids), (command, ids)
         assert_equivalent(window, app, f"select {ids}")

@@ -49,6 +49,8 @@ from .interface_switch import InterfaceSwitcher
 from .recovery import RendererRecovery
 from .timers import call_later
 from ..controllers.terrain import BRUSH_SETTINGS
+# The brush image (X7) changes the brush the views draw.
+TIP_VIEW_KEYS = ("tip", "tip_enabled", "tip_angle")
 from .prompts import QtPrompts
 from ..templates import TemplateProvider, IN_MAP_NOTICE, layer_z_adjust
 from ..raster import (PASSABILITY_NAMES, composite, elevation_ramp, grid_to_world,
@@ -75,10 +77,16 @@ BLOCKER_IDLE_MS = 150          # the cursor at rest this long builds the "blocke
 LOAD_RESUME_FALLBACK_MS = 10_000
 WINDOW_STATE_VERSION = 1
 # Commands outside objects.* whose state follows the object selection (X5).
-SELECTION_COMMANDS = frozenset({"prefabs.save", "object_layers.assign", "object_layers.unassign"})
+SELECTION_COMMANDS = frozenset({"prefabs.save", "object_layers.assign", "object_layers.unassign",
+                                "transfer.export_selected_objects"})
 # The Edit menu's Arrange submenu (Phase 8 X3), in order.
 ARRANGE_MENU = ("objects.align", "objects.distribute", "objects.arrange_circle", "objects.arrange_grid",
                 "objects.snap_headings", "objects.face_point")
+# The File menu's Import and Export submenus (Phase 8 X7), in order.
+IMPORT_MENU = ("transfer.import_heights", "transfer.import_mask", "height.load_tip", "transfer.import_objects",
+               "transfer.import_region")
+EXPORT_MENU = ("transfer.export_heights_png", "transfer.export_heights_r16", "transfer.export_selected_objects",
+               "transfer.export_all_objects")
 
 
 def create_terrain_view(parent):
@@ -384,7 +392,8 @@ class MainWindow(QMainWindow):
         session = self.controllers.session_controller
         session.changed.connect(self._session_setting_changed)
         self._tool_view_keys = {}
-        for name, keys in (("height", BRUSH_SETTINGS), ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
+        for name, keys in (("height", (*BRUSH_SETTINGS, *TIP_VIEW_KEYS)),
+                           ("texture", ("shape", "radius", "strength", "falloff", "slot", "mode")),
                            ("passability", ("shape", "radius", "code", "mode"))):
             controller = getattr(self.controllers, name)
             self._tool_view_keys[controller] = keys
@@ -914,6 +923,13 @@ class MainWindow(QMainWindow):
         self.save_as_action = self._command_action(file_menu, "file.save_as")
         self.revert_action = self._command_action(file_menu, "file.revert")
         self.export_preview_action = self._command_action(file_menu, "file.export_preview")
+        # Import and export (Phase 8 X7): File submenus only, no always-visible widget.
+        self.import_menu = file_menu.addMenu("Import")
+        for command in IMPORT_MENU:
+            self._command_action(self.import_menu, command)
+        self.export_menu = file_menu.addMenu("Export")
+        for command in EXPORT_MENU:
+            self._command_action(self.export_menu, command)
         self.test_game_action = self._command_action(file_menu, "file.test_in_game")
         self.test_again_action = self._command_action(file_menu, "file.test_again")
         self.lighting_action = QAction("Recompute lighting on save", self)
@@ -2068,6 +2084,62 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
             progress.close()
             progress.deleteLater()
+
+    def height_import_dialog(self, info):
+        """The height map import's options (X7), or None when cancelled."""
+        from .transfer_dialogs import HeightImportDialog
+        from ..raster_import import world_bounds
+        transfer = self.controllers.transfer
+        dialog = HeightImportDialog(info, world_bounds(self.controllers.height.map_document.height_scale),
+                                    transfer.remembered.get("height"), self.window())
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return None
+            options = dialog.values()
+        finally:
+            dialog.deleteLater()
+        transfer.remembered["height"] = {"target": options.target, "r16_width": options.r16_width}
+        return options
+
+    def mask_import_dialog(self, image):
+        """The mask import's options (X7): the named slots and the map's
+        known codes, read from the controllers; None when cancelled."""
+        from .transfer_dialogs import MaskImportDialog
+        from ..controllers.terrain import _slot_choices
+        hub = self.controllers
+        document = hub.session.map_document
+        known = set(getattr(document, "known_codes", ()) or ())
+        codes = tuple((code, f"{name} (0x{code:X})") for code, name in hub.passability.codes.items()
+                      if code in known)
+        defaults = {"texture": hub.texture.get("slot"), "passability": hub.passability.get("code")}
+        transfer = hub.transfer
+        dialog = MaskImportDialog(image, _slot_choices(hub.texture), codes, defaults,
+                                  transfer.remembered.get("mask"), self.window())
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return None
+            options = dialog.values()
+        finally:
+            dialog.deleteLater()
+        transfer.remembered["mask"] = {"plane": options.plane, "threshold": options.threshold}
+        return options
+
+    def region_import_dialog(self, source, target):
+        """The region import's options (X7), or None when cancelled."""
+        from .transfer_dialogs import RegionImportDialog
+        from .. import region_import
+        transfer = self.controllers.transfer
+        dialog = RegionImportDialog(source, target, transfer.remembered.get("region"), self.window())
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return None
+            options = dialog.values()
+        finally:
+            dialog.deleteLater()
+        transfer.remembered["region"] = {
+            "rect": options.source_rect, "target": options.target, "seam": options.seam,
+            "parts": {part: getattr(options, part) for part in region_import.PARTS}}
+        return options
 
     def replace_type_dialog(self):
         """Replace type (X3, G30): the dialog chooses From, To and the scope
@@ -3397,6 +3469,7 @@ class MainWindow(QMainWindow):
         self.thumbnail_manager.stop()
         self._game_generation += 1
         self.controllers.overlays.game_changed()      # an earlier game's Openness or Symmetry is stale (M6)
+        self.controllers.transfer.game_changed()      # an import planned under the old game is stale (M7)
         self._drop_stale_map_tasks()
         cancel_object_templates()
         previous = self._game_root, self._mods

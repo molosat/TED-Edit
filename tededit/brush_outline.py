@@ -11,6 +11,16 @@ _ANGLES = np.arange(128)*2*math.pi/128
 _CIRCLE = np.c_[np.cos(_ANGLES), np.sin(_ANGLES)]
 
 
+def outline_unit(brush):
+    """The brush's support boundary at radius 1: the circle, the square, or
+    for a brush image (X7) the square turned by ``tip_angle``."""
+    if getattr(brush, "tip", None) is not None:
+        angle = math.radians(brush.tip_angle)
+        rotation = np.array(((math.cos(angle), math.sin(angle)), (-math.sin(angle), math.cos(angle))))
+        return _SQUARE @ rotation
+    return _SQUARE if brush.shape == "square" else _CIRCLE
+
+
 def brush_outline(heights, centre_world, brush):
     if heights is None or brush is None:
         return ()
@@ -22,7 +32,7 @@ def brush_outline(heights, centre_world, brush):
             or not math.isfinite(brush.radius) or brush.radius <= 0):
         return ()
     radius = brush.radius
-    points = _SQUARE if brush.shape == "square" else _CIRCLE
+    points = outline_unit(brush)
     points = centre + radius*points
     points = np.vstack((points, points[0]))
     xmax, ymax = (heights.shape[1]-1)*20., (heights.shape[0]-1)*20.

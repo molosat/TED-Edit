@@ -147,7 +147,7 @@ def test_cold_build_has_linear_theme_work_and_only_current_tool_controls(
             assert not widget.isVisible()
         expected = Counter()
         for key, (controller, setting) in window.controllers.registry.settings():
-            if controller.id == controller_id:
+            if controller.id == controller_id and not right_panel.lazy_pending(controller, setting):
                 expected[key] += 1 + (setting.surface == "bar")
         for key in context_bar.BAR_TRAIL.get(controller_id, ()):
             expected[key] += 2      # another controller's setting on this bar and page (the live mirror)
@@ -489,8 +489,9 @@ def test_placement_and_overflow_focus_named_editors(modern_window, app):
         click_rail(window, name)
         bar, details = window.shell.context_bar, window.shell.right_panel
         from tededit.ui.shells.context_bar import BAR_TRAIL
+        from tededit.ui.shells.right_panel import lazy_pending
         expected = {key for key, (controller, setting) in window.controllers.registry.settings()
-                    if controller.id == name.lower()} | set(BAR_TRAIL.get(name.lower(), ()))
+                    if controller.id == name.lower() and not lazy_pending(controller, setting)}             | set(BAR_TRAIL.get(name.lower(), ()))
         assert set(details.controls) == expected
         bar._overflow()
         for action in bar.more_menu.actions():

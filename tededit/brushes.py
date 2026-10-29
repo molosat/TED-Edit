@@ -23,14 +23,31 @@ class BrushRefused(ValueError):
         self.error_class = error_class
 
 
+@dataclass(frozen=True, eq=False)
+class BrushTip:
+    """A brush image (Phase 8 X7): float32 values in [0, 1], top row first,
+    at most TIP_MAX_SIDE per side (raster_import.tip_from). Compared by
+    identity: one load is one tip."""
+    values: np.ndarray
+    name: str
+
+
 @dataclass(frozen=True)
 class Brush:
     shape: str = "circle"
     radius: float = 100.0
     strength: float = 1.0
     falloff: str = "smooth"
+    # The brush image for the height brushes (X7): it replaces the shape and
+    # the falloff; tip_angle turns it counter-clockwise, in degrees.
+    tip: BrushTip | None = None
+    tip_angle: float = 0.0
 
     def __post_init__(self):
+        if self.tip is not None and not isinstance(self.tip, BrushTip):
+            raise ValueError("tip must be a BrushTip")
+        if not math.isfinite(self.tip_angle):
+            raise ValueError("tip_angle must be finite")
         if self.shape not in ("circle", "square"):
             raise ValueError("shape must be circle or square")
         if self.falloff not in ("constant", "linear", "smooth", "spherical"):
@@ -41,8 +58,48 @@ class Brush:
             raise ValueError("strength must be nonnegative and finite")
 
 
+def tip_weights(brush: Brush, centre_world, width: int, height: int):
+    """The brush image's stamp (X7): the bilinear sample of ``brush.tip`` at
+    each vertex's place in the square of half-size ``radius`` turned
+    counter-clockwise by ``tip_angle`` (the image's top toward +y at 0); 0
+    outside the square. Rows then columns, clipped, float32."""
+    x, y = centre_world
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise ValueError("brush centre must be finite")
+    if width < 0 or height < 0:
+        raise ValueError("negative grid size")
+    radius = brush.radius
+    reach = radius * math.sqrt(2.0)
+    c0 = max(0, min(width, math.ceil((x-reach) / CELL_WORLD_UNITS)))
+    c1 = max(c0, min(width, math.floor((x+reach) / CELL_WORLD_UNITS)+1))
+    r0 = max(0, min(height, math.ceil((y-reach) / CELL_WORLD_UNITS)))
+    r1 = max(r0, min(height, math.floor((y+reach) / CELL_WORLD_UNITS)+1))
+    dx = (np.arange(c0, c1, dtype=np.float64)*CELL_WORLD_UNITS-x)[None, :]
+    dy = (np.arange(r0, r1, dtype=np.float64)*CELL_WORLD_UNITS-y)[:, None]
+    angle = math.radians(brush.tip_angle)
+    cos, sin = math.cos(angle), math.sin(angle)
+    u = (dx*cos + dy*sin) / radius
+    v = (dy*cos - dx*sin) / radius
+    inside = (np.abs(u) <= 1.0 + 1e-9) & (np.abs(v) <= 1.0 + 1e-9)
+    values = brush.tip.values
+    rows_n, cols_n = values.shape
+    col = np.clip((np.clip(u, -1.0, 1.0)+1.0) / 2.0 * (cols_n-1), 0.0, cols_n-1)
+    row = np.clip((1.0-(np.clip(v, -1.0, 1.0)+1.0) / 2.0) * (rows_n-1), 0.0, rows_n-1)
+    c_lo = np.floor(col).astype(np.intp)
+    r_lo = np.floor(row).astype(np.intp)
+    c_hi = np.minimum(c_lo+1, cols_n-1)
+    r_hi = np.minimum(r_lo+1, rows_n-1)
+    fc, fr = col-c_lo, row-r_lo
+    top = values[r_lo, c_lo] + (values[r_lo, c_hi]-values[r_lo, c_lo])*fc
+    bottom = values[r_hi, c_lo] + (values[r_hi, c_hi]-values[r_hi, c_lo])*fc
+    w = np.where(inside, top + (bottom-top)*fr, 0.0)
+    return slice(r0, r1), slice(c0, c1), w.astype(np.float32)
+
+
 def weights(brush: Brush, centre_world, width: int, height: int):
     """Return only the clipped brush bounding window, rows then columns."""
+    if brush.tip is not None:
+        return tip_weights(brush, centre_world, width, height)
     x, y = centre_world
     if not math.isfinite(x) or not math.isfinite(y):
         raise ValueError("brush centre must be finite")

@@ -347,15 +347,6 @@ class PrefabController(ToolController):
     def armed_crcs(self):
         return tuple(dict.fromkeys(self._armed.crcs)) if self._armed is not None else ()
 
-    def _choice_for(self, provider, name, by_name):
-        """The choice placing ``name``: the XML's with the game XML, else
-        the map's own type of that name, else the template index's."""
-        from ..templates import TemplateChoice
-        upper = name.upper()
-        if getattr(provider, "xml", None) is not None:
-            return TemplateChoice(name, "xml")
-        return by_name.get(upper)
-
     def arm(self, name=None) -> bool:
         if name is not None:
             self.set("prefab", name)
@@ -370,7 +361,7 @@ class PrefabController(ToolController):
             by_name.setdefault(choice.name.upper(), choice)
         resolved, missing = {}, []
         for type_name in prefab.types:
-            choice = self._choice_for(provider, type_name, by_name)
+            choice = choice_for(provider, type_name, by_name)
             try:
                 if choice is None:
                     raise KeyError(type_name)
@@ -533,6 +524,17 @@ class PrefabController(ToolController):
             text += IN_LAYER
         self.report("info", text)
         return result.ids
+
+
+def choice_for(provider, name, by_name):
+    """The choice placing ``name``: the XML's with the game XML, else the
+    map's own type of that name, else the template index's (``by_name``:
+    the provider's choices by upper-case name). Place prefab and the object
+    table import share it."""
+    from ..templates import TemplateChoice
+    if getattr(provider, "xml", None) is not None:
+        return TemplateChoice(name, "xml")
+    return by_name.get(name.upper())
 
 
 def _ground(doc, xs, ys):

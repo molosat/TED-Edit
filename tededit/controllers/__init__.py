@@ -202,3 +202,6 @@ CONTROLLER_CLASSES.append(BoundsController)
 
 from .profiles import ProfileController  # noqa: E402
 CONTROLLER_CLASSES.append(ProfileController)
+
+from .transfer import TransferController  # noqa: E402
+CONTROLLER_CLASSES.append(TransferController)

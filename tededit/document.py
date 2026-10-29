@@ -206,6 +206,19 @@ class PrefabResult:
     dropped: dict
 
 
+IMPORT_REGION = "Import region"
+
+
+@dataclass(frozen=True)
+class RegionResult:
+    """What Import region did: the clones' new ids, the vertices changed per
+    plane, the slot names added and the existing objects reseated."""
+    ids: tuple
+    changed: dict
+    names_added: tuple
+    reseated: int
+
+
 @dataclass(frozen=True)
 class MirrorPlan:
     """The objects Mirror map half deletes and the copies it makes:
@@ -2558,18 +2571,28 @@ class MapDocument:
     def carried_values(self, objectid) -> Carried:
         """The values Replace type and Place prefab carry from ``objectid``;
         an unreadable Marker Hint or Starting Object refuses."""
-        from .object_fields import field_for
-        values = dict(self.object(objectid).fields)
-        raw = tuple((kernel_name, values[kernel_name]) for kernel_name, _key in _CARRIED_FIELDS
-                    if values.get(kernel_name) is not None)
-        behaviours = {}
-        for key in ("marker_hint", "starting_object"):
-            try:
-                behaviours[key] = getattr(self, key)(objectid)
-            except ValueError as exc:
-                raise kernel.WriteRefusal(
-                    "replace-type", f"OBJECTID {objectid}: cannot read the {field_for(key).label}: {exc}") from exc
-        return Carried(raw, **behaviours)
+        return self.carried_of((self.object(objectid),))[0]
+
+    def carried_of(self, objects) -> tuple:
+        """``carried_values`` of each ``ObjectInfo`` of ``objects`` (the
+        current roster's), in one pass (the object table export reads every
+        object at the command)."""
+        readers = (("marker_hint", self.marker_hint), ("starting_object", self.starting_object))
+        names = tuple(kernel_name for kernel_name, _key in _CARRIED_FIELDS)
+        out = []
+        for obj in objects:
+            values = dict(obj.fields)
+            raw = tuple((name, values[name]) for name in names if values.get(name) is not None)
+            behaviours = []
+            for key, read in readers:
+                try:
+                    behaviours.append(read(obj.objectid))
+                except ValueError as exc:
+                    from .object_fields import field_for
+                    raise kernel.WriteRefusal("replace-type", f"OBJECTID {obj.objectid}: cannot read the "
+                                                              f"{field_for(key).label}: {exc}") from exc
+            out.append(Carried(raw, *behaviours))
+        return tuple(out)
 
     def _behaviour_writes(self, items, provider, *, required):
         """Each new object's Marker Hint and Starting Object writes, decided
@@ -2658,14 +2681,28 @@ class MapDocument:
             self._apply_objects(operations, label)
         return dropped
 
-    def place_prefab(self, provider, placements, *, label=PLACE_PREFAB) -> PrefabResult:
+    def placement_bounds(self):
+        """(xmin, xmax, ymin, ymax), inclusive: where a placed object may
+        stand. The land grid, or a space map's extent around its centre."""
+        m = kernel._modules()
+        if self.kind == "land":
+            grid = m.terrain.read_height_grid(self.tree)
+            cell = m.terrain.CELL_WORLD_UNITS
+            return 0., (grid.width - 1) * cell, 0., (grid.height - 1) * cell
+        width, height = kernel.space_extent(self.tree)
+        return -width / 2, width / 2, -height / 2, height / 2
+
+    def place_prefab(self, provider, placements, *, label=PLACE_PREFAB, absolute_z=False) -> PrefabResult:
         """Place every object of a prefab in one entry (P8-D5, X5): each new
         object of its placement's type at its x, y (z: the height above the
         ground on land, the z on space) and rotation, with its team entry
         when given, carrying every field its type holds; a field it cannot
         hold is dropped and counted, never refused. Placements off the map
         are left out and counted. Every template is resolved before anything
-        is staged, so a refusal there changes nothing."""
+        is staged, so a refusal there changes nothing.
+
+        ``absolute_z`` (the object table import, X7): a land z is the world
+        z itself, and a z of None stands the object on the ground."""
         import dataclasses
         import math
         from dataclasses import replace as replaced
@@ -2678,14 +2715,11 @@ class MapDocument:
         if self.kind == "land":
             grid = m.terrain.read_height_grid(self.tree)
             grid = replaced(grid, s16_values=tuple(int(v) for v in self.heights.ravel()))
-            cell = m.terrain.CELL_WORLD_UNITS
-            bounds = (0., (grid.width - 1) * cell, 0., (grid.height - 1) * cell)
             sampler = kernel.import_kernel_module("ted_heightmap")._terrain_height
-        else:
-            width, height = kernel.space_extent(self.tree)
-            bounds = (-width / 2, width / 2, -height / 2, height / 2)
+        bounds = self.placement_bounds()
         inside = [p for p in placements
-                  if all(math.isfinite(v) for v in (p.x, p.y, p.z, *p.rotation))
+                  if all(math.isfinite(v) for v in (p.x, p.y, 0.0 if p.z is None else p.z, *p.rotation))
+                  and (p.z is not None or absolute_z)
                   and bounds[0] <= p.x <= bounds[1] and bounds[2] <= p.y <= bounds[3]]
         off_map = len(placements) - len(inside)
         if not inside:
@@ -2703,7 +2737,12 @@ class MapDocument:
                 indices[key] = (index, template)
         positions = []
         for p in inside:
-            z = float(sampler(grid, p.x, p.y)) + p.z if self.kind == "land" else p.z
+            if self.kind != "land":
+                z = 0.0 if p.z is None else p.z
+            elif absolute_z:
+                z = float(sampler(grid, p.x, p.y)) if p.z is None else p.z
+            else:
+                z = float(sampler(grid, p.x, p.y)) + p.z
             positions.append(kernel.object_position(self.tree, self.heights, p.x, p.y, z, keep_z=True))
         behaviour_writes, dropped = self._behaviour_writes(
             [(n, f"Object {n + 1} of the prefab", p.carried, indices[(p.choice, p.team_entry)][1],
@@ -2750,6 +2789,9 @@ class MapDocument:
             templates = kernel.import_kernel_module("ted_templates")
             tree = m.format.parse(self.preview_bytes)
             pre = m.populate.preflight(tree)
+            # One scan of the list for every id (resolve_objectid scans it per call).
+            index_of = (m.objects.ObjectIndex(tree).resolve if hasattr(m.objects, "ObjectIndex")
+                        else (lambda objectid: m.objects.resolve_objectid(tree, objectid)))
         for obj in objects:
             index = template = None
             record_bytes = b""
@@ -2758,7 +2800,7 @@ class MapDocument:
                 # Own the index mapping as well as the immutable record bytes.
                 index = type(index)(index.editor_build, {template.type_name: template})
             else:
-                row = m.objects.resolve_objectid(tree, obj.objectid)
+                row = index_of(obj.objectid)
                 span = pre.object_list.body.children[row].src_span
                 record_bytes = templates.normalize_record(
                     templates.upgrade_legacy_record(
@@ -3127,6 +3169,19 @@ class MapDocument:
                 operations.append(kernel.ObjectOperation("move", obj.objectid, (*obj.position[:2], z)))
         return len(operations) if operations and self._apply_objects(operations, "Seat objects") else 0
 
+    def ground_offsets(self):
+        """Each object's z minus the ground under it (``terrain.sample_heights``
+        of the live heights), read before a height write so ``apply_shape``
+        reseats objects keeping their height above the ground."""
+        from .terrain import sample_heights
+        objects = tuple(self.objects)
+        if not objects or self.heights is None:
+            return {}
+        world = self.heights.astype(np.float32) * self.height_scale
+        xy = np.array([o.position[:2] for o in objects], dtype=np.float64).reshape(-1, 2)
+        ground = sample_heights(world, xy[:, 0], xy[:, 1])
+        return {o.objectid: o.position[2] - float(z) for o, z in zip(objects, ground)}
+
     def apply_shape(self, rows, cols, heights, *, label, passability=None, offsets=None, clamps=0):
         """One undo entry for a Ramp or Plateau (W1): the heights window, the
         optional passability window (the same rows and columns), then the
@@ -3144,6 +3199,80 @@ class MapDocument:
             if offsets:
                 changed += self.reseat_objects(offsets, (rows.start, rows.stop, cols.start, cols.stop))
         return changed
+
+    def import_region(self, plan, *, filters, label=IMPORT_REGION) -> RegionResult:
+        """Commit a ``region_import.RegionPlan`` as one entry (X7): the slot
+        names, then the heights, slots and passability (each kept where its
+        family's mask refuses, and where protected: ``_apply_plane``), the
+        objects already there reseated, then the clones with new ids, each
+        standing at the new ground plus its height above the source ground.
+        ``filters`` maps each plane to its family's mask filters, judged on
+        the map before the import. Refuses before anything is staged when
+        the map moved past the plan; a failure anywhere cancels the group."""
+        from . import masking
+        from .terrain import sample_height
+        if not self.editable or self.kind != "land":
+            raise kernel.WriteRefusal("read-only-map", "Open an editable land map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        if self.revision != plan.revision or self.heights.shape != tuple(plan.shape):
+            raise kernel.WriteRefusal("stale-plan", "The map changed since the import was planned; import again")
+        if plan.objects and not self.objects_editable:
+            raise kernel.WriteRefusal("read-only-map", "Object editing is unavailable on this map")
+        rows, cols = plan.rows, plan.cols
+        writes = {}
+        for name in ("heights", "layers", "passability"):
+            values = getattr(plan, name)
+            if values is None:
+                continue
+            if getattr(self, name) is None:
+                raise kernel.WriteRefusal("plane-unavailable", f"{name} is not readable on this map")
+            keep = ~masking.window_mask(self, rows, cols, filters.get(name))
+            writes[name] = np.where(keep, getattr(self, name)[rows, cols], values).astype(getattr(self, name).dtype)
+        offsets = self.ground_offsets() if "heights" in writes else {}
+        # A slot is named only when the import paints it (a masked or
+        # protected rectangle names nothing).
+        painted = set()
+        if "layers" in writes:
+            moved = writes["layers"] != self.layers[rows, cols]
+            if self.protected is not None:
+                moved &= ~self.protected[rows, cols]
+            fresh = writes["layers"][moved]
+            painted = {int(v) for v in np.unique(fresh)}
+        names_added = tuple((slot, name) for slot, name in plan.names_added if slot in painted)
+        changed, ids, reseated = {}, (), 0
+        with self.held_notifications(), self.grouped(label):
+            for slot, name in names_added:
+                self.set_field("terrain.layer_color", {"slot": int(slot)}, name)
+            for name, values in writes.items():
+                changed[name] = self._apply_plane(name, rows, cols, values, label=label)
+            if offsets and changed.get("heights"):
+                reseated = self.reseat_objects(offsets, (rows.start, rows.stop, cols.start, cols.stop))
+            if plan.objects:
+                ids = self._clone_region_objects(plan.objects, label, sample_height)
+        return RegionResult(tuple(ids), changed, names_added, reseated)
+
+    def _clone_region_objects(self, objects, label, sample_height):
+        """One "duplicate" staging of ``objects`` (region_import.RegionObject)
+        from their record bytes, byte for byte, with new ids."""
+        templates = kernel.import_kernel_module("ted_templates")
+        m = kernel._modules()
+        world = self.heights.astype(np.float32) * self.height_scale
+        top_x, top_y = (self.width - 1) * protection.CELL, (self.height - 1) * protection.CELL
+        operations = []
+        ids = m.populate.allocate_ids([obj.objectid for obj in self.objects], len(objects))
+        for oid, obj in zip(ids, objects):
+            x, y = float(np.float32(obj.x)), float(np.float32(obj.y))
+            z = float(np.float32(sample_height(world, x, y) + obj.above))
+            if not (all(math.isfinite(v) for v in (x, y, z)) and 0.0 <= x <= top_x and 0.0 <= y <= top_y):
+                raise kernel.WriteRefusal("region-object", f"Object {obj.source_id} would not stand on this map")
+            template = templates.Template(obj.name, "land", obj.record_bytes, obj.team_entry)
+            index = templates.TemplateIndex(templates.E2_PROVEN_EDITOR_BUILD, {obj.name: template})
+            position = kernel.object_position(self.tree, self.heights, x, y, z, keep_z=True)
+            operations.append(kernel.ObjectOperation("duplicate", oid, (*position, *obj.rotation),
+                                                     index, template, True))
+        self._apply_objects(operations, label)
+        return tuple(ids)
 
     def _path_gate(self, command):
         gate = self.feature_capability("tracks", command)

@@ -1326,6 +1326,14 @@ class MapView(QGraphicsView):
         (the live mirror's images, W4)."""
         radius = brush.radius / 20
         path = QPainterPath()
+        if getattr(brush, "tip", None) is not None:
+            # A brush image (X7): its square turned by the image angle (scene y points down).
+            from ..brush_outline import outline_unit
+            from PySide6.QtGui import QPolygonF
+            corners = outline_unit(brush)[::64]
+            for dx, dy in ((0.0, 0.0), *offsets):
+                path.addPolygon(QPolygonF([QPointF(dx + x * radius, dy - y * radius) for x, y in corners]))
+            return path
         for dx, dy in ((0.0, 0.0), *offsets):
             if brush.shape == "circle":
                 path.addEllipse(dx - radius, dy - radius, radius * 2, radius * 2)

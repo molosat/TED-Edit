@@ -498,9 +498,14 @@ class ObjectsDock(QDockWidget):
             self.table.blockSignals(False)
 
 
+# The brush image's settings (X7): Legacy builds their group at the first load.
+TIP_KEYS = ("height.tip_enabled", "height.tip_angle", "height.tip_once")
+
+
 class ToolsDock(QDockWidget):
     changed = Signal()
     TOOLS = TOOL_NAMES
+    LAZY_KEYS = TIP_KEYS        # reachable before their group exists
 
     def __init__(self, parent=None, controllers=None, binder=None):
         super().__init__("Tools", parent)
@@ -786,6 +791,24 @@ class ToolsDock(QDockWidget):
                                             ("height.round",), parent)
         for box in (self.terrace_box, self.flatten_box, self.lower_box, self.round_box):
             layout.addWidget(box)
+        # The brush image (X7) group is built when the first image loads
+        # (M5's lazy-widget rule): no hidden widget before then.
+        self.tip_box = None
+        self._extras_layout, self._parent_body = layout, parent
+        self._links.connect(self.controllers.height.changed, self._height_setting_changed)
+        self._build_tip_box()        # an image loaded before this dock was built (a shell switch)
+
+    def _height_setting_changed(self, name):
+        if name == "tip" and self._build_tip_box():
+            self._sync_height_extras()
+
+    def _build_tip_box(self):
+        if self.tip_box is not None or self.controllers.height.tip is None:
+            return False
+        self.tip_box = self._height_group("Brush image", "brushImageGroup", TIP_KEYS, (), self._parent_body)
+        layout = self._extras_layout
+        layout.insertWidget(layout.indexOf(self.round_box) + 1, self.tip_box)
+        return True
 
     def _sync_height_extras(self):
         from ..controllers.terrain import HEIGHT_TOOLS
@@ -794,6 +817,8 @@ class ToolsDock(QDockWidget):
         self.flatten_box.setVisible(tool == "Flatten")
         self.lower_box.setVisible(tool in ("Lower", "Raise"))
         self.round_box.setVisible(tool in (*HEIGHT_TOOLS, "Ramp", "Plateau"))
+        if self.tip_box is not None:
+            self.tip_box.setVisible(tool in HEIGHT_TOOLS)
 
     def _sync_mask_box(self):
         from ..controllers.terrain import family_of

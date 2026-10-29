@@ -26,7 +26,8 @@ HIDDEN_COMMANDS = frozenset({
     "objects.rotate_left", "objects.rotate_right", "objects.rotate",
     "objects.cut", "objects.copy", "objects.paste",          # shortcuts and the Edit menu
     *(f"zones.{mode}" for mode in ZONE_MODES),               # the bar's zone mode control
-    "paths.new", "paths.store", "paths.delete"})             # the paths list's own buttons (X4)
+    "paths.new", "paths.store", "paths.delete",              # the paths list's own buttons (X4)
+    "height.load_tip"})                                      # File > Import (X7)
 # The polygon fills (X2) apply and cancel from the paint tools' pages.
 EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save", "shape.apply", "shape.cancel"),
                   "passability": ("shape.apply", "shape.cancel"), "cinematics": ("tool.events",)}
@@ -63,6 +64,19 @@ COMMAND_GROUPS = {
     **dict.fromkeys(("objects.select_by_owner", "objects.select_by_category", "objects.select_by_type",
                      "objects.select_in_zone", "objects.group", "objects.ungroup"), "Select"),
 }
+
+
+# Setting groups built only once their controller has something for them (the
+# lazy-widget rule): no hidden editor walks the theme or a switch before then.
+LAZY_GROUPS = {("height", "Brush image"): lambda controller: controller.tip is not None}
+LAZY_SIGNALS = {("height", "Brush image"): "tip"}
+
+
+def lazy_pending(controller, setting) -> bool:
+    """Whether ``setting`` belongs to a lazy group (LAZY_GROUPS) that its
+    controller does not have yet, so the page has not built it."""
+    ready = LAZY_GROUPS.get((controller.id, setting.group))
+    return ready is not None and not ready(controller)
 
 
 def tool_commands(registry, controller_id):
@@ -287,9 +301,13 @@ class RightPanel(QWidget):
         entries = [(key, setting) for key, (owner, setting) in self.registry.settings()
                    if owner.id == controller_id]
         owned = next((PAGE_OWNS[s.editor_id] for _, s in entries if s.editor_id in PAGE_OWNS), ())
+        lazy = {}
         for key, setting in sorted(entries, key=lambda pair: pair[1].pane_order):
             if owned and setting.editor_id not in PAGE_OWNS and key.startswith(owned):
                 continue   # the page editor shows it
+            if lazy_pending(controller, setting):
+                lazy.setdefault(setting.group, []).append((key, setting))
+                continue   # built when the controller first has it
             control = build_control(self.scope, key, setting, page)
             if control is None:   # shown by its page editor
                 continue
@@ -341,8 +359,34 @@ class RightPanel(QWidget):
                 layout.addWidget(button)
         layout.addStretch(1)
         self.pages[controller_id] = page, controls
+        for group, members in lazy.items():
+            after = next((box for box in reversed(page.findChildren(QGroupBox)) if box.parent() is page), None)
+            handler = partial(self._lazy_group, controller_id, group, tuple(members), after)
+            self.scope._links.connect(controller.changed, handler)
         apply_theme(page)   # under the stack: inherits its sheet, no sheet of its own
         return page
+
+    def _lazy_group(self, controller_id, group, members, after, name):
+        """Build a lazy setting group (LAZY_GROUPS) the first time its
+        controller announces it, after the page's last group at build time."""
+        controller = self.registry.controller(controller_id)
+        page, controls = self.pages.get(controller_id, (None, None))
+        if (page is None or name != LAZY_SIGNALS.get((controller_id, group)) or members[0][0] in controls
+                or not LAZY_GROUPS[(controller_id, group)](controller)):
+            return
+        box = QGroupBox(group, page)
+        form = QFormLayout(box)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        labels = self.labels.setdefault(controller_id, {})
+        for key, setting in members:
+            control = build_control(self.scope, key, setting, box)
+            controls[key] = control
+            form.addRow(controller.label_for(setting.name), control)
+            labels[key] = form.labelForField(control)
+        layout = page.layout()
+        layout.insertWidget(layout.indexOf(after) + 1 if after is not None else 0, box)
+        apply_theme(box)
 
     def _relabel(self, controller_id, name):
         """Re-read a page's labels when one of the controller's relabelling

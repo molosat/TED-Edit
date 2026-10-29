@@ -336,6 +336,71 @@ they report a refusal and leave the map unchanged.
 For rectangular maps, uncheck **Recompute lighting on save**; the lighting
 baker also requires a square grid.
 
+## Import a region from another map
+
+**File > Import > Region from another map...** copies a rectangle of
+another land map into this one. The source is opened on a worker,
+read-only: its file, its sidecar and the zone cache are never written. A
+dialog then asks for:
+
+- the source rectangle's corner, width and height, in vertices (at least
+  2 × 2), and the target corner on this map. The rectangle is copied one
+  to one, with no scaling or rotation, and must lie inside both maps;
+- the parts: **Heights**, **Textures**, **Passability** and **Objects**.
+  A part either map cannot read is disabled, with the reason;
+- the **Seam**: `Match the border` (default) moves the copied heights by
+  the mean difference along the target rectangle's border, so the edges
+  meet; `None` copies the source heights as they are.
+
+**Textures** maps each source slot used in the rectangle to the target slot
+of the same name (ignoring case), or else to the lowest free slot (unnamed,
+unused and unlocked), which gets the name in the same undo entry. Source
+slots that share a name share that one target slot. Without
+game data, naming a slot needs the layer table's bump-texture entry, which
+maps saved by Petroglyph's editor have; when a name must be added to a map
+without it, the whole import is refused.
+
+**Objects** clones the source objects inside the rectangle (edges
+included) byte for byte: owner, properties and behaviours come from the
+source records. Each gets a new id above this map's highest and joins no
+group or layer. It keeps its height above the ground. An object whose
+record TED-Edit cannot check (for example a type with no known name) is
+listed, and you choose **Skip** or **Cancel**. Objects already in the target
+rectangle stay, including hidden and locked ones, and are reseated on the
+new ground.
+
+The import honours each family's mask filters and protect regions and is
+one undo entry. Choosing the map's own file copies from its saved file, not
+from unsaved edits; the status bar says "from the saved file".
+
+### Import and export messages
+
+| Message | Meaning |
+|---|---|
+| The map changed while the import was prepared; import again | The map was edited while the file was chosen or read, or while the dialog was open. Nothing was written. |
+| Finish the stroke first, then import again | A brush stroke is open. |
+| Open an editable land map | The command needs an editable land map. |
+| The PNG is a palette image / grey with alpha / N-bit colour | Save the image as 8- or 16-bit greyscale without alpha. |
+| The PNG is not greyscale: its red, green and blue differ | An RGB PNG is accepted only when its channels are equal. |
+| The PNG is not opaque: some pixels have alpha below 255 | Remove the transparency. |
+| N samples are not a square: type the width | Set **R16 width** for a rectangular R16 file. |
+| The width W does not divide the N samples | The R16 width does not match the file. |
+| Draw a Plateau with at least three corners first | The `Plateau polygon` target needs a pending polygon. |
+| The mapped heights do not fit this map's range: lower Max or raise Min | The heights would leave the 16-bit range. |
+| The file name must end with … | Type the suffix in the save dialog. |
+| … is a map's sidecar name; choose another name | Export never writes over a `.tededit.json` file. |
+| Unknown column 'name' / Unknown key 'name' | The table has a column TED-Edit does not write. |
+| The JSON file is format N, written by a newer TED-Edit | Update TED-Edit to read it. |
+| The table is for a space map; this is a land map | Object tables keep their map kind. |
+| The file is not UTF-8 text: save it as UTF-8 | Save the CSV as UTF-8. |
+| line N: … / object N: … | A bad row, listed before anything is placed. |
+| Region import works between land maps only | The source or this map is a space map. |
+| No free texture slot for: names | Free or rename a slot, or leave **Textures** out. |
+| Source slot N is used in the rectangle but has no texture name | The source's slot is unnamed: nothing can be matched. |
+| Layer N is locked | The import would paint a locked slot. |
+| Passability code 0xN is not known to this map | Leave **Passability** out. |
+| The copied heights would leave the 16-bit height range | Choose another seam or rectangle. |
+
 ## Symmetry
 
 Symmetric multiplayer maps can be built half by half. Every mirror works about
@@ -653,6 +718,25 @@ selection, the stroke is refused and the status bar says why.
 and the vertices it brings there get Water passability. It is disabled when
 the map has no water table.
 
+#### Brush image
+
+**File > Import > Brush image...** loads a greyscale PNG (8- or 16-bit, or
+an RGB PNG whose channels are equal and opaque) as the height brushes'
+image. White raises (or lowers) at full strength and black not at all. The
+image is read on a worker and kept at most 256 pixels per side. A
+**Brush image** group then appears with the height brushes:
+
+- **Use brush image** stamps the image instead of the brush **Shape** and
+  **Falloff**. The image fills a square whose half side is the **Radius**,
+  and the stamp is multiplied by **Strength**.
+- **Image angle** turns the image counter-clockwise, in degrees.
+- **One stamp per click** makes a click stamp the image once. Dragging and
+  holding add nothing more, which makes a height stamp tool.
+
+The brush outline shows the turned square. The image is kept for this
+session only and is not saved in the settings. Loading another image
+replaces it.
+
 ### Terrace
 
 **Terrace** moves terrain under the brush toward evenly spaced levels.
@@ -878,6 +962,48 @@ as zero. Export is lossy because the signed 16-bit terrain samples are reduced
 to 8-bit pixels. The PNG does not store Min/Max, so keep those world-height
 values if you intend to import it later.
 
+#### 16-bit height maps (File > Import and Export)
+
+**File > Import > Height map (16-bit PNG or R16)...** reads a 16-bit or
+8-bit greyscale PNG, an RGB PNG whose three channels are equal and opaque,
+or a raw R16 file (`.r16` or `.raw`: little-endian 16-bit samples, no
+header). The file is read on a worker. A dialog then shows its size, bit
+depth and sample range and asks for:
+
+- **Min** and **Max**, in world units: the file's lowest sample becomes
+  Min and its highest becomes Max, with the rest scaled linearly between.
+  They start at the map's current range.
+- **Target**: `Whole map`, or `Plateau polygon` to stretch the image over
+  the pending Plateau polygon's box and write only inside it. Draw the
+  polygon with **Plateau** first; it is read when you choose the command.
+- **R16 width** for an R16 file that is not square. OK stays disabled
+  while the width does not divide the sample count.
+
+In the import dialogs (height map, mask and region), OK stays disabled
+while a number box holds text that is not a complete number inside its
+range; the dialog names the box and the range. Leaving the box or
+pressing Enter keeps what you typed rather than putting the old value
+back. Numbers use a dot for decimals whatever the system language. The
+arrow keys and the mouse wheel step from the number shown, into the
+range when it is outside.
+
+The image is resampled to the map's grid; the map is never resized (the
+8-bit **Load...** above still resizes). The import honours the height mask
+filters and protect regions, keeps objects at their height above the ground
+and is one undo entry. Heights that would leave the map's 16-bit range are
+refused, never clamped.
+
+**File > Export > Height map as 16-bit PNG...** and **Height map as R16...**
+write the heights stretched from their own range to 0–65535. The status
+bar gives the Min and Max to type on import to restore the heights
+exactly; the import dialog's default Min and Max are the map's own range,
+so a file exported from this map comes back exactly with the defaults. The
+heights are read when you choose the command: an edit made while the save
+dialog is open is not in the file. The file name must already end with
+`.png`, or `.r16` or `.raw`; TED-Edit never appends a suffix and never
+writes over a map's sidecar name. The file is written on a worker, in full
+or not at all.
+
 In-game check (observed 2026-10-12, unattended scripted run): a copy of shipped
 `_MP_LAND_RYLOTH` with a concentric-ridge PNG loaded at Min 0 and Max 300, with
 lighting recomputed on save, listed in FoC's land skirmish list, loaded and
@@ -914,6 +1040,15 @@ The texture tool's **Mode** is `Draw`, `Sample`, `Fill` or `Polygon`.
 
 Both refuse a locked slot. Fill honours the texture mask filters, live
 mirror (each mirrored click seeds the fill too) and protect regions.
+
+#### Texture mask import
+
+**File > Import > Texture or passability mask...** reads a greyscale PNG,
+stretches it over the whole map and writes every vertex whose value reaches
+the **Threshold (%)** (a percentage of white). Choose **Texture slot** and one
+of the map's named slots. The write is the polygon fill's: it refuses a
+locked slot and honours the texture mask filters and protect regions. It is
+one undo entry.
 
 #### Polygon fill
 
@@ -976,6 +1111,11 @@ Set **Mode** to `Polygon` to fill an outline with the code instead, as
 texture Polygon fill does: click corners or `Shift`+drag a lasso, then
 `Enter` or **Apply**. It honours the passability mask filters, live mirror
 and protect regions, and is one undo entry.
+
+**File > Import > Texture or passability mask...** with **Passability
+code** writes one of the map's known codes where the PNG reaches the
+threshold, as the texture mask import does, through the polygon fill. It
+honours the passability mask filters and protect regions.
 
 ### Reset Passability and Convert Water
 
@@ -1361,6 +1501,47 @@ written by a newer TED-Edit, or one that cannot be read, is never rewritten:
 saving, renaming and deleting are disabled with the reason, and placing still
 works. Every save reads the file again first, so prefabs another TED-Edit
 window saved meanwhile are kept.
+
+### Object tables (CSV and JSON)
+
+**File > Export > Selected objects (CSV or JSON)...** and **All objects (CSV
+or JSON)...** write one row per object. "All objects" includes hidden and
+locked objects. The objects are read when you choose the command: an edit
+made while the save dialog is open is not in the file. An object with a
+position, angle or carried value that is not a finite number refuses the
+export (the import would refuse it). The file name must end with `.csv` or
+`.json`. The columns are:
+
+| Column | Value |
+|---|---|
+| `id` | The object's id (written for reference; ignored on import) |
+| `type` | The type name, or `0x` and the type's CRC when no name is known |
+| `x`, `y`, `z` | The position in world units (`z` empty: on the ground) |
+| `heading`, `angle_x`, `angle_y` | The three rotation angles |
+| `team_entry` | `1` or `0`; empty keeps the type's default |
+| `owner`, `health`, `enable_level`, `render_flags`, `spawns_garrisons`, `ai_usable` | The raw values Replace type carries |
+| `marker_hint`, `starting_object` | The Marker Hint text and the Starting Object |
+
+Numbers are written so a round trip gives the same 32-bit values. CSV files
+are UTF-8 with a header row. JSON files hold `{"format": 1, "kind": "land",
+"objects": [...]}` with one object per line. An empty cell, or JSON `null`,
+means no value. A CSV file whose quoting is broken (an unclosed quote, or
+text after a closing quote) is refused whole, naming the line.
+
+**File > Import > Objects (CSV or JSON)...** reads the file on a worker and
+places its rows as one undo entry. Every imported object gets a new id
+above the map's highest; it joins no group or layer. Types resolve as
+Place prefab resolves them; a `0x` name resolves only to a type already on
+this map. Positions are used as written: never snapped to the cell grid,
+never clamped. On land, `z` is the world height and an empty `z` stands the
+object on the ground.
+
+A row that cannot be placed is a bad row: an unknown type, a value that is
+not a finite 32-bit number, or a position outside the map. TED-Edit lists
+the bad rows by line (CSV) or as "object n" (JSON) and asks **Place** the
+others or **Cancel**. When every row is bad, nothing is placed. The new
+objects become the selection; the status bar notes values the new types
+cannot hold, and new objects inside a hidden or locked layer.
 
 ## Decals, tracks and AI zones
 

@@ -4,6 +4,7 @@ the per-tool brush memory of §3.1 survives tool changes."""
 
 from pathlib import Path
 from dataclasses import replace
+from functools import partial
 
 import numpy as np
 
@@ -56,6 +57,11 @@ OPERATIONS = {"Raise": "raise_height", "Lower": "lower_height", "Smooth": "smoot
               "Paint passability": "paint_passability", "Terrace": "terrace"}
 
 
+def _read_tip(path):
+    from .. import grey_images, raster_import
+    return raster_import.tip_from(grey_images.read_png(path))
+
+
 def read_height_png(path):
     """The red channel of an opaque 8-bit PNG (refusals as kernel.WriteRefusal)."""
     from PySide6.QtGui import QImage, qAlpha, qRed
@@ -104,6 +110,18 @@ def _brush_control(controller):
 
 def _for_tool(tool):
     return lambda c: Applicability.when(_terrain(c) and c.hub.tool() == tool, f"Used by {tool}")
+
+
+TIP_HIDDEN = "Load a brush image first: File > Import > Brush image..."
+TIP_SETTINGS = ("tip_enabled", "tip_angle", "tip_once")
+
+
+def _tip_control(controller):
+    """The brush image's settings (X7) stay hidden until an image is loaded,
+    then follow the brush controls."""
+    if controller.tip is None:
+        return Applicability(Visibility.HIDDEN, TIP_HIDDEN)
+    return _brush_control(controller)
 
 
 def _height_bounds(controller):
@@ -333,6 +351,17 @@ class HeightController(TerrainController):
         Setting("round_scope", str, "Whole map", "Round", "Round heights", 27, choices=_round_scope_choices,
                 applicability=_round_available,
                 tooltip="The whole map, or the vertices inside the pending Plateau polygon"),
+        # The brush image (X7): session-only, hidden until an image is loaded.
+        Setting("tip_enabled", bool, False, "Use brush image", "Brush image", 28,
+                state_source=StateSource.SESSION, applicability=_tip_control,
+                tooltip="Stamp the loaded greyscale image instead of the brush shape and falloff: "
+                        "scaled by the radius, turned by the angle, times the strength"),
+        Setting("tip_angle", float, 0.0, "Image angle", "Brush image", 29, range=(-360.0, 360.0), decimals=1,
+                state_source=StateSource.SESSION, applicability=_tip_control,
+                tooltip="Turns the brush image counter-clockwise, in degrees"),
+        Setting("tip_once", bool, False, "One stamp per click", "Brush image", 30,
+                state_source=StateSource.SESSION, applicability=_tip_control,
+                tooltip="A click stamps the image once: no stamps while dragging or holding (the image stamp)"),
         Setting("height_min", float, 0.0, "Min", "Height Map", 6, range=_height_bounds, decimals=3,
                 applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED),
         Setting("height_max", float, 0.0, "Max", "Height Map", 7, range=_height_bounds, decimals=3,
@@ -349,6 +378,9 @@ class HeightController(TerrainController):
                 availability=_height_map, transaction_boundary="file", legacy_alias="Export height map"),
         Command("height.round", "Round heights...", "round_heights", availability=_round_available,
                 tooltip="Round heights to the Round to grid, with the height mask (asks with a count first)"),
+        Command("height.load_tip", "Brush image...", "load_tip", target_document="none",
+                transaction_boundary="none",
+                tooltip="Load a greyscale PNG as the height brushes' image (for this session)"),
         Command("height.terrace_reroll", "Re-roll", "terrace_reroll", availability=_for_tool("Terrace"),
                 transaction_boundary="none", tooltip="A new Terrace seed (new jittered levels)"),
         Command("brush.smaller", "Smaller brush", "smaller", target_document="none", shortcut=("[",),
@@ -364,11 +396,46 @@ class HeightController(TerrainController):
             self.refresh_range()
 
     def brush(self):
-        return Brush(self.get("shape"), self.get("radius"), self.get("strength"), self.get("falloff"))
+        tip = self.tip if self.tip_active() else None
+        return Brush(self.get("shape"), self.get("radius"), self.get("strength"), self.get("falloff"),
+                     tip=tip, tip_angle=float(self.get("tip_angle")) if tip is not None else 0.0)
 
     def scale_radius(self, factor):
         low, high = self.setting("radius").bounds(self)
         self.set("radius", min(high, max(low, round(self.get("radius") * factor, 2))))
+
+    # -- the brush image (X7) ---------------------------------------------
+
+    tip = None          # the loaded BrushTip, for this session
+
+    def tip_active(self):
+        return self.tip is not None and bool(self.get("tip_enabled"))
+
+    def load_tip(self, path=None):
+        """Read a greyscale PNG as the brush image on a worker (decoded and
+        normalised there, never at a press); the latest load applies."""
+        transfer = self.hub.transfer
+        if not path:
+            path = self.prompts.choose_open("Brush image", "", "PNG images (*.png)")
+        if not path:
+            return False
+        transfer._start("tip", "read", partial(_read_tip, Path(path)), handler=self._tip_delivered,
+                        document=None, inputs=None)
+        return True
+
+    def _tip_delivered(self, result, request):
+        if not self.hub.transfer._fresh(request, "tip"):
+            return False
+        if isinstance(result, Exception):
+            self.report("error", f"Brush image: {kernel.error_message(result)}")
+            return False
+        self.tip = result
+        self.set("tip_enabled", True, force=True)
+        self.changed.emit("tip")
+        self.request_refresh()
+        rows, cols = result.values.shape
+        self.report("info", f"Brush image {result.name} loaded ({cols} × {rows}) for the height brushes")
+        return True
 
     def pending_plateau(self):
         """The pending Plateau polygon (at least three distinct corners), else None."""
@@ -410,12 +477,7 @@ class HeightController(TerrainController):
         if not self.prompts.confirm("Round heights",
                                     f"Round {count} vertices to a {step:g}-unit grid? This can be undone."):
             return False
-        from ..terrain import sample_heights
-        world = old.astype(np.float32) * doc.height_scale
-        objects = tuple(doc.objects)
-        xy = np.array([o.position[:2] for o in objects], dtype=np.float64).reshape(-1, 2)
-        ground = sample_heights(world, xy[:, 0], xy[:, 1]) if len(objects) else ()
-        offsets = {o.objectid: o.position[2] - float(z) for o, z in zip(objects, ground)}
+        offsets = doc.ground_offsets()
         try:
             self.hub.pending_window = ((rows, cols), "heights")
             doc.apply_shape(rows, cols, new, label="Round heights", offsets=offsets)
@@ -1120,6 +1182,7 @@ class StrokeEngine:
         self.filters = None        # the family's mask filters (X1), read once at the press
         self.terrace = None        # Terrace's levels, step and corner (X1), read once at the press
         self.water_floor = None    # Lower respects water: the table in raw units (X1)
+        self.once = False          # one stamp per click with the brush image (X7), read at the press
 
     @property
     def active(self):
@@ -1178,6 +1241,7 @@ class StrokeEngine:
         # turns into Lower mid-stroke stops at the table too.
         self.water_floor = (water_table_raw(hub.height)
                             if tool in ("Raise", "Lower") and hub.height.get("lower_water") else None)
+        self.once = bool(tool in HEIGHT_TOOLS and hub.height.tip_active() and hub.height.get("tip_once"))
         stroke = doc.begin_stroke(effective)
         if picked is not None:
             stroke.flatten_height = picked
@@ -1251,6 +1315,9 @@ class StrokeEngine:
         if self.settings is None:
             return
         end = np.array(grid_to_world(gx, gy), dtype=float)
+        if self.once:
+            self.position = end         # the image stamp: the press's stamp only
+            return
         start = self.position.copy()
         delta = end - start
         length = float(np.linalg.norm(delta))
@@ -1270,7 +1337,7 @@ class StrokeEngine:
             self.settings = (tool, *self.settings[1:])
 
     def hold(self, dt_ms):
-        if not self.active or self.base_tool not in HEIGHT_TOOLS or not (
+        if not self.active or self.base_tool not in HEIGHT_TOOLS or self.once or not (
                 self.mode == "smooth" or self.hub.height.get("build_up")):
             self.elapsed = 0.0
             return 0
@@ -1339,6 +1406,7 @@ class StrokeEngine:
         self.filters = None
         self.terrace = None
         self.water_floor = None
+        self.once = False
 
     def end(self):
         return self.hub.end_stroke()

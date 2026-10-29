@@ -52,6 +52,33 @@ def report_phase8():
     print("\nPHASE8_NATIVE_RESULTS " + json.dumps(RESULTS, indent=2))
 
 
+def raise_stroke(window, view, hub, gx, gy, step):
+    """A Raise stroke of MOVES moves from (gx, gy) along x, each move timed
+    as the routed stamp plus the layouts and the window's repaint (GUI CPU),
+    the 3D frames timed apart; the vertices written; undone after."""
+    doc = window.document
+    clock = cpu_ms()
+    stamps, frames = [], []
+    before = doc.heights.copy()
+    hub.strokes.begin(gx, gy)
+    settle_ui(window, view)
+    for n in range(1, MOVES + 1):
+        started = clock()
+        hub.strokes.move(gx + n * step, gy)
+        settle_ui(window, view, frame=False)
+        done = clock()
+        view.render()
+        stamps.append(done - started)
+        frames.append(clock() - done)
+    hub.end_stroke()
+    settled(window)
+    written = int((doc.heights != before).sum())
+    while doc.can_undo:
+        window.undo()
+    settled(window)
+    return stamps, frames, written
+
+
 @pytest.mark.native_timing
 @pytest.mark.parametrize("case", ["mask", "mask_wide", "protect"])
 def test_masked_and_protected_stamp_budget(make_window, game_root, tmp_path, case):
@@ -68,28 +95,9 @@ def test_masked_and_protected_stamp_budget(make_window, game_root, tmp_path, cas
     rows, cols = doc.heights.shape
     gx, gy = (cols - 1) / 4.0, (rows - 1) / 4.0
     step = RADIUS / 4.0 / 20.0       # the stamp spacing, in vertices
-    clock = cpu_ms()
 
     def timed_stroke():
-        stamps, frames = [], []
-        before = doc.heights.copy()
-        hub.strokes.begin(gx, gy)
-        settle_ui(window, view)
-        for n in range(1, MOVES + 1):
-            started = clock()
-            hub.strokes.move(gx + n * step, gy)
-            settle_ui(window, view, frame=False)
-            done = clock()
-            view.render()
-            stamps.append(done - started)
-            frames.append(clock() - done)
-        hub.end_stroke()
-        settled(window)
-        written = int((doc.heights != before).sum())
-        while doc.can_undo:
-            window.undo()
-        settled(window)
-        return stamps, frames, written
+        return raise_stroke(window, view, hub, gx, gy, step)
 
     plain, plain_frames, plain_written = timed_stroke()
     if case == "mask":
@@ -1248,3 +1256,421 @@ def test_budget_reference_matches_shipped_maps(game_root):
     print("PHASE8 budget_scan " + json.dumps(scan, indent=2), flush=True)
     for kind in ("objects", "decals", "zones", "tracks"):
         assert budget.REFERENCE[kind] == scan[kind]["value"], (kind, scan)
+
+
+# -- M7 (plan verification criteria): import and export ----------------------------------------
+
+HEIGHT_IMPORT_READ_S = 1.0        # read plus plan on the worker, wall time, at the worst run
+HEIGHT_IMPORT_SLACK_MS = 50.0
+MASK_IMPORT_SLACK_MS = 50.0
+TIP_SLACK_MS = 2.0
+OBJECT_IMPORT_ROWS = 200
+OBJECT_IMPORT_PARSE_S = 0.5
+OBJECT_IMPORT_SLACK_MS = 50.0
+REGION_SIZE = 64
+REGION_READ_S = 3.0
+REGION_SLACK_MS = 100.0
+EXPORT_GUI_MS = 16.0
+TRANSFER_RUNS = 5
+
+
+def transfer_window(make_window, game_root, tmp_path, monkeypatch):
+    """The real map with the window's background jobs recorded instead of
+    run: each worker step runs here, its wall timed, and is delivered as
+    the pool would deliver it."""
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    jobs = []
+
+    def record(name, operation, deliver):
+        jobs.append((name, operation, deliver))
+        return name
+    monkeypatch.setattr(window, "run_background", record)
+    settled(window)
+    return window, view, jobs
+
+
+def take_job(jobs, name):
+    index = next(i for i, job in enumerate(jobs) if job[0] == name)
+    return jobs.pop(index)
+
+
+def run_job(job):
+    """(the result or exception, the wall in s) of a recorded job's operation."""
+    started = perf_counter()
+    try:
+        result = job[1]()
+    except Exception as exc:
+        result = exc
+    return result, perf_counter() - started
+
+
+def timed_delivery(window, view, job, result):
+    """The delivery's GUI CPU with the layouts and repaint it causes."""
+    clock = cpu_ms()
+    quiet(window)
+    started = clock()
+    job[2](result)
+    settle_ui(window, view, frame=False)
+    return clock() - started
+
+
+def undo_to(window, entries):
+    doc = window.document
+    while len(doc.history.labels) > entries:
+        window.undo()
+    quiet(window)
+
+
+@pytest.mark.native_timing
+def test_height_import_budget(make_window, game_root, tmp_path, monkeypatch):
+    """A map-sized 16-bit PNG (the map's own export) imported to a range
+    10% taller: the read plus the plan on the worker within 1 s at the worst
+    of five runs; the commit (the plan's delivery: the masks, apply_shape and
+    the reseat, with the layouts and repaint) within a whole-map Round
+    heights (1-unit grid) + 50 ms at the median, timed the same way in the
+    same run, both warmed, each undone."""
+    from tededit import grey_images, raster_import
+    from tededit.raster_import import HeightImportOptions
+    window, view, jobs = transfer_window(make_window, game_root, tmp_path, monkeypatch)
+    hub, doc = window.controllers, window.document
+    samples, low, high = raster_import.export_samples(doc.heights, doc.height_scale)
+    png = tmp_path / "heights.png"
+    png.write_bytes(grey_images.encode_png16(samples))
+    options = HeightImportOptions(low, high + (high - low) * 0.1)
+    monkeypatch.setattr(hub.height.prompts, "confirm", lambda *args, **kwargs: True)
+    assert hub.height.set("round_step", 1.0)
+    clock = cpu_ms()
+
+    def import_round():
+        entries = len(doc.history.labels)
+        assert hub.transfer.import_heights(str(png), options)
+        job = take_job(jobs, "transfer.heights_read")
+        result, read_wall = run_job(job)
+        job[2](result)                          # no dialog: the options are given
+        plan_job = take_job(jobs, "transfer.heights_plan")
+        plan, plan_wall = run_job(plan_job)
+        before = doc.heights.copy()
+        spent = timed_delivery(window, view, plan_job, plan)
+        assert doc.history.labels[-1] == raster_import.HEIGHT_LABEL
+        changed = int((doc.heights != before).sum())
+        undo_to(window, entries)
+        return read_wall + plan_wall, spent, changed
+
+    def round_once():
+        entries = len(doc.history.labels)
+        before = doc.heights.copy()
+        quiet(window)
+        started = clock()
+        assert hub.height.round_heights()
+        settle_ui(window, view, frame=False)
+        spent = clock() - started
+        changed = int((doc.heights != before).sum())
+        undo_to(window, entries)
+        return spent, changed
+
+    import_round()                           # warm-up, both sides
+    round_once()
+    walls, imports, rounds = [], [], []
+    for _ in range(TRANSFER_RUNS):
+        wall, spent, changed = import_round()
+        walls.append(wall)
+        imports.append(spent)
+        spent, round_changed = round_once()
+        rounds.append(spent)
+    budget = percentile(rounds, .5) + HEIGHT_IMPORT_SLACK_MS
+    rows, cols = doc.heights.shape
+    result = dict(worker_s=[round(v, 3) for v in walls], commit=series(imports), round=series(rounds),
+                  budget_ms=round(budget, 2), changed=changed, round_changed=round_changed, grid=[cols, rows],
+                  read_budget_s=HEIGHT_IMPORT_READ_S)
+    RESULTS["height_import"] = result
+    print(f"PHASE8 height_import {result}", flush=True)
+    assert max(walls) <= HEIGHT_IMPORT_READ_S, result
+    assert percentile(imports, .5) <= budget, result
+
+
+@pytest.mark.native_timing
+def test_mask_import_budget(make_window, game_root, tmp_path, monkeypatch):
+    """A map-sized 8-bit mask (a left-to-right ramp) at 50% into a named,
+    unlocked texture slot: the commit (the plan's delivery, through
+    fill_window) within a direct whole-grid fill_window of the same cells
+    + 50 ms at the median, timed the same way in the same run, both warmed,
+    each undone."""
+    from PySide6.QtGui import QImage
+    from tededit import brushes, masking, raster_import, shaping
+    from tededit.raster_import import MaskImportOptions
+    window, view, jobs = transfer_window(make_window, game_root, tmp_path, monkeypatch)
+    hub, doc = window.controllers, window.document
+    rows, cols = doc.heights.shape
+    ramp = np.ascontiguousarray(np.tile(np.linspace(0, 255, cols).astype(np.uint8), (rows, 1)))
+    image = QImage(ramp.tobytes(), cols, rows, cols, QImage.Format.Format_Grayscale8).copy()
+    png = tmp_path / "mask.png"
+    assert image.save(str(png))
+    slot = next(s for s, name in enumerate(doc.layer_names) if name and not hub.texture.locked(s))
+    options = MaskImportOptions("texture", slot, 50.0)
+    clock = cpu_ms()
+
+    def import_round():
+        entries = len(doc.history.labels)
+        assert hub.transfer.import_mask(str(png), options)
+        job = take_job(jobs, "transfer.mask_read")
+        result, _wall = run_job(job)
+        job[2](result)
+        plan_job = take_job(jobs, "transfer.mask_plan")
+        inside, _wall = run_job(plan_job)
+        spent = timed_delivery(window, view, plan_job, inside)
+        assert doc.history.labels[-1] == raster_import.TEXTURE_MASK_LABEL
+        undo_to(window, entries)
+        return spent, inside
+
+    def fill_round(inside):
+        entries = len(doc.history.labels)
+        whole = slice(0, rows), slice(0, cols)
+        cells = shaping.Window(*whole, inside.astype(np.float32), np.zeros(inside.shape))
+        cells = masking.apply_to_window(doc, cells, hub.texture.filters())
+        quiet(window)
+        started = clock()
+        assert brushes.fill_window(doc, cells, "layers", slot, label="Fill")
+        settle_ui(window, view, frame=False)
+        spent = clock() - started
+        undo_to(window, entries)
+        return spent
+
+    _spent, inside = import_round()          # warm-up, both sides
+    fill_round(inside)
+    imports, fills = [], []
+    for _ in range(TRANSFER_RUNS):
+        imports.append(import_round()[0])
+        fills.append(fill_round(inside))
+    budget = percentile(fills, .5) + MASK_IMPORT_SLACK_MS
+    result = dict(commit=series(imports), fill=series(fills), budget_ms=round(budget, 2),
+                  cells=int(inside.sum()), grid=[cols, rows])
+    RESULTS["mask_import"] = result
+    print(f"PHASE8 mask_import {result}", flush=True)
+    assert percentile(imports, .5) <= budget, result
+
+
+@pytest.mark.native_timing
+def test_brush_image_stamp_budget(make_window, game_root, tmp_path):
+    """As the masked stamp gate: a Raise stroke of 20 moves at the quarter
+    point, plain and then with a 128-square brush image (a cone inscribed
+    in the square), each side warmed by an untimed stroke: the image
+    stamp's median within the plain median + 2 ms, writing at least 80% of
+    the plain stroke's vertices."""
+    from PySide6.QtGui import QImage
+    window, view, hub = raise_window(make_window, game_root, tmp_path)
+    doc = window.document
+    rows, cols = doc.heights.shape
+    gx, gy = (cols - 1) / 4.0, (rows - 1) / 4.0
+    step = RADIUS / 4.0 / 20.0
+    side = 128
+    y, x = np.mgrid[0:side, 0:side]
+    distance = np.hypot(x - (side - 1) / 2, y - (side - 1) / 2) / ((side - 1) / 2)
+    cone = np.ascontiguousarray((np.clip(1.0 - distance, 0.0, 1.0) * 255).astype(np.uint8))
+    image = QImage(cone.tobytes(), side, side, side, QImage.Format.Format_Grayscale8).copy()
+    png = tmp_path / "tip.png"
+    assert image.save(str(png))
+    raise_stroke(window, view, hub, gx, gy, step)          # warm-up, plain
+    plain, plain_frames, plain_written = raise_stroke(window, view, hub, gx, gy, step)
+    assert hub.height.load_tip(str(png))
+    assert wait_for(lambda: hub.height.tip is not None, 10000)
+    assert hub.height.tip_active()
+    settled(window)
+    raise_stroke(window, view, hub, gx, gy, step)          # warm-up, the image
+    tipped, tip_frames, tip_written = raise_stroke(window, view, hub, gx, gy, step)
+    budget = percentile(plain, .5) + TIP_SLACK_MS
+    result = dict(tip=series(tipped), plain=series(plain), budget_ms=round(budget, 2),
+                  tip_frame=series(tip_frames), plain_frame=series(plain_frames), moves=MOVES,
+                  written=tip_written, plain_written=plain_written,
+                  written_share=round(tip_written / max(plain_written, 1), 3))
+    RESULTS["brush_image_stamp_ms"] = result
+    print(f"PHASE8 brush_image_stamp {result}", flush=True)
+    assert result["written_share"] >= 0.8, result
+    assert percentile(tipped, .5) <= budget, result
+
+
+@pytest.mark.native_timing
+def test_object_import_budget(make_window, game_root, tmp_path, monkeypatch):
+    """200 rows exported from the map's own objects (those nearest the
+    centre): read_table within 0.5 s on the worker at the worst of five;
+    the commit (the read's delivery: type resolution, the binary32 checks,
+    place_prefab, the selection and the views) within a direct place_prefab
+    of the same placements, with the selection, + 50 ms at the median,
+    timed the same way in the same run, both warmed, each undone."""
+    from tededit import object_table
+    window, view, jobs = transfer_window(make_window, game_root, tmp_path, monkeypatch)
+    hub, doc = window.controllers, window.document
+    objects = hub.objects
+    assert hub.session_controller.set("tool", "Select")
+    ids = bulk_targets(doc, OBJECT_IMPORT_ROWS)
+    table = tmp_path / "objects.csv"
+    records = object_table.records(doc, ids, objects.provider.type_name)
+    table.write_bytes(object_table.to_csv(records).encode("utf-8"))
+    rows, problems = object_table.read_table(table, doc.kind)
+    assert not problems and len(rows) == OBJECT_IMPORT_ROWS
+    placements, bad = hub.transfer._placements(doc, rows, "line")
+    assert not bad, bad[:3]
+    clock = cpu_ms()
+
+    def import_round():
+        entries = len(doc.history.labels)
+        hub.transfer.import_objects(str(table))
+        job = take_job(jobs, "transfer.objects_read")
+        result, wall = run_job(job)
+        count = len(doc.objects)
+        spent = timed_delivery(window, view, job, result)
+        assert len(doc.objects) == count + OBJECT_IMPORT_ROWS
+        undo_to(window, entries)
+        return wall, spent
+
+    def place_round():
+        entries = len(doc.history.labels)
+        quiet(window)
+        started = clock()
+        placed = doc.place_prefab(objects.provider, placements, label="Import objects", absolute_z=True)
+        objects.select(placed.ids)
+        settle_ui(window, view, frame=False)
+        spent = clock() - started
+        undo_to(window, entries)
+        return spent
+
+    import_round()                           # warm-up, both sides
+    place_round()
+    walls, imports, places = [], [], []
+    for _ in range(TRANSFER_RUNS):
+        wall, spent = import_round()
+        walls.append(wall)
+        imports.append(spent)
+        places.append(place_round())
+    budget = percentile(places, .5) + OBJECT_IMPORT_SLACK_MS
+    result = dict(parse_s=[round(v, 3) for v in walls], commit=series(imports), place=series(places),
+                  budget_ms=round(budget, 2), rows=OBJECT_IMPORT_ROWS, parse_budget_s=OBJECT_IMPORT_PARSE_S)
+    RESULTS["object_import"] = result
+    print(f"PHASE8 object_import {result}", flush=True)
+    assert max(walls) <= OBJECT_IMPORT_PARSE_S, result
+    assert percentile(imports, .5) <= budget, result
+
+
+def busiest_square(document, size):
+    """(x0, y0, count) of the size-square vertex window holding the most objects."""
+    rows, cols = document.heights.shape
+    counts = np.zeros((rows, cols), dtype=np.int64)
+    for obj in document.objects:
+        x, y = obj.position[:2]
+        if 0 <= x <= (cols - 1) * 20.0 and 0 <= y <= (rows - 1) * 20.0:
+            counts[int(round(y / 20.0)), int(round(x / 20.0))] += 1
+    total = np.pad(counts.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    sums = total[size:, size:] - total[:-size, size:] - total[size:, :-size] + total[:-size, :-size]
+    y0, x0 = np.unravel_index(int(np.argmax(sums)), sums.shape)
+    return int(x0), int(y0), int(sums[y0, x0])
+
+
+@pytest.mark.native_timing
+def test_region_import_budget(make_window, game_root, tmp_path, monkeypatch):
+    """A 64-square region of a copy of the real map, the one holding the
+    most objects, imported half the map away: the read (open and snapshot)
+    within 3 s on the worker at the worst of five; the commit (the plan's
+    delivery: slot names, three planes, the reseat and the clones) within
+    an apply_shape of the same window plus a Paste of the same objects
+    + 100 ms at the median, timed the same way in the same run, both
+    warmed, each undone. The object count is recorded."""
+    from shutil import copyfile
+    from tededit.document import IMPORT_REGION
+    from tededit.region_import import RegionOptions
+    window, view, jobs = transfer_window(make_window, game_root, tmp_path, monkeypatch)
+    hub, doc = window.controllers, window.document
+    objects = hub.objects
+    source = tmp_path / "source.ted"
+    copyfile(doc.path, source)
+    rows, cols = doc.heights.shape
+    x0, y0, count = busiest_square(doc, REGION_SIZE)
+    tx, ty = (x0 + cols // 2) % (cols - REGION_SIZE), (y0 + rows // 2) % (rows - REGION_SIZE)
+    options = RegionOptions((x0, y0, REGION_SIZE, REGION_SIZE), (tx, ty))
+    monkeypatch.setattr(hub.transfer.prompts, "ask", lambda *args, **kwargs: "Skip")
+    clock = cpu_ms()
+    target_rows, target_cols = slice(ty, ty + REGION_SIZE), slice(tx, tx + REGION_SIZE)
+    inside = [o.objectid for o in doc.objects
+              if x0 * 20.0 <= o.position[0] <= (x0 + REGION_SIZE - 1) * 20.0
+              and y0 * 20.0 <= o.position[1] <= (y0 + REGION_SIZE - 1) * 20.0]
+    found = {}
+
+    def import_round():
+        entries = len(doc.history.labels)
+        assert hub.transfer.import_region(str(source), options)
+        job = take_job(jobs, "transfer.region_read")
+        result, read_wall = run_job(job)
+        assert not isinstance(result, Exception), result
+        job[2](result)
+        plan_job = take_job(jobs, "transfer.region_plan")
+        plan, _wall = run_job(plan_job)
+        assert not isinstance(plan, Exception), plan
+        found.update(heights=plan.heights, objects=len(plan.objects), skipped=len(plan.skipped))
+        spent = timed_delivery(window, view, plan_job, plan)
+        assert doc.history.labels[-1] == IMPORT_REGION
+        undo_to(window, entries)
+        return read_wall, spent
+
+    def baseline_round():
+        entries = len(doc.history.labels)
+        clipboard = doc.copy_objects(inside, provider=None)
+        cx, cy = (tx + REGION_SIZE / 2) * 20.0, (ty + REGION_SIZE / 2) * 20.0
+        quiet(window)
+        started = clock()
+        doc.apply_shape(target_rows, target_cols, found["heights"], label="Shape", offsets=doc.ground_offsets())
+        doc.paste_objects(objects.provider, clipboard, cx, cy)
+        settle_ui(window, view, frame=False)
+        spent = clock() - started
+        undo_to(window, entries)
+        return spent
+
+    import_round()                           # warm-up, both sides
+    baseline_round()
+    walls, imports, baselines = [], [], []
+    for _ in range(TRANSFER_RUNS):
+        wall, spent = import_round()
+        walls.append(wall)
+        imports.append(spent)
+        baselines.append(baseline_round())
+    budget = percentile(baselines, .5) + REGION_SLACK_MS
+    result = dict(read_s=[round(v, 3) for v in walls], commit=series(imports), baseline=series(baselines),
+                  budget_ms=round(budget, 2), objects=found["objects"], skipped=found["skipped"],
+                  in_square=count, rect=[x0, y0, REGION_SIZE], target=[tx, ty], read_budget_s=REGION_READ_S)
+    RESULTS["region_import"] = result
+    print(f"PHASE8 region_import {result}", flush=True)
+    assert max(walls) <= REGION_READ_S, result
+    assert percentile(imports, .5) <= budget, result
+
+
+@pytest.mark.native_timing
+def test_export_command_gui_cost(make_window, game_root, tmp_path, monkeypatch):
+    """The GUI CPU from the command until its job is queued (the plane copy;
+    for objects the records) within 16 ms at the median of five after one
+    untimed run, for the 16-bit PNG and for All objects; the worker walls
+    recorded."""
+    window, view, jobs = transfer_window(make_window, game_root, tmp_path, monkeypatch)
+    transfer = window.controllers.transfer
+    clock = cpu_ms()
+    commands = {"png": (lambda path: transfer.export_heights("png", path), "transfer.export_heights_write", ".png"),
+                "objects": (lambda path: transfer.export_objects("all", path), "transfer.export_objects_write",
+                            ".csv")}
+    result = {}
+    for key, (command, job_name, suffix) in commands.items():
+        gui, walls = [], []
+        for n in range(TRANSFER_RUNS + 1):
+            path = str(tmp_path / f"export{n}{suffix}")
+            quiet(window)
+            started = clock()
+            assert command(path)
+            spent = clock() - started
+            job = take_job(jobs, job_name)
+            value, wall = run_job(job)
+            assert not isinstance(value, Exception), value
+            job[2](value)
+            if n:                                  # the first run is the warm-up
+                gui.append(spent)
+                walls.append(wall)
+        result[key] = dict(gui=series(gui), worker_s=[round(v, 3) for v in walls])
+    result["budget_ms"] = EXPORT_GUI_MS
+    RESULTS["export_gui"] = result
+    print(f"PHASE8 export_gui {result}", flush=True)
+    for key in commands:
+        assert result[key]["gui"]["median"] <= EXPORT_GUI_MS, result
