@@ -21,7 +21,8 @@ import zlib
 
 import numpy as np
 
-from .. import seeded, splines, symmetry
+from ..document import footprint_refusal
+from .. import kernel, seeded, splines, symmetry
 from ..gameplay import team_of
 from ..palette import Palette
 from ..placement_tools import cell_free, footprint_cells, world_cell
@@ -47,7 +48,8 @@ class SplinePlan:
     status reports."""
 
     def __init__(self, positions=(), headings=(), choices=(), dropped=0, skipped=0, step=None,
-                 fallback=False, missing=0, mirrored=0, team=0):
+                 fallback=False, missing=0, mirrored=0, team=0, refusal=""):
+        self.refusal = refusal     # why Skip occupied cannot judge the cells (an unknown footprint)
         self.positions, self.headings, self.choices = tuple(positions), tuple(headings), tuple(choices)
         self.dropped, self.skipped, self.missing = dropped, skipped, missing
         self.step, self.fallback = step, fallback
@@ -65,7 +67,8 @@ class SplineTool:
         self._overlay = None
         self._plan = SplinePlan()
         self._map = None           # (key, MapInputs): terrain, passability, blocked cells, bounds
-        self._footprints = {}      # type crc -> obstacle footprint (dims or None)
+        self._footprints = {}      # type crc -> raw footprint state (previews only)
+        self._footprints_revision = None   # the document's footprint revision they were read at
         self._catalogue = None     # the game data and catalogue the footprints were read from
         self._choices = None       # (key, {upper name: TemplateChoice})
         self._editable = None      # (key, the map's objects are editable)
@@ -146,6 +149,12 @@ class SplineTool:
         self._catalogue = self._catalogue_state()
         self._footprints = {}
         self._choices = self._map = None
+
+    def footprints_changed(self):
+        """The host delivered footprints: the retained states and blocked
+        cells are read again at idle, and a pending preview follows."""
+        self._footprints, self._map = {}, None
+        self.schedule_prepare()
 
     # -- retained inputs -----------------------------------------------------
 
@@ -276,7 +285,7 @@ class SplineTool:
 
     def _inputs(self, doc):
         """The document reads the preview needs, once per map edit (prepare)."""
-        key = (id(doc), self._edits, id(doc.objects))
+        key = (id(doc), self._edits, id(doc.objects), doc.footprint_revision())
         if self._map is not None and self._map[0] == key:
             return self._map[1]
         land = doc.kind == "land" and doc.heights is not None
@@ -286,24 +295,43 @@ class SplineTool:
             extent = (0.0, 0.0, (w - 1) * 20.0, (h - 1) * 20.0)
             bounds = doc.playable_bounds()
             # MapDocument.obstacle_cells over the retained footprints: a map
-            # edit reads only the footprints of types new to the session.
-            blocked = set()
-            for obj in doc.objects:
-                dims = self._footprint(doc, obj.type_crc) if obj.type_crc is not None else None
-                if dims:
-                    blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
+            # edit reads only the footprints of types new to the session. A
+            # failed one leaves the cells unknown: Skip occupied refuses.
+            blocked, refusal = set(), ""
+            try:
+                for obj in doc.objects:
+                    dims = self._retained(doc, obj.type_crc) if obj.type_crc is not None else None
+                    if dims:
+                        blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
+            except kernel.WriteRefusal as exc:
+                blocked, refusal = set(), kernel.error_message(exc)
         else:
-            world, bounds, blocked = None, None, set()
+            world, bounds, blocked, refusal = None, None, set(), ""
             extent = _space_extent(doc)
         inputs = dict(land=land, world=world, extent=extent, bounds=bounds, blocked=frozenset(blocked),
-                      passability=doc.passability)
+                      passability=doc.passability, refusal=refusal)
         self._map = (key, inputs)
         return inputs
 
     def _footprint(self, doc, crc):
+        """The type's raw footprint state, read once per footprint revision
+        (prepare warms it; it never raises): the preview's state only."""
+        revision = doc.footprint_revision()
+        if self._footprints_revision != revision:
+            self._footprints, self._footprints_revision = {}, revision
         if crc not in self._footprints:
-            self._footprints[crc] = doc.obstacle_footprint(crc) if doc.kind == "land" else None
+            self._footprints[crc] = doc.footprint_state(crc) if doc.kind == "land" else None
         return self._footprints[crc]
+
+    def _retained(self, doc, crc):
+        """The type's footprint for the preview: the retained state, a failed
+        one refused with the document's reason. Never staged on: apply reads
+        the current states through MapDocument.known_footprint."""
+        state = self._footprint(doc, crc)
+        refusal = footprint_refusal(crc, state)
+        if refusal is not None:
+            raise refusal
+        return state
 
     def _palette_choices(self):
         provider = self.c.provider
@@ -349,8 +377,17 @@ class SplineTool:
                                        heading_offset=offset, fixed_heading=offset, rng=rng)
         choices, missing = self._types(rng, len(raw))
         inputs = self._inputs(doc)
-        x0, y0, x1, y1 = inputs["extent"]
         skip = c.get("spline_skip_occupied") and inputs["land"] and inputs["passability"] is not None
+        if skip and inputs["refusal"]:
+            return SplinePlan(step=interval, fallback=fallback, refusal=inputs["refusal"])
+        try:
+            return self._plan_positions(doc, inputs, raw, choices, skip, interval, fallback, missing)
+        except kernel.WriteRefusal as exc:       # a placed type's footprint is unknown
+            return SplinePlan(step=interval, fallback=fallback, refusal=kernel.error_message(exc))
+
+    def _plan_positions(self, doc, inputs, raw, choices, skip, interval, fallback, missing):
+        c = self.c
+        x0, y0, x1, y1 = inputs["extent"]
         blocked = set(inputs["blocked"]) if skip else None
         positions, headings, kept = [], [], []
         dropped = skipped = 0
@@ -383,7 +420,7 @@ class SplineTool:
                 if not cell_free(*world_cell(x, y), inputs["passability"], blocked, inputs["bounds"]):
                     skipped += 1
                     continue
-                dims = self._footprint(doc, type_crc(choice))
+                dims = self._retained(doc, type_crc(choice))
                 if dims:
                     # Earlier points block later ones (Cell Snap's occupancy).
                     blocked.update(footprint_cells(x, y, float(np.float32(heading)), *dims))
@@ -412,7 +449,7 @@ class SplineTool:
                         if not cell_free(*world_cell(mx, my), inputs["passability"], blocked, inputs["bounds"]):
                             skipped += 1
                             continue
-                        dims = self._footprint(doc, type_crc(choice))
+                        dims = self._retained(doc, type_crc(choice))
                         if dims:
                             blocked.update(footprint_cells(mx, my, float(np.float32(angle)), *dims))
                     positions.append((mx, my))
@@ -471,6 +508,8 @@ class SplineTool:
             return ""
         if len(set(self.points)) < 2:
             return "Spline: click the next point (Enter places, Backspace removes the last, Esc cancels)"
+        if plan.refusal:
+            return f"Spline: Skip occupied cannot judge the cells: {plan.refusal}"
         text = f"Spline: {len(plan.positions)} objects"
         if plan.step is not None:
             text += f" every {plan.step:.1f} units"
@@ -507,6 +546,21 @@ class SplineTool:
         # rebuild it from the retained inputs (as the preview would be).
         self.update()
         plan = self._plan
+        if plan.refusal:
+            c.report("error", f"Spline not placed: {plan.refusal}")
+            return False
+        if (c.get("spline_skip_occupied") and doc.kind == "land" and doc.heights is not None
+                and doc.passability is not None):
+            # Staging: every footprint the plan consulted
+            # (the map's objects' and the placed types'), as the document
+            # now has it; never the preview's retained states.
+            try:
+                for crc in ({obj.type_crc for obj in doc.objects if obj.type_crc is not None}
+                            | {type_crc(choice) for choice in plan.choices}):
+                    doc.known_footprint(crc)
+            except kernel.WriteRefusal as exc:
+                c.report("error", f"Spline not placed: {kernel.error_message(exc)}")
+                return False
         if not plan.positions:
             reason = ("choose a type to place" if plan.missing and c.get("spline_types") != "Palette"
                       else "add types to the palette" if plan.missing

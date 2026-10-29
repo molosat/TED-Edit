@@ -271,8 +271,8 @@ def test_cancelled_raises_and_unknown_rule_refused():
     doc = gameplay_map([make() for make in BASES])
     with pytest.raises(lint.Cancelled):
         check(doc, lint.RULES, cancelled=lambda: True)
-    with pytest.raises(ValueError, match="Unknown check rule C11"):
-        check(doc, ("C11",))
+    with pytest.raises(ValueError, match="Unknown check rule C12"):
+        check(doc, ("C12",))
 
 
 def test_a_failing_rule_is_reported_not_raised(monkeypatch):

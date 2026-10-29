@@ -448,7 +448,7 @@ def load_map(path: str | Path) -> MapModel:
     return _model_from_tree(path, modules.format.parse(path.read_bytes()), modules)
 
 
-def _model_from_tree(path, ted, modules, *, planes=None):
+def _model_from_tree(path, ted, modules, *, planes=None, persist_cache=True):
     ted_objects, ted_paint = modules.objects, modules.paint
     ted_passability, ted_terrain = modules.passability, modules.terrain
 
@@ -511,12 +511,16 @@ def _model_from_tree(path, ted, modules, *, planes=None):
     extent = None
     try:
         kind = document_kind(ted) or "unknown"
+        if kind == "unknown":
+            # A header kind the kernel does not support: the frame is
+            # unknown, never land or space (every frame reader sees it here).
+            raise ValueError("unsupported map kind in the header (c:0 m:0x01)")
         if kind == "space":
             extent = space_extent(ted)
     except Exception as exc:
         errors["frame"] = error_message(exc)
     from .features import read
-    features, feature_errors = read(ted)
+    features, feature_errors = read(ted) if persist_cache else read(ted, persist_cache=False)
     errors.update(feature_errors)
     return MapModel(
         path, width, height, heights, layers, light, passability,
@@ -536,8 +540,10 @@ class EditableMap:
 
 
 @paused
-def open_document(path: str | Path | None, data: bytes | None = None) -> EditableMap:
-    """Read exact signed samples, without quantizing the viewer's float plane."""
+def open_document(path: str | Path | None, data: bytes | None = None, *,
+                  persist_cache: bool = True) -> EditableMap:
+    """Read exact signed samples, without quantizing the viewer's float plane.
+    ``persist_cache`` false never writes a disk cache (features.read)."""
     modules = _modules(editing=False)
     if path is None and data is None:
         raise ValueError("An untitled document requires map bytes")
@@ -547,7 +553,8 @@ def open_document(path: str | Path | None, data: bytes | None = None) -> Editabl
     # it to the read cache; nothing writes to it.
     tree = parse_sealed(original, modules.format)
     planes = {}
-    model = _model_from_tree(path, tree, modules, planes=planes)
+    model = (_model_from_tree(path, tree, modules, planes=planes) if persist_cache
+             else _model_from_tree(path, tree, modules, planes=planes, persist_cache=False))
     heights = None
     if model.heights is not None:
         grid = planes["grid"]

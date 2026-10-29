@@ -47,12 +47,13 @@ class FakeGameData:
 @pytest.fixture
 def catalogue(monkeypatch):
     pytest.importorskip("PySide6")
+    from tededit import catalogue as catalogue_module
     from tededit.ui import background
     game = FakeGameData()
     def editor_data(root, *, patches):
         assert patches is False
         return game
-    monkeypatch.setattr(background, "GameData", editor_data)
+    monkeypatch.setattr(catalogue_module, "GameData", editor_data)   # the seam moved with it (M6)
     return background.build_xml_catalogue("fake")
 
 
@@ -71,6 +72,7 @@ def test_background_catalogue_order_and_direct_children(catalogue):
 @pytest.fixture
 def filtered_catalogue(monkeypatch):
     pytest.importorskip("PySide6")
+    from tededit import catalogue as catalogue_module
     from tededit.ui import background
     game = FakeGameData()
     game.files["DATA/XML/B.XML"] = b'''<Root>
@@ -87,7 +89,7 @@ def filtered_catalogue(monkeypatch):
     def editor_data(root, *, patches):
         assert patches is False
         return game
-    monkeypatch.setattr(background, "GameData", editor_data)
+    monkeypatch.setattr(catalogue_module, "GameData", editor_data)   # the seam moved with it (M6)
     return background.build_xml_catalogue("fake")
 
 
@@ -230,6 +232,7 @@ def test_background_failure_disables_xml_without_disturbing_harvested(monkeypatc
     pytest.importorskip("PySide6")
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication
+    from tededit import catalogue as catalogue_module
     from tededit.ui import background, main_window
     app = QApplication.instance() or QApplication([])
     settings = QSettings(str(tmp_path / "xml.ini"), QSettings.Format.IniFormat)
@@ -245,7 +248,7 @@ def test_background_failure_disables_xml_without_disturbing_harvested(monkeypatc
     def editor_data(root, *, patches):
         assert patches is False
         return game
-    monkeypatch.setattr(background, "GameData", editor_data)
+    monkeypatch.setattr(catalogue_module, "GameData", editor_data)   # the seam moved with it (M6)
     window = main_window.MainWindow()
     window.show_document(MapDocument.from_bytes(fx.land_map()))
     window.set_game_folder(tmp_path)

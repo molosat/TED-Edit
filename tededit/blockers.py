@@ -5,12 +5,17 @@ A ``BlockerIndex`` holds each object's position and a reach: the largest
 corner distance of its type's obstacle footprint and runtime occupancy
 rectangles (plus a cell), and its raised base shield's radius (plus two
 cells). A query tests only the objects whose reach covers the vertex, with
-the document's own cell sets: ``object_cells`` (occupied), ``_footprint_cells``
-(the 2D obstacle footprint) and ``placement_tools.shield_ring_cells``.
+the document's own cell sets: ``object_cells`` (occupied), the 2D obstacle
+footprint from ``footprint_state`` (``placement_tools.footprint_cells``) and
+``placement_tools.shield_ring_cells``. A read-only query: it never calls
+the edits' refusing ``known_footprint``.
 
 Types whose footprint, occupancy or shield the document cannot answer yet
 (no game data, or still resolving on a worker) have no reach and name
-nothing; the index never resolves one itself."""
+nothing; the index never resolves one itself. A type whose footprint failed
+to resolve (placement_tools.Unresolved) is neither clear nor blocked: within
+UNKNOWN_REACH of it (or its other reach) the readout names it as unknown,
+and its readable occupancy and shield still answer."""
 
 import math
 from dataclasses import dataclass
@@ -19,11 +24,14 @@ import numpy as np
 
 CELL = 20.0
 MAX_LISTED = 3
+# How near an object whose footprint failed to resolve the readout calls a
+# vertex unknown: its extent is unknown, so a few cells around it.
+UNKNOWN_REACH = 5 * CELL
 
 
 @dataclass(frozen=True)
 class Blocker:
-    kind: str           # "occupied", "footprint" or "shield"
+    kind: str           # "occupied", "footprint", "shield" or "unknown" (the footprint failed to resolve)
     objectid: int
     type_crc: int
 
@@ -38,9 +46,14 @@ def _corner_reach(dims):
 
 
 def _type_reach(document, type_crc):
+    from .placement_tools import is_unresolved
     reach = 0.0
-    footprint = document.obstacle_footprint(type_crc)
-    if footprint:
+    # A readout, not an edit: a failed footprint names nothing (as one still
+    # resolving), the way the analysis layers draw nothing for it.
+    footprint = document.footprint_state(type_crc)
+    if is_unresolved(footprint):
+        reach = UNKNOWN_REACH
+    elif footprint:
         reach = max(reach, _corner_reach(footprint) + CELL)
     occupancy = document.occupancy(type_crc)
     if occupancy:
@@ -104,14 +117,18 @@ def blockers_at(document, index, ix, iy):
     near = np.nonzero(np.hypot(index.x - px, index.y - py) <= index.reach)[0]
     if not len(near):
         return ()
-    from .placement_tools import shield_ring_cells
+    from .placement_tools import footprint_cells, is_unresolved, shield_ring_cells
     cell = (int(ix), int(iy))
     found = []
     for i in sorted(near, key=lambda k: index.objects[k].objectid):
         obj = index.objects[i]
+        state = document.footprint_state(obj.type_crc)
         if cell in document.object_cells(obj.objectid):
             found.append(Blocker("occupied", obj.objectid, obj.type_crc))
-        elif cell in document._footprint_cells(obj.type_crc, obj.position, obj.rotation[2]):
+        elif is_unresolved(state):
+            if math.hypot(obj.position[0] - px, obj.position[1] - py) <= UNKNOWN_REACH:
+                found.append(Blocker("unknown", obj.objectid, obj.type_crc))
+        elif state and cell in footprint_cells(*obj.position[:2], obj.rotation[2], *state):
             found.append(Blocker("footprint", obj.objectid, obj.type_crc))
         shield = document.shield_occupation(obj.type_crc)
         if shield and cell in shield_ring_cells(obj.position[0], obj.position[1], shield[0]):
@@ -120,17 +137,30 @@ def blockers_at(document, index, ix, iy):
 
 
 def describe(found, names):
-    """The readout's suffix: '' or ' | blocked by A #1, B #2 (footprint), shield of C #3 +n more'."""
+    """The readout's suffix: '' or ' | blocked by A #1, B #2 (footprint),
+    shield of C #3 +n more', then '; footprint unknown: D #4' for objects
+    whose footprint failed to resolve (neither clear nor blocked)."""
     if not found:
         return ""
-    items = []
-    for blocker in found[:MAX_LISTED]:
-        name = names.get(blocker.type_crc) or f"0x{blocker.type_crc:08X}"
+
+    def name(blocker):
+        return names.get(blocker.type_crc) or f"0x{blocker.type_crc:08X}"
+
+    def listed(blockers, label):
+        more = f" +{len(blockers) - MAX_LISTED} more" if len(blockers) > MAX_LISTED else ""
+        return ", ".join(label(b) for b in blockers[:MAX_LISTED]) + more
+
+    def label(blocker):
         if blocker.kind == "shield":
-            items.append(f"shield of {name} #{blocker.objectid}")
-        elif blocker.kind == "footprint":
-            items.append(f"{name} #{blocker.objectid} (footprint)")
-        else:
-            items.append(f"{name} #{blocker.objectid}")
-    more = f" +{len(found) - MAX_LISTED} more" if len(found) > MAX_LISTED else ""
-    return " | blocked by " + ", ".join(items) + more
+            return f"shield of {name(blocker)} #{blocker.objectid}"
+        if blocker.kind == "footprint":
+            return f"{name(blocker)} #{blocker.objectid} (footprint)"
+        return f"{name(blocker)} #{blocker.objectid}"
+    known = [b for b in found if b.kind != "unknown"]
+    unknown = [b for b in found if b.kind == "unknown"]
+    parts = []
+    if known:
+        parts.append("blocked by " + listed(known, label))
+    if unknown:
+        parts.append("footprint unknown: " + listed(unknown, lambda b: f"{name(b)} #{b.objectid}"))
+    return " | " + "; ".join(parts)

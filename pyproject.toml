@@ -15,6 +15,9 @@ test = ["pytest"]
 [project.gui-scripts]
 tededit = "tededit.__main__:main"
 
+[project.scripts]
+tededit-cli = "tededit.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["tededit*"]
 

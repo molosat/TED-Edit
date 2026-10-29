@@ -158,3 +158,22 @@ def test_space_map_disables_the_layer(make_window, app):
     assert not state.enabled
     window.controllers.view.set("slope_visible", True)
     assert window.controllers.overlays.slope() is None
+
+
+def test_an_older_requests_worker_failure_is_stale(shape_window, bumpy_map, jobs):
+    """request A, then B; B's result is shown; A's
+    worker failure arriving last is stale: B's result stays, no error."""
+    window = shape_window
+    overlays = window.controllers.overlays
+    found = []
+    overlays.status.connect(lambda level, text: found.append((level, text)))
+    first = turn_on(window, jobs)
+    assert overlays.request_slope()
+    assert deliver(jobs.pop())
+    shown = overlays.slope()
+    assert shown is not None
+    _name, _operation, delivered = first
+    assert not delivered(RuntimeError("worker failed"))
+    assert overlays.slope() is shown and window.view._slope_item is not None
+    assert not [entry for entry in found if entry[0] == "error"]
+    assert not overlays._timer.isActive() and not jobs

@@ -82,7 +82,8 @@ PREBUILD_DELAY_MS = 500
 
 def layer_setting(key):
     return key in ("protect.regions", "object_layers.rows") or (
-        key.startswith("view.") and (key.endswith(("_visible", "_opacity")) or key == "view.faction_filter"))
+        key.startswith("view.") and (key.endswith(("_visible", "_opacity"))
+                                     or key in ("view.faction_filter", "view.openness_class")))
 
 
 class RightPanel(QWidget):

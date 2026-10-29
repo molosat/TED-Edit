@@ -42,6 +42,37 @@ TED-Edit looks for your game installation automatically, including Steam
 installations. If it hasn't found the right folder, choose
 **Settings > Game folder…** and select the game folder containing `Data`.
 
+### Profiles
+
+A profile is a named set of the **mod folder**, the **game folder** and the
+**test slot**. Switch between them with the **Profile** box at the right of
+the menu bar (Legacy), on Modern's Settings page, or in
+**Settings > Profiles**. TED-Edit first checks that the profile's folders
+exist: if one is missing it says so and changes nothing. Otherwise it writes
+the three settings and reloads the game data in the background; a prefab
+waiting to be placed must be chosen again.
+
+**Default** is the settings you had when TED-Edit started. It lives in
+memory until you save a profile change. The **Settings > Profiles** commands:
+
+- **Save settings as profile...** saves the current three settings under a
+  name (it asks before replacing one) and makes it active.
+- **Update profile from current settings** stores the current settings in
+  the active profile. Choosing a folder with **Game folder…** or
+  **Choose mod folder…** never changes a profile by itself.
+- **Rename profile...** and **Delete profile** work on the active profile;
+  Default cannot be renamed or deleted. Deleting the active profile switches
+  to Default, applying its settings and reloading the game data; when one of
+  Default's folders no longer exists, the profile is not deleted (switch to
+  another profile first).
+
+Profiles are kept in `profiles.json` in your user library, beside
+`prefabs.json`: `%APPDATA%\tededit`, or the folder the
+`TEDEDIT_USER_LIBRARY` environment variable names. Each write re-reads the
+file, so a profile another TED-Edit window saved is kept. A file TED-Edit
+cannot read, or one written by a newer version, is never rewritten; the
+commands are disabled and say why.
+
 TED-Edit reads the game's data the way the game does, including the retail
 patch archives. Textures, maps and type names match what the game shows.
 The Add Object list of XML types follows Petroglyph's editor, which does not
@@ -408,7 +439,11 @@ fields it adds:
   `(footprint)`. Up to three are listed, then `+n more`. Only types whose
   footprints have already been read count: TED-Edit reads them in the
   background after game data loads and never on a cursor move, so a type
-  still loading names nothing until it arrives. After the objects change,
+  still loading names nothing until it arrives. An object whose footprint
+  could not be read (its model, sizes, proxy or variant chain) is neither
+  clear nor blocked: within five cells of it the readout adds
+  `footprint unknown: Wall #21`, and its shield still reports as usual.
+  After the objects change,
   the field returns once the cursor rests for a moment, and it is not shown
   while a mouse button is held.
 
@@ -447,6 +482,10 @@ The **Layers** dock has visibility checkboxes and opacity sliders for:
 - **AI Zones**.
 - **Slope** (land maps): the slope heat map, described below.
 - **Footprints** (land maps): each object's obstacle rectangle, described below.
+- **Openness (chokes)** (land maps): how far each spot is from the nearest
+  obstacle, described below.
+- **Symmetry differences** (land maps): where the map breaks the live mirror,
+  described below.
 
 **Elevation colours** adds a height colour ramp to the 2D terrain.
 The texture legend associates slot colours with texture names.
@@ -486,15 +525,84 @@ cells are separate and unchanged.
 
 TED-Edit computes the layer in the background from the footprints it has
 already read. Types still being read show nothing at first: the status bar
-counts them, and the layer recomputes when they arrive. The selected
+counts them, and the layer recomputes when they arrive. Types whose model or
+sizes could not be read show nothing and stay in that count. The selected
 objects' cells are outlined in yellow, in 2D and 3D; changing the selection
 updates only the outlines. After an object or height edit the layer
 recomputes once, and not during a drag or stroke.
+
+The **Openness (chokes)** layer is off by default. It colours each vertex a
+unit of the chosen class can cross by its distance, in world units, to the
+nearest obstacle: red within 60 units (a narrow passage), then orange, yellow
+and green from 400 units on. An obstacle is any of:
+
+- a passability code the class cannot cross, by the measured passability
+  matrix (the same one the legend and the Balance report use);
+- an object's obstacle footprint (the rectangles the Footprints layer shows);
+- the area outside the playable bounds.
+
+Choose the class with **Openness class** under the layer's checkbox:
+Ground infantry, Ground vehicle (the default) or Hover. Hidden objects count, as they do
+in game. TED-Edit computes the layer in the background; the status bar
+reports how many crossable vertices lie within 60 units of an obstacle, and
+how many object types are still being read (they count once they arrive) or
+could not be read (an obstacle whose model or sizes are unreadable). Those
+types are not counted as obstacles, so the layer may show more room than
+the game has; switching game or reloading the catalogue reads them again.
+The layer shows at 60% opacity in the 2D map and 50% in the 3D view, and
+recomputes once after a height, passability, object or bounds edit, not
+during a stroke or drag.
+
+The **Symmetry differences** layer compares the map with its image under the
+live mirror mode (**Mirror** in the Tools settings; see Symmetry). With the
+mirror Off it is disabled, and its tooltip says so. It marks:
+
+- orange: vertices whose height differs from their mirror image by more than
+  the **Symmetry height tolerance** (2 raw height steps by default);
+- cyan: vertices whose texture slot differs;
+- magenta: vertices that differ in both;
+- red rings: objects with no counterpart of the same type within the
+  **Symmetry tolerance** (20 units by default) of their mirror image. A
+  `Team_NN` object matches any team's, because Mirror Map Half renumbers
+  teams; an object on the mirror axis matches itself. Hidden objects count.
+  Without the game data a type has no name, so TED-Edit cannot tell a
+  `Team_NN` type from another: such an object with something at its mirror
+  image is not compared (the status bar counts it) rather than marked.
+
+Both tolerances are on the Check map settings (see Check map, rule C11).
+The status bar reports the counts. The layer recomputes once after a height,
+texture or object edit, and when the mirror mode or a tolerance changes.
+
+Both layers clear when you switch game or profile and recompute once the
+new game's data arrives; a result read under another game is never shown.
+On a map whose object list cannot be read (and, for Openness, whose
+playable bounds cannot be read) both layers are disabled and show nothing:
+the status bar and the checkbox's tooltip say why, rather than drawing a
+map with no objects.
 
 Decal, track and zone overlays start hidden. Unreadable layers are disabled;
 their tooltips explain why, while other readable parts of the map still show.
 
 Use **View** to show or hide the application's docks.
+
+### Budget readout
+
+The status bar's budget segment counts what the map holds: objects, decals,
+AI zones, tracks (space maps leave out zones and tracks) and lights, for
+example `1,204 objects, 12 decals, 40 zones, 18 tracks, 96 lights`. Hidden
+objects count. Lights are the lights in the placed objects' models, so they
+are known only once the object models are loaded:
+
+- `?` means the count is unknown: the list is unreadable, or no models are
+  loaded yet for the lights; the tooltip says why.
+- `+` means a lower bound: some types' models are not loaded yet.
+- `!` means the count is above the largest one in any shipped map.
+
+The tooltip shows each count against that reference, the largest count in
+any of the 269 FoC maps (5,957 objects, 65 decals, 183 AI zones, 231 tracks;
+no light reference). This is THEORY: the game's real limits are not measured
+yet (E7), so a `!` is a warning sign, not a known failure. The readout
+updates once after an edit, never during a stroke or drag.
 
 ### Measure
 
@@ -1080,6 +1188,14 @@ Without game data, only saved codes and playable bounds apply. A moving object
 does not block itself. Earlier objects in a line block only if they are land
 obstacles. Snap keeps the editor's ring order and searches rings 0 through 9.
 Out-of-grid cells are blocked. If no cell is free, it keeps the unsnapped point.
+If the game data has an obstacle type whose footprint cannot be read (its
+model, its sizes, its proxy or its variant chain), TED-Edit cannot tell which
+cells that obstacle covers. Cell Snap placements, scatters and moves, and
+**Skip occupied** in the spline and Density tools, then refuse: nothing
+changes, and the status bar names the type. Turn Cell Snap or Skip occupied
+off to place without them, or fix the type and switch the game again. Types
+still being read when a map opens do not block snapping; they count once
+they arrive.
 Snapped objects take their height from terrain. Cell Snap does not affect
 space maps or team-object moves.
 
@@ -1378,6 +1494,29 @@ Settings edits use the map's undo/redo and Save controls.
 Space maps with a readable object roster allow settings edits wherever the
 kernel registry marks a field writable and applicable to space.
 
+### Playable bounds
+
+The 2D map draws the playable rectangle as a yellow outline, for land and
+space maps alike, matching the 3D view's boundary.
+
+**Tools > Drag playable bounds** (also on the Gameplay panel, under
+**Playable bounds**) shows a handle on the middle of each edge, in 2D and
+3D. With the Select tool in Select mode, drag an edge to move it; the cursor
+changes over an edge. The edge snaps to 20 units on land and whole units in
+space, and stays at least 20 units from the opposite edge and inside the
+map. Esc or a lost focus cancels the drag. Releasing writes the two corner
+fields as one **Playable bounds** undo entry. A drag that would move a
+protect region's vertices into or out of the bounds is refused, as is one
+leaving a zero width or height; the status bar says why and nothing changes. While the mode is on, objects
+outside the bounds are ringed in red, following the draft while you drag.
+
+The mode is disabled, with the reason, without a map, on a map whose
+settings TED-Edit cannot edit, or when the stored bounds are in a form it
+cannot drag (for example an inverted rectangle or one with no width or
+height). Undo, opening another map,
+another tool or turning the mode off cancels an open drag. Check map's C1
+finds objects outside the bounds.
+
 ### Environments and environment sets
 
 The **Environment** tab shows the **Available** record count and the map's
@@ -1568,11 +1707,16 @@ finding to select its objects and centre both views on it.
 | C8 | a River track whose ribbon cells lack the Water code (warning; **Apply river passability** writes it) | OBSERVED |
 | C9 | the lighting bake is stale (warning) | OBSERVED |
 | C10 | no lobby preview at `<mod>/Data/Art/Textures/<map file name>.DDS` (info) | OBSERVED |
+| C11 | under the live mirror mode, an object with no counterpart of its type within the **Symmetry tolerance** (warning), and each 16 by 16 vertex patch whose heights or slots differ from their mirror image (warning, at most 50, then one info line) | OBSERVED (geometry) |
 
 A rule that cannot run says so in an info finding starting "Skipped" with the
 reason: C3 and C4 need the game folder's XML, C10 a mod folder (**Settings >
 Choose mod folder…**), C6 Team_00's base marker, C7 a readable AI zone list
-and C8 a land map with passability and readable tracks. A check whose
+and C8 a land map with passability and readable tracks. C11 adds nothing
+while the mirror is Off, and is skipped on space maps; its two tolerances,
+**Symmetry tolerance** (20 units) and **Symmetry height tolerance** (2 raw
+height steps), are with the Check map settings. The Symmetry differences
+layer shows every differing vertex. A check whose
 inputs change while it runs (an edit, the catalogue, the tolerance, a save, the
 map's file name, the mod folder or its lobby preview) waits for the edits to
 settle, saying so, then starts over; if the map keeps changing (five restarts,
@@ -1694,6 +1838,53 @@ A log folder that does not exist yet lists nothing; one that cannot be
 read is reported in the panel and the status bar, never shown as empty.
 UTF-16 logs are read by the mark at the start of the file, also when only
 their tail is shown.
+
+## Command line
+
+Two commands check or preview a map without opening the editor. Run them
+with Python from the source folder (`py -m tededit lint ...`) or through the
+`tededit-cli` command an installed package provides. Neither writes the map,
+its sidecar, TED-Edit's settings or your user library. A map file that is
+itself named `lint` opens in the editor as `.\lint`.
+
+```powershell
+py -m tededit lint MAP [--mod DIR] [--game DIR] [--mirror MODE] [--full] [--json]
+py -m tededit preview MAP OUT.png [--size N] [--mod DIR] [--game DIR]
+```
+
+**lint** runs Check map's rules and prints one line per finding (severity,
+rule, place, message), errors first, then the summary line:
+
+- Game data loads only with `--mod` or `--game`, so a plain `lint` is quick.
+  Without it, C3 and C4 report "Skipped". `--game` names the game folder;
+  with only `--mod`, TED-Edit looks for the game as the editor does and
+  names the folder it found on the error stream. A
+  folder that does not exist, or game data that cannot be read, stops the
+  command with exit code 2; it never runs without the game you asked for.
+- C6, the balance path search, runs only with `--full`; otherwise one info
+  line says it was skipped.
+- `--mirror` (`Off`, `X`, `Y`, `Diagonal`, `180°` or `4-way`; default `Off`)
+  is the mirror mode rule C11 compares against.
+- `--json` prints `{"format": 1, "map", "summary", "errors", "warnings",
+  "info", "findings": [...]}`, each finding with `rule`, `title`,
+  `severity`, `confidence`, `message`, `objectids` and `position` (world x
+  and y, or null for the whole map).
+
+**preview** renders the terrain-only lobby preview, as **Test in game**
+writes it, to a PNG of `--size` pixels a side (512 by default). It needs a
+desktop with OpenGL 3.3: without it the command writes nothing and exits
+with code 3, rather than the editor's simpler software image. `OUT` must end
+in `.png` and must not be the map itself (nor a hard link to it or a data
+stream on it), and `--size` is at most 16384. `--game` or `--mod` adds the
+game's terrain textures.
+
+Exit codes: 0 when no finding is an error (warnings allowed), 1 when one is,
+2 for a usage mistake, an unreadable map or game data, or a map that was not
+fully checked (a rule failed to run, or could not read something the map
+stores: the object list, the heightfield, the passability grid, the playable
+bounds, the AI zones or the tracks), and 3 when the GL preview is
+unavailable. A check skipped on purpose (C6 without `--full`) or a feature
+the map does not have (no AI zones, no playable bounds) is not a failure.
 
 ## Known limitations
 

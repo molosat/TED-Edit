@@ -6,7 +6,8 @@ from dataclasses import replace
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QTransform, QWheelEvent
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QWidget
+from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem,
+                               QGraphicsScene, QGraphicsView, QWidget)
 
 from ..model import MapModel
 from ..features import PendingTrack
@@ -35,6 +36,20 @@ class FeaturePixmapItem(QGraphicsPixmapItem):
 MARKER_PEN = QPen(QColor("#20252d"), 1.5)
 PROTECT_COLOUR = "#ffb000"     # protect region outlines (X1)
 FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells (X3)
+
+
+def _tint_layers():
+    """(z, opacity) of each X6 tint pixmap: Openness between the slope heat
+    map (0.5) and the footprints (0.55), Symmetry differences above them, as
+    the 3D views draw them."""
+    from .. import openness, symmetry_check
+    return {"openness": (0.52, openness.OPACITY_2D), "symmetry": (0.6, symmetry_check.OPACITY_2D)}
+
+
+TINT_LAYERS = _tint_layers()
+BOUNDS_COLOUR = "#ffff00"        # the playable rectangle (X6), the 3D BOUNDARY_COLOUR
+BOUNDS_Z = 19
+OUTSIDE_COLOUR = "#ff2828"       # objects outside the bounds while the handles are on (X6)
 MASKED_COLOUR = "#9a9a9a"      # brush vertices a mask or a region keeps (X1)
 PATH_COLOUR = "#40ffa0"        # a stored or pending path's curve (X4)
 PATH_EDGE_COLOUR = "#208060"   # its recipe's edges (X4)
@@ -144,6 +159,10 @@ class MapView(QGraphicsView):
         self._footprint_item = None   # the footprints (X3), over the slope heat map
         self._footprint_image = None
         self._footprint_squares = None   # (selection, QPainterPath) of the highlighted cells
+        self._tint_items = {}            # X6: key -> QGraphicsPixmapItem (TINT_LAYERS)
+        self._bounds_item = None         # X6: the playable rectangle
+        self._bounds_shown = None        # the bounds it shows
+        self._tint_images = {}           # X6: key -> the QImage shown
         self._outline = None
         self._brush = None
         self._centring = False
@@ -236,6 +255,43 @@ class MapView(QGraphicsView):
         self._footprint_image = image
         self._footprint_item = self._overlay_pixmap(self._footprint_item, image, 0.55, OPACITY_2D)
 
+    def set_tint_image(self, key, image):
+        """An X6 tint layer (Openness, Symmetry differences): one pixmap item
+        per key at its TINT_LAYERS z and opacity, placed as the raster is;
+        None removes it."""
+        z, opacity = TINT_LAYERS[key]
+        if image is None:
+            self._tint_images.pop(key, None)
+        else:
+            self._tint_images[key] = image
+        item = self._overlay_pixmap(self._tint_items.get(key), image, z, opacity)
+        if item is None:
+            self._tint_items.pop(key, None)
+        else:
+            self._tint_items[key] = item
+
+    def show_playable_bounds(self, bounds):
+        """The playable rectangle ((x0, y0), (x1, y1)) in world units, for
+        land and space: a yellow cosmetic 1 px outline at z 19 that takes no
+        mouse button; None hides it."""
+        self._bounds_shown = bounds
+        item = self._bounds_item
+        if item is None:
+            item = self._bounds_item = QGraphicsRectItem()
+            pen = QPen(QColor(BOUNDS_COLOUR), 1)
+            pen.setCosmetic(True)
+            item.setPen(pen)
+            item.setBrush(Qt.BrushStyle.NoBrush)
+            item.setZValue(BOUNDS_Z)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.scene().addItem(item)
+        if bounds is None:
+            item.setVisible(False)
+            return
+        (x0, y0), (x1, y1) = bounds
+        item.setRect(QRectF(min(x0, x1) / 20, -max(y0, y1) / 20, abs(x1 - x0) / 20, abs(y1 - y0) / 20))
+        item.setVisible(True)
+
     def _overlay_pixmap(self, item, image, z, opacity):
         """``item`` showing ``image`` (created at ``z`` and ``opacity``), or
         None once removed for a None image."""
@@ -270,7 +326,7 @@ class MapView(QGraphicsView):
         if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
                 or overlays.balance is not old.balance or overlays.protect != old.protect
                 or overlays.masked != old.masked or overlays.footprint_selection != old.footprint_selection
-                or overlays.path is not old.path):
+                or overlays.path is not old.path or overlays.bounds != old.bounds):
             self.viewport().update()
 
     def set_cinematic_overlays(self, state):
@@ -394,6 +450,10 @@ class MapView(QGraphicsView):
         from ..terrain import sample_height
         return sample_height(self._feature_model.heights if self._feature_model else None, x, y)
 
+    def ground_heights_at(self, xs, ys):
+        from ..terrain import sample_heights
+        return sample_heights(self._feature_model.heights if self._feature_model else None, xs, ys)
+
     def set_object_drag_preview(self, positions):
         if positions != self._drag_preview:
             moved = set(positions) | set(self._drag_preview)
@@ -445,6 +505,46 @@ class MapView(QGraphicsView):
             painter.drawPolygon([QPointF(x, y) for x, y in state.lasso])
         painter.restore()
 
+    def _draw_bounds_handles(self, painter, handles, scale):
+        """The playable-bounds handles (X6): a white 8 px square at each
+        edge's midpoint, the hovered edge 3 px wide, the draft dashed white
+        and a red 12 px ring at each object outside the bounds."""
+        from ..bounds_edit import EDGES
+        (x0, y0), (x1, y1) = handles.rect
+        lines = {"left": ((x0, y0), (x0, y1)), "right": ((x1, y0), (x1, y1)),
+                 "bottom": ((x0, y0), (x1, y0)), "top": ((x0, y1), (x1, y1))}
+        if handles.hover_edge in lines and handles.draft is None:
+            pen = QPen(QColor(BOUNDS_COLOUR), 3)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            (ax, ay), (bx, by) = lines[handles.hover_edge]
+            painter.drawLine(QPointF(ax / 20, -ay / 20), QPointF(bx / 20, -by / 20))
+        if handles.draft is not None:
+            (dx0, dy0), (dx1, dy1) = handles.draft
+            pen = QPen(QColor("white"), 1, Qt.PenStyle.DashLine)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(min(dx0, dx1) / 20, -max(dy0, dy1) / 20, abs(dx1 - dx0) / 20, abs(dy1 - dy0) / 20))
+        pen = QPen(QColor("white"), 1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(QColor("white"))
+        half = 4 / scale
+        for edge in EDGES:
+            (ax, ay), (bx, by) = lines[edge]
+            centre = QPointF((ax + bx) / 40, -(ay + by) / 40)
+            painter.drawRect(QRectF(centre.x() - half, centre.y() - half, 2 * half, 2 * half))
+        if handles.outside:
+            pen = QPen(QColor(OUTSIDE_COLOUR), 1.5)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            ring = 6 / scale
+            for x, y in handles.outside:
+                painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
     def _draw_gesture_overlays(self, painter):
         """The pending Ramp or Plateau: outline, end handles and the vertices
         Steep by the editor's slope rule (cosmetic pens, scene units)."""
@@ -453,11 +553,14 @@ class MapView(QGraphicsView):
         protect, masked = self._feature_overlays.protect, self._feature_overlays.masked
         selected = self._feature_overlays.footprint_selection
         curve = self._feature_overlays.path
+        handles = self._feature_overlays.bounds
         if (shape is None and not measured and mirror is None and paths is None and not protect and not masked
-                and not selected and curve is None):
+                and not selected and curve is None and handles is None):
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
+        if handles is not None:
+            self._draw_bounds_handles(painter, handles, scale)
         if selected:
             # The selected objects' footprint cells (X3): yellow squares of one
             # cell, one cached path per highlight.
@@ -755,6 +858,7 @@ class MapView(QGraphicsView):
         self._raster = self.scene().addPixmap(QPixmap())
         # Put pixel centres on integer grid samples, including row zero at y=0.
         self._raster.setPos(-0.5, -model.height + 0.5)
+        self._bounds_item = None          # scene().clear() deleted it; _push_bounds shows the new map's
         self._slope_item = None
         image, self._slope_image = self._slope_image, None
         if image is not None and (image.width(), image.height()) == (model.width, model.height):
@@ -763,6 +867,10 @@ class MapView(QGraphicsView):
         image, self._footprint_image = self._footprint_image, None
         if image is not None and (image.width(), image.height()) == (model.width, model.height):
             self.set_footprint_image(image)
+        images, self._tint_items, self._tint_images = self._tint_images, {}, {}
+        for key, image in images.items():
+            if (image.width(), image.height()) == (model.width, model.height):
+                self.set_tint_image(key, image)
         self._outline = QGraphicsPathItem()
         pen = QPen(QColor("white"), 1)
         pen.setCosmetic(True)

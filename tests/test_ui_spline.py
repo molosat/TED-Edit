@@ -363,6 +363,7 @@ def test_playable_bounds_read_once_per_settings_state(app, settings_map, monkeyp
     assert doc.move_objects({11: (x + 20.0, y)})
     assert doc.playable_bounds() == bounds and "ted_canvas" not in reads
     assert doc.set_field("map.playable_max", None, (700.0, 500.0, 0.0))
+    reads.clear()             # the write's bounds gate reads its corners with the same reader
     assert doc.playable_bounds() == ((20.0, 20.0), (700.0, 500.0)) and reads.count("ted_canvas") == 1
     assert doc.playable_bounds() == ((20.0, 20.0), (700.0, 500.0)) and reads.count("ted_canvas") == 1
 

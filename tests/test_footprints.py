@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tededit import footprints
+from tededit import footprints, placement_tools
 from tededit.footprints import compute
 from editing_helpers import seated_map  # noqa: F401
 
@@ -64,6 +64,11 @@ def test_unresolved_types_count_and_draw_nothing():
     assert "1 types still resolving" in result.summary
     assert "not yet trimmed to the collision mesh" in result.summary
     assert "still resolving" not in compute(rows, {7: DIMS, 8: None, 9: None}, (33, 33), None).summary
+    # A type whose footprint failed to resolve is unresolved, not empty.
+    failed = compute(rows, {7: DIMS, 8: None, 9: placement_tools.UNRESOLVED}, (33, 33), None)
+    assert failed.unresolved == 1 and "1 types still resolving or unreadable" in failed.summary
+    mask, unresolved = footprints.footprint_mask(rows, {7: DIMS, 8: None, 9: placement_tools.UNRESOLVED}, (33, 33))
+    assert unresolved == 1 and mask.any()
 
 
 def test_cells_outside_the_grid_are_clipped():

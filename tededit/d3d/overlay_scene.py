@@ -29,6 +29,9 @@ from .scene import WHOLE_CHUNK, solid_texture
 from .terrain_lighting import terrain_lighting
 from .terrain_passes import editor_normals
 
+TINT_KEYS = ("openness", "symmetry")     # Phase 8 X6, drawn after the slope and the footprints
+TINT_LABELS = {"openness": "Openness", "symmetry": "Symmetry differences"}
+
 # Preset ids 24..30 lie between the other scenes' fixed ids (0..18: terrain,
 # prims, water, objects, sky, darken and the heat presets) and the track
 # presets (32 and up).
@@ -151,6 +154,9 @@ class OverlayScene:
         self._footprints = self._footprints_for = None   # Phase 8 X3: (mesh, triangles), its FootprintMap
         self._footprints_source = None
         self._footprint_failures = []
+        # Phase 8 X6: the Openness and Symmetry differences tints, by key:
+        # (mesh, triangles), the result each was built for, its source, failures.
+        self._tints, self._tints_for, self._tint_sources, self._tint_failures = {}, {}, {}, {}
         self._shape_surface = self._shape_surface_for = None   # Phase 7 W1: (mesh, triangles), its source
         self._zone_failures, self._line_failures = [], []
 
@@ -183,6 +189,17 @@ class OverlayScene:
     def set_footprints(self, overlay):
         """The footprints (X3): a ``footprints.FootprintMap`` or None."""
         self._footprints_source = overlay
+
+    def set_tint(self, key, overlay):
+        """An X6 tint ("openness" or "symmetry"): its result or None."""
+        self._tint_sources[key] = overlay
+
+    def _sync_tints(self):
+        for key in TINT_KEYS:
+            part, built_for, failures = self._sync_tint(
+                self._tint_sources.get(key), self._tints.get(key), self._tints_for.get(key),
+                self._tint_failures.get(key, []), TINT_LABELS[key])
+            self._tints[key], self._tints_for[key], self._tint_failures[key] = part, built_for, failures
 
     def _sync_slope(self):
         self._slope, self._slope_for, self._slope_failures = self._sync_tint(
@@ -301,7 +318,9 @@ class OverlayScene:
         # test and write off for that draw alone (the renderer resets both
         # before every draw).
         return [(effect, mesh, 0, count, -1, PRESET_SELECTION, after, self._object_white, TOPOLOGY_TRIANGLES, -1)
-                for part, after in ((self._slope, PRESET_BLOB_AFTER), (self._footprints, PRESET_BLOB_AFTER),
+                for part, after in ((self._slope, PRESET_BLOB_AFTER), (self._tints.get("openness"), PRESET_BLOB_AFTER),
+                                    (self._footprints, PRESET_BLOB_AFTER),
+                                    (self._tints.get("symmetry"), PRESET_BLOB_AFTER),
                                     (self._zone_tint, PRESET_BLOB_AFTER),
                                     (self._shape_surface, PRESET_SHAPE_XRAY_AFTER)) if part is not None
                 for mesh, count in (part,)]
@@ -466,7 +485,8 @@ class OverlayScene:
             if self._selection_mesh is not None and HIGHLIGHT_TEXTURE_KEY in self._texture_failures:
                 out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
         return (out + self._object_failures + self._zone_failures + self._slope_failures
-                + self._footprint_failures + self._line_failures
+                + self._footprint_failures + [f for key in TINT_KEYS for f in self._tint_failures.get(key, ())]
+                + self._line_failures
                 + self._effect_failures(self._needed))
 
     # --- effects ------------------------------------------------------------
@@ -746,11 +766,13 @@ class OverlayScene:
         self._sync_object_overlays(camera, width, height)
         self._sync_slope()
         self._sync_footprints()
+        self._sync_tints()
         self._sync_zone_tint()
         self._sync_shape_surface()
         self._sync_feature_lines()
         features = (bool(self._feature_meshes or self._marker_meshes) or self._zone_tint is not None
-                    or self._shape_surface is not None or self._slope is not None or self._footprints is not None)
+                    or self._shape_surface is not None or self._slope is not None or self._footprints is not None
+                    or any(part is not None for part in self._tints.values()))
         if (self._object_meshes or features) and self._object_white is None:
             self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
         self._sync_texture()
@@ -849,6 +871,10 @@ class OverlayScene:
         if self._footprints is not None:
             self.renderer.release_mesh(self._footprints[0])
         self._footprints = self._footprints_for = None
+        for part in self._tints.values():
+            if part is not None:
+                self.renderer.release_mesh(part[0])
+        self._tints, self._tints_for = {}, {}
         if self._shape_surface is not None:
             self.renderer.release_mesh(self._shape_surface[0])
         self._shape_surface = self._shape_surface_for = None

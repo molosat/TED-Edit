@@ -356,6 +356,15 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._footprint_overlay = None
         self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
         self._footprint_count, self._footprint_for = 0, None
+        # Phase 8 X6: the Openness and Symmetry differences tints, uploaded
+        # once per result, by key.
+        self._tint_overlays = {}
+        for prefix in ("_openness", "_symmetry"):
+            setattr(self, prefix + "_vao", 0)
+            setattr(self, prefix + "_vbo", 0)
+            setattr(self, prefix + "_ebo", 0)
+            setattr(self, prefix + "_count", 0)
+            setattr(self, prefix + "_for", None)
         # Phase 7 W1: the pending shape's predicted surface, rebuilt for a new
         # PredictedSurface only (identity), as the Direct3D overlay scene does.
         self._shape_vao = self._shape_vbo = self._shape_ebo = 0
@@ -694,6 +703,15 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         """The footprints (X3): a ``footprints.FootprintMap`` or None."""
         if overlay is not self._footprint_overlay:
             self._footprint_overlay = overlay
+            self.request_frame()
+
+    def set_tint_overlay(self, key, overlay):
+        """An X6 tint ("openness" or "symmetry"): its result or None."""
+        if overlay is not self._tint_overlays.get(key):
+            if overlay is None:
+                self._tint_overlays.pop(key, None)
+            else:
+                self._tint_overlays[key] = overlay
             self.request_frame()
 
     def set_zones(self, zones, selected=-1, visible=False):
@@ -1100,10 +1118,13 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                                getattr(self, '_zone_vbo', 0), getattr(self, '_zone_ebo', 0),
                                getattr(self, '_shape_vbo', 0), getattr(self, '_shape_ebo', 0),
                                getattr(self, '_slope_vbo', 0), getattr(self, '_slope_ebo', 0),
-                               getattr(self, '_footprint_vbo', 0), getattr(self, '_footprint_ebo', 0)) if n]
+                               getattr(self, '_footprint_vbo', 0), getattr(self, '_footprint_ebo', 0),
+                               getattr(self, '_openness_vbo', 0), getattr(self, '_openness_ebo', 0),
+                               getattr(self, '_symmetry_vbo', 0), getattr(self, '_symmetry_ebo', 0)) if n]
         arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0),
                               getattr(self, '_zone_vao', 0), getattr(self, '_shape_vao', 0),
-                              getattr(self, '_slope_vao', 0), getattr(self, '_footprint_vao', 0)) if n]
+                              getattr(self, '_slope_vao', 0), getattr(self, '_footprint_vao', 0),
+                              getattr(self, '_openness_vao', 0), getattr(self, '_symmetry_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
@@ -1120,6 +1141,12 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._slope_count, self._slope_for = 0, None
         self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
         self._footprint_count, self._footprint_for = 0, None
+        for prefix in ("_openness", "_symmetry"):
+            setattr(self, prefix + "_vao", 0)
+            setattr(self, prefix + "_vbo", 0)
+            setattr(self, prefix + "_ebo", 0)
+            setattr(self, prefix + "_count", 0)
+            setattr(self, prefix + "_for", None)
         self._brush_dirty = True
         self._vao = self._vbo = self._ebo = self._marker_vao = self._marker_vbo = self._corners_tex = 0
 
@@ -1427,6 +1454,15 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         from ..footprints import MESH_ALPHA
         self._draw_tint("_footprint", self._footprint_overlay, mvp, MESH_ALPHA)
 
+    def _draw_tints(self, mvp):
+        """The analysis tints in the D3D scene's order: slope, Openness,
+        footprints, Symmetry differences."""
+        from .. import footprints, openness, slope_map, symmetry_check
+        self._draw_tint("_slope", self._slope_overlay, mvp, slope_map.MESH_ALPHA)
+        self._draw_tint("_openness", self._tint_overlays.get("openness"), mvp, openness.MESH_ALPHA)
+        self._draw_tint("_footprint", self._footprint_overlay, mvp, footprints.MESH_ALPHA)
+        self._draw_tint("_symmetry", self._tint_overlays.get("symmetry"), mvp, symmetry_check.MESH_ALPHA)
+
     def _draw_tint(self, prefix, overlay, mvp, alpha):
         """A translucent quad overlay held in ``prefix``_vao/_vbo/_ebo/_count/_for."""
         if overlay is None:
@@ -1691,8 +1727,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._draw_calls += 1
         if not preview:
             self._draw_tracks(mvp, fog)
-            self._draw_slope(mvp)
-            self._draw_footprints(mvp)
+            self._draw_tints(mvp)
             self._draw_zone_tint(mvp)
         if not preview and not capture:
             self._draw_shape_surface(mvp)   # a pending edit, never in a cinematic capture
@@ -1761,6 +1796,8 @@ class _OffscreenTerrain:
         self._mesh_dirty = self._textures_dirty = self._overlay_dirty = True
         self._track_gl = []
         self._track_program = self._surface_tex = 0
+        # _draw_gl counts its draws (the widget's frame metrics); the preview needs the counter too.
+        self._draw_calls = self._last_draw_calls = 0
 
 
 def render_gl_preview(model, images, size=512):

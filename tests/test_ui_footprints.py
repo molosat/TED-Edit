@@ -316,3 +316,44 @@ def test_footprint_task_arrival_recomputes(shape_window, seated_map, jobs, resol
 
     window._apply_task_result(key, {types[0]: (DIMS, None)})
     assert [name for name, *_ in jobs] == ["footprints"]
+
+
+def test_an_older_requests_worker_failure_is_stale(shape_window, seated_map, jobs, resolved):
+    """request A, then B; B's result is shown; A's
+    worker failure arriving last is stale: B's result stays, no error."""
+    window = shape_window
+    overlays = window.controllers.overlays
+    found = []
+    overlays.status.connect(lambda level, text: found.append((level, text)))
+    first = turn_on(window, jobs)
+    assert overlays.request_footprints()
+    assert deliver(jobs.pop())
+    shown = overlays.footprints()
+    assert shown is not None
+    _name, _operation, delivered = first
+    assert not delivered(RuntimeError("worker failed"))
+    assert overlays.footprints() is shown
+    assert not [entry for entry in found if entry[0] == "error"]
+    assert not overlays._footprint_timer.isActive() and not jobs
+
+
+def test_a_result_from_the_previous_game_is_dropped(shape_window, seated_map, jobs, resolved):
+    """the footprints are read from the game's
+    catalogue, so the game generation and type table are one of the
+    request's inputs: a delivery read under another game is dropped
+    whatever its serial; a game switch clears the shown layer at once and
+    recomputes at idle."""
+    window = shape_window
+    overlays = window.controllers.overlays
+    old = turn_on(window, jobs)
+    window._game_generation += 1             # another game, before any controller heard of it
+    assert not deliver(old) and overlays.footprints() is None
+    assert overlays.request_footprints()
+    assert deliver(jobs.pop()) and overlays.footprints() is not None
+    assert overlays.request_footprints()
+    pending = jobs.pop()
+    window.set_game_folder(None)              # the window's game switch
+    assert overlays.footprints() is None and overlays.footprint_image() is None
+    assert jobs == []                         # nothing read inside the switch
+    assert not deliver(pending) and overlays.footprints() is None
+    assert deliver(recompute(overlays, jobs)) and overlays.footprints() is not None

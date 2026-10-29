@@ -134,6 +134,8 @@ class FakeDoc:
     object_cells = MapDocument.object_cells
     _own_cells = MapDocument._own_cells
     _footprint_cells = MapDocument._footprint_cells
+    known_footprint = MapDocument.known_footprint
+    footprint_state = MapDocument.footprint_state
 
 
 def test_blocker_query_cost():
@@ -261,3 +263,58 @@ def test_showing_a_land_map_warms_the_blocker_module(make_window, seated_map, mo
     window.show_document(seated_map)
     app.processEvents()
     assert "tededit.blockers" in modules
+
+
+@pytest.fixture
+def land_map(tmp_path):
+    """A known obstacle (#11, type T) beside one whose footprint failed to
+    resolve but whose shield reads (#21, type U)."""
+    from editing_helpers import fx, make_editable_map
+    return make_editable_map(tmp_path, np.zeros((33, 33), dtype=np.int16), objects=(
+        fx.modern_object_record(11, T, (320, 320, 0), (0, 0, 0)),
+        fx.modern_object_record(21, U, (380, 320, 0), (0, 0, 0))))
+
+
+U = 456
+
+
+def test_mixed_known_and_unknown_through_the_readout(shape_window, land_map, shell):
+    """the readout is a read-only query, so a failed
+    footprint never raises the edits' refusal there. The known obstacle
+    still blocks, the unknown one is named as unknown (neither clear nor
+    blocked), and its readable shield still answers."""
+    window = shape_window
+    doc = window.document
+    failed = placement_tools.Unresolved("Wall", "W_WALL.ALO not found")
+    doc.obstacle_footprint = lambda crc: (40.0, 40.0, -20.0, -20.0) if crc == T else failed
+    doc.occupancy = lambda crc: None
+    doc.shield_occupation = lambda crc: (60.0, 0x100) if crc == U else None
+    window.update_readout(15, 15)
+    settle_blockers(window)
+    window.update_readout(15, 15)
+    text = window.statusBar().currentMessage()
+    assert text.endswith(" | blocked by 0x0000007B #11 (footprint); footprint unknown: 0x000001C8 #21"), text
+    ring = placement_tools.shield_ring_cells(380.0, 320.0, 60.0)
+    cell = next(c for c in sorted(ring) if c not in doc._footprint_cells(T, (320.0, 320.0, 0.0), 0.0))
+    window.update_readout(*cell)
+    text = window.statusBar().currentMessage()
+    assert "shield of 0x000001C8 #21" in text and "footprint unknown: 0x000001C8 #21" in text, text
+    # Far from both: nothing named.
+    window.update_readout(2, 2)
+    assert "blocked by" not in window.statusBar().currentMessage()
+    assert "unknown" not in window.statusBar().currentMessage()
+
+
+def test_read_only_modules_never_reach_the_refusing_accessor():
+    """Structural: the refusing known_footprint, and the
+    document calls that go through it, belong to edits. The read-only
+    queries (readouts, analysis layers, lint, the CLI) read footprint_state."""
+    import re
+    from pathlib import Path
+    root = Path(blockers.__file__).parent
+    refusing = re.compile(r"\.(known_footprint|_footprint_cells|obstacle_cells|placement_positions)\(")
+    read_only = ["blockers.py", "footprints.py", "openness.py", "lint.py", "balance.py", "symmetry_check.py",
+                 "cli.py", "preview.py", "controllers/overlays.py", "d3d/overlays.py"]
+    for name in read_only:
+        source = (root / name).read_text(encoding="utf-8")
+        assert not refusing.search(source), (name, refusing.search(source).group(0))

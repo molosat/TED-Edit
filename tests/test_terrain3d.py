@@ -652,3 +652,30 @@ def test_track_shader_illumination_specular_alpha_and_fog():
     assert "rgb += 0.15 * pow(max(dot(N, H), 0.0), 32.0)" in _TRACK_FRAGMENT
     assert "texel.a * vertex_alpha * family_opacity" in _TRACK_FRAGMENT
     assert "rgb = mix(rgb, fog_colour, factor)" in _TRACK_FRAGMENT
+
+
+def _gl_noop(*args, **kwargs):
+    return 0
+
+
+class _NullGL:
+    """Every gl* call does nothing and every GL_* constant is 0."""
+    def __getattr__(self, name):
+        return _gl_noop if name.startswith("gl") else 0
+
+
+def test_offscreen_preview_draw_has_the_widget_counters(monkeypatch):
+    """The lobby/CLI preview shares the widget's _draw_gl, which counts draw
+    calls: the offscreen renderer must carry that counter, or every GL
+    preview raises and falls back to software (found by the M6 CLI native)."""
+    from tededit.ui import terrain3d
+    monkeypatch.setattr(terrain3d, "GL", _NullGL())
+    slots = np.zeros((8, 8), np.uint8)
+    snapshot = model(np.zeros((8, 8), np.float32), slots, np.full((8, 8), 255, np.uint8))
+    renderer = terrain3d._OffscreenTerrain(snapshot, {0: np.array([[[0, 0, 255, 255]]], np.uint8)})
+    renderer._compile = _gl_noop
+    for name in ("_upload_mesh", "_upload_textures", "_upload_overlay", "_upload_features"):
+        setattr(renderer, name, _gl_noop)
+    renderer._mesh_dirty = renderer._textures_dirty = renderer._overlay_dirty = renderer._features_dirty = False
+    renderer._draw_gl(np.eye(4, dtype=np.float32), preview=True)
+    assert renderer._draw_calls == 1

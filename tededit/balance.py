@@ -335,8 +335,9 @@ def prepare(document, provider, cls, speed=None, *, types=None, marker=None):
     notes = []
     passability = getattr(document, "passability", None)
     if passability is None or document.kind != "land":
-        return BalanceInputs(cls, speed, None, None, {}, tuple(starts), targets,
-                             ("This map has no passability grid (space maps have none)",))
+        note = ("This map has no passability grid (space maps have none)" if document.kind == "space"
+                else "This map has no readable passability grid")
+        return BalanceInputs(cls, speed, None, None, {}, tuple(starts), targets, (note,))
     height, width = passability.shape
     block_count = np.zeros((height, width), dtype=np.int32)
     own = {}

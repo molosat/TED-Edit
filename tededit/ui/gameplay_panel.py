@@ -259,9 +259,21 @@ class GameplayPanel(QWidget):
         self.notes.setProperty("role", "muted")
         layout.addWidget(self.notes)
         self._build_balance(layout)
+        self._build_bounds(layout)
         self.scope._links.connect(self.controller.report_stale, self.report_stale)
         self.scope._links.connect(self.controller.balance_changed, self.balance_changed)
         self._balance_stale = True
+
+    def _build_bounds(self, layout):
+        """The playable bounds' edge handles (X6): Drag playable bounds."""
+        from .controls import build_control
+        box = QGroupBox("Playable bounds", self)
+        box.setObjectName("gameplayBounds")
+        form = QFormLayout(box)
+        _controller, setting = self.window.controllers.registry.setting("bounds.handles")
+        self.bounds_handles = build_control(self.scope, "bounds.handles", setting, box)
+        form.addRow("", self.bounds_handles)
+        layout.addWidget(box)
 
     def _build_balance(self, layout):
         """The balance report (W6): class, Speed, paths, Run and Cancel, the

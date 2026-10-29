@@ -35,7 +35,7 @@ import threading
 
 from PySide6.QtCore import Signal
 
-from .. import balance, gameplay, kernel, lint
+from .. import balance, gameplay, kernel, lint, symmetry_check
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
 
@@ -104,6 +104,12 @@ class GameplayController(ToolController):
         Setting("check_buried_tolerance", float, lint.BURIED_TOLERANCE, "Buried tolerance (units)", "Check", 1,
                 range=(0., 1000.), decimals=1, validation=_tolerance,
                 tooltip="C2: how far below the ground plus Layer_Z_Adjust an object may sit"),
+        Setting("symmetry_tolerance", float, symmetry_check.OBJECT_TOLERANCE, "Symmetry tolerance (units)", "Check", 2,
+                range=(0., 1000.), decimals=1, validation=_tolerance,
+                tooltip="C11: how far an object's mirrored counterpart may lie from its mirror image"),
+        Setting("symmetry_height_tolerance", int, symmetry_check.HEIGHT_TOLERANCE,
+                "Symmetry height tolerance (steps)", "Check", 3, range=(0, 1000), validation=_tolerance,
+                tooltip="C11: how many raw height steps a vertex may differ from its mirror image"),
     )
     COMMANDS = (
         Command("gameplay.balance", "Run balance report", "run_balance", availability=_can_run,
@@ -112,7 +118,7 @@ class GameplayController(ToolController):
         Command("gameplay.balance_cancel", "Cancel balance report", "cancel_balance", availability=_running,
                 transaction_boundary="none", tooltip="Stop the running balance report"),
         Command("map.check", "Check map", "run_check", availability=_can_check, transaction_boundary="none",
-                shortcut=("F7",), tooltip="Run the Check map rules C1-C10 and list the findings"),
+                shortcut=("F7",), tooltip="Run the Check map rules C1-C11 and list the findings"),
     )
 
     def __init__(self, hub):
@@ -146,6 +152,7 @@ class GameplayController(ToolController):
         self.session.document_replaced.connect(self._document_replaced)
         self.hub.session_controller.map_configured.connect(self._map_configured)
         self.changed.connect(self._setting_changed)
+        self.hub.session_controller.changed.connect(self._session_setting_changed)
 
     # Inputs.
     def _document_edited(self, kind, document):
@@ -217,9 +224,13 @@ class GameplayController(ToolController):
             self.balance_changed.emit()
         elif name == "balance_paths":
             self._push_overlay()
-        elif name in ("balance_class", "check_buried_tolerance"):
+        elif name in ("balance_class", "check_buried_tolerance", "symmetry_tolerance", "symmetry_height_tolerance"):
             self.inputs_changed()
             self.request_refresh()
+
+    def _session_setting_changed(self, name):
+        if name == "mirror":       # C11 compares against the live mirror mode
+            self.inputs_changed()
 
     def _balance_inputs(self):
         return Inputs(self.session.map_document, self._edits, self._catalogue_state(),
@@ -228,14 +239,17 @@ class GameplayController(ToolController):
     def _check_inputs(self):
         """Everything a rule reads besides the content an edit changes: the
         tolerance (C2), the file name, the mod folder and whether the lobby
-        preview exists there (C10), the footprints (C6), the saves and the
-        lighting bake's state (C9)."""
+        preview exists there (C10), the footprints (C6), the saves, the
+        lighting bake's state (C9), and the live mirror mode and the two
+        symmetry tolerances (C11)."""
         doc = self.session.map_document
         path, mod = getattr(doc, "path", None), self._mod_root()
         return Inputs(doc, self._edits, self._catalogue_state(),
                       (self.get("check_buried_tolerance"), None if path is None else str(path),
                        None if mod is None else str(mod), self._preview_exists(doc, mod), self._footprints,
-                       self._saves, bool(getattr(doc, "lighting_stale", False))))
+                       self._saves, bool(getattr(doc, "lighting_stale", False)),
+                       self.hub.session_controller.mirror_mode(), self.get("symmetry_tolerance"),
+                       self.get("symmetry_height_tolerance")))
 
     @staticmethod
     def _preview_exists(document, mod):
@@ -487,7 +501,10 @@ class GameplayController(ToolController):
         run.inputs = self._check_inputs()
         try:
             run.context = lint.Context(doc, self.provider, types=self.type_table(doc), marker=self.marker_report(),
-                                       mod_root=self._mod_root(), tolerance=self.get("check_buried_tolerance"))
+                                       mod_root=self._mod_root(), tolerance=self.get("check_buried_tolerance"),
+                                       mirror=self.hub.session_controller.mirror_mode(),
+                                       symmetry_tolerance=self.get("symmetry_tolerance"),
+                                       symmetry_height_tolerance=self.get("symmetry_height_tolerance"))
         except Exception as exc:
             self._check_run = None
             message = f"Check map failed: {kernel.error_message(exc)}"

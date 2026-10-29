@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .placement_tools import UNRESOLVED, is_unresolved
 from .slope_map import _QUAD_INDICES, _argb
 
 OWNER_RGB = ((230, 60, 60), (60, 120, 230), (60, 190, 80), (240, 200, 40), (170, 80, 210), (40, 200, 210),
@@ -42,11 +43,11 @@ class FootprintMap:
     indices: np.ndarray        # uint32
     objects: int               # objects with at least one footprint cell
     types: int                 # their types
-    unresolved: int            # types whose dims are not known yet
+    unresolved: int            # types whose dims are not known (resolving or failed)
 
     @property
     def summary(self):
-        pending = f"; {self.unresolved} types still resolving" if self.unresolved else ""
+        pending = f"; {self.unresolved} types still resolving or unreadable" if self.unresolved else ""
         return f"Footprints: {self.objects:,} objects of {self.types} types{pending}. {NOTE}"
 
     def cells_of(self, ids):
@@ -150,8 +151,9 @@ def footprint_mesh(world, owners, quads=MESH_QUADS):
 def compute(rows, dims, shape, world):
     """The overlay of ``rows`` ((objectid, type_crc, x, y, heading, owner) in
     roster order) on a grid of ``shape`` (the height plane's). ``dims`` maps
-    a type CRC to its (w, h, xo, yo) or None (a type without a footprint);
-    a type missing from ``dims`` is still resolving: counted, drawn as
+    a type CRC to its (w, h, xo, yo), None (a type without a footprint) or
+    placement_tools.UNRESOLVED (failed to resolve); a type missing from
+    ``dims`` is still resolving. Both are unresolved: counted, drawn as
     nothing. A later row's cells overwrite an earlier one's colour.
     ``world`` is the world height plane (or None: z 0)."""
     shape = tuple(int(n) for n in shape)
@@ -159,10 +161,10 @@ def compute(rows, dims, shape, world):
     cells, cache = {}, {}
     types, unresolved = set(), set()
     for objectid, type_crc, x, y, heading, owner in rows:
-        if type_crc not in dims:
+        size = dims.get(type_crc, UNRESOLVED)
+        if is_unresolved(size):
             unresolved.add(type_crc)
             continue
-        size = dims[type_crc]
         if not size:
             continue
         found = object_cells(float(x), float(y), float(heading), tuple(float(v) for v in size), shape, cache)
@@ -179,3 +181,24 @@ def compute(rows, dims, shape, world):
     rgba[~shown, :3] = 0
     vertices, indices = footprint_mesh(world, owners)
     return FootprintMap(owners, cells, rgba, vertices, indices, len(cells), len(types), len(unresolved))
+
+
+def footprint_mask(rows, dims, shape):
+    """(bool plane of ``shape``, unresolved types): every footprint cell of
+    ``rows`` (as ``compute`` takes them), the same cells as ``compute`` and
+    ``placement_tools.footprint_cells`` give; a type missing from ``dims``
+    (still resolving) or UNRESOLVED there (failed) is counted, not drawn."""
+    shape = tuple(int(n) for n in shape)
+    mask = np.zeros(shape, bool)
+    cache, unresolved = {}, set()
+    for _objectid, type_crc, x, y, heading, _owner in rows:
+        size = dims.get(type_crc, UNRESOLVED)
+        if is_unresolved(size):
+            unresolved.add(type_crc)
+            continue
+        if not size:
+            continue
+        found = object_cells(float(x), float(y), float(heading), tuple(float(v) for v in size), shape, cache)
+        if len(found):
+            mask[found[:, 1], found[:, 0]] = True
+    return mask, len(unresolved)

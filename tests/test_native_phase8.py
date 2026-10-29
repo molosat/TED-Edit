@@ -8,6 +8,12 @@ align, distribute and Drop to terrain on 200 objects within a plain move of
 them + 50 ms; the footprints delivered, with the 3D frame that uploads them,
 within 4 ms over the same repaint and frame. M4 (plan verification criteria): a 2000-unit
 road's Apply within a plain move of the objects it reseats + 300 ms.
+M6 (plan verification criteria): the Openness layer computed within 3 s on a worker and
+delivered with its 3D frame within 4 ms, the Symmetry differences layer
+delivered within 4 ms, ``py -m tededit lint`` within 5 s, the CLI preview
+written by GL, the bounds handles' hover within 20% (+0.5 ms) of the plain
+hover, the budget segment within 20% or 50 ms of an edit without it, and
+budget.REFERENCE equal to the shipped maps' scan.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -149,9 +155,9 @@ def test_slope_overlay_budget(make_window, game_root, tmp_path, monkeypatch):
         return value
     monkeypatch.setattr(slope_map, "compute", timed_compute)
 
-    def timed(self, result):
+    def timed(self, result, request):
         started = clock()
-        value = original_delivered(self, result)
+        value = original_delivered(self, result, request)
         settle_ui(window, view, frame=False)
         delivered.append((clock() - started, value))
         return value
@@ -453,9 +459,9 @@ def test_footprint_overlay_budget(make_window, game_root, tmp_path, monkeypatch)
         return value
     monkeypatch.setattr(footprints, "compute", timed_compute)
 
-    def timed(self, result):
+    def timed(self, result, request):
         started = clock()
-        value = original_delivered(self, result)
+        value = original_delivered(self, result, request)
         settle_ui(window, view, frame=False)
         delivered.append((clock() - started, value))
         return value
@@ -873,3 +879,372 @@ def test_starter_prefab_types_resolve(make_window, game_root, tmp_path):
         except Exception as exc:            # name every type that fails
             failures[name] = str(exc)
     assert not failures, failures
+
+
+# Phase 8 M6 (plan verification criteria): the Openness and Symmetry differences layers,
+# the CLI, the bounds handles' hover cost and the budget segment.
+OPENNESS_BUDGET_S = 3.0          # the computation on the worker, wall time, at the worst run
+OPENNESS_DELIVERY_MS = 4.0       # the delivery and its 3D frame over the same repaint and frame
+SYMMETRY_DELIVERY_MS = 4.0
+OVERLAY_RUNS = 5
+CLI_LINT_BUDGET_S = 5.0          # the design notes, without game data
+CLI_RUNS = 3
+BOUNDS_HOVERS = 100
+BOUNDS_RATIO = 1.2
+BOUNDS_SLACK_MS = 0.5
+BOUNDS_COLD_ROUNDS = 7
+# The cold gate is paired: each round's handles first hover minus the same
+# round's plain first hover, both after a toggle and quiet(window). Their
+# median is the added cold cost; observed 0.3-0.8 ms on the real map (11
+# runs). A baseline-scaled budget flaked when one run's cold plain median
+# came in low (1.87 ms gave 3.31 ms against a 3.39 ms handles median whose
+# paired extra was 0.63 ms).
+BOUNDS_COLD_EXTRA_MS = 2.0
+BOUNDS_FIRST_SLACK_MS = 16.0      # one frame: a first-use cost is tens of ms, jitter is not
+BUDGET_EDITS = 20
+BUDGET_OBJECTS = 50
+BUDGET_RATIO = 1.2
+BUDGET_SLACK_MS = 50.0
+
+
+def _tint_gate(window, view, monkeypatch, key, turn_on, compute_module, compute_name):
+    """The slope/footprint gate's shape for an X6 tint: one untimed run,
+    then OVERLAY_RUNS of (the delivery, the layout and repaint it causes,
+    and the 3D frame that uploads it) against the same repaint and a frame
+    of the unchanged view, quiet before each. Returns the result dict
+    (``extra_median`` is the gated number)."""
+    from tededit.controllers.overlays import OverlayController
+    overlays = window.controllers.overlays
+    clock = cpu_ms()
+    delivered, computed = [], []
+    original_compute = getattr(compute_module, compute_name)
+    method = "_openness_delivered" if key == "openness" else "_symmetry_delivered"
+    original_delivered = getattr(OverlayController, method)
+    request = overlays.request_openness if key == "openness" else overlays.request_symmetry
+    shown_of = overlays.openness if key == "openness" else overlays.symmetry
+
+    def timed_compute(*args, **kwargs):
+        started = perf_counter()
+        value = original_compute(*args, **kwargs)
+        computed.append(perf_counter() - started)
+        return value
+    monkeypatch.setattr(compute_module, compute_name, timed_compute)
+
+    def timed(self, result, request):
+        started = clock()
+        value = original_delivered(self, result, request)
+        settle_ui(window, view, frame=False)
+        delivered.append((clock() - started, value))
+        return value
+    monkeypatch.setattr(OverlayController, method, timed)
+
+    def one_run(first=False):
+        delivered.clear()
+        quiet(window)
+        view._suspended = True
+        view._timer.stop()
+        try:
+            if first:
+                turn_on()
+            else:
+                assert request()
+            assert wait_for(lambda: delivered, 60000)
+        finally:
+            view._suspended = False
+        deliver, kept = delivered[0]
+        shown = shown_of()
+        assert kept and shown is not None
+        assert view._overlays._tints_for.get(key) is not shown          # not uploaded yet
+        started = clock()
+        view.render()
+        frame = clock() - started
+        scene = view._overlays
+        assert scene._tints_for.get(key) is shown and scene._tints.get(key) is not None, scene._tint_failures
+        return deliver, frame
+
+    one_run(first=True)
+    deliveries, repaints, frames, baseline_frames = [], [], [], []
+    computed.clear()
+    for _ in range(OVERLAY_RUNS):
+        quiet(window)
+        started = clock()
+        settle_ui(window, view, frame=False)
+        repainted = clock()
+        view.render()
+        repaints.append(repainted - started)
+        baseline_frames.append(clock() - repainted)
+        deliver, frame = one_run()
+        deliveries.append(deliver)
+        frames.append(frame)
+    extra = [d + f - r - b for d, f, r, b in zip(deliveries, frames, repaints, baseline_frames)]
+    rows, cols = window.document.heights.shape
+    return dict(compute_s=[round(v, 3) for v in computed], delivery=series(deliveries), repaint=series(repaints),
+                frame=series(frames), baseline_frame=series(baseline_frames),
+                extra_median=round(percentile(extra, .5), 2), grid=[cols, rows], summary=shown_of().summary)
+
+
+@pytest.mark.native_timing
+def test_openness_overlay_budget(make_window, game_root, tmp_path, monkeypatch):
+    """The Openness layer on the real map once every footprint resolved:
+    computed within 3 s on a worker (worst run) and delivered, with the 3D
+    frame that uploads it, within 4 ms over the same repaint and frame (the
+    median of five after one untimed run)."""
+    from tededit import openness
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    assert wait_for(window.ensure_occupancy, 120000)
+    settled(window)
+
+    def turn_on():
+        assert window.controllers.view.set("openness_visible", True)
+    result = _tint_gate(window, view, monkeypatch, "openness", turn_on, openness, "compute")
+    result.update(budget_s=OPENNESS_BUDGET_S, delivery_budget_ms=OPENNESS_DELIVERY_MS)
+    RESULTS["openness_overlay"] = result
+    print(f"PHASE8 openness_overlay {result}", flush=True)
+    assert len(result["compute_s"]) == OVERLAY_RUNS, result
+    assert max(result["compute_s"]) <= OPENNESS_BUDGET_S, result
+    assert result["extra_median"] <= OPENNESS_DELIVERY_MS, result
+
+
+@pytest.mark.native_timing
+def test_symmetry_overlay_budget(make_window, game_root, tmp_path, monkeypatch):
+    """The Symmetry differences layer under mirror X: delivered with its 3D
+    frame within 4 ms over the same repaint and frame. The compute's wall
+    time and C11's GUI time in one Check map run are recorded."""
+    from tededit import lint, symmetry_check
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    settled(window)
+    hub = window.controllers
+    assert hub.session_controller.set("mirror", "X")
+
+    def turn_on():
+        assert hub.view.set("symmetry_visible", True)
+    result = _tint_gate(window, view, monkeypatch, "symmetry", turn_on, symmetry_check, "compute")
+    clock = cpu_ms()
+    ctx = lint.Context(window.document, window.template_provider, mirror="X")
+    started = clock()
+    findings = lint.run_rule(ctx, "C11")
+    result.update(c11_gui_ms=round(clock() - started, 2), c11_findings=len(findings),
+                  delivery_budget_ms=SYMMETRY_DELIVERY_MS)
+    RESULTS["symmetry_overlay"] = result
+    print(f"PHASE8 symmetry_overlay {result}", flush=True)
+    assert result["extra_median"] <= SYMMETRY_DELIVERY_MS, result
+
+
+def _cli(*args):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(root))
+    started = perf_counter()
+    done = subprocess.run([sys.executable, "-m", "tededit", *map(str, args)], capture_output=True, env=env,
+                          cwd=root, timeout=600)
+    return perf_counter() - started, done
+
+
+@pytest.mark.native_timing
+def test_cli_lint_budget(game_root, tmp_path):
+    """``py -m tededit lint REAL_MAP --json`` within 5 s at the worst of
+    three after one untimed run (no game data). The --full and --mod forms
+    are recorded, not gated."""
+    import os
+    from shutil import copyfile
+    from test_native_objects import real_map
+    path = tmp_path / "real.ted"
+    copyfile(real_map(), path)
+    _cli("lint", path, "--json")                       # the OS file cache
+    walls = []
+    for _ in range(CLI_RUNS):
+        wall, done = _cli("lint", path, "--json")
+        assert done.returncode in (0, 1), done.stderr.decode("utf-8", "replace")
+        walls.append(wall)
+    data = json.loads(done.stdout.decode("utf-8"))
+    full, full_done = _cli("lint", path, "--json", "--full")
+    result = dict(lint_s=[round(v, 2) for v in walls], summary=data["summary"], full_s=round(full, 2),
+                  full_exit=full_done.returncode, budget_s=CLI_LINT_BUDGET_S)
+    mod = os.environ.get("TEDEDIT_MOD_FOLDER")
+    if mod:
+        wall, done = _cli("lint", path, "--json", "--mod", mod, "--game", game_root)
+        result.update(mod_s=round(wall, 2), mod_exit=done.returncode)
+    RESULTS["cli_lint"] = result
+    print(f"PHASE8 cli_lint {result}", flush=True)
+    assert max(walls) <= CLI_LINT_BUDGET_S, result
+
+
+def test_cli_preview_uses_gl(make_window, tmp_path):
+    """``py -m tededit preview REAL_MAP out.png --size 512`` on the desktop
+    writes the GL image: 512 x 512 and equal to the in-process GL render
+    within the golden comparison's tolerance."""
+    from shutil import copyfile
+    from PySide6.QtGui import QImage
+    from tededit import preview
+    from tededit.document import MapDocument
+    from tededit.tools.golden import compare
+    from test_native_objects import real_map
+    path, out = tmp_path / "real.ted", tmp_path / "out.png"
+    copyfile(real_map(), path)
+    _wall, done = _cli("preview", path, out, "--size", 512)
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    written = QImage(str(out)).convertToFormat(QImage.Format.Format_RGBA8888)
+    assert (written.width(), written.height()) == (512, 512)
+    make_window("OpenGL")                              # a GUI application, as the editor's export has
+    rgba = np.ascontiguousarray(preview.render_preview(MapDocument.open(path), None, 512, require_gl=True))
+    expected = QImage(rgba.data, 512, 512, 4 * 512, QImage.Format.Format_RGBA8888).copy()
+    same, fraction = compare(written, expected)
+    assert same, fraction
+
+
+@pytest.mark.native_timing
+def test_bounds_handles_hover_cost(make_window, game_root, tmp_path):
+    """Select-mode routed hovers along the left playable edge in the 3D
+    view, with Drag playable bounds off and then on: both sides warmed and
+    measured in the same scope and order after the window went quiet. The
+    median with handles within the plain median x 1.2 + 0.5 ms.
+
+    Cold first hovers too: BOUNDS_COLD_ROUNDS rounds, each the
+    first hover after the window went quiet with the mode off, then the
+    first after turning it on and going quiet (its idle prepare done), the
+    first round being the handles' first hover in the process. The cold gate
+    is paired per round: the median of (handles - plain) within
+    BOUNDS_COLD_EXTRA_MS, so a round's machine state cancels out and the
+    budget does not move with one run's baseline. The process's first
+    handles hover stays within the slowest cold plain one x 1.2 + 16 ms."""
+    from test_native_tools import ground_pixel
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    settled(window)
+    hub, doc = window.controllers, window.document
+    hub.session_controller.set("tool", "Select")
+    hub.objects.set("mode", "Select")
+    (x0, y0), (x1, y1) = doc.playable_bounds()
+    left, low, high = min(x0, x1), min(y0, y1), max(y0, y1)
+    hub.camera.centre_on(left, (low + high) / 2)
+    settle_ui(window, view)
+    points = []
+    for k in range(BOUNDS_HOVERS * 3):
+        y = low + (high - low) * (k + .5) / (BOUNDS_HOVERS * 3)
+        try:
+            points.append(ground_pixel(view, left, y))
+        except AssertionError:
+            continue
+        if len(points) == BOUNDS_HOVERS:
+            break
+    assert len(points) >= BOUNDS_HOVERS // 2, len(points)
+    clock = cpu_ms()
+
+    def hovers():
+        times = []
+        for point in points:
+            started = clock()
+            _send_move(view, point)
+            times.append(clock() - started)
+        return times
+
+    def measure():
+        hovers()                           # warm-up, the same scope and order
+        quiet(window)
+        return hovers()
+
+    def first_hover(point):
+        started = clock()
+        _send_move(view, point)
+        return clock() - started
+
+    cold_plain, cold_handles = [], []
+    for k in range(BOUNDS_COLD_ROUNDS):
+        quiet(window)
+        cold_plain.append(first_hover(points[(2 * k) % len(points)]))
+        assert hub.bounds.set("handles", True)
+        quiet(window)
+        cold_handles.append(first_hover(points[(2 * k + 1) % len(points)]))
+        assert hub.bounds.set("handles", False)
+    plain = measure()
+    assert hub.bounds.set("handles", True)
+    settled(window)
+    handles = measure()
+    hovered = hub.bounds.overlay()
+    assert hub.bounds.set("handles", False)
+    budget = percentile(plain, .5) * BOUNDS_RATIO + BOUNDS_SLACK_MS
+    cold_extra = [h - p for p, h in zip(cold_plain, cold_handles)]
+    first_budget = max(cold_plain) * BOUNDS_RATIO + BOUNDS_FIRST_SLACK_MS
+    result = dict(plain=series(plain), handles=series(handles), budget_ms=round(budget, 2), hovers=len(points),
+                  hovered_edge=getattr(hovered, "hover_edge", None),
+                  cold_plain=[round(v, 2) for v in cold_plain], cold_handles=[round(v, 2) for v in cold_handles],
+                  cold_extra=[round(v, 2) for v in cold_extra],
+                  cold_extra_median=round(percentile(cold_extra, .5), 2), cold_extra_budget_ms=BOUNDS_COLD_EXTRA_MS,
+                  first_budget_ms=round(first_budget, 2))
+    RESULTS["bounds_hover"] = result
+    print(f"PHASE8 bounds_hover {result}", flush=True)
+    assert percentile(handles, .5) <= budget, result
+    assert percentile(cold_extra, .5) <= BOUNDS_COLD_EXTRA_MS, result
+    assert cold_handles[0] <= first_budget, result
+
+
+@pytest.mark.native_timing
+def test_budget_segment_edit_cost(make_window, game_root, tmp_path, monkeypatch):
+    """Twenty alternating moves and Undos of 50 objects, each with the idle
+    work it schedules, with the budget segment live and with update_budget a
+    no-op: both sides warmed. Fails only past both x 1.2 and + 50 ms."""
+    from PySide6.QtWidgets import QApplication
+    window, view = tools_window(make_window, RENDERER, game_root, tmp_path)
+    settled(window)
+    hub, doc = window.controllers, window.document
+    hub.session_controller.set("tool", "Select")
+    hub.objects.set("mode", "Select")
+    ids = [o.objectid for o in doc.objects if o.objectid not in hub.objects.locked_ids()][:BUDGET_OBJECTS]
+    hub.objects.select(ids)
+    QApplication.processEvents()
+    clock = cpu_ms()
+    # call_later holds a WeakMethod, so the stand-ins are methods of the
+    # class (an instance attribute holding a plain function never runs).
+    live_update = type(window).update_budget
+    updates = []
+
+    def counted(self):
+        updates.append(True)
+        live_update(self)
+
+    def no_op(self):
+        self._budget_scheduled = False
+
+    def edits():
+        times = []
+        for k in range(BUDGET_EDITS):
+            started = clock()
+            if k % 2 == 0:
+                assert hub.objects.move_selection_by(20.0, 0.0)
+            else:
+                assert hub.registry.run("edit.undo")
+            QApplication.processEvents()
+            settle_ui(window, view, frame=False)
+            times.append(clock() - started)
+        return times
+
+    def measure():
+        edits()                            # warm-up, the same scope and order
+        quiet(window)
+        return edits()
+
+    monkeypatch.setattr(type(window), "update_budget", counted)
+    live = measure()
+    assert updates, "the budget never updated"
+    monkeypatch.setattr(type(window), "update_budget", no_op)
+    off = measure()
+    live_m, off_m = percentile(live, .5), percentile(off, .5)
+    result = dict(live=series(live), off=series(off), objects=len(ids), edits=BUDGET_EDITS,
+                  segment=window.budget().text if window.budget() else "")
+    RESULTS["budget_segment"] = result
+    print(f"PHASE8 budget_segment {result}", flush=True)
+    assert not (live_m > off_m * BUDGET_RATIO and live_m > off_m + BUDGET_SLACK_MS), result
+
+
+def test_budget_reference_matches_shipped_maps(game_root):
+    """budget.REFERENCE is the largest count of each kind in a shipped map
+    (tools.budget_scan); a failure prints the scan to paste in, dated."""
+    from tededit import budget
+    from tededit.gamedata import GameData
+    from tededit.tools import budget_scan
+    scan = budget_scan.scan(GameData(game_root))
+    print("PHASE8 budget_scan " + json.dumps(scan, indent=2), flush=True)
+    for kind in ("objects", "decals", "zones", "tracks"):
+        assert budget.REFERENCE[kind] == scan[kind]["value"], (kind, scan)

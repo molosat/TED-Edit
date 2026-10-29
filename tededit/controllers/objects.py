@@ -250,6 +250,7 @@ class ObjectsController(ToolController):
     readout_changed = Signal()
     spline_changed = Signal()
     scatter_changed = Signal()      # a density stroke was recomputed without a pointer event
+    footprints_updated = Signal()   # the host delivered footprints: a drag's snapped geometry is read again
     id = "objects"
     title = "Objects"
     attribute = "objects"
@@ -683,6 +684,14 @@ class ObjectsController(ToolController):
         if prefabs is not None:
             prefabs.catalogue_changed()     # its types resolve again only when armed again
 
+    def footprints_changed(self):
+        """The host delivered obstacle footprints (success or failure; the
+        document's footprint_revision moved): the Spline mode's and the
+        Density fill's previews read them again."""
+        self.spline.footprints_changed()
+        self.density.footprints_changed()
+        self.footprints_updated.emit()
+
     def spline_cancel(self):
         return self.spline.cancel()
 
@@ -868,9 +877,18 @@ class ObjectsController(ToolController):
         self._scatter_world = (doc.heights.astype(np.float32) * doc.height_scale
                                if doc.kind == "land" else None)
         self._scatter_passability = None if doc.passability is None else doc.passability.copy()
-        self._scatter_blocked = doc.obstacle_cells()
+        try:
+            self._scatter_blocked = doc.obstacle_cells()
+            self._scatter_footprint = doc.known_footprint(crc) if doc.kind == "land" else None
+        except kernel.WriteRefusal as exc:
+            if self.get("cell_snap"):
+                self.cancel_scatter()
+                self.report("error", f"Scatter refused: {kernel.error_message(exc)}")
+                return False
+            # Cell Snap off: nothing consults the cells (the commit checks
+            # again should it be turned on mid-stroke).
+            self._scatter_blocked, self._scatter_footprint = set(), None
         self._scatter_bounds = doc.playable_bounds() if doc.kind == "land" else None
-        self._scatter_footprint = doc.obstacle_footprint(crc) if doc.kind == "land" else None
         self._scatter_notes = set()
         self._scatter_seen = set()
         self._scatter_resolved = set()      # Cell Snap: snapped positions placed (the dedupe after it)
@@ -1903,7 +1921,8 @@ class ObjectsController(ToolController):
             from ..masking import zone_plane
             from ..placement_tools import world_cell
             if doc.kind != "land" or doc.heights is None:
-                self.report("warning", "Space maps have no AI zones")
+                self.report("warning", "Space maps have no AI zones" if doc.kind == "space"
+                            else "This map has no readable AI zone grid")
                 return 0
             plane = zone_plane(doc.zones, doc.heights.shape)
             h, w = plane.shape
@@ -2069,7 +2088,7 @@ class ObjectsController(ToolController):
         self._drag_origin = np.array(grid_to_world(gx, gy))
         self._drag_positions = {oid: doc.object(oid).position[:2] for oid in self.session.selection}
 
-    def move_drag(self, gx, gy, keep_z, *, resolved=None):
+    def move_drag(self, gx, gy, keep_z, *, resolved=None, consulted=None):
         if self._drag_origin is None:
             return
         doc = self.session.map_document
@@ -2086,8 +2105,18 @@ class ObjectsController(ToolController):
             doc.begin_stroke("Move objects")
             self.hub.notify_actions()
         positions = {oid: tuple(np.asarray(position) + delta) for oid, position in self._drag_positions.items()}
-        changed = self._edit(lambda: doc._move_resolved_objects(resolved) if resolved is not None
-                             else doc.move_objects(positions, keep_z=keep_z, cell_snap=self.get("cell_snap")))
+        snap = self.get("cell_snap")
+
+        def stage():
+            # A preview's snapped positions stage only through the
+            # document's boundary, which reads the current footprints
+            #; unsnapped ones consulted none.
+            if resolved is None or (snap and consulted is None):
+                return doc.move_objects(positions, keep_z=keep_z, cell_snap=snap)
+            if consulted is not None:
+                return doc.move_snapped_objects(resolved, positions, footprints=consulted, keep_z=keep_z)
+            return doc._move_resolved_objects(resolved)
+        changed = self._edit(stage)
         # A refused or byte-identical commit must restore the redo branch.
         # Successful writes stay open until the gesture's commit boundary, so
         # direct move_drag callers retain mode-change cancellation as well.
@@ -2098,15 +2127,16 @@ class ObjectsController(ToolController):
         self._drag_origin = self._drag_positions = None
         self._drag_pending = None
 
-    def preview_drag(self, gx, gy, keep_z, *, resolved=None):
-        """Retain input and running positions without kernel work on motion."""
+    def preview_drag(self, gx, gy, keep_z, *, resolved=None, consulted=None):
+        """Retain input and running positions without kernel work on motion
+        (``consulted``: the footprints a snapped resolution read)."""
         if self._drag_origin is not None:
-            self._drag_pending = (gx, gy, keep_z, resolved)
+            self._drag_pending = (gx, gy, keep_z, resolved, consulted)
 
     def finish_drag(self):
         pending, self._drag_pending = self._drag_pending, None
         if pending is not None:
-            self.move_drag(*pending[:3], resolved=pending[3])
+            self.move_drag(*pending[:3], resolved=pending[3], consulted=pending[4])
 
     def close_transients(self):
         super().close_transients()
@@ -2158,8 +2188,14 @@ class ObjectsController(ToolController):
     def preview_positions(self, points, heading, fallback):
         doc = self.session.map_document
         crc = kernel.import_kernel_module("crc").eaw_crc32(self.get("placement_type").name)
-        positions = doc.placement_positions(points, cell_snap=self.get("cell_snap"), type_crc=crc,
-                                            heading=heading)
+        try:
+            positions = doc.placement_positions(points, cell_snap=self.get("cell_snap"), type_crc=crc,
+                                                heading=heading)
+        except kernel.WriteRefusal as exc:
+            # Cell Snap over an unknown footprint: the ghost shows unsnapped
+            # and the click refuses (MapDocument.known_footprint).
+            self.report("error", f"Cell Snap unavailable: {kernel.error_message(exc)}")
+            return doc.placement_positions(points, cell_snap=False, type_crc=crc, heading=heading)
         self.report("info", f"Placement preview: {len(points)} objects" + (FALLBACK_NOTE if fallback else ""))
         return positions
 

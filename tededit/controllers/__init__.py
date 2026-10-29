@@ -196,3 +196,9 @@ CONTROLLER_CLASSES.append(GameplayController)
 
 from .overlays import OverlayController  # noqa: E402
 CONTROLLER_CLASSES.append(OverlayController)
+
+from .bounds import BoundsController  # noqa: E402
+CONTROLLER_CLASSES.append(BoundsController)
+
+from .profiles import ProfileController  # noqa: E402
+CONTROLLER_CLASSES.append(ProfileController)

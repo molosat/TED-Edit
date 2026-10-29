@@ -638,6 +638,8 @@ PATH_START = 0xFFFF60D0    # balance report: start-to-start paths (W6)
 PATH_PAD = 0xFF60FFB0      # balance report: each start's path to its nearest pad (W6)
 PATH_CURVE = 0xFF40FFA0    # a stored or pending path's curve (X4)
 PATH_EDGE = 0xFF208060     # its recipe's edges (X4)
+BOUNDS_DRAFT = 0xFFFFFFFF  # a playable-bounds drag's draft rectangle (X6)
+OUTSIDE = 0xFFFF2828       # an object outside the playable bounds while the handles are on (X6)
 SHAPE_SURFACE_ALPHA = 0.2  # the predicted Ramp and Plateau surface (W1), drawn as an x-ray
 DRAPE_STEP = 10.0          # world units between draped samples (W1, W2)
 # Cinematic overlays (inventory §16 Overlays, §20 C9): dark-blue camera and
@@ -858,6 +860,19 @@ def feature_overlay_lines(state, geometry=None):
             parts.append(draped_polyline(path.curve, heights, PATH_CURVE))
         for x, y in path.points:
             parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT)[0])), 8, YELLOW, flag=20.0))
+    handles = getattr(state, "bounds", None)
+    if handles is not None:
+        # The playable-bounds handles (X6): crosses at the edge midpoints,
+        # the draft draped, a red cross at each object outside the bounds.
+        (x0, y0), (x1, y1) = handles.rect
+        for x, y in (((x0 + x1) / 2, y0), ((x0 + x1) / 2, y1), (x0, (y0 + y1) / 2), (x1, (y0 + y1) / 2)):
+            parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT)[0])), 8, YELLOW))
+        if handles.draft is not None:
+            (dx0, dy0), (dx1, dy1) = handles.draft
+            parts.append(draped_polyline(((dx0, dy0), (dx1, dy0), (dx1, dy1), (dx0, dy1), (dx0, dy0)), heights,
+                                         BOUNDS_DRAFT))
+        if handles.outside:
+            parts.append(_crosses(handles.outside, heights, 12, OUTSIDE))
     return np.concatenate(parts) if parts else np.zeros((0, 6), np.float32)
 
 

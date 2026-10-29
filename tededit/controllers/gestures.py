@@ -18,6 +18,9 @@ def register_gestures(registry):
     row("terrain.primary", ("Paint texture", "Paint passability"), ("LMB",))
     row("objects.pick", ("Select",), ("LMB",), ignored=("Ctrl", "Alt"), modes=("Select",))
     row("objects.drag", ("Select",), ("LMB",), trigger="drag", priority=30, modes=("Select",))
+    # Phase 8 X6: an edge of the playable bounds, only while "Drag playable
+    # bounds" is on and the cursor is over an edge (gesture_available).
+    row("bounds.edge", ("Select",), ("LMB",), ignored=("Ctrl", "Shift", "Alt"), priority=35, modes=("Select",))
     row("objects.marquee", ("Select",), ("LMB",), trigger="drag", priority=20, modes=("Select",))
     row("objects.select_type", ("Select",), ("LMB",), trigger="double-click", modes=("Select",))
     row("objects.place", ("Place",), ("LMB",), priority=30, modes=("Place",))

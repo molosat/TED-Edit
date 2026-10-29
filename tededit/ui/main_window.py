@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import shiboken6
-from PySide6.QtCore import QByteArray, QEvent, QSettings, QThreadPool, QTimer, Qt, Slot
+from PySide6.QtCore import QByteArray, QEvent, QSettings, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox,
                                QPushButton, QTabWidget)
@@ -177,6 +177,8 @@ class MainWindow(QMainWindow):
     LAYOUT_HEADER = struct.Struct("<BBII")     # version, flag, length, crc32
     prefabs_placed = False
     restoring_state = False
+    # The budget readout (X6): its text and tooltip, "" without a map.
+    budget_changed = Signal(str, str)
 
     def layout_snapshot(self, version):
         """The window's dock layout with the Prefabs placed flag."""
@@ -390,6 +392,8 @@ class MainWindow(QMainWindow):
         self.controllers.zones.changed.connect(self._zone_mode_setting_changed)
         self.controllers.overlays.slope_changed.connect(self._push_slope)
         self.controllers.overlays.footprints_changed.connect(self._push_footprints)
+        self.controllers.overlays.openness_changed.connect(self._push_tints)
+        self.controllers.overlays.symmetry_changed.connect(self._push_tints)
         self.controllers.objects.changed.connect(self._object_setting_changed)
         self.view.selection_changed.connect(self.controllers.objects.select)
         self.session.selection_changed.connect(self._set_selection)
@@ -411,6 +415,12 @@ class MainWindow(QMainWindow):
         self.object_status = QLabel(self)
         self.object_status.setObjectName("objectStatus")
         self.statusBar().addPermanentWidget(self.object_status)
+        # The budget readout (X6): objects, decals, zones, tracks and lights.
+        self.budget_status = QLabel(self)
+        self.budget_status.setObjectName("budgetStatus")
+        self.statusBar().addPermanentWidget(self.budget_status)
+        self._budget = None
+        self._budget_scheduled = False
         # D11 and D16 (Decision 12): draw calls and frame time of the shown 3D
         # view, polled at 4 Hz while one is shown, and the held modifiers.
         self.render_status = QLabel(self)
@@ -429,6 +439,8 @@ class MainWindow(QMainWindow):
         self.controllers.objects.readout_changed.connect(self._update_object_status)
         self.controllers.objects.hidden_changed.connect(self._update_object_status)
         self.session.selection_changed.connect(self._update_object_status)
+        self.session.document_edited.connect(self._budget_edited)
+        self.session.document_replaced.connect(self._budget_replaced)
         for controller in self.controllers.all():
             controller.colour_override.connect(self._colour_override)   # live colour preview (I11)
         self._update_object_status()
@@ -510,6 +522,8 @@ class MainWindow(QMainWindow):
         self.controllers.prefabs.armed_changed.connect(self._prefab_armed_changed)
         self._warmed_prefab = ()
         call_later(0, self, self.controllers.prefabs.reload)
+        # The profile library (X6) too: a combo change never reads the file.
+        call_later(0, self, self.controllers.profiles.load_library)
 
     def _prefab_armed_changed(self, armed):
         """A newly armed prefab's ghost assets and footprints load at idle
@@ -684,6 +698,57 @@ class MainWindow(QMainWindow):
         status = getattr(self.shell, "status", None)
         if status is not None and hasattr(status, "set_segment"):
             status.set_segment("render", text)
+
+    # -- the budget readout (X6) ------------------------------------------------
+
+    def budget(self):
+        """The Budget shown, None before the first update."""
+        return self._budget
+
+    def cached_light_counts(self, crcs):
+        """({crc: lights}, missing) from the loaded object models, or None
+        without an object-asset cache; never waits for a running load."""
+        cache = getattr(self, "_object_asset_cache", None)
+        document = self.document
+        if cache is None or document is None:
+            return None
+        from ..d3d.objects import type_light_counts
+        return type_light_counts(cache, document.kind, crcs)
+
+    def schedule_budget(self):
+        """Update the budget at idle, once however many requests arrive."""
+        if not self._budget_scheduled:
+            self._budget_scheduled = True
+            call_later(0, self, self.update_budget)
+
+    def _budget_edited(self, kind, document):
+        if kind != "map" or document is not self.document:
+            return
+        change = getattr(document, "change", None)
+        if change is not None and (change.stroke_active
+                                   or not (change.full or change.objects or change.families)):
+            return
+        self.schedule_budget()
+
+    def _budget_replaced(self, kind, _document):
+        if kind == "map":
+            self.schedule_budget()
+
+    def update_budget(self):
+        from .. import budget
+        self._budget_scheduled = False
+        document = self.document
+        if document is None:
+            self._budget = None
+            text = tooltip = ""
+        else:
+            lights = self.cached_light_counts({o.type_crc for o in document.objects})
+            self._budget = budget.count(document, lights)
+            text, tooltip = self._budget.text, self._budget.tooltip
+        if self.budget_status.text() != text:
+            self.budget_status.setText(text)
+        self.budget_status.setToolTip(tooltip)
+        self.budget_changed.emit(text, tooltip)
 
     def _update_object_status(self, *_):
         c = self.controllers.objects
@@ -897,6 +962,7 @@ class MainWindow(QMainWindow):
         self.resize_map_action = self._command_action(tools_menu, "map.resize")
         self.mirror_half_action = self._command_action(tools_menu, "map.mirror_half")
         self.check_map_action = self._command_action(tools_menu, "map.check")
+        self.bounds_handles_action = self._command_action(tools_menu, "bounds.toggle")
         self.map_properties_action = self._command_action(tools_menu, "map.properties")
         self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
         self._command_action(tools_menu, "tool.events")
@@ -945,6 +1011,7 @@ class MainWindow(QMainWindow):
         self._command_action(settings_menu, "settings.game_folder")
         self.mod_folder_action = self._command_action(settings_menu, "settings.mod_folder")
         self.clear_mod_folder_action = self._command_action(settings_menu, "settings.clear_mod_folder")
+        self._make_profiles_menu(settings_menu)
         renderer_menu = settings_menu.addMenu("3D renderer")
         self.renderer_menu = renderer_menu
         self.renderer_actions = {}
@@ -988,6 +1055,81 @@ class MainWindow(QMainWindow):
             if command_id not in self.command_actions and (command.shortcut or command_id.startswith("camera.")):
                 self._command_action(None, command_id)
 
+
+    def _make_profiles_menu(self, settings_menu):
+        """Settings > Profiles (X6): one checkable action per profile (an
+        exclusive group that sets profiles.active), then the four commands.
+        Rebuilt when the library changes."""
+        self.profiles_menu = settings_menu.addMenu("Profiles")
+        self.profile_group = QActionGroup(self)
+        self.profile_group.setExclusive(True)
+        self._profile_actions = []
+        self._profile_separator = self.profiles_menu.addSeparator()
+        for command_id in ("profiles.save_as", "profiles.update", "profiles.rename", "profiles.delete"):
+            self._command_action(self.profiles_menu, command_id)
+        profiles = self.controllers.profiles
+        profiles.library_changed.connect(self._sync_profiles_menu)
+        profiles.changed.connect(self._sync_profile_checks)
+        self._sync_profiles_menu()
+
+    def _sync_profiles_menu(self):
+        names = self.controllers.profiles.library.names()
+        if tuple(a.data() for a in self._profile_actions) != names:
+            for action in self._profile_actions:
+                self.profile_group.removeAction(action)
+                self.profiles_menu.removeAction(action)
+                action.deleteLater()
+            self._profile_actions = []
+            for name in names:
+                action = QAction(name, self)
+                action.setData(name)
+                action.setCheckable(True)
+                action.setStatusTip(f"Switch to the profile {name}")
+                action.triggered.connect(self._choose_profile)
+                self.profile_group.addAction(action)
+                self.profiles_menu.insertAction(self._profile_separator, action)
+                self._profile_actions.append(action)
+        self._sync_profile_checks("active")
+
+    def _sync_profile_checks(self, name):
+        if name != "active":
+            return
+        active = self.controllers.profiles.get("active")
+        for action in self._profile_actions:
+            action.setChecked(action.data() == active)
+
+    def _choose_profile(self, _checked=False):
+        self.controllers.profiles.set("active", self.sender().data())
+        self._sync_profile_checks("active")          # a refused switch unchecks the choice
+
+    def current_profile_values(self):
+        """The live mod folder, game folder and test slot, as a profile named Default."""
+        from ..profiles import DEFAULT, Profile
+        settings = self.settings
+        return Profile(DEFAULT, *(str(settings.value(key, "") or "")
+                                  for key in ("modFolder", "gameFolder", "testGameSlot")))
+
+    def apply_profile(self, profile):
+        """Write a profile's values to QSettings (an empty one is removed)
+        and reload the game data in the background. The caller checked its
+        folders first (ProfileController.switch). set_game_folder bumps the
+        game generation, so a catalogue still loading for an earlier switch
+        is dropped."""
+        settings = self.settings
+        for key, value in (("modFolder", profile.mod_folder), ("gameFolder", profile.game_folder),
+                           ("testGameSlot", profile.test_slot)):
+            if value:
+                settings.setValue(key, value)
+            else:
+                settings.remove(key)
+        self.controllers.gameplay.mod_folder_changed()
+        if profile.game_folder:
+            self.set_game_folder(profile.game_folder)
+        else:
+            generation = self._game_generation
+            self._find_game()
+            if self._game_generation == generation:
+                self.set_game_folder(None)     # no install found: the previous one's data must not stay
 
     def show_about(self):
         try:
@@ -1139,6 +1281,7 @@ class MainWindow(QMainWindow):
         self.template_provider.document = document
         document.texture_catalog = self.texture_catalog
         document.obstacle_footprint = self._obstacle_footprint
+        document.footprint_revision = self._footprint_revision
         document.layer_z_adjust = self._layer_z_adjust
         document.shield_occupation = self._shield_occupation
         document.occupancy = self._occupancy
@@ -1187,6 +1330,7 @@ class MainWindow(QMainWindow):
         self.controllers.decals.set_atlas(None)
         self.controllers.tracks.set_texture_images({})
         self.view.show_model(model)
+        self._push_bounds()
         self._configure_features(model, self.document is not None and self.document.editable)
         self._refresh_track_textures()
         self.controllers.zones.set("zone_mode", "")
@@ -1570,6 +1714,7 @@ class MainWindow(QMainWindow):
         if not object_only:
             self._refresh_height_map()
             self.view.refresh_ground_bounds(document)   # settings may have moved the bounds
+            self._push_bounds()
         # A material load or slot edit changes names: the pickers' thumbnails
         # follow (X2; the request is a no-op when the names are unchanged).
         self._request_slot_thumbnails()
@@ -2037,6 +2182,29 @@ class MainWindow(QMainWindow):
         if view is not None and hasattr(view, "set_footprint_overlay"):
             view.set_footprint_overlay(overlays.footprints())
 
+    def _push_bounds(self):
+        """The playable rectangle (X6) in the 2D map, for land and space; None
+        when the bounds cannot be read."""
+        document = self.document
+        bounds = None
+        if document is not None:
+            try:
+                bounds = document.playable_bounds()
+            except Exception:
+                bounds = None
+        self.view.show_playable_bounds(bounds)
+
+    def _push_tints(self):
+        """The Openness and Symmetry differences layers (X6) to the 2D map
+        and the 3D view: the results the overlay controller holds, or None."""
+        overlays = self.controllers.overlays
+        view = self.terrain_view
+        for key, overlay, image in (("openness", overlays.openness(), overlays.openness_image()),
+                                    ("symmetry", overlays.symmetry(), overlays.symmetry_image())):
+            self.view.set_tint_image(key, image)
+            if view is not None and hasattr(view, "set_tint_overlay"):
+                view.set_tint_overlay(key, overlay)
+
     def _footprint_cached(self, type_crc):
         """Whether ``type_crc``'s obstacle footprint is in the window's cache."""
         if self.game_data is None or self.template_provider.xml is None:
@@ -2044,10 +2212,11 @@ class MainWindow(QMainWindow):
         return self._footprint_key(type_crc) in getattr(self, "_obstacle_footprints", {})
 
     def cached_footprints(self, types):
-        """(CRC -> dims or None, missing count) for the Footprints layer (X3):
-        cached types only. The missing ones start resolving on a worker
-        (ensure_occupancy), whose arrival recomputes the layer; nothing is
-        resolved on the GUI thread."""
+        """(CRC -> dims, None or Unresolved, missing count) for the
+        Footprints and Openness layers (X3, X6): cached types only, a failed
+        one as a placement_tools.Unresolved (unknown, not empty). The missing
+        ones start resolving on a worker (ensure_occupancy), whose arrival
+        recomputes the layers; nothing is resolved on the GUI thread."""
         dims, missing = {}, 0
         self._footprints_cached_only = True
         try:
@@ -2412,7 +2581,10 @@ class MainWindow(QMainWindow):
         return cache[key]
 
     def _obstacle_footprint(self, type_crc):
-        """Resolve land obstacles from game XML; cache by catalogue and type."""
+        """The document's hook: a land obstacle's footprint from game XML
+        (placement_tools.obstacle_footprint: dims, None or Unresolved, kept
+        as it is: MapDocument.known_footprint refuses an edit that consults
+        a failed one), cached by game, catalogue and type."""
         from ..placement_tools import obstacle_footprint
         if self.game_data is None or self.template_provider.xml is None:
             return None
@@ -2426,6 +2598,12 @@ class MainWindow(QMainWindow):
             cache[key] = obstacle_footprint(self.game_data, catalogue, names, type_crc)
             self._obstacle_footprints = cache
         return cache[key]
+
+    def _footprint_revision(self):
+        """The revision of _obstacle_footprint's answers (the document's
+        footprint_revision hook): the deliveries counted, and the game and
+        catalogue they are keyed by."""
+        return (getattr(self, "_footprint_deliveries", 0), id(self.game_data), id(self.template_provider.xml))
 
     def _catalogue_names(self, catalogue):
         """CRC -> type name of the catalogue's definitions, built once per catalogue."""
@@ -2481,6 +2659,7 @@ class MainWindow(QMainWindow):
             self.placement_dock._template_inputs = self._template_inputs()
         self.controllers.objects.catalogue_changed()
         self.controllers.gameplay.catalogue_changed()
+        self.controllers.overlays.catalogue_changed()      # the Symmetry layer's match keys (M6)
         self.controllers.request_refresh(self.controllers.objects)
         # Each map type's automatic layer (X5), at idle: never inside the
         # open, the catalogue load or the edit that brought a new type.
@@ -3208,9 +3387,16 @@ class MainWindow(QMainWindow):
                               "Building object templates…" if "templates" in active else
                               "Loading XML object catalogue…" if "xml" in active else "")
 
+    @property
+    def game_generation(self):
+        """Bumped by every game switch: background results read under an
+        earlier one are stale (the analysis layers compare it at delivery)."""
+        return self._game_generation
+
     def set_game_folder(self, root):
         self.thumbnail_manager.stop()
         self._game_generation += 1
+        self.controllers.overlays.game_changed()      # an earlier game's Openness or Symmetry is stale (M6)
         self._drop_stale_map_tasks()
         cancel_object_templates()
         previous = self._game_root, self._mods
@@ -3233,6 +3419,7 @@ class MainWindow(QMainWindow):
         self._set_texture_catalog(None)
         self._refresh_track_textures()
         self.set_type_names({})
+        self.schedule_budget()          # the lights were the previous install's models (now "?")
         self._textures_requested = None
         self._object_assets_requested = None
         self._particle_assets_requested = None
@@ -3402,8 +3589,14 @@ class MainWindow(QMainWindow):
         elif key[0] == "footprints":
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Obstacle footprints unavailable. {result}")
-                # No footprint for the batch, so a persistent failure is not re-queued on every edit.
-                result = {t: (None, None) for t in key[4]}
+                # Unresolved, not empty: the layers count them as unknown. Cached
+                # for this game and catalogue, so a persistent failure is not
+                # re-queued on every edit; a game or catalogue change retries.
+                from ..placement_tools import Unresolved
+                catalogue, failure = self.template_provider.xml, result
+                names = self._catalogue_names(catalogue) if catalogue is not None else {}
+                result = {t: (Unresolved(names.get(t), f"the footprint worker failed: {failure}"), None)
+                          for t in key[4]}
             if key[2:4] == (id(self.game_data), id(self.template_provider.xml)):
                 cache = getattr(self, "_obstacle_footprints", {})
                 cache.update({self._footprint_key(t): footprint for t, (footprint, _) in result.items()})
@@ -3411,7 +3604,11 @@ class MainWindow(QMainWindow):
                 runtime = getattr(self, "_occupancies", {})
                 runtime.update({self._footprint_key(t): value for t, (_, value) in result.items()})
                 self._occupancies = runtime
+                # Every delivery, success or failure, moves the revision:
+                # the tools drop their previews' footprints.
+                self._footprint_deliveries = getattr(self, "_footprint_deliveries", 0) + 1
                 self._push_obstacles()
+                self.controllers.objects.footprints_changed()
                 self.controllers.gameplay.occupancy_arrived()
                 self.controllers.overlays.footprints_arrived()
         elif key[0] == "feature_composite":
@@ -3453,6 +3650,7 @@ class MainWindow(QMainWindow):
                 return
             if hasattr(self.terrain_view, "set_object_assets"):
                 self.terrain_view.set_object_assets(result)
+            self.schedule_budget()          # the lights of the models now loaded
             self._request_particle_assets()
         elif key[0] == "particle_assets":
             if key != self._particle_assets_requested or self.terrain_view is None:
@@ -3701,6 +3899,7 @@ class MainWindow(QMainWindow):
                 self.terrain_view.set_show_particles(self._layer_state("particles")[0])
             self._push_slope()
             self._push_footprints()
+            self._push_tints()
         except Exception as exc:
             self._terrain_failed(str(exc))
             return

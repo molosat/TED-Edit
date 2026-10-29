@@ -12,6 +12,13 @@ from .dds_write import build_mips, write_dds
 from .raster import hillshade, layer_rgba
 
 _LOG = logging.getLogger(__name__)
+# Why the last GL render returned None ("" after a GL image): the CLI's
+# preview reports it instead of using the software image (M6 Decision 15).
+gl_failure = ""
+
+
+class PreviewUnavailable(RuntimeError):
+    """The GL preview could not render and the caller refused the software one."""
 
 
 def _model(document):
@@ -49,12 +56,16 @@ def _slot_images(model, textures):
 
 def _render_gl(model, images, size):
     # Import lazily so the software path works without Qt or PyOpenGL.
+    global gl_failure
     try:
         from .ui.terrain3d import render_gl_preview
-        return render_gl_preview(model, images, size)
+        image = render_gl_preview(model, images, size)
     except Exception as exc:
         _LOG.debug("GL preview unavailable; using software: %s", exc, exc_info=True)
+        gl_failure = str(exc) or type(exc).__name__
         return None
+    gl_failure = "" if image is not None else "no desktop OpenGL 3.3 context"
+    return image
 
 
 def _render_software(model, images, size):
@@ -84,11 +95,13 @@ def _render_software(model, images, size):
     return np.ascontiguousarray(np.rint(np.clip(bottom * (1 - ty) + top * ty, 0, 255))[::-1], dtype=np.uint8)
 
 
-def render_preview(document, textures=None, size=512) -> np.ndarray:
+def render_preview(document, textures=None, size=512, *, require_gl=False) -> np.ndarray:
     """Render a model/document to top-origin RGBA, preferring offscreen GL.
 
     Software uses mean texture colours, baked light, and world-space hillshade.
     Neither path includes objects or editor overlays. Stored arrays are untouched.
+    With ``require_gl`` a GL failure raises PreviewUnavailable(reason)
+    instead of falling back to software (the CLI never falls back silently).
     """
     if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or size < 1:
         raise ValueError("Preview size must be a positive integer")
@@ -100,7 +113,11 @@ def render_preview(document, textures=None, size=512) -> np.ndarray:
         raise ValueError("Preview requires a finite nonempty heightfield")
     images = _slot_images(model, textures)
     # Singleton axes have no mesh triangles; use software for these small maps.
+    if require_gl and min(z.shape) < 2:
+        raise PreviewUnavailable("the heightfield is too small for a GL mesh")
     image = _render_gl(model, images, int(size)) if min(z.shape) > 1 else None
+    if require_gl and image is None:
+        raise PreviewUnavailable(gl_failure or "no desktop OpenGL 3.3 context")
     return image if image is not None else _render_software(model, images, int(size))
 
 

@@ -278,7 +278,7 @@ def _zone_memo(payload, infos, memo):
     return {zone.chunk.payload: info for zone, info in zip(zones, infos)}
 
 
-def _zone_infos(payload):
+def _zone_infos(payload, *, persist=True):
     """Decode the hint-zone leaf, reusing a recent decode of equal bytes (a
     zone stroke resolves its zone on the bytes the previous stroke read
     back; undo and redo bring back earlier bytes).
@@ -288,7 +288,8 @@ def _zone_infos(payload):
     zones), those records keep their ZoneInfo and only the others are
     decoded; the disk cache is neither read nor written for such an edit
     (``persist_zone_decode`` writes a saved leaf). Otherwise the disk cache
-    serves the decode, or the whole leaf is decoded and written to it."""
+    serves the decode, or the whole leaf is decoded and written to it
+    (``persist`` false: read, never written or pruned; the CLI)."""
     entry = _zone_cache[:]
     cached, infos = entry[0], entry[1]
     memo = entry[2] if len(entry) > 2 else None
@@ -323,7 +324,8 @@ def _zone_infos(payload):
                 new_memo = None             # duplicate records: no memo
             if path is not None:
                 ZONE_DISK_CACHE_STATS["misses"] += 1
-                _write_zone_disk_cache(path, new_infos)
+                if persist:
+                    _write_zone_disk_cache(path, new_infos)
         else:
             ZONE_DISK_CACHE_STATS["hits"] += 1
     if type(payload) is bytes:
@@ -508,13 +510,14 @@ class ZoneInfo:
 
 
 @paused
-def read(tree, families=FAMILIES):
+def read(tree, families=FAMILIES, *, persist_cache=True):
     """Read independent leaves with kernel parsers; absent is distinct from bad.
 
     Return immutable display snapshots. No record object is shared with an
     editable kernel tree. Unknown bytes remain in the original map image.
     ``families`` limits the read (a one-family edit re-reads only its leaf);
-    the others stay None.
+    the others stay None. ``persist_cache`` false reads the zone disk cache
+    but never writes or prunes it (the CLI writes nothing).
     """
     result = dict.fromkeys(FAMILIES)
     errors = {}
@@ -548,7 +551,7 @@ def read(tree, families=FAMILIES):
                 fmt = kernel.import_kernel_module("ted_format")
                 if not isinstance(nodes[0].body, fmt.RawBody):
                     raise ValueError("AI zones require a RawBody")
-                result[family] = _zone_infos(nodes[0].body.payload)
+                result[family] = _zone_infos(nodes[0].body.payload, persist=persist_cache)
         except Exception as exc:
             errors[family] = kernel.error_message(exc)
     return result, errors

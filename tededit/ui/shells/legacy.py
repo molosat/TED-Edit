@@ -1,6 +1,7 @@
 """The Legacy shell: today's docks and tabs, re-bound to the controllers."""
 
 from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtWidgets import QComboBox, QStyle
 import shiboken6
 
 from ..check_panel import CheckDock
@@ -26,6 +27,24 @@ DOCKS = (("layers", LEFT), ("tools", LEFT), ("objects", RIGHT), ("properties", R
 HIDDEN_BY_DEFAULT = frozenset({"gameplay", "check", "game_log", "prefabs"})
 
 
+class CornerCombo(QComboBox):
+    """A menu-bar corner combo that never makes the bar taller than its
+    menus (QMenuBar sizes itself to the corner widget's hint)."""
+    limit = 0
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.limit > 0:
+            hint.setHeight(min(hint.height(), self.limit))
+        return hint
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        if self.limit > 0:
+            hint.setHeight(min(hint.height(), self.limit))
+        return hint
+
+
 class LegacyShell(Shell):
     name = "legacy"
     LAYOUT_KEY = "windowState"
@@ -48,12 +67,20 @@ class LegacyShell(Shell):
             dock = self.create_widget(factories[name], window, **options)
             dock.hide()
             self.docks[name] = dock
+        # The profile switcher (X6): a menu-bar corner combo, never a toolbar (A10).
+        self.profile_combo = self.create_widget(CornerCombo, window)
+        self.profile_combo.setObjectName("legacyProfile")
+        self.profile_combo.setAccessibleName("Profile")
+        self.profile_combo.hide()
 
     def bind(self):
-        if self.resume_parked():
+        resumed = self.resume_parked()
+        self._show_profile_corner()
+        if resumed:
             return
         self.ever_bound = True
         window, docks, links = self.window, self.docks, self.links
+        self.binder.bind(self.profile_combo, "profiles.active")
         links.connect(docks["tools"].height_map.message, window.statusBar().showMessage)
         links.connect(docks["features"].selected, window._feature_dock_selected)
         links.connect(docks["features"].requested, window._feature_command)
@@ -63,6 +90,20 @@ class LegacyShell(Shell):
         links.connect(docks["placement"].changed, window._request_object_actions)
         links.connect(docks["prefabs"].visibilityChanged, self._prefabs_shown)
         self.binder.register_editor("session.modifiers", window.modifier_status)   # the status bar pane (D16)
+
+    def _show_profile_corner(self):
+        bar, combo = self.window.menuBar(), self.profile_combo
+        if bar.cornerWidget(Qt.TopRightCorner) is not combo:
+            # The bar's height without a corner, less its vertical margins:
+            # the combo fits inside it, so Legacy's chrome keeps its height.
+            bar.setCornerWidget(None, Qt.TopRightCorner)
+            style = bar.style()
+            margin = (style.pixelMetric(QStyle.PixelMetric.PM_MenuBarVMargin, None, bar)
+                      + style.pixelMetric(QStyle.PixelMetric.PM_MenuBarPanelWidth, None, bar))
+            combo.limit = max(1, bar.sizeHint().height() - 2 * margin)
+            combo.setMaximumHeight(combo.limit)
+            bar.setCornerWidget(combo, Qt.TopRightCorner)
+        combo.show()
 
     def sync(self):
         """Bespoke views missed notifications while parked; controllers stayed live."""
@@ -135,6 +176,10 @@ class LegacyShell(Shell):
                                      if dock.isFloating()}
         self._dock_visibility = {name: not self.docks[name].isHidden() for name, _ in DOCKS}
         window.view_menu.removeAction(self.faction_menu.menuAction())
+        if window.menuBar().cornerWidget(Qt.TopRightCorner) is self.profile_combo:
+            window.menuBar().setCornerWidget(None, Qt.TopRightCorner)
+        self.profile_combo.hide()
+        self.profile_combo.setParent(window)
         for name, _area in DOCKS:
             dock = self.docks[name]
             window.view_menu.removeAction(dock.toggleViewAction())

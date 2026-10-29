@@ -830,6 +830,22 @@ class D3DTerrainView(D3DView):
             self._footprint_overlay = overlay
             self.request_frame()
 
+    @property
+    def _tint_overlays(self):
+        found = self.__dict__.get("_tint_overlay_map")
+        if found is None:
+            found = self.__dict__["_tint_overlay_map"] = {}
+        return found
+
+    def set_tint_overlay(self, key, overlay):
+        """An X6 tint ("openness" or "symmetry"): its result or None."""
+        if overlay is not self._tint_overlays.get(key):
+            if overlay is None:
+                self._tint_overlays.pop(key, None)
+            else:
+                self._tint_overlays[key] = overlay
+            self.request_frame()
+
     def set_zones(self, zones, selected=-1, visible=False):
         """AI zones drawn as a cell tint with centre markers; the selected zone
         in magenta. Shown while the zones layer is on or AI Zones is active."""
@@ -1368,6 +1384,8 @@ class D3DTerrainView(D3DView):
             self._overlays.set_zones(*self._zones)
             self._overlays.set_slope(getattr(self, "_slope_overlay", None))
             self._overlays.set_footprints(getattr(self, "_footprint_overlay", None))
+            for key in ("openness", "symmetry"):
+                self._overlays.set_tint(key, self._tint_overlays.get(key))
             self._overlays.sync(camera, *size)
             return list(self._overlays.failures)
         except RendererError as exc:

@@ -135,6 +135,10 @@ class ModernShell(Shell):
         self.context_message.setProperty("role", "muted")
         self.renderer_combo = QComboBox(self.context_bar)
         self.renderer_combo.setObjectName("modernRenderer")
+        # The profile switcher (X6), on the Settings entry beside the renderer.
+        self.profile_combo = QComboBox(self.context_bar)
+        self.profile_combo.setObjectName("modernProfile")
+        self.profile_combo.setAccessibleName("Profile")
         # Phase 5 (D10): the theme toggle beside the renderer; Legacy keeps View > Theme.
         self.theme_combo = QComboBox(self.context_bar)
         self.theme_combo.setObjectName("modernTheme")
@@ -153,7 +157,8 @@ class ModernShell(Shell):
         for widget in (self.context_title, self.context_message, self.verification_button):
             bar.addWidget(widget)
         bar.addStretch(1)
-        for widget in (self.renderer_combo, self.theme_combo, self.retry_button, self.legacy_button):
+        for widget in (self.profile_combo, self.renderer_combo, self.theme_combo, self.retry_button,
+                       self.legacy_button):
             bar.addWidget(widget)
         self.reset_hints_button = QPushButton("Reset hints", self.context_bar)
         bar.addWidget(self.reset_hints_button)
@@ -194,8 +199,8 @@ class ModernShell(Shell):
         bottom_layout.setSpacing(0)
         self.browser = self.create_widget(AssetBrowser, self.window, self.bottom)
         self.status = self.create_widget(StatusStrip, self.bottom)
-        self.status.segments = dict.fromkeys(("renderer", "render", "modifiers", "objects", "selection", "hover",
-                                              "ruler", "message"), "")
+        self.status.segments = dict.fromkeys(("renderer", "render", "modifiers", "objects", "budget", "selection",
+                                              "hover", "ruler", "message"), "")
         bottom_layout.addWidget(self.browser)
         bottom_layout.addWidget(self.status)
 
@@ -310,6 +315,7 @@ class ModernShell(Shell):
         self.entry = name
         settings = name == "Settings"
         self.renderer_combo.setVisible(settings)
+        self.profile_combo.setVisible(settings)
         self.theme_combo.setVisible(settings)
         self.retry_button.setVisible(settings)
         self.reset_hints_button.setVisible(settings)
@@ -509,6 +515,7 @@ class ModernShell(Shell):
         self.ever_bound = True
         window, binder, links = self.window, self.binder, self.links
         binder.bind(self.renderer_combo, "session.renderer")
+        binder.bind(self.profile_combo, "profiles.active")
         binder.bind(self.theme_combo, "session.theme")
         binder.register_editor("session.modifiers", self.status)   # the strip's modifiers segment (D16)
         binder.bind_command(self.legacy_button, "interface.legacy")
@@ -531,9 +538,13 @@ class ModernShell(Shell):
         links.connect(self.toasts.changed, self.overlays.layout)
         links.connect(window.controllers.objects.readout_changed, self._object_readout)
         links.connect(window.controllers.objects.hidden_changed, self._object_readout)
+        links.connect(window.budget_changed, self._budget_readout)
         links.connect(window.thumbnail_manager.progress, self._progress_changed)
         links.connect(window.controllers.cinematics.capture_progress, self._capture_progress)
         self._object_readout()
+        budget = window.budget()
+        self._budget_readout(*((budget.text, budget.tooltip) if budget is not None and window.document is not None
+                               else ("", "")))
         self.minimap.bind()
         self.sync_tool_presentation()
         self._refresh_overlays()
@@ -558,6 +569,11 @@ class ModernShell(Shell):
         self.status.set_segment("hover", c.hover_text(c.hovered_id))
         self.status.set_segment("objects", c.count_text())
         self.status.set_segment("ruler", c.ruler_text())
+
+    def _budget_readout(self, text, tooltip):
+        self.status.set_segment("budget", text)
+        if self.status.toolTip() != tooltip:
+            self.status.setToolTip(tooltip)
 
     def _progress_changed(self, done, total):
         self._thumbnail_progress = done, total
@@ -623,7 +639,9 @@ class ModernShell(Shell):
         # Legacy) take the session's variant, so they match when it returns.
         set_default_variant(self.session_variant())
         self.thumbnail_pill.hide()
-        self.window.menuBar().setCornerWidget(None, Qt.TopRightCorner)
+        # Legacy may already have set its profile combo there (bind runs first).
+        if self.window.menuBar().cornerWidget(Qt.TopRightCorner) is self.thumbnail_pill:
+            self.window.menuBar().setCornerWidget(None, Qt.TopRightCorner)
         self.thumbnail_pill.setParent(self.root)
         self.browser.delete_preview()
         from ..object_editors import ObjectPropertiesEditor

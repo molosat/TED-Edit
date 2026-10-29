@@ -103,6 +103,9 @@ def test_map_bounds_is_read_once_per_settings_state(settings_map, monkeypatch): 
     assert doc.move_objects({11: (x + 20.0, y)})
     assert doc.map_bounds() == bounds and "ted_canvas" not in reads
     assert doc.set_field("map.playable_max", None, (700.0, 500.0, 0.0))
+    # The write's own bounds gate reads its corners with the same strict
+    # reader; the count is of the outline's reads after it.
+    reads.clear()
     assert doc.map_bounds() == {"playable": ((20.0, 20.0), (700.0, 500.0))}
     assert doc.map_bounds() == {"playable": ((20.0, 20.0), (700.0, 500.0))}
     assert reads.count("ted_canvas") == 1

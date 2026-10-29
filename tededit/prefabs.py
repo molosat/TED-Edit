@@ -22,34 +22,26 @@ import base64
 import binascii
 import json
 import math
-import os
-import time
-import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
 from .placement_tools import facing_angle
+# The user library's folder and write rules (M6 moved them to user_library;
+# re-exported so every M5 caller and test is unchanged).
+from .user_library import ENV, LOCK_TIMEOUT_S, LibraryReadOnly, atomic_write_text, library_dir  # noqa: F401
+from .user_library import locked as _locked, read_bytes as _read  # noqa: F401
 
 FORMAT = 1
 FILE_NAME = "prefabs.json"
-ENV = "TEDEDIT_USER_LIBRARY"
 THUMBNAIL = 128
 KINDS = ("land", "space")
-
-
-class LibraryReadOnly(Exception):
-    """The library file could not be read; it is never rewritten."""
 
 
 class LibraryChanged(Exception):
     """The library file changed since the caller read it (another window
     saved meanwhile); nothing was written."""
-
-
-LOCK_TIMEOUT_S = 10.0
 
 
 @dataclass(frozen=True)
@@ -85,16 +77,6 @@ class Library:
     kept: tuple[str, ...] = ()
     writable: bool = True
     reason: str = ""
-
-
-def library_dir() -> Path:
-    override = os.environ.get(ENV)
-    if override:
-        return Path(override)
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        return Path(appdata) / "tededit"
-    return Path.home() / ".tededit"
 
 
 def _path(path) -> Path:
@@ -225,19 +207,6 @@ class _Newer(ValueError):
     pass
 
 
-def _read(path: Path, *, attempts=25) -> bytes:
-    """The file's bytes. A writer replacing it can deny a read for a moment
-    on Windows (PermissionError while os.replace runs): retried briefly,
-    so a healthy library never reads as unreadable."""
-    for attempt in range(attempts):
-        try:
-            return path.read_bytes()
-        except PermissionError:
-            if attempt == attempts - 1:
-                raise
-            time.sleep(0.02)
-
-
 def load(path=None) -> tuple[Library, tuple[str, ...]]:
     """The library at ``path`` (default: the user's). A missing file is an
     empty writable library; an unreadable or newer one is read-only."""
@@ -258,62 +227,9 @@ def load(path=None) -> tuple[Library, tuple[str, ...]]:
     return Library(writable=False, reason=reason), (reason,)
 
 
-@contextmanager
-def _locked(path: Path):
-    """Hold the library's lock file (``<name>.lock``) for one read, modify
-    and replace: an OS byte-range lock, released when the handle closes,
-    so a process that dies leaves no stale lock. Raises OSError after
-    LOCK_TIMEOUT_S."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.with_name(path.name + ".lock"), "a+b") as handle:
-        deadline = time.monotonic() + LOCK_TIMEOUT_S
-        while True:
-            try:
-                _lock(handle)
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise OSError(f"{path.name} is being saved by another TED-Edit; try again") from None
-                time.sleep(0.02)
-        try:
-            yield
-        finally:
-            _unlock(handle)
-
-
-if os.name == "nt":
-    import msvcrt
-
-    def _lock(handle):
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-
-    def _unlock(handle):
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-else:
-    import fcntl
-
-    def _lock(handle):
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    def _unlock(handle):
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 def _replace(path: Path, library: Library):
     """Stage in a file of this writer's own, flush, fsync, replace."""
-    raw = (json.dumps(to_json(library), indent=1) + "\n").encode("utf-8")
-    part = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.part")
-    try:
-        with open(part, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(part, path)
-    except BaseException:
-        part.unlink(missing_ok=True)
-        raise
+    atomic_write_text(path, json.dumps(to_json(library), indent=1) + "\n")
 
 
 def _writable(path):

@@ -44,9 +44,10 @@ import math
 
 import numpy as np
 
-from .. import object_ops, scatter, seeded, symmetry
+from .. import kernel, object_ops, scatter, seeded, symmetry
 from ..gameplay import team_of
 from ..palette import Palette
+from ..document import footprint_refusal
 from ..placement_tools import footprint_cells
 from .spline_tool import type_crc
 
@@ -88,7 +89,8 @@ class DensityTool:
         self.c = controller
         self.stroke = None
         self._map = None           # (key, inputs): ground, roster
-        self._footprints = {}      # type crc -> obstacle footprint (dims or None)
+        self._footprints = {}      # type crc -> raw footprint state (previews only)
+        self._footprints_revision = None   # the document's footprint revision they were read at
         self._catalogue = None     # the game data and catalogue the footprints were read from
         self._choices = None       # (key, {upper name: TemplateChoice})
         self._editable = None      # (key, the map's objects are editable)
@@ -157,6 +159,15 @@ class DensityTool:
         self._footprints = {}
         self._choices = self._map = None
 
+    def footprints_changed(self):
+        """The host delivered footprints: the retained states and inputs are
+        read again (a held stroke replays; its release refuses on a failure)."""
+        self._footprints, self._map = {}, None
+        if self.stroke is not None:
+            self.refresh()
+        else:
+            self.schedule_prepare()
+
     def setting_changed(self, name):
         if name in INPUTS or name in ("mode", "scatter_fill"):
             if self.stroke is not None:
@@ -194,16 +205,18 @@ class DensityTool:
         if self._editable is None or self._editable[0] is not doc or not self._catalogue_current():
             return False
         held = self._map
-        if held is None or held[0][0] is not doc or held[0][1] != self._edits or held[0][2] is not doc.objects:
+        if (held is None or held[0][0] is not doc or held[0][1] != self._edits or held[0][2] is not doc.objects
+                or held[0][3] != doc.footprint_revision()):
             return False                  # the ground, bounds and roster are read again (land and space)
         choices = self._choices
         if choices is None or choices[0][0] is not self.c.provider or choices[0][1] != self.c._map_types:
             return False
         palette, _missing = self.palette()
-        if any(type_crc(self._choice(name)) not in self._footprints for name in palette.names):
+        footprints = self._footprint_cache(doc)
+        if any(type_crc(self._choice(name)) not in footprints for name in palette.names):
             return False
         if doc.kind == "land":
-            return all(obj.type_crc is None or obj.type_crc in self._footprints for obj in doc.objects)
+            return all(obj.type_crc is None or obj.type_crc in footprints for obj in doc.objects)
         return True
 
     def _schedule_replay(self):
@@ -248,26 +261,76 @@ class DensityTool:
     def _inputs(self, doc):
         # Kept per document, map edit and roster (the roster object held and
         # compared by identity, so a freed one's id is never mistaken for it).
-        key = (doc, self._edits, doc.objects)
+        key = (doc, self._edits, doc.objects, doc.footprint_revision())
         if self._map is not None:
-            held, edits, roster = self._map[0]
-            if held is doc and edits == self._edits and roster is doc.objects:
+            held, edits, roster, revision = self._map[0]
+            if held is doc and edits == self._edits and roster is doc.objects and revision == key[3]:
                 return self._map[1]
-        blocked = set()
+        blocked, unknown = set(), ""
         if doc.kind == "land":
-            for obj in doc.objects:
-                dims = self._footprint(doc, obj.type_crc) if obj.type_crc is not None else None
-                if dims:
-                    blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
+            try:
+                for obj in doc.objects:
+                    dims = self._retained(doc, obj.type_crc) if obj.type_crc is not None else None
+                    if dims:
+                        blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
+            except kernel.WriteRefusal as exc:
+                # The occupied cells are unknown: kept with the inputs, so
+                # refusal() reports it whenever Skip occupied would read them.
+                blocked, unknown = set(), kernel.error_message(exc)
         inputs = dict(ground=scatter.Ground.of(doc, blocked), roster=tuple(doc.objects),
-                      width=doc.width, height=doc.height)
+                      width=doc.width, height=doc.height, unknown=unknown)
         self._map = (key, inputs)
         return inputs
 
+    def _footprint_cache(self, doc):
+        """The raw states read this session, dropped when the document's
+        footprint revision moves (a delivery, success or failure)."""
+        revision = doc.footprint_revision()
+        if self._footprints_revision != revision:
+            self._footprints, self._footprints_revision = {}, revision
+        return self._footprints
+
     def _footprint(self, doc, crc):
-        if crc not in self._footprints:
-            self._footprints[crc] = doc.obstacle_footprint(crc) if doc.kind == "land" else None
-        return self._footprints[crc]
+        """The type's raw footprint state, read once per footprint revision
+        (prepare warms it): the previews' and stamps' state only."""
+        footprints = self._footprint_cache(doc)
+        if crc not in footprints:
+            footprints[crc] = doc.footprint_state(crc) if doc.kind == "land" else None
+        return footprints[crc]
+
+    def _retained(self, doc, crc):
+        """The type's footprint for the preview and the stroke's stamps: the
+        retained state, a failed one refused with the document's reason.
+        Never staged on: the release and Reapply read the current states
+        (_known)."""
+        state = self._footprint(doc, crc)
+        refusal = footprint_refusal(crc, state)
+        if refusal is not None:
+            raise refusal
+        return state
+
+    def _known(self, doc, crc):
+        """The type's footprint at staging, through the document's one check,
+        which reads the current state and refuses a
+        failed one."""
+        return doc.known_footprint(crc)
+
+    def _consulted(self, doc, names):
+        """The types Skip occupied consults: the map's objects' and ``names``'."""
+        return {obj.type_crc for obj in doc.objects if obj.type_crc is not None} | {
+            scatter.name_crc(name) for name in names}
+
+    def _unknown_footprint(self, doc):
+        """Why Skip occupied cannot judge the cells: the first retained type
+        (the map's objects' and the palette's) whose footprint failed to
+        resolve; else ""."""
+        palette, _missing = self.palette()
+        consulted = {obj.type_crc for obj in doc.objects}
+        consulted.update(type_crc(choice) for name in palette.names if (choice := self._choice(name)) is not None)
+        for crc, state in tuple(self._footprint_cache(doc).items()):
+            if crc in consulted and (refusal := footprint_refusal(crc, state)) is not None:
+                return kernel.error_message(refusal)
+        return ""
 
     def _palette_choices(self):
         provider = self.c.provider
@@ -317,9 +380,11 @@ class DensityTool:
 
     def _key(self):
         """The inputs a stroke's result depends on, by value: the map edits
-        seen, the live mirror and the settings."""
+        seen, the footprint revision, the live mirror and the settings."""
         c = self.c
-        return (self._edits, c.mirror_mode(), tuple(_value(c.get(name)) for name in INPUTS))
+        doc = c.session.map_document
+        revision = None if doc is None else doc.footprint_revision()
+        return (self._edits, revision, c.mirror_mode(), tuple(_value(c.get(name)) for name in INPUTS))
 
     def _current(self, stroke):
         """Whether the stroke's result was computed from the current inputs
@@ -349,6 +414,8 @@ class DensityTool:
             if (filters.height_min is not None and filters.height_max is not None
                     and filters.height_min > filters.height_max):
                 return "The height range is empty (its minimum is above its maximum)"
+            if filters.skip_occupied:
+                return self._inputs(doc)["unknown"] or self._unknown_footprint(doc)
         return ""
 
     def begin(self, point, *, erase=False):
@@ -535,9 +602,12 @@ class DensityTool:
     def _place(self, x, y, heading, choice):
         stroke = self.stroke
         crc = type_crc(choice)
-        dims = self._footprint(stroke.document, crc)
-        if dims:
-            stroke.ground.occupy(footprint_cells(x, y, float(np.float32(heading)), *dims))
+        if self.c.get("scatter_skip_occupied"):
+            # Only Skip occupied reads the cells (refusal() has checked the
+            # palette's footprints by now; the release checks the current ones).
+            dims = self._retained(stroke.document, crc)
+            if dims:
+                stroke.ground.occupy(footprint_cells(x, y, float(np.float32(heading)), *dims))
         stroke.placements.append((x, y, heading, choice))
         z = 0.0
         if stroke.ground.world is not None:
@@ -589,6 +659,15 @@ class DensityTool:
             if stroke.refused:
                 c.report("warning", f"{ERASE_LABEL if stroke.erase else 'Scatter'} refused: {stroke.refused}")
                 return False
+            if not stroke.erase and doc.kind == "land" and self.filters().skip_occupied:
+                # Staging: every footprint the stamps
+                # consulted, as the document now has it.
+                try:
+                    for crc in self._consulted(doc, stroke.palette.names):
+                        self._known(doc, crc)
+                except kernel.WriteRefusal as exc:
+                    c.report("error", f"Scatter refused: {kernel.error_message(exc)}")
+                    return False
             self.applying = True
             return self._erase(doc, stroke) if stroke.erase else self._commit(doc, stroke)
         finally:
@@ -664,20 +743,37 @@ class DensityTool:
             return False
         self.prepare(doc)
         crcs = {scatter.name_crc(name) for name in names}
-        blocked = set()
-        if doc.kind == "land":
-            for obj in doc.objects:
-                dims = self._footprint(doc, obj.type_crc) if obj.type_crc not in crcs else None
-                if dims:
-                    blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
-        ground = scatter.Ground.of(doc, blocked)
+        filters = self.filters()
+        # Only Skip occupied reads the occupied cells: then every footprint
+        # it consults goes through the document's one check, and a failed
+        # one refuses before any deletion is chosen.
+        skip = doc.kind == "land" and filters.skip_occupied
         selected = c.selected_ids()
-        # Locked objects and those in a hidden layer are never removed (X5,
-        # P8-D11): the candidates pass the one protection filter; the
-        # protected still count for the spacing.
-        among = object_ops.spare_protected(doc, selected or [o.objectid for o in doc.objects])[0]
-        ids = scatter.reapply_ids(doc.objects, names, ground, self.filters(), c.get("scatter_spacing"),
-                                  among=among, footprint=lambda crc: self._footprint(doc, crc))
+        try:
+            if skip:
+                # Preflight: every footprint that takes
+                # part, the map's objects' (members and others: rejected
+                # members never reach the spacing callback) and the
+                # palette's, through the document's one check, before any
+                # deletion is chosen.
+                for crc in self._consulted(doc, names):
+                    self._known(doc, crc)
+            blocked = set()
+            if skip:
+                for obj in doc.objects:
+                    dims = self._known(doc, obj.type_crc) if obj.type_crc not in crcs else None
+                    if dims:
+                        blocked.update(footprint_cells(*obj.position[:2], obj.rotation[2], *dims))
+            ground = scatter.Ground.of(doc, blocked)
+            # Locked objects and those in a hidden layer are never removed (X5,
+            # P8-D11): the candidates pass the one protection filter; the
+            # protected still count for the spacing.
+            among = object_ops.spare_protected(doc, selected or [o.objectid for o in doc.objects])[0]
+            ids = scatter.reapply_ids(doc.objects, names, ground, filters, c.get("scatter_spacing"),
+                                      among=among, footprint=(lambda crc: self._known(doc, crc)) if skip else None)
+        except kernel.WriteRefusal as exc:
+            c.report("error", f"Reapply scatter refused: {kernel.error_message(exc)}")
+            return False
         where = "in the selection" if selected else "on the map"
         if not ids:
             c.report("info", f"Reapply scatter: every palette object {where} meets the filters and the spacing")

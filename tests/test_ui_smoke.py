@@ -91,6 +91,9 @@ def test_viewer_layers_readout_and_selection(app):
         if key in ("decals", "tracks", "zones"):
             assert not check.isEnabled()  # absent in this viewer-only fixture
             continue
+        if key == "symmetry":
+            assert not check.isEnabled()  # M6: needs a live mirror mode; the mirror is Off here
+            continue
         assert check.isEnabled()
         check.setChecked(False)
         assert not window.layers_dock.state(key)[0]

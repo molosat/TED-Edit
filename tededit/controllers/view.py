@@ -3,7 +3,7 @@ visibility and opacity and elevation colours. Persisted in settings; it
 edits no document."""
 
 from PySide6.QtCore import Signal
-from .. import footprints
+from .. import balance, footprints, openness, symmetry_check
 from .base import ToolController
 from .schema import Applicability, Command, Setting, StateSource
 
@@ -37,10 +37,14 @@ LAYER_LABELS = {
     "slope": "Slope heat map",
     # Phase 8 X3: each object's full obstacle rectangle in its owner's colour (2D and 3D).
     "footprints": "Footprints",
+    # Phase 8 X6: the distance to the nearest obstacle for a locomotor class (2D and 3D).
+    "openness": "Openness (chokes)",
+    # Phase 8 X6: what differs from its image under the live mirror mode (2D and 3D).
+    "symmetry": "Symmetry differences",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
 TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
-                      "ranges", "particles", "protect", "slope", "footprints")
+                      "ranges", "particles", "protect", "slope", "footprints", "openness", "symmetry")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
@@ -56,7 +60,7 @@ D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "particles": ("Particle systems (smoke, sparks, weather, space dust) in the Direct3D 9 view; "
                                  "the editor always draws them")}
 # Tooltips of layers every view draws (after D3D_LAYER_NOTES).
-LAYER_TOOLTIPS = {"footprints": footprints.NOTE}
+LAYER_TOOLTIPS = {"footprints": footprints.NOTE, "openness": openness.NOTE, "symmetry": symmetry_check.NOTE}
 
 DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect")
 DEFAULT_OPACITY = {"height": 100, "light": 25, "texture": 35, "passability": 35, "objects": 100}
@@ -76,6 +80,11 @@ def _layer_settings():
                             state_source=StateSource.VIEW, applicability=lambda c: c.elevation_applicability()))
     settings.append(Setting("key_hints", bool, True, "Key hints", "View", 2 * len(LAYER_LABELS) + 1,
                             state_source=StateSource.VIEW))
+    settings.append(Setting("openness_class", str, balance.DEFAULT_CLASS, "Openness class", "Layers",
+                            2 * len(LAYER_LABELS) + 2, state_source=StateSource.VIEW,
+                            choices=tuple((c, balance.CLASS_NAMES[c]) for c in balance.CLASSES),
+                            applicability=lambda c: c.layer_applicability("openness", slider=False),
+                            tooltip="The locomotor class whose obstacles the Openness layer measures from"))
     settings.append(Setting("faction_filter", object, frozenset(), "View By Faction", "Layers",
                             100, state_source=StateSource.VIEW, editor_id="faction_filter"))
     return tuple(settings)
@@ -92,7 +101,9 @@ def layer_data(model):
             "heat_debug": model.kind, "wireframe": None if space else model.heights,
             "fog": None if space else model.heights, "ranges": model.objects, "particles": model.kind,
             "protect": None if space else model.heights, "slope": None if space else model.heights,
-            "footprints": None if space else model.objects}
+            "footprints": None if space else model.objects,
+            "openness": None if space or model.heights is None else model.passability,
+            "symmetry": None if space else model.heights}
 
 
 class ViewController(ToolController):
@@ -124,6 +135,10 @@ class ViewController(ToolController):
                     continue
                 if setting.type is object:
                     continue
+                if setting.type is str:
+                    if stored in tuple(value for value, _label in setting.choices or ()):
+                        self._values[setting.name] = stored
+                    continue
                 try:
                     value = (stored in (True, "true", "1", 1)) if setting.type is bool else int(stored)
                 except (TypeError, ValueError):
@@ -131,6 +146,11 @@ class ViewController(ToolController):
                 if not setting.check(self, value):
                     self._values[setting.name] = value
         self.changed.connect(self._persist)
+        self.hub.session_controller.changed.connect(self._session_changed)
+
+    def _session_changed(self, name):
+        if name == "mirror":       # the Symmetry differences layer needs a live mirror mode
+            self.request_refresh()
 
     def set(self, name, value, *, force=False):
         if name == "faction_filter":
@@ -184,6 +204,12 @@ class ViewController(ToolController):
             return Applicability.when(False, "Open a map")
         error = model.errors.get(key, "")
         enabled = self.layer_available(key)
+        unknown = self.hub.overlays.tint_unknown(key) if key in ("openness", "symmetry") and enabled else ""
+        if unknown:
+            return Applicability.when(False, unknown, unknown)      # unreadable inputs: unknown, not drawn
+        if key == "symmetry" and enabled and not error and self.hub.session_controller.mirror_mode() == "Off":
+            tooltip = symmetry_check.MIRROR_REASON if slider else f"{symmetry_check.MIRROR_REASON}. {LAYER_TOOLTIPS[key]}"
+            return Applicability.when(False, symmetry_check.MIRROR_REASON, tooltip)
         if slider:
             tooltip = error or f"Opacity: {self.get(f'{key}_opacity')}%"
         else:

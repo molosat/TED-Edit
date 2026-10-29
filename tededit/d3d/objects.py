@@ -1381,3 +1381,32 @@ def back_to_front(draws, eye, centres=None):
         return []
     distance = np.linalg.norm(centres - np.asarray(eye, dtype=np.float64), axis=1)
     return np.argsort(-distance, kind="stable").tolist()
+
+
+def type_light_counts(cache, kind, crcs):
+    """({crc: ALO light count}, missing): the light counts of the types whose
+    type and model are loaded in ``cache`` (a type without a model has none);
+    the other CRCs are missing. Never waits: while a load holds the cache's
+    lock every CRC is missing (the budget readout shows "+" or "?")."""
+    crcs = tuple(crcs)
+    if not cache._lock.acquire(blocking=False):
+        return {}, len(crcs)
+    try:
+        counts, missing = {}, 0
+        for crc in crcs:
+            key = (kind, crc)
+            otype = cache.types.get(key)
+            if otype is None:
+                missing += 1
+                continue
+            if not otype.model:
+                counts[crc] = 0
+                continue
+            model = cache.models.get(_model_file(otype.model))
+            if model is None:
+                missing += 1
+                continue
+            counts[crc] = len(model.lights)
+        return counts, missing
+    finally:
+        cache._lock.release()

@@ -3,6 +3,7 @@ import math
 import struct
 import numpy as np
 import pytest
+from tededit import placement_tools
 from tededit.placement_tools import (facing_angle, line_positions, alo_x_extent,
                                     snap_position, world_cell, footprint_cells, alo_obstacle_footprint)
 
@@ -91,7 +92,10 @@ def test_obstacle_rectangle_heading_and_fallback():
     b = chunk(0x402, struct.pack('<I6f', 1, -20, 0, 0, 40, 10, 1))
     raw = chunk(0x400, a + b, True)
     assert alo_obstacle_footprint(raw, 2) == (40, 160, -20, -80)
-    assert alo_obstacle_footprint(raw[:-1]) is None
+    # A malformed model is unreadable, not a known-empty footprint (a review
+    # an earlier run); one without mesh bounds has no footprint.
+    assert placement_tools.is_unresolved(alo_obstacle_footprint(raw[:-1]))
+    assert alo_obstacle_footprint(chunk(0x400, b"", True)) is None
 
 
 def test_out_of_bounds_and_no_free_cell():

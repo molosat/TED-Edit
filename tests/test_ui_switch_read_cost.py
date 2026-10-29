@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QEvent, QTimer
 
-from tededit import gamedata, kernel
+from tededit import catalogue as catalogue_module, gamedata, kernel
 from tededit.ui.d3d_view import D3DTerrainView
 from tededit.ui import background, main_window
 from test_cinematic_actors import FakeGameData
@@ -40,6 +40,7 @@ def test_loaded_game_round_trip_does_no_xml_work(make_window, settings_map, app,
     data.cache_ui_catalogs = lambda: None
     monkeypatch.setattr(gamedata, "_cache_dir", lambda: tmp_path / "cache")
     monkeypatch.setattr(background, "GameData", lambda *args, **kwargs: data)
+    monkeypatch.setattr(catalogue_module, "GameData", lambda *args, **kwargs: data)   # build_xml_catalogue (M6)
     monkeypatch.setattr(gamedata, "GameData", lambda *args, **kwargs: data)
     monkeypatch.setattr(main_window, "build_object_templates", lambda *args, **kwargs: {})
     document, _ = settings_map

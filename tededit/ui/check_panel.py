@@ -16,7 +16,8 @@ from .gameplay_panel import centre_and_select
 
 COLUMNS = ("Severity", "Rule", "Finding", "Place", "Confidence")
 SEVERITY_LABELS = {"error": "Error", "warning": "Warning", "info": "Info"}
-CHECK_SETTINGS = ("gameplay.check_on_save", "gameplay.check_buried_tolerance")
+CHECK_SETTINGS = ("gameplay.check_on_save", "gameplay.check_buried_tolerance", "gameplay.symmetry_tolerance",
+                  "gameplay.symmetry_height_tolerance")
 STALE_LINE = "Stale: the map or the check's settings changed since this check ran."
 
 

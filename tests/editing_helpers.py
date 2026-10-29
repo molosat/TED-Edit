@@ -304,3 +304,54 @@ def auto_map(doc):
     crc = kernel.import_kernel_module("crc").eaw_crc32
     doc.automatic_layers = {crc("PROP_A"): "Props", crc("PROP_B"): "Units"}
     return doc
+
+
+MIRROR_OBJECTS = ((11, "PROP_A", (100., 200., 0.)), (12, "PROP_A", (540., 200., 0.)),
+                  (13, "Team_00_Base_Position_Marker", (100., 400., 0.)),
+                  (14, "Team_01_Base_Position_Marker", (540., 400., 0.)),
+                  (15, "PROP_B", (320., 320., 0.)))
+
+
+def mirror_heights(seed=7):
+    """33 x 33 int16 heights and uint8 slots, exactly X-symmetric (and not
+    Y-symmetric)."""
+    rng = np.random.default_rng(seed)
+    heights = rng.integers(0, 400, (33, 33)).astype(np.int16)
+    heights[:, 17:] = heights[:, 15::-1]
+    layers = rng.integers(0, 3, (33, 33)).astype(np.uint8)
+    layers[:, 17:] = layers[:, 15::-1]
+    return heights, layers
+
+
+def mirror_map(tmp_path, *, heights=None, layers=None, objects=MIRROR_OBJECTS, name="mirror.ted",
+               bounds=((20., 20.), (620., 620.))):
+    """A saved 33 x 33 land map whose heights, slots and objects are exactly
+    X-symmetric: PROP_A at (100, 200) and (540, 200), the Team_00 and
+    Team_01 base markers at (100, 400) and (540, 400), PROP_B on the axis
+    at (320, 320); playable bounds ``bounds`` (symmetric by default)."""
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    base_heights, base_layers = mirror_heights()
+    heights = base_heights if heights is None else np.asarray(heights, np.int16)
+    if layers is None:
+        layers = base_layers if heights.shape == base_layers.shape else np.zeros(heights.shape, np.uint8)
+    layers = np.asarray(layers, np.uint8)
+    rows, cols = heights.shape
+    cells = ((heights.astype(np.int64) & 0xffff) | (layers.astype(np.int64) << 16)).ravel().tolist()
+    records = [fx.modern_object_record(oid, crc(type_name), position, (0, 0, 0))
+               for oid, type_name, position in objects]
+    extra = fx.passability_chunk([1] * heights.size)
+    if bounds is not None:
+        extra += fx.land_bounds((*bounds[0], 0.), (*bounds[1], 0.))
+    raw = fx.land_map(*records, grid=fx.height_grid(cols, rows, cells=cells,
+                                                           layers=fx.layer_list(fx.retail_like_names())),
+                      extra_terrain=extra)
+    path = tmp_path / name
+    path.write_bytes(raw)
+    return MapDocument(path)
+
+
+def mirror_provider(document):
+    """A provider naming mirror_map's types."""
+    from tededit.templates import TemplateProvider
+    crc = kernel.import_kernel_module("crc").eaw_crc32
+    return TemplateProvider(document, {crc(n): n for _, n, _ in MIRROR_OBJECTS})

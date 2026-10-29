@@ -5,6 +5,34 @@ import struct
 import numpy as np
 
 
+class Unresolved:
+    """The footprint of a type that failed to resolve (its definition chain,
+    its proxy, its sizes or its model could not be read): unknown, unlike
+    None, the known absence of one. ``type_name`` and ``reason`` name the
+    failure (either may be empty). It is never a footprint: asking whether
+    it is one (``if dims:``) raises TypeError, so no consumer can take it as
+    empty. Edits read footprints through MapDocument.known_footprint, which
+    refuses it; only the analysis layers read it raw (is_unresolved)."""
+    __slots__ = ("type_name", "reason")
+
+    def __init__(self, type_name=None, reason=""):
+        self.type_name, self.reason = type_name, reason
+
+    def __bool__(self):
+        raise TypeError(f"{self!r} is not a footprint: read it through MapDocument.known_footprint "
+                        "(edits) or test it with is_unresolved (analysis layers)")
+
+    def __repr__(self):
+        return f"Unresolved({self.type_name!r}, {self.reason!r})"
+
+
+UNRESOLVED = Unresolved()      # a failure with nothing more to say
+
+
+def is_unresolved(footprint):
+    return isinstance(footprint, Unresolved)
+
+
 def facing_angle(press, cursor):
     dx, dy = cursor[0] - press[0], cursor[1] - press[1]
     distance = math.hypot(dx, dy)
@@ -29,7 +57,8 @@ def line_positions(press, cursor, step):
 
 
 def _alo_bounds(data):
-    """Read validated mesh x/y bounds from nested ALO chunks."""
+    """Read validated mesh x/y bounds from nested ALO chunks: a list, empty
+    for a model without mesh bounds; ValueError for a malformed model."""
     bounds = []
     def walk(start, end):
         while start < end:
@@ -54,20 +83,27 @@ def _alo_bounds(data):
             start = stop
     try:
         walk(0, len(data))
-    except (ValueError, struct.error, RecursionError):
-        return None
-    return bounds or None
+    except (struct.error, RecursionError) as error:
+        raise ValueError(f"Malformed ALO: {error}") from error
+    return bounds
 
 
 def alo_x_extent(data):
-    bounds = _alo_bounds(data)
+    try:
+        bounds = _alo_bounds(data)
+    except ValueError:
+        return None
     return max(b[2] for b in bounds) - min(b[0] for b in bounds) if bounds else None
 
 
 def alo_obstacle_footprint(data, scale=1.):
-    """Fallback dimensions from the union's maximum x/y, with swapped axes."""
-    bounds = _alo_bounds(data)
-    if bounds is None:
+    """Fallback dimensions from the union's maximum x/y, with swapped axes:
+    None for a model without mesh bounds, UNRESOLVED for a malformed one."""
+    try:
+        bounds = _alo_bounds(data)
+    except ValueError as exc:
+        return Unresolved(reason=str(exc))
+    if not bounds:
         return None
     mx = abs(max(b[2] for b in bounds)) * scale
     my = abs(max(b[3] for b in bounds)) * scale
@@ -79,7 +115,9 @@ def _footprint_chain(synth, catalogue, names, type_crc):
     its Obstacle_Proxy_Type's when it has one. DECOMPILED FUN_1402e28a0
     (pass52): the sizes, Fine_Tune_Occupied_Passability and the ray-tested
     model all come from type +0xdb8 when set (OBSERVED trace_c_passwire:
-    E_Ground_Turbolaser_Tower occupies its build pad's cells)."""
+    E_Ground_Turbolaser_Tower occupies its build pad's cells). KeyError or
+    ValueError when the type's or its proxy's variant chain cannot be
+    resolved (a missing base, a cycle) or the proxy is not defined."""
     chain = synth._type_chain(catalogue.definitions, names[type_crc])
     behaviors = set()
     for tag in ("BEHAVIOR", "LANDBEHAVIOR"):
@@ -90,10 +128,7 @@ def _footprint_chain(synth, catalogue, names, type_crc):
         return None
     proxy = synth._nearest(chain, "OBSTACLE_PROXY_TYPE")
     if proxy is not None and (proxy.text or "").strip():
-        try:
-            chain = synth._type_chain(catalogue.definitions, proxy.text.strip())
-        except (KeyError, ValueError):
-            pass
+        chain = synth._type_chain(catalogue.definitions, proxy.text.strip())
     return chain
 
 
@@ -169,19 +204,35 @@ def occupancy(game_data, catalogue, names, type_crc):
 def obstacle_footprint(game_data, catalogue, names, type_crc):
     """(width, height, x offset, y offset) of a LAND_OBSTACLE type from the
     game XML (``names``: CRC -> type name of ``catalogue``), with the ALO
-    fallback when the XML sizes are zero; None for other types."""
-    from . import kernel
-    try:
-        synth = kernel.import_kernel_module("ted_object_synth")
-        chain = _footprint_chain(synth, catalogue, names, type_crc)
-        if chain is None:
-            return None
+    fallback when the XML sizes are zero.
 
+    None (known: no footprint) only for a type ``catalogue`` does not define,
+    a type that is not a LAND_OBSTACLE, and an obstacle whose sizes are zero
+    with no model or a model without mesh bounds. Any failure while resolving
+    a defined type is an Unresolved: its or its proxy's variant chain (a
+    missing base, a cycle, an undefined proxy), sizes that are not finite
+    numbers (checked before the model fallback), or the model's read or
+    parse."""
+    from . import kernel
+    meg = kernel.import_kernel_module("meg_format")
+    synth = kernel.import_kernel_module("ted_object_synth")
+    type_name = names.get(type_crc)
+    if type_name is None or type_name.upper() not in catalogue.definitions:
+        return None         # not a type of this catalogue: the game has no such obstacle
+    try:
+        chain = _footprint_chain(synth, catalogue, names, type_crc)
+    except (KeyError, ValueError) as exc:
+        return Unresolved(type_name, f"its type chain cannot be resolved ({exc})")
+    if chain is None:
+        return None
+    try:
         def number(tag, default=0.):
             node = synth._nearest(chain, tag)
             return float(node.text.strip()) if node is not None else default
         dims = tuple(number(tag) for tag in ("OBSTACLE_WIDTH", "OBSTACLE_HEIGHT",
                                             "OBSTACLE_X_OFFSET", "OBSTACLE_Y_OFFSET"))
+        if not all(math.isfinite(v) for v in dims):
+            return Unresolved(type_name, f"its obstacle sizes are not finite {dims}")
         if dims[0] == 0 or dims[1] == 0:
             node = synth._nearest(chain, "LAND_MODEL_NAME")
             name = node.text.strip() if node is not None else ""
@@ -191,11 +242,14 @@ def obstacle_footprint(game_data, catalogue, names, type_crc):
                     name += ".alo"
                 dims = alo_obstacle_footprint(game_data.read("DATA/ART/MODELS/" + name),
                                               number("SCALE_FACTOR", 1.))
+                if is_unresolved(dims):
+                    return Unresolved(type_name, f"{name}: {dims.reason}")
         if dims is not None and not all(math.isfinite(v) for v in dims):
-            return None
+            return Unresolved(type_name, f"its model's bounds are not finite {dims}")
         return dims
-    except (OSError, ValueError, KeyError):
-        return None
+    except (OSError, ValueError, KeyError, meg.MegError) as exc:
+        reason = f"{exc} not found" if isinstance(exc, FileNotFoundError) else str(exc) or type(exc).__name__
+        return Unresolved(type_name, reason)
 
 
 # DECOMPILED (pass52): the CellPassabilityType names and bits the type tags
@@ -334,7 +388,18 @@ def document_obstacle_cells(document, root, mods=(), refined=True):
         return meshes[type_crc]
     document.obstacle_footprint = footprint
     if not refined:
-        return document.obstacle_cells()
+        # A read-only query: the footprint states, never the edits' refusing
+        # known_footprint; a failed one is an error naming it, not empty.
+        cells, unknown = set(), []
+        for obj in document.objects if document.kind == "land" else ():
+            state = footprint(obj.type_crc) if obj.type_crc is not None else None
+            if is_unresolved(state):
+                unknown.append(state.type_name or f"type {int(obj.type_crc):#010x}")
+            elif state:
+                cells.update(footprint_cells(*obj.position[:2], obj.rotation[2], *state))
+        if unknown:
+            raise ValueError(f"obstacle footprints could not be read: {', '.join(sorted(set(unknown)))}")
+        return cells
     document.occupancy = runtime
     return document.occupied_cells()
 

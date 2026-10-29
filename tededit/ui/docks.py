@@ -60,6 +60,15 @@ class LayersDock(QDockWidget):
             layout.addLayout(row)
             self.binder.bind(check, f"view.{key}_visible")
             self.binder.bind(slider, f"view.{key}_opacity")
+            if key == "openness":
+                # The class Openness measures for (X6), right under its checkbox.
+                class_row = QHBoxLayout()
+                class_row.addWidget(QLabel("Openness class"))
+                self.openness_class = QComboBox()
+                self.openness_class.setAccessibleName("Openness class")
+                class_row.addWidget(self.openness_class)
+                layout.addLayout(class_row)
+                self.binder.bind(self.openness_class, "view.openness_class")
         self.elevation = QCheckBox("Elevation colours")
         self.binder.bind(self.elevation, "view.elevation")
         layout.addWidget(self.elevation)

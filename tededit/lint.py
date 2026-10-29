@@ -1,4 +1,5 @@
-"""Check map (Phase 7 W6): the rules C1-C10 over one map (Decision 15).
+"""Check map (Phase 7 W6): the rules C1-C10 over one map (Decision 15), and
+C11, the symmetry checker (Phase 8 X6), while a live mirror mode is set.
 
 ``check_map`` reads the current map, its settings preview and the loaded
 catalogue and returns findings; it changes nothing. Each finding names its
@@ -14,9 +15,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import balance, gameplay, kernel
+from . import balance, gameplay, kernel, symmetry, symmetry_check
 
-RULES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10")
+RULES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11")
 SEVERITIES = ("error", "warning", "info")
 BURIED_TOLERANCE = 5.0     # setting check_buried_tolerance's default (units)
 FLOATING_LIMIT = 50.0      # C2: higher above the ground than this is an info finding
@@ -33,6 +34,7 @@ TITLES = {
     "C8": "River without water",
     "C9": "Lighting stale",
     "C10": "Lobby preview",
+    "C11": "Symmetry",
 }
 
 CONFIDENCE = {
@@ -47,6 +49,7 @@ CONFIDENCE = {
     "C8": "OBSERVED",
     "C9": "OBSERVED",
     "C10": "OBSERVED",
+    "C11": "OBSERVED (geometry)",
 }
 
 Cancelled = balance.Cancelled
@@ -60,6 +63,9 @@ class Finding:
     message: str
     objectids: tuple = ()
     position: tuple | None = None    # world (x, y), None for a map-wide finding
+    # The rule could not read an input the map should hold (malformed), so
+    # the map was not checked: never an intentional skip or an absent feature.
+    unreadable: bool = False
 
     @property
     def place(self):
@@ -78,18 +84,43 @@ def _skipped(rule, reason):
     return Finding(rule, "info", CONFIDENCE.get(rule, "OBSERVED"), f"Skipped: {reason}")
 
 
+def _unreadable(rule, reason):
+    return Finding(rule, "info", CONFIDENCE.get(rule, "OBSERVED"), f"Skipped: {reason}", unreadable=True)
+
+
+INPUT_LABELS = {"objects": "the object list", "height": "the heightfield", "passability": "the passability grid",
+                "frame": "the map's frame (its kind, world size or outer extent)"}
+TERRAIN_INPUTS = ("height", "passability")
+# The document inputs each rule reads before anything else; a read error in
+# one means the rule cannot check the map. "frame" (the kind, world size and
+# outer extent) is an input of every rule that places anything in the world.
+# C7, C8, C10 and C11 judge their own further inputs (zones, tracks, the
+# mirror mode first). The loader's other keys and their consumers are in
+# the M6 plan's a review record.
+RULE_INPUTS = {"C1": ("frame", "objects"), "C2": ("frame", "objects", "height"), "C3": ("objects",),
+               "C4": ("objects",), "C5": ("objects",), "C6": ("frame", "objects", "height", "passability"),
+               "C8": ("frame", "passability")}
+
+
+def input_unreadable(document, *keys):
+    """Why one of ``keys`` (the document's read-error keys) cannot be read,
+    "" when all read: the object list on any map, the terrain planes on land
+    only off space maps (a space map has none, which is not an error; an
+    unknown kind is never taken for space)."""
+    errors = getattr(document, "errors", None) or {}
+    space = getattr(document, "kind", "land") == "space"
+    for key in keys:
+        error = errors.get(key)
+        if error and (not space or key not in TERRAIN_INPUTS):
+            return f"{INPUT_LABELS[key]} is unreadable ({error})"
+    return ""
+
+
 def _object_finding(rule, severity, confidence, message, objects):
     objects = tuple(objects)
     first = objects[0] if objects else None
     return Finding(rule, severity, confidence, message, tuple(o.objectid for o in objects),
                    None if first is None else (float(first.position[0]), float(first.position[1])))
-
-
-def _bounds(document):
-    try:
-        return document.playable_bounds()
-    except Exception:
-        return None
 
 
 def _inside(bounds, x, y):
@@ -101,12 +132,15 @@ class Context:
     """One check's inputs; what several rules read is read once."""
 
     def __init__(self, document, provider, *, types=None, marker=None, mod_root=None, tolerance=BURIED_TOLERANCE,
-                 cancelled=lambda: False):
+                 cancelled=lambda: False, mirror="Off", symmetry_tolerance=symmetry_check.OBJECT_TOLERANCE,
+                 symmetry_height_tolerance=symmetry_check.HEIGHT_TOLERANCE):
         self.document, self.provider = document, provider
         self.kind = getattr(document, "kind", "land")
         self.types = gameplay.TypeTable(provider, self.kind) if types is None else types
         self._marker = marker
         self.mod_root, self.tolerance, self.cancelled = mod_root, tolerance, cancelled
+        self.mirror = mirror
+        self.symmetry_tolerance, self.symmetry_height_tolerance = symmetry_tolerance, symmetry_height_tolerance
 
     @property
     def marker(self):
@@ -120,9 +154,12 @@ class Context:
 
 
 def _c1(ctx):
-    bounds = _bounds(ctx.document)
+    try:
+        bounds = ctx.document.playable_bounds()
+    except Exception as exc:
+        return [_unreadable("C1", f"the playable bounds are unreadable ({kernel.error_message(exc)})")]
     if bounds is None:
-        return [_skipped("C1", "the playable bounds are not readable on this map")]
+        return [_skipped("C1", "the map stores no playable bounds")]
     out = []
     for obj in ctx.document.objects:
         x, y = obj.position[:2]
@@ -326,8 +363,10 @@ def _reaches(mask, labels, region, vertex, component):
 
 def _c6(ctx):
     document = ctx.document
-    if ctx.kind != "land" or getattr(document, "passability", None) is None:
-        return [_skipped("C6", "the map has no passability grid (space maps have none)")]
+    if ctx.kind == "space":
+        return [_skipped("C6", "space maps have no passability grid")]
+    if getattr(document, "passability", None) is None:
+        return [_skipped("C6", "the map stores no passability grid")]
     cls = balance.DEFAULT_CLASS
     inputs = balance.prepare(document, ctx.provider, cls, types=ctx.types, marker=ctx.marker)
     if not inputs.starts or inputs.starts[0][0] != 0:
@@ -380,7 +419,7 @@ def _c7(ctx):
     document = ctx.document
     error = (getattr(document, "errors", None) or {}).get("zones")
     if error:
-        return [_skipped("C7", f"the AI zones are not readable ({error})")]
+        return [_unreadable("C7", f"the AI zones are not readable ({error})")]
     zones = getattr(document, "zones", None)
     if zones is None:
         return [_skipped("C7", "the map stores no AI zone list")]
@@ -397,18 +436,20 @@ def _c7(ctx):
 
 def _c8(ctx):
     document = ctx.document
-    if ctx.kind != "land":
+    if ctx.kind == "space":
         return [_skipped("C8", "space maps have no rivers or passability")]
     if getattr(document, "passability", None) is None:
-        return [_skipped("C8", "the passability grid is not readable on this map")]
+        return [_skipped("C8", "the map stores no passability grid")]
     error = (getattr(document, "errors", None) or {}).get("tracks")
     if error:
-        return [_skipped("C8", f"the tracks are not readable ({error})")]
+        return [_unreadable("C8", f"the tracks are not readable ({error})")]
+    if getattr(document, "tracks", None) is None:
+        return [_skipped("C8", "the map stores no track list")]
     from . import fields
     try:
         tracks = kernel.import_kernel_module("ted_tracks").read_tracks(fields.view(document).ted).tracks
     except Exception as exc:
-        return [_skipped("C8", f"the tracks are not readable ({kernel.error_message(exc)})")]
+        return [_unreadable("C8", f"the tracks are not readable ({kernel.error_message(exc)})")]
     river = kernel.import_kernel_module("ted_river_passability")
     passability = document.passability
     height, width = passability.shape
@@ -421,7 +462,7 @@ def _c8(ctx):
         except Exception as exc:
             out.append(Finding("C8", "info", CONFIDENCE["C8"],
                                f"Skipped river track {index}: its cells are not readable "
-                               f"({kernel.error_message(exc)})"))
+                               f"({kernel.error_message(exc)})", unreadable=True))
             continue
         if not cells:
             continue
@@ -477,18 +518,89 @@ def _river_cells(river, track, width, height):
     return cells
 
 
+def objects_unreadable(document):
+    """Why ``document``'s object list cannot be trusted ("" when it read):
+    its roster falls back to empty, so a result over it would be a
+    confident "nothing" (C11 and the Openness and Symmetry layers)."""
+    return input_unreadable(document, "objects")
+
+
+def _c11(ctx):
+    """Symmetry under the live mirror mode: nothing while it is Off (so
+    Check map's output is C1-C10's), every object counted, hidden ones too."""
+    mode = ctx.mirror
+    if mode == "Off":
+        return []
+    document = ctx.document
+    heights = getattr(document, "heights", None)
+    unreadable = input_unreadable(document, "frame", "objects")
+    if unreadable:
+        return [_unreadable("C11", unreadable)]       # the frame first: an unknown kind is never space
+    if ctx.kind == "space":
+        return [_skipped("C11", "space maps have no mirror grid")]
+    unreadable = input_unreadable(document, "height")
+    if unreadable:
+        return [_unreadable("C11", unreadable)]
+    if heights is None:
+        return [_unreadable("C11", "the heightfield is unreadable")]       # a land map always has one
+    height, width = heights.shape
+    usable, reason = symmetry.available(mode, width, height)
+    if not usable:
+        return [_skipped("C11", reason)]
+    objects = {}
+    rows = []
+    for obj in document.objects:
+        name = ctx.types.lookup(obj.type_crc)[0]
+        objects[obj.objectid] = (obj, name)
+        rows.append((obj.objectid, symmetry_check.match_key(name, obj.type_crc),
+                     float(obj.position[0]), float(obj.position[1])))
+    ctx.check()
+    report = symmetry_check.compute(heights, getattr(document, "layers", None), rows, mode, None,
+                                    object_tolerance=ctx.symmetry_tolerance,
+                                    height_tolerance=ctx.symmetry_height_tolerance)
+    ctx.check()
+    confidence = CONFIDENCE["C11"]
+    out = []
+    for objectid, _k in report.unmatched:
+        obj, name = objects[objectid]
+        label = name or f"Type 0x{obj.type_crc:08X}"
+        out.append(_object_finding("C11", "warning", confidence,
+                                   f"{label} ({objectid}) has no mirrored counterpart within "
+                                   f"{ctx.symmetry_tolerance:g} units ({mode} mirror)", (obj,)))
+    if report.uncertain:
+        out.append(Finding("C11", "info", confidence,
+                           f"{len(report.uncertain)} objects of types with no name were not compared: another "
+                           f"team's Team_NN object may be their image (load the game data)",
+                           tuple(report.uncertain)))
+    patches = symmetry_check.terrain_patches(report, symmetry.HALF_SOURCES[mode][0])
+    for count, (x, y) in patches[:symmetry_check.MAX_TERRAIN_FINDINGS]:
+        out.append(Finding("C11", "warning", confidence,
+                           f"{count} vertices around ({x:.0f}, {y:.0f}) differ from their {mode} mirror image "
+                           f"(heights by more than {ctx.symmetry_height_tolerance} steps, or slots)", (),
+                           (float(x), float(y))))
+    extra = len(patches) - symmetry_check.MAX_TERRAIN_FINDINGS
+    if extra > 0:
+        out.append(Finding("C11", "info", confidence,
+                           f"{extra} more patches differ (the Symmetry differences layer shows every vertex)"))
+    return out
+
+
 CHECKS = {"C1": _c1, "C2": _c2, "C3": _c3, "C4": _c4, "C5": _c5, "C6": _c6, "C7": _c7, "C8": _c8,
-          "C9": _c9, "C10": _c10}
+          "C9": _c9, "C10": _c10, "C11": _c11}
 
 
 def check_map(document, provider, *, mod_root=None, rules=RULES, cancelled=lambda: False, types=None,
-              marker=None, tolerance=BURIED_TOLERANCE):
+              marker=None, tolerance=BURIED_TOLERANCE, mirror="Off",
+              symmetry_tolerance=symmetry_check.OBJECT_TOLERANCE,
+              symmetry_height_tolerance=symmetry_check.HEIGHT_TOLERANCE):
     """The findings of ``rules`` on ``document`` (Decision 15), in rule
     order. ``types`` (a gameplay.TypeTable) and ``marker`` (its marker
     report) may be passed already read; ``tolerance`` is C2's
-    check_buried_tolerance. Raises Cancelled when ``cancelled()`` turns true."""
+    check_buried_tolerance; ``mirror`` and the two symmetry tolerances are
+    C11's. Raises Cancelled when ``cancelled()`` turns true."""
     ctx = Context(document, provider, types=types, marker=marker, mod_root=mod_root, tolerance=tolerance,
-                  cancelled=cancelled)
+                  cancelled=cancelled, mirror=mirror, symmetry_tolerance=symmetry_tolerance,
+                  symmetry_height_tolerance=symmetry_height_tolerance)
     findings = []
     for rule in ordered(rules):
         findings.extend(run_rule(ctx, rule))
@@ -506,6 +618,9 @@ def ordered(rules):
 def run_rule(ctx, rule):
     """The findings of one rule (the Check panel runs one per idle turn)."""
     ctx.check()
+    reason = input_unreadable(ctx.document, *RULE_INPUTS.get(rule, ()))
+    if reason:
+        return [_unreadable(rule, reason)]
     try:
         return list(CHECKS[rule](ctx))
     except Cancelled:

@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 
-from .. import camera_math
+from .. import camera_math, kernel
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
 from ..controllers.object_tools import SplineOverlay
@@ -55,6 +55,7 @@ class FeatureOverlays:
     masked: tuple = ()                   # world (x, y) of brush vertices the mask or a region keeps (X1)
     footprint_selection: tuple = ()      # world (x, y) centres of the selected objects' footprint cells (X3)
     path: object = None                  # the Path tool's PathOverlay (X4), equal by identity
+    bounds: object = None                # the playable-bounds handles' BoundsOverlay (X6)
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
@@ -62,6 +63,8 @@ LASSO_POINTS = 512       # the object lasso keeps every other point past this (t
 LASSO_STEP = 4           # pixels between kept lasso points
 CINEMATIC_TOOLS = ("Cinematics",)
 TRACK_PICK_PIXELS = 12
+BOUNDS_HANDLE_PIXELS = 10   # a playable-bounds edge within this of the cursor is hovered (X6)
+BOUNDS_SAMPLE_STEP = 100.0  # world units between the edge samples projected for the hover
 # The status readout's names for the held modifiers (D16), in display order.
 MODIFIER_NAMES = {Qt.Key_Shift: "SHIFT", Qt.Key_Control: "CTRL"}
 
@@ -119,6 +122,8 @@ class ViewportSurface(Protocol):
     @property
     def mouse_capture_target(self): ...
     def ground_height_at(self, x: float, y: float) -> float: ...
+    # Optional: the heights of many points in one call (ground_height_at per point otherwise).
+    def ground_heights_at(self, xs: np.ndarray, ys: np.ndarray) -> np.ndarray: ...
     def view_size(self) -> tuple[int, int]: ...
     def pick_terrain(self, pos) -> tuple[float, float] | None: ...
     hidden_objects: frozenset[int]
@@ -235,6 +240,10 @@ class CameraSurface:
     def ground_height_at(self, x, y):
         from ..terrain import sample_height
         return sample_height(self._model.heights if self._model is not None else None, x, y)
+
+    def ground_heights_at(self, xs, ys):
+        from ..terrain import sample_heights
+        return sample_heights(self._model.heights if self._model is not None else None, xs, ys)
 
     def pick_ground(self, pos):
         if self._model is None:
@@ -419,6 +428,8 @@ class ViewportInput(QObject):
         self._captured = False
         self._capture_target = None
         self._drag_geometry = None
+        self._drag_states = {}
+        self._drag_snapped = False
         self._shift = False
         self._drag_objects = ()
         self._drag_running = {}
@@ -431,6 +442,7 @@ class ViewportInput(QObject):
         self._shape_action = None       # "handle" or "lasso" while the button is down
         self._lasso = []                # the object lasso's pixel points while dragging (X3)
         self._path_action = None        # "handle" while a path point is dragged (X4)
+        self._bounds_action = None      # the dragged playable-bounds edge (X6)
         self._cinematic_last = None
         self.scatter_timer = QTimer(self)
         self.scatter_timer.setTimerType(Qt.PreciseTimer)
@@ -473,6 +485,8 @@ class ViewportInput(QObject):
             self.controllers.protect.overlay_changed.disconnect(self._push_protect)
             self.controllers.overlays.footprint_selection_changed.disconnect(self._push_footprint_selection)
             self.controllers.paths.preview_changed.disconnect(self._push_path)
+            self.controllers.bounds.overlay_changed.disconnect(self._push_bounds)
+            self.controllers.bounds.gesture_cancelled.disconnect(self.cancel_bounds_gestures)
         self.controllers = controllers
         # A frame change, a save or a swap cancels a marker drag in the controller;
         # the router then releases its capture and clears the drag overlay.
@@ -491,6 +505,7 @@ class ViewportInput(QObject):
         controllers.measure.points_changed.connect(self._push_measure)
         controllers.objects.spline_changed.connect(self._push_spline)
         controllers.objects.scatter_changed.connect(self._push_scatter)
+        controllers.objects.footprints_updated.connect(self._footprints_updated)
         # An armed prefab's ghost turns with R and Shift+R with the pointer still (X5).
         controllers.prefabs.armed_changed.connect(self._prefab_changed)
         # The mirror axes follow the mode, the map's size and its playable bounds.
@@ -501,6 +516,8 @@ class ViewportInput(QObject):
         controllers.protect.overlay_changed.connect(self._push_protect)
         controllers.overlays.footprint_selection_changed.connect(self._push_footprint_selection)
         controllers.paths.preview_changed.connect(self._push_path)
+        controllers.bounds.overlay_changed.connect(self._push_bounds)
+        controllers.bounds.gesture_cancelled.connect(self.cancel_bounds_gestures)
         self._push_shape()
         self._push_path()
         self._push_measure()
@@ -508,6 +525,7 @@ class ViewportInput(QObject):
         self._push_balance()
         self._push_protect()
         self._push_footprint_selection()
+        self._push_bounds()
 
     @property
     def effective_tool(self):
@@ -1043,6 +1061,88 @@ class ViewportInput(QObject):
         if self.controllers is not None:
             self.controllers.paths.cancel_drag()
 
+    # Playable-bounds edge handles (X6): Select tool, Select mode, the mode on.
+
+    def _bounds_mode(self):
+        return (self._object_tools() and self.effective_tool == "Select"
+                and self.controllers.objects.get("mode") == "Select" and self.controllers.bounds.active())
+
+    def _push_bounds(self):
+        overlay = self.controllers.bounds.current_overlay()
+        if overlay != self._feature_overlays.bounds:
+            self._push_features(bounds=overlay)
+
+    def _bounds_hover(self, pos):
+        """The edge within BOUNDS_HANDLE_PIXELS of the cursor (its samples
+        every BOUNDS_SAMPLE_STEP units, on the ground in 3D), or None."""
+        from .. import bounds_edit
+        bounds = self.controllers.bounds
+        best = None
+        rect = bounds.rect() if self._bounds_mode() else None
+        frame = bounds.frame() if rect is not None else None
+        samples = ([bounds_edit.edge_points(rect, edge, BOUNDS_SAMPLE_STEP, frame) for edge in bounds_edit.EDGES]
+                   if frame is not None else [])
+        if samples and sum(len(s) for s in samples):
+            # Every move: the four edges' samples (clipped to the map, at
+            # most MAX_EDGE_SAMPLES each) lifted onto the ground and
+            # projected in one call each, never a Python loop per sample.
+            flat = np.concatenate(samples)
+            heights = getattr(self.surface, "ground_heights_at", None)
+            z = (heights(flat[:, 0], flat[:, 1]) if heights is not None else
+                 [self.surface.ground_height_at(x, y) for x, y in flat])
+            projected = self.surface.project(np.c_[flat, np.asarray(z, dtype=float)])
+            start = 0
+            for edge, edge_samples in zip(bounds_edit.EDGES, samples):
+                end = start + len(edge_samples)
+                distance = bounds_edit.edge_distance(projected[start:end], (pos.x(), pos.y()))
+                start = end
+                if distance <= BOUNDS_HANDLE_PIXELS and (best is None or distance < best[0]):
+                    best = (distance, edge)
+        bounds.set_hover(None if best is None else best[1])
+        return bounds.hover_edge
+
+    def _bounds_press(self, event):
+        # The edge moves by the pointer's travel from the press, and only
+        # once it passed the click threshold: a click writes nothing.
+        origin = self._gesture_xy(event.position())
+        if self.controllers.bounds.begin(self.controllers.bounds.hover_edge, origin):
+            self._bounds_action = self.controllers.bounds.edge
+            self._bounds_from, self._bounds_moved = event.position(), False
+            self._capture()
+            self._cursor()
+
+    def _bounds_travelled(self, position):
+        if not self._bounds_moved and (position - self._bounds_from).manhattanLength() > 4:
+            self._bounds_moved = True
+        return self._bounds_moved
+
+    def _bounds_move(self, event):
+        self._pointer = event.position()
+        world = self._gesture_xy(event.position())
+        if world is not None and self._bounds_travelled(event.position()):
+            self.controllers.bounds.drag(*world)     # off the ground (the sky): the last draft stands
+        return world
+
+    def _bounds_release(self, event):
+        self._bounds_action = None
+        self._release_capture()
+        world = self._gesture_xy(event.position())
+        bounds = self.controllers.bounds
+        if world is not None and bounds.dragging() and self._bounds_travelled(event.position()):
+            bounds.drag(*world)
+        bounds.end()
+        self._bounds_hover(event.position())
+
+    def cancel_bounds_gestures(self):
+        """Drop a bounds drag: nothing is written."""
+        if self._bounds_action is not None:
+            self._bounds_action = None
+            self._button = self._start = self._last = None
+            self._release_capture()
+        if self.controllers is not None:
+            self.controllers.bounds.cancel()
+        self._cursor()
+
     def gesture_key(self, event):
         """Enter/Return apply, Backspace removes the last point and Esc cancels
         while the active tool has a pending gesture (Decision 4a); False
@@ -1050,6 +1150,9 @@ class ViewportInput(QObject):
         if self.controllers is None or event.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
             return False
         key = event.key()
+        if key == Qt.Key_Escape and self._bounds_action is not None:
+            self.cancel_bounds_gestures()
+            return True
         if self._measure_tools() and self.controllers.measure.pending():
             if key == Qt.Key_Backspace:
                 self.controllers.measure.remove_last()
@@ -1302,6 +1405,8 @@ class ViewportInput(QObject):
         self._drag_objects = ()
         self._drag_running = {}
         self._drag_geometry = None
+        self._drag_states = {}
+        self._drag_snapped = False
         preview = getattr(self.surface, "set_object_drag_preview", None)
         if callable(preview): preview({})
         if callable(getattr(self.surface, "set_object_overlays", None)):
@@ -1404,6 +1509,9 @@ class ViewportInput(QObject):
             else Qt.CrossCursor
             if mode in ("Place", "Scatter", "Ruler", "Spline") or ghosting else eyedropper_cursor(empty=hit is None)
             if mode == "Eyedropper" else Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
+        edge = self.controllers.bounds.hover_edge if self._object_action is None and self._bounds_mode() else None
+        if edge is not None:     # a playable-bounds edge under the cursor (X6)
+            shape = Qt.SizeHorCursor if edge in ("left", "right") else Qt.SizeVerCursor
         self.surface.set_cursor_shape(shape)
         return hit, point
 
@@ -1469,13 +1577,17 @@ class ViewportInput(QObject):
                 bounds = (doc.playable_bounds() if doc.kind == "land" else
                           (space_bounds[:2], space_bounds[2:]) if space_bounds is not None else None)
                 # The occupied cells only matter to Cell Snap: read once,
-                # at the first snapped frame (_preview_object_drag).
+                # at the first snapped frame (_preview_object_drag). The
+                # dragged types' footprint states are read here, raw, to warm
+                # the host's cache; that frame consults the current ones
+                # through MapDocument.known_footprint.
+                self._drag_states = {o.type_crc: doc.footprint_state(o.type_crc)
+                                     for o in self._drag_objects}
                 self._drag_geometry = dict(kind=doc.kind,
                     land_extent=((doc.width-1)*20., (doc.height-1)*20.),
                     passability=doc.passability, blocked=None,
                     bounds=bounds, clamp_space=getattr(self.surface, "is_2d", False),
-                    footprints={o.type_crc: doc.obstacle_footprint(o.type_crc)
-                                for o in self._drag_objects})
+                    footprints={}, consulted=None)
         if self._object_action:
             self._capture()
             self._object_hover(event.position(), event.modifiers())
@@ -1544,6 +1656,8 @@ class ViewportInput(QObject):
                 self.cancel_shape_gestures()
             if self._path_action is not None:
                 self.cancel_path_gestures()
+            if self._bounds_action is not None:
+                self.cancel_bounds_gestures()
             self._finish()
         button = event.button()
         if button not in (Qt.LeftButton, Qt.MiddleButton, Qt.RightButton):
@@ -1556,8 +1670,14 @@ class ViewportInput(QObject):
             self._path_hover(event.position())      # path.handle / path.remove over a point
         if button == Qt.LeftButton and self._spline_mode():
             self._spline_hover(event.position())    # objects.spline_drag / _remove over a point
+        if button == Qt.LeftButton and self._bounds_mode():
+            self._bounds_hover(event.position())    # bounds.edge over an edge (X6)
         entry = self._lookup(event, button=button)
         operation = entry.operation_id if entry else ""
+        if button == Qt.LeftButton and operation == "bounds.edge":
+            self._bounds_press(event)
+            event.accept()
+            return
         if button == Qt.LeftButton and self._shape_tools():
             self._shape_press(event, operation)
             event.accept()
@@ -1614,16 +1734,34 @@ class ViewportInput(QObject):
             if geometry["blocked"] is None:
                 if cell_snap:
                     doc = self.controllers.objects.session.map_document
-                    geometry["blocked"] = doc.obstacle_cells(exclude=tuple(o.objectid for o in self._drag_objects))
+                    try:
+                        # Every footprint the resolution consults (the map's
+                        # types), kept for the drop's staging check.
+                        consulted = ({crc: doc.known_footprint(crc) for crc in
+                                      {o.type_crc for o in doc.objects if o.type_crc is not None}}
+                                     if doc.kind == "land" else {})
+                        geometry["blocked"] = doc.obstacle_cells(
+                            exclude=tuple(o.objectid for o in self._drag_objects))
+                        geometry["footprints"] = {crc: doc.known_footprint(crc) for crc in self._drag_states}
+                        geometry["consulted"] = consulted
+                    except kernel.WriteRefusal as exc:
+                        # An unknown footprint: the drag previews unsnapped and
+                        # the drop refuses (MapDocument.move_objects).
+                        geometry["refused"] = True
+                        geometry["blocked"] = frozenset()
+                        self.controllers.objects.report("error", f"Cell Snap unavailable: {kernel.error_message(exc)}")
                 else:
                     geometry = dict(geometry, blocked=frozenset())
+            refused = geometry.get("refused", False)
+            self._drag_snapped = cell_snap and not refused
             self._drag_running = resolve_move_positions(
                 {o.objectid: o for o in self._drag_objects},
                 {o.objectid: (o.position[0]+dx, o.position[1]+dy,
                               self._drag_running[o.objectid][2])
                  for o in self._drag_objects},
                 height_at=self.surface.ground_height_at, keep_z=keep_z,
-                cell_snap=cell_snap, **geometry)
+                cell_snap=self._drag_snapped,
+                **{k: v for k, v in geometry.items() if k not in ("refused", "consulted")})
         # Returning to the press remains a cancelled move, including its
         # visual preview. Keep running Z for any later move in this gesture.
         positions = (self._drag_running if dx != 0 or dy != 0
@@ -1631,12 +1769,33 @@ class ViewportInput(QObject):
         preview = getattr(self.surface, "set_object_drag_preview", None)
         if callable(preview):
             preview(positions)
+        geometry = self._drag_geometry
+        refused = geometry is not None and geometry.get("refused", False)
+        snapped = (dx != 0 or dy != 0) and self._drag_snapped
         self.controllers.objects.preview_drag(
             self._ground_last[0]/20, self._ground_last[1]/20, keep_z,
-            resolved=positions)
+            resolved=None if refused else positions,
+            consulted=geometry.get("consulted") if snapped and geometry is not None else None)
+
+    def _footprints_updated(self):
+        """The host delivered footprints (success or failure): a drag's
+        snapped geometry is read again at its next frame (a review round
+        11); the drop's staging reads the current footprints regardless."""
+        geometry = self._drag_geometry
+        if geometry is not None:
+            geometry.pop("refused", None)
+            geometry.update(blocked=None, footprints={}, consulted=None)
 
     def move(self, event):
+        if self._bounds_action is not None:
+            self._emit_cursor(self._bounds_move(event))
+            self._last = event.position()
+            event.accept()
+            return
         if self._object_tools() and (self._button in (None, Qt.LeftButton)) and not self._keys:
+            if self._button is None and self._bounds_mode():
+                self._bounds_hover(event.position())
+                self._cursor()
             if self._object_action == "pending" and (event.position()-self._start).manhattanLength() > 4:
                 c = self.controllers.objects
                 if self._object_hit in c.selected_ids() and not self._additive and self._ground_start is not None:
@@ -1721,6 +1880,11 @@ class ViewportInput(QObject):
 
     def release(self, event):
         if event.button() != self._button:
+            return
+        if self._bounds_action is not None:
+            self._bounds_release(event)
+            self._finish()
+            event.accept()
             return
         if self._object_action:
             action = self._object_action
@@ -1928,6 +2092,11 @@ class ViewportInput(QObject):
         self._camera(pose)
 
     def _cursor(self, pan=False):
+        edge = (self._bounds_action or (self.controllers.bounds.hover_edge if self.controllers is not None
+                                        and self._bounds_mode() else None))
+        if edge is not None and self._object_tools() and not pan:
+            self.surface.set_cursor_shape(Qt.SizeHorCursor if edge in ("left", "right") else Qt.SizeVerCursor)
+            return
         if self._object_tools() and not pan:
             mode = self.controllers.objects.get("mode")
             spline = mode == "Spline" and (self._object_action == "spline_drag"
@@ -1965,6 +2134,7 @@ class ViewportInput(QObject):
         self.cancel_cinematic_gestures()
         self.cancel_shape_gestures()
         self.cancel_path_gestures()
+        self.cancel_bounds_gestures()
         self._clear_objects()
         self._finish()
         self._keys.clear()

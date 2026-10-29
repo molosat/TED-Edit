@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import operator
 import os
 import struct
@@ -320,7 +321,23 @@ def _read_playable_bounds(tree, kind="land"):
         return None
     minis = canvas._minis_by_id(nodes[0], "playable bounds")
     keys = (7, 8) if kind == "space" else (5, 6)
-    return tuple(tuple(canvas._vec3_mini(minis, key, "playable bounds")[:2]) for key in keys)
+    return tuple(_corner_xy(minis, key, canvas) for key in keys)
+
+
+def _corner_xy(minis, key, canvas=None):
+    """(x, y) of one playable corner mini, read strictly: one twelve-byte
+    payload of three finite floats (ted_canvas._vec3_mini), else a
+    CanvasRefusal. The one corner reader of playable_bounds and the bounds
+    gate (a scalar variant or any other form is no rectangle corner)."""
+    canvas = canvas or kernel.import_kernel_module("ted_canvas")
+    return tuple(canvas._vec3_mini(minis, key, "playable bounds")[:2])
+
+
+class _Payload:
+    __slots__ = ("payload",)
+
+    def __init__(self, payload):
+        self.payload = payload
 
 
 def _read_map_bounds(tree, kind):
@@ -340,22 +357,6 @@ def _read_map_bounds(tree, kind):
     if kind == "space":
         return {"extent": pair(4, 5), "playable": pair(7, 8)}
     return {"playable": pair(5, 6)}
-
-
-def _bounds_xy(value):
-    """(x, y) of a playable corner; a scalar variant ({"form": "scalar", ...}
-    or a bare number) applies to both."""
-    if isinstance(value, dict):
-        value = value.get("value")
-    if isinstance(value, (int, float)):
-        return (float(value), float(value))
-    try:
-        parts = tuple(float(v) for v in value)
-    except TypeError:
-        return None
-    if len(parts) == 1:
-        return (parts[0], parts[0])
-    return parts[:2] if len(parts) >= 2 else None
 
 
 def _opened_planes(opened):
@@ -508,6 +509,22 @@ def _replay_planes(data):
     return kernel._tree_planes(kernel._staging_tree(data, fmt, writes=False), kernel._decoded_height_grid)
 
 
+def footprint_refusal(type_crc, state):
+    """The WriteRefusal "footprint-unknown" naming the type when ``state``
+    (a footprint state) failed to resolve, else None. Raised by
+    MapDocument.known_footprint, which applies it to the current state
+    before staging; a tool's preview applies it to its retained states to
+    show the same reason, and never stages on them."""
+    from .placement_tools import is_unresolved
+    if not is_unresolved(state):
+        return None
+    name = state.type_name or f"type {int(type_crc):#010x}"
+    reason = f" ({state.reason})" if state.reason else ""
+    return kernel.WriteRefusal(
+        "footprint-unknown", f"the obstacle footprint of {name} could not be read{reason}; "
+        "Cell Snap and Skip occupied need every footprint they consult")
+
+
 class MapDocument:
     """Heights are exact s16 samples; brush amounts and model heights are world units.
 
@@ -517,8 +534,14 @@ class MapDocument:
     the last successful save, including attempts later undone.
     """
 
-    def __init__(self, path: str | Path | None, data: bytes | None = None, *, max_entries: int = 200):
-        opened = kernel.open_document(path, data)
+    def __init__(self, path: str | Path | None, data: bytes | None = None, *, max_entries: int = 200,
+                 persist_cache: bool = True):
+        # persist_cache false: the open writes no disk cache (the CLI, which
+        # writes nothing; a review).
+        # The flag is passed only when it is off, so the open's call (which
+        # tests replace) is unchanged otherwise.
+        opened = (kernel.open_document(path, data) if persist_cache
+                  else kernel.open_document(path, data, persist_cache=False))
         self.path = Path(path) if path is not None else None
         self.original_bytes = opened.original_bytes
         self.tree = opened.tree
@@ -528,7 +551,16 @@ class MapDocument:
         self.layer_names = opened.model.layer_names
         # Lowercase texture stems from game data; the window fills it in.
         self.texture_catalog = None
+        # The hook for a type's obstacle footprint (placement_tools.
+        # obstacle_footprint: dims, None or Unresolved); the window fills it
+        # in. Nothing else calls it: edits read known_footprint, which
+        # refuses a failed one; the analysis layers read footprint_state.
         self.obstacle_footprint = lambda type_crc: None
+        # The revision of the hook's answers: the
+        # window moves it on every footprint delivery, success or failure,
+        # and on a game or catalogue change. The tools' per-session caches
+        # (previews only) are dropped when it moves.
+        self.footprint_revision = lambda: 0
         # The type's Layer_Z_Adjust from the game XML (0 when unset), None
         # without a catalogue: Vertical Offset refuses then (pass54 §3).
         self.layer_z_adjust = lambda type_crc: None
@@ -932,25 +964,154 @@ class MapDocument:
         return edit.SetField(name, None if target is None else dict(target), deepcopy(value), **options)
 
     def _check_playable_bounds(self, name, value):
-        """Refuse an inverted playable rectangle (J1): the editor stores one."""
+        """Map Properties' land corner writes pass the bounds gate with the
+        partner corner as stored; equal corners stay allowed there (J1)."""
         if name not in PLAYABLE_BOUNDS:
             return
         from . import fields
-        partner = fields.read_value(self, PLAYABLE_BOUNDS[name])
-        if partner is None:
+        names = ("map.playable_min", "map.playable_max")
+        old = tuple(fields.read_value(self, n) for n in names)
+        new = tuple(value if n == name else v for n, v in zip(names, old))
+        self._check_bounds_rect(names, old, new, degenerate=False)
+
+    @staticmethod
+    def _stored_xy(name, value):
+        """(x, y) of ``value`` as the field ``name`` stores it and as
+        playable_bounds would read it back: the kernel codec's bytes, read
+        by the same strict corner reader. None for anything that reader
+        refuses (absent, a scalar variant, a wrong length, a value the
+        codec cannot encode): an unknown corner."""
+        if value is None:
+            return None
+        ted_fields = kernel.import_kernel_module("ted_fields")
+        codec = ted_fields.CODECS[ted_fields.REGISTRY[name].codec_name]
+        try:
+            return _corner_xy({0: _Payload(codec.encode(value))}, 0)
+        except Exception:
+            return None
+
+    def _check_bounds_rect(self, names, old, new, *, degenerate=True, frame=None):
+        """The one playable-rectangle gate every bounds write passes before
+        staging. ``names`` are the (min, max) corner fields, ``old`` their
+        stored values and ``new`` the values the write leaves; each is
+        judged as encoded and read back by playable_bounds' own strict
+        corner reader (``_stored_xy``), anything it refuses being unknown.
+        The final rectangle must not be inverted (nor,
+        with ``degenerate``, have a zero width or height, nor, with
+        ``frame`` (the handles' entry), leave that frame), and the vertices
+        it moves in or out of the old one must hold no protected vertex (X1:
+        a protect region is not changed by any tool). A final rectangle that
+        cannot be determined (a corner absent, unreadable or a scalar
+        variant) is refused when a protect region or the span must be judged,
+        and so is an undeterminable old one under a protect region (unknown
+        means do not touch); otherwise Map Properties' lone-corner write
+        stays allowed."""
+        rect = tuple(self._stored_xy(n, v) for n, v in zip(names, new))
+        mask = self.protected
+        if rect[0] is None or rect[1] is None:
+            if mask is not None or degenerate:
+                raise kernel.WriteRefusal("bounds-unknown", "The playable bounds cannot be read, so the change "
+                                          "cannot be checked against the protect regions and the span")
             return
-        low, high = (value, partner) if name == "map.playable_min" else (partner, value)
-        low, high = _bounds_xy(low), _bounds_xy(high)
-        if low is None or high is None:
-            return
-        if low[0] > high[0] or low[1] > high[1]:
+        (x0, y0), (x1, y1) = rect
+        if x0 > x1 or y0 > y1:
             raise kernel.WriteRefusal("inverted-bounds", "Playable bounds would be inverted")
+        if degenerate and (x0 == x1 or y0 == y1):
+            raise kernel.WriteRefusal("degenerate-bounds", "Playable bounds would have no width or height")
+        if frame is not None:
+            from .bounds_edit import within
+            if not within(rect, frame):
+                raise kernel.WriteRefusal("bounds-outside", "The playable bounds would leave the map")
+        old_rect = tuple(self._stored_xy(n, v) for n, v in zip(names, old))
+        if mask is None or old_rect == rect:
+            return
+        height, width = mask.shape
+        xs = np.arange(width, dtype=np.float64) * protection.CELL
+        ys = np.arange(height, dtype=np.float64) * protection.CELL
+
+        def inside(r):
+            (a0, b0), (a1, b1) = r
+            return ((b0 <= ys) & (ys <= b1))[:, None] & ((a0 <= xs) & (xs <= a1))[None, :]
+        if old_rect[0] is None or old_rect[1] is None:
+            raise kernel.WriteRefusal("bounds-unknown", "The playable bounds cannot be read, so the change "
+                                      "cannot be checked against the protect regions")
+        if ((inside(rect) ^ inside(old_rect)) & mask).any():
+            raise kernel.WriteRefusal("protected-bounds",
+                                      "The playable bounds would move across a protect region")
 
     def set_field(self, name, target, value):
         """Validate a SetField before touching history, pending ops or preview."""
         self._check_playable_bounds(name, value)
         op = self._field_operation(name, target, value)
         return self._stage_field(op, f"Set {name}")
+
+    BOUNDS_FORM = "The playable bounds are stored in a form TED-Edit cannot drag"
+
+    def bounds_frame(self):
+        """((x lo, y lo), (x hi, y hi)) the playable rectangle must lie in
+        for the bounds handles: the land height grid, or the space map's
+        outer extent read strictly (c:103 m:4/5, twelve-byte minis) on a map
+        whose frame the loader validated. A WriteRefusal ("bounds-frame")
+        when any of it is unreadable: never an unlimited frame."""
+        frame_error = (self.errors or {}).get("frame")
+        if frame_error:
+            raise kernel.WriteRefusal("bounds-frame", f"The map's outer extent or world size is unreadable "
+                                                      f"({frame_error})")
+        if self.kind == "space":
+            try:
+                extent = (self.map_bounds() or {}).get("extent")
+            except Exception as exc:
+                raise kernel.WriteRefusal("bounds-frame", f"The map's outer extent is unreadable "
+                                                          f"({kernel.error_message(exc)})") from None
+            if extent is None:
+                raise kernel.WriteRefusal("bounds-frame", "The map stores no outer extent")
+            (x0, y0), (x1, y1) = extent
+            return (min(x0, x1), min(y0, y1)), (max(x0, x1), max(y0, y1))
+        if self.heights is None:
+            raise kernel.WriteRefusal("bounds-frame", "The map's outer extent is unknown: the heightfield "
+                                                      "is unreadable")
+        height, width = self.heights.shape
+        return (0.0, 0.0), ((width - 1) * protection.CELL, (height - 1) * protection.CELL)
+
+    def playable_corners(self):
+        """((min x, y, z), (max x, y, z)) of the playable corner fields, each
+        None when stored in a form the bounds handles cannot drag (X6)."""
+        from . import bounds_edit, fields
+        names = bounds_edit.FIELDS["space" if self.kind == "space" else "land"]
+        return tuple(bounds_edit.readable(fields.read_value(self, name)) for name in names)
+
+    def set_playable_bounds(self, rect, *, label="Playable bounds"):
+        """Move the playable rectangle to ``rect`` ((min x, min y), (max x,
+        max y)) through SetField on the corner fields whose x or y changes,
+        their z kept, as one ``label`` entry (X6's edge handles). Refuses
+        before anything is staged: a read-only map, a corner in a form this
+        build cannot read, an open stroke. False, with no entry, when nothing
+        changes."""
+        from . import bounds_edit
+        if not self.settings_editable:
+            raise kernel.WriteRefusal("read-only-map", "Settings editing is unavailable on this map")
+        if self.history.stroke is not None:
+            raise kernel.WriteRefusal("active-stroke", "Finish the stroke first")
+        old_min, old_max = self.playable_corners()
+        if old_min is None or old_max is None:
+            raise kernel.WriteRefusal("bounds-form", self.BOUNDS_FORM)
+        frame = self.bounds_frame()
+        writes = bounds_edit.field_writes(self.kind, old_min, old_max, rect)
+        if not writes:
+            return False
+        # The whole final rectangle is judged once, before anything is
+        # staged; the corners then stage without the per-field partner check
+        # (an intermediate one-corner state is not the rectangle written).
+        names = bounds_edit.FIELDS["space" if self.kind == "space" else "land"]
+        final = dict(writes)
+        self._check_bounds_rect(names, (old_min, old_max), tuple(final.get(n, v) for n, v in
+                                                                  zip(names, (old_min, old_max))), frame=frame)
+        changed = False
+        with self.grouped(label):
+            for name, value in writes:
+                op = self._field_operation(name, None, value)
+                changed = bool(self._stage_field(op, f"Set {name}")) or changed
+        return changed
 
     def _stage_field(self, op, label):
         """Stage one SetField through the kernel, then adopt it (set_field's
@@ -1298,12 +1459,30 @@ class MapDocument:
             passability=self.passability,
             blocked=self.obstacle_cells(exclude=positions) if cell_snap else (),
             bounds=self.playable_bounds() if cell_snap and self.kind == "land" else None,
-            footprints={obj.type_crc: self.obstacle_footprint(obj.type_crc)
+            footprints={obj.type_crc: self.known_footprint(obj.type_crc)
                         for obj in objects.values()} if cell_snap else {})
         return self._move_resolved_objects(resolved)
 
+    def move_snapped_objects(self, resolved, positions, *, footprints, keep_z=False):
+        """Stage a Cell Snap move a preview resolved (the viewport's drag):
+        ``resolved`` its positions, ``positions`` the unsnapped targets and
+        ``footprints`` (type crc -> dims) every footprint the resolution
+        consulted, the map's types. The staging boundary (a review round
+        11): each type's current footprint is read through known_footprint,
+        so a failed one refuses before anything is staged; when any differs
+        from what the preview read, the move is resolved again from the
+        current ones (move_objects) instead of staging the preview's."""
+        if self.kind == "land":
+            current = {crc: self.known_footprint(crc)
+                       for crc in {obj.type_crc for obj in self.objects if obj.type_crc is not None}}
+            if current != footprints:
+                return self.move_objects(positions, keep_z=keep_z, cell_snap=True)
+        return self._move_resolved_objects(resolved)
+
     def _move_resolved_objects(self, resolved, label="Move objects"):
-        """Commit the shared resolver's positions, retaining per-move drag Z."""
+        """Commit the shared resolver's positions, retaining per-move drag Z.
+        Never positions snapped to cells from footprints read earlier: those
+        stage through move_snapped_objects."""
         # Keep the kernel's frame/permission/bounds validation at commit only.
         positions = kernel.object_positions(self.tree, self.heights, resolved.values(), keep_z=True)
         operations = [kernel.ObjectOperation("move", oid, position)
@@ -2121,9 +2300,33 @@ class MapDocument:
         kind = self.kind
         return self._cached_read("map_bounds", lambda ted: _read_map_bounds(ted, kind))
 
+    def footprint_state(self, type_crc):
+        """The raw footprint state (dims, None or placement_tools.Unresolved)
+        for the analysis layers, which report a failed one as unknown, and
+        for the tools' per-session caches, which warm the host's cache with
+        it for their previews. Never a footprint to occupy cells with."""
+        return self.obstacle_footprint(type_crc) if type_crc is not None else None
+
+    def known_footprint(self, type_crc):
+        """``type_crc``'s footprint (dims or None) for an edit that consults
+        occupancy: Cell Snap placement and moves, Skip occupied, and
+        obstacle_cells. The one check: a footprint that
+        failed to resolve refuses the edit, before anything is staged, with
+        WriteRefusal "footprint-unknown" naming the type; it is never taken
+        as empty. It always reads the hook's current state, never a state a
+        caller kept: a worker failure delivered after a
+        tool warmed its cache refuses the next commit. A type still
+        resolving on a worker (None from the hook meanwhile) keeps the
+        earlier behaviour."""
+        state = self.footprint_state(type_crc)
+        refusal = footprint_refusal(type_crc, state)
+        if refusal is not None:
+            raise refusal
+        return state
+
     def _footprint_cells(self, type_crc, position, heading):
         from .placement_tools import footprint_cells
-        dims = self.obstacle_footprint(type_crc) if type_crc is not None else None
+        dims = self.known_footprint(type_crc) if type_crc is not None else None
         return footprint_cells(*position[:2], heading, *dims) if dims else set()
 
     def occupied_cells(self):
@@ -2208,7 +2411,7 @@ class MapDocument:
             kind=self.kind, passability=self.passability,
             blocked=self.obstacle_cells() if snaps else set(),
             bounds=self.playable_bounds() if snaps and self.kind == "land" else None,
-            footprint=self.obstacle_footprint(type_crc) if snaps and self.kind == "land" and type_crc is not None else None,
+            footprint=self.known_footprint(type_crc) if snaps and self.kind == "land" and type_crc is not None else None,
             heading=heading, headings=headings, cell_snap=cell_snap, cell_snaps=cell_snaps)
 
     def place_object(self, provider, choice, x, y, *, heading=0., label="Place object", z=None,
