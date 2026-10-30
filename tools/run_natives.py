@@ -178,6 +178,7 @@ SOURCE_EXEMPT = (
 # ones installed and loaded today. Any other plugin is NOT GREEN.
 ALLOWED_PLUGINS = {
     "tests/conftest.py": "the repository's conftest (seed, markers, offscreen gating)",
+    "tests/hang_guard.py": "the per-test hang guard, registered by the conftest; adds the hang_timeout marker",
     "pytest-xdist:xdist.plugin": "installed for the offscreen suite's -n; implements no shaping hook",
     "pytest-xdist:xdist.looponfail": "loaded with pytest-xdist; implements no shaping hook",
 }
@@ -187,6 +188,9 @@ ALLOWED_PLUGINS = {
 ALLOWED_HOOKS = {
     ("tests/conftest.py", "pytest_collection_modifyitems"):
         "under an offscreen platform, marks native_windows tests skipped; removes nothing, and a skip is NOT GREEN",
+    ("tests/hang_guard.py", "pytest_runtest_protocol"):
+        "a wrapper that only yields: inert when faulthandler_timeout is set (every runner process); in the DPI "
+        "child it arms a kill after 600 s, so a hang ends as a failure, never a pass",
 }
 # The values a full run's processes (parent and DPI child) must show for native_results'
 # OUTCOME_OPTIONS: pytest's defaults (None when the option is not registered, as lf,

@@ -1388,3 +1388,20 @@ def test_the_runner_excludes_only_its_own_artifacts(project, roots, monkeypatch,
         assert not evidence.exists()
     else:
         assert status == 0 and "evidence written" in log and "the unchanged tree selects 0 of 1" in log, log
+
+
+def test_the_repository_inventory_passes_the_plugin_and_configuration_checks(tmp_path):
+    """The real conftest's plugins and markers, collected by the runner's own
+    whole-file inventory command, pass plugin_problems and config_problems:
+    a plugin or marker added to the test setup fails here, offscreen, and not
+    first in a full native run."""
+    import subprocess
+    import uuid
+    token = uuid.uuid4().hex
+    line = run_natives.command(run_natives.CHILD_NODE.split("::")[0], None, [], collect=True)
+    done = subprocess.run(line, cwd=ROOT, env=run_natives.environment(None, tmp_path, token), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=300)
+    records = run_natives.read_records(tmp_path)
+    assert done.returncode == 0 and len(records) == 1, done.stdout[-2000:]
+    assert run_natives.plugin_problems(records[0]) == []
+    assert run_natives.config_problems(records[0], "file", True) == []
