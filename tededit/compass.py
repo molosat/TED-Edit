@@ -60,6 +60,14 @@ def _glyph(letter, centre, right, up, size):
     return ((corners["tl"], centre), (corners["tr"], centre), (centre, centre - up * half))
 
 
+def key(view, projection, width, height):
+    """Everything ``segments`` reads, hashable: a view keeps its built
+    compass while this is unchanged, so a frame of a still camera neither
+    recomputes nor uploads it."""
+    return (np.asarray(view, dtype=np.float64).tobytes(), np.asarray(projection, dtype=np.float64).tobytes(),
+            float(width), float(height))
+
+
 def segments(view, projection, width, height, *, corner=COMPASS_CORNER, size=COMPASS_PIXELS):
     """(float32 (n, 2, 3) world segments, uint32 (n,) ARGB colours): the +x
     arrow first, then +y, then the glyph strokes.

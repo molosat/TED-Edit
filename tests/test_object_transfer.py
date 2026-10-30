@@ -285,6 +285,50 @@ def test_export_reads_the_map_before_the_save_dialog(tmp_path, app):
     assert all(row.marker_hint != "Changed in the dialog" for row in rows)
 
 
+def test_export_writes_the_values_at_the_command_whatever_runs_before_the_worker(tmp_path, app):
+    """The worker builds the records from the objects taken at the command
+    (frozen ObjectInfo, tuples of immutable values): an edit after the
+    command and before the worker runs reaches neither the raw values, the
+    position nor the behaviours written."""
+    doc = object_map()
+    doc.set_object_fields((12,), "marker_hint", "Before")
+    host = Host()
+    hub = _hub(doc, host)
+    path = tmp_path / "s.csv"
+    before = {obj.objectid: obj for obj in doc.objects}
+    raw_before = dict(dict(before[12].fields))
+    assert _export(hub, "all", path) is True
+    doc.set_object_fields((12,), "health", 7.5)
+    doc.set_object_fields((12,), "owner", 3)
+    doc.set_object_fields((12,), "marker_hint", "After")
+    doc.move_objects({12: (100.0, 100.0)})
+    assert doc.object(12).position[:2] == (100.0, 100.0)
+    drain(host)
+    rows, _ = object_table.read_table(path, "land")
+    row = next(r for r in rows if r.marker_hint == "Before")
+    assert (row.x, row.y) == pytest.approx(before[12].position[:2])
+    raw = dict(row.raw)
+    for name in ("object.health", "object.owner"):
+        assert raw.get(name) == pytest.approx(raw_before.get(name)), name
+    assert all(r.marker_hint != "After" for r in rows)
+
+
+def test_a_non_finite_value_refuses_the_export_before_any_job(tmp_path, monkeypatch, app):
+    """A nan is refused at the command: no job is queued and no file, not
+    even a partial one, is written."""
+    from dataclasses import replace
+    doc = object_map()
+    host = Host()
+    hub = _hub(doc, host)
+    found = collect(hub)
+    read = doc.object
+    monkeypatch.setattr(doc, "object", lambda oid: replace(read(oid), rotation=(0.0, 0.0, float("nan")))
+                        if oid == 13 else read(oid))
+    assert _export(hub, "all", tmp_path / "s.csv") is False
+    assert "13" in found[-1][1] and host.jobs == []
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_stale_parse_is_dropped(tmp_path, app):
     doc = object_map()
     host = Host()

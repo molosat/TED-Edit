@@ -27,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from .collector import paused
+from .document import CARRIED_NAMES, carried_raw
 
 COLUMNS = ("id", "type", "x", "y", "z", "heading", "angle_x", "angle_y", "team_entry", "owner", "health",
            "enable_level", "render_flags", "spawns_garrisons", "ai_usable", "marker_hint", "starting_object")
@@ -86,18 +87,29 @@ def records(document, ids, type_name) -> tuple[dict, ...]:
 @paused          # thousands of small allocations: no collection rescans the map's heap meanwhile
 def snapshot(document, ids) -> tuple:
     """What an export reads from the document, on the GUI thread: each
-    object (``ObjectInfo``, immutable) and its carried values. Raises
-    ``kernel.WriteRefusal`` for an unreadable carried value, or for a value
-    that is not finite (the import refuses nan and inf, so none is written)."""
+    object (``ObjectInfo``, immutable) and its (Marker Hint, Starting
+    Object), the only values read from the document's parse;
+    ``records_from`` reads the rest from the immutable objects in the
+    worker. Raises ``kernel.WriteRefusal`` for an unreadable carried value,
+    or for a value that is not finite (the import refuses nan and inf, so
+    none is written)."""
     objects = tuple(document.object(oid) for oid in ids)
-    carried = document.carried_of(objects)
-    for obj, values in zip(objects, carried):
-        floats = (v for _name, v in values.raw if isinstance(v, (float, np.floating)))
-        numbers = (*obj.position, *obj.rotation, *floats)
-        if not all(math.isfinite(v) for v in numbers):
+    behaviours = document.behaviours_of(objects)
+    isfinite, kinds, names = math.isfinite, (float, np.floating), frozenset(CARRIED_NAMES)
+    for obj in objects:
+        # A nan or an inf makes the sum not finite; only then (or when finite
+        # values overflow the sum) is each value checked.
+        total = sum(obj.position) + sum(obj.rotation)
+        for name, value in obj.fields:
+            if isinstance(value, kinds) and name in names:
+                total += value
+        if isfinite(total):
+            continue
+        floats = (v for _name, v in carried_raw(obj) if isinstance(v, kinds))
+        if not all(isfinite(v) for v in (*obj.position, *obj.rotation, *floats)):
             from .kernel import WriteRefusal
             raise WriteRefusal("not-finite", f"Object {obj.objectid} has a value that is not a finite number")
-    return tuple(zip(objects, carried))
+    return tuple(zip(objects, behaviours))
 
 
 def name_function(table):
@@ -114,14 +126,14 @@ def records_from(objects, type_name) -> tuple[dict, ...]:
     """The rows of a ``snapshot`` (worker-safe: it reads no document)."""
     out = []
     by_kernel = {kernel_name: column for column, kernel_name in FIELD_COLUMNS.items()}
-    for obj, carried in objects:
+    for obj, (marker_hint, starting_object) in objects:
         row = dict.fromkeys(COLUMNS)
         row.update(id=int(obj.objectid), type=type_name(obj),
                    x=float(obj.position[0]), y=float(obj.position[1]), z=float(obj.position[2]),
                    angle_x=float(obj.rotation[0]), angle_y=float(obj.rotation[1]), heading=float(obj.rotation[2]),
-                   team_entry=bool(obj.has_team_entry), marker_hint=carried.marker_hint,
-                   starting_object=carried.starting_object)
-        for kernel_name, value in carried.raw:
+                   team_entry=bool(obj.has_team_entry), marker_hint=marker_hint,
+                   starting_object=starting_object)
+        for kernel_name, value in carried_raw(obj):
             column = by_kernel.get(kernel_name)
             if column is not None:
                 row[column] = value

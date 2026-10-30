@@ -593,9 +593,10 @@ class TransferController(ToolController):
 
     def export_objects(self, scope, path=None):
         """Write the selected (or every) object as a CSV or JSON table: the
-        records are read on the GUI thread at the command (before the save
-        dialog), then named, serialised and written atomically in the
-        background."""
+        objects and the values read from the map's parse are taken on the
+        GUI thread at the command (before the save dialog); the records are
+        then built from those immutable objects, named, serialised and
+        written atomically in the background."""
         title = "Export objects"
         document = self.session.map_document
         if document is None or not document.objects:
@@ -610,8 +611,8 @@ class TransferController(ToolController):
         if not ids:
             self.report("warning", f"{title}: select the objects to export first")
             return False
-        # The ids, records and names are read on the GUI thread before the
-        # save dialog: one snapshot of the map at the command.
+        # The ids, objects, behaviours and names are read on the GUI thread
+        # before the save dialog: one snapshot of the map at the command.
         try:
             snap = object_table.snapshot(document, ids)
         except Exception as exc:

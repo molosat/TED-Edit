@@ -405,6 +405,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._grid_count, self._grid_for = 0, None
         self._compass_visible = False
         self._compass_vao = self._compass_vbo = 0
+        self._compass_count, self._compass_for = 0, None  # the uploaded compass: its rows, compass.key()
         # The reference image (X8): (rgba, vertices, triangles, opacity) as set,
         # its texture (uploaded once per rgba) and mesh (once per vertices).
         self._reference = None
@@ -1215,6 +1216,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._grid_vao = self._grid_vbo = 0
         self._grid_count, self._grid_for = 0, None
         self._compass_vao = self._compass_vbo = 0
+        self._compass_count, self._compass_for = 0, None
         self._reference_vao = self._reference_vbo = self._reference_ebo = 0
         self._reference_count, self._reference_for = 0, None
         self._zone_vao = self._zone_vbo = self._zone_ebo = 0
@@ -1605,21 +1607,26 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         from .. import compass
         width, height = self.view_size()
         _, view, projection = self.effective_camera.matrices(width, height)
-        segments, colours = compass.segments(view, projection, width, height)
-        rgb = np.stack(((colours >> 16) & 0xFF, (colours >> 8) & 0xFF, colours & 0xFF), axis=1) / 255.0
-        rows = np.ascontiguousarray(np.c_[segments.reshape(-1, 3), np.repeat(rgb, 2, axis=0)], dtype=np.float32)
+        key = compass.key(view, projection, width, height)
         if not self._compass_vao:
             self._compass_vao = GL.glGenVertexArrays(1)
             self._compass_vbo = GL.glGenBuffers(1)
+            self._compass_for = None
         GL.glBindVertexArray(self._compass_vao)
-        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._compass_vbo)
-        GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows, GL.GL_DYNAMIC_DRAW)
-        self._attributes((3, 3))
+        if self._compass_for != key:
+            # Rebuilt and uploaded only when the matrices or size changed.
+            segments, colours = compass.segments(view, projection, width, height)
+            rgb = np.stack(((colours >> 16) & 0xFF, (colours >> 8) & 0xFF, colours & 0xFF), axis=1) / 255.0
+            rows = np.ascontiguousarray(np.c_[segments.reshape(-1, 3), np.repeat(rgb, 2, axis=0)], dtype=np.float32)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._compass_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows, GL.GL_DYNAMIC_DRAW)
+            self._attributes((3, 3))
+            self._compass_for, self._compass_count = key, len(rows)
         GL.glUseProgram(self._marker_program)
         GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, self._mvp())
         GL.glDisable(GL.GL_DEPTH_TEST)
         try:
-            GL.glDrawArrays(GL.GL_LINES, 0, len(rows))
+            GL.glDrawArrays(GL.GL_LINES, 0, self._compass_count)
         finally:
             GL.glEnable(GL.GL_DEPTH_TEST)
         self._draw_calls += 1

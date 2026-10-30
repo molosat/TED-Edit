@@ -279,3 +279,101 @@ def test_compass_drawn_by_both_views(shape_window, app, monkeypatch):
         assert gl.grid_line_count() == 2
     finally:
         gl.deleteLater()
+
+
+STILL_FRAMES = 12
+DEVICE_CALLS = ("set_mesh", "set_prim_mesh", "load_texture", "release_mesh", "release_texture")
+
+
+def _count_device_calls(renderer, monkeypatch):
+    calls = {name: 0 for name in DEVICE_CALLS}
+    for name in DEVICE_CALLS:
+        original = getattr(renderer, name)
+
+        def counted(*args, _name=name, _original=original, **kwargs):
+            calls[_name] += 1
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(renderer, name, counted)
+    return calls
+
+
+def test_d3d_still_frames_build_and_upload_no_m8_overlay(monkeypatch):
+    """The M8 frame cost (fix/m8-3d-frame-cost): with the compass on (the
+    default), a grid and a reference image shown, frames of a still camera
+    build nothing and upload nothing; the compass is rebuilt only when the
+    camera or the view size changes, once each."""
+    from dataclasses import replace as dc_replace
+    from test_d3d_overlays import CAMERA, overlay_scene
+    from test_ui_reference import PLACED
+    from tededit import compass, reference_image
+    scene, renderer, _ = overlay_scene(monkeypatch)
+    scene.set_compass(True)
+    scene.set_grid_lines(np.zeros((4, 2, 3), np.float32))
+    vertices, quads = reference_image.drape(np.zeros((40, 40)), PLACED)
+    scene.set_reference((np.full((32, 64, 4), 255, np.uint8), vertices, quads, 0.5))
+    scene.sync(CAMERA, 640, 480)
+    assert scene.compass_draws and scene.grid_draws and scene.reference_draws
+    built = []
+    original = compass.segments
+    monkeypatch.setattr(compass, "segments", lambda *a, **k: built.append(1) or original(*a, **k))
+    calls = _count_device_calls(renderer, monkeypatch)
+    for _ in range(STILL_FRAMES):
+        scene.sync(CAMERA, 640, 480)
+    assert built == [] and not any(calls.values()), (built, calls)
+    assert scene.compass_draws and scene.grid_draws and scene.reference_draws
+    scene.sync(dc_replace(CAMERA, yaw_deg=CAMERA.yaw_deg + 10), 640, 480)
+    scene.sync(dc_replace(CAMERA, yaw_deg=CAMERA.yaw_deg + 10), 640, 480)
+    assert len(built) == 1 and calls["set_prim_mesh"] == 1 and calls["release_mesh"] == 1, (built, calls)
+    scene.sync(dc_replace(CAMERA, yaw_deg=CAMERA.yaw_deg + 10), 800, 480)
+    assert len(built) == 2 and calls["set_prim_mesh"] == 2 and calls["release_mesh"] == 2, (built, calls)
+    scene.set_compass(False)
+    scene.sync(CAMERA, 640, 480)
+    assert scene.compass_draws == [] and len(built) == 2 and calls["release_mesh"] == 3
+    scene.set_compass(True)
+    scene.sync(CAMERA, 640, 480)
+    assert scene.compass_draws and len(built) == 3
+
+
+def test_gl_still_frames_upload_no_compass(monkeypatch, app):
+    """The GL view's compass: computed and uploaded on the first frame and
+    again only when the camera moves; every frame still draws it."""
+    from dataclasses import replace as dc_replace
+    from test_d3d_overlays import CAMERA
+    from tededit import compass
+    from tededit.ui import terrain3d
+    from tededit.ui.terrain3d import Terrain3DView
+    counts = {"glBufferData": 0, "glDrawArrays": 0}
+
+    class RecordingGL:
+        def __getattr__(self, name):
+            if not name.startswith("gl"):
+                return 0
+
+            def call(*args, **kwargs):
+                if name in counts:
+                    counts[name] += 1
+                return 1
+            return call
+    monkeypatch.setattr(terrain3d, "GL", RecordingGL())
+    built = []
+    original = compass.segments
+    monkeypatch.setattr(compass, "segments", lambda *a, **k: built.append(1) or original(*a, **k))
+    view = Terrain3DView()
+    try:
+        view.resize(640, 480)
+        view._camera = CAMERA
+        view._marker_program = 1
+        view._compass_visible = True
+        for _ in range(STILL_FRAMES):
+            view._draw_compass()
+        assert built == [1] and counts == {"glBufferData": 1, "glDrawArrays": STILL_FRAMES}, (built, counts)
+        view._camera = dc_replace(CAMERA, yaw_deg=CAMERA.yaw_deg + 10)
+        view._draw_compass()
+        view._draw_compass()
+        assert built == [1, 1] and counts["glBufferData"] == 2, (built, counts)
+        view._compass_vao = view._compass_vbo = 0      # the context's buffers deleted
+        view._draw_compass()
+        assert built == [1, 1, 1] and counts["glBufferData"] == 3, (built, counts)
+    finally:
+        view._marker_program = view._compass_vao = view._compass_vbo = 0
+        view.deleteLater()

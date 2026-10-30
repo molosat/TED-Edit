@@ -158,10 +158,10 @@ class OverlayScene:
         self._tints, self._tints_for, self._tint_sources, self._tint_failures = {}, {}, {}, {}
         self._shape_surface = self._shape_surface_for = None   # Phase 7 W1: (mesh, triangles), its source
         # Phase 8 X8: the grid lines (built once per segments array) and the
-        # compass (rebuilt each frame from its matrices, a few lines).
+        # compass (a few lines, rebuilt when the frame's matrices or size change).
         self._grid_source = self._grid_for = self._grid = None
         self._grid_failures = []
-        self._compass_visible, self._compass = False, None
+        self._compass_visible, self._compass, self._compass_for = False, None, None
         # Phase 8 X8: the reference image, (rgba, vertices, quads, opacity)
         # as set, and its (texture, mesh, triangles), built once per source.
         self._reference_source = self._reference_for = self._reference = None
@@ -298,17 +298,25 @@ class OverlayScene:
             self._grid_failures = [f"Grid not drawn: {exc}"]
 
     def _sync_compass(self, camera, width, height):
+        """The compass for this frame's matrices; the mesh built for the same
+        matrices and size is kept, so a still camera builds nothing."""
+        key = None
+        if self._compass_visible:
+            from .. import compass
+            _, view, projection = camera.matrices(width, height)
+            key = compass.key(view, projection, width, height)
+            if self._compass is not None and self._compass_for == key:
+                return
         if self._compass is not None:
             self.renderer.release_mesh(self._compass[0])
-            self._compass = None
-        if not self._compass_visible:
+        self._compass, self._compass_for = None, None
+        if key is None:
             return
-        from .. import compass
-        _, view, projection = camera.matrices(width, height)
         segments, colours = compass.segments(view, projection, width, height)
         try:
             self._compass = (self.renderer.set_prim_mesh(self._line_vertices(segments, colours), FVF_LINE, None),
                              len(segments))
+            self._compass_for = key
         except Exception as exc:
             if not _recoverable(exc): raise
 
@@ -1026,7 +1034,7 @@ class OverlayScene:
         for part in (self._grid, self._compass):
             if part is not None:
                 self.renderer.release_mesh(part[0])
-        self._grid = self._grid_for = self._compass = None
+        self._grid = self._grid_for = self._compass = self._compass_for = None
         self._release_reference()
         self._reference_for = None
         self._release_chunks()

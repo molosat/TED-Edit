@@ -169,6 +169,17 @@ class ReplaceResult:
 # own Marker Hint or Starting Object stand in for the carried one.
 _REPLACE_REQUIRED = frozenset({"owner", "marker_hint", "starting_object"})
 _CARRIED_KEY = dict(_CARRIED_FIELDS)
+CARRIED_NAMES = tuple(kernel_name for kernel_name, _key in _CARRIED_FIELDS)
+
+
+def carried_raw(obj) -> tuple:
+    """The raw 0x4B0 values an object carries (``Carried.raw``), by kernel
+    name in ``_CARRIED_FIELDS`` order: read from the ``ObjectInfo`` alone
+    (immutable), so a worker may read them."""
+    get = dict(obj.fields).get
+    return tuple([(name, value) for name in CARRIED_NAMES if (value := get(name)) is not None])
+
+
 PLACE_PREFAB = "Place prefab"
 
 
@@ -2577,23 +2588,29 @@ class MapDocument:
 
     def carried_of(self, objects) -> tuple:
         """``carried_values`` of each ``ObjectInfo`` of ``objects`` (the
-        current roster's), in one pass (the object table export reads every
-        object at the command)."""
-        readers = (("marker_hint", self.marker_hint), ("starting_object", self.starting_object))
-        names = tuple(kernel_name for kernel_name, _key in _CARRIED_FIELDS)
+        current roster's), in one pass."""
+        return tuple(Carried(carried_raw(obj), hint, pad)
+                     for obj, (hint, pad) in zip(objects, self.behaviours_of(objects)))
+
+    def behaviours_of(self, objects) -> tuple:
+        """(Marker Hint, Starting Object) of each ``ObjectInfo`` of
+        ``objects`` (the current roster's), read from the preview's parse;
+        an unreadable one refuses. The part of ``carried_of`` that reads the
+        document: the object table export reads it for every object at the
+        command (about 2000 on a large map) and the rest in the worker."""
+        marker_hint, starting_object = self.marker_hint, self.starting_object
         out = []
         for obj in objects:
-            values = dict(obj.fields)
-            raw = tuple((name, values[name]) for name in names if values.get(name) is not None)
-            behaviours = []
-            for key, read in readers:
-                try:
-                    behaviours.append(read(obj.objectid))
-                except ValueError as exc:
-                    from .object_fields import field_for
-                    raise kernel.WriteRefusal("replace-type", f"OBJECTID {obj.objectid}: cannot read the "
-                                                              f"{field_for(key).label}: {exc}") from exc
-            out.append(Carried(raw, *behaviours))
+            objectid, key = obj.objectid, "marker_hint"
+            try:
+                hint = marker_hint(objectid)
+                key = "starting_object"
+                pad = starting_object(objectid)
+            except ValueError as exc:
+                from .object_fields import field_for
+                raise kernel.WriteRefusal("replace-type", f"OBJECTID {objectid}: cannot read the "
+                                                          f"{field_for(key).label}: {exc}") from exc
+            out.append((hint, pad))
         return tuple(out)
 
     def _behaviour_writes(self, items, provider, *, required):

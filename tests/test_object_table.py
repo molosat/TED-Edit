@@ -193,8 +193,9 @@ def test_a_malformed_csv_refuses_the_whole_file(tmp_path, text):
         object_table.read_table(_write(tmp_path, "t.csv", text), "land")
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
 @pytest.mark.parametrize("field, index", [("position", 0), ("position", 2), ("rotation", 2)])
-def test_a_non_finite_value_refuses_the_export(monkeypatch, field, index):
+def test_a_non_finite_value_refuses_the_export(monkeypatch, field, index, value):
     """The import refuses nan and inf, so the export refuses to write them."""
     from dataclasses import replace
     doc = _doc()
@@ -205,9 +206,25 @@ def test_a_non_finite_value_refuses_the_export(monkeypatch, field, index):
         if objectid != 13:
             return obj
         values = list(getattr(obj, field))
-        values[index] = float("nan")
+        values[index] = value
         return replace(obj, **{field: tuple(values)})
     monkeypatch.setattr(doc, "object", broken)
     with pytest.raises(kernel.WriteRefusal) as caught:
         object_table.snapshot(doc, [11, 13])
     assert "13" in str(caught.value) and "finite" in str(caught.value)
+
+
+def test_finite_values_whose_sum_overflows_are_exported(monkeypatch):
+    """The snapshot checks an object's sum first: finite values whose sum
+    overflows to inf are checked one by one and written, not refused."""
+    from dataclasses import replace
+    doc = _doc()
+    read = doc.object
+    big = 1.5e308
+
+    def large(objectid):
+        obj = read(objectid)
+        return replace(obj, position=(big, big, obj.position[2])) if objectid == 13 else obj
+    monkeypatch.setattr(doc, "object", large)
+    snap = object_table.snapshot(doc, [11, 13])
+    assert snap[1][0].position[:2] == (big, big)
