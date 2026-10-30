@@ -469,6 +469,27 @@ back to a rebuild, and the objects behaviour tier got slower (129 s instead of
 by fixing the placement list's row-by-row refresh, which used to freeze the
 GUI thread for about 10 s per window.
 
+## Hung tests
+
+Native runs keep the guard above: `faulthandler_timeout` dumps stacks and the
+runner kills a file past its limit. Every other pytest run is guarded per
+test by `tests/hang_guard.py`, which `tests/conftest.py` registers. A test
+whose setup, call and teardown together pass the limit is killed: its stacks
+go to `<temp>/tededit-test-hangs/<session>-<pid>.log`, xdist fails that test
+and starts a fresh worker, and the summary names it with its log. Under a
+single process the run ends at the kill, and the log is the record.
+
+- `TEDEDIT_TEST_TIMEOUT`: the limit in seconds (default 600; 0 turns it off).
+- `@pytest.mark.hang_timeout(seconds)`: one test's own limit.
+- `TEDEDIT_TEST_HANG_DIR`: where the logs go.
+
+The usual cause is a modal `dialog.exec()` or message box that no timer
+answers; the stack shows the `exec` line. `tools/hang_watch.py` covers what
+the per-test guard cannot (a hang outside any test, or a run that is only far
+too slow): it reports any pytest run older than `--minutes` (default 40),
+skipping xdist workers and native runs, and exits 1 at the first one, so it
+can sit in the background beside a long session.
+
 ## Nightly
 
 ```

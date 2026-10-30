@@ -7,6 +7,8 @@ import sys
 
 import pytest
 
+import hang_guard
+
 # Read before isolated_session_state replaces it: the golden references live
 # in the real profile, and the comparison only reads them.
 _PROFILE = os.environ.get("LOCALAPPDATA")
@@ -376,12 +378,14 @@ def no_real_game_process():
 
 
 def pytest_configure(config):
-    """The native markers. tests/test_native_*.py run one file per process
+    """The hang guard (tests/hang_guard.py), then the native markers. tests/test_native_*.py run one file per process
     (tools/run_natives.py: the behaviour tier, then the native_timing tier,
     each judged node by node against its collected inventory). A test that
     asserts any timing gate carries native_timing even when it also checks
     behaviour, so its gate is only ever measured on a quiet machine. See
     docs/testing-natives.md."""
+    if not config.pluginmanager.has_plugin("hang_guard"):
+        config.pluginmanager.register(hang_guard, "hang_guard")
     config.addinivalue_line(
         "markers",
         "native_windows: needs Qt's windows platform with real D3D9/OpenGL presentation; "
