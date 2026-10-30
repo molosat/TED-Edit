@@ -36,6 +36,8 @@ class ObjectOverlays:
     mirror_ghosts: tuple = ()                # the hover ghost's or line's live-mirror images (W4)
     lasso: tuple[tuple[int, int], ...] = ()  # the object lasso's outline in view pixels (X3)
     prefab_ghosts: tuple = ()                # the armed prefab's ghosts and their mirror images (X5)
+    field: object = None                     # the pending Ring or Polygon field's FieldOverlay (M9)
+    backdrop_ghost: tuple = ()               # the backdrop helper's preview ghost (M9), view state only
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class FeatureOverlays:
     footprint_selection: tuple = ()      # world (x, y) centres of the selected objects' footprint cells (X3)
     path: object = None                  # the Path tool's PathOverlay (X4), equal by identity
     bounds: object = None                # the playable-bounds handles' BoundsOverlay (X6)
+    arrival: object = None               # the space arrival lines' ArrivalOverlay (M9), equal by identity
 
 
 FEATURE_TOOLS = ("Decals", "Tracks", "AI Zones")
@@ -485,11 +488,13 @@ class ViewportInput(QObject):
             self.controllers.session.document_replaced.disconnect(self._push_mirror)
             self.controllers.session_controller.map_configured.disconnect(self._push_mirror)
             self.controllers.gameplay.overlay_changed.disconnect(self._push_balance)
+            self.controllers.gameplay.overlay_changed.disconnect(self._push_arrival)
             self.controllers.protect.overlay_changed.disconnect(self._push_protect)
             self.controllers.overlays.footprint_selection_changed.disconnect(self._push_footprint_selection)
             self.controllers.paths.preview_changed.disconnect(self._push_path)
             self.controllers.bounds.overlay_changed.disconnect(self._push_bounds)
             self.controllers.bounds.gesture_cancelled.disconnect(self.cancel_bounds_gestures)
+            self.controllers.backdrop.ghost_changed.disconnect(self._push_backdrop)
         self.controllers = controllers
         # A frame change, a save or a swap cancels a marker drag in the controller;
         # the router then releases its capture and clears the drag overlay.
@@ -516,16 +521,19 @@ class ViewportInput(QObject):
         controllers.session.document_replaced.connect(self._push_mirror)
         controllers.session_controller.map_configured.connect(self._push_mirror)
         controllers.gameplay.overlay_changed.connect(self._push_balance)
+        controllers.gameplay.overlay_changed.connect(self._push_arrival)
         controllers.protect.overlay_changed.connect(self._push_protect)
         controllers.overlays.footprint_selection_changed.connect(self._push_footprint_selection)
         controllers.paths.preview_changed.connect(self._push_path)
         controllers.bounds.overlay_changed.connect(self._push_bounds)
         controllers.bounds.gesture_cancelled.connect(self.cancel_bounds_gestures)
+        controllers.backdrop.ghost_changed.connect(self._push_backdrop)
         self._push_shape()
         self._push_path()
         self._push_measure()
         self._push_mirror()
         self._push_balance()
+        self._push_arrival()
         self._push_protect()
         self._push_footprint_selection()
         self._push_bounds()
@@ -567,7 +575,11 @@ class ViewportInput(QObject):
         return tuple((ghost[0], (x, y, float(self.surface.ground_height_at(x, y))), h) for x, y, h in found)
 
     def _set_objects(self, overlays):
-        """Push the object overlays, retained for _push_mirror_ghosts."""
+        """Push the object overlays, retained for _push_mirror_ghosts. The
+        backdrop helper's ghost (M9) rides on every push, from its one owner."""
+        ghost = self.controllers.backdrop.ghost if self.controllers is not None else ()
+        if overlays.backdrop_ghost != ghost:
+            overlays = replace(overlays, backdrop_ghost=ghost)
         self._pushed_objects = overlays
         self.surface.set_object_overlays(overlays)
 
@@ -646,9 +658,15 @@ class ViewportInput(QObject):
         ring = last.scatter_ring
         if ring is not None:
             ring = (ring[0], c.get("scatter_radius"))
-        updated = replace(last, scatter_ring=ring, scatter_ghosts=c.scatter_ghosts)
+        updated = replace(last, scatter_ring=ring, scatter_ghosts=c.scatter_ghosts, field=self._field_overlay())
         if updated != last:
             self._set_objects(updated)
+
+    def _push_backdrop(self):
+        """The backdrop helper's ghost changed (Preview, a box change, Place
+        or Cancel): push it with the overlays last pushed."""
+        last = getattr(self, "_pushed_objects", None)
+        self._set_objects(last if last is not None else ObjectOverlays())
 
     def _zones_changed(self, name):
         if name == "zone_mode":
@@ -885,6 +903,13 @@ class ViewportInput(QObject):
         overlay = self.controllers.gameplay.balance_overlay()
         if overlay is not self._feature_overlays.balance:
             self._push_features(balance=overlay)
+
+    def _push_arrival(self):
+        """The space arrival lines (M9): the overlay the controller's idle
+        push announced (no report is read here)."""
+        overlay = self.controllers.gameplay.shown_arrival()
+        if overlay is not self._feature_overlays.arrival:
+            self._push_features(arrival=overlay)
 
     def _push_protect(self):
         """The protect regions' outlines and the masked-vertex preview (X1)."""
@@ -1180,6 +1205,23 @@ class ViewportInput(QObject):
                     self._finish()
                 objects.spline_cancel()
                 return True
+        if self._field_mode() and self.controllers.objects.density.field_pending():
+            objects = self.controllers.objects
+            dragging = self._object_action == "field_drag"
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                if not dragging:
+                    objects.field_apply()
+                return True
+            if key == Qt.Key_Backspace:
+                if not dragging:
+                    objects.field_remove_last()
+                return True
+            if key == Qt.Key_Escape:
+                if dragging:
+                    self._clear_objects()
+                    self._finish()
+                objects.field_cancel()
+                return True
         paths = self.controllers.paths
         if self._path_tools() and (paths.pending or paths.selected_index() is not None
                                    or self._path_action is not None):
@@ -1355,7 +1397,7 @@ class ViewportInput(QObject):
         if self._pointer is not None and self.controllers.objects.spline.dragging is None:
             self._object_hover(self._pointer)
         else:
-            self._set_objects(ObjectOverlays(spline=self._spline_overlay()))
+            self._set_objects(ObjectOverlays(spline=self._spline_overlay(), field=self._field_overlay()))
 
     def _spline_hover(self, pos):
         """The control point within HANDLE_PIXELS of the cursor, for
@@ -1387,6 +1429,48 @@ class ViewportInput(QObject):
             else:
                 c.spline_add_point(*world)
 
+    # The Density fill's Ring and Polygon shapes (M9 Decision 6), as the
+    # Spline mode: the density tool owns the pending field and its preview;
+    # the router feeds it world points (past the map edge too) and runs the
+    # handle drag.
+    def _field_mode(self):
+        return self._object_tools() and self.controllers.objects.density.field_shape_name() is not None
+
+    def _field_overlay(self):
+        return self.controllers.objects.density.field_overlay() if self._object_tools() else None
+
+    def _field_hover(self, pos):
+        """The field handle within FIELD_HANDLE_PIXELS of the cursor, for
+        objects.field_drag and objects.field_remove."""
+        from ..controllers.density_tool import FIELD_HANDLE_PIXELS
+        density = self.controllers.objects.density
+        best = None
+        if density.field_pending() and density.field_points:
+            points = np.array([(x, y, self.surface.ground_height_at(x, y)) for x, y in density.field_points],
+                              dtype=float)
+            for index, (x, y) in enumerate(self.surface.project(points)):
+                distance = math.hypot(x - pos.x(), y - pos.y())
+                if math.isfinite(distance) and distance <= FIELD_HANDLE_PIXELS and (
+                        best is None or distance < best[0]):
+                    best = (distance, index)
+        density.field_hover = None if best is None else best[1]
+        return density.field_hover
+
+    def _field_press(self, event, operation):
+        c = self.controllers.objects
+        density = c.density
+        if operation == "objects.field_drag":
+            if c.field_begin_drag(density.field_hover):
+                self._object_action = "field_drag"
+        elif operation == "objects.field_remove":
+            c.field_remove(density.field_hover)
+        elif operation == "objects.field_point":
+            world = self._gesture_xy(event.position())
+            if world is None:
+                c.report("warning", "Point at the terrain")
+            else:
+                c.field_add_point(*world)
+
     def _capture(self):
         target = getattr(self.surface, "mouse_capture_target", self.surface)
         if not self._captured and hasattr(target, "grabMouse"):
@@ -1414,7 +1498,9 @@ class ViewportInput(QObject):
         if callable(preview): preview({})
         if callable(getattr(self.surface, "set_object_overlays", None)):
             spline = self._spline_overlay() if self._object_tools() else None
-            self._set_objects(ObjectOverlays(spline=spline))
+            field = self._field_overlay()
+            self._set_objects(ObjectOverlays(scatter_ghosts=self.controllers.objects.scatter_ghosts if field
+                                             else (), spline=spline, field=field))
 
     def _rect(self, pos):
         width, height = self.surface.view_size()
@@ -1503,12 +1589,17 @@ class ViewportInput(QObject):
         rectangle = self._rect(pos) if self._object_action == "marquee" else None
         lasso = tuple(self._lasso) if self._object_action == "lasso" else ()
         ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
-        ring = (point, c.get("scatter_radius")) if mode == "Scatter" and point is not None else None
+        field = c.density.field_shape_name() is not None
+        # The brush ring is the Brush shape's cursor; Ring and Polygon draw their outline instead.
+        ring = (point, c.get("scatter_radius")) if mode == "Scatter" and point is not None and not field else None
         self._set_objects(ObjectOverlays(ghost, line, rectangle, ruler, ring, c.scatter_ghosts,
-                                         self._spline_overlay(), images, lasso, prefab))
+                                         self._spline_overlay(), images, lasso, prefab,
+                                         field=self._field_overlay()))
+        handle = ((mode == "Spline" and (self._object_action == "spline_drag" or c.spline.hover is not None))
+                  or (field and (self._object_action == "field_drag" or c.density.field_hover is not None)))
         shape = (Qt.CrossCursor if c.face_pending and mode == "Select" else
                  Qt.ClosedHandCursor if self._object_action == "drag" else Qt.SizeAllCursor
-            if mode == "Spline" and (self._object_action == "spline_drag" or c.spline.hover is not None)
+            if handle
             else Qt.CrossCursor
             if mode in ("Place", "Scatter", "Ruler", "Spline") or ghosting else eyedropper_cursor(empty=hit is None)
             if mode == "Eyedropper" else Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
@@ -1560,6 +1651,11 @@ class ViewportInput(QObject):
                     self.scatter_timer.start()
         elif operation.startswith("objects.spline_"):
             self._spline_press(event, operation)
+        elif operation.startswith("objects.field_"):
+            self._field_press(event, operation)
+        elif not operation and c.density.field_shape_name() is not None and event.modifiers() & Qt.ControlModifier:
+            from ..controllers.density_tool import BRUSH_ERASE
+            c.report("warning", BRUSH_ERASE)       # Ctrl+LMB away from a handle (M9)
         elif operation == "objects.eyedropper": self._object_action = "eyedropper"
         elif operation == "objects.ruler": self._object_action = "ruler"
         elif operation == "objects.pick":
@@ -1673,6 +1769,8 @@ class ViewportInput(QObject):
             self._path_hover(event.position())      # path.handle / path.remove over a point
         if button == Qt.LeftButton and self._spline_mode():
             self._spline_hover(event.position())    # objects.spline_drag / _remove over a point
+        if button == Qt.LeftButton and self._field_mode():
+            self._field_hover(event.position())     # objects.field_drag / _remove over a handle (M9)
         if button == Qt.LeftButton and self._bounds_mode():
             self._bounds_hover(event.position())    # bounds.edge over an edge (X6)
         entry = self._lookup(event, button=button)
@@ -1822,6 +1920,12 @@ class ViewportInput(QObject):
                     self.controllers.objects.spline.drag_to(*world)
             elif self._object_action is None and self._spline_mode():
                 self._spline_hover(event.position())
+            if self._object_action == "field_drag":
+                world = self._gesture_xy(event.position())
+                if world is not None:
+                    self.controllers.objects.field_drag_to(*world)
+            elif self._object_action is None and self._field_mode():
+                self._field_hover(event.position())
             # The readout first (W2), so a mode's own message (the Ruler) follows it, as in 2D.
             point = self._object_ground(event.position())
             self._emit_cursor(point)
@@ -1938,6 +2042,11 @@ class ViewportInput(QObject):
                     c.spline.drag_to(*world)
                 c.spline.end_drag()
                 c._spline_status()
+            elif action == "field_drag":
+                world = self._gesture_xy(event.position())
+                if world is not None:
+                    c.field_drag_to(*world)
+                c.field_end_drag()
             elif action == "ruler" and point is not None:
                 c.ruler_click(point)
                 c.report("info", c.ruler_text())
@@ -2134,8 +2243,11 @@ class ViewportInput(QObject):
             return
         if self._object_tools() and not pan:
             mode = self.controllers.objects.get("mode")
-            spline = mode == "Spline" and (self._object_action == "spline_drag"
-                                           or self.controllers.objects.spline.hover is not None)
+            density = self.controllers.objects.density
+            spline = (mode == "Spline" and (self._object_action == "spline_drag"
+                                            or self.controllers.objects.spline.hover is not None)
+                      or density.field_shape_name() is not None and (self._object_action == "field_drag"
+                                                                     or density.field_hover is not None))
             face = mode == "Select" and self.controllers.objects.face_pending
             shape = (Qt.SizeAllCursor if spline else Qt.CrossCursor if face or mode in ("Place", "Scatter", "Ruler", "Spline")
                 else eyedropper_cursor(empty=self._hover_hit is None) if mode == "Eyedropper"
@@ -2159,7 +2271,9 @@ class ViewportInput(QObject):
             c = self.controllers.objects
             c.ghost_at(None)
             ruler = (c.ruler.start, c.ruler.end) if c.ruler.start is not None else None
-            self._set_objects(ObjectOverlays(ruler=ruler, spline=self._spline_overlay()))
+            field = self._field_overlay()
+            self._set_objects(ObjectOverlays(ruler=ruler, spline=self._spline_overlay(), field=field,
+                                             scatter_ghosts=c.scatter_ghosts if field else ()))
             self._pointer = None
 
     def focus_out(self):

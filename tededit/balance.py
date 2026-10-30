@@ -326,7 +326,8 @@ def prepare(document, provider, cls, speed=None, *, types=None, marker=None):
     marker = gameplay.marker_report(document, provider, types=types) if marker is None else marker
     starts, seen = [], set()
     for row in marker.rows:
-        if row.kind is gameplay.Kind.START and row.team not in seen:
+        # A space starbase is a START row with no team: only Team_NN base markers are starts here.
+        if row.kind is gameplay.Kind.START and row.team is not None and row.team not in seen:
             seen.add(row.team)
             starts.append((row.team, row.objectid, *row.position[:2]))
     starts.sort()

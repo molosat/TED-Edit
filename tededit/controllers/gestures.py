@@ -36,6 +36,18 @@ def register_gestures(registry):
     # fill keeps Ctrl+LMB as objects.scatter, which ignores modifiers.
     row("objects.scatter_erase", ("Select", "Place"), ("LMB",), ("Ctrl",), ("Shift", "Alt"), priority=40,
         modes=("Scatter",))
+    # The Density fill's Ring and Polygon shapes (M9 Decision 6): clicks add
+    # points; a press on a handle drags it and Ctrl+click on one removes it
+    # (available over a handle). All three only in those shapes, where
+    # objects.scatter and objects.scatter_erase are unavailable
+    # (gesture_available). Enter, Backspace and Esc are handled by the
+    # routers while a field is pending, as for the Spline mode.
+    row("objects.field_point", ("Select", "Place"), ("LMB",), ignored=("Shift", "Alt"), priority=30,
+        modes=("Scatter",))
+    row("objects.field_drag", ("Select", "Place"), ("LMB",), ignored=("Shift", "Alt"), priority=45,
+        modes=("Scatter",))
+    row("objects.field_remove", ("Select", "Place"), ("LMB",), ("Ctrl",), ("Shift", "Alt"), priority=45,
+        modes=("Scatter",))
     # The Spline mode (W3, Phase 7 verification criteria): clicks add control points; a press
     # on a point drags it and Ctrl+click on one removes it (available only
     # over a point). Enter, Backspace and Esc are handled by the routers

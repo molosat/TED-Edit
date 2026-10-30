@@ -622,6 +622,10 @@ The **Layers** dock has visibility checkboxes and opacity sliders for:
   selected objects. Types whose range cannot be read without game data have
   no ring, and the status bar counts them once per map.
 - **Reference image** (land maps): the reference image, described above.
+- **Arrival guide lines** (space maps; off by default, a checkbox only): the
+  lines from each spawn and entry point to the playable centre, described
+  under the Gameplay panel. On land maps the row is disabled ("Space maps
+  only").
 
 **Elevation colours** adds a height colour ramp to the 2D terrain.
 The texture legend associates slot colours with texture names.
@@ -1592,6 +1596,83 @@ press on either side of the axis gives the same objects, even where only one
 side is open ground. A `Team_NN_` marker type is placed once, at the press.
 Erasing is not mirrored.
 
+#### Density fill: Ring and Polygon fields
+
+The first time you choose the **Density** fill, a **Field** group appears with
+it (Legacy: under the Density group; Modern: in the Objects tab). Its
+**Shape** chooses how the fill is drawn:
+
+- **Brush** (the default): drag to fill the ring cursor, as above. `Ctrl`
+  erases.
+- **Ring**: click the centre, then the outer edge. Later clicks move the edge.
+  **Ring inner (%)** (60 by default, 0 to 95) is the inner edge as a share of
+  the outer radius; 0 fills a disc.
+- **Polygon**: click each corner. The polygon is closed for you, and a
+  self-crossing outline counts by the even-odd rule.
+
+Clicks only draw the outline and its handles; nothing is written. The fill is
+computed when the editor is idle after each click, and its yellow ghosts show
+every object it would place, by the same Density, Minimum spacing, filters,
+Seed and Mirror rules as the Brush. Palette objects already inside the shape
+count toward the density, locked and hidden ones too, and none is removed:
+a field only places. Shapes work on land and space maps alike.
+
+- Drag a handle to move it. The outline follows the drag, and the fill is
+  computed again when you release.
+- `Ctrl`+click a handle to remove it. `Backspace` removes the last point.
+- `Enter` (**Edit > Scatter field > Place field**) places the ghosts as one
+  Undo step ("Scatter objects"). A preview older than its inputs is computed
+  again first; Enter never places an out-of-date result.
+- `Esc` (**Edit > Scatter field > Cancel field**) discards the field.
+- A field that Enter refuses stays on screen until you fix it or press `Esc`.
+- Changing the tool, mode, fill or shape, opening another map or changing the
+  game folder's catalogue discards a pending field. Undo, Redo and map edits
+  recompute it at idle. Losing the window's focus ends a handle drag and
+  keeps the point where it was dragged.
+- `Ctrl`+click away from a handle does not erase in a Ring or Polygon: it says
+  "Erase uses the Brush shape".
+
+One fill places at most 1,000 objects, and its shape's box may hold at most
+100,000 candidates at the density; past either limit it is refused before
+anything is drawn. Lower the density or draw a smaller shape.
+
+#### Density fill: Z spread on space maps
+
+On a space map the Field group also has **Depth**:
+
+- **Zero** (the default): every object at z = 0, as Place does on space.
+- **Layer depth**: each object at its type's `Layer_Z_Adjust` from the game
+  XML, plus an offset between **Z spread minimum** and **Z spread maximum**
+  (world units, -2000 to 2000). That is how the shipped space maps lay out
+  their asteroids and nebulae (E10). The two spread boxes are read-only while
+  Depth is Zero.
+
+**Edit > Scatter field > Z spread ±50** sets Layer depth with offsets from
+-50 to 50. The offsets come from their own stream of the Seed, so a seed's
+x, y, types and headings are the same in both modes, and the ghosts' z is
+exactly what Enter or release places. Layer depth needs every palette type's
+depth from the game XML: without it, the fill is refused and names the types.
+When an impassable asteroid type lands more than 500 units off its layer, the
+status bar says how many: whether the game's pathing ignores z is untested
+(E10).
+
+These rows are hidden on land maps.
+
+#### Density fill: built-in palettes
+
+On space maps the Field group's **Saved palettes** list starts with five
+read-only palettes made from the shipped EaW and FoC maps, weighted by how
+often each type appears there: **Asteroid rocks**, **Asteroid fields**,
+**Space junk**, **Nebulae** and **Ion nebulae** (each named "(built-in)").
+Your saved palettes follow, on both map kinds. Choosing one loads it into the
+**Palette**; typing a built-in's name in **Palette name** loads it too, on
+either map kind and in the Spline mode.
+
+A built-in is never written to your settings. Edit its weights or types and
+the status bar says it is read-only; type a new palette name to save your
+version. A saved palette of yours that happens to carry a built-in's name is
+left alone and not listed.
+
 ### Prefabs
 
 A prefab is a saved set of objects you can stamp again. Select the objects
@@ -1928,6 +2009,74 @@ and Deploy have not been verified there.
 
 Deploy and UnDeploy can be authored, but Petroglyph's editor drops them on load.
 
+## Space maps
+
+Space maps have no terrain. Besides the object tools, M9 adds the Ring and
+Polygon fields, the Z spread and the built-in palettes (under Scattering),
+and the space kinds and arrival lines of the Gameplay panel.
+
+### Backdrops and planets
+
+**Tools > Place backdrop or planet...** places one background object: a
+planet, moon, black hole, Death Star position or other type the game XML
+marks `In_Background` and not a space obstacle. The command needs a space
+map, the game XML, an editable map and no open stroke; otherwise it is
+disabled and says why.
+
+- The type list is read in the background ("Reading backdrop types..."), so
+  the dialog opens at once. Planets come first, then moons, black holes, the
+  Death Star and the rest, each by name. Types whose `In_Background` cannot
+  be read are left out and counted.
+- **Bearing** (degrees; 0 is +y, 90 is +x, clockwise) and **Distance** (a
+  multiple of the playable half-extent, the smaller half side of the playable
+  rectangle) put the object around the playable centre.
+- **Offset** (world units, -12000 to 2000) is added to the type's layer depth
+  (`Layer_Z_Adjust`), shown with its read-only `Scale_Factor`. **Heading** is
+  in degrees. Choosing a type fills its defaults: planets and other types at
+  distance 0.5, 1500 below their layer; moons, black holes and the Death Star
+  at 1.2, past the playable edge (a small moon 3000 below, the Death Star
+  3500 below, a black hole on its layer).
+- The readout shows the position. A distance that takes the object outside
+  the map's space extent shows the reason instead, Place refuses it, and
+  nothing changes.
+- **Preview from game camera** moves the 3D camera to the game's space camera
+  (its pitch, field of view and distance, from the game data) at the playable
+  centre, and shows the object as a ghost in both views. The camera looks
+  from -y toward +y: THEORY (E11), from the shipped planets sitting toward
+  +y. The preview follows each change of the boxes.
+- **Place** places it as one Undo step ("Place backdrop"), selects it and
+  keeps the camera. **Cancel** clears the ghost and puts the camera back
+  where it was before the first preview.
+
+The ghost and the camera are view state: they change nothing in the map.
+
+### Messages for space fields, the Z spread, palettes and backdrops
+
+| Where | Message | What to do |
+|---|---|---|
+| Ring or Polygon | `Scatter refused: Click the ring's outer edge` | Click the edge, then press `Enter`. |
+| Ring or Polygon | `Scatter refused: A ring needs an outer radius above 0` | Drag the edge handle away from the centre. |
+| Ring or Polygon | `Scatter refused: A polygon needs 3 corners` | Click more corners. |
+| Ring or Polygon | `Scatter refused: The polygon encloses no area` | The corners are on one line; move one. |
+| Ring or Polygon | `Scatter refused: The shape's box holds <n> candidates at this density; lower the density or draw a smaller shape` | Lower the density or draw a smaller shape. |
+| Ring or Polygon | `Scatter refused: This fill would place <n> objects (1,000 at most); lower the density or the shape` | Lower the density or the shape. |
+| Ring or Polygon | `Scatter objects: nothing placed; the filters, the spacing or the objects already there left no room` | The shape is off the map, outside the space extent or full. |
+| Ring or Polygon | `Click on the map to start a ring or a polygon` | `Enter` with no field: click first. |
+| Ring or Polygon | `Erase uses the Brush shape` | Choose the Brush shape to erase. |
+| Z spread | `Scatter refused: Layer depth needs the game XML for: <types>` | Choose the game folder, remove those types, or use Depth Zero. |
+| Z spread | `Scatter refused: The Z spread is empty (its minimum is above its maximum)` | Lower the minimum or raise the maximum. |
+| Z spread | `Scattered <n> objects (<m> impassable asteroids placed more than 500 units off their layer: whether pathing ignores z is untested (E10))` | A note after placing (with any other notes, separated by `;`); nothing is refused. |
+| Palettes | `Palette <name> loaded (read-only)` | A built-in was loaded. |
+| Palettes | `Built-in palette <name> is read-only: type a new palette name to save your changes` | Type a new palette name to keep your edits. |
+| Backdrops | `Backdrops and planets are space map objects` | Open a space map. |
+| Backdrops | `Needs the game XML (Settings > Game folder)` | Choose the game folder. |
+| Backdrops | `Object editing is unavailable on this map` | The map is read-only. |
+| Backdrops | `Finish the stroke first` | Release the stroke, then try again. |
+| Backdrops | `Place backdrop: The position (<x>, <y>) lies outside the map's space extent; lower the distance` | Lower the distance or change the bearing. |
+| Backdrops | `Place backdrop: The map changed while the dialog was open; open it again` | Close the dialog and open it again. |
+| Backdrops | `Place backdrop: <type> has no template` | That type cannot be placed with this game data. |
+| Backdrops | `Backdrop types: <reason>` | The list could not be read; check the game folder. |
+
 ## Gameplay, balance and Check map
 
 These panels read the map; they change nothing in it. In Legacy they are the
@@ -1960,6 +2109,67 @@ The panel lists the map's gameplay objects, grouped by player: each Team
 
 Without the game folder's XML only the name and build-pad rules apply: no
 capture points, no faction list, and the panel says so.
+
+#### Space maps in the Gameplay panel
+
+On a space map the panel uses the space kinds, in this order (names match
+whole and in any case; E12, from the shipped space maps):
+
+- **Start**: a `Team_NN_Base_Position_Marker`, or a
+  `Skirmish_Rebel_Star_Base_1`, `Skirmish_Empire_Star_Base_1` or
+  `Skirmish_Underworld_Star_Base_1` starbase.
+- **Mining facility**: `Mineral_Extractor_Pad`, or a type whose `Text_ID` is
+  `TEXT_ASTEROID_MINING_FACILITY` (so a mod's own mining type counts).
+- **Spawn or entry point**: `Team_NN_Spawn_Point_Marker`,
+  `Player_N_Spawn_Point_Marker` and `Attacker Entry Position`. Where arriving
+  ships actually come in is THEORY.
+- **Defender setup**: `Defending Forces Position`.
+- **Planet structure slot**: `Space Station Position`, `Orbital Special
+  Structure Position` and `Death_Star_Position`.
+- **Team family** (any other `Team_NN_` type), **Build pad** and **Capture
+  point**, as on land. The neutral stations (Hutt asteroid base, merchant
+  dock, sensor pod, gravity well station, construction pod) carry the
+  `CAPTURE_POINT` behaviour, so they are capture points.
+
+Space has no reinforcement kind: no shipped space map places a reinforcement
+point, and the panel notes that where space reinforcements arrive is THEORY.
+The space warnings, each naming its objects:
+
+- a Team with a base marker but no `Team_NN_Space_Station`, or no
+  `Team_NN_Spawn_Point_Marker` (OBSERVED, the FoC skirmish layout);
+- `Player_N` spawn markers owned by an owner with no starbase (OBSERVED, the
+  EaW layout). A spawn marker with no owner is listed under "No owner" and is
+  never counted for anyone.
+
+**Player count on space.** The skirmish lobby rule (E3) was measured on land
+maps, so on space a player count that differs is a note marked THEORY, not a
+warning: "num_players is n but the map has k space starts (THEORY on space:
+...)". k is the consecutive Team base markers, or, on a map without them, the
+number of starbase owners. A map with no space start (a Galactic Conquest or
+story map) gets no note.
+
+**Arrival guide lines.** On a space map the panel has an **Arrival guide
+lines** checkbox (the same switch as the Layers row; off by default). It
+draws a line from each spawn and entry point to the centre of the playable
+rectangle (the space extent's centre, (0, 0), without one), in the 2D map and
+flat on the play plane in the 3D view. A field the line crosses (its
+`Space_Obstacle_Radius` circle, measured in 2D) is outlined:
+
+- red: the type is `Is_Impassable_Asteroid` in the game XML, and the line is
+  red. Whether the game's pathing goes around it is THEORY (E10);
+- amber: an `Is_Asteroid_Field` that is not impassable, and the line is amber
+  when it crosses no red one. Its effect is taken as damaging, not blocking,
+  until E10 is checked in game;
+- blue: the line crosses nothing flagged;
+- grey: the line crosses nothing flagged, but some objects' asteroid flags are
+  unknown (no game XML for their type, or a flag that is not yes or no).
+
+Nebulae and radius-0 junk never flag. Hidden objects count. The panel adds a
+warning for each line that crosses impassable or damaging fields, naming
+them, and a note counting the objects whose flags are unknown. The lines
+follow every edit, Undo and Redo when the editor is idle, and change nothing
+in the map. Check map lists the space warnings and the arrival warnings under
+C5.
 
 ### Balance report
 
@@ -2008,7 +2218,7 @@ finding to select its objects and centre both views on it.
 | C2 | a land object more than the **Buried tolerance** (5 units) below the ground plus its type's `Layer_Z_Adjust` (warning), or more than 50 above (info) | THEORY |
 | C3 | a type the loaded game XML does not define (warning) | OBSERVED; load effect OBSERVED for one prop type, other classes THEORY (E6): the game loaded a skirmish with an unknown prop type without crashing (one case, 2026-10-23) |
 | C4 | a gameplay object owned past the faction list (error); a `Team_NN_` object owned by Neutral (warning) | OBSERVED / THEORY (E2) |
-| C5 | the Gameplay panel's start and player-count warnings | as the panel |
+| C5 | the Gameplay panel's start and player-count warnings; on space maps also its layout and arrival-line warnings | as the panel |
 | C6 | a start, pad or capture point that start 0 (Team_00's base marker) cannot reach, for ground vehicles (warning) | OBSERVED (graph) |
 | C7 | an AI zone with no connections (warning) | OBSERVED |
 | C8 | a River track whose ribbon cells lack the Water code (warning; **Apply river passability** writes it) | OBSERVED |

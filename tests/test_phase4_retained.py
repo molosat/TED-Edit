@@ -316,6 +316,9 @@ DEFERRED = {
 }
 # Words a delivered control for the row would carry in its key or label.
 DEFERRED_WORDS = {"planet-filter": ("planet",)}
+# Keys a row's words may match on purpose. X9 names the space backdrop
+# command "Place backdrop or planet...": a placement, not a planet filter.
+DEFERRED_EXEMPT = {"planet-filter": {"space.backdrop"}}
 STAND_INS = {}
 
 
@@ -330,8 +333,9 @@ def test_phase4_deferred_row(make_window, app, feature_map, row):
     def tokens(text):   # whole words only: "play" never matches "replay" or "display"
         return "_" + "_".join(re.split(r"[^a-z0-9]+", text.lower())) + "_"
     words = DEFERRED_WORDS[row]
-    assert not [key for key, label in entries
-                if any(f"_{word}_" in tokens(key) or f"_{word}_" in tokens(label) for word in words)], reason
+    exempt = DEFERRED_EXEMPT.get(row, set())
+    assert not [key for key, label in entries if key not in exempt
+                and any(f"_{word}_" in tokens(key) or f"_{word}_" in tokens(label) for word in words)], reason
     stand_in = STAND_INS.get(row)
     if stand_in is not None:   # Legacy's stand-in, and the same stand-in in Modern
         assert getattr(window.cinematics_dock.editor if hasattr(window.cinematics_dock, "editor")

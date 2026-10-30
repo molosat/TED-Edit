@@ -28,7 +28,8 @@ def test_classify_table_rows(name, behaviours, is_pad, kind):
 
 
 def test_kind_values_and_labels():
-    assert [k.value for k in Kind] == ["start", "team", "reinforcement", "pad", "capture"]
+    # M9 Decision 1: the enum grows with the space kinds; the land kinds are the pinned fact.
+    assert [k.value for k in gameplay.LAND_KINDS] == ["start", "team", "reinforcement", "pad", "capture"]
     assert gameplay.KIND_CONFIDENCE[Kind.REINFORCEMENT].endswith("THEORY (E4)")
     assert set(gameplay.KIND_LABELS) == set(Kind)
 

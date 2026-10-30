@@ -11,7 +11,7 @@ import math
 
 import numpy as np
 
-from .. import terrain_surface
+from .. import space_guides, terrain_surface
 
 
 def marquee_quad(rect):
@@ -42,10 +42,11 @@ def lasso_lines(points):
 
 def ghost_list(state):
     """Every ghost the object overlays draw: the hover ghost and its live-mirror
-    images (W4), the scatter ghosts, the armed prefab's (X5) and the pending
-    spline's (W3), as (type crc, (x, y, z), heading)."""
+    images (W4), the scatter ghosts, the armed prefab's (X5), the backdrop
+    helper's (M9) and the pending spline's (W3), as (type crc, (x, y, z), heading)."""
     ghosts = (((state.ghost,) if state.ghost is not None else ()) + tuple(getattr(state, "mirror_ghosts", ()))
-              + tuple(state.scatter_ghosts) + tuple(getattr(state, "prefab_ghosts", ())))
+              + tuple(state.scatter_ghosts) + tuple(getattr(state, "prefab_ghosts", ()))
+              + tuple(getattr(state, "backdrop_ghost", ())))
     spline = getattr(state, "spline", None)
     return ghosts + spline.ghosts if spline is not None else ghosts
 
@@ -94,6 +95,18 @@ def object_overlay_lines(state, geometry=None, *, ghost_marker=False, surface=te
     vertices = np.zeros((len(segments)*2, 6), np.float32)
     if segments: vertices[:, :3] = np.asarray(segments).reshape(-1, 3)
     vertices[:, 3] = np.array([0xFFFFFF00], np.uint32).view(np.float32)[0]
+    field = getattr(state, "field", None)
+    if field is not None:
+        # The pending Ring or Polygon field (M9): its outlines draped on the
+        # view's own triangles on land, flat at FEATURE_LIFT on space; its
+        # handles as the path tool's.
+        parts = [vertices]
+        for outline in field.outlines:
+            parts.append(draped_polyline(outline, heights, FIELD, surface=surface))
+        for x, y in field.handles:
+            parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT, surface)[0])), 8, YELLOW,
+                                flag=20.0))
+        vertices = np.concatenate(parts)
     return vertices
 
 from .prims import LINE_VERTEX, PRIM_VERTEX, RS, STATE_RENDER, STATE_SAMPLER, STATE_STAGE, prim_render_states
@@ -651,6 +664,7 @@ ZONE_LIFT = 0.5
 FEATURE_LIFT = 1.0
 MAGENTA, GREEN, YELLOW, WHITE, RED = 0xFFFF00FF, 0xFF00FF00, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFF4040
 CYAN = 0xFF40E0FF          # Ramp and Plateau outlines (W1)
+FIELD = 0xFF80FF40         # a pending Ring or Polygon density field's outline (M9)
 ORANGE = 0xFFFF9020        # the live mirror axes (W4)
 GREY = 0xFFB0B0B0          # the playable bounds' own centre, when not symmetric (W4); masked vertices (X1)
 PROTECT = 0xFFFFB000       # protect region outlines (X1)
@@ -660,6 +674,8 @@ PATH_CURVE = 0xFF40FFA0    # a stored or pending path's curve (X4)
 PATH_EDGE = 0xFF208060     # its recipe's edges (X4)
 BOUNDS_DRAFT = 0xFFFFFFFF  # a playable-bounds drag's draft rectangle (X6)
 OUTSIDE = 0xFFFF2828       # an object outside the playable bounds while the handles are on (X6)
+# The space arrival lines (M9): space_guides.COLOURS as ARGB, by guide state or hazard kind.
+ARRIVAL = {key: 0xFF000000 | int(value[1:], 16) for key, value in space_guides.COLOURS.items()}
 SHAPE_SURFACE_ALPHA = 0.2  # the predicted Ramp and Plateau surface (W1), drawn as an x-ray
 # Cinematic overlays (inventory §16 Overlays, §20 C9): dark-blue camera and
 # dark-red target paths, the orange Move destination.
@@ -897,6 +913,15 @@ def feature_overlay_lines(state, geometry=None, surface=terrain_surface.D3D):
             parts.append(draped_polyline(path.curve, heights, PATH_CURVE, surface=surface))
         for x, y in path.points:
             parts.append(_cross((x, y, float(_ground(heights, (x, y), FEATURE_LIFT, surface)[0])), 8, YELLOW, flag=20.0))
+    arrival = getattr(state, "arrival", None)
+    if arrival is not None:
+        # The space arrival lines (M9): each guide and each crossed circle,
+        # draped (flat at FEATURE_LIFT on space, which has no heights).
+        for guide in arrival.guides:
+            parts.append(draped_polyline((guide.start, guide.end), heights, ARRIVAL[arrival.state_of(guide)],
+                                         surface=surface))
+        for hazard in arrival.crossed:
+            parts.append(draped_polyline(space_guides.circle(hazard), heights, ARRIVAL[hazard.kind], surface=surface))
     handles = getattr(state, "bounds", None)
     if handles is not None:
         # The playable-bounds handles (X6): crosses at the edge midpoints,

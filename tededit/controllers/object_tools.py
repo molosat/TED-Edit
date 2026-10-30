@@ -50,3 +50,14 @@ class SplineOverlay:
     curve: tuple = ()
     ghosts: tuple = ()
     lift: float = 0.0
+
+
+@dataclass(frozen=True)
+class FieldOverlay:
+    """The pending Ring or Polygon field the views draw (M9 Decision 6):
+    ``outlines``, polylines of world (x, y) (a ring's two closed loops, a
+    polygon's closed outline, or its corners so far), and ``handles``, the
+    clicked points a press drags. View state only; the ghosts are the
+    scatter ghosts."""
+    outlines: tuple = ()
+    handles: tuple = ()

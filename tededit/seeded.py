@@ -11,3 +11,9 @@ import numpy as np
 
 def rng_for(seed: int, gesture: int) -> np.random.Generator:
     return np.random.default_rng(zlib.crc32(f"{int(seed)}:{int(gesture)}".encode()))
+
+
+def rng_for_stream(seed: int, gesture: int, stream: str) -> np.random.Generator:
+    """A second stream of the same gesture, named ``stream`` (the Z spread's
+    "z", M9 Decision 4): drawing from it never moves ``rng_for``'s draws."""
+    return np.random.default_rng(zlib.crc32(f"{int(seed)}:{int(gesture)}:{stream}".encode()))

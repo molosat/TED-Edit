@@ -525,6 +525,13 @@ class ObjectsDock(QDockWidget):
 TIP_KEYS = ("height.tip_enabled", "height.tip_angle", "height.tip_once")
 # Brush presets (X8): a family's group is built once it has a preset.
 PRESET_KEYS = ("height.preset", "texture.preset", "passability.preset")
+# The Density fill's field rows (M9): Legacy builds their group at the
+# first Density choice.
+FIELD_KEYS = ("objects.scatter_shape", "objects.scatter_ring_inner", "objects.scatter_depth",
+              "objects.scatter_z_min", "objects.scatter_z_max", "objects.palette_load")
+# The Ring and Polygon fields' commands (M9 Decision 6): the Field group's
+# buttons, shown under those shapes only.
+FIELD_COMMANDS = ("objects.field_apply", "objects.field_cancel")
 
 
 class ToolsDock(QDockWidget):
@@ -1404,6 +1411,7 @@ class PrefabsDock(QDockWidget):
 
 class PlacementDock(QDockWidget):
     changed = Signal()
+    LAZY_KEYS = FIELD_KEYS                       # reachable before their group exists
 
     def __init__(self, parent=None, controllers=None, binder=None):
         super().__init__("Place type", parent)
@@ -1452,6 +1460,10 @@ class PlacementDock(QDockWidget):
         layout.addWidget(self.density_group)
         self.palette_group = self._palette_controls(body)
         layout.addWidget(self.palette_group)
+        # The field group (M9) is built at the first Density choice (M5's
+        # lazy-widget rule): no hidden widget before then.
+        self.field_group = None
+        self._build_field_group()          # the fill was chosen before this dock was built
         self._show_groups()
         self.setWidget(DockScroll(body))
         self.binder.bind(self.search, "objects.type_search")
@@ -1554,6 +1566,42 @@ class PlacementDock(QDockWidget):
         self._commands(group, form, ("objects.reroll_seed", "objects.reapply_scatter"))
         return group
 
+    def _build_field_group(self):
+        """The Density fill's "Field" rows (M9 Decision 4; verification criteria and 6 add
+        theirs), after the Density group, once the fill has been chosen."""
+        if self.field_group is not None or not self.controller.field_ready():
+            return False
+        body = self.density_group.parentWidget()
+        from .controls import RowCaptions
+        group = QGroupBox("Field", body)
+        group.setObjectName("fieldGroup")
+        form = QVBoxLayout(group)
+        self.field_labels = {}
+        for key, widget in (("scatter_shape", QComboBox(group)), ("scatter_ring_inner", QSpinBox(group)),
+                            ("scatter_depth", QComboBox(group)), ("scatter_z_min", QDoubleSpinBox(group)),
+                            ("scatter_z_max", QDoubleSpinBox(group)),
+                            ("palette_load", QComboBox(group))):
+            widget.setObjectName("objects." + key)
+            label = QLabel(self.controller.setting(key).label, group)
+            form.addWidget(label)
+            form.addWidget(widget)
+            self.binder.bind(widget, "objects." + key)
+            setattr(self, key, widget)
+            self.field_labels["objects." + key] = label
+        self._commands(group, form, FIELD_COMMANDS)
+        self.field_buttons = [group.findChild(QPushButton, cid) for cid in FIELD_COMMANDS]
+        self.field_group = group
+        layout = self._body_layout
+        layout.insertWidget(layout.indexOf(self.density_group) + 1, group)
+        from .theme import apply_theme
+        apply_theme(group)
+        # A HIDDEN row hides its caption; the box shows with the Density fill
+        # while any of its rows shows.
+        self._field_rows = RowCaptions(group, [(self.field_labels[key], getattr(self, key.split(".", 1)[1]))
+                                               for key in self.field_labels], self._show_groups)
+        self._field_rows.sync()
+        return True
+
     def _palette_controls(self, body):
         """The weighted palette (W3 and W5), saved by name, shown in the
         Spline mode and the Scatter mode's Density fill."""
@@ -1578,6 +1626,12 @@ class PlacementDock(QDockWidget):
         self.spline_group.setVisible(mode == "Spline")
         self.density_group.setVisible(density)
         self.palette_group.setVisible(mode == "Spline" or density)
+        if self.field_group is not None and getattr(self, "_field_rows", None) is not None:
+            # The rows decide the box; the field buttons only follow the shape.
+            shaped = density and self.controller.get("scatter_shape") in ("Ring", "Polygon")
+            for button in self.field_buttons:
+                button.setVisible(shaped)
+            self.field_group.setVisible(density and self._field_rows.shown())
 
     def release(self):
         palette = getattr(self, "palette_editor", None)
@@ -1589,7 +1643,9 @@ class PlacementDock(QDockWidget):
                 resource.release()
 
     def _controller_changed(self, name):
-        if name in ("mode", "scatter_fill"):
+        if name == "scatter_fill":
+            self._build_field_group()
+        if name in ("mode", "scatter_fill", "scatter_shape"):
             self._show_groups()
         if name == "type_search":
             self.refresh()

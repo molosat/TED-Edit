@@ -164,6 +164,7 @@ class MapView(QGraphicsView):
         self._footprint_item = None   # the footprints (X3), over the slope heat map
         self._footprint_image = None
         self._footprint_squares = None   # (selection, QPainterPath) of the highlighted cells
+        self._arrival_paths = None       # (ArrivalOverlay, {colour: QPainterPath} lines, circles) (M9)
         self._tint_items = {}            # X6: key -> QGraphicsPixmapItem (TINT_LAYERS)
         self._bounds_item = None         # X6: the playable rectangle
         self._bounds_shown = None        # the bounds it shows
@@ -332,12 +333,15 @@ class MapView(QGraphicsView):
         decals, tracks and zones are scene items)."""
         old = self._feature_overlays
         self._feature_overlays = overlays
+        if overlays.arrival is None:
+            self._arrival_paths = None      # no paths kept for a hidden or absent layer
         if overlays.mirror != old.mirror:
             self.set_brush(self._brush)     # the outline's mirrored images (W4)
         if (overlays.shape != old.shape or overlays.measure != old.measure or overlays.mirror != old.mirror
                 or overlays.balance is not old.balance or overlays.protect != old.protect
                 or overlays.masked != old.masked or overlays.footprint_selection != old.footprint_selection
-                or overlays.path is not old.path or overlays.bounds != old.bounds):
+                or overlays.path is not old.path or overlays.bounds != old.bounds
+                or overlays.arrival is not old.arrival):
             self.viewport().update()
 
     def set_cinematic_overlays(self, state):
@@ -585,6 +589,7 @@ class MapView(QGraphicsView):
             painter.drawEllipse(QPointF(x/20, -y/20), radius/20, radius/20)
         spline = state.spline
         for _, (x, y, z), heading in (state.scatter_ghosts + state.mirror_ghosts + state.prefab_ghosts
+                                      + state.backdrop_ghost
                                       + (spline.ghosts if spline is not None else ())):
             point = QPointF(x/20, -y/20)
             painter.drawEllipse(point, .3, .3)
@@ -595,6 +600,20 @@ class MapView(QGraphicsView):
                 painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y, _z in spline.curve])
             ring = 5 / max(self.transform().m11(), 1e-6)
             for x, y, _z in spline.points:
+                painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
+        field = state.field
+        if field is not None:
+            # The pending Ring or Polygon field (M9): its outlines, then its
+            # handles as the spline's points are drawn.
+            field_pen = QPen(QColor("#80ff40"), 2)
+            field_pen.setCosmetic(True)
+            painter.setPen(field_pen)
+            for outline in field.outlines:
+                if len(outline) > 1:
+                    painter.drawPolyline([QPointF(x / 20, -y / 20) for x, y in outline])
+            painter.setPen(pen)
+            ring = 5 / max(self.transform().m11(), 1e-6)
+            for x, y in field.handles:
                 painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
         self._draw_gesture_overlays(painter)
         if state.marquee:
@@ -660,8 +679,9 @@ class MapView(QGraphicsView):
         selected = self._feature_overlays.footprint_selection
         curve = self._feature_overlays.path
         handles = self._feature_overlays.bounds
+        arrival = self._feature_overlays.arrival
         if (shape is None and not measured and mirror is None and paths is None and not protect and not masked
-                and not selected and curve is None and handles is None):
+                and not selected and curve is None and handles is None and arrival is None):
             return
         painter.save()
         scale = max(self.transform().m11(), 1e-6)
@@ -711,6 +731,8 @@ class MapView(QGraphicsView):
                 painter.setPen(pen)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawPath(drawn)
+        if arrival is not None:
+            self._draw_arrival(painter, arrival)
         if mirror is not None:
             # Live mirror (W4): the axes, and the playable bounds' own centre
             # beside them when the bounds are not symmetric.
@@ -751,6 +773,32 @@ class MapView(QGraphicsView):
         for x, y in shape.handles:
             painter.drawEllipse(QPointF(x / 20, -y / 20), ring, ring)
         painter.restore()
+
+    def _draw_arrival(self, painter, arrival):
+        """The space arrival lines (M9): cosmetic 2 px lines, blue when clear,
+        amber with a damaging cross only, red with any blocking cross, grey
+        when nothing flagged is crossed but some flags are unknown; the
+        crossed circles in 1.5 px outlines of their kind's colour. The paths
+        are built once per overlay."""
+        from ..space_guides import COLOURS
+        cached = self._arrival_paths
+        if cached is None or cached[0] is not arrival:
+            lines, circles = {}, {}
+            for guide in arrival.guides:
+                path = lines.setdefault(COLOURS[arrival.state_of(guide)], QPainterPath())
+                path.moveTo(guide.start[0] / 20, -guide.start[1] / 20)
+                path.lineTo(guide.end[0] / 20, -guide.end[1] / 20)
+            for hazard in arrival.crossed:
+                path = circles.setdefault(COLOURS[hazard.kind], QPainterPath())
+                path.addEllipse(QPointF(hazard.x / 20, -hazard.y / 20), hazard.radius / 20, hazard.radius / 20)
+            cached = self._arrival_paths = (arrival, lines, circles)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for paths, width in ((cached[1], 2), (cached[2], 1.5)):
+            for colour, drawn in paths.items():
+                pen = QPen(QColor(colour), width)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                painter.drawPath(drawn)
 
     @staticmethod
     def _draw_path(painter, path, scale):

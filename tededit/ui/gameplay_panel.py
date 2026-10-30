@@ -11,8 +11,8 @@ import math
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, Qt, Signal
 from PySide6.QtGui import QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import (QAbstractItemView, QDockWidget, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                               QListWidget, QListWidgetItem, QPushButton, QTableView,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDockWidget, QFormLayout, QGroupBox, QHBoxLayout,
+                               QLabel, QListWidget, QListWidgetItem, QPushButton, QTableView,
                                QTreeView, QVBoxLayout, QWidget)
 
 from .. import balance, gameplay
@@ -24,6 +24,14 @@ BALANCE_COLUMNS = ("Team", "Nearest pad", "Three nearest pads", "Nearest enemy s
 BALANCE_SETTINGS = ("gameplay.balance_class", "gameplay.balance_speed", "gameplay.balance_paths")
 BALANCE_COMMANDS = ("gameplay.balance", "gameplay.balance_cancel")
 BALANCE_STALE_LINE = "Stale: the map, the catalogue or the class changed since this report ran."
+
+
+def _plural(label, map_kind):
+    """A summary label's plural: "ies" for a "y" on space; land keeps
+    Phase 7's pinned "s" ("Team familys")."""
+    if map_kind == "space" and label.endswith("y"):
+        return label[:-1] + "ies"
+    return label + "s"
 
 
 def distance_text(report, distance, other=None):
@@ -258,6 +266,12 @@ class GameplayPanel(QWidget):
         self.notes.setWordWrap(True)
         self.notes.setProperty("role", "muted")
         layout.addWidget(self.notes)
+        # M9: the space arrival lines' layer (view.arrival_visible), hidden on land.
+        self.arrival_check = QCheckBox("Arrival guide lines", self)
+        self.arrival_check.setObjectName("arrivalCheck")
+        self.arrival_check.hide()
+        self.scope.bind(self.arrival_check, "view.arrival_visible")
+        layout.addWidget(self.arrival_check)
         self._build_balance(layout)
         self._build_bounds(layout)
         self.scope._links.connect(self.controller.report_stale, self.report_stale)
@@ -436,16 +450,18 @@ class GameplayPanel(QWidget):
             self.notes.setText(f"The gameplay report failed: {error_message(failure)}")
 
     def _show_summary(self, report):
+        self.arrival_check.setVisible(report is not None and report.kind == "space")
         if report is None:
             self.header.setText("Open a map to list its gameplay objects.")
             self.warnings.clear()
             self.notes.setText("")
             return
         players = "not set" if report.num_players is None else str(report.num_players)
-        counts = {kind: sum(row.kind is kind for row in report.rows) for kind in gameplay.Kind}
+        counts = {kind: sum(row.kind is kind for row in report.rows) for kind in gameplay.kinds_for(report.kind)}
         self.header.setText(
             f"Players (num_players): {players} · consecutive Team base markers: {report.consecutive_starts}\n"
-            + ", ".join(f"{gameplay.KIND_LABELS[kind]}s: {count}" for kind, count in counts.items()))
+            + ", ".join(f"{_plural(gameplay.KIND_LABELS[kind], report.kind)}: {count}"
+                        for kind, count in counts.items()))
         self.warnings.clear()
         for warning in report.warnings:
             item = QListWidgetItem(f"{warning.message} [{warning.confidence}]")

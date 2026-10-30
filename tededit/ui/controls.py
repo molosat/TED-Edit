@@ -1,6 +1,6 @@
 """Modern setting editors, generated from the shared controller schema."""
 import math
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QCheckBox, QMenu, QVBoxLayout
 from PySide6.QtWidgets import QBoxLayout, QComboBox, QFormLayout, QLabel, QLineEdit, QWidget
@@ -11,6 +11,44 @@ from .theme.widgets import (ColourSwatch, SearchableChoice, SegmentedControl,
 from .settings_dock import FieldEditor, FloatSpin, prepare_material_edit
 from .bindings import BoundControl, ChoiceControl, values_equal
 from .. import fields
+
+
+def explicitly_hidden(widget):
+    """Hidden by a hide() (the binder's HIDDEN), not merely not shown yet: a
+    child added to a shown parent is isHidden() until its layout shows it."""
+    return (widget.testAttribute(Qt.WidgetAttribute.WA_WState_ExplicitShowHide)
+            and widget.testAttribute(Qt.WidgetAttribute.WA_WState_Hidden))
+
+
+class RowCaptions(QObject):
+    """A lazy group's rows: each caption follows its
+    control's own visibility (a HIDDEN row hides its caption too), and the
+    group box hides while every row in it is hidden, through ``on_change``
+    when given (the Legacy dock also gates its box on the fill), else
+    directly. Call ``sync()`` once the rows are bound."""
+
+    def __init__(self, box, rows, on_change=None):
+        super().__init__(box)
+        self.box, self.rows, self.on_change = box, tuple(rows), on_change
+        for _label, control in self.rows:
+            control.installEventFilter(self)
+
+    def shown(self):
+        return any(not explicitly_hidden(control) for _label, control in self.rows)
+
+    def sync(self):
+        for label, control in self.rows:
+            if label is not None:
+                label.setVisible(not explicitly_hidden(control))
+        if self.on_change is not None:
+            self.on_change()
+        else:
+            self.box.setVisible(self.shown())
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent):
+            self.sync()
+        return False
 
 
 class MaterialBundle(QWidget):

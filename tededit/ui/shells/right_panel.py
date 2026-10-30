@@ -4,7 +4,7 @@ from functools import partial
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (QFormLayout, QGroupBox, QLabel, QPushButton,
                               QScrollArea, QTabWidget, QVBoxLayout, QWidget)
-from ..controls import build_control
+from ..controls import RowCaptions, build_control
 from .selection_tab import SelectionTab
 from .outliner_tab import OutlinerTab
 from .history_tab import HistoryTab
@@ -29,7 +29,9 @@ HIDDEN_COMMANDS = frozenset({
     "paths.new", "paths.store", "paths.delete",              # the paths list's own buttons (X4)
     "height.load_tip",                                       # File > Import (X7)
     "presets.save", "presets.delete",                        # Tools > Brush presets (X8)
-    "checkpoints.jump", "checkpoints.diff", "checkpoints.delete"})   # the checkpoints list's buttons (X8)
+    "checkpoints.jump", "checkpoints.diff", "checkpoints.delete",    # the checkpoints list's buttons (X8)
+    "objects.field_apply", "objects.field_cancel", "objects.z_spread_50",    # Edit > Scatter field (M9)
+    "space.backdrop"})                                       # Tools > Place backdrop or planet (M9)
 # The polygon fills (X2) apply and cancel from the paint tools' pages.
 EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save", "shape.apply", "shape.cancel"),
                   "passability": ("shape.apply", "shape.cancel"), "cinematics": ("tool.events",)}
@@ -75,9 +77,12 @@ COMMAND_GROUPS = {
 LAZY_GROUPS = {("height", "Brush image"): lambda controller: controller.tip is not None,
                # Brush presets (X8): built once the family has a preset.
                **{(family, "Presets"): (lambda controller: bool(controller.hub.presets.names(controller.id)))
-                  for family in ("height", "texture", "passability")}}
+                  for family in ("height", "texture", "passability")},
+               # The Density fill's field rows (M9): built once the fill is first chosen.
+               ("objects", "Field"): lambda controller: controller.field_ready()}
 LAZY_SIGNALS = {("height", "Brush image"): "tip",
-                **{(family, "Presets"): "presets" for family in ("height", "texture", "passability")}}
+                **{(family, "Presets"): "presets" for family in ("height", "texture", "passability")},
+                ("objects", "Field"): "scatter_fill"}
 
 
 def lazy_pending(controller, setting) -> bool:
@@ -368,6 +373,12 @@ class RightPanel(QWidget):
                 layout.addWidget(button)
         layout.addStretch(1)
         self.pages[controller_id] = page, controls
+        # A lazy group the controller already had at build time: its rows'
+        # captions and its box follow the rows, as a group built later does.
+        for group, form in groups.items():
+            if (controller_id, group) in LAZY_GROUPS:
+                keys = [key for key, setting in entries if setting.group == group and key in controls]
+                self._follow_rows(form.parentWidget(), [(labels.get(key), controls[key]) for key in keys])
         for group, members in lazy.items():
             after = next((box for box in reversed(page.findChildren(QGroupBox)) if box.parent() is page), None)
             handler = partial(self._lazy_group, controller_id, group, tuple(members), after)
@@ -396,6 +407,14 @@ class RightPanel(QWidget):
         layout = page.layout()
         layout.insertWidget(layout.indexOf(after) + 1 if after is not None else 0, box)
         apply_theme(box)
+        self._follow_rows(box, [(labels[key], controls[key]) for key, _setting in members])
+
+    @staticmethod
+    def _follow_rows(box, rows):
+        """A lazy group's HIDDEN rows hide their captions, and the box hides
+        while all of them are hidden (review; lazy groups only, so the
+        always-built groups and the goldens do not move)."""
+        RowCaptions(box, rows).sync()
 
     def _relabel(self, controller_id, name):
         """Re-read a page's labels when one of the controller's relabelling

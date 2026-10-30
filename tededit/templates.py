@@ -9,6 +9,7 @@ validated, and mixed legacy/upgraded maps survived editor and game checks.
 """
 
 from dataclasses import dataclass, field
+import math
 
 from . import kernel
 # Module level: an import statement inside the per-type calls below costs
@@ -59,7 +60,7 @@ def buildables_for(catalogue, type_name, owner) -> tuple[str, ...] | None:
     if chain is None:
         return None
     node = next((found for tag in ("TACTICAL_BUILDABLE_OBJECTS_MULTIPLAYER", "TACTICAL_BUILDABLE_OBJECTS_CAMPAIGN")
-                 if (found := synth._nearest(chain, tag)) is not None and found.text.strip()), None)
+                 if (found := synth._nearest(chain, tag)) is not None and (found.text or "").strip()), None)
     if node is None:
         return ()
     factions = [faction.upper() for faction in catalogue.factions]
@@ -77,16 +78,25 @@ def buildables_for(catalogue, type_name, owner) -> tuple[str, ...] | None:
 
 def layer_z_adjust(catalogue, type_name) -> float | None:
     """The type's Layer_Z_Adjust along its variant chain, 0 when unset, None
-    when the type is not in the catalogue (pass54 §3: the editor adds it to
-    every object's z)."""
+    when the type is not in the catalogue, the element is empty
+    (``<Layer_Z_Adjust/>`` or only spaces: no value is given, so it is
+    unknown, never guessed as 0) or the value is not finite (pass54 §3: the
+    editor adds it to every object's z). Unparseable text stays 0 (pre-M9;
+    land relies on it)."""
     synth, chain = _type_chain(catalogue, type_name)
     if chain is None:
         return None
     node = synth._nearest(chain, "LAYER_Z_ADJUST")
+    if node is None:
+        return 0.
+    text = (node.text or "").strip()
+    if not text:
+        return None
     try:
-        return float(node.text.strip()) if node is not None and node.text.strip() else 0.
+        value = float(text)
     except ValueError:
         return 0.
+    return value if math.isfinite(value) else None
 
 
 class TemplateProvider:

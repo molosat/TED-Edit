@@ -66,6 +66,8 @@ from .. import testgame
 from .transform_dialogs import ShiftMapDialog, RotateMapDialog, ResizeMapDialog
 from .new_map_dialog import NewMapDialog
 from .object_menu import GROUP_COMMANDS, LAYER_MENU, SELECT_BY_MENU
+# Edit > Scatter field (M9 Decision 8).
+SCATTER_FIELD_MENU = ("objects.field_apply", "objects.field_cancel", "objects.z_spread_50")
 
 AUTOSAVE_MINUTES = (0, 2, 5, 10)
 DEFAULT_AUTOSAVE_MINUTES = 10
@@ -539,6 +541,8 @@ class MainWindow(QMainWindow):
         call_later(0, self, self._prepare_first_switch)
         # The prefab library (X5) is read at idle, never inside a click.
         self.controllers.prefabs.armed_changed.connect(self._prefab_armed_changed)
+        # The backdrop helper's ghost type loads its 3D assets at idle (M9).
+        self.controllers.backdrop.ghost_changed.connect(self._backdrop_ghost_changed)
         self._warmed_prefab = ()
         call_later(0, self, self.controllers.prefabs.reload)
         # The profile library (X6) too: a combo change never reads the file.
@@ -554,6 +558,10 @@ class MainWindow(QMainWindow):
         crcs = self.controllers.prefabs.armed_crcs() if armed else ()
         if crcs and crcs != self._warmed_prefab:
             call_later(0, self, self._warm_prefab)
+
+    def _backdrop_ghost_changed(self):
+        if self.controllers.backdrop.ghost:
+            call_later(0, self, self._request_object_assets)
 
     def _warm_prefab(self):
         crcs = self.controllers.prefabs.armed_crcs()
@@ -1167,13 +1175,21 @@ class MainWindow(QMainWindow):
         self.object_layers_menu = edit_menu.addMenu("Layers")
         for command in LAYER_MENU:
             self._command_action(self.object_layers_menu, command)
+        # The Density fill's field commands (M9): hidden commands with menu reach.
+        self.scatter_field_menu = edit_menu.addMenu("Scatter field")
+        for command in SCATTER_FIELD_MENU:
+            self._command_action(self.scatter_field_menu, command)
         tools_menu = self.menuBar().addMenu("&Tools")
+        self.tools_menu = tools_menu
         self.shift_map_action = self._command_action(tools_menu, "map.shift")
         self.rotate_map_action = self._command_action(tools_menu, "map.rotate")
         self.resize_map_action = self._command_action(tools_menu, "map.resize")
         self.mirror_half_action = self._command_action(tools_menu, "map.mirror_half")
         self.check_map_action = self._command_action(tools_menu, "map.check")
         self.bounds_handles_action = self._command_action(tools_menu, "bounds.toggle")
+        # The backdrop and planet helper (M9 Decision 8), after Drag playable
+        # bounds (which stays right after Check map).
+        self._command_action(tools_menu, "space.backdrop")
         self.map_properties_action = self._command_action(tools_menu, "map.properties")
         self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
         self._command_action(tools_menu, "tool.events")
@@ -2419,6 +2435,17 @@ class MainWindow(QMainWindow):
             "rect": options.source_rect, "target": options.target, "seam": options.seam,
             "parts": {part: getattr(options, part) for part in region_import.PARTS}}
         return options
+
+    def backdrop_dialog(self):
+        """The backdrop and planet helper's dialog (M9 Decision 7): it runs
+        Preview, Place and Cancel through the controller itself."""
+        from .backdrop_dialog import BackdropDialog
+        dialog = BackdropDialog(self.controllers.backdrop, self.window())
+        try:
+            dialog.exec()
+        finally:
+            dialog.release()
+            dialog.deleteLater()
 
     def replace_type_dialog(self):
         """Replace type (X3, G30): the dialog chooses From, To and the scope
@@ -3840,6 +3867,7 @@ class MainWindow(QMainWindow):
         self._game_generation += 1
         self.controllers.overlays.game_changed()      # an earlier game's Openness or Symmetry is stale (M6)
         self.controllers.transfer.game_changed()      # an import planned under the old game is stale (M7)
+        self.controllers.backdrop.game_changed()      # the backdrop type list read under it too (M9)
         self._drop_stale_map_tasks()
         cancel_object_templates()
         previous = self._game_root, self._mods
@@ -4534,7 +4562,8 @@ class MainWindow(QMainWindow):
             from zlib import crc32
             extra = (choice.type_crc if choice.type_crc is not None else crc32(choice.name.upper().encode("ascii")) & 0xffffffff,)
         # The armed prefab's types (X5) load with the map's.
-        extra = tuple(dict.fromkeys((*extra, *self.controllers.prefabs.armed_crcs())))
+        extra = tuple(dict.fromkeys((*extra, *self.controllers.prefabs.armed_crcs(),
+                                     *(ghost[0] for ghost in self.controllers.backdrop.ghost))))
         request = view.object_request(self.model, self.document, extra_types=extra)
         key = ("object_assets", self._game_generation, self._map_generation, request)
         if self._object_assets_requested == key:

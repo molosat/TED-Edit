@@ -35,7 +35,7 @@ import threading
 
 from PySide6.QtCore import Signal
 
-from .. import balance, gameplay, kernel, lint, symmetry_check
+from .. import balance, gameplay, kernel, lint, space_guides, symmetry_check
 from .base import ToolController
 from .schema import Applicability, Command, CommitPolicy, Setting
 
@@ -141,6 +141,11 @@ class GameplayController(ToolController):
         self._check_inputs_shown = None
         self._run_ids = itertools.count(1)
         self._overlay = None
+        self._arrival = (None, None)   # (the marker report, its ArrivalOverlay)
+        self._arrival_shown = None     # the overlay the last overlay_changed announced
+        self._arrival_state = None     # the catalogue state the shown overlay was read under
+        self._arrival_pending = False  # an idle push is scheduled
+        self._arrival_failure = ""     # the last refresh failure reported ("" after a success)
         self.findings = None       # the Check map findings shown (sorted)
         self.check_stale = False
         self.check_state = "idle"
@@ -153,6 +158,11 @@ class GameplayController(ToolController):
         self.hub.session_controller.map_configured.connect(self._map_configured)
         self.changed.connect(self._setting_changed)
         self.hub.session_controller.changed.connect(self._session_setting_changed)
+        # The arrival lines follow every report change and the layer's toggle at idle.
+        self.report_stale.connect(self._schedule_arrival)
+        view = getattr(self.hub, "view", None)
+        if view is not None:
+            view.changed.connect(self._view_setting_changed)
 
     # Inputs.
     def _document_edited(self, kind, document):
@@ -174,6 +184,7 @@ class GameplayController(ToolController):
             return
         self._edits += 1
         self._report = self._report_key = None
+        self._drop_arrival()               # never the old map's lines on the new one
         self.report_stale.emit()
         if self._balance_run is not None:
             self._balance_run[1].set()
@@ -195,7 +206,10 @@ class GameplayController(ToolController):
         self.report_stale.emit()
 
     def catalogue_changed(self):
-        """Names, templates or the XML catalogue arrived or changed."""
+        """Names, templates or the XML catalogue arrived or changed (a game
+        switch arrives here too, with the old game's catalogue gone)."""
+        if self._arrival_shown is not None and not self._same(self._arrival_state, self._catalogue_state()):
+            self._drop_arrival()           # read under another catalogue: dropped now, read again at idle
         if self._report_key is not None and not self._same(self._report_key[2], self._catalogue_state()):
             self.report_stale.emit()
         self.inputs_changed()
@@ -203,6 +217,7 @@ class GameplayController(ToolController):
             self._continue_balance()
         if self.check_state == "waiting":
             self._continue_check()
+        self._schedule_arrival()
 
     def occupancy_arrived(self):
         """The host resolved obstacle footprints: a waiting run continues;
@@ -309,6 +324,75 @@ class GameplayController(ToolController):
         self._report_key = (doc, self._edits, state)
         self.report_reads += 1
         return self._report
+
+    # The arrival guide lines (M9 Decision 3).
+    def _arrival_wanted(self):
+        doc = self.session.map_document
+        view = getattr(self.hub, "view", None)
+        return (doc is not None and getattr(doc, "kind", "land") == "space" and view is not None
+                and bool(view.get("arrival_visible")))
+
+    def arrival_overlay(self):
+        """The arrival lines the views draw: ``space_guides.overlay`` of the
+        current marker report while the map is space and the layer is on
+        (None otherwise; nothing is computed then), kept per report object."""
+        if not self._arrival_wanted():
+            return None
+        report = self.marker_report()
+        if self._arrival[0] is not report:
+            self._arrival = (report, space_guides.overlay(report))
+        return self._arrival[1]
+
+    def shown_arrival(self):
+        """The arrival overlay the last overlay_changed announced: what the
+        views draw (they never compute the report themselves)."""
+        return self._arrival_shown
+
+    def _view_setting_changed(self, name):
+        if name == "arrival_visible":
+            self._schedule_arrival()
+
+    def _schedule_arrival(self):
+        """One idle push per turn after a report change, a catalogue change
+        or the layer's toggle; none while the layer is off with nothing shown.
+        Never held for a stroke."""
+        if self._arrival_pending or (self._arrival_shown is None and not self._arrival_wanted()):
+            return
+        self._arrival_pending = True
+        from ..ui.timers import call_later
+        call_later(0, self, self._push_arrival_idle)
+
+    def _drop_arrival(self):
+        """An invalidation (a replaced map, another catalogue or game): the
+        shown lines go at once; the idle push reads the new inputs."""
+        self._arrival = (None, None)
+        self._arrival_failure = ""         # a failure on the new inputs is reported again
+        self._show_arrival(None, None)
+
+    def _show_arrival(self, overlay, state):
+        self._arrival_state = state
+        if overlay is not self._arrival_shown:
+            self._arrival_shown = overlay
+            self.overlay_changed.emit()
+
+    def _push_arrival_idle(self):
+        """The idle push. A failed read shows no lines (never the previous
+        ones) and reports why once per distinct failure; it never raises out
+        of the idle callback."""
+        self._arrival_pending = False
+        state = self._catalogue_state()
+        try:
+            overlay = self.arrival_overlay()
+        except Exception as exc:
+            self._arrival = (None, None)
+            self._show_arrival(None, None)
+            message = f"Arrival guide lines unavailable: {kernel.error_message(exc)}"
+            if message != self._arrival_failure:
+                self._arrival_failure = message
+                self.report("warning", message)
+            return
+        self._arrival_failure = ""
+        self._show_arrival(overlay, state)
 
     # The balance report.
     def balance_refusal(self):

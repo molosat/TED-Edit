@@ -94,6 +94,9 @@ def test_viewer_layers_readout_and_selection(app):
         if key == "symmetry":
             assert not check.isEnabled()  # M6: needs a live mirror mode; the mirror is Off here
             continue
+        if key == "arrival":
+            assert not check.isEnabled()  # M9: the arrival lines are for space maps only
+            continue
         assert check.isEnabled()
         check.setChecked(False)
         assert not window.layers_dock.state(key)[0]

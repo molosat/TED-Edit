@@ -18,6 +18,11 @@ Every random draw comes from the generator passed in
 (``seeded.rng_for(seed, gesture)``), in a fixed order: the rounding draw,
 the probe, the candidates and one (type, heading) pair of uniforms per
 point. One seed and gesture give the same points in every run (P7-K3).
+
+Ring and Polygon fills (M9 Decision 6) sample a shape instead of a disc:
+``area_points`` draws over the shape's bounding box in the same order (the
+rounding draw, the probe, the candidates), and refuses a box or a fill too
+large to sample (``AreaTooLarge``) before any candidate is drawn.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .placement_tools import footprint_cells, world_cell
+from .shaping import inside_polygon
 
 ATTEMPTS_PER_POINT = 64          # the kernel's SCATTER_ATTEMPTS_PER_POINT
 AREA_UNIT = 10_000.0             # density is objects per this many square units
@@ -36,6 +42,10 @@ CLEAR = 1
 DEFAULT_CODES = frozenset({CLEAR})
 # The passability codes the filter offers (the kernel's authorable codes).
 CODE_NAMES = ((0x1, "Clear"), (0x2, "Steep"), (0x20, "Water"), (0x80, "InfantryOnly"), (0x100, "Impassable"))
+# Ring and Polygon fills (M9 Decision 6): the most probe points a shape's
+# box may take, and the most objects one fill may place.
+MAX_FIELD_PROBE = 100_000
+MAX_FIELD_OBJECTS = 1000
 
 
 def name_crc(name: str) -> int:
@@ -238,6 +248,14 @@ class SpacingIndex:
     def points(self):
         return list(self._xy)
 
+    def count_in(self, shape) -> int:
+        """The points ``shape`` contains (a Ring or a PolygonShape)."""
+        if not self._xy:
+            return 0
+        if self._array is None:
+            self._array = np.asarray(self._xy, dtype=np.float64)
+        return int(np.count_nonzero(shape.contains(self._array)))
+
     def count_in_disc(self, centre, radius) -> int:
         if not self._xy:
             return 0
@@ -307,6 +325,152 @@ def density_points(rng, centre, radius, density, spacing, existing, accept, *, c
         block = draws[start:start + chunk]
         candidates = _disc(block[:, :2], cx, cy, radius)
         for i in np.flatnonzero(np.asarray(accept(candidates), dtype=bool)):
+            x, y = float(candidates[i, 0]), float(candidates[i, 1])
+            pick = block[i, 2:]
+            if claim is None:
+                if index.near(x, y):
+                    continue
+                placed = [(x, y)]
+            else:
+                placed = claim(x, y, pick)
+                if not placed:
+                    continue
+            for px, py in placed:
+                index.add(px, py)
+            points.append((x, y))
+            kept.append(pick)
+            if len(points) == needed:
+                break
+        start += chunk
+        chunk *= 2
+    return Sample(points, kept, eligible, present)
+
+
+class AreaTooLarge(Exception):
+    """A Ring or Polygon fill too large to sample: refused before any
+    candidate is drawn (the message says why)."""
+
+
+def _closed(points):
+    return tuple(points) + tuple(points[:1])
+
+
+@dataclass(frozen=True)
+class Ring:
+    """The ring between radii ``inner`` and ``outer`` around (cx, cy), both
+    edges included (an ``inner`` of 0 is a disc)."""
+    cx: float
+    cy: float
+    inner: float
+    outer: float
+
+    @property
+    def bbox(self):
+        return (self.cx - self.outer, self.cy - self.outer, self.cx + self.outer, self.cy + self.outer)
+
+    def contains(self, points) -> np.ndarray:
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        d = np.hypot(points[:, 0] - self.cx, points[:, 1] - self.cy)
+        return (d >= self.inner) & (d <= self.outer)
+
+    def outline(self, segments=128):
+        """Closed polylines: the outer edge, then the inner one (none for a disc)."""
+        theta = np.linspace(0.0, 2.0 * math.pi, segments + 1)
+        loops = []
+        for radius in (self.outer, self.inner):
+            if radius > 0:
+                loop = [(float(self.cx + radius * math.cos(t)), float(self.cy + radius * math.sin(t)))
+                        for t in theta[:-1]]
+                loops.append(_closed(loop))
+        return tuple(loops)
+
+
+@dataclass(frozen=True)
+class PolygonShape:
+    """A polygon of world (x, y) corners; inside is the even-odd rule
+    (``shaping.inside_polygon``), so a self-crossing outline keeps its lobes."""
+    points: tuple
+
+    @property
+    def bbox(self):
+        xy = np.asarray(self.points, dtype=np.float64).reshape(-1, 2)
+        return (float(xy[:, 0].min()), float(xy[:, 1].min()), float(xy[:, 0].max()), float(xy[:, 1].max()))
+
+    def contains(self, points) -> np.ndarray:
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        return np.asarray(inside_polygon(tuple(self.points), points[:, 0], points[:, 1]), dtype=bool)
+
+    def outline(self, segments=128):
+        return (_closed(tuple(tuple(float(v) for v in p) for p in self.points)),)
+
+
+def encloses_area(points, tolerance=1.0) -> bool:
+    """Whether polygon corners enclose any area: not all of them within
+    ``tolerance`` world units (or a thousandth of their span) of the line
+    from the first corner to the farthest one."""
+    xy = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(xy) < 3:
+        return False
+    d = xy - xy[0]
+    span = np.hypot(d[:, 0], d[:, 1])
+    far = int(np.argmax(span))
+    if span[far] <= 0:
+        return False
+    ux, uy = d[far] / span[far]
+    off = np.abs(d[:, 0] * uy - d[:, 1] * ux)
+    return bool(off.max() > max(tolerance, 1e-3 * span[far]))
+
+
+def area_points(rng, shape, density, spacing, existing, accept, *, claim=None, per_point=1) -> Sample:
+    """Points filling ``shape`` (a Ring or a PolygonShape) to ``density``,
+    as ``density_points`` fills a disc, over the shape's bounding box.
+
+    The draws, in order: the rounding draw for ``total = floor(density *
+    box area / AREA_UNIT + u)``; a probe of ``total`` uniform box points,
+    of which those the shape contains and ``accept`` holds for are the
+    eligible target; then the candidates (four uniforms each: the box
+    position and the (type, heading) pick), kept when the shape contains
+    them and ``accept`` and ``claim`` (or the spacing) allow. The palette
+    objects the shape contains (``existing``) count as present.
+
+    Raises AreaTooLarge before any candidate is drawn when the probe would
+    exceed MAX_FIELD_PROBE, or the fill would place more than
+    MAX_FIELD_OBJECTS: ``per_point`` objects for each point needed (1, or
+    under live mirror 1 plus the mode's image count)."""
+    index = existing if isinstance(existing, SpacingIndex) else SpacingIndex(existing, spacing)
+    x0, y0, x1, y1 = (float(v) for v in shape.bbox)
+    width, height = max(0.0, x1 - x0), max(0.0, y1 - y0)
+    expected = max(0.0, float(density)) * width * height / AREA_UNIT
+    total = int(math.floor(expected + float(rng.random())))
+    empty = np.empty((0, 2))
+    if total <= 0 or width <= 0 or height <= 0:
+        return Sample(empty, empty, 0, 0)
+    if total > MAX_FIELD_PROBE:
+        raise AreaTooLarge(f"The shape's box holds {total:,} candidates at this density; lower the density "
+                           "or draw a smaller shape")
+
+    def box(uv):
+        return np.column_stack((x0 + uv[:, 0] * width, y0 + uv[:, 1] * height))
+
+    def judge(points):
+        return shape.contains(points) & np.asarray(accept(points), dtype=bool)
+    probe = box(rng.random((total, 2)))
+    eligible = int(np.count_nonzero(judge(probe)))
+    present = index.count_in(shape)
+    needed = eligible - present
+    if needed <= 0:
+        return Sample(empty, empty, eligible, present)
+    objects = needed * max(1, int(per_point))
+    if objects > MAX_FIELD_OBJECTS:
+        raise AreaTooLarge(f"This fill would place {objects:,} objects ({MAX_FIELD_OBJECTS:,} at most); lower "
+                           "the density or the shape")
+    draws = rng.random((needed * ATTEMPTS_PER_POINT, 4))
+    points, kept = [], []
+    start, chunk = 0, max(16, 2 * needed)
+    while start < len(draws) and len(points) < needed:
+        block = draws[start:start + chunk]
+        candidates = box(block[:, :2])
+        for i in np.flatnonzero(judge(candidates)):
             x, y = float(candidates[i, 0]), float(candidates[i, 1])
             pick = block[i, 2:]
             if claim is None:

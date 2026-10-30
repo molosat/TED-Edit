@@ -53,7 +53,7 @@ class LegacyShell(Shell):
     def reachable(self):
         # The Tools dock's lazy groups (the brush image, X7) expose their keys
         # before they are built, as Modern's lazy pages do.
-        return super().reachable() | set(ToolsDock.LAZY_KEYS)
+        return super().reachable() | set(ToolsDock.LAZY_KEYS) | set(PlacementDock.LAZY_KEYS)
 
     def build(self):
         window = self.window

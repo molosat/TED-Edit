@@ -244,8 +244,16 @@ def test_never_persisted(window, app, monkeypatch):
 from tededit.ui.map_view import TINT_LAYERS
 
 
+def hold_debounce(window):
+    """The checkpoint debounce fires only through ``fire_debounce``: on a
+    loaded machine its 300 ms could pass inside one processEvents and queue
+    a job the test has not reached yet."""
+    window.controllers.overlays._tints["checkpoint"].timer.setInterval(3_600_000)
+
+
 @pytest.fixture
 def jobs(window, monkeypatch):
+    hold_debounce(window)
     found = []
 
     def record(name, operation, deliver):
@@ -469,6 +477,7 @@ def jobs_on_feature_window(make_window, app, feature_map, monkeypatch):
     app.processEvents()
     assert window.controllers.session_controller.set("tool", "Raise")
     window.controllers.height.set("strength", 5.0)
+    hold_debounce(window)
     found = []
     monkeypatch.setattr(window, "run_background", lambda name, operation, deliver: found.append(
         (name, operation, deliver)) or name)

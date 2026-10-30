@@ -322,3 +322,18 @@ def test_c8_follows_a_moved_river(feature_map):
     doc.move_control_point(index, 2, 300, 300, 0)      # new ribbon cells, read again
     [finding] = check(doc, ("C8",))
     assert f"River track {index}" in finding.message
+
+
+def test_c2_empty_layer_z_adjust_is_unknown():
+    """an empty ``<Layer_Z_Adjust/>`` is unknown (taken
+    as 0 and said so), as a type without the game XML is."""
+    from gameplay_helpers import TYPES_XML, catalogue
+    xml = TYPES_XML.replace(b"</GameObjectFiles>",
+                            b'<Props Name="Prop_Empty"><Layer_Z_Adjust/></Props></GameObjectFiles>')
+    doc = gameplay_map([record(1, "Prop_Empty", (100, 100, -10)), record(2, "Prop_Raised", (300, 100, 20))])
+    provider = provider_for(doc)
+    provider.xml = catalogue(xml)
+    found = {f.objectids[0]: f for f in check(doc, ("C2",), provider=provider)}
+    assert sorted(found) == [1, 2]
+    assert "10.0 below" in found[1].message and "taken as 0" in found[1].message
+    assert "taken as 0" not in found[2].message

@@ -278,7 +278,9 @@ def _c4(ctx):
     return out
 
 
-C5_CODES = ("start-gap", "start-duplicate", "player-count")
+C5_CODES = ("start-gap", "start-duplicate", "player-count",
+            "team-station", "team-spawn", "spawn-without-start",     # on space (M9 Decision 1)
+            "arrival-blocked", "arrival-damaging")                   # on space (M9 Decision 3)
 
 
 def _c5(ctx):

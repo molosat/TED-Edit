@@ -230,3 +230,169 @@ def test_palette_ai_data_alias_and_assets(make_window, app, feature_map):
     entries = [palette.results.item(i).data(Qt.ItemDataRole.UserRole) for i in range(palette.results.count())]
     track = next(e for e in entries if e.kind == "track_texture")
     assert palette.run_entry(track) and hub.tracks.get("texture") == name and hub.tool() == "Tracks"
+
+
+# -- Built-in space palettes (Phase 8 M9 verification criteria, Decision 5; X9) -----------------------
+
+from test_ui_shaping import shell  # noqa: E402,F401
+
+BUILTIN_NAMES = ["Asteroid rocks (built-in)", "Asteroid fields (built-in)", "Space junk (built-in)",
+                 "Nebulae (built-in)", "Ion nebulae (built-in)"]
+NEBULAE = "Nebulae (built-in)"
+READ_ONLY = ("Built-in palette Nebulae (built-in) is read-only: type a new palette name to save your "
+             "changes")
+
+
+def palette_keys(settings):
+    """Every saved palette key and its text (G28's storage)."""
+    settings.sync()
+    return {key: settings.value(key) for key in settings.allKeys() if key.startswith("objects/palettes")}
+
+
+def density_window(make_window, app, shell, *, space=True, saved=()):
+    """A window on a space map (the rock provider) or a land object map,
+    ``saved`` palettes planted in its QSettings, in ``shell`` with the
+    Density fill chosen (the lazy Field group built)."""
+    from editing_helpers import fake_provider, object_map
+    from gameplay_helpers import space_gameplay_map
+    from test_ui_scatter_zspread import rock_provider
+    window = make_window()
+    for name, text in saved:
+        window.settings.setValue("objects/palettes/" + name, text)
+    doc = space_gameplay_map() if space else object_map()
+    window.show_document(doc)
+    window.template_provider = rock_provider(doc) if space else fake_provider(doc)
+    objects = window.controllers.objects
+    objects.provider = window.template_provider
+    app.processEvents()
+    window._replace_shell(shell)
+    assert objects.set("placement_type", objects.provider.choices()[0])
+    assert objects.set("mode", "Scatter") and objects.set("scatter_fill", "Density")
+    app.processEvents()
+    return window, objects
+
+
+def load_combo(window, app):
+    """The bound "Saved palettes" combo of the shell."""
+    if window.shell.name == "modern":
+        window.shell.right_panel.focus_details("objects")
+        app.processEvents()
+        return window.shell.right_panel.controls["objects.palette_load"].combo
+    return window.shell.binder.widgets["objects.palette_load"][0]
+
+
+def combo_items(combo):
+    return [combo.itemText(i) for i in range(combo.count())]
+
+
+def choose(window, app, label):
+    """Pick ``label`` from the combo's popup with a real mouse click."""
+    combo = load_combo(window, app)
+    combo.showPopup()
+    app.processEvents()
+    view = combo.view()
+    row = combo_items(combo).index(label)
+    rect = view.visualRect(view.model().index(row, 0))
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, rect.center())
+    app.processEvents()
+
+
+def reports(objects):
+    found = []
+    objects.status.connect(lambda level, text: found.append(text))
+    return found
+
+
+def test_builtins_listed_before_saved_names_on_space(make_window, app, shell):
+    saved = (("Zeta", "Asteroid Small=10"), ("alpha", "Asteroid Huge=20"))
+    window, objects = density_window(make_window, app, shell, saved=saved)
+    expected = BUILTIN_NAMES + ["alpha", "Zeta"]
+    assert [value for value, _label in objects.palette_choices()] == expected
+    assert [label for _value, label in objects.palette_choices()] == expected
+    combo = load_combo(window, app)
+    assert combo_items(combo) == expected and combo.isVisibleTo(window)
+    assert objects.get("palette_load") == ""
+    # On land: the saved names only, and the row still shows (the Field box with it).
+    window, objects = density_window(make_window, app, shell, space=False, saved=saved)
+    assert [value for value, _label in objects.palette_choices()] == ["alpha", "Zeta"]
+    combo = load_combo(window, app)
+    assert combo_items(combo) == ["alpha", "Zeta"] and combo.isVisibleTo(window)
+
+
+def test_choices_read_qsettings_only_at_refreshes(make_window, app, shell):
+    window, objects = density_window(make_window, app, shell, saved=(("alpha", "Asteroid Huge=20"),))
+    window.settings.setValue("objects/palettes/beta", "Asteroid Small=5")
+    assert [v for v, _l in objects.palette_choices()][5:] == ["alpha"]      # cached, not read per call
+    assert objects.set("scatter_fill", "Rate") and objects.set("scatter_fill", "Density")
+    app.processEvents()
+    assert [v for v, _l in objects.palette_choices()][5:] == ["alpha", "beta"]
+    # A map replacement reads them again, and the list follows the map's kind.
+    from editing_helpers import object_map
+    window.settings.setValue("objects/palettes/gamma", "Asteroid Small=5")
+    window.show_document(object_map())
+    app.processEvents()
+    assert [v for v, _l in objects.palette_choices()] == ["alpha", "beta", "gamma"]
+    assert combo_items(load_combo(window, app)) == ["alpha", "beta", "gamma"]
+
+
+def test_loading_a_builtin_never_writes_qsettings(make_window, app, shell):
+    from tededit import palettes_builtin
+    window, objects = density_window(make_window, app, shell, saved=(("alpha", "Asteroid Huge=20"),))
+    settings = window.settings
+    before = palette_keys(settings)
+    found = reports(objects)
+    choose(window, app, NEBULAE)
+    assert objects.get("palette") == palettes_builtin.BUILTINS[NEBULAE]
+    assert objects.get("palette_name") == NEBULAE and objects.get("palette_load") == ""
+    assert settings.value("objects/palette_name") == NEBULAE
+    assert palette_keys(settings) == before
+    assert f"Palette {NEBULAE} loaded (read-only)" in found
+    assert load_combo(window, app).currentIndex() == -1      # the combo returns to no choice
+    # An edit reports the read-only message once and writes no key.
+    found.clear()
+    assert window.controllers.registry.run("objects.palette_add")
+    assert objects.get("palette").contains(objects.get("placement_type").name)
+    assert objects.set("palette", objects.get("palette").with_weight("Nebula Small", 7))
+    assert found.count(READ_ONLY) == 1
+    assert palette_keys(settings) == before
+    # A new name saves the edited palette under it.
+    edited = objects.get("palette")
+    name_edit = window.shell.binder.widgets["objects.palette_name"][0] if shell == "legacy" else \
+        window.shell.right_panel.controls["objects.palette_name"]
+    name_edit.setFocus()
+    name_edit.selectAll()
+    QTest.keyClicks(name_edit, "Mine")
+    QTest.keyClick(name_edit, Qt.Key.Key_Return)
+    app.processEvents()
+    assert objects.get("palette_name") == "Mine"
+    assert settings.value("objects/palettes/Mine") == edited.to_text()
+    assert palette_keys(settings) == {**before, "objects/palettes/Mine": edited.to_text()}
+    assert "Mine" in [v for v, _l in objects.palette_choices()]
+
+
+def test_typed_builtin_name_loads_the_builtin(make_window, app, shell):
+    from tededit import palettes_builtin
+    planted = "PROP_A=50"
+    window, objects = density_window(make_window, app, shell, saved=((NEBULAE, planted),))
+    assert [v for v, _l in objects.palette_choices()] == BUILTIN_NAMES      # the user key is not shown
+    assert objects.set("palette_name", "nebulae (BUILT-IN)")
+    assert objects.get("palette") == palettes_builtin.BUILTINS[NEBULAE]
+    assert objects.get("palette_name") == NEBULAE
+    assert window.settings.value("objects/palettes/" + NEBULAE) == planted
+    # In the Spline mode and on land too (Q3).
+    window, objects = density_window(make_window, app, shell, space=False)
+    assert objects.set("mode", "Spline")
+    before = palette_keys(window.settings)
+    assert objects.set("palette_name", "Space junk (built-in)")
+    assert objects.get("palette") == palettes_builtin.BUILTINS["Space junk (built-in)"]
+    assert palette_keys(window.settings) == before
+
+
+def test_restart_restores_a_builtin_name(make_window, app):
+    from tededit import palettes_builtin
+    window = make_window()
+    window.settings.setValue("objects/palette_name", "Ion nebulae (built-in)")
+    window.settings.setValue("objects/palettes/Ion nebulae (built-in)", "PROP_A=50")   # never read
+    again = make_window()
+    assert again.controllers.objects.get("palette") == palettes_builtin.BUILTINS["Ion nebulae (built-in)"]
+    assert again.controllers.objects.get("palette_name") == "Ion nebulae (built-in)"

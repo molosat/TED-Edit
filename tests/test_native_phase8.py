@@ -18,13 +18,24 @@ reference image, the grid and the 2D range rings within 20 % or 50 ms of
 the same view without them; the 3D grid's idle rebuild within 16 ms; a
 checkpoint made within 16 ms, its differences computed within 1 s on a
 worker and delivered within 4 ms; and real Alt+wheel and Alt+click input.
+M9 (plan verification criteria), on the real space map TEDEDIT_REAL_SPACE_MAP: a Ring field
+fill of about 1000 objects previewed within 100 ms, its handle drag within
+4 ms a move and its commit within a Brush commit of the same objects + 50 ms;
+a Layer-depth stamp within the Zero-mode stamp + 1 ms; the arrival guide
+lines within 20 % or 50 ms of the layer off and rebuilt within 16 ms; the
+backdrop type list within 2 s on a worker and a helper box change within
+16 ms; and a field fill by real input.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
-5 MB land map. Times are GUI-thread CPU (QueryThreadCycleTime). Results
-contain numbers only; the lead records them in the milestone's execution record.
+5 MB land map and, for M9, TEDEDIT_REAL_SPACE_MAP set to a shipped space map.
+Times are GUI-thread CPU (QueryThreadCycleTime). Results contain numbers
+only; the lead records them in the milestone's execution record.
 """
 import json
+import math
+import os
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
@@ -2314,3 +2325,691 @@ def test_alt_keys_real_input(make_window, game_root, tmp_path, target):
     assert active is None and all(step[1] is None for step in steps), result    # no menu took the Alt release
     assert all(step[2] == type(surface).__name__ or step[2] == surface.objectName() for step in steps), result
     assert focus is surface or (focus is not None and surface.isAncestorOf(focus)), result
+
+
+# Phase 8 M9 (plan verification criteria): space maps, on the real space map named by
+# TEDEDIT_REAL_SPACE_MAP (the lead's copy of FoC _MP_SPACE_HOTH.TED, lead
+# ruling Q4) with the game data. A Ring field of about 1000 objects previewed
+# within 100 ms GUI at idle, a handle drag move within 4 ms, the Enter commit
+# within a Brush-shape commit of the same objects + 50 ms; a Layer-depth
+# +/-50 stamp within the Zero-mode stamp + 1 ms; the arrival guide lines
+# within the 20 % / 50 ms rule and rebuilt within 16 ms at idle; the backdrop
+# type list within 2 s on a worker and a helper box change within 16 ms; and
+# a field fill by real input.
+FIELD_PREVIEW_MS = 100.0
+FIELD_DRAG_MS = 4.0
+FIELD_COMMIT_SLACK_MS = 50.0
+ZSPREAD_STAMP_SLACK_MS = 1.0
+ARRIVAL_REBUILD_MS = 16.0
+BACKDROP_LIST_S = 2.0
+BACKDROP_FIELD_MS = 16.0
+FIELD_OBJECTS = 1000
+FIELD_DENSITY = 2.0
+FIELD_FILL_SHARE = 0.9           # the ring's expected fill as a share of FIELD_OBJECTS (the cap is 1000)
+FIELD_INNER = 60                 # the ring's inner radius, % (the default)
+FIELD_SPACING = 20.0
+FIELD_RUNS = 5
+FIELD_DRAG_MOVES = 30
+ZSPREAD_STAMPS = 20
+ZSPREAD_RADIUS = 40.0            # stamps every 10 units
+ZSPREAD_DENSITY = 10.0
+ZSPREAD_STEP = 10.5              # a stamp on (nearly) every move
+BACKDROP_RUNS = 5
+BACKDROP_CHANGES = 20
+ROCKS = "Asteroid rocks (built-in)"
+VK_RETURN, VK_TAB = 0x0D, 0x09
+
+
+def real_space_map():
+    """The M9 gates skip only while TEDEDIT_REAL_SPACE_MAP is unset (lead
+    ruling Q4: none of them is an allowed skip); once set, it must name a file."""
+    path = os.environ.get("TEDEDIT_REAL_SPACE_MAP")
+    if not path:
+        pytest.skip("TEDEDIT_REAL_SPACE_MAP is not set")
+    assert Path(path).is_file(), f"TEDEDIT_REAL_SPACE_MAP names no file: {path}"
+    return Path(path)
+
+
+def space_window(make_window, renderer, game_root, tmp_path):
+    """The real space map with the game data, opened as tools_window opens
+    the land map: Modern's 3D view, the Objects entry, the window foreground
+    and the view focused."""
+    from shutil import copyfile
+    from PySide6.QtWidgets import QApplication
+    from tededit.ui import main_window
+    from test_native_ui_modern import presents_again, switch
+    source = real_space_map()
+    main_window.QSettings("tededit", "tededit").setValue("gameFolder", str(game_root))
+    path = tmp_path / "space.ted"
+    copyfile(source, path)
+    window = make_window(renderer)
+    assert window.open_map(path)
+    window.tabs.setCurrentIndex(1)
+    assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
+    if window.terrain_view is None:
+        pytest.skip(f"{renderer} unavailable: {window.renderer_failure}")
+    assert wait_for(lambda: not [k for k in window._tasks if k[0] in ("names", "templates", "xml")], 180000)
+    assert switch(window, "modern") == (True, "")
+    window.shell.hint.close_hint()
+    window.shell.activate_entry("Objects"); window.shell.hint.close_hint()
+    window.shell.browser.set_collapsed(False)
+    assert presents_again(window.terrain_view)
+    window.thumbnail_manager.stop()
+    window.controllers.cinematics.prompts.ask = lambda *args, **kwargs: "Discard"
+    window.shell.browser.set_collapsed(True)
+    assert window.document.kind == "space", window.document.kind
+    assert window.template_provider.xml is not None, "the game XML did not load"
+    view = window.terrain_view
+    window.activateWindow(); view.setFocus(); QApplication.processEvents()
+    settled(window)
+    return window, view
+
+
+def _space_frame(window):
+    """(centre, half-extent, extent) of the space map: the backdrop helper's
+    own frame (the playable centre, else the extent's)."""
+    return window.controllers.backdrop._frame(window.document)
+
+
+def _field_setup(window, shape, density, **settings):
+    """The Scatter mode's Density fill with the built-in asteroid rocks."""
+    from tededit import palettes_builtin
+    objects = window.controllers.objects
+    palette = palettes_builtin.get(ROCKS)
+    first = next((c for c in objects.provider.choices() if c.name.upper() == palette.names[0].upper()), None)
+    assert first is not None, f"{palette.names[0]} is not a placement choice"
+    assert objects.set("placement_type", first)
+    assert objects.set("mode", "Scatter") and objects.set("scatter_fill", "Density")
+    assert objects.set("palette", palette)
+    assert objects.set("scatter_shape", shape)
+    assert objects.set("scatter_density", density) and objects.set("scatter_spacing", FIELD_SPACING)
+    for key, value in settings.items():
+        assert objects.set(key, value), key
+    settled(window)                  # the idle preparation reads the palette types
+    return objects
+
+
+def _top_down(window, view, centre, distance):
+    """The 3D camera looking down on ``centre`` at the editor's steepest
+    pitch, 80 degrees (yaw 0: +x to the right)."""
+    from tededit.d3d.camera import EditorCamera
+    window.controllers.camera.set_pose(EditorCamera((centre[0], centre[1], 0.0), 80.0, 0.0, distance))
+    settle_ui(window, view)
+    settled(window)
+
+
+def _ring_radius():
+    """The outer radius whose ring (inner FIELD_INNER %) holds FIELD_FILL_SHARE
+    x FIELD_OBJECTS at FIELD_DENSITY."""
+    from tededit.scatter import AREA_UNIT
+    share = 1.0 - (FIELD_INNER / 100.0) ** 2
+    return math.sqrt(FIELD_FILL_SHARE * FIELD_OBJECTS * AREA_UNIT / (FIELD_DENSITY * math.pi * share))
+
+
+def _key(widget, key, kind):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+    QApplication.sendEvent(widget, QKeyEvent(QEvent.Type.KeyPress if kind == "press" else QEvent.Type.KeyRelease,
+                                             key, Qt.NoModifier))
+
+
+@pytest.mark.native_timing
+def test_field_fill_costs(make_window, game_root, tmp_path, monkeypatch):
+    """A Ring field at the playable centre of the real space map, sized so
+    that density 2 fills about 1000 objects (the cap), in the 3D view:
+    - the idle preview after the edge click (the fill, its ghosts pushed, the
+      layouts and the window's repaint, GUI CPU) within 100 ms at the median
+      of five after one untimed round, the 3D frame reported apart;
+    - a handle drag move inward (routed with its layouts, GUI CPU, quiet before each)
+      within 4 ms at the median, the frame and the plain hover over the same
+      path reported;
+    - the Enter commit (with the layouts and the window's repaint) within a
+      Brush-shape commit of the same objects + 50 ms at the medians: the
+      Brush side is a held Brush stroke given the field's own placements and
+      ghosts, released by the routed mouse release. Both sides get one
+      untimed round first and a quiet window before each timed one; each
+      commit is undone."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtWidgets import QApplication
+    from tededit import scatter
+    from tededit.controllers.density_tool import LABEL, DensityTool
+    from test_native_objects import click
+    from test_native_objects import send as send_view
+    from test_native_tools import ground_pixel
+    L, N = Qt.LeftButton, Qt.NoButton
+    window, view = space_window(make_window, RENDERER, game_root, tmp_path)
+    doc = window.document
+    centre, half, extent = _space_frame(window)
+    radius = _ring_radius()
+    assert radius < min(extent) / 2 - abs(max(centre, key=abs)), (radius, centre, extent)
+    assert radius <= half, (radius, half)     # Density places only inside the playable bounds
+    objects = _field_setup(window, "Ring", FIELD_DENSITY, scatter_ring_inner=FIELD_INNER)
+    density = objects.density
+    _top_down(window, view, centre, 4.5 * radius)
+    cx, cy = centre
+    centre_px, edge_px = ground_pixel(view, cx, cy), ground_pixel(view, cx + radius, cy)
+    clock = cpu_ms()
+    previews = []
+    original = DensityTool._idle_replay
+
+    def timed_replay(self):
+        started = clock()
+        original(self)
+        settle_ui(window, view, frame=False)
+        if self.field_dragging is None:
+            previews.append((clock() - started, len(self.c.scatter_ghosts)))
+    monkeypatch.setattr(DensityTool, "_idle_replay", timed_replay)
+
+    def field_click(point):
+        send_view(view, QEvent.MouseMove, point, N, N)
+        previews.clear()
+        click(view, point)
+        assert wait_for(lambda: previews, 10000), window.statusBar().currentMessage()
+
+    def ring():
+        assert objects.set("scatter_shape", "Ring")
+        quiet(window)
+        field_click(centre_px)
+        quiet(window)
+        field_click(edge_px)
+        preview, ghosts = previews[0]
+        started = clock()
+        view.render()
+        frame = clock() - started
+        stroke = density.stroke
+        assert density.field_pending() and isinstance(stroke.shape, scatter.Ring), stroke.refused
+        assert not stroke.refused, stroke.refused
+        quiet(window)
+        return preview, frame, ghosts
+
+    def commit(press, release):
+        entries, count = len(doc.history.labels), len(doc.objects)
+        press()
+        started = clock()
+        release()
+        settle_ui(window, view, frame=False)
+        done = clock()
+        view.render()
+        frame = clock() - done
+        assert len(doc.history.labels) == entries + 1 and doc.history.labels[-1] == LABEL, doc.history.labels
+        placed = len(doc.objects) - count
+        window.undo()
+        quiet(window)
+        return done - started, frame, placed
+
+    def field_commit():
+        placements, ghosts = list(density.stroke.placements), tuple(objects.scatter_ghosts)
+        timed = commit(lambda: None, lambda: (_key(view, Qt.Key_Return, "press"),
+                                              _key(view, Qt.Key_Return, "release")))
+        assert not density.field_pending()
+        return timed, placements, ghosts
+
+    def brush_commit(placements, ghosts):
+        assert objects.set("scatter_shape", "Brush")
+        quiet(window)
+
+        def press():
+            send_view(view, QEvent.MouseMove, centre_px, N, N)
+            send_view(view, QEvent.MouseButtonPress, centre_px, L, L)
+            quiet(window)
+            stroke = density.stroke
+            assert stroke is not None and not stroke.field and not stroke.refused
+            # The same objects as the field's: positions, headings, types and ghosts.
+            stroke.placements[:] = placements
+            stroke.ghosts[:] = ghosts
+            objects.scatter_ghosts = ghosts
+            objects.scatter_changed.emit()
+            settle_ui(window, view)
+            quiet(window)
+            assert density.stroke is stroke and stroke.placements == placements and not density._replay
+        return commit(press, lambda: send_view(view, QEvent.MouseButtonRelease, centre_px, L, N))
+
+    rounds = []
+    for n in range(FIELD_RUNS + 1):            # the first round is the warm-up
+        preview = ring()
+        (field_ms, field_frame, field_placed), placements, ghosts = field_commit()
+        brush_ms, brush_frame, brush_placed = brush_commit(placements, ghosts)
+        assert field_placed == brush_placed == len(placements), (field_placed, brush_placed, len(placements))
+        if n:
+            rounds.append((preview, field_ms, field_frame, brush_ms, brush_frame, field_placed))
+    # A handle drag on a pending ring: the edge handle dragged inward, so the
+    # fill after the release is a real compute under the 1000 cap.
+    ring()
+    path = [ground_pixel(view, cx + radius - 10.0 * n, cy) for n in range(1, FIELD_DRAG_MOVES + 1)]
+
+    def hovers():
+        times = []
+        for point in path:
+            quiet(window)
+            started = clock()
+            send_view(view, QEvent.MouseMove, point, N, N)
+            QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+            times.append(clock() - started)
+        return times
+    hovers()                                   # warm-up, the same scope and order
+    hover = hovers()
+    send_view(view, QEvent.MouseMove, edge_px, N, N)
+    assert density.field_hover == 1, density.field_hover
+    send_view(view, QEvent.MouseButtonPress, edge_px, L, L)
+    assert density.field_dragging == 1
+    computed = len(previews)
+    moves, frames = [], []
+    for n, point in enumerate(path):
+        quiet(window)
+        started = clock()
+        send_view(view, QEvent.MouseMove, point, N, L)
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        done = clock()
+        view.render()
+        if n >= 5:                             # the first five are the warm-up
+            moves.append(done - started)
+            frames.append(clock() - done)
+    assert density.field_dragging == 1 and len(previews) == computed   # no fill during the drag
+    send_view(view, QEvent.MouseButtonRelease, path[-1], L, N)
+    assert density.field_dragging is None
+    assert wait_for(lambda: len(previews) > computed, 10000)
+    assert objects.field_cancel()
+    settled(window)
+    previews_ms = [r[0][0] for r in rounds]
+    field = [r[1] for r in rounds]
+    brush = [r[3] for r in rounds]
+    budget = percentile(brush, .5) + FIELD_COMMIT_SLACK_MS
+    result = dict(preview=series(previews_ms), preview_frame=series([r[0][1] for r in rounds]),
+                  ghosts=[r[0][2] for r in rounds], placed=[r[5] for r in rounds],
+                  field_commit=series(field), brush_commit=series(brush),
+                  field_frame=series([r[2] for r in rounds]), brush_frame=series([r[4] for r in rounds]),
+                  commit_extra=[round(f - b, 1) for f, b in zip(field, brush)], commit_budget_ms=round(budget, 1),
+                  drag=series(moves), drag_frame=series(frames), drag_hover=series(hover[5:]),
+                  radius=round(radius, 1), inner=FIELD_INNER, density=FIELD_DENSITY, objects=len(doc.objects),
+                  preview_budget_ms=FIELD_PREVIEW_MS, drag_budget_ms=FIELD_DRAG_MS,
+                  warmup="one untimed round of each; quiet before each window")
+    RESULTS["field_fill"] = result
+    print(f"PHASE8 field_fill {result}", flush=True)
+    assert min(result["ghosts"]) >= FIELD_OBJECTS // 2, result      # the fill really is large
+    assert percentile(previews_ms, .5) <= FIELD_PREVIEW_MS, result
+    assert percentile(moves, .5) <= FIELD_DRAG_MS, result
+    assert percentile(field, .5) <= budget, result
+
+
+@pytest.mark.native_timing
+def test_zspread_stamp_cost(make_window, game_root, tmp_path):
+    """A held Brush Density stroke of 20 stamps at the real space map's
+    playable centre (the built-in asteroid rocks), each stamp timed as the
+    routed move with its layouts (GUI CPU), the repaints timed apart: Layer
+    depth with the Z spread +/-50 (Edit > Scatter field > Z spread +/-50)
+    against the Zero mode, both warmed by an untimed stroke and timed in the
+    same scope and order after a quiet window. The Layer-depth median within
+    the Zero median + 1 ms."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtWidgets import QApplication
+    from test_native_objects import send as send_view
+    from test_native_tools import ground_pixel
+    L, N = Qt.LeftButton, Qt.NoButton
+    window, view = space_window(make_window, RENDERER, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    centre = _space_frame(window)[0]
+    objects = _field_setup(window, "Brush", ZSPREAD_DENSITY, scatter_radius=ZSPREAD_RADIUS)
+    density = objects.density
+    _top_down(window, view, centre, 1500.0)
+    cx, cy = centre
+    start = (cx - ZSPREAD_STEP * ZSPREAD_STAMPS / 2, cy)
+    first = ground_pixel(view, *start)
+    path = [ground_pixel(view, start[0] + ZSPREAD_STEP * n, cy) for n in range(1, ZSPREAD_STAMPS + 1)]
+    clock = cpu_ms()
+
+    def stroke():
+        density.schedule_prepare()
+        quiet(window)
+        assert density._ready(doc) and not density._replay     # the press finds its inputs read
+        send_view(view, QEvent.MouseMove, first, N, N)
+        QApplication.processEvents()
+        send_view(view, QEvent.MouseButtonPress, first, L, L)
+        stamps, paints = [], []
+        for point in path:
+            started = clock()
+            send_view(view, QEvent.MouseMove, point, N, L)
+            QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+            done = clock()
+            settle_ui(window, view)
+            stamps.append(done - started)
+            paints.append(clock() - done)
+        held = density.stroke
+        assert held is not None and len(held.centres) >= ZSPREAD_STAMPS and held.placements, held
+        assert not density._replay and not held.refused, held.refused       # every stamp was computed
+        facts = dict(stamps=len(held.centres), placed=len(held.placements), layered=held.zrng is not None,
+                     offsets=[round(v, 1) for v in held.offsets[:5]])
+        if held.zrng is not None:
+            assert len(held.zs) == len(held.placements) and all(-50.0 <= v <= 50.0 for v in held.offsets), facts
+        entries = len(doc.history.labels)
+        send_view(view, QEvent.MouseButtonRelease, path[-1], L, N)
+        QApplication.processEvents()
+        assert len(doc.history.labels) == entries + 1, window.statusBar().currentMessage()
+        window.undo()
+        return stamps, paints, facts
+
+    def zero():
+        assert objects.set("scatter_depth", "Zero")
+        settled(window)
+
+    def layered():
+        assert hub.registry.run("objects.z_spread_50")
+        assert (objects.get("scatter_depth"), objects.get("scatter_z_min"), objects.get("scatter_z_max")) == \
+            ("Layer depth", -50.0, 50.0)
+        settled(window)                        # the idle preparation reads the layer depths
+    zero(); stroke()                           # the warm-ups, the same scope and order
+    layered(); stroke()
+    zero(); plain, plain_paint, plain_facts = stroke()
+    layered(); spread, spread_paint, spread_facts = stroke()
+    zero()
+    budget = percentile(plain, .5) + ZSPREAD_STAMP_SLACK_MS
+    result = dict(zero=series(plain), layer=series(spread), zero_paint=series(plain_paint),
+                  layer_paint=series(spread_paint), budget_ms=round(budget, 2), zero_facts=plain_facts,
+                  layer_facts=spread_facts, radius=ZSPREAD_RADIUS, density=ZSPREAD_DENSITY)
+    RESULTS["zspread_stamp"] = result
+    print(f"PHASE8 zspread_stamp {result}", flush=True)
+    assert spread_facts["layered"] and not plain_facts["layered"], result
+    assert percentile(spread, .5) <= budget, result
+
+
+def _space_points(view, centre, span, count):
+    """Hover points across ``centre``, in the 2D viewport's pixels."""
+    from PySide6.QtCore import QPointF
+    cx, cy = centre
+    points = []
+    for n in range(count):
+        x = cx - span + 2 * span * n / max(1, count - 1)
+        y = cy + span * 0.3 * np.sin(n)
+        point = QPointF(view.mapFromScene(view.grid_to_scene(x / 20, y / 20)))
+        if 0 <= point.x() < view.viewport().width() and 0 <= point.y() < view.viewport().height():
+            points.append(point)
+    return points
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_arrival_layer_costs(make_window, game_root, tmp_path, monkeypatch, renderer):
+    """The arrival guide lines on the real space map: the 3D frame p95 with
+    the layer on within the 20 % / 50 ms rule of off, and on the Direct3D9
+    run the 2D hover median and frame p95 likewise, both sides warmed and
+    timed in the same scope and order after a quiet window. After a spawn
+    marker's move, the idle rebuild (the marker report, the overlay and its
+    push to the views, GUI CPU) within 16 ms at the median of five after one
+    untimed run, the next frame reported apart. The guide, hazard and object
+    counts are recorded."""
+    from PySide6.QtWidgets import QApplication
+    from tededit.controllers.gameplay import GameplayController
+    window, view = space_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    gameplay = hub.gameplay
+    centre, half, _extent = _space_frame(window)
+    clock = cpu_ms()
+    pushes = []
+    original = GameplayController._push_arrival_idle
+
+    def timed_push(self):
+        started = clock()
+        original(self)
+        pushes.append(clock() - started)
+    monkeypatch.setattr(GameplayController, "_push_arrival_idle", timed_push)
+
+    def layer(on):
+        assert hub.view.set("arrival_visible", on)
+        assert wait_for(lambda: (gameplay.shown_arrival() is not None) == on and not gameplay._arrival_pending,
+                        10000), "the real space map has no arrival lines" if on else "the lines stayed shown"
+        settled(window)
+        QApplication.processEvents()
+    layer(False)
+    plain_3d = _3d_frames(window, view)
+    layer(True)
+    overlay = gameplay.shown_arrival()
+    report = gameplay.marker_report()
+    _frame(view)
+    shown_3d = _3d_frames(window, view)
+    frame_p, frame_o = percentile(plain_3d, .95), percentile(shown_3d, .95)
+    result = dict(renderer=renderer, guides=len(overlay.guides), crossed=len(overlay.crossed),
+                  hazards=len(report.hazards), unknown=report.hazards_unknown, objects=len(doc.objects),
+                  states=sorted({overlay.state_of(g) for g in overlay.guides}))
+    result["3d"] = dict(plain_frame=series(plain_3d), frame=series(shown_3d), plain_p95=round(frame_p, 2),
+                        p95=round(frame_o, 2))
+    ok = _within_rule(frame_p, frame_o)
+    # A spawn marker moved 50 units and undone: the lines follow at idle.
+    oid = overlay.guides[0].objectid
+    x, y, z = (float(v) for v in doc.object(oid).position)
+    rebuilds, uploads = [], []
+    for n in range(VIEW_RUNS + 1):
+        quiet(window)
+        pushes.clear()
+        assert hub.objects.move_object(oid, x + 50.0 * (n + 1), y, z=z)
+        assert wait_for(lambda: pushes, 10000)
+        rebuilt = pushes[0]
+        assert gameplay.shown_arrival() is not overlay      # the lines followed the move
+        started = clock()
+        _frame(view)
+        if n:                                  # the first is the warm-up
+            rebuilds.append(rebuilt)
+            uploads.append(clock() - started)
+        pushes.clear()
+        window.undo()
+        assert wait_for(lambda: pushes, 10000)
+        overlay = gameplay.shown_arrival()
+    result["rebuild"] = dict(series(rebuilds), budget_ms=ARRIVAL_REBUILD_MS, frame=series(uploads))
+    if renderer == "Direct3D9":
+        two_d = _legacy_2d(window)
+        two_d.fit()
+        QApplication.processEvents()
+        points = _space_points(two_d, centre, 0.6 * half, VIEW_HOVERS)
+        assert len(points) >= VIEW_HOVERS // 2, len(points)
+        layer(False)
+        plain = _2d_measure(window, two_d, points)
+        layer(True)
+        ok = _gate_2d(result, "2d", plain, _2d_measure(window, two_d, points)) and ok
+    layer(False)
+    RESULTS[f"arrival[{renderer}]"] = result
+    print(f"PHASE8 arrival {result}", flush=True)
+    assert result["guides"] > 0, result
+    assert ok, result
+    assert percentile(rebuilds, .5) <= ARRIVAL_REBUILD_MS, result
+
+
+@pytest.mark.native_timing
+def test_backdrop_helper_costs(make_window, game_root, tmp_path, monkeypatch):
+    """The backdrop helper on the real space map with the real game XML:
+    the type list job on a worker (``run_background``), command to
+    delivery, within 2 s wall at the worst of five runs, the first cold (the
+    cache dropped by game_changed before each), the worker's own compute
+    time reported; and, with the
+    preview on, a change of the Bearing box (its readout, the ghost and the
+    camera pose, with the layouts, GUI CPU) within 16 ms at the median of
+    the timed changes after five untimed ones, quiet before each, the 3D
+    frame reported apart. The dialog is shown without exec, as the command
+    opens it after reading the map's revision."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    from tededit.controllers import backdrop as backdrop_module
+    from tededit.ui.backdrop_dialog import BackdropDialog
+    window, view = space_window(make_window, RENDERER, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    backdrop = hub.backdrop
+    assert backdrop.reason() == (True, "")
+    entries = doc.history.entries()
+    computed, walls = [], []
+    original = backdrop_module.list_types
+
+    def timed_list(catalogue):
+        started = perf_counter()
+        value = original(catalogue)
+        computed.append(perf_counter() - started)
+        return value
+    monkeypatch.setattr(backdrop_module, "list_types", timed_list)
+    for _ in range(BACKDROP_RUNS):
+        backdrop.game_changed()               # the cached list is dropped: the next load reads again
+        quiet(window)
+        started = perf_counter()
+        backdrop.load_types()
+        assert wait_for(lambda: backdrop.types() is not None or backdrop.failure, 30000)
+        walls.append(perf_counter() - started)
+        assert not backdrop.failure, backdrop.failure
+    types = backdrop.types()
+    assert types, "the game XML lists no background space types"
+    clock = cpu_ms()
+    backdrop._revision = (doc, doc.revision)  # as open_dialog reads it before the dialog
+    backdrop._dialog_open = True
+    dialog = BackdropDialog(backdrop, window)
+    changes, frames = [], []
+    try:
+        dialog.show()
+        QApplication.processEvents()
+        assert dialog.type_box.isEnabled() and dialog.type_box.count() == len(types)
+        QTest.mouseClick(dialog.preview_button, Qt.LeftButton)
+        assert dialog.previewing and backdrop.ghost, window.statusBar().currentMessage()
+        settled(window)
+        for n in range(BACKDROP_CHANGES + 5):
+            quiet(window)
+            before = backdrop.ghost
+            started = clock()
+            dialog.bearing.setValue(5.0 * (n + 1))
+            QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+            done = clock()
+            _frame(view)
+            assert backdrop.ghost and backdrop.ghost != before, dialog.readout.text()
+            if n >= 5:                         # the first five are the warm-up
+                changes.append(done - started)
+                frames.append(clock() - done)
+        dialog.reject()
+    finally:
+        backdrop._dialog_open = False
+        dialog.release()
+        dialog.deleteLater()
+    assert not backdrop.ghost and doc.history.entries() == entries      # view state only
+    result = dict(compute_s=[round(v, 3) for v in computed], wall_s=[round(v, 3) for v in walls],
+                  budget_s=BACKDROP_LIST_S, types=len(types), unknown=backdrop.unknown_count(),
+                  change=series(changes), frame=series(frames), change_budget_ms=BACKDROP_FIELD_MS,
+                  type=types[0].name)
+    RESULTS["backdrop_helper"] = result
+    print(f"PHASE8 backdrop_helper {result}", flush=True)
+    assert len(computed) == BACKDROP_RUNS, result
+    assert max(walls) <= BACKDROP_LIST_S, result       # the list job, command to delivery, at the worst run
+    assert percentile(changes, .5) <= BACKDROP_FIELD_MS, result
+
+
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_field_fill_by_real_input(make_window, game_root, tmp_path, renderer):
+    """Real input (SendInput) in the 2D tab of the real space map, with each
+    renderer: two Ring clicks, an idle wait, then Enter make one "Scatter
+    objects" entry whose objects equal the ghosts bit for bit. Then a handle
+    drag interrupted by Alt+Tab ends the drag through the one close path,
+    keeping the moved point, with no button left held (Review Focus 3)."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtWidgets import QApplication
+    from tededit.controllers.density_tool import LABEL
+    window, view = space_window(make_window, renderer, game_root, tmp_path)
+    doc = window.document
+    centre, half, _extent = _space_frame(window)
+    two_d = _legacy_2d(window)               # a shell switch cancels a field: switch first
+    objects = _field_setup(window, "Ring", 1.0, scatter_ring_inner=FIELD_INNER)
+    density = objects.density
+    two_d.fit()
+    widget = two_d.viewport()
+    window.raise_()
+    window.activateWindow()
+    two_d.setFocus()
+    _pump(300)
+    if QApplication.activeWindow() is not window:
+        pytest.fail("the window could not be brought to the foreground for real input "
+                    "(TEDEDIT_REAL_SPACE_MAP is set, so this gate must run: ruling Q4)")
+    cx, cy = centre
+    radius = min(0.25 * half, 800.0)
+
+    def pixel(x, y):
+        return QPointF(two_d.mapFromScene(two_d.grid_to_scene(x / 20, y / 20)))
+
+    def real_click(x, y):
+        _cursor_to(widget, pixel(x, y))
+        _pump(100)
+        _send_inputs(("mouse", 0, LEFT_DOWN), ("mouse", 0, LEFT_UP))
+        _pump(200)
+
+    def ring():
+        real_click(cx, cy)
+        real_click(cx + radius, cy)
+        assert density.field_pending() and len(density.field_points) == 2, window.statusBar().currentMessage()
+        assert wait_for(lambda: objects.scatter_ghosts, 10000), window.statusBar().currentMessage()
+        quiet(window)
+        return objects.scatter_ghosts
+
+    entries, count = len(doc.history.labels), len(doc.objects)
+    ghosts = ring()
+    _send_inputs(("key", VK_RETURN, 0), ("key", VK_RETURN, KEYUP))
+    _pump(300)
+    labels = doc.history.labels
+    placed = doc.objects[count:]
+    result = dict(renderer=renderer, ghosts=len(ghosts), placed=len(placed), labels=labels[entries:])
+    assert labels[entries:] == (LABEL,), result
+    assert len(placed) == len(ghosts), result
+    assert np.array_equal(np.asarray([g[1] for g in ghosts], dtype=np.float32).view(np.uint32),
+                          np.asarray([o.position for o in placed], dtype=np.float32).view(np.uint32)), result
+    assert [g[0] for g in ghosts] == [o.type_crc for o in placed], result
+    assert not density.field_pending()
+    window.undo()
+    quiet(window)
+    # A handle drag, interrupted by Alt+Tab.
+    ring()
+    edge = pixel(cx + radius, cy)
+    # The edge click left the cursor on the handle. Windows makes a
+    # WM_MOUSEMOVE from the cursor's position when the queue is read, and Qt
+    # drops a move to the last position it delivered: a SetCursorPos away and
+    # back with no pump between delivers nothing. So move well off both
+    # handles (40 px below the edge one), wait until 2D has seen that move,
+    # then move onto the handle and wait for the hover.
+    def delivered(point):
+        seen = two_d._cursor_point
+        return seen is not None and (two_d.mapFromScene(seen) - point.toPoint()).manhattanLength() <= 3
+
+    away_point = QPointF(edge.x(), edge.y() + 40.0)
+    _cursor_to(widget, away_point)
+    assert wait_for(lambda: delivered(away_point), 3000), two_d._cursor_point
+    assert density.field_hover is None, density.field_hover
+    _cursor_to(widget, edge)
+    assert wait_for(lambda: delivered(edge), 3000), two_d._cursor_point
+    assert density.field_hover == 1, density.field_hover
+    _pump(100)
+    released = False
+    try:
+        _send_inputs(("mouse", 0, LEFT_DOWN))
+        _pump(150)
+        for step in (20.0, 40.0):
+            _cursor_to(widget, QPointF(edge.x() + step, edge.y()))
+            _pump(150)
+        dragging = (density.field_dragging, two_d._gesture_button)
+        moved = density.field_points[1]
+        _send_inputs(("key", VK_MENU, 0), ("key", VK_TAB, 0), ("key", VK_TAB, KEYUP), ("key", VK_MENU, KEYUP))
+        _pump(600)
+        away = QApplication.activeWindow() is not window
+        ended = (density.field_dragging, two_d._gesture_button, two_d._holding(), two_d.object_input._object_action)
+        _send_inputs(("mouse", 0, LEFT_UP))
+        released = True
+        _pump(200)
+        _cursor_to(widget, QPointF(edge.x() + 80.0, edge.y() + 30.0))
+        _pump(200)
+    finally:
+        if not released:
+            _send_inputs(("mouse", 0, LEFT_UP))
+        window.raise_()
+        window.activateWindow()
+        _pump(300)
+    result.update(dragging=str(dragging), ended=str(ended), away=away, moved=moved,
+                  kept=density.field_points[1] if density.field_points else None,
+                  buttons=int(QApplication.mouseButtons().value))
+    RESULTS[f"field_real_input[{renderer}]"] = result
+    print(f"PHASE8 field_real_input {result}", flush=True)
+    assert dragging == (1, Qt.LeftButton), result
+    if not away:
+        pytest.fail(f"Alt+Tab did not move the foreground away from the test window (TEDEDIT_REAL_SPACE_MAP "
+                    f"is set, so this gate must run: ruling Q4): {result}")
+    assert ended == (None, None, False, None), result
+    assert density.field_pending() and density.field_points[1] == moved, result
+    assert QApplication.mouseButtons() == Qt.NoButton, result
+    assert objects.field_cancel()
+    assert doc.history.labels[entries:] == (), result

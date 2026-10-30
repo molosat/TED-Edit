@@ -2446,12 +2446,23 @@ class MapDocument:
                                   z=z, cell_snap=cell_snap)[0]
 
     def place_objects(self, provider, choice, positions, *, heading=0., label="Place objects",
-                      z=None, cell_snap=False, headings=None, cell_snaps=None, choices=None):
+                      z=None, cell_snap=False, headings=None, cell_snaps=None, choices=None, zs=None):
         """Place ``choice`` at each position, in one object transaction.
 
         ``choices`` (one per position, Phase 7 spline placement) places
-        several types in the same transaction; it never snaps to cells."""
+        several types in the same transaction; it never snaps to cells.
+        ``zs`` (one per position, space maps only: M9's Z spread) stages each
+        z through the same ``object_position(..., keep_z=True)`` and space
+        bounds check a single ``z`` uses."""
         positions = tuple(positions)
+        if zs is not None:
+            zs = tuple(zs)
+            if self.kind != "space":
+                raise ValueError("Per-object z is for space maps")
+            if len(zs) != len(positions):
+                raise ValueError("Each placement position needs a z")
+            if z is not None:
+                raise ValueError("Pass one z or one per position, not both")
         if choices is not None:
             choices = tuple(choices)
             if len(choices) != len(positions):
@@ -2484,6 +2495,9 @@ class MapDocument:
         if z is not None:
             points = [point if self.kind == "land" and (cell_snap if cell_snaps is None else cell_snaps[n])
                       else kernel.object_position(self.tree, self.heights, *point[:2], z, keep_z=True)
+                      for n, point in enumerate(points)]
+        if zs is not None:
+            points = [kernel.object_position(self.tree, self.heights, *point[:2], zs[n], keep_z=True)
                       for n, point in enumerate(points)]
         populate = kernel.import_kernel_module("ted_populate")
         ids = populate.allocate_ids([obj.objectid for obj in self.objects], len(points))

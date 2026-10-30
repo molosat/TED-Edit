@@ -720,15 +720,21 @@ PHASE8_OBJECT_KEYS = {*(f"objects.{name}" for name in (
     "select_by_category", "select_by_type", "select_in_zone",
     # Phase 8 M5: their coverage is test_groups.py's reachability test.
     "group", "ungroup"))}
+# Phase 8 M9's Density field rows and commands: their coverage decision is
+# test_ui_scatter_zspread.py::test_settings_hidden_and_lazy (and the menu test), and for the
+# Ring and Polygon shapes test_ui_scatter_field.py::test_commands_reach_both_shells.
+PHASE8_M9_KEYS = {"objects.scatter_depth", "objects.scatter_z_min", "objects.scatter_z_max",
+                  "objects.z_spread_50", "objects.palette_load", "objects.scatter_shape",
+                  "objects.scatter_ring_inner", "objects.field_apply", "objects.field_cancel"}
 
 
 def phase3_keys(registry):
     prefixed = ("objects.", "thumbnails.")
     named = {"view.toggle_objects", "view.faction_filter", "settings.thumbnails"}
     settings = {k for k, _ in registry.settings()
-                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS}
+                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS | PHASE8_M9_KEYS}
     commands = {k for k, _ in registry.commands()
-                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS}
+                if (k.startswith(prefixed) or k in named) and k not in PHASE7_OBJECT_KEYS | PHASE7_DENSITY_KEYS | PHASE8_OBJECT_KEYS | PHASE8_M9_KEYS}
     return settings, commands
 
 

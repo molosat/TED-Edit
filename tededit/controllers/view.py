@@ -43,11 +43,13 @@ LAYER_LABELS = {
     "symmetry": "Symmetry differences",
     # Phase 8 X8: the map's reference image (View > Reference image), 2D and 3D.
     "reference": "Reference image",
+    # Phase 8 M9 (X9, E10): each spawn or entry point's line to the playable centre (space, 2D and 3D).
+    "arrival": "Arrival guide lines",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
 TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
                       "ranges", "particles", "protect", "slope", "footprints", "openness", "symmetry",
-                      "reference")
+                      "reference", "arrival")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
@@ -65,7 +67,12 @@ D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
 # Tooltips of layers every view draws (after D3D_LAYER_NOTES).
 LAYER_TOOLTIPS = {"footprints": footprints.NOTE, "openness": openness.NOTE, "symmetry": symmetry_check.NOTE,
                   "reference": ("The map's reference image under the objects in 2D and draped on the 3D "
-                                "terrain (View > Reference image); hiding it changes nothing in the map")}
+                                "terrain (View > Reference image); hiding it changes nothing in the map"),
+                  "arrival": ("Lines from each spawn and entry point to the playable centre; fields they cross are "
+                              "red (impassable by XML) or amber (asteroid field: damaging, THEORY until E10); grey where "
+                              "some objects' asteroid flags are unknown")}
+# Why a layer this map kind cannot show is unavailable (else "Unavailable").
+LAYER_UNAVAILABLE = {"arrival": "Space maps only"}
 
 DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect",
                    "reference")
@@ -128,7 +135,8 @@ def layer_data(model):
             "protect": None if space else model.heights, "slope": None if space else model.heights,
             "footprints": None if space else model.objects,
             "openness": None if space or model.heights is None else model.passability,
-            "symmetry": None if space else model.heights, "reference": None if space else model.heights}
+            "symmetry": None if space else model.heights, "reference": None if space else model.heights,
+            "arrival": model.objects if space else None}
 
 
 class ViewController(ToolController):
@@ -238,12 +246,13 @@ class ViewController(ToolController):
         if key == "symmetry" and enabled and not error and self.hub.session_controller.mirror_mode() == "Off":
             tooltip = symmetry_check.MIRROR_REASON if slider else f"{symmetry_check.MIRROR_REASON}. {LAYER_TOOLTIPS[key]}"
             return Applicability.when(False, symmetry_check.MIRROR_REASON, tooltip)
+        unavailable = LAYER_UNAVAILABLE.get(key, "Unavailable")
         if slider:
             tooltip = error or f"Opacity: {self.get(f'{key}_opacity')}%"
         else:
-            tooltip = error or ("Unavailable" if not enabled
+            tooltip = error or (unavailable if not enabled
                                 else D3D_LAYER_NOTES.get(key, "") or LAYER_TOOLTIPS.get(key, ""))
-        return Applicability.when(enabled, error or "Unavailable", tooltip)
+        return Applicability.when(enabled, error or unavailable, tooltip)
 
     def grid_applicability(self):
         model = self.model

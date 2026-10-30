@@ -617,3 +617,49 @@ def test_ground_height_matches_sampling_the_scaled_map():
     for x, y in points:
         assert ground_height(doc, x, y) == sample_height(world, x, y)
     assert ground_height(SimpleNamespace(kind="space", heights=heights, height_scale=1.), 10., 10.) == 0.
+
+
+EMPTY_TAGS = b"""<Objects>
+  <Props Name="PROP_EMPTY"><Layer_Z_Adjust/></Props>
+  <Props Name="PROP_BLANK"><Layer_Z_Adjust>   </Layer_Z_Adjust></Props>
+  <Props Name="PROP_EMPTY_VARIANT"><Variant_Of_Existing_Type>PROP_SET</Variant_Of_Existing_Type><Layer_Z_Adjust/></Props>
+  <Props Name="PROP_SET"><Layer_Z_Adjust>4</Layer_Z_Adjust></Props>
+  <Props Name="PROP_UNSET"><Behavior>IDLE</Behavior></Props>
+  <Props Name="PROP_JUNK"><Layer_Z_Adjust>abc</Layer_Z_Adjust></Props>
+  <GroundBuildable Name="PAD_EMPTY"><Tactical_Buildable_Objects_Multiplayer/></GroundBuildable>
+</Objects>"""
+
+
+def test_an_empty_layer_z_adjust_is_unknown():
+    """``<Layer_Z_Adjust/>`` (or only spaces) gives no
+    value, so it reads as unknown (None, as a type the catalogue lacks), never
+    raises and is never guessed as 0; unset and unparseable text keep their
+    pre-M9 0. An empty buildables list is no list. Every reader of the value
+    (the Vertical Offset field, C2, the space facts) already takes None as
+    "unknown"."""
+    from tededit import space_props
+    from tededit.templates import XmlCatalogue, buildables_for, layer_z_adjust
+    parser = kernel.import_kernel_module("xml_tolerant")
+    root, _ = parser.parse_bytes(EMPTY_TAGS)
+    definitions = {child.attrib["Name"].upper(): child for child in root.children}
+    # The kernel's reader gives an empty element the text ""; a Node built
+    # with text None must not raise either.
+    assert definitions["PROP_EMPTY"].children[0].text == ""
+    for name, tag in (("PROP_NONE", "Layer_Z_Adjust"), ("PAD_NONE", "Tactical_Buildable_Objects_Multiplayer")):
+        node = replace(definitions["PROP_EMPTY"], attrib={"Name": name})
+        node.children = [replace(definitions["PROP_EMPTY"].children[0], tag=tag, text=None)]
+        definitions[name] = node
+    cat = XmlCatalogue(definitions, ["Rebel", "Empire", "Neutral"], tuple(definitions), {"land": (), "space": ()})
+    got = {name: layer_z_adjust(cat, name) for name in definitions}
+    assert got == {"PROP_EMPTY": None, "PROP_BLANK": None, "PROP_EMPTY_VARIANT": None, "PROP_SET": 4.0,
+                   "PROP_UNSET": 0.0, "PROP_JUNK": 0.0, "PAD_EMPTY": 0.0, "PROP_NONE": None, "PAD_NONE": 0.0}
+    assert buildables_for(cat, "PAD_EMPTY", 0) == () and buildables_for(cat, "PAD_NONE", 0) == ()
+    assert space_props.read(cat, "PROP_EMPTY") is None            # its space facts are unknown
+    # The Vertical Offset field is gated for it, saying the type's value is unknown.
+    doc = object_map()
+    doc.layer_z_adjust = lambda type_crc: layer_z_adjust(cat, "PROP_EMPTY")
+    hub = hub_for(doc, xml=cat); hub.objects.select([11])
+    # The XML is there: the type's own value is unknown, not the XML missing.
+    from tededit.object_fields import UNKNOWN_LAYER_Z
+    assert hub.objects.field_state("vertical_offset")[:2] == (False, UNKNOWN_LAYER_Z)
+    assert UNKNOWN_LAYER_Z != NO_CATALOGUE and "unknown" in UNKNOWN_LAYER_Z

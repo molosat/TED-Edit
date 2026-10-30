@@ -4,7 +4,7 @@ from functools import partial
 from typing import Iterable, Literal, TYPE_CHECKING
 import numpy as np
 
-from . import kernel
+from . import kernel, space_props
 from .terrain import CELL_SIZE
 if TYPE_CHECKING:
     from .document import MapDocument
@@ -18,6 +18,7 @@ NOT_A_PAD = "Not a build pad"
 PADS_DIFFER = "Build pads offer different objects"
 NO_BUILDABLES = "Buildables need the game XML"
 NO_LAYER_Z = "Layer_Z_Adjust needs the game XML"
+UNKNOWN_LAYER_Z = "This type's Layer_Z_Adjust is unknown (not in the game XML, or empty or unreadable)"
 
 
 @dataclass(frozen=True)
@@ -90,8 +91,9 @@ def ground_height(document, x, y):
 
 
 def _offset_base(document, obj):
-    """terrain + Layer_Z_Adjust, what the Vertical Offset sits on."""
-    adjust = document.layer_z_adjust(obj.type_crc)
+    """terrain + Layer_Z_Adjust, what the Vertical Offset sits on (the
+    layer depth through its one reader, space_props.layer_depth)."""
+    adjust = space_props.layer_depth(document, obj.type_crc)
     return ground_height(document, *obj.position[:2]) + (0. if adjust is None else float(adjust))
 
 
@@ -265,7 +267,7 @@ def _record_refusal(field, row, document, oid, obj):
         except Exception as exc:
             return refused(f"cannot set {field.kernel!r}: concomitant payload fails "
                            f"codec {row.codec_name!r} for {field.kernel!r}: {exc}")
-    if field.key == "vertical_offset" and document.layer_z_adjust(obj.type_crc) is None:
+    if field.key == "vertical_offset" and space_props.layer_depth(document, obj.type_crc) is None:
         return False, NO_LAYER_Z
     return None
 
@@ -304,6 +306,8 @@ def field_gate(field: ObjectField, document: "MapDocument", objectids: Iterable[
                 refusal = memo(field.key, obj, partial(_record_refusal, field, row, document, oid, obj),
                                partial(record_inputs, field, row, oid, obj))
             if refusal is not None:
+                if refusal == (False, NO_LAYER_Z) and getattr(provider, "xml", None) is not None:
+                    return False, UNKNOWN_LAYER_Z     # the XML is there: the type's own value is unknown
                 return refusal
         return True, ""
     except Exception as exc:
