@@ -215,7 +215,7 @@ def test_missing_tool_pages_build_once_and_pin_defers_details(make_window, flat_
     shell.right_panel.pin(True)
     click_rail(window, "Texture")
     settings = {key: setting for key, (controller, setting) in window.controllers.registry.settings()
-                if controller.id == "texture"}
+                if controller.id == "texture" and not right_panel.lazy_pending(controller, setting)}
     trail = Counter(context_bar.BAR_TRAIL.get("texture", ()))   # the live mirror (W4) on the bar and page
     assert built == Counter({key: 1 for key, setting in settings.items() if setting.surface == "bar"}) + trail
     assert set(shell.right_panel.pages) == details

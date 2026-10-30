@@ -11,6 +11,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
+from tededit import terrain_surface
 from tededit.d3d import overlays
 from tededit.terrain import HeightfieldGeometry
 from editing_helpers import (app, fake_3d, make_window, make_map, flat_map, bumpy_map,  # noqa: F401
@@ -153,7 +154,10 @@ def test_3d_measure_line_is_draped(bumpy_map):
     points = ((200.0, 320.0), (400.0, 330.0), (420.0, 200.0))
     rows = overlays.feature_overlay_lines(FeatureOverlays(measure=points), HeightfieldGeometry(heights))
     line = rows[:-12]                          # three crosses of four vertices end the rows
-    assert len(line) == 2 * (21 + 14)          # sampled every 10 units, not corner to corner
-    ground = overlays.editor_height(heights, line[:, 0].astype(np.float64), line[:, 1].astype(np.float64))
+    # Split at every row, column and diagonal crossed, not corner to corner,
+    # on the Direct3D terrain's triangles.
+    xy = np.asarray(points)
+    assert len(line) == 2 * len(terrain_surface.D3D.pieces(heights, xy[:-1], xy[1:])) > 2 * 30
+    ground = terrain_surface.D3D.heights_at(heights, line[:, 0], line[:, 1])
     np.testing.assert_allclose(line[:, 2], ground + overlays.FEATURE_LIFT, atol=1e-3)
     assert line[:, 2].max() > 100          # it climbs over the bump rather than cutting through

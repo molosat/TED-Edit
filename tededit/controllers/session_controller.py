@@ -556,8 +556,11 @@ class SessionController(ToolController):
         if tool in SHAPE_TOOLS:
             place = self.hub.objects.can_place()
             return SHAPE_TOOL_TIPS[tool] if _tool_available(self, tool, place) else SHAPE_UNAVAILABLE
+        from .terrain import FAMILY_ALT_TIP, HEIGHT_TOOLS
         if tool in PAINT_TOOL_TIPS:
-            return PAINT_TOOL_TIPS[tool]
+            return f"{PAINT_TOOL_TIPS[tool]}. {FAMILY_ALT_TIP}"
+        if tool in HEIGHT_TOOLS:
+            return FAMILY_ALT_TIP          # the Alt keys (X8, P8-D10)
         return None
 
     def mirror_mode(self):

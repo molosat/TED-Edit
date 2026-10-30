@@ -235,9 +235,9 @@ def test_default_visibility_and_type_name_filter(app):
     # Heat is on and Bloom off, the editor's View defaults (pass47). Fog is
     # View Fog, on until toggled (pass49). Particles are always drawn by the
     # editor, which has no switch (pass53). Protect regions (TED-Edit's own,
-    # Phase 8 X1) are drawn until hidden.
+    # Phase 8 X1) are drawn until hidden, and so is a reference image (X8).
     assert {key for key in window.layers_dock.checkboxes if window.layers_dock.state(key)[0]} == {
-        "height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect"}
+        "height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect", "reference"}
     window.set_type_names({0xABCD: "Stormtrooper"})
     assert window.objects_dock.table.horizontalHeaderItem(1).text() == "Type"
     assert window.objects_dock.table.item(0, 1).text() == "Stormtrooper"

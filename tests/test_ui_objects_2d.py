@@ -486,7 +486,11 @@ def test_2d_pan_cancels_scatter_and_placement(rig, monkeypatch, navigation, gest
     assert hub.objects._drag_origin is None and not view._drag_preview
     assert view._object_overlays == ObjectOverlays()
     clock[0] = 10.; view.object_input._scatter_tick()
-    event(rig, QMouseEvent.Type.MouseMove, 410, 400)
+    # A move during the navigation reports both held buttons (a lost owner
+    # button would end the navigation: a review).
+    moved = QPointF(pixel(view, 410, 400))
+    QApplication.sendEvent(view.viewport(), QMouseEvent(QMouseEvent.Type.MouseMove,
+        moved, moved, Qt.NoButton, button | Qt.LeftButton, Qt.NoModifier))
     QApplication.sendEvent(view.viewport(), QMouseEvent(QMouseEvent.Type.MouseButtonRelease,
         pos, pos, button, Qt.LeftButton, nav_mods))
     event(rig, QMouseEvent.Type.MouseButtonRelease, 410, 400)

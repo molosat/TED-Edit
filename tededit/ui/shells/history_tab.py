@@ -24,7 +24,12 @@ class HistoryTab(QWidget):
         self.scope._links.connect(self.session.document_edited, self.document_edited)
         self.scope._links.connect(self.session.history_changed, self.history_changed)
         self.scope._links.connect(self.session.target_changed, self.target_changed)
+        # Phase 8 X8: the checkpoints list, built at the first checkpoint and
+        # hidden while there is none (the tab's layout is unchanged until then).
+        self.checkpoints = None
+        self.scope._links.connect(window.controllers.checkpoints.changed, self.checkpoints_changed)
         self.refresh_documents()
+        self.checkpoints_changed()      # a tab built after checkpoints exist (a fresh shell) lists them now
 
     def refresh_documents(self, *_):
         blocked = self.document_selector.blockSignals(True)
@@ -94,6 +99,18 @@ class HistoryTab(QWidget):
                 item.setForeground(QColor("#697381"))
         initial = QListWidgetItem("Initial state", self.entries)
         initial.setData(Qt.UserRole, 0)
+
+    def checkpoints_changed(self, *_):
+        controller = self.window.controllers.checkpoints
+        if self.checkpoints is None:
+            if not controller.items:
+                return
+            from ..checkpoint_list import CheckpointList
+            self.checkpoints = CheckpointList(controller, self)
+            self.scope.bind(self.checkpoints, "checkpoints.rows")
+            self.checkpoints.bind_commands(self.scope)
+            self.layout().addWidget(self.checkpoints)
+        self.checkpoints.setVisible(bool(controller.items))
 
     def click_entry(self, item):
         self.jump_to(item.data(Qt.UserRole))

@@ -43,8 +43,10 @@ class RulerState:
 @dataclass(frozen=True)
 class SplineOverlay:
     """The pending spline the views draw (W3): control points and the curve
-    as world (x, y, z) a little above the ground, and one ghost per object
-    to be placed, (type crc, (x, y, z), heading) as the scatter ghosts."""
+    as world (x, y, z) ``lift`` above the ground, and one ghost per object
+    to be placed, (type crc, (x, y, z), heading) as the scatter ghosts. The
+    3D views drape the curve on their own triangles at ``lift``."""
     points: tuple = ()
     curve: tuple = ()
     ghosts: tuple = ()
+    lift: float = 0.0

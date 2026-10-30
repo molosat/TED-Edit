@@ -205,3 +205,12 @@ CONTROLLER_CLASSES.append(ProfileController)
 
 from .transfer import TransferController  # noqa: E402
 CONTROLLER_CLASSES.append(TransferController)
+
+from .presets import BrushPresetController  # noqa: E402
+CONTROLLER_CLASSES.append(BrushPresetController)
+from .reference import ReferenceController  # noqa: E402
+CONTROLLER_CLASSES.append(ReferenceController)
+from .checkpoints import CheckpointController  # noqa: E402
+CONTROLLER_CLASSES.append(CheckpointController)
+from .favourites import FavouritesController  # noqa: E402
+CONTROLLER_CLASSES.append(FavouritesController)

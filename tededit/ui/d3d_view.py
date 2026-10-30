@@ -9,13 +9,14 @@ from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QPlatformSurfaceEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
+from .. import terrain_surface
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document, map_camera
 from ..d3d.effects import EffectLibrary
 from ..d3d.prim_scene import PrimScene, is_prim_texture_key, prim_texture_names
 from ..d3d.scene import TERRAIN_EFFECT, TerrainScene, terrain_texture_names
 from ..d3d.objects import object_request
 from ..d3d.objects_scene import ObjectScene
-from ..d3d.overlay_scene import (OverlayScene, is_overlay_texture_key, object_rings, overlay_texture_names,
+from ..d3d.overlay_scene import (TINT_KEYS, OverlayScene, is_overlay_texture_key, object_rings, overlay_texture_names,
                                  select_boxes)
 from ..d3d.overlays import pick_boxes, pick_terrain, view_ray
 from ..d3d.particle_scene import (ParticleScene, merge_far_first, object_sources, particle_request, sky_sources,
@@ -486,6 +487,8 @@ class D3DTerrainView(D3DView):
     tool gesture precedence; the scene consumes a draped brush outline.
     """
 
+    TERRAIN_SURFACE = terrain_surface.D3D    # the chunks' diagonal: overlays on the terrain follow it
+
     message = Signal(str)
     stroke_started = Signal(float, float, str)
     stroke_moved = Signal(float, float)
@@ -551,6 +554,10 @@ class D3DTerrainView(D3DView):
         self._heat_debug = False
         self._show_ranges = False
         self._rings_for, self._rings = None, ()
+        self._range_ids = None          # "Selection only" (X8): the selected ids, or None for every object
+        self._grid_lines = None         # View > Grid's draped segments (X8)
+        self._compass_visible = False   # View > Compass (X8)
+        self._reference = None          # the reference image's (rgba, vertices, quads, opacity) (X8)
         self._object_assets = None
         self._uploads_announced = True
         self._raw_textures = {}
@@ -1133,6 +1140,31 @@ class D3DTerrainView(D3DView):
         Object Ranges, off: pass51)."""
         self._show_ranges = bool(show)
 
+    def set_grid_lines(self, segments):
+        """View > Grid (X8): float32 (n, 2, 3) draped segments, or None."""
+        if segments is not self._grid_lines:
+            self._grid_lines = segments
+            self.request_frame()
+
+    def set_reference(self, rgba, vertices, quads, opacity):
+        """The reference image (X8): an RGBA texture draped on the terrain
+        (reference_image.drape's vertices and quads); ``rgba`` None draws nothing."""
+        self._reference = None if rgba is None else (rgba, vertices, quads, float(opacity))
+        self.request_frame()
+
+    def set_compass(self, visible):
+        """View > Compass (X8): drawn each frame from the frame's matrices."""
+        if bool(visible) != self._compass_visible:
+            self._compass_visible = bool(visible)
+            self.request_frame()
+
+    def set_range_ids(self, ids):
+        """Phase 8 X8 "Selection only": rings for ``ids`` only (None: all)."""
+        ids = None if ids is None else frozenset(ids)
+        if ids != self._range_ids:
+            self._range_ids = ids
+            self.request_frame()
+
     def _types(self):
         assets = self._object_assets
         return assets.types if assets is not None else {}
@@ -1142,9 +1174,12 @@ class D3DTerrainView(D3DView):
         model = self._model
         if not self._show_ranges or model is None:
             return ()
-        if self._rings_for is None or self._rings_for[0] is not model or self._rings_for[1] is not self._object_assets:
-            self._rings_for, self._rings = (model, self._object_assets), object_rings(
-                tuple(o for o in model.objects if o.objectid not in self.hidden_objects), self._types())
+        key = (model, self._object_assets, self._range_ids, self.hidden_objects)
+        if self._rings_for is None or any(a is not b for a, b in zip(self._rings_for[:2], key[:2]))                 or self._rings_for[2:] != key[2:]:
+            ids = self._range_ids
+            self._rings_for, self._rings = key, object_rings(
+                tuple(o for o in model.objects if o.objectid not in self.hidden_objects
+                      and (ids is None or o.objectid in ids)), self._types())
         return self._rings
 
     def _shadows_drawn(self):
@@ -1384,8 +1419,11 @@ class D3DTerrainView(D3DView):
             self._overlays.set_zones(*self._zones)
             self._overlays.set_slope(getattr(self, "_slope_overlay", None))
             self._overlays.set_footprints(getattr(self, "_footprint_overlay", None))
-            for key in ("openness", "symmetry"):
+            for key in TINT_KEYS:
                 self._overlays.set_tint(key, self._tint_overlays.get(key))
+            self._overlays.set_grid_lines(self._grid_lines)
+            self._overlays.set_reference(self._reference)
+            self._overlays.set_compass(self._compass_visible)
             self._overlays.sync(camera, *size)
             return list(self._overlays.failures)
         except RendererError as exc:
@@ -1473,8 +1511,10 @@ class D3DTerrainView(D3DView):
                 + (background + [CLEAR_DEPTH_DRAW] if background else [])
                 + (overlay_terrain or self._scene.draws)
                 + (self._prims.draws if self._prims is not None else [])
+                + (overlays.reference_draws if overlays is not None else [])
                 + (overlays.brush_draws if overlays is not None else [])
                 + (overlays.zone_draws if overlays is not None else [])
+                + (overlays.grid_draws if overlays is not None else [])
                 + (objects.opaque_draws if objects is not None else [])
                 + (objects.silhouette_draws if objects is not None else [])
                 + (sky.opaque_draws if sky is not None else [])
@@ -1487,7 +1527,7 @@ class D3DTerrainView(D3DView):
                 + (self._post.draws(heat[0]) if self._post is not None else [])
                 + (self.ghost_draws if editing else [])
                 + (overlays.boundary_draws + overlays.object_draws + overlays.feature_draws
-                   if overlays is not None else []))
+                   + overlays.compass_draws if overlays is not None else []))
 
     def _reload_effect(self, name):
         prim_names = self._prims.effect_names if self._prims is not None else ()

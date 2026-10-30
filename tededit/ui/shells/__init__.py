@@ -11,7 +11,9 @@ from ..bindings import Binder, Links
 DEFERRED_REASON = "Not in the Modern interface yet. Switch to Legacy to use it."
 # Settings the shared window menus show (both shells keep the menu bar).
 MENU_SETTINGS = ("session.renderer", "session.autosave_minutes", "session.recompute_lighting", "camera.mode", "view.key_hints",
-                 "session.theme")   # View > Theme (theme.dark / theme.light)
+                 "session.theme",   # View > Theme (theme.dark / theme.light)
+                 "view.grid", "view.compass",   # View > Grid and View > Compass (X8)
+                 "view.grid_units")             # View > Grid > Custom grid... (X8)
 
 
 class Shell(QObject):
@@ -295,8 +297,9 @@ class Shell(QObject):
     # Coverage (§8.2).
     def reachable(self):
         """Keys this shell exposes: its own bindings plus the shared menu bar."""
+        from ..checkpoint_list import KEYS as CHECKPOINT_KEYS     # built at the first use (X8)
         return (set(self.binder.widgets) | set(self.binder.editors) | set(self.binder.triggers)
-                | set(self.window.command_actions) | set(MENU_SETTINGS))
+                | set(self.window.command_actions) | set(MENU_SETTINGS) | set(CHECKPOINT_KEYS))
 
     def deferred(self):
         return {}

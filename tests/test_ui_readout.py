@@ -116,9 +116,11 @@ def test_no_readout_during_2d_navigation(shape_window, flat_map, app):
             send_2d(view, QEvent.MouseButtonRelease, 280, 300, button, Qt.NoButton)
             assert moved == [], (tool, button)
         moved.clear()
-        send_2d(view, QEvent.MouseButtonPress, 320, 320, Qt.LeftButton, Qt.LeftButton, Qt.AltModifier)
-        send_2d(view, QEvent.MouseMove, 300, 300, Qt.NoButton, Qt.LeftButton, Qt.AltModifier)
-        send_2d(view, QEvent.MouseButtonRelease, 300, 300, Qt.LeftButton, Qt.NoButton, Qt.AltModifier)
+        # The Alt centre: Alt+middle-click under the height family (P8-D10 a).
+        centre = Qt.MiddleButton if tool == "Raise" else Qt.LeftButton
+        send_2d(view, QEvent.MouseButtonPress, 320, 320, centre, centre, Qt.AltModifier)
+        send_2d(view, QEvent.MouseMove, 300, 300, Qt.NoButton, centre, Qt.AltModifier)
+        send_2d(view, QEvent.MouseButtonRelease, 300, 300, centre, Qt.NoButton, Qt.AltModifier)
         assert moved == [], tool
         send_2d(view, QEvent.MouseMove, 300, 300, Qt.NoButton, Qt.NoButton)
         assert len(moved) == 1, tool

@@ -40,6 +40,11 @@ class Prompts:
         answer, else ``default``)."""
         return self._answer("text", title, label, default)
 
+    def choose(self, title, label, items, default=""):
+        """One of ``items``, or None when cancelled (headless: the queued
+        answer, else ``default``)."""
+        return self._answer("choose", title, label, default)
+
     def choose_open(self, title, directory, pattern):
         self.asked.append(("open", title, pattern))
         return self.paths.pop(0) if self.paths else ""

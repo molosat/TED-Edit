@@ -4,7 +4,7 @@ import math
 from dataclasses import replace
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QTransform, QWheelEvent
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem,
                                QGraphicsScene, QGraphicsView, QWidget)
@@ -40,10 +40,11 @@ FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells 
 
 def _tint_layers():
     """(z, opacity) of each X6 tint pixmap: Openness between the slope heat
-    map (0.5) and the footprints (0.55), Symmetry differences above them, as
-    the 3D views draw them."""
-    from .. import openness, symmetry_check
-    return {"openness": (0.52, openness.OPACITY_2D), "symmetry": (0.6, symmetry_check.OPACITY_2D)}
+    map (0.5) and the footprints (0.55), Symmetry differences above them and
+    the checkpoint differences (X8) on top, as the 3D views draw them."""
+    from .. import checkpoints, openness, symmetry_check
+    return {"openness": (0.52, openness.OPACITY_2D), "symmetry": (0.6, symmetry_check.OPACITY_2D),
+            "checkpoint": (0.62, checkpoints.OPACITY_2D)}
 
 
 TINT_LAYERS = _tint_layers()
@@ -117,6 +118,10 @@ def zone_z(base, index):
 class MapView(QGraphicsView):
     is_2d = True
     centre_camera_requested = Signal(float, float)
+    # Alt keys (X8, P8-D10): world x, y of an Alt+click under a family tool,
+    # and whole Alt+wheel notches (True: Alt+Shift, the size).
+    terrain_pick_requested = Signal(float, float)
+    brush_wheel_requested = Signal(int, bool)
     cursor_moved = Signal(float, float)
     object_selected = Signal(int)
     stroke_started = Signal(float, float)
@@ -165,7 +170,13 @@ class MapView(QGraphicsView):
         self._tint_images = {}           # X6: key -> the QImage shown
         self._outline = None
         self._brush = None
-        self._centring = False
+        self._centring = False          # the button of an Alt centre (E11) or an Alt pick or centre (X8)
+        self._gesture_button = None     # the button that owns the held gesture (one at a time)
+        self._wheel_rest = 0            # Alt+wheel angleDelta short of a whole notch (X8)
+        self._range_rings = ()          # ((x, y, z), radius) Object ranges rings (X8)
+        self._grid_step = None          # View > Grid's step in world units, or None (X8)
+        self._reference_item = None     # the reference image's pixmap item (X8), z 0.4
+        self._reference_image = None    # the QImage it shows
         self._drawing = False
         self._cursor_point = None
         self.object_tool = "Select"
@@ -465,10 +476,105 @@ class MapView(QGraphicsView):
                     point = positions.get(obj.objectid, obj.position)
                     marker.setPos(point[0]/20, -point[1]/20)
 
+    def set_range_rings(self, rings):
+        """The Object ranges rings (X8): ((x, y, z), radius) in world units,
+        drawn as cosmetic 1 px yellow circles; () draws none."""
+        rings = tuple(rings)
+        if rings != self._range_rings:
+            self._range_rings = rings
+            self.viewport().update()
+
+    def range_rings(self):
+        return self._range_rings
+
+    def set_reference(self, image, placement):
+        """The reference image (X8): one pixmap item at z 0.4 (over the raster,
+        under the slope heat map), its corners on reference_image.corners in
+        scene units, at the placement's opacity, taking no mouse button.
+        ``image`` None removes it."""
+        if image is None or placement is None:
+            if self._reference_item is not None:
+                if self._reference_item.scene() is self.scene():
+                    self.scene().removeItem(self._reference_item)
+                self._reference_item = self._reference_image = None
+            return
+        from ..reference_image import corners
+        item = self._reference_item
+        if item is None:
+            item = self._reference_item = QGraphicsPixmapItem()
+            item.setZValue(0.4)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            self.scene().addItem(item)
+            self._reference_image = None
+        if image is not self._reference_image:
+            item.setPixmap(QPixmap.fromImage(image))
+            self._reference_image = image
+        w, h = image.width(), image.height()
+        (tlx, tly), (trx, try_), _, (blx, bly) = corners(placement) / 20
+        # Pixmap (0, 0) -> top-left, (w, 0) -> top-right, (0, h) -> bottom-left; scene y = -world y.
+        item.setTransform(QTransform((trx - tlx) / w, (tly - try_) / w, (blx - tlx) / h, (tly - bly) / h,
+                                     tlx, -tly))
+        item.setOpacity(placement.opacity)
+        item.setVisible(True)
+
+    def reference_item(self):
+        return self._reference_item
+
+    def set_grid(self, step):
+        """View > Grid (X8): lines every ``step`` world units across a land
+        map (doubled until they are GRID_MIN_PIXELS apart); None for none."""
+        step = None if step is None else float(step)
+        if step != self._grid_step:
+            self._grid_step = step
+            self.viewport().update()
+
+    def grid_step(self):
+        return self._grid_step
+
+    def _draw_grid(self, painter, rect):
+        model = self._feature_model
+        heights = getattr(model, "heights", None) if model is not None else None
+        if self._grid_step is None or heights is None or getattr(model, "kind", "land") != "land":
+            return
+        from ..grid_lines import positions, screen_step
+        rows, cols = heights.shape
+        width, height = cols - 1, rows - 1                 # scene units: world / 20
+        step = screen_step(self._grid_step, self.transform().m11() / 20) / 20
+        left, right = max(0.0, rect.left()), min(float(width), rect.right())
+        top, bottom = max(0.0, -rect.bottom()), min(float(height), -rect.top())   # grid y = -scene y
+        if left > right or top > bottom:
+            return
+        pen = QPen(QColor(255, 255, 255, 70), 1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        for x in positions(step, width):
+            if left <= x <= right:
+                painter.drawLine(QPointF(x, -top), QPointF(x, -bottom))
+        for y in positions(step, height):
+            if top <= y <= bottom:
+                painter.drawLine(QPointF(left, -y), QPointF(right, -y))
+
+    def _draw_range_rings(self, painter, rect):
+        if not self._range_rings:
+            return
+        pen = QPen(QColor("#ffff00"), 1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        left, right, top, bottom = rect.left(), rect.right(), rect.top(), rect.bottom()
+        for (x, y, _z), radius in self._range_rings:
+            cx, cy, r = x / 20, -y / 20, radius / 20
+            if cx + r < left or cx - r > right or cy + r < top or cy - r > bottom:
+                continue        # outside the exposed rect
+            painter.drawEllipse(QPointF(cx, cy), r, r)
+
     def drawForeground(self, painter, rect):
         super().drawForeground(painter, rect)
         state = self._object_overlays
         painter.save()
+        self._draw_grid(painter, rect)
+        self._draw_range_rings(painter, rect)
         pen = QPen(QColor("#ffff00"), 2); pen.setCosmetic(True)
         painter.setPen(pen)
         if state.ruler:
@@ -693,9 +799,39 @@ class MapView(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def focusOutEvent(self, event):
+        # A popup, a modal or another window took the focus: the held
+        # gesture's release may never reach this view.
+        self.interrupt_gesture()
         if self.object_input is not None:
             self.object_input.focus_out()
         super().focusOutEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self.interrupt_gesture()            # the window was deactivated
+        super().changeEvent(event)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self.interrupt_gesture()
+        return super().event(event)
+
+    def interrupt_gesture(self):
+        """End the held gesture, if any, through its normal path
+        (``_end_gesture``): a changed stroke commits once, uncommitted
+        drags and previews cancel. For every interruption: focus out, window
+        deactivation, a new model, a release that never arrived."""
+        if self._gesture_button is not None or self._holding():
+            self._end_gesture()
+
+    def stroke_gestures_closed(self):
+        """The controllers closed the stroke or object drag (end_stroke):
+        drop this view's stroke state, and the owner once nothing is held."""
+        self._drawing = False
+        self._zone_drag = None
+        self._object_drag = False
+        if not self._holding():
+            self._gesture_button = None
 
     @property
     def cursor_world_position(self):
@@ -811,6 +947,7 @@ class MapView(QGraphicsView):
         A running document stroke is closed by the controllers, not here."""
         if self.object_input is not None:
             self.object_input.cancel()
+        self._gesture_button = None
         self._centring = False
         self._placement_drag = None
         self.clear_placement_preview()
@@ -833,6 +970,7 @@ class MapView(QGraphicsView):
         CameraSurface._cache_ground_bounds(self, document)
 
     def show_model(self, model: MapModel) -> None:
+        self.interrupt_gesture()                # a new map or model: no gesture survives it
         if self.objects_controller is not None:
             self.refresh_ground_bounds(self.objects_controller.session.map_document)
         self.clear_track_placement()
@@ -859,6 +997,7 @@ class MapView(QGraphicsView):
         # Put pixel centres on integer grid samples, including row zero at y=0.
         self._raster.setPos(-0.5, -model.height + 0.5)
         self._bounds_item = None          # scene().clear() deleted it; _push_bounds shows the new map's
+        self._reference_item = self._reference_image = None   # pushed again for the new map (X8)
         self._slope_item = None
         image, self._slope_image = self._slope_image, None
         if image is not None and (image.width(), image.height()) == (model.width, model.height):
@@ -1719,7 +1858,23 @@ class MapView(QGraphicsView):
         self.fitInView(self._content_rect, Qt.AspectRatioMode.KeepAspectRatio)
         self._set_navigation_bounds()
 
+    def _alt_family(self):
+        from ..controllers.terrain import alt_family
+        return alt_family(self.object_tool)
+
     def wheelEvent(self, event: QWheelEvent) -> None:
+        if event.modifiers() & Qt.AltModifier and self._alt_family():
+            # Alt+wheel (P8-D10 b): strength, or size with Shift; Qt's Windows
+            # plugin delivers it on x; partial deltas make whole notches.
+            from ..controllers.terrain import wheel_notches
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            notches, self._wheel_rest = wheel_notches(self._wheel_rest, delta)
+            if notches:
+                self.brush_wheel_requested.emit(notches, bool(event.modifiers() & Qt.ShiftModifier))
+            from .menu_alt import end_alt_navigation
+            end_alt_navigation()          # the Alt release is the gesture's, not the menu bar's (Q3)
+            event.accept()
+            return
         controller = getattr(self, "objects_controller", None)
         if self.object_tool in ("Select", "Place") and event.modifiers() & Qt.ShiftModifier:
             if (self.object_tool == "Place" and controller and controller.get("mode") == "Place"
@@ -1738,8 +1893,71 @@ class MapView(QGraphicsView):
         self.translate(delta.x(), delta.y())
         event.accept()
 
+    def _holding(self):
+        """Whether a held gesture is running: an Alt centre or pick, a pan,
+        a stroke, or a placement, zone, decal or object drag."""
+        return bool(self._centring or self._pan_position is not None or self._drawing or self._object_drag
+                    or self._placement_drag is not None or self._zone_drag is not None
+                    or self._decal_drag is not None)
+
+    def _end_gesture(self):
+        """Close the held gesture through its normal path before another one
+        starts, as a pan entered mid-stroke always has: a stroke or an object
+        drag finishes (one history step), uncommitted drags and previews are
+        cancelled, navigation stops."""
+        if self.object_input is not None and self.object_input.active():
+            self.object_input.cancel()
+        self._gesture_button = None
+        self._centring = False
+        self._placement_drag = None
+        self.clear_placement_preview()
+        self._zone_drag = None
+        self._decal_drag = None
+        if self._drawing:
+            self._drawing = False
+            self.stroke_finished.emit()
+        if self._object_drag:
+            self._object_drag = False
+            self.object_drag_finished.emit()
+        if self._pan_position is not None:
+            self._pan_position = None
+            self.unsetCursor()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        """At most one held gesture: a press while one is
+        held closes it first (``_end_gesture``), and the gesture a press
+        starts belongs to its button, whose release alone ends it."""
+        if self._gesture_button is not None:
+            self._end_gesture()
+        self._press(event)
+        if self._gesture_button is None and self._holding():
+            self._gesture_button = event.button()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        owner = self._gesture_button
+        if owner is not None and event.button() != owner:
+            event.accept()              # another button's release never ends the held gesture
+            return
+        self._gesture_button = None
+        self._release(event)
+
+    def _press(self, event: QMouseEvent) -> None:
         self._cursor_point = self.mapToScene(event.position().toPoint())
+        if (event.button() in (Qt.LeftButton, Qt.MouseButton.MiddleButton)
+                and event.modifiers() & Qt.AltModifier and self._alt_family()):
+            # P8-D10 a: under a height, texture or passability tool Alt+click
+            # picks the value under the cursor and Alt+middle-click centres
+            # the camera; neither strokes, pans nor adds a corner.
+            point = self._event_grid(event)
+            if self.object_input is not None and self.object_input.active():
+                self.object_input.cancel()
+            self._centring = event.button()
+            if event.button() == Qt.LeftButton:
+                self.terrain_pick_requested.emit(point.x()*20, point.y()*20)
+            else:
+                self.centre_camera_requested.emit(point.x()*20, point.y()*20)
+            event.accept()
+            return
         alt_hit = False
         if event.button() == Qt.LeftButton and event.modifiers() & Qt.AltModifier:
             point = self._event_grid(event)
@@ -1752,12 +1970,13 @@ class MapView(QGraphicsView):
                 # Navigation cancels only a gesture in progress; a finished ruler stays.
                 if self.object_input is not None and self.object_input.active():
                     self.object_input.cancel()
-                self._centring = True
+                self._centring = event.button()
                 self.centre_camera_requested.emit(point.x()*20, point.y()*20)
                 event.accept()
                 return
         if event.button() == Qt.LeftButton and self._routed() and self._brush is None:
             self.setFocus()
+            self._gesture_button = Qt.LeftButton        # the object tools' own press-to-release gesture
             self.object_input.press(event)
             return
         if (event.button() == Qt.MouseButton.MiddleButton and self._zone_drag is None
@@ -1769,12 +1988,6 @@ class MapView(QGraphicsView):
             self._placement_drag = None
             self.clear_placement_preview()
             self._zone_drag = None
-            if self._drawing:
-                self._drawing = False
-                self.stroke_finished.emit()
-            if self._object_drag:
-                self._object_drag = False
-                self.object_drag_finished.emit()
             self._pan_position = event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
@@ -1856,6 +2069,12 @@ class MapView(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        owner = self._gesture_button
+        if owner is not None and not event.buttons() & owner:
+            # The backstop: the owning button is up but its release never
+            # came (taken by a popup or modal); end the gesture before this
+            # move can paint, drag or pan.
+            self._end_gesture()
         if self._routed() and not self._centring and self._pan_position is None and self._brush is None:
             self._cursor_point = self.mapToScene(event.position().toPoint())
             point = self._event_grid(event)
@@ -1897,13 +2116,12 @@ class MapView(QGraphicsView):
         else:
             super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+    def _release(self, event: QMouseEvent) -> None:
         if event.button() == Qt.LeftButton and self._routed() and not self._centring and self._brush is None:
             self.object_input.release(event)
             return
         if self._centring:
-            if event.button() == Qt.LeftButton:
-                self._centring = False
+            self._centring = False      # its own button (mouseReleaseEvent)
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._placement_drag is not None:

@@ -144,6 +144,40 @@ Settings errors appear in the settings dock.
 When the map has unsaved edits, the application
 offers **Save**, **Discard** and **Cancel**.
 
+### Checkpoints
+
+A checkpoint names a point in this session's map history so you can go
+back to it or see what changed since. Checkpoints are never saved: they
+are not in the map, the sidecar file, the autosave copy or the settings.
+
+- **Edit > Checkpoint...** asks for a name (`Checkpoint 1`, `Checkpoint 2`
+  and so on by default). Names are unique ignoring case; at most 20
+  checkpoints are kept.
+- **Edit > Checkpoints...** shows the list: in Modern, under the History
+  tab's entries (the list appears with the first checkpoint); in Legacy, a
+  **Checkpoints** window. Each row shows the history entry it names, or
+  `initial state`.
+- **Jump** undoes or redoes to the selected checkpoint. It adds no history
+  entry.
+- **Show differences** compares the map now with the map when the
+  checkpoint was made, on a worker, and tints what changed in 2D and both
+  3D views: orange for heights, cyan for texture slots, purple for
+  passability, white where two or more changed at a vertex, and a red block
+  around each object added, removed or moved (a replaced type counts as
+  removed plus added). The status bar gives the counts. The tint is
+  replaced after each edit, a moment after you stop. A plane whose size or
+  readability differs between the two (after **Resize Map**, for example)
+  is named as `not compared` instead of being drawn as changed. **Hide
+  differences** removes the tint.
+- **Delete** forgets the selected checkpoint.
+
+A checkpoint whose history entry is gone is dropped, and the status bar
+says why once: its entry `fell out of the 200-entry history`, or `was
+undone and replaced by a new edit`. Undoing past a checkpoint keeps it
+while the entry can still be redone; a stroke started and cancelled after
+the undo drops nothing. Opening, reverting or replacing the map clears every
+checkpoint and the tint.
+
 ### The map sidecar file
 
 TED-Edit keeps its own data about a map, such as the protect regions (see
@@ -533,6 +567,38 @@ Use the 2D view for terrain and object editing gestures.
 The 3D view requires desktop OpenGL 3.3. If it can't start, the tab reports
 the problem and the 2D map remains available.
 
+### Grid and compass
+
+**View > Grid** draws lines over land maps in 2D and on the 3D terrain:
+**Cell** every vertex (20 units), **Patch** every 16 cells, or **Custom**
+every **Custom grid...** units. **Off** hides it. In 3D the grid follows
+the ground; on a large map the 3D step doubles until the lines fit, and the
+**Grid** row's tooltip names the step used. The 3D grid is rebuilt a moment
+after an edit, never during a stroke. Grids are not drawn on space maps.
+
+**View > Compass** shows +x and +y arrows in the 3D views' bottom-left
+corner. Neither the grid nor the compass appears in previews or cinematic
+captures.
+
+### Reference image
+
+**View > Reference image > Reference image...** loads a PNG (at most
+8192 x 8192 pixels) and places it over the whole map at half opacity. It is
+drawn under the objects and analysis overlays in 2D and draped on the
+terrain in 3D. The placement is recorded in the map's sidecar file, never
+in the map, with the image's full path, and is one Undo step like other
+sidecar changes.
+
+- **Place reference image...** sets the centre (x, y), scale (world units
+  per pixel), rotation (degrees, counter-clockwise) and opacity.
+- **Fit reference image to map** centres it and makes it as large as fits.
+- **Lock reference image** freezes the placement until you unlock it.
+- **Remove reference image** forgets it.
+
+The **Reference image** layer row shows or hides it. Shift Map and Rotate
+Map move it with the map. When the file is missing the placement is kept
+and the status bar says so once.
+
 ### Layers
 
 The **Layers** dock has visibility checkboxes and opacity sliders for:
@@ -551,6 +617,11 @@ The **Layers** dock has visibility checkboxes and opacity sliders for:
   obstacle, described below.
 - **Symmetry differences** (land maps): where the map breaks the live mirror,
   described below.
+- **Object ranges**: shield and weapon range rings of placed objects, in
+  the 2D map and the 3D view. **Selection only** limits them to the
+  selected objects. Types whose range cannot be read without game data have
+  no ring, and the status bar counts them once per map.
+- **Reference image** (land maps): the reference image, described above.
 
 **Elevation colours** adds a height colour ramp to the 2D terrain.
 The texture legend associates slot colours with texture names.
@@ -717,6 +788,41 @@ selection, the stroke is refused and the status bar says why.
 **Stop at the water table** (Lower) stops lowering at the map's water table,
 and the vertices it brings there get Water passability. It is disabled when
 the map has no water table.
+
+#### Brush presets
+
+**Tools > Brush presets > Save brush preset...** saves the active tool
+family's brush (height, texture or passability) under a name: its shape,
+radius, strength and falloff, and the filters that mean the same on every
+map (height and slope ranges, passability codes and **Invert**). Slot and
+zone filters are per map and are not saved. Saving an existing name asks
+before replacing it. **Delete brush preset...** removes one.
+
+Presets live in `brush_presets.json` in your user library, beside the
+prefab library, and are shared by every map and window. Each family shows a
+**Presets** group with a **Preset** choice once it has a preset; choosing
+one applies every value at once, or none when one of them is refused (for
+example a passability code this game does not know). The file is read once
+the window shows and after each save. A file that cannot be read, or that a
+newer TED-Edit wrote, is never rewritten: saving is disabled and says why.
+
+#### Alt keys under the brushes
+
+Under the height, texture and passability tools, in 2D and 3D:
+
+- **Alt+click** picks the value under the cursor into the tool: the ground
+  height into **Target height** (Set height uses it; the tool you are on is
+  kept), the texture slot, or the passability code. It never edits the
+  map, never adds a polygon corner and never moves the camera.
+- **Alt+wheel** changes **Strength** by 25 % a notch, and **Alt+Shift+wheel**
+  the brush size. The view never zooms. Passability has no strength, so
+  Alt+wheel there only says so.
+- **Alt+middle-click** centres the 2D view on the cursor.
+
+Alt+click no longer centres the 2D view under these tools: use
+Alt+middle-click. Every other tool keeps its Alt keys. Releasing Alt after
+an Alt+wheel leaves the menu bar alone; a bare Alt press and release still
+opens the menus.
 
 #### Brush image
 
@@ -1369,6 +1475,26 @@ Space maps support selection, movement, heading rotation, Properties,
 placement, duplication and deletion. Their terrain brushes and lighting
 recomputation are unavailable.
 
+### Favourites
+
+**Edit > Pin type to Favourites** keeps the type to place in your
+favourites, and **Unpin type from Favourites** removes it. There is one
+list for land maps and one for space maps, shared by every game and
+profile, in `favourites.json` in your user library.
+
+- In Modern, a **Favourites** chip appears after **Prefabs** once the map
+  kind has a favourite, and lists only those cards. A card's right-click
+  menu offers **Pin to Favourites** or **Unpin from Favourites**.
+- In Legacy, a list appears under the **Place type** dock's type picker
+  with the first favourite; click a row to place that type.
+
+A favourite this game or map does not offer is kept in the file. Legacy's
+list shows it as a disabled row with `Not in this game or map`; Modern's
+**Favourites** chip shows no card for it. It comes back with a game or map
+that offers it. The recent types (the **Add List**) are
+unchanged. A favourites file that cannot be read, or that a newer TED-Edit
+wrote, is never rewritten; pinning is disabled and says why.
+
 ### Placing along a spline
 
 The **Spline** mode (the Mode list in the **Place type** dock, or the Objects
@@ -2019,6 +2145,41 @@ A log folder that does not exist yet lists nothing; one that cannot be
 read is reported in the panel and the status bar, never shown as empty.
 UTF-16 logs are read by the mark at the start of the file, also when only
 their tail is shown.
+
+## Messages for presets, views, checkpoints and favourites
+
+| Where | Message | What to do |
+|---|---|---|
+| Brush presets | `Choose a height, texture or passability tool first` | Choose a brush, then save or delete a preset. |
+| Brush presets | `This tool family has no brush presets` | Save one first. |
+| Brush presets | `A brush preset named <name> was saved meanwhile; choose another name` | Another window saved that name; pick another. |
+| Brush presets | `Brush preset <name> was not applied: <setting> <value>: <reason>` | Nothing changed; the preset holds a value this map or game refuses. |
+| Brush presets | `Brush preset <name> could not be read` | The preset is damaged in the file. |
+| Alt+click | `Picking a value needs an open land map` | Open a land map. |
+| Alt+click | `Point at the terrain` | Click on the terrain, not the sky. |
+| Alt+click | `The <plane> plane is unreadable` | The map's plane cannot be read; nothing is picked. |
+| Alt+click | `Slot <n> has no name` | The slot under the cursor has no texture. |
+| Alt+click | `Code 0x<n> is not a known passability code` | The code under the cursor is not one the editor knows. |
+| Alt+wheel | `Paint passability has no strength` | Use Alt+Shift+wheel for the size. |
+| Object ranges | `<n> types' ranges unknown (no game data)` | Set the game folder to read their ranges. |
+| Reference image | `The reference image needs a land map` | Open a land map. |
+| Reference image | `The reference image needs an editable map` | The map is read-only. |
+| Reference image | `No reference image is placed` | Load one first. |
+| Reference image | `The reference image is locked; unlock it first` | Use **Lock reference image** again to unlock. |
+| Reference image | `Finish the stroke first, then load the reference image again` | The stroke was open when the image arrived; load it again. |
+| Reference image | `<file> is not a PNG image`, `<file> is <w> x <h> pixels; a reference image is at most 8192 x 8192` | Choose a smaller PNG. |
+| Reference image | `Reference image <file> not found; its placement is kept` | Restore the file, or remove the image. |
+| Reference image | `This map's reference image record was written by a newer TED-Edit or cannot be read; it is kept as it is and cannot be changed` | Open the map in the newer TED-Edit. |
+| Reference image | `The reference image now lies outside the map; its placement is kept` | After a Shift or Rotate Map: Fit or Place it again. |
+| Checkpoints | `Finish the stroke first, then make a checkpoint` | Release the mouse first. |
+| Checkpoints | `History jump refused while a stroke is open` | Release the mouse first. |
+| Checkpoints | `A checkpoint needs a name`, `A checkpoint named "<name>" already exists` | Choose another name. |
+| Checkpoints | `20 checkpoints at most; delete one first` | Delete one. |
+| Checkpoints | `Checkpoint "<name>" dropped: its entry fell out of the 200-entry history` | The entry is too old to reach. |
+| Checkpoints | `Checkpoint "<name>" dropped: its entry was undone and replaced by a new edit` | The edit it named is gone. |
+| Favourites | `Choose a type to place first` | Choose a type to place. |
+| Favourites | `This type is already a favourite`, `This type is not a favourite` | Use the other command. |
+| Favourites | `Not in this game or map` | The type is kept; it returns with a game or map that offers it. |
 
 ## Command line
 

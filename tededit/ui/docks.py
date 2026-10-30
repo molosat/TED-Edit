@@ -1,5 +1,7 @@
 """Layer controls, legends, and the read-only object roster."""
 
+from functools import partial
+
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap, QStandardItem
@@ -69,9 +71,30 @@ class LayersDock(QDockWidget):
                 class_row.addWidget(self.openness_class)
                 layout.addLayout(class_row)
                 self.binder.bind(self.openness_class, "view.openness_class")
+            if key == "ranges":
+                # Phase 8 X8: the selected objects' rings only, under the ranges row.
+                self.ranges_selection = QCheckBox("Selection only")
+                self.ranges_selection.setObjectName("view.ranges_selection")
+                self.ranges_selection.setToolTip(self.controller.setting("ranges_selection").tooltip)
+                layout.addWidget(self.ranges_selection)
+                self.binder.bind(self.ranges_selection, "view.ranges_selection")
         self.elevation = QCheckBox("Elevation colours")
         self.binder.bind(self.elevation, "view.elevation")
         layout.addWidget(self.elevation)
+        # Phase 8 X8: the land grid and the 3D compass.
+        grid_row = QHBoxLayout()
+        grid_row.addWidget(QLabel("Grid"))
+        self.grid = QComboBox()
+        self.grid.setObjectName("view.grid")
+        self.grid.setAccessibleName("Grid")
+        grid_row.addWidget(self.grid)
+        layout.addLayout(grid_row)
+        self.binder.bind(self.grid, "view.grid")
+        self.compass = QCheckBox("Compass")
+        self.compass.setObjectName("view.compass")
+        self.compass.setToolTip(self.controller.setting("compass").tooltip)
+        self.binder.bind(self.compass, "view.compass")
+        layout.addWidget(self.compass)
         # Protect regions (X1): the list with Draw, Delete and Delete all.
         from .protect_list import ProtectList
         layout.addWidget(QLabel("Protect regions"))
@@ -500,12 +523,14 @@ class ObjectsDock(QDockWidget):
 
 # The brush image's settings (X7): Legacy builds their group at the first load.
 TIP_KEYS = ("height.tip_enabled", "height.tip_angle", "height.tip_once")
+# Brush presets (X8): a family's group is built once it has a preset.
+PRESET_KEYS = ("height.preset", "texture.preset", "passability.preset")
 
 
 class ToolsDock(QDockWidget):
     changed = Signal()
     TOOLS = TOOL_NAMES
-    LAZY_KEYS = TIP_KEYS        # reachable before their group exists
+    LAZY_KEYS = (*TIP_KEYS, *PRESET_KEYS)        # reachable before their group exists
 
     def __init__(self, parent=None, controllers=None, binder=None):
         super().__init__("Tools", parent)
@@ -581,6 +606,13 @@ class ToolsDock(QDockWidget):
             group = self._mask_controls(family, body)
             self.mask_groups[family] = group
             layout.addWidget(group)
+        # Brush presets (X8): built at the family's first preset (lazy).
+        self.preset_groups = {}
+        self._presets_layout, self._presets_parent = layout, body
+        for family in ("height", "texture", "passability"):
+            self._links.connect(getattr(self.controllers, family).changed,
+                                partial(self._presets_setting_changed, family))
+            self._build_presets_group(family)
         self._build_height_extras(layout, body)
         self.build_up = QCheckBox("Build up while held")
         self.binder.bind(self.build_up, "height.build_up")
@@ -747,6 +779,31 @@ class ToolsDock(QDockWidget):
             self.binder.bind(widget, key)
         return group
 
+    def _presets_setting_changed(self, family, name):
+        if name == "presets":
+            if self._build_presets_group(family):
+                self._sync_mask_box()
+
+    def _build_presets_group(self, family):
+        if family in self.preset_groups or not self.controllers.presets.names(family):
+            return False
+        controller = getattr(self.controllers, family)
+        setting = controller.setting("preset")
+        group = QGroupBox("Brush presets", self._presets_parent)
+        group.setObjectName(f"presetsGroup_{family}")
+        form = QFormLayout(group)
+        combo = QComboBox(group)
+        key = f"{family}.preset"
+        combo.setObjectName(key)
+        combo.setToolTip(setting.tooltip)
+        form.addRow(setting.label, combo)
+        self.binder.bind(combo, key)
+        layout = self._presets_layout
+        layout.insertWidget(layout.indexOf(self.mask_groups[family]), group)
+        self.preset_groups[family] = group
+        group.setVisible(False)
+        return True
+
     def _height_group(self, title, name, keys, commands, parent):
         """A group of height settings and command buttons (Phase 8 X1)."""
         group = QGroupBox(title, parent)
@@ -826,6 +883,8 @@ class ToolsDock(QDockWidget):
         shown = "height" if tool in ("Ramp", "Plateau") else family_of(tool)
         for family, group in self.mask_groups.items():
             group.setVisible(family == shown)
+        for family, group in getattr(self, "preset_groups", {}).items():
+            group.setVisible(family == family_of(tool))
 
     def _sync_shape_form(self):
         # Ramp, Plateau, Protect and the polygon fills (X2): the shape tool
@@ -1366,6 +1425,8 @@ class PlacementDock(QDockWidget):
         self.notice.setWordWrap(True)
         body = QWidget()
         layout = QVBoxLayout(body)
+        self._body_layout = layout
+        self.favourites_list = None      # built at the first favourite (X8)
         for widget in (self.search, self.types, self.cell_snap, self.spacing, self.notice):
             layout.addWidget(widget)
         for key, label, widget in (
@@ -1400,7 +1461,46 @@ class PlacementDock(QDockWidget):
         self._links.connect(self.controller.changed, self._controller_changed)
         self._links.connect(self.controller.availability_changed, self._availability)
         self.types.currentIndexChanged.connect(self._type_chosen)
+        favourites = self.controllers.favourites
+        self._links.connect(favourites.library_changed, self._favourites_changed)
+        self._links.connect(favourites.session.document_replaced, self._favourites_changed)
+        self._links.connect(self.controller.types_changed, self._favourites_changed)
         self._availability()
+        self._favourites_changed()
+
+    def _favourites_changed(self, *_):
+        """The pinned types of the shown map's kind (X8) under the type
+        combo, built at the first favourite: a type nothing offers is a
+        disabled row saying why (and stays in the file)."""
+        favourites = self.controllers.favourites
+        if self.favourites_list is None and not favourites.names():
+            return
+        rows = favourites.choices()
+        if self.favourites_list is None:
+            from PySide6.QtWidgets import QListWidget
+            from .theme import apply_theme
+            widget = self.favourites_list = QListWidget(self.widget())
+            widget.setObjectName("favouritesList")
+            widget.setMaximumHeight(120)
+            widget.setToolTip("Favourite types: click one to place it")
+            widget.itemClicked.connect(self._favourite_clicked)
+            self._body_layout.insertWidget(self._body_layout.indexOf(self.types) + 1, widget)
+            apply_theme(widget)
+        widget = self.favourites_list
+        widget.clear()
+        from PySide6.QtWidgets import QListWidgetItem
+        for row in rows:
+            item = QListWidgetItem(row.label, widget)
+            item.setData(Qt.UserRole, row.value if row.enabled else None)
+            if not row.enabled:
+                item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+                item.setToolTip(row.reason)
+        widget.setVisible(bool(rows))
+
+    def _favourite_clicked(self, item):
+        choice = item.data(Qt.UserRole)
+        if choice is not None and item.flags() & Qt.ItemIsEnabled:
+            self.controller.set("placement_type", choice)
 
     def _spline_controls(self, body):
         """The Spline mode's settings and commands (W3), shown while the

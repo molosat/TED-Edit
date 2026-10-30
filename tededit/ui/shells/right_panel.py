@@ -27,7 +27,9 @@ HIDDEN_COMMANDS = frozenset({
     "objects.cut", "objects.copy", "objects.paste",          # shortcuts and the Edit menu
     *(f"zones.{mode}" for mode in ZONE_MODES),               # the bar's zone mode control
     "paths.new", "paths.store", "paths.delete",              # the paths list's own buttons (X4)
-    "height.load_tip"})                                      # File > Import (X7)
+    "height.load_tip",                                       # File > Import (X7)
+    "presets.save", "presets.delete",                        # Tools > Brush presets (X8)
+    "checkpoints.jump", "checkpoints.diff", "checkpoints.delete"})   # the checkpoints list's buttons (X8)
 # The polygon fills (X2) apply and cancel from the paint tools' pages.
 EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save", "shape.apply", "shape.cancel"),
                   "passability": ("shape.apply", "shape.cancel"), "cinematics": ("tool.events",)}
@@ -46,7 +48,9 @@ SETTING_COMMANDS = {"zones.zone_mode": tuple(f"zones.{mode}" for mode in ZONE_MO
                     "paths.paths": ("paths.new", "paths.store", "paths.delete"),
                     # And the object layers list (Phase 8 X5).
                     "object_layers.rows": tuple(f"object_layers.{name}" for name in (
-                        "new", "rename", "delete", "assign", "unassign", "toggle_hidden", "toggle_locked"))}
+                        "new", "rename", "delete", "assign", "unassign", "toggle_hidden", "toggle_locked")),
+                    # And the checkpoints list (Phase 8 X8).
+                    "checkpoints.rows": ("checkpoints.jump", "checkpoints.diff", "checkpoints.delete")}
 # Commands placed inside a setting group rather than below the page.
 COMMAND_GROUPS = {
     **dict.fromkeys(("height.recompute", "height.load_png", "height.export_png"), "Height Map"),
@@ -68,8 +72,12 @@ COMMAND_GROUPS = {
 
 # Setting groups built only once their controller has something for them (the
 # lazy-widget rule): no hidden editor walks the theme or a switch before then.
-LAZY_GROUPS = {("height", "Brush image"): lambda controller: controller.tip is not None}
-LAZY_SIGNALS = {("height", "Brush image"): "tip"}
+LAZY_GROUPS = {("height", "Brush image"): lambda controller: controller.tip is not None,
+               # Brush presets (X8): built once the family has a preset.
+               **{(family, "Presets"): (lambda controller: bool(controller.hub.presets.names(controller.id)))
+                  for family in ("height", "texture", "passability")}}
+LAZY_SIGNALS = {("height", "Brush image"): "tip",
+                **{(family, "Presets"): "presets" for family in ("height", "texture", "passability")}}
 
 
 def lazy_pending(controller, setting) -> bool:
@@ -97,7 +105,8 @@ PREBUILD_DELAY_MS = 500
 def layer_setting(key):
     return key in ("protect.regions", "object_layers.rows") or (
         key.startswith("view.") and (key.endswith(("_visible", "_opacity"))
-                                     or key in ("view.faction_filter", "view.openness_class")))
+                                     or key in ("view.faction_filter", "view.openness_class",
+                                                "view.ranges_selection", "view.grid", "view.compass")))
 
 
 class RightPanel(QWidget):

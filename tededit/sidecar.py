@@ -49,6 +49,7 @@ from pathlib import Path
 
 from . import object_layers
 from . import paths as path_records
+from . import reference_image
 
 FORMAT = 1
 PATHS_FORMAT = 1
@@ -95,12 +96,14 @@ class Sidecar:
     # (("groups" or "layers", the map SHA-256 the section names), ...) as
     # loaded, until open or recovery binds the members (object_layers.check).
     member_maps: tuple = field(default=(), compare=False)
+    # M8: the reference image's placement (X8), or None.
+    reference: reference_image.Placement | None = None
 
     @property
     def empty(self) -> bool:
         return (not self.protect and not self.extra and not self.paths and not self.raw_items
                 and self.raw_top is None and not self.groups and not self.layers and not self.auto_layers
-                and not self.raw_members)
+                and not self.raw_members and self.reference is None)
 
 
 @dataclass(frozen=True)
@@ -198,6 +201,8 @@ def to_json(sidecar: Sidecar, *, roster=None, map_digest=None) -> dict:
         data["groups"] = object_layers.groups_to_json(sidecar, proofs, maps.get("groups"))
     if object_layers.has_layers(sidecar):
         data["layers"] = object_layers.layers_to_json(sidecar, proofs, maps.get("layers"))
+    if sidecar.reference is not None:
+        data["reference"] = reference_image.placement_to_json(sidecar.reference)
     return data
 
 
@@ -352,6 +357,19 @@ def _read_layers(data, context):
     if raw_layers:
         context["reasons"].append(f"{len(raw_layers)} unreadable layers kept but not used")
     return {"layers": layers, "auto_layers": autos}
+
+
+def _read_reference(data, context):
+    value = data["reference"]
+    placement = reference_image.placement_from_json(value)
+    if placement is None:
+        version = value.get("format") if isinstance(value, dict) else None
+        context["reasons"].append(
+            f"reference image format {version} is newer than this editor reads; kept as written"
+            if _is_int(version) and version > reference_image.REFERENCE_FORMAT
+            else "the reference image record is not readable; kept as written")
+        return None
+    return {"reference": placement}
 
 
 # The state of a sidecar file: the SHA-256 of its bytes, ABSENT when there is
@@ -510,14 +528,16 @@ def transform(sidecar: Sidecar, kind, *, dx=0, dy=0, angle=0.0, old_shape, new_s
         # Unreadable items cannot be moved: held, so no build applies them.
         reason = f"the map was changed by a {DROPS_RECORDS[kind]}"
         sidecar = replace(sidecar, raw_items=_harden_paths(replace(sidecar, paths=()), reason).raw_items)
+    sidecar, placed = _move_reference(sidecar, kind, dx=dx, dy=dy, angle=angle, old_shape=old_shape,
+                                      new_shape=new_shape)
     if not sidecar.protect and not sidecar.paths:
-        return sidecar, ()
-    messages = ()
+        return sidecar, placed
+    messages = placed
     if kind in DROPS_RECORDS and any(path.record is not None and not path.held() for path in sidecar.paths):
         count = sum(path.record is not None and not path.held() for path in sidecar.paths)
         sidecar = replace(sidecar, paths=tuple(path if path.held() else replace(path, record=None)
                                                for path in sidecar.paths))
-        messages = (f"{count} path apply records dropped by the {DROPS_RECORDS[kind]}",)
+        messages = (*placed, f"{count} path apply records dropped by the {DROPS_RECORDS[kind]}")
     if kind == "shift":
         tx, ty = dx * CELL, dy * CELL
         def move(x, y):
@@ -539,6 +559,18 @@ def transform(sidecar: Sidecar, kind, *, dx=0, dy=0, angle=0.0, old_shape, new_s
 
 
 DROPS_RECORDS = {"shift": "shift", "rotate": "rotation", "resize": "resize", "heightmap_load": "height map load"}
+
+
+def _move_reference(sidecar, kind, *, dx, dy, angle, old_shape, new_shape):
+    """The reference image moved as the regions move; one wholly off the
+    new grid is kept (it is a picture, not data on the grid), with a message."""
+    placement = sidecar.reference
+    if placement is None:
+        return sidecar, ()
+    placement = reference_image.moved(placement, kind, dx=dx, dy=dy, angle=angle, old_shape=old_shape)
+    messages = (("The reference image now lies outside the map; its placement is kept",)
+                if reference_image.off_grid(placement, new_shape) else ())
+    return replace(sidecar, reference=placement), messages
 
 
 def _harden_paths(sidecar: Sidecar, reason: str) -> Sidecar:
@@ -581,3 +613,5 @@ def _harden_layers(sidecar, reason):
 register(Section("paths", _read_paths, _paths_bound, _harden_paths))
 register(Section("groups", _read_groups, _groups_bound, _harden_groups))
 register(Section("layers", _read_layers, _layers_bound, _harden_layers))
+# M8: the reference image (X8) holds nothing bound to the map bytes.
+register(Section("reference", _read_reference, lambda sidecar: False, lambda sidecar, reason: sidecar))

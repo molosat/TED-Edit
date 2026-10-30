@@ -263,17 +263,23 @@ def test_draw_order(monkeypatch, tmp_path):
              "footprints": footprints.compute([(1, 7, 100.0, 100.0, 0.0, 0)], {7: (40., 40., -20., -20.)},
                                               (33, 33), world),
              "symmetry": symmetry_check.compute(heights, doc.layers, [], "X", world)}
+    from dataclasses import replace as _replace
+    from tededit import checkpoints
+    before = checkpoints.capture(doc)
+    shown["checkpoint"] = checkpoints.compute_diff(before, _replace(before, heights=heights), world)  # M8 X8
     scene, _renderer, _ = overlay_scene(monkeypatch)
     scene.set_slope(shown["slope"])
     scene.set_footprints(shown["footprints"])
     scene.set_tint("symmetry", shown["symmetry"])
     scene.set_tint("openness", shown["openness"])
+    scene.set_tint("checkpoint", shown["checkpoint"])
     scene.sync(CAMERA, 800, 600)
     meshes = {"slope": scene._slope[0], "footprints": scene._footprints[0],
-              "openness": scene._tints["openness"][0], "symmetry": scene._tints["symmetry"][0]}
+              "openness": scene._tints["openness"][0], "symmetry": scene._tints["symmetry"][0],
+              "checkpoint": scene._tints["checkpoint"][0]}
     order = {id(mesh): key for key, mesh in meshes.items()}
     drawn = [order[id(draw[1])] for draw in scene.zone_draws if id(draw[1]) in order]
-    assert drawn == ["slope", "openness", "footprints", "symmetry"]
+    assert drawn == ["slope", "openness", "footprints", "symmetry", "checkpoint"]
     mesh = scene._tints["openness"][0]
     scene.sync(CAMERA, 800, 600)
     assert scene._tints["openness"][0] is mesh             # rebuilt only for a new result
@@ -293,7 +299,8 @@ def test_gl_view_draws_the_tints_in_order(app, monkeypatch, tmp_path):
         monkeypatch.setattr(view, "_draw_tint", lambda prefix, overlay, mvp, alpha: drawn.append((prefix, overlay)))
         view.set_tint_overlay("openness", shown)
         view._draw_tints(None)
-        assert drawn == [("_slope", None), ("_openness", shown), ("_footprint", None), ("_symmetry", None)]
+        assert drawn == [("_slope", None), ("_openness", shown), ("_footprint", None), ("_symmetry", None),
+                         ("_checkpoint", None)]           # M8 X8: the checkpoint differences on top
     finally:
         view.cleanup(); view.deleteLater(); app.processEvents()
 

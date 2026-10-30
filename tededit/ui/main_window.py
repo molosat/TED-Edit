@@ -18,12 +18,13 @@ from pathlib import Path
 
 import numpy as np
 import shiboken6
-from PySide6.QtCore import QByteArray, QEvent, QSettings, QThreadPool, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QByteArray, QEvent, QSettings, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMainWindow, QMessageBox,
                                QPushButton, QTabWidget)
 
-from .. import brushes, collector, kernel
+from .. import brushes, collector, grid_lines, kernel, terrain_surface
+from .. import reference_image
 from .. import sidecar as sidecars
 from ..changes import FULL, object_delta
 from ..autosave import AutosaveDeferred, AutosaveStore
@@ -344,6 +345,8 @@ class MainWindow(QMainWindow):
         self.view = MapView(self)
         self.view.objects_controller = self.controllers.objects
         self.view.centre_camera_requested.connect(self.controllers.camera.centre_on)
+        self.view.terrain_pick_requested.connect(self._terrain_pick)
+        self.view.brush_wheel_requested.connect(self._brush_wheel)
         self.view.pending_track = self.controllers.tracks.pending
         self.view.pending_track_edited = self.controllers.tracks.pending_edited
         self.tabs.addTab(self.view, "2D Map")
@@ -403,9 +406,15 @@ class MainWindow(QMainWindow):
         self.controllers.overlays.footprints_changed.connect(self._push_footprints)
         self.controllers.overlays.openness_changed.connect(self._push_tints)
         self.controllers.overlays.symmetry_changed.connect(self._push_tints)
+        self.controllers.overlays.checkpoint_changed.connect(self._push_tints)
         self.controllers.objects.changed.connect(self._object_setting_changed)
         self.view.selection_changed.connect(self.controllers.objects.select)
         self.session.selection_changed.connect(self._set_selection)
+        self._range_radii = {}           # _range_context identity + (CRC,) -> range radius or None (X8)
+        # View > Grid (X8): the 3D mesh is rebuilt at idle, never in a stroke.
+        self._grid_dirty, self._grid_scheduled, self._grid_used = True, False, None
+        # The reference image (X8): its 3D drape is rebuilt at idle, never in a stroke.
+        self._reference_dirty, self._reference_scheduled, self._reference_key = True, False, None
         self._bind_object_visibility(self.view)
         self.view.cursor_moved.connect(self.update_readout)
         self.view.stroke_started.connect(self._begin_stroke)
@@ -447,6 +456,7 @@ class MainWindow(QMainWindow):
         self.controllers.session_controller.changed.connect(self._sync_modifier_status)
         self.controllers.objects.readout_changed.connect(self._update_object_status)
         self.controllers.objects.hidden_changed.connect(self._update_object_status)
+        self.controllers.objects.hidden_changed.connect(self._push_ranges)
         self.session.selection_changed.connect(self._update_object_status)
         self.session.document_edited.connect(self._budget_edited)
         self.session.document_replaced.connect(self._budget_replaced)
@@ -533,6 +543,10 @@ class MainWindow(QMainWindow):
         call_later(0, self, self.controllers.prefabs.reload)
         # The profile library (X6) too: a combo change never reads the file.
         call_later(0, self, self.controllers.profiles.load_library)
+        # So are the brush presets (X8).
+        call_later(0, self, self.controllers.presets.load_library)
+        # And the type favourites (X8).
+        call_later(0, self, self.controllers.favourites.load_library)
 
     def _prefab_armed_changed(self, armed):
         """A newly armed prefab's ghost assets and footprints load at idle
@@ -845,6 +859,180 @@ class MainWindow(QMainWindow):
         if name == "key_hints":
             self.key_hints_action.setChecked(self.controllers.view.get(name))
 
+    # -- Grid and compass (Phase 8 X8) ---------------------------------------
+
+    def _choose_grid(self):
+        action = self.sender()
+        if action is not None:
+            self.controllers.view.set("grid", action.data())
+        self._sync_grid_actions()       # a refused mode is unchecked again
+
+    def _set_compass(self, checked):
+        if self.controllers.view.get("compass") != checked:
+            self.controllers.view.set("compass", checked)
+        self._sync_grid_actions()
+
+    def _sync_grid_actions(self):
+        view = self.controllers.view
+        land = self._grid_land()
+        mode = view.get("grid")
+        for key, action in self.grid_actions.items():
+            action.setChecked(key == mode)
+            action.setEnabled(land)
+        with QSignalBlocker(self.compass_action):
+            self.compass_action.setChecked(bool(view.get("compass")))
+
+    def _grid_setting_changed(self, name):
+        """update_layers (every view setting) pushed the 2D step and the
+        compass already; a new step also rebuilds the 3D mesh at idle."""
+        if name in ("grid", "grid_units"):
+            self._grid_dirty = True
+            self._schedule_grid()
+        if name in ("grid", "grid_units", "compass"):
+            self._sync_grid_actions()
+
+    def _grid_land(self):
+        model = self.model
+        return model is not None and model.kind == "land" and model.heights is not None
+
+    _checkpoint_dialog = None
+
+    def show_checkpoints(self):
+        """Edit > Checkpoints...: Modern's History tab, or Legacy's dialog
+        (non-modal, built at the first use under the Legacy shell's binder)."""
+        shell = self.shell
+        if shell is None:
+            return False
+        if shell.name == "modern":
+            panel = shell.right_panel
+            panel.tabs.setCurrentWidget(panel.history)
+            return True
+        dialog = self._checkpoint_dialog
+        if dialog is None or dialog.binder is not shell.binder:
+            self._drop_checkpoint_dialog()
+            from .checkpoint_list import CheckpointDialog
+            dialog = self._checkpoint_dialog = CheckpointDialog(self, shell.binder)
+        dialog.show()
+        dialog.raise_()
+        return True
+
+    def _drop_checkpoint_dialog(self):
+        dialog, self._checkpoint_dialog = self._checkpoint_dialog, None
+        if dialog is not None:
+            dialog.close()
+            dialog.deleteLater()
+
+    def ask_reference(self, placement):
+        """Place reference image...: (x, y, scale, rotation, opacity percent),
+        or None when cancelled."""
+        from .view_dialogs import ReferenceDialog
+        dialog = ReferenceDialog(placement, self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return None
+            return dialog.values()
+        finally:
+            dialog.deleteLater()
+
+    def _reference_changed(self):
+        placement = self.controllers.reference.placement()
+        with QSignalBlocker(self.command_actions["reference.lock"]):
+            self.command_actions["reference.lock"].setChecked(bool(placement is not None and placement.locked))
+        self._push_reference()
+
+    def _push_reference(self, *_):
+        """The reference image to the 2D map now, and its 3D drape at idle
+        when the image, the placement, the layer or the ground changed."""
+        shown = self.controllers.reference.shown()
+        visible = bool(self._layer_state("reference")[0])
+        if shown is None or not visible:
+            self.view.set_reference(None, None)
+        else:
+            self.view.set_reference(shown[0].image_2d, shown[1])
+        key = (None, None) if shown is None or not visible else (id(shown[0]), shown[1])
+        if key != self._reference_key:
+            self._reference_key = key
+            self._reference_dirty = True
+        self._schedule_reference()
+
+    def _schedule_reference(self):
+        if self._reference_dirty and not self._reference_scheduled:
+            self._reference_scheduled = True
+            call_later(0, self, self._rebuild_reference)
+
+    def _rebuild_reference(self):
+        """The 3D drape from the latest heights and placement, at idle. An
+        open stroke leaves it dirty: the stroke's close resumes it (_resume_after_stroke)."""
+        self._reference_scheduled = False
+        terrain, document = self.terrain_view, self.document
+        if terrain is None or not hasattr(terrain, "set_reference"):
+            return                      # stays dirty: the 3D view's creation pushes it
+        history = getattr(document, "history", None)
+        if history is not None and history.stroke is not None:
+            return
+        self._reference_dirty = False
+        shown = self.controllers.reference.shown()
+        if (shown is None or not self._layer_state("reference")[0] or document is None
+                or document.heights is None):
+            terrain.set_reference(None, None, None, 0.0)
+            return
+        decoded, placement = shown
+        world = document.heights.astype(np.float64) * document.height_scale
+        vertices, quads = reference_image.drape(world, placement)
+        terrain.set_reference(decoded.rgba_3d, vertices, quads, placement.opacity)
+
+    def ask_grid_units(self, units):
+        """View > Grid > Custom grid...: the units, or None when cancelled."""
+        from .view_dialogs import GridUnitsDialog
+        dialog = GridUnitsDialog(units, self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return None
+            return dialog.units()
+        finally:
+            dialog.deleteLater()
+
+    def grid_step_3d(self):
+        """The step the 3D grid is drawn at (doubled over its segment cap)."""
+        return self._grid_used
+
+    def _push_grid(self, *_):
+        """View > Grid and Compass (X8): the 2D step now, the 3D mesh at idle."""
+        view = self.controllers.view
+        step = (grid_lines.step_for(view.get("grid"), view.get("grid_units"))
+                if self._grid_land() else None)
+        self.view.set_grid(step)
+        terrain = self.terrain_view
+        if terrain is not None and hasattr(terrain, "set_compass"):
+            terrain.set_compass(bool(view.get("compass")))
+        self._schedule_grid()
+
+    def _schedule_grid(self):
+        if self._grid_dirty and not self._grid_scheduled:
+            self._grid_scheduled = True
+            call_later(0, self, self._rebuild_grid)
+
+    def _rebuild_grid(self):
+        """The 3D grid mesh from the latest heights, at idle, on the 3D view's
+        own terrain triangles (terrain_surface). An open stroke leaves it
+        dirty: the stroke's close resumes it (_resume_after_stroke)."""
+        self._grid_scheduled = False
+        terrain, document = self.terrain_view, self.document
+        if terrain is None or not hasattr(terrain, "set_grid_lines"):
+            return                      # stays dirty: the 3D view's creation pushes it
+        history = getattr(document, "history", None)
+        if history is not None and history.stroke is not None:
+            return
+        self._grid_dirty = False
+        step = self.view.grid_step()
+        if step is None or document is None or document.heights is None:
+            self._grid_used = None
+            terrain.set_grid_lines(None)
+            return
+        world = document.heights.astype(np.float64) * document.height_scale
+        segments, self._grid_used = grid_lines.segments(world, step, surface=terrain_surface.of(terrain))
+        terrain.set_grid_lines(segments)
+
     def _sync_camera_mode(self, name):
         if name == "mode":
             for mode, action in self.camera_mode_actions.items():
@@ -945,6 +1133,9 @@ class MainWindow(QMainWindow):
         edit_menu = self.menuBar().addMenu("&Edit")
         self.undo_action = self._command_action(edit_menu, "edit.undo")
         self.redo_action = self._command_action(edit_menu, "edit.redo")
+        # Phase 8 X8: named session checkpoints.
+        self._command_action(edit_menu, "checkpoints.create")
+        self._command_action(edit_menu, "checkpoints.list")
         self.delete_action = self._command_action(edit_menu, "objects.delete")
         self.delete_decal_action = self._action(edit_menu, "Delete decal",
             self._delete_decal, "Delete")
@@ -956,6 +1147,10 @@ class MainWindow(QMainWindow):
         # Object editing (Phase 8 X3).
         edit_menu.addSeparator()
         self._command_action(edit_menu, "objects.replace_type")
+        # Phase 8 X8: type favourites.
+        self._command_action(edit_menu, "favourites.pin")
+        self._command_action(edit_menu, "favourites.unpin")
+        self.controllers.favourites.availability_changed.connect(self._sync_favourite_commands)
         self.arrange_menu = edit_menu.addMenu("Arrange")
         for command in ARRANGE_MENU:
             self._command_action(self.arrange_menu, command)
@@ -982,6 +1177,12 @@ class MainWindow(QMainWindow):
         self.map_properties_action = self._command_action(tools_menu, "map.properties")
         self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
         self._command_action(tools_menu, "tool.events")
+        # Named brush presets (X8): saved and deleted here, applied from each family's Presets group;
+        # before the passability and water resets, which stay last.
+        self.brush_presets_menu = tools_menu.addMenu("Brush presets")
+        self._command_action(self.brush_presets_menu, "presets.save")
+        self._command_action(self.brush_presets_menu, "presets.delete")
+        self.controllers.presets.availability_changed.connect(self._sync_preset_commands)
         self.reset_slopes_action = self._command_action(tools_menu, "passability.reset_slopes")
         self.reset_passability_action = self._command_action(tools_menu, "passability.reset")
         self.convert_water_action = self._command_action(tools_menu, "water.convert")
@@ -1018,6 +1219,34 @@ class MainWindow(QMainWindow):
         self.theme_menu = theme_menu
         self._command_action(theme_menu, "theme.dark")
         self._command_action(theme_menu, "theme.light")
+        # Phase 8 X8: View > Grid (four exclusive modes, Custom grid...) and Compass.
+        from ..controllers.view import GRID_MODES
+        self.grid_menu = view_menu.addMenu("Grid")
+        self.grid_actions = {}
+        self.grid_group = QActionGroup(self)
+        self.grid_group.setExclusive(True)
+        for mode in GRID_MODES:
+            action = self._action(self.grid_menu, mode, self._choose_grid)
+            action.setData(mode)
+            action.setCheckable(True)
+            self.grid_group.addAction(action)
+            self.grid_actions[mode] = action
+        self.grid_menu.addSeparator()
+        self._command_action(self.grid_menu, "view.grid_custom")
+        self.compass_action = QAction("Compass", self)
+        self.compass_action.setCheckable(True)
+        self.compass_action.setToolTip(self.controllers.view.setting("compass").tooltip)
+        self.compass_action.setStatusTip(self.controllers.view.setting("compass").tooltip)
+        self.compass_action.toggled.connect(self._set_compass)
+        view_menu.addAction(self.compass_action)
+        # Phase 8 X8: View > Reference image.
+        self.reference_menu = view_menu.addMenu("Reference image")
+        for command in ("reference.load", "reference.place", "reference.fit", "reference.lock", "reference.remove"):
+            self._command_action(self.reference_menu, command)
+        self.command_actions["reference.lock"].setCheckable(True)
+        self.controllers.reference.image_changed.connect(self._reference_changed)
+        self.controllers.view.changed.connect(self._grid_setting_changed)
+        self._sync_grid_actions()
         view_menu.addSeparator()
         settings_menu = self.menuBar().addMenu("&Settings")
         self._command_action(settings_menu, "hints.reset")
@@ -1071,6 +1300,37 @@ class MainWindow(QMainWindow):
             if command_id not in self.command_actions and (command.shortcut or command_id.startswith("camera.")):
                 self._command_action(None, command_id)
 
+
+    def _alt_family_controller(self):
+        from ..controllers.terrain import alt_family
+        family = alt_family(self.view.object_tool)
+        return self.controllers.by_id(family) if family else None
+
+    def _terrain_pick(self, x, y):
+        """The 2D Alt+click (P8-D10 a): the family's value under the cursor."""
+        controller = self._alt_family_controller()
+        if controller is not None:
+            controller.pick(x, y)
+
+    def _brush_wheel(self, notches, size):
+        """The 2D Alt+wheel (P8-D10 b): strength, or size with Shift."""
+        controller = self._alt_family_controller()
+        if controller is not None:
+            controller.wheel_adjust(notches, size)
+
+    def _sync_favourite_commands(self):
+        """Pin and Unpin follow the type to place and the library without a
+        full action pass (choosing a type is a click)."""
+        if not self._closed:
+            for command_id in ("favourites.pin", "favourites.unpin"):
+                self._sync_command(command_id)
+
+    def _sync_preset_commands(self):
+        """The presets commands follow the tool family and the library
+        without a full action pass (a tool change is a click)."""
+        if not self._closed:
+            for command_id in ("presets.save", "presets.delete"):
+                self._sync_command(command_id)
 
     def _make_profiles_menu(self, settings_menu):
         """Settings > Profiles (X6): one checkable action per profile (an
@@ -1330,6 +1590,7 @@ class MainWindow(QMainWindow):
 
     def _show_snapshot(self, model):
         self.model = model
+        self._grid_dirty = self._reference_dirty = True
         self._model_settings_revision = getattr(self.document, 'settings_revision', None)
         self._map_generation += 1
         self._drop_stale_map_tasks()
@@ -1454,6 +1715,10 @@ class MainWindow(QMainWindow):
     def update_layers(self, window=None):
         if self.model is None:
             return
+        self._push_ranges()
+        self._sync_grid_actions()
+        self._push_grid()
+        self._push_reference()
         self._update_raster(window)
         self.view.set_objects_visible(*self._layer_state("objects"))
         for family in self.view.feature_items:
@@ -1644,6 +1909,7 @@ class MainWindow(QMainWindow):
         plane = tuple(change.planes)
         if not stamp:
             if "heights" in change.planes:
+                self._grid_dirty = self._reference_dirty = True     # rebuilt at idle (X8), pushed below or here
                 with self.binder.batched() if self.shell is not None else nullcontext():
                     self._refresh_height_map()
             if "layers" in change.planes:
@@ -1661,6 +1927,8 @@ class MainWindow(QMainWindow):
             if document.lighting_stale and not self._height_stale:
                 self.controllers.session_controller.set("recompute_lighting", True)
             self._height_stale = document.lighting_stale
+            self._push_grid()
+            self._schedule_reference()
 
     def _recovery_needed(self, document):
         """A consumer raised during a notification: the chrome turn resyncs
@@ -1728,6 +1996,7 @@ class MainWindow(QMainWindow):
                                for name in ("heights", "layers", "passability", "light")))
         self._model_settings_revision = settings_revision
         if not object_only:
+            self._grid_dirty = self._reference_dirty = True
             self._refresh_height_map()
             self.view.refresh_ground_bounds(document)   # settings may have moved the bounds
             self._push_bounds()
@@ -1819,9 +2088,7 @@ class MainWindow(QMainWindow):
         return self.controllers.end_stroke()
 
     def _clear_stroke_gestures(self):
-        self.view._drawing = False
-        self.view._zone_drag = None
-        self.view._object_drag = False
+        self.view.stroke_gestures_closed()
         self.controllers.objects.end_drag()
         cancel = getattr(self.terrain_view, "cancel_gestures", None)
         if callable(cancel):
@@ -1847,12 +2114,24 @@ class MainWindow(QMainWindow):
 
     def _sequence_history_changed(self, kind, _document):
         # Cinematic and replay edits and undos; the map's refresh through
-        # _document_changed. A map stroke that closed releases held chrome.
+        # _document_changed. A map stroke that closed resumes what waited for it.
         if kind != "map":
             self._undo_target_changed()
-        elif self._chrome_pending and not self._closed and not self._chrome_held():
+        else:
+            self._resume_after_stroke()
+
+    def _resume_after_stroke(self):
+        """The one resume path for the window's work deferred until a stroke
+        ends: held chrome, the 3D grid and the reference drape. History
+        notifies at every stroke close, a stroke that changed nothing (and
+        so sent no closing change) included. The overlay
+        debounces need none: their timers re-arm while a stroke is open."""
+        if self._chrome_pending and not self._closed and not self._chrome_held():
             if not self._chrome_timer.isActive():
                 self._chrome_timer.start(0)
+        if getattr(getattr(self.document, "history", None), "stroke", None) is None:
+            self._schedule_grid()
+            self._schedule_reference()
 
     def _request_actions(self):
         if self._shell_refresh_depth or self._shell_refresh_notifications:
@@ -2193,6 +2472,7 @@ class MainWindow(QMainWindow):
             self.objects_dock.select_objectids(ids)
         if self.terrain_view is not None and hasattr(self.terrain_view, "set_selection"):
             self.terrain_view.set_selection(self._selection_order)
+        self._push_ranges()          # "Selection only", and moved objects' rings (X8)
         self._request_object_actions()
 
     def _dock_selection(self, objectids):
@@ -2267,15 +2547,105 @@ class MainWindow(QMainWindow):
         self.view.show_playable_bounds(bounds)
 
     def _push_tints(self):
-        """The Openness and Symmetry differences layers (X6) to the 2D map
-        and the 3D view: the results the overlay controller holds, or None."""
+        """The Openness and Symmetry differences layers (X6) and the
+        checkpoint differences (X8) to the 2D map and the 3D view: the
+        results the overlay controller holds, or None."""
         overlays = self.controllers.overlays
         view = self.terrain_view
         for key, overlay, image in (("openness", overlays.openness(), overlays.openness_image()),
-                                    ("symmetry", overlays.symmetry(), overlays.symmetry_image())):
+                                    ("symmetry", overlays.symmetry(), overlays.symmetry_image()),
+                                    ("checkpoint", overlays.checkpoint_diff(), overlays.checkpoint_image())):
             self.view.set_tint_image(key, image)
             if view is not None and hasattr(view, "set_tint_overlay"):
                 view.set_tint_overlay(key, overlay)
+
+    # -- Object ranges in 2D (Phase 8 X8) ----------------------------------
+
+    def _push_ranges(self, *_):
+        """The Object ranges rings to the 2D map, and the "Selection only"
+        ids to the 3D view: the radii the cache holds (the missing ones
+        resolve on a worker, whose arrival pushes again)."""
+        from .. import range_rings
+        document, model = self.document, self.model
+        view = self.terrain_view
+        hub = self.controllers
+        selection_only = bool(hub.view.get("ranges_selection"))
+        ids = frozenset(self.session.selection) if selection_only else None
+        if view is not None and hasattr(view, "set_range_ids"):
+            view.set_range_ids(ids)
+        if document is None or model is None or not self._layer_state("ranges")[0]:
+            self.view.set_range_rings(())
+            return
+        objects = document.objects
+        radii, unknown = self.cached_range_radii({o.type_crc for o in objects if o.type_crc is not None})
+        self.view.set_range_rings(range_rings.rings(objects, radii, hidden=hub.objects.hidden_ids(), ids=ids))
+        if unknown and self._ranges_reported is not document:
+            self._ranges_reported = document
+            self.statusBar().showMessage(f"{unknown} types' ranges unknown (no game data)")
+
+    _ranges_reported = None      # the document whose unknown ranges were reported
+
+    def _range_context(self):
+        """(identity, catalogue, kind): everything the range resolver reads
+        besides the type: the game, its XML catalogue and the map kind
+        (land-only behaviours such as TURRET give no ring in space). The
+        cache key, the job key and the delivery check are all built from
+        ``identity`` alone, so an input cannot be left out of one of them
+       .
+        The game generation leads, as every job key's second item."""
+        catalogue = self.template_provider.xml
+        kind = getattr(self.document, "kind", "land")
+        return (self._game_generation, id(catalogue), kind), catalogue, kind
+
+    def _range_key(self, type_crc, identity=None):
+        if identity is None:
+            identity = self._range_context()[0]
+        return identity + (type_crc,)
+
+    def cached_range_radii(self, types):
+        """(CRC -> range radius, unknown count) for the 2D Object ranges
+        rings: cached types only. A type with no name, no catalogue or an
+        XML error is unknown (no ring, counted); the missing ones resolve on
+        a worker (_resolve_range_radii). Nothing is resolved here."""
+        identity, catalogue, _kind = self._range_context()
+        if catalogue is None:
+            return {}, len(types)
+        cache = self._range_radii
+        radii, unknown, missing = {}, 0, []
+        for type_crc in types:
+            key = self._range_key(type_crc, identity)
+            if key not in cache:
+                missing.append(type_crc)
+            elif cache[key] is None:
+                unknown += 1
+            else:
+                radii[type_crc] = cache[key]
+        if missing:
+            self._resolve_range_radii(tuple(sorted(missing)))
+        return radii, unknown
+
+    def _resolve_range_radii(self, types):
+        identity, catalogue, kind = self._range_context()
+        key = ("range_radii", *identity, types)
+        if key in self._tasks:
+            return
+        crc = kernel.import_kernel_module("crc").eaw_crc32
+
+        def resolve():
+            from ..d3d import objects as d3d_objects
+            synth = kernel.import_kernel_module("ted_object_synth")
+            names = {crc(name): name for name in catalogue.definitions}
+            out = {}
+            for type_crc in types:
+                name = names.get(type_crc)
+                try:
+                    otype = (d3d_objects.resolve_type(synth, catalogue.definitions, name, type_crc, kind)
+                             if name is not None else None)
+                except Exception:
+                    otype = None            # an XML error: unknown
+                out[type_crc] = None if otype is None else float(otype.range_radius)
+            return out
+        self._start_task(key, resolve)
 
     def _footprint_cached(self, type_crc):
         """Whether ``type_crc``'s obstacle footprint is in the window's cache."""
@@ -3659,6 +4029,15 @@ class MainWindow(QMainWindow):
                     self.objects_dock.sync_categories()
                 self.statusBar().showMessage(f"XML object catalogue ready: {len(result.names)} types{self._mod_status()}")
                 self._start_thumbnails(result)
+        elif key[0] == "range_radii":
+            # Installed only for the inputs it was resolved from: the whole
+            # identity (game, catalogue, map kind) must still be current.
+            identity, types = key[1:-1], key[-1]
+            if identity == self._range_context()[0]:
+                if isinstance(result, Exception):
+                    result = dict.fromkeys(types)           # unknown, not empty
+                self._range_radii.update({self._range_key(t, identity): r for t, r in result.items()})
+                self._push_ranges()
         elif key[0] == "footprints":
             if isinstance(result, Exception):
                 self.statusBar().showMessage(f"Obstacle footprints unavailable. {result}")
@@ -3831,6 +4210,9 @@ class MainWindow(QMainWindow):
                     view.failed.connect(self._defer_terrain_failure)
                 self._connect_terrain_view(view)
                 self.terrain_view = view
+                self._grid_dirty = self._reference_dirty = True
+                self._push_grid()
+                self._schedule_reference()
                 self._sync_terrain_tool()
                 old = self.view_host.set_3d_widget(view)
                 if old is not None:
@@ -4731,6 +5113,8 @@ class MainWindow(QMainWindow):
     def _sync_shell_panels(self):
         """Fill a newly mounted shell's unbound panels from the live session;
         no controller is reconfigured."""
+        if self._checkpoint_dialog is not None and self._checkpoint_dialog.binder is not self.shell.binder:
+            self._drop_checkpoint_dialog()      # bound to the shell that left (X8)
         if self.shell.name == "legacy":
             self.shell.sync()
         elif self.shell.entry != "Settings":

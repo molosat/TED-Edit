@@ -1,7 +1,8 @@
 """Analysis overlays (Phase 8 P8-D6): layers that are off by default, computed
 in the background and drawn in 2D and 3D. M2 adds the slope heat map (X2),
 M3 the footprints (X3), M6 the Openness (chokes) and Symmetry differences
-layers (X6).
+layers (X6), M8 the checkpoint differences (X8, shown while
+``hub.checkpoints.diff_target`` is set).
 
 The computation runs on the host's ``run_background`` from copies of the
 planes taken on the GUI thread. A result is kept only when it is the latest
@@ -28,6 +29,8 @@ FOOTPRINT_PLANES = frozenset({"heights"})     # the 3D mesh sits on the terrain
 OPENNESS_PLANES = frozenset({"heights", "passability"})
 SYMMETRY_PLANES = frozenset({"heights", "layers"})
 SYMMETRY_SETTINGS = ("symmetry_tolerance", "symmetry_height_tolerance")
+CHECKPOINT_PLANES = frozenset({"heights", "layers", "passability"})
+CATALOGUE_TINTS = ("openness", "symmetry")     # the tints that read the game catalogue
 
 
 class _Tint:
@@ -58,6 +61,7 @@ class OverlayController(ToolController):
     footprint_selection_changed = Signal()
     openness_changed = Signal()
     symmetry_changed = Signal()
+    checkpoint_changed = Signal()
 
     def __init__(self, hub):
         super().__init__(hub)
@@ -78,8 +82,15 @@ class OverlayController(ToolController):
         self._footprint_timer.setInterval(DEBOUNCE_MS)
         self._footprint_timer.timeout.connect(self._footprints_debounced)
         self._tints = {"openness": _Tint(self, "openness", "Openness", self._openness_debounced),
-                       "symmetry": _Tint(self, "symmetry", "Symmetry differences", self._symmetry_debounced)}
+                       "symmetry": _Tint(self, "symmetry", "Symmetry differences", self._symmetry_debounced),
+                       "checkpoint": _Tint(self, "checkpoint", "Checkpoint differences",
+                                           self._checkpoint_debounced)}
         self._requests = {}        # layer -> its latest _Request (the host holds the delivery weakly)
+        # The checkpoint diff's freshness: its inputs are
+        # (target, document revision), and the document's own notifications,
+        # every stamp of a stroke and saves included, are what moves them.
+        self._watched_map = None
+        self._map_listener = self._map_notified
 
     def attached(self):
         self.hub.view.changed.connect(self._view_changed)
@@ -88,6 +99,8 @@ class OverlayController(ToolController):
         self.session.document_replaced.connect(self._replaced)
         self.session.document_edited.connect(self._edited)
         self.session.selection_changed.connect(self._selection_changed)
+        self.hub.checkpoints.diff_changed.connect(self._checkpoint_target_changed)
+        self._watch_map(self.session.map_document)
 
     # -- state ---------------------------------------------------------------
 
@@ -144,6 +157,7 @@ class OverlayController(ToolController):
     def _replaced(self, kind, _document):
         if kind != "map":
             return
+        self._watch_map(self.session.map_document)
         self.clear_slope()
         if self.slope_visible():
             self.request_slope()
@@ -392,10 +406,12 @@ class OverlayController(ToolController):
                 and doc.heights is not None and self.hub.session_controller.mirror_mode() != "Off")
 
     def _visible(self, key):
-        return self.openness_visible() if key == "openness" else self.symmetry_visible()
+        return {"openness": self.openness_visible, "symmetry": self.symmetry_visible,
+                "checkpoint": self.checkpoint_visible}[key]()
 
     def _request(self, key):
-        return self.request_openness() if key == "openness" else self.request_symmetry()
+        return {"openness": self.request_openness, "symmetry": self.request_symmetry,
+                "checkpoint": self.request_checkpoint}[key]()
 
     def clear_openness(self):
         self._clear("openness")
@@ -427,7 +443,8 @@ class OverlayController(ToolController):
         return False
 
     def _tint_signal(self, key):
-        return self.openness_changed if key == "openness" else self.symmetry_changed
+        return {"openness": self.openness_changed, "symmetry": self.symmetry_changed,
+                "checkpoint": self.checkpoint_changed}[key]
 
     def _session_changed(self, name):
         if name != "mirror":
@@ -443,6 +460,7 @@ class OverlayController(ToolController):
 
     def _tints_edited(self, document):
         change = getattr(document, "change", None)
+        # The checkpoint diff is not here: _map_notified sees every change.
         for key, planes in (("openness", OPENNESS_PLANES), ("symmetry", SYMMETRY_PLANES)):
             if not self._visible(key):
                 continue
@@ -469,8 +487,12 @@ class OverlayController(ToolController):
         if self._visible(key):
             self._request(key)
 
+    def _checkpoint_debounced(self):
+        self._tint_debounced("checkpoint")
+
     def _start(self, key, serial, document, inputs, operation):
-        delivered = self._openness_delivered if key == "openness" else self._symmetry_delivered
+        delivered = {"openness": self._openness_delivered, "symmetry": self._symmetry_delivered,
+                     "checkpoint": self._checkpoint_delivered}[key]
         return self._launch(key, _Request(delivered, serial, document, inputs), operation)
 
     def tint_unknown(self, key):
@@ -517,10 +539,10 @@ class OverlayController(ToolController):
         self.clear_footprints()
         if self.footprints_visible():
             self._footprint_timer.start()
-        for key, tint in self._tints.items():
+        for key in CATALOGUE_TINTS:
             self._clear(key)
             if self._visible(key):
-                tint.timer.start()
+                self._tints[key].timer.start()
 
     def _next_serial(self, key, inputs):
         """A new request for ``inputs``: anything in flight is stale, and a
@@ -586,7 +608,8 @@ class OverlayController(ToolController):
         from the one its latest request read (the window also calls this
         after edits that keep the catalogue)."""
         identity = None
-        for key, tint in self._tints.items():
+        for key in CATALOGUE_TINTS:
+            tint = self._tints[key]
             if not self._visible(key):
                 continue
             identity = identity or self._game_identity()
@@ -642,6 +665,9 @@ class OverlayController(ToolController):
         document, inputs = request.document, request.inputs
         if (request.serial != tint.serial or document is not self.session.map_document or not self._visible(key)
                 or inputs != current):
+            if (key == "checkpoint" and request.serial == tint.serial and document is self.session.map_document
+                    and self._visible(key)):
+                tint.timer.start()     # the latest request missed its inputs: never left without a pending one
             return False
         if document.history.stroke is not None:
             # A stroke or drag opened after the request: its edits never
@@ -655,10 +681,87 @@ class OverlayController(ToolController):
         tint.result, tint.image = result
         tint.shown = inputs
         self._tint_signal(key).emit()
-        if tint.announce:
+        if tint.announce or key == "checkpoint":     # the diff's summary at each fresh delivery
             tint.announce = False
             self.report("info", tint.result.summary)
         return True
+
+    # -- checkpoint differences (X8) --------------------------------------------
+
+    def checkpoint_diff(self):
+        return self._tints["checkpoint"].result
+
+    def checkpoint_image(self):
+        return self._tints["checkpoint"].image
+
+    def checkpoint_visible(self):
+        return self.session.map_document is not None and self.hub.checkpoints.diff_target is not None
+
+    def _checkpoint_target_changed(self):
+        if self.checkpoint_visible():
+            self._clear("checkpoint")
+            self.request_checkpoint()
+        else:
+            self._clear("checkpoint")
+
+    def _watch_map(self, document):
+        """Listen to ``document``'s own notifications (and stop listening to
+        the previous map's): the session holds a stroke's stamps back until
+        release, but a shown diff must go at the first one."""
+        old = self._watched_map
+        if old is document:
+            return
+        callbacks = getattr(old, "callbacks", None)
+        if callbacks is not None and self._map_listener in callbacks:
+            callbacks.remove(self._map_listener)
+        self._watched_map = None
+        callbacks = getattr(document, "callbacks", None)
+        if callbacks is not None:
+            callbacks.append(self._map_listener)
+            self._watched_map = document
+
+    def _map_notified(self, document):
+        """Every notification moves the revision, so the diff's inputs: the
+        shown diff is cleared in both views and anything in flight is stale;
+        the recompute is debounced, and the debounce waits for a stroke's end."""
+        if document is not self.session.map_document or not self.checkpoint_visible():
+            return
+        tint = self._tints["checkpoint"]
+        tint.serial += 1
+        if tint.result is not None or tint.image is not None:
+            tint.result = tint.image = tint.shown = None
+            self.checkpoint_changed.emit()
+        tint.timer.start()
+
+    def _checkpoint_inputs(self):
+        doc = self.session.map_document
+        return (id(self.hub.checkpoints.diff_target), None if doc is None else doc.revision)
+
+    def request_checkpoint(self):
+        """Compare the shown checkpoint's snapshot with the map now: the
+        current state is copied here, on the GUI thread, and compared on
+        the host's background pool."""
+        if not self.checkpoint_visible():
+            return False
+        from .. import checkpoints
+        doc = self.session.map_document
+        target = self.hub.checkpoints.diff_target
+        inputs = self._checkpoint_inputs()
+        serial = self._next_serial("checkpoint", inputs)
+        after = checkpoints.capture(doc)
+        before, name, scale = target.snapshot, target.name, doc.height_scale
+
+        def operation():
+            try:
+                world = None if after.heights is None else after.heights.astype(np.float32) * np.float32(scale)
+                result = checkpoints.compute_diff(before, after, world, name=name)
+                return result, (_image(result.rgba) if result.rgba.size else None)
+            except Exception as exc:      # delivered as a failure with its reason
+                return exc
+        return self._start("checkpoint", serial, doc, inputs, operation)
+
+    def _checkpoint_delivered(self, result, request):
+        return self._tint_delivered("checkpoint", result, request, self._checkpoint_inputs())
 
 
 def _image(rgba):

@@ -5,6 +5,7 @@ from time import perf_counter_ns
 import numpy as np
 import pytest
 
+from tededit import terrain_surface
 from tededit.brushes import Brush
 from tededit.brush_outline import brush_outline
 from tededit.d3d.overlays import pick_terrain
@@ -63,8 +64,10 @@ def reference_brush_outline(heights, centre_world, brush):
     if len(paths) > 1 and np.allclose(paths[-1][-1], paths[0][0], rtol=0, atol=1e-7):
         paths[0] = paths[-1]+paths[0][1:]
         paths.pop()
-    return tuple(np.ascontiguousarray([(x, y, sample_height(heights, x, y)+.1) for x, y in path],
-                                      dtype=np.float32) for path in paths)
+    # Draped as the outline is: on the triangles, split at
+    # their rows, columns and diagonals (test_terrain_surface checks those).
+    return tuple(terrain_surface.D3D.polyline(heights, np.asarray(path)[:, :2], .1).astype(np.float32)
+                 for path in paths)
 
 
 def _bilinear(heights, x, y):

@@ -549,8 +549,12 @@ def browser_layout_errors(window, browser):
 
 @pytest.mark.skipif(os.environ.get("TEDEDIT_SCALING_CHILD") != "1", reason="run by fresh DPI subprocess")
 @pytest.mark.parametrize("size", ((1024, 768), (1280, 800), (1280, 684)))
-def test_objects_minimum_window_child(layout_font, modern_objects, app, size):
+def test_objects_minimum_window_child(layout_font, modern_objects, app, size, monkeypatch):
     window = modern_objects
+    # The widest chip row: a pinned type shows the Favourites chip (Phase 8 X8).
+    pinned = window.controllers.objects.placement_choices()[0].value.name
+    monkeypatch.setattr(window.controllers.favourites, "names", lambda kind: (pinned,))
+    window.shell.browser.favourites_changed()
     if size[1] < 768:
         window.setMinimumSize(*size)
     window.resize(*size); app.processEvents()

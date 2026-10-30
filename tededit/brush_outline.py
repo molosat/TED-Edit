@@ -1,7 +1,9 @@
-"""Shape-aware brush support boundary, clipped and draped on the terrain."""
+"""Shape-aware brush support boundary, clipped and draped on the terrain
+triangles the view draws (terrain_surface)."""
 import math
 import numpy as np
-from .terrain import HeightfieldGeometry, sample_heights
+from . import terrain_surface
+from .terrain import HeightfieldGeometry
 
 
 _CORNERS = np.array(((-1, -1), (1, -1), (1, 1), (-1, 1), (-1, -1)), dtype=float)
@@ -21,7 +23,13 @@ def outline_unit(brush):
     return _SQUARE if brush.shape == "square" else _CIRCLE
 
 
-def brush_outline(heights, centre_world, brush):
+OUTLINE_LIFT = .1
+
+
+def brush_outline(heights, centre_world, brush, surface=terrain_surface.D3D):
+    """The outline's paths as float32 (n, 3) points: clipped to the map and
+    split at every row, column and diagonal of ``surface`` (the view's
+    terrain triangles) it crosses, OUTLINE_LIFT above them."""
     if heights is None or brush is None:
         return ()
     geometry = heights if isinstance(heights, HeightfieldGeometry) else HeightfieldGeometry(heights)
@@ -59,8 +67,4 @@ def brush_outline(heights, centre_world, brush):
     if len(paths) > 1 and np.all(abs(paths[-1][-1]-paths[0][0]) <= 1e-7):
         paths[0] = np.vstack((paths[-1], paths[0][1:]))
         paths.pop()
-    xy = np.concatenate(paths)
-    vertices = np.empty((len(xy), 3), dtype=np.float32)
-    vertices[:, :2] = xy
-    vertices[:, 2] = sample_heights(heights, xy[:, 0], xy[:, 1])+.1
-    return tuple(np.split(vertices, np.cumsum([len(path) for path in paths[:-1]])))
+    return tuple(surface.polyline(heights, path, OUTLINE_LIFT).astype(np.float32) for path in paths)

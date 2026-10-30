@@ -1958,8 +1958,10 @@ class MapDocument:
         # confirms the count of protected vertices changed (X1); Rotate,
         # Shift and Resize move the regions with the map.
         moved, messages = self.sidecar, ()
-        if self.sidecar.protect or self.sidecar.paths or self.sidecar.raw_items:
-            # Paths move with the map too (X4); only regions are counted.
+        if (self.sidecar.protect or self.sidecar.paths or self.sidecar.raw_items
+                or self.sidecar.reference is not None):
+            # Paths (X4) and the reference image (X8) move with the map too;
+            # only regions are counted.
             moved, messages, count = self._transform_sidecar(operation, opened)
             if confirm is not None and self.sidecar.protect:
                 changed = count()

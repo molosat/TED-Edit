@@ -42,6 +42,9 @@ class History:
         self._undo: list[Stroke] = []
         self._redo: list[Stroke] = []
         self.stroke: Stroke | None = None
+        # Entries trimmed off the bottom of the undo stack at the cap, ever
+        # (Phase 8 X8: an initial-state checkpoint leaves at the first).
+        self.evicted = 0
         self.callbacks = []
         # (entry, "before" | "after", serial) of the latest undo or redo.
         self.last_restored = None
@@ -159,6 +162,7 @@ class History:
             object_changed = entry.objects_before != entry.objects_after
         if (changes or object_changed) and self.max_entries:
             self._undo.append(entry)
+            self.evicted += max(0, len(self._undo) - self.max_entries)
             self._drop(self._undo[:-self.max_entries])
             del self._undo[:-self.max_entries]
         closed = getattr(self.document, "_stroke_closed", None)

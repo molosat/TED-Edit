@@ -353,9 +353,10 @@ def test_an_unreadable_groups_or_layers_section_refuses_moving_transforms(transf
 
 
 def test_every_versioned_section_is_registered():
-    """A section gets the shared rules by registering: paths, groups and
-    layers are all there, each with its reader, binding and hardening."""
-    assert list(sidecars.SECTIONS) == ["paths", "groups", "layers"]
+    """A section gets the shared rules by registering: paths, groups,
+    layers and the reference image (Phase 8 X8) are all there, each with its
+    reader, binding and hardening."""
+    assert list(sidecars.SECTIONS) == ["paths", "groups", "layers", "reference"]
     for section in sidecars.SECTIONS.values():
         assert callable(section.read) and callable(section.bound) and callable(section.harden)
 

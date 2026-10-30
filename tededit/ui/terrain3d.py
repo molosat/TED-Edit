@@ -17,6 +17,7 @@ from PySide6.QtGui import QOffscreenSurface, QResizeEvent, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication, QWidget
 
+from .. import terrain_surface
 from ..model import MapModel
 from ..feature_preview import track_mesh, _texture
 from ..terrain import (CELL_SIZE, TEXTURE_REPEAT_CELLS, TEXTURE_SIZE,
@@ -208,6 +209,28 @@ out vec4 colour;
 void main() { colour = vec4(marker_colour, opacity > 0.0 ? opacity : 1.0); }
 """
 
+# Phase 8 X8: the reference image draped on the terrain; fragments outside
+# the image (its (u, v) outside [0, 1]) are discarded.
+_REFERENCE_VERTEX = """#version 330 core
+layout(location=0) in vec3 position;
+layout(location=1) in vec2 uv;
+uniform mat4 mvp;
+out vec2 image_uv;
+void main() { gl_Position = mvp * vec4(position,1.0); image_uv = uv; }
+"""
+_REFERENCE_FRAGMENT = """#version 330 core
+in vec2 image_uv;
+uniform sampler2D image;
+uniform float opacity;
+out vec4 colour;
+void main() {
+    if (image_uv.x < 0.0 || image_uv.x > 1.0 || image_uv.y < 0.0 || image_uv.y > 1.0) discard;
+    vec4 texel = texture(image, image_uv);
+    colour = vec4(texel.rgb, texel.a * opacity);
+}
+"""
+REFERENCE_UNIT = 6
+
 
 def gl_quad_indices(indices):
     """Re-split zone_tint_mesh's quads (corners 0,0 1,0 1,1 0,1) along this
@@ -314,6 +337,8 @@ from .viewport_input import (CameraSurface, CinematicOverlays, FeatureOverlays, 
 class Terrain3DView(CameraSurface, QOpenGLWidget):
     """OpenGL terrain presentation and the shared viewport editing adapter."""
 
+    TERRAIN_SURFACE = terrain_surface.GL     # build_mesh's diagonal: overlays on the terrain follow it
+
     orbit_changed = Signal(object)
     camera_changed = Signal(object)
     stroke_started = Signal(float, float, str)
@@ -359,7 +384,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         # Phase 8 X6: the Openness and Symmetry differences tints, uploaded
         # once per result, by key.
         self._tint_overlays = {}
-        for prefix in ("_openness", "_symmetry"):
+        for prefix in ("_openness", "_symmetry", "_checkpoint"):
             setattr(self, prefix + "_vao", 0)
             setattr(self, prefix + "_vbo", 0)
             setattr(self, prefix + "_ebo", 0)
@@ -373,6 +398,20 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._cinematic_marker_rows = None     # (key, geometry, rows): the per-frame cinematic markers
         self._drag_preview = {}
         self._object_vao = self._object_vbo = 0
+        # Phase 8 X8: View > Grid's draped lines (uploaded once per segments
+        # array) and View > Compass (drawn from each frame's matrices).
+        self._grid_lines = None
+        self._grid_vao = self._grid_vbo = 0
+        self._grid_count, self._grid_for = 0, None
+        self._compass_visible = False
+        self._compass_vao = self._compass_vbo = 0
+        # The reference image (X8): (rgba, vertices, triangles, opacity) as set,
+        # its texture (uploaded once per rgba) and mesh (once per vertices).
+        self._reference = None
+        self._reference_program = self._reference_tex = 0
+        self._reference_tex_for = None
+        self._reference_vao = self._reference_vbo = self._reference_ebo = 0
+        self._reference_count, self._reference_for = 0, None
         self._textures = None
         self._slot_images = {}
         self._overlay = None
@@ -667,7 +706,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                 points = corners[list(edges)]
                 parts.append(np.c_[points, np.tile((1., 0., 1.), (24, 1))])
         lines = object_overlay_lines(state, self._heightfield_geometry() if self._model is not None
-                                      and self._model.heights is not None else None)
+                                      and self._model.heights is not None else None, surface=self.TERRAIN_SURFACE)
         if len(lines): parts.append(np.c_[lines[:, :3], np.tile((1., 1., 0.), (len(lines), 1))])
         for _, (x, y, z), heading in ghost_list(state):
             angle = math.radians(heading)
@@ -705,6 +744,37 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._footprint_overlay = overlay
             self.request_frame()
 
+    def set_grid_lines(self, segments):
+        """View > Grid (X8): float32 (n, 2, 3) draped segments, or None."""
+        if segments is not self._grid_lines:
+            self._grid_lines = segments
+            self.request_frame()
+
+    def grid_line_count(self):
+        return 0 if self._grid_lines is None else len(self._grid_lines)
+
+    def set_reference(self, rgba, vertices, quads, opacity):
+        """The reference image (X8): an RGBA texture draped on the terrain
+        (reference_image.drape's vertices and quads, split here along this
+        view's terrain diagonal, build_mesh's); ``rgba`` None draws nothing."""
+        if rgba is None:
+            self._reference = None
+        else:
+            self._reference = (rgba, vertices, self.TERRAIN_SURFACE.triangles(quads), float(opacity))
+        self.request_frame()
+
+    def reference_triangle_count(self):
+        return 0 if self._reference is None else len(self._reference[2]) // 3
+
+    def set_compass(self, visible):
+        """View > Compass (X8): drawn last in each frame, depth test off."""
+        if bool(visible) != self._compass_visible:
+            self._compass_visible = bool(visible)
+            self.request_frame()
+
+    def compass_visible(self):
+        return self._compass_visible
+
     def set_tint_overlay(self, key, overlay):
         """An X6 tint ("openness" or "symmetry"): its result or None."""
         if overlay is not self._tint_overlays.get(key):
@@ -734,7 +804,9 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         points = np.asarray([(tuple(p[:3]) + (0., 0., 0.))[:3] for p in model.tracks[index].points], np.float64)
         if not len(points):
             return np.zeros((0, 6), np.float32)
-        points[:, 2] = [max(z, self.ground_height_at(x, y) + 1.) for x, y, z in points]
+        if model.heights is not None:          # the markers' ground: this view's triangles
+            ground = self.TERRAIN_SURFACE.heights_at(self._heightfield_geometry().heights, points[:, 0], points[:, 1])
+            points[:, 2] = np.maximum(points[:, 2], ground + 1.)
         parts = [_cross(p, 6, YELLOW if i == point else GREEN, flag=12.) for i, p in enumerate(points)]
         if len(points) > 1:
             ends = np.stack([points[:-1], points[1:]], axis=1).reshape(-1, 3)
@@ -757,10 +829,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         cached = self._feature_rows
         if cached is not None and cached[0] == key:
             return cached[2]
-        parts = [overlays.feature_overlay_lines(self._feature_overlays, geometry), self._track_selection_rows(),
-                 overlays.cinematic_path_lines(self._cinematic_overlays, geometry)]
+        surface = self.TERRAIN_SURFACE
+        parts = [overlays.feature_overlay_lines(self._feature_overlays, geometry, surface), self._track_selection_rows(),
+                 overlays.cinematic_path_lines(self._cinematic_overlays, geometry, surface)]
         if zones:
-            parts.append(overlays.zone_centre_lines(zones, None if geometry is None else geometry.heights))
+            parts.append(overlays.zone_centre_lines(zones, None if geometry is None else geometry.heights, surface))
         rows = rgb_rows(np.concatenate(parts))
         self._feature_rows = (key, held, rows)
         return rows
@@ -776,7 +849,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         cached = self._cinematic_marker_rows
         if cached is not None and cached[0] == key:
             return cached[2]
-        rows = rgb_rows(overlays.cinematic_marker_lines(self._cinematic_overlays, geometry))
+        rows = rgb_rows(overlays.cinematic_marker_lines(self._cinematic_overlays, geometry, self.TERRAIN_SURFACE))
         self._cinematic_marker_rows = (key, geometry, rows)
         return rows
 
@@ -1115,16 +1188,22 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def _delete_mesh(self) -> None:
         buffers = [n for n in (self._vbo, self._ebo, self._marker_vbo, getattr(self, '_brush_vbo', 0), getattr(self, '_object_vbo', 0),
+                               getattr(self, '_grid_vbo', 0), getattr(self, '_compass_vbo', 0),
+                               getattr(self, '_reference_vbo', 0), getattr(self, '_reference_ebo', 0),
                                getattr(self, '_zone_vbo', 0), getattr(self, '_zone_ebo', 0),
                                getattr(self, '_shape_vbo', 0), getattr(self, '_shape_ebo', 0),
                                getattr(self, '_slope_vbo', 0), getattr(self, '_slope_ebo', 0),
                                getattr(self, '_footprint_vbo', 0), getattr(self, '_footprint_ebo', 0),
                                getattr(self, '_openness_vbo', 0), getattr(self, '_openness_ebo', 0),
-                               getattr(self, '_symmetry_vbo', 0), getattr(self, '_symmetry_ebo', 0)) if n]
+                               getattr(self, '_symmetry_vbo', 0), getattr(self, '_symmetry_ebo', 0),
+                               getattr(self, '_checkpoint_vbo', 0), getattr(self, '_checkpoint_ebo', 0)) if n]
         arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0),
+                              getattr(self, '_grid_vao', 0), getattr(self, '_compass_vao', 0),
+                              getattr(self, '_reference_vao', 0),
                               getattr(self, '_zone_vao', 0), getattr(self, '_shape_vao', 0),
                               getattr(self, '_slope_vao', 0), getattr(self, '_footprint_vao', 0),
-                              getattr(self, '_openness_vao', 0), getattr(self, '_symmetry_vao', 0)) if n]
+                              getattr(self, '_openness_vao', 0), getattr(self, '_symmetry_vao', 0),
+                              getattr(self, '_checkpoint_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
@@ -1133,6 +1212,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             GL.glDeleteTextures([self._corners_tex])
         self._brush_vao = self._brush_vbo = 0
         self._object_vao = self._object_vbo = 0
+        self._grid_vao = self._grid_vbo = 0
+        self._grid_count, self._grid_for = 0, None
+        self._compass_vao = self._compass_vbo = 0
+        self._reference_vao = self._reference_vbo = self._reference_ebo = 0
+        self._reference_count, self._reference_for = 0, None
         self._zone_vao = self._zone_vbo = self._zone_ebo = 0
         self._zone_dirty = True
         self._shape_vao = self._shape_vbo = self._shape_ebo = 0
@@ -1141,7 +1225,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._slope_count, self._slope_for = 0, None
         self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
         self._footprint_count, self._footprint_for = 0, None
-        for prefix in ("_openness", "_symmetry"):
+        for prefix in ("_openness", "_symmetry", "_checkpoint"):
             setattr(self, prefix + "_vao", 0)
             setattr(self, prefix + "_vbo", 0)
             setattr(self, prefix + "_ebo", 0)
@@ -1155,12 +1239,16 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._delete_mesh()
         self._delete_tracks()
         textures = [n for n in (self._terrain_tex, self._overlay_tex, self._features_tex,
-                               self._features_multiply_tex, self._features_additive_tex) if n]
+                               self._features_multiply_tex, self._features_additive_tex,
+                               getattr(self, "_reference_tex", 0)) if n]
         if textures:
             GL.glDeleteTextures(textures)
-        for program in (self._program, self._marker_program, self._track_program):
+        for program in (self._program, self._marker_program, self._track_program,
+                        getattr(self, "_reference_program", 0)):
             if program:
                 GL.glDeleteProgram(program)
+        self._reference_program = self._reference_tex = 0
+        self._reference_tex_for = None
         self._terrain_tex = self._overlay_tex = self._features_tex = self._program = self._marker_program = 0
         self._features_multiply_tex = self._features_additive_tex = 0
         self._track_program = 0
@@ -1429,6 +1517,115 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         GL.glDrawArrays(GL.GL_LINES, 0, self._brush_count)
         self._draw_calls += 1
 
+    GRID_RGB = (0.6, 0.6, 0.6)
+
+    def _draw_reference(self, mvp):
+        """The reference image (X8): its texture on REFERENCE_UNIT, alpha
+        blended at its opacity, depth-tested and never depth-written."""
+        source = self._reference
+        if source is None or not len(source[2]):
+            return
+        rgba, vertices, indices, opacity = source
+        if not self._reference_program:
+            self._reference_program = self._compile(_REFERENCE_VERTEX, _REFERENCE_FRAGMENT)
+        GL.glActiveTexture(GL.GL_TEXTURE0 + REFERENCE_UNIT)
+        if self._reference_tex_for is not rgba:
+            if not self._reference_tex:
+                self._reference_tex = int(GL.glGenTextures(1))
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self._reference_tex)
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+            h, w = rgba.shape[:2]
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE,
+                            np.ascontiguousarray(rgba))
+            GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+            self._reference_tex_for = rgba
+        else:
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self._reference_tex)
+        if not self._reference_vao:
+            self._reference_vao = GL.glGenVertexArrays(1)
+            self._reference_vbo, self._reference_ebo = GL.glGenBuffers(2)
+        GL.glBindVertexArray(self._reference_vao)
+        if self._reference_for is not vertices:
+            rows = np.ascontiguousarray(vertices, dtype=np.float32)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._reference_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows, GL.GL_STATIC_DRAW)
+            flat = np.ascontiguousarray(indices, dtype=np.uint32)
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, self._reference_ebo)
+            GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, flat.nbytes, flat, GL.GL_STATIC_DRAW)
+            self._attributes((3, 2))
+            self._reference_count, self._reference_for = len(flat), vertices
+        program = self._reference_program
+        GL.glUseProgram(program)
+        GL.glUniformMatrix4fv(GL.glGetUniformLocation(program, "mvp"), 1, False,
+                             np.ascontiguousarray(mvp, dtype=np.float32))
+        GL.glUniform1i(GL.glGetUniformLocation(program, "image"), REFERENCE_UNIT)
+        GL.glUniform1f(GL.glGetUniformLocation(program, "opacity"), opacity)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glDepthMask(GL.GL_FALSE)
+        try:
+            GL.glDrawElements(GL.GL_TRIANGLES, self._reference_count, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+            self._draw_calls += 1
+        finally:
+            GL.glDepthMask(GL.GL_TRUE)
+            GL.glDisable(GL.GL_BLEND)
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+
+    def _draw_grid(self, mvp):
+        """View > Grid (X8): one VBO, uploaded once per segments array."""
+        segments = self._grid_lines
+        if segments is None or not len(segments):
+            return
+        if not self._grid_vao:
+            self._grid_vao = GL.glGenVertexArrays(1)
+            self._grid_vbo = GL.glGenBuffers(1)
+        GL.glBindVertexArray(self._grid_vao)
+        if self._grid_for is not segments:
+            points = np.asarray(segments, np.float32).reshape(-1, 3)
+            rows = np.ascontiguousarray(np.c_[points, np.tile(self.GRID_RGB, (len(points), 1))], dtype=np.float32)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._grid_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows, GL.GL_STATIC_DRAW)
+            self._attributes((3, 3))
+            self._grid_count, self._grid_for = len(rows), segments
+        GL.glUseProgram(self._marker_program)
+        GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False,
+                             np.ascontiguousarray(mvp, dtype=np.float32))
+        GL.glDrawArrays(GL.GL_LINES, 0, self._grid_count)
+        self._draw_calls += 1
+
+    def _draw_compass(self):
+        """View > Compass (X8): the arrows from this frame's matrices, last,
+        with the depth test off."""
+        if not self._compass_visible or not self._marker_program:
+            return
+        from .. import compass
+        width, height = self.view_size()
+        _, view, projection = self.effective_camera.matrices(width, height)
+        segments, colours = compass.segments(view, projection, width, height)
+        rgb = np.stack(((colours >> 16) & 0xFF, (colours >> 8) & 0xFF, colours & 0xFF), axis=1) / 255.0
+        rows = np.ascontiguousarray(np.c_[segments.reshape(-1, 3), np.repeat(rgb, 2, axis=0)], dtype=np.float32)
+        if not self._compass_vao:
+            self._compass_vao = GL.glGenVertexArrays(1)
+            self._compass_vbo = GL.glGenBuffers(1)
+        GL.glBindVertexArray(self._compass_vao)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._compass_vbo)
+        GL.glBufferData(GL.GL_ARRAY_BUFFER, rows.nbytes, rows, GL.GL_DYNAMIC_DRAW)
+        self._attributes((3, 3))
+        GL.glUseProgram(self._marker_program)
+        GL.glUniformMatrix4fv(GL.glGetUniformLocation(self._marker_program, "mvp"), 1, False, self._mvp())
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        try:
+            GL.glDrawArrays(GL.GL_LINES, 0, len(rows))
+        finally:
+            GL.glEnable(GL.GL_DEPTH_TEST)
+        self._draw_calls += 1
+        GL.glBindVertexArray(0)
+        GL.glUseProgram(0)
+
     def _draw_object_lines(self, vertices, mvp):
         if not len(vertices): return
         if not self._object_vao:
@@ -1456,12 +1653,13 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def _draw_tints(self, mvp):
         """The analysis tints in the D3D scene's order: slope, Openness,
-        footprints, Symmetry differences."""
-        from .. import footprints, openness, slope_map, symmetry_check
+        footprints, Symmetry differences, checkpoint differences (X8)."""
+        from .. import checkpoints, footprints, openness, slope_map, symmetry_check
         self._draw_tint("_slope", self._slope_overlay, mvp, slope_map.MESH_ALPHA)
         self._draw_tint("_openness", self._tint_overlays.get("openness"), mvp, openness.MESH_ALPHA)
         self._draw_tint("_footprint", self._footprint_overlay, mvp, footprints.MESH_ALPHA)
         self._draw_tint("_symmetry", self._tint_overlays.get("symmetry"), mvp, symmetry_check.MESH_ALPHA)
+        self._draw_tint("_checkpoint", self._tint_overlays.get("checkpoint"), mvp, checkpoints.MESH_ALPHA)
 
     def _draw_tint(self, prefix, overlay, mvp, alpha):
         """A translucent quad overlay held in ``prefix``_vao/_vbo/_ebo/_count/_for."""
@@ -1628,6 +1826,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         if not self._program and self._context_destroyed_callback is None:
             self._connect_context_cleanup(self.context())
         self._draw_gl(self._mvp())
+        self._draw_compass()
 
     def capture_frame(self, width, height, sample):
         """One frame of the look-through view at ``width`` x ``height`` as
@@ -1727,8 +1926,12 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._draw_calls += 1
         if not preview:
             self._draw_tracks(mvp, fog)
+            if not capture:
+                self._draw_reference(mvp)    # an editing aid (X8), never in a capture
             self._draw_tints(mvp)
             self._draw_zone_tint(mvp)
+        if not preview and not capture:
+            self._draw_grid(mvp)
         if not preview and not capture:
             self._draw_shape_surface(mvp)   # a pending edit, never in a cinematic capture
         if not preview and not capture and self._show_objects and len(self._markers):

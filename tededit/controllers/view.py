@@ -41,10 +41,13 @@ LAYER_LABELS = {
     "openness": "Openness (chokes)",
     # Phase 8 X6: what differs from its image under the live mirror mode (2D and 3D).
     "symmetry": "Symmetry differences",
+    # Phase 8 X8: the map's reference image (View > Reference image), 2D and 3D.
+    "reference": "Reference image",
 }
 # Layers drawn all-or-nothing, without an opacity slider.
 TOGGLE_ONLY_LAYERS = ("water", "shadows", "soft_shadows", "heat", "bloom", "heat_debug", "wireframe", "fog",
-                      "ranges", "particles", "protect", "slope", "footprints", "openness", "symmetry")
+                      "ranges", "particles", "protect", "slope", "footprints", "openness", "symmetry",
+                      "reference")
 # Layers that only the Direct3D 9 view draws, with their tooltips.
 D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                    "shadows": "Object shadows in the Direct3D 9 view (land maps)",
@@ -55,14 +58,17 @@ D3D_LAYER_NOTES = {"water": "Water, lava and ice in the Direct3D 9 view",
                                   "(the editor's Heat Debug)"),
                    "wireframe": "Terrain wireframe overlay in the Direct3D 9 view (the editor's Wireframe)",
                    "fog": "The environment's distance fog in the Direct3D 9 view (the editor's View Fog)",
-                   "ranges": ("Shield and weapon range rings of placed objects in the Direct3D 9 view "
-                              "(the editor's Show Object Ranges)"),
+                   "ranges": ("Shield and weapon range rings of placed objects, in the 2D map and the "
+                              "Direct3D 9 view (the editor's Show Object Ranges)"),
                    "particles": ("Particle systems (smoke, sparks, weather, space dust) in the Direct3D 9 view; "
                                  "the editor always draws them")}
 # Tooltips of layers every view draws (after D3D_LAYER_NOTES).
-LAYER_TOOLTIPS = {"footprints": footprints.NOTE, "openness": openness.NOTE, "symmetry": symmetry_check.NOTE}
+LAYER_TOOLTIPS = {"footprints": footprints.NOTE, "openness": openness.NOTE, "symmetry": symmetry_check.NOTE,
+                  "reference": ("The map's reference image under the objects in 2D and draped on the 3D "
+                                "terrain (View > Reference image); hiding it changes nothing in the map")}
 
-DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect")
+DEFAULT_VISIBLE = ("height", "texture", "objects", "water", "shadows", "heat", "fog", "particles", "protect",
+                   "reference")
 DEFAULT_OPACITY = {"height": 100, "light": 25, "texture": 35, "passability": 35, "objects": 100}
 SETTINGS_GROUP = "view/"
 
@@ -76,6 +82,12 @@ def _layer_settings():
         settings.append(Setting(f"{key}_opacity", int, DEFAULT_OPACITY.get(key, 100), f"{label} opacity",
                                 "Layers", 2 * order + 1, state_source=StateSource.VIEW, range=(0, 100),
                                 applicability=lambda c, k=key: c.layer_applicability(k, slider=True)))
+        if key == "ranges":
+            # Phase 8 X8: rings of the selected objects only.
+            settings.append(Setting("ranges_selection", bool, False, "Selection only", "Layers", 2 * order + 1,
+                                    state_source=StateSource.VIEW,
+                                    applicability=lambda c: c.layer_applicability("ranges", slider=False),
+                                    tooltip="Draw the range rings of the selected objects only"))
     settings.append(Setting("elevation", bool, False, "Elevation colours", "Layers", 2 * len(LAYER_LABELS),
                             state_source=StateSource.VIEW, applicability=lambda c: c.elevation_applicability()))
     settings.append(Setting("key_hints", bool, True, "Key hints", "View", 2 * len(LAYER_LABELS) + 1,
@@ -87,7 +99,20 @@ def _layer_settings():
                             tooltip="The locomotor class whose obstacles the Openness layer measures from"))
     settings.append(Setting("faction_filter", object, frozenset(), "View By Faction", "Layers",
                             100, state_source=StateSource.VIEW, editor_id="faction_filter"))
+    # Phase 8 X8: land grids in 2D and 3D, and the 3D views' compass.
+    settings.append(Setting("grid", str, "Off", "Grid", "Layers", 101, state_source=StateSource.VIEW,
+                            choices=tuple((mode, mode) for mode in GRID_MODES),
+                            applicability=lambda c: c.grid_applicability(),
+                            tooltip="Grid lines on land maps: every cell (20 units), every patch (16 cells) "
+                                    "or every Custom grid units (View > Grid > Custom grid...)"))
+    settings.append(Setting("grid_units", float, 100.0, "Custom grid units", "View", 102,
+                            state_source=StateSource.VIEW, range=(1.0, 100000.0), decimals=1))
+    settings.append(Setting("compass", bool, True, "Compass", "Layers", 103, state_source=StateSource.VIEW,
+                            tooltip="The +x (red) and +y (green) arrows in the 3D view's bottom-left corner"))
     return tuple(settings)
+
+
+GRID_MODES = ("Off", "Cell", "Patch", "Custom")
 
 
 def layer_data(model):
@@ -103,7 +128,7 @@ def layer_data(model):
             "protect": None if space else model.heights, "slope": None if space else model.heights,
             "footprints": None if space else model.objects,
             "openness": None if space or model.heights is None else model.passability,
-            "symmetry": None if space else model.heights}
+            "symmetry": None if space else model.heights, "reference": None if space else model.heights}
 
 
 class ViewController(ToolController):
@@ -119,6 +144,8 @@ class ViewController(ToolController):
         *(Command(f"view.toggle_{layer}", f"View {layer.capitalize()}", f"toggle_{layer}", target_document="none",
             shortcut=(key,), transaction_boundary="view", legacy_alias="View Passability" if layer == "passability" else None)
           for layer, key in (("objects", "Ctrl+H"), ("passability", "Ctrl+P"), ("wireframe", "Ctrl+W"), ("water", "Ctrl+I"), ("fog", "Ctrl+F"))),
+        Command("view.grid_custom", "Custom grid...", "grid_custom", target_document="none",
+                transaction_boundary="view", tooltip="Choose the custom grid's step in world units"),
     )
 
     def __init__(self, hub):
@@ -140,7 +167,8 @@ class ViewController(ToolController):
                         self._values[setting.name] = stored
                     continue
                 try:
-                    value = (stored in (True, "true", "1", 1)) if setting.type is bool else int(stored)
+                    value = ((stored in (True, "true", "1", 1)) if setting.type is bool
+                             else float(stored) if setting.type is float else int(stored))
                 except (TypeError, ValueError):
                     continue
                 if not setting.check(self, value):
@@ -216,6 +244,26 @@ class ViewController(ToolController):
             tooltip = error or ("Unavailable" if not enabled
                                 else D3D_LAYER_NOTES.get(key, "") or LAYER_TOOLTIPS.get(key, ""))
         return Applicability.when(enabled, error or "Unavailable", tooltip)
+
+    def grid_applicability(self):
+        model = self.model
+        if model is None:
+            return Applicability.when(False, "Open a map")
+        land = model.kind == "land" and model.heights is not None
+        tooltip = self.setting("grid").tooltip
+        step = getattr(self.host, "grid_step_3d", None)
+        used = step() if callable(step) else None
+        if land and used is not None:
+            tooltip += f"; drawn every {used:g} units in 3D"
+        return Applicability.when(land, "Grids are for land maps", tooltip if land else None)
+
+    def grid_custom(self):
+        """View > Grid > Custom grid...: the units, then the Custom grid."""
+        ask = getattr(self.host, "ask_grid_units", None)
+        units = ask(self.get("grid_units")) if ask is not None else None
+        if units is None:
+            return False
+        return self.set("grid_units", units) and self.set("grid", "Custom")
 
     def elevation_applicability(self):
         if self.model is None:

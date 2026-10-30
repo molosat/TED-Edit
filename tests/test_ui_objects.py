@@ -107,8 +107,11 @@ def test_select_drag_moves_one_stroke_and_alt(window, app, object_map, keep_z):
     assert same_pose(window.controllers.camera.current(), camera_before)
 
 
-@pytest.mark.parametrize("tool", ["Raise", "Place", "Select"])
-def test_legacy_alt_click_centres_3d(window, app, object_map, tool):
+# E11 under every tool but the height, texture and passability families,
+# where Alt+middle-click centres instead (P8-D10 a; Alt+click picks there).
+@pytest.mark.parametrize("tool, button", [("Raise", Qt.MiddleButton), ("Place", Qt.LeftButton),
+                                          ("Select", Qt.LeftButton)])
+def test_legacy_alt_click_centres_3d(window, app, object_map, tool, button):
     from tededit.camera_math import same_pose
     from tededit.terrain import sample_height
     doc = show_objects(window, app, object_map)
@@ -117,13 +120,13 @@ def test_legacy_alt_click_centres_3d(window, app, object_map, tool):
     first = window.view.mapFromScene(window.view.grid_to_scene(6, 6))
     end = first+QPoint(5, 5)
     world = window.view._event_grid(QMouseEvent(QMouseEvent.Type.MouseButtonPress,
-        QPointF(first), QPointF(first), Qt.LeftButton, Qt.LeftButton, Qt.AltModifier))
+        QPointF(first), QPointF(first), button, button, Qt.AltModifier))
     x, y = world.x()*20, world.y()*20
     initial = (doc.preview_bytes, doc.heights.copy(), doc.layers.copy(), doc.objects, doc.dirty, doc.history.labels)
-    QTest.mousePress(window.view.viewport(), Qt.LeftButton, Qt.AltModifier, first)
+    QTest.mousePress(window.view.viewport(), button, Qt.AltModifier, first)
     app.sendEvent(window.view.viewport(), QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(end), QPointF(end),
-        Qt.NoButton, Qt.LeftButton, Qt.AltModifier))
-    QTest.mouseRelease(window.view.viewport(), Qt.LeftButton, Qt.AltModifier, end)
+        Qt.NoButton, button, Qt.AltModifier))
+    QTest.mouseRelease(window.view.viewport(), button, Qt.AltModifier, end)
     assert window.controllers.camera.current().target == pytest.approx((x, y, sample_height(doc.to_model().heights, x, y)))
     assert doc.preview_bytes == initial[0] and np.array_equal(doc.heights, initial[1])
     assert np.array_equal(doc.layers, initial[2]) and doc.objects == initial[3]

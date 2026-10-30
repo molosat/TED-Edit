@@ -318,6 +318,16 @@ def test_transform_moves_points_and_drops_records(kind):
     assert kept.paths[0].record == value.paths[0].record
 
 
+def test_transform_keeps_both_the_reference_and_the_records_message():
+    """Review (Minor): a shift that drops path records and leaves the
+    reference image off the grid says both."""
+    from test_reference_image import PLACED
+    value = Sidecar(paths=(stored(record=a_record()),), reference=PLACED)
+    _, messages = sidecar.transform(value, "shift", dx=1000, dy=0, old_shape=SHAPE, new_shape=SHAPE)
+    assert any("path apply records dropped" in m for m in messages)
+    assert any("reference image now lies outside the map" in m for m in messages)
+
+
 def future_item(**recipe_changes):
     item = paths.path_to_json(stored(record=a_record()))
     item["record"]["future_metadata"] = {"by": "a newer build"}

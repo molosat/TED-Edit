@@ -250,16 +250,34 @@ def _card_fields(card):
             card.failure, card.feature)
 
 
+FAVOURITES = "Favourites"      # the chip of the pinned types (Phase 8 X8)
+
+
 class _AssetFilter(QSortFilterProxyModel):
     def __init__(self, parent):
         super().__init__(parent)
         self.query, self.chip = "", "Props"
+        self.favourites = frozenset()     # (casefolded name, kind) of the pinned types
 
     def filterAcceptsRow(self, row, parent):
         return self.accepts(self.sourceModel().cards[row])
 
     def accepts(self, card):
+        if self.chip == FAVOURITES:
+            return ((card.name.casefold(), card.kind) in self.favourites and card.choice is not None
+                    and self.query in card.name.casefold())
         return card.chip == self.chip and self.query in card.name.casefold()
+
+    def set_favourites(self, pinned):
+        pinned = frozenset(pinned)
+        if pinned == self.favourites:
+            return
+        if self.chip != FAVOURITES:
+            self.favourites = pinned
+            return
+        self.beginFilterChange()
+        self.favourites = pinned
+        self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
 
     def refilter(self, query, chip):
         self.beginFilterChange()
@@ -409,7 +427,7 @@ class AssetBrowser(QWidget):
         chips.setSpacing(2)
         self.chips = {}
         for chip in ("Props", "Units", "Structures", "Markers", "Vegetation", "Textures", "Decals", "Tracks",
-                     "Prefabs"):
+                     "Prefabs", FAVOURITES):
             button = QPushButton(chip, self.body)
             button.setCheckable(True)
             button.setProperty("assetChip", chip)
@@ -453,6 +471,8 @@ class AssetBrowser(QWidget):
         self.links.connect(window.thumbnail_manager.card_ready, self.card_ready)
         self.links.connect(window.thumbnail_manager.card_failed, self.card_failed)
         self.links.connect(window.thumbnail_manager.progress, self.progress_changed)
+        self.links.connect(window.controllers.favourites.library_changed, self.favourites_changed)
+        self.links.connect(window.session.document_replaced, self.favourites_changed)
         self._catalogue_signature = None
         # (document, game data) the shown cards' images were read with, and
         # the feature generation (decal atlas, track textures) they show.
@@ -472,7 +492,22 @@ class AssetBrowser(QWidget):
         self._priority_scheduled = False
         self._arrange_mode()
         self.set_collapsed(False)
+        self.favourites_changed()       # the Favourites chip (X8) shows only while a type is pinned
         apply_theme(self)
+
+    def favourites_changed(self, *_):
+        """The pinned types of the shown map's kind (X8): the chip shows
+        while there is one, and a chosen chip whose list empties goes back
+        to Props."""
+        favourites = self.window.controllers.favourites
+        kind = favourites.kind()
+        names = favourites.names(kind) if kind is not None else ()
+        self.proxy.set_favourites((name.casefold(), kind) for name in names)
+        # Hidden and disabled together: an enabled chip is one the keyboard and set_chip reach.
+        self.chips[FAVOURITES].setVisible(bool(names))
+        self.chips[FAVOURITES].setEnabled(bool(names))
+        if not names and self.proxy.chip == FAVOURITES:
+            self.set_chip("Props")
 
     def _provider_signature(self):
         provider = self.controller.provider
@@ -731,7 +766,13 @@ class AssetBrowser(QWidget):
         index = self.view.indexAt(pos)
         if not index.isValid():
             return
-        card = index.data(Qt.UserRole)
+        menu = self.card_menu(index.data(Qt.UserRole))
+        menu.exec(self.view.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def card_menu(self, card):
+        """A card's context menu: Place at view centre, and for a type card
+        Pin to or Unpin from Favourites (X8)."""
         # The catalogue can refresh while the menu runs; keep the card's
         # identity, not the index.
         self._menu_key = card.name, card.kind
@@ -739,9 +780,22 @@ class AssetBrowser(QWidget):
         action = menu.addAction("Place at view centre")
         action.setEnabled(card.choice is not None or card.kind == "decal")
         action.triggered.connect(self._menu_place)
+        favourites = self.window.controllers.favourites
+        if card.choice is not None and card.kind in ("land", "space"):
+            pinned = favourites.is_pinned(card.name, card.kind)
+            action = menu.addAction("Unpin from Favourites" if pinned else "Pin to Favourites")
+            library = favourites.known_library()
+            action.setEnabled(library.writable)
+            action.setToolTip(library.reason)
+            action.triggered.connect(self._menu_unpin if pinned else self._menu_pin)
         apply_theme(menu)
-        menu.exec(self.view.viewport().mapToGlobal(pos))
-        menu.deleteLater()
+        return menu
+
+    def _menu_pin(self):
+        self.window.controllers.favourites.pin(*self._menu_key)
+
+    def _menu_unpin(self):
+        self.window.controllers.favourites.unpin(*self._menu_key)
 
     def _menu_place(self):
         row = self.model.rows.get(self._menu_key)

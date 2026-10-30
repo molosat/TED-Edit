@@ -172,6 +172,8 @@ CANONICAL_COLLECTION = {"python_files": ["test_*.py", "*_test.py"], "python_clas
 SOURCE_EXEMPT = (
     ("tests/test_native_editing.py::overlay_round_trip::POINT",
      "a ctypes structure local to a helper function; pytest collects nothing inside a function body"),
+    ("tests/test_native_phase8.py::_send_inputs",
+     "SendInput's ctypes structures, local to a helper function; pytest collects nothing inside a function body"),
 )
 # Plugins a full run may load besides pytest's own and tools/native_results.py, by the
 # id native_results records ("<distribution>:<module>" or a path under the root): the

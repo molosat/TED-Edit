@@ -71,6 +71,14 @@ def register_gestures(registry):
     row("objects.cycle_placement_shift", ("Select",), mods=("Shift",), ignored=("Ctrl", "Alt"),
         trigger="wheel", modes=("Select",), operation="objects.cycle_placement")
     row("camera.zoom", trigger="wheel", priority=0)
+    # Alt keys (Phase 8 X8, P8-D10 a and b): under the height, texture and
+    # passability tools (and the paint tools' polygon fills) Alt+click picks
+    # the value under the cursor and Alt+wheel / Alt+Shift+wheel change the
+    # brush strength / size instead of zooming.
+    family_tools = (*HEIGHT_TOOLS, "Paint texture", "Paint passability", *POLYGON_FILLS.values())
+    row("terrain.pick", family_tools, ("LMB",), ("Alt",), ignored=("Ctrl", "Shift"), priority=30)   # as 2D
+    row("brush.strength_wheel", family_tools, mods=("Alt",), ignored=(), trigger="wheel", priority=30)
+    row("brush.size_wheel", family_tools, mods=("Alt", "Shift"), ignored=(), trigger="wheel", priority=30)
     for key in ("Left", "Right", "Up", "Down"):
         row(f"camera.arrow_{key.lower()}", trigger="key-hold", key=key, ignored=("Shift", "Alt"), priority=0,
             operation="camera.arrow")

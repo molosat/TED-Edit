@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 from .. import camera_math, kernel
 from ..controllers.cinematic_tools import CinematicOverlays  # noqa: F401  (the views import it from here)
 from ..d3d.camera import EditorCamera, LookThroughCamera, for_document
+from .. import terrain_surface
 from ..controllers.object_tools import SplineOverlay
 from ..controllers.terrain import GESTURE_SHAPE_TOOLS, PATH_TOOL
 from ..shaping import ShapeOverlay
@@ -306,11 +307,12 @@ class CameraSurface:
         key = (geometry, None if centre is None else tuple(centre[:2]), self._brush, mirror)
         if key != getattr(self, "_outline_key", None):
             self._outline_key = key
-            paths = brush_outline(geometry, key[1], self._brush) if centre is not None else ()
+            surface = terrain_surface.of(self)
+            paths = brush_outline(geometry, key[1], self._brush, surface) if centre is not None else ()
             if paths and mirror is not None:
                 # Live mirror (W4): the outline at every image of the brush.
                 for x, y, _index in mirror.images(*key[1]):
-                    paths += brush_outline(geometry, (x, y), self._brush)
+                    paths += brush_outline(geometry, (x, y), self._brush, surface)
             self._cached_outline = paths
         return self._cached_outline
 
@@ -422,6 +424,7 @@ class ViewportInput(QObject):
         self._keys = set()
         self._ctrl = False
         self._held = set()              # modifier keys held, for the status readout (D16)
+        self._wheel_rest = 0            # Alt+wheel angleDelta short of a whole notch (X8)
         self._object_action = None
         self._object_hit = self._ground_start = self._ground_last = None
         self._pointer = None
@@ -1674,6 +1677,10 @@ class ViewportInput(QObject):
             self._bounds_hover(event.position())    # bounds.edge over an edge (X6)
         entry = self._lookup(event, button=button)
         operation = entry.operation_id if entry else ""
+        if operation == "terrain.pick":
+            self._terrain_pick(event.position())      # Alt+click (P8-D10 a): never a stroke or a corner
+            event.accept()
+            return
         if button == Qt.LeftButton and operation == "bounds.edge":
             self._bounds_press(event)
             event.accept()
@@ -1980,11 +1987,39 @@ class ViewportInput(QObject):
         self._hold_time = now
         self.controllers.strokes.hold(elapsed)
 
+    def _family_controller(self):
+        from ..controllers.terrain import alt_family
+        family = alt_family(self.effective_tool)
+        return self.controllers.by_id(family) if family else None
+
+    def _terrain_pick(self, position):
+        controller = self._family_controller()
+        if controller is None:
+            return
+        point = self.surface.pick_terrain(position)
+        if point is None:
+            controller.report("warning", "Point at the terrain")
+            return
+        controller.pick(point[0] * 20, point[1] * 20)
+
     def wheel(self, event):
         if not self._focused():
             event.ignore()
             return
         entry = self._lookup(event, "wheel")
+        if entry is not None and entry.operation_id in ("brush.strength_wheel", "brush.size_wheel"):
+            # Alt+wheel (P8-D10 b): Qt's Windows plugin delivers it on x;
+            # partial deltas accumulate to whole notches; never a zoom.
+            from ..controllers.terrain import wheel_notches
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            notches, self._wheel_rest = wheel_notches(self._wheel_rest, delta)
+            controller = self._family_controller()
+            if notches and controller is not None:
+                controller.wheel_adjust(notches, entry.operation_id == "brush.size_wheel")
+            from .menu_alt import end_alt_navigation
+            end_alt_navigation()          # the Alt release is the gesture's, not the menu bar's (Q3)
+            event.accept()
+            return
         notches = event.angleDelta().y()/120
         if entry and notches:
             if entry.operation_id == "objects.cycle_placement":

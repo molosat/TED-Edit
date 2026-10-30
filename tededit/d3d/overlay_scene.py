@@ -20,6 +20,7 @@ vertices (heights, normals or colours) changed.
 
 import numpy as np
 
+from .. import terrain_surface
 from . import overlays
 from .camera import prim_projection
 from .prim_scene import PRIM_PROJECTION, PRIM_PROJECTION_STATE
@@ -29,8 +30,9 @@ from .scene import WHOLE_CHUNK, solid_texture
 from .terrain_lighting import terrain_lighting
 from .terrain_passes import editor_normals
 
-TINT_KEYS = ("openness", "symmetry")     # Phase 8 X6, drawn after the slope and the footprints
-TINT_LABELS = {"openness": "Openness", "symmetry": "Symmetry differences"}
+TINT_KEYS = ("openness", "symmetry", "checkpoint")   # Phase 8 X6 and X8, drawn after the slope and the footprints
+GRID_COLOUR = 0x46FFFFFF                 # Phase 8 X8: the grid lines, white at 70/255
+TINT_LABELS = {"openness": "Openness", "symmetry": "Symmetry differences", "checkpoint": "Checkpoint differences"}
 
 # Preset ids 24..30 lie between the other scenes' fixed ids (0..18: terrain,
 # prims, water, objects, sky, darken and the heat presets) and the track
@@ -39,6 +41,7 @@ PRESET_PASS_SOLID, PRESET_PASS_WIRE = 24, 25
 PRESET_BOUNDARY, PRESET_BOUNDARY_AFTER = 26, 27
 PRESET_BLOB, PRESET_BLOB_AFTER, PRESET_SELECTION = 28, 29, 30
 PRESET_SHAPE_XRAY_AFTER = 31   # Phase 7: the predicted shape surface, depth test off
+PRESET_REFERENCE = 20          # Phase 8 X8: the reference image, the blob's states with LINEAR mips
 OPAQUE_EFFECT, ALPHA_EFFECT = MODE_EFFECTS[0], MODE_EFFECTS[2]   # PrimOpaque, PrimAlpha
 BRUSH_TEXTURE_KEY, HIGHLIGHT_TEXTURE_KEY = "editor_select_overlay", "select_overlay"
 _TEXTURES = {BRUSH_TEXTURE_KEY: overlays.BRUSH_TEXTURE, HIGHLIGHT_TEXTURE_KEY: overlays.HIGHLIGHT_TEXTURE}
@@ -53,12 +56,8 @@ def object_rings(objects, types):
     """(position, radius) per View > Show Object Ranges ring, in the editor's
     draw order: its object list holds the map's objects last first (OBSERVED
     trace_c_ranges2). ``types``: type CRC -> ObjectType or None."""
-    rings = []
-    for obj in reversed(objects or ()):
-        otype = types.get(int(obj.type_crc))
-        if otype is not None and otype.range_radius > 0:
-            rings.append((tuple(obj.position), otype.range_radius))
-    return tuple(rings)
+    from ..range_rings import rings
+    return rings(objects, {crc: otype.range_radius for crc, otype in types.items() if otype is not None})
 
 
 def select_boxes(objects, types, ids):
@@ -158,6 +157,17 @@ class OverlayScene:
         # (mesh, triangles), the result each was built for, its source, failures.
         self._tints, self._tints_for, self._tint_sources, self._tint_failures = {}, {}, {}, {}
         self._shape_surface = self._shape_surface_for = None   # Phase 7 W1: (mesh, triangles), its source
+        # Phase 8 X8: the grid lines (built once per segments array) and the
+        # compass (rebuilt each frame from its matrices, a few lines).
+        self._grid_source = self._grid_for = self._grid = None
+        self._grid_failures = []
+        self._compass_visible, self._compass = False, None
+        # Phase 8 X8: the reference image, (rgba, vertices, quads, opacity)
+        # as set, and its (texture, mesh, triangles), built once per source.
+        self._reference_source = self._reference_for = self._reference = None
+        # The uploaded picture, kept across drapes of the same RGBA: (rgba, texture, uv transform).
+        self._reference_texture = None
+        self._reference_failures = []
         self._zone_failures, self._line_failures = [], []
 
     # --- inputs -------------------------------------------------------------
@@ -193,6 +203,134 @@ class OverlayScene:
     def set_tint(self, key, overlay):
         """An X6 tint ("openness" or "symmetry"): its result or None."""
         self._tint_sources[key] = overlay
+
+    def set_grid_lines(self, segments):
+        """View > Grid (X8): float32 (n, 2, 3) world segments, or None."""
+        self._grid_source = segments
+
+    def set_compass(self, visible):
+        """View > Compass (X8): the +x and +y arrows in the bottom-left corner."""
+        self._compass_visible = bool(visible)
+
+    def set_reference(self, source):
+        """The reference image (X8): (rgba, vertices, quads, opacity) as
+        reference_image.drape gives them, or None."""
+        self._reference_source = source
+
+    def _release_reference(self, *, texture=True):
+        """Release the drape's prim, and the uploaded picture unless
+        ``texture`` is False (a new drape of the same RGBA keeps it)."""
+        if self._reference is not None:
+            self.renderer.release_mesh(self._reference[1])
+        self._reference = None
+        if texture and self._reference_texture is not None:
+            self.renderer.release_texture(self._reference_texture[1])
+            self._reference_texture = None
+
+    def _sync_reference(self):
+        """The RGBA uploaded once per picture, on a clear power-of-two canvas
+        as top-origin BGRA TGA bytes (CLAMP then samples clear texels
+        outside the image); the drape rebuilt as an alpha prim per source,
+        so a height edit's new drape never uploads the picture again."""
+        source = self._reference_source
+        if source is self._reference_for:
+            return
+        rgba = source[0] if source is not None else None
+        kept = self._reference_texture is not None and self._reference_texture[0] is rgba
+        self._release_reference(texture=not kept)
+        self._reference_for, self._reference_failures = source, []
+        if source is None:
+            return
+        rgba, vertices, quads, opacity = source
+        if rgba is None or not len(quads):
+            return
+        from .. import reference_image
+        try:
+            if self._reference_texture is None:
+                canvas, transform = reference_image.padded(rgba)
+                self._reference_texture = (rgba, self.renderer.load_texture(reference_image.tga_bytes(canvas)),
+                                           transform)
+            _, texture, (su, ou, sv, ov) = self._reference_texture
+            prim = np.zeros(len(vertices), LINE_VERTEX)
+            prim["position"] = vertices[:, :3]
+            alpha = min(255, max(0, round(float(opacity) * 255)))
+            prim["colour"] = (alpha << 24) | 0xFFFFFF
+            prim["uv"] = np.stack((ou + su * vertices[:, 3], ov + sv * vertices[:, 4]), axis=1)
+            # Split along the terrain chunks' own diagonal: the drape is their surface plus DRAPE_LIFT.
+            indices = terrain_surface.D3D.triangles(quads)
+            mesh = self.renderer.set_prim_mesh(prim, FVF_LINE, indices)
+            self._reference = (texture, mesh, len(indices) // 3)
+        except Exception as exc:
+            self._release_reference()
+            if not _recoverable(exc): raise
+            self._reference_failures = [f"Reference image not drawn: {exc}"]
+
+    @property
+    def reference_draws(self):
+        """The reference image after the terrain and its prims, depth-tested."""
+        effect = self._effects.get((ALPHA_EFFECT, -1))
+        if effect is None or self._reference is None:
+            return []
+        texture, mesh, count = self._reference
+        return [(effect, mesh, 0, count, -1, PRESET_REFERENCE, PRESET_BLOB_AFTER, texture, TOPOLOGY_TRIANGLES, -1)]
+
+    @staticmethod
+    def _line_vertices(segments, colours):
+        vertices = np.zeros(len(segments) * 2, LINE_VERTEX)
+        vertices["position"] = np.asarray(segments, np.float32).reshape(-1, 3)
+        vertices["colour"] = np.repeat(np.asarray(colours, np.uint32), 2)
+        return vertices
+
+    def _sync_grid(self):
+        source = self._grid_source
+        if source is self._grid_for:
+            return
+        if self._grid is not None:
+            self.renderer.release_mesh(self._grid[0])
+        self._grid, self._grid_for, self._grid_failures = None, source, []
+        if source is None or not len(source):
+            return
+        try:
+            vertices = self._line_vertices(source, np.full(len(source), GRID_COLOUR, np.uint32))
+            self._grid = (self.renderer.set_prim_mesh(vertices, FVF_LINE, None), len(source))
+        except Exception as exc:
+            if not _recoverable(exc): raise
+            self._grid_failures = [f"Grid not drawn: {exc}"]
+
+    def _sync_compass(self, camera, width, height):
+        if self._compass is not None:
+            self.renderer.release_mesh(self._compass[0])
+            self._compass = None
+        if not self._compass_visible:
+            return
+        from .. import compass
+        _, view, projection = camera.matrices(width, height)
+        segments, colours = compass.segments(view, projection, width, height)
+        try:
+            self._compass = (self.renderer.set_prim_mesh(self._line_vertices(segments, colours), FVF_LINE, None),
+                             len(segments))
+        except Exception as exc:
+            if not _recoverable(exc): raise
+
+    @property
+    def grid_draws(self):
+        """The grid lines, depth-tested, after the terrain tints."""
+        effect = self._effects.get((ALPHA_EFFECT, -1))
+        if effect is None or self._object_white is None or self._grid is None:
+            return []
+        mesh, count = self._grid
+        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_BLOB_AFTER, self._object_white,
+                 TOPOLOGY_LINES, -1)]
+
+    @property
+    def compass_draws(self):
+        """The compass, last, with no depth test (the shape x-ray's states)."""
+        effect = self._effects.get((ALPHA_EFFECT, -1))
+        if effect is None or self._object_white is None or self._compass is None:
+            return []
+        mesh, count = self._compass
+        return [(effect, mesh, 0, count, -1, PRESET_SELECTION, PRESET_SHAPE_XRAY_AFTER, self._object_white,
+                 TOPOLOGY_LINES, -1)]
 
     def _sync_tints(self):
         for key in TINT_KEYS:
@@ -321,6 +459,7 @@ class OverlayScene:
                 for part, after in ((self._slope, PRESET_BLOB_AFTER), (self._tints.get("openness"), PRESET_BLOB_AFTER),
                                     (self._footprints, PRESET_BLOB_AFTER),
                                     (self._tints.get("symmetry"), PRESET_BLOB_AFTER),
+                                    (self._tints.get("checkpoint"), PRESET_BLOB_AFTER),
                                     (self._zone_tint, PRESET_BLOB_AFTER),
                                     (self._shape_surface, PRESET_SHAPE_XRAY_AFTER)) if part is not None
                 for mesh, count in (part,)]
@@ -486,7 +625,8 @@ class OverlayScene:
                 out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
         return (out + self._object_failures + self._zone_failures + self._slope_failures
                 + self._footprint_failures + [f for key in TINT_KEYS for f in self._tint_failures.get(key, ())]
-                + self._line_failures
+                + self._line_failures + (self._grid_failures if self._grid_source is not None else [])
+                + self._reference_failures
                 + self._effect_failures(self._needed))
 
     # --- effects ------------------------------------------------------------
@@ -721,6 +861,7 @@ class OverlayScene:
         self.renderer.set_state_preset(PRESET_BLOB_AFTER, after)
         self.renderer.set_state_preset(PRESET_SELECTION, overlays.blob_states(lighting, selection=True)[0])
         self.renderer.set_state_preset(PRESET_SHAPE_XRAY_AFTER, overlays.shape_xray_states(lighting))
+        self.renderer.set_state_preset(PRESET_REFERENCE, overlays.reference_states(lighting))
         self._presets_for = lighting
 
     def _sync_rings(self):
@@ -770,7 +911,11 @@ class OverlayScene:
         self._sync_zone_tint()
         self._sync_shape_surface()
         self._sync_feature_lines()
+        self._sync_grid()
+        self._sync_compass(camera, width, height)
+        self._sync_reference()
         features = (bool(self._feature_meshes or self._marker_meshes) or self._zone_tint is not None
+                    or self._grid is not None or self._compass is not None or self._reference is not None
                     or self._shape_surface is not None or self._slope is not None or self._footprints is not None
                     or any(part is not None for part in self._tints.values()))
         if (self._object_meshes or features) and self._object_white is None:
@@ -878,6 +1023,12 @@ class OverlayScene:
         if self._shape_surface is not None:
             self.renderer.release_mesh(self._shape_surface[0])
         self._shape_surface = self._shape_surface_for = None
+        for part in (self._grid, self._compass):
+            if part is not None:
+                self.renderer.release_mesh(part[0])
+        self._grid = self._grid_for = self._compass = None
+        self._release_reference()
+        self._reference_for = None
         self._release_chunks()
         for mesh, _ in self._boundary:
             self.renderer.release_mesh(mesh)

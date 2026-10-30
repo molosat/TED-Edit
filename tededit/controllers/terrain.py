@@ -51,6 +51,33 @@ def view_tool(hub):
 def family_of(tool):
     return next((name for name, tools in FAMILIES.items() if tool in tools), None)
 
+
+# Alt keys (X8, P8-D10 a and b): under the three families Alt+click picks the
+# value under the cursor and Alt+wheel / Alt+Shift+wheel change strength / size.
+FAMILY_ALT_TIP = "Alt+click picks the value under the cursor; Alt+wheel: strength; Alt+Shift+wheel: size"
+WHEEL_NOTCH = 120               # angleDelta units per wheel notch
+WHEEL_FACTOR = 1.25             # the [ and ] factor
+NO_STRENGTH_REPEAT_S = 1.0      # one "no strength" report per wheel gesture
+
+
+def alt_family(tool):
+    """The family whose Alt keys a view tool takes: the session family tool,
+    or the paint tool behind a polygon fill pseudo-tool; None otherwise."""
+    paint = next((paint for paint, fill in POLYGON_FILLS.items() if fill == tool), tool)
+    return family_of(paint)
+
+
+def wheel_notches(rest: int, delta: int) -> tuple[int, int]:
+    """Whole notches in ``rest + delta`` angleDelta units, and the remainder
+    kept for the next event (a high-resolution wheel sends 15 or 40). A
+    reversal drops the other way's remainder, so a full notch always counts."""
+    rest, delta = int(rest), int(delta)
+    if rest * delta < 0:
+        rest = 0
+    total = rest + delta
+    notches = int(total / WHEEL_NOTCH)          # toward zero
+    return notches, total - notches * WHEEL_NOTCH
+
 # Brush operations by tool; looked up on the brushes module at call time.
 OPERATIONS = {"Raise": "raise_height", "Lower": "lower_height", "Smooth": "smooth", "Flatten": "flatten",
               "Set height": "set_height", "Noise": "noise", "Paint texture": "paint_texture_slot",
@@ -252,6 +279,31 @@ def mask_settings(family):
     )
 
 
+# Named brush presets (X8, M8 Decision 1): one session setting per family that
+# applies the chosen preset; its group is built once the family has one.
+PRESETS_HIDDEN = "Save a brush preset first: Tools > Brush presets > Save brush preset..."
+
+
+def _for_preset(family):
+    def state(c):
+        presets = getattr(c.hub, "presets", None)
+        if presets is None or not presets.names(family):
+            return Applicability(Visibility.HIDDEN, PRESETS_HIDDEN)
+        return Applicability.when(_terrain(c) and c.hub.tool() in FAMILIES[family],
+                                  f"Used by the {family} tools")
+    return state
+
+
+def preset_setting(family):
+    """The family's ``preset`` setting (group "Presets"): choosing a name
+    applies that preset; it keeps showing the last applied name."""
+    return Setting("preset", str, "", "Preset", "Presets", 39, state_source=StateSource.SESSION,
+                   choices=lambda c: c.hub.presets.names(family) if getattr(c.hub, "presets", None) else (),
+                   applicability=_for_preset(family),
+                   tooltip="Apply a saved brush preset: shape, size, strength, falloff and filters "
+                           "(Tools > Brush presets saves and deletes them)")
+
+
 def _slot_choices(controller):
     doc = controller.map_document
     if doc is None:
@@ -266,6 +318,131 @@ class TerrainController(ToolController):
 
     def attached(self):
         self.hub.session_controller.changed.connect(self._session_changed)
+        presets = getattr(self.hub, "presets", None)
+        if presets is not None and "preset" in self._settings:
+            presets.library_changed.connect(self._presets_changed)
+
+    def _presets_changed(self):
+        self.changed.emit("presets")
+        self.request_refresh()
+
+    def set(self, name, value, *, force=False):
+        if name == "preset" and value:
+            if not self.apply_preset(value):
+                super().set("preset", self.get("preset"), force=True)    # the combo goes back
+                return False
+            return super().set("preset", value, force=True)
+        return super().set(name, value, force=force)
+
+    # -- Alt keys (X8, P8-D10) -------------------------------------------------
+
+    PICK_PLANE = ""             # the document plane a pick reads
+    PICK_ERROR = ""             # its errors key
+
+    def pick(self, x: float, y: float) -> bool:
+        """Alt+click: read this family's value at world (x, y) into its
+        setting. Refuses, naming why and changing nothing, off the terrain,
+        on a space map, on an unreadable plane or for a value it cannot use."""
+        import math
+        doc = self.map_document
+        if doc is None or doc.kind != "land" or doc.heights is None:
+            self.report("warning", "Picking a value needs an open land map")
+            return False
+        rows, cols = doc.heights.shape
+        if not (math.isfinite(x) and math.isfinite(y) and 0 <= x <= (cols - 1) * 20 and 0 <= y <= (rows - 1) * 20):
+            self.report("warning", "Point at the terrain")
+            return False
+        plane = getattr(doc, self.PICK_PLANE, None)
+        if self.PICK_ERROR in (doc.errors or {}) or plane is None:
+            self.report("warning", f"The {self.PICK_ERROR} plane is unreadable")
+            return False
+        return self._pick_at(doc, x, y)
+
+    def _pick_at(self, doc, x, y):
+        raise NotImplementedError
+
+    def _picked(self, name, value, text):
+        """Set the picked value when its setting accepts it."""
+        setting = self.setting(name)
+        error = setting.check(self, value)
+        if error:
+            self.report("warning", f"{setting.label} {value}: {error}")
+            return False
+        super().set(name, value)
+        self.report("info", text)
+        return True
+
+    @staticmethod
+    def _vertex(doc, x, y):
+        rows, cols = doc.heights.shape
+        return min(rows - 1, max(0, int(round(y / 20)))), min(cols - 1, max(0, int(round(x / 20))))
+
+    def wheel_adjust(self, notches: int, size: bool) -> bool:
+        """Alt+wheel (strength) or Alt+Shift+wheel (size) by whole notches,
+        1.25 per notch; never a document change."""
+        if not notches:
+            return False
+        if size:
+            return bool(self.scale_radius(WHEEL_FACTOR ** notches))
+        if "strength" not in self._settings:
+            from time import monotonic
+            now = monotonic()
+            if now - getattr(self, "_no_strength_at", -NO_STRENGTH_REPEAT_S) >= NO_STRENGTH_REPEAT_S:
+                self.report("info", f"{self.legacy_tools[0]} has no strength")
+            self._no_strength_at = now
+            return False
+        setting = self.setting("strength")
+        value = float(self.get("strength"))
+        value = 0.1 if value == 0 and notches > 0 else value * WHEEL_FACTOR ** notches
+        low, high = setting.bounds(self)
+        value = min(high, max(low, round(value, setting.decimals if setting.decimals is not None else 3)))
+        return self.set("strength", value)
+
+    def apply_preset(self, name) -> bool:
+        """Apply the family's preset ``name`` from the library as last read.
+        Every value is checked first: one refusal refuses the whole preset
+        and no setting changes. Keys of a newer build are not applied."""
+        from .. import brush_presets
+        family = self.id                 # the family controllers' ids are their family names
+        library = self.hub.presets.known_library()
+        preset = library.get(family, name)
+        if preset is None:
+            self.report("warning", f"No brush preset named {name}")
+            return False
+        try:
+            values = brush_presets.decode(preset)
+        except (ValueError, TypeError):
+            self.report("warning", f"Brush preset {name} could not be read")
+            return False
+        codes = getattr(self.hub.passability, "codes", {})
+        for key, value in values.items():
+            setting = self.setting(key)
+            error = setting.check(self, value)
+            if not error and setting.type is bool and not isinstance(value, bool):
+                error = "Expected on or off"
+            if not error and setting.type in (int, float) and isinstance(value, bool):
+                error = f"Expected {setting.type.__name__}"
+            if not error and setting.type is str and not isinstance(value, str):
+                error = "Expected text"
+            if not error and setting.choices is not None and not any(value == c.value for c in self.choices(key)):
+                error = "Not one of the choices"
+            if not error and key == "mask_codes":
+                unknown = sorted(code for code in value if code not in codes)
+                if unknown:
+                    error = f"Code 0x{unknown[0]:X} is not a known passability code"
+            if error:
+                self.report("warning", f"Brush preset {name} was not applied: {setting.label} {value!r}: {error}")
+                return False
+        for key, value in values.items():
+            if self.get(key) != self.setting(key).coerce(value):
+                super().set(key, value)
+        unknown = brush_presets.unknown_keys(preset)
+        if unknown:
+            self.report("info", f"Applied brush preset {name}; {len(unknown)} settings of a newer TED-Edit "
+                                f"were kept but not applied")
+        else:
+            self.report("info", f"Applied brush preset {name}")
+        return True
 
     def _session_changed(self, name):
         if name == "tool":
@@ -367,6 +544,7 @@ class HeightController(TerrainController):
         Setting("height_max", float, 0.0, "Max", "Height Map", 7, range=_height_bounds, decimals=3,
                 applicability=_height_map, commit_policy=CommitPolicy.EDITING_FINISHED),
         *mask_settings("height"),
+        preset_setting("height"),
     )
     SETTINGS = tuple(replace(s, surface="bar") if s.name in BRUSH_SETTINGS else s for s in SETTINGS)
     COMMANDS = (
@@ -402,7 +580,14 @@ class HeightController(TerrainController):
 
     def scale_radius(self, factor):
         low, high = self.setting("radius").bounds(self)
-        self.set("radius", min(high, max(low, round(self.get("radius") * factor, 2))))
+        return self.set("radius", min(high, max(low, round(self.get("radius") * factor, 2))))
+
+    PICK_PLANE, PICK_ERROR = "heights", "height"
+
+    def _pick_at(self, doc, x, y):
+        from ..terrain import sample_height
+        height = float(sample_height(doc.heights, x, y)) * doc.height_scale
+        return self._picked("target", round(height, 3), f"Target height {height:.2f} (Set height uses it)")
 
     # -- the brush image (X7) ---------------------------------------------
 
@@ -649,6 +834,7 @@ class TextureController(TerrainController):
         Setting("slot_usage", object, None, "Slot usage", "Material Settings", 11, state_source=StateSource.RECORDS,
                 editor_id="slot_usage", applicability=_slots_available),
         *mask_settings("texture"),
+        preset_setting("texture"),
     )
     COMMANDS = (
         Command("texture.replace_slot", "Replace slot", "replace_slot", availability=_slots_available,
@@ -693,6 +879,19 @@ class TextureController(TerrainController):
         if self.map_document is None or slot is None:
             return False
         return bool(fields.read_value(self.map_document, "terrain.layer_lock", {"slot": slot}))
+
+    PICK_PLANE, PICK_ERROR = "layers", "texture"
+
+    def _pick_at(self, doc, x, y):
+        slot = int(doc.layers[self._vertex(doc, x, y)])
+        names = doc.layer_names or ()
+        if slot >= len(names) or not names[slot]:
+            self.report("warning", f"Slot {slot} has no name")
+            return False
+        text = f"Texture slot {slot}: {names[slot]}"
+        if self.locked(slot):
+            text += " (locked: painting it is refused)"
+        return self._picked("slot", slot, text)
 
     def refuse_locked(self, slot):
         if self.locked(slot):
@@ -923,6 +1122,7 @@ class PassabilityController(TerrainController):
                 choices=lambda c: tuple((code, f"{name} (0x{code:X})") for code, name in c.codes.items()),
                 applicability=_for_tool("Paint passability"), surface="bar"),
         *mask_settings("passability"),
+        preset_setting("passability"),
     )
     COMMANDS = (
         Command("passability.reset_slopes", RESET_SLOPES, "reset_slopes", availability=_passability_edit,
@@ -934,6 +1134,15 @@ class PassabilityController(TerrainController):
     def __init__(self, hub):
         super().__init__(hub)
         self.codes = {}
+
+    PICK_PLANE, PICK_ERROR = "passability", "passability"
+
+    def _pick_at(self, doc, x, y):
+        code = int(doc.passability[self._vertex(doc, x, y)])
+        if code not in self.codes:
+            self.report("warning", f"Code 0x{code:X} is not a known passability code")
+            return False
+        return self._picked("code", code, f"Passability code {self.codes[code]} (0x{code:X})")
 
     def set_codes(self, codes):
         self.codes = dict(codes)

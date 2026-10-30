@@ -13,7 +13,11 @@ delivered with its 3D frame within 4 ms, the Symmetry differences layer
 delivered within 4 ms, ``py -m tededit lint`` within 5 s, the CLI preview
 written by GL, the bounds handles' hover within 20% (+0.5 ms) of the plain
 hover, the budget segment within 20% or 50 ms of an edit without it, and
-budget.REFERENCE equal to the shipped maps' scan.
+budget.REFERENCE equal to the shipped maps' scan. M8 (plan verification criteria): a
+reference image, the grid and the 2D range rings within 20 % or 50 ms of
+the same view without them; the 3D grid's idle rebuild within 16 ms; a
+checkpoint made within 16 ms, its differences computed within 1 s on a
+worker and delivered within 4 ms; and real Alt+wheel and Alt+click input.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -926,10 +930,11 @@ def _tint_gate(window, view, monkeypatch, key, turn_on, compute_module, compute_
     clock = cpu_ms()
     delivered, computed = [], []
     original_compute = getattr(compute_module, compute_name)
-    method = "_openness_delivered" if key == "openness" else "_symmetry_delivered"
+    method = f"_{key}_delivered"
     original_delivered = getattr(OverlayController, method)
-    request = overlays.request_openness if key == "openness" else overlays.request_symmetry
-    shown_of = overlays.openness if key == "openness" else overlays.symmetry
+    request = getattr(overlays, f"request_{key}")
+    shown_of = {"openness": overlays.openness, "symmetry": overlays.symmetry,
+                "checkpoint": overlays.checkpoint_diff}[key]
 
     def timed_compute(*args, **kwargs):
         started = perf_counter()
@@ -1674,3 +1679,638 @@ def test_export_command_gui_cost(make_window, game_root, tmp_path, monkeypatch):
     print(f"PHASE8 export_gui {result}", flush=True)
     for key in commands:
         assert result[key]["gui"]["median"] <= EXPORT_GUI_MS, result
+
+
+# --- M8 (plan verification criteria): the reference image's D3D9 drape --------------------------------------
+
+def _flat_land_map(tmp_path, size=14):
+    """A flat synthetic land map with lighting (the kernel's fixtures)."""
+    import struct
+    import sys
+    from tededit import kernel
+    sys.path.insert(0, str(kernel.locate_kernel() / "tests"))
+    import ted_fixtures as fx
+    count = size * size
+    cells = [((i % 16) << 16) | (((40 + i) % 256) << 24) for i in range(count)]
+    layers = fx.layer_list(fx.retail_like_names())
+    props = b"".join((fx.mini(0, struct.pack("<I", size)), fx.mini(1, struct.pack("<I", size)),
+                      fx.mini(0x16, struct.pack("<I", 0)), fx.mini(0x15, struct.pack("<f", 0)),
+                      fx.mini(0x11, b"\x00")))
+    grid = fx.chunk(0x101, fx.chunk(0, props) + layers + fx.chunk(5, struct.pack(f"<{count}I", *cells)))
+    env = fx.chunk(0x100, fx.chunk(4, fx.chunk(6, fx.mini(0x0B, struct.pack("<f", np.pi / 2))
+                                              + fx.mini(0x08, struct.pack("<f", 0))))
+                   + fx.chunk(8, fx.mini(0x25, struct.pack("<I", 0))))
+    extra = fx.passability_chunk(([1] * count)) + env
+    path = tmp_path / "flat.ted"
+    path.write_bytes(fx.land_map(grid=grid, extra_terrain=extra, kind=1))
+    return path
+
+
+def test_reference_drape_samples_the_tga_on_d3d9(make_window, game_root, tmp_path):
+    """Decision 6's D3D path on the real device: the RGBA wrapped as
+    top-origin BGRA TGA bytes on a clear power-of-two canvas, sampled by
+    the PrimAlpha drape with CLAMP. Each quadrant's colour lands where the
+    placement puts it (top row toward +y), the opacity blends, and ground
+    in a kept triangle but outside the image is the frame without it."""
+    from dataclasses import replace as dc_replace
+    from tededit import reference_image as ri
+    from PySide6.QtWidgets import QApplication
+    from tededit.d3d.camera import EditorCamera
+    from test_native_ui_modern import presents_again
+    window = make_window("Direct3D9")
+    assert window.open_map(_flat_land_map(tmp_path))
+    window.tabs.setCurrentIndex(1)
+    assert wait_for(lambda: window.terrain_view is not None or window.renderer_failure, 60000)
+    view = window.terrain_view
+    assert view is not None, window.renderer_failure
+    assert presents_again(view)
+    assert wait_for(lambda: view._scene is not None and view._overlays is not None
+                    and not view.waiting_for_textures(), 30000), window.statusBar().currentMessage()
+    size = (320, 240)
+    view.camera = EditorCamera((130.0, 130.0, 0.0), 80.0, 0.0, 330.0)
+    rgba = np.zeros((32, 64, 4), np.uint8)
+    rgba[..., 3] = 255
+    rgba[:16, :32, :3] = (255, 0, 0)        # top-left: red
+    rgba[:16, 32:, :3] = (0, 255, 0)        # top-right: green
+    rgba[16:, :32, :3] = (0, 0, 255)        # bottom-left: blue
+    rgba[16:, 32:, :3] = (255, 255, 255)    # bottom-right: white
+    placement = ri.Placement("x.png", 64, 32, 130.0, 130.0, 2.0, 0.0, 1.0, False)
+    heights = window.document.heights.astype(np.float64) * window.document.height_scale
+    assert np.ptp(heights) == 0
+
+    def frame(source):
+        view.set_reference(*source) if source else view.set_reference(None, None, None, 0.0)
+        view._capture_size = size
+        try:
+            view._sync_scene(view.renderer)
+            _, matrix, projection = view.view_camera.matrices(*size)
+            return view.renderer.capture(*size, view._scene_draws(), view.clear_colour), matrix, projection
+        finally:
+            view._capture_size = None
+
+    def pixel(image, matrix, projection, x, y):
+        clip = np.array((x, y, heights[0, 0] + ri.DRAPE_LIFT, 1.0)) @ matrix @ projection
+        px, py = (clip[0] / clip[3] + 1) * size[0] / 2, (1 - clip[1] / clip[3]) * size[1] / 2
+        return image[int(round(py)), int(round(px)), :3].astype(int)
+
+    base, matrix, projection = frame(None)
+    vertices, quads = ri.drape(heights, placement)
+    shown, _, _ = frame((rgba, vertices, quads, 1.0))
+    assert view._overlays._reference is not None, view._overlays.failures
+    # Corners at x 66..194 and y 98..162: the top row (v = 0) at y 162.
+    for (u, v), colour in (((.25, .25), (255, 0, 0)), ((.75, .25), (0, 255, 0)),
+                           ((.25, .75), (0, 0, 255)), ((.75, .75), (255, 255, 255))):
+        x, y = 66 + 128 * u, 162 - 64 * v
+        assert np.abs(pixel(shown, matrix, projection, x, y) - colour).max() <= 24, ((u, v), colour)
+    outside = (61.0, 130.0)                   # u -0.04, in the cell the left edge crosses
+    assert np.abs(pixel(shown, matrix, projection, *outside) - pixel(base, matrix, projection, *outside)).max() <= 8
+    half, _, _ = frame((rgba, vertices, quads, 0.5))
+    x, y = 66 + 128 * .25, 162 - 64 * .25
+    expected = (np.array((255, 0, 0)) + pixel(base, matrix, projection, x, y)) / 2
+    assert np.abs(pixel(half, matrix, projection, x, y) - expected).max() <= 24
+    turned = dc_replace(placement, rotation=90.0)   # the top row now faces -x
+    vertices, quads = ri.drape(heights, turned)
+    rotated, _, _ = frame((rgba, vertices, quads, 1.0))
+    tl, tr, br, bl = ri.corners(turned)
+    point = tl + (tr - tl) * .25 + (bl - tl) * .25
+    assert np.abs(pixel(rotated, matrix, projection, *point) - (255, 0, 0)).max() <= 24
+    # on non-coplanar cells the drape is the terrain the
+    # device draws. A checkerboard puts each odd cell's (0,0)-(1,1)
+    # diagonal, the D3D terrain's, high (both corners at `peak`) and the
+    # other diagonal low: a drape split the other way would sink under the
+    # terrain there and show the ground instead of the image.
+    doc = window.document
+    rows, cols = doc.heights.shape
+    peak = 20.0
+    raw = round(peak / doc.height_scale)
+    checker = (np.add.outer(np.arange(rows), np.arange(cols)) % 2 * raw).astype(doc.heights.dtype)
+    doc.apply_shape(slice(0, rows), slice(0, cols), checker, label="Checker")
+    for _ in range(5):
+        QApplication.processEvents()                # the view takes the new terrain
+    uneven = doc.heights.astype(np.float64) * doc.height_scale
+    peak = float(uneven.max())
+    whole = ri.Placement("x.png", 64, 32, 130.0, 130.0, 2.0, 0.0, 1.0, False)
+    vertices, quads = ri.drape(uneven, whole)
+    bumpy, matrix, projection = frame((rgba, vertices, quads, 1.0))
+    checked = 0
+    for j in range(5, 8):                           # cells inside the image (x 66..194, y 98..162)
+        for i in range(4, 9):
+            if (i + j) % 2 == 0:
+                continue                            # odd cells: corners (i, j) and (i+1, j+1) at peak
+            x, y = (i + .5) * 20, (j + .5) * 20
+            u, v = (x - 66) / 128, (162 - y) / 64
+            if min(abs(u - .5), abs(v - .5)) < .1:
+                continue                            # on a quadrant boundary
+            colour = ((255, 0, 0) if u < .5 else (0, 255, 0)) if v < .5 else ((0, 0, 255) if u < .5 else (255,) * 3)
+            clip = np.array((x, y, peak + ri.DRAPE_LIFT, 1.0)) @ matrix @ projection
+            px, py = (clip[0] / clip[3] + 1) * size[0] / 2, (1 - clip[1] / clip[3]) * size[1] / 2
+            got = bumpy[int(round(py)), int(round(px)), :3].astype(int)
+            assert np.abs(got - colour).max() <= 24, ((i, j), got.tolist(), colour)
+            checked += 1
+    assert checked >= 4
+    RESULTS["reference_drape_d3d9"] = "PASS"
+
+
+# -- M8 (plan verification criteria): views, checkpoints and the Alt keys -----------------------------------
+
+REFERENCE_SIDE = 4096
+REFERENCE_REBUILD_MS = 50.0      # the full-resolution drape after a height edit, GUI CPU
+GRID_REBUILD_MS = 16.0
+CHECKPOINT_CREATE_MS = 16.0
+CHECKPOINT_DIFF_S = 1.0
+CHECKPOINT_DELIVERY_MS = 4.0
+VIEW_RUNS = 5
+VIEW_HOVERS = 60
+VIEW_FRAMES = 30
+RANGE_RADIUS = 400.0             # world units, every object's ring in the ranges gate (worst case)
+RENDERERS = ("Direct3D9", "OpenGL")
+
+
+def _within_rule(plain, other):
+    """The 20 % / 50 ms rule: fails only past both plain x 1.2 and plain + 50 ms."""
+    return not (other > plain * LAYER_RATIO and other > plain + LAYER_FRAME_SLACK_MS)
+
+
+def _frame(view):
+    """One synchronous 3D frame: D3D's render(), or the GL widget's paintGL."""
+    if hasattr(view, "paintGL"):
+        view.repaint()
+    else:
+        view.render()
+
+
+def _view_window(make_window, renderer, game_root, tmp_path):
+    window, view = tools_window(make_window, renderer, game_root, tmp_path)
+    settled(window)
+    return window, view
+
+
+def _2d_points(view, doc, count, span=600.0):
+    """Hover points across the map centre, in the 2D viewport's pixels."""
+    from PySide6.QtCore import QPointF
+    cx, cy = _map_centre(doc)
+    points = []
+    for n in range(count):
+        x = cx - span + 2 * span * n / max(1, count - 1)
+        y = cy + span * 0.3 * np.sin(n)
+        point = QPointF(view.mapFromScene(QPointF(x / 20, -y / 20)))
+        if 0 <= point.x() < view.viewport().width() and 0 <= point.y() < view.viewport().height():
+            points.append(point)
+    return points
+
+
+def _2d_measure(window, view, points):
+    """(hovers, frames) of the 2D map in GUI CPU ms: routed moves with their
+    layouts, then synchronous viewport repaints; warmed once, quiet before each."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    clock = cpu_ms()
+    port = view.viewport()
+
+    def hovers():
+        times = []
+        for point in points:
+            started = clock()
+            _send_move(port, point)
+            QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+            times.append(clock() - started)
+        return times
+
+    def frames():
+        times = []
+        for _ in range(VIEW_FRAMES):
+            started = clock()
+            port.repaint()
+            times.append(clock() - started)
+        return times
+    hovers(); frames()                     # warm-up, the same scope and order
+    quiet(window)
+    hover = hovers()
+    quiet(window)
+    return hover, frames()
+
+
+def _3d_frames(window, view):
+    clock = cpu_ms()
+
+    def frames():
+        times = []
+        for _ in range(VIEW_FRAMES):
+            started = clock()
+            _frame(view)
+            times.append(clock() - started)
+        return times
+    frames()
+    quiet(window)
+    return frames()
+
+
+def _closest_2d(view, doc):
+    from PySide6.QtCore import QPointF
+    scale = view.transform().m11()
+    view.scale(256.0 / scale, 256.0 / scale)
+    cx, cy = _map_centre(doc)
+    view.centerOn(QPointF(cx / 20, -cy / 20))
+
+
+def _gate_2d(result, name, plain, other):
+    hover_p, hover_o = percentile(plain[0], .5), percentile(other[0], .5)
+    frame_p, frame_o = percentile(plain[1], .95), percentile(other[1], .95)
+    result[name] = dict(plain_hover=series(plain[0]), hover=series(other[0]), plain_frame_p95=round(frame_p, 2),
+                        frame_p95=round(frame_o, 2))
+    return _within_rule(hover_p, hover_o) and _within_rule(frame_p, frame_o)
+
+
+def _reference_png(tmp_path):
+    from PySide6.QtGui import QColor, QImage
+    image = QImage(REFERENCE_SIDE, REFERENCE_SIDE, QImage.Format.Format_RGBA8888)
+    image.fill(QColor(40, 120, 200, 255))
+    pixels = np.ndarray((REFERENCE_SIDE, REFERENCE_SIDE, 4), np.uint8, image.bits())
+    ramp = np.linspace(0, 255, REFERENCE_SIDE).astype(np.uint8)
+    pixels[..., 0] = ramp[None, :]
+    pixels[..., 1] = ramp[:, None]
+    path = tmp_path / "reference.png"
+    assert image.save(str(path), "PNG")
+    return path
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_reference_image_frame_cost(make_window, game_root, tmp_path, renderer):
+    """A 4096 x 4096 PNG placed over the whole map at opacity 0.5: the 2D
+    hover median and frame p95 (Direct3D9 run only, the 2D map is the same in
+    both) and the 3D frame p95 with the drape, each within the 20 % / 50 ms
+    rule of the same view with the layer off, both sides warmed and timed in
+    the same scope and order."""
+    from PySide6.QtWidgets import QApplication
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    path = _reference_png(tmp_path)
+    assert hub.reference.load(str(path))
+    assert wait_for(lambda: hub.reference.shown() is not None, 60000), window.statusBar().currentMessage()
+    placement = hub.reference.placement()
+    assert placement.opacity == 0.5 and not ri_off_grid(placement, doc)
+    assert wait_for(lambda: not window._reference_dirty, 10000)
+    settled(window)
+    result = dict(renderer=renderer, side=REFERENCE_SIDE)
+    ok = True
+
+    def layer(on):
+        assert hub.view.set("reference_visible", on)
+        settled(window)
+        QApplication.processEvents()
+    layer(False)
+    plain_3d = _3d_frames(window, view)
+    layer(True)
+    assert wait_for(lambda: not window._reference_dirty, 10000)
+    _frame(view)
+    shown_3d = _3d_frames(window, view)
+    frame_p, frame_o = percentile(plain_3d, .95), percentile(shown_3d, .95)
+    result["3d"] = dict(plain_frame=series(plain_3d), frame=series(shown_3d), plain_p95=round(frame_p, 2),
+                        p95=round(frame_o, 2))
+    ok = _within_rule(frame_p, frame_o)
+    # The full-resolution drape over the whole map after a Raise stroke: the
+    # idle rebuild (GUI CPU) and the next frame, which uploads the new mesh
+    # and keeps the texture; both sides warmed (the first run is the warm-up).
+    clock = cpu_ms()
+    rebuilds, uploads = [], []
+    rows, cols = doc.heights.shape
+    for n in range(VIEW_RUNS + 1):
+        assert hub.session_controller.set("tool", "Raise")
+        hub.strokes.begin(cols / 2 + n, rows / 2)
+        hub.strokes.move(cols / 2 + n + 2, rows / 2)
+        hub.end_stroke()
+        assert window._reference_dirty
+        quiet(window)
+        started = clock()
+        window._rebuild_reference()
+        built = clock()
+        _frame(view)
+        assert view._reference is not None, n
+        drawn = len(view._reference[1])
+        if n:
+            rebuilds.append(built - started)
+            uploads.append(clock() - built)
+        assert not window._reference_dirty
+        window.undo()                      # the stroke only: the placement is an undo step too (P8-D4)
+        settled(window)
+    result["rebuild"] = dict(series(rebuilds), budget_ms=REFERENCE_REBUILD_MS, upload_frame=series(uploads),
+                             vertices=drawn)
+    ok = percentile(rebuilds, .5) <= REFERENCE_REBUILD_MS and ok
+    if renderer == "Direct3D9":
+        two_d = _legacy_2d(window)
+        two_d.fit()
+        QApplication.processEvents()
+        points = _2d_points(two_d, doc, VIEW_HOVERS)
+        layer(False)
+        plain = _2d_measure(window, two_d, points)
+        layer(True)
+        assert two_d.reference_item() is not None
+        ok = _gate_2d(result, "2d", plain, _2d_measure(window, two_d, points)) and ok
+    RESULTS[f"reference_image[{renderer}]"] = result
+    print(f"PHASE8 reference_image {result}", flush=True)
+    assert ok, result
+
+
+def ri_off_grid(placement, doc):
+    from tededit import reference_image
+    return reference_image.off_grid(placement, doc.heights.shape)
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_grid_frame_cost(make_window, game_root, tmp_path, renderer):
+    """The Cell grid against Off: in 2D at fit zoom and at the closest zoom
+    (Direct3D9 run only), and the 3D frame with the grid mesh, each within
+    the 20 % / 50 ms rule; the idle rebuild after a Raise stroke within
+    16 ms GUI CPU at the median of five, with the 3D step it used."""
+    from PySide6.QtWidgets import QApplication
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    clock = cpu_ms()
+    result = dict(renderer=renderer)
+    ok = True
+
+    def grid(mode):
+        assert hub.view.set("grid", mode)
+        assert wait_for(lambda: not window._grid_dirty, 10000)
+        settled(window)
+        QApplication.processEvents()
+    grid("Off")
+    plain_3d = _3d_frames(window, view)
+    grid("Cell")
+    _frame(view)
+    shown_3d = _3d_frames(window, view)
+    frame_p, frame_o = percentile(plain_3d, .95), percentile(shown_3d, .95)
+    result["3d"] = dict(plain_frame=series(plain_3d), frame=series(shown_3d), plain_p95=round(frame_p, 2),
+                        p95=round(frame_o, 2), step=window.grid_step_3d())
+    ok = _within_rule(frame_p, frame_o)
+    rebuilds = []
+    rows, cols = doc.heights.shape
+    for n in range(VIEW_RUNS + 1):
+        assert hub.session_controller.set("tool", "Raise")
+        hub.strokes.begin(cols / 2 + n, rows / 2)
+        hub.strokes.move(cols / 2 + n + 2, rows / 2)
+        hub.end_stroke()
+        assert window._grid_dirty and window._grid_scheduled   # the idle rebuild is pending
+        started = clock()
+        window._rebuild_grid()
+        if n:                              # the first is the warm-up
+            rebuilds.append(clock() - started)
+        assert not window._grid_dirty
+        while doc.can_undo:
+            window.undo()
+        settled(window)
+    result["rebuild"] = dict(series(rebuilds), budget_ms=GRID_REBUILD_MS, step=window.grid_step_3d())
+    if renderer == "Direct3D9":
+        two_d = _legacy_2d(window)
+        for zoom in ("fit", "closest"):
+            two_d.fit()
+            if zoom == "closest":
+                _closest_2d(two_d, doc)
+            QApplication.processEvents()
+            points = _2d_points(two_d, doc, VIEW_HOVERS, span=600.0 if zoom == "fit" else 30.0)
+            assert len(points) >= VIEW_HOVERS // 2, (zoom, len(points))
+            grid("Off")
+            plain = _2d_measure(window, two_d, points)
+            grid("Cell")
+            ok = _gate_2d(result, f"2d_{zoom}", plain, _2d_measure(window, two_d, points)) and ok
+    grid("Off")
+    RESULTS[f"grid[{renderer}]"] = result
+    print(f"PHASE8 grid {result}", flush=True)
+    assert ok, result
+    assert percentile(rebuilds, .5) <= GRID_REBUILD_MS, result
+
+
+@pytest.mark.native_timing
+def test_ranges_2d_frame_cost(make_window, game_root, tmp_path):
+    """Object ranges on for every object, the radii resolved first: the 2D
+    hover median and frame p95 within the 20 % / 50 ms rule of the layer
+    off. The ring count is recorded."""
+    from PySide6.QtWidgets import QApplication
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    two_d = _legacy_2d(window)
+    two_d.fit()
+
+    def ranges(on):
+        assert hub.view.set("ranges_visible", on)
+        settled(window)
+        QApplication.processEvents()
+    ranges(True)
+    assert hub.view.set("ranges_selection", False)
+    types = {o.type_crc for o in doc.objects if o.type_crc is not None}
+    window.cached_range_radii(types)                    # starts resolving the missing radii
+    assert wait_for(lambda: all(window._range_key(t) in window._range_radii for t in types), 180000)
+    settled(window)
+    cached = [window._range_radii.get(window._range_key(t)) for t in types]
+    radii = dict(types=len(types), unknown=sum(r is None for r in cached), zero=sum(r == 0 for r in cached),
+                 ranged=sum(bool(r) for r in cached))
+    # The real map's types are props with no range: the worst case instead,
+    # every object with a RANGE_RADIUS ring (the cost is the 2D painting).
+    for t in types:
+        window._range_radii[window._range_key(t)] = RANGE_RADIUS
+    window._push_ranges()
+    rings = len(two_d.range_rings())
+    assert rings == len([o for o in doc.objects if o.type_crc is not None]), (rings, radii)
+    points = _2d_points(two_d, doc, VIEW_HOVERS)
+    ranges(False)
+    plain = _2d_measure(window, two_d, points)
+    ranges(True)
+    assert len(two_d.range_rings()) == rings
+    result = dict(rings=rings, objects=len(doc.objects), real_radii=radii, radius=RANGE_RADIUS)
+    ok = _gate_2d(result, "2d", plain, _2d_measure(window, two_d, points))
+    RESULTS["ranges_2d"] = result
+    print(f"PHASE8 ranges_2d {result}", flush=True)
+    assert ok, result
+
+
+@pytest.mark.native_timing
+def test_checkpoint_budget(make_window, game_root, tmp_path, monkeypatch):
+    """Checkpoint... on the real map: the capture within 16 ms GUI CPU at
+    the median of five; Show differences computed within 1 s on a worker at
+    the worst run, and delivered with the 3D frame that uploads it within
+    4 ms over the same repaint and frame (the median of five after one
+    untimed run, as the slope gate), for the worst case: every vertex
+    differs, so the image is full and the mesh at its quad cap."""
+    from tededit import checkpoints
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    clock = cpu_ms()
+    creates = []
+    for n in range(VIEW_RUNS + 1):
+        quiet(window)
+        started = clock()
+        assert hub.checkpoints.create(f"Native {n}")
+        if n:
+            creates.append(clock() - started)
+    while len(hub.checkpoints.items) > 1:
+        assert hub.checkpoints.delete(len(hub.checkpoints.items) - 1)
+    rows, cols = doc.heights.shape
+    # The worst case for the delivery: every vertex differs (the snapshot's
+    # heights one step off), so the image is full and the mesh at its cap.
+    from dataclasses import replace as dc_replace
+    item = hub.checkpoints.items[0]
+    hub.checkpoints.items = (dc_replace(item, snapshot=dc_replace(
+        item.snapshot, heights=(item.snapshot.heights.astype(np.int32) + 1).astype(item.snapshot.heights.dtype))),)
+
+    def turn_on():
+        hub.checkpoints.select(0)
+        assert hub.checkpoints.toggle_diff()
+    result = _tint_gate(window, view, monkeypatch, "checkpoint", turn_on, checkpoints, "compute_diff")
+    shown = hub.overlays.checkpoint_diff()
+    result.update(create=series(creates), create_budget_ms=CHECKPOINT_CREATE_MS, budget_s=CHECKPOINT_DIFF_S,
+                  delivery_budget_ms=CHECKPOINT_DELIVERY_MS, cells=shown.height_cells,
+                  quads=len(shown.indices) // 6)
+    RESULTS["checkpoint"] = result
+    print(f"PHASE8 checkpoint {result}", flush=True)
+    assert result["cells"] == rows * cols, result          # the diff really is map-wide
+    assert percentile(creates, .5) <= CHECKPOINT_CREATE_MS, result
+    assert len(result["compute_s"]) == OVERLAY_RUNS, result
+    assert max(result["compute_s"]) <= CHECKPOINT_DIFF_S, result
+    assert result["extra_median"] <= CHECKPOINT_DELIVERY_MS, result
+
+
+# Real input (SendInput): the window must be foreground on an awake display.
+
+def _send_inputs(*events):
+    import ctypes
+    from ctypes import wintypes
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class _U(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+    items = []
+    for kind, value, flags in events:
+        item = INPUT()
+        if kind == "key":
+            item.type = 1
+            item.u.ki = KEYBDINPUT(value, 0, flags, 0, 0)
+        else:
+            item.type = 0
+            item.u.mi = MOUSEINPUT(0, 0, ctypes.c_uint32(value).value, flags, 0, 0)
+        items.append(item)
+    array = (INPUT * len(items))(*items)
+    sent = ctypes.windll.user32.SendInput(len(items), array, ctypes.sizeof(INPUT))
+    assert sent == len(items), ctypes.GetLastError()
+
+
+VK_MENU, VK_SHIFT, KEYUP = 0x12, 0x10, 0x0002
+WHEEL, LEFT_DOWN, LEFT_UP = 0x0800, 0x0002, 0x0004
+
+
+def _cursor_to(widget, point):
+    import ctypes
+    from PySide6.QtCore import QPoint
+    logical = widget.mapToGlobal(QPoint(int(point.x()), int(point.y())))
+    ratio = widget.screen().devicePixelRatio()
+    assert ctypes.windll.user32.SetCursorPos(int(logical.x() * ratio), int(logical.y() * ratio))
+
+
+def _pump(ms=150):
+    from time import monotonic
+    from PySide6.QtWidgets import QApplication
+    end = monotonic() + ms / 1000
+    while monotonic() < end:
+        QApplication.processEvents()
+
+
+def _alt(*events, shift=False):
+    keys = [("key", VK_MENU, 0)] + ([("key", VK_SHIFT, 0)] if shift else [])
+    ups = ([("key", VK_SHIFT, KEYUP)] if shift else []) + [("key", VK_MENU, KEYUP)]
+    _send_inputs(*keys)
+    _pump(60)
+    _send_inputs(*events)
+    _pump(120)
+    _send_inputs(*ups)
+    _pump(200)
+
+
+@pytest.mark.parametrize("target", ["Direct3D9", "OpenGL", "2d"])
+def test_alt_keys_real_input(make_window, game_root, tmp_path, target):
+    """Real Alt+wheel, Alt+Shift+wheel and Alt+click (SendInput) on the
+    view under Raise and Set height: strength and radius change by one
+    notch, the camera (or the 2D zoom) does not, the height target is
+    picked with the document untouched, and once Alt is released the menu
+    bar holds no active action and the view keeps the focus (Review Focus
+    1, Open question Q3)."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtWidgets import QApplication
+    from tededit.camera_math import same_pose
+    renderer = "Direct3D9" if target == "2d" else target
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    if target == "2d":
+        surface = _legacy_2d(window)
+        surface.fit()
+        widget = surface.viewport()
+
+        def camera():
+            return surface.transform().m11(), surface.horizontalScrollBar().value(), surface.verticalScrollBar().value()
+
+        def same(a, b):
+            return a == b
+    else:
+        widget = surface = view
+
+        def camera():
+            return view.camera
+
+        def same(a, b):
+            return same_pose(a, b)
+    window.raise_()
+    window.activateWindow()
+    widget.setFocus()
+    _pump(300)
+    if QApplication.activeWindow() is not window:
+        pytest.skip("the window could not be brought to the foreground for real input")
+    centre = QPointF(widget.width() / 2, widget.height() / 2)
+    _cursor_to(widget, centre)
+    _pump(150)
+    assert hub.session_controller.set("tool", "Raise")
+    assert hub.height.set("strength", 2.0) and hub.height.set("radius", 40.0)
+    before_camera, before_doc = camera(), doc.history.entries()
+    steps = []
+
+    def after(label):
+        active, focus = window.menuBar().activeAction(), QApplication.focusWidget()
+        steps.append((label, None if active is None else active.text(),
+                      None if focus is None else focus.objectName() or type(focus).__name__))
+    _alt(("mouse", 120, WHEEL))
+    after("alt+wheel")
+    strength = hub.height.get("strength")
+    _alt(("mouse", 120, WHEEL), shift=True)
+    after("alt+shift+wheel")
+    radius = hub.height.get("radius")
+    assert hub.session_controller.set("tool", "Set height")
+    target_before = hub.height.get("target")
+    sentinel = 1.0 if abs(target_before - 1.0) > 0.5 else 3.0
+    hub.height.set("target", sentinel)
+    _alt(("mouse", 0, LEFT_DOWN), ("mouse", 0, LEFT_UP))
+    after("alt+click")
+    picked = hub.height.get("target")
+    focus = QApplication.focusWidget()
+    active = window.menuBar().activeAction()
+    result = dict(target=target, strength=strength, radius=radius, picked=picked, sentinel=sentinel, steps=steps,
+                  menu_active=None if active is None else active.text(),
+                  focus=None if focus is None else focus.objectName() or type(focus).__name__)
+    RESULTS[f"alt_keys[{target}]"] = result
+    print(f"PHASE8 alt_keys {result}", flush=True)
+    assert strength == pytest.approx(2.5), result
+    assert radius == pytest.approx(50.0), result
+    assert same(camera(), before_camera), result
+    assert picked != sentinel, result
+    assert doc.history.entries() == before_doc and doc.history.stroke is None, result
+    assert active is None and all(step[1] is None for step in steps), result    # no menu took the Alt release
+    assert all(step[2] == type(surface).__name__ or step[2] == surface.objectName() for step in steps), result
+    assert focus is surface or (focus is not None and surface.isAncestorOf(focus)), result

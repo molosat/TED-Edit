@@ -12,7 +12,7 @@ from editing_helpers import (app, flat_map, bumpy_map, hub, TerrainPickingD3DVie
 from tededit.brushes import Brush
 from tededit.brush_outline import brush_outline
 from tededit.d3d.camera import EditorCamera, LookThroughCamera
-from tededit.terrain import sample_height
+from tededit import terrain_surface
 from test_d3d_view_lifecycle import fake
 
 
@@ -174,7 +174,13 @@ def test_hover_geometry_cached_until_heightfield_refresh(adapter, flat_map, monk
     flat_map.undo(); view.set_model(flat_map.to_model())
     assert len(scans) == 3
     view.set_hover((16, 16))
-    assert view._outline[0] == pytest.approx(first[0], abs=1e-3)
+    # Back where it was, on the undone ground (point counts may differ: an
+    # edge exactly on a vertex column has no diagonal crossings).
+    again = view._outline[0]
+    assert again[:, :2].min(axis=0) == pytest.approx(first[0][:, :2].min(axis=0), abs=1e-3)
+    assert again[:, :2].max(axis=0) == pytest.approx(first[0][:, :2].max(axis=0), abs=1e-3)
+    ground = terrain_surface.of(view).heights_at(view._model.heights, again[:, 0], again[:, 1])
+    assert again[:, 2] == pytest.approx(ground + .1, abs=1e-3)
     before = len(outlines)
     view.set_brush(Brush(radius=120, shape="circle"))
     assert len(outlines) == before+1 and len(scans) == 3
@@ -194,9 +200,12 @@ def test_outline_shape_support_and_uploads(shape, falloff):
     assert len(lines) == 1
     line = lines[0]; offsets = abs(line[:, :2]-320)
     radii = offsets.max(axis=1) if shape == "square" else np.linalg.norm(offsets, axis=1)
-    assert radii == pytest.approx(np.full(len(line), 100), abs=1e-4)
+    # On the outline: the square's edges, or the circle's 128 chords (the
+    # split points lie between the samples on the circle).
+    inner = 100 if shape == "square" else 100 * np.cos(np.pi / 128)
+    assert np.all(radii <= 100 + 1e-4) and np.all(radii >= inner - 1e-4)
     assert line[0] == pytest.approx(line[-1])
-    assert line[:, 2] == pytest.approx([sample_height(heights, *p[:2])+.1 for p in line], abs=1e-4)
+    assert line[:, 2] == pytest.approx(terrain_surface.D3D.heights_at(heights, line[:, 0], line[:, 1])+.1, abs=1e-4)
     for centre in ((0, 320), (640, 320), (320, 0), (320, 640)):
         for path in brush_outline(heights, centre, brush):
             assert np.all(path[:, :2] >= 0) and np.all(path[:, :2] <= 640)

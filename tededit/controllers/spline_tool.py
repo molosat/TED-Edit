@@ -500,7 +500,7 @@ class SplineTool:
                        for (x, y), z, heading, choice in zip(plan.positions, ground, plan.headings, plan.choices))
         return SplineOverlay(points=tuple((float(x), float(y), float(z)) for (x, y), z in zip(points, z_points)),
                              curve=tuple((float(x), float(y), float(z)) for (x, y), z in zip(curve, z_curve)),
-                             ghosts=ghosts)
+                             ghosts=ghosts, lift=LIFT)
 
     def status_text(self):
         plan = self._plan
