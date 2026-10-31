@@ -41,10 +41,12 @@ FOOTPRINT_SELECTED_COLOUR = "#ffff00"   # the selected objects' footprint cells 
 def _tint_layers():
     """(z, opacity) of each X6 tint pixmap: Openness between the slope heat
     map (0.5) and the footprints (0.55), Symmetry differences above them and
-    the checkpoint differences (X8) on top, as the 3D views draw them."""
+    the checkpoint differences (X8) above them, as the 3D views draw them,
+    and the generator previews (X10: erosion's cut and fill, the auto-paint
+    slots) on top."""
     from .. import checkpoints, openness, symmetry_check
     return {"openness": (0.52, openness.OPACITY_2D), "symmetry": (0.6, symmetry_check.OPACITY_2D),
-            "checkpoint": (0.62, checkpoints.OPACITY_2D)}
+            "checkpoint": (0.62, checkpoints.OPACITY_2D), "erosion": (0.64, 0.6), "autopaint": (0.65, 0.6)}
 
 
 TINT_LAYERS = _tint_layers()
@@ -961,6 +963,8 @@ class MapView(QGraphicsView):
         self._placement_preview.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
     def keyPressEvent(self, event):
+        if self.object_input is not None and self.object_input.escape_previews(event):
+            return
         if self._routed() and self.object_input.gesture_key(event):
             event.accept()
             return

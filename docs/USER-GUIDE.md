@@ -1263,6 +1263,192 @@ The option is automatically checked when lighting first becomes stale.
 The save result in the status bar tells you whether lighting was recomputed,
 left stale or unchanged.
 
+### Generators: erosion and auto-paint
+
+**Tools > Erosion...** and **Tools > Auto-paint...** (after **Place backdrop
+or planet...**) open a window for each generator. The windows are modeless:
+you can keep working in the map while one is open. Both need an editable
+land map; on a space or read-only map the commands are disabled and say why.
+
+Both windows work the same way:
+
+1. Set the parameters and the **Scope**.
+2. Turn on **Preview**. The generator runs in the background, with a
+   progress bar and **Cancel**, and the map is not changed. The summary under
+   the progress bar says how many vertices would change.
+3. Choose **Apply** to commit what the preview shows. It is one undo entry.
+   Apply stays disabled until a current preview has arrived, and when the
+   preview changes nothing.
+
+Apply commits exactly the preview you see, never a new computation.
+Vertices inside protect regions, vertices the family's mask filters refuse
+and vertices outside the scope never change. Every number box must hold a
+complete number in its range: while one does not, Preview and Apply are
+disabled and the window shows the box and its range.
+
+#### Erosion
+
+Erosion wears the terrain down, as rock slides (thermal) or as water
+carrying soil downhill (hydraulic). One Apply runs one pass, chosen by
+**Kind**. To run both, apply one, then the other: that makes two undo
+entries.
+
+- **Kind** `Thermal` moves material downhill wherever the slope to a
+  neighbour is steeper than **Talus angle** (0-89 degrees, default 35).
+  **Iterations** is 1-1000 (default 50). The total height of the terrain it
+  may change stays the same.
+- **Kind** `Hydraulic` rains **Rain** world units of water on every vertex
+  each iteration (0-100, default 1.0). The water dissolves soil in proportion
+  to **Solubility** (0-1, default 0.1), flows downhill, half of it
+  evaporates each iteration, and the soil settles where the water slows.
+  **Iterations** is 1-2000 (default 100). Soil still carried over a
+  protected or masked vertex when the pass ends is dropped, so the terrain
+  near those vertices can end slightly lower.
+- Nothing flows off the edge of the map.
+- **Update passability (Clear and Steep only)** is off by default. When on,
+  the changed area and the vertices around it get Clear or Steep by the
+  editor's Reset slope rule (see **Reset Passability and Convert Water**);
+  every other code stays. It is disabled on a map without passability.
+- **Scope** is `Whole map` or `Plateau polygon`: the polygon of a pending
+  Plateau (click its corners, or `Shift`+drag a lasso, with the Plateau tool,
+  and leave it unapplied). The height mask filters and the protect regions
+  apply as well.
+
+The preview is drawn in the 2D map as a tint, red where the terrain is
+lowered (cut) and blue where it is raised (fill). The 3D view shows the new
+surface as an x-ray, coloured the same way, as Ramp and Plateau show
+theirs. On maps larger than 256 x 256 vertices the 3D surface is sampled, so
+small scattered changes can be missed there; the 2D tint shows every vertex.
+
+**Apply** is one undo entry, **Erosion**, holding the heights, the
+passability when **Update passability** is on, and the objects reseated on
+the new ground (locked and hidden objects too, as after a brush stroke). The
+status bar says `Erosion applied: <n> vertices, <m> objects reseated`.
+**Undo** restores the map exactly as it was.
+
+The window remembers its parameters between sessions.
+
+#### Auto-paint
+
+Auto-paint paints texture slots by rules: for example sand below a height,
+grass above it and rock on steep slopes.
+
+The rule table has one row per rule:
+
+- **Texture**: a texture by name, from the map's named slots. Because rules
+  name textures, a rule set works on any map that has those textures.
+- **Height min** and **Height max**, in world units; empty is no limit.
+- **Slope min** and **Slope max**, in degrees (0-90); empty is no limit.
+  Slope max must be above 0.
+- **Blend**, in world units (0-400, default 0). Across a band this wide on
+  the rule's edge, a vertex takes the rule's texture with a chance that falls
+  from 1 to 0, so the edge dithers instead of cutting sharply. A vertex holds
+  one texture, so a blend is always a dither.
+
+Under the table, **Selected rule's mask** limits the selected rule to
+vertices with the ticked **Passability** codes and the ticked **On
+textures** (the vertex's current texture); none ticked allows any.
+**Invert** turns the mask around; with nothing ticked it does nothing. A
+texture in the mask that the map does not have matches nothing.
+
+- **Add** adds a rule on the texture tool's current slot. **Remove**, **Up**
+  and **Down** edit the list. Rules lower in the list paint over earlier
+  ones, and every rule is judged on the map as it was before Auto-paint.
+- **Seed** (0-2147483647, default 1) fixes the blend's dither: the same
+  rules and seed always give the same result. **Re-roll** picks a new seed.
+- **Scope** is `Whole map` or `Fill texture polygon`: the pending polygon of
+  Paint texture's Polygon mode. The texture mask filters and the protect
+  regions apply as well.
+- A rule whose texture has no slot on this map, or whose slot is locked, is
+  refused with the rule's number. Vertices that hold a locked slot are never
+  painted.
+
+The preview is a tint in the 2D map and the 3D view, in each new slot's
+colour where the texture changes. The summary gives the count per rule.
+**Apply** is one undo entry, **Auto-paint**.
+
+**Rule sets** keep the rules and the seed under a name. Choose a set under
+**Rule set** to load it; **Save...** asks for a name (the loaded set's name
+by default) and replaces a set of the same name; **Delete...** asks first.
+Rule sets live in `paint_rules.json` in your user library, beside
+`brush_presets.json`, and are shared by every map and window. The file is
+read once the window shows and after each save. A file that cannot be read,
+or that a newer TED-Edit wrote, is never rewritten: saving is disabled and
+the window says why, but Preview and Apply still work. Sets that cannot be
+read are kept in the file and not shown.
+
+#### What ends a preview
+
+A preview is view state: ending it never changes the map. These end it and
+turn Preview off:
+
+- `Esc` in the 2D map or the 3D view while a preview is shown. The first
+  `Esc` ends every preview only; a pending Plateau or polygon stays until
+  the next `Esc`. While nothing is shown yet (the preview is still being
+  computed, waits for the stroke or the lasso, or failed), `Esc` does what
+  it always does (it ends the lasso or cancels the pending Plateau) and
+  Preview stays on.
+- `Esc` in the window, its **Close** button or its title bar close: the
+  window closes.
+- **Cancel**, which also stops a running job at its next iteration.
+- **Apply**.
+- Opening another map, or switching interface (`Erosion preview ended
+  (interface switch)`). The windows stay open.
+
+A theme switch keeps the preview. Any change to the map (the first stamp of
+a brush stroke, Undo, Redo, an object move, a protect region) or to the
+parameters, the scope, its polygon or the mask filters clears the preview at
+once. While Preview is on, it is computed again 0.3 s after the change,
+after you release the stroke or finish the lasso.
+
+#### Messages for erosion and auto-paint
+
+A refusal of Preview or Apply, of a typed parameter, of a scope or of a
+rule-set command appears in the status bar after `Erosion: ` or
+`Auto-paint: `, and the window shows the reason alone. The other messages
+below (the failed, refused, cancelled and ended reports, the seed, the saved
+settings and the rule-set file) appear exactly as shown.
+
+| Where | Message | What to do |
+|---|---|---|
+| Both | `Erosion and auto-paint are for editable land maps` | The commands are disabled on space and read-only maps. |
+| Both | `Open an editable land map` | Open an editable land map. |
+| Erosion | `Draw a Plateau with at least three corners first` | With the Plateau tool, click three corners (or `Shift`+drag), or choose Scope `Whole map`. |
+| Auto-paint | `Draw a Fill texture polygon with at least three corners first` | With Paint texture in Polygon mode, click three corners, or choose Scope `Whole map`. |
+| Both | `the scope must be one of Whole map, Plateau polygon` (erosion) or `Whole map, Fill texture polygon` (auto-paint) | Choose one of the listed scopes. |
+| Erosion | `Iterations must be between 1 and 1000` (Thermal) or `1 and 2000` (Hydraulic) | Type a count in the range. |
+| Erosion | `Talus angle must be between 0 and 89 degrees` | Type an angle in the range. |
+| Erosion | `Rain must be between 0 and 100 world units per iteration` | Type a value in the range. |
+| Erosion | `Solubility must be between 0 and 1` | Type a value in the range. |
+| Both | `<box>: type a number from <min> to <max>` (`, or leave it empty for no limit` for a range cell) | Finish the number or correct it. |
+| Auto-paint | `This map has no texture layers` | The map has no texture plane to paint. |
+| Auto-paint | `Add a rule first` | Choose **Add**. |
+| Auto-paint | `Rule <n>: Texture must not be empty` | Choose a texture for the rule. |
+| Auto-paint | `Rule <n>: <field> is above <field>` | Lower the minimum or raise the maximum. |
+| Auto-paint | `Rule <n>: Slope min must be between 0 and 90 degrees` (or Slope max) | Type a slope from 0 to 90. |
+| Auto-paint | `Rule <n>: Slope max must be above 0; leave it empty for no maximum` | Type a slope above 0, or empty the cell. |
+| Auto-paint | `Rule <n>: Blend must be between 0 and 400 world units` | Type a blend in the range. |
+| Auto-paint | `Rule <n>: <field> must be a finite number` | Correct the number. |
+| Auto-paint | `Rule <n>: Passability codes: 0x<code> is not a known code` | A loaded rule names a code this build does not know; untick it. |
+| Auto-paint | `Rule <n>: the texture <name> has no slot on this map (give it a slot in Layer materials first)` | Give the texture a slot, or choose another texture. |
+| Auto-paint | `Rule <n>: slot <s> (<name>) is locked` | Unlock the slot, or choose another texture. |
+| Auto-paint | `Seed must be a whole number between 0 and 2147483647` | Type a seed in the range. |
+| Apply | `No current preview: turn Preview on and wait for it` | Turn on Preview and wait for the summary. |
+| Apply | `The map changed since the preview; it is being recomputed` | Wait for the new preview, then apply. |
+| Apply | `Finish the stroke first` | Release the stroke, then apply. |
+| Apply | `Erosion changes nothing here (the scope, the mask and the protect regions keep every vertex, or the terrain is already stable)` | Widen the scope or the mask, or change the parameters. |
+| Apply | `Auto-paint changes nothing here` | Change the rules, the scope or the mask. |
+| Apply | `Erosion refused: <reason>` or `Auto-paint refused: <reason>` | The write was refused and the map is unchanged; the reason says why. |
+| Preview | `Erosion preview failed: <reason>` or `Auto-paint preview failed: <reason>` | Nothing is shown; the reason says why. It is reported once per failure. |
+| Preview | `Erosion cancelled` or `Auto-paint cancelled` | Cancel stopped the job; the map is unchanged. |
+| Preview | `Erosion preview ended (interface switch)` or `Auto-paint preview ended (interface switch)` | Turn Preview on again. |
+| Erosion | `The saved erosion settings could not be read; using the defaults` | Shown once at start; set the parameters again. |
+| Rule sets | `paint_rules.json could not be read; fix or move it to save rule sets` | Fix or move the file; it is never rewritten. |
+| Rule sets | `paint_rules.json was written by a newer TED-Edit` | Use the newer TED-Edit to change the rule sets. |
+| Rule sets | `<n> unreadable rule sets kept but not shown` | Those sets stay in the file; fix them there. |
+| Rule sets | `The rule-set library was not saved: <reason>` | The file could not be written; nothing changed. |
+| Rule sets | `No rule set named <name>` | The set was deleted elsewhere; choose another. |
+
 ## Objects
 
 Choose **Select** in Tools and click a nearby object marker.

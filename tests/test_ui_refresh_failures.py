@@ -1,6 +1,7 @@
 """one rule for every
 M9 idle or background refresh that shows derived state (the arrival lines,
-a pending field's fill, the backdrop ghost). A refresh that fails shows
+a pending field's fill, the backdrop ghost), and M10's generator previews
+(erosion and auto-paint). A refresh that fails shows
 nothing, never the previous or a partial result, in the controller and in
 the views; it says why through the controller's report; and nothing is
 raised out of the idle callback or the dialog's slot. Both shells."""
@@ -16,11 +17,12 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialogButtonBox
 
-from tededit import kernel, scatter, space_guides
+from tededit import generators, kernel, scatter, space_guides
 from editing_helpers import app, fake_3d, make_window  # noqa: F401
 from gameplay_helpers import space_gameplay_map
 import test_ui_arrival as arrival
 import test_ui_backdrop as backdrop
+import test_ui_generators as generator
 import test_ui_scatter_field as field
 from test_ui_scatter_field import close_views  # noqa: F401
 
@@ -36,7 +38,7 @@ def broken(*_args, **_kwargs):
     raise RuntimeError(BROKEN)
 
 
-def arrival_case(make_window, app, shell, monkeypatch, close_views):
+def arrival_case(make_window, app, shell, monkeypatch, close_views, tmp_path):
     window = make_window()
     document = space_gameplay_map([make() for make in arrival.OBJECTS])
     panel = arrival.open_space(window, app, document, shell)
@@ -58,7 +60,7 @@ def arrival_case(make_window, app, shell, monkeypatch, close_views):
     return before, after, statuses
 
 
-def field_case(make_window, app, shell, monkeypatch, close_views):
+def field_case(make_window, app, shell, monkeypatch, close_views, tmp_path):
     window, objects, drive = field.open_field(make_window, monkeypatch, app, shell, "2d", "space")
     close_views.append(window)
     doc = window.document
@@ -96,7 +98,7 @@ def field_case(make_window, app, shell, monkeypatch, close_views):
     return before, after, statuses
 
 
-def backdrop_case(make_window, app, shell, monkeypatch, close_views):
+def backdrop_case(make_window, app, shell, monkeypatch, close_views, tmp_path):
     rig = backdrop.open_space(make_window, app, shell, monkeypatch)
     real, seen = kernel.space_extent, {}
 
@@ -122,14 +124,41 @@ def backdrop_case(make_window, app, shell, monkeypatch, close_views):
     return seen["before"], seen["after"], rig.statuses
 
 
-CASES = {"arrival lines": arrival_case, "field fill": field_case, "backdrop ghost": backdrop_case}
+def generator_case(kind, job):
+    """A shown preview, then a parameter change whose recompute fails: the
+    preview went at the change and nothing comes back; the failure is
+    reported once per inputs."""
+    def case(make_window, app, shell, monkeypatch, close_views, tmp_path):
+        rig = generator.open_rig(make_window, app, shell, monkeypatch,
+                                 generator.generator_map(tmp_path, objects=generator.OBJECTS))
+        gen = rig.gen
+
+        def shown():
+            return gen.preview(kind), gen.image(kind)
+        generator.show(rig, kind)
+        before = shown()
+        monkeypatch.setattr(generators, job, broken)
+        generator.nudge(rig, kind, 1)
+        assert generator.fire(rig.window, kind)
+        assert generator.Jobs.deliver(rig.jobs.take(kind)) is False
+        after = shown()
+        assert gen.set_preview(kind, False) and gen.set_preview(kind, True)     # the same inputs again
+        assert generator.Jobs.deliver(rig.jobs.take(kind)) is False
+        assert sum(BROKEN in text for _level, text in rig.statuses) == 1 and shown() == after
+        return before, after, rig.statuses
+    return case
+
+
+CASES = {"arrival lines": arrival_case, "field fill": field_case, "backdrop ghost": backdrop_case,
+         "erosion preview": generator_case("erosion", "erosion_job"),
+         "auto-paint preview": generator_case("autopaint", "paint_job")}
 
 
 @pytest.mark.parametrize("case", list(CASES))
-def test_a_failed_refresh_shows_nothing_stale(make_window, app, shell, monkeypatch, close_views, case):
+def test_a_failed_refresh_shows_nothing_stale(make_window, app, shell, monkeypatch, close_views, tmp_path, case):
     raised = []
     monkeypatch.setattr(sys, "excepthook", lambda *args: raised.append(args))
-    before, after, statuses = CASES[case](make_window, app, shell, monkeypatch, close_views)
+    before, after, statuses = CASES[case](make_window, app, shell, monkeypatch, close_views, tmp_path)
     assert all(before), before                      # something was shown, in the controller and a view
     assert not any(after), after                    # now nothing, anywhere
     assert any(level in ("warning", "error") and BROKEN in text for level, text in statuses), statuses

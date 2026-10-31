@@ -25,6 +25,15 @@ a Layer-depth stamp within the Zero-mode stamp + 1 ms; the arrival guide
 lines within 20 % or 50 ms of the layer off and rebuilt within 16 ms; the
 backdrop type list within 2 s on a worker and a helper box change within
 16 ms; and a field fill by real input.
+M10 (plan verification criteria), on the real land map: the thermal and the hydraulic
+pass, 100 iterations, within 10 s on a worker; the default thermal preview
+from the Preview click to the first D3D frame showing its surface within
+1.5 s wall; the erosion and auto-paint deliveries within 4 ms; the surface
+and the auto-paint tint within 20 % or 50 ms of none; Apply, Undo and Redo
+within the plain writes of the same planes + 50 ms; while a long job runs,
+the 3D frame and the 2D hover within 20 % or 50 ms of idle, a progress tick
+within 1 ms and Cancel within 16 ms, the worker returning within 200 ms; and
+the generators by real input.
 
 Run only native suites, without QT_QPA_PLATFORM, one native file per process
 on a quiet machine, with TEDEDIT_REAL_MAP set to the approximately
@@ -1870,50 +1879,61 @@ def _2d_points(view, doc, count, span=600.0):
     return points
 
 
-def _2d_measure(window, view, points):
+def _2d_now(view, points, wall=None, between=None):
     """(hovers, frames) of the 2D map in GUI CPU ms: routed moves with their
-    layouts, then synchronous viewport repaints; warmed once, quiet before each."""
+    layouts, then synchronous viewport repaints, ``between()`` run between
+    the two. With ``wall`` (a pair of lists) each hover's and frame's
+    perf_counter wall time in ms is appended too: a GUI thread waiting for
+    the GIL burns no cycles, so only the wall shows that wait."""
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
     clock = cpu_ms()
     port = view.viewport()
+    hovers, frames = [], []
+    for point in points:
+        began, started = perf_counter(), clock()
+        _send_move(port, point)
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        hovers.append(clock() - started)
+        if wall is not None:
+            wall[0].append((perf_counter() - began) * 1000)
+    if between is not None:
+        between()
+    for _ in range(VIEW_FRAMES):
+        began, started = perf_counter(), clock()
+        port.repaint()
+        frames.append(clock() - started)
+        if wall is not None:
+            wall[1].append((perf_counter() - began) * 1000)
+    return hovers, frames
 
-    def hovers():
-        times = []
-        for point in points:
-            started = clock()
-            _send_move(port, point)
-            QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
-            times.append(clock() - started)
-        return times
 
-    def frames():
-        times = []
-        for _ in range(VIEW_FRAMES):
-            started = clock()
-            port.repaint()
-            times.append(clock() - started)
-        return times
-    hovers(); frames()                     # warm-up, the same scope and order
+def _frames_now(view, wall=None):
+    """VIEW_FRAMES synchronous 3D frames in GUI CPU ms; with ``wall`` (a
+    list) each frame's wall time in ms is appended too."""
+    clock = cpu_ms()
+    times = []
+    for _ in range(VIEW_FRAMES):
+        began, started = perf_counter(), clock()
+        _frame(view)
+        times.append(clock() - started)
+        if wall is not None:
+            wall.append((perf_counter() - began) * 1000)
+    return times
+
+
+def _2d_measure(window, view, points):
+    """(hovers, frames) of the 2D map in GUI CPU ms (``_2d_now``); warmed
+    once, quiet before each."""
+    _2d_now(view, points)                  # warm-up, the same scope and order
     quiet(window)
-    hover = hovers()
-    quiet(window)
-    return hover, frames()
+    return _2d_now(view, points, between=lambda: quiet(window))
 
 
 def _3d_frames(window, view):
-    clock = cpu_ms()
-
-    def frames():
-        times = []
-        for _ in range(VIEW_FRAMES):
-            started = clock()
-            _frame(view)
-            times.append(clock() - started)
-        return times
-    frames()
+    _frames_now(view)                      # warm-up
     quiet(window)
-    return frames()
+    return _frames_now(view)
 
 
 def _closest_2d(view, doc):
@@ -3013,3 +3033,774 @@ def test_field_fill_by_real_input(make_window, game_root, tmp_path, renderer):
     assert QApplication.mouseButtons() == Qt.NoButton, result
     assert objects.field_cancel()
     assert doc.history.labels[entries:] == (), result
+
+
+# Phase 8 M10 (plan verification criteria): erosion and auto-paint on the real map
+# (TEDEDIT_REAL_MAP). The thermal and the hydraulic pass, 100 iterations, on
+# the worker within 10 s; the default thermal preview from the Preview click
+# to the first D3D frame showing its surface within 1.5 s wall; the
+# deliveries within 4 ms GUI; the surface and the auto-paint tint within the
+# 20 % / 50 ms rule; Apply, Undo and Redo within the plain writes of the same
+# planes + 50 ms; the 3D frame and the 2D hover within the rule while a long
+# job runs, a progress tick within 1 ms and Cancel within 16 ms GUI, the
+# worker returning within 200 ms; and the generators by real input (spec
+# section 5, Open question Q5).
+EROSION_WORKER_S = 10.0          # the design notes: 100 iterations on the worker, wall time, at the worst run
+EROSION_PREVIEW_S = 1.5          # Preview click to the first D3D frame showing the surface, wall
+GEN_DELIVERY_MS = 4.0            # the delivery over the same repaint, GUI CPU at the median
+GEN_APPLY_SLACK_MS = 50.0
+GEN_UNDO_SLACK_MS = 50.0
+GEN_CANCEL_GUI_MS = 16.0
+GEN_CANCEL_WALL_MS = GEN_CANCEL_GUI_MS * 3   # the Cancel click's wall time (the GIL wait CPU cannot see)
+GEN_CANCEL_WORKER_S = 0.2
+GEN_PROGRESS_TICK_MS = 1.0
+AUTOPAINT_WORKER_S = 1.0
+GEN_RUNS = 5
+GEN_RULES = 8
+GEN_BLEND = 60.0
+GEN_JOB_MIN_S = 3.0              # the long job runs at least this long on the worker
+GEN_JOB_TARGET_S = 8.0           # the iterations are chosen for about this long (measures fit inside it)
+GEN_CALIBRATION = 10             # hydraulic iterations timed on the GUI thread to choose the long job's count
+GEN_TICKS = 20
+GEN_WAIT_MS = 60000
+GEN_NEGATIVE_NOISE_MS = 0.5      # a generator side cheaper than its baseline by more than the allowance is a broken gate
+GEN_NEGATIVE_NOISE_FRACTION = 0.10   # the allowance: the larger of the floor above and this share of the baseline median
+VK_ESCAPE, VK_CONTROL, VK_Z = 0x1B, 0x11, 0x5A
+PLAIN_LABEL = "Plain write"
+
+
+def _record_jobs(window, monkeypatch):
+    """From here on the window's background jobs are recorded instead of
+    run (as ``transfer_window`` records them)."""
+    jobs = []
+
+    def record(name, operation, deliver):
+        jobs.append((name, operation, deliver))
+        return name
+    monkeypatch.setattr(window, "run_background", record)
+    settled(window)
+    return jobs
+
+
+def _surface_uploaded(view, preview):
+    """The erosion surface ``preview`` is on the 3D view's GPU (D3D's
+    overlay scene, or the GL widget's buffers)."""
+    scene = getattr(view, "_overlays", None)
+    if scene is not None and hasattr(scene, "_generator_for"):
+        return scene._generator_for is preview
+    return getattr(view, "_generator_for", None) is preview
+
+
+def _tint_uploaded(view, preview):
+    scene = getattr(view, "_overlays", None)
+    if scene is not None and hasattr(scene, "_tints_for"):
+        return scene._tints_for.get("autopaint") is preview
+    return getattr(view, "_autopaint_for", None) is preview
+
+
+def _repaint_only(window, view):
+    """The layouts and repaint of an unchanged window (the baseline a
+    delivery's ``timed_delivery`` is compared with), timed after a settled
+    no-op: the untimed settle takes the repaint work a preview's clear left,
+    so it cannot land in the baseline."""
+    clock = cpu_ms()
+    quiet(window)
+    settle_ui(window, view, frame=False)        # the settled no-op
+    quiet(window)
+    started = clock()
+    settle_ui(window, view, frame=False)
+    return clock() - started
+
+
+def _quiet_running(window):
+    """``quiet`` that does not wait for a running generator job (``quiet``
+    would wait for it to end): the other background tasks done and the
+    settle timer fired. Both sides of the job-running gate settle with it."""
+    from PySide6.QtWidgets import QApplication
+
+    def others_done():
+        return not [k for k in window._tasks if k[0] not in ("thumbnails", "thumbnail_sources")
+                    and not (k[0] == "callback" and len(k) > 3 and str(k[3]).startswith("generators."))]
+    assert wait_for(others_done, 60000)
+    assert wait_for(lambda: not window._settle_timer.isActive(), 10000)
+    QApplication.processEvents()
+
+
+def _allowance(baseline_median):
+    """The one broken-gate allowance (final review ruling): noise scales with
+    the baseline, so the larger of GEN_NEGATIVE_NOISE_MS and
+    GEN_NEGATIVE_NOISE_FRACTION of the baseline median (the repaint for a
+    delivery, the plain write for Apply, Undo and Redo)."""
+    return max(GEN_NEGATIVE_NOISE_MS, GEN_NEGATIVE_NOISE_FRACTION * baseline_median)
+
+
+def _broken(extra, what, allowance):
+    """A negative extra past the noise means the baseline measured work the
+    generator side did not (a broken gate, not a free feature)."""
+    return extra >= -allowance, f"broken gate: {what} is {extra:.2f} ms cheaper than its baseline"
+
+
+def _timed_frame(view):
+    clock = cpu_ms()
+    started = clock()
+    _frame(view)
+    return clock() - started
+
+
+def _gen_preview(window, jobs, kind):
+    """Preview on through the controller with the jobs recorded: (the
+    recorded job, its result, the worker wall in s). Not delivered."""
+    gen = window.controllers.generators
+    gen.set_preview(kind, False)
+    assert gen.set_preview(kind, True), window.statusBar().currentMessage()
+    job = take_job(jobs, f"generators.{kind}")
+    result, wall = run_job(job)
+    assert not isinstance(result, Exception), result
+    return job, result, wall
+
+
+def _gen_rules(window):
+    """GEN_RULES rules: height bands over the map's world range, then two
+    slope bands (20-35 and above 35 degrees), each with blend GEN_BLEND, on
+    the map's named, unlocked slots by name."""
+    from tededit.paint_rules import PaintRule
+    doc, texture = window.document, window.controllers.texture
+    lowest = {}
+    for slot, name in enumerate(doc.layer_names or ()):
+        if name:
+            lowest.setdefault(name.casefold(), (slot, name))
+    names = [name for slot, name in lowest.values() if not texture.locked(slot)]
+    assert len(names) >= 2, ("the real map needs two named, unlocked texture slots", doc.layer_names)
+    world = doc.heights.astype(np.float64) * doc.height_scale
+    bands = GEN_RULES - 2
+    edges = np.linspace(float(world.min()), float(world.max()), bands + 1)
+    rules = [PaintRule(names[i % len(names)], height_min=None if i == 0 else round(float(edges[i]), 3),
+                       height_max=None if i == bands - 1 else round(float(edges[i + 1]), 3), blend=GEN_BLEND)
+             for i in range(bands)]
+    rules.append(PaintRule(names[bands % len(names)], slope_min=20.0, slope_max=35.0, blend=GEN_BLEND))
+    rules.append(PaintRule(names[(bands + 1) % len(names)], slope_min=35.0, blend=GEN_BLEND))
+    return tuple(rules)
+
+
+def _long_hydraulic(window):
+    """Hydraulic parameters whose job runs about GEN_JOB_TARGET_S on the
+    worker: the per-iteration wall timed on the GUI thread over the real
+    map (all vertices editable), then the iterations chosen for the target
+    (capped at the range's maximum). Returns (params, per-iteration s)."""
+    from tededit import erosion
+    from tededit.progress import Progress
+    doc = window.document
+    world = doc.heights.astype(np.float64) * doc.height_scale
+    editable = np.ones(world.shape, dtype=bool)
+    erosion.hydraulic(world, editable, 1.0, 0.1, 2, Progress(2))           # warm-up
+    started = perf_counter()
+    erosion.hydraulic(world, editable, 1.0, 0.1, GEN_CALIBRATION, Progress(GEN_CALIBRATION))
+    per = (perf_counter() - started) / GEN_CALIBRATION
+    cap = erosion.RANGES["iterations"][erosion.HYDRAULIC][1]
+    iterations = int(min(cap, max(1, math.ceil(GEN_JOB_TARGET_S / per))))
+    return erosion.ErosionParams(erosion.HYDRAULIC, iterations, 35.0, 1.0, 0.1, False), per
+
+
+def _done(gen, kind="erosion"):
+    """The running job's iterations done, or -1 when no job runs."""
+    progress = gen._progress[kind]
+    return -1 if progress is None else progress.done
+
+
+def _rule_verdict(plain, other):
+    return dict(plain=round(plain, 2), other=round(other, 2), within=_within_rule(plain, other))
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_erosion_preview_budget(make_window, game_root, tmp_path, monkeypatch, renderer):
+    """On the Direct3D9 run: the thermal and the hydraulic pass, 100
+    iterations each, on the worker within 10 s at the worst of five runs
+    (after an untimed one), and, with the real pool, the default thermal
+    preview from the Preview click (QTest) to the first D3D frame showing
+    its surface within 1.5 s wall at the worst of five. In both renderers:
+    the default thermal preview's delivery (timed_delivery) within 4 ms GUI
+    over the same repaint at the median, its upload frame within the
+    20 % / 50 ms rule of the frame before it (recorded but not asserted on
+    OpenGL when the delivery's own repaint uploads), and the 3D frame p95 with the
+    surface shown within the rule of none. The default previews' summaries
+    are recorded (Open question Q2)."""
+    from dataclasses import replace
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from tededit import erosion
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    gen = hub.generators
+    assert gen.set_erosion_params(erosion.DEFAULTS)
+    assert gen.refusal("erosion") == "", gen.refusal("erosion")
+    rows, cols = doc.heights.shape
+    result = dict(renderer=renderer, grid=[cols, rows], defaults=str(erosion.DEFAULTS))
+    entries = doc.history.entries()
+    if renderer == "Direct3D9":
+        # The real pool: the Preview click to the first frame with the surface on the GPU.
+        dialog = window.generator_window("erosion")
+        walls = []
+        for n in range(GEN_RUNS + 1):
+            gen.set_preview("erosion", False)
+            quiet(window)
+            started = perf_counter()
+            QTest.mouseClick(dialog.preview_button, Qt.LeftButton)
+
+            def shown():
+                preview = gen.preview("erosion")
+                if preview is None:
+                    return False
+                if not _surface_uploaded(view, preview):
+                    _frame(view)
+                return _surface_uploaded(view, preview)
+            assert wait_for(shown, GEN_WAIT_MS), (gen.state("erosion"), window.statusBar().currentMessage())
+            if n:                                   # the first run is the warm-up
+                walls.append(perf_counter() - started)
+        result["thermal_default"] = dict(preview_wall_s=[round(v, 3) for v in walls], budget_s=EROSION_PREVIEW_S,
+                                         summary=gen.preview("erosion").summary,
+                                         changed=gen.preview("erosion").changed)
+        dialog.close()
+        settled(window)
+    jobs = _record_jobs(window, monkeypatch)
+    if renderer == "Direct3D9":
+        # The passes on the worker (the recorded operation: the job and its 2D image).
+        for kind in (erosion.THERMAL, erosion.HYDRAULIC):
+            assert gen.set_erosion_params(replace(erosion.default_for(kind), iterations=100))
+            worker = []
+            for n in range(GEN_RUNS + 1):
+                job, value, wall = _gen_preview(window, jobs, "erosion")
+                if n:
+                    worker.append(wall)
+            result[f"{kind.lower()}_100"] = dict(worker_s=[round(v, 3) for v in worker], budget_s=EROSION_WORKER_S,
+                                                 summary=value[0].summary, changed=value[0].changed)
+        gen.set_preview("erosion", False)
+        assert gen.set_erosion_params(erosion.default_for(erosion.HYDRAULIC))
+        job, value, wall = _gen_preview(window, jobs, "erosion")
+        result["hydraulic_default"] = dict(params=str(gen.erosion_params()), worker_s=round(wall, 3),
+                                           summary=value[0].summary, changed=value[0].changed)
+        gen.set_preview("erosion", False)
+        assert gen.set_erosion_params(erosion.DEFAULTS)
+    # The default thermal preview's delivery and upload frame, against the
+    # same repaint and the frame before it.
+    gen.set_preview("erosion", False)
+    quiet(window)
+    none_3d = _3d_frames(window, view)
+    deliveries, repaints, before_frames, upload_frames = [], [], [], []
+    early = 0
+    for n in range(GEN_RUNS + 1):
+        job, value, wall = _gen_preview(window, jobs, "erosion")
+        repaint = _repaint_only(window, view)
+        before = _timed_frame(view)
+        spent = timed_delivery(window, view, job, value)
+        preview = gen.preview("erosion")
+        assert preview is value[0], window.statusBar().currentMessage()
+        if _surface_uploaded(view, preview):
+            early += 1                     # the delivery's repaint drew a frame (GL): its cost is in the delivery
+        upload = _timed_frame(view)
+        assert _surface_uploaded(view, preview)
+        if n:
+            deliveries.append(spent)
+            repaints.append(repaint)
+            before_frames.append(before)
+            upload_frames.append(upload)
+    shown_3d = _3d_frames(window, view)
+    assert _surface_uploaded(view, gen.preview("erosion"))
+    extra = [d - r for d, r in zip(deliveries, repaints)]
+    frame_p, frame_o = percentile(none_3d, .95), percentile(shown_3d, .95)
+    upload = _rule_verdict(percentile(before_frames, .5), percentile(upload_frames, .5))
+    result.update(delivery=series(deliveries), repaint=series(repaints), extra_median=round(percentile(extra, .5), 2),
+                  delivery_budget_ms=GEN_DELIVERY_MS, frame_before=series(before_frames),
+                  upload_frame=series(upload_frames), upload_rule=upload,
+                  frame_3d=dict(none=series(none_3d), shown=series(shown_3d), **_rule_verdict(frame_p, frame_o)),
+                  vertices=len(preview.vertices), quads=len(preview.indices) // 6, summary=preview.summary,
+                  uploaded_by_delivery=early)
+    result["negative_allowance_ms"] = round(_allowance(percentile(repaints, .5)), 2)
+    # On OpenGL a delivery whose repaint uploaded the surface IS the upload
+    # frame (rgb_rows, gl_quad_indices and glBufferData for the whole mesh):
+    # it is gated by the upload-frame rule against the same repaint, as the
+    # Direct3D9 upload frame is; the 4 ms budget applies otherwise.
+    gl_upload = renderer == "OpenGL" and early > 0
+    result["delivery_rule"] = "upload frame rule (20 % / 50 ms)" if gl_upload else f"{GEN_DELIVERY_MS} ms budget"
+    result["delivery_upload_rule"] = _rule_verdict(percentile(repaints, .5), percentile(deliveries, .5))
+    gen.set_preview("erosion", False)
+    # On OpenGL the delivery's own repaint (window.repaint() paints the GL
+    # widget) already uploads the surface, so the "upload frame" draws nothing
+    # new: that one rule is recorded but not asserted there.
+    upload_asserted = not (renderer == "OpenGL" and early)
+    result["upload_rule_asserted"] = upload_asserted
+    RESULTS[f"erosion_preview[{renderer}]"] = result
+    print(f"PHASE8 erosion_preview {result}", flush=True)
+    assert doc.history.entries() == entries, result              # view state only
+    if renderer == "Direct3D9":
+        assert len(result["thermal_default"]["preview_wall_s"]) == GEN_RUNS, result
+        assert max(result["thermal_default"]["preview_wall_s"]) <= EROSION_PREVIEW_S, result
+        assert max(result["thermal_100"]["worker_s"]) <= EROSION_WORKER_S, result
+        assert max(result["hydraulic_100"]["worker_s"]) <= EROSION_WORKER_S, result
+    held, message = _broken(result["extra_median"], "the delivery", result["negative_allowance_ms"])
+    assert held, (message, result)
+    if gl_upload:
+        assert result["delivery_upload_rule"]["within"], result
+    else:
+        assert result["extra_median"] <= GEN_DELIVERY_MS, result
+    if upload_asserted:
+        assert upload["within"], result
+    assert result["frame_3d"]["within"], result
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("kind", ["erosion", "autopaint"])
+def test_generator_apply_and_undo_budget(make_window, game_root, tmp_path, monkeypatch, kind):
+    """Apply of the default thermal erosion (or GEN_RULES auto-paint rules
+    with blend GEN_BLEND), with the layouts and repaint (GUI CPU), within
+    the plain write of the same arrays + 50 ms at the median of five after
+    an untimed run: for erosion ``doc.apply_shape`` over the whole grid
+    with the same offsets inside the same ``hub.pending_window``, for
+    auto-paint ``doc._apply_plane("layers", ...)``. Undo and Redo of the
+    Apply each within the plain write's Undo or Redo + 50 ms. Each run's
+    bytes after Undo equal the bytes before Apply. The changed vertex count
+    and the reseated objects are recorded."""
+    from generator_helpers import doc_state
+    from tededit import erosion
+    from tededit.controllers.generators import LABELS
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    gen = hub.generators
+    if kind == "erosion":
+        assert gen.set_erosion_params(erosion.DEFAULTS)
+    else:
+        assert gen.set_paint_rules(_gen_rules(window)) and gen.set_paint_seed(1)
+    assert gen.refusal(kind) == "", gen.refusal(kind)
+    jobs = _record_jobs(window, monkeypatch)
+    clock = cpu_ms()
+    height, width = doc.heights.shape
+    rows, cols = slice(0, height), slice(0, width)
+
+    def timed(action):
+        quiet(window)
+        started = clock()
+        action()
+        settle_ui(window, view, frame=False)
+        return clock() - started
+
+    def same(a, b):
+        return (a[0], a[1], a[3]) == (b[0], b[1], b[3])
+
+    def plain_write(preview, totals):
+        def write():
+            try:
+                if kind == "erosion":
+                    hub.pending_window = ((rows, cols), "heights")
+                    totals.append(doc.apply_shape(rows, cols, preview.heights, label=PLAIN_LABEL,
+                                                  offsets=doc.ground_offsets(), clamps=preview.clamps))
+                else:
+                    hub.pending_window = (None, "layers")
+                    doc._apply_plane("layers", rows, cols, preview.layers, label=PLAIN_LABEL)
+            finally:
+                hub.pending_window = None
+        return write
+
+    def plane(preview):
+        return (doc.heights, preview.heights) if kind == "erosion" else (doc.layers, preview.layers)
+
+    def one_round():
+        entries = len(doc.history.labels)
+        job, value, wall = _gen_preview(window, jobs, kind)
+        job[2](value)
+        preview = gen.preview(kind)
+        assert preview is value[0] and preview.changed, window.statusBar().currentMessage()
+        before = doc_state(doc)
+        apply = timed(lambda: gen.apply(kind))
+        assert doc.history.labels[entries:] == (LABELS[kind],), window.statusBar().currentMessage()
+        assert np.array_equal(*plane(preview))
+        undo = timed(window.undo)
+        assert same(doc_state(doc), before), "Undo did not restore the bytes before Apply"
+        redo = timed(window.redo)
+        assert np.array_equal(*plane(preview))
+        undo_to(window, entries)
+        assert same(doc_state(doc), before)
+        totals = []
+        plain = timed(plain_write(preview, totals))
+        assert doc.history.labels[entries:] == (PLAIN_LABEL,)
+        assert np.array_equal(*plane(preview))
+        plain_undo = timed(window.undo)
+        assert same(doc_state(doc), before)
+        plain_redo = timed(window.redo)
+        undo_to(window, entries)
+        assert same(doc_state(doc), before)
+        changed = int(np.count_nonzero(plane(preview)[0] != plane(preview)[1]))
+        reseated = (totals[0] - changed) if totals else 0
+        return (apply, undo, redo, plain, plain_undo, plain_redo), changed, reseated, preview.summary
+
+    one_round()                                   # warm-up, both sides
+    times = [[] for _ in range(6)]
+    for _ in range(GEN_RUNS):
+        values, changed, reseated, summary = one_round()
+        for column, value in zip(times, values):
+            column.append(value)
+    apply, undo, redo, plain, plain_undo, plain_redo = times
+    budgets = dict(apply=percentile(plain, .5) + GEN_APPLY_SLACK_MS,
+                   undo=percentile(plain_undo, .5) + GEN_UNDO_SLACK_MS,
+                   redo=percentile(plain_redo, .5) + GEN_UNDO_SLACK_MS)
+    result = dict(kind=kind, apply=series(apply), plain=series(plain), undo=series(undo),
+                  plain_undo=series(plain_undo), redo=series(redo), plain_redo=series(plain_redo),
+                  budgets_ms={k: round(v, 2) for k, v in budgets.items()}, changed=changed, reseated=reseated,
+                  objects=len(doc.objects), summary=summary)
+    sides = (("apply", apply, plain), ("undo", undo, plain_undo), ("redo", redo, plain_redo))
+    extras = {name: percentile(side, .5) - percentile(plain_side, .5) for name, side, plain_side in sides}
+    allowances = {name: _allowance(percentile(plain_side, .5)) for name, _side, plain_side in sides}
+    result["extras_ms"] = {name: round(value, 2) for name, value in extras.items()}
+    result["negative_allowance_ms"] = {name: round(value, 2) for name, value in allowances.items()}
+    RESULTS[f"generator_apply[{kind}]"] = result
+    print(f"PHASE8 generator_apply {result}", flush=True)
+    for name, value in extras.items():
+        held, message = _broken(value, name, allowances[name])
+        assert held, (message, result)
+    assert percentile(apply, .5) <= budgets["apply"], result
+    assert percentile(undo, .5) <= budgets["undo"], result
+    assert percentile(redo, .5) <= budgets["redo"], result
+
+
+@pytest.mark.native_timing
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_generator_job_gui_cost(make_window, game_root, tmp_path, renderer):
+    """A hydraulic preview (real pool) whose iterations are chosen to run
+    at least 3 s on the worker (about GEN_JOB_TARGET_S, calibrated on the
+    real map), started by the Erosion window's Preview button. While it
+    runs, the 3D frame p95 (and on the Direct3D9 run the 2D hover median
+    and frame p95) are within the 20 % / 50 ms rule of the same measures at
+    idle, in GUI CPU and in wall time, both: a GUI thread waiting for the
+    GIL burns no cycles, so only the wall shows that starvation (Open
+    question Q5). Each side runs the same order (warm-up, settle, measure)
+    with the same settle (``_quiet_running``; ``quiet`` would wait for the
+    job). A progress tick (``_poll_progress`` with its layouts) within 1 ms
+    GUI CPU at the median, its wall recorded. RESULTS records every series,
+    the rule verdicts and the worker's iterations done during the measures,
+    so a run before and after a change to the worker compares directly."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    gen = hub.generators
+    params, per = _long_hydraulic(window)
+    assert gen.set_erosion_params(params), gen.refusal("erosion")
+    expected = params.iterations * per
+    result = dict(renderer=renderer, iterations=params.iterations, per_iteration_ms=round(per * 1000, 3),
+                  expected_job_s=round(expected, 2), job_min_s=GEN_JOB_MIN_S)
+    entries = doc.history.entries()
+    dialog = window.generator_window("erosion")
+    clock = cpu_ms()
+
+    def settle():
+        _quiet_running(window)
+
+    def start():
+        QTest.mouseClick(dialog.preview_button, Qt.LeftButton)
+        assert gen.state("erosion") == "running", window.statusBar().currentMessage()
+        assert wait_for(lambda: _done(gen) >= 2, 10000), _done(gen)
+        return _done(gen), perf_counter()
+
+    def finish(name, began):
+        done, started = began
+        progress = gen._progress["erosion"]
+        now = -1 if progress is None else progress.done
+        running = progress is not None and progress.done < progress.total     # the worker is still iterating
+        result[f"{name}_worker"] = dict(iterations_done=now - done if running else None,
+                                        seconds=round(perf_counter() - started, 3), still_running=running)
+        gen.set_preview("erosion", False)
+        settled(window)
+        return running
+
+    def side_3d():
+        _frames_now(view)                          # warm-up
+        settle()
+        wall = []
+        return _frames_now(view, wall), wall
+
+    def verdicts(prefix, idle, running, quantile):
+        return {f"{prefix}": _rule_verdict(percentile(idle, quantile), percentile(running, quantile))}
+
+    quiet(window)
+    idle_3d, idle_3d_wall = side_3d()
+    began = start()
+    busy_3d, busy_3d_wall = side_3d()
+    ticks, tick_walls = [], []
+    for _ in range(GEN_TICKS):
+        wall_began, started = perf_counter(), clock()
+        gen._poll_progress()
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        ticks.append(clock() - started)
+        tick_walls.append((perf_counter() - wall_began) * 1000)
+    valid = finish("3d", began)
+    rules = {**verdicts("cpu_p95", idle_3d, busy_3d, .95), **verdicts("wall_p95", idle_3d_wall, busy_3d_wall, .95)}
+    result["3d"] = dict(idle=series(idle_3d), running=series(busy_3d), idle_wall=series(idle_3d_wall),
+                        running_wall=series(busy_3d_wall), **rules)
+    result["tick"] = dict(series(ticks), wall=series(tick_walls), budget_ms=GEN_PROGRESS_TICK_MS)
+    ok = all(rule["within"] for rule in rules.values())
+    if renderer == "Direct3D9":
+        two_d = _legacy_2d(window)                 # the shell switch ends no job: none runs now
+        two_d.fit()
+        QApplication.processEvents()
+        points = _2d_points(two_d, doc, VIEW_HOVERS)
+
+        def side_2d():
+            _2d_now(two_d, points)                 # warm-up
+            settle()
+            wall = ([], [])
+            return _2d_now(two_d, points, wall=wall, between=settle), wall
+
+        quiet(window)
+        idle_2d, idle_2d_wall = side_2d()
+        began = start()
+        busy_2d, busy_2d_wall = side_2d()
+        valid = finish("2d", began) and valid
+        rules = {**verdicts("cpu_hover_median", idle_2d[0], busy_2d[0], .5),
+                 **verdicts("wall_hover_median", idle_2d_wall[0], busy_2d_wall[0], .5),
+                 **verdicts("cpu_frame_p95", idle_2d[1], busy_2d[1], .95),
+                 **verdicts("wall_frame_p95", idle_2d_wall[1], busy_2d_wall[1], .95)}
+        result["2d"] = dict(idle_hover=series(idle_2d[0]), running_hover=series(busy_2d[0]),
+                            idle_hover_wall=series(idle_2d_wall[0]), running_hover_wall=series(busy_2d_wall[0]),
+                            idle_frame=series(idle_2d[1]), running_frame=series(busy_2d[1]),
+                            idle_frame_wall=series(idle_2d_wall[1]), running_frame_wall=series(busy_2d_wall[1]),
+                            **rules)
+        ok = all(rule["within"] for rule in rules.values()) and ok
+    dialog.close()
+    settled(window)
+    RESULTS[f"generator_job_gui[{renderer}]"] = result
+    print(f"PHASE8 generator_job_gui {result}", flush=True)
+    assert doc.history.entries() == entries, result
+    assert expected >= GEN_JOB_MIN_S, result         # the job is long enough to measure inside
+    assert valid, result                             # every running measure ended while the job still ran
+    assert ok, result
+    assert percentile(ticks, .5) <= GEN_PROGRESS_TICK_MS, result
+
+
+@pytest.mark.native_timing
+def test_generator_cancel_latency(make_window, game_root, tmp_path, monkeypatch):
+    """During the long hydraulic job (real pool, started by the window's
+    Preview button, a few iterations in), the Cancel click (QTest, with
+    its layouts) within 16 ms GUI CPU and 48 ms wall (the GIL wait CPU
+    cannot see), and the worker's operation returning
+    within 200 ms of the click: the median of five after an untimed run,
+    the worst recorded. The document is byte-identical with no new entry."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    from generator_helpers import doc_state
+    from tededit import generators
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    gen = hub.generators
+    params, per = _long_hydraulic(window)
+    assert gen.set_erosion_params(params), gen.refusal("erosion")
+    returned = []
+    original = generators.erosion_job
+
+    def timed_job(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        finally:
+            returned.append(perf_counter())
+    monkeypatch.setattr(generators, "erosion_job", timed_job)
+    dialog = window.generator_window("erosion")
+    clock = cpu_ms()
+    before = doc_state(doc)
+    clicks, click_walls, workers, steps = [], [], [], []
+    for n in range(GEN_RUNS + 1):
+        returned.clear()
+        quiet(window)
+        QTest.mouseClick(dialog.preview_button, Qt.LeftButton)
+        assert gen.state("erosion") == "running", window.statusBar().currentMessage()
+        assert wait_for(lambda: _done(gen) >= 3, 10000), _done(gen)
+        done = _done(gen)
+        clicked = perf_counter()
+        started = clock()
+        QTest.mouseClick(dialog.cancel_button, Qt.LeftButton)
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        spent = clock() - started
+        click_wall = (perf_counter() - clicked) * 1000
+        assert wait_for(lambda: returned, 10000), "the worker did not return after Cancel"
+        worker = returned[0] - clicked
+        settled(window)
+        assert not gen.preview_on("erosion") and gen.preview("erosion") is None
+        assert doc_state(doc) == before, "Cancel changed the document"
+        if n:                                     # the first run is the warm-up
+            clicks.append(spent)
+            click_walls.append(click_wall)
+            workers.append(worker)
+            steps.append(done)
+    dialog.close()
+    settled(window)
+    result = dict(iterations=params.iterations, per_iteration_ms=round(per * 1000, 3), click=series(clicks),
+                  click_budget_ms=GEN_CANCEL_GUI_MS, click_wall=series(click_walls),
+                  click_wall_budget_ms=GEN_CANCEL_WALL_MS, worker_s=[round(v, 4) for v in workers],
+                  worker_median_s=round(percentile(workers, .5), 4), worker_worst_s=round(max(workers), 4),
+                  worker_budget_s=GEN_CANCEL_WORKER_S, done_at_click=steps)
+    RESULTS["generator_cancel"] = result
+    print(f"PHASE8 generator_cancel {result}", flush=True)
+    assert doc_state(doc) == before, result
+    assert percentile(clicks, .5) <= GEN_CANCEL_GUI_MS, result
+    assert percentile(click_walls, .5) <= GEN_CANCEL_WALL_MS, result
+    assert percentile(workers, .5) <= GEN_CANCEL_WORKER_S, result
+
+
+@pytest.mark.native_timing
+def test_autopaint_preview_budget(make_window, game_root, tmp_path, monkeypatch):
+    """GEN_RULES rules (height bands and two slope bands, blend GEN_BLEND,
+    seed 1): the job on the worker within 1 s at the worst of five after
+    an untimed run; the delivery (timed_delivery) within 4 ms GUI over the
+    same repaint at the median; the 3D frame p95 with the tint on, and the
+    2D hover median and frame p95, within the 20 % / 50 ms rule of the
+    tint off, each side warmed and timed in the same scope and order."""
+    from PySide6.QtWidgets import QApplication
+    window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    gen = hub.generators
+    rules = _gen_rules(window)
+    assert gen.set_paint_rules(rules) and gen.set_paint_seed(1)
+    assert gen.refusal("autopaint") == "", gen.refusal("autopaint")
+    entries = doc.history.entries()
+    jobs = _record_jobs(window, monkeypatch)
+    quiet(window)
+    off_3d = _3d_frames(window, view)
+    walls, deliveries, repaints = [], [], []
+    for n in range(GEN_RUNS + 1):
+        job, value, wall = _gen_preview(window, jobs, "autopaint")
+        repaint = _repaint_only(window, view)
+        spent = timed_delivery(window, view, job, value)
+        assert gen.preview("autopaint") is value[0], window.statusBar().currentMessage()
+        if n:
+            walls.append(wall)
+            deliveries.append(spent)
+            repaints.append(repaint)
+    preview = gen.preview("autopaint")
+    _frame(view)
+    assert _tint_uploaded(view, preview)
+    on_3d = _3d_frames(window, view)
+    extra = [d - r for d, r in zip(deliveries, repaints)]
+    rule_3d = _rule_verdict(percentile(off_3d, .95), percentile(on_3d, .95))
+    result = dict(rules=[str(rule) for rule in rules], worker_s=[round(v, 3) for v in walls],
+                  budget_s=AUTOPAINT_WORKER_S, delivery=series(deliveries), repaint=series(repaints),
+                  extra_median=round(percentile(extra, .5), 2), delivery_budget_ms=GEN_DELIVERY_MS,
+                  frame_3d=dict(off=series(off_3d), on=series(on_3d), p95=rule_3d), changed=preview.changed,
+                  counts=list(preview.counts), quads=len(preview.indices) // 6, summary=preview.summary,
+                  negative_allowance_ms=round(_allowance(percentile(repaints, .5)), 2),
+                  delivery_rule=f"{GEN_DELIVERY_MS} ms budget")
+    two_d = _legacy_2d(window)                     # the shell switch ends the preview
+    two_d.fit()
+    QApplication.processEvents()
+    assert gen.preview("autopaint") is None and two_d._tint_items.get("autopaint") is None
+    points = _2d_points(two_d, doc, VIEW_HOVERS)
+    plain = _2d_measure(window, two_d, points)
+    job, value, wall = _gen_preview(window, jobs, "autopaint")
+    job[2](value)
+    assert two_d._tint_items.get("autopaint") is not None, window.statusBar().currentMessage()
+    ok = _gate_2d(result, "2d", plain, _2d_measure(window, two_d, points))
+    gen.set_preview("autopaint", False)
+    RESULTS["autopaint_preview"] = result
+    print(f"PHASE8 autopaint_preview {result}", flush=True)
+    assert doc.history.entries() == entries, result
+    assert max(walls) <= AUTOPAINT_WORKER_S, result
+    held, message = _broken(result["extra_median"], "the delivery", result["negative_allowance_ms"])
+    assert held, (message, result)
+    assert result["extra_median"] <= GEN_DELIVERY_MS, result
+    assert rule_3d["within"], result
+    assert ok, result
+
+
+@pytest.mark.parametrize("renderer", RENDERERS)
+def test_generators_by_real_input(make_window, game_root, tmp_path, renderer):
+    """Real input (SendInput) on the real map with each renderer: Tools >
+    Erosion... opened by clicks on the menu bar and the menu, Preview
+    clicked, the default thermal surface waited for, Esc pressed over the
+    3D view: the surface is gone and nothing changed. Preview clicked
+    again, waited for, then Apply clicked: one "Erosion" entry. Ctrl+Z
+    restores the bytes before Apply (Review Focus 5)."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtWidgets import QApplication
+    from generator_helpers import doc_state
+    from tededit import erosion
+    window, view = _view_window(make_window, renderer, game_root, tmp_path)
+    hub, doc = window.controllers, window.document
+    gen = hub.generators
+    assert gen.set_erosion_params(erosion.DEFAULTS)
+    window.raise_()
+    window.activateWindow()
+    view.setFocus()
+    _pump(300)
+    if QApplication.activeWindow() is not window:
+        pytest.fail("the window could not be brought to the foreground for real input (no M10 skip is allowed)")
+
+    def centre(widget):
+        return QPointF(widget.width() / 2, widget.height() / 2)
+
+    def real_click(widget, point):
+        _cursor_to(widget, point)
+        _pump(100)
+        _send_inputs(("mouse", 0, LEFT_DOWN), ("mouse", 0, LEFT_UP))
+        _pump(250)
+
+    def focus_view():
+        window.raise_()
+        window.activateWindow()
+        view.setFocus()
+        _cursor_to(view, centre(view))
+        _pump(300)
+        assert QApplication.activeWindow() is window, QApplication.activeWindow()
+
+    def surface_shown():
+        preview = gen.preview("erosion")
+        if preview is None:
+            return False
+        if not _surface_uploaded(view, preview):
+            _frame(view)
+        return _surface_uploaded(view, preview)
+
+    before = doc_state(doc)
+    bar, menu = window.menuBar(), window.tools_menu
+    real_click(bar, QPointF(bar.actionGeometry(menu.menuAction()).center()))
+    assert wait_for(menu.isVisible, 3000), "Tools did not open"
+    real_click(menu, QPointF(menu.actionGeometry(window.command_actions["generators.erosion"]).center()))
+    assert wait_for(lambda: window._generator_windows.get("erosion") is not None, 3000), "no Erosion window"
+    dialog = window._generator_windows["erosion"]
+    assert wait_for(dialog.isVisible, 3000)
+    frame = window.frameGeometry()                 # keep the 3D view's centre clear of the window
+    dialog.move(frame.right() - dialog.frameGeometry().width() - 8, frame.top() + 60)
+    _pump(200)
+    steps = {}
+    real_click(dialog.preview_button, centre(dialog.preview_button))
+    assert gen.preview_on("erosion"), window.statusBar().currentMessage()
+    assert wait_for(surface_shown, GEN_WAIT_MS), (gen.state("erosion"), window.statusBar().currentMessage())
+    steps["first_preview"] = gen.preview("erosion").summary
+    focus_view()
+    _send_inputs(("key", VK_ESCAPE, 0), ("key", VK_ESCAPE, KEYUP))
+    _pump(300)
+    _frame(view)
+    steps["after_esc"] = dict(on=gen.preview_on("erosion"), shown=gen.preview("erosion") is not None,
+                              surface=view._generator_surface is not None, dialog=dialog.isVisible())
+    assert steps["after_esc"] == dict(on=False, shown=False, surface=False, dialog=True), steps
+    assert doc_state(doc) == before, steps
+    real_click(dialog.preview_button, centre(dialog.preview_button))
+    assert wait_for(surface_shown, GEN_WAIT_MS), (gen.state("erosion"), window.statusBar().currentMessage())
+    preview = gen.preview("erosion")
+    assert preview.changed, preview.summary          # the default thermal pass changes the real map
+    assert wait_for(dialog.apply_button.isEnabled, 3000), dialog.reason.text()
+    entries = len(doc.history.labels)
+    real_click(dialog.apply_button, centre(dialog.apply_button))
+    assert wait_for(lambda: len(doc.history.labels) > entries, 10000), window.statusBar().currentMessage()
+    steps["applied"] = doc.history.labels[entries:]
+    assert steps["applied"] == ("Erosion",), steps
+    assert np.array_equal(doc.heights, preview.heights)
+    focus_view()
+    _send_inputs(("key", VK_CONTROL, 0), ("key", VK_Z, 0), ("key", VK_Z, KEYUP), ("key", VK_CONTROL, KEYUP))
+    assert wait_for(lambda: len(doc.history.labels) == entries, 10000), doc.history.entries()
+    _pump(200)
+    after = doc_state(doc)
+    steps["undone"] = dict(labels=doc.history.labels[entries:], same=(after[0], after[1], after[3]) ==
+                           (before[0], before[1], before[3]))
+    dialog.close()
+    settled(window)
+    RESULTS[f"generators_real_input[{renderer}]"] = dict(renderer=renderer, **steps)
+    print(f"PHASE8 generators_real_input {steps}", flush=True)
+    assert steps["undone"]["same"], steps

@@ -409,6 +409,8 @@ class MainWindow(QMainWindow):
         self.controllers.overlays.openness_changed.connect(self._push_tints)
         self.controllers.overlays.symmetry_changed.connect(self._push_tints)
         self.controllers.overlays.checkpoint_changed.connect(self._push_tints)
+        self.controllers.generators.preview_changed.connect(self._push_generators)
+        self._generator_windows = {}     # kind -> its open Erosion or Auto-paint window (built at first use)
         self.controllers.objects.changed.connect(self._object_setting_changed)
         self.view.selection_changed.connect(self.controllers.objects.select)
         self.session.selection_changed.connect(self._set_selection)
@@ -1190,6 +1192,9 @@ class MainWindow(QMainWindow):
         # The backdrop and planet helper (M9 Decision 8), after Drag playable
         # bounds (which stays right after Check map).
         self._command_action(tools_menu, "space.backdrop")
+        # Erosion and auto-paint (M10 X10), right after it.
+        self._command_action(tools_menu, "generators.erosion")
+        self._command_action(tools_menu, "generators.autopaint")
         self.map_properties_action = self._command_action(tools_menu, "map.properties")
         self.compute_shadows_action = self._command_action(tools_menu, "map.compute_shadows")
         self._command_action(tools_menu, "tool.events")
@@ -1623,6 +1628,7 @@ class MainWindow(QMainWindow):
         self.controllers.decals.set_atlas(None)
         self.controllers.tracks.set_texture_images({})
         self.view.show_model(model)
+        self._push_generators()
         self._push_bounds()
         self._configure_features(model, self.document is not None and self.document.editable)
         self._refresh_track_textures()
@@ -2447,6 +2453,28 @@ class MainWindow(QMainWindow):
             dialog.release()
             dialog.deleteLater()
 
+    def generator_window(self, kind):
+        """The Erosion or Auto-paint window (M10 Decision 7): modeless, one
+        per kind, built at the first command and raised by the next. Closing
+        it ends its preview (its ``release``) and drops it."""
+        window = self._generator_windows.get(kind)
+        if window is None:
+            from .generator_windows import WINDOWS
+            window = WINDOWS[kind](self.controllers.generators, self)
+            window.finished.connect(self._generator_window_closed)
+            self._generator_windows[kind] = window
+        window.show()        # show(), not open() or exec(): the window is modeless
+        window.raise_()
+        window.activateWindow()
+        return window
+
+    def _generator_window_closed(self, _result):
+        window = self.sender()
+        kind = getattr(window, "kind", None)
+        if self._generator_windows.get(kind) is window:
+            del self._generator_windows[kind]
+            window.deleteLater()
+
     def replace_type_dialog(self):
         """Replace type (X3, G30): the dialog chooses From, To and the scope
         and shows the count; Replace runs the command."""
@@ -2585,6 +2613,23 @@ class MainWindow(QMainWindow):
             self.view.set_tint_image(key, image)
             if view is not None and hasattr(view, "set_tint_overlay"):
                 view.set_tint_overlay(key, overlay)
+
+    def _push_generators(self, *_):
+        """The generator previews (X10, Decision 8) to the 2D map and the 3D
+        view: each kind's 2D tint image (built on the worker), the auto-paint
+        tint and the erosion surface the controller shows, or None. A 2D
+        image is set only when it is not the one the map holds (each set
+        converts it to a pixmap)."""
+        generators = self.controllers.generators
+        view = self.terrain_view
+        for kind in generators.KINDS:
+            image = generators.image(kind)
+            if image is not self.view._tint_images.get(kind):
+                self.view.set_tint_image(kind, image)
+        if view is not None and hasattr(view, "set_tint_overlay"):
+            view.set_tint_overlay("autopaint", generators.preview("autopaint"))
+        if view is not None and hasattr(view, "set_generator_surface"):
+            view.set_generator_surface(generators.preview("erosion"))
 
     # -- Object ranges in 2D (Phase 8 X8) ----------------------------------
 
@@ -3703,6 +3748,7 @@ class MainWindow(QMainWindow):
         self._closed = True
         self._background_ready.set()  # let in-flight jobs finish and drop their results
         self.controllers.gameplay.stop_runs()   # a running balance report stops at its next check
+        self.controllers.generators.stop_runs()     # an erosion or auto-paint job stops at its next iteration
         getattr(self, "_task_callbacks", {}).clear()
         cancel_object_templates()  # a templates job blocked on its workers returns at once
         pool = QThreadPool.globalInstance()
@@ -4383,6 +4429,7 @@ class MainWindow(QMainWindow):
             self._push_slope()
             self._push_footprints()
             self._push_tints()
+            self._push_generators()
         except Exception as exc:
             self._terrain_failed(str(exc))
             return

@@ -31,7 +31,8 @@ HIDDEN_COMMANDS = frozenset({
     "presets.save", "presets.delete",                        # Tools > Brush presets (X8)
     "checkpoints.jump", "checkpoints.diff", "checkpoints.delete",    # the checkpoints list's buttons (X8)
     "objects.field_apply", "objects.field_cancel", "objects.z_spread_50",    # Edit > Scatter field (M9)
-    "space.backdrop"})                                       # Tools > Place backdrop or planet (M9)
+    "space.backdrop",                                        # Tools > Place backdrop or planet (M9)
+    "generators.erosion", "generators.autopaint"})           # Tools > Erosion and Auto-paint (M10)
 # The polygon fills (X2) apply and cancel from the paint tools' pages.
 EXTRA_COMMANDS = {"texture": ("materials.load", "materials.save", "shape.apply", "shape.cancel"),
                   "passability": ("shape.apply", "shape.cancel"), "cinematics": ("tool.events",)}

@@ -528,6 +528,7 @@ class D3DTerrainView(D3DView):
         self._feature_overlays = FeatureOverlays()
         self._cinematic_overlays = CinematicOverlays()
         self._zones = ((), -1, False)   # (zones, selected index, visible)
+        self._generator_surface = None  # the erosion preview (X10), drawn as an x-ray
         self._drag_preview = {}
         self._pick_memo = None          # (key, (ids, boxes)): pick_object_at's inputs (_pick_boxes)
         self._show_particles = True
@@ -845,12 +846,21 @@ class D3DTerrainView(D3DView):
         return found
 
     def set_tint_overlay(self, key, overlay):
-        """An X6 tint ("openness" or "symmetry"): its result or None."""
+        """A tint of TINT_KEYS (X6, X8, the auto-paint preview of X10): its
+        result or None."""
         if overlay is not self._tint_overlays.get(key):
             if overlay is None:
                 self._tint_overlays.pop(key, None)
             else:
                 self._tint_overlays[key] = overlay
+            self.request_frame()
+
+    def set_generator_surface(self, preview):
+        """The erosion preview (X10): its surface mesh, built on the worker,
+        drawn as the predicted-surface x-ray after the pending shape's; None
+        removes it."""
+        if preview is not self._generator_surface:
+            self._generator_surface = preview
             self.request_frame()
 
     def set_zones(self, zones, selected=-1, visible=False):
@@ -1421,6 +1431,7 @@ class D3DTerrainView(D3DView):
             self._overlays.set_footprints(getattr(self, "_footprint_overlay", None))
             for key in TINT_KEYS:
                 self._overlays.set_tint(key, self._tint_overlays.get(key))
+            self._overlays.set_generator_surface(self._generator_surface)
             self._overlays.set_grid_lines(self._grid_lines)
             self._overlays.set_reference(self._reference)
             self._overlays.set_compass(self._compass_visible)

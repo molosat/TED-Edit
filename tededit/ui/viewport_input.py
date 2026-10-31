@@ -2137,6 +2137,20 @@ class ViewportInput(QObject):
                 self._camera(camera_math.zoom(self.surface.camera, notches))
         event.accept()
 
+    def escape_previews(self, event) -> bool:
+        """Esc ends a shown generator preview first (X10, Decision 7): True,
+        and the key is consumed, only when a preview was shown (every
+        Preview that is on then ends); with Preview on but nothing shown yet
+        (a job running, the debounce waiting) every other Esc behaviour runs
+        as before, Preview staying on."""
+        if event.key() != Qt.Key_Escape or self.controllers is None:
+            return False
+        generators = getattr(self.controllers, "generators", None)
+        if generators is None or not generators.escape():
+            return False
+        event.accept()
+        return True
+
     def key_press(self, event):
         if not self._focused():
             return False
@@ -2146,6 +2160,8 @@ class ViewportInput(QObject):
         if key in MODIFIER_NAMES:
             self._held.add(key)
             self._publish_modifiers()
+        if self.escape_previews(event):
+            return True
         if self.gesture_key(event):
             event.accept()
             return True

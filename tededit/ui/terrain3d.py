@@ -334,6 +334,11 @@ from .viewport_input import (CameraSurface, CinematicOverlays, FeatureOverlays, 
                              TRACK_PICK_PIXELS)
 
 
+# The tints held in <prefix>_vao/_vbo/_ebo/_count/_for besides the slope and
+# footprint ones (_draw_tint); "_generator" is the erosion preview's surface.
+_TINT_PREFIXES = ("_openness", "_symmetry", "_checkpoint", "_autopaint", "_generator")
+
+
 class Terrain3DView(CameraSurface, QOpenGLWidget):
     """OpenGL terrain presentation and the shared viewport editing adapter."""
 
@@ -382,9 +387,11 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
         self._footprint_count, self._footprint_for = 0, None
         # Phase 8 X6: the Openness and Symmetry differences tints, uploaded
-        # once per result, by key.
+        # once per result, by key; X8's checkpoint differences, and X10's
+        # auto-paint tint and erosion surface (both built on the worker).
         self._tint_overlays = {}
-        for prefix in ("_openness", "_symmetry", "_checkpoint"):
+        self._generator_surface = None
+        for prefix in _TINT_PREFIXES:
             setattr(self, prefix + "_vao", 0)
             setattr(self, prefix + "_vbo", 0)
             setattr(self, prefix + "_ebo", 0)
@@ -777,12 +784,29 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         return self._compass_visible
 
     def set_tint_overlay(self, key, overlay):
-        """An X6 tint ("openness" or "symmetry"): its result or None."""
+        """A tint ("openness", "symmetry", "checkpoint" or X10's "autopaint"):
+        its result or None. None also forgets the uploaded one (its count and
+        the overlay it was built from, which can hold whole-map arrays); the
+        buffers are kept for the next one, as ``set_generator_surface``."""
         if overlay is not self._tint_overlays.get(key):
             if overlay is None:
                 self._tint_overlays.pop(key, None)
+                prefix = "_" + key
+                if prefix in _TINT_PREFIXES:
+                    setattr(self, prefix + "_count", 0)
+                    setattr(self, prefix + "_for", None)
             else:
                 self._tint_overlays[key] = overlay
+            self.request_frame()
+
+    def set_generator_surface(self, preview):
+        """The erosion preview (X10): its surface mesh, built on the worker,
+        drawn as the predicted-surface x-ray; None removes it (the buffers
+        are kept for the next preview and freed with the view's resources)."""
+        if preview is not self._generator_surface:
+            self._generator_surface = preview
+            if preview is None:
+                self._generator_count, self._generator_for = 0, None
             self.request_frame()
 
     def set_zones(self, zones, selected=-1, visible=False):
@@ -1197,14 +1221,17 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
                                getattr(self, '_footprint_vbo', 0), getattr(self, '_footprint_ebo', 0),
                                getattr(self, '_openness_vbo', 0), getattr(self, '_openness_ebo', 0),
                                getattr(self, '_symmetry_vbo', 0), getattr(self, '_symmetry_ebo', 0),
-                               getattr(self, '_checkpoint_vbo', 0), getattr(self, '_checkpoint_ebo', 0)) if n]
+                               getattr(self, '_checkpoint_vbo', 0), getattr(self, '_checkpoint_ebo', 0),
+                               getattr(self, '_autopaint_vbo', 0), getattr(self, '_autopaint_ebo', 0),
+                               getattr(self, '_generator_vbo', 0), getattr(self, '_generator_ebo', 0)) if n]
         arrays = [n for n in (self._vao, self._marker_vao, getattr(self, '_brush_vao', 0), getattr(self, '_object_vao', 0),
                               getattr(self, '_grid_vao', 0), getattr(self, '_compass_vao', 0),
                               getattr(self, '_reference_vao', 0),
                               getattr(self, '_zone_vao', 0), getattr(self, '_shape_vao', 0),
                               getattr(self, '_slope_vao', 0), getattr(self, '_footprint_vao', 0),
                               getattr(self, '_openness_vao', 0), getattr(self, '_symmetry_vao', 0),
-                              getattr(self, '_checkpoint_vao', 0)) if n]
+                              getattr(self, '_checkpoint_vao', 0), getattr(self, '_autopaint_vao', 0),
+                              getattr(self, '_generator_vao', 0)) if n]
         if buffers:
             GL.glDeleteBuffers(len(buffers), buffers)
         if arrays:
@@ -1227,7 +1254,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         self._slope_count, self._slope_for = 0, None
         self._footprint_vao = self._footprint_vbo = self._footprint_ebo = 0
         self._footprint_count, self._footprint_for = 0, None
-        for prefix in ("_openness", "_symmetry", "_checkpoint"):
+        for prefix in _TINT_PREFIXES:
             setattr(self, prefix + "_vao", 0)
             setattr(self, prefix + "_vbo", 0)
             setattr(self, prefix + "_ebo", 0)
@@ -1660,16 +1687,19 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
 
     def _draw_tints(self, mvp):
         """The analysis tints in the D3D scene's order: slope, Openness,
-        footprints, Symmetry differences, checkpoint differences (X8)."""
+        footprints, Symmetry differences, checkpoint differences (X8), the
+        auto-paint preview (X10)."""
         from .. import checkpoints, footprints, openness, slope_map, symmetry_check
         self._draw_tint("_slope", self._slope_overlay, mvp, slope_map.MESH_ALPHA)
         self._draw_tint("_openness", self._tint_overlays.get("openness"), mvp, openness.MESH_ALPHA)
         self._draw_tint("_footprint", self._footprint_overlay, mvp, footprints.MESH_ALPHA)
         self._draw_tint("_symmetry", self._tint_overlays.get("symmetry"), mvp, symmetry_check.MESH_ALPHA)
         self._draw_tint("_checkpoint", self._tint_overlays.get("checkpoint"), mvp, checkpoints.MESH_ALPHA)
+        self._draw_tint("_autopaint", self._tint_overlays.get("autopaint"), mvp, symmetry_check.MESH_ALPHA)
 
-    def _draw_tint(self, prefix, overlay, mvp, alpha):
-        """A translucent quad overlay held in ``prefix``_vao/_vbo/_ebo/_count/_for."""
+    def _draw_tint(self, prefix, overlay, mvp, alpha, xray=False):
+        """A translucent quad overlay held in ``prefix``_vao/_vbo/_ebo/_count/_for,
+        uploaded once per overlay (identity) from its own vertices and indices."""
         if overlay is None:
             return
         if overlay is not getattr(self, prefix + "_for"):
@@ -1689,7 +1719,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._attributes((3, 3))
             setattr(self, prefix + "_count", len(indices))
             setattr(self, prefix + "_for", overlay)
-        self._draw_translucent(getattr(self, prefix + "_vao"), getattr(self, prefix + "_count"), mvp, alpha)
+        self._draw_translucent(getattr(self, prefix + "_vao"), getattr(self, prefix + "_count"), mvp, alpha, xray)
 
     def _draw_zone_tint(self, mvp):
         """One VBO of zone quads, rebuilt only when the zones, the selection or
@@ -1739,6 +1769,13 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
         # terrain shows as well as a raising one (the D3D view's preset 31).
         from ..d3d.overlays import SHAPE_SURFACE_ALPHA
         self._draw_translucent(self._shape_vao, self._shape_count, mvp, SHAPE_SURFACE_ALPHA, xray=True)
+
+    def _draw_generator_surface(self, mvp):
+        """The erosion preview's surface (X10): the worker's mesh, uploaded
+        once per preview, drawn as the shape surface is (an x-ray at
+        SHAPE_SURFACE_ALPHA)."""
+        from ..d3d.overlays import SHAPE_SURFACE_ALPHA
+        self._draw_tint("_generator", self._generator_surface, mvp, SHAPE_SURFACE_ALPHA, xray=True)
 
     def _draw_translucent(self, vao, count, mvp, alpha=0.35, xray=False):
         """Triangles from the marker program at ``alpha``, depth-tested (or,
@@ -1941,6 +1978,7 @@ class Terrain3DView(CameraSurface, QOpenGLWidget):
             self._draw_grid(mvp)
         if not preview and not capture:
             self._draw_shape_surface(mvp)   # a pending edit, never in a cinematic capture
+            self._draw_generator_surface(mvp)   # the erosion preview, after it (as the D3D scene)
         if not preview and not capture and self._show_objects and len(self._markers):
             if self._markers_dirty:
                 GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._marker_vbo)

@@ -690,6 +690,9 @@ def argb(rgb, alpha=1.0):
     return (int(round(max(0.0, min(1.0, alpha)) * 255)) << 24) | (r << 16) | (g << 8) | b
 
 
+SHAPE_SURFACE_COLOUR = argb(tuple(((CYAN >> s) & 255) / 255 for s in (16, 8, 0)), SHAPE_SURFACE_ALPHA)
+
+
 def zone_colour(zone):
     colour = getattr(zone, "colour", None)
     if colour is not None and len(colour) >= 3 and all(math.isfinite(v) for v in colour[:3]):
@@ -754,11 +757,13 @@ def zone_tint_mesh(zones, selected, heights, step=CELL):
     return vertices, indices
 
 
-def shape_surface_mesh(surface):
+def shape_surface_mesh(surface, argb=None):
     """The pending Ramp or Plateau's predicted terrain as translucent cyan
     quads (corners 0,0 1,0 1,1 0,1, as the zone tint) ZONE_LIFT above the
     predicted heights; a cell whose four corners the shape leaves alone is
-    skipped."""
+    skipped. ``argb``, a uint32 colour per sampled vertex (``surface.z``'s
+    shape), colours each corner instead of the cyan (the erosion preview's
+    cut and fill)."""
     empty = np.zeros((0, 6), np.float32), np.zeros(0, np.uint32)
     if surface is None or surface.z.shape[0] < 2 or surface.z.shape[1] < 2:
         return empty
@@ -769,12 +774,14 @@ def shape_surface_mesh(surface):
         return empty
     corners = ((0, 0), (1, 0), (1, 1), (0, 1))
     points = np.empty((len(rows), 4, 3), np.float64)
+    colours = np.full((len(rows), 4), SHAPE_SURFACE_COLOUR, np.uint32)
     for k, (dx, dy) in enumerate(corners):
         points[:, k, 0] = surface.x[cols + dx]
         points[:, k, 1] = surface.y[rows + dy]
         points[:, k, 2] = surface.z[rows + dy, cols + dx] + ZONE_LIFT
-    colour = argb(tuple(((CYAN >> s) & 255) / 255 for s in (16, 8, 0)), SHAPE_SURFACE_ALPHA)
-    vertices = _rows(points.reshape(-1, 3), np.full(len(rows) * 4, colour, np.uint32))
+        if argb is not None:
+            colours[:, k] = np.asarray(argb, np.uint32)[rows + dy, cols + dx]
+    vertices = _rows(points.reshape(-1, 3), colours.reshape(-1))
     indices = (np.arange(len(rows), dtype=np.uint32)[:, None] * 4 + _QUAD_INDICES).reshape(-1)
     return vertices, indices
 

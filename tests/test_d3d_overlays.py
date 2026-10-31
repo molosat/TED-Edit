@@ -532,3 +532,42 @@ def test_a_pending_reset_retries_the_blob_and_the_highlight(monkeypatch):
         scene.sync(CAMERA, 640, 480)   # then the highlight
     scene.sync(CAMERA, 640, 480)
     assert len(scene.brush_draws) == 1 and len(scene.selection_draws) == 2
+
+
+# --- the predicted surface's colours (M10 Decision 4) ---------------------------
+
+# shape_surface_mesh(seeded_surface()) recorded on base c596f7a, as the raw
+# 32-bit words of each vertex row (x, y, z, colour, two zero columns).
+SURFACE_Z = [[-41.5, -26.25, 30.25, 8.25], [-40.5, -6.75, -2.0, -34.0], [23.5, -38.75, -11.0, 1.75]]
+SURFACE_ROWS_C596F7A = [
+    [0, 1109393408, 3257139200, 859889919, 0, 0], [1101004800, 1109393408, 3251503104, 859889919, 0, 0],
+    [1101004800, 1114636288, 3234332672, 859889919, 0, 0], [0, 1114636288, 3256877056, 859889919, 0, 0],
+    [1109393408, 1114636288, 3217031168, 859889919, 0, 0], [1114636288, 1114636288, 3255173120, 859889919, 0, 0],
+    [1114636288, 1117782016, 1074790400, 859889919, 0, 0], [1109393408, 1117782016, 3240624128, 859889919, 0, 0]]
+SURFACE_INDICES_C596F7A = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+
+
+def seeded_surface():
+    from tededit.shaping import PredictedSurface
+    z = np.round(np.random.default_rng(3).uniform(-50, 50, (3, 4)) * 4) / 4
+    weight = np.zeros((3, 4), np.float32)
+    weight[0, 0], weight[2, 3] = 1.0, 0.5
+    return PredictedSurface(np.arange(4) * 20.0, np.arange(3) * 20.0 + 40.0, z, weight)
+
+
+def test_shape_surface_default_unchanged():
+    surface = seeded_surface()
+    assert surface.z.tolist() == SURFACE_Z
+    vertices, indices = ov.shape_surface_mesh(surface)
+    assert vertices.dtype == np.float32 and indices.dtype == np.uint32
+    assert vertices.view(np.uint32).tolist() == SURFACE_ROWS_C596F7A
+    assert indices.tolist() == SURFACE_INDICES_C596F7A
+    assert ov.SHAPE_SURFACE_COLOUR == SURFACE_ROWS_C596F7A[0][3]
+    # argb= colours each sampled vertex; only the colour column changes.
+    colours = (0x10000000 + np.arange(12, dtype=np.uint32).reshape(3, 4) * 0x010101)
+    tinted, tinted_indices = ov.shape_surface_mesh(surface, argb=colours)
+    assert np.array_equal(tinted_indices, indices)
+    keep = [0, 1, 2, 4, 5]
+    assert np.array_equal(tinted[:, keep].view(np.uint32), vertices[:, keep].view(np.uint32))
+    corners = [(0, 0), (0, 1), (1, 1), (1, 0), (1, 2), (1, 3), (2, 3), (2, 2)]     # (row, col) of each row
+    assert tinted[:, 3].view(np.uint32).tolist() == [int(colours[r, c]) for r, c in corners]

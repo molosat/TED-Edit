@@ -30,9 +30,11 @@ from .scene import WHOLE_CHUNK, solid_texture
 from .terrain_lighting import terrain_lighting
 from .terrain_passes import editor_normals
 
-TINT_KEYS = ("openness", "symmetry", "checkpoint")   # Phase 8 X6 and X8, drawn after the slope and the footprints
+# Phase 8 X6, X8 and X10 (the auto-paint preview), drawn after the slope and the footprints.
+TINT_KEYS = ("openness", "symmetry", "checkpoint", "autopaint")
 GRID_COLOUR = 0x46FFFFFF                 # Phase 8 X8: the grid lines, white at 70/255
-TINT_LABELS = {"openness": "Openness", "symmetry": "Symmetry differences", "checkpoint": "Checkpoint differences"}
+TINT_LABELS = {"openness": "Openness", "symmetry": "Symmetry differences", "checkpoint": "Checkpoint differences",
+               "autopaint": "Auto-paint preview"}
 
 # Preset ids 24..30 lie between the other scenes' fixed ids (0..18: terrain,
 # prims, water, objects, sky, darken and the heat presets) and the track
@@ -157,6 +159,10 @@ class OverlayScene:
         # (mesh, triangles), the result each was built for, its source, failures.
         self._tints, self._tints_for, self._tint_sources, self._tint_failures = {}, {}, {}, {}
         self._shape_surface = self._shape_surface_for = None   # Phase 7 W1: (mesh, triangles), its source
+        # Phase 8 X10: the erosion preview's surface, (mesh, triangles), the
+        # preview it was uploaded for, the preview set, failures.
+        self._generator = self._generator_for = self._generator_source = None
+        self._generator_failures = []
         # Phase 8 X8: the grid lines (built once per segments array) and the
         # compass (a few lines, rebuilt when the frame's matrices or size change).
         self._grid_source = self._grid_for = self._grid = None
@@ -201,8 +207,13 @@ class OverlayScene:
         self._footprints_source = overlay
 
     def set_tint(self, key, overlay):
-        """An X6 tint ("openness" or "symmetry"): its result or None."""
+        """A tint of TINT_KEYS: its result (vertices and indices) or None."""
         self._tint_sources[key] = overlay
+
+    def set_generator_surface(self, preview):
+        """The erosion preview (X10): a ``generators.ErosionPreview`` whose
+        vertices and indices were built on the worker, or None."""
+        self._generator_source = preview
 
     def set_grid_lines(self, segments):
         """View > Grid (X8): float32 (n, 2, 3) world segments, or None."""
@@ -347,6 +358,13 @@ class OverlayScene:
                 self._tint_failures.get(key, []), TINT_LABELS[key])
             self._tints[key], self._tints_for[key], self._tint_failures[key] = part, built_for, failures
 
+    def _sync_generator_surface(self):
+        # Uploaded once per preview (identity), never rebuilt here: the
+        # worker built the mesh with overlays.shape_surface_mesh.
+        self._generator, self._generator_for, self._generator_failures = self._sync_tint(
+            self._generator_source, self._generator, self._generator_for, self._generator_failures,
+            "Erosion preview")
+
     def _sync_slope(self):
         self._slope, self._slope_for, self._slope_failures = self._sync_tint(
             self._slope_source, self._slope, self._slope_for, self._slope_failures, "Slope heat map")
@@ -454,22 +472,25 @@ class OverlayScene:
 
     @property
     def zone_draws(self):
-        """The AI zone tint and the pending shape's predicted surface, after
-        the terrain and prims and before the objects."""
+        """The terrain tints, the AI zone tint, the pending shape's predicted
+        surface and the erosion preview's, after the terrain and prims and
+        before the objects."""
         effect = self._effects.get((ALPHA_EFFECT, -1))
         if effect is None or self._object_white is None:
             return []
         # The zone tint, depth-tested, then the pending shape's predicted
-        # surface (W1) as an x-ray: its after-BeginPass states turn the depth
-        # test and write off for that draw alone (the renderer resets both
-        # before every draw).
+        # surface (W1) and the erosion preview's (X10) as x-rays: their
+        # after-BeginPass states turn the depth test and write off for that
+        # draw alone (the renderer resets both before every draw).
         return [(effect, mesh, 0, count, -1, PRESET_SELECTION, after, self._object_white, TOPOLOGY_TRIANGLES, -1)
                 for part, after in ((self._slope, PRESET_BLOB_AFTER), (self._tints.get("openness"), PRESET_BLOB_AFTER),
                                     (self._footprints, PRESET_BLOB_AFTER),
                                     (self._tints.get("symmetry"), PRESET_BLOB_AFTER),
                                     (self._tints.get("checkpoint"), PRESET_BLOB_AFTER),
+                                    (self._tints.get("autopaint"), PRESET_BLOB_AFTER),
                                     (self._zone_tint, PRESET_BLOB_AFTER),
-                                    (self._shape_surface, PRESET_SHAPE_XRAY_AFTER)) if part is not None
+                                    (self._shape_surface, PRESET_SHAPE_XRAY_AFTER),
+                                    (self._generator, PRESET_SHAPE_XRAY_AFTER)) if part is not None
                 for mesh, count in (part,)]
 
     @property
@@ -633,7 +654,8 @@ class OverlayScene:
                 out.append(self._texture_failures[HIGHLIGHT_TEXTURE_KEY])
         return (out + self._object_failures + self._zone_failures + self._slope_failures
                 + self._footprint_failures + [f for key in TINT_KEYS for f in self._tint_failures.get(key, ())]
-                + self._line_failures + (self._grid_failures if self._grid_source is not None else [])
+                + self._generator_failures + self._line_failures
+                + (self._grid_failures if self._grid_source is not None else [])
                 + self._reference_failures
                 + self._effect_failures(self._needed))
 
@@ -918,13 +940,15 @@ class OverlayScene:
         self._sync_tints()
         self._sync_zone_tint()
         self._sync_shape_surface()
+        self._sync_generator_surface()
         self._sync_feature_lines()
         self._sync_grid()
         self._sync_compass(camera, width, height)
         self._sync_reference()
         features = (bool(self._feature_meshes or self._marker_meshes) or self._zone_tint is not None
                     or self._grid is not None or self._compass is not None or self._reference is not None
-                    or self._shape_surface is not None or self._slope is not None or self._footprints is not None
+                    or self._shape_surface is not None or self._generator is not None
+                    or self._slope is not None or self._footprints is not None
                     or any(part is not None for part in self._tints.values()))
         if (self._object_meshes or features) and self._object_white is None:
             self._object_white = self.renderer.load_texture(solid_texture(255, 255, 255))
@@ -1031,6 +1055,9 @@ class OverlayScene:
         if self._shape_surface is not None:
             self.renderer.release_mesh(self._shape_surface[0])
         self._shape_surface = self._shape_surface_for = None
+        if self._generator is not None:
+            self.renderer.release_mesh(self._generator[0])
+        self._generator = self._generator_for = None
         for part in (self._grid, self._compass):
             if part is not None:
                 self.renderer.release_mesh(part[0])

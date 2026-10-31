@@ -300,7 +300,8 @@ def test_gl_view_draws_the_tints_in_order(app, monkeypatch, tmp_path):
         view.set_tint_overlay("openness", shown)
         view._draw_tints(None)
         assert drawn == [("_slope", None), ("_openness", shown), ("_footprint", None), ("_symmetry", None),
-                         ("_checkpoint", None)]           # M8 X8: the checkpoint differences on top
+                         ("_checkpoint", None),           # M8 X8: the checkpoint differences
+                         ("_autopaint", None)]            # M10 X10: the auto-paint preview on top
     finally:
         view.cleanup(); view.deleteLater(); app.processEvents()
 

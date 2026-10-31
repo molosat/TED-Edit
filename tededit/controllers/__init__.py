@@ -216,3 +216,5 @@ from .favourites import FavouritesController  # noqa: E402
 CONTROLLER_CLASSES.append(FavouritesController)
 from .backdrop import BackdropController  # noqa: E402
 CONTROLLER_CLASSES.append(BackdropController)
+from .generators import GeneratorController  # noqa: E402
+CONTROLLER_CLASSES.append(GeneratorController)
