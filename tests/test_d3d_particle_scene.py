@@ -85,7 +85,12 @@ def place(key, file, x=0., phase=S.TRANSPARENT):
 
 
 def scene_with(sources, particle_assets, renderer=None):
+    """A scene whose sync runs every queued step at once (no step budget):
+    these tests check what a frame draws, and the view's 3 ms wall-clock
+    budget would let a loaded machine defer a system to a later frame (the
+    M13 flake of test_draws_by_phase_far_to_near)."""
     scene = S.ParticleScene(renderer or FakeRenderer(), EFFECTS)
+    scene.step_budget = None
     scene.sources = lambda: sources
     scene.set_assets(particle_assets)
     return scene
@@ -167,7 +172,13 @@ def test_presets_follow_the_observed_states():
     assert scene.renderer.render_presets[S.PARTICLE_AFTER_PRESET] == {rs["FOGENABLE"]: 0, rs["LIGHTING"]: 0}
 
 
-def test_draws_by_phase_far_to_near():
+@pytest.mark.parametrize("clock", ["real", "slow"])
+def test_draws_by_phase_far_to_near(monkeypatch, clock):
+    if clock == "slow":
+        # A loaded machine: every clock read is 10 ms after the last, so a
+        # wall-clock step budget would defer all but the first system.
+        ticks = iter(range(10**9))
+        monkeypatch.setattr(S, "perf_counter", lambda: next(ticks) * .01)
     a = assets(**{"P_A.ALO": system(spread(2), spread(1, {0x46: b"\x01"}, "nodepth")),
                   "P_H.ALO": system(spread(2, {0x3B: b"\x01"}, "heat")),
                   "P_B.ALO": system(spread(1))})

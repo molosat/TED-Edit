@@ -8,6 +8,11 @@ targets shown before Run (``batch_targets``), the time limit, and the current
 job's rows and progress, keyed by the map's index in the run. Its slots are
 bound methods connected in ``__init__`` and disconnected in ``release()``.
 Closing the dialog while a batch runs cancels it.
+
+Under the results, a read-only details pane shows the selected row in full
+(M13 verification criteria): its message, then what the snippet printed and, for a failed
+map, the traceback (``MapResult.message`` and ``output``). The Details cell
+keeps the one-line message, with the same full text as its tooltip.
 """
 
 from __future__ import annotations
@@ -16,8 +21,8 @@ import os
 from pathlib import Path
 
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QListWidget, QProgressBar, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+                               QHeaderView, QLabel, QLineEdit, QListWidget, QPlainTextEdit, QProgressBar,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import batch
 from .console_panel import button, limit_box, limit_reason, show_limit
@@ -32,6 +37,13 @@ def _key(path) -> str:
     return os.path.normcase(str(Path(path).resolve()))
 
 
+def details_text(message: str, output: str) -> str:
+    """A row's full text: its message, then (after a blank line) what the
+    snippet printed and any traceback."""
+    output = output.rstrip()
+    return f"{message}\n\n{output}" if output else message
+
+
 class BatchDialog(QDialog):
     """Maps, Snippet, Output folder, Overwrite originals, Time limit; Run and
     Cancel; the progress bar and the results table; Close."""
@@ -44,6 +56,7 @@ class BatchDialog(QDialog):
         self.setObjectName("batchDialog")
         self.resize(640, 520)
         self._maps = []                 # resolved paths, in the order added, no file twice
+        self._details = []              # each shown row's full text, by row index
         self._showing_job = controller.batch_running()
         self._directory = ""
         layout = QVBoxLayout(self)
@@ -116,7 +129,15 @@ class BatchDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.currentCellChanged.connect(self._current_changed)
         layout.addWidget(self.table, 2)
+        self.details = QPlainTextEdit()
+        self.details.setObjectName("detailsText")
+        self.details.setReadOnly(True)
+        self.details.setPlaceholderText("Select a map to see its details")
+        layout.addWidget(self.details, 1)
         row = QHBoxLayout()
         row.addStretch(1)
         self.close_button = button("Close", self.close, "closeButton")
@@ -289,23 +310,40 @@ class BatchDialog(QDialog):
             self._show_plan(reason)
 
     def _fill(self, rows):
+        """``rows`` of (map, result, message, full text): the table's three
+        columns, the Details cell's tooltip and the details pane."""
         self.table.setRowCount(len(rows))
+        self._details = [texts[3] for texts in rows]
         for index, texts in enumerate(rows):
-            for column, text in enumerate(texts):
+            for column, text in enumerate(texts[:3]):
                 item = self.table.item(index, column)
                 if item is None:
-                    self.table.setItem(index, column, QTableWidgetItem(text))
+                    item = QTableWidgetItem(text)
+                    self.table.setItem(index, column, item)
                 elif item.text() != text:
                     item.setText(text)
+                if column == 2 and item.toolTip() != texts[3]:
+                    item.setToolTip(texts[3])
+        self._show_details()
+
+    def _current_changed(self, _row, _column, _previous_row, _previous_column):
+        self._show_details()
+
+    def _show_details(self):
+        """The selected row's full text (none when no row is selected)."""
+        row = self.table.currentRow()
+        text = self._details[row] if 0 <= row < len(self._details) else ""
+        if self.details.toPlainText() != text:
+            self.details.setPlainText(text)
 
     def _show_plan(self, reason):
         """The planned targets before Run: each map's own refusal (none while
         a whole-run refusal holds, which the reason line says)."""
         if reason or not self._maps:
-            self._fill([(path.name, "", "") for path in self._maps])
+            self._fill([(path.name, "", "", "") for path in self._maps])
             return
         targets = self.controller.batch_targets(*self.inputs())
-        self._fill([(target.source.name, "refused" if target.refusal else "", target.refusal)
+        self._fill([(target.source.name, "refused" if target.refusal else "", target.refusal, target.refusal)
                     for target in targets])
 
     def _show_rows(self):
@@ -314,7 +352,8 @@ class BatchDialog(QDialog):
         rows = []
         for index, path in enumerate(self.controller.batch_maps()):
             row = results.get(index)
-            rows.append((path.name, "", "") if row is None else (path.name, row.status, row.message))
+            rows.append((path.name, "", "", "") if row is None
+                        else (path.name, row.status, row.message, details_text(row.message, row.output)))
         self._fill(rows)
 
     # -- Run, Cancel, Close ---------------------------------------------------------------------

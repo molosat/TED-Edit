@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from . import openness, scatter, seeded
-from .user_library import LibraryReadOnly, atomic_write_text, library_dir, locked, read_bytes
+from .user_library import LibraryFile, LibraryReadOnly, check_format
 
 MAX_BLEND = 400.0
 MAX_SLOPE = 90.0
@@ -207,14 +207,6 @@ class Library:
         return next((s for s in self.items if s.name.casefold() == folded), None)
 
 
-def path_of(path=None) -> Path:
-    return Path(path) if path is not None else library_dir() / FILE_NAME
-
-
-class _Newer(ValueError):
-    pass
-
-
 def _number(value, *, optional=True):
     if value is None and optional:
         return None
@@ -266,13 +258,9 @@ def _rule_set(item) -> RuleSet:
 
 def from_json(data) -> tuple[Library, tuple[str, ...]]:
     """A library from parsed JSON. Raises ValueError for a file-level fault."""
-    if not isinstance(data, dict) or not isinstance(data.get("rule_sets"), list):
+    check_format(data, FORMAT)          # first: a newer file reads as newer (M13 R1)
+    if not isinstance(data.get("rule_sets"), list):
         raise ValueError("not a rule-set library")
-    version = data.get("format")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-        raise ValueError("format")
-    if version > FORMAT:
-        raise _Newer()
     items, kept, names = [], [], set()
     for item in data["rule_sets"]:
         try:
@@ -313,44 +301,24 @@ def to_json(library: Library) -> dict:
     return data
 
 
+FILE = LibraryFile(FILE_NAME, "rule sets", from_json, to_json, Library,
+                   lambda reason: Library(writable=False, reason=reason))
+
+
+def path_of(path=None) -> Path:
+    return FILE.path(path)
+
+
 def load(path=None) -> tuple[Library, tuple[str, ...]]:
-    """The rule sets at ``path`` (default: the user library's). A missing
-    file is empty and writable; an unreadable or newer one is read-only."""
-    path = path_of(path)
-    try:
-        raw = read_bytes(path)
-    except FileNotFoundError:
-        return Library(), ()
-    except OSError:
-        reason = f"{path.name} could not be read; fix or move it to save rule sets"
-        return Library(writable=False, reason=reason), (reason,)
-    try:
-        return from_json(json.loads(raw.decode("utf-8")))
-    except _Newer:
-        reason = f"{path.name} was written by a newer TED-Edit"
-    except (ValueError, UnicodeDecodeError):
-        reason = f"{path.name} could not be read; fix or move it to save rule sets"
-    return Library(writable=False, reason=reason), (reason,)
-
-
-def _write(path: Path, library: Library):
-    atomic_write_text(path, json.dumps(to_json(library), indent=1) + "\n")
+    """The rule sets at ``path`` (default: the user library's). A missing file
+    is empty and writable; an unreadable or newer one is read-only."""
+    return FILE.load(path)
 
 
 def update(change, path=None) -> Library | None:
     """Apply ``change(library) -> library or None`` to the file as it is now
-    and write the result, all under its lock. None when ``change`` declined;
-    LibraryReadOnly when the file must not be rewritten."""
-    path = path_of(path)
-    with locked(path):
-        current, _ = load(path)
-        if not current.writable:
-            raise LibraryReadOnly(current.reason)
-        updated = change(current)
-        if updated is None:
-            return None
-        _write(path, updated)
-        return updated
+    and write the result, all under its lock (``LibraryFile.update``)."""
+    return FILE.update(change, path)
 
 
 def capture(name, rules, seed) -> RuleSet:

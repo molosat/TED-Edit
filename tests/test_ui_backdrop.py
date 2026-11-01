@@ -337,7 +337,9 @@ def test_no_scale_field(rig, monkeypatch):
     assert seen["boxes"] == ["bearingBox", "distanceBox", "headingBox", "offsetBox"]
     assert not any("scale" in name.casefold() for name in seen["boxes"])
     assert "Scale_Factor 500 (XML, read-only)" in seen["labels"] and "Layer depth -2500" in seen["labels"]
-    assert any("THEORY" in text for text in seen["labels"])
+    # E9 observed the game camera at yaw 0 looking toward +y (M13 R8): the note says so, not THEORY.
+    assert backdrop_dialog.CAMERA_NOTE in seen["labels"] and "OBSERVED, E9" in backdrop_dialog.CAMERA_NOTE
+    assert not any("THEORY" in text for text in seen["labels"])
     assert "Scale_Factor 75 (XML, read-only)" in seen["coruscant"] and "Layer depth -1300" in seen["coruscant"]
     assert seen["moon"] == (0.0, 1.2, -3000.0)
 

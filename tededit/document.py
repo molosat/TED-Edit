@@ -3955,7 +3955,7 @@ class MapDocument:
                 return
             self._require_provenance()
             planes = {name: record.copy.copy() for name, record in run.planes.items()}
-            objects, clamps = self._object_snapshot(), self.clamps
+            objects, clamps, touched = self._object_snapshot(), self.clamps, run.touched
             try:
                 yield self.history.stroke
             except BaseException:
@@ -3966,6 +3966,11 @@ class MapDocument:
                 self._install_planes()
                 self._restore_objects(objects)
                 self._write("clamps", clamps)
+                # The rolled-back group applied nothing (M13 verification criteria): its
+                # edits and the rollback's own writes no longer count as
+                # touched, so a run whose only change it was keeps Redo, as a
+                # failed edit in the editor does (run.outcome decides).
+                self._run.touched = touched
                 raise
             return
         stroke = self.begin_stroke(label)

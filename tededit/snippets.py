@@ -2,8 +2,8 @@
 snippets the console saves and Tools > Macros runs, in the user library's
 ``snippets.json``.
 
-The file follows paint_rules.py's file rules (copied here; one shared helper
-is M13's): versioned, an unreadable or newer file is never rewritten,
+The file follows the user library's file rules (``user_library.LibraryFile``,
+M13): versioned, an unreadable or newer file is never rewritten,
 unknown keys and unreadable snippets are kept and written back, and every
 write re-reads the file under its lock."""
 
@@ -13,7 +13,7 @@ import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .user_library import LibraryReadOnly, atomic_write_text, library_dir, locked, read_bytes
+from .user_library import LibraryFile, LibraryReadOnly, check_format
 
 FORMAT = 1
 FILE_NAME = "snippets.json"
@@ -51,24 +51,6 @@ class Library:
         return next((s for s in self.items if _key(s.name) == folded), None)
 
 
-def path_of(path=None) -> Path:
-    return Path(path) if path is not None else library_dir() / FILE_NAME
-
-
-def signature(path=None) -> tuple[int, int] | None:
-    """(``st_mtime_ns``, ``st_size``) of the file, None when it is missing:
-    a reader compares it with its last read to see another window's save."""
-    try:
-        stat = path_of(path).stat()
-    except FileNotFoundError:
-        return None
-    return stat.st_mtime_ns, stat.st_size
-
-
-class _Newer(ValueError):
-    pass
-
-
 def _snippet(item) -> Snippet:
     if not isinstance(item, dict):
         raise ValueError("not a snippet")
@@ -82,13 +64,9 @@ def _snippet(item) -> Snippet:
 
 def from_json(data) -> tuple[Library, tuple[str, ...]]:
     """A library from parsed JSON. Raises ValueError for a file-level fault."""
-    if not isinstance(data, dict) or not isinstance(data.get("snippets"), list):
+    check_format(data, FORMAT)          # first: a newer file reads as newer (M13 R1)
+    if not isinstance(data.get("snippets"), list):
         raise ValueError("not a snippet library")
-    version = data.get("format")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-        raise ValueError("format")
-    if version > FORMAT:
-        raise _Newer()
     items, kept, names = [], [], set()
     for item in data["snippets"]:
         try:
@@ -113,44 +91,30 @@ def to_json(library: Library) -> dict:
             **library.extra}
 
 
+FILE = LibraryFile(FILE_NAME, "snippets", from_json, to_json, Library,
+                   lambda reason: Library(writable=False, reason=reason))
+
+
+def path_of(path=None) -> Path:
+    return FILE.path(path)
+
+
 def load(path=None) -> tuple[Library, tuple[str, ...]]:
-    """The snippets at ``path`` (default: the user library's). A missing
-    file is empty and writable; an unreadable or newer one is read-only."""
-    path = path_of(path)
-    try:
-        raw = read_bytes(path)
-    except FileNotFoundError:
-        return Library(), ()
-    except OSError:
-        reason = f"{path.name} could not be read; fix or move it to save snippets"
-        return Library(writable=False, reason=reason), (reason,)
-    try:
-        return from_json(json.loads(raw.decode("utf-8")))
-    except _Newer:
-        reason = f"{path.name} was written by a newer TED-Edit"
-    except (ValueError, UnicodeDecodeError):
-        reason = f"{path.name} could not be read; fix or move it to save snippets"
-    return Library(writable=False, reason=reason), (reason,)
-
-
-def _write(path: Path, library: Library):
-    atomic_write_text(path, json.dumps(to_json(library), indent=1) + "\n")
+    """The snippets at ``path`` (default: the user library's). A missing file
+    is empty and writable; an unreadable or newer one is read-only."""
+    return FILE.load(path)
 
 
 def update(change, path=None) -> Library | None:
     """Apply ``change(library) -> library or None`` to the file as it is now
-    and write the result, all under its lock. None when ``change`` declined;
-    LibraryReadOnly when the file must not be rewritten."""
-    path = path_of(path)
-    with locked(path):
-        current, _ = load(path)
-        if not current.writable:
-            raise LibraryReadOnly(current.reason)
-        updated = change(current)
-        if updated is None:
-            return None
-        _write(path, updated)
-        return updated
+    and write the result, all under its lock (``LibraryFile.update``)."""
+    return FILE.update(change, path)
+
+
+def signature(path=None) -> tuple[int, int] | None:
+    """(``st_mtime_ns``, ``st_size``) of the file, None when it is missing:
+    a reader compares it with its last read to see another window's save."""
+    return FILE.signature(path)
 
 
 def upsert(library: Library, snippet: Snippet) -> Library:

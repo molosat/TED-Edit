@@ -401,6 +401,7 @@ def test_an_object_edit_rebuilds_no_water(monkeypatch):
 
 def particle_scene(model):
     scene = scene_with([place("one", "P_A.ALO")], assets(**{"P_A.ALO": system(spread())}))
+    scene.step_budget = S.STEP_BUDGET       # the view's queued steps (these tests count flushes)
     scene.set_model(model)
     scene.sync(CAMERA, 640, 480, .1)
     flushes = []

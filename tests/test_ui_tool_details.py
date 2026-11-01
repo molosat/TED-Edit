@@ -131,22 +131,46 @@ def test_swap_keeps_pending_track_and_cancels_zone_stroke(make_window, app, feat
     assert editor.table.currentRow() == row
 
 
+def hold_prebuild(panel):
+    """Hold the idle prebuild for the rest of the test: its timer stays
+    active with a long interval, so a prebuild already chained returns at
+    once ("a later open rescheduled it") and none starts."""
+    panel._prebuild_timer.setInterval(3_600_000)
+    panel._prebuild_timer.start()
+
+
 def test_tool_details_open_budget(modern_map, app):
-    """Informational offscreen (M3's native exit gates it): 150 ms first, 30 ms after."""
+    """Informational offscreen (M3's native exit gates it): 150 ms first, 30 ms after.
+
+    Each timed open builds or shows its own page only (M13 verification criteria): the idle
+    prebuild (one PREBUILT page per idle turn, PREBUILD_DELAY_MS after the
+    switch) is held, and a prebuild turn already due at each open is
+    queued on purpose, so it cannot land in a measured processEvents. It
+    did on a loaded machine: a reuse open of 115 ms after a first open of 31
+    ms, with the next pages' first opens cheap because they were prebuilt."""
+    from tededit.ui.shells.right_panel import PREBUILT
+    from tededit.ui.timers import call_later
     window = modern_map
     panel = window.shell.right_panel
-    times = {}
+    panel._prebuild_timer.stop()       # as if PREBUILD_DELAY_MS passed (a loaded machine): a turn may run
+    hold_prebuild(panel)
+    times, opened = {}, set(panel.pages) & set(PREBUILT)       # none, unless built before the hold
     for page in ("cinematics", "events", "environment"):
+        call_later(0, panel, panel.prebuild)            # a prebuild turn due during the open
         started = perf_counter()
         panel.focus_details(page)
         app.processEvents()
         first = (perf_counter() - started) * 1000
+        opened.add(page)
+        assert set(panel.pages) & set(PREBUILT) == opened, sorted(panel.pages)
         panel.focus_details("height")
         app.processEvents()
+        call_later(0, panel, panel.prebuild)
         started = perf_counter()
         panel.focus_details(page)
         app.processEvents()
         times[page] = (first, (perf_counter() - started) * 1000)
+        assert set(panel.pages) & set(PREBUILT) == opened, sorted(panel.pages)
         assert isinstance(panel.controls[KEYS[page]], PAGES[page])
     print("TOOL DETAILS OPEN ms", {page: tuple(round(t) for t in pair) for page, pair in times.items()})
     assert all(later <= first + 5 for first, later in times.values())   # later opens reuse the page

@@ -1300,6 +1300,8 @@ HEIGHT_IMPORT_READ_S = 1.0        # read plus plan on the worker, wall time, at 
 HEIGHT_IMPORT_SLACK_MS = 50.0
 MASK_IMPORT_SLACK_MS = 50.0
 TIP_SLACK_MS = 2.0
+STAMP_ROUNDS = 3                 # interleaved plain/image stroke rounds after one untimed stroke per side (M13)
+STAMP_ROUND = ("plain", "tip")    # each round's order, asserted
 OBJECT_IMPORT_ROWS = 200
 OBJECT_IMPORT_PARSE_S = 0.5
 OBJECT_IMPORT_SLACK_MS = 50.0
@@ -1491,7 +1493,17 @@ def test_brush_image_stamp_budget(make_window, game_root, tmp_path):
     point, plain and then with a 128-square brush image (a cone inscribed
     in the square), each side warmed by an untimed stroke: the image
     stamp's median within the plain median + 2 ms, writing at least 80% of
-    the plain stroke's vertices."""
+    the plain stroke's vertices.
+
+    M13 (R19 and R27's design, plan Decision 4): after one untimed stroke
+    per side, STAMP_ROUNDS rounds each run a plain stroke and then an image
+    stroke (the image toggled by its setting, not reloaded), the order
+    asserted and the samples pooled per side, so both sides see the same
+    drift (a block-ordered run once put a disturbance on the image block
+    alone: tip 53.49 against plain 48.34 ms). The broken-gate check reads
+    the GUI CPU medians: the image side is never cheaper than plain by more
+    than max(0.5 ms, 10 %) of it. Every measure here is GUI CPU, so there is
+    no wall rule to keep for the over-budget direction."""
     from PySide6.QtGui import QImage
     window, view, hub = raise_window(make_window, game_root, tmp_path)
     doc = window.document
@@ -1505,22 +1517,44 @@ def test_brush_image_stamp_budget(make_window, game_root, tmp_path):
     image = QImage(cone.tobytes(), side, side, side, QImage.Format.Format_Grayscale8).copy()
     png = tmp_path / "tip.png"
     assert image.save(str(png))
-    raise_stroke(window, view, hub, gx, gy, step)          # warm-up, plain
-    plain, plain_frames, plain_written = raise_stroke(window, view, hub, gx, gy, step)
     assert hub.height.load_tip(str(png))
     assert wait_for(lambda: hub.height.tip is not None, 10000)
-    assert hub.height.tip_active()
     settled(window)
-    raise_stroke(window, view, hub, gx, gy, step)          # warm-up, the image
-    tipped, tip_frames, tip_written = raise_stroke(window, view, hub, gx, gy, step)
+
+    def stroke(side):
+        assert hub.height.set("tip_enabled", side == "tip", force=True)
+        assert hub.height.tip_active() is (side == "tip")
+        settled(window)
+        return raise_stroke(window, view, hub, gx, gy, step)
+
+    for side in STAMP_ROUND:                     # one untimed stroke per side
+        stroke(side)
+    samples = {side: ([], [], []) for side in STAMP_ROUND}
+    order = []
+    for _ in range(STAMP_ROUNDS):
+        for side in STAMP_ROUND:
+            stamps, frames, written = stroke(side)
+            order.append(side)
+            samples[side][0].extend(stamps)
+            samples[side][1].extend(frames)
+            samples[side][2].append(written)
+    assert order == list(STAMP_ROUND) * STAMP_ROUNDS, order          # interleaved (M13 Decision 4)
+    plain, plain_frames, plain_written = samples["plain"][0], samples["plain"][1], min(samples["plain"][2])
+    tipped, tip_frames, tip_written = samples["tip"][0], samples["tip"][1], min(samples["tip"][2])
     budget = percentile(plain, .5) + TIP_SLACK_MS
+    extra = percentile(tipped, .5) - percentile(plain, .5)
+    allowance = _allowance(percentile(plain, .5))
     result = dict(tip=series(tipped), plain=series(plain), budget_ms=round(budget, 2),
                   tip_frame=series(tip_frames), plain_frame=series(plain_frames), moves=MOVES,
                   written=tip_written, plain_written=plain_written,
-                  written_share=round(tip_written / max(plain_written, 1), 3))
+                  written_share=round(tip_written / max(plain_written, 1), 3),
+                  rounds=STAMP_ROUNDS, round_order=list(STAMP_ROUND), broken_clock="GUI CPU",
+                  cpu_extra_ms=round(extra, 2), negative_allowance_ms=round(allowance, 2))
     RESULTS["brush_image_stamp_ms"] = result
     print(f"PHASE8 brush_image_stamp {result}", flush=True)
     assert result["written_share"] >= 0.8, result
+    held, message = _broken(extra, "the image stamp", allowance)
+    assert held, (message, result)
     assert percentile(tipped, .5) <= budget, result
 
 
@@ -3072,6 +3106,8 @@ AUTOPAINT_WORKER_S = 1.0
 GEN_RUNS = 5
 GEN_DELIVERY_RUNS = 15           # the erosion delivery's interleaved rounds (Ruling R27): its median and broken-gate check
 GEN_DELIVERY_ROUND = ("repaint", "frame_before", "delivery", "upload_frame")   # each round's order, asserted
+AUTOPAINT_DELIVERY_ROUND = ("repaint", "delivery")   # each auto-paint delivery round's order, asserted (M13)
+AUTOPAINT_BLOCKS = 2             # interleaved tint-off / tint-on blocks for the frame and hover gates (M13)
 GEN_RULES = 8
 GEN_BLEND = 60.0
 GEN_JOB_MIN_S = 3.0              # the long job runs at least this long on the worker
@@ -3692,7 +3728,17 @@ def test_autopaint_preview_budget(make_window, game_root, tmp_path, monkeypatch)
     an untimed run; the delivery (timed_delivery) within 4 ms GUI over the
     same repaint at the median; the 3D frame p95 with the tint on, and the
     2D hover median and frame p95, within the 20 % / 50 ms rule of the
-    tint off, each side warmed and timed in the same scope and order."""
+    tint off, each side warmed and timed in the same scope and order.
+
+    M13 (R19 and R27's design, plan Decision 4): the delivery and its
+    repaint interleave over GEN_DELIVERY_RUNS rounds after an untimed one,
+    in the asserted order AUTOPAINT_DELIVERY_ROUND (the worker's 1 s is
+    judged on the first GEN_RUNS, as before). The 3D frames and the 2D
+    hover and frames are measured in AUTOPAINT_BLOCKS interleaved blocks,
+    tint off then on, pooled per side. Every measure is GUI CPU: the 20 % /
+    50 ms rule keeps the over-budget direction as before, and each side is
+    never cheaper than its baseline by more than max(0.5 ms, 10 %) of it
+    (the broken-gate check)."""
     from PySide6.QtWidgets import QApplication
     window, view = _view_window(make_window, RENDERER, game_root, tmp_path)
     hub, doc = window.controllers, window.document
@@ -3703,47 +3749,89 @@ def test_autopaint_preview_budget(make_window, game_root, tmp_path, monkeypatch)
     entries = doc.history.entries()
     jobs = _record_jobs(window, monkeypatch)
     quiet(window)
-    off_3d = _3d_frames(window, view)
-    walls, deliveries, repaints = [], [], []
-    for n in range(GEN_RUNS + 1):
+
+    def tint(on):
+        """The tint off, or a fresh preview delivered and uploaded."""
+        if not on:
+            gen.set_preview("autopaint", False)
+            quiet(window)
+            return None
+        job, value, _wall = _gen_preview(window, jobs, "autopaint")
+        job[2](value)
+        quiet(window)
+        return value[0]
+
+    walls, deliveries, repaints, order = [], [], [], []
+    for n in range(GEN_DELIVERY_RUNS + 1):
         job, value, wall = _gen_preview(window, jobs, "autopaint")
         repaint = _repaint_only(window, view)
+        order.append("repaint")
         spent = timed_delivery(window, view, job, value)
+        order.append("delivery")
         assert gen.preview("autopaint") is value[0], window.statusBar().currentMessage()
         if n:
             walls.append(wall)
             deliveries.append(spent)
             repaints.append(repaint)
+    assert order == list(AUTOPAINT_DELIVERY_ROUND) * (GEN_DELIVERY_RUNS + 1), order
     preview = gen.preview("autopaint")
-    _frame(view)
-    assert _tint_uploaded(view, preview)
-    on_3d = _3d_frames(window, view)
+    off_3d, on_3d, blocks = [], [], []
+    for _ in range(AUTOPAINT_BLOCKS):
+        tint(False)
+        off_3d.extend(_3d_frames(window, view))
+        blocks.append("off")
+        shown = tint(True)
+        _frame(view)
+        assert _tint_uploaded(view, shown)
+        on_3d.extend(_3d_frames(window, view))
+        blocks.append("on")
+    assert blocks == ["off", "on"] * AUTOPAINT_BLOCKS, blocks
     extra = [d - r for d, r in zip(deliveries, repaints)]
-    rule_3d = _rule_verdict(percentile(off_3d, .95), percentile(on_3d, .95))
-    result = dict(rules=[str(rule) for rule in rules], worker_s=[round(v, 3) for v in walls],
+    frame_off, frame_on = percentile(off_3d, .95), percentile(on_3d, .95)
+    rule_3d = _rule_verdict(frame_off, frame_on)
+    result = dict(rules=[str(rule) for rule in rules], worker_s=[round(v, 3) for v in walls[:GEN_RUNS]],
                   budget_s=AUTOPAINT_WORKER_S, delivery=series(deliveries), repaint=series(repaints),
                   extra_median=round(percentile(extra, .5), 2), delivery_budget_ms=GEN_DELIVERY_MS,
                   frame_3d=dict(off=series(off_3d), on=series(on_3d), p95=rule_3d), changed=preview.changed,
                   counts=list(preview.counts), quads=len(preview.indices) // 6, summary=preview.summary,
                   negative_allowance_ms=round(_allowance(percentile(repaints, .5)), 2),
-                  delivery_rule=f"{GEN_DELIVERY_MS} ms budget")
+                  delivery_rule=f"{GEN_DELIVERY_MS} ms budget", delivery_rounds=GEN_DELIVERY_RUNS,
+                  round_order=list(AUTOPAINT_DELIVERY_ROUND), blocks=AUTOPAINT_BLOCKS, broken_clock="GUI CPU",
+                  frame_allowance_ms=round(_allowance(frame_off), 2))
     two_d = _legacy_2d(window)                     # the shell switch ends the preview
     two_d.fit()
     QApplication.processEvents()
     assert gen.preview("autopaint") is None and two_d._tint_items.get("autopaint") is None
     points = _2d_points(two_d, doc, VIEW_HOVERS)
-    plain = _2d_measure(window, two_d, points)
-    job, value, wall = _gen_preview(window, jobs, "autopaint")
-    job[2](value)
-    assert two_d._tint_items.get("autopaint") is not None, window.statusBar().currentMessage()
-    ok = _gate_2d(result, "2d", plain, _2d_measure(window, two_d, points))
+    plain, tinted, blocks = ([], []), ([], []), []
+    for _ in range(AUTOPAINT_BLOCKS):
+        tint(False)
+        assert two_d._tint_items.get("autopaint") is None
+        for pooled, measured in zip(plain, _2d_measure(window, two_d, points)):
+            pooled.extend(measured)
+        blocks.append("off")
+        tint(True)
+        assert two_d._tint_items.get("autopaint") is not None, window.statusBar().currentMessage()
+        for pooled, measured in zip(tinted, _2d_measure(window, two_d, points)):
+            pooled.extend(measured)
+        blocks.append("on")
+    assert blocks == ["off", "on"] * AUTOPAINT_BLOCKS, blocks
+    ok = _gate_2d(result, "2d", plain, tinted)
+    hover_off, hover_on = percentile(plain[0], .5), percentile(tinted[0], .5)
+    frame2_off, frame2_on = percentile(plain[1], .95), percentile(tinted[1], .95)
+    result["2d"].update(hover_allowance_ms=round(_allowance(hover_off), 2),
+                        frame_allowance_ms=round(_allowance(frame2_off), 2))
     gen.set_preview("autopaint", False)
     RESULTS["autopaint_preview"] = result
     print(f"PHASE8 autopaint_preview {result}", flush=True)
     assert doc.history.entries() == entries, result
-    assert max(walls) <= AUTOPAINT_WORKER_S, result
-    held, message = _broken(result["extra_median"], "the delivery", result["negative_allowance_ms"])
-    assert held, (message, result)
+    assert max(walls[:GEN_RUNS]) <= AUTOPAINT_WORKER_S, result
+    for extra_ms, what, allowance in ((result["extra_median"], "the delivery", result["negative_allowance_ms"]),
+                                      (frame_on - frame_off, "the 3D frame with the tint", _allowance(frame_off)),
+                                      (hover_on - hover_off, "the 2D hover with the tint", _allowance(hover_off)),
+                                      (frame2_on - frame2_off, "the 2D frame with the tint", _allowance(frame2_off))):
+        held, message = _broken(extra_ms, what, allowance)
+        assert held, (message, result)
     assert result["extra_median"] <= GEN_DELIVERY_MS, result
     assert rule_3d["within"], result
     assert ok, result

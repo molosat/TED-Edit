@@ -402,6 +402,58 @@ def test_a_joinable_failing_part_way_is_rolled_back(tmp_path, monkeypatch, name)
         assert doc.redo() and full_state(doc) == (after, ((SCRIPT_LABEL,), ()))
 
 
+def _edit(doc):
+    assert doc._apply_plane("layers", slice(10, 13), slice(2, 5), np.full((3, 3), 1, doc.layers.dtype),
+                            label=SCRIPT_LABEL)
+
+
+def _caught(doc, monkeypatch, name):
+    with pytest.raises(kernel.WriteRefusal):
+        PART_WAY[name](doc, monkeypatch, lambda: None)
+    monkeypatch.undo()
+
+
+def _write_back(doc, saved):
+    assert doc._apply_plane("layers", slice(10, 13), slice(2, 5), saved, label=SCRIPT_LABEL)
+
+
+# (steps, an entry kept, Redo kept): M13 verification criteria, Review Focus 3.
+CAUGHT_RUNS = {
+    "only the caught failure": (("caught",), False, True),
+    "an edit, then the caught failure": (("edit", "caught"), True, False),
+    "the caught failure, then an edit": (("caught", "edit"), True, False),
+    "an edit, the caught failure, the edit written back": (("edit", "caught", "back"), False, False),
+}
+
+
+@pytest.mark.parametrize("name", list(PART_WAY))
+@pytest.mark.parametrize("case", list(CAUGHT_RUNS))
+def test_a_caught_rolled_back_group_keeps_redo(tmp_path, monkeypatch, case, name):
+    """M13 verification criteria: a joinable command that fails part-way and is caught is
+    rolled back to its own start (R5) and no longer counts as touched, so a
+    run whose only change it was ends with no entry and the Redo list kept,
+    as a failed edit in the editor does; real edits around it still decide."""
+    doc = primed_redo(script_map(tmp_path))
+    steps, entry, redo = CAUGHT_RUNS[case]
+    before = full_state(doc)
+    saved = doc.layers[10:13, 2:5].copy()
+    with doc.script_run():
+        for step in steps:
+            if step == "edit":
+                _edit(doc)
+            elif step == "back":
+                _write_back(doc, saved)
+            else:
+                _caught(doc, monkeypatch, name)
+    undo, redo_stack = doc.history.entries()
+    assert (undo == (SCRIPT_LABEL,)) is entry
+    assert (redo_stack == ("Primed",)) is redo
+    if not entry:
+        assert content(doc) == before[0]
+    if redo:
+        assert full_state(doc) == before and doc._run_verdict == ""
+
+
 def test_grouped_outside_a_run_is_unchanged(tmp_path):
     """Outside a run, a group joining an open stroke keeps a failure's writes
     for the stroke's owner to cancel (no savepoint), as before M12."""

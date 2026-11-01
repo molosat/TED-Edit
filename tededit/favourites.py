@@ -14,7 +14,7 @@ import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .user_library import LibraryReadOnly, atomic_write_text, library_dir, locked, read_bytes
+from .user_library import LibraryFile, LibraryReadOnly, check_format
 
 __all__ = ("FORMAT", "FILE_NAME", "KINDS", "Favourites", "LibraryReadOnly", "load", "save", "update",
            "pinned", "unpinned", "is_pinned", "names")
@@ -34,23 +34,11 @@ class Favourites:
     reason: str = ""
 
 
-def path_of(path=None) -> Path:
-    return Path(path) if path is not None else library_dir() / FILE_NAME
-
-
-class _Newer(ValueError):
-    pass
-
-
 def from_json(data) -> tuple[Favourites, tuple[str, ...]]:
     """Favourites from parsed JSON. Raises ValueError for a file-level fault."""
-    if not isinstance(data, dict) or not all(isinstance(data.get(kind, []), list) for kind in KINDS):
+    check_format(data, FORMAT)          # first: a newer file reads as newer (M13 R1)
+    if not all(isinstance(data.get(kind, []), list) for kind in KINDS):
         raise ValueError("not a favourites library")
-    version = data.get("format")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-        raise ValueError("format")
-    if version > FORMAT:
-        raise _Newer()
     lists, kept = {}, []
     for kind in KINDS:
         found, seen = [], set()
@@ -75,57 +63,30 @@ def to_json(fav: Favourites) -> dict:
     return data
 
 
+FILE = LibraryFile(FILE_NAME, "favourites", from_json, to_json, Favourites,
+                   lambda reason: Favourites(writable=False, reason=reason))
+
+
+def path_of(path=None) -> Path:
+    return FILE.path(path)
+
+
 def load(path=None) -> tuple[Favourites, tuple[str, ...]]:
-    """The favourites at ``path`` (default: the user library's). A missing
-    file is empty and writable; an unreadable or newer one is read-only."""
-    path = path_of(path)
-    try:
-        raw = read_bytes(path)
-    except FileNotFoundError:
-        return Favourites(), ()
-    except OSError:
-        reason = f"{path.name} could not be read; fix or move it to save favourites"
-        return Favourites(writable=False, reason=reason), (reason,)
-    try:
-        return from_json(json.loads(raw.decode("utf-8")))
-    except _Newer:
-        reason = f"{path.name} was written by a newer TED-Edit"
-    except (ValueError, UnicodeDecodeError):
-        reason = f"{path.name} could not be read; fix or move it to save favourites"
-    return Favourites(writable=False, reason=reason), (reason,)
-
-
-def _write(path: Path, fav: Favourites):
-    atomic_write_text(path, json.dumps(to_json(fav), indent=1) + "\n")
-
-
-def save(fav: Favourites, path=None) -> None:
-    """Write ``fav`` under the file's lock; LibraryReadOnly when it, or the
-    file on disk now, must not be rewritten (the file is untouched)."""
-    path = path_of(path)
-    if not fav.writable:
-        raise LibraryReadOnly(fav.reason)
-    with locked(path):
-        current, _ = load(path)
-        if not current.writable:
-            raise LibraryReadOnly(current.reason)
-        _write(path, fav)
+    """The favourites at ``path`` (default: the user library's). A missing file
+    is empty and writable; an unreadable or newer one is read-only."""
+    return FILE.load(path)
 
 
 def update(change, path=None) -> Favourites | None:
-    """Apply ``change(favourites) -> favourites or None`` to the file as it
-    is now and write the result, all under its lock. None when ``change``
-    declined; LibraryReadOnly when the file must not be rewritten."""
-    path = path_of(path)
-    with locked(path):
-        current, _ = load(path)
-        if not current.writable:
-            raise LibraryReadOnly(current.reason)
-        updated = change(current)
-        if updated is None:
-            return None
-        _write(path, updated)
-        return updated
+    """Apply ``change(library) -> library or None`` to the file as it is now
+    and write the result, all under its lock (``LibraryFile.update``)."""
+    return FILE.update(change, path)
+
+
+def save(library: Favourites, path=None) -> None:
+    """Write ``library`` under the file's lock; LibraryReadOnly when it, or
+    the file on disk now, must not be rewritten (the file is untouched)."""
+    FILE.save(library, path)
 
 
 def _kind(kind):

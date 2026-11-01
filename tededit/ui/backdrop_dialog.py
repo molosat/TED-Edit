@@ -16,8 +16,8 @@ from .. import space_backdrop
 from .transfer_dialogs import NumberBox, _CheckedDialog, _buttons
 
 READING = "Reading backdrop types..."
-THEORY_NOTE = ("Preview looks from -y toward +y at the game's space camera pitch, field of view and distance "
-               "(THEORY, E11: the shipped planets sit toward +y)")
+CAMERA_NOTE = ("Preview looks from -y toward +y at the game's space camera pitch, field of view and distance "
+               "(OBSERVED, E9: the game camera at yaw 0 looks toward +y)")
 
 
 class BackdropDialog(_CheckedDialog):
@@ -52,7 +52,7 @@ class BackdropDialog(_CheckedDialog):
         self.readout = QLabel("")
         self.readout.setWordWrap(True)
         layout.addWidget(self.readout)
-        note = QLabel(THEORY_NOTE)
+        note = QLabel(CAMERA_NOTE)
         note.setWordWrap(True)
         layout.addWidget(note)
         self.preview_button = QPushButton("Preview from game camera")

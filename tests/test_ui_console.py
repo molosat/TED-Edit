@@ -494,6 +494,92 @@ def test_a_new_row_redraws_only_the_rows(rig, monkeypatch):
     click(dialog.close_button)
 
 
+# A snippet that prints, then fails on the first map only (M13 verification criteria).
+BOOM = ("print('map', doc.path.name)\n"
+        "if doc.path.name == 'm0.ted':\n"
+        "    raise ValueError('boom')\n" + LIFT)
+
+
+def click_cell(dialog, row, column):
+    """Select a results cell by a mouse click on it."""
+    rect = dialog.table.visualItemRect(dialog.table.item(row, column))
+    QTest.mouseClick(dialog.table.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+    QApplication.processEvents()
+    return dialog.details.toPlainText()
+
+
+def ready_dialog(rig, monkeypatch, code, out_name="out"):
+    ctrl, prompts = rig.ctrl, rig.prompts
+    maps = batch_maps(rig.tmp_path, 2)
+    out = rig.tmp_path / out_name
+    out.mkdir()
+    save_library(("Boom", code))
+    dialog = batch_dialog(rig)
+    prompts.paths[:] = [tuple(str(p) for p in maps)]
+    click(dialog.add_maps_button)
+    prompts.paths[:] = [str(out)]
+    click(dialog.choose_button)
+    choose(dialog.snippet_box, "Boom")
+    held_start(monkeypatch)
+    return dialog, maps, out
+
+
+def test_details_show_the_traceback(rig, monkeypatch):
+    """M13 verification criteria (Review Focus 4): the details pane under the results shows
+    the selected row's message, then what its snippet printed, then, for a
+    failed map, the traceback; the Details cell keeps the summary and its
+    tooltip carries the same text."""
+    ctrl = rig.ctrl
+    dialog, _maps, out = ready_dialog(rig, monkeypatch, BOOM)
+    assert dialog.details.isReadOnly() and dialog.details.toPlainText() == ""
+    click(dialog.run_button)
+    ctrl._job.run_inline()
+    ctrl._poll_batch()
+    assert [cell(dialog, r, 1) for r in range(2)] == ["failed", "written"]
+    failed = click_cell(dialog, 0, 0)
+    summary = cell(dialog, 0, 2)
+    assert summary == "Script failed: ValueError: boom; nothing changed"
+    assert failed.startswith(summary + "\n")
+    assert "map m0.ted" in failed and "Traceback" in failed and failed.rstrip().endswith("ValueError: boom")
+    assert dialog.table.item(0, 2).toolTip() == failed
+    written = click_cell(dialog, 1, 2)
+    assert written == f"Written to {out / 'm1.ted'}\n\nmap m1.ted"
+    assert dialog.table.item(1, 2).toolTip() == written
+    click(dialog.close_button)
+
+
+def test_details_follow_the_current_job(rig, monkeypatch):
+    """The pane shows only the current rows: a planned refusal before Run,
+    nothing for a map not run yet, and a new Run empties it at once."""
+    ctrl, prompts = rig.ctrl, rig.prompts
+    dialog, maps, out = ready_dialog(rig, monkeypatch, BOOM)
+    prompts.paths[:] = [str(maps[0].parent)]
+    click(dialog.choose_button)
+    assert click_cell(dialog, 0, 0) == batch.SAME_AS_SOURCE
+    prompts.paths[:] = [str(out)]
+    click(dialog.choose_button)
+    assert dialog.details.toPlainText() == ""
+    click(dialog.run_button)
+    first = ctrl._job
+    assert click_cell(dialog, 0, 0) == ""              # not run yet
+    first.run_inline()
+    ctrl._poll_batch()
+    assert "ValueError: boom" in click_cell(dialog, 0, 0)
+    second_out = rig.tmp_path / "second"
+    second_out.mkdir()
+    prompts.paths[:] = [str(second_out)]
+    click(dialog.choose_button)
+    assert dialog.details.toPlainText() == ""          # the plan again: no refusal for row 0
+    dialog.table.setCurrentCell(0, 0)
+    click(dialog.run_button)
+    assert ctrl._job is not first
+    assert dialog.details.toPlainText() == "" and cell(dialog, 0, 2) == ""
+    ctrl._job.run_inline()
+    ctrl._poll_batch()
+    assert "ValueError: boom" in dialog.details.toPlainText()   # the selection stays on row 0
+    click(dialog.close_button)
+
+
 def test_overwrite_toggle(rig, monkeypatch):
     ctrl, prompts = rig.ctrl, rig.prompts
     maps = batch_maps(rig.tmp_path, 2)

@@ -18,6 +18,61 @@ Saving a map does not save either of those files.
 Textures come from your own game installation. The packaged application
 doesn't include game textures or shipped maps.
 
+## Phase 8 tools at a glance
+
+The quality-of-life tools added in Phase 8, by area, with links to their
+sections:
+
+- **X1 Terrain control:** [Terrace](#terrace), [Mask filters](#mask-filters),
+  [Protect regions](#protect-regions), [Round heights](#round-heights),
+  [Ramp and Plateau](#ramp-and-plateau),
+  [The map sidecar file](#the-map-sidecar-file).
+- **X2 Texture and passability tools:** [Layers](#layers) (the slope heat
+  map),
+  [Sample and Fill](#sample-and-fill), [Polygon fill](#polygon-fill),
+  [Slot tools](#slot-tools), [Thumbnails and search](#thumbnails-and-search),
+  [Passability painting](#passability-painting),
+  [Reset Passability and Convert Water](#reset-passability-and-convert-water).
+- **X3 Object editing:** [Moving and rotating](#moving-and-rotating),
+  [Replace type](#replace-type), [Arrange](#arrange),
+  [Drop to terrain and Raise by](#drop-to-terrain-and-raise-by),
+  [Lasso and Select by](#lasso-and-select-by).
+- **X4 Roads, rivers, carving and cliffs:** [Paths](#paths).
+- **X5 Prefabs, groups and layers:** [Groups](#groups),
+  [Layers, hide and lock](#layers-hide-and-lock), [Prefabs](#prefabs).
+- **X6 Balance and validation:** [Profiles](#profiles),
+  [Budget readout](#budget-readout), [Playable bounds](#playable-bounds),
+  [Check map](#check-map), [Command line](#command-line).
+- **X7 Import and export:**
+  [Import a region from another map](#import-a-region-from-another-map),
+  [16-bit height maps](#16-bit-height-maps-file--import-and-export),
+  [Texture mask import](#texture-mask-import), [Brush image](#brush-image),
+  [Object tables](#object-tables-csv-and-json).
+- **X8 Views and workflow:** [Checkpoints](#checkpoints),
+  [Grid and compass](#grid-and-compass), [Reference image](#reference-image),
+  [Brush presets](#brush-presets),
+  [Alt keys under the brushes](#alt-keys-under-the-brushes),
+  [Favourites](#favourites).
+- **X9 Space maps:**
+  [Ring and Polygon fields](#density-fill-ring-and-polygon-fields),
+  [Z spread](#density-fill-z-spread-on-space-maps),
+  [Built-in palettes](#density-fill-built-in-palettes),
+  [Space maps](#space-maps), [Backdrops and planets](#backdrops-and-planets),
+  [Space maps in the Gameplay panel](#space-maps-in-the-gameplay-panel).
+- **X10 Generators:**
+  [Generators: erosion and auto-paint](#generators-erosion-and-auto-paint),
+  [Erosion](#erosion), [Auto-paint](#auto-paint).
+- **X11 Camera:** [Game camera](#game-camera),
+  [Tactical preview](#tactical-preview),
+  [Opening cameras and C12](#opening-cameras-and-c12).
+- **X12 Python console and macros:**
+  [Python console, macros and batch](#python-console-macros-and-batch),
+  [What a script sees](#what-a-script-sees),
+  [One undo entry, or nothing](#one-undo-entry-or-nothing),
+  [The time limit](#the-time-limit),
+  [Snippets and Tools > Macros](#snippets-and-tools--macros),
+  [Batch run](#batch-run).
+
 ## Installing and running
 
 Keep the whole `dist\TED-Edit` folder together, including its supporting
@@ -148,7 +203,7 @@ offers **Save**, **Discard** and **Cancel**.
 
 A checkpoint names a point in this session's map history so you can go
 back to it or see what changed since. Checkpoints are never saved: they
-are not in the map, the sidecar file, the autosave copy or the settings.
+are not in the map, the [sidecar file](#the-map-sidecar-file), the autosave copy or the settings.
 
 - **Edit > Checkpoint...** asks for a name (`Checkpoint 1`, `Checkpoint 2`
   and so on by default). Names are unique ignoring case; at most 20
@@ -181,7 +236,8 @@ checkpoint and the tint.
 ### The map sidecar file
 
 TED-Edit keeps its own data about a map, such as the protect regions (see
-**Terrain tools**), in a sidecar file beside it: `<map>.tededit.json` next to
+[Protect regions](#protect-regions)) and the reference image placement (see
+[Reference image](#reference-image)), in a sidecar file beside it: `<map>.tededit.json` next to
 `<map>.ted`. The game and Petroglyph's editor never read it. A map without
 TED-Edit data has no sidecar.
 
@@ -193,7 +249,7 @@ not be written, the map is still saved, TED-Edit warns, and the map stays
 unsaved so you can try again. When a save writes the map file and paths with
 apply records are involved (in the sidecar already there or in the map you
 are saving), it goes in two steps: first the sidecar is written with every
-record marked held (see **Paths**), then the map, then the final sidecar. If
+record marked held (see [Paths](#paths)), then the map, then the final sidecar. If
 the sidecar already there cannot be read, or the first write fails, the map
 is not saved either. If only the final write fails, the records on disk stay
 held, so no record meets terrain it was not taken from; save again to write
@@ -233,8 +289,8 @@ Map** and loading a height map move the paths with the map and drop what
 their last apply recorded (the status bar says so), so the next apply of each
 path puts nothing back.
 
-The sidecar also holds the map's groups and object layers (see **Groups** and
-**Layers, hide and lock**). Each section records which map file it was
+The sidecar also holds the map's groups and object layers (see
+[Groups](#groups) and [Layers, hide and lock](#layers-hide-and-lock)). Each section records which map file it was
 written beside, and each member carries a fingerprint of the whole object it
 names (type, position, heading, owner and every other value). When the map
 opens beside a different map file (it was changed without its sidecar), a
@@ -314,7 +370,7 @@ with unsaved edits, and each adds one step to **Edit > Undo**. Undo restores
 the previous terrain, objects, features, lighting and settings; Redo reapplies
 the transform. A refused transform appears in the status bar and changes nothing.
 
-Protect regions (see **Terrain tools**) do not stop whole-map commands. When
+[Protect regions](#protect-regions) do not stop whole-map commands. When
 Shift, Rotate, Resize, Reset passability, Convert water, Load height map or
 Recompute heights would change protected vertices, TED-Edit first asks with
 the number of protected vertices it would change; **No** changes nothing.
@@ -403,7 +459,7 @@ listed, and you choose **Skip** or **Cancel**. Objects already in the target
 rectangle stay, including hidden and locked ones, and are reseated on the
 new ground.
 
-The import honours each family's mask filters and protect regions and is
+The import honours each family's [mask filters](#mask-filters) and protect regions and is
 one undo entry. Choosing the map's own file copies from its saved file, not
 from unsaved edits; the status bar says "from the saved file".
 
@@ -454,9 +510,12 @@ Shape and Objects tools) repeats your edits on the other side of the map:
 - **180°**: the point opposite through the centre.
 - **4-way**: X and Y together, four copies in all.
 
-It applies to the height brushes, texture and passability painting, **Ramp**,
-**Plateau**, and new objects: single, line, spline, rate scatter and density
-scatter placement.
+It applies to the height brushes (**Terrace** included), texture and
+passability painting, texture **Fill**, the texture and passability
+**Polygon** fills, **Ramp**, **Plateau**, and new objects: single, line,
+spline, rate scatter and density scatter placement (the Brush and the
+**Ring** and **Polygon** fields) and prefabs. **Paths**, **Erosion** and
+**Auto-paint** are not mirrored.
 The orange axis and every mirrored copy of the brush outline, ramp, plateau or
 placement ghost are drawn in the 2D map and the 3D view; cinematic captures
 leave them out. Where the playable bounds are not symmetric about the grid
@@ -691,11 +750,12 @@ captures.
 ### Reference image
 
 **View > Reference image > Reference image...** loads a PNG (at most
-8192 x 8192 pixels) and places it over the whole map at half opacity. It is
+8192 x 8192 pixels in all: a longer, narrower image of the same area is
+accepted) and places it over the whole map at half opacity. It is
 drawn under the objects and analysis overlays in 2D and draped on the
 terrain in 3D. The placement is recorded in the map's sidecar file, never
 in the map, with the image's full path, and is one Undo step like other
-sidecar changes.
+sidecar changes (see [The map sidecar file](#the-map-sidecar-file)).
 
 - **Place reference image...** sets the centre (x, y), scale (world units
   per pixel), rotation (degrees, counter-clockwise) and opacity.
@@ -719,14 +779,17 @@ The **Layers** dock has visibility checkboxes and opacity sliders for:
 - **Decals**.
 - **Tracks**.
 - **AI Zones**.
-- **Slope** (land maps): the slope heat map, described below.
+- **Protect regions** (land maps; on by default, a checkbox only): the
+  protect regions' outlines (see [Protect regions](#protect-regions)).
+- **Slope heat map** (land maps): each vertex's slope, described below.
 - **Footprints** (land maps): each object's obstacle rectangle, described below.
 - **Openness (chokes)** (land maps): how far each spot is from the nearest
   obstacle, described below.
 - **Symmetry differences** (land maps): where the map breaks the live mirror,
   described below.
 - **Object ranges**: shield and weapon range rings of placed objects, in
-  the 2D map and the 3D view. **Selection only** limits them to the
+  the 2D map and the Direct3D 9 view (the OpenGL 3D view does not draw
+  them). **Selection only** limits them to the
   selected objects. Types whose range cannot be read without game data have
   no ring, and the status bar counts them once per map.
 - **Reference image** (land maps): the reference image, described above.
@@ -745,7 +808,7 @@ overlay draws the cells objects occupy at runtime as Obstacle; those are not
 painted codes. Modern's **Layers** tab shows the same legend below its layer
 controls.
 
-The **Slope** layer is off by default and is a checkbox only. When you turn
+The **Slope heat map** layer is off by default and is a checkbox only. When you turn
 it on, TED-Edit computes it in the background and the status bar reports how
 many vertices are Steep and how many a Reset would change. It shows, in the
 2D map at 60% opacity and in the 3D view at 50%:
@@ -802,7 +865,7 @@ recomputes once after a height, passability, object or bounds edit, not
 during a stroke or drag.
 
 The **Symmetry differences** layer compares the map with its image under the
-live mirror mode (**Mirror** in the Tools settings; see Symmetry). With the
+live mirror mode (**Mirror** in the Tools settings; see [Live mirror](#live-mirror)). With the
 mirror Off it is disabled, and its tooltip says so. It marks:
 
 - orange: vertices whose height differs from their mirror image by more than
@@ -906,9 +969,9 @@ the map has no water table.
 **Tools > Brush presets > Save brush preset...** saves the active tool
 family's brush (height, texture or passability) under a name: its shape,
 radius, strength and falloff, and the filters that mean the same on every
-map (height and slope ranges, passability codes and **Invert**). Slot and
-zone filters are per map and are not saved. Saving an existing name asks
-before replacing it. **Delete brush preset...** removes one.
+map (the [mask filters](#mask-filters)' height and slope ranges,
+passability codes and **Invert**). Slot and zone filters are per map and
+are not saved. Saving an existing name asks before replacing it. **Delete brush preset...** removes one.
 
 Presets live in `brush_presets.json` in your user library, beside the
 prefab library, and are shared by every map and window. Each family shows a
@@ -995,13 +1058,14 @@ The regions are listed under **Protect regions** in the Layers dock (Modern:
 the Layers panel), with **Draw**, **Delete** and **Delete all**. Their
 outlines are drawn in orange in the 2D map and the 3D view while the
 **Protect regions** layer is shown. Mirror images never fall inside a region.
-Regions are saved in the map's sidecar file (see **Opening and saving maps**).
+Regions are saved in the map's sidecar file (see
+[The map sidecar file](#the-map-sidecar-file)).
 
 ### Round heights
 
 **Round heights...** rounds terrain heights to the **Round to** grid, over
 the whole map or inside the pending Plateau polygon (**Round**). It asks first
-with the number of vertices it will change, follows the height mask and the
+with the number of vertices it will change, follows the height [mask filters](#mask-filters) and the
 protect regions, and is one undo entry.
 
 ### Ramp and Plateau
@@ -1075,7 +1139,7 @@ settings never changes the terrain by itself: only **Apply** does.
 **Apply.** Press `Enter` or choose **Apply**. The whole apply is one undo
 entry: the terrain, the texture, the passability, the reseated objects, the
 path's track and its record. Objects standing in the changed area keep their
-height above the ground. Protect regions apply; the brush masks and live
+height above the ground. [Protect regions](#protect-regions) apply; the brush masks and live
 mirror do not.
 
 **Applying again.** Each apply remembers what it changed. Applying the path
@@ -1144,7 +1208,8 @@ falloff**. A negative height lowers the side instead. **Impassable face
 near-vertical faces is an engine and renderer fact not yet checked in game
 (E13, THEORY).
 
-Paths are saved in the map's sidecar file (see **Opening and saving maps**).
+Paths are saved in the map's sidecar file (see
+[The map sidecar file](#the-map-sidecar-file)).
 
 ### Height map import and export
 
@@ -1207,7 +1272,7 @@ range when it is outside.
 
 The image is resampled to the map's grid; the map is never resized (the
 8-bit **Load...** above still resizes). The import honours the height mask
-filters and protect regions, keeps objects at their height above the ground
+filters and [protect regions](#protect-regions), keeps objects at their height above the ground
 and is one undo entry. Heights that would leave the map's 16-bit range are
 refused, never clamped.
 
@@ -1256,7 +1321,7 @@ The texture tool's **Mode** is `Draw`, `Sample`, `Fill` or `Polygon`.
 - **Fill** floods the clicked cell's slot region (cells joined by an edge,
   not a corner) with the selected slot. It is one undo entry.
 
-Both refuse a locked slot. Fill honours the texture mask filters, live
+Both refuse a locked slot. Fill honours the texture [mask filters](#mask-filters), live
 mirror (each mirrored click seeds the fill too) and protect regions.
 
 #### Texture mask import
@@ -1274,7 +1339,7 @@ In `Polygon` mode, click three or more corners, or `Shift`+drag a lasso, then
 press `Enter`, double-click or choose **Apply** to paint every vertex inside
 the outline with the selected slot. `Backspace` removes the last corner and
 `Esc` or **Cancel** abandons the polygon, as for Plateau. The fill is one
-undo entry. It honours a locked slot, the texture mask filters, live mirror
+undo entry. It honours a locked slot, the texture mask filters, [live mirror](#live-mirror)
 and protect regions. Polygon fill works in the 2D map and the 3D view.
 
 #### Slot tools
@@ -1293,7 +1358,7 @@ how many vertices use each slot, and the slot tools work on whole slots:
   after you confirm, empties their texture names. Their bump textures and
   every painted cell are unchanged. Locked slots are skipped.
 
-Each command is one undo entry. Replace and Swap honour protect regions and
+Each command is one undo entry. Replace and Swap honour [protect regions](#protect-regions) and
 locked slots, but not the texture mask filters, which belong to the brushes
 and fills. The status bar reports the vertices changed, or why nothing was.
 
@@ -1327,7 +1392,7 @@ Turn on the Passability layer to inspect your changes.
 
 Set **Mode** to `Polygon` to fill an outline with the code instead, as
 texture Polygon fill does: click corners or `Shift`+drag a lasso, then
-`Enter` or **Apply**. It honours the passability mask filters, live mirror
+`Enter` or **Apply**. It honours the passability [mask filters](#mask-filters), live mirror
 and protect regions, and is one undo entry.
 
 **File > Import > Texture or passability mask...** with **Passability
@@ -1348,7 +1413,7 @@ around the map is always impassable.
 same rule but changes only Clear (0x01) and Steep (0x02) cells. Water,
 painted codes and every other code stay. It asks no confirmation, honours
 protect regions and reports the cells changed and the protected vertices
-kept. Turn on the **Slope** layer first to see, in magenta, what a full Reset
+kept. Turn on the **Slope heat map** layer first to see, in magenta, what a full Reset
 would change.
 
 **Tools > Convert Water** changes interior impassable cells (exactly 0x02)
@@ -1389,7 +1454,7 @@ Both windows work the same way:
    preview changes nothing.
 
 Apply commits exactly the preview you see, never a new computation.
-Vertices inside protect regions, vertices the family's mask filters refuse
+Vertices inside protect regions, vertices the family's [mask filters](#mask-filters) refuse
 and vertices outside the scope never change. Every number box must hold a
 complete number in its range: while one does not, Preview and Apply are
 disabled and the window shows the box and its range.
@@ -1668,7 +1733,7 @@ member alone. **Edit > Ungroup** (`Ctrl+Shift+U`) dissolves the groups of the
 selected objects. An object belongs to one group at most (grouping it again
 moves it), groups do not nest, and a group left with fewer than two members
 (after a delete, say) dissolves. Group and Ungroup are each one **Undo** step
-and are saved in the map's sidecar; the map file does not change.
+and are saved in the [map's sidecar](#the-map-sidecar-file); the map file does not change.
 
 ### Layers, hide and lock
 
@@ -1685,7 +1750,7 @@ user layer at most) and **Remove selection** takes them out. **Edit > Layers**
 has New layer, Assign and Remove too. The **Hide** and **Lock** check boxes
 (or **Hide or show** and **Lock or unlock**) work on user and automatic
 layers alike. Every layer change, hide and lock included, is one **Undo**
-step that marks the map unsaved and is saved in the sidecar; the map file
+step that marks the map unsaved and is saved in the [sidecar](#the-map-sidecar-file); the map file
 does not change.
 
 A hidden object is not drawn or picked in any view, but it still counts:
@@ -1778,7 +1843,7 @@ recomputation are unavailable.
 **Edit > Pin type to Favourites** keeps the type to place in your
 favourites, and **Unpin type from Favourites** removes it. There is one
 list for land maps and one for space maps, shared by every game and
-profile, in `favourites.json` in your user library.
+[profile](#profiles), in `favourites.json` in your user library.
 
 - In Modern, a **Favourites** chip appears after **Prefabs** once the map
   kind has a favourite, and lists only those cards. A card's right-click
@@ -1907,7 +1972,7 @@ it (Legacy: under the Density group; Modern: in the Objects tab). Its
 Clicks only draw the outline and its handles; nothing is written. The fill is
 computed when the editor is idle after each click, and its yellow ghosts show
 every object it would place, by the same Density, Minimum spacing, filters,
-Seed and Mirror rules as the Brush. Palette objects already inside the shape
+Seed and [Mirror](#live-mirror) rules as the Brush. Palette objects already inside the shape
 count toward the density, locked and hidden ones too, and none is removed:
 a field only places. Shapes work on land and space maps alike.
 
@@ -1982,7 +2047,7 @@ It lists three starter prefabs (Base layout, Build-pad ring and
 Reinforcement cluster), which cannot be changed, then yours. Double-click a
 prefab, or choose it and press **Place**: the Objects tool switches to Place
 and a ghost of the prefab follows the cursor in every view, with the live
-mirror's images when Mirror is on. `R` turns the ghost 15 degrees and
+mirror's images when [Mirror](#live-mirror) is on. `R` turns the ghost 15 degrees and
 `Shift+R` 90, with the pointer still. Each click places the whole prefab as
 one **Place prefab** step: every object on the ground at its saved height
 above it, with the fields its type can hold; the status bar names fields
@@ -2006,8 +2071,8 @@ window saved meanwhile are kept.
 ### Object tables (CSV and JSON)
 
 **File > Export > Selected objects (CSV or JSON)...** and **All objects (CSV
-or JSON)...** write one row per object. "All objects" includes hidden and
-locked objects. The objects are read when you choose the command: an edit
+or JSON)...** write one row per object. "All objects" includes
+[hidden and locked](#layers-hide-and-lock) objects. The objects are read when you choose the command: an edit
 made while the save dialog is open is not in the file. An object with a
 position, angle or carried value that is not a finite number refuses the
 export (the import would refuse it). The file name must end with `.csv` or
@@ -2188,7 +2253,7 @@ changes over an edge. The edge snaps to 20 units on land and whole units in
 space, and stays at least 20 units from the opposite edge and inside the
 map. Esc or a lost focus cancels the drag. Releasing writes the two corner
 fields as one **Playable bounds** undo entry. A drag that would move a
-protect region's vertices into or out of the bounds is refused, as is one
+[protect region](#protect-regions)'s vertices into or out of the bounds is refused, as is one
 leaving a zero width or height; the status bar says why and nothing changes. While the mode is on, objects
 outside the bounds are ringed in red, following the draft while you drag.
 
@@ -2305,9 +2370,11 @@ Deploy and UnDeploy can be authored, but Petroglyph's editor drops them on load.
 
 ## Space maps
 
-Space maps have no terrain. Besides the object tools, M9 adds the Ring and
-Polygon fields, the Z spread and the built-in palettes (under Scattering),
-and the space kinds and arrival lines of the Gameplay panel.
+Space maps have no terrain. Besides the object tools, they have the Ring and
+Polygon fields, the Z spread and the built-in palettes (under
+[Scattering](#scattering)), the backdrop helper below, and the space kinds
+and arrival lines of the Gameplay panel (see
+[Space maps in the Gameplay panel](#space-maps-in-the-gameplay-panel)).
 
 ### Backdrops and planets
 
@@ -2526,8 +2593,8 @@ A rule that cannot run says so in an info finding starting "Skipped" with the
 reason: C3 and C4 need the game folder's XML, C10 a mod folder (**Settings >
 Choose mod folder…**), C6 Team_00's base marker, C7 a readable AI zone list
 and C8 a land map with passability and readable tracks, and C12 playable
-bounds. C11 adds nothing
-while the mirror is Off, and is skipped on space maps; its two tolerances,
+bounds (and, for each start, an opening view it can compute). C11 adds nothing
+while the [live mirror](#live-mirror) is Off, and is skipped on space maps; its two tolerances,
 **Symmetry tolerance** (20 units) and **Symmetry height tolerance** (2 raw
 height steps), are with the Check map settings. The Symmetry differences
 layer shows every differing vertex. A check whose
@@ -2700,15 +2767,17 @@ Macros > Batch run...** runs one over a list of map files.
 editor: they can read and write any file you can and run any program. Run
 only code you wrote or have read. TED-Edit does not sandbox scripts.
 
-The one-undo-entry guard (below) holds against changes a script makes
-through the public methods and attributes of `doc` and `doc.history`. It
-does not hold against code that rewrites TED-Edit's modules or classes,
+The one-undo-entry guard (see
+[One undo entry, or nothing](#one-undo-entry-or-nothing)) holds against
+changes a script makes through the public methods and attributes of `doc`
+and `doc.history`: during a run they admit only their edits and read-only
+queries, and refuse attribute assignment. It does not hold against code that rewrites TED-Edit's modules or classes,
 uses private (`_`-prefixed) members or function internals
 (`object.__setattr__`), plays `gc` or `__del__` tricks, or starts threads. A profile or trace function a script
 sets ends with the script.
 
 The Console holds an editor, **Run** (`Ctrl+Return` while the editor has
-the focus), the **Time limit**, the **Snippet** controls, the output log and
+the focus), the **Time limit (s)**, the **Snippet** controls, the output log and
 **Clear output**. The editor's text and the log are kept across interface
 switches.
 
@@ -2748,12 +2817,13 @@ previous run.
   changed. `values` must have the window's shape and hold whole numbers in
   the plane's range. A heights write reseats the objects on the terrain, as
   the Ramp tool does; on a map whose objects are read-only it refuses when an
-  object in the window would have to move. Protect regions keep their
-  vertices.
+  object in the window would have to move.
+  [Protect regions](#protect-regions) keep their vertices.
 - `select(ids)`: selects those objects when the run ends without an error.
   Locked, hidden and filtered-out objects are left out, and the status bar
   says `<n> objects not selected (locked, hidden or missing)`.
-- `print(...)` writes to the output log. `input()` is not available.
+- `print(...)` writes to the output log. `input()` is not available: it
+  fails with `input() is not available in scripts`.
 - `np` (numpy), `math`, and TED-Edit's own modules `arrange`, `masking`,
   `object_ops`, `openness`, `paint_rules`, `raster`, `scatter`, `seeded`,
   `shaping`, `slope_rule`, `splines`, `symmetry` and `terrain`. Any other
@@ -2818,13 +2888,20 @@ The log shows the traceback, naming your script's lines (`<console>` or
 `Script done: one undo entry`, `Script done: no change`, `Script failed:
 <the error's last line>; nothing changed` or `Script stopped after <n> s;
 nothing changed`. When the history keeps no undo entries, a run that changes
-the map shows `Script done: the map changed; no undo entry is kept`.
+the map shows `Script done: the map changed; no undo entry is kept`. If an
+error comes after the run's change was committed (a change callback that
+fails once the run has ended, say), the status bar shows `Script failed:
+<the error's last line>; its one undo entry was kept`, or `Script failed:
+<the error's last line>; the map changed; no undo entry is kept` when the
+history keeps no entries.
 
-When a document method that joins the Script entry (`apply_shape`,
-`replace_type`, `place_prefab`, `set_playable_bounds`,
-`reset_slope_passability`) fails part-way and your script catches the
-error, the map goes back to where it was just before that call; the rest of
-the run is kept.
+When a document method that joins the Script entry in several steps
+(`apply_shape`, `replace_type`, `place_prefab`, `set_playable_bounds`,
+`set_sidecar` or `clear_layer_colors`), or a `with doc.grouped(...)` block,
+fails part-way and your script catches the error, the map goes back to
+where it was just before that call or block; the rest of the run is kept. When nothing else in the run changed the map, the run ends
+as `Script done: no change` and the Redo list is kept, as after a failed
+edit in the editor.
 
 A run that changes the map and then changes it back (a plane window written
 back, an object moved back, a setting or the sidecar set back) shows
@@ -2865,11 +2942,16 @@ run's single undo entry.
 
 ### The time limit
 
-**Time limit** (1-3600 s, 30 by default) applies to the Console, the macros
+**Time limit (s)** (1-3600 s, 30 by default) applies to the Console, the macros
 and each map of a batch; it is kept between sessions. At the limit the
 script is stopped and the run changes nothing. The limit stops Python code
 only: a call that waits inside a library (`time.sleep`, a network read, a
-large numpy operation) stops when that call returns. While a box holds an
+large numpy operation) stops when that call returns. The stop arrives as an
+exception that is not an `Exception`, so `except Exception:` lets it
+through. A script that catches `BaseException`, or uses a bare `except:`,
+inside an endless loop can swallow every stop: the time limit then cannot
+end it, and the editor has to be closed (in a batch, Cancel ends the map's
+worker process after 2 s). Catch `Exception` instead. While a box holds an
 incomplete number, Run is disabled with `Time limit: type a number from 1
 to 3600`.
 
@@ -2917,7 +2999,9 @@ runs):
    snippet changed only a map's sidecar, the map file is left as it is and
    only the sidecar beside it is saved over, with no backup of either; its
    row reads `Saved over the original` without a backup name.
-5. **Run**. Each map is opened as its own document, one at a time in a
+5. **Time limit (s)**: the same limit as the Console's (see
+   [The time limit](#the-time-limit)), applied to each map.
+6. **Run**. Each map is opened as its own document, one at a time in a
    separate background process, never the map open in the window, so the
    editor stays responsive; the progress bar counts the maps. **Cancel**
    stops the running map's script and marks the maps not started as not
@@ -2961,12 +3045,22 @@ and one map's failure never stops the others or touches their files:
 | cancelled | `Script cancelled; nothing changed`, or `Cancelled before saving; nothing written` (Cancel came after the script ran, before its save began) |
 | not run | `Not run (cancelled)` |
 | failed | `The batch worker stopped: <reason>` (the background process ended before it reported the map) |
+| failed | `Failed: <reason>` (an unexpected error while the map was processed) |
+| cancelled | `Cancelled` (Cancel stopped the map while it was being processed) |
 
 A written map whose sidecar could not be saved adds `; sidecar not written
 (<reason>)`; a map read from disk adds `; read from disk; unsaved changes in
 the window are not included`. At the end the status bar says `Batch done:
-<w> written, <u> unchanged, <f> failed`, plus `, <n> not run` after a
-Cancel.
+<w> written, <u> unchanged, <f> failed`: written counts the written and
+overwritten maps, and failed counts the refused, failed and stopped ones.
+When any map was cancelled or not run, `, <n> not run` follows, counting
+those maps.
+
+Under the rows, a read-only details pane shows the selected row in full:
+its message, then what its snippet printed and, for a failed map, the
+traceback. The Details cell's tooltip carries the same text. Before Run,
+the pane shows the selected map's planned refusal; a new Run clears it
+until the selected map has a result.
 
 The output folder is checked again just before each save, but a file
 another program creates in the moment between that check and the save can
@@ -2985,7 +3079,10 @@ still be replaced.
 | `write_plane` | `write_plane: this map has no passability plane` | The map has no such plane. |
 | `write_plane` | `write_plane: open an editable land map`, `write_plane: no map is open` | Open an editable land map. |
 | `write_plane` | `write_plane: unknown plane '<name>'; use heights, layers or passability` | Use one of the three names. |
+| `write_plane` | `write_plane: rows must be a slice` (or `cols`) | Pass a slice, such as `slice(40, 80)`, not a number or a list. |
 | `write_plane` | `write_plane: rows must be a non-empty slice with step 1` (or `cols`) | Pass a plain slice. |
+| `select` | `select: ids must be whole numbers` | Pass object ids, such as `selection` or a list of integers. |
+| `input` | `input() is not available in scripts` | Set the values in the code instead. |
 | Snippets | `A snippet needs a name`, `A snippet name has at most 80 characters` | Type another name. |
 | Snippets | `A snippet has at most 1000000 characters` | Shorten the code. |
 | Snippets | `No snippet named <name>` | It was deleted elsewhere; choose another. |

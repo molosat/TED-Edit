@@ -31,7 +31,7 @@ from .placement_tools import facing_angle
 # The user library's folder and write rules (M6 moved them to user_library;
 # re-exported so every M5 caller and test is unchanged).
 from .user_library import ENV, LOCK_TIMEOUT_S, LibraryReadOnly, atomic_write_text, library_dir  # noqa: F401
-from .user_library import locked as _locked, read_bytes as _read  # noqa: F401
+from .user_library import LibraryFile, check_format, locked as _locked, read_bytes as _read  # noqa: F401
 
 FORMAT = 1
 FILE_NAME = "prefabs.json"
@@ -77,10 +77,6 @@ class Library:
     kept: tuple[str, ...] = ()
     writable: bool = True
     reason: str = ""
-
-
-def _path(path) -> Path:
-    return Path(path) if path is not None else library_dir() / FILE_NAME
 
 
 # JSON.
@@ -180,13 +176,9 @@ def _prefab_from_json(value) -> Prefab:
 def from_json(data) -> tuple[Library, tuple[str, ...]]:
     """A library from parsed JSON. Raises ValueError for a file-level fault
     (the caller makes the library read-only)."""
-    if not isinstance(data, dict) or not isinstance(data.get("prefabs", []), list):
+    check_format(data, FORMAT)          # first: a newer file reads as newer (M13 R1)
+    if not isinstance(data.get("prefabs", []), list):
         raise ValueError("not a library")
-    version = data.get("format")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-        raise ValueError("format")
-    if version > FORMAT:
-        raise _Newer()
     prefabs, kept, names = [], [], set()
     for item in data.get("prefabs", []):
         try:
@@ -203,40 +195,24 @@ def from_json(data) -> tuple[Library, tuple[str, ...]]:
     return Library(tuple(prefabs), extra, tuple(kept)), messages
 
 
-class _Newer(ValueError):
-    pass
+FILE = LibraryFile(FILE_NAME, "prefabs", from_json, to_json, Library,
+                   lambda reason: Library(writable=False, reason=reason))
+
+
+def _path(path=None) -> Path:
+    return FILE.path(path)
 
 
 def load(path=None) -> tuple[Library, tuple[str, ...]]:
-    """The library at ``path`` (default: the user's). A missing file is an
-    empty writable library; an unreadable or newer one is read-only."""
-    path = _path(path)
-    try:
-        raw = _read(path)
-    except FileNotFoundError:
-        return Library(), ()
-    except OSError:
-        reason = f"{path.name} could not be read; fix or move it to save prefabs"
-        return Library(writable=False, reason=reason), (reason,)
-    try:
-        return from_json(json.loads(raw.decode("utf-8")))
-    except _Newer:
-        reason = f"{path.name} was written by a newer TED-Edit"
-    except (ValueError, UnicodeDecodeError):
-        reason = f"{path.name} could not be read; fix or move it to save prefabs"
-    return Library(writable=False, reason=reason), (reason,)
+    """The prefabs at ``path`` (default: the user library's). A missing file
+    is empty and writable; an unreadable or newer one is read-only."""
+    return FILE.load(path)
 
 
-def _replace(path: Path, library: Library):
-    """Stage in a file of this writer's own, flush, fsync, replace."""
-    atomic_write_text(path, json.dumps(to_json(library), indent=1) + "\n")
-
-
-def _writable(path):
-    current, _ = load(path)
-    if not current.writable:
-        raise LibraryReadOnly(current.reason)
-    return current
+def update(change, path=None) -> Library | None:
+    """Apply ``change(library) -> library or None`` to the file as it is now
+    and write the result, all under its lock (``LibraryFile.update``)."""
+    return FILE.update(change, path)
 
 
 def save(library: Library, path=None, *, base: Library | None = None) -> None:
@@ -245,33 +221,15 @@ def save(library: Library, path=None, *, base: Library | None = None) -> None:
     read-only, or when the file on disk now is one this editor must not
     rewrite; LibraryChanged when ``base`` is given and the file no longer
     holds it. The file is then untouched."""
-    path = _path(path)
     for checked in (library, base):
         if checked is not None and not checked.writable:
             raise LibraryReadOnly(checked.reason)
-    with _locked(path):
-        current = _writable(path)
+
+    def unchanged(current):
         if base is not None and to_json(current) != to_json(base):
-            raise LibraryChanged(f"{path.name} changed since it was read (another window saved); "
+            raise LibraryChanged(f"{FILE.path(path).name} changed since it was read (another window saved); "
                                  "nothing was written")
-        _replace(path, library)
-
-
-def update(change, path=None) -> Library | None:
-    """Apply ``change(library) -> library or None`` to the library as the
-    file holds it now and write the result, all under the file's lock.
-    Returns the library written, or None when ``change`` declined. Raises
-    LibraryReadOnly when the file must not be rewritten."""
-    path = _path(path)
-    with _locked(path):
-        current = _writable(path)
-        updated = change(current)
-        if updated is None:
-            return None
-        if not updated.writable:
-            raise LibraryReadOnly(updated.reason)
-        _replace(path, updated)
-        return updated
+    FILE.save(library, path, check=unchanged)
 
 
 def with_prefab(library: Library, prefab: Prefab) -> Library:

@@ -21,8 +21,8 @@ from . import space_props
 from .d3d.camera import SPACE_FAR, SPACE_NEAR, EditorCamera
 
 GROUPS = ("planet", "moon", "black hole", "death star", "other")
-# THEORY (E11): the shipped planets sit toward +y, so the game's space camera
-# is taken to look from -y toward +y. The dialog says so. In EditorCamera's
+# OBSERVED (E9, M11): the game's camera at yaw 0 looks from -y toward +y
+# (the shipped planets sit toward +y, E11). The dialog says so. In EditorCamera's
 # convention (editor_view_basis: the eye is target - d*(sin yaw, cos yaw))
 # that is yaw 0, which is also Space_Mode's Yaw_Default; the plan's -90
 # came from orbit_eye's convention and would look toward -x.

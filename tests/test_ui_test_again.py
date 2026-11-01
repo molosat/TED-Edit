@@ -530,20 +530,45 @@ def test_f5_while_closing_is_refused_and_while_running_closes_again(loop_window,
     assert ("close", 63) in system.events
 
 
+CLOCK_READS = 20                    # clock reads test_again may make while the loop's clock stands still
+WAIT_TIMEOUT_S = 10.0               # the close timeout while test_again runs: a blocking wait would take it
+WAIT_BOUND_S = 5.0                  # test_again's wall time, far above its own work, far below that timeout
+
+
 def test_no_blocking_wait_on_gui_thread(loop_window, system, monkeypatch, app):
     window = loop_window
     remember(window, system.root, close="Always")
     system.polite = False
     system.run_game(64)
-    monkeypatch.setattr(TestLoop, "close_timeout", 0.3)
+    monkeypatch.setattr(TestLoop, "close_timeout", WAIT_TIMEOUT_S)
 
     def no_sleep(seconds):
         raise AssertionError("time.sleep on the GUI thread")
     monkeypatch.setattr(time, "sleep", no_sleep)
     monkeypatch.setattr(testgame.time, "sleep", no_sleep)
+    # The loop's clock stands still while test_again runs (M13 verification criteria): a
+    # wait for the close timeout on the GUI thread, sleeping or polling,
+    # can then never end in time and is caught by the read cap; test_again's
+    # own work (the save gate, the log snapshot) costs no clock time. The
+    # old wall-clock bound (0.3 s) measured that work too, and failed on a
+    # loaded machine (0.35-0.55 s) though nothing waited. A blocking OS wait
+    # (process.wait, WaitForSingleObject) does not read the clock, so the
+    # close timeout is long and test_again's wall time is bounded well under
+    # it: no load reaches the bound, a wait for the timeout always does.
+    reads, frozen = [], [True]
+    base = time.monotonic()
+
+    def clock():
+        if not frozen[0]:
+            return time.monotonic() + WAIT_TIMEOUT_S
+        reads.append(1)
+        assert len(reads) <= CLOCK_READS, "a wait on the GUI thread polls the close timeout"
+        return base
+    window.test_loop.clock = clock
     started = time.perf_counter()
     assert window.test_again()
-    assert time.perf_counter() - started < 0.3        # returned before the close timeout
+    assert time.perf_counter() - started < WAIT_BOUND_S, "a blocking wait on the GUI thread"
+    frozen[0] = False                                  # from here the closer's time runs, past its timeout
     assert window.test_loop.state == "closing" and system.launches == []
     assert [e[0] for e in system.events if e[0] in ("close", "terminate")] == ["close"]
     run_until(lambda: window.test_loop.state == "running")

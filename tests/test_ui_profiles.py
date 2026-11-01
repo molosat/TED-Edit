@@ -14,7 +14,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QComboBox, QToolBar
 
-from tededit import profiles
+from tededit import profiles, user_library
 from tededit.controllers.base import Prompts
 from tededit.profiles import DEFAULT, Profile, Profiles
 from tededit.ui import main_window
@@ -339,6 +339,7 @@ def test_no_library_read_inside_a_combo_change(window_for, folders, monkeypatch)
     def refuse(*args, **kwargs):
         raise AssertionError("the library was read")
     monkeypatch.setattr(profiles, "load", refuse)
+    monkeypatch.setattr(user_library, "read_bytes", refuse)   # every kind reads through it (M13 LibraryFile)
     choose(window, "Mod B")
     assert hub.profiles.get("active") == "Mod B"
     assert window.calls["game"] == [str(folders["game_b"])]

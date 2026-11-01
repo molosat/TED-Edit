@@ -74,7 +74,7 @@ def test_placement_z_and_extent():
 def test_preview_camera():
     table = camera_math.GameCameraTable(50.0, 55.0, 1000.0)
     camera = sb.preview_camera((150.0, -250.0), table)
-    # The game camera looks toward +y (THEORY, E11): EditorCamera's yaw 0.
+    # The game camera looks toward +y (OBSERVED, E9): EditorCamera's yaw 0.
     assert (camera.pitch_deg, camera.fov_deg, camera.distance, camera.yaw_deg) == (50.0, 55.0, 1000.0, 0.0)
     assert sb.GAME_SPACE_YAW == 0.0
     assert np.array_equal(camera.target, (150.0, -250.0, 0.0))

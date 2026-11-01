@@ -15,7 +15,7 @@ import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .user_library import LibraryReadOnly, atomic_write_text, library_dir, locked, read_bytes
+from .user_library import LibraryFile, LibraryReadOnly, check_format
 
 FORMAT = 1
 FILE_NAME = "profiles.json"
@@ -51,14 +51,6 @@ class Profiles:
         return next((p for p in self.items if p.name == name), None)
 
 
-def path_of(path=None) -> Path:
-    return Path(path) if path is not None else library_dir() / FILE_NAME
-
-
-class _Newer(ValueError):
-    pass
-
-
 def _text(value) -> str:
     if not isinstance(value, str):
         raise ValueError("not text")
@@ -78,13 +70,9 @@ def _profile(item) -> Profile:
 
 def from_json(data) -> tuple[Profiles, tuple[str, ...]]:
     """Profiles from parsed JSON. Raises ValueError for a file-level fault."""
-    if not isinstance(data, dict) or not isinstance(data.get("profiles", []), list):
+    check_format(data, FORMAT)          # first: a newer file reads as newer (M13 R1)
+    if not isinstance(data.get("profiles", []), list):
         raise ValueError("not a profile library")
-    version = data.get("format")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-        raise ValueError("format")
-    if version > FORMAT:
-        raise _Newer()
     items, kept, names = [], [], set()
     for item in data.get("profiles", []):
         try:
@@ -114,57 +102,30 @@ def to_json(profiles: Profiles) -> dict:
     return data
 
 
+FILE = LibraryFile(FILE_NAME, "profiles", from_json, to_json, Profiles,
+                   lambda reason: Profiles(writable=False, reason=reason))
+
+
+def path_of(path=None) -> Path:
+    return FILE.path(path)
+
+
 def load(path=None) -> tuple[Profiles, tuple[str, ...]]:
-    """The profiles at ``path`` (default: the user library's). A missing
-    file is empty and writable; an unreadable or newer one is read-only."""
-    path = path_of(path)
-    try:
-        raw = read_bytes(path)
-    except FileNotFoundError:
-        return Profiles(), ()
-    except OSError:
-        reason = f"{path.name} could not be read; fix or move it to save profiles"
-        return Profiles(writable=False, reason=reason), (reason,)
-    try:
-        return from_json(json.loads(raw.decode("utf-8")))
-    except _Newer:
-        reason = f"{path.name} was written by a newer TED-Edit"
-    except (ValueError, UnicodeDecodeError):
-        reason = f"{path.name} could not be read; fix or move it to save profiles"
-    return Profiles(writable=False, reason=reason), (reason,)
-
-
-def _write(path: Path, profiles: Profiles):
-    atomic_write_text(path, json.dumps(to_json(profiles), indent=1) + "\n")
-
-
-def save(profiles: Profiles, path=None) -> None:
-    """Write ``profiles`` under the file's lock; LibraryReadOnly when it, or
-    the file on disk now, must not be rewritten (the file is untouched)."""
-    path = path_of(path)
-    if not profiles.writable:
-        raise LibraryReadOnly(profiles.reason)
-    with locked(path):
-        current, _ = load(path)
-        if not current.writable:
-            raise LibraryReadOnly(current.reason)
-        _write(path, profiles)
+    """The profiles at ``path`` (default: the user library's). A missing file
+    is empty and writable; an unreadable or newer one is read-only."""
+    return FILE.load(path)
 
 
 def update(change, path=None) -> Profiles | None:
-    """Apply ``change(profiles) -> profiles or None`` to the file as it is
-    now and write the result, all under its lock. None when ``change``
-    declined; LibraryReadOnly when the file must not be rewritten."""
-    path = path_of(path)
-    with locked(path):
-        current, _ = load(path)
-        if not current.writable:
-            raise LibraryReadOnly(current.reason)
-        updated = change(current)
-        if updated is None:
-            return None
-        _write(path, updated)
-        return updated
+    """Apply ``change(library) -> library or None`` to the file as it is now
+    and write the result, all under its lock (``LibraryFile.update``)."""
+    return FILE.update(change, path)
+
+
+def save(library: Profiles, path=None) -> None:
+    """Write ``library`` under the file's lock; LibraryReadOnly when it, or
+    the file on disk now, must not be rewritten (the file is untouched)."""
+    FILE.save(library, path)
 
 
 def with_default(profiles: Profiles, current: Profile) -> Profiles:

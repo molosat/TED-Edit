@@ -130,7 +130,7 @@ def test_a_file_that_cannot_be_read_is_read_only(tmp_path, monkeypatch):
 
     def denied(_path, **_kw):
         raise PermissionError("denied")
-    monkeypatch.setattr(snippets, "read_bytes", denied)
+    monkeypatch.setattr(user_library, "read_bytes", denied)      # the one reader (M13)
     loaded, messages = snippets.load(path)
     assert not loaded.writable and loaded.reason == UNREADABLE and messages == (UNREADABLE,)
 

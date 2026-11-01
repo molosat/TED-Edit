@@ -14,7 +14,7 @@ import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .user_library import LibraryReadOnly, atomic_write_text, library_dir, locked, read_bytes
+from .user_library import LibraryFile, LibraryReadOnly, check_format
 
 FORMAT = 1
 FILE_NAME = "brush_presets.json"
@@ -53,14 +53,6 @@ class Presets:
         return next((p for p in self.items if p.family == family and p.name.casefold() == folded), None)
 
 
-def path_of(path=None) -> Path:
-    return Path(path) if path is not None else library_dir() / FILE_NAME
-
-
-class _Newer(ValueError):
-    pass
-
-
 def _preset(item) -> Preset:
     if not isinstance(item, dict):
         raise ValueError("not a preset")
@@ -77,13 +69,9 @@ def _preset(item) -> Preset:
 
 def from_json(data) -> tuple[Presets, tuple[str, ...]]:
     """Presets from parsed JSON. Raises ValueError for a file-level fault."""
-    if not isinstance(data, dict) or not isinstance(data.get("presets", []), list):
+    check_format(data, FORMAT)          # first: a newer file reads as newer (M13 R1)
+    if not isinstance(data.get("presets", []), list):
         raise ValueError("not a preset library")
-    version = data.get("format")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-        raise ValueError("format")
-    if version > FORMAT:
-        raise _Newer()
     items, kept, names = [], [], set()
     for item in data.get("presets", []):
         try:
@@ -114,57 +102,30 @@ def to_json(presets: Presets) -> dict:
     return data
 
 
+FILE = LibraryFile(FILE_NAME, "brush presets", from_json, to_json, Presets,
+                   lambda reason: Presets(writable=False, reason=reason))
+
+
+def path_of(path=None) -> Path:
+    return FILE.path(path)
+
+
 def load(path=None) -> tuple[Presets, tuple[str, ...]]:
-    """The presets at ``path`` (default: the user library's). A missing file
+    """The brush presets at ``path`` (default: the user library's). A missing file
     is empty and writable; an unreadable or newer one is read-only."""
-    path = path_of(path)
-    try:
-        raw = read_bytes(path)
-    except FileNotFoundError:
-        return Presets(), ()
-    except OSError:
-        reason = f"{path.name} could not be read; fix or move it to save brush presets"
-        return Presets(writable=False, reason=reason), (reason,)
-    try:
-        return from_json(json.loads(raw.decode("utf-8")))
-    except _Newer:
-        reason = f"{path.name} was written by a newer TED-Edit"
-    except (ValueError, UnicodeDecodeError):
-        reason = f"{path.name} could not be read; fix or move it to save brush presets"
-    return Presets(writable=False, reason=reason), (reason,)
-
-
-def _write(path: Path, presets: Presets):
-    atomic_write_text(path, json.dumps(to_json(presets), indent=1) + "\n")
-
-
-def save(presets: Presets, path=None) -> None:
-    """Write ``presets`` under the file's lock; LibraryReadOnly when it, or
-    the file on disk now, must not be rewritten (the file is untouched)."""
-    path = path_of(path)
-    if not presets.writable:
-        raise LibraryReadOnly(presets.reason)
-    with locked(path):
-        current, _ = load(path)
-        if not current.writable:
-            raise LibraryReadOnly(current.reason)
-        _write(path, presets)
+    return FILE.load(path)
 
 
 def update(change, path=None) -> Presets | None:
-    """Apply ``change(presets) -> presets or None`` to the file as it is now
-    and write the result, all under its lock. None when ``change`` declined;
-    LibraryReadOnly when the file must not be rewritten."""
-    path = path_of(path)
-    with locked(path):
-        current, _ = load(path)
-        if not current.writable:
-            raise LibraryReadOnly(current.reason)
-        updated = change(current)
-        if updated is None:
-            return None
-        _write(path, updated)
-        return updated
+    """Apply ``change(library) -> library or None`` to the file as it is now
+    and write the result, all under its lock (``LibraryFile.update``)."""
+    return FILE.update(change, path)
+
+
+def save(library: Presets, path=None) -> None:
+    """Write ``library`` under the file's lock; LibraryReadOnly when it, or
+    the file on disk now, must not be rewritten (the file is untouched)."""
+    FILE.save(library, path)
 
 
 def _stored(key, value):
